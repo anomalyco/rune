@@ -411,7 +411,7 @@ impl El {
                     t.clear_shape();
                 }
                 if i.edit.is_masked() {
-                    t.replace_content(i.edit.display().0);
+                    t.replace_content(i.edit.display().0.into());
                 }
             }
         }

@@ -392,6 +392,56 @@ impl Highlighter {
         builtin_streaming_rc(lang, code)
     }
 
+    /// Themed `Rc<[rune::Span]>` for `code`'s first 128 KiB (cut at a line end), shifted by
+    /// `offset` bytes and cached per highlighter, language, theme, offset, and source so settled
+    /// code views and Markdown code blocks pass cached spans into [`rune::El::rich_shared`]
+    /// without cloning a `Vec<Span>` on every build.
+    pub fn shared_spans(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+    ) -> Rc<[rune::Span]> {
+        let code = &code[..coloured_len(code)];
+        if code.is_empty() {
+            return Rc::from([]);
+        }
+        let theme_hash = hash_of(*theme);
+        let key = hash_of((self.id, lang, theme_hash, offset, code));
+        if let Some(hit) = SHARED_SPAN_CACHE.with_borrow_mut(|c| {
+            c.get(&key)
+                .filter(|e| {
+                    e.id == self.id
+                        && e.lang.as_deref() == lang
+                        && e.theme_hash == theme_hash
+                        && e.offset == offset
+                        && &*e.src == code
+                })
+                .map(|e| Rc::clone(&e.spans))
+        }) {
+            return hit;
+        }
+        let highlights = self.highlight(lang, code);
+        let spans: Rc<[rune::Span]> = theme.spans(&highlights, offset).into();
+        let bytes = code.len() + spans.len() * size_of::<rune::Span>() + 96;
+        SHARED_SPAN_CACHE.with_borrow_mut(|c| {
+            c.insert(
+                key,
+                ThemedSpanEntry {
+                    id: self.id,
+                    lang: lang.map(Into::into),
+                    theme_hash,
+                    offset,
+                    src: code.into(),
+                    spans: Rc::clone(&spans),
+                },
+                bytes,
+            );
+        });
+        spans
+    }
+
     /// Themed [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`'s first 128 KiB (cut at a
     /// line end), shifted by `offset` bytes and carrying a [`SpanProof`](rune::text::SpanProof)
     /// proven over every emitted span.
@@ -478,8 +528,22 @@ struct Entry {
     out: Rc<[Highlight]>,
 }
 
+const SHARED_SPAN_CACHE_BYTES: usize = 1 << 20;
+
+struct ThemedSpanEntry {
+    id: u64,
+    lang: Option<Box<str>>,
+    theme_hash: u64,
+    offset: usize,
+    src: Box<str>,
+    spans: Rc<[rune::Span]>,
+}
+
 fn rest_syntax_cache() {
     CACHE.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
+    }).ok();
+    SHARED_SPAN_CACHE.try_with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
     }).ok();
     #[cfg(feature = "syntax")]
@@ -495,6 +559,9 @@ pub fn trim_unused() {
     CACHE.try_with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() { c.trim_unused(); }
     }).ok();
+    SHARED_SPAN_CACHE.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() { c.trim_unused(); }
+    }).ok();
     #[cfg(feature = "syntax")]
     LEXERS.try_with(|l| {
         if let Ok(mut l) = l.try_borrow_mut() { l.trim_unused(); }
@@ -507,6 +574,11 @@ thread_local! {
         rune::register_thread_rest_hook(rest_syntax_cache);
         rune::register_thread_trim_hook(trim_unused);
         RefCell::new(Budget::with_gauge(CACHE_BYTES, &SYNTAX_GAUGE))
+    };
+    static SHARED_SPAN_CACHE: RefCell<Budget<u64, ThemedSpanEntry>> = {
+        rune::register_thread_rest_hook(rest_syntax_cache);
+        rune::register_thread_trim_hook(trim_unused);
+        RefCell::new(Budget::with_gauge(SHARED_SPAN_CACHE_BYTES, &SYNTAX_GAUGE))
     };
 }
 

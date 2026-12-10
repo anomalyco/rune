@@ -2,7 +2,7 @@
 
 use crate::text::{Link, Span};
 
-use super::{TextCold, TextSpec};
+use super::{SharedSpans, TextCold, TextSpec, TextStr};
 
 /// What [`TextSpec::extract_slice`] reads from a text's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +135,7 @@ fn wipe_replacements(replacements: &mut Vec<(u32, u32, String)>) {
 impl Drop for TextSpec {
     fn drop(&mut self) {
         if self.redacted {
-            wipe_string(&mut self.content);
+            self.content.wipe();
             if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
                 if let Some(src) = &mut rare.source {
                     wipe_string(&mut src.text);
@@ -150,8 +150,11 @@ impl Drop for TextSpec {
 
 impl TextSpec {
     /// Zeroizes the shown string (spare capacity included) and shows `content` instead.
-    pub(crate) fn replace_content(&mut self, content: String) {
-        wipe_string(&mut self.content);
+    pub(crate) fn replace_content(&mut self, mut content: TextStr) {
+        self.content.wipe();
+        if self.redacted {
+            content.materialize_owned();
+        }
         self.content = content;
         self.set_input_plain_content(false);
         self.clear_shape();
@@ -538,11 +541,11 @@ impl TextSpec {
 
         self.clear_shape();
         let mask = if self.content.is_empty() {
-            String::new()
+            TextStr::EMPTY
         } else {
-            crate::edit::MULTILINE_SECURE_MASK.to_owned()
+            TextStr::from_static(crate::edit::MULTILINE_SECURE_MASK)
         };
-        wipe_string(&mut self.content);
+        self.content.wipe();
         self.content = mask;
         if let Some(mut src) = self.take_source() {
             wipe_string(&mut src.text);
@@ -595,7 +598,7 @@ impl TextSpec {
                 bounds.dedup();
                 spans.extend(bounds.windows(2).map(|w| Span { start: w[0], end: w[1], ..span.clone() }));
             }
-            self.spans = spans;
+            self.spans = SharedSpans::from_vec(spans);
         }
         if !self.has_display_projection() {
             return;
@@ -623,7 +626,7 @@ impl TextSpec {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
         let (shown, source) = crate::text::CaseSource::project(
-            std::mem::take(&mut self.content),
+            std::mem::take(&mut self.content).into_string(),
             self.case(),
             &self.cold.case_ranges,
             &concealed,
@@ -651,7 +654,7 @@ impl TextSpec {
                 cold.source_a11y_replacements.clear();
             }
         }
-        self.content = shown;
+        self.content = shown.into();
         self.cold.source = Some(Box::new(source));
     }
 }

@@ -358,8 +358,8 @@ impl El {
                 .map(|w| w.child as usize)
                 .collect();
             if let Some(text) = &mut self.text {
-                text.replace_content(input.edit.display().0);
                 text.redacted = true;
+                text.replace_content(input.edit.display().0.into());
                 if !single {
                     text.set_wrap_anywhere(true);
                 }
@@ -371,6 +371,7 @@ impl El {
             self.sync_input_rich();
         } else if let Some(text) = &mut self.text {
             text.redacted = true;
+            text.content.materialize_owned();
             if text.selectable {
                 text.selectable = false;
                 text.flags

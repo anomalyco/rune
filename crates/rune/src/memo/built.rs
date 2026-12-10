@@ -482,7 +482,7 @@ fn own_el_heap_and_max_subtree(el: &El, shared_root: Option<&El>) -> (usize, usi
         bytes = bytes
             .saturating_add(std::mem::size_of::<crate::el::TextSpec>())
             .saturating_add(t.content.capacity())
-            .saturating_add(vec_cap_bytes(&t.spans));
+            .saturating_add(t.spans.capacity().saturating_mul(std::mem::size_of::<crate::text::Span>()));
         if let Some(tc) = t.cold.get() {
             bytes = bytes.saturating_add(std::mem::size_of_val(tc));
             if let Some(prefix) = &tc.copy_prefix {

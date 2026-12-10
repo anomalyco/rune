@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::Color;
-use crate::el::{El, PillStyle};
+use crate::el::{El, PillStyle, SharedSpans};
 use crate::text::{BareIcon, PillChip, Replace, Span};
 
 impl El {
@@ -60,7 +60,7 @@ impl El {
                 bare: None,
             });
         }
-        t.spans = with_pill_colors(&t.spans, &t.cold.pills);
+        t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
         self
     }
 
@@ -108,7 +108,7 @@ impl El {
             margin_x: style.margin_x,
             bare: None,
         });
-        t.spans = with_pill_colors(&t.spans, &t.cold.pills);
+        t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
         self
     }
 }

@@ -37,7 +37,7 @@ fn drawn(rt: &Runtime<S>) -> (String, Option<Elision>, usize, f32) {
     let content = &n.text().unwrap().content;
     let shown = match n.elided {
         Some(e) => [&content[..e.head], "…", &content[e.tail..]].concat(),
-        None => content.clone(),
+        None => content.to_string(),
     };
     (shown, n.elided, n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len(), n.target[3] - n.target[1])
 }
@@ -259,7 +259,7 @@ fn max_lines_elide_middle_keeps_extension_measures_n_lines_and_is_order_independ
         let content = &n.text().unwrap().content;
         let shown = match n.elided {
             Some(e) => [&content[..e.head], "…", &content[e.tail..]].concat(),
-            None => content.clone(),
+            None => content.to_string(),
         };
         let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         let max_line_w = l.lines().map(|line| (line.metrics().advance - line.metrics().hanging_advance) / 2.0).fold(0.0f32, f32::max);
