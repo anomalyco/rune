@@ -7,7 +7,7 @@
 
 use super::super::Kind;
 pub(super) use super::target::Target;
-use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
+use crate::native_surface::ByteFrame;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Media::MediaFoundation::*;
@@ -15,6 +15,16 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Variant::VT_I8;
 use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCSTR, PCWSTR};
+
+mod error;
+mod format;
+mod reader_state;
+
+pub(super) use error::no_decoder;
+use error::{mf_message, open_error};
+use format::rotation;
+pub(super) use format::{Picture, Sound};
+pub(super) use reader_state::{ReaderEvent, ReaderState, SeekAction, step_reader};
 
 /// `MF_VERSION`: `MF_SDK_VERSION << 16 | MF_API_VERSION`.
 const MF_VERSION: u32 = 0x0002_0070;
@@ -204,106 +214,6 @@ impl Library {
         // SAFETY: as `attributes`; the reader takes its own references to the source and the
         // attributes, and shuts the source down when it goes.
         unsafe { (self.create_reader)(source.as_raw(), attributes.as_raw(), &mut raw).ok().map_err(open_error)?; Ok(IMFSourceReader::from_raw(raw)) }
-    }
-}
-
-/// A Media Foundation call's failure as text: outlined so each `map_err` site stays one call.
-#[cold]
-#[inline(never)]
-fn mf_message(e: windows::core::Error) -> String {
-    e.message()
-}
-
-/// What a failed open means to someone looking at a clip that won't play.
-#[cold]
-#[inline(never)]
-fn open_error(e: windows::core::Error) -> String {
-    match e.code().0 as u32 {
-        0xC00D_36C4 => "Media Foundation can't read this format".into(),
-        0x8007_0002 | 0x8007_0003 | 0xC00D_001A => "the clip wasn't found".into(),
-        0x8007_0005 => "access to the clip was denied".into(),
-        // NS_E_SERVER_NOT_FOUND is what the network source answers for a refused connection.
-        0x8007_2EE7 | 0x8007_2EFD | 0x8007_2EFE | 0xC00D_2EE7 | 0xC00D_0035 => "the clip's server couldn't be reached".into(),
-        // MF_E_INVALIDREQUEST from the byte stream: an mp4 cut short, its index never reached.
-        0xC00D_36E5 => "the clip is incomplete or damaged".into(),
-        _ => format!("Media Foundation couldn't open the clip: {} ({:#010x})", e.message(), e.code().0),
-    }
-}
-
-/// The first video stream's picture, as it comes out of the reader.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Picture {
-    /// The decoder's surface, which may be taller than the picture (1920 x 1088 for 1080p).
-    pub coded: (u32, u32),
-    /// The picture inside it: x, y, width, height, all even.
-    pub crop: (u32, u32, u32, u32),
-    /// Display size in pixels (pixel aspect and rotation applied).
-    pub natural: (u32, u32),
-    pub format: Format,
-    pub color: ColorInfo,
-    pub orient: Orient,
-    /// Nominal seconds per frame from `MF_MT_FRAME_RATE`, when the stream reports a positive rate.
-    pub frame_duration: Option<f64>,
-}
-
-impl Picture {
-    /// Nominal seconds per frame, falling back to 30 fps for internal scheduling when unknown.
-    pub(super) fn frame(&self) -> f64 {
-        self.frame_duration.unwrap_or(super::super::DEFAULT_FRAME)
-    }
-}
-
-/// The first audio stream's samples: 32-bit float, interleaved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Sound {
-    pub channels: u16,
-    pub rate: u32,
-}
-
-/// Streaming lifecycle of one `IMFSourceReader` for seek-time reset decisions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReaderState {
-    /// Fresh `IMFSourceReader` before any `ReadSample`; seeking repositions in place.
-    Fresh,
-    /// `ReadSample` has started the decoder MFT's streaming pipeline.
-    Streaming { hardware_video: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReaderEvent {
-    Read,
-    HardwareConfirmed,
-    Seek { has_video: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SeekAction {
-    /// Call `IMFSourceReader::SetCurrentPosition` on the current reader.
-    InPlace,
-    /// Release and recreate `IMFSourceReader` on the same `IMFMediaSource` before seeking so
-    /// `msmpeg2vdec.dll`'s `ThreadedDecode` worker never races flush/drain in
-    /// `CMFSampleList::WaitForMoreData`.
-    RebuildThenSeek,
-}
-
-pub(super) fn step_reader(state: &mut ReaderState, event: ReaderEvent) -> Option<SeekAction> {
-    match (*state, event) {
-        (ReaderState::Fresh, ReaderEvent::Read) => {
-            *state = ReaderState::Streaming { hardware_video: false };
-            None
-        }
-        (ReaderState::Streaming { .. }, ReaderEvent::Read) => None,
-        (ReaderState::Fresh | ReaderState::Streaming { .. }, ReaderEvent::HardwareConfirmed) => {
-            *state = ReaderState::Streaming { hardware_video: true };
-            None
-        }
-        (ReaderState::Fresh, ReaderEvent::Seek { .. })
-        | (ReaderState::Streaming { hardware_video: true }, ReaderEvent::Seek { .. })
-        | (ReaderState::Streaming { hardware_video: false }, ReaderEvent::Seek { has_video: false }) => Some(SeekAction::InPlace),
-        (ReaderState::Streaming { hardware_video: false }, ReaderEvent::Seek { has_video: true }) => {
-            *state = ReaderState::Fresh;
-            Some(SeekAction::RebuildThenSeek)
-        }
     }
 }
 
@@ -540,16 +450,6 @@ unsafe fn sound(lib: &Library, reader: &IMFSourceReader, index: u32) -> Result<S
     }
 }
 
-#[cold]
-#[inline(never)]
-pub(super) fn no_decoder(e: windows::core::Error, what: &str) -> String {
-    match e.code().0 as u32 {
-        // MF_E_TOPO_CODEC_NOT_FOUND, MF_E_INVALIDMEDIATYPE
-        0xC00D_5212 | 0xC00D_36B4 => format!("no {what} decoder for this codec (Media Foundation has none installed)"),
-        _ => format!("can't decode the {what}: {}", e.message()),
-    }
-}
-
 /// Facts about the decoded picture from the reader's NV12 type.
 pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
     // SAFETY: attribute reads on a live media type.
@@ -589,17 +489,6 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
             orient,
             frame_duration: rate.map(|(n, d)| d / n),
         })
-    }
-}
-
-/// `MF_MT_VIDEO_ROTATION`: the picture must turn this many degrees counter-clockwise to stand
-/// upright. As `Orient`, which maps upright coordinates (y down) to buffer coordinates.
-fn rotation(degrees: u32) -> Orient {
-    match degrees {
-        90 => Orient([0, 1, -1, 0]),
-        180 => Orient([-1, 0, 0, -1]),
-        270 => Orient([0, -1, 1, 0]),
-        _ => Orient::UP,
     }
 }
 
