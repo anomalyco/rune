@@ -62,6 +62,13 @@ const PIPE_BUF_BYTES: u32 = 64 * 1024;
 /// `ERR_OVERLOADED` JSON-RPC replies without hitting a zero-instance gap.
 const MAX_PIPE_INSTANCES: u32 = (MAX_CLIENTS as u32) + 4;
 
+/// `op` failed with `GetLastError` code `err`, as one message; outlined off the setup path.
+#[cold]
+#[inline(never)]
+fn win32_err(op: &str, err: u32) -> String {
+    format!("{op} failed (Win32 error {err})")
+}
+
 /// Heap-owned current-user token SID and explicit single-ACE DACL buffer.
 ///
 /// Automatically `Send + Sync` (holds only owned heap slices `Box<[u64]>` and `Box<[u32]>`).
@@ -81,7 +88,7 @@ impl OwnerOnlySecurity {
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
             // SAFETY: reads thread-local Win32 error code.
             let err = unsafe { GetLastError() };
-            return Err(format!("OpenProcessToken failed (Win32 error {err})"));
+            return Err(win32_err("OpenProcessToken", err));
         }
         let token = OwnedHandle(raw_token);
 
@@ -94,9 +101,7 @@ impl OwnerOnlySecurity {
             // SAFETY: reads thread-local Win32 error code.
             let err = unsafe { GetLastError() };
             if err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
-                return Err(format!(
-                    "GetTokenInformation size query failed (Win32 error {err})"
-                ));
+                return Err(win32_err("GetTokenInformation size query", err));
             }
         }
         if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
@@ -127,9 +132,7 @@ impl OwnerOnlySecurity {
         {
             // SAFETY: reads thread-local Win32 error code.
             let err = unsafe { GetLastError() };
-            return Err(format!(
-                "GetTokenInformation(TokenUser) failed (Win32 error {err})"
-            ));
+            return Err(win32_err("GetTokenInformation(TokenUser)", err));
         }
         if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
             return Err(format!(
@@ -175,11 +178,11 @@ impl OwnerOnlySecurity {
         unsafe {
             if InitializeAcl(acl_ptr, acl_bytes as u32, ACL_REVISION) == 0 {
                 let err = GetLastError();
-                return Err(format!("InitializeAcl failed (Win32 error {err})"));
+                return Err(win32_err("InitializeAcl", err));
             }
             if AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) == 0 {
                 let err = GetLastError();
-                return Err(format!("AddAccessAllowedAce failed (Win32 error {err})"));
+                return Err(win32_err("AddAccessAllowedAce", err));
             }
             if IsValidAcl(acl_ptr) == 0 {
                 return Err("constructed owner-only DACL failed IsValidAcl".into());
@@ -208,27 +211,19 @@ impl OwnerOnlySecurity {
         unsafe {
             if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) == 0 {
                 let err = GetLastError();
-                return Err(format!(
-                    "InitializeSecurityDescriptor failed (Win32 error {err})"
-                ));
+                return Err(win32_err("InitializeSecurityDescriptor", err));
             }
             if SetSecurityDescriptorOwner(sd_ptr, owner_sid, 0) == 0 {
                 let err = GetLastError();
-                return Err(format!(
-                    "SetSecurityDescriptorOwner failed (Win32 error {err})"
-                ));
+                return Err(win32_err("SetSecurityDescriptorOwner", err));
             }
             if SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) == 0 {
                 let err = GetLastError();
-                return Err(format!(
-                    "SetSecurityDescriptorDacl failed (Win32 error {err})"
-                ));
+                return Err(win32_err("SetSecurityDescriptorDacl", err));
             }
             if SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
                 let err = GetLastError();
-                return Err(format!(
-                    "SetSecurityDescriptorControl failed (Win32 error {err})"
-                ));
+                return Err(win32_err("SetSecurityDescriptorControl", err));
             }
             if IsValidSecurityDescriptor(sd_ptr) == 0 {
                 return Err(

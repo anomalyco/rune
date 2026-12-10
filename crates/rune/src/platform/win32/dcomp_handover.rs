@@ -48,11 +48,11 @@ impl Handover {
         unsafe {
             let target = device
                 .CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), topmost)
-                .map_err(|e| format!("CreateTargetForHwnd(topmost={topmost}): {e}"))?;
-            let root = device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
-            let visual = device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
-            root.AddVisual(&visual, true, None).map_err(|e| format!("AddVisual: {e}"))?;
-            target.SetRoot(&root).map_err(|e| format!("SetRoot: {e}"))?;
+                .map_err(|e| target_err(topmost, e))?;
+            let root = device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
+            let visual = device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
+            root.AddVisual(&visual, true, None).map_err(|e| com_err("AddVisual", e))?;
+            target.SetRoot(&root).map_err(|e| com_err("SetRoot", e))?;
             Ok(Handover {
                 device,
                 target,
@@ -80,18 +80,18 @@ impl Handover {
             let next_target = self
                 .device
                 .CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), topmost)
-                .map_err(|e| format!("CreateTargetForHwnd(topmost={topmost}): {e}"))?;
+                .map_err(|e| target_err(topmost, e))?;
             self.target
                 .SetRoot(None)
-                .map_err(|e| format!("SetRoot(None): {e}"))?;
+                .map_err(|e| com_err("SetRoot(None)", e))?;
             if let Err(err) = next_target.SetRoot(&self.root) {
                 // Best-effort restore of the previous target root before returning the error.
                 drop(self.target.SetRoot(&self.root));
-                return Err(format!("SetRoot(root): {err}"));
+                return Err(com_err("SetRoot(root)", err));
             }
             self.device
                 .Commit()
-                .map_err(|e| format!("IDCompositionDevice::Commit: {e}"))?;
+                .map_err(|e| com_err("IDCompositionDevice::Commit", e))?;
             let old_target = std::mem::replace(&mut self.target, next_target);
             self.topmost = topmost;
             drop(old_target);
@@ -106,7 +106,7 @@ impl Handover {
     /// at DWM's next composition.
     pub(crate) fn commit(&self) -> Result<(), String> {
         // SAFETY: a COM call on our device.
-        unsafe { self.device.Commit() }.map_err(|e| format!("IDCompositionDevice::Commit: {e}"))
+        unsafe { self.device.Commit() }.map_err(|e| com_err("IDCompositionDevice::Commit", e))
     }
 
     /// A visual under the UI's that shows the DirectComposition surface `handle` (a playing clip's
@@ -115,10 +115,10 @@ impl Handover {
         // SAFETY: COM calls on our device and visuals; the handle is a live composition surface
         // handle its owner keeps open while the visual shows it.
         unsafe {
-            let surface = self.device.CreateSurfaceFromHandle(windows::Win32::Foundation::HANDLE(handle as *mut _)).map_err(|e| format!("CreateSurfaceFromHandle: {e}"))?;
-            let visual = self.device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
-            visual.SetContent(&surface).map_err(|e| format!("SetContent: {e}"))?;
-            self.root.AddVisual(&visual, false, &self.visual).map_err(|e| format!("AddVisual: {e}"))?;
+            let surface = self.device.CreateSurfaceFromHandle(windows::Win32::Foundation::HANDLE(handle as *mut _)).map_err(|e| com_err("CreateSurfaceFromHandle", e))?;
+            let visual = self.device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
+            visual.SetContent(&surface).map_err(|e| com_err("SetContent", e))?;
+            self.root.AddVisual(&visual, false, &self.visual).map_err(|e| com_err("AddVisual", e))?;
             Ok(visual)
         }
     }
@@ -134,7 +134,7 @@ impl Handover {
     pub(crate) fn commit_and_wait(&self) -> Result<(), String> {
         self.commit()?;
         // SAFETY: a COM call on our device.
-        unsafe { self.device.WaitForCommitCompletion() }.map_err(|e| format!("IDCompositionDevice::WaitForCommitCompletion: {e}"))
+        unsafe { self.device.WaitForCommitCompletion() }.map_err(|e| com_err("IDCompositionDevice::WaitForCommitCompletion", e))
     }
 
     /// Detaches the root visual from the window's DirectComposition target and waits for DWM to
@@ -142,7 +142,7 @@ impl Handover {
     /// synchronized drag resize).
     pub(crate) fn detach_root(&self) -> Result<(), String> {
         // SAFETY: `SetRoot(None)` is documented to detach the visual tree from `target`.
-        unsafe { self.target.SetRoot(None) }.map_err(|e| format!("SetRoot(None): {e}"))?;
+        unsafe { self.target.SetRoot(None) }.map_err(|e| com_err("SetRoot(None)", e))?;
         self.commit_and_wait()
     }
 
@@ -150,9 +150,22 @@ impl Handover {
     /// take the commit, restoring normal flip-model DirectComposition presentation.
     pub(crate) fn attach_root(&self) -> Result<(), String> {
         // SAFETY: `self.root` is a live visual created on `self.device`.
-        unsafe { self.target.SetRoot(&self.root) }.map_err(|e| format!("SetRoot(root): {e}"))?;
+        unsafe { self.target.SetRoot(&self.root) }.map_err(|e| com_err("SetRoot(root)", e))?;
         self.commit_and_wait()
     }
+}
+
+/// `what` failed with `e`, as one message; outlined off the COM call paths.
+#[cold]
+#[inline(never)]
+fn com_err(what: &str, e: windows::core::Error) -> String {
+    format!("{what}: {e}")
+}
+
+#[cold]
+#[inline(never)]
+fn target_err(topmost: bool, e: windows::core::Error) -> String {
+    format!("CreateTargetForHwnd(topmost={topmost}): {e}")
 }
 
 /// Runs the DirectComposition teardown sequence in order: clear visual content, remove child
@@ -222,7 +235,7 @@ fn create_device() -> Result<IDCompositionDevice, String> {
         let mut raw = std::ptr::null_mut();
         create(std::ptr::null_mut(), &IDCompositionDevice::IID, &mut raw)
             .ok()
-            .map_err(|e| format!("DCompositionCreateDevice2: {e}"))?;
+            .map_err(|e| com_err("DCompositionCreateDevice2", e))?;
         if raw.is_null() {
             return Err("DCompositionCreateDevice2 returned null".into());
         }

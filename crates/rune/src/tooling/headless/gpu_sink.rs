@@ -168,39 +168,68 @@ pub(super) fn validate_texture(
     request: &GpuFrameRequest,
 ) -> Result<(), String> {
     if texture.dimension() != wgpu::TextureDimension::D2 {
-        return Err(format!(
-            "GpuFrameSink::acquire returned a {:?} texture for frame {}; expected 2D",
-            texture.dimension(),
-            request.index,
-        ));
+        return Err(texture_dimension_err(texture, request));
     }
     let size = texture.size();
     if (size.width, size.height) != (request.width, request.height) {
-        return Err(format!(
-            "GpuFrameSink::acquire returned {}x{} texture for frame {}; expected {}x{}",
-            size.width, size.height, request.index, request.width, request.height,
-        ));
+        return Err(texture_size_err(size, request));
     }
     if texture.format() != request.format {
-        return Err(format!(
-            "GpuFrameSink::acquire returned format {:?} for frame {}; expected {:?}",
-            texture.format(),
-            request.index,
-            request.format,
-        ));
+        return Err(texture_format_err(texture, request));
     }
     let missing = request.required_usage.difference(texture.usage());
     if !missing.is_empty() {
-        return Err(format!(
-            "GpuFrameSink::acquire texture for frame {} is missing required usage {:?} \
-             (required {:?}, got {:?})",
-            request.index,
-            missing,
-            request.required_usage,
-            texture.usage(),
-        ));
+        return Err(texture_usage_err(texture, request, missing));
     }
     Ok(())
+}
+
+// The per-frame `validate_texture` mismatch messages, outlined so the check stays small.
+#[cold]
+#[inline(never)]
+fn texture_dimension_err(texture: &wgpu::Texture, request: &GpuFrameRequest) -> String {
+    format!(
+        "GpuFrameSink::acquire returned a {:?} texture for frame {}; expected 2D",
+        texture.dimension(),
+        request.index,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn texture_size_err(size: wgpu::Extent3d, request: &GpuFrameRequest) -> String {
+    format!(
+        "GpuFrameSink::acquire returned {}x{} texture for frame {}; expected {}x{}",
+        size.width, size.height, request.index, request.width, request.height,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn texture_format_err(texture: &wgpu::Texture, request: &GpuFrameRequest) -> String {
+    format!(
+        "GpuFrameSink::acquire returned format {:?} for frame {}; expected {:?}",
+        texture.format(),
+        request.index,
+        request.format,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn texture_usage_err(
+    texture: &wgpu::Texture,
+    request: &GpuFrameRequest,
+    missing: wgpu::TextureUsages,
+) -> String {
+    format!(
+        "GpuFrameSink::acquire texture for frame {} is missing required usage {:?} \
+         (required {:?}, got {:?})",
+        request.index,
+        missing,
+        request.required_usage,
+        texture.usage(),
+    )
 }
 
 /// Allocates the headless fallback/warmup offscreen target, skipping the single-frame staging

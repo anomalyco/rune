@@ -32,6 +32,20 @@ pub(crate) use video::{
 /// Readbacks and uncaptured frames in flight: rendering frame n + 1 and n + 2 overlaps frame n.
 pub(crate) const DEPTH: usize = 3;
 
+/// `path`: `e`, for a directory or PNG frame that failed; outlined off the frame writers.
+#[cold]
+#[inline(never)]
+fn path_err(path: &Path, e: &dyn std::fmt::Display) -> String {
+    format!("{}: {e}", path.display())
+}
+
+/// A device poll failed while a readback was waited on; outlined off the per-frame readback loop.
+#[cold]
+#[inline(never)]
+fn readback_poll_err(error: &dyn std::fmt::Display) -> String {
+    format!("{error} while a frame was read back; no image was written")
+}
+
 /// Bounds GPU submissions in flight for headless frames that don't read pixels back.
 ///
 /// Without a swap chain or a full readback ring, a tight headless loop submits faster than a
@@ -234,7 +248,7 @@ impl<T> Readback<T> {
             if !wait { return Ok(None); }
             while !ready.load(Ordering::Acquire) {
                 match rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()) {
-                    Err(error) => return Err(format!("{error} while a frame was read back; no image was written")),
+                    Err(error) => return Err(readback_poll_err(&error)),
                     // Nothing left to wait for, and the map failed.
                     Ok(wgpu::PollStatus::QueueEmpty) if !ready.load(Ordering::Acquire) => {
                         return Err("a frame's readback failed; no image was written".into());
@@ -319,7 +333,7 @@ impl Writer {
     pub(crate) fn video(&mut self, path: &Path, fps: f64, config: &VideoConfig) -> Result<(), String> {
         let args = ffmpeg_args_with(path, self.size, fps, config)?;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| path_err(dir, &e))?;
         }
         let child = std::process::Command::new("ffmpeg").args(&args)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null())
@@ -424,7 +438,7 @@ impl Writer {
                             PngDepth::Eight => crate::render::write_png(&path, size.0, size.1, &pixels),
                             PngDepth::Sixteen { is_hdr } => write_png_rgba16le(&path, size.0, size.1, &pixels, is_hdr),
                         };
-                        res.map_err(|e| format!("{}: {e}", path.display()))?;
+                        res.map_err(|e| path_err(&path, &e))?;
                     }
                 })
             }).collect();
