@@ -73,12 +73,7 @@ fn fast_paths_orders_after_redraw_end_and_before_encoded_with_zero_disabled_over
         scope.end();
         assert_eq!(reports.obs_fast_path_target(), None);
         #[cfg(not(target_arch = "wasm32"))]
-        crate::window::host::draw::emit_fast_paths_if_observed(
-            &reports,
-            reports.stamp(),
-            rt.core(),
-            None,
-        );
+        crate::window::emit_fast_paths_if_observed(&reports, reports.stamp(), rt.core(), None);
         let stamp = reports.stamp();
         reports.drawn(stamp, None, started, 0.4);
         reports.end_attempt(scope.saved_attempt());
@@ -216,7 +211,8 @@ fn per_window_runtime_snapshots_isolate_producers_and_preserve_runecap_v1() {
     assert_eq!(cap.schema_version, crate::rewind::capture::RUNECAP_VERSION);
     assert_eq!(crate::rewind::capture::RUNECAP_VERSION, 1);
     assert!(bytes.len() > crate::rewind::capture::RUNECAP_HEADER_LEN);
-    let header = crate::rewind::capture::read_header(&bytes).expect("68-byte v1 header");
+    let header =
+        crate::rewind::capture::read_header(&bytes, bytes.len()).expect("68-byte v1 header");
     assert_eq!(header.version, 1);
     let payload_str =
         std::str::from_utf8(&bytes[crate::rewind::capture::RUNECAP_HEADER_LEN..]).unwrap();

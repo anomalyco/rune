@@ -44,10 +44,10 @@ use quiet_app::{
     quiet_frame_unchanged_with,
 };
 #[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
+    not(any(test, target_os = "windows", target_os = "linux", target_os = "macos")),
     allow(unused_imports)
 )]
-pub(in crate::window) use settle::emit_fast_paths_if_observed;
+pub(crate) use settle::emit_fast_paths_if_observed;
 pub(in crate::window) use settle::{poll_subtree_captures, submit_gpu_subtree_captures};
 
 /// The first frame's marks (`crate::marks`), for the first window to draw.

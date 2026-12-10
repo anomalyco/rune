@@ -7,7 +7,7 @@ use super::*;
 /// `FrameObservation` consumer is enabled for this `Drawn` attempt, immediately before the
 /// corresponding `FrameObservation::Encoded` report can trigger an armed freeze.
 #[inline]
-pub(in crate::window) fn emit_fast_paths_if_observed(
+pub(crate) fn emit_fast_paths_if_observed(
     reports: &crate::frame::encoded::FrameReports,
     encoded: Option<Instant>,
     rt: &RuntimeCore,
