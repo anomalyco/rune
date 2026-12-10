@@ -71,7 +71,7 @@ impl Callback {
             let target = self.target.load(Ordering::Relaxed);
             let fired_at = self.fired_at.load(Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::SeqCst);
+            let s2 = self.seq.load(Ordering::Relaxed);
             if s1 == s2 {
                 self.consumed_seq.store(s1, Ordering::Relaxed);
                 return (target, fired_at);
