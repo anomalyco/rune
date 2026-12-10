@@ -1,0 +1,419 @@
+//! Scroll momentum decay, virtual-list extent/origin helpers, and per-frame scroll stepping.
+use super::*;
+use crate::runtime::scroll_mode::{self, Event as ModeEvent};
+
+/// Scroll momentum decay (iOS normal: 0.998 per ms).
+pub(in crate::runtime) const SCROLL_DECAY: f32 = 2.002;
+
+#[inline]
+fn unabove_parent(node: &Node) -> Option<usize> {
+    node.parent().filter(|_| node.above.is_none())
+}
+
+#[inline]
+fn virtual_layout_origin_at(
+    node: &Node,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+) -> Option<f64> {
+    if !node.virtual_list() {
+        return None;
+    }
+    virtuals.get(node.path.as_str()).map(|v| v.layout_origin)
+}
+
+#[inline]
+fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSource) {
+    if (st.offset - before).abs() > 1e-6 {
+        st.note_source(source);
+    }
+}
+
+/// Whether any vertical virtual list currently requires an `f64` spacer correction (either
+/// rebased past `2^17` pt or accumulating an `f32` padding residual past `2^24` pt).
+#[inline]
+pub(in crate::runtime) fn any_virtual_extent_correction(
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+) -> bool {
+    !virtuals.is_empty()
+        && virtuals
+            .values()
+            .any(|v| !v.horizontal && v.has_extent_correction())
+}
+
+/// Canonical spacer extent correction contributed by vertical virtual lists at or under `nodes[c]`
+/// belonging to scroll viewport `vp_path`.
+#[inline]
+pub(in crate::runtime) fn virtual_omitted_under_in(
+    nodes: &[Node],
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    c: usize,
+    vp_path: &str,
+) -> f64 {
+    if !any_virtual_extent_correction(virtuals) {
+        return 0.0;
+    }
+    let n_path = &nodes[c].path;
+    let mut extra = 0.0;
+    for (path, v) in virtuals {
+        if !v.horizontal
+            && v.has_extent_correction()
+            && v.scroll_path == vp_path
+            && (path == n_path
+                || (path.len() > n_path.len()
+                    && path.starts_with(n_path.as_str())
+                    && path.as_bytes()[n_path.len()] == b'/'))
+        {
+            extra += v.layout_extent_correction();
+        }
+    }
+    extra
+}
+
+/// Sum of omitted leading `layout_origin` spacers on rebased virtual lists strictly above `node`
+/// (stopping at `stop_at` or an `El::above` boundary).
+#[inline]
+pub(in crate::runtime) fn virtual_layout_origin_between_in(
+    nodes: &[Node],
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    node: usize,
+    stop_at: Option<usize>,
+) -> f64 {
+    if virtuals.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    let mut cur = unabove_parent(&nodes[node]);
+    while let Some(p) = cur {
+        if Some(p) == stop_at {
+            break;
+        }
+        let pn = &nodes[p];
+        if let Some(origin) = virtual_layout_origin_at(pn, virtuals) {
+            total += origin;
+        }
+        cur = unabove_parent(pn);
+    }
+    total
+}
+
+/// Wide `f64` translation `[dx, dy]` mapping `nodes[i].target` into scrolled window coordinates,
+/// adding any omitted rebased `VirtualList::layout_origin` and subtracting ancestor scroll
+/// offsets in `f64` first so opposite-sign wide values cancel before casting to `f32`.
+#[inline]
+pub(in crate::runtime) fn scrolled_delta_f64(
+    nodes: &[Node],
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    i: usize,
+) -> [f64; 2] {
+    let (mut dx, mut dy) = (0.0_f64, 0.0_f64);
+    let has_virtuals = !virtuals.is_empty();
+    let mut up = unabove_parent(&nodes[i]);
+    while let Some(p) = up {
+        let pn = &nodes[p];
+        if has_virtuals && let Some(origin) = virtual_layout_origin_at(pn, virtuals) {
+            dy += origin;
+        }
+        if let Some(st) = scrolls.get(&pn.id) {
+            dx -= st.x.shift();
+            dy -= st.offset;
+        }
+        up = unabove_parent(pn);
+    }
+    [dx, dy]
+}
+
+/// Marks every ancestor of a marked node.
+pub(in crate::runtime) fn mark_ancestors(nodes: &[Node], marked: &mut [bool]) {
+    for i in 0..nodes.len() {
+        if !marked[i] {
+            continue;
+        }
+        let mut p = nodes[i].parent();
+        while let Some(j) = p {
+            if marked[j] {
+                break;
+            }
+            marked[j] = true;
+            p = nodes[j].parent();
+        }
+    }
+}
+
+impl RuntimeCore {
+    /// Canonical `f64` spacer correction for vertical virtual list node `c`.
+    #[inline]
+    pub(in crate::runtime) fn virtual_omitted_extent(&self, c: usize) -> f64 {
+        let n = &self.tree.nodes[c];
+        if n.virtual_list() && !self.commit.virtuals.is_empty() {
+            self.commit
+                .virtuals
+                .get(n.path.as_str())
+                .filter(|v| !v.horizontal)
+                .map_or(
+                    0.0,
+                    crate::el::virtual_list::VirtualList::layout_extent_correction,
+                )
+        } else {
+            0.0
+        }
+    }
+
+    /// Sum of omitted leading `layout_origin` spacers on rebased virtual lists strictly between
+    /// descendant `node` and ancestor scroll `viewport`.
+    #[inline]
+    pub(in crate::runtime) fn virtual_layout_origin_between(
+        &self,
+        node: usize,
+        viewport: usize,
+    ) -> f64 {
+        virtual_layout_origin_between_in(
+            &self.tree.nodes,
+            &self.commit.virtuals,
+            node,
+            Some(viewport),
+        )
+    }
+
+    /// Spacer extent correction contributed by vertical virtual lists at or under node `c`
+    /// belonging to scroll viewport `vp_path`. Skips path scans unless at least one vertical
+    /// virtual list is rebased or past `2^24` pt.
+    #[inline]
+    pub(in crate::runtime) fn virtual_omitted_under(&self, c: usize, vp_path: &str) -> f64 {
+        virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
+    }
+
+    /// Presented content extent of node `c` if it is a growth stack (points).
+    #[inline]
+    pub(in crate::runtime) fn stack_extent(&self, c: usize) -> Option<f64> {
+        Some(self.motion.stack_extent(&self.tree.nodes, c)? + self.virtual_omitted_extent(c))
+    }
+
+    /// How far scroll viewport `i`'s content reaches past its bottom, negative while it fits.
+    pub(in crate::runtime) fn scroll_overflow(&self, i: usize) -> f64 {
+        let view = self.tree.nodes[i].target;
+        let vp_path = &self.tree.nodes[i].path;
+        let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
+        let content_h = self
+            .scroll_children(i)
+            .map(|c| {
+                let n = &self.tree.nodes[c];
+                let ext = self.stack_extent(c).unwrap_or_else(|| {
+                    let extra = if any_corr {
+                        virtual_omitted_under_in(
+                            &self.tree.nodes,
+                            &self.commit.virtuals,
+                            c,
+                            vp_path,
+                        )
+                    } else {
+                        0.0
+                    };
+                    f64::from(n.target[3] - n.target[1]) + extra
+                });
+                f64::from(n.target[1] - view[1]) + ext
+            })
+            .reduce(f64::max)
+            .unwrap_or(0.0);
+        content_h - f64::from(view[3] - view[1])
+    }
+
+    pub(in crate::runtime) fn step_scroll(&mut self, dt: f32) -> bool {
+        self.step_scroll_by(dt, false)
+    }
+
+    /// Steps every scroll viewport `dt` seconds on: a frame's own step, or (`catch_up`) the time
+    /// it charges to motion that was already running (`frame::clock::split`).
+    pub(in crate::runtime) fn step_scroll_by(&mut self, dt: f32, catch_up: bool) -> bool {
+        let slack_dt = std::mem::take(&mut self.motion.slack_dt);
+        let scale = f64::from(self.env.scale * self.zoom());
+        // Motion reduced mid-ease: a wheel's ease lands where it was going, at once.
+        let land_wheels = !self.wheel_glides();
+        let mut moving = false;
+        let lists = self.node_lists();
+        for &i in &lists.scrolls {
+            let Some(sp) = self.tree.nodes[i].scroll else {
+                continue;
+            };
+            if self.tree.nodes[i].hidden || self.subtree_exiting(i) {
+                continue;
+            }
+            let id = self.tree.nodes[i].id;
+            let axes = self.tree.nodes[i].scroll_axes;
+            if axes.x() {
+                moving |= self.step_scroll_x(i, dt, catch_up);
+            }
+            // A horizontal viewport doesn't move vertically, even with content taller than it.
+            let overflow = if axes.y() {
+                self.scroll_overflow(i)
+            } else {
+                0.0
+            };
+            if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
+                let mut repinned = false;
+                if !active
+                    && sp.stick_bottom
+                    && self.pointer.touch_scroll().is_none()
+                    && let Some(st) = self.scroll.scrolls.get_mut(&id)
+                {
+                    let was_pinned = st.pinned();
+                    st.land(true);
+                    repinned = !was_pinned && st.pinned();
+                }
+                if repinned {
+                    self.disarm_stop_if_past(i);
+                } else {
+                    self.sync_stop_state(i, sp.stick_bottom);
+                }
+                moving |= active;
+                continue;
+            }
+            let held = !self.scroll.requests.is_empty() && {
+                let path = &self.tree.nodes[i].path;
+                self.scroll.requests.owns(path) && self.viewport_growing(i)
+            };
+            let laid = if axes.y() {
+                self.ease_to_shrunk_end(i, overflow)
+            } else {
+                None
+            };
+            let has_stop =
+                sp.stick_bottom && axes.y() && self.tree.nodes[i].stick_bottom_stop.is_some();
+            let Some((was_pinned, was_direct, handled_stop)) =
+                self.scroll.scrolls.get_mut(&id).map(|st| {
+                    let was_direct = st.mode.hand().direct;
+                    let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
+                    st.max = overflow.max(0.0);
+                    let was_pinned = st.pinned();
+                    (was_pinned, was_direct, was_pinned && has_stop)
+                })
+            else {
+                continue;
+            };
+            if handled_stop {
+                self.step_pinned_with_stop(i, laid, was_direct);
+            }
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else {
+                continue;
+            };
+            match st.mode {
+                ScrollMode::Pinned(_) if sp.stick_bottom && !handled_stop => {
+                    let before = st.offset;
+                    // A reader stuck on a shrinking stack's end doesn't rise with its rows' last fraction.
+                    st.offset = st
+                        .collapse_tail_end(laid)
+                        .map_or(st.max, |end| st.max.min(end));
+                    note_offset_source(st, before, crate::ScrollSource::Programmatic);
+                }
+                ScrollMode::Glide { direct, to, .. } => {
+                    let before = st.offset;
+                    moving |= scroll_bottom::glide(st, dt);
+                    if direct {
+                        st.moved();
+                    }
+                    let source = if direct {
+                        crate::ScrollSource::Direct
+                    } else if matches!(to, GlideTo::Snap(_)) {
+                        crate::ScrollSource::Momentum
+                    } else {
+                        crate::ScrollSource::Programmatic
+                    };
+                    note_offset_source(st, before, source);
+                }
+                ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
+                    let before = st.offset;
+                    // Exact for exponential decay, so a long frame carries the same distance as
+                    // the short frames it stands for.
+                    let decay = (-SCROLL_DECAY * dt).exp();
+                    st.offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
+                    let edge = st.offset <= 0.0 || st.offset >= st.max;
+                    st.mode = if edge {
+                        st.let_down = false;
+                        st.mode.to_rest()
+                    } else {
+                        st.mode.to_momentum(v * decay)
+                    };
+                    note_offset_source(st, before, crate::ScrollSource::Momentum);
+                    moving = true;
+                }
+                ScrollMode::Momentum { .. } => st.mode = st.mode.to_rest(),
+                ScrollMode::Wheel { mut curve, .. } => {
+                    let before = st.offset;
+                    curve.follow(st.offset);
+                    // An end that shrank under the ease takes its target with it; one that grew does
+                    // too when the wheel was sent to the end of a viewport that follows its bottom
+                    // (a reply streaming in), so it lands there and pins.
+                    if curve.target() > st.max
+                        || (sp.stick_bottom && curve.ends_at_end() && curve.target() < st.max)
+                    {
+                        curve.retarget(st.max, scale);
+                    }
+                    if land_wheels {
+                        curve.advance(f64::INFINITY, false);
+                    } else {
+                        curve.advance(f64::from(dt), catch_up);
+                    }
+                    // On whole device pixels, as Chromium's scroll offsets are: everything inside
+                    // moves by the same whole pixels each frame and draws as it did, rather than
+                    // landing at a new fraction of a pixel every frame.
+                    st.offset = scroll_wheel::on_grid_or_end(curve.value(), st.max, scale);
+                    curve.applied(st.offset);
+                    // The hand moved it: the app hears a wheel's ease as the wheel.
+                    st.moved();
+                    note_offset_source(st, before, crate::ScrollSource::Direct);
+                    // An ease sent to a following viewport's end pins the frame it gets there, though
+                    // the end growing under it restarts its segment every frame a reply grows.
+                    let pins = sp.stick_bottom && curve.ends_at_end() && st.offset == st.max;
+                    if curve.done() || pins {
+                        st.land(sp.stick_bottom);
+                    } else {
+                        st.mode = st.mode.to_wheel(curve);
+                        moving = true;
+                    }
+                }
+                ScrollMode::Pinned(_) | ScrollMode::Rest(_) => {}
+            }
+            let clamped = st.offset.clamp(0.0, st.max);
+            if (clamped - st.offset).abs() > 1e-6 {
+                // A reader who scrolled up and lands on the content's new end as it shrinks past
+                // them stays detached: the shrink moved them, not their hand.
+                if clamped < st.offset && !was_pinned && sp.stick_bottom {
+                    st.let_down = true;
+                }
+                st.offset = clamped;
+                st.note_source(crate::ScrollSource::Programmatic);
+            }
+            if !matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5 {
+                st.let_down = false;
+            }
+            // Landed on a shrinking stack's new end: stick once its rows are within half a point
+            // of it, not while they're still short of it. A glide that reaches the end hands it
+            // to the pin.
+            let shrinking = laid.is_some_and(|end| end < st.max - 0.5 && st.offset < st.max - 1e-3);
+            if sp.stick_bottom
+                && !held
+                && !shrinking
+                && !st.let_down
+                && st.glide().is_none()
+                && st.mode.wheel().is_none()
+                && st.offset >= st.max - 0.5
+                && st.coast().abs() <= 1.0
+            {
+                st.pin();
+            }
+            let _ = scroll_mode::step(&mut st.mode, ModeEvent::Laid(laid));
+            let now_pinned = st.pinned();
+            if !has_stop {
+                st.stop.clear();
+            } else if !was_pinned && now_pinned {
+                self.disarm_stop_if_past(i);
+            } else if !now_pinned {
+                self.sync_stop_state(i, sp.stick_bottom);
+            }
+            if sp.stick_bottom && axes.y() && slack_dt > 0.0 {
+                moving |= self.step_slack(i, slack_dt);
+            }
+        }
+        moving
+    }
+}

@@ -1,0 +1,287 @@
+//! Loop tracks, wake deadlines, and animated scene/shadow paint sampling.
+use super::*;
+
+#[inline]
+fn arm_wake(slot: &mut Option<(f64, f64)>, wake: f64, at: f64) {
+    if slot.is_none_or(|w| wake < w.0) {
+        *slot = Some((wake, at));
+    }
+}
+
+#[inline]
+fn set_sequence_prop<T: rune_motion::Animatable + PartialEq>(
+    scene: &mut Scene,
+    id: NodeId,
+    p: Prop<T>,
+    value: T,
+    playing: bool,
+) {
+    let due = if playing {
+        (!scene.store().is_animating(id, p))
+            .then(|| scene.get(id, p))
+            .flatten()
+    } else {
+        scene.store().target(id, p)
+    };
+    if due != Some(value) {
+        scene.set(id, p, value);
+    }
+}
+
+impl MotionState {
+    #[inline]
+    pub(in crate::runtime) fn loops_active(&self) -> bool {
+        self.loops_active
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn reset_loops_active(&mut self) {
+        self.loops_active = false;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn mark_loops_active(&mut self, active: bool) {
+        self.loops_active |= active;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn loop_track(&self, id: NodeId) -> Option<&rune_motion::LoopTrack> {
+        self.loops.get(&id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_loop(&self, id: NodeId) -> bool {
+        self.loops.contains_key(&id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn loops_is_empty(&self) -> bool {
+        self.loops.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn loops_len(&self) -> usize {
+        self.loops.len()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn loop_active(&self, id: NodeId, node_time: f64) -> bool {
+        self.loops.get(&id).is_some_and(|l| l.active(node_time))
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn loop_offset(
+        &self,
+        id: NodeId,
+        time: f64,
+        reduced_motion: bool,
+    ) -> Option<[f32; 2]> {
+        self.loops.get(&id)?.offset(time, reduced_motion)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn loop_wake(&self) -> Option<(f64, f64)> {
+        match (self.loop_wake, self.image_wake) {
+            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_loop_wake(&mut self) {
+        self.loop_wake = None;
+        self.image_wake = None;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_loop_wake(&mut self, wake: (f64, f64)) {
+        self.loop_wake = Some(wake);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn arm_loop_wake(&mut self, wake: f64, at: f64) {
+        arm_wake(&mut self.loop_wake, wake, at);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn arm_image_wake(&mut self, wake: f64, at: f64) {
+        arm_wake(&mut self.image_wake, wake, at);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_image_wake(&mut self) {
+        self.image_wake = None;
+    }
+
+    /// Reconciles loop tracks after a commit, catching running loops up on the app clock first.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn sync_loops(
+        &mut self,
+        nodes: &[Node],
+        scene: &Scene,
+        t: f64,
+        clock: f64,
+        time_scale: f32,
+        time_scaled: bool,
+        any_loop: bool,
+        land_loops: bool,
+    ) {
+        self.catch_loops_up(scene, t, clock, time_scale);
+        if any_loop || !self.loops.is_empty() {
+            for n in nodes {
+                let t = if time_scaled {
+                    scene.store().node_time(n.id)
+                } else {
+                    t
+                };
+                if !n.hidden
+                    && let Some(&spec) = n.looping.as_deref()
+                {
+                    let times = n.cold.get().and_then(|c| c.loop_times);
+                    let start = self.loop_start(scene, n.id, t);
+                    let track = self
+                        .loops
+                        .entry(n.id)
+                        .and_modify(|l| {
+                            l.retime_with_times(spec, times, t);
+                            l.enabled(true, t);
+                        })
+                        .or_insert_with(|| match times {
+                            Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
+                            None => rune_motion::LoopTrack::new(spec, start),
+                        });
+                    if land_loops {
+                        track.finish();
+                    }
+                } else if let Some(l) = self.loops.get_mut(&n.id) {
+                    l.enabled(false, t);
+                }
+            }
+        }
+    }
+
+    /// Writes each active slide loop's current offset, and each moving sequence's translate
+    /// and rotate (on top of `El::offset` and `El::rotate`), into `scene` before stepping tracks.
+    ///
+    /// A moving sequence writes while it plays. When it isn't playing it writes only when the
+    /// channel's target isn't the pose it holds: a waiting one-shot holds its first beat (so a
+    /// change lands there at once), and a finished one rests on its last beat, which is where
+    /// commit aims `El::offset` and `El::rotate` (`Sequence::rest`), so later changes spring. A
+    /// repeating sequence that hasn't started holds its first beat, its rest too. A dropped
+    /// sequence writes nothing, and commit springs the element home. A channel a live binding
+    /// owns (`El::live_offset`, `El::live_rotation`) is left alone.
+    pub(in crate::runtime) fn step_loops_into_scene(
+        &self,
+        nodes: &[Node],
+        node_index: &NodeIndex,
+        scene: &mut Scene,
+        reduced_motion: bool,
+    ) {
+        for (id, track) in &self.loops {
+            let Some(n) = node_index.get(id).map(|&i| &nodes[i]) else {
+                continue;
+            };
+            if n.hidden {
+                continue;
+            }
+            let now = scene.store().node_time(*id);
+            if let Some([x, y]) = track.offset(now, reduced_motion) {
+                let offset = rune_motion::Vec2::new(x * n.local.w, y * n.local.h);
+                if scene.get(*id, prop::OFFSET) != Some(offset) {
+                    scene.set(*id, prop::OFFSET, offset);
+                }
+            } else if let Some(([x, y], turn)) = track.motion(now, reduced_motion) {
+                let playing = track.active(now);
+                let live = |p: crate::live::Property| n.live.iter().any(|b| b.property == p);
+                if !live(crate::live::Property::Offset) {
+                    let offset = rune_motion::Vec2::new(n.vis.offset[0] + x, n.vis.offset[1] + y);
+                    set_sequence_prop(scene, *id, prop::OFFSET, offset, playing);
+                }
+                if !live(crate::live::Property::Rotation) {
+                    set_sequence_prop(scene, *id, prop::ROTATION, n.vis.rotate + turn, playing);
+                }
+            }
+        }
+    }
+}
+
+impl RuntimeCore {
+    pub(in crate::runtime) fn set_or_anim<T: rune_motion::Animatable>(
+        &mut self,
+        id: NodeId,
+        p: Prop<T>,
+        val: T,
+        s: Spring,
+        instant: bool,
+    ) {
+        if instant {
+            self.scene.set(id, p, val);
+        } else {
+            self.scene.animate(id, p, val, s);
+        }
+    }
+
+    pub(in crate::runtime) fn color(&self, id: NodeId, prop: Prop<Color>, rest: Color) -> Color {
+        if self.scene.store().is_animating(id, prop) {
+            self.scene.get(id, prop).unwrap_or(rest)
+        } else {
+            rest
+        }
+    }
+
+    #[inline]
+    fn shadow_loop_pose(&self, id: NodeId, k: usize) -> Option<(rune_motion::ShadowBeat, f32)> {
+        if k != 0 {
+            return None;
+        }
+        self.motion
+            .loop_track(id)?
+            .shadow_pose(self.scene.store().node_time(id), self.reduced_motion)
+    }
+
+    /// Shadow `k` of node `id` with its geometry where its spring and any `ShadowSequence` loop have it.
+    pub(in crate::runtime) fn shadow_at(
+        &self,
+        id: NodeId,
+        k: usize,
+        sh: &crate::el::Shadow,
+    ) -> crate::el::Shadow {
+        let base = match P_SHADOW_GEO.get(k) {
+            Some(&prop)
+                if self.scene.store().active_len() > 0
+                    && self.scene.store().is_animating(id, prop) =>
+            {
+                match self.scene.get(id, prop) {
+                    Some(g) => crate::el::Shadow {
+                        x: g.x,
+                        y: g.y,
+                        blur: g.w.max(0.0),
+                        spread: g.h,
+                        ..*sh
+                    },
+                    None => *sh,
+                }
+            }
+            _ => *sh,
+        };
+        if let Some((beat, w)) = self.shadow_loop_pose(id, k) {
+            let lerp = |a: f32, b: f32| a + (b - a) * w;
+            return crate::el::Shadow {
+                x: lerp(base.x, beat.x),
+                y: lerp(base.y, beat.y),
+                blur: lerp(base.blur, beat.blur).max(0.0),
+                spread: lerp(base.spread, beat.spread),
+                ..base
+            };
+        }
+        base
+    }
+
+    /// Alpha multiplier applied to shadow `k` of node `id` by a `ShadowSequence` loop (`1.0` otherwise).
+    pub(in crate::runtime) fn shadow_loop_alpha(&self, id: NodeId, k: usize) -> f32 {
+        self.shadow_loop_pose(id, k).map_or(1.0, |(beat, w)| {
+            (1.0 + (beat.alpha - 1.0) * w).clamp(0.0, 1.0)
+        })
+    }
+}

@@ -1,0 +1,195 @@
+//! Growth-stack presented extent queries and per-frame growth stepping.
+use super::*;
+
+impl MotionState {
+    /// Presented content extent of a growth stack from its `order` and `grows` (points).
+    #[inline]
+    pub(in crate::runtime) fn stack_presented_h(
+        stack: &Stack,
+        order: &[NodeId],
+        grows: &HashMap<NodeId, GrowTrack>,
+    ) -> f64 {
+        let mut count = 0usize;
+        let rows: f64 = order
+            .iter()
+            .filter_map(|id| grows.get(id))
+            .map(|g| {
+                count += 1;
+                f64::from(g.h)
+            })
+            .sum();
+        let gaps = f64::from(stack.gap) * count.saturating_sub(1) as f64;
+        f64::from(stack.pad_top) + rows + gaps + f64::from(stack.pad_bottom)
+    }
+
+    /// Presented content extent of node `c` if it is a growth stack (points).
+    #[inline]
+    pub(in crate::runtime) fn stack_extent(&self, nodes: &[Node], c: usize) -> Option<f64> {
+        let n = &nodes[c];
+        n.growth.as_ref()?;
+        let stack = self.stacks.get(&n.id)?;
+        Some(Self::stack_presented_h(stack, &stack.order, &self.grows))
+    }
+}
+
+impl RuntimeCore {
+    pub(in crate::runtime) fn step_growth(&mut self, dt: f32) -> bool {
+        if self.motion.stacks.is_empty() {
+            return false;
+        }
+        // Frame time, stepped in whole substeps and the rest (`growth::substeps`).
+        let steps = crate::growth::substeps(dt);
+        let now = self.t;
+        let mut moving = false;
+        let mut placed = false;
+        let (mut restored, mut gave) = (Vec::new(), Vec::new());
+        for (cid, stack) in self.motion.stacks.iter_mut() {
+            let Some(&ci) = self.tree.node_index.get(cid) else {
+                continue;
+            };
+            let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else {
+                continue;
+            };
+            let n_rows = stack.order.len();
+            let mut st_growing = !stack.pending_heights.is_empty();
+            // A row holding before its space closes draws nothing new, but the clock must stay
+            // awake through the hold: its own step starts the collapse when the hold expires.
+            let mut st_moving = st_growing || !stack.closing.is_empty();
+            let (in_runs, run_grown) =
+                MotionState::step_growth_runs(stack, &mut self.motion.grows, steps, spec);
+            stack.grown += run_grown;
+            let last_waiting_zero = stack.order.iter().rposition(|rid| {
+                !stack.closing.contains_key(rid)
+                    && self
+                        .motion
+                        .grows
+                        .get(rid)
+                        .is_some_and(|g| g.h <= 1e-4 && g.target > 0.0)
+            });
+            let mut paced_unrevealed_above = false;
+            for (k, id) in stack.order.iter().enumerate() {
+                let is_closing = stack.closing.contains_key(id);
+                let has_waiting_successor = last_waiting_zero.is_some_and(|last| last > k);
+                let Some(g) = self.motion.grows.get_mut(id) else {
+                    continue;
+                };
+                let h0 = g.h;
+                let run_row = in_runs.iter().find(|&&(rid, _)| rid == *id).copied();
+                let in_run = run_row.is_some();
+                let started_zero = run_row.map_or(h0 <= 1e-4, |(_, z)| z);
+                if let Some(&at) = stack.closing.get(id)
+                    && now >= at
+                {
+                    if self.reduced_motion {
+                        *g = GrowTrack::settled(0.0);
+                    } else {
+                        g.retarget(0.0);
+                    }
+                }
+                // A newly mounted row starting from zero height waits behind any superseded
+                // streaming row above it that is still revealing its lower lines, keeping one
+                // causal top-to-bottom reveal front instead of opening below half-clipped text.
+                let hold_behind_paced = !in_run
+                    && !is_closing
+                    && paced_unrevealed_above
+                    && h0 <= 1e-4
+                    && g.target > 0.0;
+                // A row above the tail (the last row) carries it.
+                let carrying = k + 2 == n_rows;
+                let superseded = !g.streaming && has_waiting_successor;
+                g.set_superseded(superseded);
+                let mut left = dt.min(1.0);
+                for step in steps.filter(|_| !in_run && !hold_behind_paced) {
+                    if !stack.pending_heights.is_empty() {
+                        let at = now - f64::from(left);
+                        if !stack.width_hold.defers(at)
+                            && let Some(height) = stack.pending_heights.remove(id)
+                        {
+                            g.retarget(height);
+                        }
+                    }
+                    g.step_by(step, spec.spring, &spec.edge, carrying, superseded);
+                    left -= step;
+                }
+                // A row nobody saw last frame draws no feather: it has none to ease, and grows one
+                // again as it comes into view. Skip rows just starting from zero height.
+                if g.mask > 0.0
+                    && !started_zero
+                    && self.tree.built
+                    && self
+                        .tree
+                        .node_index
+                        .get(id)
+                        .is_some_and(|&i| !self.paint.was_seen(i, true))
+                {
+                    g.mask = 0.0;
+                }
+                let r = std::mem::take(&mut g.restore);
+                if r > 0.0 {
+                    restored.push((ci, *id, r));
+                }
+                if let Some(share) = g.give {
+                    gave.push((*id, (h0 - g.h) * share));
+                }
+                let now_moving = g.moving();
+                if !now_moving {
+                    g.give = None;
+                }
+                if g.was_moving
+                    && !now_moving
+                    && let Some(&ri) = self.tree.node_index.get(id)
+                    && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
+                {
+                    self.frame
+                        .queue
+                        .push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
+                }
+                g.was_moving = now_moving;
+                if !is_closing && !g.streaming && g.paced() && g.h + 1.0 < g.target {
+                    paced_unrevealed_above = true;
+                }
+                stack.grown += (g.h - h0).max(0.0);
+                st_growing |= g.target > g.h + 1.0 / 128.0;
+                st_moving |= now_moving || hold_behind_paced || (g.h - h0).abs() > 1e-5;
+                st_moving |= stack.slides.step(*id, g, spec.spring, steps);
+            }
+            stack.order.retain(|id| {
+                let keep = !stack.closing.contains_key(id)
+                    || self
+                        .motion
+                        .grows
+                        .get(id)
+                        .is_some_and(|g| g.h > 0.01 || g.target > 0.0);
+                if !keep {
+                    self.motion.grows.remove(id);
+                }
+                keep
+            });
+            stack.closing.retain(|id, _| stack.order.contains(id));
+            stack.slides.keep(&stack.order);
+            stack.growing = st_growing;
+            stack.moving = st_moving;
+            placed |= stack.handoff.place(
+                &mut self.motion.grows,
+                &mut self.scene,
+                &self.tree.nodes,
+                &self.tree.node_index,
+                &mut self.scroll.scrolls,
+            );
+            // Keep the shared clock awake through the hold. No timer thread or remeasurement.
+            moving |= st_moving;
+        }
+        // Growth steps after Scene::frame. Scroll follow and painting must see this step's
+        // shared edge, even in a viewport with no scroll-offset callback to present it.
+        if placed {
+            self.scene.present();
+        }
+        for (ci, id, r) in restored {
+            self.restore_above(ci, id, r);
+        }
+        for (id, d) in gave {
+            self.lower_hold(id, d);
+        }
+        moving
+    }
+}
