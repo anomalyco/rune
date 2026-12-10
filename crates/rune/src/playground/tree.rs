@@ -88,11 +88,6 @@ impl LiveCore {
         })
     }
 
-    /// Whether story `i` matches the filter: each word somewhere in its path, ignoring case.
-    pub(super) fn matches(&self, i: usize) -> bool {
-        QueryMatcher::new(self.query()).matches(self.path(i))
-    }
-
     /// Whether `group` is folded, as the list shows it: a filter shows every match.
     pub(super) fn is_folded(&self, group: &str) -> bool {
         self.query().is_empty() && self.folded.contains(&group)
