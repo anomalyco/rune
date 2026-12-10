@@ -89,10 +89,7 @@ pub(crate) fn read_segments(
                 props::push_num(&mut content, n);
                 Ok(())
             }
-            other => Err(format!(
-                "ui.rich: segment {i} must be a string, number or object, got {}",
-                name(other)
-            )),
+            other => Err(segment_type_error(i, "must be a string, number or object", other)),
         })?;
     }
     #[cfg(test)]
@@ -109,6 +106,13 @@ pub(crate) fn read_segments(
         links,
     };
     Ok((content, rich))
+}
+
+/// `ui.rich: segment <i> <rule>, got <type>`, built off the per-segment hot path.
+#[cold]
+#[inline(never)]
+fn segment_type_error(i: usize, rule: &str, got: Value<'_>) -> String {
+    format!("ui.rich: segment {i} {rule}, got {}", name(got))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,17 +153,15 @@ fn read_segment(
                     text = Some(format_num(n));
                     Ok(())
                 }
-                other => Err(format!(
-                    "ui.rich: segment {i} text must be a string, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "text must be a string", other)),
             },
             "color" => match v {
                 Value::Nil => Ok(()),
                 Value::Str(s) => env.resolve(s).map(|c| color = Some(c)),
-                other => Err(format!(
-                    "ui.rich: segment {i} color must be a color token or ui.hex(...), got {}",
-                    name(other)
+                other => Err(segment_type_error(
+                    i,
+                    "color must be a color token or ui.hex(...)",
+                    other,
                 )),
             },
             "bold" => match v {
@@ -168,10 +170,7 @@ fn read_segment(
                     Ok(())
                 }
                 Value::Nil => Ok(()),
-                other => Err(format!(
-                    "ui.rich: segment {i} bold must be a boolean, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "bold must be a boolean", other)),
             },
             "weight" => match v {
                 Value::Nil => Ok(()),
@@ -185,10 +184,7 @@ fn read_segment(
                     Ok(())
                 }
                 Value::Nil => Ok(()),
-                other => Err(format!(
-                    "ui.rich: segment {i} italic must be a boolean, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "italic must be a boolean", other)),
             },
             "mono" => match v {
                 Value::Bool(b) => {
@@ -196,10 +192,7 @@ fn read_segment(
                     Ok(())
                 }
                 Value::Nil => Ok(()),
-                other => Err(format!(
-                    "ui.rich: segment {i} mono must be a boolean, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "mono must be a boolean", other)),
             },
             "size" => match v {
                 Value::Nil => Ok(()),
@@ -218,10 +211,7 @@ fn read_segment(
                     underline = Some(c);
                     default_underline = false;
                 }),
-                other => Err(format!(
-                    "ui.rich: segment {i} underline must be a boolean or color, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "underline must be a boolean or color", other)),
             },
             "strike" => match v {
                 Value::Bool(true) => {
@@ -230,10 +220,7 @@ fn read_segment(
                 }
                 Value::Bool(false) | Value::Nil => Ok(()),
                 Value::Str(s) => env.resolve(s).map(|c| strike = Some(Some(c))),
-                other => Err(format!(
-                    "ui.rich: segment {i} strike must be a boolean or color, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "strike must be a boolean or color", other)),
             },
             "href" => match v {
                 Value::Nil => Ok(()),
@@ -244,10 +231,7 @@ fn read_segment(
                 Value::Str(_) => Err(format!(
                     "ui.rich: segment {i} href must be a non-empty string"
                 )),
-                other => Err(format!(
-                    "ui.rich: segment {i} href must be a string, got {}",
-                    name(other)
-                )),
+                other => Err(segment_type_error(i, "href must be a string", other)),
             },
             unknown => super::unknown_prop(env, Some("rich"), unknown),
         });

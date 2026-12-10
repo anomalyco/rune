@@ -61,7 +61,7 @@ pub(super) fn load_interactive_dir(
         .strip_suffix("_bg.wasm")
         .or_else(|| wasm_rel.strip_suffix(".wasm"))
         .unwrap_or("story");
-    let preferred_js = format!("{stem_base}.js");
+    let preferred_js = [stem_base, ".js"].concat();
     let top_js: Vec<(String, PathBuf)> = files
         .iter()
         .filter(|(rel, _)| !rel.contains('/') && (rel.ends_with(".js") || rel.ends_with(".mjs")))
@@ -160,7 +160,7 @@ fn collect_interactive_files(
         let rel = if is_top {
             name
         } else {
-            format!("{rel_prefix}/{name}")
+            [rel_prefix, "/", name.as_str()].concat()
         };
         if kind == DirEntryKind::Dir {
             collect_interactive_files(&path, &rel, depth + 1, max_depth, out)?;
