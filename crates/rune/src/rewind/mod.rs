@@ -112,12 +112,15 @@ impl Rewind {
     pub fn freeze(&self) -> Arc<Clip> {
         let mut tape = self.lock();
         tape.paused = true;
+        tape.needs_resync = true;
         Arc::new(Clip::from_tape(&tape))
     }
 
     /// Records again after [`Rewind::freeze`], from where it left off.
     pub fn resume(&self) {
-        self.lock().paused = false;
+        let mut tape = self.lock();
+        tape.paused = false;
+        tape.needs_resync = true;
     }
 
     pub fn is_paused(&self) -> bool { self.lock().paused }
@@ -127,6 +130,41 @@ impl Rewind {
 
     /// Bytes the recording holds, roughly.
     pub fn bytes(&self) -> usize { self.lock().bytes() }
+
+    #[inline]
+    pub(crate) fn same_tape(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.tape, &other.tape)
+    }
+
+    #[inline]
+    pub(crate) fn mark_needs_resync(&self) {
+        self.lock().needs_resync = true;
+    }
+
+    #[inline]
+    pub(crate) fn can_record_unchanged(&self) -> bool {
+        self.lock().can_record_unchanged()
+    }
+
+    #[inline]
+    pub(crate) fn record_unchanged(&self, t: f64, viewport: (f32, f32)) -> bool {
+        self.lock().record_unchanged(t, viewport)
+    }
+
+    /// Active soft trim: compacts unreferenced elements and shrinks slack capacities with 2× hysteresis.
+    pub(crate) fn trim_unused(&self) {
+        self.lock().trim_unused();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.lock().heap_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.lock().gauge_bytes()
+    }
 
     /// A window at rest (`window::rest`): what the recording no longer refers to goes.
     #[cfg(not(target_arch = "wasm32"))]

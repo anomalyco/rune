@@ -166,6 +166,14 @@ impl MotionState {
         }
         #[cfg(debug_assertions)]
         crate::runtime::rest::shrink_set(&mut self.matched_warned, 16);
+        self.trim_unused();
+    }
+
+    /// Active soft trim: compacts and shrinks the attached `Rewind` tape with 2× hysteresis.
+    pub(in crate::runtime) fn trim_unused(&mut self) {
+        if let Some(rewind) = &self.rewind {
+            rewind.trim_unused();
+        }
     }
 
     /// Retained per-window heap bytes of motion tracks, flights, growth stacks, reveals, and
@@ -412,6 +420,11 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn set_rewind(&mut self, rewind: Option<crate::rewind::Rewind>) {
+        if let Some(next) = &rewind
+            && self.rewind.as_ref().is_none_or(|prev| !prev.same_tape(next))
+        {
+            next.mark_needs_resync();
+        }
         self.rewind = rewind;
     }
 

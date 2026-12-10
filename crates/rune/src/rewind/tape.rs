@@ -18,6 +18,9 @@ const MASK_BITS: u32 = 5;
 /// Elements known before the first compaction (`Tape::compact`).
 const COMPACT_AT: usize = 4096;
 
+/// Rust-heap capacity held by live [`Rewind`](super::Rewind) tapes.
+pub(crate) static REWIND_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.rewind");
+
 fn retain_by_mask<T>(vec: &mut Vec<T>, keep: &[bool]) {
     let mut i = 0usize;
     vec.retain(|_| {
@@ -26,6 +29,20 @@ fn retain_by_mask<T>(vec: &mut Vec<T>, keep: &[bool]) {
         kept
     });
     vec.shrink_to_fit();
+}
+
+fn shrink_vec_2x<T>(vec: &mut Vec<T>, floor: usize) {
+    let cap = vec.len().saturating_mul(2).max(floor);
+    if vec.capacity() > cap {
+        vec.shrink_to(cap);
+    }
+}
+
+fn shrink_deque_2x<T>(deque: &mut VecDeque<T>, floor: usize) {
+    let cap = deque.len().saturating_mul(2).max(floor);
+    if deque.capacity() > cap {
+        deque.shrink_to(cap);
+    }
 }
 
 pub(crate) fn quantize(rect: [f32; 4], opacity: f32) -> Q {
@@ -55,6 +72,8 @@ pub(crate) struct Tape {
     /// Parallel to `names`: true when the name came from a static `El::trace_name`.
     pub static_names: Vec<bool>,
     name_bytes: usize,
+    /// Sum of `String::capacity()` across `names` (for O(1) `heap_bytes()`).
+    name_cap_bytes: usize,
     /// Total frames dropped from the ring by window age or byte-budget eviction.
     pub evicted_frames: u64,
     /// Dynamic names suppressed at ingestion while `privacy_safe` was enabled.
@@ -72,16 +91,23 @@ pub(crate) struct Tape {
     pub base: Vec<Option<Q>>,
     /// Known elements past which the next frame's end forgets those nothing kept refers to.
     compact_at: usize,
+    /// Requires a full `begin`/`sample_tagged`/`end` frame before `record_unchanged` may run
+    /// (true until frame 0 completes, and after `freeze`/`resume` or recorder re-attachment).
+    pub(crate) needs_resync: bool,
+    lease: procwatch::Lease,
 }
 
 impl Tape {
     pub(crate) fn new(window: f64, max_bytes: usize) -> Tape {
         Tape {
             window, max_bytes, paused: false, privacy_safe: false, viewport: (0.0, 0.0),
-            ids: HashMap::default(), node_ids: Vec::new(), names: Vec::new(), static_names: Vec::new(), name_bytes: 0,
+            ids: HashMap::default(), node_ids: Vec::new(), names: Vec::new(), static_names: Vec::new(),
+            name_bytes: 0, name_cap_bytes: 0,
             evicted_frames: 0, omitted_dynamic_names: 0,
             last: Vec::new(), seen: Vec::new(), present: Vec::new(), next_present: Vec::new(), serial: 0,
-            open: None, frames: VecDeque::new(), words: VecDeque::new(), base: Vec::new(), compact_at: COMPACT_AT,
+            open: None, frames: VecDeque::new(), words: VecDeque::new(), base: Vec::new(),
+            compact_at: COMPACT_AT, needs_resync: true,
+            lease: procwatch::Lease::empty(&REWIND_GAUGE),
         }
     }
 
@@ -137,6 +163,7 @@ impl Tape {
     pub(crate) fn scrub_node_name(&mut self, node: u64) {
         if let Some(&id) = self.ids.get(&node) {
             self.scrub_name(id);
+            self.sync_gauge();
         }
     }
 
@@ -146,15 +173,20 @@ impl Tape {
         let slot = &mut self.names[i];
         if !slot.is_empty() {
             self.name_bytes = self.name_bytes.saturating_sub(slot.len());
+            self.name_cap_bytes = self.name_cap_bytes.saturating_sub(slot.capacity());
             slot.zeroize();
             *slot = String::new();
             self.omitted_dynamic_names = self.omitted_dynamic_names.saturating_add(1);
+        } else if slot.capacity() > 0 {
+            self.name_cap_bytes = self.name_cap_bytes.saturating_sub(slot.capacity());
+            *slot = String::new();
         }
     }
 
     fn intern(&mut self, node: u64, name: String, is_static: bool) -> u32 {
         let id = self.names.len() as u32;
         self.name_bytes += name.len();
+        self.name_cap_bytes += name.capacity();
         self.node_ids.push(node);
         self.names.push(name);
         self.static_names.push(is_static);
@@ -201,6 +233,63 @@ impl Tape {
             self.compact();
             self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
         }
+        self.needs_resync = false;
+        self.sync_gauge();
+    }
+
+    /// Whether an unchanged frame can be appended in O(1) without a full element walk.
+    #[inline]
+    pub(crate) fn can_record_unchanged(&self) -> bool {
+        self.paused || (!self.needs_resync && !self.frames.is_empty())
+    }
+
+    /// Records a frame whose keyed/trace-named elements are bit-identical to the previous frame
+    /// in O(1) time without modifying `serial`, `seen`, `present`, or `last`.
+    ///
+    /// Returns `true` if handled (recorded, or skipped while paused), or `false` when the tape
+    /// requires a full `begin`/`sample_tagged`/`end` pass (before frame 0, or after `resume` or
+    /// recorder re-attachment).
+    pub(crate) fn record_unchanged(&mut self, t: f64, viewport: (f32, f32)) -> bool {
+        if self.paused {
+            return true;
+        }
+        if self.needs_resync || self.frames.is_empty() {
+            return false;
+        }
+        self.viewport = viewport;
+        self.frames.push_back(Mark { t, len: 0 });
+        self.evict(t);
+        if self.names.len() >= self.compact_at {
+            self.compact();
+            self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
+        }
+        self.sync_gauge();
+        true
+    }
+
+    /// Active soft trim: compacts elements no kept frame or base state refers to and shrinks
+    /// oversized capacities with 2× hysteresis while recording stays live.
+    pub(crate) fn trim_unused(&mut self) {
+        if self.paused {
+            return;
+        }
+        self.compact();
+        self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
+        let ids_cap = self.ids.len().saturating_mul(2).max(32);
+        if self.ids.capacity() > ids_cap {
+            self.ids.shrink_to(ids_cap);
+        }
+        shrink_deque_2x(&mut self.words, 256);
+        shrink_deque_2x(&mut self.frames, 64);
+        shrink_vec_2x(&mut self.present, 32);
+        shrink_vec_2x(&mut self.next_present, 32);
+        shrink_vec_2x(&mut self.node_ids, 32);
+        shrink_vec_2x(&mut self.names, 32);
+        shrink_vec_2x(&mut self.static_names, 32);
+        shrink_vec_2x(&mut self.last, 32);
+        shrink_vec_2x(&mut self.seen, 32);
+        shrink_vec_2x(&mut self.base, 32);
+        self.sync_gauge();
     }
 
     /// A window at rest: forgets the elements nothing kept refers to now, not at the next
@@ -216,6 +305,13 @@ impl Tape {
         self.frames.shrink_to_fit();
         self.present.shrink_to_fit();
         self.next_present.shrink_to_fit();
+        self.node_ids.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self.static_names.shrink_to_fit();
+        self.last.shrink_to_fit();
+        self.seen.shrink_to_fit();
+        self.base.shrink_to_fit();
+        self.sync_gauge();
     }
 
     /// Forgets the elements nothing kept refers to: not on screen, with no state before the
@@ -223,6 +319,10 @@ impl Tape {
     /// keeps its name and state for good (each session opened and closed adds its own), and
     /// past `max_bytes` those alone evict every frame. The rest are numbered afresh.
     fn compact(&mut self) {
+        if self.names.is_empty() {
+            self.next_present.clear();
+            return;
+        }
         let mut keep = vec![false; self.names.len()];
         for &id in &self.present { keep[id as usize] = true; }
         for (k, b) in keep.iter_mut().zip(&self.base) { *k |= b.is_some(); }
@@ -240,6 +340,7 @@ impl Tape {
         retain_by_mask(&mut self.names, &keep);
         retain_by_mask(&mut self.static_names, &keep);
         self.name_bytes = self.names.iter().map(String::len).sum();
+        self.name_cap_bytes = self.names.iter().map(String::capacity).sum();
         retain_by_mask(&mut self.last, &keep);
         retain_by_mask(&mut self.seen, &keep);
         retain_by_mask(&mut self.base, &keep);
@@ -253,6 +354,7 @@ impl Tape {
             words[k] = map[(words[k] >> MASK_BITS) as usize] << MASK_BITS | mask;
             k += 1 + mask.count_ones() as usize;
         }
+        self.sync_gauge();
     }
 
     fn evict(&mut self, now: f64) {
@@ -281,6 +383,37 @@ impl Tape {
             + self.node_ids.len() * std::mem::size_of::<u64>()
             + self.static_names.len()
             + self.names.len() * (std::mem::size_of::<String>() + 2 * std::mem::size_of::<Q>() + 16)
+    }
+
+    /// Retained Rust-heap capacity of this tape in bytes (O(1), for `procwatch::Gauge::heap`).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.words
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(self.frames.capacity().saturating_mul(std::mem::size_of::<Mark>()))
+            .saturating_add(self.name_cap_bytes)
+            .saturating_add(self.names.capacity().saturating_mul(std::mem::size_of::<String>()))
+            .saturating_add(self.node_ids.capacity().saturating_mul(std::mem::size_of::<u64>()))
+            .saturating_add(self.static_names.capacity().saturating_mul(std::mem::size_of::<bool>()))
+            .saturating_add(self.last.capacity().saturating_mul(std::mem::size_of::<Q>()))
+            .saturating_add(self.seen.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(self.base.capacity().saturating_mul(std::mem::size_of::<Option<Q>>()))
+            .saturating_add(self.present.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(self.next_present.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(self.ids.capacity().saturating_mul(std::mem::size_of::<(u64, u32)>() + 1))
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.lease.set(self.heap_bytes());
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.lease.bytes()
     }
 
     /// Decodes a frame's words into `(id, mask, values)` deltas.

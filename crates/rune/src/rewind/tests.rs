@@ -426,3 +426,430 @@ fn runtime_rewind_scrubs_name_when_element_toggles_secure() {
     assert!(!after.is_static_name(keyed_id));
     assert!(after.names.iter().all(|n| !n.contains("toggle_secret_trace") && !n.contains("toggle-dynamic-secret-key")));
 }
+
+#[test]
+fn tape_record_unchanged_matches_full_recording_bit_for_bit() {
+    let vp = (400.0, 300.0);
+    let q1 = tape::quantize([10.0, 20.0, 100.0, 24.0], 1.0);
+    let q2 = tape::quantize([200.0, 80.0, 40.0, 40.0], 0.75);
+    let q1_moved = tape::quantize([10.0, 64.0, 100.0, 24.0], 0.5);
+    let q3 = tape::quantize([40.0, 120.0, 60.0, 16.0], 1.0);
+
+    let mut fast = tape::Tape::new(1.0, 1 << 20);
+    let mut full = tape::Tape::new(1.0, 1 << 20);
+
+    // Frame 0 must run a full sample pass before `record_unchanged` is allowed.
+    assert!(!fast.can_record_unchanged());
+    assert!(!fast.record_unchanged(0.0, vp));
+    assert_eq!(fast.frames.len(), 0);
+
+    // Frame 0: initial snapshot on both tapes.
+    for t in [&mut fast, &mut full] {
+        t.begin(0.0, vp);
+        t.sample_tagged(1, q1, false, Some("title"), || unreachable!());
+        t.sample_tagged(2, q2, false, None, || "badge".to_owned());
+        t.end();
+    }
+    assert!(fast.can_record_unchanged());
+
+    // Frames 1..=90 (> 1.0 s window, exercising eviction into `base` on unchanged frames).
+    for step in 1..=90u32 {
+        let now = f64::from(step) / 60.0;
+        assert!(fast.record_unchanged(now, vp));
+
+        full.begin(now, vp);
+        full.sample_tagged(1, q1, false, Some("title"), || unreachable!());
+        full.sample_tagged(2, q2, false, None, || "badge".to_owned());
+        full.end();
+    }
+
+    // Frame 91: node 1 moves + fades, node 2 disappears, node 3 appears.
+    let t_move = 91.0 / 60.0;
+    for t in [&mut fast, &mut full] {
+        t.begin(t_move, vp);
+        t.sample_tagged(1, q1_moved, false, Some("title"), || unreachable!());
+        t.sample_tagged(3, q3, false, Some("toast"), || unreachable!());
+        t.end();
+    }
+
+    // Frames 92..=105: more unchanged frames after the transition.
+    for step in 92..=105u32 {
+        let now = f64::from(step) / 60.0;
+        assert!(fast.record_unchanged(now, vp));
+
+        full.begin(now, vp);
+        full.sample_tagged(1, q1_moved, false, Some("title"), || unreachable!());
+        full.sample_tagged(3, q3, false, Some("toast"), || unreachable!());
+        full.end();
+    }
+
+    assert_eq!(fast.evicted_frames, full.evicted_frames);
+    let clip_fast = Clip::from_tape(&fast);
+    let clip_full = Clip::from_tape(&full);
+    assert_eq!(clip_fast.len(), clip_full.len());
+    assert_eq!(clip_fast.raw_times(), clip_full.raw_times());
+    for k in 0..clip_fast.len() {
+        assert_eq!(clip_fast.frame(k), clip_full.frame(k), "frame {k} elements differ");
+        assert_eq!(clip_fast.changes(k), clip_full.changes(k), "frame {k} changes differ");
+        assert_eq!(clip_fast.frame_words(k), clip_full.frame_words(k), "frame {k} words differ");
+        assert_eq!(clip_fast.activity(k), clip_full.activity(k), "frame {k} activity differs");
+    }
+
+    // Paused tape ignores unchanged frames; resuming forces one resync pass.
+    let len_before = fast.frames.len();
+    fast.paused = true;
+    fast.needs_resync = true;
+    assert!(fast.can_record_unchanged());
+    assert!(fast.record_unchanged(2.0, vp));
+    assert_eq!(fast.frames.len(), len_before);
+    fast.paused = false;
+    assert!(!fast.can_record_unchanged());
+    assert!(!fast.record_unchanged(2.05, vp));
+}
+
+#[test]
+fn idle_paint_skips_full_build_with_rewind_attached_and_matches_full_clip() {
+    use crate::el::PassiveShapeMode;
+    use crate::runtime::RuntimeCore;
+
+    struct IdleState {
+        y: f32,
+        rewind: Rewind,
+    }
+    fn idle_view(s: &IdleState, _: &mut Cx<IdleState>) -> El {
+        el().size(320.0, 200.0)
+            .child(el().key("title").absolute(12.0, s.y).size(100.0, 20.0).fill(crate::Color::WHITE))
+            .child(el().trace_name("badge").absolute(180.0, 40.0).size(32.0, 32.0).fill(crate::Color::WHITE))
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            IdleState { y: 0.0, rewind: Rewind::new() },
+            idle_view,
+            (320.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+        rt.frame(1.0 / 60.0);
+        rt
+    };
+
+    let (mut fast, mut full) = (make(), make());
+    assert_eq!(fast.state.rewind.frames(), 1, "frame 0 populates rewind snapshot");
+    let paints_after_f0 = fast.core().paint_count();
+
+    // 10 quiet timer frames under `PassiveShapeMode::Hold` skip `build()` while recording unchanged frames.
+    for _ in 0..10 {
+        let anim = RuntimeCore::with_passive_shape_mode_in(
+            &mut fast,
+            Runtime::core_mut,
+            PassiveShapeMode::Hold,
+            |r| r.frame(1.0 / 60.0),
+        );
+        assert!(!anim);
+        full.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        fast.core().paint_count(),
+        paints_after_f0,
+        "idle_paint must skip full paint on quiet frames with Rewind attached"
+    );
+    assert_eq!(fast.state.rewind.frames(), 11);
+    assert_eq!(full.state.rewind.frames(), 11);
+
+    // State mutation repaints and records exact movement, then quiet frames skip again.
+    for r in [&mut fast, &mut full] {
+        r.update(|s, tx| {
+            s.y = 48.0;
+            tx.instant();
+        });
+        r.frame(1.0 / 60.0);
+    }
+    let paints_after_move = fast.core().paint_count();
+    for _ in 0..5 {
+        RuntimeCore::with_passive_shape_mode_in(
+            &mut fast,
+            Runtime::core_mut,
+            PassiveShapeMode::Hold,
+            |r| r.frame(1.0 / 60.0),
+        );
+        full.frame(1.0 / 60.0);
+    }
+    assert_eq!(fast.core().paint_count(), paints_after_move);
+
+    // Pausing, mutating while paused, and resuming must resync on the first quiet frame.
+    let _ = fast.state.rewind.freeze();
+    let _ = full.state.rewind.freeze();
+    for r in [&mut fast, &mut full] {
+        r.update(|s, tx| {
+            s.y = 84.0;
+            tx.instant();
+        });
+        r.frame(1.0 / 60.0);
+    }
+    fast.state.rewind.resume();
+    full.state.rewind.resume();
+    let paints_before_resume = fast.core().paint_count();
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut fast,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| r.frame(1.0 / 60.0),
+    );
+    full.frame(1.0 / 60.0);
+    assert_eq!(
+        fast.core().paint_count(),
+        paints_before_resume + 1,
+        "first frame after resume must resync Rewind via full paint"
+    );
+
+    let clip_fast = fast.state.rewind.freeze();
+    let clip_full = full.state.rewind.freeze();
+    assert_eq!(clip_fast.len(), clip_full.len());
+    assert_eq!(clip_fast.raw_times(), clip_full.raw_times());
+    for k in 0..clip_fast.len() {
+        assert_eq!(clip_fast.frame(k), clip_full.frame(k), "idle frame {k} differs");
+        assert_eq!(clip_fast.changes(k), clip_full.changes(k), "idle changes {k} differ");
+    }
+}
+
+#[test]
+fn loop_step_opacity_slots_unblocked_with_rewind_and_match_fresh_clip() {
+    use std::time::Duration;
+
+    const DT: f64 = 1.0 / 60.0;
+
+    // 1. Unkeyed `Live::smooth` opacity spring (`AnimSource::TRACKS`) takes `loop_step` with Rewind
+    //    attached and matches ordinary paint instances and `Clip` frame-for-frame.
+    struct SpringState {
+        op: crate::Live<f32>,
+        rewind: Rewind,
+    }
+    fn spring_view(s: &SpringState, _: &mut Cx<SpringState>) -> El {
+        crate::col().size(240.0, 120.0).gap(8.0)
+            .child(el().key("header").size(120.0, 20.0).fill(crate::Color::WHITE))
+            .child(el().trace_name("status").size(40.0, 20.0).fill(crate::Color::WHITE))
+            .child(el().size(16.0, 16.0).fill(crate::Color::WHITE).live_opacity(s.op.smooth(crate::Spring::SMOOTH)))
+    }
+    let make_spring = || {
+        let mut rt = Runtime::new(
+            SpringState { op: crate::Live::new(0.8f32), rewind: Rewind::new() },
+            spring_view,
+            (240.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+        rt.state.op.set(0.2);
+        rt.frame(DT);
+        rt
+    };
+    let (mut fast, mut ref_rt) = (make_spring(), make_spring());
+    fast.core_mut().wall_start = Some(crate::time::now());
+    let paints_before = fast.core().paint_count();
+    let mut fast_steps = 0usize;
+    for step in 0..18 {
+        if fast.core_mut().loop_step(DT).is_ok() {
+            fast_steps += 1;
+        } else {
+            fast.frame(DT);
+        }
+        ref_rt.frame(DT);
+        assert_eq!(
+            bytemuck::cast_slice::<crate::render::Instance, u8>(&fast.core().instances),
+            bytemuck::cast_slice::<crate::render::Instance, u8>(&ref_rt.core().instances),
+            "spring step {step}: instances diverged"
+        );
+    }
+    assert!(fast_steps >= 10, "expected unkeyed spring opacity track on loop_step, got {fast_steps}");
+    assert_eq!(
+        fast.core().paint_count(),
+        paints_before + (18 - fast_steps) as u64,
+        "loop_step frames must skip full paint"
+    );
+    let clip_fast = fast.state.rewind.freeze();
+    let clip_ref = ref_rt.state.rewind.freeze();
+    assert_eq!(clip_fast.len(), clip_ref.len());
+    for k in 0..clip_fast.len() {
+        assert_eq!(clip_fast.frame(k), clip_ref.frame(k), "spring rewind frame {k} differs");
+        assert_eq!(clip_fast.changes(k), clip_ref.changes(k), "spring rewind changes {k} differ");
+    }
+
+    // 2. Unkeyed `Tween::linear` opacity (`AnimSource::LIVE`) takes `loop_step` with Rewind attached.
+    struct TweenState {
+        dot: crate::Tween<f32>,
+        rewind: Rewind,
+    }
+    fn tween_view(s: &TweenState, _: &mut Cx<TweenState>) -> El {
+        crate::col().size(240.0, 120.0).gap(8.0)
+            .child(el().key("header").size(120.0, 20.0).fill(crate::Color::WHITE))
+            .child(el().size(12.0, 12.0).fill(crate::Color::WHITE).live_opacity(&s.dot))
+    }
+    let mut tw_rt = Runtime::new(
+        TweenState {
+            dot: crate::Tween::linear(0.2f32, 0.9f32, Duration::from_secs(10)),
+            rewind: Rewind::new(),
+        },
+        tween_view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    tw_rt.set_system_reduced_motion(false);
+    tw_rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    tw_rt.frame(0.0);
+    assert_eq!(tw_rt.state.rewind.frames(), 1);
+    let tw_paints = tw_rt.core().paint_count();
+    let mut tw_steps = 0usize;
+    for step in 1..=10u64 {
+        tw_rt.core_mut().wall_start = Some(crate::time::now() - Duration::from_millis(step * 20));
+        if tw_rt.core_mut().loop_step(DT).is_ok() {
+            tw_steps += 1;
+        }
+    }
+    assert_eq!(tw_steps, 10, "unkeyed Tween::linear opacity must stay on loop_step with Rewind");
+    assert_eq!(tw_rt.core().paint_count(), tw_paints);
+    assert_eq!(tw_rt.state.rewind.frames(), 11);
+
+    // 3. Keyed opacity track bails cleanly (`Err("rewind: keyed opacity")`) so ordinary paint
+    //    records exact opacity deltas in Rewind.
+    struct KeyedState {
+        op: f32,
+        rewind: Rewind,
+    }
+    fn keyed_view(s: &KeyedState, _: &mut Cx<KeyedState>) -> El {
+        crate::col().size(240.0, 120.0).child(
+            el().key("fading-panel").size(100.0, 24.0).opacity(s.op).fill(crate::Color::WHITE),
+        )
+    }
+    let mut keyed = Runtime::new(
+        KeyedState { op: 0.25, rewind: Rewind::new() },
+        keyed_view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    keyed.set_system_reduced_motion(false);
+    keyed.frame(0.0);
+    keyed.update(|s, tx| {
+        tx.record_rewind(Some(&s.rewind));
+        s.op = 0.9;
+        tx.motion_curve(rune_motion::Curve::tween(0.4, rune_motion::Easing::LINEAR));
+    });
+    keyed.frame(DT);
+    keyed.core_mut().wall_start = Some(crate::time::now());
+    assert_eq!(
+        keyed.core_mut().loop_step(DT),
+        Err("rewind: keyed opacity"),
+        "keyed opacity track must fall back so Rewind captures opacity changes"
+    );
+    keyed.frame(DT);
+    let keyed_clip = keyed.state.rewind.freeze();
+    assert_eq!(keyed_clip.len(), 2);
+    let changes = keyed_clip.changes(1);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].name, "fading-panel");
+    assert!(changes[0].after.unwrap().opacity > changes[0].before.unwrap().opacity);
+}
+
+#[test]
+fn rewind_gauge_tracks_heap_bytes_shrinks_on_trim_unused_and_releases_on_drop() {
+    assert_eq!(tape::REWIND_GAUGE.name(), "rune.runtime.rewind");
+    assert_eq!(tape::REWIND_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+    struct BurstState {
+        phase: u32,
+        rewind: Rewind,
+    }
+    fn burst_view(s: &BurstState, _: &mut Cx<BurstState>) -> El {
+        let mut root = crate::col().size(400.0, 400.0);
+        if s.phase == 0 {
+            for i in 0..200u32 {
+                root = root.child(
+                    el().key(format!("ephemeral-row-with-long-key-name-{i}"))
+                        .size(20.0, 2.0)
+                        .fill(crate::Color::WHITE),
+                );
+            }
+        } else {
+            root = root.child(el().key("steady").size(40.0, 20.0).fill(crate::Color::WHITE));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        BurstState { phase: 0, rewind: Rewind::new().seconds(0.25) },
+        burst_view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.frame(1.0 / 60.0);
+
+    // Replace the 200 ephemeral keyed rows with 1 steady element and advance past the 0.25 s window
+    // so every ephemeral element ages out of `base` and `words` while dead slots remain until trim.
+    rt.update(|s, tx| {
+        s.phase = 1;
+        tx.instant();
+    });
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let peak_heap = rt.state.rewind.heap_bytes();
+    assert!(peak_heap > 0, "populated Rewind tape must report positive heap bytes");
+    if procwatch::gauges_enabled() {
+        assert_eq!(rt.state.rewind.gauge_bytes(), peak_heap);
+        assert!(tape::REWIND_GAUGE.get() >= peak_heap as i64);
+        assert!(
+            procwatch::gauges()
+                .iter()
+                .any(|&(name, bytes)| name == "rune.runtime.rewind" && bytes >= peak_heap as i64)
+        );
+    }
+
+    // Active `trim_unused()` compacts forgotten dead elements and shrinks slack capacities.
+    #[cfg(not(target_arch = "wasm32"))]
+    rt.core_mut().trim_unused();
+    #[cfg(target_arch = "wasm32")]
+    rt.state.rewind.trim_unused();
+
+    let trimmed_heap = rt.state.rewind.heap_bytes();
+    assert!(
+        trimmed_heap < peak_heap,
+        "trim_unused must compact forgotten elements and shrink heap bytes ({trimmed_heap} < {peak_heap})"
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(rt.state.rewind.gauge_bytes(), trimmed_heap);
+        assert!(tape::REWIND_GAUGE.get() >= trimmed_heap as i64);
+    }
+
+    // Dropping the last `Rewind` reference releases its `procwatch::Lease` cleanly.
+    let detached = Rewind::new();
+    {
+        let mut t = detached.lock();
+        t.begin(0.0, (100.0, 100.0));
+        for i in 0..64u64 {
+            t.sample_tagged(
+                i + 1,
+                tape::quantize([i as f32, 0.0, 10.0, 10.0], 1.0),
+                false,
+                None,
+                || format!("drop-lease-check-element-{i}"),
+            );
+        }
+        t.end();
+    }
+    let detached_bytes = detached.heap_bytes();
+    assert!(detached_bytes > 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(detached.gauge_bytes(), detached_bytes);
+        assert!(tape::REWIND_GAUGE.get() >= detached_bytes as i64);
+    }
+    drop(detached);
+    drop(rt);
+    if procwatch::gauges_enabled() {
+        assert!(tape::REWIND_GAUGE.get() >= 0, "gauge must never underflow on drop");
+    }
+}

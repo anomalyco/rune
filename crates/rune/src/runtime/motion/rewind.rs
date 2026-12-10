@@ -27,6 +27,23 @@ impl tracks::MotionState {
         tape.end();
     }
 
+    /// Records an unchanged frame in O(1) when the attached `Rewind` tape is already synced,
+    /// falling back to a full sample pass if another handle resumed or reset it concurrently.
+    #[inline]
+    pub(crate) fn record_rewind_unchanged(
+        &self,
+        clock: f64,
+        viewport: (f32, f32),
+        nodes: &[Node],
+        paint: &paint_state::PaintState,
+    ) {
+        let Some(rewind) = &self.rewind else { return };
+        if rewind.record_unchanged(clock, viewport) {
+            return;
+        }
+        self.record_rewind(clock, viewport, nodes, paint);
+    }
+
     /// The recorder attached with `Tx::record_rewind`, if any.
     #[inline]
     pub(crate) fn rewind(&self) -> Option<&crate::rewind::Rewind> { self.rewind.as_ref() }
