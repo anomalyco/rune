@@ -17,26 +17,17 @@ type TimeCallback = Rc<dyn Fn(StateAccess<'_>, TimeValue, &mut Tx)>;
 
 /// Clamps `step` into the valid minute increment range `1..=59` (`0` maps to `1`).
 pub const fn normalize_minute_step(step: u8) -> u8 {
-    if step == 0 {
-        1
-    } else if step > 59 {
-        59
-    } else {
-        step
+    match step {
+        0 => 1,
+        60.. => 59,
+        s => s,
     }
 }
 
 /// Builds the minute wheel options for `step` (`0, step, 2*step, ... < 60`).
 pub fn minute_options(step: u8) -> Vec<WheelOption<u8>> {
-    let step = normalize_minute_step(step);
-    let mut out = Vec::with_capacity(usize::from(59 / step) + 1);
-    let mut m: u16 = 0;
-    while m < 60 {
-        let mv = m as u8;
-        out.push(WheelOption::new(mv, super::format_two_digits(mv)));
-        m += u16::from(step);
-    }
-    out
+    let step = usize::from(normalize_minute_step(step));
+    (0u8..60).step_by(step).map(|m| WheelOption::new(m, super::format_two_digits(m))).collect()
 }
 
 /// Snaps `minute` (`0..=59`) to the nearest valid option index and minute value on the `step`
@@ -44,35 +35,16 @@ pub fn minute_options(step: u8) -> Vec<WheelOption<u8>> {
 pub fn snap_minute_step(minute: u8, step: u8) -> (usize, u8) {
     let step = normalize_minute_step(step);
     let clamped = minute.min(59);
-    let count = ((59 / step) as usize) + 1;
-    let mut best_idx = 0usize;
-    let mut best_val = 0u8;
-    let mut best_dist = u8::MAX;
-    for i in 0..count {
-        let v = (i as u8).saturating_mul(step);
-        let dist = v.abs_diff(clamped);
-        if dist < best_dist {
-            best_dist = dist;
-            best_idx = i;
-            best_val = v;
-        }
-    }
-    (best_idx, best_val)
+    // `min_by_key` keeps the first of equal minima, so exact ties resolve downward.
+    (0..usize::from(59 / step) + 1)
+        .map(|i| (i, (i as u8).saturating_mul(step)))
+        .min_by_key(|&(_, v)| v.abs_diff(clamped))
+        .unwrap_or((0, 0))
 }
 
 fn clamp_time(t: TimeValue, min: Option<TimeValue>, max: Option<TimeValue>) -> TimeValue {
-    let mut out = t;
-    if let Some(hi) = max
-        && out > hi
-    {
-        out = hi;
-    }
-    if let Some(lo) = min
-        && out < lo
-    {
-        out = lo;
-    }
-    out
+    let t = max.map_or(t, |hi| t.min(hi));
+    min.map_or(t, |lo| t.max(lo))
 }
 
 fn resolve_time_bounds(min: Option<TimeValue>, max: Option<TimeValue>) -> (Option<TimeValue>, Option<TimeValue>) {
@@ -432,14 +404,12 @@ impl<'a> TimeWheel<'a> {
         looping: bool,
         tabular_nums: bool,
         horiz: HorizontalKeyFn,
-        cycle: HourCycle,
-        step: u8,
-        min_t: Option<TimeValue>,
-        max_t: Option<TimeValue>,
         project: impl for<'s> Fn(&'s mut TimeWheelState) -> &'s mut WheelPickerState + 'static,
         apply_state: impl Fn(&mut TimeWheelState, T) -> TimeValue + 'static,
         fallback: impl Fn(T) -> TimeValue + 'static,
     ) -> El {
+        let (min_t, max_t) = resolve_time_bounds(self.min, self.max);
+        let (cycle, step) = (self.hour_cycle, normalize_minute_step(self.minute_step));
         let mut w = self
             .chrome
             .apply_to_picker(WheelPicker::new(col_state, items))
@@ -481,11 +451,8 @@ impl<'a> TimeWheel<'a> {
         let (cur_h12, cur_pm) = cur.hour12();
         let (_, cur_m_snapped) = snap_minute_step(cur.minute(), step);
 
-        let col_keys: Vec<String> = if cycle == HourCycle::H12 {
-            vec![format!("{}-hour", self.key), format!("{}-minute", self.key), format!("{}-period", self.key)]
-        } else {
-            vec![format!("{}-hour", self.key), format!("{}-minute", self.key)]
-        };
+        let cols: &[&str] = if cycle == HourCycle::H12 { &["hour", "minute", "period"] } else { &["hour", "minute"] };
+        let col_keys: Vec<String> = cols.iter().map(|c| format!("{}-{c}", self.key)).collect();
 
         let hours: Vec<WheelOption<u8>> = match cycle {
             HourCycle::H24 => (0u8..24)
@@ -523,18 +490,11 @@ impl<'a> TimeWheel<'a> {
             &self.state.hour,
             &hours,
             col_keys[0].clone(),
-            match cycle {
-                HourCycle::H24 => cur.hour(),
-                HourCycle::H12 => cur_h12,
-            },
+            if cycle == HourCycle::H12 { cur_h12 } else { cur.hour() },
             self.hour_label.clone(),
             self.loop_hours,
             true,
             wire_adjacent_column_focus(&col_keys, 0),
-            cycle,
-            step,
-            min_t,
-            max_t,
             |st| &mut st.hour,
             move |st, h| match cycle {
                 HourCycle::H24 => st.set_hour_24(h),
@@ -556,10 +516,6 @@ impl<'a> TimeWheel<'a> {
             self.loop_minutes,
             true,
             wire_adjacent_column_focus(&col_keys, 1),
-            cycle,
-            step,
-            min_t,
-            max_t,
             |st| &mut st.minute,
             move |st, m| st.set_minute_with_rollover(m, step, rollover, cycle),
             move |m| cur.with_minute(m).unwrap_or(cur),
@@ -582,10 +538,6 @@ impl<'a> TimeWheel<'a> {
                 false,
                 false,
                 wire_adjacent_column_focus(&col_keys, 2),
-                cycle,
-                step,
-                min_t,
-                max_t,
                 |st| &mut st.period,
                 TimeWheelState::set_pm,
                 move |pm| cur.with_pm(pm),
