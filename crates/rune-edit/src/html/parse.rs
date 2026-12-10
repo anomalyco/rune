@@ -1,32 +1,27 @@
 //! Safe HTML fragment parser into [`TextEdit`].
 
-use super::{ListKind, color::parse_font_color, decode_entities, extract_attr, is_safe_href, parse_style_marks};
-use crate::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
+mod marks;
+
+use super::{ListKind, decode_entities};
+use crate::{Block, MAX_LIST_LEVEL, TextEdit};
+use marks::{InlineMarks, TagMarks};
 
 const MAX_DEPTH: usize = 512;
 
-#[derive(Clone)]
-struct ActiveMark {
-    mark: Mark,
-    start: usize,
-}
-
 struct TagFrame {
     tag: String,
-    added_marks: Vec<Mark>,
-    suppressed_marks: Vec<Mark>,
+    marks: TagMarks,
 }
 
 pub(crate) fn parse_html(html: &str) -> TextEdit {
     let mut text = String::new();
-    let mut marks: Vec<MarkRange> = Vec::new();
+    let mut marks = InlineMarks::default();
     let mut blocks: Vec<Block> = vec![Block::Paragraph];
     let mut soft_breaks: Vec<u32> = Vec::new();
 
     let mut stack: Vec<TagFrame> = Vec::new();
     // Open frames per tag name, so a stray closing tag never scans the whole stack.
     let mut open_tags: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut active_marks: Vec<ActiveMark> = Vec::new();
     let mut list_stack: Vec<ListKind> = Vec::new();
     let mut in_pre: usize = 0;
     let mut in_quote: usize = 0;
@@ -53,29 +48,9 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
         }
     };
 
-    let flush_active_marks = |active: &mut [ActiveMark], marks: &mut Vec<MarkRange>, pos: usize, in_pre: usize| {
-        if in_pre == 0 {
-            for a in active.iter_mut() {
-                if a.start < pos {
-                    marks.push(MarkRange {
-                        start: a.start,
-                        end: pos,
-                        mark: a.mark.clone(),
-                    });
-                }
-                a.start = pos;
-            }
-        } else {
-            for a in active.iter_mut() {
-                a.start = pos;
-            }
-        }
-    };
-
     let start_new_paragraph = |text: &mut String,
                                blocks: &mut Vec<Block>,
-                               active: &mut [ActiveMark],
-                               marks: &mut Vec<MarkRange>,
+                               marks: &mut InlineMarks,
                                line_has_block: &mut bool,
                                line_open: &mut bool,
                                line_has_content: &mut bool,
@@ -90,13 +65,10 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
             return;
         }
         let pos = text.len();
-        flush_active_marks(active, marks, pos, in_pre);
+        marks.flush(pos, in_pre);
         text.push('\n');
         blocks.push(block);
-        let new_pos = text.len();
-        for a in active.iter_mut() {
-            a.start = new_pos;
-        }
+        marks.restart(text.len());
         *line_has_block = true;
         *line_open = true;
         *line_has_content = false;
@@ -105,19 +77,16 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
     let push_br = |text: &mut String,
                    blocks: &mut Vec<Block>,
                    soft_breaks: &mut Vec<u32>,
-                   active: &mut [ActiveMark],
-                   marks: &mut Vec<MarkRange>,
+                   marks: &mut InlineMarks,
                    in_pre: usize| {
-        flush_active_marks(active, marks, text.len(), in_pre);
+        marks.flush(text.len(), in_pre);
         let blk = blocks.last().copied().unwrap_or(Block::Paragraph);
         text.push('\n');
         blocks.push(blk);
         if in_pre == 0 {
             soft_breaks.push((blocks.len() - 1) as u32);
         }
-        for a in active.iter_mut() {
-            a.start = text.len();
-        }
+        marks.restart(text.len());
     };
     // A `<br>` (text and block counts where it fell) waiting to see whether text follows it.
     let mut deferred_br: Option<(usize, usize)> = None;
@@ -213,13 +182,13 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
 
             if !is_closing && tag == "br" {
                 if deferred_br == Some((text.len(), blocks.len())) {
-                    push_br(&mut text, &mut blocks, &mut soft_breaks, &mut active_marks, &mut marks, in_pre);
+                    push_br(&mut text, &mut blocks, &mut soft_breaks, &mut marks, in_pre);
                     line_has_block = true;
                     line_open = true;
                 }
                 deferred_br = None;
                 if in_pre > 0 {
-                    push_br(&mut text, &mut blocks, &mut soft_breaks, &mut active_marks, &mut marks, in_pre);
+                    push_br(&mut text, &mut blocks, &mut soft_breaks, &mut marks, in_pre);
                     line_has_content = false;
                 } else {
                     // A `<br>` only breaks the line when something follows it in the same block,
@@ -239,199 +208,62 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
             }
 
             if !is_closing {
-                match tag {
-                    "ul" => {
-                        list_stack.push(ListKind::Bullet);
+                let block = match tag {
+                    "ul" | "ol" => {
+                        list_stack.push(if tag == "ul" {
+                            ListKind::Bullet
+                        } else {
+                            ListKind::Numbered
+                        });
                         // The first item takes a line still waiting for content (`<li><ul>`), but
                         // never a finished one, even if it was blank (`<p></p><ul>`).
                         if line_has_content {
                             line_open = false;
                         }
-                    }
-                    "ol" => {
-                        list_stack.push(ListKind::Numbered);
-                        // The first item takes a line still waiting for content (`<li><ul>`), but
-                        // never a finished one, even if it was blank (`<p></p><ul>`).
-                        if line_has_content {
-                            line_open = false;
-                        }
+                        None
                     }
                     "li" => {
                         in_li += 1;
-                        let blk = current_default_block(&list_stack, in_pre, in_quote, in_li);
-                        start_new_paragraph(
-                            &mut text,
-                            &mut blocks,
-                            &mut active_marks,
-                            &mut marks,
-                            &mut line_has_block,
-                            &mut line_open,
-                            &mut line_has_content,
-                            blk,
-                            in_pre,
-                        );
+                        Some(current_default_block(&list_stack, in_pre, in_quote, in_li))
                     }
                     "blockquote" => {
                         in_quote += 1;
-                        let blk = current_default_block(&list_stack, in_pre, in_quote, in_li);
-                        start_new_paragraph(
-                            &mut text,
-                            &mut blocks,
-                            &mut active_marks,
-                            &mut marks,
-                            &mut line_has_block,
-                            &mut line_open,
-                            &mut line_has_content,
-                            blk,
-                            in_pre,
-                        );
+                        Some(current_default_block(&list_stack, in_pre, in_quote, in_li))
                     }
                     "pre" => {
                         in_pre += 1;
-                        start_new_paragraph(
-                            &mut text,
-                            &mut blocks,
-                            &mut active_marks,
-                            &mut marks,
-                            &mut line_has_block,
-                            &mut line_open,
-                            &mut line_has_content,
-                            Block::Code,
-                            in_pre,
-                        );
+                        Some(Block::Code)
                     }
-                    "p" | "div" => {
-                        let blk = current_default_block(&list_stack, in_pre, in_quote, in_li);
-                        start_new_paragraph(
-                            &mut text,
-                            &mut blocks,
-                            &mut active_marks,
-                            &mut marks,
-                            &mut line_has_block,
-                            &mut line_open,
-                            &mut line_has_content,
-                            blk,
-                            in_pre,
-                        );
-                    }
+                    "p" | "div" => Some(current_default_block(&list_stack, in_pre, in_quote, in_li)),
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         let level = tag.as_bytes()[1] - b'0';
-                        let blk = if in_pre > 0 { Block::Code } else { Block::Heading(level) };
-                        start_new_paragraph(
-                            &mut text,
-                            &mut blocks,
-                            &mut active_marks,
-                            &mut marks,
-                            &mut line_has_block,
-                            &mut line_open,
-                            &mut line_has_content,
-                            blk,
-                            in_pre,
-                        );
+                        Some(if in_pre > 0 { Block::Code } else { Block::Heading(level) })
                     }
                     "hr" if in_pre == 0 => {
                         deferred_br = None;
-                        start_new_paragraph(
-                            &mut text,
-                            &mut blocks,
-                            &mut active_marks,
-                            &mut marks,
-                            &mut line_has_block,
-                            &mut line_open,
-                            &mut line_has_content,
-                            Block::Rule,
-                            in_pre,
-                        );
+                        Some(Block::Rule)
+                    }
+                    _ => None,
+                };
+                if let Some(block) = block {
+                    start_new_paragraph(
+                        &mut text,
+                        &mut blocks,
+                        &mut marks,
+                        &mut line_has_block,
+                        &mut line_open,
+                        &mut line_has_content,
+                        block,
+                        in_pre,
+                    );
+                    if block == Block::Rule {
                         line_has_block = true;
                         line_open = false;
                         line_has_content = true;
                     }
-                    _ => {}
                 }
 
-                let mut to_add = Vec::new();
-                let mut to_suppress = Vec::new();
-                match tag {
-                    "b" | "strong" => to_add.push(Mark::Bold),
-                    "i" | "em" => to_add.push(Mark::Italic),
-                    "u" | "ins" => to_add.push(Mark::Underline),
-                    "s" | "del" | "strike" => to_add.push(Mark::Strike),
-                    "code" if in_pre == 0 => to_add.push(Mark::Code),
-                    "a" => {
-                        if let Some(href) = extract_attr(attrs, "href")
-                            && is_safe_href(&href)
-                        {
-                            to_add.push(Mark::Link(href.trim().to_owned()));
-                        }
-                    }
-                    "span" => {
-                        if let Some(id) = extract_attr(attrs, "data-pill") {
-                            to_add.push(Mark::Pill(id));
-                        }
-                    }
-                    "font" => {
-                        if let Some(c) = extract_attr(attrs, "color").and_then(|v| parse_font_color(&v)) {
-                            to_add.push(Mark::Color(c));
-                        }
-                    }
-                    _ => {}
-                }
-                if let Some(style) = extract_attr(attrs, "style") {
-                    parse_style_marks(&style, &mut to_add, &mut to_suppress);
-                    // The element's own style wins over its tag: Google Docs wraps a whole
-                    // paste in `<b style="font-weight:normal">`.
-                    to_add.retain(|m| !to_suppress.iter().any(|r| r.same_kind(m)));
-                }
-                // Keep only the last declaration of each mark kind on the same element (e.g.
-                // `<font color="red" style="color:blue">` or `style="color:red; color:blue"`)
-                // so the superseded value isn't pushed onto `frame.suppressed_marks`.
-                let mut k = 0;
-                while k < to_add.len() {
-                    if to_add[k + 1..].iter().any(|later| later.same_kind(&to_add[k])) {
-                        to_add.remove(k);
-                    } else {
-                        k += 1;
-                    }
-                }
-
-                let pos = text.len();
-                let mut added_marks = Vec::new();
-                let mut suppressed_marks = Vec::new();
-
-                for rem in to_suppress {
-                    if let Some(idx) = active_marks.iter().position(|a| a.mark.same_kind(&rem)) {
-                        let popped = active_marks.remove(idx);
-                        if in_pre == 0 && popped.start < pos {
-                            marks.push(MarkRange {
-                                start: popped.start,
-                                end: pos,
-                                mark: popped.mark.clone(),
-                            });
-                        }
-                        suppressed_marks.push(popped.mark);
-                    }
-                }
-                for m in to_add {
-                    if let Some(idx) = active_marks.iter().position(|a| a.mark.same_kind(&m)) {
-                        if active_marks[idx].mark != m {
-                            let old = active_marks.remove(idx);
-                            if in_pre == 0 && old.start < pos {
-                                marks.push(MarkRange {
-                                    start: old.start,
-                                    end: pos,
-                                    mark: old.mark.clone(),
-                                });
-                            }
-                            suppressed_marks.push(old.mark);
-                            active_marks.push(ActiveMark { mark: m.clone(), start: pos });
-                            added_marks.push(m);
-                        }
-                    } else {
-                        active_marks.push(ActiveMark { mark: m.clone(), start: pos });
-                        added_marks.push(m);
-                    }
-                }
-
+                let tag_marks = marks.open(tag, attrs, text.len(), in_pre);
                 if !self_closing {
                     if let Some(count) = open_tags.get_mut(tag) {
                         *count += 1;
@@ -440,8 +272,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                     }
                     stack.push(TagFrame {
                         tag: tag.to_owned(),
-                        added_marks,
-                        suppressed_marks,
+                        marks: tag_marks,
                     });
                 }
             } else {
@@ -454,23 +285,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                         if let Some(n) = open_tags.get_mut(&frame.tag) {
                             *n -= 1;
                         }
-                        for m in frame.added_marks.into_iter().rev() {
-                            if let Some(idx) = active_marks.iter().rposition(|a| a.mark == m) {
-                                let ended = active_marks.remove(idx);
-                                if in_pre == 0 && ended.start < pos {
-                                    marks.push(MarkRange {
-                                        start: ended.start,
-                                        end: pos,
-                                        mark: ended.mark,
-                                    });
-                                }
-                            }
-                        }
-                        for sup in frame.suppressed_marks {
-                            if !active_marks.iter().any(|a| a.mark.same_kind(&sup)) {
-                                active_marks.push(ActiveMark { mark: sup, start: pos });
-                            }
-                        }
+                        marks.close(frame.marks, pos, in_pre);
                         match frame.tag.as_str() {
                             "ul" | "ol" => {
                                 list_stack.pop();
@@ -568,7 +383,6 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                         start_new_paragraph(
                             &mut text,
                             &mut blocks,
-                            &mut active_marks,
                             &mut marks,
                             &mut line_has_block,
                             &mut line_open,
@@ -585,7 +399,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                     }
                 } else {
                     if deferred_br == Some((text.len(), blocks.len())) {
-                        push_br(&mut text, &mut blocks, &mut soft_breaks, &mut active_marks, &mut marks, in_pre);
+                        push_br(&mut text, &mut blocks, &mut soft_breaks, &mut marks, in_pre);
                     }
                     deferred_br = None;
                 }
@@ -617,8 +431,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
         }
     }
 
-    let end_pos = text.len();
-    flush_active_marks(&mut active_marks, &mut marks, end_pos, in_pre);
+    let marks = marks.finish(text.len(), in_pre);
 
     // Strip a single trailing newline inside `<pre>` if it left an empty trailing line
     if blocks.len() > 1
