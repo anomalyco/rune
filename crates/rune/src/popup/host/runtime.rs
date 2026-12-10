@@ -94,6 +94,7 @@ pub(super) trait PopupRuntimeOps {
     fn frame(&mut self, dt: f64) -> bool;
     fn paint_count(&self) -> u64;
     fn window_focus(&mut self, focused: bool);
+    fn focus_autofocus(&mut self) -> bool;
     fn pointer_move(&mut self, x: f32, y: f32) -> bool;
     fn pointer_leave(&mut self);
     fn pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) -> bool;
@@ -190,6 +191,11 @@ impl<S: 'static> PopupRuntimeOps for TypedPopupRuntime<S> {
 
     fn window_focus(&mut self, focused: bool) {
         self.rt.window_focus(focused);
+    }
+
+    fn focus_autofocus(&mut self) -> bool {
+        let (core, mut driver) = self.rt.split_mut();
+        core.focus_autofocus(&mut driver)
     }
 
     fn pointer_move(&mut self, x: f32, y: f32) -> bool {

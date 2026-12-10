@@ -14,7 +14,9 @@ mod content;
 mod effects;
 mod input;
 mod runtime;
-#[cfg(not(any(test, target_os = "macos", target_os = "windows")))]
+#[cfg(x11)]
+mod unix;
+#[cfg(not(any(test, target_os = "macos", target_os = "windows", x11)))]
 use backend::BackendOpenRequest;
 use backend::HostBackend;
 #[cfg(target_os = "macos")]
@@ -25,17 +27,14 @@ pub(crate) use backend::PresentOutcome;
     all(unix, not(target_os = "ios"), not(target_os = "android"))
 )))]
 use backend::UnsupportedBackend;
-#[cfg(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android")
-))]
+#[cfg(wayland_only)]
 use backend::WaylandBackend;
 #[cfg(target_os = "windows")]
 use backend::Win32Backend;
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(test, target_os = "macos", target_os = "windows", x11))]
 pub(crate) use backend::{BackendEvent, BackendOpenRequest, PopupBackend};
+#[cfg(x11)]
+use unix::UnixDesktopBackend;
 use content::PopupContent;
 use input::HostPointerFocus;
 
@@ -178,12 +177,9 @@ impl PopupHost {
         let _host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         let backend = HostBackend::Mac(MacBackend::new(_host_id));
-        #[cfg(all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        ))]
+        #[cfg(x11)]
+        let backend = HostBackend::Unix(UnixDesktopBackend::new(_host_id));
+        #[cfg(wayland_only)]
         let backend = HostBackend::Wayland(WaylandBackend::new(_host_id));
         #[cfg(target_os = "windows")]
         let backend = HostBackend::Win32(Win32Backend::new());
@@ -583,19 +579,15 @@ impl PopupHost {
 
     /// Dismisses every open popup managed by this host in strict topmost-first order.
     pub fn dismiss_all(&mut self, reason: PopupDismissReason) {
-        let roots: Vec<PopupId> = self
+        let ids: Vec<PopupId> = self
             .order
             .iter()
             .copied()
             .rev()
-            .filter(|id| {
-                self.entries
-                    .get(id)
-                    .is_some_and(|e| e.parent == PopupParent::RootWindow && e.state.is_open())
-            })
+            .filter(|id| self.entries.get(id).is_some_and(|e| e.state.is_open()))
             .collect();
-        for root in roots {
-            self.dismiss(root, reason);
+        for id in ids {
+            self.dismiss(id, reason);
         }
     }
 

@@ -251,7 +251,8 @@ fn scroll_wheel_discrete_and_continuous_scrolls_popup_list_without_idle_loop() {
             for i in 0..20 {
                 list = list.child(el().key(format!("item-{i}")).size(rect.width(), 24.0));
             }
-            el().key("menu-scroll")
+            col()
+                .key("menu-scroll")
                 .size(rect.width(), rect.height())
                 .scroll(ScrollSpec::default())
                 .child(list)

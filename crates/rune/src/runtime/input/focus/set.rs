@@ -130,6 +130,22 @@ impl RuntimeCore {
         changed || cb_changed
     }
 
+    /// Focuses the first reachable `El::autofocus` control in the current tree when nothing is
+    /// focused yet (used by standalone `PopupHost` child surfaces whose root is not an `El::modal`).
+    pub(crate) fn focus_autofocus(&mut self, app: &mut dyn AppDriver) -> bool {
+        if self.has_focus() {
+            return false;
+        }
+        let Some(path) = (0..self.tree.nodes.len())
+            .find(|&i| self.tree.nodes[i].focus.autofocus && self.can_focus(i))
+            .map(|i| self.tree.nodes[i].path.to_string())
+        else {
+            return false;
+        };
+        let _ = self.set_focus(app, Some(path), true);
+        self.has_focus()
+    }
+
     pub(in crate::runtime) fn set_focus_notifying(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> (bool, bool) {
         self.set_focus_notifying_with_select(app, path, keyboard, keyboard)
     }
