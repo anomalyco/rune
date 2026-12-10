@@ -551,8 +551,8 @@ impl RuntimeCore {
         sr.inh_base = inh_base;
         sr.origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
         let atlas_stamp = self.keep_atlas_stamp();
-        let k = &mut self.paint.keep;
-        if k.on && k.atlas_stamp != atlas_stamp { k.on = false; }
+        if self.paint.keep.on && self.paint.keep.atlas_stamp != atlas_stamp { self.paint.keep.on = false; }
+        let k = &self.paint.keep;
         if !k.on || !k.clean[i] { return None; }
         let o = k.old[i] as usize;
         let r = k.prev[o];
