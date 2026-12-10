@@ -392,7 +392,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let wayland_display_ptr = winit::raw_window_handle::HasDisplayHandle::display_handle(&event_loop)
         .ok()
         .and_then(|display| match display.as_raw() {
-            winit::raw_window_handle::RawDisplayHandle::Wayland(wl) => Some(wl.display.as_ptr() as usize),
+            winit::raw_window_handle::RawDisplayHandle::Wayland(wl) => Some(wl.display.as_ptr().addr()),
             _ => None,
         });
     // Declared after `windows` so on panic unwind out of `run_app` (after winit drops

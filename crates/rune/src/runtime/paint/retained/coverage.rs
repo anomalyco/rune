@@ -473,7 +473,7 @@ impl RuntimeCore {
                 break;
             }
             let node = &self.tree.nodes[j];
-            if node.hidden {
+            if node.hidden() {
                 continue;
             }
             // Strip unmounted virtual leading/trailing spacer padding so estimated document

@@ -405,3 +405,133 @@ fn key_pool_retained_bytes_tracks_interned_strings_and_respects_caps() {
     assert!(global_bytes >= "rune_bridge_retained_bytes_probe".len());
     assert!(global_bytes <= MAX_INTERNED_BYTES + MAX_INTERNED_KEYS * 64);
 }
+
+#[test]
+fn val_token_round_trips_inline_without_valbuf_slots_and_preserves_js_semantics() {
+    assert_eq!(Val::MAX_TOKEN, (1u64 << 47) - 1);
+    assert_eq!(Val::UI_TOKEN_BIT | Val::MAX_TOKEN, psychoscript::TOKEN_MASK);
+    assert_eq!(Val::try_token(0).and_then(Val::as_token), Some(0));
+    assert_eq!(
+        Val::try_token(Val::MAX_TOKEN).and_then(Val::as_token),
+        Some(Val::MAX_TOKEN)
+    );
+    assert!(Val::try_token(Val::UI_TOKEN_BIT).is_none());
+    assert!(Val::try_token(Val::MAX_TOKEN + 1).is_none());
+    assert_eq!(Val::token(Val::UI_TOKEN_BIT).as_token(), Some(0));
+    assert_eq!(Val::token(u64::MAX).as_token(), Some(Val::MAX_TOKEN));
+    assert!(Val::token(42).is_token());
+    assert!(!Val::token(42).is_obj_ref());
+    assert!(!Val::num(42.0).is_token());
+
+    // Internal UI handle tokens stay strictly disjoint from public host tokens.
+    let ui_tok = Val::ui_handle(42);
+    assert!(!ui_tok.is_token());
+    assert_eq!(ui_tok.as_token(), None);
+    assert_eq!(ui_tok.as_ui_handle(), Some(42));
+    assert_eq!(Val::token(42).as_ui_handle(), None);
+
+    let mut session = Session::start(psychoscript::Limits::default())
+        .map_err(crate::ScriptError::from)
+        .expect("start session");
+    session
+        .with_ctx(|ctx| {
+            assert_eq!(crate::Data::from_val(ctx, Val::token(1)), crate::Data::Nil);
+
+            let make_tok = ctx.new_local_fn("makeTok", |_ctx, args| {
+                let n = u64::from(args.get(0).as_u32().unwrap_or(0));
+                Ok(Val::token((n << 20) | 7))
+            });
+            let read_tok = ctx.new_local_fn("readTok", |ctx, args| {
+                let v = args.get(0);
+                let mark = ctx.slot_mark();
+                assert_eq!(ctx.type_name(v), "object");
+                assert!(!ctx.is_object(v));
+                assert!(!ctx.is_plain_object(v));
+                assert!(!v.is_obj_ref());
+                assert_eq!(ctx.slot_mark(), mark);
+                Ok(match v.as_token() {
+                    Some(payload) => Val::num(payload as f64),
+                    None => Val::NULL,
+                })
+            });
+            ctx.set_global("makeTok", make_tok);
+            ctx.set_global("readTok", read_tok);
+
+            let mark_before = ctx.slot_mark();
+            let got = ctx
+                .eval_module(
+                    r#"
+const a = makeTok(1);
+const b = makeTok(2);
+const max = makeTok(0x07ffffff);
+if (typeof a !== "object") throw new Error("typeof");
+if (!(a instanceof Object)) throw new Error("instanceof");
+if (!Boolean(a)) throw new Error("truthy");
+if (Object.keys(a).length !== 0) throw new Error("keys");
+if (a !== a || a === b) throw new Error("eq");
+if (readTok(a) !== (1 * 1048576 + 7)) throw new Error("read a");
+if (readTok(b) !== (2 * 1048576 + 7)) throw new Error("read b");
+return max;
+"#,
+                    "token_round_trip.js",
+                )
+                .unwrap_or_else(|e| panic!("eval failed: {}", ctx.format_val(e)));
+            // Tokens never consume `ValBuf` slots when returned from JS.
+            assert_eq!(ctx.slot_mark(), mark_before);
+            assert_eq!(got.as_token(), Some((0x07ff_ffff_u64 << 20) | 7));
+        })
+        .map_err(crate::ScriptError::from)
+        .expect("with_ctx");
+}
+
+#[test]
+fn host_ctx_presized_objects_arrays_and_array_len_dense_and_sparse() {
+    let mut session = Session::start(psychoscript::Limits::default())
+        .map_err(crate::ScriptError::from)
+        .expect("start session");
+    session
+        .with_ctx(|ctx| {
+            let obj = ctx.new_object(8);
+            for i in 0..8i32 {
+                let k = format!("k{i}");
+                ctx.obj_set_str(obj, &k, Val::from(i));
+            }
+            for i in 0..8i32 {
+                let k = format!("k{i}");
+                assert_eq!(ctx.obj_get_str(obj, &k).and_then(Val::as_i32), Some(i));
+            }
+
+            let empty = ctx.new_array(0);
+            assert_eq!(ctx.array_len(empty), Some(0));
+
+            let dense = ctx.new_array(48);
+            for i in 0..48i32 {
+                ctx.array_push(dense, Val::from(i));
+            }
+            assert_eq!(ctx.array_len(dense), Some(48));
+            assert_eq!(ctx.array_get(dense, 0).and_then(Val::as_i32), Some(0));
+            assert_eq!(ctx.array_get(dense, 47).and_then(Val::as_i32), Some(47));
+
+            // Overflow `new_array_from` (> INLINE_VALS) uses `array_with_capacity` + `array_push`.
+            let items: Vec<Val> = (0..40i32).map(Val::from).collect();
+            let from_big = ctx.new_array_from(&items);
+            assert_eq!(ctx.array_len(from_big), Some(40));
+            assert_eq!(ctx.array_get(from_big, 39).and_then(Val::as_i32), Some(39));
+
+            // Index >= MAX_ARRAY_LEN (10_000_000) sets SPARSE so `RawCtx::array_len` exercises
+            // its JS `"length"` fallback past the O(1) dense fast path.
+            let sparse = ctx
+                .eval_module(
+                    "const a = []; a[10000000] = 99; return a;",
+                    "sparse_array_len.js",
+                )
+                .unwrap_or_else(|e| panic!("sparse eval failed: {}", ctx.format_val(e)));
+            assert_eq!(ctx.array_len(sparse), Some(10_000_001));
+            assert_eq!(
+                ctx.array_get(sparse, 10_000_000).and_then(Val::as_i32),
+                Some(99)
+            );
+        })
+        .map_err(crate::ScriptError::from)
+        .expect("with_ctx");
+}

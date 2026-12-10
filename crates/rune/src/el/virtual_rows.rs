@@ -731,8 +731,12 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
         return;
     };
     if reveals && selected.as_deref() != v.selected_row.as_deref() {
-        v.selected_row = selected.as_deref().map(str::to_owned);
-        v.reveal_selected = v.selected_row.clone();
+        // Reuses both rows' existing `String` buffers (`clone_into` / `clone_from`) on reselection.
+        match (selected.as_deref(), &mut v.selected_row) {
+            (Some(key), Some(row)) => key.clone_into(row),
+            (key, row) => *row = key.map(str::to_owned),
+        }
+        v.reveal_selected.clone_from(&v.selected_row);
     }
 }
 

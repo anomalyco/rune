@@ -327,11 +327,12 @@ impl RuntimeCore {
         let n = &nodes[i];
         let layout = laid.view();
         let s = self.env.scale;
-        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
         let tw = text_width(layout.full_width()) / s;
-        let (x0, x1) = (t[0] + n.inset[0], t[2] - n.inset[2]);
-        let (y0, y1) = (y + n.inset[1], y + (t[3] - t[1]) - n.inset[3]);
+        let ins = self.tree.tables.node_inset(n);
+        let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
+        let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
         let mut x = text_x(spec, x0, x1, tw, layout.flow());
         if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
             let prev = self.edit.single_line_scroll(&n.path);
@@ -363,7 +364,7 @@ impl RuntimeCore {
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
                     return Some([r[0] + lx * z, r[1] + y * z, width_pt, h * z]);
                 }
-                let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
+                let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
                 return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
             }
             let (spec, laid) = (n.text()?, n.text_layout()?);

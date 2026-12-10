@@ -239,7 +239,7 @@ parley = { version = "0.12", default-features = false }
 parley_engine = { version = "0.12", default-features = false }
 png = "0.18"
 pollster = "1"
-psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "76511dbb2ddd70d02ffb6856df05276b51d0d5fe", default-features = false }
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "f54237e9edc03f4abcd9138d8643acfcf1476e1c", default-features = false }
 resvg = { version = "0.50", default-features = false }
 rustc-hash = "2"
 serde = "1"

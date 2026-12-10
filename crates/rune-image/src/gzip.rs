@@ -11,7 +11,11 @@ use crate::ImageError;
 const MAX_EMPTY_MEMBERS: usize = 64;
 const MAX_MEMBERS: usize = 4_096;
 
+#[cold]
+#[inline(never)]
 fn malformed() -> ImageError { ImageError("SVG: provided data has a malformed GZip content".into()) }
+#[cold]
+#[inline(never)]
 fn too_large() -> ImageError { ImageError("SVG is too large".into()) }
 
 /// Decompresses one or more concatenated gzip members into a buffer capped at `max_bytes`.

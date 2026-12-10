@@ -196,6 +196,30 @@ impl CodeSurfaceOpts {
             extra
         }
     }
+
+    fn take_merged_shared_spans(
+        &mut self,
+        k: &Kit,
+        highlighter: Option<&HighlightSource>,
+        highlight_key: Option<u64>,
+        language: Option<&str>,
+        text: &str,
+    ) -> rune::SharedSpans {
+        let extra = std::mem::take(&mut self.extra_spans);
+        if highlighter.is_some() || language.is_some() {
+            let theme = self.syntax_theme.take().unwrap_or_else(|| SyntaxTheme::from_kit(k));
+            let syntax_spans = resolve_spans(highlighter, highlight_key, language, &theme, text);
+            if extra.is_empty() {
+                return rune::SharedSpans::from_shared(syntax_spans);
+            }
+            let mut combined = Vec::with_capacity(syntax_spans.len() + extra.len());
+            combined.extend(syntax_spans.iter().cloned());
+            combined.extend(extra);
+            rune::SharedSpans::from_vec(combined)
+        } else {
+            rune::SharedSpans::from_vec(extra)
+        }
+    }
 }
 
 /// Generates the 32 shared surface builder methods on [`CodeEditor`] and [`CodeView`].

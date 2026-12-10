@@ -59,7 +59,11 @@ impl<T: Animatable> Animated<T> {
     /// Always keeps one layer per lane (honoring [`Blend::Proportional`] duration scaling on
     /// [`Curve::Tween`]); `anim.delay` and additive blending need the store.
     pub fn animate_to(&mut self, target: T, anim: impl Into<Anim>, now: f64) {
-        let anim = anim.into();
+        self.animate_to_anim(target, anim.into(), now);
+    }
+
+    /// [`Self::animate_to`] with a resolved [`Anim`], instantiated once per `T`.
+    fn animate_to_anim(&mut self, target: T, anim: Anim, now: f64) {
         debug_assert!(anim.delay == 0.0, "Animated doesn't schedule delays; use AnimationStore");
         let tg = lanes(&target);
         let velocity = match anim.velocity {

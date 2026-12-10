@@ -234,7 +234,11 @@ impl LineBuilder<'_> {
             return;
         }
         self.spoken.push_str(label);
-        let count = label.chars().count();
+        let count = if label.is_ascii() {
+            label.len()
+        } else {
+            label.chars().count()
+        };
         let base_x = if p.min_x.is_finite() { p.min_x } else { 0.0 };
         let total_w = if p.min_x.is_finite() && p.max_x.is_finite() {
             (p.max_x - p.min_x).max(0.0)

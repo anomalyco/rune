@@ -262,7 +262,7 @@ impl RuntimeCore {
             self.cancel_glide_reveal_for(id);
             return false;
         };
-        if self.tree.nodes[s_idx].hidden || self.subtree_exiting(s_idx) {
+        if self.tree.nodes[s_idx].hidden() || self.subtree_exiting(s_idx) {
             self.cancel_glide_reveal_for(id);
             return false;
         }
@@ -544,7 +544,7 @@ impl RuntimeCore {
         let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
         let &id = self.tree.path_ids.get(path.as_str())?;
         let &s_idx = self.tree.node_index.get(&id)?;
-        if self.tree.nodes[s_idx].hidden { return None; }
+        if self.tree.nodes[s_idx].hidden() { return None; }
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
         let [_, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, s_idx);

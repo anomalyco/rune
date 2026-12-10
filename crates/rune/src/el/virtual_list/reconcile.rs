@@ -12,7 +12,7 @@
 use std::num::NonZeroU64;
 
 use super::VirtualList;
-use super::heights::KnownHeightsKey;
+use super::heights::{KnownHeightsKey, StampSlot};
 use crate::el::virtual_rows::RowHeights;
 use crate::states::StatesRef;
 
@@ -524,131 +524,70 @@ impl VirtualList {
         len: usize,
         allow_unchanged_skip: bool,
     ) -> (bool, LayerSyncMode, LayerSyncMode, MeasuredStalePolicy) {
-        let mut need_new_gen = false;
-        let mut next_known = LayerSyncMode::UpToDate;
-        let mut next_est = LayerSyncMode::UpToDate;
-        let mut policy = MeasuredStalePolicy::Keep;
-        match &mut self.heights_cache.reconcile {
-            ReconcileState::Clean => {
-                if let Some(h) = heights
-                    && !self.heights_cache.known.try_skip(
-                        h.id(),
-                        heights_key,
-                        len,
-                        0,
-                        true,
-                        allow_unchanged_skip,
-                    )
-                {
-                    need_new_gen = true;
-                    next_known = LayerSyncMode::Deferred;
-                }
-                if let Some(e) = estimates
-                    && !self.heights_cache.estimates.try_skip(
-                        e.id(),
-                        estimates_key,
-                        len,
-                        0,
-                        true,
-                        allow_unchanged_skip,
-                    )
-                {
-                    need_new_gen = true;
-                    next_est = LayerSyncMode::Deferred;
-                }
-            }
+        let cache = &mut self.heights_cache;
+        let (policy, known, est) = match &mut cache.reconcile {
+            ReconcileState::Clean => (MeasuredStalePolicy::Keep, None, None),
             ReconcileState::Pending(p) => {
-                policy = p.measured_policy;
-                if let Some(h) = heights {
-                    match p.known_mode {
-                        LayerSyncMode::UpToDate => {
-                            if !self.heights_cache.known.try_skip(
-                                h.id(),
-                                heights_key,
-                                len,
-                                0,
-                                true,
-                                allow_unchanged_skip,
-                            ) {
-                                need_new_gen = true;
-                                next_known = LayerSyncMode::Deferred;
-                            }
-                        }
-                        LayerSyncMode::Deferred => {
-                            let ok = PendingReconcile::layer_matches(
-                                p.known_key,
-                                p.known_id,
-                                &p.known_reads,
-                                h.id(),
-                                heights_key,
-                                allow_unchanged_skip,
-                            );
-                            if ok {
-                                if let Some(pk) = p.known_key.as_mut()
-                                    && pk.committed_cross_bits.is_none()
-                                    && heights_key.committed_cross_bits.is_some()
-                                {
-                                    pk.committed_cross_bits = heights_key.committed_cross_bits;
-                                }
-                                p.known_reads.read();
-                                p.known_cb = Some(h.clone());
-                            } else {
-                                need_new_gen = true;
-                            }
-                            next_known = LayerSyncMode::Deferred;
-                        }
-                    }
-                } else {
-                    p.known_mode = LayerSyncMode::UpToDate;
-                    p.known_key = None;
-                    p.known_cb = None;
-                }
-                if let Some(e) = estimates {
-                    match p.estimates_mode {
-                        LayerSyncMode::UpToDate => {
-                            if !self.heights_cache.estimates.try_skip(
-                                e.id(),
-                                estimates_key,
-                                len,
-                                0,
-                                true,
-                                allow_unchanged_skip,
-                            ) {
-                                need_new_gen = true;
-                                next_est = LayerSyncMode::Deferred;
-                            }
-                        }
-                        LayerSyncMode::Deferred => {
-                            let ok = PendingReconcile::layer_matches(
-                                p.estimates_key,
-                                p.estimates_id,
-                                &p.estimates_reads,
-                                e.id(),
-                                estimates_key,
-                                allow_unchanged_skip,
-                            );
-                            if ok {
-                                if let Some(pk) = p.estimates_key.as_mut()
-                                    && pk.committed_cross_bits.is_none()
-                                    && estimates_key.committed_cross_bits.is_some()
-                                {
-                                    pk.committed_cross_bits = estimates_key.committed_cross_bits;
-                                }
-                                p.estimates_reads.read();
-                                p.estimates_cb = Some(e.clone());
-                            } else {
-                                need_new_gen = true;
-                            }
-                            next_est = LayerSyncMode::Deferred;
-                        }
-                    }
-                } else {
-                    p.estimates_mode = LayerSyncMode::UpToDate;
-                    p.estimates_key = None;
-                    p.estimates_cb = None;
-                }
+                let known = (&mut p.known_mode, &mut p.known_key, p.known_id);
+                let est = (&mut p.estimates_mode, &mut p.estimates_key, p.estimates_id);
+                (
+                    p.measured_policy,
+                    Some((known, &mut p.known_reads, &mut p.known_cb)),
+                    Some((est, &mut p.estimates_reads, &mut p.estimates_cb)),
+                )
             }
-        }
-        (need_new_gen, next_known, next_est, policy)
+        };
+        let skip = (len, allow_unchanged_skip);
+        let (known_gen, next_known) =
+            classify_layer(&mut cache.known, known, heights, heights_key, skip);
+        let (est_gen, next_est) =
+            classify_layer(&mut cache.estimates, est, estimates, estimates_key, skip);
+        (known_gen || est_gen, next_known, next_est, policy)
     }
+}
+
+/// One height layer's fields in the active [`PendingReconcile`]: `((mode, key, id), reads, cb)`.
+type PendingLayer<'a> = (
+    (
+        &'a mut LayerSyncMode,
+        &'a mut Option<KnownHeightsKey>,
+        Option<NonZeroU64>,
+    ),
+    &'a mut crate::tracked::Reads,
+    &'a mut Option<RowHeights>,
+);
+
+/// Classifies one height layer for a lazy transition: `(needs a new generation, next mode)`.
+fn classify_layer(
+    slot: &mut StampSlot,
+    pending: Option<PendingLayer<'_>>,
+    layer: Option<&RowHeights>,
+    key: KnownHeightsKey,
+    (len, allow_unchanged_skip): (usize, bool),
+) -> (bool, LayerSyncMode) {
+    let Some(h) = layer else {
+        if let Some(((mode, stored_key, _), _, cb)) = pending {
+            (*mode, *stored_key, *cb) = (LayerSyncMode::UpToDate, None, None);
+        }
+        return (false, LayerSyncMode::UpToDate);
+    };
+    let Some(((&mut LayerSyncMode::Deferred, stored_key, id), reads, cb)) = pending else {
+        return match slot.try_skip(h.id(), key, len, 0, true, allow_unchanged_skip) {
+            true => (false, LayerSyncMode::UpToDate),
+            false => (true, LayerSyncMode::Deferred),
+        };
+    };
+    let ok =
+        PendingReconcile::layer_matches(*stored_key, id, reads, h.id(), key, allow_unchanged_skip);
+    if ok {
+        if let Some(pk) = stored_key.as_mut()
+            && pk.committed_cross_bits.is_none()
+            && key.committed_cross_bits.is_some()
+        {
+            pk.committed_cross_bits = key.committed_cross_bits;
+        }
+        reads.read();
+        *cb = Some(h.clone());
+    }
+    (!ok, LayerSyncMode::Deferred)
 }

@@ -406,7 +406,12 @@ impl Keymap {
         if parsed.is_empty() {
             return Ok(self);
         }
-        let action = action.into();
+        self.push_alternatives_when(parsed, predicate, action.into());
+        Ok(self)
+    }
+
+    /// Non-generic body of [`Self::try_bind_alternatives_when`] for non-empty `parsed`.
+    fn push_alternatives_when(&mut self, parsed: KeyBindings, predicate: KeyPredicate, action: String) {
         for (rank, seq) in parsed.into_iter().enumerate() {
             self.bindings.push(
                 KeyBinding::new(seq, action.clone())
@@ -414,7 +419,6 @@ impl Keymap {
                     .with_alt_rank(rank),
             );
         }
-        Ok(self)
     }
 
     /// Appends an unconditional unbind entry suppressing lower-precedence bindings for `sequence`.
@@ -448,7 +452,11 @@ impl Keymap {
         if bindings.is_empty() {
             return self;
         }
-        let action = action.into();
+        self.push_alternatives_owned(bindings, action.into())
+    }
+
+    /// Non-generic body of [`Self::push_alternatives`] for non-empty `bindings`.
+    fn push_alternatives_owned(&mut self, bindings: KeyBindings, action: String) -> &mut Self {
         for (rank, seq) in bindings.into_iter().enumerate() {
             self.bindings
                 .push(KeyBinding::new(seq, action.clone()).with_alt_rank(rank));

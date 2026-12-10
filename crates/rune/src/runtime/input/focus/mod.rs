@@ -141,8 +141,8 @@ fn node_visible(nodes: &[Node], i: usize) -> bool {
     #[cfg(test)]
     note_ancestor_walk();
     let Some(n) = nodes.get(i) else { return false };
-    !n.inert && n.vis.opacity > 0.0
-        && ancestor_indices(nodes, n.parent()).all(|p| !nodes[p].inert && nodes[p].vis.opacity > 0.0)
+    !n.inert() && n.vis.opacity > 0.0
+        && ancestor_indices(nodes, n.parent()).all(|p| !nodes[p].inert() && nodes[p].vis.opacity > 0.0)
 }
 
 /// Whether any ancestor of node `i` in `nodes` is hard-disabled (`El::disabled`, which sets
@@ -243,10 +243,11 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             if spec.is_input_plain_content() {
                 // Copy instead of moving so `input.edit`'s old buffer is wiped by `TextEdit::drop`
                 // below while keeping the shaped layout valid; `redacted = true` wipes this copy on drop.
-                spec.content.clone_from(&input.edit.text);
+                spec.content = crate::el::TextStr::owned_from_str(&input.edit.text);
                 spec.set_input_plain_content(false);
             }
             spec.redacted = true;
+            spec.content.materialize_owned();
             spec.clear_shape();
         }
         // Drop the previous copy whole so `TextEdit::drop` wipes its buffer instead of freeing
@@ -263,11 +264,12 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
                 // Preserve the pre-sync bytes in `spec.content` so `text_layout` and `shape_key`
                 // remain aligned if the app mutated `edit.text` between commit and focus sync;
-                // keep `text`'s buffer for in-place reuse when `edit.text` fits in its capacity.
+                // copy out of `text` (inline for short strings) when `edit.text` fits in `text`'s
+                // capacity so `text` keeps its buffer for `clone_from` below, otherwise move `text`.
                 spec.content = if edit.text.len() <= text.capacity() {
-                    text.clone()
+                    crate::el::TextStr::from(text.as_str())
                 } else {
-                    std::mem::take(&mut text)
+                    crate::el::TextStr::from(std::mem::take(&mut text))
                 };
                 spec.set_input_plain_content(false);
             }
@@ -275,7 +277,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         } else if !input.edit.is_direct_display()
             && let Some(spec) = text_spec.filter(|t| t.is_input_plain_content())
         {
-            spec.content.clone_from(&text);
+            spec.content = crate::el::TextStr::from(text.as_str());
             spec.set_input_plain_content(false);
         }
         input.edit.text = text;
@@ -335,7 +337,7 @@ fn resolve_modal_host(
     let ok = |j: usize| {
         j != modal
             && !node_in_subtree(nodes, j, modal)
-            && !nodes[j].hidden
+            && !nodes[j].hidden()
             && !is_exiting(j)
             && !is_unmounted(j)
             && matches_scope_key(&nodes[j], key, has_slash)
@@ -465,7 +467,7 @@ fn build_own_mask(
     loop {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
-            if own[i] || n.hidden || is_exiting(i) || is_unmounted(i) { continue; }
+            if own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) { continue; }
             let parent_inside = n.parent().is_some_and(|p| own[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && own[j]));
@@ -494,7 +496,7 @@ fn build_host_mask(
     loop {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
-            if mask[i] || own[i] || n.hidden || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
+            if mask[i] || own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
             let parent_inside = n.parent().is_some_and(|p| mask[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && mask[j]));
@@ -563,7 +565,7 @@ impl ModalScope {
     ) -> Option<Self> {
         let mut all: Vec<(usize, Option<usize>)> = Vec::new();
         for i in candidates {
-            if nodes[i].hidden || is_exiting(i) || is_unmounted(i) { continue; }
+            if nodes[i].hidden() || is_exiting(i) || is_unmounted(i) { continue; }
             let Some(m) = nodes[i].handlers.get().and_then(|h| h.modal.as_ref()) else { continue };
             let host = m.scope.as_deref().and_then(|k| resolve_modal_host(nodes, i, k, &is_exiting, &is_unmounted));
             all.push((i, host));

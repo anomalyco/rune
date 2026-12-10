@@ -141,6 +141,7 @@ pub(in crate::runtime) struct ActiveCache {
     pub(in crate::runtime) paint_hash: u64,
     pub(in crate::runtime) pass: RasterPass,
     pub(in crate::runtime) has_screen_units: bool,
+    pub(in crate::runtime) atlas_missed: u64,
 }
 
 impl NodeCache {
@@ -214,14 +215,15 @@ impl RuntimeCore {
             h.write_u64(self.frame.live_layout_gen);
             paint_state_hash = h.finish();
 
-            self.paint.cache_live_scratch.resize(n_nodes, false);
-            self.paint.cache_check_scratch.resize(n_nodes, false);
+            self.paint.cache_live_scratch.clear_and_resize(n_nodes);
+            self.paint.cache_check_scratch.clear_and_resize(n_nodes);
             self.paint.cache_paint_scratch.resize(n_nodes, 0);
             // Only cached subtrees read these, so skip everything outside them.
-            self.paint.cache_inside_scratch.resize(n_nodes, false);
+            self.paint.cache_inside_scratch.clear_and_resize(n_nodes);
             for i in 0..n_nodes {
                 let n = &self.tree.nodes[i];
-                self.paint.cache_inside_scratch[i] = n.vis_flags.cache() || n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
+                let inside = n.vis_flags.cache() || n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
+                self.paint.cache_inside_scratch.set(i, inside);
             }
             self.fold_scoped_cache_state(sel_ranges, mark_ranges);
             let focus_frame = self.kbd.focus.path().map(|path| {
@@ -253,7 +255,7 @@ impl RuntimeCore {
                                 && (desc || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id)))
                     })
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
-                    || (!self.reduced_motion && !n.hidden && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(crate::DotCycle::has_animated_dots)))
+                    || (!self.reduced_motion && !n.hidden() && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(crate::DotCycle::has_animated_dots)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
                         && {
@@ -305,8 +307,8 @@ impl RuntimeCore {
                     || n.text().is_some_and(|t| t.cold.advance_in.is_some());
                 let check = n.text().is_some_and(|t| t.cold.live.is_some())
                     || n.live.iter().any(|b| !n.vis_flags.cache() || !matches!(b.property, crate::live::Property::Offset | crate::live::Property::Scale));
-                self.paint.cache_live_scratch[i] |= live;
-                self.paint.cache_check_scratch[i] |= check;
+                self.paint.cache_live_scratch.or_assign(i, live);
+                self.paint.cache_check_scratch.or_assign(i, check);
                 // Hover, press and link paint land without a commit (an instant track or a
                 // pointer move inside one text), so hash what this frame samples.
                 let links = n.text().is_some_and(|t| !t.cold.links.is_empty());
@@ -338,8 +340,10 @@ impl RuntimeCore {
                 if let Some(p) = n.parent() {
                     self.paint.cache_paint_scratch[p] = self.paint.cache_paint_scratch[p].wrapping_add(self.paint.cache_paint_scratch[i]);
                     // A lifted descendant draws outside this raster; don't elide its inputs.
-                    self.paint.cache_live_scratch[p] |= self.paint.cache_live_scratch[i] || n.vis_flags.raise();
-                    self.paint.cache_check_scratch[p] |= self.paint.cache_check_scratch[i] || !n.live.is_empty();
+                    let child_live = self.paint.cache_live_scratch[i] || n.vis_flags.raise();
+                    let child_check = self.paint.cache_check_scratch[i] || !n.live.is_empty();
+                    self.paint.cache_live_scratch.or_assign(p, child_live);
+                    self.paint.cache_check_scratch.or_assign(p, child_check);
                 }
             }
         }

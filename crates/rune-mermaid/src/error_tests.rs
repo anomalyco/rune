@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::fmt::Write as _;
 
 use crate::{
     DiagramStyle, Hover, MAX_DEPTH, MAX_ITEMS_CEILING, MermaidError, prepare_drawing, render,
@@ -51,7 +52,7 @@ fn item_participant_member_and_attribute_limits_report_exact_reason() {
     // Sequence participant limit (40)
     let mut many_people = String::from("sequenceDiagram\n");
     for i in 0..41 {
-        many_people.push_str(&format!("  participant P{i}\n"));
+        writeln!(many_people, "  participant P{i}").ok();
     }
     let err = try_render_svg(&many_people, &def).unwrap_err();
     assert_eq!(err, MermaidError::ItemLimitExceeded { diagram: "sequenceDiagram".into(), limit: 40, kind: "participants" });
@@ -65,7 +66,7 @@ fn item_participant_member_and_attribute_limits_report_exact_reason() {
     // Class member limit (4 * max_items)
     let mut many_members = String::from("classDiagram\n  class Big {\n");
     for i in 0..9 {
-        many_members.push_str(&format!("    +int f{i}\n"));
+        writeln!(many_members, "    +int f{i}").ok();
     }
     many_members.push_str("  }\n");
     let err = try_render_svg(&many_members, &small).unwrap_err();
@@ -74,7 +75,7 @@ fn item_participant_member_and_attribute_limits_report_exact_reason() {
     // ER attribute limit (4 * max_items)
     let mut many_attrs = String::from("erDiagram\n  BIG {\n");
     for i in 0..9 {
-        many_attrs.push_str(&format!("    string a{i}\n"));
+        writeln!(many_attrs, "    string a{i}").ok();
     }
     many_attrs.push_str("  }\n");
     let err = try_render_svg(&many_attrs, &small).unwrap_err();
@@ -121,7 +122,7 @@ fn depth_limits_return_depth_limit_exceeded() {
 
     let mut mindmap_deep = String::from("mindmap\nroot\n");
     for d in 1..=(MAX_DEPTH + 1) {
-        mindmap_deep.push_str(&format!("{}n{d}\n", "  ".repeat(d)));
+        writeln!(mindmap_deep, "{}n{d}", "  ".repeat(d)).ok();
     }
     assert_eq!(
         try_render_svg(&mindmap_deep, &high).unwrap_err(),

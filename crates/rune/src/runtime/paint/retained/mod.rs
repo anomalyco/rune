@@ -19,6 +19,8 @@ mod chrome_tests;
 mod coverage;
 #[cfg(test)]
 mod coverage_tests;
+#[cfg(test)]
+mod pose_focus_hold_tests;
 mod fallback;
 pub(in crate::runtime::paint) mod keep;
 #[cfg(test)]
@@ -340,7 +342,7 @@ impl RuntimeCore {
                 && args.r_exact[1] <= cull_rect_px[3]
             {
                 *visible = true;
-                self.paint.seen[i] = true;
+                self.paint.seen.set(i, true);
             }
             self.paint.keep.cycles.begin_retained_capture();
         }

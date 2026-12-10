@@ -235,6 +235,7 @@ impl RuntimeCore {
         self.surfaces = Vec::new();
         self.motion.clear_flights();
         self.text.release_hidden();
+        paint::shape::clear_stroke_cache();
         self.paint.release_hidden();
         self.hit.release_hidden();
         self.commit.clear_memo();
@@ -258,6 +259,9 @@ impl RuntimeCore {
             scope.rest();
         }
         self.scroll.rest();
+        if idle_rest {
+            paint::shape::clear_stroke_cache();
+        }
         self.paint.rest(live_nodes, live_inst, idle_rest, &self.tree);
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();

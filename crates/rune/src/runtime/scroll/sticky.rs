@@ -43,7 +43,7 @@ pub(in crate::runtime) fn max_stuck([dx, dy]: [f32; 2]) -> f32 {
 #[inline]
 pub(in crate::runtime) fn resolve_horizontal_edge(nodes: &[Node], i: usize, edge: StickyEdge) -> StickyEdge {
     let mirror = nodes[i].parent().is_some_and(|p| {
-        nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing
+        nodes[p].flow() == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing
     });
     if !mirror {
         return edge;
@@ -73,16 +73,18 @@ pub(in crate::runtime) fn shift(edge: StickyEdge, inset: f32, [top, bottom, left
 /// its ancestors, for `El::anchored`.
 pub(in crate::runtime) fn anchored_target(
     nodes: &[Node],
+    tables: &types::NodeTables,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     j: usize,
     viewport: (f32, f32),
 ) -> [f32; 4] {
-    anchored_target_inner(nodes, scrolls, virtuals, j, viewport, 0)
+    anchored_target_inner(nodes, tables, scrolls, virtuals, j, viewport, 0)
 }
 
 pub(in crate::runtime) fn anchored_target_inner(
     nodes: &[Node],
+    tables: &types::NodeTables,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     j: usize,
@@ -97,15 +99,15 @@ pub(in crate::runtime) fn anchored_target_inner(
         (f64::from(raw[2]) + sx) as f32,
         (f64::from(raw[3]) + sy) as f32,
     ];
-    let [mut dx, mut dy] = target_shift(nodes, scrolls, virtuals, j);
+    let [mut dx, mut dy] = target_shift(nodes, tables, scrolls, virtuals, j);
     if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
         && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
         && let Some(a) = &nodes[anc].above
         && let Some(k) = super::anchor_index(nodes, anc, a)
     {
-        let at = anchored_target_inner(nodes, scrolls, virtuals, k, viewport, depth + 1);
+        let at = anchored_target_inner(nodes, tables, scrolls, virtuals, k, viewport, depth + 1);
         let b = crate::runtime::anchor::boundary_index(nodes, anc);
-        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, scrolls, virtuals, b, viewport, depth + 1);
+        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, depth + 1);
         let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
         let (ax, ay, _, _) = super::anchor_position(a, at, (w, h), bounds);
         dx += ax - nodes[anc].target[0];
@@ -143,6 +145,7 @@ fn ancestors_through(nodes: &[Node], start: usize, stop: usize) -> impl Iterator
 /// `scrolls`.
 fn target_shift(
     nodes: &[Node],
+    tables: &types::NodeTables,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     j: usize,
@@ -164,7 +167,7 @@ fn target_shift(
             let (box_left, box_right) = if p == s {
                 (f32::NEG_INFINITY, f32::INFINITY)
             } else {
-                (nodes[p].target[0] - st_x - ox + nodes[p].inset[0], nodes[p].target[2] - st_x - ox - nodes[p].inset[2])
+                { let pins = tables.node_inset(&nodes[p]); (nodes[p].target[0] - st_x - ox + pins[0], nodes[p].target[2] - st_x - ox - pins[2]) }
             };
             let left = nodes[a].target[0] - st_x - ox;
             let right = nodes[a].target[2] - st_x - ox;
@@ -184,17 +187,19 @@ fn target_shift(
             let (box_top, box_bottom) = if p == s {
                 (f32::NEG_INFINITY, f32::INFINITY)
             } else if let Some((v, sec_start, sec_end)) = virtual_sticky_section(nodes, virtuals, a, p, edge) {
-                let base = f64::from(nodes[p].target[1] - st_y) + f64::from(nodes[p].inset[1] - v.taffy_before()) + p_origin;
+                let pins = tables.node_inset(&nodes[p]);
+                let base = f64::from(nodes[p].target[1] - st_y) + f64::from(pins[1] - v.taffy_before()) + p_origin;
                 ((base + (sec_start - oy)) as f32, (base + (sec_end - oy)) as f32)
             } else {
+                let pins = tables.node_inset(&nodes[p]);
                 let p_extra = if nodes[p].virtual_list() {
                     virtuals.get(nodes[p].path.as_str()).filter(|v| !v.horizontal).map_or(0.0, crate::el::virtual_list::VirtualList::layout_extent_correction)
                 } else {
                     0.0
                 };
                 (
-                    (f64::from(nodes[p].target[1] - st_y + nodes[p].inset[1]) + (p_origin - oy)) as f32,
-                    (f64::from(nodes[p].target[3] - st_y - nodes[p].inset[3]) + (p_origin + p_extra - oy)) as f32,
+                    (f64::from(nodes[p].target[1] - st_y + pins[1]) + (p_origin - oy)) as f32,
+                    (f64::from(nodes[p].target[3] - st_y - pins[3]) + (p_origin + p_extra - oy)) as f32,
                 )
             };
             let origin = p_origin + if nodes[p].virtual_list() { virtuals.get(nodes[p].path.as_str()).map_or(0.0, |v| v.layout_origin) } else { 0.0 };
@@ -290,7 +295,7 @@ impl RuntimeCore {
             let masked = n.clip_axes().unwrap_or(crate::el::ClipAxes::Both).mask_fade(clip);
             inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh.scale * self.env.scale).clamp(-65504.0, 65504.0)));
         }
-        if self.paint.row_mask[i] >= 0.0 {
+        if self.paint.row_mask_at(i) >= 0.0 {
             inherit_fade(&mut widths, &mut origins, active_clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
         }
         // An isolation layer already consumed the parent's paint fade. Its descendants
@@ -340,7 +345,7 @@ impl RuntimeCore {
         let Some(p) = next.and_then(|j| self.scene.presented(self.tree.nodes[j].id).map(|p| (j, p))) else { return 1.0 };
         let (j, p) = p;
         let own = self.scene.get(self.tree.nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-        let top = p.rect.y - own.y + dy + self.paint.row_dy[j] - self.paint.row_dy[i];
+        let top = p.rect.y - own.y + dy + self.paint.row_dy_at(j) - self.paint.row_dy_at(i);
         ((top - drawn - lead) / span.max(1e-3)).clamp(0.0, 1.0)
     }
 
@@ -373,7 +378,8 @@ impl RuntimeCore {
             // A section nested inside a growth row must stop at that row's presented
             // bottom, not its descendants' final layout height. Only sticky nodes
             // need this ancestor walk; ordinary painting keeps its existing fast path.
-            if !horizontal && self.paint.row_h[a] >= 0.0 {
+            let row_h = self.paint.row_h_at(a);
+            if !horizontal && row_h >= 0.0 {
                 // A closing fold lays its contents out at their final (short) height while
                 // its row still presents the old height. The nearest row owns that missing
                 // space: bound its sticky descendants by the presented bottom, otherwise
@@ -384,7 +390,7 @@ impl RuntimeCore {
                         && let Some(p) = n.parent()
                     {
                         let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
-                        let remaining = (self.paint.row_h[a] - (nd.target[3] - nd.target[1])).max(0.0);
+                        let remaining = (row_h - (nd.target[3] - nd.target[1])).max(0.0);
                         frame[3] += lost.min(remaining);
                     }
                     // A stack owns its section bounds too; never borrow an outer fold's
@@ -402,9 +408,9 @@ impl RuntimeCore {
         if !horizontal && self.scroll.hold_of(&n.path).is_some() && let Some(p) = n.parent() {
             let r = std::iter::successors(Some(p), |&a| self.tree.nodes[a].parent())
                 .take_while(|&a| Some(a) != viewport)
-                .find(|&a| self.paint.row_h[a] >= 0.0)
+                .find(|&a| self.paint.row_h_at(a) >= 0.0)
                 .unwrap_or(p);
-            let content_bottom = |a: usize| self.tree.nodes[a].target[3] - self.tree.nodes[a].inset[3];
+            let content_bottom = |a: usize| self.tree.nodes[a].target[3] - self.tree.tables.node_inset(&self.tree.nodes[a])[3];
             frame[2] = f32::NEG_INFINITY;
             frame[3] = self.scroll.sticky_frame[r][3] - (content_bottom(r) - content_bottom(p));
         }

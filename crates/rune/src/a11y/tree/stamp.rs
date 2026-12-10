@@ -122,7 +122,7 @@ fn clip_geometry_ranges(view: SemanticView<'_>, ranges: &[Range<usize>]) -> Opti
                 scanned += 1;
             }
             let h = geom.get_or_insert(0);
-            for v in drawn[i].into_iter().chain(drawn_scale.get(i).copied()) {
+            for v in drawn[i].into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
                 *h = mix(*h, u64::from(v.to_bits()));
             }
             // Outside the viewport, only its ancestors' scroll transforms affect its clip.
@@ -165,7 +165,7 @@ fn clip_geometry_full(view: SemanticView<'_>) -> Option<u64> {
         }
         if let Some(root) = clip_root {
             let h = geom.get_or_insert(0);
-            for v in drawn[i].into_iter().chain(drawn_scale.get(i).copied()) {
+            for v in drawn[i].into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
                 *h = mix(*h, u64::from(v.to_bits()));
             }
             // Outside the viewport, only its ancestors' scroll transforms affect its clip.

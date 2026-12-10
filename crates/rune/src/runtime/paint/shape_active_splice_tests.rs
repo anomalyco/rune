@@ -62,7 +62,8 @@ fn assert_bit_identical<S: 'static>(actual: &Runtime<S>, expected: &Runtime<S>, 
 #[test]
 fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_with_bit_parity() {
     assert_eq!(std::mem::size_of::<El>(), 192);
-    assert_eq!(std::mem::size_of::<Node>(), 192);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     struct St {

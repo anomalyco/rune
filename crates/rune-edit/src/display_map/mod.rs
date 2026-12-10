@@ -527,7 +527,7 @@ pub(crate) fn canonicalize_replacements<S: Into<String>>(
     text: &str,
     replacements: impl IntoIterator<Item = (Range<usize>, S)>,
 ) -> Vec<(Range<usize>, String)> {
-    let mut out: Vec<(Range<usize>, String)> = replacements
+    let out: Vec<(Range<usize>, String)> = replacements
         .into_iter()
         .filter_map(|(r, rep)| {
             let s = text.floor_char_boundary(r.start.min(text.len()));
@@ -535,20 +535,25 @@ pub(crate) fn canonicalize_replacements<S: Into<String>>(
             (s < e).then(|| (s..e, rep.into()))
         })
         .collect();
+    sort_drop_overlaps(out)
+}
+
+/// Sorts non-empty replacement ranges stably by `(start, end)` and drops, in place, each entry
+/// overlapping the last kept one, keeping touching non-overlapping entries distinct.
+fn sort_drop_overlaps(mut out: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>, String)> {
     if out.len() <= 1 {
         return out;
     }
     out.sort_by_key(|(r, _)| (r.start, r.end));
-    let mut kept: Vec<(Range<usize>, String)> = Vec::with_capacity(out.len());
-    for (r, rep) in out {
-        if let Some((prev, _)) = kept.last()
-            && r.start < prev.end
-        {
-            continue;
+    let mut kept_end = 0;
+    out.retain(|(r, _)| {
+        let keep = r.start >= kept_end;
+        if keep {
+            kept_end = r.end;
         }
-        kept.push((r, rep));
-    }
-    kept
+        keep
+    });
+    out
 }
 
 #[cfg(test)]

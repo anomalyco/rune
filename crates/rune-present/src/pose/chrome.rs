@@ -249,126 +249,69 @@ impl ArmedScrollChrome {
             return None;
         }
         let s = sanitize_scale(self.dpi_scale);
-        let max_y = self.spec.max_scroll[1].max(0.0);
+        let sp = &self.spec;
+        let max_y = sp.max_scroll[1].max(0.0);
         if logical_scroll_y < -1e-2 || logical_scroll_y > max_y + 1e-2 {
             return None;
         }
         let clamped_y = logical_scroll_y.clamp(0.0, max_y);
-        let len = self.spec.viewport_size[1] - self.spec.top_offset - 2.0 * self.spec.inset;
-        let shows = max_y > 0.5 && len >= self.spec.min_thumb;
+        let len = sp.viewport_size[1] - sp.top_offset - 2.0 * sp.inset;
+        let shows = max_y > 0.5 && len >= sp.min_thumb;
         if shows != self.base_thumb_slot.is_some() || shows != self.thumb_template.is_some() {
             return None;
         }
 
-        let (raw_top, raw_len) = compute_vertical_thumb(
-            self.spec.viewport_size[1],
-            max_y,
-            clamped_y,
-            len.max(0.0),
-            self.spec.min_thumb,
-            self.spec.device_pixels,
-        );
-        let top = raw_top + self.spec.clear_border;
+        let (raw_top, raw_len) = compute_vertical_thumb(sp, max_y, clamped_y, len.max(0.0));
+        let top = raw_top + sp.clear_border;
         let h = if shows {
-            (raw_len - 2.0 * self.spec.clear_border).max(0.0)
+            (raw_len - 2.0 * sp.clear_border).max(0.0)
         } else {
             0.0
         };
 
-        let flowed = |[x, y, w, bh]: [f32; 4], within: f32| -> [f32; 4] {
-            if self.spec.rtl {
-                [within - x - w, y, w, bh]
-            } else {
-                [x, y, w, bh]
-            }
+        let flowed = |[x, y, w, bh]: [f32; 4], within: f32| {
+            [if sp.rtl { within - x - w } else { x }, y, w, bh]
         };
+        let (sw, ww, tw) = (sp.strip_width, sp.widest_width, sp.thumb_width);
         let strip_len = if shows { len } else { 0.0 };
-        let across = self.spec.viewport_size[0] - self.spec.end_offset;
-        let from = if self.spec.gutter {
-            across
-        } else {
-            across - self.spec.strip_width
-        };
+        let across = sp.viewport_size[0] - sp.end_offset;
+        let from = across - if sp.gutter { 0.0 } else { sw };
         let track_local_rect = flowed(
-            [
-                from,
-                self.spec.top_offset + self.spec.inset,
-                self.spec.strip_width,
-                strip_len,
-            ],
-            self.spec.viewport_size[0],
+            [from, sp.top_offset + sp.inset, sw, strip_len],
+            sp.viewport_size[0],
         );
 
-        let (slot_start, slot_w) = if self.spec.thumb_only {
-            (0.0, self.spec.strip_width)
-        } else if self.spec.centered {
-            (
-                (self.spec.strip_width - self.spec.widest_width) * 0.5,
-                self.spec.widest_width,
-            )
+        let (slot_start, slot_w) = if sp.thumb_only {
+            (0.0, sw)
+        } else if sp.centered {
+            ((sw - ww) * 0.5, ww)
         } else {
-            (
-                self.spec.strip_width - self.spec.edge_gap - self.spec.widest_width,
-                self.spec.widest_width,
-            )
+            (sw - sp.edge_gap - ww, ww)
         };
-        let slot_local_rect = flowed([slot_start, top, slot_w, h], self.spec.strip_width);
+        let slot_local_rect = flowed([slot_start, top, slot_w, h], sw);
 
-        let (thumb_within, thumb_across) = if self.spec.thumb_only {
-            (
-                self.spec.strip_width,
-                self.spec.strip_width - self.spec.edge_gap - self.spec.thumb_width,
-            )
-        } else if self.spec.centered {
-            (
-                self.spec.widest_width,
-                (self.spec.widest_width - self.spec.thumb_width) * 0.5,
-            )
+        let (thumb_within, thumb_across) = if sp.thumb_only {
+            (sw, sw - sp.edge_gap - tw)
+        } else if sp.centered {
+            (ww, (ww - tw) * 0.5)
         } else {
-            (
-                self.spec.widest_width,
-                self.spec.widest_width - self.spec.thumb_width,
-            )
+            (ww, ww - tw)
         };
-        let thumb_local_rect = flowed([thumb_across, 0.0, self.spec.thumb_width, h], thumb_within);
+        let thumb_local_rect = flowed([thumb_across, 0.0, tw, h], thumb_within);
 
-        let track_ox = self.outer_origin[0] + f64::from(track_local_rect[0]);
-        let track_oy = self.outer_origin[1] + f64::from(track_local_rect[1]);
-        let slot_ox = track_ox + f64::from(slot_local_rect[0]);
-        let slot_oy = track_oy + f64::from(slot_local_rect[1]);
-        let thumb_ox = slot_ox + f64::from(thumb_local_rect[0]);
-        let thumb_oy = slot_oy + f64::from(thumb_local_rect[1]);
-
-        let (_, slot_drawn_xywh_pt, slot_rect_pt) = snap_chrome_box(
-            slot_ox,
-            slot_oy,
-            slot_local_rect[2],
-            slot_local_rect[3],
-            self.pinh_dxy,
-            self.pinh_rigid,
-            s,
-        );
-        let (thumb_inst_rect_px, thumb_drawn_xywh_pt, _) = snap_chrome_box(
-            thumb_ox,
-            thumb_oy,
-            thumb_local_rect[2],
-            thumb_local_rect[3],
-            self.pinh_dxy,
-            self.pinh_rigid,
-            s,
-        );
-        let (press_drawn_xywh_pt, press_raw_pt) = if self.spec.thumb_only {
+        let at = |o: [f64; 2], r: [f32; 4]| [o[0] + f64::from(r[0]), o[1] + f64::from(r[1])];
+        let track_o = at(self.outer_origin, track_local_rect);
+        let slot_o = at(track_o, slot_local_rect);
+        let thumb_o = at(slot_o, thumb_local_rect);
+        let snap = |o: [f64; 2], r: [f32; 4]| {
+            snap_chrome_box(o[0], o[1], r[2], r[3], self.pinh_dxy, self.pinh_rigid, s)
+        };
+        let (_, slot_drawn_xywh_pt, slot_rect_pt) = snap(slot_o, slot_local_rect);
+        let (thumb_inst_rect_px, thumb_drawn_xywh_pt, _) = snap(thumb_o, thumb_local_rect);
+        let (press_drawn_xywh_pt, press_raw_pt) = if sp.thumb_only {
             (slot_drawn_xywh_pt, slot_rect_pt)
         } else {
-            let (_, track_drawn, track_pt) = snap_chrome_box(
-                track_ox,
-                track_oy,
-                track_local_rect[2],
-                track_local_rect[3],
-                self.pinh_dxy,
-                self.pinh_rigid,
-                s,
-            );
+            let (_, track_drawn, track_pt) = snap(track_o, track_local_rect);
             (track_drawn, track_pt)
         };
         let press_hit_rect_pt = [
@@ -457,18 +400,17 @@ impl ArmedScrollChrome {
 /// (including Chromium `device_pixels` rounding/truncation and sub-pixel non-zero nudge).
 #[inline]
 fn compute_vertical_thumb(
-    shown: f32,
+    spec: &VerticalNativeChromeSpec,
     max: f32,
     offset: f32,
     track_len: f32,
-    min_thumb: f32,
-    device_pixels: f32,
 ) -> (f32, f32) {
-    if device_pixels > 0.0 {
-        let track = (track_len * device_pixels).round();
+    let (shown, min_thumb, dp) = (spec.viewport_size[1], spec.min_thumb, spec.device_pixels);
+    if dp > 0.0 {
+        let track = (track_len * dp).round();
         let len = (track * shown / (shown + max).max(1.0))
             .round()
-            .max((min_thumb * device_pixels).round())
+            .max((min_thumb * dp).round())
             .min(track);
         let pos = if max > 0.0 {
             (track - len) * (offset / max).clamp(0.0, 1.0)
@@ -480,7 +422,7 @@ fn compute_vertical_thumb(
         } else {
             pos.trunc()
         };
-        return (pos / device_pixels, len / device_pixels);
+        return (pos / dp, len / dp);
     }
     let len = (track_len * shown / (shown + max).max(1.0))
         .max(min_thumb)
@@ -508,12 +450,7 @@ fn snap_chrome_box(
     let shown = Rect::new(ox as f32, oy as f32, w.max(0.0), h.max(0.0));
     let p_rect = rune_motion::snap::snap_rect(shown, s);
     let raw = p_rect.edges();
-    let rect_pt = [
-        raw[0] + pinh_dxy[0],
-        raw[1] + pinh_dxy[1],
-        raw[2] + pinh_dxy[0],
-        raw[3] + pinh_dxy[1],
-    ];
+    let rect_pt: [f32; 4] = std::array::from_fn(|i| raw[i] + pinh_dxy[i % 2]);
     let r_exact = rect_pt.map(|v| rune_motion::snap::grid(v, s) * s);
     let quantize_px = |v: f32| {
         if v.abs() < 131_072.0 {
@@ -522,10 +459,7 @@ fn snap_chrome_box(
             v
         }
     };
-    let rigid = [
-        quantize_px(pinh_rigid[0] * s),
-        quantize_px(pinh_rigid[1] * s),
-    ];
+    let rigid = pinh_rigid.map(|v| quantize_px(v * s));
     let grid64 = |v: f32| (v * 64.0).round() / 64.0;
     let round_half_up = |v: f32| (v + 0.5).floor();
     let mut r_px = r_exact;

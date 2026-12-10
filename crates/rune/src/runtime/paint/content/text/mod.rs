@@ -102,7 +102,8 @@ impl RuntimeCore {
                 return None;
             };
             let flow = laid.view();
-            let ins = n.inset.map(|v| v * zk * s);
+            let raw_ins = self.tree.tables.node_inset(n);
+            let ins = raw_ins.map(|v| v * zk * s);
             let zr = if cover.is_none() && n.input.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
                 [zr[0] + exact_off[0], zr[1] + exact_off[1], zr[2] + exact_off[0], zr[3] + exact_off[1]]
             } else {
@@ -115,7 +116,7 @@ impl RuntimeCore {
                 text_y(spec, y0, y1, text_height(spec, flow, s) * tk),
             ];
             let still_origin = still_r.map(|sr| {
-                let sins = n.inset.map(|v| v * raster * s);
+                let sins = raw_ins.map(|v| v * raster * s);
                 let (sx0, sx1) = (sr[0] + sins[0], sr[2] - sins[2]);
                 let (sy0, sy1) = (sr[1] + sins[1], sr[3] - sins[3]);
                 [
@@ -297,6 +298,7 @@ impl RuntimeCore {
                 use std::hash::{Hash, Hasher};
                 // Relies on every `set_glide` caller resetting glide to `[0.0; 2]` on exit (`still` requires zero glide).
                 let emit_key = self.text.emit_key();
+                let missed_before = self.text.atlas.missed();
                 let band_key = (vis_lines.start, vis_lines.end);
                 let mut h = rune_motion::Fx::default();
                 (band_key, [tk, raster, s].map(f32::to_bits)).hash(&mut h);
@@ -336,7 +338,7 @@ impl RuntimeCore {
                             && !layout.is_rtl()
                             && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
                         let lead = band_pen_lead(layout, band_key);
-                        quads = Some(((n.id, piece.index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key), instances.len()));
+                        quads = Some(((n.id, piece.index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key, missed_before), instances.len()));
                         pages_scratch.clear();
                     }
                 }
@@ -538,10 +540,11 @@ impl RuntimeCore {
                     .map(|g| zoom_glyph(g, origin, r_origin, zoom)));
                 *glyph_count += 1;
             }
-            if let Some(((node, piece_index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key), start)) = quads {
+            if let Some(((node, piece_index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key, missed_before), start)) = quads {
                 if cacheable {
                     let max_em_px = if self.text.atlas.lcd { 128.0 } else { 384.0 };
                     let complete = self.text.atlas.page_count() < 8
+                        && self.text.atlas.missed() == missed_before
                         && em * s * raster <= max_em_px
                         && self.text.emit_key() == emit_key;
                     let meta = quads::QuadMeta { key, origin, cull, bounds, margin, lead, ltr_unindented };

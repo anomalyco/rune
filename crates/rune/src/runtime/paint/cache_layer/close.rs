@@ -81,7 +81,7 @@ impl state::PaintState {
             && instances[start].layer_blend_mode().is_normal()
             && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);
         let fits_tiled = !fits_mono && tileable;
-        if !fits_mono && !fits_tiled {
+        if (!fits_mono && !fits_tiled) || text.atlas.missed() != ac.atlas_missed {
             self.evict_cache(text, ac.node_id);
             let before = instances.len();
             let opacity = instances[start].fill[3];

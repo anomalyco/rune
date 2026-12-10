@@ -43,11 +43,17 @@ impl Gradient {
     /// Non-finite stop positions are ignored, remaining positions are clamped to `0.0..=1.0` and
     /// sorted ascending, and a single stop produces a flat gradient across `0.0..=1.0`. A
     /// non-finite `angle` or empty stop list produces an empty gradient ([`Self::is_empty`]).
+    #[inline]
     pub fn linear(angle: f32, stops: impl AsRef<[(f32, Color)]>) -> Self {
+        Self::linear_slice(angle, stops.as_ref())
+    }
+
+    /// Non-generic body of [`Self::linear`], so each `stops` container type only instantiates
+    /// the thin shell above.
+    fn linear_slice(angle: f32, raw: &[(f32, Color)]) -> Self {
         if !angle.is_finite() {
             return Self { angle: 0.0, stops: Vec::new() };
         }
-        let raw = stops.as_ref();
         let mut normalized = Vec::with_capacity(raw.len());
         for &(t, c) in raw {
             if t.is_finite() {

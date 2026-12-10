@@ -91,12 +91,12 @@ impl LiveSizeScratch {
     /// Snapshots `(local, inset)` for `nodes` and simultaneously collects present text and
     /// `aspect_fit` node indices in ascending tree order, stamped with `(commit_gen, nodes.len())`
     /// and boundary node IDs.
-    pub(super) fn snapshot(&mut self, nodes: &[Node], commit_gen: u64) {
+    pub(super) fn snapshot(&mut self, nodes: &[Node], tables: &types::NodeTables, commit_gen: u64) {
         self.clear();
         self.prev.reserve(nodes.len());
         let collect = self.collect_indices();
         for (i, n) in nodes.iter().enumerate() {
-            self.prev.push((n.local, n.inset));
+            self.prev.push((n.local, tables.node_inset(n)));
             if collect {
                 if let Some(spec) = n.text_spec() {
                     self.text_nodes.push(i);
@@ -114,12 +114,12 @@ impl LiveSizeScratch {
 
     /// Snapshots `(local, inset)` for a contiguous subtree slice `nodes[subroot..sub_end]` and
     /// collects present text indices (as full-tree indices `subroot + offset`) in ascending order.
-    pub(super) fn snapshot_subtree(&mut self, slice: &[Node], subroot: usize, commit_gen: u64) {
+    pub(super) fn snapshot_subtree(&mut self, slice: &[Node], tables: &types::NodeTables, subroot: usize, commit_gen: u64) {
         self.clear();
         self.prev.reserve(slice.len());
         let collect = self.collect_indices();
         for (offset, n) in slice.iter().enumerate() {
-            self.prev.push((n.local, n.inset));
+            self.prev.push((n.local, tables.node_inset(n)));
             if collect && let Some(spec) = n.text_spec() {
                 self.text_nodes.push(subroot + offset);
                 if spec.cold.trailing_last_line.is_some() {
@@ -284,19 +284,21 @@ pub(super) fn fit_aspect_fit_nodes(
     refit
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn measure_trailing(
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
+    tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
     released: &mut text_layout::ReleasedTextMap,
     reuse_text: bool,
 ) -> Vec<(usize, [f32; 2])> {
     if reuse_text {
-        inline::measure_trailing_children_recording(taffy, nodes, text, scale, released)
+        inline::measure_trailing_children_recording(taffy, nodes, tables, text, scale, released)
     } else {
-        inline::measure_trailing_children(taffy, nodes, text, scale)
+        inline::measure_trailing_children(taffy, nodes, tables, text, scale)
     }
 }
 
@@ -308,6 +310,7 @@ pub(super) fn compute_layout(
     room: Size<AvailableSpace>,
     subtree: bool,
     nodes: &mut [Node],
+    tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
@@ -316,15 +319,15 @@ pub(super) fn compute_layout(
 ) {
     if reuse_text {
         text_layout::compute_layout_with_trailing_live(
-            taffy, root, room, subtree, nodes, text, scale, trailing_sizes, released,
+            taffy, root, room, subtree, nodes, tables, text, scale, trailing_sizes, released,
         );
     } else if subtree {
         text_layout::compute_subtree_layout_with_trailing(
-            taffy, root, room, nodes, text, scale, trailing_sizes,
+            taffy, root, room, nodes, tables, text, scale, trailing_sizes,
         );
     } else {
         text_layout::compute_layout_with_trailing(
-            taffy, root, room, nodes, text, scale, trailing_sizes,
+            taffy, root, room, nodes, tables, text, scale, trailing_sizes,
         );
     }
 }
@@ -334,6 +337,7 @@ pub(super) fn relayout_text_nodes(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
+    tables: &mut types::NodeTables,
     prev: &[(MRect, [f32; 4])],
     text_nodes: Option<&[usize]>,
     mut released_text: Option<&mut text_layout::ReleasedTextMap>,
@@ -346,7 +350,7 @@ pub(super) fn relayout_text_nodes(
             if nodes[i].has_text() {
                 let (old_local, old_inset) = prev.get(i).copied().unwrap_or((MRect::ZERO, [0.0; 4]));
                 any_kept |= super::reflow::relayout_text_node(
-                    taffy, text, nodes, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
+                    taffy, text, nodes, tables, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
                 );
             }
         }
@@ -355,7 +359,7 @@ pub(super) fn relayout_text_nodes(
             if nodes[i].has_text() {
                 let (old_local, old_inset) = prev.get(i).copied().unwrap_or((MRect::ZERO, [0.0; 4]));
                 any_kept |= super::reflow::relayout_text_node(
-                    taffy, text, nodes, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
+                    taffy, text, nodes, tables, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
                 );
             }
         }

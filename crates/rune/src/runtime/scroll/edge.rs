@@ -187,12 +187,13 @@ impl RuntimeCore {
         let Some(p) = self.scene.presented(n.id) else { return };
         let own = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let inh = self.paint.inh_scratch[section];
-        let top = p.rect.y - own.y + inh.dy + self.paint.row_dy[h];
+        let top = p.rect.y - own.y + inh.dy + self.paint.row_dy_at(h);
         let left = p.rect.x - own.x + inh.dx;
-        let height = if self.paint.row_h[h] >= 0.0 { self.paint.row_h[h] } else { p.rect.h };
+        let row_h = self.paint.row_h_at(h);
+        let height = if row_h >= 0.0 { row_h } else { p.rect.h };
         let shift = sticky::shift(crate::el::StickyEdge::Top, inset, [top, top + height, left, left + p.rect.w], frame);
         let (band, hidden) = (frame[0] + inset, frame[0] + inset - top);
-        let pad_bottom = if self.tree.nodes[section].virtual_list() { 0.0 } else { self.tree.nodes[section].inset[3] };
+        let pad_bottom = if self.tree.nodes[section].virtual_list() { 0.0 } else { self.tree.tables.node_inset(&self.tree.nodes[section])[3] };
         let next_top = frame[3] + pad_bottom;
         if shift <= 0.0 { return; }
         let pushed = next_top - band < height;

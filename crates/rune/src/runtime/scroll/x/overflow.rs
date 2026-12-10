@@ -58,7 +58,7 @@ impl RuntimeCore {
     /// left right to left), negative while it fits.
     fn scroll_overflow_x(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
-        let flow = self.tree.nodes[i].flow;
+        let flow = self.tree.nodes[i].flow();
         let s = self.env.scale;
         let mut content_w = self
             .scroll_children(i)
@@ -93,21 +93,22 @@ impl RuntimeCore {
             if let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout())
                 && spec.cold.has_nowrap_line_layout()
             {
-                let inner_w = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]).max(0.0);
+                let ins = self.tree.tables.node_inset(n);
+                let inner_w = (n.target[2] - n.target[0] - ins[0] - ins[2]).max(0.0);
                 let full_w = laid.view().full_width() / s;
                 let caret_pad = if n.input.is_some() { 2.0 } else { 0.0 };
                 match flow {
                     crate::el::Flow::Ltr if full_w > inner_w + 0.5 => {
                         let right =
-                            n.target[0] + n.inset[0] + full_w.ceil() + n.inset[2].max(caret_pad);
+                            n.target[0] + ins[0] + full_w.ceil() + ins[2].max(caret_pad);
                         content_w = content_w.max(f64::from(right - view[0]));
                     }
                     crate::el::Flow::Rtl => {
                         if let Some((lo, _)) = laid.view().extent() {
                             let lo_pt = lo / s;
                             if lo_pt < -0.5 {
-                                let left = n.target[0] + n.inset[0] + lo_pt.floor()
-                                    - n.inset[0].max(caret_pad);
+                                let left = n.target[0] + ins[0] + lo_pt.floor()
+                                    - ins[0].max(caret_pad);
                                 content_w = content_w.max(f64::from(view[2] - left));
                             }
                         }
@@ -163,7 +164,7 @@ impl RuntimeCore {
                         self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x()
                     })?;
                     let view = &self.tree.nodes[v];
-                    let start = match view.flow {
+                    let start = match view.flow() {
                         crate::el::Flow::Ltr => target_x - view.target[0],
                         crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
                     };
@@ -190,7 +191,7 @@ impl RuntimeCore {
             let Some((v, left, width, viewport)) = geometry else {
                 return;
             };
-            if self.tree.nodes[v].hidden {
+            if self.tree.nodes[v].hidden() {
                 return;
             }
             let (margin, id) = (

@@ -1,7 +1,6 @@
-//! Per-frame redraw loop, document band sizing, canvas surface resize, and frame requests.
+//! Per-frame redraw loop and host frame request application.
 
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
-use wasm_bindgen::JsCast;
+use std::{sync::Arc, time::Duration};
 use winit::{event_loop::{ActiveEventLoop, EventLoopProxy}, platform::web::WindowExtWebSys, window::Window};
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo};
@@ -9,107 +8,10 @@ use crate::frame::stage::{FrameStage, StageGuard};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::Missed;
-use super::{Browser, Running, Start, Wake, after, draw::HandingOver, error, full_faces, gpu::{self, Draw}, large_viewport, page_fonts, web_math::{self, handover_machine::{HandoverEffect, HandoverEvent}}};
-
-/// The overscan a page's canvas carries above and below the window, in CSS points: the distance
-/// the browser's compositor can scroll before Rune has to draw a new band.
-const SKIRT: f32 = 256.0;
-
-/// The largest texture side a canvas may have before a GPU says: WebGPU's default limit.
-pub(super) const CPU_MAX_DIM: u32 = 8192;
-
-/// The frame a resize owes, drawn in a microtask (`web_math::step_resize_redraw`).
-pub(super) struct ResizeRedraw {
-    proxy: EventLoopProxy<Wake>,
-    event: Wake,
-    state: Rc<Cell<web_math::ResizeRedraw>>,
-}
-
-impl ResizeRedraw {
-    pub(super) fn new(proxy: EventLoopProxy<Wake>) -> Self {
-        Self::new_event(proxy, Wake::ResizeRedraw)
-    }
-
-    pub(super) fn new_event(proxy: EventLoopProxy<Wake>, event: Wake) -> Self {
-        Self { proxy, event, state: Rc::default() }
-    }
-
-    pub(super) fn step(&self, event: web_math::ResizeRedrawEvent) -> Option<web_math::ResizeRedrawEffect> {
-        let mut state = self.state.get();
-        let effect = web_math::step_resize_redraw(&mut state, event).into_iter().next();
-        self.state.set(state);
-        effect
-    }
-
-    pub(super) fn resized(&self) {
-        if self.step(web_math::ResizeRedrawEvent::Resized) != Some(web_math::ResizeRedrawEffect::QueueMicrotask) { return; }
-        let proxy = self.proxy.clone();
-        let event = self.event;
-        let callback = wasm_bindgen::closure::Closure::once_into_js(move || { proxy.send_event(event).ok(); });
-        match web_sys::window() {
-            Some(window) => window.queue_microtask(callback.unchecked_ref()),
-            None => { self.step(web_math::ResizeRedrawEvent::Drawing); }
-        }
-    }
-
-    /// The microtask ran: whether the frame is still owed.
-    pub(super) fn fired(&self) -> bool {
-        self.step(web_math::ResizeRedrawEvent::Fired) == Some(web_math::ResizeRedrawEffect::Draw)
-    }
-}
+use super::{Browser, Running, Start, Wake, after, draw::HandingOver, error, full_faces, gpu::{self, Draw}, page_fonts, web_math::{self, handover_machine::{HandoverEffect, HandoverEvent}}};
+pub(super) use super::surface::{CPU_MAX_DIM, ResizeRedraw, band_css, set_band_height};
 
 impl Running {
-    fn max_dim(&self) -> u32 {
-        self.draw.gpu().map_or(CPU_MAX_DIM, |side| side.gpu.device.limits().max_texture_dimension_2d.max(1))
-    }
-
-    pub(super) fn resize_surface(&mut self, window: &Window, size: winit::dpi::PhysicalSize<u32>, scale: f32) {
-        let max_dim = self.max_dim();
-        if self.document {
-            // The canvas covers a band of the page: size it before the box is measured.
-            let (view, band) = band_css(window, scale, max_dim);
-            set_band_height(window, band);
-            self.app.rt_mut().set_band(band, view);
-        }
-        let size = window.canvas().map_or(size, |c| canvas_physical(&c, size, scale));
-        self.suspended = size.width == 0 || size.height == 0;
-        if self.suspended {
-            self.frame_reports.clear_input();
-            self.last_presented = None;
-            if let Some(side) = self.draw.gpu_mut() { side.damage.reset(); }
-            return;
-        }
-        let next = (size.width.min(max_dim), size.height.min(max_dim));
-        let document = self.document;
-        if let Some(side) = self.draw.gpu_mut() {
-            let wake_blocked = gpu::on_resized(side);
-            let (kept, reconfigure) = web_math::should_reconfigure_surface((side.config.width, side.config.height), next, document);
-            if reconfigure || wake_blocked {
-                side.config.width = kept.0;
-                side.config.height = kept.1;
-                gpu::configure_surface(side);
-                self.last_presented = None;
-            }
-            self.size = (side.config.width, side.config.height);
-        } else {
-            if self.size != next { self.last_presented = None; }
-            self.size = next;
-        }
-        self.set_surface_viewport((next.0 as f32 / scale, next.1 as f32 / scale), scale);
-    }
-
-    /// Puts a page's canvas where the band it just drew starts in the document. The browser's
-    /// compositor scrolls those pixels itself, at its own rate, until the window nears the band's
-    /// edge and the next frame draws a new one.
-    fn sync_band(&mut self, window: &Window) {
-        if !self.document { return; }
-        let top = self.app.rt().page_offset();
-        if self.band == Some(top) { return; }
-        self.band = Some(top);
-        if let Some(canvas) = window.canvas() {
-            canvas.style().set_property("transform", super::page::fmt_translate_y(top).as_str()).ok();
-        }
-    }
 
     pub(super) fn sync_web_images(&mut self) {
         self.web_images.sync(&self.input.handle, self.app.rt().web_images());
@@ -162,40 +64,6 @@ impl Running {
     }
 }
 
-/// A page's band in CSS points: `view`, how much of the document the window shows at once, and
-/// `band`, the canvas that covers it. The view height is the *largest* viewport (`100lvh`), so a
-/// phone's toolbar coming and going never changes the band. The skirt is clamped so the texture
-/// stays inside the device's limit; a viewport already at the limit has no skirt.
-pub(super) fn band_css(window: &Window, scale: f32, max_dim: u32) -> (f32, f32) {
-    let scale = scale.max(1e-3);
-    let reported = large_viewport();
-    let view = if reported > 0.0 { reported } else { window.inner_size().height as f32 / scale };
-    let max = max_dim as f32 / scale;
-    let band = (view + 2.0 * SKIRT).min(max.max(view));
-    (view, band)
-}
-
-/// The canvas's CSS height is its band, in points.
-pub(super) fn set_band_height(window: &Window, band: f32) {
-    if let Some(canvas) = window.canvas() {
-        let height = super::page::fmt_px(band);
-        if canvas.style().get_property_value("height").unwrap_or_default() != height.as_str() {
-            canvas.style().set_property("height", height.as_str()).ok();
-        }
-    }
-}
-
-/// The canvas's size in device pixels: its CSS box times `scale` when the browser's own
-/// `devicePixelContentBoxSize` (what winit reports) disagrees, as Chromium's emulated device
-/// scale does by reporting CSS pixels. Trusting it would lay out at a fraction of the box.
-fn canvas_physical(canvas: &web_sys::HtmlCanvasElement, reported: winit::dpi::PhysicalSize<u32>, scale: f32) -> winit::dpi::PhysicalSize<u32> {
-    let rect = canvas.get_bounding_client_rect();
-    let (w, h) = (rect.width() as f32, rect.height() as f32);
-    if w <= 0.0 || h <= 0.0 { return reported; }
-    let fix = |got: u32, css: f32| { let want = (css * scale).round().max(1.0); if (got as f32 - want).abs() > scale.ceil() + 1.0 { want as u32 } else { got } };
-    winit::dpi::PhysicalSize::new(fix(reported.width, w), fix(reported.height, h))
-}
-
 enum WebDrawable {
     Cpu,
     Gpu(wgpu::SurfaceTexture),
@@ -213,6 +81,9 @@ impl<'a> WebFrameHost<'a> {
         Self {
             r, window, proxy, frame_scope, first_presented_at: None, non_ambient_drawn_at: None,
             now: None, commits: 0, had_input: false, tick: false, reblend_tried: None,
+            touch: web_math::present::WebFrameTouch::Untouched,
+            frame_decision: web_math::present::WebFrameDecision::Full,
+            pose_plan: None, encoded_present_frame_id: None, pose_only_drawn: false,
             drawn: false, handover_completed: false, retry_handover: false,
             cpu_needs_gpu_at: None, fatal_error: None, should_end: false, try_gpu_came: false,
         }
@@ -231,6 +102,11 @@ struct WebFrameHost<'a> {
     had_input: bool,
     tick: bool,
     reblend_tried: Option<bool>,
+    touch: web_math::present::WebFrameTouch,
+    frame_decision: web_math::present::WebFrameDecision,
+    pose_plan: Option<crate::present::PosePlan>,
+    encoded_present_frame_id: Option<crate::present::FrameId>,
+    pose_only_drawn: bool,
     drawn: bool,
     handover_completed: bool,
     retry_handover: bool,
@@ -245,18 +121,25 @@ impl FrameHost for WebFrameHost<'_> {
     type Prepared = PreparedWeb;
 
     fn gate(&mut self) -> Gate {
+        let kind = self.r.draw.kind();
+        if matches!(web_math::web_frame_gate(self.r.suspended, kind, false), Gate::Skip) {
+            return Gate::Skip;
+        }
+        let touch = self.r.frame_touch.take();
+        self.touch = touch;
+        self.frame_decision = self.r.evaluate_pose_gate(touch);
+        let pose_only = self.frame_decision == web_math::present::WebFrameDecision::PoseOnly;
         let quiet_candidate = match &self.r.draw {
-            Draw::Gpu(side) => {
-                self.r.last_presented.is_some()
-                    && !side.renderer.checking_gpu()
-                    && !self.r.app.compositor_draws_own()
-                    && !self.r.app.rt().has_pending_frame_captures()
-                    && !self.r.app.rt().has_pending_after_presented() && !self.r.in_canvas.manager.needs_composite_redraw()
-                    && side.renderer.srgb_blend() == self.r.app.rt().srgb_blend()
+            Draw::Gpu(side) if !pose_only && touch != web_math::present::WebFrameTouch::WheelOnly => {
+                let rt = self.r.app.rt();
+                self.r.last_presented.is_some() && !side.renderer.checking_gpu() && !self.r.app.compositor_draws_own()
+                    && !rt.has_busy_retained_layers() && !rt.has_pending_frame_captures()
+                    && !rt.has_pending_after_presented() && !self.r.in_canvas.manager.needs_composite_redraw()
+                    && side.renderer.srgb_blend() == rt.srgb_blend()
             }
             _ => false,
         };
-        web_math::web_frame_gate(self.r.suspended, self.r.draw.kind(), quiet_candidate)
+        web_math::web_frame_gate(self.r.suspended, kind, quiet_candidate)
     }
 
     fn needs_reblend(&self) -> bool {
@@ -278,14 +161,11 @@ impl FrameHost for WebFrameHost<'_> {
 
     fn is_unchanged(&mut self, info: &StepInfo) -> bool {
         let Draw::Gpu(side) = &self.r.draw else { return false };
-        !self.tick
-            && !side.renderer.checking_gpu()
-            && !self.r.app.compositor_draws_own()
+        !self.tick && self.frame_decision != web_math::present::WebFrameDecision::PoseOnly
+            && !side.renderer.checking_gpu() && !self.r.app.compositor_draws_own()
             && !self.r.app.compositor_animating() && !self.r.in_canvas.manager.needs_composite_redraw()
-            && side.renderer.srgb_blend() == self.r.app.rt().srgb_blend()
-            && self.r.last_presented.as_ref().is_some_and(|p| {
-                p.unchanged_core(self.r.app.rt(), &side.config, info.animating, None)
-            })
+            && !self.r.app.rt().has_busy_retained_layers() && side.renderer.srgb_blend() == self.r.app.rt().srgb_blend()
+            && self.r.last_presented.as_ref().is_some_and(|p| p.unchanged_core(self.r.app.rt(), &side.config, info.animating, None))
     }
 
     fn on_unchanged(&mut self, info: &StepInfo) {
@@ -326,10 +206,21 @@ impl FrameHost for WebFrameHost<'_> {
         };
         self.commits = commits;
         self.had_input = had_input;
-        let tick = !std::mem::take(&mut self.r.full_redraw)
+        let pose_stepped = if self.frame_decision == web_math::present::WebFrameDecision::PoseOnly {
+            match self.r.try_step_retained_pose_only() {
+                Ok(plan) => Some(plan),
+                Err(_) => { self.frame_decision = web_math::present::WebFrameDecision::Full; None }
+            }
+        } else { None };
+        if let Some(plan) = pose_stepped {
+            self.r.clock.hold(now); self.tick = false; self.pose_plan = Some(plan);
+            self.encoded_present_frame_id = Some(plan.encoded_frame_id);
+            let animating = self.r.app.rt().retained_present_animating();
+            return StepInfo { runtime_animating: animating, animating, dt: 0.0, update_ms: 0.0, presents_at: None };
+        }
+        let tick = self.touch.is_untouched() && !self.r.app.rt().has_busy_retained_layers()
             && matches!(&self.r.draw, Draw::Gpu(side) if !side.renderer.checking_gpu())
-            && !self.r.app.compositor_animating()
-            && !self.r.app.compositor_draws_own()
+            && !self.r.app.compositor_animating() && !self.r.app.compositor_draws_own()
             && self.r.app.rt_mut().paint_cycle_tick();
         self.tick = tick;
         let (_, quit) = self.r.drain_in_canvas();
@@ -358,12 +249,19 @@ impl FrameHost for WebFrameHost<'_> {
     }
 
     fn prepare_reacquire(&mut self, reason: ReacquireReason, _info: &mut StepInfo) -> bool {
-        match reason {
-            ReacquireReason::Reblend => self.reblend(),
+        if let Some(fid) = self.encoded_present_frame_id.take() {
+            let was_pose = self.pose_plan.take().is_some();
+            self.r.retire_failed_retained_frame(fid, was_pose, crate::present::PoseRejectReason::CompositorOrEffectPass);
+            if was_pose { self.r.app.rt_mut().reconcile_retired_pose_frame(); }
         }
+        match reason { ReacquireReason::Reblend => self.reblend() }
     }
 
     fn on_missed(&mut self, missed: Missed, stepped: bool) {
+        if let Some(fid) = self.encoded_present_frame_id.take() {
+            let was_pose = self.pose_plan.take().is_some();
+            self.r.retire_failed_retained_frame(fid, was_pose, crate::present::PoseRejectReason::SubmitFailed);
+        }
         self.r.frame_reports.clear_input();
         self.r.last_presented = None;
         match web_math::web_miss_action(missed) {
@@ -404,7 +302,7 @@ impl FrameHost for WebFrameHost<'_> {
                 None => {}
             }
         }
-        if !self.tick { self.r.sync_input(false); }
+        if !self.tick && self.pose_plan.is_none() { self.r.sync_input(false); }
         let rt = self.r.app.rt();
         if !self.r.in_canvas.manager.has_active_pointer() { self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some()); }
         #[cfg(not(feature = "web-video"))]
@@ -416,7 +314,31 @@ impl FrameHost for WebFrameHost<'_> {
     fn prepare_render(&mut self, drawable: WebDrawable, _info: &mut StepInfo) -> RenderPrep<PreparedWeb> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         if self.fatal_error.is_some() {
+            if let Some(fid) = self.encoded_present_frame_id.take() {
+                let was_pose = self.pose_plan.take().is_some();
+                self.r.retire_failed_retained_frame(fid, was_pose, crate::present::PoseRejectReason::SubmitFailed);
+            }
             return RenderPrep::Abort;
+        }
+        if let Draw::Gpu(side) = &self.r.draw {
+            let size = (side.config.width, side.config.height);
+            let (fid, pose_only) = self.r.prepare_retained_pose_for_render(self.pose_plan.take(), size);
+            self.encoded_present_frame_id = fid;
+            let (Draw::Gpu(side), WebDrawable::Gpu(frame)) = (&mut self.r.draw, drawable) else {
+                return RenderPrep::Abort;
+            };
+            if pose_only {
+                return RenderPrep::Ready(PreparedWeb::Gpu(gpu::prepare_gpu_pose_frame(side, frame, fid)));
+            }
+            let (dirty, comp_own) = (self.r.in_canvas.manager.needs_composite_redraw(), self.r.app.compositor_draws_own());
+            if dirty { side.damage.reset(); }
+            let prepared = gpu::prepare_gpu_frame(side, self.r.app.rt_mut(), frame, false, self.tick && !dirty, comp_own, fid,
+                |s, rt, sz, img, lp| Running::maybe_stage_arm_retained_pose_on(s, rt, comp_own, sz, img, lp));
+            return RenderPrep::Ready(PreparedWeb::Gpu(prepared));
+        }
+        if matches!(self.r.draw, Draw::HandingOver { .. }) {
+            self.r.sync_retained_present_before_render();
+            if let Some(side) = self.r.draw.gpu_mut() { side.renderer.clear_staged_pose(); }
         }
         match (&mut self.r.draw, drawable) {
             (Draw::Cpu { .. }, WebDrawable::Cpu) => RenderPrep::Ready(PreparedWeb::Cpu),
@@ -450,7 +372,7 @@ impl FrameHost for WebFrameHost<'_> {
                     match gpu::acquire_texture(side) {
                         Ok(frame) => {
                             let readback = !flipping && gpu::drift_wanted();
-                            Some(gpu::prepare_gpu_frame(side, rt, frame, readback, false, compositor_draws_own))
+                            Some(gpu::prepare_gpu_frame(side, rt, frame, readback, false, compositor_draws_own, None, |_, _, _, _, _| false))
                         }
                         Err(missed) => {
                             web_sys::console::warn_1(
@@ -466,12 +388,6 @@ impl FrameHost for WebFrameHost<'_> {
                     None
                 };
                 RenderPrep::Ready(PreparedWeb::HandingOver { gpu, flipping })
-            }
-            (Draw::Gpu(side), WebDrawable::Gpu(frame)) => {
-                let (dirty, compositor_draws_own) = (self.r.in_canvas.manager.needs_composite_redraw(), self.r.app.compositor_draws_own());
-                if dirty { side.damage.reset(); }
-                let prepared = gpu::prepare_gpu_frame(side, self.r.app.rt_mut(), frame, false, self.tick && !dirty, compositor_draws_own);
-                RenderPrep::Ready(PreparedWeb::Gpu(prepared))
             }
             _ => RenderPrep::Abort,
         }
@@ -558,18 +474,16 @@ impl FrameHost for WebFrameHost<'_> {
         let mut complete_handover = false;
         match (&mut self.r.draw, prepared) {
             (Draw::Cpu { cpu, .. }, PreparedWeb::Cpu) => {
-                if cpu.capture_pending_subtrees(self.r.app.rt_mut()) {
-                    self.r.full_redraw = true;
-                }
+                if cpu.capture_pending_subtrees(self.r.app.rt_mut()) { self.r.frame_touch.mark_full(); }
             }
             (Draw::HandingOver(h), PreparedWeb::HandingOver { gpu, flipping }) => {
                 let HandingOver { cpu, side, seq, state, barrier } = &mut **h;
                 if let Some(prepared_gpu) = gpu {
                     let window = self.window;
                     let mut copy = if flipping {
-                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify())
+                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify()).copy
                     } else {
-                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || {})
+                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || {}).copy
                     };
                     let checking_gpu = side.renderer.checking_gpu();
                     let effects = state.step(seq, HandoverEvent::GpuSubmitted {
@@ -600,19 +514,32 @@ impl FrameHost for WebFrameHost<'_> {
             }
             (Draw::Gpu(side), PreparedWeb::Gpu(prepared_gpu)) => {
                 let window = self.window;
-                let _ = gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
-                self.drawn = true;
-                let rt = self.r.app.rt_mut();
-                if rt.resolve_subtree_captures(side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost())) {
-                    self.r.full_redraw = true;
-                }
-                if rt.has_pending_subtree_captures() {
-                    let proxy = self.proxy.clone();
-                    let resolved_now = rt.submit_gpu_subtree_captures(
-                        &mut side.subtree_readbacks, &side.gpu, &mut side.renderer, move || { proxy.send_event(Wake::App).ok(); },
-                    );
-                    if resolved_now || (web_math::needs_device_poll(side.backend) && !side.subtree_readbacks.is_empty()) {
-                        self.r.full_redraw = true;
+                let submitted = gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
+                if submitted.present_ok {
+                    self.drawn = true;
+                    self.pose_only_drawn = submitted.pose_only;
+                    let rt = self.r.app.rt_mut();
+                    if rt.resolve_subtree_captures(side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost())) {
+                        self.r.frame_touch.mark_full();
+                    }
+                    if rt.has_pending_subtree_captures() {
+                        let proxy = self.proxy.clone();
+                        let resolved_now = rt.submit_gpu_subtree_captures(
+                            &mut side.subtree_readbacks, &side.gpu, &mut side.renderer, move || { proxy.send_event(Wake::App).ok(); },
+                        );
+                        if resolved_now || (web_math::needs_device_poll(side.backend) && !side.subtree_readbacks.is_empty()) {
+                            self.r.frame_touch.mark_full();
+                        }
+                    }
+                    if submitted.pose_only && let Some(fid) = submitted.encoded_present_frame_id {
+                        self.r.note_retained_pose_submit_succeeded(fid);
+                    }
+                    self.encoded_present_frame_id = submitted.encoded_present_frame_id;
+                } else {
+                    self.drawn = false;
+                    self.encoded_present_frame_id = None;
+                    if let Some(fid) = submitted.encoded_present_frame_id {
+                        self.r.retire_failed_retained_frame(fid, submitted.pose_only, crate::present::PoseRejectReason::SurfaceOrDeviceLost);
                     }
                 }
             }
@@ -645,14 +572,18 @@ impl FrameHost for WebFrameHost<'_> {
         // post-report work (`sync_band`, `sync_web_images`, `inspect_frame`, `on_ready`).
         let saved = self.frame_scope.saved_attempt();
         self.frame_scope.end();
-        if self.drawn {
+        let frame_seq = if self.drawn {
             let at = self.r.frame_reports.stamp().map(|_| submitted);
-            let cache = if self.tick { crate::FrameCacheCounts::default() } else { self.r.app.rt().cache_counts() };
+            let cache = if self.tick || self.pose_only_drawn { crate::FrameCacheCounts::default() } else { self.r.app.rt().cache_counts() };
             self.r.frame_reports.set_cache_counts(cache);
-            self.r.frame_reports.drawn(at, None, now, info.update_ms);
+            self.r.frame_reports.drawn(at, None, now, info.update_ms)
         } else {
             self.r.frame_reports.clear_input();
             self.r.frame_reports.end_attempt(saved);
+            None
+        };
+        if self.drawn {
+            self.r.note_retained_frame_presented(self.encoded_present_frame_id.take(), frame_seq);
         }
         // In the same commit as the frame: the canvas moves to where this frame drew it.
         self.r.sync_band(self.window);
@@ -693,13 +624,10 @@ impl FrameHost for WebFrameHost<'_> {
         if let Draw::Gpu(side) = &self.r.draw {
             let rt = self.r.app.rt();
             let moving = info.animating || comp_animating || checking;
-            if web_math::should_record_presented(self.drawn, moving, rt.stale(), rt.host.window_frame.is_some()) {
-                crate::window::Presented::record_core(
-                    &mut self.r.last_presented,
-                    rt,
-                    &side.config,
-                    self.r.app.compositor_draws_own(),
-                );
+            if web_math::present::should_record_presented_with_pose(
+                self.drawn, moving, rt.stale(), rt.host.window_frame.is_some(), self.pose_only_drawn, rt.has_busy_retained_layers(),
+            ) {
+                crate::window::Presented::record_core(&mut self.r.last_presented, rt, &side.config, self.r.app.compositor_draws_own());
             } else {
                 self.r.last_presented = None;
             }
@@ -720,7 +648,7 @@ impl FrameHost for WebFrameHost<'_> {
             let rt = self.r.app.rt_mut();
             for id in rt.take_after_presented() { rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None)); }
         }
-        if wants_frame || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented() || self.r.app.rt().has_pending_input() || self.retry_handover || self.handover_completed || self.r.full_redraw {
+        if wants_frame || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented() || self.r.app.rt().has_pending_input() || self.retry_handover || self.handover_completed || !self.r.frame_touch.is_untouched() {
             self.window.request_redraw();
         }
         self.try_gpu_came = (self.r.presented || self.r.cpu_blocked_on_gpu) && !handing;

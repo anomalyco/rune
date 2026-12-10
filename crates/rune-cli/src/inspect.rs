@@ -306,6 +306,8 @@ pub(crate) fn build_rpc_call_with_reader<R: Read>(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn format_rpc_error(method: &str, err: &Value) -> CliError {
     let code = &err["code"];
     let message = err["message"].as_str().unwrap_or("unknown error");

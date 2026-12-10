@@ -272,6 +272,10 @@ pub(super) struct ColdMeta {
     pub(super) custom_role: Option<&'static str>,
     pub(super) trace_namespace: Option<(&'static str, &'static str)>,
     pub(super) memo: Option<(Rc<str>, u64)>,
+    pub(super) window_drag: crate::el::WindowDrag,
+    pub(super) ime_purpose: crate::ImePurpose,
+    pub(super) motion_overflow: Option<Spring>,
+    pub(super) hover_within_overflow: Option<Box<(Anim, Anim)>>,
     pub(super) mirror: bool,
     pub(super) mirror_shadows: bool,
     pub(super) pixel_aspect: Option<f32>,
@@ -348,6 +352,7 @@ fn flatten_children_with_retained_siblings(
     let (child_inherited, child_hover_within) = memo_reuse::inherited_for(
         Some(env.me),
         t.nodes,
+        t.memo_ctx.tables,
         env.motion,
         env.in_row,
         t.scale,
@@ -390,7 +395,7 @@ fn flatten_children_with_retained_siblings(
                     env.me,
                     t.path_buf,
                     child_inherited,
-                    &child_hover_within,
+                    child_hover_within,
                     t.taffy,
                     t.nodes,
                     t.memo_ctx,
@@ -418,7 +423,7 @@ fn flatten_children_with_retained_siblings(
                         start: node_start,
                         len: t.nodes.len() - node_start,
                         inherited: child_inherited,
-                        hover_within: child_hover_within.clone(),
+                        hover_within: child_hover_within,
                     });
                 }
             }

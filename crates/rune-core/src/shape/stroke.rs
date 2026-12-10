@@ -9,15 +9,21 @@
 
 mod dash;
 mod joins;
+mod ribbon;
+mod simple;
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, SQRT_2};
 
-use dash::{DashPiece, DashSubpaths, dash_polyline, normalize_dash_array};
-use joins::{expand_dot, offset_pt, push_ccw_arc, push_inner_join, push_outer_join, triangulate_clustered};
+use dash::{DashOutcome, dash_polyline_into, normalize_dash_array};
+use joins::{
+    cluster_aabbs_into, collapse_collinear_vertices, expand_dot, extract_snapped_boundary_loops,
+    f32_ulp_at, offset_pt, push_ccw_arc, push_inner_join, push_outer_join,
+};
+use ribbon::{try_expand_direct_ribbon, with_stroke_scratch};
 
 use crate::color::Color;
 
-use super::{LineCap, Op, Path, Shape};
+use super::{FillRule, LineCap, Op, Path, Shape, triangulate_compound};
 
 /// Default SVG 2 / Canvas 2D miter ratio limit (`miter_length / stroke_width`).
 pub const DEFAULT_MITER_LIMIT: f32 = 4.0;
@@ -43,7 +49,6 @@ const DASH_EPS: f64 = 1e-12;
 
 /// Triangle buffer returned by [`expand_stroke`]: vertices and `(indices, aa_edge_mask)` pairs.
 type ExpandedTriangles = (Vec<[f32; 2]>, Vec<([usize; 3], u32)>);
-type PieceContours = (Vec<Vec<[f32; 2]>>, [f64; 4]);
 
 /// How consecutive segments of a stroked polyline meet at a corner, following SVG 2 / Canvas 2D
 /// `stroke-linejoin` conventions.
@@ -255,14 +260,60 @@ impl Shape {
 /// the polyline bounding span exceeds [`MAX_STROKE_SPAN`], or the dash pattern leaves zero ink.
 #[doc(hidden)]
 pub fn expand_stroke(points: &[[f32; 2]], closed: bool, width: f32, style: &StrokeStyle) -> ExpandedTriangles {
+    let mut verts = Vec::new();
+    let mut tris = Vec::new();
+    expand_stroke_into(points, closed, width, style, &mut verts, &mut tris);
+    (verts, tris)
+}
+
+/// Expands a polyline stroke directly into caller-owned vertex and triangle buffers, reusing
+/// bounded thread-local scratch buffers and emitting non-overlapping ribbon triangles in
+/// `O(N)`-expected time whenever the stroke is locally clean and non-self-crossing.
+#[doc(hidden)]
+pub fn expand_stroke_into(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) {
+    let _ = expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
+}
+
+#[cfg(test)]
+pub(crate) fn expand_stroke_with_mode(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+) -> (Vec<[f32; 2]>, Vec<([usize; 3], u32)>, bool) {
+    let mut verts = Vec::new();
+    let mut tris = Vec::new();
+    let used_direct = expand_stroke_into_impl(points, closed, width, style, &mut verts, &mut tris);
+    (verts, tris, used_direct)
+}
+
+/// Core stroke expansion implementation. Returns `true` iff at least one stroke piece ran and
+/// every emitted piece took the direct ribbon fast path without falling back to planar arrangement.
+fn expand_stroke_into_impl(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) -> bool {
+    out_verts.clear();
+    out_tris.clear();
     if points.len() < 2 || !width.is_finite() || width <= 0.0 || width > MAX_STROKE_WIDTH {
-        return (Vec::new(), Vec::new());
+        return false;
     }
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
     for &[x, y] in points {
         if !x.is_finite() || !y.is_finite() || x.abs() > MAX_STROKE_COORD || y.abs() > MAX_STROKE_COORD {
-            return (Vec::new(), Vec::new());
+            return false;
         }
         let (fx, fy) = (f64::from(x), f64::from(y));
         min_x = min_x.min(fx);
@@ -272,108 +323,331 @@ pub fn expand_stroke(points: &[[f32; 2]], closed: bool, width: f32, style: &Stro
     }
     let span = (max_x - min_x).max(max_y - min_y);
     if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
-        return (Vec::new(), Vec::new());
+        return false;
     }
     // Re-center in `f64` around the bounding-box midpoint so downstream `f32` triangulation keeps
     // full mantissa precision even when strokes sit far from the origin.
     let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
-    let local: Vec<[f64; 2]> = points.iter().map(|&[x, y]| [f64::from(x) - anchor[0], f64::from(y) - anchor[1]]).collect();
-
     let hw = f64::from(width) * 0.5;
     let miter_limit = f64::from(style.miter_limit.clamp(1.0, MAX_MITER_LIMIT));
-    let dashed = if style.dash_array.is_empty() {
-        DashSubpaths::Solid
-    } else {
-        dash_polyline(&local, closed, &style.dash_array, style.dash_offset, style.cap)
+    let pad_scale = match style.join {
+        LineJoin::Miter => miter_limit.max(SQRT_2),
+        LineJoin::Round | LineJoin::Bevel => {
+            if style.cap == LineCap::Square { SQRT_2 } else { 1.0 }
+        }
     };
-    let pieces = match dashed {
-        DashSubpaths::Solid => vec![DashPiece { points: local, closed, dot_dir: [1.0, 0.0] }],
-        DashSubpaths::Empty => return (Vec::new(), Vec::new()),
-        DashSubpaths::Pieces(list) => list,
-    };
+    let max_abs_world =
+        min_x.abs().max(max_x.abs()).max(min_y.abs()).max(max_y.abs()) + hw * pad_scale;
+    let coord_ulp = f32_ulp_at(max_abs_world);
 
-    let mut piece_contours: Vec<PieceContours> = Vec::with_capacity(pieces.len());
-    for piece in &pieces {
-        let raw = expand_piece_contours(piece, hw, style.cap, style.join, miter_limit);
-        if raw.is_empty() {
+    with_stroke_scratch(|scratch| {
+        scratch.local.clear();
+        scratch.local.reserve(points.len());
+        for &[x, y] in points {
+            scratch.local.push([f64::from(x) - anchor[0], f64::from(y) - anchor[1]]);
+        }
+
+        let dashed = if style.dash_array.is_empty() {
+            DashOutcome::Solid
+        } else {
+            dash_polyline_into(
+                &scratch.local, closed, &style.dash_array, style.dash_offset, style.cap, &mut scratch.dash,
+            )
+        };
+
+        match dashed {
+            DashOutcome::Empty => false,
+            DashOutcome::Solid => {
+                if try_expand_direct_ribbon(
+                    &scratch.local, closed, anchor, hw, style.cap, style.join, miter_limit, &mut scratch.ribbon,
+                ) {
+                    append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
+                    return true;
+                }
+                let raw = expand_piece_contours(
+                    &scratch.local, closed, [1.0, 0.0], hw, style.cap, style.join, miter_limit,
+                );
+                if !raw.is_empty() {
+                    let _ = triangulate_snapped_contours(&raw, anchor, out_verts, out_tris);
+                }
+                false
+            }
+            DashOutcome::Pieces => {
+                if scratch.dash.pieces.len() == 1 {
+                    let p = scratch.dash.pieces[0];
+                    let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
+                    if try_expand_direct_ribbon(
+                        pts, p.closed, anchor, hw, style.cap, style.join, miter_limit, &mut scratch.ribbon,
+                    ) {
+                        append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
+                        return true;
+                    }
+                    let raw = expand_piece_contours(
+                        pts, p.closed, p.dot_dir, hw, style.cap, style.join, miter_limit,
+                    );
+                    if !raw.is_empty() {
+                        let _ = triangulate_snapped_contours(&raw, anchor, out_verts, out_tris);
+                    }
+                    return false;
+                }
+
+                // Conservative bound for every piece's expanded silhouette so disjoint dashes stay
+                // on the O(N)-expected direct ribbon path while touching or post-snap-overlapping
+                // dashes cluster together.
+                let pad = hw * pad_scale + 1e-3;
+                scratch.dash.boxes.clear();
+                scratch.dash.boxes.reserve(scratch.dash.pieces.len());
+                for p in &scratch.dash.pieces {
+                    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                    for &[px, py] in &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize] {
+                        b[0] = b[0].min(px - pad);
+                        b[1] = b[1].min(py - pad);
+                        b[2] = b[2].max(px + pad);
+                        b[3] = b[3].max(py + pad);
+                    }
+                    scratch.dash.boxes.push(b);
+                }
+                cluster_aabbs_into(&mut scratch.dash, 2.0 * coord_ulp);
+                let mut all_direct = !scratch.dash.group_ranges.is_empty();
+                for gi in 0..scratch.dash.group_ranges.len() {
+                    let (g_start, g_len) = scratch.dash.group_ranges[gi];
+                    if g_len == 1 {
+                        let idx = scratch.dash.group_members[g_start as usize];
+                        let p = scratch.dash.pieces[idx];
+                        let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
+                        if try_expand_direct_ribbon(
+                            pts, p.closed, anchor, hw, style.cap, style.join, miter_limit, &mut scratch.ribbon,
+                        ) {
+                            append_direct_world_mesh(
+                                &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
+                            );
+                            continue;
+                        }
+                    }
+                    all_direct = false;
+                    let mut raw = Vec::new();
+                    for m_off in g_start as usize..(g_start + g_len) as usize {
+                        let idx = scratch.dash.group_members[m_off];
+                        let p = scratch.dash.pieces[idx];
+                        let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
+                        raw.extend(expand_piece_contours(
+                            pts, p.closed, p.dot_dir, hw, style.cap, style.join, miter_limit,
+                        ));
+                    }
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
+                        return false;
+                    }
+                }
+                all_direct
+            }
+        }
+    })
+}
+
+/// Appends already-verified world-space ribbon vertices and triangles into output buffers.
+fn append_direct_world_mesh(
+    world_verts: &[[f32; 2]],
+    tris: &[([usize; 3], u32)],
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) {
+    if tris.is_empty() {
+        return;
+    }
+    let base = out_verts.len();
+    out_verts.extend_from_slice(world_verts);
+    out_tris.reserve(tris.len());
+    if base == 0 {
+        out_tris.extend_from_slice(tris);
+    } else {
+        out_tris.extend(tris.iter().map(|&([a, b, c], aa)| ([a + base, b + base, c + base], aa)));
+    }
+}
+
+#[inline]
+fn tri_area2_f64(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
+    (f64::from(b[0]) - f64::from(a[0])) * (f64::from(c[1]) - f64::from(a[1]))
+        - (f64::from(b[1]) - f64::from(a[1])) * (f64::from(c[0]) - f64::from(a[0]))
+}
+
+/// Snaps anchor-relative `f64` fallback contours directly to exact world `f32` coordinates
+/// recentered around a lossless integer `snap_anchor`, deduplicates consecutive identical snapped
+/// vertices, and triangulates under `FillRule::NonZero`.
+///
+/// Snapping before `triangulate_compound` ensures dashes or edges that touch or overlap after
+/// final `f32` rounding at any coordinate scale are already overlapping in the arrangement input
+/// and resolve cleanly in one pass. If any Steiner intersection vertex shifts when converted back
+/// to world `f32` or any triangle flips/collapses, runs up to two snapped-boundary re-triangulation
+/// passes and filters to strictly positive-area triangles.
+///
+/// Returns `false` (clearing both output buffers) if any coordinate overflows to non-finite.
+fn triangulate_snapped_contours(
+    raw_contours: &[Vec<[f64; 2]>],
+    anchor: [f64; 2],
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) -> bool {
+    if raw_contours.is_empty() {
+        return true;
+    }
+
+    let mut world_loops: Vec<Vec<[f32; 2]>> = Vec::with_capacity(raw_contours.len());
+    let (rx, ry) = (anchor[0].round(), anchor[1].round());
+    let (mut can_snap_x, mut can_snap_y) = (rx.is_finite() && rx != 0.0, ry.is_finite() && ry != 0.0);
+
+    for loop_pts in raw_contours {
+        if loop_pts.len() < 3 {
             continue;
         }
-        let mut bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        let mut converted = Vec::with_capacity(raw.len());
-        let mut ok = true;
-        for loop_pts in raw {
-            if loop_pts.len() < 3 {
+        let mut world_loop = Vec::with_capacity(loop_pts.len());
+        for &[lx, ly] in loop_pts {
+            if !lx.is_finite() || !ly.is_finite() {
+                out_verts.clear();
+                out_tris.clear();
+                return false;
+            }
+            let (wx, wy) = ((lx + anchor[0]) as f32, (ly + anchor[1]) as f32);
+            if !wx.is_finite() || !wy.is_finite() {
+                out_verts.clear();
+                out_tris.clear();
+                return false;
+            }
+            if world_loop.last() == Some(&[wx, wy]) {
                 continue;
             }
-            let mut out_loop = Vec::with_capacity(loop_pts.len());
-            for [lx, ly] in loop_pts {
-                let (fx, fy) = (lx as f32, ly as f32);
-                if !lx.is_finite() || !ly.is_finite() || !fx.is_finite() || !fy.is_finite() {
-                    ok = false;
-                    break;
+            if can_snap_x {
+                let vx = (f64::from(wx) - rx) as f32;
+                if !vx.is_finite()
+                    || (f64::from(wx) - rx).abs() > f64::from(wx).abs()
+                    || f64::from(vx) + rx != f64::from(wx)
+                {
+                    can_snap_x = false;
                 }
-                bbox[0] = bbox[0].min(lx);
-                bbox[1] = bbox[1].min(ly);
-                bbox[2] = bbox[2].max(lx);
-                bbox[3] = bbox[3].max(ly);
-                out_loop.push([fx, fy]);
             }
-            if !ok {
-                break;
+            if can_snap_y {
+                let vy = (f64::from(wy) - ry) as f32;
+                if !vy.is_finite()
+                    || (f64::from(wy) - ry).abs() > f64::from(wy).abs()
+                    || f64::from(vy) + ry != f64::from(wy)
+                {
+                    can_snap_y = false;
+                }
             }
-            if out_loop.len() >= 3 {
-                converted.push(out_loop);
-            }
+            world_loop.push([wx, wy]);
         }
-        if ok && !converted.is_empty() && bbox.iter().all(|v| v.is_finite()) {
-            piece_contours.push((converted, bbox));
+        while world_loop.len() > 1 && world_loop.first() == world_loop.last() {
+            world_loop.pop();
+        }
+        if world_loop.len() >= 3 {
+            world_loops.push(world_loop);
         }
     }
 
-    if piece_contours.is_empty() {
-        return (Vec::new(), Vec::new());
+    if world_loops.is_empty() {
+        return true;
     }
 
-    let (local_verts, tris) = triangulate_clustered(piece_contours);
-    let mut world_verts = Vec::with_capacity(local_verts.len());
-    for [vx, vy] in local_verts {
-        let (wx, wy) = ((f64::from(vx) + anchor[0]) as f32, (f64::from(vy) + anchor[1]) as f32);
-        if !wx.is_finite() || !wy.is_finite() {
-            return (Vec::new(), Vec::new());
+    let snap_anchor = [if can_snap_x { rx } else { 0.0 }, if can_snap_y { ry } else { 0.0 }];
+    let mut cur_loops: Vec<Vec<[f32; 2]>> = world_loops
+        .into_iter()
+        .map(|loop_pts| {
+            loop_pts
+                .into_iter()
+                .map(|[wx, wy]| [
+                    (f64::from(wx) - snap_anchor[0]) as f32,
+                    (f64::from(wy) - snap_anchor[1]) as f32,
+                ])
+                .collect()
+        })
+        .collect();
+
+    let base = out_verts.len();
+    for pass in 0..3 {
+        if cur_loops.is_empty() {
+            return true;
         }
-        world_verts.push([wx, wy]);
+        let (re_verts, re_tris) = triangulate_compound(&cur_loops, FillRule::NonZero);
+        if re_tris.is_empty() {
+            return true;
+        }
+        out_verts.reserve(re_verts.len());
+        let mut any_shifted = false;
+        for &[vx, vy] in &re_verts {
+            let (wx, wy) = (
+                (f64::from(vx) + snap_anchor[0]) as f32,
+                (f64::from(vy) + snap_anchor[1]) as f32,
+            );
+            if !wx.is_finite() || !wy.is_finite() {
+                out_verts.clear();
+                out_tris.clear();
+                return false;
+            }
+            if (f64::from(wx) - snap_anchor[0]) as f32 != vx
+                || (f64::from(wy) - snap_anchor[1]) as f32 != vy
+            {
+                any_shifted = true;
+            }
+            out_verts.push([wx, wy]);
+        }
+        let re_world = &out_verts[base..];
+        let re_all_positive = re_tris.iter().all(|&([a, b, c], _)| {
+            let a2 = tri_area2_f64(re_world[a], re_world[b], re_world[c]);
+            a2.is_finite() && a2 > 0.0
+        });
+        if (!any_shifted && re_all_positive) || pass == 2 {
+            let tris_before = out_tris.len();
+            out_tris.reserve(re_tris.len());
+            for &([a, b, c], aa) in &re_tris {
+                let a2 = tri_area2_f64(re_world[a], re_world[b], re_world[c]);
+                if a2.is_finite() && a2 > 0.0 {
+                    out_tris.push(([a + base, b + base, c + base], aa));
+                }
+            }
+            if out_tris.len() == tris_before {
+                out_verts.truncate(base);
+            }
+            return true;
+        }
+        cur_loops = extract_snapped_boundary_loops(re_world, &re_tris, snap_anchor);
+        out_verts.truncate(base);
     }
-    (world_verts, tris)
+    true
 }
 
 /// Expands one dash piece into positive-winding CCW/CW homological ribbon contours.
 fn expand_piece_contours(
-    piece: &DashPiece,
+    points: &[[f64; 2]],
+    closed: bool,
+    dot_dir: [f64; 2],
     hw: f64,
     cap: LineCap,
     join: LineJoin,
     miter_limit: f64,
 ) -> Vec<Vec<[f64; 2]>> {
-    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(piece.points.len());
-    for &p in &piece.points {
+    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(points.len());
+    for &p in points {
         if clean.last().is_none_or(|&prev| dist2_sq(prev, p) > GEOM_EPS * GEOM_EPS) {
             clean.push(p);
         }
     }
-    if piece.closed {
+    if closed {
         while clean.len() > 1 && dist2_sq(clean[0], clean[clean.len() - 1]) <= GEOM_EPS * GEOM_EPS {
             clean.pop();
         }
     }
+    collapse_collinear_vertices(&mut clean, closed);
     if clean.is_empty() {
         return Vec::new();
     }
     if clean.len() == 1 {
-        return expand_dot(clean[0], piece.dot_dir, hw, cap);
+        return expand_dot(clean[0], dot_dir, hw, cap);
     }
 
     let n_pts = clean.len();
-    let m = if piece.closed { n_pts } else { n_pts - 1 };
+    let m = if closed { n_pts } else { n_pts - 1 };
     let (mut starts, mut dirs, mut left_n, mut right_n, mut lens) = (
         Vec::with_capacity(m),
         Vec::with_capacity(m),
@@ -396,7 +670,7 @@ fn expand_piece_contours(
     }
     let m = dirs.len();
     if m == 0 {
-        return expand_dot(clean[0], piece.dot_dir, hw, cap);
+        return expand_dot(clean[0], dot_dir, hw, cap);
     }
 
     let push_right = |out: &mut Vec<[f64; 2]>, prev: usize, cur: usize, p: [f64; 2]| {
@@ -428,7 +702,7 @@ fn expand_piece_contours(
         }
     };
 
-    if piece.closed {
+    if closed {
         let (mut right, mut left) = (Vec::with_capacity(m * 2), Vec::with_capacity(m * 2));
         for (i, &start) in starts.iter().enumerate() {
             push_right(&mut right, (i + m - 1) % m, i, start);
@@ -478,3 +752,7 @@ fn dist2_sq(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[cfg(test)]
 #[path = "stroke_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stroke_fast_tests.rs"]
+mod fast_tests;

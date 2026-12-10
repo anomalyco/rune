@@ -51,7 +51,7 @@ fn fold_leading_top_header_rejects_clipped_intermediate_ancestors() {
     let mut plain = Runtime::new((true, ClipKind::None), view, (300.0, 600.0), Env::new(true, 1.0));
     plain.frame(0.0);
     let (j, end) = fold_span(&plain.tree.nodes, "turn");
-    assert!(fold_leading_top_header(&plain.tree.nodes, j, end).is_some(), "unclipped group qualifies");
+    assert!(fold_leading_top_header(&plain.tree.nodes, &plain.tree.tables, j, end).is_some(), "unclipped group qualifies");
 
     for kind in [ClipKind::Soft, ClipKind::Rounded, ClipKind::Corners] {
         let mut rt = Runtime::new((false, kind), view, (300.0, 600.0), Env::new(true, 1.0));
@@ -60,7 +60,7 @@ fn fold_leading_top_header_rejects_clipped_intermediate_ancestors() {
         rt.frame(1.0 / 120.0);
         let (j, end) = fold_span(&rt.tree.nodes, "turn");
         assert_eq!(
-            fold_leading_top_header(&rt.tree.nodes, j, end),
+            fold_leading_top_header(&rt.tree.nodes, &rt.tree.tables, j, end),
             None,
             "clipped intermediate ancestor must not qualify as fold header container"
         );
@@ -136,7 +136,7 @@ fn fold_leading_top_header_rejects_partial_height_intermediate_ancestor() {
     rt.update(|open, _| *open = true);
     rt.frame(1.0 / 120.0);
     let (j, end) = fold_span(&rt.tree.nodes, "turn");
-    assert_eq!(fold_leading_top_header(&rt.tree.nodes, j, end), None);
+    assert_eq!(fold_leading_top_header(&rt.tree.nodes, &rt.tree.tables, j, end), None);
     assert!(!rt.motion.fold_headers.contains_key(&rt.tree.nodes[j].id));
 
     // Full-height wrapper inside a bottom-padded fold (`turn.pb(16.0)`) reaches `target[3] - inset[3]` and qualifies.
@@ -144,7 +144,7 @@ fn fold_leading_top_header_rejects_partial_height_intermediate_ancestor() {
     full.frame(0.0);
     let (fj, fend) = fold_span(&full.tree.nodes, "turn");
     let hdr_idx = full.tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
-    assert_eq!(fold_leading_top_header(&full.tree.nodes, fj, fend), Some((hdr_idx, 0.0)));
+    assert_eq!(fold_leading_top_header(&full.tree.nodes, &full.tree.tables, fj, fend), Some((hdr_idx, 0.0)));
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn fold_leading_top_header_computes_sticky_top_showing_tail_inset_and_glides_cle
     let (j, end) = fold_span(&run.rt.tree.nodes, "turn");
     let hdr_idx = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
     assert_eq!(
-        fold_leading_top_header(&run.rt.tree.nodes, j, end),
+        fold_leading_top_header(&run.rt.tree.nodes, &run.rt.tree.tables, j, end),
         Some((hdr_idx, -28.0)),
         "sticky_top_showing(20.0) on a 48 pt header has effective top inset 20 - 48 = -28 pt"
     );

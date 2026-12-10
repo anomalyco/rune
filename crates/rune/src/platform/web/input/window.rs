@@ -12,13 +12,13 @@ use crate::platform::web_math;
 
 impl Running {
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
-        if let Some(redraw) = self.in_canvas_window_input(event, window) { return redraw; }
+        if let Some(redraw) = self.in_canvas_window_input(event, window) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down) = (false, false);
         match event {
             WindowEvent::ModifiersChanged(mods) => {
-                return self.app.sync_modifiers(&mut self.input.mods, mods.state());
+                return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
             }
             WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
                 let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, position.x, position.y);
@@ -26,7 +26,7 @@ impl Running {
                     let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
                     self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
                 }
-                return changed;
+                return self.frame_touch.mark_full_if(changed);
             }
             WindowEvent::CursorLeft { .. } if !self.app.rt().touching() => {
                 self.app.rt_mut().pointer_leave();
@@ -40,7 +40,7 @@ impl Running {
                 // Off the pointer map's plane, or with no pointer, only a release is handled.
                 let off_plane = self.app.has_pointer_map() && self.app.rt().pointer_left();
                 let Some((x, y)) = self.app.rt().pointer().filter(|_| !off_plane) else {
-                    return *state == ElementState::Released && self.app.release_off_plane(mapped_button);
+                    return self.frame_touch.mark_full_if(*state == ElementState::Released && self.app.release_off_plane(mapped_button));
                 };
                 let mods = crate::window::map_mods(self.input.mods);
                 let action = pointer_telemetry::mouse_button(
@@ -69,6 +69,7 @@ impl Running {
                         if self.app.web_focus_field() && self.sync_live_edit() {
                             self.app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(mods));
                             super::activate(&self.input.handle);
+                            self.frame_touch.mark_full();
                             return true;
                         }
                         self.app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(mods));
@@ -164,6 +165,7 @@ impl Running {
         } else if matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::Touch(_)) {
             self.sync_click_through_state();
         }
+        if matches!(event, WindowEvent::MouseWheel { .. }) { self.frame_touch.mark_wheel(); } else { self.frame_touch.mark_full(); }
         true
     }
 }

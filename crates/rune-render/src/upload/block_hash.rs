@@ -360,19 +360,18 @@ pub fn diff_with_shadow_from(
     buffer: &wgpu::Buffer, held: &mut Vec<Instance>, scratch: &mut Vec<Instance>, staging: &Staging,
     instances: &[Instance], occ_valid: bool, layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
 ) -> (DiffOutcome, u64) {
-    diff_with_shadow_from_occ(buffer, held, scratch, staging, instances, occ_valid, false, layer_scopes, skip_prefix)
+    diff_with_shadow_from_with(held, scratch, instances, occ_valid, layer_scopes, skip_prefix, |off, bytes| {
+        staging.write_buffer(buffer, off, bytes);
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn diff_with_shadow_from_occ(
-    buffer: &wgpu::Buffer, held: &mut Vec<Instance>, scratch: &mut Vec<Instance>, staging: &Staging,
-    instances: &[Instance], occ_valid: bool, occ_empty_valid: bool, layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
+pub(super) fn diff_with_shadow_from_occ_spans(
+    held: &mut Vec<Instance>, instances: &[Instance], occ_valid: bool, occ_empty_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
+    mut flush_span: impl FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, &mut |span, scan| {
-        image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, &mut |off, bytes| {
-            staging.write_buffer(buffer, off, bytes);
-        });
-    })
+    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, &mut flush_span)
 }
 
 /// Diffs `instances` against a live `Baseline::Shadow` with zero block hashing, writing exact

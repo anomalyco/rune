@@ -94,7 +94,7 @@ impl RuntimeCore {
             if let Some(d) = link_description(link.help.as_deref(), &name) {
                 o.insert("d".into(), json!(d));
             }
-            if self.node_disabled(i) || n.inert { o.insert("dis".into(), json!(true)); }
+            if self.node_disabled(i) || n.inert() { o.insert("dis".into(), json!(true)); }
             return Value::Object(o);
         }
         let role = self.a11y_role(i);
@@ -130,7 +130,7 @@ impl RuntimeCore {
             });
         }
         if let Some(level) = n.a11y.level { o.insert("l".into(), json!(level)); }
-        if n.a11y.disabled || n.inert { o.insert("dis".into(), json!(true)); }
+        if n.a11y.disabled || n.inert() { o.insert("dis".into(), json!(true)); }
         if n.a11y.more.as_deref().is_some_and(|m| m.busy) { o.insert("b".into(), json!(true)); }
         if !in_secure && let Some(rg) = finite_range(n) { o.insert("rg".into(), json!(rg)); }
         if let Some(value) = self.mirror_value(i) { o.insert("v".into(), json!(value)); }

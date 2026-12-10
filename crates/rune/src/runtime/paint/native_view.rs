@@ -42,7 +42,7 @@ impl RuntimeCore {
         };
         // A native subview composites above CAMetalLayer, so omit draws for unmounting/exiting
         // subtrees (including dismissed modals) and nodes covered by an active modal.
-        if self.tree.nodes[i].hidden || self.subtree_exiting(i) || !self.modal_member(i) {
+        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) || !self.modal_member(i) {
             return;
         }
         let n = &self.tree.nodes[i];
@@ -50,7 +50,7 @@ impl RuntimeCore {
         let view_id = nv.id();
         let weak = nv.downgrade();
         let continuous = n.vis_flags.continuous_corners();
-        let inert = n.inert;
+        let inert = n.inert();
         let paint_alpha = n.vis.paint_alpha;
         let opacity = (effective_opacity * self.tree.effective_layer_opacity(i) * paint_alpha)
             .clamp(0.0, 1.0);

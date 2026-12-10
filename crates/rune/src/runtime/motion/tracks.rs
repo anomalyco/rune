@@ -54,6 +54,10 @@ pub(crate) struct MotionState {
     /// separately so pausing animated images clears only image wakes without disturbing caret
     /// blinks, ambient loops, or animated icons.
     image_wake: Option<(f64, f64)>,
+    /// Earliest host deadline armed by scroll hover/nudge holds (`step_nudges`), tracked
+    /// separately so active `PoseOnly` wheel bursts slide the hold deadline forward without
+    /// disturbing caret blinks, ambient loops, or animated images.
+    scroll_hold_wake: Option<(f64, f64)>,
     /// `Tx::launch` flights, waiting for their commit or in the air.
     pub(super) launches: flights::Launches,
     /// Source-to-destination clip transitions for lifted `El::matched` flights.
@@ -114,6 +118,7 @@ impl MotionState {
             retreating_shadows: HashMap::default(),
             loop_wake: None,
             image_wake: None,
+            scroll_hold_wake: None,
             launches: Default::default(),
             flight_clips: Default::default(),
             grows: HashMap::default(),

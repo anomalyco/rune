@@ -50,7 +50,7 @@ impl RuntimeCore {
         if !self.tree.built || self.paint.seen().len() != self.tree.nodes.len() || self.paint.inh_scratch.len() != self.tree.nodes.len() {
             return;
         }
-        nothing.extend_from_slice(self.paint.seen());
+        self.paint.seen().extend_bools_into(nothing);
         mark_ancestors(&self.tree.nodes, nothing);
         for (seen, h) in nothing.iter_mut().zip(&self.paint.inh_scratch) { *seen = !*seen || h.opacity < 1.0 / 512.0; }
     }

@@ -152,7 +152,7 @@ impl RuntimeCore {
     /// The live modal that becomes active if `modal` closes, if any (for nested-modal repost checks).
     pub(super) fn outer_modal_path(&self, modal: usize) -> Option<String> {
         self.tree.nodes.iter().enumerate().rev()
-            .find(|&(j, n)| j != modal && !n.hidden && n.handlers.get().is_some_and(|h| h.modal.is_some()) && !self.subtree_exiting(j) && !self.subtree_unmounted(j))
+            .find(|&(j, n)| j != modal && !n.hidden() && n.handlers.get().is_some_and(|h| h.modal.is_some()) && !self.subtree_exiting(j) && !self.subtree_unmounted(j))
             .map(|(_, n)| n.path.to_string())
     }
 

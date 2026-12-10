@@ -89,7 +89,7 @@ fn bins_refill_and_painter_reuse_match_fresh_bins_across_shrinking_scenes() {
     let mut reused = Bins::default();
     let mut scratch = BinsScratch::default();
     let mut plans_into = Vec::new();
-    let mut scope_into = std::collections::HashMap::new();
+    let mut scope_into = rustc_hash::FxHashMap::default();
     let mut open_into = Vec::new();
     for (insts, size) in [(&rich[..], (128, 64)), (&small[..], SIZE), (&empty[..], (32, 16)), (&rich[..], (128, 64))] {
         let scene = Scene::new(insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]).srgb_blend(true);

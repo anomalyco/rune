@@ -265,7 +265,7 @@ impl RuntimeCore {
 
     #[inline]
     fn is_touch_viewport_hidden(&self, id: NodeId) -> bool {
-        self.tree.node_index.get(&id).is_some_and(|&i| self.tree.nodes[i].hidden)
+        self.tree.node_index.get(&id).is_some_and(|&i| self.tree.nodes[i].hidden())
     }
 
     /// Own the touched viewport's panned axis through momentum and its edge return. Other

@@ -71,6 +71,13 @@ pub(crate) struct DragTurnOutcome {
     pub animate_move: bool,
 }
 
+impl DragTurnOutcome {
+    /// A press or release turn: never starts a drag and never animates a lifted move.
+    fn settled(effects: Effects<SortableEffect>, commit: PointerCommit, visual_changed: bool) -> Self {
+        Self { effects, commit, started_drag: false, visual_changed, animate_move: false }
+    }
+}
+
 impl<S: 'static> DragHandlers<S> {
     #[inline]
     pub(crate) fn access<'a>(&self, s: &'a mut S) -> &'a mut SortableState {
@@ -79,11 +86,8 @@ impl<S: 'static> DragHandlers<S> {
 
     pub(crate) fn emit_move(&self, s: &mut S, mv: SortableMove, tx: &mut Tx) {
         if let Some(handler) = &self.on_move_multi {
-            handler(
-                s,
-                SortableMultiMove { item_ids: vec![mv.item_id], to_group: mv.to_group, to_index: mv.to_index },
-                tx,
-            );
+            let multi = SortableMultiMove { item_ids: vec![mv.item_id], to_group: mv.to_group, to_index: mv.to_index };
+            handler(s, multi, tx);
         } else if let Some(handler) = &self.on_move {
             handler(s, mv, tx);
         }
@@ -176,26 +180,14 @@ impl<S: 'static> DragHandlers<S> {
                 || prev_target.as_ref() != st.target()
                 || prev_drop_onto.as_deref() != st.drop_onto_target()
         };
-        DragTurnOutcome {
-            effects,
-            commit: PointerCommit::None,
-            started_drag,
-            visual_changed,
-            animate_move: is_lift && st.is_active(),
-        }
+        let animate_move = is_lift && st.is_active();
+        DragTurnOutcome { effects, commit: PointerCommit::None, started_drag, visual_changed, animate_move }
     }
 
     pub(crate) fn refresh_before_up(&self, s: &mut S, cancelled: bool, point: [f32; 2], src: &impl DragSource) {
-        let refreshed = {
-            let st = self.access(s);
-            if !cancelled && st.is_active() {
-                st.refresh_pointer_target(point, src);
-                true
-            } else {
-                false
-            }
-        };
-        if refreshed {
+        let st = self.access(s);
+        if !cancelled && st.is_active() {
+            st.refresh_pointer_target(point, src);
             self.apply_can_drop_onto(s, point[1], src);
         }
     }
@@ -306,14 +298,11 @@ pub(crate) fn decode_lifted_key(ev: &KeyEvent, key_repeat: bool) -> Option<Lifte
 }
 
 pub(crate) fn alt_arrow_step(ev: &KeyEvent) -> Option<KeyboardStep> {
-    if ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl {
-        match ev.key {
-            Key::Up => Some(KeyboardStep::Up),
-            Key::Down => Some(KeyboardStep::Down),
-            _ => None,
-        }
-    } else {
-        None
+    let alt_only = ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl;
+    match ev.key {
+        Key::Up if alt_only => Some(KeyboardStep::Up),
+        Key::Down if alt_only => Some(KeyboardStep::Down),
+        _ => None,
     }
 }
 
@@ -336,6 +325,19 @@ struct ItemRef {
     drag_ids: Option<Rc<[String]>>,
 }
 
+impl ItemRef {
+    /// Direct `Alt+Arrow` or AccessKit move of this item by one `step`.
+    fn direct_move(&self, step: KeyboardStep) -> SortableEvent {
+        SortableEvent::KeyboardDirectMove {
+            item_id: self.item_id.clone(),
+            item_label: self.item_label.clone(),
+            group: self.group_id.clone(),
+            index: self.index,
+            step,
+        }
+    }
+}
+
 fn attach_blur_cancel<S: 'static>(slot: El, ctx: &Rc<DragHandlers<S>>, item: &Rc<ItemRef>) -> El {
     let ctx = ctx.clone();
     let item = item.clone();
@@ -353,47 +355,24 @@ fn attach_blur_cancel<S: 'static>(slot: El, ctx: &Rc<DragHandlers<S>>, item: &Rc
 /// Attaches pointer-drag, lost-release guard, keyboard lift/move/drop, direct `Alt+Arrow`,
 /// blur-cancel, and AccessKit custom-action handlers to one item slot.
 pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_, S>) -> El {
-    let ItemBindCtx {
-        list_key,
-        group_id,
-        index,
-        item_id,
-        item_label,
-        drag_ids,
-        draggable,
-        held,
-        is_kbd_lifted,
-        keyboard_mode,
-        presentation,
-        access,
-        on_move,
-        on_move_multi,
-        on_drop_onto,
-        can_drop_onto,
-        on_drag_start,
-        labels,
-        measure,
-        scroll_key,
-        static_layout,
-    } = bind;
-
+    let ItemBindCtx { group_id, index, item_id, item_label, drag_ids, keyboard_mode, is_kbd_lifted, .. } = bind;
     let item = Rc::new(ItemRef { group_id, index, item_id, item_label, drag_ids });
     let ctx = Rc::new(DragHandlers {
-        list_key: list_key.to_owned(),
-        state: access.clone(),
-        on_move: on_move.clone(),
-        on_move_multi: on_move_multi.clone(),
-        on_drop_onto: on_drop_onto.clone(),
-        can_drop_onto: can_drop_onto.clone(),
-        on_drag_start: on_drag_start.clone(),
-        labels: labels.clone(),
-        measure: measure.clone(),
-        scroll_key: scroll_key.clone(),
-        presentation,
+        list_key: bind.list_key.to_owned(),
+        state: bind.access.clone(),
+        on_move: bind.on_move.clone(),
+        on_move_multi: bind.on_move_multi.clone(),
+        on_drop_onto: bind.on_drop_onto.clone(),
+        can_drop_onto: bind.can_drop_onto.clone(),
+        on_drag_start: bind.on_drag_start.clone(),
+        labels: bind.labels.clone(),
+        measure: bind.measure.clone(),
+        scroll_key: bind.scroll_key.clone(),
+        presentation: bind.presentation,
         keyboard_mode,
     });
 
-    if held {
+    if bind.held {
         let ctx = ctx.clone();
         slot = slot.on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| {
             let st = ctx.access(s);
@@ -407,7 +386,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         });
     }
 
-    if !draggable {
+    if !bind.draggable {
         if keyboard_mode != SortableKeyboardMode::Disabled {
             slot = slot.focusable(true);
             if is_kbd_lifted {
@@ -442,25 +421,13 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                             if let Some(ids) = &item.drag_ids {
                                 st.set_pressed_drag_ids(ids);
                             }
-                            DragTurnOutcome {
-                                effects: Effects::none(),
-                                commit: PointerCommit::None,
-                                started_drag: false,
-                                visual_changed: !was_held,
-                                animate_move: false,
-                            }
+                            DragTurnOutcome::settled(Effects::none(), PointerCommit::None, !was_held)
                         }
                         Phase::Move => ctx.step_drag_move(s, d.window_point(), tx, &src),
                         Phase::Up => {
                             ctx.refresh_before_up(s, d.cancelled(), d.window_point(), &src);
                             let (effects, commit) = ctx.access(s).commit_pointer_up(d.cancelled(), layout);
-                            DragTurnOutcome {
-                                effects,
-                                commit,
-                                started_drag: false,
-                                visual_changed: true,
-                                animate_move: false,
-                            }
+                            DragTurnOutcome::settled(effects, commit, true)
                         }
                     }
                 });
@@ -489,13 +456,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                         Some(LiftedKey::PageUp | LiftedKey::PageDown) | None => None,
                     }
                 } else if let Some(step) = alt_arrow_step(ev) {
-                    Some(SortableEvent::KeyboardDirectMove {
-                        item_id: item.item_id.clone(),
-                        item_label: item.item_label.clone(),
-                        group: item.group_id.clone(),
-                        index: item.index,
-                        step,
-                    })
+                    Some(item.direct_move(step))
                 } else if is_lift_trigger(ev, ctx.keyboard_mode, tx.key_repeat()) {
                     Some(SortableEvent::KeyboardLift {
                         item_id: item.item_id.clone(),
@@ -522,7 +483,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         (KeyboardStep::Up, "move-up", SortableLabel::MoveUp),
         (KeyboardStep::Down, "move-down", SortableLabel::MoveDown),
     ] {
-        if !can_step_from(static_layout, item.group_id.as_deref(), item.index, step) {
+        if !can_step_from(bind.static_layout, item.group_id.as_deref(), item.index, step) {
             continue;
         }
         let label = resolve_label(ctx.labels.as_ref(), label_kind);
@@ -530,17 +491,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         let item = item.clone();
         slot = slot.a11y_action(action, label, move |s: &mut S, tx: &mut Tx| {
             let effects = ctx.measure.with_snapshot(|layout| {
-                ctx.access(s).step_with_labels(
-                    SortableEvent::KeyboardDirectMove {
-                        item_id: item.item_id.clone(),
-                        item_label: item.item_label.clone(),
-                        group: item.group_id.clone(),
-                        index: item.index,
-                        step,
-                    },
-                    layout,
-                    ctx.labels.as_ref(),
-                )
+                ctx.access(s).step_with_labels(item.direct_move(step), layout, ctx.labels.as_ref())
             });
             ctx.apply_effects(s, effects, tx, false);
         });

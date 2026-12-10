@@ -61,6 +61,7 @@ impl AppDragPreviewState {
 /// Pre-laid-out, window-agnostic drag preview subtree ready to paint at any pointer position.
 pub(crate) struct PreparedDragPreview {
     nodes: Vec<Node>,
+    tables: types::NodeTables,
     node_index: NodeIndex,
     scene: Scene,
     size: [f32; 2],
@@ -93,7 +94,7 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 }
 
 /// Clones only the visual, layout, and text state of `old` for a standalone preview subtree.
-fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
+fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::NodeTables, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
     let mut text_node = old.text_node.clone();
     let mut cold = old.cold.clone();
     if let Some(c) = cold.get_mut_if_some() {
@@ -107,12 +108,13 @@ fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect
                 && text_node.as_deref().is_some_and(|tn| tn.spec.is_input_plain_content())
                 && let Some(tn) = text_node.as_deref_mut()
             {
-                tn.spec.content = std::mem::take(&mut inp.edit.text);
+                tn.spec.content = std::mem::take(&mut inp.edit.text).into();
                 tn.spec.set_input_plain_content(false);
             }
             r.live.clear();
             (r.looping, r.above, r.above_boundary, r.portal, r.span_y_of, r.resolved_anchor) = (None, None, None, None, None, None);
             (r.sticky, r.growth, r.glide, r.matched, r.matched_motion, r.native_view) = (None, None, None, None, None, None);
+            (r.motion_overflow, r.hover_within_overflow, r.inset_overflow) = (None, None, None);
         }
     }
     let mut node_flags = types::NodeFlags::default();
@@ -120,17 +122,25 @@ fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect
     node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, true);
     node_flags.set(types::NodeFlags::DIRECTED, old.directed());
     node_flags.set_pin(old.pin());
+    node_flags.set(types::NodeFlags::HIDDEN, old.hidden());
+    node_flags.set(types::NodeFlags::INERT, true);
+    node_flags.set_flow(old.flow());
+    node_flags.set(types::NodeFlags::SELECTION_OFF, true);
     node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
-    Node {
+    let mut node = Node {
         id, path: old.path.clone(), key: old.key.clone(),
         text_node,
         handlers: Default::default(), cold,
-        vis: old.vis.clone(), hover_within: None,
-        target, local, inset: old.inset, motion: Spring::NONE, taffy: old.taffy, epoch: old.epoch,
+        vis: old.vis.clone(),
+        target, local, taffy: old.taffy, epoch: old.epoch,
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
-        vis_flags: old.vis_flags, hidden: old.hidden, inert: true, selection_off: true,
-        flow: old.flow,
-    }
+        vis_flags: old.vis_flags,
+        hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+        motion_idx: types::NodeTables::NONE_MOTION,
+        inset_idx: types::NodeTables::ZERO_INSET,
+    };
+    preview_tables.set_node_inset(&mut node, inset);
+    node
 }
 
 /// Populates a settled `Scene` for `nodes`, optionally copying live presented values from
@@ -231,13 +241,13 @@ impl RuntimeCore {
         let scale = self.env.scale;
         let mut taffy = LayoutEngine::new();
         taffy.begin_commit();
-        let (mut nodes, mut path_buf, mut path_ids, mut next_id) = (Vec::new(), String::new(), HashMap::default(), 1u64);
+        let (mut nodes, mut tables, mut path_buf, mut path_ids, mut next_id) = (Vec::new(), types::NodeTables::default(), String::new(), HashMap::default(), 1u64);
         let (empty_index, empty_committed, empty_lists) = (NodeIndex::default(), HashMap::default(), HashMap::default());
         let mut memo_ctx = memo_reuse::MemoFlattenCtx {
             old_nodes: &mut [], old_present_len: 0, old_node_index: &empty_index, old_cursor: 0,
             committing: false, committed: &empty_committed, committed_lists: &empty_lists, committed_siblings: None, retained: None,
             pending: Vec::new(), reused: Vec::new(),
-            path_ids: &mut path_ids, next_id: &mut next_id,
+            path_ids: &mut path_ids, next_id: &mut next_id, tables: &mut tables,
             foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false, frozen_texts: None, frozen_applied: 0,
         };
         let (root_id, _) = flatten::flatten_with_buf(
@@ -248,11 +258,11 @@ impl RuntimeCore {
         taffy.finish_flatten();
 
         let room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
-        let trailing = inline::measure_trailing_children(&mut taffy, &nodes, &mut self.text, scale);
-        text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, &nodes, &mut self.text, scale, &trailing);
+        let trailing = inline::measure_trailing_children(&mut taffy, &nodes, &tables, &mut self.text, scale);
+        text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, &nodes, &tables, &mut self.text, scale, &trailing);
         if w_auto && self.viewport.0 > 0.0 && taffy.box_layout(root_id).size().width > self.viewport.0 {
             let wrapped = Size { width: AvailableSpace::Definite(self.viewport.0), ..room };
-            text_layout::compute_layout_with_trailing(&mut taffy, root_id, wrapped, &nodes, &mut self.text, scale, &trailing);
+            text_layout::compute_layout_with_trailing(&mut taffy, root_id, wrapped, &nodes, &tables, &mut self.text, scale, &trailing);
         }
 
         let mut node_index = NodeIndex::default();
@@ -261,32 +271,33 @@ impl RuntimeCore {
             node_index.insert(nodes[i].id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             if i == 0 { l.x = 0.0; l.y = 0.0; }
-            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
+            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow() == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
-            if nodes[i].flow == crate::el::Flow::Rtl { l.inset.swap(0, 2); }
+            if nodes[i].flow() == crate::el::Flow::Rtl { l.inset.swap(0, 2); }
             nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
             let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
             let (x, y) = (px + l.x, py + l.y);
             nodes[i].target = [x, y, x + l.w, y + l.h];
-            nodes[i].inset = l.inset;
-            nodes[i].inert = true;
-            nodes[i].selection_off = true;
+            tables.set_node_inset(&mut nodes[i], l.inset);
+            nodes[i].set_inert(true);
+            nodes[i].set_selection_off(true);
         }
         for i in 0..nodes.len() {
             if nodes[i].text().is_none() { continue; }
-            let w = (nodes[i].local.w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
-            relayout::lay_out_text(&mut self.text, &mut nodes[i], w, scale);
+            let ins = tables.node_inset(&nodes[i]);
+            let w = (nodes[i].local.w - ins[0] - ins[2]).max(0.0);
+            relayout::lay_out_text(&mut self.text, &mut nodes[i], &tables, w, scale);
             if nodes[i].text().is_some_and(|t| {
                 !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()
             }) {
-                inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, i, scale);
+                inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, &mut tables, i, scale);
             }
         }
 
         let size = nodes.first().map_or([0.0, 0.0], |r| [(r.target[2] - r.target[0]).max(0.0), (r.target[3] - r.target[1]).max(0.0)]);
         let scene = populate_preview_scene(&nodes, None, None);
-        PreparedDragPreview { nodes, node_index, scene, size, scale, use_grab_offset, opacity: opacity.clamp(0.0, 1.0) }
+        PreparedDragPreview { nodes, tables, node_index, scene, size, scale, use_grab_offset, opacity: opacity.clamp(0.0, 1.0) }
     }
 
     /// Builds a compact system-styled pill `PreparedDragPreview` for `El::drag_preview_label`.
@@ -328,6 +339,7 @@ impl RuntimeCore {
         let mut node_index = NodeIndex::default();
         node_index.rebuild(live_order.len());
 
+        let mut tables = types::NodeTables::default();
         for (new_idx, &old_idx) in live_order.iter().enumerate() {
             let old = &self.tree.nodes[old_idx];
             let new_parent = if new_idx == 0 { None } else { old.parent().and_then(|p| old_to_new.get(&p).copied()) };
@@ -343,12 +355,13 @@ impl RuntimeCore {
             old_to_new.insert(old_idx, new_idx);
             node_index.insert(id, new_idx);
             old_ids.push(old.id);
-            nodes.push(clone_visual_node(old, id, new_parent, local, target));
+            let old_inset = self.tree.tables.node_inset(old);
+            nodes.push(clone_visual_node(old, old_inset, &mut tables, id, new_parent, local, target));
         }
 
         let scene = populate_preview_scene(&nodes, Some(1.0), Some((&self.scene, &old_ids)));
         Some(PreparedDragPreview {
-            nodes, node_index, scene,
+            nodes, tables, node_index, scene,
             size: [root_rect[2], root_rect[3]],
             scale: self.env.scale,
             use_grab_offset: true,
@@ -426,8 +439,9 @@ impl RuntimeCore {
         if (prepared.scale - s).abs() > 1e-4 {
             for n in &mut prepared.nodes {
                 if n.text().is_some() {
-                    let w = (n.local.w - n.inset[0] - n.inset[2]).max(0.0);
-                    relayout::lay_out_text(&mut self.text, n, w, s);
+                    let ins = prepared.tables.node_inset(n);
+                    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
+                    relayout::lay_out_text(&mut self.text, n, &prepared.tables, w, s);
                 }
             }
             prepared.scale = s;
@@ -451,14 +465,17 @@ impl RuntimeCore {
         let n_nodes = prepared.nodes.len();
         let root_inh = self.root_inh();
         let saved_nodes = std::mem::replace(&mut self.tree.nodes, std::mem::take(&mut prepared.nodes));
+        let saved_tables = std::mem::replace(&mut self.tree.tables, std::mem::take(&mut prepared.tables));
         let saved_index = std::mem::replace(&mut self.tree.node_index, std::mem::take(&mut prepared.node_index));
         let saved_scene = std::mem::replace(&mut self.scene, std::mem::take(&mut prepared.scene));
         let saved_has_sticky = std::mem::replace(&mut self.tree.has_sticky, false);
         let saved_has_dissolve = std::mem::replace(&mut self.tree.has_dissolve, false);
         let saved_inh = std::mem::replace(&mut self.paint.inh_scratch, vec![root_inh; n_nodes]);
         let saved_drawn = std::mem::replace(&mut self.paint.drawn, vec![[0.0; 4]; n_nodes]);
-        let saved_drawn_scale = std::mem::replace(&mut self.paint.drawn_scale, vec![1.0; n_nodes]);
-        let saved_seen = std::mem::replace(&mut self.paint.seen, vec![false; n_nodes]);
+        let saved_drawn_scale = std::mem::take(&mut self.paint.drawn_scale);
+        let mut preview_seen = paint_state::BitVec::new();
+        preview_seen.clear_and_resize(n_nodes);
+        let saved_seen = std::mem::replace(&mut self.paint.seen, preview_seen);
         let saved_row_dy = std::mem::take(&mut self.paint.row_dy);
         let saved_row_h = std::mem::take(&mut self.paint.row_h);
         let saved_row_mask = std::mem::take(&mut self.paint.row_mask);
@@ -496,6 +513,7 @@ impl RuntimeCore {
         (self.tree.has_dissolve, self.tree.has_sticky) = (saved_has_dissolve, saved_has_sticky);
         prepared.scene = std::mem::replace(&mut self.scene, saved_scene);
         prepared.node_index = std::mem::replace(&mut self.tree.node_index, saved_index);
+        prepared.tables = std::mem::replace(&mut self.tree.tables, saved_tables);
         prepared.nodes = std::mem::replace(&mut self.tree.nodes, saved_nodes);
         self.pointer.app_drag.preview.set_drawn_occluders(drawn_occluders);
     }
@@ -608,13 +626,13 @@ impl RuntimeCore {
                 pinh.clip = NO_CLIP;
             }
             self.paint.drawn[i] = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
-            self.paint.drawn_scale[i] = sc;
+            self.paint.set_drawn_scale(i, sc, self.tree.nodes.len());
             let radii = p.radius.0.map(|v| v * sc * s);
             let m = filter_margin + 2.0;
             let visible = !node_turn.is_some_and(Turn::is_singular) && clip[2] > clip[0] && clip[3] > clip[1]
                 && screen_r[2] >= clip[0].max(vp[0]) - m && screen_r[0] <= clip[2].min(vp[2]) + m
                 && screen_r[3] >= clip[1].max(vp[1]) - m && screen_r[1] <= clip[3].min(vp[3]) + m;
-            self.paint.seen[i] = visible;
+            self.paint.seen.set(i, visible);
 
             let layers::LayerScope {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,

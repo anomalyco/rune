@@ -29,8 +29,8 @@ struct State {
 fn disc_shape(color: Color) -> Shape {
     let pts: Vec<[f32; 2]> = (0..64)
         .map(|k| {
-            let a = std::f32::consts::TAU * k as f32 / 64.0;
-            [8.0 + 4.0 * a.cos(), 8.0 + 4.0 * a.sin()]
+            let (sin, cos) = (std::f32::consts::TAU * k as f32 / 64.0).sin_cos();
+            [8.0 + 4.0 * cos, 8.0 + 4.0 * sin]
         })
         .collect();
     Shape::new().fill(pts, color)

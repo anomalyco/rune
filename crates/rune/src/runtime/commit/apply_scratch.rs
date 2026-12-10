@@ -239,7 +239,7 @@ impl RuntimeCore {
             let Some(ln) = nodes.get(li) else {
                 continue;
             };
-            if ln.id != list_id || ln.hidden || !ln.virtual_list() {
+            if ln.id != list_id || ln.hidden() || !ln.virtual_list() {
                 continue;
             }
             let resolved_scroll = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
@@ -287,7 +287,7 @@ impl RuntimeCore {
             else {
                 continue;
             };
-            if ii >= nodes.len() || nodes[ii].hidden {
+            if ii >= nodes.len() || nodes[ii].hidden() {
                 continue;
             }
             let mut cur = Some(ii);

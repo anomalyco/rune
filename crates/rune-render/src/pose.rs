@@ -155,7 +155,7 @@ impl Renderer {
         {
             // Armed GPU buffer held un-outer-clipped retained instances; force the next standard
             // `prepare_ui` to reconcile cleanly against the full-frame instance stream.
-            self.uploads.forget_instances();
+            self.forget_instances();
         }
     }
 
@@ -314,7 +314,7 @@ impl Renderer {
                 wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
             );
         self.uploads.next = None;
-        self.uploads.forget_instances();
+        self.forget_instances();
         let _ = self.prepare_inner_for_pose_arm(device, queue, atlas, &all, viewport, byte_source);
         // Preserve exact bilinear filtering on retained `Kind::Image` records under fractional-DPI
         // pose translation by restoring un-promoted raw retained instances when any image inside

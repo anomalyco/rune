@@ -267,7 +267,7 @@ impl Measurement<'_> {
             let direct_in_growth = container.in_row() == RowLayout::Free
                 && container.parent().is_some_and(|p| self.nodes[p].growth.is_some());
             if direct_in_growth
-                || container.hidden
+                || container.hidden()
                 || container.scroll.is_some()
                 || container.growth.is_some()
                 || container.virtual_list()
@@ -523,17 +523,18 @@ impl Measurement<'_> {
                 old_to_new[old_idx] = new_container_idx as u32;
                 let slot = &mut self.nodes[old_idx];
                 let old_parent = slot.parent();
-                let mut container = Node::take_moved(slot);
+                let container_moved = !slot.has_table_overflow();
+                let mut container = if container_moved { Node::take_moved(slot) } else { Node::clone_moved(slot) };
                 container.set_scale_track(false);
                 container.set_group_fade(false);
                 container.set_virtual_mount(false);
                 container.set_parent(old_parent.map(|p| old_to_new[p] as usize));
                 container.target = [0.0; 4];
                 container.local = MRect::ZERO;
-                container.inset = [0.0; 4];
+                container.clear_inset();
                 let container_id = container.id;
                 let container_taffy = container.taffy;
-                let container_motion = container.motion;
+                let container_motion = self.tables.node_motion(&container);
                 let container_in_row = container.in_row();
                 nodes.push(container);
                 reused.push(memo_reuse::ReusedSpan {
@@ -541,7 +542,7 @@ impl Measurement<'_> {
                     old_start: old_idx,
                     len: 1,
                     same_path: true,
-                    moved: true,
+                    moved: container_moved,
                 });
 
                 let container_style = taffy.style(container_taffy).clone();
@@ -565,6 +566,7 @@ impl Measurement<'_> {
                     reused,
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
+                    tables: &mut *self.tables,
                     foreground: self.defaults.foreground,
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: false,

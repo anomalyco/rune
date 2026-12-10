@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use rune::{Direction, El, Side, col, el, row, text};
+use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind};
 use crate::ui::format::{
@@ -24,6 +24,19 @@ pub(crate) struct MemoryMetricRow {
     pub label: &'static str,
     pub value: String,
     pub help: Option<Cow<'static, str>>,
+}
+
+fn metric(label: &'static str, value: String, help: Option<Cow<'static, str>>) -> MemoryMetricRow {
+    MemoryMetricRow { label, value, help }
+}
+
+/// No-wrap left-to-right text in `font` and `color`.
+fn ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
+    text(content)
+        .font(font)
+        .color(color)
+        .nowrap()
+        .dir(Direction::Ltr)
 }
 
 #[inline]
@@ -100,65 +113,50 @@ pub(crate) fn build_memory_rows(
         } else {
             base_rss_help
         };
-        rows.push(MemoryMetricRow {
-            label: "RSS",
-            value: format_bytes_mb(pm.rss_bytes, false),
-            help: Some(rss_help),
-        });
+        rows.push(metric(
+            "RSS",
+            format_bytes_mb(pm.rss_bytes, false),
+            Some(rss_help),
+        ));
         if tier >= 4
             && let Some(shared) = pm.shared_bytes
         {
-            rows.push(MemoryMetricRow {
-                label: "Shared WS",
-                value: format!("≈ {}", format_bytes_mb(Some(shared), false)),
-                help: Some(Cow::Borrowed(
+            rows.push(metric(
+                "Shared WS",
+                format!("≈ {}", format_bytes_mb(Some(shared), false)),
+                Some(Cow::Borrowed(
                     "Approximate shareable working set (RSS − Private WS): shared DLLs, mapped files, and shared memory",
                 )),
-            });
+            ));
         }
         if tier >= 3 && pm.commit_bytes.is_some() {
-            rows.push(MemoryMetricRow {
-                label: "Commit",
-                value: format_bytes_mb(pm.commit_bytes, false),
-                help: Some(Cow::Borrowed(
-                    "Private committed virtual memory (PrivateUsage)",
-                )),
-            });
+            let help = Cow::Borrowed("Private committed virtual memory (PrivateUsage)");
+            rows.push(metric(
+                "Commit",
+                format_bytes_mb(pm.commit_bytes, false),
+                Some(help),
+            ));
         }
-        rows.push(MemoryMetricRow {
-            label: "Heap live",
-            value: heap_val,
-            help: Some(heap_help),
-        });
+        rows.push(metric("Heap live", heap_val, Some(heap_help)));
     } else {
         if pm.secondary_bytes.is_some() {
             let sec_help = (pm.secondary_label == "Anon RSS").then_some(Cow::Borrowed(
                 "Anonymous resident memory (RssAnon); excludes file-backed mappings",
             ));
-            rows.push(MemoryMetricRow {
-                label: pm.secondary_label,
-                value: format_bytes_mb(pm.secondary_bytes, false),
-                help: sec_help,
-            });
+            let value = format_bytes_mb(pm.secondary_bytes, false);
+            rows.push(metric(pm.secondary_label, value, sec_help));
         }
-        rows.push(MemoryMetricRow {
-            label: "Heap live",
-            value: heap_val,
-            help: Some(heap_help),
-        });
+        rows.push(metric("Heap live", heap_val, Some(heap_help)));
         if !has_gauges
             && tier >= 3
             && let Some(b) = bd
         {
-            rows.push(MemoryMetricRow {
-                label: "Overhead",
-                value: format!(
-                    "{} ({}%)",
-                    format_bytes_mb(Some(b.non_heap_bytes), false),
-                    b.overhead_pct
-                ),
-                help: None,
-            });
+            let value = format_bytes_mb(Some(b.non_heap_bytes), false);
+            rows.push(metric(
+                "Overhead",
+                format!("{value} ({}%)", b.overhead_pct),
+                None,
+            ));
         }
     }
     rows
@@ -176,15 +174,10 @@ pub(crate) fn format_memory_tooltip(
     let mut out = String::with_capacity(256);
     let append_heap = |out: &mut String| {
         if let Some(b) = bd {
-            let gap_label = if pm.kind == PrimaryMemoryKind::PrivateWs {
-                "Non-heap private"
-            } else {
-                "Overhead"
-            };
-            let gap_sources = if pm.kind == PrimaryMemoryKind::Rss {
-                "alloc, GPU, stacks, shared files"
-            } else {
-                "alloc, GPU, stacks"
+            let (gap_label, gap_sources) = match pm.kind {
+                PrimaryMemoryKind::PrivateWs => ("Non-heap private", "alloc, GPU, stacks"),
+                PrimaryMemoryKind::Footprint => ("Overhead", "alloc, GPU, stacks"),
+                PrimaryMemoryKind::Rss => ("Overhead", "alloc, GPU, stacks, shared files"),
             };
             out.push_str(" · Heap live ");
             write_bytes_mb(out, Some(b.heap_bytes), false);
@@ -201,76 +194,53 @@ pub(crate) fn format_memory_tooltip(
         }
     };
 
+    fn seg(out: &mut String, label: &str, bytes: Option<u64>) {
+        if bytes.is_some() {
+            out.push_str(label);
+            write_bytes_mb(out, bytes, false);
+        }
+    }
+    let rss = pm.kind == PrimaryMemoryKind::Rss;
+    out.push_str(match pm.kind {
+        PrimaryMemoryKind::PrivateWs => "Private WS ",
+        PrimaryMemoryKind::Footprint => "Footprint ",
+        PrimaryMemoryKind::Rss => "RSS ",
+    });
+    write_bytes_mb(&mut out, pm.bytes, false);
     match pm.kind {
         PrimaryMemoryKind::PrivateWs => {
-            out.push_str("Private WS ");
-            write_bytes_mb(&mut out, pm.bytes, false);
             out.push_str(" (Task Manager)");
             append_heap(&mut out);
-            if pm.rss_bytes.is_some() {
-                out.push_str(" · RSS ");
-                write_bytes_mb(&mut out, pm.rss_bytes, false);
-                if let Some(s) = pm.shared_bytes {
-                    out.push_str(" (≈ ");
-                    write_bytes_mb(&mut out, Some(s), false);
-                    out.push_str(" shared WS)");
-                }
+            seg(&mut out, " · RSS ", pm.rss_bytes);
+            if pm.rss_bytes.is_some()
+                && let Some(s) = pm.shared_bytes
+            {
+                out.push_str(" (≈ ");
+                write_bytes_mb(&mut out, Some(s), false);
+                out.push_str(" shared WS)");
             }
-            if pm.peak_bytes.is_some() {
-                out.push_str(" · RSS peak ");
-                write_bytes_mb(&mut out, pm.peak_bytes, false);
-            }
-            if pm.commit_bytes.is_some() {
-                out.push_str(" · Commit ");
-                write_bytes_mb(&mut out, pm.commit_bytes, false);
-            }
+            seg(&mut out, " · RSS peak ", pm.peak_bytes);
+            seg(&mut out, " · Commit ", pm.commit_bytes);
         }
         PrimaryMemoryKind::Footprint => {
-            out.push_str("Footprint ");
-            write_bytes_mb(&mut out, pm.bytes, false);
-            if pm.peak_bytes.is_some() {
-                out.push_str(" · Peak ");
-                write_bytes_mb(&mut out, pm.peak_bytes, false);
-            }
-            if pm.rss_bytes.is_some() {
-                out.push_str(" · RSS ");
-                write_bytes_mb(&mut out, pm.rss_bytes, false);
-            }
+            seg(&mut out, " · Peak ", pm.peak_bytes);
+            seg(&mut out, " · RSS ", pm.rss_bytes);
             append_heap(&mut out);
         }
         PrimaryMemoryKind::Rss => {
-            out.push_str("RSS ");
-            write_bytes_mb(&mut out, pm.bytes, false);
-            if pm.peak_bytes.is_some() {
-                out.push_str(" · Peak ");
-                write_bytes_mb(&mut out, pm.peak_bytes, false);
-            }
-            if pm.commit_bytes.is_some() {
-                out.push_str(" · Commit ");
-                write_bytes_mb(&mut out, pm.commit_bytes, false);
-            }
-            if pm.anon_bytes.is_some() {
-                out.push_str(" · Anon RSS ");
-                write_bytes_mb(&mut out, pm.anon_bytes, false);
-            }
+            seg(&mut out, " · Peak ", pm.peak_bytes);
+            seg(&mut out, " · Commit ", pm.commit_bytes);
+            seg(&mut out, " · Anon RSS ", pm.anon_bytes);
             append_heap(&mut out);
         }
     }
 
     if let Some(slope) = slope_mb.filter(|v| v.is_finite()) {
-        out.push_str(if pm.kind == PrimaryMemoryKind::Rss {
-            " · Slope "
-        } else {
-            " · RSS slope "
-        });
+        out.push_str(if rss { " · Slope " } else { " · RSS slope " });
         write_signed_rate(&mut out, Some(slope), false);
     }
     if let Some(drop_mb) = rest_drop_mb.filter(|&d| d != 0) {
-        out.push_str(if pm.kind == PrimaryMemoryKind::Rss {
-            " · Rest "
-        } else {
-            " · RSS rest "
-        });
+        out.push_str(if rss { " · Rest " } else { " · RSS rest " });
         write_rest_drop_mb(&mut out, drop_mb);
     }
     out
@@ -306,13 +276,11 @@ pub(crate) fn render_memory_section<S: 'static>(
     if show_rest && let Some(drop_mb) = rest_drop {
         let prefix = if non_rss { "RSS rest " } else { "Rest " };
         hdr_right = hdr_right
-            .child(
-                text(format!("{prefix}{}", format_rest_drop_mb(drop_mb)))
-                    .font(typo::MICRO)
-                    .color(theme.text_muted)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            )
+            .child(ltr(
+                format!("{prefix}{}", format_rest_drop_mb(drop_mb)),
+                typo::MICRO,
+                theme.text_muted,
+            ))
             .child(sep_dot(&format!("{key_prefix}-rs"), theme));
     }
     if show_slope {
@@ -326,17 +294,12 @@ pub(crate) fn render_memory_section<S: 'static>(
                 )
             },
         );
-        hdr_right = hdr_right.child(
-            text(slope_str)
-                .font(if climbing { typo::META_MED } else { typo::META })
-                .color(if climbing {
-                    theme.amber
-                } else {
-                    theme.text_faint
-                })
-                .nowrap()
-                .dir(Direction::Ltr),
-        );
+        let (font, color) = if climbing {
+            (typo::META_MED, theme.amber)
+        } else {
+            (typo::META, theme.text_faint)
+        };
+        hdr_right = hdr_right.child(ltr(slope_str, font, color));
     }
     if let Some(tr) = trailing {
         hdr_right = hdr_right.child(tr);
@@ -350,13 +313,7 @@ pub(crate) fn render_memory_section<S: 'static>(
         .justify_between()
         .gap(6.0)
         .shrink_by(0.0)
-        .child(
-            text("Memory")
-                .font(typo::SECTION_TITLE)
-                .color(theme.text_muted)
-                .nowrap()
-                .dir(Direction::Ltr),
-        )
+        .child(ltr("Memory", typo::SECTION_TITLE, theme.text_muted))
         .child(hdr_right);
 
     let has_gauges = max_gauges > 0 && !ctx.attribution.gauges.is_empty();
@@ -364,6 +321,18 @@ pub(crate) fn render_memory_section<S: 'static>(
     let row_budget_tier = memory_row_budget_tier(spark_h, bd.is_some());
     let gauges_digest = hash_gauges(ctx.attribution.gauges);
     let gauges_ver = has_gauges.then_some((max_gauges, gauges_digest, *theme));
+    let body_col = || {
+        col()
+            .key(format!("{key_prefix}-mbody"))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+    };
+    let gauges_el = |gv: (usize, u64, PerfTheme)| {
+        rune::memo(format!("{key_prefix}-gauges"), gv, || {
+            render_byte_gauges(key_prefix, ctx.attribution.gauges, max_gauges, theme)
+        })
+    };
 
     let body = if p.status != ProcessStatus::Available {
         let wait_ver = (p.status, gauges_ver, *theme);
@@ -373,36 +342,17 @@ pub(crate) fn render_memory_section<S: 'static>(
             } else {
                 "Waiting for memory sample"
             };
-            let mut sec = col()
-                .key(format!("{key_prefix}-mbody"))
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
+            let tray_key = format!("{key_prefix}-mplaceholder");
+            let label = ltr(placeholder, typo::MICRO, theme.text_faint);
+            let tray = col().w_full().h_full().center().child(label);
+            let tray = chart_tray(&tray_key, theme, 6.0, 8.0, tray);
+            let sec = body_col()
                 .gap(5.0)
-                .child(
-                    chart_tray(
-                        &format!("{key_prefix}-mplaceholder"),
-                        theme,
-                        6.0,
-                        8.0,
-                        col().w_full().h_full().center().child(
-                            text(placeholder)
-                                .font(typo::MICRO)
-                                .color(theme.text_faint)
-                                .nowrap()
-                                .dir(Direction::Ltr),
-                        ),
-                    )
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(48.0),
-                );
-            if let Some(gv) = gauges_ver {
-                sec = sec.child(rune::memo(format!("{key_prefix}-gauges"), gv, || {
-                    render_byte_gauges(key_prefix, ctx.attribution.gauges, max_gauges, theme)
-                }));
+                .child(tray.w_full().grow(1.0).min_h(48.0));
+            match gauges_ver {
+                Some(gv) => sec.child(gauges_el(gv)),
+                None => sec,
             }
-            sec
         })
     } else if let Some(pm) = pm {
         let show_hero_peak = !(pm.kind == PrimaryMemoryKind::PrivateWs && spark_w < 224.0);
@@ -498,34 +448,17 @@ pub(crate) fn render_memory_section<S: 'static>(
                     .items_center()
                     .shrink_by(0.0)
                     .clip_soft(0.0)
-                    .child(
-                        text(format_bytes_mb(pm.bytes, false))
-                            .font(typo::KPI_HERO)
-                            .color(theme.text_chrome)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    )
-                    .child(
-                        text(pm.label)
-                            .font(typo::MICRO)
-                            .color(theme.text_faint)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    );
+                    .child(ltr(
+                        format_bytes_mb(pm.bytes, false),
+                        typo::KPI_HERO,
+                        theme.text_chrome,
+                    ))
+                    .child(ltr(pm.label, typo::MICRO, theme.text_faint));
                 if show_hero_peak && let Some(pk) = pm.peak_bytes {
+                    let peak = format!("{} {}", pm.peak_label, format_bytes_mb(Some(pk), false));
                     hero = hero
                         .child(sep_dot(&format!("{key_prefix}-mpk"), theme))
-                        .child(
-                            text(format!(
-                                "{} {}",
-                                pm.peak_label,
-                                format_bytes_mb(Some(pk), false)
-                            ))
-                            .font(typo::MICRO)
-                            .color(theme.text_faint)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                        );
+                        .child(ltr(peak, typo::MICRO, theme.text_faint));
                 }
                 hero
             });
@@ -560,11 +493,7 @@ pub(crate) fn render_memory_section<S: 'static>(
                 .help(spark_help)
             });
 
-            let mut sec = col()
-                .key(format!("{key_prefix}-mbody"))
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
+            let mut sec = body_col()
                 .gap(if compact_stack { 4.0 } else { 5.0 })
                 .child(hero)
                 .child(spark);
@@ -615,20 +544,8 @@ pub(crate) fn render_memory_section<S: 'static>(
                         .items_center()
                         .justify_between()
                         .gap(6.0)
-                        .child(
-                            text(row_def.label)
-                                .font(typo::ROW_LABEL)
-                                .color(theme.text_muted)
-                                .nowrap()
-                                .dir(Direction::Ltr),
-                        )
-                        .child(
-                            text(row_def.value)
-                                .font(typo::ROW_VALUE)
-                                .color(theme.text_chrome)
-                                .nowrap()
-                                .dir(Direction::Ltr),
-                        );
+                        .child(ltr(row_def.label, typo::ROW_LABEL, theme.text_muted))
+                        .child(ltr(row_def.value, typo::ROW_VALUE, theme.text_chrome));
                     if let Some(help) = row_def.help {
                         r = r.help(help).help_side(Side::Top);
                     }
@@ -639,20 +556,12 @@ pub(crate) fn render_memory_section<S: 'static>(
             sec = sec.child(mrows);
 
             if let Some(gv) = gauges_ver {
-                sec = sec.child(rune::memo(format!("{key_prefix}-gauges"), gv, || {
-                    render_byte_gauges(key_prefix, ctx.attribution.gauges, max_gauges, theme)
-                }));
+                sec = sec.child(gauges_el(gv));
             }
-
             sec
         })
     } else {
-        col()
-            .key(format!("{key_prefix}-mbody"))
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(5.0)
+        body_col().gap(5.0)
     };
 
     col()

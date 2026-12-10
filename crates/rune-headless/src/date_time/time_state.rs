@@ -86,20 +86,7 @@ impl TimeFieldState {
     /// Programmatically sets the value, syncing all segments and clearing any out-of-range flag.
     pub fn set_value(&mut self, value: Option<TimeValue>) {
         self.value = value;
-        match value {
-            Some(t) => {
-                self.hour = Some(t.hour());
-                self.minute = Some(t.minute());
-                self.second = Some(t.second());
-                self.pm = Some(t.is_pm());
-            }
-            None => {
-                self.hour = None;
-                self.minute = None;
-                self.second = None;
-                self.pm = None;
-            }
-        }
+        self.load_slots(value);
         self.out_of_range = false;
         if let Some(seg) = self.phase.active_segment() {
             apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
@@ -124,11 +111,16 @@ impl TimeFieldState {
 
     pub(crate) fn clear_slots(&mut self) {
         self.value = None;
-        self.hour = None;
-        self.minute = None;
-        self.second = None;
-        self.pm = None;
+        self.load_slots(None);
         self.out_of_range = false;
+    }
+
+    /// Overwrites every segment slot from `t` (`None` empties all of them).
+    fn load_slots(&mut self, t: Option<TimeValue>) {
+        self.hour = t.map(TimeValue::hour);
+        self.minute = t.map(TimeValue::minute);
+        self.second = t.map(TimeValue::second);
+        self.pm = t.map(TimeValue::is_pm);
     }
 
     /// Assembles a complete [`TimeValue`] from the current segment slots if all required parts
@@ -136,7 +128,11 @@ impl TimeFieldState {
     pub(crate) fn assembled(&self, spec: &TimeSpec) -> Option<TimeValue> {
         let h = self.hour?;
         let m = self.minute?;
-        let s = if spec.show_seconds { self.second? } else { self.second.unwrap_or(0) };
+        let s = if spec.show_seconds {
+            self.second?
+        } else {
+            self.second.unwrap_or(0)
+        };
         if spec.cycle == HourCycle::H12 && self.pm.is_none() {
             return None;
         }
@@ -181,11 +177,8 @@ impl TimeFieldState {
             None => self.value.map(|v| spec.clamp(v)),
         };
         let changed = Change::between(self.value, next);
-        if let Some(t) = next {
-            self.hour = Some(t.hour());
-            self.minute = Some(t.minute());
-            self.second = Some(t.second());
-            self.pm = Some(t.is_pm());
+        if next.is_some() {
+            self.load_slots(next);
         } else if !spec.allow_empty {
             self.clear_slots();
         }
@@ -216,15 +209,9 @@ impl TimeFieldState {
                     self.pm = Some(pm);
                 }
             },
-            TimeSegment::Minute => {
-                self.minute = Some(val.min(59) as u8);
-            }
-            TimeSegment::Second => {
-                self.second = Some(val.min(59) as u8);
-            }
-            TimeSegment::Period => {
-                self.set_period(val != 0);
-            }
+            TimeSegment::Minute => self.minute = Some(val.min(59) as u8),
+            TimeSegment::Second => self.second = Some(val.min(59) as u8),
+            TimeSegment::Period => self.set_period(val != 0),
         }
     }
 
@@ -255,19 +242,10 @@ impl TimeFieldState {
                     );
                 }
             }
-            TimeSegment::Minute => {
-                self.minute = if allow_empty { None } else { Some(0) };
-            }
-            TimeSegment::Second => {
-                self.second = if allow_empty { None } else { Some(0) };
-            }
-            TimeSegment::Period => {
-                if allow_empty {
-                    self.pm = None;
-                } else {
-                    self.set_period(false);
-                }
-            }
+            TimeSegment::Minute => self.minute = (!allow_empty).then_some(0),
+            TimeSegment::Second => self.second = (!allow_empty).then_some(0),
+            TimeSegment::Period if allow_empty => self.pm = None,
+            TimeSegment::Period => self.set_period(false),
         }
     }
 
@@ -300,17 +278,13 @@ impl TimeFieldState {
                         let pm = self.pm.unwrap_or(false);
                         let next12 = match self.hour {
                             Some(h) => {
-                                let (h12, _) =
-                                    TimeValue::new(h, 0, 0).unwrap_or(TimeValue::MIDNIGHT).hour12();
+                                let (h12, _) = TimeValue::new(h, 0, 0)
+                                    .unwrap_or(TimeValue::MIDNIGHT)
+                                    .hour12();
                                 step_segment(h12 as i32, eff_delta, 1, 12, 1, true) as u8
                             }
-                            None => {
-                                if eff_delta >= 0 {
-                                    12
-                                } else {
-                                    11
-                                }
-                            }
+                            None if eff_delta >= 0 => 12,
+                            None => 11,
                         };
                         self.pm = Some(pm);
                         self.apply_segment_number(
@@ -322,66 +296,38 @@ impl TimeFieldState {
                 }
             }
             TimeSegment::Minute => {
-                let step_sz = i32::from(spec.minute_step);
-                let (d, sz) = match delta {
-                    10 => (1, step_sz.max(10)),
-                    -10 => (-1, step_sz.max(10)),
-                    d => (d, step_sz),
-                };
-                let next = match self.minute {
-                    Some(m) => step_segment(m as i32, d, 0, 59, sz, wrap) as u8,
-                    None => default_empty_unit(
-                        d,
-                        spec.min.map(TimeValue::minute),
-                        spec.max.map(TimeValue::minute),
-                        sz,
-                    ),
-                };
+                let next = step_unit(
+                    self.minute,
+                    delta,
+                    spec.minute_step,
+                    wrap,
+                    spec,
+                    TimeValue::minute,
+                );
                 self.minute = Some(next);
             }
             TimeSegment::Second => {
-                let step_sz = i32::from(spec.second_step);
-                let (d, sz) = match delta {
-                    10 => (1, step_sz.max(10)),
-                    -10 => (-1, step_sz.max(10)),
-                    d => (d, step_sz),
-                };
-                let next = match self.second {
-                    Some(s) => step_segment(s as i32, d, 0, 59, sz, wrap) as u8,
-                    None => default_empty_unit(
-                        d,
-                        spec.min.map(TimeValue::second),
-                        spec.max.map(TimeValue::second),
-                        sz,
-                    ),
-                };
+                let next = step_unit(
+                    self.second,
+                    delta,
+                    spec.second_step,
+                    wrap,
+                    spec,
+                    TimeValue::second,
+                );
                 self.second = Some(next);
             }
-            TimeSegment::Period => {
-                let next_pm = match self.pm {
-                    Some(pm) => !pm,
-                    None => delta < 0,
-                };
-                self.set_period(next_pm);
-            }
+            TimeSegment::Period => self.set_period(self.pm.map_or(delta < 0, |pm| !pm)),
         }
     }
 
     /// Jumps `seg` to its minimum (`to_max == false`, Home) or maximum (`to_max == true`, End).
     pub(crate) fn step_limit_segment(&mut self, seg: TimeSegment, to_max: bool, cycle: HourCycle) {
         match seg {
-            TimeSegment::Hour => match cycle {
-                HourCycle::H24 => self.apply_segment_number(
-                    TimeSegment::Hour,
-                    if to_max { 23 } else { 0 },
-                    cycle,
-                ),
-                HourCycle::H12 => self.apply_segment_number(
-                    TimeSegment::Hour,
-                    if to_max { 12 } else { 1 },
-                    cycle,
-                ),
-            },
+            TimeSegment::Hour => {
+                let (lo, hi) = hour_bounds(cycle);
+                self.apply_segment_number(TimeSegment::Hour, if to_max { hi } else { lo }, cycle)
+            }
             TimeSegment::Minute => self.minute = Some(if to_max { 59 } else { 0 }),
             TimeSegment::Second => self.second = Some(if to_max { 59 } else { 0 }),
             TimeSegment::Period => self.set_period(to_max),
@@ -396,121 +342,32 @@ impl TimeFieldState {
         cycle: HourCycle,
         typing: Option<(u32, u8)>,
     ) -> FormattedSegment {
+        let typed = typing.map(|(buf, _)| buf);
         match seg {
             TimeSegment::Hour => {
-                let (min, max) = match cycle {
-                    HourCycle::H24 => (0.0, 23.0),
-                    HourCycle::H12 => (1.0, 12.0),
-                };
-                if let Some((buf, _)) = typing {
-                    let disp = format!("{buf:02}");
-                    return FormattedSegment {
-                        display: disp.clone(),
-                        placeholder: false,
-                        range: Some((f64::from(buf), min, max, 1.0)),
-                        a11y_value: disp,
-                    };
-                }
-                match self.hour {
-                    Some(h) => {
-                        let num = match cycle {
-                            HourCycle::H24 => h,
-                            HourCycle::H12 => {
-                                TimeValue::new(h, 0, 0).unwrap_or(TimeValue::MIDNIGHT).hour12().0
-                            }
-                        };
-                        let disp = format!("{num:02}");
-                        FormattedSegment {
-                            display: disp.clone(),
-                            placeholder: false,
-                            range: Some((f64::from(num), min, max, 1.0)),
-                            a11y_value: disp,
-                        }
+                let shown = self.hour.map(|h| match cycle {
+                    HourCycle::H24 => h,
+                    HourCycle::H12 => {
+                        TimeValue::new(h, 0, 0)
+                            .unwrap_or(TimeValue::MIDNIGHT)
+                            .hour12()
+                            .0
                     }
-                    None => FormattedSegment {
-                        display: "--".to_owned(),
-                        placeholder: true,
-                        range: Some((min, min, max, 1.0)),
-                        a11y_value: "empty".to_owned(),
-                    },
+                });
+                let (lo, hi) = hour_bounds(cycle);
+                numeric_segment(typed.or(shown.map(u32::from)), f64::from(lo), f64::from(hi))
+            }
+            TimeSegment::Minute => numeric_segment(typed.or(self.minute.map(u32::from)), 0.0, 59.0),
+            TimeSegment::Second => numeric_segment(typed.or(self.second.map(u32::from)), 0.0, 59.0),
+            TimeSegment::Period => {
+                let text = self.pm.map(|pm| if pm { "PM" } else { "AM" });
+                FormattedSegment {
+                    display: text.unwrap_or("--").to_owned(),
+                    placeholder: text.is_none(),
+                    range: None,
+                    a11y_value: text.unwrap_or("empty").to_owned(),
                 }
             }
-            TimeSegment::Minute => {
-                if let Some((buf, _)) = typing {
-                    let disp = format!("{buf:02}");
-                    return FormattedSegment {
-                        display: disp.clone(),
-                        placeholder: false,
-                        range: Some((f64::from(buf), 0.0, 59.0, 1.0)),
-                        a11y_value: disp,
-                    };
-                }
-                match self.minute {
-                    Some(m) => {
-                        let disp = format!("{m:02}");
-                        FormattedSegment {
-                            display: disp.clone(),
-                            placeholder: false,
-                            range: Some((f64::from(m), 0.0, 59.0, 1.0)),
-                            a11y_value: disp,
-                        }
-                    }
-                    None => FormattedSegment {
-                        display: "--".to_owned(),
-                        placeholder: true,
-                        range: Some((0.0, 0.0, 59.0, 1.0)),
-                        a11y_value: "empty".to_owned(),
-                    },
-                }
-            }
-            TimeSegment::Second => {
-                if let Some((buf, _)) = typing {
-                    let disp = format!("{buf:02}");
-                    return FormattedSegment {
-                        display: disp.clone(),
-                        placeholder: false,
-                        range: Some((f64::from(buf), 0.0, 59.0, 1.0)),
-                        a11y_value: disp,
-                    };
-                }
-                match self.second {
-                    Some(s) => {
-                        let disp = format!("{s:02}");
-                        FormattedSegment {
-                            display: disp.clone(),
-                            placeholder: false,
-                            range: Some((f64::from(s), 0.0, 59.0, 1.0)),
-                            a11y_value: disp,
-                        }
-                    }
-                    None => FormattedSegment {
-                        display: "--".to_owned(),
-                        placeholder: true,
-                        range: Some((0.0, 0.0, 59.0, 1.0)),
-                        a11y_value: "empty".to_owned(),
-                    },
-                }
-            }
-            TimeSegment::Period => match self.pm {
-                Some(true) => FormattedSegment {
-                    display: "PM".to_owned(),
-                    placeholder: false,
-                    range: None,
-                    a11y_value: "PM".to_owned(),
-                },
-                Some(false) => FormattedSegment {
-                    display: "AM".to_owned(),
-                    placeholder: false,
-                    range: None,
-                    a11y_value: "AM".to_owned(),
-                },
-                None => FormattedSegment {
-                    display: "--".to_owned(),
-                    placeholder: true,
-                    range: None,
-                    a11y_value: "empty".to_owned(),
-                },
-            },
         }
     }
 
@@ -522,15 +379,7 @@ impl TimeFieldState {
     ) -> (Change<TimeValue>, Option<TimeValue>) {
         apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
         self.step_time_segment(seg, delta, spec, spec.is_bounded());
-        if spec.is_bounded() && let Some(t) = self.assembled(spec) {
-            let clamped = spec.clamp(t);
-            self.hour = Some(clamped.hour());
-            self.minute = Some(clamped.minute());
-            self.second = Some(clamped.second());
-            self.pm = Some(clamped.is_pm());
-        }
-        let changed = self.sync_after_edit(spec);
-        (changed, self.value)
+        self.clamp_and_sync(spec)
     }
 
     pub(super) fn apply_limit_and_clamp(
@@ -541,15 +390,7 @@ impl TimeFieldState {
     ) -> (Change<TimeValue>, Option<TimeValue>) {
         apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
         self.step_limit_segment(seg, to_max, spec.cycle);
-        if spec.is_bounded() && let Some(t) = self.assembled(spec) {
-            let clamped = spec.clamp(t);
-            self.hour = Some(clamped.hour());
-            self.minute = Some(clamped.minute());
-            self.second = Some(clamped.second());
-            self.pm = Some(clamped.is_pm());
-        }
-        let changed = self.sync_after_edit(spec);
-        (changed, self.value)
+        self.clamp_and_sync(spec)
     }
 
     pub(super) fn apply_a11y_set(
@@ -564,15 +405,68 @@ impl TimeFieldState {
         apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
         let rounded = target.round().max(0.0) as u32;
         self.apply_segment_number(seg, rounded, spec.cycle);
-        if spec.is_bounded() && let Some(t) = self.assembled(spec) {
-            let clamped = spec.clamp(t);
-            self.hour = Some(clamped.hour());
-            self.minute = Some(clamped.minute());
-            self.second = Some(clamped.second());
-            self.pm = Some(clamped.is_pm());
+        Some(self.clamp_and_sync(spec))
+    }
+
+    /// Clamps complete slots into `[min, max]` when bounded, then re-syncs the accepted value.
+    fn clamp_and_sync(&mut self, spec: &TimeSpec) -> (Change<TimeValue>, Option<TimeValue>) {
+        if spec.is_bounded()
+            && let Some(t) = self.assembled(spec)
+        {
+            self.load_slots(Some(spec.clamp(t)));
         }
         let changed = self.sync_after_edit(spec);
-        Some((changed, self.value))
+        (changed, self.value)
+    }
+}
+
+const fn hour_bounds(cycle: HourCycle) -> (u32, u32) {
+    match cycle {
+        HourCycle::H24 => (0, 23),
+        HourCycle::H12 => (1, 12),
+    }
+}
+
+/// Formats a two-digit numeric segment (`shown`), or a `--` placeholder when empty.
+fn numeric_segment(shown: Option<u32>, min: f64, max: f64) -> FormattedSegment {
+    match shown {
+        Some(n) => {
+            let disp = format!("{n:02}");
+            FormattedSegment {
+                display: disp.clone(),
+                placeholder: false,
+                range: Some((f64::from(n), min, max, 1.0)),
+                a11y_value: disp,
+            }
+        }
+        None => FormattedSegment {
+            display: "--".to_owned(),
+            placeholder: true,
+            range: Some((min, min, max, 1.0)),
+            a11y_value: "empty".to_owned(),
+        },
+    }
+}
+
+/// Steps a minute or second slot by `delta` (`±10` jumps by at least 10), seeding an empty slot
+/// from `spec`'s bound via `unit`.
+fn step_unit(
+    cur: Option<u8>,
+    delta: i32,
+    step: u8,
+    wrap: bool,
+    spec: &TimeSpec,
+    unit: fn(TimeValue) -> u8,
+) -> u8 {
+    let step_sz = i32::from(step);
+    let (d, sz) = match delta {
+        10 => (1, step_sz.max(10)),
+        -10 => (-1, step_sz.max(10)),
+        d => (d, step_sz),
+    };
+    match cur {
+        Some(v) => step_segment(v as i32, d, 0, 59, sz, wrap) as u8,
+        None => default_empty_unit(d, spec.min.map(unit), spec.max.map(unit), sz),
     }
 }
 

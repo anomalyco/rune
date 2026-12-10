@@ -33,7 +33,7 @@ pub use stroke::{
     StrokeStyle,
 };
 #[doc(hidden)]
-pub use stroke::expand_stroke;
+pub use stroke::{expand_stroke, expand_stroke_into};
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
@@ -536,7 +536,8 @@ pub(crate) fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
 }
 
 pub(crate) fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    (dx * dx + dy * dy).sqrt()
 }
 
 /// Segments for a curve whose control polygon is `length` long.

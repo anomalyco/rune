@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use super::canvas::{Canvas, Op, dist, smooth};
 use super::*;
 
@@ -136,21 +138,21 @@ fn the_biggest_allowed_charts_draw_in_bounded_time() {
     assert!(t.elapsed().as_secs_f32() < 5.0, "{:?}", t.elapsed());
     let mut big = String::from("graph TD\nsubgraph left\n");
     for i in 0..59 {
-        big.push_str(&format!("N{i} --> N{}\n", i + 1));
+        writeln!(big, "N{i} --> N{}", i + 1).ok();
         if i == 30 {
             big.push_str("end\nsubgraph right\n");
         }
     }
     big.push_str("end\n");
     for k in 0..40 {
-        big.push_str(&format!("N{} --> N{}\n", k % 20, k % 20 + 37));
+        writeln!(big, "N{} --> N{}", k % 20, k % 20 + 37).ok();
     }
     let t = rune::time::now();
     assert!(scene(&big, &paint, None).is_some());
     assert!(t.elapsed().as_secs_f32() < 5.0, "{:?}", t.elapsed());
     let mut nested = String::from("graph TD\n");
     for d in 0..8 {
-        nested.push_str(&format!("subgraph s{d}\nA{d} --> B{d} --> C{d}\n"));
+        writeln!(nested, "subgraph s{d}\nA{d} --> B{d} --> C{d}").ok();
     }
     nested.push_str(&"end\n".repeat(8));
     nested.push_str("A0 --> C7\nC7 --> A0");
@@ -229,7 +231,7 @@ fn lines_shrink_with_the_drawing() {
 fn chain_src(nodes: usize) -> String {
     let mut s = String::from("flowchart TD\n");
     for i in 0..nodes.saturating_sub(1) {
-        s.push_str(&format!("  N{i} --> N{}\n", i + 1));
+        writeln!(s, "  N{i} --> N{}", i + 1).ok();
     }
     s
 }
@@ -266,10 +268,10 @@ fn max_items_defaults_to_400_and_opts_in_to_larger_flowcharts() {
         for w in 0..10 {
             if edges >= 500 { break; }
             let u = l * 10 + w;
-            dag.push_str(&format!("  N{u} --> N{}\n", (l + 1) * 10 + w));
+            writeln!(dag, "  N{u} --> N{}", (l + 1) * 10 + w).ok();
             edges += 1;
             if edges < 500 {
-                dag.push_str(&format!("  N{u} -->|e{edges}| N{}\n", (l + 1) * 10 + ((w + 1) % 10)));
+                writeln!(dag, "  N{u} -->|e{edges}| N{}", (l + 1) * 10 + ((w + 1) % 10)).ok();
                 edges += 1;
             }
         }

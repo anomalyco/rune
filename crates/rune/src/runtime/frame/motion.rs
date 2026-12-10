@@ -75,6 +75,23 @@ impl RuntimeCore {
         self.wake_for_motion(at);
     }
 
+    /// Arms or slides the dedicated scroll hover/nudge hold wake (`scroll_hold_wake`) without
+    /// disturbing unrelated caret-blink, ambient-loop, or animated-image wakes.
+    pub(in crate::runtime) fn wake_for_scroll_hold(&mut self, due: Option<f64>) {
+        let Some(due) = due else {
+            self.motion.set_scroll_hold_wake(None);
+            return;
+        };
+        self.paint.note_cycle_other_deadline();
+        if !self.frame.live.visible() || self.time_scale <= 0.0 {
+            self.motion.set_scroll_hold_wake(None);
+            return;
+        }
+        let at = self.t + (due - self.clock).max(0.0) * self.time_scale as f64;
+        let wake = self.clock + (at - self.t).max(0.0) / self.time_scale as f64;
+        self.motion.set_scroll_hold_wake(Some((wake, at)));
+    }
+
     pub(in crate::runtime) fn catch_up_motion(&mut self, dt: f64) {
         let step = dt * self.time_scale as f64;
         self.t += step;
@@ -282,7 +299,7 @@ impl RuntimeCore {
         let had_flights = !self.motion.flights().is_empty();
         let before_flights_len = self.instances.len();
         let flights_active = self.paint.draw_text_flights(
-            self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
+            self.motion.flights_mut(), &self.tree.nodes, &self.tree.tables, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
         );
         if had_flights || flights_active || self.instances.len() != before_flights_len {
@@ -306,7 +323,8 @@ impl RuntimeCore {
         if let Some(at) = self.paint.icon_anim_wake() { self.wake_for_icon_anim(at); }
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
-        if let Some(due) = hold_wake { self.wake_for_clock(due); }
+        if hold_wake.is_some() { self.wake_for_scroll_hold(hold_wake); }
+        self.note_atlas_miss_recovery();
         self.images.end_frame();
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
@@ -314,6 +332,20 @@ impl RuntimeCore {
         self.motion.set_anim_sources(sources);
         self.record_idle_paint_stamp(animating, build_anim);
         animating
+    }
+
+    /// Schedules one immediate recovery wake when a non-snapshot frame drops glyphs or icons from
+    /// glyph atlas overflow (`Atlas::missed_this_frame`), without spinning if consecutive frames
+    /// still exceed `MAX_OVERFLOW_PAGES`.
+    pub(in crate::runtime) fn note_atlas_miss_recovery(&mut self) {
+        if self.paint.is_snapshot() {
+            return;
+        }
+        let missed_now = self.text.atlas.missed_this_frame();
+        if missed_now && !self.paint.fast.prev_frame_missed_glyphs {
+            self.schedule_wakes([std::time::Duration::ZERO]);
+        }
+        self.paint.fast.prev_frame_missed_glyphs = missed_now;
     }
 
     /// Whether a pending or scheduled poll wake is already due at the current clock.
@@ -342,6 +374,7 @@ impl RuntimeCore {
             let tracing = self.tracing();
             self.motion.capture_flights(
                 &self.tree.nodes,
+                &self.tree.tables,
                 &mut self.paint,
                 &mut self.text,
                 self.env.scale,

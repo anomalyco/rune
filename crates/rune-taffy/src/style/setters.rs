@@ -67,18 +67,9 @@ fn split_box_placement_style(b: &mut Style) -> Style {
     }
     b.position = Position::Relative;
     b.inset = Rect::auto();
-    b.size = Size {
-        width: Dimension::AUTO,
-        height: Dimension::AUTO,
-    };
-    b.min_size = Size {
-        width: LengthPercentageAuto::ZERO,
-        height: LengthPercentageAuto::ZERO,
-    };
-    b.max_size = Size {
-        width: LengthPercentageAuto::AUTO,
-        height: LengthPercentageAuto::AUTO,
-    };
+    b.size = Size::auto();
+    b.min_size = Size::zero();
+    b.max_size = Size::auto();
     b.margin = Rect::zero();
     b.flex_grow = 1.0;
     b.flex_shrink = 1.0;
@@ -134,14 +125,7 @@ macro_rules! compact_setters {
             #[inline(always)]
             pub fn $name(&mut self, v: $ty) {
                 self.$hot = $( (self.$hot & $mask) | )? $pack(v);
-                if let Some(rc) = &mut self.extra
-                    && matches!(rc.as_ref(), ColdStyle::Full(_))
-                {
-                    let ColdStyle::Full(s) = Rc::make_mut(rc) else {
-                        unreachable!();
-                    };
-                    s.$cold = v;
-                }
+                self.sync_full(|s| s.$cold = v);
             }
         )*
     };
@@ -231,6 +215,29 @@ impl CompactStyle {
             }
             f(s);
         });
+    }
+
+    /// Mirrors a hot-field write into a full cold style, if there is one.
+    #[inline(always)]
+    fn sync_full(&mut self, f: impl FnOnce(&mut Style)) {
+        if let Some(rc) = &mut self.extra
+            && matches!(rc.as_ref(), ColdStyle::Full(_))
+        {
+            let ColdStyle::Full(s) = Rc::make_mut(rc) else {
+                unreachable!();
+            };
+            f(s);
+        }
+    }
+
+    #[inline(always)]
+    fn set_pos_absolute_bits(&mut self) {
+        self.mode_flags = (self.mode_flags & !MODE_POS_MASK) | (2 << MODE_POS_SHIFT);
+    }
+
+    #[inline(always)]
+    fn set_display_bits(&mut self, display: Display) {
+        self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | encode_display(display);
     }
 
     compact_setters! {
@@ -354,14 +361,7 @@ impl CompactStyle {
     pub fn set_flex_wrap(&mut self, wrap: FlexWrap) {
         if let Some(code) = encode_wrap(wrap) {
             self.box_flags = (self.box_flags & !(0b11 << 2)) | (code << 2);
-            if let Some(rc) = &mut self.extra
-                && matches!(rc.as_ref(), ColdStyle::Full(_))
-            {
-                let ColdStyle::Full(s) = Rc::make_mut(rc) else {
-                    unreachable!();
-                };
-                s.flex_wrap = wrap;
-            }
+            self.sync_full(|s| s.flex_wrap = wrap);
             return;
         }
         self.modify_cold(|s| s.flex_wrap = wrap);
@@ -371,14 +371,7 @@ impl CompactStyle {
     pub fn set_overflow(&mut self, x: Overflow, y: Overflow) {
         self.box_flags =
             (self.box_flags & 0x0F) | (encode_overflow(x) << 4) | (encode_overflow(y) << 6);
-        if let Some(rc) = &mut self.extra
-            && matches!(rc.as_ref(), ColdStyle::Full(_))
-        {
-            let ColdStyle::Full(s) = Rc::make_mut(rc) else {
-                unreachable!();
-            };
-            s.overflow = Point { x, y };
-        }
+        self.sync_full(|s| s.overflow = Point { x, y });
     }
 
     compact_setters! {
@@ -414,15 +407,13 @@ impl CompactStyle {
     pub fn set_hidden(&mut self, hidden: bool) {
         if hidden {
             if !self.is_full() {
-                self.mode_flags =
-                    (self.mode_flags & !MODE_DISPLAY_MASK) | encode_display(Display::None);
+                self.set_display_bits(Display::None);
             } else {
                 self.modify_cold(|s| s.display = Display::None);
             }
         } else if self.is_hidden() {
             if !self.is_full() {
-                self.mode_flags =
-                    (self.mode_flags & !MODE_DISPLAY_MASK) | encode_display(Display::Flex);
+                self.set_display_bits(Display::Flex);
             } else {
                 self.modify_cold(|s| {
                     s.display = if has_grid_container_fields(s) {
@@ -446,54 +437,32 @@ impl CompactStyle {
     pub fn set_grid_place(&mut self, col: usize, cols: usize, row: usize, rows: usize) {
         let at = |i: usize| (i.min(i16::MAX as usize - 1) + 1) as i16;
         let over = |n: usize| n.clamp(1, u16::MAX as usize) as u16;
-        if !self.is_full() {
-            self.modify_box_model(|bm| {
-                bm.grid_column = Line {
-                    start: CompactGridPlacement::Line(at(col)),
-                    end: CompactGridPlacement::Span(over(cols)),
-                };
-                bm.grid_row = Line {
-                    start: CompactGridPlacement::Line(at(row)),
-                    end: CompactGridPlacement::Span(over(rows)),
-                };
-            });
-        } else {
-            self.modify_cold(|s| {
-                s.grid_column = Line {
-                    start: line(at(col)),
-                    end: span(over(cols)),
-                };
-                s.grid_row = Line {
-                    start: line(at(row)),
-                    end: span(over(rows)),
-                };
-            });
-        }
+        self.set_grid_lines(at(col), over(cols), at(row), over(rows));
     }
 
     #[inline(always)]
     pub fn set_grid_cell(&mut self, column: usize) {
+        self.set_grid_lines(column as i16 + 1, 1, 1, 1);
+    }
+
+    /// Places the item at 1-based lines `col` / `row`, spanning `cols` / `rows` tracks.
+    #[inline(always)]
+    fn set_grid_lines(&mut self, col: i16, cols: u16, row: i16, rows: u16) {
         if !self.is_full() {
             self.modify_box_model(|bm| {
-                bm.grid_column = Line {
-                    start: CompactGridPlacement::Line(column as i16 + 1),
-                    end: CompactGridPlacement::Span(1),
+                let at = |l, n| Line {
+                    start: CompactGridPlacement::Line(l),
+                    end: CompactGridPlacement::Span(n),
                 };
-                bm.grid_row = Line {
-                    start: CompactGridPlacement::Line(1),
-                    end: CompactGridPlacement::Span(1),
-                };
+                (bm.grid_column, bm.grid_row) = (at(col, cols), at(row, rows));
             });
         } else {
             self.modify_cold(|s| {
-                s.grid_column = Line {
-                    start: line(column as i16 + 1),
-                    end: span(1),
+                let at = |l, n| Line {
+                    start: line(l),
+                    end: span(n),
                 };
-                s.grid_row = Line {
-                    start: line(1),
-                    end: span(1),
-                };
+                (s.grid_column, s.grid_row) = (at(col, cols), at(row, rows));
             });
         }
     }
@@ -505,26 +474,21 @@ impl CompactStyle {
             Some(ColdStyle::BoxModel(bm)) if bm.position == Position::Absolute
         );
         if self.extra.is_none() || already_abs_bm {
-            self.mode_flags = (self.mode_flags & !MODE_POS_MASK) | (2 << MODE_POS_SHIFT);
+            self.set_pos_absolute_bits();
             return;
         }
         if !self.is_full() {
             self.modify_box_model(|bm| bm.position = Position::Absolute);
         } else {
-            if let Some(rc) = &mut self.extra {
-                let ColdStyle::Full(s) = Rc::make_mut(rc) else {
-                    unreachable!();
-                };
-                s.position = Position::Absolute;
-            }
-            self.mode_flags = (self.mode_flags & !MODE_POS_MASK) | (2 << MODE_POS_SHIFT);
+            self.sync_full(|s| s.position = Position::Absolute);
+            self.set_pos_absolute_bits();
         }
     }
 
     #[inline(always)]
     pub fn set_absolute_inset(&mut self, inset: Rect<LengthPercentageAuto>) {
         if self.extra.is_none() && rect_is_auto_lpa(&inset) {
-            self.mode_flags = (self.mode_flags & !MODE_POS_MASK) | (2 << MODE_POS_SHIFT);
+            self.set_pos_absolute_bits();
             return;
         }
         if !self.is_full()
@@ -581,19 +545,15 @@ impl CompactStyle {
     pub fn take_box_placement(&mut self) -> Self {
         if self.extra.is_none() {
             let hidden = (self.mode_flags & MODE_DISPLAY_MASK) == encode_display(Display::None);
+            let moved = MODE_POS_MASK | MODE_BASIS_ZERO;
             let mut outer = Self::rune_base(FlexDirection::Column);
             outer.vals[..6].copy_from_slice(&self.vals[..6]);
             outer.len_tags = (outer.len_tags & !0x0FFF) | (self.len_tags & 0x0FFF);
             outer.flex_grow_bf16 = self.flex_grow_bf16;
             outer.flex_shrink_bf16 = self.flex_shrink_bf16;
-            outer.mode_flags = (outer.mode_flags
-                & !(MODE_DISPLAY_MASK | MODE_POS_MASK | MODE_BASIS_ZERO))
-                | (if hidden {
-                    encode_display(Display::None)
-                } else {
-                    encode_display(Display::Flex)
-                })
-                | (self.mode_flags & (MODE_POS_MASK | MODE_BASIS_ZERO));
+            outer.mode_flags = (outer.mode_flags & !(MODE_DISPLAY_MASK | moved))
+                | encode_display(if hidden { Display::None } else { Display::Flex })
+                | (self.mode_flags & moved);
             outer.align_self_u8 = self.align_self_u8;
             outer.box_flags = (outer.box_flags & 0x0F) | (self.box_flags & 0xF0);
 
@@ -601,8 +561,7 @@ impl CompactStyle {
             self.len_tags = (self.len_tags & 0xF000) | 0b0000_1010_0000_1010;
             self.flex_grow_bf16 = ONE_BF16;
             self.flex_shrink_bf16 = ONE_BF16;
-            self.mode_flags = (self.mode_flags
-                & !(MODE_DISPLAY_MASK | MODE_POS_MASK | MODE_BASIS_ZERO))
+            self.mode_flags = (self.mode_flags & !(MODE_DISPLAY_MASK | moved))
                 | encode_display(Display::Flex)
                 | (1 << MODE_POS_SHIFT);
             self.align_self_u8 = ALIGN_SELF_NONE;
@@ -612,32 +571,18 @@ impl CompactStyle {
         let Some(rc) = self.extra.take() else {
             unreachable!("checked self.extra.is_none() above");
         };
-        let outer = match Rc::try_unwrap(rc) {
-            Ok(ColdStyle::Full(mut b)) => {
+        let outer = match Rc::unwrap_or_clone(rc) {
+            ColdStyle::Full(mut b) => {
                 let outer = split_box_placement_style(&mut b);
                 *self = Self::from_boxed_style(b);
                 outer
             }
-            Ok(ColdStyle::BoxModel(bm)) => {
+            ColdStyle::BoxModel(bm) => {
                 let mut b = self.box_model_to_style(&bm);
                 let outer = split_box_placement_style(&mut b);
                 *self = Self::from_style(b);
                 outer
             }
-            Err(shared) => match shared.as_ref() {
-                ColdStyle::Full(boxed) => {
-                    let mut b = boxed.clone();
-                    let outer = split_box_placement_style(&mut b);
-                    *self = Self::from_boxed_style(b);
-                    outer
-                }
-                ColdStyle::BoxModel(bm) => {
-                    let mut b = self.box_model_to_style(bm);
-                    let outer = split_box_placement_style(&mut b);
-                    *self = Self::from_style(b);
-                    outer
-                }
-            },
         };
         if whole {
             self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;

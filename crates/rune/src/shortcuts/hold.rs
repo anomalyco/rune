@@ -7,7 +7,7 @@
 
 use super::ShortcutId;
 use crate::machine::Effects;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 /// Whether a global shortcut transition is a press or a release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,7 +68,7 @@ pub(super) fn step(state: &mut HoldState, event: HoldEvent) -> Effects<HoldEffec
 /// Tracks the held state of every active global shortcut on one host.
 #[derive(Default)]
 pub(super) struct HoldTracker {
-    states: HashMap<ShortcutId, HoldState>,
+    states: FxHashMap<ShortcutId, HoldState>,
 }
 
 impl HoldTracker {

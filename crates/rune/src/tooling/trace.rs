@@ -1,5 +1,6 @@
 //! Motion-lint JSONL trace writer and headless element-tree JSON snapshots.
 
+use std::fmt::Write as _;
 use std::io::Write;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -490,11 +491,11 @@ impl Trace {
         line.pop(); // Append scalar fields to the same frame object.
         self.channels.write_json(&mut line);
         if let Some(target) = timing.target_ms {
-            line.push_str(&format!(r#","target_ms":{target}"#));
+            write!(line, r#","target_ms":{target}"#).ok();
         }
         if let Some(hz) = timing.hz.filter(|hz| hz.is_finite() && *hz > 0.0).map(r2_f64).filter(|&hz| hz > 0.0 && hz != self.hz) {
             self.hz = hz;
-            line.push_str(&format!(r#","hz":{hz}"#));
+            write!(line, r#","hz":{hz}"#).ok();
         }
         if let Some(presents) = self.presents.as_mut() {
             presents.push(line, timing.drawable, timing.continuous, &mut self.out);

@@ -149,17 +149,21 @@ pub fn dedup_deps(deps: &mut Vec<RecordedDep>) {
         crate::HashMap::with_capacity_and_hasher(deps.len(), Default::default());
     let mut write = 0usize;
     for read in 0..deps.len() {
-        let id = deps[read].id;
-        if let Some(&prev) = seen.get(&id) {
-            if deps[read].rev > deps[prev].rev {
-                deps.swap(prev, read);
+        // Single probe per dependency: `entry` replaces the `get` + `insert` pair on first reads.
+        match seen.entry(deps[read].id) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let prev = *e.get();
+                if deps[read].rev > deps[prev].rev {
+                    deps.swap(prev, read);
+                }
             }
-        } else {
-            seen.insert(id, write);
-            if write != read {
-                deps.swap(write, read);
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(write);
+                if write != read {
+                    deps.swap(write, read);
+                }
+                write += 1;
             }
-            write += 1;
         }
     }
     deps.truncate(write);

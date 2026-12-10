@@ -454,6 +454,8 @@ impl<T> std::future::Future for Oneshot<T> {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
 fn web_non_jspi_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
@@ -462,6 +464,8 @@ fn web_non_jspi_error() -> io::Error {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
 fn js_error_io(err: wasm_bindgen::JsValue) -> io::Error {
     let msg = err
         .as_string()

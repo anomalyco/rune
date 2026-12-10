@@ -24,8 +24,8 @@ pub fn title(s: &str) -> El {
     text(s).font(font(13.0, 560.0)).color(c(color::TEXT_2))
 }
 
-pub fn caption(s: impl Into<String>) -> El {
-    text(s.into()).font(font(12.0, 460.0)).color(c(color::TEXT_3))
+pub fn caption(s: impl rune::IntoTextStr) -> El {
+    text(s).font(font(12.0, 460.0)).color(c(color::TEXT_3))
 }
 
 /// A tile: a rounded card with a title row (title on the left, `aside` on the right) over `body`.

@@ -22,11 +22,11 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
 /// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, effective_top_inset)`, if no
 /// nested scroll/growth/clipping/partial-height container or preceding non-ancestor block sits
 /// between row `j` and the header.
-fn fold_leading_top_header(nodes: &[Node], j: usize, end: usize) -> Option<(usize, f32)> {
+fn fold_leading_top_header(nodes: &[Node], tables: &types::NodeTables, j: usize, end: usize) -> Option<(usize, f32)> {
     let h = (j + 1..end).find(|&i| {
         nodes[i].in_flow() && nodes[i].sticky.as_ref().is_some_and(|st| st.is_top())
     })?;
-    let row_content_bottom = nodes[j].target[3] - nodes[j].inset[3] - 0.5;
+    let row_content_bottom = nodes[j].target[3] - tables.node_inset(&nodes[j])[3] - 0.5;
     let valid_chain = std::iter::successors(nodes[h].parent(), |&p| nodes[p].parent())
         .take_while(|&p| p > j)
         .all(|p| {
@@ -216,11 +216,12 @@ impl RuntimeCore {
         let raw_row_y = (self.paint.drawn.len() == self.tree.nodes.len()).then(|| {
             let row = self.tree.nodes.iter().position(|n| n.id == nodes[j].id)?;
             let view = self.tree.nodes.iter().position(|n| n.id == nodes[s].id)?;
-            let scale = self.paint.drawn_scale.get(view).copied().filter(|&k| k > 1e-4)?;
+            let scale = self.paint.drawn_scale_at(view);
+            if scale <= 1e-4 { return None; }
             Some((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale)
         }).flatten();
         let shown = raw_row_y.unwrap_or(0.0).max(0.0);
-        let leading_hdr = fold_leading_top_header(nodes, j, end);
+        let leading_hdr = fold_leading_top_header(nodes, &self.tree.tables, j, end);
         let hdr_shown = match (raw_row_y, leading_hdr) {
             (Some(ry), Some((h, inset))) => {
                 (ry + (nodes[h].target[1] - nodes[j].target[1]).max(0.0) - inset).max(shown)

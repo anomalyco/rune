@@ -110,7 +110,7 @@ impl RuntimeCore {
                     spec.exact_lines,
                     spec.cold.line_height_mode,
                     spec.max_lines as usize,
-                    n.flow,
+                    n.flow(),
                     inp.single_line,
                 )
             };

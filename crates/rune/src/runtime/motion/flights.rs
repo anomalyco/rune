@@ -11,6 +11,7 @@ impl tracks::MotionState {
     pub(in crate::runtime) fn capture_flights(
         &mut self,
         nodes: &[Node],
+        tables: &types::NodeTables,
         paint: &mut paint_state::PaintState,
         text: &mut TextSystem,
         scale: f32,
@@ -20,10 +21,10 @@ impl tracks::MotionState {
         tx: &mut Tx,
     ) {
         for (source, target) in tx.take_cold(|cold| &mut cold.text_flights) {
-            self.capture_text_flight(nodes, paint, text, scale, viewport, t, source, target);
+            self.capture_text_flight(nodes, tables, paint, text, scale, viewport, t, source, target);
         }
         for (source, target, gate) in tx.take_cold(|cold| &mut cold.launches) {
-            self.capture_launch(nodes, paint, scale, viewport, source, target, gate, tracing);
+            self.capture_launch(nodes, tables, paint, scale, viewport, source, target, gate, tracing);
         }
     }
 
@@ -245,6 +246,7 @@ impl tracks::MotionState {
     pub(in crate::runtime) fn capture_text_flight(
         &mut self,
         nodes: &[Node],
+        tables: &types::NodeTables,
         paint: &mut paint_state::PaintState,
         text: &mut TextSystem,
         scale: f32,
@@ -256,7 +258,7 @@ impl tracks::MotionState {
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else { return };
         let (Some(spec), Some(laid), Some(r)) = (&n.text(), &n.text_layout(), paint.drawn.get(i)) else { return };
         if spec.redacted || spec.display_str(n.input.as_deref()).is_empty() { return; }
-        let (rect, origin) = text_extent(n, spec, laid.view(), *r, scale);
+        let (rect, origin) = text_extent(tables.node_inset(n), spec, laid.view(), *r, scale);
         let clip = screen_clip_of(n.parent(), &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
         let clip = [rect.x.max(clip[0]).max(0.0), rect.y.max(clip[1]).max(0.0),
             (rect.x + rect.w).min(clip[2]).min(viewport.0), (rect.y + rect.h).min(clip[3]).min(viewport.1)];
@@ -291,6 +293,7 @@ impl tracks::MotionState {
     pub(in crate::runtime) fn capture_launch(
         &mut self,
         nodes: &[Node],
+        tables: &types::NodeTables,
         paint: &paint_state::PaintState,
         scale: f32,
         viewport: (f32, f32),
@@ -324,7 +327,7 @@ impl tracks::MotionState {
         let found = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
             let (Some(spec), Some(laid), Some(r)) = (&nodes[j].text(), &nodes[j].text_layout(), paint.drawn.get(j)) else { return None };
             if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
-            let (_, origin) = text_extent(&nodes[j], spec, laid.view(), *r, scale);
+            let (_, origin) = text_extent(tables.node_inset(&nodes[j]), spec, laid.view(), *r, scale);
             let raw_clip = screen_clip_of(nodes[j].parent(), &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
             let has_clip = raw_clip[0] > -1e4 || raw_clip[1] > -1e4 || raw_clip[2] < 1e4 || raw_clip[3] < 1e4;
             let from_clip = has_clip.then_some([
@@ -405,7 +408,7 @@ impl tracks::MotionState {
             let rel = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
                 let (Some(spec), Some(laid)) = (&nodes[j].text(), &nodes[j].text_layout()) else { return None };
                 let r = nodes[j].target;
-                let (_, origin) = text_extent(&nodes[j], spec, laid.view(), [r[0], r[1], r[2] - r[0], r[3] - r[1]], scale);
+                let (_, origin) = text_extent(tree.tables.node_inset(&nodes[j]), spec, laid.view(), [r[0], r[1], r[2] - r[0], r[3] - r[1]], scale);
                 Some([origin[0] - t[0], origin[1] - t[1]])
             }).unwrap_or([0.0; 2]);
             // Scroll offsets live outside the scene: subtract the destination's. Under a still

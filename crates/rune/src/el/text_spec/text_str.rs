@@ -1,0 +1,476 @@
+//! Zero-allocation string storage ([`TextStr`]) for `TextSpec::content`.
+//!
+//! Matches `String`'s stack size (`24` bytes on 64-bit, `12` bytes on 32-bit/`wasm32`), keeping
+//! `TextSpec` at its locked 112-byte size while eliminating per-build heap allocations for
+//! `'static` slices, shared `Rc<str>` handles, and short inline strings.
+
+use std::borrow::{Borrow, Cow};
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::rc::Rc;
+
+use zeroize::Zeroize;
+
+#[cfg(target_pointer_width = "64")]
+const INLINE_CAP: usize = 22;
+#[cfg(not(target_pointer_width = "64"))]
+const INLINE_CAP: usize = 10;
+
+/// Opaque inline UTF-8 storage carried by [`TextStr::Inline`].
+///
+/// Intentionally not `Copy` so `.secure()` zeroization never leaves implicit stack duplicates.
+#[derive(Clone)]
+pub struct InlineTextStr {
+    len: u8,
+    buf: [u8; INLINE_CAP],
+}
+
+impl InlineTextStr {
+    #[inline]
+    fn from_short(s: &str) -> Self {
+        debug_assert!(s.len() <= INLINE_CAP);
+        let mut buf = [0u8; INLINE_CAP];
+        buf[..s.len()].copy_from_slice(s.as_bytes());
+        Self { len: s.len() as u8, buf }
+    }
+
+    /// Borrows the inline UTF-8 string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        let len = (self.len as usize).min(INLINE_CAP);
+        std::str::from_utf8(&self.buf[..len]).unwrap_or("")
+    }
+
+    #[inline]
+    fn wipe(&mut self) {
+        self.buf.zeroize();
+        self.len = 0;
+    }
+}
+
+impl fmt::Debug for InlineTextStr {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+/// Compact string storage for `TextSpec::content`.
+///
+/// Exact same stack footprint as `String` (`24` bytes on 64-bit, `12` bytes on 32-bit/`wasm32`),
+/// while avoiding heap allocation for `'static` slices ([`TextStr::Static`]), shared `Rc<str>`
+/// handles ([`TextStr::Shared`]), and short strings up to 22 UTF-8 bytes on 64-bit (10 on 32-bit)
+/// stored inline ([`TextStr::Inline`]).
+pub enum TextStr {
+    /// Zero-allocation `'static` string slice.
+    Static(&'static str),
+    /// Zero-allocation, O(1)-clone reference-counted string.
+    ///
+    /// Shared `Rc<str>` allocations are immutable and cannot be volatile-zeroized in place under
+    /// `#![forbid(unsafe_code)]`; do not pass secret text as `Rc<str>` to `El::secure` (pass an
+    /// owned `String` instead).
+    Shared(Rc<str>),
+    /// Exact-fit heap-owned string slice.
+    Owned(Box<str>),
+    /// Inline UTF-8 bytes for short strings (`len <= 22` on 64-bit, `<= 10` on 32-bit).
+    Inline(InlineTextStr),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<TextStr>() == 24);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<TextStr>() == 12);
+
+impl TextStr {
+    /// Empty zero-allocation string.
+    pub const EMPTY: Self = Self::Static("");
+
+    /// Wraps a `'static` string slice with zero heap allocation regardless of length.
+    #[inline]
+    pub const fn from_static(s: &'static str) -> Self {
+        Self::Static(s)
+    }
+
+    /// Wraps a shared `Rc<str>` with zero heap allocation and O(1) clones (`EMPTY` when empty).
+    ///
+    /// Because `Rc<str>` is shared and immutable (and cannot be volatile-zeroized in place under
+    /// `#![forbid(unsafe_code)]`), do not pass secret text as `Rc<str>` to `El::secure`; pass an
+    /// owned `String` instead.
+    #[inline]
+    pub fn from_shared(s: Rc<str>) -> Self {
+        if s.is_empty() { Self::EMPTY } else { Self::Shared(s) }
+    }
+
+    /// Allocates a dedicated heap-owned copy (empty strings stay [`Self::EMPTY`]).
+    #[inline]
+    pub(crate) fn owned_from_str(s: &str) -> Self {
+        if s.is_empty() { Self::EMPTY } else { Self::Owned(Box::from(s)) }
+    }
+
+    /// Borrows the underlying UTF-8 string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(rc) => rc,
+            Self::Owned(b) => b,
+            Self::Inline(inline) => inline.as_str(),
+        }
+    }
+
+    /// Heap byte capacity uniquely owned by this `TextStr` (`0` for `Static`, `Inline`, or shared
+    /// `Rc<str>` with `strong_count > 1`).
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        match self {
+            Self::Static(_) | Self::Inline(_) => 0,
+            Self::Shared(rc) => if Rc::strong_count(rc) == 1 { rc.len() } else { 0 },
+            Self::Owned(b) => b.len(),
+        }
+    }
+
+    /// No-op: every heap-backed [`TextStr`] variant is already exact-fit.
+    #[inline]
+    pub fn shrink_to_fit(&mut self) {}
+
+    /// Estimated heap bytes attributable to this `TextStr` (`0` for `Static`/`Inline`,
+    /// `len / strong_count` for `Shared`, `len` for `Owned`).
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Static(_) | Self::Inline(_) => 0,
+            Self::Shared(rc) => rc.len() / Rc::strong_count(rc),
+            Self::Owned(b) => b.len(),
+        }
+    }
+
+    /// Retained heap bytes deduplicating shared `Rc<str>` allocations through `seen`.
+    #[inline]
+    pub(crate) fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
+        match self {
+            Self::Static(_) | Self::Inline(_) => 0,
+            Self::Owned(b) => b.len(),
+            Self::Shared(rc) => {
+                let rc_hdr = 2 * std::mem::size_of::<usize>();
+                if Rc::strong_count(rc) == 1 || seen.insert((Rc::as_ptr(rc) as *const u8).addr()) {
+                    rc_hdr.saturating_add(rc.len())
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// Converts into an owned `String`, reusing the heap buffer zero-copy when [`Self::Owned`].
+    #[inline]
+    pub fn into_string(self) -> String {
+        match self {
+            Self::Static(s) => s.to_owned(),
+            Self::Shared(rc) => rc.as_ref().to_owned(),
+            Self::Owned(b) => String::from(b),
+            Self::Inline(inline) => inline.as_str().to_owned(),
+        }
+    }
+
+    /// Ensures non-empty content lives in a uniquely owned heap buffer so `.secure()` wiping
+    /// zeroizes and releases a dedicated allocation. Wipes any `Inline` bytes in place before
+    /// overwriting `*self` so no secret bytes survive in enum padding.
+    pub(crate) fn materialize_owned(&mut self) {
+        if matches!(self, Self::Owned(_)) {
+            return;
+        }
+        let next = {
+            let s = self.as_str();
+            if s.is_empty() { Self::EMPTY } else { Self::Owned(Box::from(s)) }
+        };
+        if let Self::Inline(inline) = self {
+            inline.wipe();
+        }
+        *self = next;
+    }
+
+    /// Volatile-zeroizes any uniquely owned buffer (wiping `Inline` bytes in place before
+    /// overwriting `*self`) and resets to [`Self::EMPTY`].
+    pub(crate) fn wipe(&mut self) {
+        if let Self::Inline(inline) = self {
+            inline.wipe();
+        }
+        if let Self::Owned(b) = std::mem::replace(self, Self::EMPTY) {
+            drop(crate::edit::Wiped(String::from(b)));
+        }
+    }
+
+    /// Whether this string is backed by a `'static` slice.
+    #[inline]
+    pub fn is_static(&self) -> bool { matches!(self, Self::Static(_)) }
+
+    /// Whether this string is backed by a shared `Rc<str>`.
+    #[inline]
+    pub fn is_shared(&self) -> bool { matches!(self, Self::Shared(_)) }
+
+    /// Whether this string is stored inline without a heap allocation.
+    #[inline]
+    pub fn is_inline(&self) -> bool { matches!(self, Self::Inline(_)) }
+
+    /// Returns the underlying `Rc<str>` when [`Self::Shared`].
+    #[inline]
+    pub fn as_shared(&self) -> Option<&Rc<str>> {
+        match self {
+            Self::Shared(rc) => Some(rc),
+            _ => None,
+        }
+    }
+}
+
+impl Default for TextStr {
+    #[inline]
+    fn default() -> Self { Self::EMPTY }
+}
+
+impl Clone for TextStr {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Static(s) => Self::Static(s),
+            Self::Shared(rc) => Self::Shared(Rc::clone(rc)),
+            Self::Owned(b) => Self::Owned(b.clone()),
+            Self::Inline(inline) => Self::Inline(inline.clone()),
+        }
+    }
+}
+
+impl Deref for TextStr {
+    type Target = str;
+    #[inline(always)]
+    fn deref(&self) -> &str { self.as_str() }
+}
+
+impl AsRef<str> for TextStr {
+    #[inline(always)]
+    fn as_ref(&self) -> &str { self.as_str() }
+}
+
+impl AsRef<[u8]> for TextStr {
+    #[inline(always)]
+    fn as_ref(&self) -> &[u8] { self.as_str().as_bytes() }
+}
+
+impl Borrow<str> for TextStr {
+    #[inline(always)]
+    fn borrow(&self) -> &str { self.as_str() }
+}
+
+impl PartialEq for TextStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shared(a), Self::Shared(b)) if Rc::ptr_eq(a, b) => true,
+            (Self::Static(a), Self::Static(b)) if std::ptr::eq(*a, *b) => true,
+            _ => self.as_str() == other.as_str(),
+        }
+    }
+}
+
+impl Eq for TextStr {}
+
+impl PartialOrd for TextStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+
+impl Ord for TextStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering { self.as_str().cmp(other.as_str()) }
+}
+
+impl Hash for TextStr {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) { self.as_str().hash(state); }
+}
+
+impl fmt::Display for TextStr {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl fmt::Debug for TextStr {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Debug::fmt(self.as_str(), f) }
+}
+
+impl PartialEq<str> for TextStr {
+    #[inline]
+    fn eq(&self, other: &str) -> bool { self.as_str() == other }
+}
+impl PartialEq<&str> for TextStr {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+}
+impl PartialEq<TextStr> for str {
+    #[inline]
+    fn eq(&self, other: &TextStr) -> bool { self == other.as_str() }
+}
+impl PartialEq<TextStr> for &str {
+    #[inline]
+    fn eq(&self, other: &TextStr) -> bool { *self == other.as_str() }
+}
+impl PartialEq<String> for TextStr {
+    #[inline]
+    fn eq(&self, other: &String) -> bool { self.as_str() == other.as_str() }
+}
+impl PartialEq<TextStr> for String {
+    #[inline]
+    fn eq(&self, other: &TextStr) -> bool { self.as_str() == other.as_str() }
+}
+impl PartialEq<Cow<'_, str>> for TextStr {
+    #[inline]
+    fn eq(&self, other: &Cow<'_, str>) -> bool { self.as_str() == other.as_ref() }
+}
+impl PartialEq<TextStr> for Cow<'_, str> {
+    #[inline]
+    fn eq(&self, other: &TextStr) -> bool { self.as_ref() == other.as_str() }
+}
+impl PartialEq<Rc<str>> for TextStr {
+    #[inline]
+    fn eq(&self, other: &Rc<str>) -> bool {
+        match self {
+            Self::Shared(rc) if Rc::ptr_eq(rc, other) => true,
+            _ => self.as_str() == other.as_ref(),
+        }
+    }
+}
+impl PartialEq<TextStr> for Rc<str> {
+    #[inline]
+    fn eq(&self, other: &TextStr) -> bool { other == self }
+}
+
+impl From<&str> for TextStr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        if s.is_empty() {
+            Self::EMPTY
+        } else if s.len() <= INLINE_CAP {
+            Self::Inline(InlineTextStr::from_short(s))
+        } else {
+            Self::Owned(Box::from(s))
+        }
+    }
+}
+impl From<&mut str> for TextStr {
+    #[inline]
+    fn from(s: &mut str) -> Self { Self::from(&*s) }
+}
+impl From<String> for TextStr {
+    #[inline]
+    fn from(s: String) -> Self {
+        if s.is_empty() {
+            if s.capacity() > 0 {
+                drop(crate::edit::Wiped(s));
+            }
+            Self::EMPTY
+        } else if s.capacity() > s.len() {
+            let boxed: Box<str> = Box::from(s.as_str());
+            drop(crate::edit::Wiped(s));
+            Self::Owned(boxed)
+        } else {
+            Self::Owned(s.into_boxed_str())
+        }
+    }
+}
+impl From<&String> for TextStr {
+    #[inline]
+    fn from(s: &String) -> Self { Self::from(s.as_str()) }
+}
+impl From<Box<str>> for TextStr {
+    #[inline]
+    fn from(s: Box<str>) -> Self { if s.is_empty() { Self::EMPTY } else { Self::Owned(s) } }
+}
+impl From<Rc<str>> for TextStr {
+    #[inline]
+    fn from(s: Rc<str>) -> Self { Self::from_shared(s) }
+}
+impl From<&Rc<str>> for TextStr {
+    #[inline]
+    fn from(s: &Rc<str>) -> Self { Self::from_shared(Rc::clone(s)) }
+}
+impl From<Cow<'_, str>> for TextStr {
+    #[inline]
+    fn from(s: Cow<'_, str>) -> Self {
+        match s {
+            Cow::Borrowed(b) => Self::from(b),
+            Cow::Owned(o) => Self::from(o),
+        }
+    }
+}
+impl From<char> for TextStr {
+    #[inline]
+    fn from(c: char) -> Self {
+        let mut buf = [0u8; 4];
+        Self::Inline(InlineTextStr::from_short(c.encode_utf8(&mut buf)))
+    }
+}
+impl From<TextStr> for String {
+    #[inline]
+    fn from(s: TextStr) -> Self { s.into_string() }
+}
+
+/// Types that convert into [`TextStr`] for [`text`](crate::text()), [`rich`](crate::rich),
+/// [`rich_shared`](crate::rich_shared), and [`El::set_content`](crate::El::set_content).
+///
+/// Short `&str` slices (`<= 22` UTF-8 bytes on 64-bit, `<= 10` on 32-bit), `Rc<str>`, `&Rc<str>`,
+/// `TextStr::Static`, and `char` convert without allocating on the heap.
+pub trait IntoTextStr {
+    /// Converts `self` into a compact [`TextStr`].
+    fn into_text_str(self) -> TextStr;
+}
+
+impl IntoTextStr for TextStr {
+    #[inline]
+    fn into_text_str(self) -> TextStr { self }
+}
+impl IntoTextStr for &TextStr {
+    #[inline]
+    fn into_text_str(self) -> TextStr { self.clone() }
+}
+impl IntoTextStr for &str {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from(self) }
+}
+impl IntoTextStr for &mut str {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from(&*self) }
+}
+impl IntoTextStr for String {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from(self) }
+}
+impl IntoTextStr for &String {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from(self.as_str()) }
+}
+impl IntoTextStr for Box<str> {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from(self) }
+}
+impl IntoTextStr for Rc<str> {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from_shared(self) }
+}
+impl IntoTextStr for &Rc<str> {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from_shared(Rc::clone(self)) }
+}
+impl IntoTextStr for Cow<'_, str> {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from(self) }
+}
+impl IntoTextStr for char {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from(self) }
+}
+
+#[cfg(test)]
+#[path = "text_str_tests.rs"]
+mod tests;

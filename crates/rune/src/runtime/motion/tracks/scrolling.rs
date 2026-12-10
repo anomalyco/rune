@@ -236,7 +236,7 @@ impl RuntimeCore {
             let Some(sp) = self.tree.nodes[i].scroll else {
                 continue;
             };
-            if self.tree.nodes[i].hidden || self.subtree_exiting(i) {
+            if self.tree.nodes[i].hidden() || self.subtree_exiting(i) {
                 continue;
             }
             let id = self.tree.nodes[i].id;

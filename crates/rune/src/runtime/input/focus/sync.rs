@@ -296,7 +296,7 @@ impl RuntimeCore {
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
             any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
                 n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.edit.focused)
-                    && !n.focus.disabled && !n.focus.opt_out && !n.inert && !ancestor_disabled(nodes, j)
+                    && !n.focus.disabled && !n.focus.opt_out && !n.inert() && !ancestor_disabled(nodes, j)
             }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
         });
         let was_focused = |edit: &crate::edit::TextEdit, path: &str| {
@@ -430,7 +430,7 @@ impl RuntimeCore {
             }
         }
         if self.edit.input_click.dragging_path().is_some_and(|p| {
-            !any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |_, n| !n.inert && n.input.is_some())
+            !any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |_, n| !n.inert() && n.input.is_some())
         }) {
             self.edit.drop_input_drag();
         }

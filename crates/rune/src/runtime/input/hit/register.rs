@@ -36,7 +36,7 @@ impl RuntimeCore {
                 self.unscale_hover_rect_from(n.parent(), rect_pt, turn_k)
             } else { rect_pt };
             let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-            let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
+            let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
             let cr = [
                 rect_pt[0].max(c[0] / s),
                 rect_pt[1].max(c[1] / s),
@@ -72,7 +72,7 @@ impl RuntimeCore {
             } else { rect_pt };
             self.hit.push_wheel_hit(n.id, r);
         }
-        if self.tree.nodes[i].cold.get().is_some_and(|c| c.help.is_some() && (!c.help_cut || c.help_cut_target.is_some() || c.help_cut_rest > 0 || self.tree.nodes[i].text_cut(s))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+        if self.tree.nodes[i].cold.get().is_some_and(|c| c.help.is_some() && (!c.help_cut || c.help_cut_target.is_some() || c.help_cut_rest > 0 || self.tree.nodes[i].text_cut(&self.tree.tables, s))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent().is_some() { pinh_clip } else { NO_CLIP };
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
             self.hit.push_help_hit(self.tree.nodes[i].id, r, hits_before, None);

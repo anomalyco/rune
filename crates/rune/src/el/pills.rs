@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::Color;
-use crate::el::{El, PillStyle};
+use crate::el::{El, PillStyle, SharedSpans};
 use crate::text::{BareIcon, PillChip, Replace, Span};
 
 impl El {
@@ -60,7 +60,7 @@ impl El {
                 bare: None,
             });
         }
-        t.spans = with_pill_colors(&t.spans, &t.cold.pills);
+        t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
         self
     }
 
@@ -108,7 +108,7 @@ impl El {
             margin_x: style.margin_x,
             bare: None,
         });
-        t.spans = with_pill_colors(&t.spans, &t.cold.pills);
+        t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
         self
     }
 }
@@ -557,7 +557,8 @@ pub(crate) fn with_pill_colors(spans: &[Span], pills: &[PillChip]) -> Vec<Span> 
     if pills.iter().all(|p| p.fg.is_none()) {
         return crate::text::flatten_spans(spans);
     }
-    let mut all = spans.to_vec();
+    let mut all = Vec::with_capacity(spans.len() + pills.len());
+    all.extend_from_slice(spans);
     all.extend(pills.iter().filter_map(|p| Some(Span { start: p.start, end: p.end, color: Some(p.fg?), ..Span::default() })));
     crate::text::flatten_spans(&all)
 }

@@ -31,7 +31,7 @@ use std::{
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 mod store;
@@ -132,7 +132,12 @@ impl Prefs {
     /// Sets `key` and saves. On an error the value is still set for this run.
     pub fn set<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), PrefsError> {
         let value = serde_json::to_value(value).map_err(|e| PrefsError::Serialize(e.to_string()))?;
-        self.values.insert(key.to_owned(), value);
+        // Overwriting an existing key reuses its owned `String` instead of allocating a new one.
+        if let Some(slot) = self.values.get_mut(key) {
+            *slot = value;
+        } else {
+            self.values.insert(key.to_owned(), value);
+        }
         self.save()
     }
 

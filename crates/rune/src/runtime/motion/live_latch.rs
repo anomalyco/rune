@@ -287,6 +287,7 @@ impl timer_wake::FrameState {
     pub(in crate::runtime) fn latch_live(
         &mut self,
         nodes: &mut [Node],
+        tables: &mut types::NodeTables,
         present_len: usize,
         live: &[usize],
         frozen_texts: &crate::runtime::selectable::freeze::FrozenMap,
@@ -366,7 +367,7 @@ impl timer_wake::FrameState {
                                     .flatten()
                                     .unwrap_or((None, None));
                                 rare.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
-                                    content: spec.content.clone(),
+                                    content: spec.content.as_str().to_owned(),
                                     shape: spec.shape(),
                                     inline_boxes: spec.cold.inline_boxes.clone(),
                                     single_line_size,
@@ -377,7 +378,7 @@ impl timer_wake::FrameState {
                             let old_metrics = (can_reflow && !is_fixed_box && tn.epoch == cur_epoch && cold.elided.is_none())
                                 .then(|| single_line_metrics(tn.layout.as_ref(), spec, scale))
                                 .flatten();
-                            spec.replace_content(live_text.to_string());
+                            spec.replace_content(crate::el::TextStr::from(&*live_text));
                             spec.remap_inline_boxes_for_live();
                             spec.apply_case();
                             node_text_changed = true;
@@ -442,7 +443,7 @@ impl timer_wake::FrameState {
                     }
                 }
                 if layout_text_in_place {
-                    super::super::commit::relayout::lay_out_live_text_in_place(text, node, scale);
+                    super::super::commit::relayout::lay_out_live_text_in_place(text, node, tables, scale);
                 }
             }
             if node_text_changed
@@ -455,6 +456,7 @@ impl timer_wake::FrameState {
                     taffy,
                     text,
                     &mut nodes[..present_len],
+                    tables,
                     scene,
                     i,
                     scale,
@@ -786,7 +788,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {
         let lists = self.node_lists();
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        self.frame.latch_live(&mut self.tree.nodes, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
+        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
     }
 }
 

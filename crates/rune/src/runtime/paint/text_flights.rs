@@ -9,6 +9,7 @@ impl state::PaintState {
         &mut self,
         flights: &mut Vec<TextFlight>,
         nodes: &[Node],
+        tables: &types::NodeTables,
         scene: &Scene,
         text: &mut TextSystem,
         images: &mut crate::pixels::ImageAtlas,
@@ -29,7 +30,7 @@ impl state::PaintState {
             let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { return false };
             // Both ends are measured by their laid-out text, so a destination box wider than its
             // text (a body stretched across a column) doesn't scale the flight.
-            let (target, origin) = text_extent(n, spec, TextFlow::Single(layout), self.drawn[i], s);
+            let (target, origin) = text_extent(tables.node_inset(n), spec, TextFlow::Single(layout), self.drawn[i], s);
             let keep = !f.measure(target, now, reduced);
             // Land sub-quantum size residuals before snapping both edges. Otherwise a settled
             // height can alternate by one quantum while its still-moving top crosses the grid.
