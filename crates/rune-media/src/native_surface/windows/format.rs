@@ -130,7 +130,7 @@ pub(crate) fn validate_dimensions(size: [u32; 2], format: Format) -> Result<(), 
 
 /// Validates a Win32 raw kernel `HANDLE` pointer (rejects null and `INVALID_HANDLE_VALUE`).
 pub(crate) fn is_valid_win_handle_raw(raw: *mut std::ffi::c_void) -> bool {
-    !raw.is_null() && raw != (-1_isize) as *mut std::ffi::c_void
+    !raw.is_null() && raw.addr() != (-1_isize) as usize
 }
 
 /// Validates an opened D3D12 resource's descriptor against the caller's declared dimensions,

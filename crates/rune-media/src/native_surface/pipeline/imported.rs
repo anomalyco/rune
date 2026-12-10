@@ -264,7 +264,7 @@ pub(super) fn stage_wgpu_waits<'a>(
 ) {
     let mut seen: Vec<usize> = Vec::new();
     for imp in frames {
-        let ptr = Arc::as_ptr(&imp.frame) as usize;
+        let ptr = Arc::as_ptr(&imp.frame).addr();
         if seen.contains(&ptr) { continue; }
         if let Source::PixelBuffer(b) = &imp.frame.source && b.stage_wgpu_wait(queue) {
             seen.push(ptr);
