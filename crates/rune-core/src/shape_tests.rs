@@ -279,6 +279,36 @@ fn self_crossing_pentagram_star_respects_nonzero_and_evenodd() {
 }
 
 #[test]
+fn self_intersecting_zero_net_area_bowtie_and_figure_eight_fill_both_lobes() {
+    let bowtie = vec![vec![[0.0, 0.0], [30.0, 30.0], [30.0, 0.0], [0.0, 30.0]]];
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let (verts, tris) = triangulate_compound(&bowtie, rule);
+        assert!((area(&verts, &tris) - 450.0).abs() < 1e-2, "{rule:?}: area={}", area(&verts, &tris));
+        assert_eq!(hits_at(&verts, &tris, [5.0, 15.0]), 1, "{rule:?}: left lobe filled");
+        assert_eq!(hits_at(&verts, &tris, [25.0, 15.0]), 1, "{rule:?}: right lobe filled");
+        assert_eq!(hits_at(&verts, &tris, [15.0, 5.0]), 0, "{rule:?}: top exterior empty");
+        assert_eq!(hits_at(&verts, &tris, [15.0, 25.0]), 0, "{rule:?}: bottom exterior empty");
+        assert_eq!(aa_edge_count(&tris), 6, "{rule:?}: 3 outer boundary edges per lobe");
+    }
+
+    // Pinched figure-eight touching at the shared center vertex (also zero net signed area).
+    let pinched = vec![vec![
+        [0.0, 0.0],
+        [15.0, 15.0],
+        [30.0, 0.0],
+        [30.0, 30.0],
+        [15.0, 15.0],
+        [0.0, 30.0],
+    ]];
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let (verts, tris) = triangulate_compound(&pinched, rule);
+        assert!((area(&verts, &tris) - 450.0).abs() < 1e-2, "{rule:?}: area={}", area(&verts, &tris));
+        assert_eq!(hits_at(&verts, &tris, [5.0, 15.0]), 1, "{rule:?}: left lobe filled");
+        assert_eq!(hits_at(&verts, &tris, [25.0, 15.0]), 1, "{rule:?}: right lobe filled");
+    }
+}
+
+#[test]
 fn overlapping_contours_merge_under_nonzero_and_xor_under_evenodd() {
     let contours = vec![rect_cw(0.0, 0.0, 100.0, 100.0), rect_cw(50.0, 50.0, 150.0, 150.0)];
     let (vn, tn) = triangulate_compound(&contours, FillRule::NonZero);
@@ -300,6 +330,8 @@ fn compound_edges_handle_empty_degenerate_non_finite_and_trimming() {
 
     let degenerate = vec![
         vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]],
+        vec![[0.0, 0.0], [10.0, 10.0], [20.0, 20.0]],
+        vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [10.0, 0.0]],
         vec![[f32::NAN, 0.0], [10.0, 0.0], [10.0, 10.0]],
         vec![[f32::INFINITY, 0.0], [10.0, 0.0], [10.0, 10.0]],
     ];
