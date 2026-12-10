@@ -194,18 +194,27 @@ impl Tree<'_> {
         if let Some(l) = n.label() { return Some(l.to_owned()); }
         if n.role() == Role::Label { return n.value().map(str::to_owned); }
         if !super::roles::named_by_accesskit(n.role()) { return None; }
-        let mut parts = Vec::new();
-        self.descendant_labels(n, &mut parts);
-        (!parts.is_empty()).then(|| parts.join(" "))
+        let mut out = String::new();
+        let mut count = 0usize;
+        self.descendant_labels(n, &mut out, &mut count);
+        (count > 0).then_some(out)
     }
 
-    fn descendant_labels(&self, n: &Node, out: &mut Vec<String>) {
+    fn descendant_labels(&self, n: &Node, out: &mut String, count: &mut usize) {
         for c in n.children() {
             let Some(c) = self.nodes.get(&c.0) else { continue };
             match c.role() {
-                Role::Label => if let Some(v) = c.value() { out.push(v.to_owned()) },
-                Role::Image => if let Some(l) = c.label() { out.push(l.to_owned()) },
-                Role::GenericContainer => self.descendant_labels(c, out),
+                Role::Label => if let Some(v) = c.value() {
+                    if *count > 0 { out.push(' '); }
+                    out.push_str(v);
+                    *count += 1;
+                },
+                Role::Image => if let Some(l) = c.label() {
+                    if *count > 0 { out.push(' '); }
+                    out.push_str(l);
+                    *count += 1;
+                },
+                Role::GenericContainer => self.descendant_labels(c, out, count),
                 _ => {}
             }
         }

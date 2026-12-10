@@ -216,28 +216,32 @@ impl RecordStopSummary {
     }
 }
 
-/// Blits or clips an RGBA8 source frame into a tightly packed `(dst_w, dst_h)` buffer so a
-/// window resize mid-recording never panics or corrupts the `ffmpeg` rawvideo stream.
+/// Blits or clips an RGBA8 source frame into a caller-owned tightly packed `(dst_w, dst_h)`
+/// buffer so a window resize mid-recording never panics, corrupts the `ffmpeg` rawvideo stream,
+/// or reallocates a multi-megabyte buffer per frame.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn fit_rgba_frame(
+pub(crate) fn fit_rgba_frame_into(
     src: &[u8],
     src_size: (u32, u32),
     dst_size: (u32, u32),
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     let expected = (dst_size.0 as usize)
         .saturating_mul(dst_size.1 as usize)
         .saturating_mul(4);
+    out.clear();
     if src_size == dst_size && src.len() == expected {
-        return src.to_vec();
+        out.extend_from_slice(src);
+        return;
     }
-    let mut out = vec![0u8; expected];
+    out.resize(expected, 0);
     let copy_w = src_size.0.min(dst_size.0) as usize;
     let copy_h = src_size.1.min(dst_size.1) as usize;
     let src_stride = (src_size.0 as usize).saturating_mul(4);
     let dst_stride = (dst_size.0 as usize).saturating_mul(4);
     let row_bytes = copy_w.saturating_mul(4);
     if row_bytes == 0 || src_stride == 0 || dst_stride == 0 {
-        return out;
+        return;
     }
     for y in 0..copy_h {
         let s_off = y.saturating_mul(src_stride);
@@ -246,5 +250,15 @@ pub(crate) fn fit_rgba_frame(
             out[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fit_rgba_frame(
+    src: &[u8],
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    fit_rgba_frame_into(src, src_size, dst_size, &mut out);
     out
 }

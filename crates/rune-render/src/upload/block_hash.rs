@@ -349,8 +349,8 @@ pub fn diff_with_shadow_from_with(
     skip_prefix: usize,
     mut write_span: impl FnMut(u64, &[u8]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, layer_scopes, skip_prefix, |span, scan| {
-        image_fast::write_promoted_with_scan(scratch, span.start, &instances[span], scan, &mut write_span);
+    diff_shadow_spans_from(held, instances, occ_valid, layer_scopes, skip_prefix, &mut |span, scan| {
+        image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, &mut write_span);
     })
 }
 
@@ -364,7 +364,7 @@ pub fn diff_shadow_with(
     skip_prefix: usize,
     mut emit_span: impl FnMut(usize, &[Instance]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, layer_scopes, skip_prefix, |span, _| {
+    diff_shadow_spans_from(held, instances, occ_valid, layer_scopes, skip_prefix, &mut |span, _| {
         emit_span(span.start, &instances[span]);
     })
 }
@@ -408,7 +408,7 @@ fn diff_shadow_spans_from(
     occ_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
     skip_prefix: usize,
-    mut flush_span: impl FnMut(std::ops::Range<usize>, SpanImageScan),
+    flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
     let prev_len = held.len();
     let shared = instances.len().min(prev_len);
@@ -448,7 +448,7 @@ fn diff_shadow_spans_from(
         let last = (first + 1..end)
             .rfind(|&i| { *compared += 1; !same(&instances[i..=i], &held[i..=i]) })
             .map_or(first + 1, |i| i + 1);
-        join_shadow_span(held, instances, &mut open, first..last, scopes, &mut outcome, compared, &mut flush_span);
+        join_shadow_span(held, instances, &mut open, first..last, scopes, &mut outcome, compared, flush_span);
     };
 
     let aligned_block = (prefix / BLOCK) * BLOCK;
@@ -463,10 +463,10 @@ fn diff_shadow_spans_from(
         scan_subblock(start, (start + BLOCK).min(shared), &mut compared);
     }
     if instances.len() > shared {
-        join_shadow_span(held, instances, &mut open, shared..instances.len(), scopes, &mut outcome, &mut compared, &mut flush_span);
+        join_shadow_span(held, instances, &mut open, shared..instances.len(), scopes, &mut outcome, &mut compared, flush_span);
     }
     if let Some(span) = open {
-        write_shadow_span(held, instances, span, scopes, &mut outcome, &mut compared, &mut flush_span);
+        write_shadow_span(held, instances, span, scopes, &mut outcome, &mut compared, flush_span);
     }
     (outcome, compared)
 }
@@ -480,6 +480,16 @@ pub fn diff_with_hashes_with(
     instances: &[Instance],
     prev_gpu_len: usize,
     mut write_span: impl FnMut(u64, &[u8]),
+) -> DiffOutcome {
+    diff_with_hashes_dyn(hashes, scratch, instances, prev_gpu_len, &mut write_span)
+}
+
+fn diff_with_hashes_dyn(
+    hashes: &mut Vec<BlockDigest>,
+    scratch: &mut Vec<Instance>,
+    instances: &[Instance],
+    prev_gpu_len: usize,
+    write_span: &mut dyn FnMut(u64, &[u8]),
 ) -> DiffOutcome {
     let new_blocks = instances.len().div_ceil(BLOCK);
     let mut rebatch = instances.len() != prev_gpu_len;
@@ -496,7 +506,7 @@ pub fn diff_with_hashes_with(
             if let Some((span, scan)) = open.take() {
                 spans += 1;
                 written += span.len() as u64;
-                image_fast::write_promoted_with_scan(scratch, span.start, &instances[span], scan, &mut write_span);
+                image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, write_span);
             }
             continue;
         }
@@ -513,7 +523,7 @@ pub fn diff_with_hashes_with(
                 if let Some((span, scan)) = open.replace((start..end, block_scan)) {
                     spans += 1;
                     written += span.len() as u64;
-                    image_fast::write_promoted_with_scan(scratch, span.start, &instances[span], scan, &mut write_span);
+                    image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, write_span);
                 }
             }
         }
@@ -521,7 +531,7 @@ pub fn diff_with_hashes_with(
     if let Some((span, scan)) = open {
         spans += 1;
         written += span.len() as u64;
-        image_fast::write_promoted_with_scan(scratch, span.start, &instances[span], scan, &mut write_span);
+        image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, write_span);
     }
     DiffOutcome::full(changed, rebatch, spans, written)
 }
@@ -552,6 +562,18 @@ pub fn write_patched_slots_with(
     layer_scopes: Option<&[(u32, u32)]>,
     mut write_span: impl FnMut(u64, &[u8]),
 ) -> DiffOutcome {
+    write_patched_slots_dyn(held, scratch, instances, patched, occ_valid, layer_scopes, &mut write_span)
+}
+
+fn write_patched_slots_dyn(
+    held: &mut [Instance],
+    scratch: &mut Vec<Instance>,
+    instances: &[Instance],
+    patched: &[u32],
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+    write_span: &mut dyn FnMut(u64, &[u8]),
+) -> DiffOutcome {
     debug_assert!(
         held.iter().zip(instances).enumerate().all(|(n, (h, i))| patched.binary_search(&(n as u32)).is_ok() || same(std::slice::from_ref(h), std::slice::from_ref(i))),
         "a loop-only frame changed an instance that isn't one of its slots"
@@ -576,7 +598,7 @@ pub fn write_patched_slots_with(
         held[start..end].copy_from_slice(&instances[start..end]);
         outcome.uploaded_spans += 1;
         outcome.uploaded_instances += (end - start) as u64;
-        image_fast::write_promoted_with_scan(scratch, start, &instances[start..end], scan, &mut write_span);
+        image_fast::write_promoted_with_scan_dyn(scratch, start, &instances[start..end], scan, write_span);
     }
     outcome
 }
@@ -727,7 +749,7 @@ fn join_shadow_span(
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
     compared: &mut u64,
-    flush_span: &mut impl FnMut(std::ops::Range<usize>, SpanImageScan),
+    flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) {
     match open {
         Some(o) if span.start <= o.end + BLOCK => o.end = span.end,
@@ -746,7 +768,7 @@ fn write_shadow_span(
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
     compared: &mut u64,
-    flush_span: &mut impl FnMut(std::ops::Range<usize>, SpanImageScan),
+    flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) {
     let scan = classify_shadow_span_counted(held, instances, span.clone(), scopes, outcome, compared);
     held[span.clone()].copy_from_slice(&instances[span.clone()]);
