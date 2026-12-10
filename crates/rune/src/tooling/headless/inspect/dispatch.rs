@@ -11,8 +11,8 @@ use crate::rewind::capture::{
 };
 use crate::time::Instant;
 use crate::tooling::inspect_socket::protocol::{
-    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_SHUTDOWN, ERR_STALE_REVISION,
-    ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition, hello_result,
+    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_SHUTDOWN,
+    ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition, hello_result_with_meta,
 };
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
@@ -22,13 +22,16 @@ use crate::tooling::tree_json_core;
 
 use super::super::windows::WindowPool;
 use super::input::{dispatch_headless_input, enqueue_headless_snap};
+use super::live::{HeadlessRecording, check_headless_batch_input_denied};
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
-enum PendingKind {
+pub(super) enum PendingKind {
     Wait,
     InputAck { dispatched: usize },
     ActionAck { action: &'static str, revision: u64 },
     ClockAdvance { advanced: f64 },
+    WindowResize { width: f32, height: f32 },
+    WindowAppearance,
 }
 
 struct PendingWait {
@@ -45,23 +48,33 @@ pub(super) struct HeadlessInspectBridge {
     /// Declared before `server` so pending waits cancel before `server` shuts down even if this
     /// struct drops directly without calling `shutdown()`.
     waits: Vec<PendingWait>,
+    pub(super) recordings: Vec<HeadlessRecording>,
     server: Option<InspectServer>,
-    default_window: Option<String>,
+    pub(super) default_window: Option<String>,
 }
 
 impl HeadlessInspectBridge {
     pub(super) fn new(server: InspectServer, default_window: Option<String>) -> Self {
-        Self { waits: Vec::new(), server: Some(server), default_window }
+        Self { waits: Vec::new(), recordings: Vec::new(), server: Some(server), default_window }
     }
 
     #[cfg(test)]
     pub(super) fn for_test(default_window: Option<String>) -> Self {
-        Self { waits: Vec::new(), server: None, default_window }
+        Self { waits: Vec::new(), recordings: Vec::new(), server: None, default_window }
     }
 
-    /// Earliest timeout deadline among active pending waits so the loop sleeps without polling.
+    /// Earliest timeout or recording tick deadline so the loop sleeps without polling.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
-        self.waits.iter().filter_map(|w| w.deadline).min()
+        self.waits
+            .iter()
+            .filter_map(|w| w.deadline)
+            .chain(
+                self.recordings
+                    .iter()
+                    .filter(|r| !r.recorder.is_stopped())
+                    .map(|r| r.next_tick),
+            )
+            .min()
     }
 
     /// Drains newly arrived socket requests and dispatches each against `pool`.
@@ -94,8 +107,9 @@ impl HeadlessInspectBridge {
         }
     }
 
-    /// Evaluates active condition waits against presented frames and expires timed-out waits.
+    /// Evaluates active recordings and condition waits against presented frames.
     pub(super) fn poll_waits(&mut self, pool: &mut WindowPool, now: Instant) {
+        self.poll_recordings(pool, now);
         if self.waits.is_empty() {
             return;
         }
@@ -132,6 +146,14 @@ impl HeadlessInspectBridge {
                         "t": win.app.rt().clock, "anim_t": win.app.rt().t,
                         "advanced": advanced, "presented": true,
                     })),
+                    PendingKind::WindowResize { width, height } => item.reply.send_ok(json!({
+                        "frame": frame, "window": item.window,
+                        "width": width, "height": height, "presented": true,
+                    })),
+                    PendingKind::WindowAppearance => item.reply.send_ok(json!({
+                        "frame": frame, "window": item.window,
+                        "dark": win.app.rt().env.system_dark, "presented": true,
+                    })),
                 }
                 continue;
             }
@@ -157,6 +179,9 @@ impl HeadlessInspectBridge {
                 Some(json!({ "window": item.window })),
             );
         }
+        for mut rec in self.recordings.drain(..) {
+            rec.recorder.shutdown();
+        }
         if let Some(mut server) = self.server.take() {
             server.shutdown();
         }
@@ -177,12 +202,13 @@ impl HeadlessInspectBridge {
         match request.method {
             Method::Hello => {
                 let (default_key, summaries, frame) =
-                    summarize_windows(pool, self.default_window.as_deref());
-                reply.send_ok(hello_result(default_key.as_deref(), summaries, frame));
+                    summarize_windows(pool, self.default_window.as_deref(), |k| self.is_recording_window(k));
+                let is_stdin = self.server.as_ref().is_some_and(InspectServer::is_stdin);
+                reply.send_ok(hello_result_with_meta(default_key.as_deref(), summaries, frame, is_stdin, false));
             }
             Method::Windows => {
                 let (default_key, summaries, frame) =
-                    summarize_windows(pool, self.default_window.as_deref());
+                    summarize_windows(pool, self.default_window.as_deref(), |k| self.is_recording_window(k));
                 reply.send_ok(json!({
                     "windows": summaries, "defaultWindow": default_key, "frame": frame,
                 }));
@@ -214,10 +240,19 @@ impl HeadlessInspectBridge {
                 );
                 reply.send_ok(payload);
             }
+            Method::Find { window, query } => self.dispatch_find(pool, window, query, reply),
             Method::Action { window, revision, target, action, custom_id, await_frame, timeout } => {
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let win = &mut pool.windows[idx];
                 let before_frame = win.inspect.presented_frame;
+                if win.app_options.is_inspect_input_denied() {
+                    reply.send_err(
+                        ERR_INPUT_DENIED,
+                        format!("window {key:?} denies synthetic inspector actions"),
+                        Some(json!({ "window": key, "frame": before_frame })),
+                    );
+                    return;
+                }
                 if await_frame && !win.visible() {
                     reply.send_err(
                         ERR_WINDOW,
@@ -327,9 +362,17 @@ impl HeadlessInspectBridge {
                 };
                 enqueue_headless_snap(&mut pool.windows[idx], key, path, rect, writer, reply);
             }
-            Method::Input { window, events, await_frame, timeout } => {
+            Method::Input { window, events, await_frame, paced: _, timeout } => {
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let before_frame = pool.windows[idx].inspect.presented_frame;
+                if let Some(denied_key) = check_headless_batch_input_denied(pool, idx, &events) {
+                    reply.send_err(
+                        ERR_INPUT_DENIED,
+                        format!("window {denied_key:?} denies synthetic inspector input"),
+                        Some(json!({ "window": denied_key, "frame": before_frame })),
+                    );
+                    return;
+                }
                 let has_switch = events.iter().any(|e| matches!(e.kind, crate::tooling::Kind::SelectWindow(_)));
                 if await_frame && !events.is_empty() && !has_switch && !pool.windows[idx].visible() {
                     reply.send_err(
@@ -461,10 +504,28 @@ impl HeadlessInspectBridge {
                     "t": win.app.rt().clock, "anim_t": win.app.rt().t,
                 }));
             }
+            Method::WindowResize { window, width, height, await_frame, timeout } => {
+                self.dispatch_window_resize(pool, window, width, height, scale, await_frame, timeout, now, reply);
+            }
+            Method::WindowAppearance { window, patch, await_frame, timeout } => {
+                self.dispatch_window_appearance(pool, window, patch, await_frame, timeout, now, reply);
+            }
+            Method::WindowForeground { window, .. } => {
+                self.dispatch_window_foreground(pool, window, reply);
+            }
+            Method::RecordStart { window, config } => {
+                self.dispatch_record_start(pool, window, config, scale, now, reply);
+            }
+            Method::RecordStop { window } => {
+                self.dispatch_record_stop(pool, window, reply);
+            }
+            Method::Quit { confirm } => {
+                self.dispatch_quit(pool, confirm, now_t, reply);
+            }
         }
     }
 
-    fn push_wait(
+    pub(super) fn push_wait(
         &mut self,
         window: String,
         condition: WaitCondition,
@@ -493,6 +554,7 @@ impl Drop for HeadlessInspectBridge {
 fn summarize_windows(
     pool: &WindowPool,
     cli_default: Option<&str>,
+    is_recording: impl Fn(&str) -> bool,
 ) -> (Option<String>, Vec<Value>, u64) {
     let mut out = Vec::new();
     let mut first_key: Option<(String, u64)> = None;
@@ -517,6 +579,10 @@ fn summarize_windows(
             "revision": win.app.rt().commit_generation(),
             "idle": idle,
             "shown": shown,
+            "occluded": false,
+            "inputDenied": win.app_options.is_inspect_input_denied(),
+            "backgroundLocked": false,
+            "recording": is_recording(&key),
             "clockMode": win.inspect.host.virtual_clock.mode_str(),
         }));
     }
@@ -528,11 +594,11 @@ fn summarize_windows(
     (default_key, out, frame)
 }
 
-fn find_window_index(pool: &WindowPool, key: &str) -> Option<usize> {
+pub(super) fn find_window_index(pool: &WindowPool, key: &str) -> Option<usize> {
     pool.windows.iter().position(|w| !w.finished() && w.key == key)
 }
 
-fn resolve_window(
+pub(super) fn resolve_window(
     pool: &WindowPool,
     requested: Option<&str>,
     cli_default: Option<&str>,

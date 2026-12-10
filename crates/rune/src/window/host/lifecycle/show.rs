@@ -226,7 +226,23 @@ impl Host {
         true
     }
 
+    /// Whether `--inspect-background` currently locks this window out of foreground activation.
+    #[inline]
+    pub(in crate::window) fn inspect_background_locked(&self) -> bool {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        {
+            self.inspect.background_lock
+        }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        {
+            false
+        }
+    }
+
     pub(in crate::window) fn focus(&mut self, event_loop: &ActiveEventLoop) {
+        if self.inspect_background_locked() {
+            return;
+        }
         let Some(w) = self.shown_win() else { return };
         unminimize_window(w, w.is_minimized_native(), false);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

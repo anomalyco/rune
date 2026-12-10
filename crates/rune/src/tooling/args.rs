@@ -109,6 +109,8 @@ pub struct Args {
     /// socket (`tooling::inspect_socket`), targeting a live window or an offscreen GPU headless
     /// host when paired with `--realtime`, `--duration`, or `--max-duration`.
     pub(crate) inspect_socket: Option<PathBuf>,
+    /// `--inspect-background`: keep driven real windows non-activating in the background.
+    pub(crate) inspect_background: bool,
     /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
     /// `--cpu-boot-threads N` threads (6 by default).
     pub(crate) cpu_boot: Option<PathBuf>,
@@ -258,7 +260,17 @@ impl Args {
         #[cfg(target_arch = "wasm32")]
         { Ok((Args::defaults(), Vec::new())) }
         #[cfg(not(target_arch = "wasm32"))]
-        { Args::try_parse_process_argv(process_argv(), dev_tooling_enabled()) }
+        {
+            let dev = dev_tooling_enabled();
+            let (mut args, extra) = Args::try_parse_process_argv(process_argv(), dev)?;
+            apply_inspect_env(
+                &mut args,
+                dev,
+                std::env::var_os("RUNE_INSPECT_SOCKET").as_deref(),
+                std::env::var_os("RUNE_INSPECT_BACKGROUND").as_deref(),
+            )?;
+            Ok((args, extra))
+        }
     }
 
     /// The process's arguments, leaving `extra_args` unset so an app's own `App::args` can still
@@ -377,6 +389,7 @@ impl Args {
                 Some(FlagId::Realtime) => a.realtime = true,
                 Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i)?.into()),
                 Some(FlagId::InspectSocket) => a.inspect_socket = Some(val(&mut i)?.into()),
+                Some(FlagId::InspectBackground) => a.inspect_background = true,
                 Some(FlagId::TraceAll) => a.trace_all = true,
                 Some(FlagId::Strip) => a.strip = Some(val(&mut i)?.into()),
                 Some(FlagId::Crop) => {
@@ -489,6 +502,7 @@ impl Args {
         if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
+        if self.inspect_background && self.inspect_socket.is_none() { return Err("--inspect-background requires --inspect-socket"); }
         if self.inspect_socket.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { return Err("--inspect-socket needs a non-empty socket path"); }
         if self.inspect_socket.is_some() {
             #[cfg(feature = "hot")]
@@ -592,10 +606,39 @@ pub fn without_relaunch_drops(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::Os
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         if RELAUNCH_DROPS.iter().any(|f| a == *f) { it.next(); continue; }
+        if a == "--inspect-background" { continue; }
         if a.to_str().is_some_and(|a| RELAUNCH_DROPS.iter().any(|f| a.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))) { continue; }
         out.push(a);
     }
     out
+}
+
+/// Applies opt-in `RUNE_INSPECT_SOCKET` and `RUNE_INSPECT_BACKGROUND` environment variables when
+/// `dev_tooling` is enabled. Strictly a no-op in non-tooling release builds.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn apply_inspect_env(
+    args: &mut Args,
+    dev_tooling: bool,
+    env_socket: Option<&std::ffi::OsStr>,
+    env_background: Option<&std::ffi::OsStr>,
+) -> Result<(), StartError> {
+    if !dev_tooling {
+        return Ok(());
+    }
+    if args.inspect_socket.is_none()
+        && let Some(raw) = env_socket.filter(|s| !s.is_empty())
+    {
+        args.inspect_socket = Some(PathBuf::from(raw));
+    }
+    if !args.inspect_background
+        && args.inspect_socket.is_some()
+        && env_background
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    {
+        args.inspect_background = true;
+    }
+    args.validate().map_err(|e| StartError::Headless(e.into()))
 }
 
 /// Whether this process runs headless: its arguments ask for an offscreen render, a scripted

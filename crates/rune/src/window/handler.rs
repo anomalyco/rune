@@ -228,7 +228,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
                 WakeEvent::InspectSocket => {
                     if let Some(inspect) = this.inspect.as_mut() {
-                        inspect.drain_requests(&mut this.hosts, crate::time::now());
+                        inspect.drain_requests(&mut this.hosts, event_loop, crate::time::now());
                     }
                     for host in this.hosts.iter_mut().flatten() {
                         host.apply_pending(event_loop);
@@ -431,7 +431,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             if !event_loop.exiting()
                 && let Some(inspect) = this.inspect.as_mut()
             {
-                inspect.drain_requests(&mut this.hosts, now);
+                inspect.drain_requests(&mut this.hosts, event_loop, now);
                 for host in this.hosts.iter_mut().flatten() {
                     host.apply_pending(event_loop);
                 }

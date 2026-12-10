@@ -59,8 +59,12 @@ fn start(args: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>, wait_va
         return if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("open -n exited with {status}"))) };
     }
     let mut cmd = Command::new(&exe);
-    // Only this launch's wait goes to the new process, not one this process was started with.
-    cmd.args(&args).env_remove(AFTER);
+    // Only this launch's wait goes to the new process, not one this process was started with,
+    // and never carry live inspector automation environment overrides across a relaunch.
+    cmd.args(&args)
+        .env_remove(AFTER)
+        .env_remove("RUNE_INSPECT_SOCKET")
+        .env_remove("RUNE_INSPECT_BACKGROUND");
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     cmd.env_remove(HANDED);
     cmd.env(wait_var, &pid).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());

@@ -11,8 +11,12 @@
 //! from process argv and refuse explicit `App::args` requests.
 
 pub(crate) mod protocol;
+pub(crate) mod query;
+pub(crate) mod recording;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod semantic;
+#[cfg(any(unix, windows))]
+mod stdin;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod transport;
 #[cfg(unix)]
@@ -20,6 +24,8 @@ pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(test)]
+mod background_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -58,6 +64,8 @@ pub(crate) const DEFAULT_WAIT_TIMEOUT_S: f64 = 10.0;
 pub(crate) const MAX_WAIT_TIMEOUT_S: f64 = 300.0;
 /// Maximum single virtual clock advance step (seconds).
 pub(crate) const MAX_CLOCK_ADVANCE_S: f64 = 60.0;
+/// Maximum total time span (seconds) allowed in one paced `input` batch.
+pub(crate) const MAX_PACED_INPUT_SPAN_S: f64 = 60.0;
 
 /// Error returned when `--inspect-socket` is requested without dev tooling enabled.
 pub(crate) const TOOLING_DISABLED_ERROR: &str =
@@ -67,6 +75,22 @@ pub(crate) const TOOLING_DISABLED_ERROR: &str =
 #[cfg_attr(any(unix, windows), allow(dead_code))]
 pub(crate) const UNSUPPORTED_PLATFORM_ERROR: &str =
     "--inspect-socket is only supported on Unix (domain socket) and Windows (local named pipe)";
+
+/// Whether `path` selects the local `stdin`/`stdout` JSON-RPC transport.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn is_stdin_transport_path(path: &std::path::Path) -> bool {
+    path == std::path::Path::new("stdin")
+}
+
+/// Transport label advertised in `hello` for the active server transport.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const fn transport_name_for(is_stdin: bool) -> &'static str {
+    if is_stdin {
+        "stdin"
+    } else {
+        transport_name()
+    }
+}
 
 /// Transport label advertised in `hello`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -211,9 +235,14 @@ pub(crate) struct HostInspectState {
     pub(crate) drag_target: Option<(f32, f32)>,
     pub(crate) virtual_clock: VirtualClock,
     pub(crate) semantic: semantic::SemanticTracker,
+    /// Keeps this window non-activating under `--inspect-background` until explicitly promoted
+    /// via `window.foreground`.
+    pub(crate) background_lock: bool,
+    /// Count of offscreen fallback frames rendered while this window was occluded or stalled.
+    pub(crate) offscreen_presents: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
 impl HostInspectState {
     #[inline]
     pub(crate) const fn virtual_clock_enabled(&self) -> bool {
@@ -228,5 +257,23 @@ impl HostInspectState {
     #[inline]
     pub(crate) fn take_virtual_dt(&mut self) -> Option<f64> {
         self.virtual_clock.take_dt()
+    }
+
+    #[inline]
+    pub(crate) fn offscreen_presents(&self) -> u64 {
+        self.offscreen_presents
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn record_offscreen_present(&self) -> u64 {
+        self.offscreen_presents
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    #[inline]
+    pub(crate) fn offscreen_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.offscreen_presents)
     }
 }
