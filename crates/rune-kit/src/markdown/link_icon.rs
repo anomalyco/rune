@@ -65,6 +65,21 @@ impl Markdown {
 }
 
 impl Renderer<'_> {
+    /// Whether [`Self::link_icons`] attaches at least one inline icon to `inl` (already resolved
+    /// via [`Self::resolve_links`]).
+    pub(super) fn has_link_icons(
+        &self,
+        inl: &Inline,
+        link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
+    ) -> bool {
+        self.s.link_icon.is_some()
+            && inl.links.iter().any(|(a, b, url)| {
+                !links::is_link_pill(link_pills, *a, *b)
+                    && link_host(url).is_some()
+                    && inl.text.get(*a..*b).is_some_and(|t| !t.trim().is_empty())
+            })
+    }
+
     /// `e`, the text of `inl`, with an icon before each of its links to a web page.
     pub(super) fn link_icons(
         &self,
