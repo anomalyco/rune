@@ -21,6 +21,89 @@ use crate::ui::{Callback, Env, Event, attach, with_frame};
 use crate::vm::{Vm, export_fn_in_ctx};
 use crate::{Data, ErrorKind, Script, ScriptError};
 
+trait JsArgs {
+    fn with_vals<R>(
+        self,
+        ctx: &mut HostCtx<'_>,
+        f: impl FnOnce(&mut HostCtx<'_>, &[Val]) -> R,
+    ) -> R;
+}
+
+impl JsArgs for &[Data] {
+    fn with_vals<R>(
+        self,
+        ctx: &mut HostCtx<'_>,
+        f: impl FnOnce(&mut HostCtx<'_>, &[Val]) -> R,
+    ) -> R {
+        with_data_vals(ctx, self, f)
+    }
+}
+
+struct BuildArgs<F>(F);
+
+impl<F: FnOnce(&mut HostCtx<'_>) -> Vec<Val>> JsArgs for BuildArgs<F> {
+    fn with_vals<R>(
+        self,
+        ctx: &mut HostCtx<'_>,
+        f: impl FnOnce(&mut HostCtx<'_>, &[Val]) -> R,
+    ) -> R {
+        let js_args = (self.0)(ctx);
+        f(ctx, &js_args)
+    }
+}
+
+fn with_data_vals<R>(
+    ctx: &mut HostCtx<'_>,
+    args: &[Data],
+    f: impl FnOnce(&mut HostCtx<'_>, &[Val]) -> R,
+) -> R {
+    if args.len() <= 8 {
+        let mut js_args = [Val::UNDEFINED; 8];
+        for (dst, a) in js_args[..args.len()].iter_mut().zip(args) {
+            *dst = a.to_val(ctx);
+        }
+        f(ctx, &js_args[..args.len()])
+    } else {
+        let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
+        f(ctx, &js_args)
+    }
+}
+
+fn wrong_vm() -> ScriptError {
+    ScriptError::new(ErrorKind::Missing, "function belongs to a previous VM")
+}
+
+fn ui_disabled() -> ScriptError {
+    ScriptError::new(
+        ErrorKind::Missing,
+        "UI is disabled for this script (ScriptOptions::with_ui(false))",
+    )
+}
+
+fn call_js_fn(ctx: &mut HostCtx<'_>, func: Val, args: &[Val]) -> Result<Val, ScriptError> {
+    ctx.call_fn_val(func, Val::UNDEFINED, args)
+        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
+}
+
+fn call_with_view(
+    ctx: &mut HostCtx<'_>,
+    func: Val,
+    view_val: Val,
+    extra: &[Val],
+) -> Result<Val, ScriptError> {
+    if extra.len() < 8 {
+        let mut call_args = [Val::UNDEFINED; 8];
+        call_args[0] = view_val;
+        call_args[1..=extra.len()].copy_from_slice(extra);
+        call_js_fn(ctx, func, &call_args[..=extra.len()])
+    } else {
+        let mut call_args = Vec::with_capacity(1 + extra.len());
+        call_args.push(view_val);
+        call_args.extend_from_slice(extra);
+        call_js_fn(ctx, func, &call_args)
+    }
+}
+
 impl Script {
     /// Monotonic version bumped whenever script code runs or reloads.
     pub fn version(&self) -> u64 {
@@ -63,7 +146,7 @@ impl Script {
     ) -> Result<Option<El>, ScriptError> {
         self.inner
             .render_fn_memo(id, version, dark, f, |i, surface| {
-                i.try_render_data::<S>(surface, dark, f, args)
+                i.try_render_with_slice::<S>(surface, dark, f, args)
             })
     }
 
@@ -79,7 +162,7 @@ impl Script {
     ) -> Result<Option<El>, ScriptError> {
         self.inner
             .render_fn_memo(id, version, dark, f, |i, surface| {
-                i.try_render_with::<S>(surface, dark, f, build_args)
+                i.try_render_with_slice::<S>(surface, dark, f, BuildArgs(build_args))
             })
     }
 
@@ -91,9 +174,9 @@ impl Script {
         f: &JsFn,
         args: &[Data],
     ) -> Result<Option<El>, ScriptError> {
-        let i = &self.inner;
-        i.dark.set(dark);
-        i.try_render_data::<S>(Rc::from("fn"), dark, f, args)
+        self.inner.dark.set(dark);
+        self.inner
+            .try_render_with_slice::<S>(Rc::from("fn"), dark, f, args)
     }
 
     /// Renders `f(view, ...args)` uncached with custom zero-copy JS argument construction.
@@ -104,9 +187,9 @@ impl Script {
         f: &JsFn,
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
     ) -> Result<Option<El>, ScriptError> {
-        let i = &self.inner;
-        i.dark.set(dark);
-        i.try_render_with::<S>(Rc::from("fn"), dark, f, build_args)
+        self.inner.dark.set(dark);
+        self.inner
+            .try_render_with_slice::<S>(Rc::from("fn"), dark, f, BuildArgs(build_args))
     }
 
     /// Builds Rune's standard error card (message, source snippet when located, and reload action)
@@ -122,33 +205,7 @@ impl Script {
         args: &[Data],
         tx: Option<&mut Tx>,
     ) -> Result<(), ScriptError> {
-        let handle = f.handle();
-        let vm_id = f.vm_id();
-        let ran = self.inner.enter(tx, |vm, session| {
-            if vm.id != vm_id {
-                return Err(ScriptError::new(
-                    ErrorKind::Missing,
-                    "function belongs to a previous VM",
-                ));
-            }
-            let run_task = vm.run_task;
-            session
-                .with_ctx(|ctx| {
-                    let fn_val = ctx.get_fn(handle);
-                    if args.len() <= 8 {
-                        let mut js_args = [Val::UNDEFINED; 8];
-                        for (dst, a) in js_args[..args.len()].iter_mut().zip(args) {
-                            *dst = a.to_val(ctx);
-                        }
-                        Vm::spawn_task_in_ctx(ctx, run_task, fn_val, &js_args[..args.len()])
-                    } else {
-                        let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
-                        Vm::spawn_task_in_ctx(ctx, run_task, fn_val, &js_args)
-                    }
-                })
-                .map_err(ScriptError::from)?
-        });
-        ran.unwrap_or_else(|| Err(self.inner.not_running()))
+        self.spawn_fn_with_slice(f, args, tx)
     }
 
     /// Runs `f(...args)` as a task with custom zero-copy JS argument construction.
@@ -158,21 +215,28 @@ impl Script {
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
         tx: Option<&mut Tx>,
     ) -> Result<(), ScriptError> {
+        self.spawn_fn_with_slice(f, BuildArgs(build_args), tx)
+    }
+
+    fn spawn_fn_with_slice(
+        &self,
+        f: &JsFn,
+        args: impl JsArgs,
+        tx: Option<&mut Tx>,
+    ) -> Result<(), ScriptError> {
         let handle = f.handle();
         let vm_id = f.vm_id();
         let ran = self.inner.enter(tx, |vm, session| {
             if vm.id != vm_id {
-                return Err(ScriptError::new(
-                    ErrorKind::Missing,
-                    "function belongs to a previous VM",
-                ));
+                return Err(wrong_vm());
             }
             let run_task = vm.run_task;
             session
                 .with_ctx(|ctx| {
-                    let js_args = build_args(ctx);
-                    let fn_val = ctx.get_fn(handle);
-                    Vm::spawn_task_in_ctx(ctx, run_task, fn_val, &js_args)
+                    args.with_vals(ctx, |ctx, js_args| {
+                        let fn_val = ctx.get_fn(handle);
+                        Vm::spawn_task_in_ctx(ctx, run_task, fn_val, js_args)
+                    })
                 })
                 .map_err(ScriptError::from)?
         });
@@ -181,45 +245,7 @@ impl Script {
 
     /// Evaluates `f(...args)` synchronously without bumping script version, returning [`Data`].
     pub fn eval_fn(&self, f: &JsFn, args: &[Data]) -> Result<Data, ScriptError> {
-        let Some(vm) = self.inner.vm() else {
-            return Err(self.inner.not_running());
-        };
-        if vm.id != f.vm_id() {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "function belongs to a previous VM",
-            ));
-        }
-        let handle = f.handle();
-        let Some(out) = self
-            .inner
-            .try_timed(&vm, |_, session| -> Result<Data, ScriptError> {
-                session
-                    .with_ctx(|ctx| -> Result<Data, ScriptError> {
-                        let func = ctx.get_fn(handle);
-                        let val = if args.len() <= 8 {
-                            let mut js_args = [Val::UNDEFINED; 8];
-                            for (dst, a) in js_args[..args.len()].iter_mut().zip(args) {
-                                *dst = a.to_val(ctx);
-                            }
-                            ctx.call_fn_val(func, Val::UNDEFINED, &js_args[..args.len()])
-                        } else {
-                            let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
-                            ctx.call_fn_val(func, Val::UNDEFINED, &js_args)
-                        }
-                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
-                        Ok(Data::from_val(ctx, val))
-                    })
-                    .map_err(ScriptError::from)?
-            })
-        else {
-            return Err(ScriptError::new(
-                ErrorKind::Runtime,
-                "cannot re-enter active plugin VM synchronously",
-            ));
-        };
-        self.inner.note_schedule(&vm);
-        out.inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))
+        self.eval_fn_with_slice(f, args, |ctx, val| Data::from_val(ctx, val))
     }
 
     /// Evaluates `f(...args)` synchronously with custom zero-copy argument builder and result reader.
@@ -229,14 +255,20 @@ impl Script {
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
         read_out: impl FnOnce(&mut HostCtx<'_>, Val) -> R,
     ) -> Result<R, ScriptError> {
+        self.eval_fn_with_slice(f, BuildArgs(build_args), read_out)
+    }
+
+    fn eval_fn_with_slice<R>(
+        &self,
+        f: &JsFn,
+        args: impl JsArgs,
+        read_out: impl FnOnce(&mut HostCtx<'_>, Val) -> R,
+    ) -> Result<R, ScriptError> {
         let Some(vm) = self.inner.vm() else {
             return Err(self.inner.not_running());
         };
         if vm.id != f.vm_id() {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "function belongs to a previous VM",
-            ));
+            return Err(wrong_vm());
         }
         let handle = f.handle();
         let Some(out) = self
@@ -244,11 +276,10 @@ impl Script {
             .try_timed(&vm, |_, session| -> Result<R, ScriptError> {
                 session
                     .with_ctx(|ctx| -> Result<R, ScriptError> {
-                        let js_args = build_args(ctx);
-                        let func = ctx.get_fn(handle);
-                        let val = ctx
-                            .call_fn_val(func, Val::UNDEFINED, &js_args)
-                            .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                        let val = args.with_vals(ctx, |ctx, js_args| {
+                            let func = ctx.get_fn(handle);
+                            call_js_fn(ctx, func, js_args)
+                        })?;
                         Ok(read_out(ctx, val))
                     })
                     .map_err(ScriptError::from)?
@@ -270,9 +301,9 @@ impl Script {
 
     /// Runs `f` with `tag` pushed onto this script's active render-tag stack.
     ///
-    /// Every UI callback created during renders inside `f` — including `onPress`, `onHover`,
+    /// Every UI callback created during renders inside `f` ╬ô├ç├╢ including `onPress`, `onHover`,
     /// `onDrag`, `onLink`, `onScroll`, `HostNode` handlers, and `ui.virtualList` row callbacks
-    /// — inherits `tag` and routes through the active [`EventRouter`] when fired. Nested calls
+    /// ╬ô├ç├╢ inherits `tag` and routes through the active [`EventRouter`] when fired. Nested calls
     /// restore the enclosing tag on exit or unwind.
     pub fn with_event_tag<R>(&self, tag: u64, f: impl FnOnce() -> R) -> R {
         struct Pop<'a>(&'a Inner);
@@ -417,30 +448,23 @@ impl Inner {
         )
     }
 
-    fn check_render_fn_ready(&self, f: &JsFn) -> Result<(), ScriptError> {
+    fn check_render_fn_ready(&self, f: &JsFn) -> Result<Rc<Vm>, ScriptError> {
         if let Some(err) = self.failed.borrow().as_ref() {
             return Err(err.clone());
         }
-        let vm = self.vm.borrow();
-        let Some(vm) = vm.as_ref() else {
+        let Some(vm) = self.vm() else {
             return Err(ScriptError::new(
                 ErrorKind::Missing,
                 "the script isn't running",
             ));
         };
         if vm.id != f.vm_id() {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "function belongs to a previous VM",
-            ));
+            return Err(wrong_vm());
         }
         if vm.view.is_none() {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "UI is disabled for this script (ScriptOptions::with_ui(false))",
-            ));
+            return Err(ui_disabled());
         }
-        Ok(())
+        Ok(vm)
     }
 
     fn render_fn_memo(
@@ -527,10 +551,7 @@ impl Inner {
     ) -> Result<Option<El>, ScriptError> {
         let env = self.env(vm, surface, dark, reduced_motion, event_tag);
         let Some(view_handle) = vm.view else {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "UI is disabled for this script (ScriptOptions::with_ui(false))",
-            ));
+            return Err(ui_disabled());
         };
         let built = with_frame(attach::<S>(), env.clone(), || {
             self.timed(vm, |vm, session| -> Result<Option<El>, ScriptError> {
@@ -570,67 +591,14 @@ impl Inner {
         })
     }
 
-    fn try_render_data<S: 'static>(
+    fn try_render_with_slice<S: 'static>(
         &self,
         surface: Rc<str>,
         dark: bool,
         f: &JsFn,
-        args: &[Data],
+        args: impl JsArgs,
     ) -> Result<Option<El>, ScriptError> {
-        self.try_render_call::<S>(surface, dark, f, |ctx, view_val, func| {
-            if args.len() < 8 {
-                let mut call_args = [Val::UNDEFINED; 8];
-                call_args[0] = view_val;
-                for (dst, arg) in call_args[1..=args.len()].iter_mut().zip(args) {
-                    *dst = arg.to_val(ctx);
-                }
-                ctx.call_fn_val(func, Val::UNDEFINED, &call_args[..=args.len()])
-            } else {
-                let mut call_args = Vec::with_capacity(1 + args.len());
-                call_args.push(view_val);
-                call_args.extend(args.iter().map(|a| a.to_val(ctx)));
-                ctx.call_fn_val(func, Val::UNDEFINED, &call_args)
-            }
-        })
-    }
-
-    fn try_render_with<S: 'static>(
-        &self,
-        surface: Rc<str>,
-        dark: bool,
-        f: &JsFn,
-        build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
-    ) -> Result<Option<El>, ScriptError> {
-        self.try_render_call::<S>(surface, dark, f, |ctx, view_val, func| {
-            let extra = build_args(ctx);
-            if extra.len() < 8 {
-                let mut call_args = [Val::UNDEFINED; 8];
-                call_args[0] = view_val;
-                call_args[1..=extra.len()].copy_from_slice(&extra);
-                ctx.call_fn_val(func, Val::UNDEFINED, &call_args[..=extra.len()])
-            } else {
-                let mut call_args = Vec::with_capacity(1 + extra.len());
-                call_args.push(view_val);
-                call_args.extend(extra);
-                ctx.call_fn_val(func, Val::UNDEFINED, &call_args)
-            }
-        })
-    }
-
-    fn try_render_call<S: 'static>(
-        &self,
-        surface: Rc<str>,
-        dark: bool,
-        f: &JsFn,
-        invoke: impl FnOnce(&mut HostCtx<'_>, Val, Val) -> Result<Val, Val>,
-    ) -> Result<Option<El>, ScriptError> {
-        self.check_render_fn_ready(f)?;
-        let Some(vm) = self.vm() else {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "the script isn't running",
-            ));
-        };
+        let vm = self.check_render_fn_ready(f)?;
         let handle = f.handle();
         let reduced_motion = self.effective_reduced_motion();
         self.run_render::<S>(
@@ -641,9 +609,10 @@ impl Inner {
             self.current_event_tag(),
             false,
             |ctx, view_val| {
-                let func = ctx.get_fn(handle);
-                invoke(ctx, view_val, func)
-                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
+                args.with_vals(ctx, |ctx, extra| {
+                    let func = ctx.get_fn(handle);
+                    call_with_view(ctx, func, view_val, extra)
+                })
             },
         )
     }
@@ -663,8 +632,7 @@ impl Inner {
             true,
             |ctx, _| {
                 let func = ctx.get_fn(f_handle);
-                ctx.call_fn_val(func, Val::UNDEFINED, &[Val::from(i)])
-                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
+                call_js_fn(ctx, func, &[Val::from(i)])
             },
         )
         .map_or_else(
@@ -687,21 +655,14 @@ impl Inner {
                     let func = ctx.get_fn(f_handle);
                     let mut out = Vec::with_capacity(len);
                     for idx in start..end {
-                        match ctx.call_fn_val(func, Val::UNDEFINED, &[Val::from(idx)]) {
-                            Ok(v) => {
-                                let key = if let Some(s) = ctx.as_str(v) {
-                                    s
-                                } else if let Some(n) = v.as_f64() {
-                                    props::format_num(n)
-                                } else {
-                                    idx.to_string()
-                                };
-                                out.push(key);
-                            }
-                            Err(_) => {
-                                out.push(idx.to_string());
-                            }
-                        }
+                        let key = match ctx.call_fn_val(func, Val::UNDEFINED, &[Val::from(idx)]) {
+                            Ok(v) => ctx
+                                .as_str(v)
+                                .or_else(|| v.as_f64().map(props::format_num))
+                                .unwrap_or_else(|| idx.to_string()),
+                            Err(_) => idx.to_string(),
+                        };
+                        out.push(key);
                     }
                     out
                 })
@@ -768,8 +729,7 @@ impl Inner {
                         format!("{entry_path} exports no {name} function"),
                     )
                 })?;
-                ctx.call_fn_val(render, Val::UNDEFINED, &[view_val])
-                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
+                call_js_fn(ctx, render, &[view_val])
             },
         )
         .map_or_else(

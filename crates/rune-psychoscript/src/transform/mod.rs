@@ -94,6 +94,37 @@ pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>,
     Ok(Cow::Owned(apply_edits(source, c.edits)))
 }
 
+fn esm_member(tmp: &str, name: &str) -> String {
+    if name == "default" {
+        format!("{tmp} && {tmp}.__esModule ? {tmp}.default : {tmp}")
+    } else {
+        format!("{tmp}{}", prop_access(name))
+    }
+}
+
+macro_rules! erase_and_walk {
+    ($lt:lifetime; $($visit:ident($ty:ident) => $walk:ident [$($field:ident),+]);+ $(;)?) => {
+        $(fn $visit(&mut self, it: &$ty<$lt>) {
+            $(self.erase_opt(it.$field.as_ref().map(|n| n.span));)+
+            walk::$walk(self, it);
+        })+
+    };
+}
+
+macro_rules! visit_type_op {
+    ($lt:lifetime; $($visit:ident($ty:ident) => $kw:literal);+ $(;)?) => {
+        $(fn $visit(&mut self, it: &$ty<$lt>) {
+            self.erase_keyword_between(
+                it.expression.span().end as usize,
+                it.type_annotation.span().start as usize,
+                $kw,
+                it.span.end as usize,
+            );
+            self.visit_expression(&it.expression);
+        })+
+    };
+}
+
 struct Collector<'s> {
     path: &'s str,
     source: &'s str,
@@ -111,13 +142,8 @@ impl<'s> Collector<'s> {
     /// Erases a statement/declaration span, emitting a leading `;` to prevent ASI merging between
     /// the preceding statement and the following line.
     fn erase_stmt(&mut self, s: Span) {
-        let (start, end) = (s.start as usize, s.end as usize);
-        if start < end {
-            self.edits.push(Edit {
-                start,
-                end,
-                text: Some(";".to_owned()),
-            });
+        if s.start < s.end {
+            self.replace_span(s, ";".to_owned());
         }
     }
 
@@ -145,12 +171,12 @@ impl<'s> Collector<'s> {
         });
     }
 
+    fn replace_span(&mut self, s: Span, text: String) {
+        self.replace(s.start as usize, s.end as usize, text);
+    }
+
     fn insert(&mut self, pos: usize, text: String) {
-        self.edits.push(Edit {
-            start: pos,
-            end: pos,
-            text: Some(text),
-        });
+        self.replace(pos, pos, text);
     }
 
     fn reject(&mut self, span: Span, msg: &str) {
@@ -219,6 +245,12 @@ impl<'s> Collector<'s> {
         true
     }
 
+    fn next_byte_if(&self, start: usize, limit: usize, ch: u8) -> Option<usize> {
+        let bytes = self.source.as_bytes();
+        let i = skip_ws_and_comments(bytes, start, limit);
+        (i < limit && bytes[i] == ch).then_some(i)
+    }
+
     fn erase_ts_modifiers(&mut self, start: usize, limit: usize) {
         let bytes = self.source.as_bytes();
         let mut i = start;
@@ -240,24 +272,35 @@ impl<'s> Collector<'s> {
         }
     }
 
-    fn erase_char_after(&mut self, after: usize, limit: usize, ch: u8) {
-        let bytes = self.source.as_bytes();
-        let i = skip_ws_and_comments(bytes, after, limit);
-        if i < limit && bytes[i] == ch {
+    fn erase_marker(&mut self, key_end: usize, limit: usize, computed: bool, ch: u8) {
+        let pos = if computed {
+            self.next_byte_if(key_end, limit, b']')
+                .map_or(key_end, |i| i + 1)
+        } else {
+            key_end
+        };
+        if let Some(i) = self.next_byte_if(pos, limit, ch) {
             self.erase_range(i, i + 1);
         }
     }
 
-    fn erase_member_marker(&mut self, key_end: usize, limit: usize, computed: bool, ch: u8) {
-        let bytes = self.source.as_bytes();
-        let mut pos = key_end;
-        if computed {
-            pos = skip_ws_and_comments(bytes, pos, limit);
-            if pos < limit && bytes[pos] == b']' {
-                pos += 1;
-            }
+    fn erase_field(
+        &mut self,
+        key: Span,
+        end: u32,
+        computed: bool,
+        opt: bool,
+        def: bool,
+        ann: Option<Span>,
+    ) {
+        let limit = ann.map_or(end, |t| t.start) as usize;
+        if opt {
+            self.erase_marker(key.end as usize, limit, computed, b'?');
         }
-        self.erase_char_after(pos, limit, ch);
+        if def {
+            self.erase_marker(key.end as usize, limit, computed, b'!');
+        }
+        self.erase_opt(ann);
     }
 
     fn erase_keyword_between(&mut self, after: usize, before: usize, kw: &str, end: usize) {
@@ -266,20 +309,30 @@ impl<'s> Collector<'s> {
         }
     }
 
-    fn export_default_prefix(&mut self, span: Span, inner_start: u32) {
-        let kw_end =
-            find_export_default_end(self.source, span.start as usize, inner_start as usize);
-        self.replace(
-            span.start as usize,
-            kw_end,
-            "exports.__esModule = true; exports.default =".to_owned(),
-        );
-    }
-
-    fn ensure_trailing_semi(&mut self, end: u32) {
-        let pos = end as usize;
-        if pos == 0 || self.source.as_bytes().get(pos - 1) != Some(&b';') {
-            self.insert(pos, ";".to_owned());
+    fn export_default_item(
+        &mut self,
+        outer: Span,
+        inner_start: u32,
+        id: Option<&str>,
+        visit: impl FnOnce(&mut Self),
+    ) {
+        if let Some(name) = id {
+            self.erase_range(outer.start as usize, inner_start as usize);
+            visit(self);
+            self.export_binding(outer.end, "default", name);
+        } else {
+            let kw_end =
+                find_export_default_end(self.source, outer.start as usize, inner_start as usize);
+            self.replace(
+                outer.start as usize,
+                kw_end,
+                "exports.__esModule = true; exports.default =".to_owned(),
+            );
+            visit(self);
+            let pos = outer.end as usize;
+            if pos == 0 || self.source.as_bytes().get(pos - 1) != Some(&b';') {
+                self.insert(pos, ";".to_owned());
+            }
         }
     }
 
@@ -310,11 +363,7 @@ impl<'s> Collector<'s> {
                 && let Some(src) = source
             {
                 let lit = js_string_literal(&str_lit(src));
-                return self.replace(
-                    span.start as usize,
-                    span.end as usize,
-                    format!("require({lit});"),
-                );
+                return self.replace_span(span, format!("require({lit});"));
             }
             return self.erase_stmt(span);
         }
@@ -330,16 +379,12 @@ impl<'s> Collector<'s> {
         for spec in specs {
             let local = export_name_str(&spec.local);
             let exported = export_name_str(&spec.exported);
-            let rhs = match &tmp {
-                Some(t) if local == "default" => {
-                    format!("{t} && {t}.__esModule ? {t}.default : {t}")
-                }
-                Some(t) => format!("{t}{}", prop_access(&local)),
-                None => local.into_owned(),
-            };
+            let rhs = tmp
+                .as_deref()
+                .map_or_else(|| local.into_owned(), |t| esm_member(t, &local));
             out.push_str(&format!(" exports{} = {rhs};", prop_access(&exported)));
         }
-        self.replace(span.start as usize, span.end as usize, out);
+        self.replace_span(span, out);
     }
 }
 
@@ -384,20 +429,9 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if it.definite {
-            let limit = it
-                .type_annotation
-                .as_ref()
-                .map_or(it.span.end, |t| t.span.start) as usize;
-            self.erase_char_after(it.id.span().end as usize, limit, b'!');
-        }
-        self.erase_opt(it.type_annotation.as_ref().map(|a| a.span));
+        let ann = it.type_annotation.as_ref().map(|a| a.span);
+        self.erase_field(it.id.span(), it.span.end, false, false, it.definite, ann);
         walk::walk_variable_declarator(self, it);
-    }
-
-    fn visit_catch_parameter(&mut self, it: &CatchParameter<'a>) {
-        self.erase_opt(it.type_annotation.as_ref().map(|a| a.span));
-        walk::walk_catch_parameter(self, it);
     }
 
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
@@ -406,14 +440,9 @@ impl<'a> Visit<'a> for Collector<'_> {
         }
         self.erase_opt(it.type_parameters.as_ref().map(|t| t.span));
         if let Some(tp) = &it.this_param {
-            let bytes = self.source.as_bytes();
-            let limit = it.params.span.end as usize;
-            let after = skip_ws_and_comments(bytes, tp.span.end as usize, limit);
-            let end = if after < limit && bytes[after] == b',' {
-                after + 1
-            } else {
-                tp.span.end as usize
-            };
+            let end = self
+                .next_byte_if(tp.span.end as usize, it.params.span.end as usize, b',')
+                .map_or(tp.span.end as usize, |i| i + 1);
             self.erase_range(tp.span.start as usize, end);
         }
         self.erase_opt(it.return_type.as_ref().map(|t| t.span));
@@ -427,20 +456,16 @@ impl<'a> Visit<'a> for Collector<'_> {
                 "TypeScript constructor parameter properties require runtime code generation",
             );
         }
-        if it.optional {
-            let limit = it
-                .type_annotation
-                .as_ref()
-                .map_or(it.span.end, |t| t.span.start) as usize;
-            self.erase_char_after(it.pattern.span().end as usize, limit, b'?');
-        }
-        self.erase_opt(it.type_annotation.as_ref().map(|a| a.span));
+        let ann = it.type_annotation.as_ref().map(|a| a.span);
+        self.erase_field(
+            it.pattern.span(),
+            it.span.end,
+            false,
+            it.optional,
+            false,
+            ann,
+        );
         walk::walk_formal_parameter(self, it);
-    }
-
-    fn visit_formal_parameter_rest(&mut self, it: &FormalParameterRest<'a>) {
-        self.erase_opt(it.type_annotation.as_ref().map(|a| a.span));
-        walk::walk_formal_parameter_rest(self, it);
     }
 
     fn visit_class(&mut self, it: &Class<'a>) {
@@ -488,7 +513,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                 let start = m.decorators.last().map_or(m.span.start, |d| d.span.end) as usize;
                 self.erase_ts_modifiers(start, m.key.span().start as usize);
                 if m.optional {
-                    self.erase_member_marker(
+                    self.erase_marker(
                         m.key.span().end as usize,
                         m.value.span.end as usize,
                         m.computed,
@@ -503,17 +528,15 @@ impl<'a> Visit<'a> for Collector<'_> {
                 }
                 let start = p.decorators.last().map_or(p.span.start, |d| d.span.end) as usize;
                 self.erase_ts_modifiers(start, p.key.span().start as usize);
-                let limit = p
-                    .type_annotation
-                    .as_ref()
-                    .map_or(p.span.end, |t| t.span.start) as usize;
-                if p.optional {
-                    self.erase_member_marker(p.key.span().end as usize, limit, p.computed, b'?');
-                }
-                if p.definite {
-                    self.erase_member_marker(p.key.span().end as usize, limit, p.computed, b'!');
-                }
-                self.erase_opt(p.type_annotation.as_ref().map(|a| a.span));
+                let ann = p.type_annotation.as_ref().map(|a| a.span);
+                self.erase_field(
+                    p.key.span(),
+                    p.span.end,
+                    p.computed,
+                    p.optional,
+                    p.definite,
+                    ann,
+                );
                 walk::walk_property_definition(self, p);
             }
             ClassElement::AccessorProperty(a) => {
@@ -522,14 +545,8 @@ impl<'a> Visit<'a> for Collector<'_> {
                 }
                 let start = a.decorators.last().map_or(a.span.start, |d| d.span.end) as usize;
                 self.erase_ts_modifiers(start, a.key.span().start as usize);
-                let limit = a
-                    .type_annotation
-                    .as_ref()
-                    .map_or(a.span.end, |t| t.span.start) as usize;
-                if a.definite {
-                    self.erase_member_marker(a.key.span().end as usize, limit, a.computed, b'!');
-                }
-                self.erase_opt(a.type_annotation.as_ref().map(|t| t.span));
+                let ann = a.type_annotation.as_ref().map(|t| t.span);
+                self.erase_field(a.key.span(), a.span.end, a.computed, false, a.definite, ann);
                 walk::walk_accessor_property(self, a);
             }
             ClassElement::StaticBlock(_) => walk::walk_class_element(self, it),
@@ -539,24 +556,9 @@ impl<'a> Visit<'a> for Collector<'_> {
     // Node-level expression & assignment-target visitors so `ChainElement` (`obj?.fn<T>()`,
     // `obj?.v!`) and `SimpleAssignmentTarget` (`a! = 1`, `(a as any) = 2`, `a!++`) are all erased.
 
-    fn visit_ts_as_expression(&mut self, it: &TSAsExpression<'a>) {
-        self.erase_keyword_between(
-            it.expression.span().end as usize,
-            it.type_annotation.span().start as usize,
-            "as",
-            it.span.end as usize,
-        );
-        self.visit_expression(&it.expression);
-    }
-
-    fn visit_ts_satisfies_expression(&mut self, it: &TSSatisfiesExpression<'a>) {
-        self.erase_keyword_between(
-            it.expression.span().end as usize,
-            it.type_annotation.span().start as usize,
-            "satisfies",
-            it.span.end as usize,
-        );
-        self.visit_expression(&it.expression);
+    visit_type_op! { 'a;
+        visit_ts_as_expression(TSAsExpression) => "as";
+        visit_ts_satisfies_expression(TSSatisfiesExpression) => "satisfies";
     }
 
     fn visit_ts_non_null_expression(&mut self, it: &TSNonNullExpression<'a>) {
@@ -579,25 +581,13 @@ impl<'a> Visit<'a> for Collector<'_> {
         self.visit_expression(&it.expression);
     }
 
-    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        self.erase_opt(it.type_parameters.as_ref().map(|t| t.span));
-        self.erase_opt(it.return_type.as_ref().map(|t| t.span));
-        walk::walk_arrow_function_expression(self, it);
-    }
-
-    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        self.erase_opt(it.type_arguments.as_ref().map(|t| t.span));
-        walk::walk_call_expression(self, it);
-    }
-
-    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        self.erase_opt(it.type_arguments.as_ref().map(|t| t.span));
-        walk::walk_new_expression(self, it);
-    }
-
-    fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
-        self.erase_opt(it.type_arguments.as_ref().map(|t| t.span));
-        walk::walk_tagged_template_expression(self, it);
+    erase_and_walk! { 'a;
+        visit_catch_parameter(CatchParameter) => walk_catch_parameter [type_annotation];
+        visit_formal_parameter_rest(FormalParameterRest) => walk_formal_parameter_rest [type_annotation];
+        visit_arrow_function_expression(ArrowFunctionExpression) => walk_arrow_function_expression [type_parameters, return_type];
+        visit_call_expression(CallExpression) => walk_call_expression [type_arguments];
+        visit_new_expression(NewExpression) => walk_new_expression [type_arguments];
+        visit_tagged_template_expression(TaggedTemplateExpression) => walk_tagged_template_expression [type_arguments];
     }
 
     fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
@@ -615,11 +605,7 @@ impl<'a> Visit<'a> for Collector<'_> {
         }
         let lit = js_string_literal(&str_lit(&it.source));
         let Some(specs) = it.specifiers.as_deref().filter(|s| !s.is_empty()) else {
-            return self.replace(
-                it.span.start as usize,
-                it.span.end as usize,
-                format!("require({lit});"),
-            );
+            return self.replace_span(it.span, format!("require({lit});"));
         };
         let (mut def, mut ns, mut named) = (None, None, Vec::new());
         for s in specs {
@@ -650,26 +636,18 @@ impl<'a> Visit<'a> for Collector<'_> {
             let tmp = self.fresh_mod();
             let mut out = format!("const {tmp} = require({lit})");
             if let Some(d) = def {
-                out.push_str(&format!(
-                    ", {d} = {tmp} && {tmp}.__esModule ? {tmp}.default : {tmp}"
-                ));
+                out.push_str(&format!(", {d} = {}", esm_member(&tmp, "default")));
             }
             if let Some(n) = ns {
                 out.push_str(&format!(", {n} = {tmp}"));
             }
             for (imp, loc) in named {
-                if imp == "default" {
-                    out.push_str(&format!(
-                        ", {loc} = {tmp} && {tmp}.__esModule ? {tmp}.default : {tmp}"
-                    ));
-                } else {
-                    out.push_str(&format!(", {loc} = {tmp}{}", prop_access(&imp)));
-                }
+                out.push_str(&format!(", {loc} = {}", esm_member(&tmp, &imp)));
             }
             out.push(';');
             out
         };
-        self.replace(it.span.start as usize, it.span.end as usize, code);
+        self.replace_span(it.span, code);
     }
 
     fn visit_export_declaration(&mut self, it: &ExportDeclaration<'a>) {
@@ -718,35 +696,23 @@ impl<'a> Visit<'a> for Collector<'_> {
             {
                 self.erase_stmt(it.span);
             }
-            ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                if let Some(id) = &f.id {
-                    self.erase_range(it.span.start as usize, f.span.start as usize);
-                    self.visit_function(f, ScopeFlags::Function);
-                    self.export_binding(it.span.end, "default", id.name.as_str());
-                } else {
-                    self.export_default_prefix(it.span, f.span.start);
-                    self.visit_function(f, ScopeFlags::Function);
-                    self.ensure_trailing_semi(it.span.end);
-                }
-            }
             ExportDefaultDeclarationKind::ClassDeclaration(c) if c.declare => {
                 self.erase_stmt(it.span);
             }
+            ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                let id = f.id.as_ref().map(|id| id.name.as_str());
+                self.export_default_item(it.span, f.span.start, id, |this| {
+                    this.visit_function(f, ScopeFlags::Function);
+                });
+            }
             ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-                if let Some(id) = &c.id {
-                    self.erase_range(it.span.start as usize, c.span.start as usize);
-                    self.visit_class(c);
-                    self.export_binding(it.span.end, "default", id.name.as_str());
-                } else {
-                    self.export_default_prefix(it.span, c.span.start);
-                    self.visit_class(c);
-                    self.ensure_trailing_semi(it.span.end);
-                }
+                let id = c.id.as_ref().map(|id| id.name.as_str());
+                self.export_default_item(it.span, c.span.start, id, |this| this.visit_class(c));
             }
             other => {
-                self.export_default_prefix(it.span, other.span().start);
-                walk::walk_export_default_declaration_kind(self, other);
-                self.ensure_trailing_semi(it.span.end);
+                self.export_default_item(it.span, other.span().start, None, |this| {
+                    walk::walk_export_default_declaration_kind(this, other);
+                });
             }
         }
     }
@@ -776,7 +742,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                 "const {t} = require({lit}); exports.__esModule = true; if ({t} && (typeof {t} === \"object\" || typeof {t} === \"function\")) {{ for (const __k of Object.keys({t})) {{ if (__k !== \"default\" && __k !== \"__esModule\") exports[__k] = {t}[__k]; }} }}"
             )
         };
-        self.replace(it.span.start as usize, it.span.end as usize, code);
+        self.replace_span(it.span, code);
     }
 }
 
