@@ -225,7 +225,7 @@ fn color_flags(
     let primaries = match color.gamut {
         ColorGamut::Bt2020 => "bt2020",
         ColorGamut::DisplayP3 => "smpte432",
-        ColorGamut::Srgb => "bt709",
+        _ => "bt709",
     };
     let trc = match color.transfer {
         Transfer::Pq => "smpte2084",
