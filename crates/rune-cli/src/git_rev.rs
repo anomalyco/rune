@@ -72,7 +72,8 @@ pub fn canonical_git_repo(url: &str) -> Option<(String, String)> {
 
 fn strip_repo_path(path: &str) -> &str {
     let mut s = path.trim().trim_matches('/');
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
+    // Byte compare: a `str` slice at `len - 4` panics when that lands inside a multi-byte char.
+    if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".git") {
         s = &s[..s.len() - 4];
     }
     s.trim_matches('/')
@@ -170,7 +171,7 @@ pub fn upstream_dev_rev(dir: &Path) -> UpstreamRevLookup {
 
     for remote in &matching {
         for suffix in ["dev", "HEAD"] {
-            let ref_name = format!("refs/remotes/{remote}/{suffix}");
+            let ref_name = ["refs/remotes/", remote.as_str(), "/", suffix].concat();
             push_git_watch_path(dir, &ref_name, &mut watch_paths);
 
             let Some(ref_sha) = git_stdout(dir, &["rev-parse", "--verify", "--quiet", &ref_name])
@@ -266,7 +267,7 @@ fn push_git_watch_path(dir: &Path, git_rel: &str, out: &mut Vec<PathBuf>) {
     let Some(raw) = git_stdout(dir, &["rev-parse", "--git-path", git_rel]) else {
         return;
     };
-    let path = PathBuf::from(&raw);
+    let path = PathBuf::from(raw);
     let resolved = if path.is_absolute() {
         path
     } else {

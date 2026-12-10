@@ -348,7 +348,7 @@ pub(crate) fn portal_sound(version: u32, sound: bool) -> Option<&'static str> {
 /// `org.freedesktop.Application`.
 pub(crate) fn portal_action_wire(id: &str) -> Cow<'_, str> {
     if id.starts_with("app.") {
-        Cow::Owned(format!("{PORTAL_ACTION_PREFIX}{id}"))
+        Cow::Owned([PORTAL_ACTION_PREFIX, id].concat())
     } else {
         Cow::Borrowed(id)
     }
@@ -409,7 +409,8 @@ pub(crate) fn actions_for(n: &Notification, caps: Caps) -> Vec<&str> {
     if !caps.actions {
         return Vec::new();
     }
-    let mut list = vec![DEFAULT_ACTION, ""];
+    let mut list = Vec::with_capacity(2 + 2 * n.actions.len());
+    list.extend([DEFAULT_ACTION, ""]);
     for action in &n.actions {
         if let Action::Button { id, label } = action {
             list.extend([id.as_str(), label.as_str()]);
@@ -438,14 +439,16 @@ pub(crate) fn body_for(body: &str, caps: Caps) -> String {
 /// The click for action `key` on notification `id`: its user info, plus the button and the
 /// activation token when there are any.
 pub(crate) fn click_for(id: &str, info: &[(String, String)], key: &str, token: Option<String>) -> Click {
-    let mut info = info.to_vec();
+    // Room for the button and the token up front, so neither push reallocates.
+    let mut out = Vec::with_capacity(info.len() + 2);
+    out.extend_from_slice(info);
     if key != DEFAULT_ACTION {
-        info.push((ACTION.to_owned(), key.to_owned()));
+        out.push((ACTION.to_owned(), key.to_owned()));
     }
     if let Some(token) = token {
-        info.push((TOKEN.to_owned(), token));
+        out.push((TOKEN.to_owned(), token));
     }
-    Click { id: id.to_owned(), info }
+    Click { id: id.to_owned(), info: out }
 }
 
 /// Bounded map from posted portal notification id to its user info. The portal has no

@@ -91,9 +91,10 @@ impl JsError {
     }
 
     pub fn type_error(message: impl Into<String>) -> Self {
+        let message: String = message.into();
         JsError {
             kind: ErrorKind::Runtime,
-            message: format!("TypeError: {}", message.into()),
+            message: ["TypeError: ", message.as_str()].concat(),
         }
     }
 

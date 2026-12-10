@@ -40,7 +40,7 @@ impl ProjectLayout {
         for top in &self.top_files {
             let host = join_posix(&self.base, top);
             if host.is_file() {
-                map.insert(format!("external/{top}"), host);
+                map.insert(["external/", top.as_str()].concat(), host);
             }
         }
         for pkg in &self.package_dirs {
@@ -51,9 +51,9 @@ impl ProjectLayout {
             };
             for rel in walk_files(&pkg_root) {
                 let key = if pkg.is_empty() {
-                    format!("external/{rel}")
+                    ["external/", rel.as_str()].concat()
                 } else {
-                    format!("external/{pkg}/{rel}")
+                    ["external/", pkg.as_str(), "/", rel.as_str()].concat()
                 };
                 let host = join_posix(&pkg_root, &rel);
                 map.insert(key, host);
