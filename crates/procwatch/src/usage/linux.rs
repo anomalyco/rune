@@ -74,7 +74,12 @@ pub(crate) fn duration_from_timevals(
 /// Uses fixed stack buffers only: lines longer than `LINE_CAP` bytes are skipped cleanly,
 /// non-UTF-8 bytes in unrelated lines (such as `Name:`) are ignored, and an unterminated
 /// trailing line or I/O failure is rejected.
+#[inline]
 pub(crate) fn parse_proc_status_reader(mut reader: impl Read) -> Usage {
+    parse_proc_status_reader_inner(&mut reader)
+}
+
+fn parse_proc_status_reader_inner(reader: &mut dyn Read) -> Usage {
     let mut out = Usage::default();
     let mut read_buf = [0u8; READ_BUF];
     let mut line = [0u8; LINE_CAP];

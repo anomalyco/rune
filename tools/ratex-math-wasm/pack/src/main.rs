@@ -47,14 +47,15 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    // The padded message's exact size: data, 0x80, zeros up to 56 mod 64, then the length.
-    let padded = (data.len() + 9).div_ceil(64) * 64;
-    let mut msg = Vec::with_capacity(padded);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    msg.resize(padded - 8, 0);
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
+    // Read full blocks directly from the input; only the tail needs a padding buffer.
+    let (blocks, remainder) = data.as_chunks::<64>();
+    let mut padding = [0u8; 128];
+    let len = if remainder.len() < 56 { 64 } else { 128 };
+    let tail = &mut padding[..len];
+    tail[..remainder.len()].copy_from_slice(remainder);
+    tail[remainder.len()] = 0x80;
+    tail[len - 8..].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in blocks.iter().chain(tail.as_chunks::<64>().0) {
         let mut w = [0u32; 64];
         for (slot, word) in w.iter_mut().zip(chunk.as_chunks::<4>().0) {
             *slot = u32::from_be_bytes(*word);

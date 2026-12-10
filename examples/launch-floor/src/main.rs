@@ -208,15 +208,23 @@ fn encode(seed: &rune::LayoutSeed) -> String {
 }
 
 fn decode(text: &str) -> Option<rune::LayoutSeed> {
-    let floats = |s: &str| s.split(' ').map(|v| v.parse::<f32>().ok()).collect::<Option<Vec<f32>>>();
+    fn four_floats(s: &str) -> Option<[f32; 4]> {
+        let mut fields = s.split(' ');
+        let mut values = [0.0; 4];
+        for value in &mut values {
+            *value = fields.next()?.parse().ok()?;
+        }
+        fields.next().is_none().then_some(values)
+    }
+
     let mut lines = text.lines();
-    let &[w, h, scale, zoom] = floats(lines.next()?)?.as_slice() else { return None };
+    let [w, h, scale, zoom] = four_floats(lines.next()?)?;
     let rects = lines
         .map(|line| {
             let (rect, key) = line.split_once('\t')?;
             if rect == "-" { return Some((key.to_owned(), None)); }
-            let &[x, y, w, h] = floats(rect)?.as_slice() else { return None };
-            Some((key.to_owned(), Some([x, y, w, h])))
+            let bounds = four_floats(rect)?;
+            Some((key.to_owned(), Some(bounds)))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(rune::LayoutSeed { viewport: [w, h], scale, zoom, rects })

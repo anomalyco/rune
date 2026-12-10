@@ -75,22 +75,24 @@ fn pct(v: &mut [f32], p: f32) -> f32 {
     if v.is_empty() {
         return 0.0;
     }
-    v.sort_unstable_by(f32::total_cmp);
-    v[((v.len() - 1) as f32 * p).round() as usize]
+    let index = ((v.len() - 1) as f32 * p).round() as usize;
+    *v.select_nth_unstable_by(index, f32::total_cmp).1
 }
 
 impl Readout {
-    fn of(samples: impl Iterator<Item = (f32, f32)>) -> Readout {
-        let graph: Vec<f32> = samples.map(|s| s.1).collect();
-        let graph = graph[graph.len().saturating_sub(GRAPH)..].to_vec();
-        let ms = pct(&mut graph[graph.len().saturating_sub(READOUT)..].to_vec(), 0.5);
-        let p95 = pct(&mut graph.clone(), 0.95);
+    fn of(graph: Vec<f32>) -> Readout {
+        let mut scratch = graph.clone();
+        let start = scratch.len().saturating_sub(READOUT);
+        let ms = pct(&mut scratch[start..], 0.5);
+        let p95 = pct(&mut scratch, 0.95);
         Readout { graph, ms, p95, ..Default::default() }
     }
 
     /// From a measured run: the frame rate this CPU cost allows at 120 Hz.
     pub fn replay(r: &Replay, t: f64) -> Readout {
-        let mut out = Readout::of(r.until(t).iter().copied());
+        let frames = r.until(t);
+        let tail = &frames[frames.len().saturating_sub(GRAPH)..];
+        let mut out = Readout::of(tail.iter().map(|&(_, ms)| ms).collect());
         let refreshes: u32 = out.graph.iter().map(|&ms| (ms / BUDGET_120).ceil().max(1.0) as u32).sum();
         out.missed = refreshes.saturating_sub(out.graph.len() as u32);
         out.fps = if refreshes > 0 { 120.0 * out.graph.len() as f32 / refreshes as f32 } else { 0.0 };
@@ -99,7 +101,7 @@ impl Readout {
     }
 
     pub fn live(m: &Meter) -> Readout {
-        let mut out = Readout::of(m.tail(GRAPH));
+        let mut out = Readout::of(m.tail(GRAPH).map(|(_, ms)| ms).collect());
         let recent = m.recent();
         out.fps = recent.fps as f32;
         out.missed = recent.dropped as u32;

@@ -63,17 +63,12 @@ fn roomy_kit(base: &Kit) -> Kit {
 }
 
 fn sample_column(s: &G, title: &str, prefix: &'static str, k: &Kit) -> El {
-    let seg_key = format!("{prefix}-seg");
+    let seg_key = [prefix, "-seg"].concat();
     let seg_sel: usize = s.picked(&seg_key, "0").parse().unwrap_or(0);
-    let sw_key = format!("{prefix}-sw");
-    let std_key = format!("{prefix}-std");
-    let col_key = format!("{prefix}-col");
-    let acc_key = format!("{prefix}-acc");
-    let seg_key_cb = seg_key.clone();
-    let sw_key_cb = sw_key.clone();
-    let std_key_cb = std_key.clone();
-    let col_key_cb = col_key.clone();
-    let acc_key_cb = acc_key.clone();
+    let sw_key = [prefix, "-sw"].concat();
+    let std_key = [prefix, "-std"].concat();
+    let col_key = [prefix, "-col"].concat();
+    let acc_key = [prefix, "-acc"].concat();
 
     col()
         .key(prefix)
@@ -85,7 +80,7 @@ fn sample_column(s: &G, title: &str, prefix: &'static str, k: &Kit) -> El {
                 .label(format!("{title} view"))
                 .width(None)
                 .on_pick(move |s: &mut G, i, _| {
-                    s.pick.insert(seg_key_cb.clone(), i.to_string());
+                    s.pick.insert(seg_key.clone(), i.to_string());
                 })
                 .build(k),
         )
@@ -96,14 +91,14 @@ fn sample_column(s: &G, title: &str, prefix: &'static str, k: &Kit) -> El {
                 .child(
                     Switch::new(!s.is(&sw_key))
                         .label("Compact")
-                        .on_toggle(move |s: &mut G| s.flip(&sw_key_cb))
+                        .on_toggle(move |s: &mut G| s.flip(&sw_key))
                         .build(k),
                 )
                 .child(
                     Switch::new(!s.is(&std_key))
                         .standard()
                         .label("Std")
-                        .on_toggle(move |s: &mut G| s.flip(&std_key_cb))
+                        .on_toggle(move |s: &mut G| s.flip(&std_key))
                         .build(k),
                 ),
         )
@@ -112,7 +107,7 @@ fn sample_column(s: &G, title: &str, prefix: &'static str, k: &Kit) -> El {
         .child(row().gap(8.0).center_y().child(Keybind::new(&["⌘", "K"]).build(k)).child(Keybind::new(&["Shift", "P"]).build(k)))
         .child(
             Collapsible::new("Details", s.is(&col_key))
-                .on_toggle(move |s: &mut G| s.flip(&col_key_cb))
+                .on_toggle(move |s: &mut G| s.flip(&col_key))
                 .child(text("Metrics scale this header.").font(k.ty.small).color(k.c.text_muted))
                 .build(k),
         )
@@ -121,7 +116,7 @@ fn sample_column(s: &G, title: &str, prefix: &'static str, k: &Kit) -> El {
                 .item(
                     AccordionItem::new("Section")
                         .expanded(s.is(&acc_key))
-                        .on_toggle(move |s: &mut G| s.flip(&acc_key_cb))
+                        .on_toggle(move |s: &mut G| s.flip(&acc_key))
                         .child(row().py(6.0).child(text("Accordion body.").font(k.ty.small).color(k.c.text_muted))),
                 )
                 .build(k),

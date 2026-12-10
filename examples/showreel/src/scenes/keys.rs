@@ -15,29 +15,19 @@ const KEYS: [(u32, &str); 16] = [
 ];
 const LIGHT: [u32; 16] = [0, 9, 9, 9, 0, 12, 0, 0, 11, 0, 9, 0, 12, 9, 0, 11];
 
-fn hits(n: i64) -> Vec<usize> {
-    let mut v = Vec::new();
-    let m = n.rem_euclid(16);
-    if [0, 3, 5, 8, 11, 13].contains(&m) {
-        v.push(8);
+fn hits(n: i64, key: usize) -> bool {
+    let step = n.rem_euclid(16);
+    match key {
+        1 => step % 2 == 1,
+        2 => step % 2 == 0,
+        5 => step == 10,
+        6 => matches!(step, 7 | 15),
+        8 => matches!(step, 0 | 3 | 5 | 8 | 11 | 13),
+        12 => step % 4 == 2,
+        13 => step == 6,
+        14 => step == 14,
+        _ => false,
     }
-    if m % 4 == 2 {
-        v.push(12);
-    }
-    v.push(if m % 2 == 0 { 2 } else { 1 });
-    if m == 7 || m == 15 {
-        v.push(6);
-    }
-    if m == 14 {
-        v.push(14);
-    }
-    if m == 10 {
-        v.push(5);
-    }
-    if m == 6 {
-        v.push(13);
-    }
-    v
 }
 
 fn press_of(t: f64, key: usize) -> f32 {
@@ -47,7 +37,7 @@ fn press_of(t: f64, key: usize) -> f32 {
         if n < 0 {
             continue;
         }
-        if hits(n).contains(&key) {
+        if hits(n, key) {
             p = p.max(pressed(t, n as f64 * EIGHTH));
         }
     }
