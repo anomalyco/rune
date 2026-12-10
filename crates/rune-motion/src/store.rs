@@ -366,7 +366,7 @@ impl AnimationStore {
         self.events.begin();
         self.touched.clear();
         let meta = &self.t_meta;
-        let live = |id: &&TrackId| meta[id.index as usize].alive && meta[id.index as usize].generation == id.generation;
+        let live = |id: &&TrackId| meta.get(id.index as usize).is_some_and(|m| m.alive && m.generation == id.generation);
         self.touched.extend(self.set_touched.iter().filter(live));
         self.set_touched.clear();
         std::mem::swap(&mut self.starts, &mut self.ticked_starts);

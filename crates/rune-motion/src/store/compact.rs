@@ -1,6 +1,6 @@
-//! Rest-time compaction of dormant track and lane arrays.
+//! Rest-time and active-loop compaction of dormant track and lane arrays.
 
-use super::{AnimationStore, Extra, FxMap, NONE, Pending, TrackId};
+use super::{AnimationStore, Extra, FxMap, MotionEvent, NONE, Pending, TrackId};
 
 fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
@@ -25,26 +25,33 @@ impl AnimationStore {
         shrink_vec(&mut self.clock_free, 16);
     }
 
-    /// Compacts live tracks and lanes when idle (no active tracks) and capacity has grown far
-    /// beyond live count. Returns `Some(remap)` mapping old track indices to new ones whenever
-    /// any live track moved so `Scene` can rewrite its track handles.
+    /// Compacts live tracks and lanes whenever capacity has grown far beyond live count,
+    /// including while tracks are actively animating (`active` and `t_slot` remap alongside
+    /// `touched`, `set_touched`, `starts`, `ticked_starts`, and pending `Settled` events).
+    /// Returns `Some(remap)` mapping old track indices to new ones whenever compaction ran so
+    /// `Scene` can rewrite its track handles.
     pub(crate) fn compact_with_remap(&mut self) -> Option<Vec<u32>> {
-        if !self.active.is_empty() {
-            return None;
-        }
         let live_tracks = self.index.len();
         let lane_floor = (live_tracks.saturating_mul(8)).max(256);
         let track_floor = (live_tracks.saturating_mul(2)).max(64);
+        let active_floor = (self.active.len().saturating_mul(2)).max(64);
+        let lanes_sparse = self.l_target.capacity() > lane_floor
+            && (self.lane_free.iter().any(|v| !v.is_empty())
+                || self.l_target.capacity() > (self.l_target.len().saturating_mul(2)).max(256));
+        let extra_sparse = (self.extra_free != NONE && self.extra.capacity() > 64)
+            || self.extra.capacity() > (self.extra.len().saturating_mul(2)).max(64);
+        let pending_sparse = (self.pending_free != NONE && self.pending.capacity() > 64)
+            || self.pending.capacity() > (self.pending.len().saturating_mul(2)).max(64);
         let sparse = self.t_meta.capacity() > track_floor
-            || self.l_target.capacity() > lane_floor
+            || lanes_sparse
             || self.track_free.capacity() > 64
-            || self.extra.capacity() > 64
-            || self.pending.capacity() > 64
-            || self.active.capacity() > 64
-            || self.touched.capacity() > 64
-            || self.set_touched.capacity() > 64
-            || self.starts.capacity() > 64
-            || self.ticked_starts.capacity() > 64
+            || extra_sparse
+            || pending_sparse
+            || self.active.capacity() > active_floor
+            || self.touched.capacity() > (self.touched.len().saturating_mul(2)).max(64)
+            || self.set_touched.capacity() > (self.set_touched.len().saturating_mul(2)).max(64)
+            || self.starts.capacity() > (self.starts.len().saturating_mul(2)).max(64)
+            || self.ticked_starts.capacity() > (self.ticked_starts.len().saturating_mul(2)).max(64)
             || self.index.capacity() > track_floor
             || self.node_head.capacity() > (self.node_head.len().saturating_mul(2)).max(64)
             || self.lane_free.iter().any(|v| v.capacity() > 64);
@@ -53,6 +60,7 @@ impl AnimationStore {
         }
 
         if live_tracks == 0 {
+            debug_assert!(self.active.is_empty(), "live_tracks == 0 with active tracks");
             self.l_target = Vec::new();
             self.l_origin = Vec::new();
             self.l_value = Vec::new();
@@ -178,10 +186,18 @@ impl AnimationStore {
             t_n.push(self.t_n[old_t]);
             t_settle_at.push(self.t_settle_at[old_t]);
             t_next_due.push(self.t_next_due[old_t]);
-            t_slot.push(self.t_slot[old_t]);
+            t_slot.push(NONE);
             t_meta.push(meta);
             t_clock.push(self.t_clock[old_t]);
             t_held.push(self.t_held[old_t]);
+        }
+
+        let mut new_active = Vec::with_capacity(self.active.len());
+        for &old_t in &self.active {
+            if let Some(&new_t) = remap.get(old_t as usize) && new_t != NONE {
+                t_slot[new_t as usize] = new_active.len() as u32;
+                new_active.push(new_t);
+            }
         }
 
         let remap_ids = |ids: &mut Vec<TrackId>, old_meta: &[super::Meta]| {
@@ -200,6 +216,18 @@ impl AnimationStore {
         remap_ids(&mut self.set_touched, &self.t_meta);
         remap_ids(&mut self.starts, &self.t_meta);
         remap_ids(&mut self.ticked_starts, &self.t_meta);
+        for ev in self.events.as_mut_slice() {
+            if let MotionEvent::Settled { track, .. } = ev {
+                let old = track.index as usize;
+                if let Some(&new_t) = remap.get(old)
+                    && new_t != NONE
+                    && self.t_meta[old].alive
+                    && self.t_meta[old].generation == track.generation
+                {
+                    track.index = new_t;
+                }
+            }
+        }
 
         self.l_target = l_target;
         self.l_origin = l_origin;
@@ -225,7 +253,7 @@ impl AnimationStore {
         self.extra_free = NONE;
         self.pending = pending;
         self.pending_free = NONE;
-        self.active = Vec::new();
+        self.active = new_active;
         self.index = index;
         self.node_head = node_head;
         self.events.shrink();

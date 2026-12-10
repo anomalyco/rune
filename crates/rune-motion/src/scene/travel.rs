@@ -82,7 +82,7 @@ impl Scene {
                     a.preserve_reduced_easing = false;
                     a
                 });
-            let acts = self.nodes[b].phase_step(&mut self.exiting, PhaseEvent::FadeIn { entrance, fx_entrance });
+            let acts = self.phase_step(b, PhaseEvent::FadeIn { entrance, fx_entrance });
             self.apply(b, acts);
             return;
         }
@@ -92,7 +92,7 @@ impl Scene {
         let from_rot = self.shown_rotation(a);
         let (to_radius, to_fill) = (self.nodes[b].radius, self.nodes[b].fill);
         // `to` is the one surface from now on: fully present, no presence effect.
-        let acts = self.nodes[b].phase_step(&mut self.exiting, PhaseEvent::Appear);
+        let acts = self.phase_step(b, PhaseEvent::Appear);
         self.apply(b, acts);
         self.start_path(b, start, vel, anim);
         if let Some(path) = self.node_path_mut(b) {
@@ -130,7 +130,7 @@ impl Scene {
         let Some(i) = self.slot(id) else { return };
         if self.store.reduced_motion() { return; }
         let anim = anim.into();
-        let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Appear);
+        let acts = self.phase_step(i, PhaseEvent::Appear);
         self.apply(i, acts);
         self.start_path(i, start.edges(), [0.0; 4], anim);
         self.intent(id, Intent::POSITION, anim.y.curve.logical_duration());
@@ -212,9 +212,9 @@ impl Scene {
             self.travelling.push(i as u32);
         }
         self.track_set(i, prop::TRAVEL, Vec2::ZERO);
-        let t = self.nodes[i].tracks[prop::TRAVEL.id.0 as usize].unwrap().index_usize();
+        let t = self.node_track(i, prop::TRAVEL.id).unwrap().index_usize();
         self.store.animate_axes_2(t, [1.0, 1.0], [anim.x, anim.y], [px, py]);
-        if self.nodes[i].tracks[prop::FRAME.id.0 as usize].is_some() {
+        if self.node_track(i, prop::FRAME.id).is_some() {
             self.track_set(i, prop::FRAME, end_local);
         }
         self.mark_dirty(i);
@@ -225,7 +225,7 @@ impl Scene {
         self.travelling.retain(|&x| x as usize != i);
         let id = self.nodes[i].id;
         self.store.remove(id, prop::TRAVEL);
-        self.nodes[i].tracks[prop::TRAVEL.id.0 as usize] = None;
+        self.clear_node_track(i, prop::TRAVEL.id);
     }
 
     #[inline]

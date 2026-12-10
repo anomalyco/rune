@@ -18,12 +18,14 @@ mod layout;
 mod phase;
 mod presence;
 mod props;
+mod storage;
 mod trailing;
 mod travel;
 
 use intern::{TransitionId, TransitionTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
+use storage::{HOT_TRACK_COUNT, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
 
 const NONE: u32 = u32::MAX;
 const B: usize = prop::BUILTIN_COUNT;
@@ -268,7 +270,7 @@ pub(super) struct Node {
     radius: Corners,
     fill: Color,
     transition: TransitionId,
-    presence: Presence,
+    presence: PresenceSlot,
     /// How many exits this node has been through, reported with an exiting phase.
     generation: u32,
     /// Pivot for the presented transform. Set by the effect each phase entered from, and kept:
@@ -283,7 +285,10 @@ pub(super) struct Node {
     /// `set_ride_vertical`: y is kept against the parent's anchored vertical edge (`0.0` top,
     /// `0.5` centre, `1.0` bottom) while its height moves.
     ride_vertical: f32,
-    tracks: [Option<TrackId>; B],
+    /// Inline cache for the 4 hot tracks (`OPACITY`, `FRAME`, `OFFSET`, `PRESENCE`).
+    hot_tracks: [Option<TrackId>; HOT_TRACK_COUNT],
+    /// Bitmask of built-in properties (`0..B`) currently cached on this node (inline hot or cold).
+    track_mask: u16,
     /// Presents again next frame, with its subtree: what places it, sizes it or draws its
     /// children changed.
     dirty: bool,
@@ -297,35 +302,17 @@ pub(super) struct Node {
     /// Root-space layout rect this frame (unsnapped) and the origin children ride (with offsets).
     world: Rect,
     origin: Vec2,
-    last: Option<Presented>,
+    last: LastPose,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<Node>() <= 488);
+const _: () = assert!(core::mem::size_of::<Node>() <= 240);
 
 /// A change to `p` shows on its node alone: the fill and corner radius a node draws are read
 /// by no descendant. (The renderer clips children to a rounded parent through its own
 /// inherited state, not through the children's presented values.)
 fn self_only(p: PropId) -> bool {
     p == prop::FILL.id || p == prop::RADIUS.id
-}
-
-impl Node {
-    /// Moves this node's presence one event on, updating `exiting`, and asks for what the scene
-    /// should do about it.
-    fn phase_step(&mut self, exiting: &mut Vec<NodeId>, event: PhaseEvent) -> phase::Acts {
-        let was_exiting = self.presence.exiting();
-        let acts = phase::step(&mut self.presence, &mut self.generation, event);
-        let now_exiting = self.presence.exiting();
-        if !was_exiting && now_exiting {
-            exiting.push(self.id);
-        } else if was_exiting && !now_exiting
-            && let Some(k) = exiting.iter().position(|&x| x == self.id)
-        {
-            exiting.swap_remove(k);
-        }
-        acts
-    }
 }
 
 /// Where a node comes to rest (see [`Scene::rest`]), beside `Scene::nodes` so the nodes the
@@ -398,6 +385,14 @@ pub struct Scene {
     paths: FxMap<u32, Path>,
     /// Interned transition definitions indexed by `Node::transition`.
     transitions: TransitionTable,
+    /// Dense side slab holding active `Entering`/`Exiting` and custom `Presence` pairs.
+    presences: PresenceSlab,
+    /// Sparse side table for the 8 cold built-in tracks, keyed by `(slot << 4) | prop_id`.
+    cold_tracks: FxMap<u64, TrackId>,
+    /// Sparse side table holding non-derived `Presented` fields (radius/fill/mask/anchor/exiting_gen).
+    presented_extras: FxMap<u32, PresentedExtra>,
+    /// Pixel scale used when the live nodes' `LastPose` values were last presented.
+    presented_scale: f32,
     trace: Option<MotionTrace>,
     intents: Vec<(NodeId, u32, f32)>,
     /// Matched-geometry handovers completed since the last [`Scene::take_handovers`].
@@ -407,7 +402,7 @@ pub struct Scene {
     /// Per-node enter/exit curves for non-spatial transition effects (`opacity` and `blur`),
     /// overriding `Transition::springs` / `transition_motion` (`set_transition_opacity_motion`).
     transition_opacity_motion: FxMap<u64, (Anim, Anim)>,
-    /// Sparse track cache for `prop::PRESENCE_OPACITY` so `Node::tracks` keeps `BUILTIN_COUNT`.
+    /// Sparse track cache for `prop::PRESENCE_OPACITY`.
     presence_opacity_tracks: FxMap<u64, TrackId>,
     /// `keep_flights`: landings leave motion already on its way to the same value.
     keep: bool,
@@ -448,6 +443,10 @@ impl Scene {
             travelling: Vec::new(),
             paths: FxMap::default(),
             transitions: TransitionTable::new(),
+            presences: PresenceSlab::new(),
+            cold_tracks: FxMap::default(),
+            presented_extras: FxMap::default(),
+            presented_scale: 2.0,
             trace: None,
             intents: Vec::new(),
             handovers: Vec::new(),
@@ -584,7 +583,7 @@ impl Scene {
     }
     pub fn phase(&self, id: NodeId) -> Option<Phase> {
         let i = self.slot(id)?;
-        Some(self.nodes[i].presence.public(self.nodes[i].generation))
+        Some(self.presence_public(i))
     }
     /// Whether `id`'s active presence looks scale the node (false under Reduce Motion, where
     /// `sample_fx` clamps scale to `1.0`).
@@ -593,7 +592,7 @@ impl Scene {
             return false;
         }
         self.slot(id).is_some_and(|i| {
-            let (at0, at1) = self.nodes[i].presence.pair();
+            let (at0, at1) = self.presence_pair(i);
             (at0[1] - 1.0).abs() > 1e-5 || (at1[1] - 1.0).abs() > 1e-5
         })
     }
@@ -603,14 +602,14 @@ impl Scene {
     }
     /// The last presented snapshot (hit-test against what the user sees). Not tracked.
     pub fn presented(&self, id: NodeId) -> Option<Presented> {
-        self.slot(id).and_then(|i| self.nodes[i].last)
+        self.slot(id).and_then(|i| self.presented_slot(i))
     }
     /// The last presented rect in root-space points before 1/64 device-px snapping
     /// (for subtrees opting out of pixel snapping). Returns `None` before the first present.
     pub fn exact_rect(&self, id: NodeId) -> Option<Rect> {
         let i = self.slot(id)?;
         let n = &self.nodes[i];
-        n.last.map(|_| Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h))
+        n.last.is_presented().then(|| Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h))
     }
     /// The rect the node comes to rest at once every track (its own and its ancestors') reaches
     /// its target, snapped like [`Presented::rect`], while that differs from where it is: the
@@ -623,7 +622,7 @@ impl Scene {
     /// Unquantized root-space presented vertical origin (points) accumulated in `f64`.
     pub fn exact_y_f64(&self, id: NodeId) -> Option<f64> {
         let i = self.slot(id)?;
-        self.nodes[i].last.map(|_| self.rests[i].origin_y)
+        self.nodes[i].last.is_presented().then(|| self.rests[i].origin_y)
     }
     /// Unquantized resting rect matching [`Self::rest`] (before 1/64 device-px snapping).
     pub fn exact_rest(&self, id: NodeId) -> Option<Rect> {
@@ -702,7 +701,7 @@ impl Scene {
         } else {
             self.nodes[next as usize].prev_sibling = prev;
         }
-        if self.nodes[i].presence.exiting()
+        if self.presence_exiting(i)
             && let Some(k) = self.exiting.iter().position(|&x| x == id)
         {
             self.exiting.swap_remove(k);
@@ -710,6 +709,11 @@ impl Scene {
         if self.nodes[i].has_path {
             self.travelling.retain(|&x| x as usize != i);
             self.paths.remove(&(i as u32));
+        }
+        self.release_presence_slot(i);
+        self.clear_all_node_tracks(i);
+        if self.nodes[i].last.has_extra() {
+            self.presented_extras.remove(&(i as u32));
         }
         self.transitions.release(self.nodes[i].transition, id);
         self.store.remove_node(id);
@@ -724,7 +728,7 @@ impl Scene {
         }
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];
-        n.presence = Presence::LANDED;
+        n.presence = PresenceSlot::LandedIdentity;
         n.has_path = false;
         n.alive = false;
         n.dirty = false;
@@ -735,7 +739,7 @@ impl Scene {
         n.last_child = NONE;
         n.next_sibling = NONE;
         n.prev_sibling = NONE;
-        n.last = None;
+        n.last = LastPose::NONE;
         self.free.push(i as u32);
         self.exited.push(id);
         self.order_dirty = true;
