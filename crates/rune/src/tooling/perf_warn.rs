@@ -33,7 +33,7 @@ pub(crate) struct Watch {
 #[cfg(debug_assertions)]
 use crate::time::Instant;
 #[cfg(debug_assertions)]
-use std::{collections::HashSet, sync::{Mutex, OnceLock}};
+use std::sync::{Mutex, OnceLock};
 
 /// Blocked wall time (ms; time waiting for a core doesn't count) a callback may take before it warns, and how many times its CPU time
 /// that wall time must also be. A callback that computes for 50 ms is slow but not blocked.
@@ -86,7 +86,8 @@ fn warn_once(site: String, message: impl FnOnce() -> String) {
 
 #[cfg(debug_assertions)]
 fn warn_once_dyn(site: String, message: &mut dyn FnMut() -> String) {
-    static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    // Keys are labels built here from the app's own node paths and call sites, never external input.
+    static WARNED: Mutex<Option<rustc_hash::FxHashSet<String>>> = Mutex::new(None);
     #[cfg(test)]
     let site = format!("{:?} {site}", std::thread::current().id());
     if !enabled() || !WARNED.lock().unwrap().get_or_insert_default().insert(site) { return }

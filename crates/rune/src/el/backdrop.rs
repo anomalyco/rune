@@ -238,8 +238,14 @@ impl El {
     /// Inspection tools read the presented sigma via
     /// [`ElementInfo::backdrop_blur`](crate::ElementInfo::backdrop_blur) (and `backdropBlur` in
     /// `--tree` JSON).
-    pub fn backdrop_blur(mut self, blur: impl Into<BackdropBlur>) -> Self {
-        let blur = blur.into();
+    #[inline]
+    pub fn backdrop_blur(self, blur: impl Into<BackdropBlur>) -> Self {
+        self.backdrop_blur_value(blur.into())
+    }
+
+    /// Non-generic body of [`backdrop_blur`](Self::backdrop_blur): one copy for every caller's
+    /// argument type.
+    fn backdrop_blur_value(mut self, blur: BackdropBlur) -> Self {
         let s = blur.sigma;
         let matrix = (s > 0.0 && blur.matrix.is_finite() && !blur.matrix.is_identity())
             .then(|| blur.matrix.canonicalize());

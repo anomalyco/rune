@@ -281,6 +281,8 @@ fn web_png(value: Option<wasm_bindgen::JsValue>) -> Option<ClipboardImage> {
     ClipboardImage::from_png(bytes.to_vec())
 }
 
+#[cold]
+#[inline(never)]
 fn js_error_message(err: &wasm_bindgen::JsValue) -> String {
     js_sys::Reflect::get(err, &"message".into())
         .ok()

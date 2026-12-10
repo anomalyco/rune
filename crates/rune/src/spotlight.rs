@@ -499,23 +499,35 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut out = Vec::new();
+    let ids = ids.into_iter();
+    let mut out = Vec::with_capacity(ids.size_hint().0);
     for raw in ids {
-        let id = normalize_text(raw.as_ref());
-        if id.is_empty() {
-            return Err(SpotlightError::Invalid("spotlight item id must not be empty".into()));
-        }
-        out.push(id);
+        out.push(validate_id(raw.as_ref())?);
     }
     Ok(out)
+}
+
+/// Non-generic per-item body of `validate_ids`.
+fn validate_id(raw: &str) -> Result<String, SpotlightError> {
+    let id = normalize_text(raw);
+    if id.is_empty() {
+        return Err(invalid("spotlight item id must not be empty"));
+    }
+    Ok(id)
 }
 
 fn validate_domain(domain: &str) -> Result<String, SpotlightError> {
     let domain = normalize_text(domain);
     if domain.is_empty() {
-        return Err(SpotlightError::Invalid("spotlight domain must not be empty".into()));
+        return Err(invalid("spotlight domain must not be empty"));
     }
     Ok(domain)
+}
+
+#[cold]
+#[inline(never)]
+fn invalid(message: &'static str) -> SpotlightError {
+    SpotlightError::Invalid(message.to_owned())
 }
 
 #[cfg(test)]
