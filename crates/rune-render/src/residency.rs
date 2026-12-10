@@ -18,10 +18,12 @@ use rune_image::pixels::ImageAtlas;
 use rune_text::Atlas;
 
 pub mod gpu_resources;
+pub mod layer_pools;
 
 pub use gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
+pub use layer_pools::{LayerSurfaceClass, LayerSurfacePools, LayerTally};
 
-use super::{Renderer, pass, variant};
+use super::{Renderer, variant};
 
 /// Memory domain separating logical GPU device resources from Rust CPU heap buffers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -590,14 +592,29 @@ pub fn runtime_cpu_residency(
 
 fn write_owner_line(out: &mut String, prefix: &str, o: ResourceOwner, r: OwnerResidency) {
     writeln!(
-        out, "{prefix}{} domain={} alloc={} used={} pinned={} evictable={} in_flight={} count={}",
-        o.as_str(), o.domain().as_str(), r.allocated_bytes, r.used_bytes, r.pinned_bytes,
-        r.evictable_bytes, r.in_flight_bytes, r.allocations,
-    ).ok();
+        out,
+        "{prefix}{} domain={} alloc={} used={} pinned={} evictable={} in_flight={} count={}",
+        o.as_str(),
+        o.domain().as_str(),
+        r.allocated_bytes,
+        r.used_bytes,
+        r.pinned_bytes,
+        r.evictable_bytes,
+        r.in_flight_bytes,
+        r.allocations,
+    )
+    .ok();
 }
 
 fn add_import(dst: &mut OwnerResidency, r: rune_media::native_surface::ImportResidency) {
-    dst.add_classified(r.allocated_bytes, r.used_bytes, r.pinned_bytes, r.evictable_bytes, r.in_flight_bytes, r.allocations);
+    dst.add_classified(
+        r.allocated_bytes,
+        r.used_bytes,
+        r.pinned_bytes,
+        r.evictable_bytes,
+        r.in_flight_bytes,
+        r.allocations,
+    );
 }
 
 impl Renderer {
@@ -613,12 +630,7 @@ impl Renderer {
         atlas: Option<&Atlas>,
         images: Option<&ImageAtlas>,
     ) -> WindowResidency {
-        let mut snap = WindowResidency::new(self.device_key().as_u64(), window_id);
-        self.fill_glyph_residency(&mut snap, atlas);
-        self.fill_image_residency(&mut snap, images);
-        self.fill_surface_and_blur_residency(&mut snap);
-        self.fill_io_and_buffer_residency(&mut snap);
-        snap
+        self.residency_snapshot_into(window_id, atlas, images, None)
     }
 
     fn fill_glyph_residency(&self, snap: &mut WindowResidency, atlas: Option<&Atlas>) {
@@ -689,48 +701,6 @@ impl Renderer {
         }
     }
 
-    fn fill_surface_and_blur_residency(&self, snap: &mut WindowResidency) {
-        let (mut layers, mut blur) = (OwnerResidency::default(), OwnerResidency::default());
-        self.collect_layer_and_blur_residency(&mut layers, &mut blur);
-
-        if let Some((dmg_bytes, current)) = self.retained_damage_residency() {
-            let used = if current { dmg_bytes } else { 0 };
-            if current && !cfg!(target_os = "macos") {
-                layers.add_pinned(dmg_bytes, used, 1);
-            } else {
-                layers.add_evictable(dmg_bytes, used, 1);
-            }
-        }
-        for bd in &self.backdrops {
-            let alloc = texture_logical_bytes(&bd.texture);
-            if self.backdrop_used && bd.retention == pass::BackdropRetention::Active {
-                blur.add_pinned(alloc, alloc, 1);
-            } else {
-                blur.add_evictable(alloc, 0, 1);
-            }
-        }
-        if let Some(bb) = &self.backdrop_blur {
-            let (pyr_bytes, pyr_allocs, persist, persist_used, persist_allocs) =
-                bb.residency_bytes();
-            if pyr_bytes > 0 {
-                if self.has_backdrop_blur() {
-                    blur.add_pinned(pyr_bytes, pyr_bytes, pyr_allocs);
-                } else {
-                    blur.add_evictable(pyr_bytes, 0, pyr_allocs);
-                }
-            }
-            if persist > 0 {
-                if bb.is_idle() {
-                    blur.add_evictable(persist, persist_used, persist_allocs);
-                } else {
-                    blur.add_pinned(persist, persist_used, persist_allocs);
-                }
-            }
-        }
-        *snap.owner_mut(ResourceOwner::LayerSurfaces) = layers;
-        *snap.owner_mut(ResourceOwner::BlurSurfaces) = blur;
-    }
-
     fn fill_io_and_buffer_residency(&self, snap: &mut WindowResidency) {
         let ns = snap.owner_mut(ResourceOwner::NativeSurfaceImports);
         if let Some(sr) = &self.surfaces {
@@ -788,6 +758,8 @@ impl Renderer {
                 write_owner_line(&mut out, "residency-owner ", o, r);
             }
         }
+        self.layer_surface_pools()
+            .write_report(&mut out, "residency-layer-pool ");
         out
     }
 }

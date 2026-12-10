@@ -297,6 +297,8 @@ mod residency_suite {
     use rune_render::residency::*;
     #[path = "residency/gpu_resources_tests.rs"]
     mod gpu_resources_tests;
+    #[path = "residency/layer_pools_tests.rs"]
+    mod layer_pools_tests;
 }
 
 #[path = "."]
