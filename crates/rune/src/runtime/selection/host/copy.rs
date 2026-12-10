@@ -88,11 +88,11 @@ impl HostCopyState {
     }
 
     #[inline]
-    fn set(&mut self, bit: u8, on: bool) {
+    fn set_flag(flags: &mut u8, bit: u8, on: bool) {
         if on {
-            self.flags |= bit;
+            *flags |= bit;
         } else {
-            self.flags &= !bit;
+            *flags &= !bit;
         }
     }
 
@@ -432,7 +432,7 @@ impl RuntimeCore {
             return (SelectionCopyStep::Pending(st.progress()), false);
         }
         if !st.has(HostCopyState::FLAG_CHECKED_DOC_COPY) {
-            st.set(HostCopyState::FLAG_CHECKED_DOC_COPY, true);
+            HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_CHECKED_DOC_COPY, true);
             if let Some(ra) = v.index_of(st.anchor.row_key())
                 && let Some(rb) = v.index_of(st.focus.row_key())
                 && let Some(text) =
@@ -462,7 +462,7 @@ impl RuntimeCore {
                 && (step_rows >= budget.max_rows
                     || st.out.text().len().saturating_sub(step_bytes_start) >= budget.max_bytes)
             {
-                st.set(HostCopyState::FLAG_BACKWARD, backward);
+                HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_BACKWARD, backward);
                 return (SelectionCopyStep::Pending(st.progress()), false);
             }
             let r = r0 + st.next_rel_row;
@@ -491,7 +491,7 @@ impl RuntimeCore {
                     step_rows += 1;
                 }
                 Ok(RowStepOutcome::ByteCapped) => {
-                    st.set(HostCopyState::FLAG_BYTE_LIMIT, true);
+                    HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_BYTE_LIMIT, true);
                     break;
                 }
                 Ok(RowStepOutcome::MissingChild) => {
@@ -501,12 +501,12 @@ impl RuntimeCore {
                     );
                 }
                 Err(()) => {
-                    st.set(HostCopyState::FLAG_ROW_LIMIT, true);
+                    HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_ROW_LIMIT, true);
                     break;
                 }
             }
         }
-        st.set(HostCopyState::FLAG_BACKWARD, backward);
+        HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_BACKWARD, backward);
 
         let row_limit_reached = st.has(HostCopyState::FLAG_ROW_LIMIT);
         let byte_limit_reached = st.has(HostCopyState::FLAG_BYTE_LIMIT);
