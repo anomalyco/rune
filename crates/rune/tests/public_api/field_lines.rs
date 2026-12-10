@@ -1,4 +1,4 @@
-use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, text_input};
+use rune::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, text_input};
 
 fn field(e: &TextEdit, _: &mut Cx<TextEdit>) -> El {
     col().size(120.0, 200.0).child(
@@ -19,7 +19,7 @@ fn run(text: &str, view: fn(&TextEdit, &mut Cx<TextEdit>) -> El) -> Runtime<Text
 }
 
 /// Walks every visual line from the first, as a gutter would.
-fn lines(rt: &Runtime<TextEdit>) -> Vec<crate::TextLine> {
+fn lines(rt: &Runtime<TextEdit>) -> Vec<rune::TextLine> {
     let mut out = vec![rt.text_line("f", 0).unwrap()];
     while let Some(next) = out.last().unwrap().next {
         out.push(rt.text_line("f", next).unwrap());
@@ -81,7 +81,7 @@ fn a_composition_keeps_lines_in_the_committed_texts_bytes() {
     e.focus = 2;
     let mut rt = Runtime::new(e, field, (120.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    rt.ime(crate::Ime::Preedit("xyz".into(), None, Vec::new()));
+    rt.ime(rune::Ime::Preedit("xyz".into(), None, Vec::new()));
     rt.frame(0.0);
     assert!(rt.state.preedit().is_some());
     let first = rt.text_line("f", 0).unwrap();
@@ -165,7 +165,7 @@ fn composing(text: &str, at: usize) -> Runtime<TextEdit> {
     let mut rt = Runtime::new(e, field, (120.0, 200.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let long = "pre edit text that wraps over several lines in this field";
-    rt.ime(crate::Ime::Preedit(long.into(), None, Vec::new()));
+    rt.ime(rune::Ime::Preedit(long.into(), None, Vec::new()));
     rt.frame(0.0);
     assert!(rt.state.preedit().is_some());
     rt

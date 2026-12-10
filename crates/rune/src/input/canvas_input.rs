@@ -749,6 +749,3 @@ impl Tx {
     pub fn button(&self) -> PointerButton { self.button }
 }
 
-#[cfg(test)]
-#[path = "canvas_input_tests.rs"]
-mod tests;

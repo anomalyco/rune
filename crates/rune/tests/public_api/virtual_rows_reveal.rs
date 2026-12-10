@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, row};
+use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, row};
 
 const ROW_H: f32 = 20.0;
 const VIEW_H: f32 = 200.0;

@@ -1,4 +1,4 @@
-use crate::{Cx, El, Env, GesturePhase, MagnifyEvent, Mods, Runtime, WheelEvent, el, row};
+use rune::{Cx, El, Env, GesturePhase, MagnifyEvent, Mods, Runtime, WheelEvent, el, row};
 
 #[test]
 fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() {

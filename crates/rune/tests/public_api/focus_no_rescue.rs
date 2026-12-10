@@ -1,8 +1,8 @@
 //! Tests for [`Cx::no_focus_rescue`]: ending keyboard focus with the control that held it
 //! instead of rescuing focus onto a surviving neighbour.
 
-use crate::edit::TextEdit;
-use crate::{
+use rune::edit::TextEdit;
+use rune::{
     App, AppSpec, Cx, El, Env, Key, KeyEvent, Mods, Runtime, SharedWindowSpec, TextStyle, Tx, col,
     el, memo, text_input,
 };
