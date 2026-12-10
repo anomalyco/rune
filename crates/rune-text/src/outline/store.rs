@@ -664,8 +664,9 @@ impl OutlineStore {
     }
 
     /// Whether any newly appended outline texels have not yet been uploaded to the GPU.
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn has_dirty_texels(&self) -> bool {
+    pub fn has_dirty_texels(&self) -> bool {
         self.dirty_texels.is_some()
     }
 

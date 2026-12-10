@@ -38,7 +38,22 @@ const UNIT_BLOCK: usize = 64;
 pub struct UnitBlock { digest: [u64; 2], layer_digest: u64 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnitsCacheKey { size: (u32, u32), len: usize, has_layers: bool }
+pub struct UnitsCacheKey {
+    size: (u32, u32),
+    len: usize,
+    has_layers: bool,
+    stream_gen: Option<u64>,
+}
+
+/// One-shot verified unchanged-prefix hint passed from `Renderer::damage_skip_prefix` to the
+/// upcoming `CullScratch::cull_instances` call on the same frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingCullPrefix {
+    base_stream_gen: u64,
+    next_stream_gen: u64,
+    instances_id: (usize, usize),
+    verified_prefix: usize,
+}
 
 /// Reusable per-renderer culling scratch shared across `arm_damage_culled` and `arm_loop`.
 /// Retains computed [`Units`] keyed by `(size, instances.len())` with a per-[`UNIT_BLOCK`]
@@ -49,10 +64,12 @@ pub struct CullScratch {
     pub units: Units,
     pub unit_blocks: Vec<UnitBlock>,
     pub units_key: Option<UnitsCacheKey>,
+    pending_prefix: Option<PendingCullPrefix>,
     pub runs: Option<std::sync::Arc<Runs>>,
     pub spare: Runs,
     #[cfg(any(test, feature = "test-hooks"))] pub full_rebuilds: u64,
     #[cfg(any(test, feature = "test-hooks"))] pub patched_blocks: u64,
+    #[cfg(any(test, feature = "test-hooks"))] pub skipped_blocks: u64,
 }
 
 impl CullScratch {
@@ -62,12 +79,38 @@ impl CullScratch {
         self.units.clear(); self.units.shrink_to_fit();
         self.unit_blocks.clear(); self.unit_blocks.shrink_to_fit();
         self.units_key = None;
+        self.pending_prefix = None;
     }
 
     pub fn clear_and_shrink(&mut self) {
         self.clear_units_cache();
         self.runs = None;
         self.spare.clear(); self.spare.shrink_to_fit();
+    }
+
+    /// Records a one-shot verified unchanged leading instance prefix (`verified_prefix`) validated
+    /// against `Baseline::Shadow` generation `base_stream_gen` for the upcoming `instances_id`
+    /// (`(ptr, len)`) assigned generation `next_stream_gen`.
+    #[inline]
+    pub(crate) fn set_pending_verified_prefix(
+        &mut self,
+        base_stream_gen: u64,
+        next_stream_gen: u64,
+        instances_id: (usize, usize),
+        verified_prefix: usize,
+    ) {
+        self.pending_prefix = (next_stream_gen != 0).then_some(PendingCullPrefix {
+            base_stream_gen,
+            next_stream_gen,
+            instances_id,
+            verified_prefix,
+        });
+    }
+
+    /// Clears any unconsumed verified-prefix hint at frame end (`finalize_shadow_prefix_stamp`).
+    #[inline]
+    pub(crate) fn clear_pending_verified_prefix(&mut self) {
+        self.pending_prefix = None;
     }
 
     pub fn stash_runs(&mut self, runs: Option<std::sync::Arc<Runs>>) {
@@ -82,48 +125,56 @@ impl CullScratch {
         cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, units, rects, always)
     }
 
-    fn patch_cached_units(&mut self, instances: &[Instance], size: (u32, u32), has_layers: bool) -> bool {
-        let (total, w, h) = (self.unit_blocks.len(), size.0 as i32, size.1 as i32);
-        let (max_dirty, mut dirty, mut last_layer_unit) = (total.max(4) / 4, 0usize, None);
-        for (b, (block, slot)) in instances.chunks(UNIT_BLOCK).zip(self.unit_blocks.iter_mut()).enumerate() {
-            let (start, meta) = (b * UNIT_BLOCK, *slot);
-            let digest = hash_block_geom(block, meta.layer_digest != 0);
-            if digest == meta.digest { continue; }
-            dirty += 1;
-            if dirty > max_dirty || hash_block_layers(block) != meta.layer_digest {
-                return false;
-            }
-            if !has_layers {
-                for (u, inst) in self.units[start..start + block.len()].iter_mut().zip(block) {
-                    u.1 = unit_bounds(inst, w, h);
-                }
-            } else {
-                let mut u_idx = self.units.partition_point(|(r, _)| r.end <= start as u32);
-                let block_end = (start + block.len()) as u32;
-                while let Some((range, bounds)) = self.units.get_mut(u_idx) {
-                    if range.start >= block_end {
-                        break;
-                    }
-                    if range.end - range.start > 1 {
-                        if last_layer_unit != Some(u_idx) {
-                            *bounds = layer_scope_bounds(instances, range.start as usize, range.end as usize, w, h);
-                            last_layer_unit = Some(u_idx);
-                        }
-                    } else {
-                        *bounds = unit_bounds(&instances[range.start as usize], w, h);
-                    }
-                    u_idx += 1;
-                }
-            }
-            slot.digest = digest;
+    fn patch_cached_units(
+        &mut self,
+        instances: &[Instance],
+        size: (u32, u32),
+        has_layers: bool,
+        skip_blocks: usize,
+    ) -> bool {
+        let Some((dirty, skipped)) = runs::patch_cached_unit_blocks(
+            &mut self.units,
+            &mut self.unit_blocks,
+            instances,
+            size,
+            has_layers,
+            skip_blocks,
+        ) else {
+            return false;
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.patched_blocks += dirty as u64;
+            self.skipped_blocks += skipped as u64;
         }
-        #[cfg(any(test, feature = "test-hooks"))] { self.patched_blocks += dirty as u64; }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = (dirty, skipped);
         true
     }
 
     fn sync_units(&mut self, instances: &[Instance], size: (u32, u32)) -> Result<(), &'static str> {
-        if let Some(key) = self.units_key && key.size == size && key.len == instances.len() && self.patch_cached_units(instances, size, key.has_layers) {
-            return Ok(());
+        let id = (instances.as_ptr().addr(), instances.len());
+        let pending = self.pending_prefix.take().filter(|p| p.instances_id == id);
+        let next_stream_gen = pending.map(|p| p.next_stream_gen);
+        if let Some(key) = self.units_key
+            && key.size == size
+            && key.len == instances.len()
+        {
+            let skip_blocks = match (key.stream_gen, pending) {
+                (Some(cached_gen), Some(p))
+                    if cached_gen != 0 && p.base_stream_gen == cached_gen =>
+                {
+                    p.verified_prefix / UNIT_BLOCK
+                }
+                _ => 0,
+            };
+            if self.patch_cached_units(instances, size, key.has_layers, skip_blocks) {
+                self.units_key = Some(UnitsCacheKey {
+                    stream_gen: next_stream_gen,
+                    ..key
+                });
+                return Ok(());
+            }
         }
         self.units_key = None;
         if let Err(e) = units_into(instances, size, &mut self.units) {
@@ -138,7 +189,12 @@ impl CullScratch {
             has_layers |= has_layer;
             UnitBlock { digest: hash_block_geom(block, has_layer), layer_digest }
         }));
-        self.units_key = Some(UnitsCacheKey { size, len: instances.len(), has_layers });
+        self.units_key = Some(UnitsCacheKey {
+            size,
+            len: instances.len(),
+            has_layers,
+            stream_gen: next_stream_gen,
+        });
         #[cfg(any(test, feature = "test-hooks"))] { self.full_rebuilds += 1; }
         Ok(())
     }

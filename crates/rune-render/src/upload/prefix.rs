@@ -4,7 +4,7 @@
 //! Keeps `Baseline::Shadow` (`Vec<Instance>`) completely intact for partial `Damage`, `arm_loop`,
 //! `arm_cycle`, and draw telemetry while avoiding redundant word comparisons across unchanged
 //! leading blocks when every device, buffer, stream, atlas, image, viewport, scale, blend, and
-//! nonlayered invariant holds.
+//! balanced top-level layer depth-`0` invariant holds.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +21,15 @@ const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
 pub(crate) fn next_upload_stats_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Process-unique monotonic stream generation for in-place `write_patched_slots` shadow updates.
+/// Uses the top bit (`1 << 63`) so patched generations never collide with `RuntimeCore`'s
+/// per-build stream generations (`1..`).
+#[inline]
+pub(crate) fn next_patched_stream_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    (1u64 << 63) | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Certified proof from `PaintKeep` that `[0..prefix_len)` in the upcoming UI `Instance` slice
@@ -40,6 +49,8 @@ pub struct UploadPrefixProof {
     pub next_stream_gen: u64,
     /// Contiguous unshifted `[0..prefix_len)` instance count certified unchanged from baseline.
     pub prefix_len: usize,
+    /// Whether `[0..prefix_len)` may contain balanced `Kind::Layer..Kind::LayerEnd` scopes.
+    pub prefix_has_layers: bool,
     /// Device-pixel scale factor (`f32::to_bits`) active during the paint pass.
     pub scale_bits: u32,
     /// Physical device-pixel viewport `[width_px, height_px]` (`f32::to_bits`) painted against.
@@ -73,6 +84,7 @@ pub struct ShadowPrefixStamp {
     pub target_viewport: (u32, u32),
     pub srgb_mode: (bool, bool, [u32; 2]),
     pub nonlayered: bool,
+    pub has_effect_or_backdrop: bool,
 }
 
 /// Per-reason counters for candidate prefix proofs (`prefix_len > 0`) that failed closed to full
@@ -94,8 +106,8 @@ pub struct UploadPrefixRejectReasons {
     /// Viewport, scale, sRGB/byte-source/fade-stops mode, native video surfaces, or custom layer
     /// shaders/masks/blurs changed.
     pub surface_or_env_changed: u64,
-    /// Baseline or current stream contained `Kind::Layer`, `Kind::LayerEnd`, `Kind::Effect`, or
-    /// `Kind::BackdropBlur`.
+    /// Baseline or tail contained `Kind::Effect` / `Kind::BackdropBlur`, unbalanced layers, or a
+    /// half-open top-level layer crossing `prefix_len`.
     pub layer_or_effect_active: u64,
     /// Release boundary sentinel spot-check found a difference and fell back to full diff.
     pub guard_mismatch: u64,
@@ -191,8 +203,9 @@ pub struct PrefixEnv {
     pub target_viewport: (u32, u32),
     pub srgb_mode: (bool, bool, [u32; 2]),
     pub has_surfaces: bool,
-    pub has_custom_layer_draws: bool,
+    pub first_custom_layer_draw: usize,
     pub baseline_nonlayered: bool,
+    pub baseline_has_effect_or_backdrop: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,14 +233,35 @@ pub enum PrefixDecision {
     },
 }
 
+/// Returns `true` when the exclusive split boundary `prefix_len` lies outside every sorted,
+/// disjoint inclusive `(begin, end)` top-level layer scope (top-level layer depth `0`).
 #[inline]
-pub fn has_layer_or_effect(slice: &[Instance]) -> bool {
-    slice.iter().any(|inst| {
-        matches!(
-            inst.kind(),
-            Some(Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur)
-        )
-    })
+pub fn prefix_at_layer_depth_zero(scopes: &[(u32, u32)], prefix_len: usize) -> bool {
+    let p = u32::try_from(prefix_len).unwrap_or(u32::MAX);
+    let pos = scopes.partition_point(|&(_, end)| end < p);
+    scopes.get(pos).is_none_or(|&(begin, _)| begin >= p)
+}
+
+/// Returns `true` when `slice` contains no `Kind::Effect` or `Kind::BackdropBlur` and every
+/// `Kind::Layer` / `Kind::LayerEnd` marker in `slice` is balanced (depth starts and ends at `0`,
+/// never underflowing).
+#[inline]
+pub fn tail_layers_valid(slice: &[Instance]) -> bool {
+    let mut depth = 0u32;
+    for inst in slice {
+        match inst.kind() {
+            Some(Kind::Layer) => depth += 1,
+            Some(Kind::LayerEnd) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            Some(Kind::Effect | Kind::BackdropBlur) => return false,
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 #[cold]
@@ -294,6 +328,7 @@ pub fn validate_prefix_proof(
     shadow: Option<(&[Instance], Option<u64>)>,
     shadow_stamp: Option<&ShadowPrefixStamp>,
     env: &PrefixEnv,
+    baseline_top_scopes: Option<&[(u32, u32)]>,
     instances: &[Instance],
     strict_check: bool,
 ) -> PrefixDecision {
@@ -305,6 +340,7 @@ pub fn validate_prefix_proof(
         shadow,
         shadow_stamp,
         env,
+        baseline_top_scopes,
         instances,
         full_assert,
     )
@@ -319,6 +355,7 @@ pub fn validate_prefix_proof_with_mode(
     shadow: Option<(&[Instance], Option<u64>)>,
     shadow_stamp: Option<&ShadowPrefixStamp>,
     env: &PrefixEnv,
+    baseline_top_scopes: Option<&[(u32, u32)]>,
     instances: &[Instance],
     full_assert: bool,
 ) -> PrefixDecision {
@@ -372,7 +409,7 @@ pub fn validate_prefix_proof_with_mode(
         || proof.scale_bits != stamp.scale_bits
         || env.srgb_mode != stamp.srgb_mode
         || env.has_surfaces
-        || env.has_custom_layer_draws
+        || env.first_custom_layer_draw < proof.prefix_len
     {
         return PrefixDecision::Rejected {
             reason: RejectReason::SurfaceOrEnvChanged,
@@ -398,10 +435,20 @@ pub fn validate_prefix_proof_with_mode(
             guard_compared: 0,
         };
     }
-    if !stamp.nonlayered
-        || !env.baseline_nonlayered
-        || has_layer_or_effect(&instances[proof.prefix_len..])
-    {
+    let baseline_layered = !stamp.nonlayered || !env.baseline_nonlayered;
+    let layer_ok = !stamp.has_effect_or_backdrop
+        && !env.baseline_has_effect_or_backdrop
+        && (!baseline_layered
+            || baseline_top_scopes.is_some_and(|scopes| {
+                !scopes.is_empty()
+                    && prefix_at_layer_depth_zero(scopes, proof.prefix_len)
+                    && (proof.prefix_has_layers
+                        || scopes
+                            .first()
+                            .is_none_or(|&(begin, _)| (begin as usize) >= proof.prefix_len))
+            }))
+        && tail_layers_valid(&instances[proof.prefix_len..]);
+    if !layer_ok {
         return PrefixDecision::Rejected {
             reason: RejectReason::LayerOrEffectActive,
             guard_compared: 0,
@@ -520,6 +567,9 @@ impl Renderer {
         let id = (instances.as_ptr().addr(), instances.len());
         self.uploads.next = Some((paint, patched, id));
         self.uploads.next_prefix = prefix.map(|p| (p, id));
+        crate::damaged::lock(&self.damage)
+            .scratch
+            .clear_pending_verified_prefix();
     }
 
     /// Cumulative telemetry for verified same-offset prefix skipping and shadow diffing.
@@ -565,10 +615,20 @@ impl Renderer {
         proof: Option<UploadPrefixProof>,
         instances: &[Instance],
     ) -> usize {
+        let id = (instances.as_ptr().addr(), instances.len());
         let Some(proof) = proof else {
+            crate::damaged::lock(&self.damage)
+                .scratch
+                .clear_pending_verified_prefix();
             return 0;
         };
+        let record_cull = |base_gen: u64, verified_prefix: usize| {
+            crate::damaged::lock(&self.damage)
+                .scratch
+                .set_pending_verified_prefix(base_gen, proof.next_stream_gen, id, verified_prefix);
+        };
         if proof.prefix_len == 0 || proof.base_stream_gen == 0 {
+            record_cull(0, 0);
             return 0;
         }
         let (
@@ -580,6 +640,7 @@ impl Renderer {
             Some(stamp),
         ) = (&self.uploads.baseline, self.uploads.shadow_stamp.as_ref())
         else {
+            record_cull(0, 0);
             return 0;
         };
         if *held_paint != Some(proof.base_paint)
@@ -590,13 +651,16 @@ impl Renderer {
             || proof.paint_vp_bits != stamp.paint_vp_bits
             || proof.text_emit_key != stamp.text_emit_key
         {
+            record_cull(0, 0);
             return 0;
         }
         if cfg!(debug_assertions) || self.uploads.strict_prefix_check || proof.strict_verify {
             assert_prefix_matches_shadow(instances, held, proof.prefix_len);
         } else if !check_release_boundary_guard(instances, held, proof.prefix_len).0 {
+            record_cull(0, 0);
             return 0;
         }
+        record_cull(proof.base_stream_gen, proof.prefix_len);
         proof.prefix_len
     }
 
@@ -613,15 +677,35 @@ impl Renderer {
         atlas_gen_before: u64,
     ) -> PrefixEnv {
         let has_surfaces = self.surfaces.as_ref().is_some_and(|s| s.len() > 0);
-        let has_custom_layer_draws = !self.layers.pending_shaders.is_empty()
-            || !self.layers.pending_masks.is_empty()
-            || !self.layers.pending_motion_blurs.is_empty()
-            || !self.layers.pending_scroll_fade_blurs.is_empty()
-            || !self.layers.pending_backdrop_filters.is_empty();
+        let mut first_custom_layer_draw = usize::MAX;
+        for l in &self.layers.plan {
+            if l.shader.is_some()
+                || l.mask.is_some()
+                || l.motion_blur.is_some()
+                || l.scroll_fade_blur.is_some()
+            {
+                first_custom_layer_draw = first_custom_layer_draw.min(l.begin as usize);
+            }
+        }
+        for d in &self.layers.pending_shaders {
+            first_custom_layer_draw = first_custom_layer_draw.min(d.layer_instance as usize);
+        }
+        for d in &self.layers.pending_masks {
+            first_custom_layer_draw = first_custom_layer_draw.min(d.layer_instance as usize);
+        }
+        for d in &self.layers.pending_motion_blurs {
+            first_custom_layer_draw = first_custom_layer_draw.min(d.layer_instance as usize);
+        }
+        for d in &self.layers.pending_scroll_fade_blurs {
+            first_custom_layer_draw = first_custom_layer_draw.min(d.layer_instance as usize);
+        }
+        for d in &self.layers.pending_backdrop_filters {
+            first_custom_layer_draw = first_custom_layer_draw.min(d.instance as usize);
+        }
+        let baseline_has_effect_or_backdrop = !self.effects.is_empty() || self.backdrop_used;
         let baseline_nonlayered = !self.uploads.has_layers
-            && self.effects.is_empty()
-            && self.layers.plan_is_empty()
-            && !self.backdrop_used;
+            && !baseline_has_effect_or_backdrop
+            && self.layers.plan_is_empty();
         PrefixEnv {
             device_key: self.device_key,
             buffer_gen: self.uploads.buffer_gen,
@@ -641,8 +725,9 @@ impl Renderer {
             target_viewport,
             srgb_mode,
             has_surfaces,
-            has_custom_layer_draws,
+            first_custom_layer_draw,
             baseline_nonlayered,
+            baseline_has_effect_or_backdrop,
         }
     }
 
@@ -652,6 +737,9 @@ impl Renderer {
         target_viewport: (u32, u32),
         srgb_mode: (bool, bool, [u32; 2]),
     ) {
+        crate::damaged::lock(&self.damage)
+            .scratch
+            .clear_pending_verified_prefix();
         let Some(proof) = installed_proof.filter(|p| p.next_stream_gen != 0) else {
             self.uploads.shadow_stamp = None;
             return;
@@ -660,10 +748,10 @@ impl Renderer {
             self.uploads.shadow_stamp = None;
             return;
         }
+        let has_effect_or_backdrop = !self.effects.is_empty() || self.backdrop_used;
         let nonlayered = !self.uploads.has_layers
-            && self.effects.is_empty()
+            && !has_effect_or_backdrop
             && self.layers.plan_is_empty()
-            && !self.backdrop_used
             && self.surfaces.as_ref().is_none_or(|s| s.len() == 0)
             && self.layers.pending_shaders.is_empty()
             && self.layers.pending_masks.is_empty()
@@ -688,6 +776,7 @@ impl Renderer {
             target_viewport,
             srgb_mode,
             nonlayered,
+            has_effect_or_backdrop,
         });
     }
 }

@@ -690,29 +690,39 @@ fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
     rig.step_tail(dt, "v5");
     assert_eq!(rig.render_and_check("post-image").1.prefix_hits, 1);
 
-    // 3. Layer activation (`tail_layered = true` emits `Kind::Layer`..`Kind::LayerEnd` in tail).
+    // 3. Balanced layer activation (`tail_layered = true` emits `Kind::Layer`..`Kind::LayerEnd` in
+    //    tail): hits across layer enter, steady layered frames, and layer exit with exact pixels.
     rig.mutate_instant(dt, |s| s.tail_layered = true);
-    let (_, layer_stats) = rig.render_and_check("layer enter");
+    let (layer_enter_proof, layer_stats) = rig.render_and_check("layer enter");
+    assert!(layer_enter_proof.unwrap().prefix_len >= 4 * BLOCK);
+    assert_eq!((layer_stats.prefix_hits, layer_stats.prefix_fallbacks), (1, 0));
+    rig.step_tail(dt, "v5b layered steady");
+    let (layer_steady_proof, layer_steady_stats) = rig.render_and_check("layer steady");
+    assert!(layer_steady_proof.unwrap().prefix_len >= 4 * BLOCK);
     assert_eq!(
-        (
-            layer_stats.prefix_hits,
-            layer_stats.prefix_fallbacks,
-            layer_stats.reject_reasons.layer_or_effect_active
-        ),
-        (0, 1, 1)
+        (layer_steady_stats.prefix_hits, layer_steady_stats.prefix_fallbacks),
+        (1, 0)
     );
     rig.mutate_instant(dt, |s| s.tail_layered = false);
-    assert_eq!(rig.render_and_check("layer exit").1.prefix_hits, 0);
+    let (layer_exit_proof, layer_exit_stats) = rig.render_and_check("layer exit");
+    assert!(layer_exit_proof.unwrap().prefix_len >= 4 * BLOCK);
+    assert_eq!(
+        (layer_exit_stats.prefix_hits, layer_exit_stats.prefix_fallbacks),
+        (1, 0)
+    );
     rig.step_tail(dt, "v6");
     assert_eq!(rig.render_and_check("post-layer").1.prefix_hits, 1);
 
-    // 4. Portal / `.raise()` overlay withholds prefix proof fail-closed and preserves pixels.
+    // 4. Trailing `.raise()` overlay certifies the Pass-0 prefix up to the raised node with
+    //    exact pixels on enter, steady, and exit.
     rig.mutate_instant(dt, |s| s.show_raised = true);
     let (portal_proof, portal_stats) = rig.render_and_check("portal enter");
-    assert_eq!(
-        (portal_proof.unwrap().prefix_len, portal_stats.prefix_hits),
-        (0, 0)
-    );
+    assert!(portal_proof.unwrap().prefix_len >= 4 * BLOCK);
+    assert_eq!(portal_stats.prefix_hits, 1);
+    rig.step_tail(dt, "v6b with raised");
+    let (portal_steady_proof, portal_steady_stats) = rig.render_and_check("portal steady");
+    assert!(portal_steady_proof.unwrap().prefix_len >= 4 * BLOCK);
+    assert_eq!(portal_steady_stats.prefix_hits, 1);
     rig.mutate_instant(dt, |s| s.show_raised = false);
     rig.render_and_check("portal exit");
     rig.step_tail(dt, "v7");
@@ -786,4 +796,133 @@ fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
     );
     rig.step_tail(dt, "v13 settled at 1.25x");
     assert_eq!(rig.render_and_check("post-scale").1.prefix_hits, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (s_fast, s_ref, _) = make_pair_scenes(72, 165.0, "seed", false);
+    let mut rig = ParityRig::new(&gpu, s_fast, s_ref, true);
+
+    let _ = rig.frame(0.0);
+    rig.render_and_check("seed");
+
+    let before_stamp = rig
+        .fast
+        .uploads
+        .shadow_stamp
+        .expect("shadow_stamp installed after UI seed");
+    assert_ne!(before_stamp.stream_gen, 0);
+
+    // 1. In-place loop-only `patched` frame updates `held` and carries `shadow_stamp` forward
+    //    with a synthesized `stream_gen`, never trusting any caller-supplied `next_stream_gen`.
+    let mut patched_insts = rig.rt_fast.instances.clone();
+    let tail_slot = (patched_insts.len() - 1) as u32;
+    patched_insts[tail_slot as usize].fill[0] = 0.88;
+    let paint = rig.rt_fast.paint_count();
+    let caller_proof = UploadPrefixProof {
+        base_paint: paint,
+        base_stream_gen: before_stamp.stream_gen,
+        base_len: patched_insts.len(),
+        next_stream_gen: before_stamp.stream_gen,
+        prefix_len: 4 * BLOCK,
+        prefix_has_layers: false,
+        scale_bits: before_stamp.scale_bits,
+        paint_vp_bits: before_stamp.paint_vp_bits,
+        text_emit_key: before_stamp.text_emit_key,
+        proof_compared_instances: 0,
+        strict_verify: true,
+    };
+
+    rig.fast.next_instances_with_prefix(
+        paint,
+        Some(vec![tail_slot]),
+        Some(caller_proof),
+        &patched_insts,
+    );
+    rig.fast.prepare_ui(
+        &gpu.device,
+        &gpu.queue,
+        &mut rig.rt_fast.text.atlas,
+        &patched_insts,
+        rig.size,
+    );
+    assert!(rig.fast.uploads.patched);
+    let after_stamp = rig
+        .fast
+        .uploads
+        .shadow_stamp
+        .expect("patched frame must carry shadow_stamp forward");
+    assert_ne!(
+        after_stamp.stream_gen, before_stamp.stream_gen,
+        "patched frame must stamp a fresh stream_gen"
+    );
+    assert_ne!(
+        after_stamp.stream_gen, caller_proof.next_stream_gen,
+        "patched frame must never reuse caller next_stream_gen"
+    );
+    assert_ne!(after_stamp.stream_gen & (1u64 << 63), 0);
+
+    // 2. A fresh proof referencing the carried `after_stamp.stream_gen` hits directly after the
+    //    patched frame with zero fallback.
+    let mut next_insts = patched_insts.clone();
+    next_insts[tail_slot as usize].fill[1] = 0.77;
+    let valid_proof = UploadPrefixProof {
+        base_paint: paint,
+        base_stream_gen: after_stamp.stream_gen,
+        base_len: next_insts.len(),
+        next_stream_gen: after_stamp.stream_gen.wrapping_add(1),
+        prefix_len: 4 * BLOCK,
+        prefix_has_layers: false,
+        scale_bits: after_stamp.scale_bits,
+        paint_vp_bits: after_stamp.paint_vp_bits,
+        text_emit_key: after_stamp.text_emit_key,
+        proof_compared_instances: 0,
+        strict_verify: true,
+    };
+    rig.fast.reset_upload_prefix_stats();
+    rig.fast
+        .next_instances_with_prefix(paint + 1, None, Some(valid_proof), &next_insts);
+    rig.fast.prepare_ui(
+        &gpu.device,
+        &gpu.queue,
+        &mut rig.rt_fast.text.atlas,
+        &next_insts,
+        rig.size,
+    );
+    let ok_stats = rig.fast.upload_prefix_stats();
+    assert_eq!((ok_stats.prefix_hits, ok_stats.prefix_fallbacks), (1, 0));
+    assert_eq!(ok_stats.skipped_prefix_instances, (4 * BLOCK) as u64);
+
+    // 3. Stale pre-patch proof referencing `before_stamp.stream_gen` fails closed.
+    let cur_stamp = rig.fast.uploads.shadow_stamp.expect("stamp after hit");
+    let stale_proof = UploadPrefixProof {
+        base_paint: paint + 1,
+        base_stream_gen: before_stamp.stream_gen,
+        base_len: next_insts.len(),
+        next_stream_gen: cur_stamp.stream_gen.wrapping_add(1),
+        prefix_len: 4 * BLOCK,
+        prefix_has_layers: false,
+        scale_bits: cur_stamp.scale_bits,
+        paint_vp_bits: cur_stamp.paint_vp_bits,
+        text_emit_key: cur_stamp.text_emit_key,
+        proof_compared_instances: 0,
+        strict_verify: true,
+    };
+    rig.fast.reset_upload_prefix_stats();
+    rig.fast
+        .next_instances_with_prefix(paint + 2, None, Some(stale_proof), &next_insts);
+    rig.fast.prepare_ui(
+        &gpu.device,
+        &gpu.queue,
+        &mut rig.rt_fast.text.atlas,
+        &next_insts,
+        rig.size,
+    );
+    let stale_stats = rig.fast.upload_prefix_stats();
+    assert_eq!(stale_stats.prefix_hits, 0);
+    assert_eq!(stale_stats.reject_reasons.stream_or_paint_mismatch, 1);
 }

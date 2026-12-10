@@ -14,7 +14,8 @@ use super::Uploads;
 use super::block_hash::{BLOCK, diff_shadow_with, same};
 use super::prefix::{
     PrefixDecision, PrefixEnv, RejectReason, ShadowPrefixStamp, UploadPrefixProof,
-    check_release_boundary_guard, validate_prefix_proof_with_mode,
+    check_release_boundary_guard, next_patched_stream_gen, prefix_at_layer_depth_zero,
+    tail_layers_valid, validate_prefix_proof_with_mode,
 };
 
 fn rect_inst(x: f32, y: f32, r: f32) -> Instance {
@@ -57,6 +58,7 @@ fn base_stamp(
         target_viewport: (800, 600),
         srgb_mode,
         nonlayered: true,
+        has_effect_or_backdrop: false,
     };
     let env = PrefixEnv {
         device_key,
@@ -77,8 +79,9 @@ fn base_stamp(
         target_viewport: (800, 600),
         srgb_mode,
         has_surfaces: false,
-        has_custom_layer_draws: false,
+        first_custom_layer_draw: usize::MAX,
         baseline_nonlayered: true,
+        baseline_has_effect_or_backdrop: false,
     };
     let proof = UploadPrefixProof {
         base_paint: 7,
@@ -86,6 +89,7 @@ fn base_stamp(
         base_len: len,
         next_stream_gen: 12,
         prefix_len: 192,
+        prefix_has_layers: false,
         scale_bits: 2.0f32.to_bits(),
         paint_vp_bits: vp_bits,
         text_emit_key: 0xABCD_1234,
@@ -252,6 +256,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
             Some((&held, Some(7))),
             Some(&stamp),
             &env,
+            None,
             &live,
             true,
         ),
@@ -269,6 +274,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
             Some((&held, Some(7))),
             Some(&stamp),
             &env,
+            None,
             &live,
             true,
         ),
@@ -278,7 +284,16 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
         }
     );
     assert_eq!(
-        validate_prefix_proof_with_mode(Some(&proof), true, None, Some(&stamp), &env, &live, true),
+        validate_prefix_proof_with_mode(
+            Some(&proof),
+            true,
+            None,
+            Some(&stamp),
+            &env,
+            None,
+            &live,
+            true
+        ),
         PrefixDecision::Rejected {
             reason: RejectReason::NoShadowBaseline,
             guard_compared: 0,
@@ -295,6 +310,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
             Some((&held, Some(7))),
             Some(&stamp),
             &bad_env,
+            None,
             &live,
             true,
         ),
@@ -319,6 +335,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
                 Some((&held, Some(7))),
                 Some(&stamp),
                 &e,
+                None,
                 &live,
                 true,
             ),
@@ -346,6 +363,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
                 Some((&held, Some(7))),
                 Some(&stamp),
                 &env,
+                None,
                 &live,
                 true,
             ),
@@ -361,7 +379,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
         |e: &mut PrefixEnv| e.target_viewport = (1024, 600),
         |e: &mut PrefixEnv| e.srgb_mode.0 = !e.srgb_mode.0,
         |e: &mut PrefixEnv| e.has_surfaces = true,
-        |e: &mut PrefixEnv| e.has_custom_layer_draws = true,
+        |e: &mut PrefixEnv| e.first_custom_layer_draw = 0,
     ] {
         let mut e = env;
         mutate(&mut e);
@@ -372,6 +390,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
                 Some((&held, Some(7))),
                 Some(&stamp),
                 &e,
+                None,
                 &live,
                 true,
             ),
@@ -390,6 +409,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
             Some((&held, Some(7))),
             Some(&stamp),
             &env,
+            None,
             &live,
             true,
         ),
@@ -417,6 +437,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
                 Some((&held, Some(7))),
                 Some(&stamp),
                 &e,
+                None,
                 &live,
                 true,
             ),
@@ -435,6 +456,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
             Some((&held, Some(7))),
             Some(&stamp),
             &bad_img,
+            None,
             &live,
             true,
         ),
@@ -454,6 +476,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
             Some((&held, Some(7))),
             Some(&stamp),
             &layered_env,
+            None,
             &live,
             true,
         ),
@@ -472,6 +495,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
                 Some((&held, Some(7))),
                 Some(&stamp),
                 &env,
+                None,
                 &tail_layered,
                 true,
             ),
@@ -495,6 +519,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
             Some((&held, Some(7))),
             Some(&stamp),
             &env,
+            None,
             &drifted,
             false,
         );
@@ -528,7 +553,200 @@ fn strict_prefix_verification_panics_with_exact_offending_index() {
         Some((&held, Some(7))),
         Some(&stamp),
         &env,
+        None,
         &corrupted,
         true,
     );
+}
+
+#[test]
+fn validate_prefix_proof_admits_balanced_layered_prefixes_and_rejects_half_open_or_custom() {
+    let dev = DeviceKey::next();
+    let mut held = make_scene(256);
+    // Balanced top-level layer inside [0..192) at 16..=48, and a second layer in tail at 200..=230.
+    held[16].params[1] = KIND_LAYER;
+    held[48].params[1] = KIND_LAYER_END;
+    held[200].params[1] = KIND_LAYER;
+    held[230].params[1] = KIND_LAYER_END;
+    let scopes = [(16u32, 48u32), (200u32, 230u32)];
+
+    let mut live = held.clone();
+    live[215].fill[0] = 0.95; // edit inside tail layer while [0..192) stays identical
+
+    let (mut stamp, mut env, mut proof) = base_stamp(dev, held.len());
+    stamp.nonlayered = false;
+    env.baseline_nonlayered = false;
+    proof.prefix_len = 192;
+    proof.prefix_has_layers = true;
+
+    // 1. Balanced prefix ending at layer depth 0 admits with both full assert and release guard.
+    assert!(prefix_at_layer_depth_zero(&scopes, 0));
+    assert!(prefix_at_layer_depth_zero(&scopes, 16));
+    assert!(!prefix_at_layer_depth_zero(&scopes, 17));
+    assert!(!prefix_at_layer_depth_zero(&scopes, 48));
+    assert!(prefix_at_layer_depth_zero(&scopes, 49));
+    assert!(prefix_at_layer_depth_zero(&scopes, 192));
+    assert!(prefix_at_layer_depth_zero(&scopes, 200));
+    assert!(!prefix_at_layer_depth_zero(&scopes, 201));
+    assert!(!prefix_at_layer_depth_zero(&scopes, 230));
+    assert!(prefix_at_layer_depth_zero(&scopes, 231));
+    assert!(tail_layers_valid(&live[192..]));
+
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            &live,
+            true,
+        ),
+        PrefixDecision::Admitted {
+            prefix_len: 192,
+            guard_compared: 0,
+        }
+    );
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            &live,
+            false,
+        ),
+        PrefixDecision::Admitted {
+            prefix_len: 192,
+            guard_compared: 3,
+        }
+    );
+
+    // 2. Half-open layer straddling `prefix_len` fails closed to `LayerOrEffectActive`.
+    for straddle in [17usize, 32, 48, 201, 230] {
+        let mut bad_p = proof;
+        bad_p.prefix_len = straddle;
+        assert_eq!(
+            validate_prefix_proof_with_mode(
+                Some(&bad_p),
+                true,
+                Some((&held, Some(7))),
+                Some(&stamp),
+                &env,
+                Some(&scopes),
+                &live,
+                true,
+            ),
+            PrefixDecision::Rejected {
+                reason: RejectReason::LayerOrEffectActive,
+                guard_compared: 0,
+            },
+            "straddling prefix_len={straddle} must reject"
+        );
+    }
+
+    // 3. Missing `baseline_top_scopes` or claiming `prefix_has_layers = false` when a layer
+    //    exists inside `[0..prefix_len)` fails closed.
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            None,
+            &live,
+            true,
+        ),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+    let mut wrong_flag = proof;
+    wrong_flag.prefix_has_layers = false;
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&wrong_flag),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            &live,
+            true,
+        ),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+
+    // 4. Custom layer draw at `>= prefix_len` admits, while `< prefix_len` rejects.
+    let mut tail_custom = env;
+    tail_custom.first_custom_layer_draw = 200;
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &tail_custom,
+            Some(&scopes),
+            &live,
+            true,
+        ),
+        PrefixDecision::Admitted {
+            prefix_len: 192,
+            guard_compared: 0,
+        }
+    );
+    let mut prefix_custom = env;
+    prefix_custom.first_custom_layer_draw = 16;
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &prefix_custom,
+            Some(&scopes),
+            &live,
+            true,
+        ),
+        PrefixDecision::Rejected {
+            reason: RejectReason::SurfaceOrEnvChanged,
+            guard_compared: 0,
+        }
+    );
+
+    // 5. Effect / BackdropBlur in baseline rejects fail-closed even with valid scopes.
+    let mut fx_env = env;
+    fx_env.baseline_has_effect_or_backdrop = true;
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &fx_env,
+            Some(&scopes),
+            &live,
+            true,
+        ),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+
+    // 6. Patched stream generations are monotonic, non-zero, and use the high bit space.
+    let g1 = next_patched_stream_gen();
+    let g2 = next_patched_stream_gen();
+    assert_ne!(g1, 0);
+    assert!(g2 > g1);
+    assert_ne!(g1 & (1u64 << 63), 0);
 }
