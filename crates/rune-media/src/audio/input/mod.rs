@@ -35,6 +35,8 @@ use unsupported as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
+use crate::audio::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
+
 use crate::lock::lock;
 use crate::recorder::{Level, Meter};
 use crate::video::WakerSlot;
