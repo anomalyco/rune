@@ -303,3 +303,148 @@ fn non_empty_pick_reads_and_rebuilding_hover_handlers_preserve_parity() {
         "group_opacity must light on same frame after tree-mutating on_hover_change",
     );
 }
+
+#[test]
+fn queue_pointer_move_hits_handles_stale_and_cyclic_parent_links() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(160.0, 100.0)
+            .child(
+                col()
+                    .key("branch")
+                    .size(120.0, 60.0)
+                    .on_pointer_move_local(|_: &mut (), _, _| {})
+                    .child(
+                        el().key("leaf")
+                            .size(80.0, 40.0)
+                            .on_pointer_move_local(|_: &mut (), _, _| {}),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (160.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let len = rt.core().tree.nodes.len();
+    let leaf = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("leaf"))
+        .expect("leaf node");
+    let branch = rt.core().tree.nodes[leaf].parent().expect("leaf parent");
+    let leaf_path = rt.core().tree.nodes[leaf].path.to_string();
+    let branch_path = rt.core().tree.nodes[branch].path.to_string();
+
+    // Out-of-bounds `top` index returns cleanly without panicking.
+    let before = rt.core().frame.queue.len();
+    rt.core_mut().queue_pointer_move_hits(20.0, 20.0, len + 10);
+    assert_eq!(rt.core().frame.queue.len(), before);
+
+    // Stale out-of-bounds parent index does not panic and still delivers `leaf`.
+    rt.core_mut().tree.nodes[leaf].set_parent(Some(len + 10));
+    let before = rt.core().frame.queue.len();
+    rt.core_mut().queue_pointer_move_hits(20.0, 20.0, leaf);
+    let queued: Vec<&str> = rt
+        .core()
+        .frame
+        .queue
+        .iter()
+        .skip(before)
+        .filter_map(|a| match a {
+            Action::PointerMove(p, _) => Some(p.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queued, vec![leaf_path.as_str()]);
+
+    // Cyclic parent links (`leaf <-> branch`) terminate without hanging and deliver both hits.
+    rt.core_mut().tree.nodes[leaf].set_parent(Some(branch));
+    rt.core_mut().tree.nodes[branch].set_parent(Some(leaf));
+    let before = rt.core().frame.queue.len();
+    rt.core_mut().queue_pointer_move_hits(20.0, 20.0, leaf);
+    let queued: Vec<&str> = rt
+        .core()
+        .frame
+        .queue
+        .iter()
+        .skip(before)
+        .filter_map(|a| match a {
+            Action::PointerMove(p, _) => Some(p.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queued, vec![branch_path.as_str(), leaf_path.as_str()]);
+}
+
+#[test]
+fn collect_keyed_descendants_includes_leaf_in_non_preorder_tree() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().key("root")
+            .size(120.0, 80.0)
+            .child(
+                el().key("branch")
+                    .size(100.0, 60.0)
+                    .child(el().key("leaf").size(80.0, 40.0)),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let root = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("root"))
+        .expect("root node");
+    let branch = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("branch"))
+        .expect("branch node");
+    let leaf = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("leaf"))
+        .expect("leaf node");
+    assert_eq!((root, branch, leaf), (0, 1, 2));
+    let leaf_path = rt.core().tree.nodes[leaf].path.to_string();
+
+    // Rearrange into non-preorder `[root, leaf(parent=branch), branch(parent=root)]`.
+    let (leaf_idx, branch_idx) = (branch, leaf);
+    let core = rt.core_mut();
+    core.tree.nodes.swap(leaf_idx, branch_idx);
+    core.tree.nodes[leaf_idx].set_parent(Some(branch_idx));
+    core.tree.nodes[branch_idx].set_parent(Some(root));
+    core.paint.drawn.swap(leaf_idx, branch_idx);
+    core.paint.inh_scratch.swap(leaf_idx, branch_idx);
+    if core.paint.drawn_scale.len() > branch_idx {
+        core.paint.drawn_scale.swap(leaf_idx, branch_idx);
+    }
+
+    let mut paths = Vec::new();
+    rt.core().collect_keyed_descendants(root, 20.0, 20.0, &mut paths);
+    assert_eq!(
+        paths,
+        vec![leaf_path.clone()],
+        "non-preorder [root, leaf(parent=branch), branch(parent=root)] must include leaf",
+    );
+
+    // Also verify when only `leaf` is keyed (single-match fast path).
+    rt.core_mut().tree.nodes[branch_idx].key = None;
+    paths.clear();
+    rt.core().collect_keyed_descendants(root, 20.0, 20.0, &mut paths);
+    assert_eq!(
+        paths,
+        vec![leaf_path],
+        "non-preorder single keyed leaf must be collected when branch is unkeyed",
+    );
+}

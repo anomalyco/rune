@@ -50,21 +50,19 @@ impl RuntimeCore {
 
     /// Queues `Action::PointerMove` for every allowed ancestor of `top` (including `top`) whose
     /// hit rect contains `(x, y)` and carries `El::on_pointer_move`, in ascending paint order.
-    fn queue_pointer_move_hits(&mut self, x: f32, y: f32, top: usize) {
+    pub(in crate::runtime) fn queue_pointer_move_hits(&mut self, x: f32, y: f32, top: usize) {
         if self.tree.fresh_input_indices().is_some_and(|idx| !idx.has_pointer_move) {
             return;
         }
         let mut single: Option<usize> = None;
         let mut count = 0usize;
-        let mut cur = Some(top);
-        while let Some(i) = cur {
+        for i in focus::ancestor_indices(&self.tree.nodes, Some(top)) {
             if self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_pointer_move.is_some())
                 && self.allowed(i)
             {
                 single = Some(i);
                 count += 1;
             }
-            cur = self.tree.nodes[i].parent();
         }
         if count == 0 {
             return;

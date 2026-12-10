@@ -469,17 +469,36 @@ impl RuntimeCore {
         leaves.push(j);
     }
 
-    fn collect_keyed_descendants(&self, root: usize, x: f32, y: f32, paths: &mut Vec<String>) {
+    pub(in crate::runtime) fn collect_keyed_descendants(&self, root: usize, x: f32, y: f32, paths: &mut Vec<String>) {
         let nodes = &self.tree.nodes;
-        let mut end = root;
-        while end + 1 < nodes.len() && nodes[end + 1].parent().is_some_and(|p| p >= root && p <= end) {
-            end += 1;
-        }
-        if end == root { return; }
+        if root >= nodes.len() { return; }
         let mut found: Vec<usize> = Vec::new();
-        for j in (root + 1..=end).rev() {
-            if nodes[j].key.is_some() && self.node_visually_contains(j, x, y) {
-                found.push(j);
+        let is_preorder = nodes
+            .iter()
+            .enumerate()
+            .all(|(i, n)| n.parent().is_none_or(|p| p < i));
+        if is_preorder {
+            let mut end = root;
+            while end + 1 < nodes.len()
+                && nodes[end + 1].parent().is_some_and(|p| p >= root && p <= end)
+            {
+                end += 1;
+            }
+            if end == root { return; }
+            for j in (root + 1..=end).rev() {
+                if nodes[j].key.is_some() && self.node_visually_contains(j, x, y) {
+                    found.push(j);
+                }
+            }
+        } else {
+            for j in (0..nodes.len()).rev() {
+                if j != root
+                    && nodes[j].key.is_some()
+                    && self.node_holds(root, j)
+                    && self.node_visually_contains(j, x, y)
+                {
+                    found.push(j);
+                }
             }
         }
         if found.is_empty() { return; }
