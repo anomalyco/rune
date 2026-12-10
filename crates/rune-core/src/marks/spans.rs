@@ -3,12 +3,15 @@
 //! mark says when a step was reached; a span says how long it held the thread.
 //!
 //! Off by default. `RUNE_STARTUP_SPANS=1`, or [`record_spans`] at the start of `main`, turns
-//! them on. Off, a timed step pays one atomic load: no clock read, lock or allocation.
+//! them on. Off, a timed step pays two relaxed atomic loads: no clock read, lock or allocation.
 //!
 //! A span is two launch marks, `<step>.begin` and `<step>.end`, so it lands wherever [`marks()`]
 //! goes (a launch trace's `marks_ns`), and [`spans`] pairs them. As with every mark, the first
 //! time a step is reached wins: the spans are the first window's, the cold launch's. An outcome
 //! (installed, skipped, failed, deferred) is a note under the step's name ([`span_note`]).
+//!
+//! Rune records them on Windows; the Linux hand-over shares the warm-frame copy and the
+//! `GpuReady` wake, so those spans show there too.
 //!
 //! [`marks()`]: super::marks
 
@@ -34,7 +37,7 @@ pub fn record_spans() {
 }
 
 /// Whether startup spans are recorded: [`record_spans`] or `RUNE_STARTUP_SPANS=1`. The
-/// environment is read once; after that this is one atomic load.
+/// environment is read once; after that this is two relaxed atomic loads.
 #[inline]
 pub fn spans_on() -> bool {
     if let Some(on) = with_local(|s| s.spans) {
@@ -120,8 +123,8 @@ pub fn next_span(
     free(book().marks.as_slice())
 }
 
-/// The launch's first input a person gave (`kind`: `key`, `press`, `wheel`, `touch`, `gesture`
-/// or `drop`), as the window dispatches it: `startup.input.first`, and its kind as a note of the
+/// The launch's first input a person gave (`kind`: `key`, `press`, `wheel`, `touch`, `gesture`,
+/// `touchpad` (a Direct Manipulation contact) or `drop`), as the window dispatches it: `startup.input.first`, and its kind as a note of the
 /// same name. Pointer moves and modifier syncs a window gets as it shows don't count. Only while
 /// spans are on.
 pub fn first_input(kind: &'static str) {

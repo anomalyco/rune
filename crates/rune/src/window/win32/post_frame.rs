@@ -7,8 +7,9 @@
 //!
 //! With startup spans on (`rune::marks::spans_on`), each piece is timed where it runs and noted
 //! with how it went: `startup.ready`, `startup.hooks` (and each `startup.hook.*` in
-//! `run_ready_hooks`), `startup.gpu.start` and `startup.gpu.spawn`. Off, a piece pays one
-//! atomic load. Timing changes nothing about which piece runs or when.
+//! `run_ready_hooks`), `startup.gpu.start` and `startup.gpu.spawn`. Off, a piece pays two
+//! relaxed atomic loads. Timing changes nothing about which piece runs or when. An `on_ready`
+//! that panics without panic recovery unwinds past its span, so none is recorded.
 
 #![allow(unsafe_code)]
 
@@ -108,8 +109,9 @@ impl Host {
         let marks = crate::marks::marks();
         let at = |name: &str| marks.iter().find(|(n, _)| *n == name).map(|(_, at)| *at);
         let copied = at("startup.gpu.warm_copy.end");
+        // Both from this try: a retry's start must not pair with an earlier try's copy.
         if let (Some(copied), Some(started)) = (copied, at("gpu.window.start"))
-            && started >= copied
+            && begin.is_some_and(|b| copied >= b && started >= copied)
         {
             crate::marks::mark_at("startup.gpu.spawn.begin", copied);
             crate::marks::mark_at("startup.gpu.spawn.end", started);

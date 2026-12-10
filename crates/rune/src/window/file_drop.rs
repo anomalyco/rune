@@ -144,14 +144,17 @@ impl FileDrop {
                     true
                 }
                 FileStep::DropWith { paths, at, mods, allowed, operation } => {
+                    crate::marks::first_input("drop");
                     rt.drop_files_with(paths, Some(view_at(at)), mods, allowed, operation);
                     true
                 }
                 FileStep::DropTextWith { text, at, mods, allowed, operation } => {
+                    crate::marks::first_input("drop");
                     rt.drop_text_with(text, Some(view_at(at)), mods, allowed, operation);
                     true
                 }
                 FileStep::DropFilesAndTextWith { paths, text, at, mods, allowed, operation } => {
+                    crate::marks::first_input("drop");
                     rt.drop_files_and_text_with(paths, text, Some(view_at(at)), mods, allowed, operation);
                     true
                 }
