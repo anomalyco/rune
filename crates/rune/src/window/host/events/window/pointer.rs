@@ -125,6 +125,7 @@ impl Host {
             (steps, l.window.scale_factor() as f32, keep_polling)
         };
         if !steps.is_empty() {
+            crate::marks::first_input("touchpad");
             self.sighted();
             if let Some(l) = self.win.as_mut() {
                 l.timer_frame.no_longer_quiet();

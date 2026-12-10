@@ -125,6 +125,41 @@ fn unpause_handover(win: Option<&mut Win>) {
     }
 }
 
+/// Startup spans: the first frame both renderers draw, on the GPU's side.
+const HANDOVER_FRAME: (&str, &str) = (
+    "startup.gpu.handover_frame.begin",
+    "startup.gpu.handover_frame.end",
+);
+/// Startup spans: a `NeedsGpu` frame starting or escalating the GPU.
+const URGENT_START: (&str, &str) = (
+    "startup.gpu.urgent_start.begin",
+    "startup.gpu.urgent_start.end",
+);
+
+/// Whether the hand-over still waits for its first frame both renderers draw.
+fn handover_frame_owed(win: Option<&Win>) -> bool {
+    win.is_some_and(|l| {
+        matches!(
+            l.native.mode,
+            SurfaceMode::HandingOver {
+                paused: false,
+                done: None,
+                ..
+            }
+        )
+    })
+}
+
+/// Whether the hand-over's frame both renderers draw is presented, waiting for the GPU.
+fn handover_frame_drawn(win: Option<&Win>) -> bool {
+    win.is_some_and(|l| {
+        matches!(
+            l.native.mode,
+            SurfaceMode::HandingOver { done: Some(_), .. }
+        )
+    })
+}
+
 fn log_and_start_gpu(host: &mut Host, why: NeedsGpu, cause_idx: Option<usize>, first_frame_ready: bool) {
     if let Some(l) = host.win.as_mut()
         && let SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } = &mut l.native.mode
@@ -133,7 +168,12 @@ fn log_and_start_gpu(host: &mut Host, why: NeedsGpu, cause_idx: Option<usize>, f
         cpu.needs_gpu_logged = true;
         log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, true);
     }
+    let begin = crate::marks::span_start();
     host.start_gpu_for_needs_gpu();
+    if begin.is_some() {
+        crate::marks::span_end(begin, URGENT_START);
+        crate::marks::span_note("startup.gpu.urgent_start", host.gpu_job_outcome());
+    }
 }
 
 pub(in crate::window) use crate::window::cpu_first::opens_on_cpu;
@@ -433,7 +473,14 @@ impl CpuFrameBackend for Win32CpuFrame {
     }
 
     fn after_submit(&mut self, host: &mut Host, info: &StepInfo) {
+        // Startup spans: the first frame both renderers draw, timed on the GPU's side
+        // (`startup.gpu.handover_frame`): drawn, submitted and presented, before the commit.
+        let owed = crate::marks::spans_on() && handover_frame_owed(host.win.as_ref());
+        let begin = owed.then(crate::time::now);
         host.gpu_draws_same_frame();
+        if begin.is_some() && handover_frame_drawn(host.win.as_ref()) {
+            crate::marks::span_end(begin, HANDOVER_FRAME);
+        }
         // The input the hand-over paused for is drawn: the next frame at rest hands over.
         if !info.animating && !host.app.rt().has_pending_input() { unpause_handover(host.win.as_mut()); }
     }

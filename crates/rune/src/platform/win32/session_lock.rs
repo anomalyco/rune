@@ -47,15 +47,50 @@ pub(crate) fn cached_exports() -> Option<(Register, Unregister)> {
     EXPORTS.get().copied().flatten()
 }
 
+/// How `install` went, for the startup spans (`startup.hook.session_lock`). Nothing acts on
+/// it: a window whose registration failed goes on without the wipe, as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Installed {
+    Registered,
+    /// `WTSRegisterSessionNotification` returned false; the subclass stays.
+    RegisterFailed,
+    SubclassFailed,
+    /// `wtsapi32.dll` or its exports couldn't be loaded.
+    NoExports,
+    NoWindow,
+}
+
+impl Installed {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Registered => "installed",
+            Self::RegisterFailed => "register_failed",
+            Self::SubclassFailed => "subclass_failed",
+            Self::NoExports => "no_exports",
+            Self::NoWindow => "no_window",
+        }
+    }
+}
+
 /// Asks for `window`'s session notifications. Call it once, after the first frame.
-pub(crate) fn install(window: &winit::window::Window) {
-    let Some(hwnd) = super::hwnd(window) else { return };
-    let Some((register, _)) = exports() else { return };
+pub(crate) fn install(window: &winit::window::Window) -> Installed {
+    let Some(hwnd) = super::hwnd(window) else {
+        return Installed::NoWindow;
+    };
+    let Some((register, _)) = exports() else {
+        return Installed::NoExports;
+    };
     // SAFETY: the subclass keeps no pointer and goes at WM_NCDESTROY; registering for a live
     // window this thread owns.
     unsafe {
-        if SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) == 0 { return; }
-        register(hwnd, THIS_SESSION);
+        if SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) == 0 {
+            return Installed::SubclassFailed;
+        }
+        if register(hwnd, THIS_SESSION) != 0 {
+            Installed::Registered
+        } else {
+            Installed::RegisterFailed
+        }
     }
 }
 

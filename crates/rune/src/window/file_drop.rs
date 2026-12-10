@@ -124,8 +124,13 @@ impl FileDrop {
                 FileStep::MoveWith { at, mods, allowed, operation } => {
                     rt.drag_files_to_with_selected(Some(view_at(at)), mods, allowed, operation)
                 }
-                FileStep::Drop(paths, Some(p)) => { rt.drop_files(paths, Some(view_at(p))); true }
+                FileStep::Drop(paths, Some(p)) => {
+                    crate::marks::first_input("drop");
+                    rt.drop_files(paths, Some(view_at(p)));
+                    true
+                }
                 FileStep::Drop(paths, None) => {
+                    crate::marks::first_input("drop");
                     let at = drop_at(self).or_else(|| rt.pointer());
                     rt.drop_files(paths, at);
                     true

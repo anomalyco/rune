@@ -3,6 +3,8 @@
 //! would make on the app's thread (the pipelines its layers' formats need, its layers' targets,
 //! the staging space, the instance buffer) is made there instead.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::render::{Gpu, Renderer};
 
 /// On the GPU thread, before the hand-over: the renderer draws the window's latest CPU frame once,
@@ -41,7 +43,21 @@ pub(crate) fn warm_frame(gpu: &Gpu, renderer: &mut Renderer, format: wgpu::Textu
 /// A CPU frame's instances as the warm frame draws them: what reads the app's own state (an
 /// image's slot, a glyph's atlas page, a compositor's effect) draws as a plain box, so the frame
 /// needs nothing but the renderer.
-pub(in crate::window) fn warm_instances(instances: &[crate::render::Instance]) -> Vec<crate::render::Instance> {
+/// With startup spans on, the first copy (the one made as the GPU thread starts) is timed:
+/// `startup.gpu.warm_copy`, on the app's thread.
+pub(in crate::window) fn warm_instances(
+    instances: &[crate::render::Instance],
+) -> Vec<crate::render::Instance> {
+    const COPY: (&str, &str) = ("startup.gpu.warm_copy.begin", "startup.gpu.warm_copy.end");
+    static TIMED: AtomicBool = AtomicBool::new(false);
+    let first = crate::marks::spans_on() && !TIMED.swap(true, Ordering::Relaxed);
+    let begin = first.then(crate::time::now);
+    let warmed = scrub_instances(instances);
+    crate::marks::span_end(begin, COPY);
+    warmed
+}
+
+fn scrub_instances(instances: &[crate::render::Instance]) -> Vec<crate::render::Instance> {
     use crate::render::{KIND_RECT, Kind};
     instances
         .iter()
