@@ -426,7 +426,10 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
         instances.push(Instance::begin_layer(
             [12.0, 108.0, 220.0, 36.0],
             NO_CLIP,
-            LayerSpec::default().opacity(0.65),
+            LayerSpec {
+                opacity: 0.65,
+                ..LayerSpec::default()
+            },
         ));
         for i in 0..10 {
             instances.push(Instance {
@@ -474,10 +477,10 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
 
     // 2. Real shaped & rasterized `Runtime` text at both 1.0x and 2.0x HiDPI scales.
     for scale in [1.0f32, 2.0f32] {
-        use crate::{Cx, El, Env, Runtime, TextStyle, col, el, rgba, text};
+        use crate::{Color, Cx, El, Env, Runtime, TextStyle, col, el, text};
         fn text_view(_: &(), _: &mut Cx<()>) -> El {
             el().size(220.0, 90.0)
-                .fill(rgba(0.10, 0.12, 0.16, 1.0))
+                .fill(Color { r: 0.10, g: 0.12, b: 0.16, a: 1.0 })
                 .child(
                     col()
                         .size(200.0, 72.0)
@@ -485,7 +488,7 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
                         .child(
                             text("Compact 24B gray glyph parity 1234567890")
                                 .font(TextStyle::new(14.0, 400.0))
-                                .color(rgba(0.92, 0.95, 1.0, 0.90)),
+                                .color(Color { r: 0.92, g: 0.95, b: 1.0, a: 0.90 }),
                         ),
                 )
         }
