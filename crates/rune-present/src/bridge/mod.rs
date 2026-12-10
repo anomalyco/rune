@@ -444,6 +444,12 @@ impl PresentBridge {
         self.epoch
     }
 
+    /// Current committed scene generation for this bridge.
+    #[inline]
+    pub fn scene_gen(&self) -> SceneGeneration {
+        self.scene_gen
+    }
+
     /// Number of times a native `ThreadedPresenter` worker thread was spawned (tests only).
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]

@@ -246,6 +246,7 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
         hit_slot: 0,
         wheel_slot: 0,
         help_slot: 0,
+        drop_slot: 0,
         overlay_slot: 0,
         overlay_occluders: Vec::new(),
         occluders_overflowed: false,

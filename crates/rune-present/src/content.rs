@@ -251,6 +251,8 @@ pub struct RetainedLayerContent {
     pub wheel_slot: usize,
     /// Insertion index into the base (non-retained) `HitState::help_hits` list.
     pub help_slot: usize,
+    /// Insertion index into the base (non-retained) `HitState::drop_hits` list.
+    pub drop_slot: usize,
     /// Index into base `HitState::overlay_hits` where this layer's `.hit()` rects belong.
     pub overlay_slot: usize,
     /// Screen-space occluder rectangles (logical points, topmost-first) belonging to higher-z

@@ -2,7 +2,15 @@
 
 /// `RUNE_REDUCE_TRANSPARENCY=1`: [`super::reduced_transparency`] on, for captures and checks.
 pub(crate) fn reduced_transparency_preset() -> bool {
-    std::env::var_os("RUNE_REDUCE_TRANSPARENCY").is_some_and(|v| v == "1")
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("RUNE_REDUCE_TRANSPARENCY").is_some_and(|v| v == "1"))
+    }
+    #[cfg(test)]
+    {
+        std::env::var_os("RUNE_REDUCE_TRANSPARENCY").is_some_and(|v| v == "1")
+    }
 }
 
 /// Decodes Windows' `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`

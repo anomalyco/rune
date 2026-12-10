@@ -4,6 +4,7 @@ use super::*;
 
 mod grid;
 mod presented;
+mod presented_cursor;
 mod query;
 mod register;
 
@@ -210,3 +211,6 @@ mod tests;
 
 #[cfg(test)]
 mod index_tests;
+
+#[cfg(test)]
+mod presented_cursor_tests;
