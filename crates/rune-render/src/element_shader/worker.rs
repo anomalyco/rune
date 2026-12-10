@@ -1,7 +1,8 @@
 //! Background compilation worker for custom per-element WGSL fragment shaders (`El::shader`).
 //!
 //! On native targets, [`CompileWorker`] compiles uncached custom shader pipelines off the UI
-//! thread on a single lazily spawned worker thread (`rune-element-shader`), deduplicating rapid
+//! thread on a single lazily spawned worker thread (`rune-element-shader`) that exits after
+//! [`DEFAULT_IDLE_TIMEOUT`] with an empty queue and respawns on demand, deduplicating rapid
 //! frame requests and prewarm registrations by `(content_hash, format)`. Visible-frame (`Demand`)
 //! compiles jump ahead of speculative `Prewarm` entries and notify the window's `frame_wake` once
 //! compilation settles so the shaded element appears on the very next frame.
@@ -18,7 +19,7 @@ mod pool;
 mod queue;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use pool::WorkerCore;
+pub use pool::{DEFAULT_IDLE_TIMEOUT, WorkerCore};
 #[cfg(not(target_arch = "wasm32"))]
 pub use queue::{
     CompletedJob, EnqueueStatus, InFlight, Priority, QueueState, Queued, Shared, WaitOutcome,
@@ -205,6 +206,11 @@ impl CompileWorker {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_live_thread(&self) -> bool {
         self.core.has_live_thread()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_idle_timeout(&mut self, idle_timeout: std::time::Duration) {
+        self.core.idle_timeout = idle_timeout;
     }
 }
 
