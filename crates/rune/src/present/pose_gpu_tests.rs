@@ -18,6 +18,7 @@ use super::{
     FrameStatus, HitOutcome, HitQuery, PopulatedRange, PoseFastPathState, PoseRejectReason,
     RetainedLayerId, RetainedLayerSpec, ScrollConfig,
 };
+use crate::render::pose::StagedPoseOp;
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, ResourceOwner};
 use crate::{Color, Cx, El, Env, GesturePhase, Runtime, ScrollSpec, WheelEvent, col, el, text};
 
@@ -154,37 +155,31 @@ fn arm_gpu_on_commit(
 ) -> super::PosePlan {
     let size = (target.width, target.height);
     let (atlas_epoch, binding_epoch) = renderer.pose_epochs();
-    let (armed, plan, prefix, retained, suffix) = {
-        let core = rt.core();
-        let bridge = core.paint.present.as_deref().expect("present bridge");
+    let core = rt.core_mut();
+    renderer.set_fade_stops(core.fade_stops());
+    let (armed, plan) = {
+        let (paint, atlas) = (&core.paint, &mut core.text.atlas);
+        let bridge = paint.present.as_deref().expect("present bridge");
         let frame = bridge.latest_frame().expect("latest frame");
         let (armed, plan) = bridge
             .plan_arm_single_layer(&frame, [size.0, size.1], atlas_epoch, binding_epoch)
             .expect("single direct retained layer must be armable");
         let z = bridge.contents[0].z_slot.min(bridge.base_instances.len());
-        (
-            armed,
+        renderer.set_element_shaders(paint.element_shaders());
+        renderer.set_layer_masks(paint.layer_masks());
+        renderer.set_layer_motion_blurs(paint.layer_motion_blurs());
+        assert!(renderer.arm_pose_ui(
+            &gpu.device,
+            &gpu.queue,
+            atlas,
+            &bridge.base_instances[..z],
+            &bridge.contents[0].instances,
+            &bridge.base_instances[z..],
+            size,
             plan,
-            bridge.base_instances[..z].to_vec(),
-            bridge.contents[0].instances.to_vec(),
-            bridge.base_instances[z..].to_vec(),
-        )
+        ));
+        (armed, plan)
     };
-    let core = rt.core_mut();
-    renderer.set_fade_stops(core.fade_stops());
-    renderer.set_element_shaders(core.element_shaders());
-    renderer.set_layer_masks(core.layer_masks());
-    renderer.set_layer_motion_blurs(core.layer_motion_blurs());
-    assert!(renderer.arm_pose_ui(
-        &gpu.device,
-        &gpu.queue,
-        &mut core.text.atlas,
-        &prefix,
-        &retained,
-        &suffix,
-        size,
-        plan,
-    ));
     let (a2, b2) = renderer.pose_epochs();
     let mut armed = armed;
     armed.atlas_epoch = a2;
@@ -874,4 +869,128 @@ fn scroll_chain_handoff_and_scroll_observer_callback_reject_with_exact_reasons()
             .wants_lazy_pose_arm(),
         "first wheel event on eligible retained scrollport must request lazy pose arm"
     );
+}
+
+#[test]
+fn staged_default_draw_bridge_arms_commits_draws_pose_only_and_falls_back_on_rev_mismatch() {
+    let gpu = Gpu::headless();
+    let mut rt = Runtime::new(
+        DocState::new(800.0),
+        doc_view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 320, 240);
+    let (a0, b0) = renderer.pose_epochs();
+    let (arm_plan, rev) = {
+        let b = rt.core().paint.present.as_deref().unwrap();
+        let (_, plan) = b
+            .plan_arm_single_layer(&b.latest_frame().unwrap(), [320, 240], a0, b0)
+            .unwrap();
+        (plan, b.base_stream_rev())
+    };
+
+    // 1. Staged ArmAndDraw via host_step::draw_ui uploads borrowed slices, draws, and commits arm.
+    renderer.stage_pose_op(
+        &gpu.device,
+        StagedPoseOp::ArmAndDraw {
+            plan: arm_plan,
+            base_stream_rev: rev,
+        },
+    );
+    let clear = rt.core().clear_color();
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    crate::frame::host_step::draw_ui(
+        &mut renderer,
+        &gpu,
+        &mut enc,
+        &target.view,
+        rt.core_mut(),
+        (320, 240),
+        clear,
+    );
+    target.copy(&mut enc);
+    renderer.submit(&gpu.queue, enc);
+    let _ = target.read(&gpu.device);
+    assert!(renderer.is_pose_armed());
+    assert!(renderer.is_armed_for(arm_plan.layer_id, arm_plan.content_key, rev, (320, 240)));
+    assert!(matches!(
+        rt.present_pose_state(),
+        PoseFastPathState::Armed(_)
+    ));
+    assert_eq!(renderer.pose_draws(), 1);
+
+    // 2. Staged PoseOnly via Frame::draw_ui records only the 16 B uniform write and matches CPU ref.
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(80.0, 100.0).precise(true));
+    let (a1, b1) = renderer.pose_epochs();
+    let pose_plan = rt
+        .core_mut()
+        .step_retained_pose_only([320, 240], a1, b1)
+        .unwrap();
+    let staging_before = renderer.upload_staging_stats();
+    renderer.stage_pose_op(&gpu.device, StagedPoseOp::PoseOnly(pose_plan));
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut frame = crate::compose::Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut enc,
+            target: &target.view,
+            format: OFFSCREEN_FORMAT,
+            size: (320, 240),
+            dt: 0.0,
+            update_ms: 0.0,
+            rt: &mut rt,
+            ui: &mut renderer,
+        };
+        frame.draw_ui();
+    }
+    target.copy(&mut enc);
+    renderer.submit(&gpu.queue, enc);
+    rt.core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .unwrap()
+        .note_pose_submit_succeeded(pose_plan.encoded_frame_id);
+    let pose_pixels = target.read(&gpu.device);
+    assert_eq!(renderer.upload_staging_stats().bytes, staging_before.bytes);
+    assert_eq!(renderer.pose_draws(), 2);
+    let live_offset_y = rt
+        .present_latest_frame()
+        .and_then(|f| {
+            f.layer(RetainedLayerId(1))
+                .map(|l| l.snapped_scroll_offset.y)
+        })
+        .unwrap_or(0.0);
+    let ref_pixels = render_cpu_reference(&gpu, 320.0, 240.0, 1.0, 800.0, live_offset_y, false);
+    assert_eq!(compare_rgba(&pose_pixels, &ref_pixels).0, 0);
+
+    // 3. Stale base_stream_rev on ArmAndDraw disarms and falls back to full-frame prepare_ui + draw.
+    renderer.stage_pose_op(
+        &gpu.device,
+        StagedPoseOp::ArmAndDraw {
+            plan: arm_plan,
+            base_stream_rev: rev.wrapping_add(99),
+        },
+    );
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    crate::frame::host_step::draw_ui(
+        &mut renderer,
+        &gpu,
+        &mut enc,
+        &target.view,
+        rt.core_mut(),
+        (320, 240),
+        clear,
+    );
+    target.copy(&mut enc);
+    renderer.submit(&gpu.queue, enc);
+    let fallback_pixels = target.read(&gpu.device);
+    assert!(!renderer.is_pose_armed());
+    assert_eq!(renderer.pose_draws(), 0);
+    let ref0 = render_cpu_reference(&gpu, 320.0, 240.0, 1.0, 800.0, 0.0, false);
+    assert_eq!(compare_rgba(&fallback_pixels, &ref0).0, 0);
 }

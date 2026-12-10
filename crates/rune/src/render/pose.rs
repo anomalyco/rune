@@ -18,12 +18,16 @@
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 
+use rune_present::{LayerContentKey, POSE_PROJECTION_UNIFORM_BYTES, PosePlan, RetainedLayerId};
+use rune_text::Atlas;
+
 use super::draw::{RunPipeline, can_use_pinned, emit_span_draws};
 use super::residency::OwnerResidency;
 use super::upload::image_fast;
-use super::{BatchBind, Instance, Renderer, pass, variant};
-use crate::present::{LayerContentKey, POSE_PROJECTION_UNIFORM_BYTES, PosePlan, RetainedLayerId};
-use crate::text::Atlas;
+use super::{
+    BatchBind, ElementShaderDraw, Instance, LayerMaskDraw, LayerMotionBlurDraw, Renderer, pass,
+    variant,
+};
 
 /// Immutable GPU layout metadata describing the currently armed `[prefix, retained, suffix]`
 /// stream resident inside `Renderer::instances`.
@@ -57,6 +61,31 @@ pub(crate) enum StagedPoseOp {
         plan: PosePlan,
         base_stream_rev: u64,
     },
+}
+
+/// Borrowed frame inputs for arming and drawing one retained pose layer on [`Renderer`] without
+/// copying the instance stream.
+pub(crate) struct PoseArmInput<'a> {
+    pub(crate) atlas: &'a mut Atlas,
+    pub(crate) prefix: &'a [Instance],
+    pub(crate) retained: &'a [Instance],
+    pub(crate) suffix: &'a [Instance],
+    pub(crate) fade_stops: [f32; 2],
+    pub(crate) element_shaders: &'a [ElementShaderDraw],
+    pub(crate) layer_masks: &'a [LayerMaskDraw],
+    pub(crate) layer_motion_blurs: &'a [LayerMotionBlurDraw],
+    pub(crate) viewport: (u32, u32),
+    pub(crate) plan: PosePlan,
+    pub(crate) base_stream_rev: u64,
+}
+
+/// GPU atlas and binding epochs of the newly armed pose layout returned after
+/// [`Renderer::arm_and_draw_pose`] succeeds so the caller commits the presenter arm strictly after
+/// drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ArmedPoseDraw {
+    pub(crate) atlas_epoch: u64,
+    pub(crate) binding_epoch: u64,
 }
 
 /// Lazily allocated GPU resources for one armed retained pose layer on [`Renderer`].
@@ -118,7 +147,7 @@ impl Renderer {
             && pose.armed.is_some()
         {
             // Armed GPU buffer held un-outer-clipped retained instances; force the next standard
-            // `prepare_ui` to reconcile cleanly against `RuntimeCore::instances`.
+            // `prepare_ui` to reconcile cleanly against the full-frame instance stream.
             self.uploads.forget_instances();
         }
     }
@@ -145,8 +174,6 @@ impl Renderer {
         self.pose.as_deref_mut().and_then(|p| p.staged.take())
     }
 
-    /// Returns `true` when this renderer holds an armed GPU layout matching `plan` and has no
-    /// active isolated layers, effects, backdrop blurs, or native surfaces requiring full draw.
     /// Returns `true` when this renderer already holds an armed GPU layout for the given
     /// `(layer_id, content_key, base_stream_rev, viewport)` and current atlas/binding epochs.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -171,6 +198,8 @@ impl Renderer {
             && armed.binding_epoch == binding_epoch
     }
 
+    /// Returns `true` when this renderer holds an armed GPU layout matching `plan` and has no
+    /// active isolated layers, effects, backdrop blurs, or native surfaces requiring full draw.
     pub(crate) fn can_execute_pose_plan(&self, plan: &PosePlan) -> bool {
         let Some(pose) = self.pose.as_deref() else {
             return false;
@@ -394,85 +423,68 @@ impl Renderer {
         true
     }
 
-    /// Consumes a staged one-shot pose op from `draw_ui` / `Frame::draw_ui`. Returns `true` when
-    /// the frame was rendered via the pose fast path (bypassing standard `prepare_ui` + `draw`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_consume_staged_pose(
+    /// Executes a staged [`StagedPoseOp::PoseOnly`] draw, disarming the GPU pose layout if GPU
+    /// state drifted between prepare and draw so the caller falls back to the full-frame pass.
+    #[inline]
+    pub(crate) fn try_draw_staged_pose_only(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        rt: &mut crate::runtime::RuntimeCore,
-        size: (u32, u32),
+        view: &wgpu::TextureView,
         clear: [f32; 4],
+        plan: PosePlan,
     ) -> bool {
-        let Some(op) = self.take_staged_pose_op() else {
-            return false;
-        };
-        match op {
-            StagedPoseOp::PoseOnly(plan) => {
-                if self.draw_pose_only(device, queue, encoder, target, clear, plan) {
-                    return true;
-                }
-                // Defensive fallback if GPU state drifted between prepare and draw.
-                self.disarm_pose();
-                false
+        if self.draw_pose_only(device, queue, encoder, view, clear, plan) {
+            return true;
+        }
+        // Defensive fallback if GPU state drifted between prepare and draw.
+        self.disarm_pose();
+        false
+    }
+
+    /// Uploads borrowed `[prefix, retained, suffix]` slices once, arms [`PoseGpuState`] at
+    /// `input.base_stream_rev`, and draws the initial pose frame into `view`.
+    ///
+    /// Returns `Some(ArmedPoseDraw)` with the post-upload `(atlas_epoch, binding_epoch)` only when
+    /// both arming and drawing succeed; otherwise disarms any partial GPU pose state and returns
+    /// `None` for full-frame fallback.
+    pub(crate) fn arm_and_draw_pose(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        clear: [f32; 4],
+        input: PoseArmInput<'_>,
+    ) -> Option<ArmedPoseDraw> {
+        self.set_fade_stops(input.fade_stops);
+        self.set_element_shaders(input.element_shaders);
+        self.set_layer_masks(input.layer_masks);
+        self.set_layer_motion_blurs(input.layer_motion_blurs);
+        if self.arm_pose_ui(
+            device,
+            queue,
+            input.atlas,
+            input.prefix,
+            input.retained,
+            input.suffix,
+            input.viewport,
+            input.plan,
+        ) {
+            if let Some(armed) = self.pose.as_deref_mut().and_then(|p| p.armed.as_mut()) {
+                armed.base_stream_rev = input.base_stream_rev;
             }
-            StagedPoseOp::ArmAndDraw {
-                plan,
-                base_stream_rev,
-            } => {
-                let arm_ok = if let Some(bridge) = rt.paint.present.as_deref()
-                    && bridge.base_stream_rev() == base_stream_rev
-                    && bridge.contents.len() == 1
-                {
-                    let z_slot = bridge.contents[0].z_slot.min(bridge.base_instances.len());
-                    let prefix = &bridge.base_instances[..z_slot];
-                    let retained = &bridge.contents[0].instances;
-                    let suffix = &bridge.base_instances[z_slot..];
-                    self.set_fade_stops(rt.fade_stops());
-                    self.set_element_shaders(rt.element_shaders());
-                    self.set_layer_masks(rt.layer_masks());
-                    self.set_layer_motion_blurs(rt.layer_motion_blurs());
-                    self.arm_pose_ui(
-                        device,
-                        queue,
-                        &mut rt.text.atlas,
-                        prefix,
-                        retained,
-                        suffix,
-                        size,
-                        plan,
-                    )
-                } else {
-                    false
-                };
-                if arm_ok {
-                    if let Some(armed) = self.pose.as_deref_mut().and_then(|p| p.armed.as_mut()) {
-                        armed.base_stream_rev = base_stream_rev;
-                    }
-                    if self.draw_pose_only(device, queue, encoder, target, clear, plan) {
-                        if let Some(bridge) = rt.paint.present.as_deref_mut()
-                            && let Some(frame) = bridge.latest_frame()
-                        {
-                            let (atlas_epoch, binding_epoch) = self.pose_epochs();
-                            if let Ok((armed, _)) = bridge.plan_arm_single_layer(
-                                &frame,
-                                [size.0, size.1],
-                                atlas_epoch,
-                                binding_epoch,
-                            ) {
-                                let _ = bridge.commit_armed_pose(armed);
-                            }
-                        }
-                        return true;
-                    }
-                }
-                self.disarm_pose();
-                false
+            if self.draw_pose_only(device, queue, encoder, view, clear, input.plan) {
+                let (atlas_epoch, binding_epoch) = self.pose_epochs();
+                return Some(ArmedPoseDraw {
+                    atlas_epoch,
+                    binding_epoch,
+                });
             }
         }
+        self.disarm_pose();
+        None
     }
 
     fn ensure_pose_state(&mut self, device: &wgpu::Device) -> &mut PoseGpuState {
