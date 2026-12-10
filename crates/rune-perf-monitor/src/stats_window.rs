@@ -8,46 +8,58 @@ use rune_perf::live::{CacheCounts, LATENCY_WINDOW, Quantile};
 use crate::monitor::FrameCacheSummary;
 use crate::stages::{ALL_STAGES, KNOWN_STAGES, StageTimes};
 
-/// Heap-allocated fixed-capacity ring buffer with zero steady-state allocations and no large
-/// stack temporary on construction.
+/// Lazily grown bounded circular buffer: allocates zero heap bytes until the first element is
+/// pushed, grows geometrically up to `cap`, and wraps in place with zero steady-state allocations
+/// once full.
 pub(crate) struct Ring<T> {
-    items: Box<[Option<T>]>,
+    items: Vec<T>,
+    cap: usize,
     head: usize,
-    len: usize,
 }
 
 impl<T: Copy> Ring<T> {
     pub(crate) fn new(capacity: usize) -> Self {
-        Self { items: vec![None; capacity].into_boxed_slice(), head: 0, len: 0 }
+        Self { items: Vec::new(), cap: capacity, head: 0 }
     }
 
     pub(crate) fn push(&mut self, value: T) {
-        let cap = self.items.len();
-        if self.len == cap {
-            self.items[self.head] = Some(value);
-            self.head = (self.head + 1) % cap;
+        if self.cap == 0 {
+            return;
+        }
+        if self.items.len() < self.cap {
+            if self.items.len() == self.items.capacity() {
+                let floor = self.cap.min(16);
+                let target = self.items.capacity().saturating_mul(2).clamp(floor, self.cap);
+                self.items.reserve_exact(target.saturating_sub(self.items.len()));
+            }
+            self.items.push(value);
         } else {
-            let idx = (self.head + self.len) % cap;
-            self.items[idx] = Some(value);
-            self.len += 1;
+            self.items[self.head] = value;
+            self.head = (self.head + 1) % self.cap;
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.items.clear();
         self.head = 0;
-        self.len = 0;
     }
 
     pub(crate) fn last(&self) -> Option<&T> {
-        if self.len == 0 || self.items.is_empty() {
+        let len = self.items.len();
+        if len == 0 {
             return None;
         }
-        let idx = (self.head + self.len - 1) % self.items.len();
-        self.items[idx].as_ref()
+        let idx = (self.head + len - 1) % len;
+        self.items.get(idx)
     }
 
     pub(crate) fn iter(&self) -> RingIter<'_, T> {
         RingIter { ring: self, offset: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.items.capacity().saturating_mul(std::mem::size_of::<T>())
     }
 }
 
@@ -60,15 +72,13 @@ impl<'a, T> Iterator for RingIter<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let cap = self.ring.items.len();
-        while self.offset < self.ring.len {
-            let idx = (self.ring.head + self.offset) % cap;
-            self.offset += 1;
-            if let Some(item) = self.ring.items[idx].as_ref() {
-                return Some(item);
-            }
+        let len = self.ring.items.len();
+        if self.offset >= len {
+            return None;
         }
-        None
+        let idx = (self.ring.head + self.offset) % len;
+        self.offset += 1;
+        self.ring.items.get(idx)
     }
 }
 
@@ -82,11 +92,12 @@ struct StatsWindowSlot {
 }
 
 /// Rolling 1,000-frame stage-attribution and cache-count window locked in step with
-/// [`LatencyHistogram`]. Allocated directly on the heap via `Vec::into_boxed_slice`.
+/// [`LatencyHistogram`]. Starts with zero heap allocation and grows on demand up to
+/// [`LATENCY_WINDOW`] so monitors created while the performance panel is closed pay nothing until
+/// frames are observed.
 pub(crate) struct StatsWindow {
-    slots: Box<[StatsWindowSlot]>,
+    slots: Vec<StatsWindowSlot>,
     head: usize,
-    len: usize,
     pub(crate) eligible_count: usize,
     sum_known_ns: [u128; KNOWN_STAGES],
     sum_other_ns: u128,
@@ -99,9 +110,8 @@ pub(crate) struct StatsWindow {
 impl StatsWindow {
     pub(crate) fn new() -> Self {
         Self {
-            slots: vec![StatsWindowSlot::default(); LATENCY_WINDOW].into_boxed_slice(),
+            slots: Vec::new(),
             head: 0,
-            len: 0,
             eligible_count: 0,
             sum_known_ns: [0; KNOWN_STAGES],
             sum_other_ns: 0,
@@ -120,19 +130,25 @@ impl StatsWindow {
         ui_alloc_bytes: Option<u64>,
         breached: bool,
     ) {
-        let cap = self.slots.len();
         let next = StatsWindowSlot { stages, cache, input_to_frame, ui_alloc_bytes, breached };
-        if self.len == cap {
+        if self.slots.len() < LATENCY_WINDOW {
+            if self.slots.len() == self.slots.capacity() {
+                let target = self.slots.capacity().saturating_mul(2).clamp(16, LATENCY_WINDOW);
+                self.slots.reserve_exact(target.saturating_sub(self.slots.len()));
+            }
+            self.slots.push(next);
+        } else {
             let old = self.slots[self.head];
             self.sub_slot(old);
             self.slots[self.head] = next;
-            self.head = (self.head + 1) % cap;
-        } else {
-            let idx = (self.head + self.len) % cap;
-            self.slots[idx] = next;
-            self.len += 1;
+            self.head = (self.head + 1) % LATENCY_WINDOW;
         }
         self.add_slot(next);
+    }
+
+    #[inline]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.slots.capacity().saturating_mul(std::mem::size_of::<StatsWindowSlot>())
     }
 
     fn add_slot(&mut self, slot: StatsWindowSlot) {
@@ -194,10 +210,7 @@ impl StatsWindow {
     }
 
     pub(crate) fn input_to_frame_p95(&self) -> Option<Duration> {
-        let cap = self.slots.len();
-        let mut vals: Vec<_> = (0..self.len)
-            .filter_map(|o| self.slots[(self.head + o) % cap].input_to_frame)
-            .collect();
+        let mut vals: Vec<_> = self.slots.iter().filter_map(|s| s.input_to_frame).collect();
         if vals.is_empty() { return None; }
         vals.sort_unstable();
         Some(vals[Quantile::P95.rank(vals.len()).saturating_sub(1).min(vals.len() - 1)])
@@ -238,8 +251,8 @@ impl StatsWindow {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.slots.clear();
         self.head = 0;
-        self.len = 0;
         self.eligible_count = 0;
         self.sum_known_ns = [0; KNOWN_STAGES];
         self.sum_other_ns = 0;

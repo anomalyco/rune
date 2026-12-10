@@ -346,20 +346,21 @@ pub(in crate::runtime) fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::Buil
 }
 
 impl paint_state::PaintState {
-    /// Syncs `rune.runtime.paint` (`RuntimeCore.instances`/`marks` + `PaintKeep` swap arenas).
+    /// Syncs `rune.runtime.paint` (`RuntimeCore.instances`/`marks` + `PaintKeep` + paint scratch).
     #[inline]
     pub(in crate::runtime) fn sync_paint_gauge(&mut self, inst_cap: usize, marks_cap: usize) {
         if procwatch::gauges_enabled() {
             let bytes = inst_cap * size_of::<Instance>()
                 + marks_cap * size_of::<u32>()
-                + self.keep.retained_bytes();
+                + self.keep.retained_bytes()
+                + self.scratch_retained_bytes();
             self.paint_gauge.set(bytes);
         }
     }
 }
 
 impl types::TreeState {
-    pub(super) fn rest(&mut self, idle_rest: bool) {
+    pub(super) fn rest(&mut self, idle_rest: bool, memo_active: bool) {
         let live = self.nodes.len();
         let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
@@ -388,7 +389,7 @@ impl types::TreeState {
         self.key_index.rest();
         self.lists.rest();
         self.report_gates.rest();
-        self.sync_nodes_gauge();
+        self.sync_nodes_gauge(memo_active);
     }
 }
 
@@ -543,8 +544,9 @@ impl RuntimeCore {
         self.commit.rest();
         self.commit.dirty = true;
         self.commit.relayout = true;
-        self.tree.sync_nodes_gauge();
+        self.tree.sync_nodes_gauge(false);
         self.commit.sync_scene_gauge(&self.scene);
+        self.sync_interaction_gauge();
     }
 
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
@@ -566,6 +568,7 @@ impl RuntimeCore {
         shrink_vec(&mut self.events, 32);
         self.scene.shrink_to_live();
         self.commit.sync_scene_gauge(&self.scene);
+        self.sync_interaction_gauge();
         if let Some(a11y) = self.host.a11y_mut() {
             a11y.rest();
         }
@@ -585,7 +588,7 @@ impl RuntimeCore {
         // Release `spare_nodes` before trimming text/images so stale `Rc<Layout>` references from
         // prior commits drop their strong counts on this pass.
         self.prune_path_ids();
-        self.tree.rest(false);
+        self.tree.rest(false, self.commit.memo.present_len > 0);
         self.commit.trim_unused();
         self.text.trim_unused();
         self.images.trim_unused();
@@ -599,7 +602,7 @@ impl RuntimeCore {
     /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
     pub(crate) fn rest(&mut self) {
         self.prune_path_ids();
-        self.tree.rest(true);
+        self.tree.rest(true, self.commit.memo.present_len > 0);
         self.commit.rest();
         if !self.text.glyph_cache.is_empty() {
             let seen = self.paint.seen();

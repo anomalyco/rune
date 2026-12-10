@@ -153,6 +153,8 @@ pub use ui::props::prop_names;
 #[cfg(feature = "runtime")]
 pub use vm::Host;
 #[cfg(feature = "runtime")]
+pub use vm::boot_image_retained_bytes;
+#[cfg(feature = "runtime")]
 pub use workers::BudgetExceeded;
 #[cfg(feature = "runtime")]
 pub use workers::CompleteError;

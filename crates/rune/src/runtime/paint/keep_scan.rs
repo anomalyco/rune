@@ -598,13 +598,19 @@ impl PaintKeep {
         self.cycles.rest();
     }
 
-    /// O(1) retained heap bytes of `PaintKeep`'s primary instance, mark, record, and shift swap arenas.
+    /// O(1) retained heap bytes of `PaintKeep`'s swap arenas, hit/geometry buffers, and scan tables.
     #[inline]
     pub(in crate::runtime) fn retained_bytes(&self) -> usize {
-        self.instances.capacity() * size_of::<Instance>()
-            + self.marks.capacity() * size_of::<u32>()
-            + (self.recs.capacity() + self.prev.capacity()) * size_of::<PaintRec>()
-            + (self.shift.capacity() + self.prev_shift.capacity()) * size_of::<shift::ShiftRec>()
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
+        #[cfg(debug_assertions)] let dbg = vb(&self.verify) + vb(&self.verify_shift);
+        #[cfg(not(debug_assertions))] let dbg = 0;
+        vb(&self.instances) + vb(&self.marks) + vb(&self.recs) + vb(&self.prev) + vb(&self.shift) + vb(&self.prev_shift)
+            + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
+            + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen) + vb(&self.inh) + vb(&self.inh_cold) + vb(&self.sticky_frame)
+            + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images) + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
+            + vb(&self.moved) + vb(&self.moved_at) + self.prev_focus.as_ref().map_or(0, String::capacity)
+            + vb(&self.old) + vb(&self.end) + vb(&self.clean) + vb(&self.fits) + vb(&self.ranged) + vb(&self.own_at) + vb(&self.keep_at) + vb(&self.lifted_excl) + vb(&self.open)
+            + self.by_id.capacity().saturating_mul(size_of::<(NodeId, u32)>() + 1) + dbg
     }
 }
 

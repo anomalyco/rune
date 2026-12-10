@@ -700,6 +700,61 @@ impl TextSpec {
     }
 }
 
+#[inline] fn vec_cap_bytes<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
+#[inline] fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize { if opt.is_some() { std::mem::size_of::<T>() } else { 0 } }
+
+impl TextRare {
+    /// Retained heap bytes owned by this `TextRare` box (excluding the enclosing `Rc` header).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + vec_cap_bytes(&self.links) + vec_cap_bytes(&self.helps) + vec_cap_bytes(&self.uncopied) + vec_cap_bytes(&self.rings)
+            + vec_cap_bytes(&self.line_layouts) + vec_cap_bytes(&self.strikes) + vec_cap_bytes(&self.double_strikes)
+            + vec_cap_bytes(&self.double_underlines) + vec_cap_bytes(&self.overlines) + vec_cap_bytes(&self.text_decorations)
+            + vec_cap_bytes(&self.span_boxes) + vec_cap_bytes(&self.no_wrap_ranges) + vec_cap_bytes(&self.case_ranges)
+            + vec_cap_bytes(&self.concealed) + vec_cap_bytes(&self.replacements) + vec_cap_bytes(&self.source_uncopied)
+            + vec_cap_bytes(&self.a11y_replacements) + vec_cap_bytes(&self.source_a11y_replacements) + vec_cap_bytes(&self.span_styles)
+            + vec_cap_bytes(&self.font_features) + vec_cap_bytes(&self.inline_boxes) + vec_cap_bytes(&self.inline_anchors)
+            + vec_cap_bytes(&self.line_widgets) + vec_cap_bytes(&self.highlights) + vec_cap_bytes(&self.line_fills)
+            + vec_cap_bytes(&self.blocks) + vec_cap_bytes(&self.soft_breaks) + vec_cap_bytes(&self.pills)
+            + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows) + opt_box_bytes(&self.text_gradient);
+        if let Some(src) = &self.source {
+            bytes = bytes.saturating_add(std::mem::size_of_val(src.as_ref())).saturating_add(src.text.capacity());
+        }
+        for h in &self.helps { bytes = bytes.saturating_add(h.text.capacity()); }
+        for l in &self.links {
+            bytes = bytes.saturating_add(l.id.capacity())
+                .saturating_add(l.href.as_ref().map_or(0, String::capacity))
+                .saturating_add(l.label.as_ref().map_or(0, String::capacity))
+                .saturating_add(l.help.as_ref().map_or(0, String::capacity));
+        }
+        for (_, _, s) in self.replacements.iter().chain(&self.a11y_replacements).chain(&self.source_a11y_replacements) {
+            bytes = bytes.saturating_add(s.capacity());
+        }
+        for p in &self.pills { bytes = bytes.saturating_add(opt_box_bytes(&p.bare)); }
+        bytes
+    }
+}
+
+impl TextSpec {
+    /// Retained heap bytes owned by this `TextSpec` (excluding the enclosing `SharedBox` `Rc` header).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.content.capacity())
+            .saturating_add(vec_cap_bytes(&self.spans));
+        if let Some(tc) = self.cold.get() {
+            bytes = bytes.saturating_add(rc_hdr).saturating_add(std::mem::size_of::<TextCold>());
+            if let Some(prefix) = &tc.copy_prefix && std::rc::Rc::strong_count(prefix) == 1 {
+                bytes = bytes.saturating_add(rc_hdr).saturating_add(prefix.len());
+            }
+            if let Some(tr) = tc.rare.get() {
+                bytes = bytes.saturating_add(rc_hdr).saturating_add(tr.retained_bytes());
+            }
+        }
+        bytes
+    }
+}
+
 impl std::fmt::Debug for TextSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shown = if self.redacted { "[redacted]" } else if self.is_input_plain_content() { "[input]" } else { self.content_str() };

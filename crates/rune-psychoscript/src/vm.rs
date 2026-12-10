@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use psychoscript::{Clock, Limits};
@@ -23,6 +24,39 @@ use crate::{Completer, Data, ErrorKind, LogLevel, ScriptError};
 
 const PRELUDE: &str = include_str!("prelude.js");
 
+static PRELUDE_BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
+static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime>>> =
+    OnceLock::new();
+static BOOT_IMAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`
+/// and cached `psychoscript::Runtime` configurations (`PRELUDE_BASE` + `RUNTIME_CACHE`), even
+/// when zero [`Script`](crate::Script) VMs are currently live.
+///
+/// Returns `0` until at least one script VM has booted (never initializes the `BootImage`
+/// eagerly). When live VMs are running alongside this global total, note that `BootImage` shares
+/// its immutable `Arc<FuncProto>` / `Arc<ProtoMeta>` bytecode (`AllocatedBytes::protos_shared`)
+/// with live sessions.
+pub fn boot_image_retained_bytes() -> usize {
+    let mut bytes = BOOT_IMAGE_BYTES.load(Ordering::Relaxed);
+    if bytes == 0 && PRELUDE_BASE.get().is_some_and(Result::is_ok) {
+        bytes = std::mem::size_of::<psychoscript::Runtime>();
+    }
+    if let Some(cache) = RUNTIME_CACHE.get()
+        && let Ok(map) = cache.try_lock()
+    {
+        let table = map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<((u64, u64), psychoscript::Runtime)>() + 1);
+        // Each cached entry holds an `Arc<Setup>` cloned from `PRELUDE_BASE` with its own `Limits`.
+        let entries = map
+            .len()
+            .saturating_mul(2 * std::mem::size_of::<usize>() + 256);
+        bytes = bytes.saturating_add(table).saturating_add(entries);
+    }
+    bytes
+}
+
 /// Base `psychoscript::Runtime` holding `prelude.js` as a precompiled boot module.
 ///
 /// Cloning this base and applying per-script [`Limits`] preserves the shared `BootImage` cache
@@ -31,8 +65,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 /// `Arc<FuncProto>` bytecode while instantiating mutable prelude objects per VM above
 /// `snapshot_base.heap`.
 fn prelude_base_runtime() -> Result<&'static psychoscript::Runtime, ScriptError> {
-    static BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
-    match BASE.get_or_init(|| {
+    match PRELUDE_BASE.get_or_init(|| {
         let compiled = psychoscript::Runtime::make()
             .compile_module(PRELUDE, "=rune-psychoscript")
             .map_err(|d| d.message_lossy())?;
@@ -47,10 +80,9 @@ fn prelude_runtime(
     memory_limit: usize,
     slice_ms: u64,
 ) -> Result<psychoscript::Runtime, ScriptError> {
-    static CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime>>> = OnceLock::new();
     let max_heap_bytes = memory_limit.max(1) as u64;
     let slice_ms = slice_ms.max(1);
-    let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+    let cache = RUNTIME_CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
     {
         let map = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rt) = map.get(&(max_heap_bytes, slice_ms)) {
@@ -214,6 +246,21 @@ impl Base {
     pub(crate) fn new(setup: Setup) -> Result<Base, ScriptError> {
         let rt = prelude_runtime(setup.memory_limit, setup.slice_ms)?;
         let mut session = Session::start_with_runtime(&rt).map_err(ScriptError::from)?;
+        if BOOT_IMAGE_BYTES.load(Ordering::Relaxed) == 0 {
+            let alloc = session.allocated_bytes();
+            let boot_bytes = alloc
+                .heap_chunks
+                .saturating_add(alloc.heap_payload)
+                .saturating_add(alloc.protos_shared)
+                .saturating_add(alloc.atoms)
+                .saturating_add(alloc.vm_tables);
+            let _ = BOOT_IMAGE_BYTES.compare_exchange(
+                0,
+                boot_bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
 
         let id = session.vm_id();
         session.set_user_data(Sched::new(setup.shared, 0.0));

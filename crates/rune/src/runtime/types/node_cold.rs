@@ -213,6 +213,119 @@ impl crate::cold::Empty for NodeRare {
     };
 }
 
+#[inline]
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(size_of::<T>())
+}
+
+#[inline]
+fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
+    if opt.is_some() { size_of::<T>() } else { 0 }
+}
+
+#[inline]
+fn cow_owned_bytes(c: Option<&std::borrow::Cow<'_, str>>) -> usize {
+    match c {
+        Some(std::borrow::Cow::Owned(s)) => s.capacity(),
+        _ => 0,
+    }
+}
+
+impl NodeCold {
+    /// Retained heap bytes owned by this `NodeCold` box (including its `Rc` header) and any
+    /// attached `NodeRare`, `A11yMore`, `FocusSpec`, and owned string/box fields. Strictly
+    /// read-only: never allocates `Cold` tails.
+    pub(in crate::runtime) fn retained_bytes(&self, seen: &mut HashSet<usize>, count_shared: bool) -> usize {
+        let rc_hdr = 2 * size_of::<usize>();
+        let mut bytes = rc_hdr
+            .saturating_add(size_of::<Self>())
+            .saturating_add(cow_owned_bytes(self.label.as_ref()))
+            .saturating_add(self.help.as_deref().map_or(0, str::len))
+            .saturating_add(opt_box_bytes(&self.transition));
+        if let Some(m) = self.a11y.more.as_deref() {
+            bytes = bytes
+                .saturating_add(size_of_val(m))
+                .saturating_add(cow_owned_bytes(m.description.as_ref()))
+                .saturating_add(cow_owned_bytes(m.role_description.as_ref()))
+                .saturating_add(cow_owned_bytes(m.labelled_by.as_ref()))
+                .saturating_add(cow_owned_bytes(m.described_by.as_ref()))
+                .saturating_add(m.value.as_ref().map_or(0, String::capacity))
+                .saturating_add(m.shortcut.as_ref().map_or(0, String::capacity))
+                .saturating_add(m.active.as_ref().map_or(0, String::capacity))
+                .saturating_add(m.href.as_ref().map_or(0, String::capacity));
+        }
+        if count_shared
+            && let Some(f) = self.focus.get()
+            && seen.insert(std::ptr::from_ref(f) as usize)
+        {
+            bytes = bytes
+                .saturating_add(rc_hdr)
+                .saturating_add(size_of_val(f))
+                .saturating_add(vec_cap_bytes(&f.ring_except))
+                .saturating_add(f.return_to.as_ref().map_or(0, String::capacity));
+        }
+        if let Some(r) = self.rare.get()
+            && seen.insert(std::ptr::from_ref(r) as usize)
+        {
+            bytes = bytes.saturating_add(rc_hdr).saturating_add(r.retained_bytes());
+        }
+        bytes
+    }
+}
+
+impl NodeRare {
+    /// Retained heap bytes owned by this `NodeRare` box (excluding the enclosing `Rc` header).
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        let mut bytes = size_of::<Self>()
+            .saturating_add(vec_cap_bytes(&self.live))
+            .saturating_add(opt_box_bytes(&self.looping))
+            .saturating_add(opt_box_bytes(&self.frame_motion))
+            .saturating_add(opt_box_bytes(&self.opacity_motion))
+            .saturating_add(opt_box_bytes(&self.transition_motion))
+            .saturating_add(opt_box_bytes(&self.transition_opacity_motion))
+            .saturating_add(opt_box_bytes(&self.matched_motion))
+            .saturating_add(self.above_boundary.as_ref().map_or(0, String::capacity))
+            .saturating_add(opt_box_bytes(&self.portal))
+            .saturating_add(self.wheel_scrolls.as_deref().map_or(0, str::len))
+            .saturating_add(opt_box_bytes(&self.scroll_snap))
+            .saturating_add(opt_box_bytes(&self.sticky))
+            .saturating_add(opt_box_bytes(&self.growth))
+            .saturating_add(opt_box_bytes(&self.aspect_fit))
+            .saturating_add(vec_cap_bytes(&self.help_icons))
+            .saturating_add(self.help_cut_target.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.help_anchor.as_ref().map_or(0, String::capacity))
+            .saturating_add(vec_cap_bytes(&self.data))
+            .saturating_add(opt_box_bytes(&self.retained_layer));
+        if let Some(lp) = self.live_placeholder.as_deref() {
+            bytes = bytes
+                .saturating_add(size_of_val(lp))
+                .saturating_add(lp.content.capacity())
+                .saturating_add(vec_cap_bytes(&lp.inline_boxes));
+        }
+        if let Some(inp) = self.input.as_deref() {
+            bytes = bytes
+                .saturating_add(size_of_val(inp))
+                .saturating_add(inp.edit.text.capacity())
+                .saturating_add(inp.placeholder.capacity())
+                .saturating_add(vec_cap_bytes(&inp.decorations))
+                .saturating_add(vec_cap_bytes(&inp.decoration_strikes))
+                .saturating_add(vec_cap_bytes(&inp.decoration_double_strikes))
+                .saturating_add(vec_cap_bytes(&inp.decoration_double_underlines))
+                .saturating_add(vec_cap_bytes(&inp.decoration_overlines))
+                .saturating_add(vec_cap_bytes(&inp.decoration_lines))
+                .saturating_add(vec_cap_bytes(&inp.line_fills))
+                .saturating_add(vec_cap_bytes(&inp.line_widgets))
+                .saturating_add(vec_cap_bytes(&inp.line_layouts))
+                .saturating_add(vec_cap_bytes(&inp.no_wrap_ranges))
+                .saturating_add(inp.concealed_override.as_ref().map_or(0, vec_cap_bytes))
+                .saturating_add(inp.replacements_override.as_ref().map_or(0, |v| {
+                    vec_cap_bytes(v).saturating_add(v.iter().map(|(_, s)| s.capacity()).sum::<usize>())
+                }));
+        }
+        bytes
+    }
+}
+
 // Keep `NodeCold` compact so common cold nodes (`label`, `help`, `a11y`, `focus`, `elided`,
 // `transition`, `scroll`, `memo`) never pay for the rare tail.
 #[cfg(target_pointer_width = "64")]

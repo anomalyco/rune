@@ -122,6 +122,7 @@ pub struct WindowMonitor {
     stats_window: StatsWindow,
     app_caches: [CacheCounts; APP_CACHE_SLOTS],
     activity: ActivityTracker,
+    gauge: procwatch::Lease,
 }
 
 impl Drop for WindowMonitor {
@@ -133,10 +134,11 @@ impl Drop for WindowMonitor {
 impl WindowMonitor {
     /// Creates a new monitor starting hidden (gate disabled) in [`Capture::Live`] mode.
     pub fn new(config: MonitorConfig) -> Result<Self, ConfigError> {
+        static MONITOR_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.perf.monitor");
         config.validate()?;
         let gate = FrameGate::new(false);
         let spans = HostSpanHandle::new(gate.clone(), HostSpanTable::empty());
-        Ok(Self {
+        let mut monitor = Self {
             config,
             gate,
             visibility: Visibility::Hidden,
@@ -153,7 +155,38 @@ impl WindowMonitor {
             stats_window: StatsWindow::new(),
             app_caches: [CacheCounts::default(); APP_CACHE_SLOTS],
             activity: ActivityTracker::default(),
-        })
+            gauge: procwatch::Lease::empty(&MONITOR_GAUGE),
+        };
+        monitor.sync_gauge();
+        Ok(monitor)
+    }
+
+    /// Approximate Rust-heap bytes currently retained by this monitor (histogram, frame/breach
+    /// rings, rolling stats window, opt-in export ring, and frozen gauge snapshot).
+    pub fn retained_bytes(&self) -> usize {
+        let export_bytes = self.export_ring.readable().map_or(0, |r| {
+            std::mem::size_of::<ExportRing>()
+                .saturating_add(r.capacity().saturating_mul(std::mem::size_of::<ExportFrame>()))
+        });
+        let frozen_bytes = match &self.capture {
+            CaptureState::Frozen { gauges, .. } => {
+                gauges.capacity().saturating_mul(std::mem::size_of::<(&'static str, u64)>())
+            }
+            _ => 0,
+        };
+        std::mem::size_of::<LatencyHistogram>()
+            .saturating_add(self.frames.retained_bytes())
+            .saturating_add(self.recent_breaches.retained_bytes())
+            .saturating_add(self.stats_window.retained_bytes())
+            .saturating_add(export_bytes)
+            .saturating_add(frozen_bytes)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.retained_bytes());
+        }
     }
 
     /// Builder attaching an immutable allowlisted [`HostSpanTable`] before recording begins.
@@ -189,12 +222,14 @@ impl WindowMonitor {
         let frozen = matches!(self.capture, CaptureState::Frozen { .. });
         let capacity = self.config.export_capacity;
         self.export_ring.step(RingEvent::SetRecording { active, frozen, capacity });
+        self.sync_gauge();
     }
 
     /// Unconditionally drops the rolling export ring (and idle span scratch) to free heap memory.
     pub fn release_export_ring(&mut self) {
         self.export_ring.step(RingEvent::Release);
         self.spans.release_scratch();
+        self.sync_gauge();
     }
     /// Number of frame attempts currently retained in the rolling export ring (`0` when inactive).
     pub fn export_frame_count(&self) -> usize { self.export_ring.len() }
@@ -306,6 +341,7 @@ impl WindowMonitor {
             }
         }
         self.sync_gate();
+        self.sync_gauge();
     }
 
     /// Records a real lifecycle rest signal (`App::on_rest`). Never requests a frame.
@@ -489,6 +525,7 @@ impl WindowMonitor {
             };
             self.sync_gate();
         }
+        self.sync_gauge();
     }
 }
 
