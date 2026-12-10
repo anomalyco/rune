@@ -485,7 +485,8 @@ impl TextSystem {
                 .symbol_families
                 .drain(..)
                 .partition(|f| WINDOWS_TEXT_SYMBOLS.contains(f));
-            text.sort_by_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
+            // Stable and keyed once per family, not once per comparison.
+            text.sort_by_cached_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
             self.symbol_families = text.into_iter().chain(rest).collect();
         }
         if !entries.is_empty() {

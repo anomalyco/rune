@@ -526,7 +526,9 @@ impl TextSystem {
                     let added = ts.load_font_source(src);
                     ts.register_symbol_family_ids(added);
                     let (mut win_text, rest): (Vec<_>, Vec<_>) = ts.symbol_families.drain(..).partition(|f| WINDOWS_TEXT_SYMBOLS.contains(f));
-                    win_text.sort_by_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
+                    // Stable and keyed once per family, not once per comparison.
+                    win_text
+                        .sort_by_cached_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
                     ts.symbol_families = win_text.into_iter().chain(rest).collect();
                 }
                 #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]

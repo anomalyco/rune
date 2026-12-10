@@ -16,7 +16,9 @@ pub fn system_font_files(fragments: &[&str]) -> Vec<std::path::PathBuf> {
         .iter()
         .filter_map(|(name, path)| Some((fragments.iter().position(|fragment| name.contains(fragment))?, path)))
         .collect();
-    files.sort();
+    // Every path is distinct (`walk_font_dirs` dedups them), so no two entries compare equal
+    // and the unstable sort's order is the stable one's, without its merge scratch.
+    files.sort_unstable();
     files.into_iter().map(|(_, path)| path.clone()).collect()
 }
 
