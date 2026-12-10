@@ -224,7 +224,7 @@ fn memo_identity_nesting_versions_env_region_and_cached_omission() {
                     .scroll(crate::ScrollSpec { stick_bottom: false })
                     .child(
                         memo("vlist", 1u64, || {
-                            col().virtual_rows(
+                            col().growth(crate::GrowthSpec::default()).virtual_rows(
                                 2,
                                 20.0,
                                 |_: &State, i| format!("row-{i}").into(),
