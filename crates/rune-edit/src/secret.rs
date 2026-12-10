@@ -55,6 +55,14 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// A secret longer than `usize::MAX` bytes, outlined so the edit paths carry no panic formatting.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn capacity_overflow() -> ! {
+    panic!("SecretString capacity overflow")
+}
+
 /// Owned, non-`Clone`, redacted UTF-8 secret buffer whose full heap capacity is overwritten with
 /// volatile zeros and a `SeqCst` compiler fence on drop, clear, replace, truncate, and any
 /// growth reallocation.
@@ -171,13 +179,11 @@ impl SecretString {
         if range.start == range.end && replacement.is_empty() {
             return;
         }
-        let Some(new_len) = (self.buf.len() - (range.end - range.start)).checked_add(replacement.len()) else {
-            panic!("SecretString capacity overflow");
-        };
-        let mut next = String::with_capacity(new_len);
-        next.push_str(&self.buf[..range.start]);
-        next.push_str(replacement);
-        next.push_str(&self.buf[range.end..]);
+        if (self.buf.len() - (range.end - range.start)).checked_add(replacement.len()).is_none() {
+            capacity_overflow();
+        }
+        // `concat` sizes its buffer to the exact sum up front, so it never reallocates.
+        let next = [&self.buf[..range.start], replacement, &self.buf[range.end..]].concat();
         wipe(&mut self.buf);
         self.buf = next;
     }
@@ -190,7 +196,7 @@ impl SecretString {
             return;
         }
         let Some(needed) = self.buf.len().checked_add(s.len()) else {
-            panic!("SecretString capacity overflow");
+            capacity_overflow();
         };
         if needed <= self.buf.capacity() {
             self.buf.push_str(s);
@@ -218,7 +224,7 @@ impl SecretString {
     #[track_caller]
     pub fn reserve(&mut self, additional: usize) {
         let Some(needed) = self.buf.len().checked_add(additional) else {
-            panic!("SecretString capacity overflow");
+            capacity_overflow();
         };
         if needed <= self.buf.capacity() {
             return;
