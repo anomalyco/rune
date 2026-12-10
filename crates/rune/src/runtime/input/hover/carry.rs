@@ -104,100 +104,157 @@ impl RuntimeCore {
     /// Applies hover flips carried across a tree-mutating commit by `NodeId` to surviving nodes,
     /// before motion steps and paint samples the frame.
     pub(in crate::runtime) fn land_carried_interaction(&mut self) {
-        if !self.pointer.hover_hold.carried.ready {
-            return;
-        }
-        self.pointer.hover_hold.carried.ready = false;
         if self.tree.built_matches() {
-            self.pointer.hover_hold.carried.flips.clear();
+            if self.pointer.hover_hold.carried.ready {
+                self.pointer.hover_hold.carried.clear();
+            }
             return;
         }
-        let mut carried = std::mem::take(&mut self.pointer.hover_hold.carried.flips);
-        let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
+        if self.pointer.hover_hold.carried.ready {
+            self.pointer.hover_hold.carried.ready = false;
+            let mut carried = std::mem::take(&mut self.pointer.hover_hold.carried.flips);
+            let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
+            let pointer_away =
+                (self.pointer.left() || self.pointer.is_touch_input()) && !self.kbd.focus.keyboard();
+            for f in carried.drain(..) {
+                let Some(&i) = self.tree.node_index.get(&f.id) else {
+                    continue;
+                };
+                if self.subtree_exiting(i) || (f.on && pointer_away) {
+                    continue;
+                }
+                let n = &self.tree.nodes[i];
+                let (target, anim) = match f.kind {
+                    FlipKind::Hover => {
+                        if f.on
+                            && (!self.allowed(i)
+                                || !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()))
+                        {
+                            continue;
+                        }
+                        let anim = match n.hover_motion(&self.tree.tables) {
+                            Some((enter, exit)) => if f.on { enter } else { exit },
+                            None if f.on => Anim::INSTANT,
+                            None => rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT).into(),
+                        };
+                        (f.on as u8 as f32, anim)
+                    }
+                    FlipKind::GroupLit => {
+                        let gm = n.vis.cold.get().and_then(|c| c.group_motion.as_deref()).copied();
+                        let lit_ok = self.group_above(i).is_some()
+                            || group_focused(self.kbd.focus.keyboard(), self.kbd.focus.path(), n);
+                        if f.on && (!self.allowed(i) || gm.is_none() || !lit_ok) {
+                            continue;
+                        }
+                        let anim = match gm {
+                            Some((enter, exit)) => if f.on { enter } else { exit },
+                            None => f.anim,
+                        };
+                        (f.on as u8 as f32, anim)
+                    }
+                    FlipKind::HoverScale => {
+                        let scale = n.vis.cold.get().and_then(|c| c.hover_scale);
+                        if f.on && (!self.hover_scale_enabled(i) || self.reduced_motion || scale.is_none()) {
+                            continue;
+                        }
+                        let target = if f.on { scale.unwrap_or(f.target) } else { 1.0 };
+                        let anim = hover_scale_anim(n.hover_motion(&self.tree.tables), f.on);
+                        (target, anim)
+                    }
+                    FlipKind::GroupScale => {
+                        let vc = n.vis.cold.get();
+                        let scale = vc.and_then(|c| c.group_scale);
+                        let group_idx = self.group_above(i);
+                        let lit_ok = group_idx.is_some()
+                            || group_focused(self.kbd.focus.keyboard(), self.kbd.focus.path(), n);
+                        if f.on
+                            && (!self.hover_scale_enabled(i)
+                                || self.reduced_motion
+                                || scale.is_none()
+                                || !lit_ok)
+                        {
+                            continue;
+                        }
+                        let target = if f.on { scale.unwrap_or(f.target) } else { 1.0 };
+                        let curves = vc
+                            .and_then(|c| c.group_motion.as_deref())
+                            .copied()
+                            .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion(&self.tree.tables)))
+                            .or_else(|| n.hover_motion(&self.tree.tables));
+                        let anim = hover_scale_anim(curves, f.on);
+                        (target, anim)
+                    }
+                };
+                if f.on {
+                    track_active_id(&mut active_tracks, f.id);
+                }
+                let (prop, rest) = (f.kind.prop(), f.kind.rest());
+                if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, target) {
+                    if f.snap_unseen {
+                        self.scene.set(f.id, prop, target);
+                    } else {
+                        self.scene.animate(f.id, prop, target, anim);
+                    }
+                }
+            }
+            self.pointer.hover_hold.active_tracks = active_tracks;
+            self.pointer.hover_hold.carried.flips = carried;
+        }
+        self.seed_mounted_group_motion();
+    }
+
+    /// Seeds `P_GROUP_LIT` before motion steps and paint for newly mounted `El::group_motion`
+    /// elements whose enclosing hover group is already lit (or just lit by carried interaction)
+    /// or whose `group_focus` target holds keyboard focus, so `group_motion(Anim::INSTANT, _)`
+    /// reveals on the mount frame instead of painting unlit for one frame.
+    fn seed_mounted_group_motion(&mut self) {
+        if !self.tree.has_group_motion
+            || self.tree.has_hover_alone
+            || (self.pointer.active_tracks_empty() && !self.kbd.focus.keyboard())
+        {
+            return;
+        }
         let pointer_away =
             (self.pointer.left() || self.pointer.is_touch_input()) && !self.kbd.focus.keyboard();
-        for f in carried.drain(..) {
-            let Some(&i) = self.tree.node_index.get(&f.id) else {
+        let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
+        for i in 0..self.tree.nodes.len() {
+            let Some((enter, _)) = self.tree.nodes[i]
+                .vis
+                .cold
+                .get()
+                .and_then(|c| c.group_motion.as_deref())
+                .copied()
+            else {
                 continue;
             };
-            if self.subtree_exiting(i) || (f.on && pointer_away) {
+            let id = self.tree.nodes[i].id;
+            if self.scene.store().has(id, P_GROUP_LIT)
+                || self.subtree_exiting(i)
+                || !self.allowed(i)
+            {
                 continue;
             }
-            let n = &self.tree.nodes[i];
-            let (target, anim) = match f.kind {
-                FlipKind::Hover => {
-                    if f.on
-                        && (!self.allowed(i)
-                            || !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()))
-                    {
-                        continue;
-                    }
-                    let anim = match n.hover_motion(&self.tree.tables) {
-                        Some((enter, exit)) => if f.on { enter } else { exit },
-                        None if f.on => Anim::INSTANT,
-                        None => rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT).into(),
-                    };
-                    (f.on as u8 as f32, anim)
-                }
-                FlipKind::GroupLit => {
-                    let gm = n.vis.cold.get().and_then(|c| c.group_motion.as_deref()).copied();
-                    let lit_ok = self.group_above(i).is_some()
-                        || group_focused(self.kbd.focus.keyboard(), self.kbd.focus.path(), n);
-                    if f.on && (!self.allowed(i) || gm.is_none() || !lit_ok) {
-                        continue;
-                    }
-                    let anim = match gm {
-                        Some((enter, exit)) => if f.on { enter } else { exit },
-                        None => f.anim,
-                    };
-                    (f.on as u8 as f32, anim)
-                }
-                FlipKind::HoverScale => {
-                    let scale = n.vis.cold.get().and_then(|c| c.hover_scale);
-                    if f.on && (!self.hover_scale_enabled(i) || self.reduced_motion || scale.is_none()) {
-                        continue;
-                    }
-                    let target = if f.on { scale.unwrap_or(f.target) } else { 1.0 };
-                    let anim = hover_scale_anim(n.hover_motion(&self.tree.tables), f.on);
-                    (target, anim)
-                }
-                FlipKind::GroupScale => {
-                    let vc = n.vis.cold.get();
-                    let scale = vc.and_then(|c| c.group_scale);
-                    let group_idx = self.group_above(i);
-                    let lit_ok = group_idx.is_some()
-                        || group_focused(self.kbd.focus.keyboard(), self.kbd.focus.path(), n);
-                    if f.on
-                        && (!self.hover_scale_enabled(i)
-                            || self.reduced_motion
-                            || scale.is_none()
-                            || !lit_ok)
-                    {
-                        continue;
-                    }
-                    let target = if f.on { scale.unwrap_or(f.target) } else { 1.0 };
-                    let curves = vc
-                        .and_then(|c| c.group_motion.as_deref())
-                        .copied()
-                        .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion(&self.tree.tables)))
-                        .or_else(|| n.hover_motion(&self.tree.tables));
-                    let anim = hover_scale_anim(curves, f.on);
-                    (target, anim)
-                }
-            };
-            if f.on {
-                track_active_id(&mut active_tracks, f.id);
+            let focused = group_focused(
+                self.kbd.focus.keyboard(),
+                self.kbd.focus.path(),
+                &self.tree.nodes[i],
+            );
+            let lit = !pointer_away
+                && self.group_above(i).is_some_and(|g| {
+                    self.scene
+                        .store()
+                        .target(self.tree.nodes[g].id, P_HOVER)
+                        .unwrap_or(0.0)
+                        > 0.0
+                });
+            if !(focused || lit) {
+                continue;
             }
-            let (prop, rest) = (f.kind.prop(), f.kind.rest());
-            if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, target) {
-                if f.snap_unseen {
-                    self.scene.set(f.id, prop, target);
-                } else {
-                    self.scene.animate(f.id, prop, target, anim);
-                }
+            track_active_id(&mut active_tracks, id);
+            if paint_tracks::ready_from_rest(&mut self.scene, id, P_GROUP_LIT, 0.0, 1.0) {
+                self.scene.animate(id, P_GROUP_LIT, 1.0, enter);
             }
         }
         self.pointer.hover_hold.active_tracks = active_tracks;
-        self.pointer.hover_hold.carried.flips = carried;
     }
 }
