@@ -75,14 +75,7 @@ fn scan_bare_urls(text: &str, seg_start: usize, seg_end: usize, out: &mut Vec<(u
         trim_gfm_autolink(text, i, prefix_len, &mut end);
         let matched = &text[i..end];
         if valid_autolink_domain(&matched[prefix_len..], is_www) {
-            let dest = if is_www {
-                let mut s = String::with_capacity(7 + matched.len());
-                s.push_str("http://");
-                s.push_str(matched);
-                s
-            } else {
-                matched.to_owned()
-            };
+            let dest = if is_www { ["http://", matched].concat() } else { matched.to_owned() };
             out.push((i, end, dest));
             i = end;
         } else {

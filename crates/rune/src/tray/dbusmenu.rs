@@ -116,7 +116,15 @@ fn dbusmenu_keysym(shortcut: &Shortcut) -> String {
         key if (F1..=F24).contains(&key) => {
             return format!("F{}", (key as u32) - (F1 as u32) + 1);
         }
-        _ => return shortcut.menu_keycaps().pop().unwrap_or_default().to_lowercase(),
+        _ => {
+            // Lower an ASCII keycap in place; only a non-ASCII one needs `str::to_lowercase`'s copy.
+            let mut cap = shortcut.menu_keycaps().pop().unwrap_or_default();
+            if !cap.is_ascii() {
+                return cap.to_lowercase();
+            }
+            cap.make_ascii_lowercase();
+            return cap;
+        }
     };
     static_name.to_owned()
 }

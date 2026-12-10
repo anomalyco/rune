@@ -99,7 +99,8 @@ impl<'a, I: Iterator<Item = Ev<'a>>> ListInterrupts<'a, I> {
 /// its line (after any indent or quote marks) and something follows the marker.
 fn marker(src: &str, text: &Range<usize>, t: &str) -> Option<(u64, usize)> {
     let line_start = src[..text.start].rfind('\n').map_or(0, |i| i + 1);
-    if !src[line_start..text.start].chars().all(|c| matches!(c, ' ' | '\t' | '>')) {
+    // Byte scan: every allowed char is ASCII, and no UTF-8 continuation byte equals one.
+    if !src.as_bytes()[line_start..text.start].iter().all(|b| matches!(b, b' ' | b'\t' | b'>')) {
         return None;
     }
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();

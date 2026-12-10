@@ -370,7 +370,8 @@ impl InspectBridge {
                     break;
                 }
                 let idx = batch.next_idx;
-                let ev = batch.events[idx].clone();
+                // Borrowed, not cloned: the loop only touches `batch`'s other fields.
+                let ev = &batch.events[idx];
                 batch.next_idx += 1;
 
                 match &ev.kind {
@@ -418,7 +419,7 @@ impl InspectBridge {
                 }
                 if let Err(msg) = host_mut_at(hosts, cur_idx).dispatch_inspect_event(
                     idx,
-                    &ev,
+                    ev,
                     &mut batch.active_drag_out,
                 ) {
                     mark_touched(&mut touched, cur_idx);

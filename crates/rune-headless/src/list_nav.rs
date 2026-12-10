@@ -167,10 +167,9 @@ impl TypeAhead {
             _ => String::new(),
         };
         if text.is_ascii() {
-            prefix.reserve(text.len());
-            for b in text.bytes() {
-                prefix.push(b.to_ascii_lowercase() as char);
-            }
+            let at = prefix.len();
+            prefix.push_str(text);
+            prefix[at..].make_ascii_lowercase();
         } else {
             prefix.push_str(&text.to_lowercase());
         }
