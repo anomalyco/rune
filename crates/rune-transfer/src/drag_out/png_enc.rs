@@ -25,10 +25,6 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Minimal dependency-free RGBA8 PNG encoder (uncompressed RFC 1950/1951 stored deflate blocks
-/// with an sRGB Perceptual chunk), used on `wasm32` when the `png` feature is off so
-/// `ClipboardImage::from_rgba` and `DragImage::from_rgba` keep working without linking `png`,
-/// `fdeflate`, or `miniz_oxide`.
 #[cfg(any(test, all(target_arch = "wasm32", not(feature = "png"))))]
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -46,6 +42,10 @@ const CRC32_TABLE: [u32; 256] = {
     table
 };
 
+/// Minimal dependency-free RGBA8 PNG encoder (uncompressed RFC 1950/1951 stored deflate blocks
+/// with an sRGB Perceptual chunk), used on `wasm32` when the `png` feature is off so
+/// `ClipboardImage::from_rgba` and `DragImage::from_rgba` keep working without linking `png`,
+/// `fdeflate`, or `miniz_oxide`.
 #[cfg(any(test, all(target_arch = "wasm32", not(feature = "png"))))]
 pub fn encode_png_stored(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;

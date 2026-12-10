@@ -348,7 +348,7 @@ pub fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> V
         let mut n = 2usize;
         loop {
             suffix.clear();
-            let _ = write!(suffix, " ({n})");
+            write!(suffix, " ({n})").ok();
             let candidate = format_with_suffix(stem, &suffix, ext, MAX_FILENAME_UNITS);
             if seen.insert(candidate.to_lowercase()) {
                 out.push(candidate);
@@ -376,10 +376,10 @@ fn is_bidi_control(c: char) -> bool {
 fn is_windows_reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
     let bytes = stem.as_bytes();
-    if bytes.len() < 3 || bytes.len() > 6 || !stem.is_ascii() {
+    if bytes.len() < 3 || bytes.len() > 7 || !stem.is_ascii() {
         return false;
     }
-    let mut upper = [0u8; 6];
+    let mut upper = [0u8; 7];
     for (dst, &b) in upper.iter_mut().zip(bytes) {
         *dst = b.to_ascii_uppercase();
     }

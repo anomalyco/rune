@@ -411,10 +411,11 @@ pub(crate) fn pack_cf_html(fragment: &str) -> String {
     let end_frag = start_frag + fragment.len();
     let end_html = end_frag + SUFFIX.len();
     let mut out = String::with_capacity(end_html);
-    let _ = write!(
+    write!(
         out,
         "Version:0.9\r\nStartHTML:{START_HTML:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_frag:010}\r\nEndFragment:{end_frag:010}\r\n{PREFIX}{fragment}{SUFFIX}"
-    );
+    )
+    .ok();
     debug_assert_eq!(&out.as_bytes()[start_frag..end_frag], fragment.as_bytes());
     debug_assert_eq!(out.len(), end_html);
     out

@@ -671,7 +671,7 @@ impl Knobs {
         let mut name = String::with_capacity(12);
         for n in 1u64.. {
             name.clear();
-            let _ = write!(name, "Saved {n}");
+            write!(name, "Saved {n}").ok();
             if !list.iter().any(|(s, _)| *s == name) {
                 break;
             }
@@ -699,15 +699,15 @@ impl Knobs {
             }
             let v = self.get(k);
             num.clear();
-            let _ = write!(num, "{v:.3}");
+            write!(num, "{v:.3}").ok();
             let trimmed = num.trim_end_matches('0').trim_end_matches('.');
             let trimmed = if trimmed == "-0" { "0" } else { trimmed };
             match k.labels.get(v as usize) {
                 Some(label) => {
-                    let _ = write!(out, "{} = {trimmed} ({label})", k.name);
+                    write!(out, "{} = {trimmed} ({label})", k.name).ok();
                 }
                 None => {
-                    let _ = write!(out, "{} = {trimmed}", k.name);
+                    write!(out, "{} = {trimmed}", k.name).ok();
                 }
             }
         }
