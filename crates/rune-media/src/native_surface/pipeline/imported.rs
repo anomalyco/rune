@@ -76,14 +76,45 @@ impl ImportedSurface {
         }
     }
 
-    /// Buffer dimensions `[width, height]` in pixels, before applying [`Self::orient`].
+    /// Buffer dimensions `[width, height]` in pixels, before applying crop, SAR, or [`Self::orient`].
     pub fn size(&self) -> [u32; 2] {
         self.imported.frame.size
     }
 
-    /// Upright dimensions `[width, height]` in pixels after applying [`Self::orient`].
+    /// Upright display dimensions `[display_width, display_height]` in pixels after applying crop,
+    /// sample aspect ratio, and [`Self::orient`].
     pub fn upright_size(&self) -> [u32; 2] {
-        self.imported.frame.orient.upright(self.imported.frame.size)
+        self.imported.frame.meta.display.display_size()
+    }
+
+    /// Final upright display dimensions `[display_width, display_height]` in pixels.
+    pub fn display_size(&self) -> [u32; 2] {
+        self.imported.frame.meta.display.display_size()
+    }
+
+    /// Final upright display width in pixels.
+    pub fn display_width(&self) -> u32 {
+        self.imported.frame.meta.display.display_width()
+    }
+
+    /// Final upright display height in pixels.
+    pub fn display_height(&self) -> u32 {
+        self.imported.frame.meta.display.display_height()
+    }
+
+    /// Full normalized display geometry (coded size, crop, sample aspect ratio, and orientation).
+    pub fn display_geometry(&self) -> crate::frame::DisplayGeometry {
+        self.imported.frame.meta.display
+    }
+
+    /// Active clean-aperture crop rectangle in coded buffer pixels.
+    pub fn crop(&self) -> crate::frame::CropRect {
+        self.imported.frame.meta.display.crop()
+    }
+
+    /// Normalized sample aspect ratio.
+    pub fn sample_aspect(&self) -> crate::frame::SampleAspect {
+        self.imported.frame.meta.display.sample_aspect()
     }
 
     /// Pixel format and range of the imported plane(s).

@@ -254,15 +254,16 @@ impl NativeSurface {
         gpu_frame::validate_gpu_size(size)?;
         let hdr_peak_nits =
             gpu_frame::resolve_hdr_peak_nits(color.transfer, frame.hdr_peak_nits(), || None);
-        self.replace(Frame {
-            id: frame_id,
+        self.replace(Frame::from_source(
+            frame_id,
+            Source::HardwareBuffer(frame),
             size,
             format,
             color,
-            orient,
             hdr_peak_nits,
-            source: Source::HardwareBuffer(frame),
-        });
+            orient,
+            crate::frame::FrameStorageKind::Gpu,
+        ));
         Ok(())
     }
 }
