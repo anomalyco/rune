@@ -31,18 +31,18 @@ pub fn render(template: &str, args: &[(&str, &dyn Display)]) -> String {
     render_with_fallback(template, args, None)
 }
 
-pub(crate) fn render_with_fallback(
+pub(crate) fn render_with_fallback<'a>(
     template: &str,
-    args: &[(&str, &dyn Display)],
-    fallback: Option<(&str, &dyn Display)>,
+    args: &[(&'a str, &'a dyn Display)],
+    fallback: Option<(&'a str, &'a dyn Display)>,
 ) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     for part in parts(template) {
         match part {
             Part::Text(text) => out.push_str(text),
-            Part::Arg(name) => {
-                if let Some((_, value)) = args.iter().chain(&fallback).find(|(n, _)| *n == name) {
-                    write!(out, "{value}").expect("Display implementation returned an error");
+            Part::Arg(k) => {
+                if let Some((_, v)) = args.iter().copied().chain(fallback).find(|(n, _)| *n == k) {
+                    write!(out, "{v}").expect("Display implementation returned an error");
                 }
             }
         }
