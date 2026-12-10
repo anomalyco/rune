@@ -232,7 +232,7 @@ impl RuntimeCore {
             let other_scale_active = prop_scale_anim || own_scale_anim || scale_settling || has_live_scale
                 || (static_k - 1.0).abs() > 1e-5 || (press_k - 1.0).abs() > 1e-5 || loop_scale.is_some();
             let gpu_presence_k = gpu_presence_scale(
-                &self.tree.nodes, i, &p, &pinh, &pcold, self.host.renderer_kind.is_cpu(), self.paint.is_snapshot(),
+                &self.tree.nodes, self.commit.memo.present_len, i, &p, &pinh, &pcold, self.host.renderer_kind.is_cpu(), self.paint.is_snapshot(),
                 isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, own_rotate_y,
             );
             let (own_sc_rest, own_sc, cpu_presence_scales, cpu_pres_scale) = if gpu_presence_k.is_some() {

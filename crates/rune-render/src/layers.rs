@@ -60,12 +60,9 @@ pub struct Layers {
     /// implicit frame-to-frame reuse of unchanged isolated layer targets.
     pub atlas_content_gen: u64,
     pub image_content_gen: u64,
-    /// Monotonic counter incremented in `Renderer::before_submit` so pipelined frames can confirm
-    /// that a target's prior `encode_layers_timed` pass was submitted in queue order.
-    pub submit_gen: std::sync::atomic::AtomicU64,
-    /// Monotonic counter incremented when an encoder carrying an uncached layer pass drops
-    /// unsubmitted, failing closed even if another encoder submits later.
-    pub encode_drop_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Per-encoder uncached layer encode tracker confirming only targets encoded into the
+    /// exact `CommandEncoder` passed to `Renderer::before_submit`.
+    pub encode_tracker: encode::EncodeTracker,
     pub cache_budget: u64,
     pub budget_sync: BudgetSync,
     pub frame_stamp: u64,
@@ -191,19 +188,6 @@ impl Layers {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn plan_edges(&self, index: usize) -> [f32; 4] { self.plan[index].edges }
 
-    /// Clears stale unsubmitted encode tokens on every active target (including hidden or
-    /// ancestor-skipped ones) so an unrelated later `before_submit` cannot confirm a held or
-    /// dropped encoder.
-    #[inline]
-    pub fn clear_unsubmitted_render_reuse(&mut self, submit_gen: u64) {
-        for t in self.targets.iter_mut().flatten() {
-            if t.encoded_submit_gen.load(std::sync::atomic::Ordering::Acquire) >= submit_gen {
-                t.encoded.store(false, std::sync::atomic::Ordering::Release);
-                t.encoded_submit_gen.store(0, std::sync::atomic::Ordering::Release);
-                t.encoded_drop_gen.store(0, std::sync::atomic::Ordering::Release);
-            }
-        }
-    }
 }
 
 impl Default for Layers {
@@ -238,8 +222,7 @@ impl Default for Layers {
             bindings: 0,
             atlas_content_gen: 1,
             image_content_gen: 1,
-            submit_gen: std::sync::atomic::AtomicU64::new(1),
-            encode_drop_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            encode_tracker: encode::EncodeTracker::default(),
             cache_budget: DEFAULT_CACHE_BUDGET,
             budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
             frame_stamp: 0,
@@ -305,8 +288,8 @@ pub struct Target {
     pub rendered_image_mask: u64,
     pub encoded_lost_gen: u64,
     pub encoded_error_gen: u64,
-    pub encoded: std::sync::atomic::AtomicBool,
-    pub encoded_submit_gen: std::sync::atomic::AtomicU64,
+    pub confirmed: std::sync::atomic::AtomicBool,
+    pub pending_encoder: std::sync::atomic::AtomicU64,
     pub encoded_drop_gen: std::sync::atomic::AtomicU64,
     pub skip_render: bool,
     /// Test-only: the outline texture's height the base bind group was made against.
@@ -590,8 +573,8 @@ impl Renderer {
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
-            encoded: std::sync::atomic::AtomicBool::new(false),
-            encoded_submit_gen: std::sync::atomic::AtomicU64::new(0),
+            confirmed: std::sync::atomic::AtomicBool::new(false),
+            pending_encoder: std::sync::atomic::AtomicU64::new(0),
             encoded_drop_gen: std::sync::atomic::AtomicU64::new(0), skip_render: false,
             #[cfg(any(test, feature = "test-hooks"))]
             outline_rows: self.uber.outlines().map_or(0, wgpu::Texture::height) }

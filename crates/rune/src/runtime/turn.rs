@@ -241,30 +241,60 @@ fn resolve_perspective_turn(
     Some(LayerTransform::Perspective(hom))
 }
 
-/// True if `root` or any descendant in `root`'s pre-order subtree uses screen-unit sizing
-/// (`screen_text` / `non_scaling_strokes`), an OS-hosted view/material (`NativeView`,
-/// `SystemMaterial`), a `NativeSurface`, or a backdrop/shader effect that cannot be hoisted
-/// unchanged into a GPU-scaled offscreen layer.
-fn subtree_blocks_gpu_presence_scale(nodes: &[Node], root: usize) -> bool {
-    let mut j = root;
-    loop {
-        let m = &nodes[j];
-        if m.native_view.is_some()
-            || m.vis.surface.is_some()
-            || m.material.is_some()
-            || m.vis.backdrop_blur != 0.0
-            || m.vis.effect.is_some()
-            || m.vis.cold.get().is_some_and(|c| {
-                c.shader.is_some() || c.screen_units.resolve(crate::el::ScreenScale::NONE).any()
-            })
-        {
+#[inline]
+fn node_blocks_gpu_presence_scale(m: &Node) -> bool {
+    m.native_view.is_some()
+        || m.vis.surface.is_some()
+        || m.material.is_some()
+        || m.vis.backdrop_blur != 0.0
+        || m.vis.effect.is_some()
+        || m.vis.cold.get().is_some_and(|c| {
+            c.shader.is_some() || c.screen_units.resolve(crate::el::ScreenScale::NONE).any()
+        })
+}
+
+#[inline]
+fn is_descendant_of(nodes: &[Node], mut idx: usize, root: usize) -> bool {
+    while let Some(p) = nodes[idx].parent() {
+        if p == root {
             return true;
         }
-        j += 1;
-        if j >= nodes.len() || !nodes[j].parent().is_some_and(|p| p >= root) {
+        if p < root || p >= idx {
             return false;
         }
+        idx = p;
     }
+    false
+}
+
+/// True if `root` or any descendant (live in `0..present_len` or retained exiting in
+/// `nodes[present_len..]`) uses screen-unit sizing (`screen_text` / `non_scaling_strokes`), an
+/// OS-hosted view/material (`NativeView`, `SystemMaterial`), a `NativeSurface`, or a
+/// backdrop/shader effect that cannot be hoisted unchanged into a GPU-scaled offscreen layer.
+fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: usize) -> bool {
+    let live_end = present_len.min(nodes.len());
+    if node_blocks_gpu_presence_scale(&nodes[root]) {
+        return true;
+    }
+    if root < live_end {
+        let mut j = root + 1;
+        while j < live_end && nodes[j].parent().is_some_and(|p| p >= root) {
+            if node_blocks_gpu_presence_scale(&nodes[j]) {
+                return true;
+            }
+            j += 1;
+        }
+    }
+    if live_end == nodes.len() {
+        return false;
+    }
+    let tail_start = live_end.max(root + 1);
+    for (offset, m) in nodes[tail_start..].iter().enumerate() {
+        if node_blocks_gpu_presence_scale(m) && is_descendant_of(nodes, tail_start + offset, root) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns the transient presence uniform scale to hoist onto a GPU `LayerTransform::Affine`
@@ -275,6 +305,7 @@ fn subtree_blocks_gpu_presence_scale(nodes: &[Node], root: usize) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gpu_presence_scale(
     nodes: &[Node],
+    present_len: usize,
     i: usize,
     p: &rune_motion::Presented,
     pinh: &Inh,
@@ -316,7 +347,7 @@ pub(super) fn gpu_presence_scale(
         || !n.vis.blend_mode().is_normal()
         || n.vis.cold.get().is_some_and(|c| c.mask.is_some() || c.motion_blur.is_some())
         || n.vis.resolve_screen_units(pcold.screen_units).any()
-        || subtree_blocks_gpu_presence_scale(nodes, i)
+        || subtree_blocks_gpu_presence_scale(nodes, present_len, i)
     {
         return None;
     }
@@ -549,3 +580,7 @@ mod affine_tests;
 #[cfg(test)]
 #[path = "paint/build/perspective_tests.rs"]
 mod perspective_tests;
+
+#[cfg(test)]
+#[path = "paint/build/presence_scale_tests.rs"]
+mod presence_scale_tests;

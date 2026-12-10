@@ -468,7 +468,24 @@ fn dropped_or_held_encoder_with_unrelated_submit_and_detached_renderer_fail_clos
         "dropped enc1 followed by unrelated submit must not skip unwritten target",
     );
 
-    // 2. Held enc1 while Frame 2 hides the layer and submits enc2 must fail closed on Frame 3.
+    // 2. Held enc1 followed by an empty enc2 submit with NO intervening prepare must fail closed.
+    let mut enc_held_direct = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_held_direct, &target.view, [0.0; 4]);
+    let enc_empty = gpu.device.create_command_encoder(&Default::default());
+    renderer.submit(&gpu.queue, enc_empty);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.8, [0.1, 0.8, 0.2, 1.0]), (w, h));
+    assert_eq!(
+        renderer.layer_stats().extra_passes,
+        1,
+        "held enc1 followed by empty submit without intervening prepare must not skip unwritten target",
+    );
+    assert!(
+        !renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        "held enc1 followed by empty submit without intervening prepare must keep skip_render == false",
+    );
+    drop(enc_held_direct);
+
+    // 3. Held enc1 while Frame 2 hides the layer and submits enc2 must fail closed on Frame 3.
     let mut enc_held = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_held, &target.view, [0.0; 4]);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &plain_bg, (w, h));
@@ -483,7 +500,22 @@ fn dropped_or_held_encoder_with_unrelated_submit_and_detached_renderer_fail_clos
     );
     drop(enc_held);
 
-    // 3. Standalone Renderer without `attach_gpu` stays fail-closed even after `submit`.
+    // Once held encoders drop and a fresh frame submits cleanly, pipelined reuse recovers.
+    let mut enc_ok = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_ok, &target.view, [0.0; 4]);
+    renderer.submit(&gpu.queue, enc_ok);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.9, [0.1, 0.8, 0.2, 1.0]), (w, h));
+    assert_eq!(
+        renderer.layer_stats().extra_passes,
+        0,
+        "after held encoders drop and a valid frame submits, pipelined reuse recovers",
+    );
+    assert!(
+        renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        "recovered target sets skip_render == true",
+    );
+
+    // 4. Standalone Renderer without `attach_gpu` stays fail-closed even after `submit`.
     let mut detached = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     detached.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.5, RED), (w, h));
     assert_eq!(detached.layer_stats().extra_passes, 1);
