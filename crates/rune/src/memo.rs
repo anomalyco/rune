@@ -97,6 +97,8 @@ pub(crate) use reads::{
 };
 use cached::{PrepStep, StepKey, finish_build, prepare_step};
 use reads::Seen;
+#[cfg(test)]
+use reads::dedup_states;
 
 #[cfg(test)]
 /// Whether the innermost active memo scope is running a debug stale-`region` verification pass.
