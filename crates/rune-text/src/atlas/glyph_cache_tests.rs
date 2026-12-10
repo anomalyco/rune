@@ -221,7 +221,7 @@ fn seed_color_glyph(
 /// glide offsets without resetting to `UNKNOWN` or re-hashing `color_glyphs`.
 #[test]
 fn color_glyph_stays_cached_across_repaints_and_subpixel_phases() {
-    assert_eq!(size_of::<Glyph>(), 40, "packed AtlasGlyph + u16 face keeps Glyph at 40 B");
+    assert_eq!(size_of::<Glyph>(), 32, "packed 12 B mask + u16 id + packed meta keeps Glyph at 32 B");
     let mut ts = TextSystem::default();
     let layout = ts.layout_rich("AxB", &[], TextStyle::new(16.0, 400.0), 1.0, None);
     let (_, color_idx) = seed_color_glyph(&mut ts, &layout, 1, 1.0, 16, 16, [10, 200, 90, 255]);
@@ -232,9 +232,9 @@ fn color_glyph_stays_cached_across_repaints_and_subpixel_phases() {
     let first = cached(&mut ts, &layout, [0.0, 0.0], 1.0, true, all.clone());
     assert_eq!(first.iter().filter(|q| q[8] == color_idx).count(), 1);
     let entry = ts.glyph_cache.entries.values().next().expect("cached entry");
-    assert_eq!(entry.glyphs[1].state, COLOR, "colour glyph must not reset to UNKNOWN");
-    assert_ne!(entry.glyphs[0].state, COLOR);
-    assert_ne!(entry.glyphs[2].state, COLOR);
+    assert_eq!(entry.glyphs[1].state(), COLOR, "colour glyph must not reset to UNKNOWN");
+    assert_ne!(entry.glyphs[0].state(), COLOR);
+    assert_ne!(entry.glyphs[2].state(), COLOR);
 
     // Frames 2..5: integer origin, fractional origins (changing subpixel phase), and glide all
     // replay directly from COLOR with zero color_glyphs lookups and match direct emission bit-for-bit.
@@ -284,7 +284,7 @@ fn color_glyph_replay_survives_alpha_atlas_eviction() {
     assert_eq!(ts.color_replays, replays_before + 1, "colour glyph stays cached across alpha-atlas eviction");
     assert_eq!(out.iter().filter(|q| q[8] == color_idx).count(), 1);
     let entry = ts.glyph_cache.entries.values().next().unwrap();
-    assert_eq!(entry.glyphs[1].state, COLOR);
+    assert_eq!(entry.glyphs[1].state(), COLOR);
 }
 
 /// Replaying a colour glyph from GlyphCache marks it used so budget compaction retains it, bumps
@@ -415,7 +415,7 @@ fn system_emoji_replays_from_color_cache_when_available() {
         return;
     }
     let entry = ts.glyph_cache.entries.values().next().unwrap();
-    assert_eq!(entry.glyphs.iter().filter(|g| g.state == COLOR).count(), emoji_count);
+    assert_eq!(entry.glyphs.iter().filter(|g| g.state() == COLOR).count(), emoji_count);
 
     ts.begin_frame();
     let lookups_before = ts.color_lookups;
@@ -429,9 +429,10 @@ fn system_emoji_replays_from_color_cache_when_available() {
 #[test]
 fn packed_atlas_glyph_and_glyph_cache_roundtrip() {
     assert_eq!(size_of::<AtlasGlyph>(), 14);
-    assert!(size_of::<AtlasGlyph>() <= 16);
-    assert_eq!(size_of::<Glyph>(), 40);
-    assert!(size_of::<Glyph>() <= 40);
+    assert_eq!(size_of::<Option<AtlasGlyph>>(), 14);
+    assert_eq!(size_of::<PackedMask>(), 12);
+    assert_eq!(size_of::<Glyph>(), 32);
+    assert_eq!(MAX_FACE_IDX, 16_383);
 
     // AtlasGlyph::new preserves atlas coordinates and clamps extreme bearings cleanly.
     let g = AtlasGlyph::new(7, 2040, 2044, 1024, 512, -120, 340, true);
@@ -441,15 +442,94 @@ fn packed_atlas_glyph_and_glyph_cache_roundtrip() {
     let clamped = AtlasGlyph::new(0, 1, 1, 2, 2, i32::MIN, i32::MAX, false);
     assert_eq!((clamped.left, clamped.top), (i16::MIN, i16::MAX));
 
-    // Full 32-bit ColorGlyph::index roundtrips across (x, y) in color_as_mask / mask_as_color.
-    let high_idx = ColorGlyph { index: 0x0003_0005, used: true, left: -18, top: 42, w: 64, h: 64 };
-    let packed = color_as_mask(high_idx).expect("in-range color glyph packs");
-    let unpacked = mask_as_color(packed);
-    assert_eq!((unpacked.index, unpacked.left, unpacked.top, unpacked.w, unpacked.h), (0x0003_0005, -18, 42, 64, 64));
+    // PackedMask roundtrips distinct non-equal boundary coordinates, pages, lcd, bearings, bucket, and sub.
+    for (lcd, left, top) in [(false, -1234, 5678), (true, i32::from(i16::MIN), i32::from(i16::MAX))] {
+        let edge = AtlasGlyph::new(15, 2046, 2047, 2045, 2048, left, top, lcd);
+        let packed = PackedMask::pack_atlas(edge, [59, 3], MAX_BUCKET).expect("boundary atlas glyph packs");
+        let got = packed.unpack_atlas();
+        assert_eq!(
+            (got.page, got.x, got.y, got.w, got.h, got.left, got.top, got.lcd),
+            (15, 2046, 2047, 2045, 2048, left as i16, top as i16, lcd)
+        );
+        assert_eq!(unpack_sub((packed.b >> 24) as u8), [59, 3]);
+        assert_eq!((packed.a >> BUCKET_SHIFT) as u8, MAX_BUCKET);
+    }
+    // Out-of-range x/y/page/bucket/subpixel phases decline packing cleanly instead of truncating.
+    assert!(PackedMask::pack_atlas(AtlasGlyph::new(0, 2048, 1, 2, 2, 0, 0, false), [0, 0], 0).is_none());
+    assert!(PackedMask::pack_atlas(AtlasGlyph::new(0, 1, 2048, 2, 2, 0, 0, false), [0, 0], 0).is_none());
+    assert!(PackedMask::pack_atlas(AtlasGlyph::new(16, 1, 1, 2, 2, 0, 0, false), [0, 0], 0).is_none());
+    assert!(PackedMask::pack_atlas(g, [0, 0], 16).is_none());
+    assert!(PackedMask::pack_atlas(g, [64, 0], 0).is_none());
+    assert!(PackedMask::pack_atlas(g, [0, 4], 0).is_none());
+    assert!(PackedMask::pack_empty([0, 0], 16).is_none());
+    assert!(PackedMask::pack_empty([64, 0], 0).is_none());
+    assert!(PackedMask::pack_empty([0, 4], 0).is_none());
 
-    // Out-of-range ColorGlyph dimensions decline packing rather than truncating.
-    let huge = ColorGlyph { index: 1, used: true, left: 0, top: 0, w: u32::from(u16::MAX) + 1, h: 16 };
-    assert!(color_as_mask(huge).is_none());
+    // Full 32-bit ColorGlyph::index roundtrips cleanly in color_as_mask / mask_as_color.
+    for idx in [0x0003_0005u32, u32::MAX] {
+        let color = ColorGlyph { index: idx, used: true, left: -18, top: 42, w: u32::from(u16::MAX), h: 64 };
+        let packed = color_as_mask(color).expect("in-range color glyph packs");
+        let unpacked = mask_as_color(packed);
+        assert_eq!(
+            (unpacked.index, unpacked.left, unpacked.top, unpacked.w, unpacked.h),
+            (idx, -18, 42, u32::from(u16::MAX), 64)
+        );
+    }
+    assert!(color_as_mask(ColorGlyph { index: 1, used: true, left: 0, top: 0, w: u32::from(u16::MAX) + 1, h: 16 }).is_none());
+
+    // Glyph packs 14-bit face (0..=16_383), bucket, sub, state, and exact f32 positions;
+    // Entry::large_ids stores glyph IDs >= u16::MAX with zero heap bytes for normal IDs.
+    let mut entry = Entry::default();
+    entry.push_glyph(65_534, 12.75, -0.25, 3.5, 42, MAX_FACE_IDX);
+    assert!(entry.large_ids.is_empty(), "IDs < 65_535 allocate zero large_ids bytes");
+    entry.push_glyph(65_535, 1.0, 0.0, 0.0, 43, MAX_FACE_IDX);
+    entry.push_glyph(65_536, 2.0, 0.0, 0.0, 44, 0);
+    entry.push_glyph(u32::MAX, 3.0, 0.0, 0.0, 45, 1);
+    assert_eq!((entry.glyph_id(0), entry.glyph_id(1), entry.glyph_id(2), entry.glyph_id(3)), (65_534, 65_535, 65_536, u32::MAX));
+
+    let glyph = &mut entry.glyphs[0];
+    assert_eq!((glyph.face(), glyph.bucket(), glyph.state()), (MAX_FACE_IDX, 0, UNKNOWN));
+    assert_eq!((glyph.rel.to_bits(), glyph.x.to_bits(), glyph.y.to_bits(), glyph.byte), (12.75f32.to_bits(), (-0.25f32).to_bits(), 3.5f32.to_bits(), 42));
+    glyph.set_state(PLACED, PackedMask::pack_atlas(g, [59, 3], MAX_BUCKET).unwrap());
+    assert_eq!((glyph.face(), glyph.bucket(), glyph.state(), unpack_sub(glyph.sub_packed())), (MAX_FACE_IDX, MAX_BUCKET, PLACED, [59, 3]));
+    assert_eq!(glyph.mask.unpack_atlas().page, 7);
+    glyph.set_state(EMPTY, PackedMask::pack_empty([45, 2], 7).unwrap());
+    assert_eq!((glyph.face(), glyph.bucket(), glyph.state(), unpack_sub(glyph.sub_packed())), (MAX_FACE_IDX, 7, EMPTY, [45, 2]));
+    glyph.set_unknown();
+    assert_eq!((glyph.face(), glyph.bucket(), glyph.state()), (MAX_FACE_IDX, 0, UNKNOWN));
+    entry.clear(0);
+    assert!(entry.large_ids.is_empty());
+}
+
+#[test]
+fn glyph_cache_clears_and_reflattens_across_16384_face_boundary() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let layout = ts.layout_rich(&"a\n".repeat(16_386), &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    assert!(layout.len() >= 16_386);
+
+    // Fill all 16,384 face slots (indices 0..=16_383); 16,384 * 32 B = 512 KiB < ENTRY_BYTES.
+    let mut first_cached = Vec::new();
+    ts.glyphs_in_lines_cached(&layout, 0..16_384, [0.0, 0.0], 1.0, false, &mut first_cached);
+    let entry = ts.glyph_cache.entries.values().next().expect("entry cached");
+    assert_eq!(entry.faces.len(), usize::from(MAX_FACE_IDX) + 1);
+
+    // Scrolling to lines 16_384..16_386 saturates faces -> clears once and re-flattens the band
+    // instead of permanently falling back to direct emission.
+    let mut band_direct = Vec::new();
+    ts.glyphs_in_lines(&layout, 16_384..16_386, [0.0, 0.0], 1.0, false, &mut band_direct);
+    let mut band_cached = Vec::new();
+    ts.glyphs_in_lines_cached(&layout, 16_384..16_386, [0.0, 0.0], 1.0, false, &mut band_cached);
+    assert_eq!(bits(&band_cached), bits(&band_direct));
+    let entry = ts.glyph_cache.entries.values().next().expect("entry stays cached after reset");
+    assert_eq!(entry.faces.len(), 2, "entry reset and re-flattened only the visible band");
+
+    // Replaying the scrolled band hits cache with zero additional flattening.
+    let flat_before = ts.glyph_cache.flattened;
+    let mut band_replay = Vec::new();
+    ts.glyphs_in_lines_cached(&layout, 16_384..16_386, [0.0, 0.0], 1.0, false, &mut band_replay);
+    assert_eq!(bits(&band_replay), bits(&band_direct));
+    assert_eq!(ts.glyph_cache.flattened, flat_before, "scrolled band replays without re-flattening");
 }
 
 /// `TextSystem::rest()` keeps small emoji sets (`<= COLOR_GLYPH_IDLE_BUDGET`) intact without
@@ -713,11 +793,10 @@ fn touch_glyph_cache_layout_preserves_visible_entries_across_advanced_frame_rest
 /// held solely in `TextSystem::layouts`) after more than `SOFT_TRIM_STALE_FRAMES` frames without
 /// painting, never evicts mounted `Keep::Owned` layouts (also `strong_count() == 1`) or mounted
 /// cached layouts (`strong_count() >= 2`), shrinks surviving entries' Vec slack, and preserves
-/// `Glyph <= 40 B`.
+/// `Glyph == 32 B`.
 #[test]
 fn soft_trim_evicts_old_cache_only_entries_keeps_mounted_and_owned_and_shrinks_slack() {
-    #[cfg(target_pointer_width = "64")]
-    assert!(size_of::<Glyph>() <= 40);
+    assert_eq!(size_of::<Glyph>(), 32);
 
     let mut ts = TextSystem::default();
     ts.set_glyph_inks(Color::WHITE, &[]);
