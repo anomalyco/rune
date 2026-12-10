@@ -175,7 +175,10 @@ impl Win {
         self.config.height = height;
         self.damage.reset();
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-        self.arm_frame_cap_urgent();
+        {
+            self.arm_frame_cap_urgent();
+            self.on_settle_pace_display_changed();
+        }
         // No surface: `Host::reattach` is between the old one and the new, and takes this size
         // from the window itself; or the CPU renderer draws it, whose buffer follows this size.
         let (Some(surface), Some(gpu)) = (&self.surface, gpu) else { return true };

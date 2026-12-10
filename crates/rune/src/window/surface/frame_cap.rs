@@ -76,25 +76,51 @@ impl super::Win {
         self.native.frame_cap.get().enabled()
     }
 
-    #[cfg(target_os = "windows")]
     pub(in crate::window) fn frame_cap_would_defer(&self, now: Instant) -> bool {
         self.native.frame_cap.get().next_allowed_at(now).is_some()
     }
 
     pub(in crate::window) fn frame_cap_deadline(&self, now: Instant) -> Option<Instant> {
-        self.native.frame_cap.get().deadline(now)
+        self.native
+            .frame_cap
+            .get()
+            .deadline(now)
+            .into_iter()
+            .chain(self.native.settle_pace.get().deadline())
+            .min()
     }
 
     pub(in crate::window) fn clear_frame_cap_deferred(&self) {
         let mut cap = self.native.frame_cap.get();
         cap.clear_deferred();
         self.native.frame_cap.set(cap);
+        self.note_settle_pace_idle();
     }
 
     pub(in crate::window) fn reset_frame_cap(&self) {
         let mut cap = self.native.frame_cap.get();
         cap.reset_timing();
         self.native.frame_cap.set(cap);
+        self.on_settle_pace_display_changed();
+    }
+
+    pub(in crate::window) fn note_settle_pace_idle(&self) {
+        let mut pace = self.native.settle_pace.get();
+        pace.on_idle();
+        self.native.settle_pace.set(pace);
+    }
+
+    pub(in crate::window) fn on_settle_pace_display_changed(&self) {
+        let mut pace = self.native.settle_pace.get();
+        pace.on_display_changed();
+        self.native.settle_pace.set(pace);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn note_settle_pace_compositor_wait(&self, submitted: Instant) {
+        let mut pace = self.native.settle_pace.get();
+        pace.on_compositor_wait(submitted);
+        self.native.settle_pace.set(pace);
     }
 
     pub(in crate::window) fn arm_frame_cap_urgent(&self) {
@@ -160,10 +186,14 @@ impl super::Win {
 
     pub(in crate::window) fn flush_due_frame_cap(&mut self, now: Instant) {
         let mut cap = self.native.frame_cap.get();
-        if !cap.take_due(now) {
+        let cap_due = cap.take_due(now);
+        self.native.frame_cap.set(cap);
+        let mut pace = self.native.settle_pace.get();
+        let pace_due = !self.backing_off(now) && pace.take_due(now);
+        self.native.settle_pace.set(pace);
+        if !cap_due && !pace_due {
             return;
         }
-        self.native.frame_cap.set(cap);
         self.refresh_stalled_timer_frame(now);
         self.redraw_step(super::RedrawEvent::Ask(now));
     }

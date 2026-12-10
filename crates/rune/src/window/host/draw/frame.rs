@@ -36,7 +36,15 @@ impl FrameHost for WindowFrame<'_> {
         }
         // A missed frame's retry, or the timer pacing unpaced motion: input waits for it, and
         // `new_events` runs due timers meanwhile.
-        if !self.resizing && l.backing_off(crate::time::now()) {
+        let gate_now = crate::time::now();
+        #[cfg(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))]
+        {
+            self.state.gate_now = Some(gate_now);
+        }
+        if !self.resizing && l.backing_off(gate_now) {
             return Gate::Skip;
         }
         // A device that died (a driver reset, a GPU removed, a resume from Modern Standby) and a
@@ -88,6 +96,7 @@ impl FrameHost for WindowFrame<'_> {
             && let Some(surface) = l.surface.as_ref()
             && l.native.slot.take_surface(surface) == slot::Take::Later
         {
+            l.note_settle_pace_compositor_wait(gate_now);
             return Gate::Skip;
         }
         let Some(l) = self.host.win.as_mut() else {
@@ -312,6 +321,11 @@ impl FrameHost for WindowFrame<'_> {
                 compositor_draws_own || !srgb_matches,
             );
         }
+        let external_wake = !untouched
+            || app_wake_pending
+            || self.resizing
+            || self.host.win.as_ref().is_some_and(|l| !l.timer_frame.is_idle());
+        self.note_settle_pace_begin(external_wake);
         self.select_quiet_or_draw(tracing, untouched, app_wake_pending, native_blocking, window_frame_pending, frame_moving, urgent_admitted)
     }
 

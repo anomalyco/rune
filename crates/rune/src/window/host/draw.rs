@@ -37,6 +37,7 @@ mod quiet;
 mod quiet_app;
 mod reacquire;
 mod settle;
+pub(in crate::window) mod settle_pace;
 #[cfg(test)]
 use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
@@ -376,6 +377,16 @@ struct FrameState {
     urgent_admitted: bool,
     quiet_origin: Option<crate::window::surface::QuietOrigin>,
     post_acquire_live_checked: bool,
+    #[cfg(any(
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    ))]
+    gate_now: Option<Instant>,
+    #[cfg(any(
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    ))]
+    external_wake: bool,
 }
 
 struct WindowFrame<'a> {
