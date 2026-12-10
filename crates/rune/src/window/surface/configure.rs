@@ -1,5 +1,8 @@
 //! Configuring a window's or overlay's surface, and saying so when it can't.
 
+use std::collections::VecDeque;
+use std::fmt::Write;
+
 use crate::render::Gpu;
 
 /// Why `Surface::configure` failed, separating transient resource pressure and device loss from
@@ -125,7 +128,7 @@ pub(crate) fn configure(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surfa
 /// new swap chain (new back buffers), so a frame that drew partly into the last one must draw
 /// whole into this one (`Damage`). Wherever the configure came from: a resize, a blend switch,
 /// a frame-latency change, or `acquire` retrying an outdated surface inside a frame.
-static CONFIGURED: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec::new());
+static CONFIGURED: std::sync::Mutex<VecDeque<(usize, u64)>> = std::sync::Mutex::new(VecDeque::new());
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Allocates the next monotonic non-zero swap-chain configuration generation.
@@ -140,10 +143,12 @@ pub(crate) fn configured_key(key: usize) -> u64 {
     let mut all = crate::sync::lock_unpoisoned(&CONFIGURED);
     match all.iter_mut().find(|(k, _)| *k == key) {
         Some(e) => e.1 = n,
-        None => all.push((key, n)),
+        None => all.push_back((key, n)),
     }
     // Surfaces long gone: their numbers are never read again.
-    if all.len() > 64 { all.remove(0); }
+    if all.len() > 64 {
+        all.pop_front();
+    }
     n
 }
 
@@ -172,8 +177,17 @@ fn lost_device(config: &wgpu::SurfaceConfiguration) -> String {
 
 /// wgpu's error text on one line, with the configuration it refused.
 fn format_error(text: &str, width: u32, height: u32, format: wgpu::TextureFormat, alpha: wgpu::CompositeAlphaMode, present: wgpu::PresentMode) -> String {
-    let cause = text.lines().map(str::trim).filter(|line| !line.is_empty() && *line != "Caused by:").collect::<Vec<_>>().join(": ");
-    format!("{cause} ({width}x{height}, {format:?}, {alpha:?}, {present:?})")
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut first = true;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && *line != "Caused by:") {
+        if !first {
+            out.push_str(": ");
+        }
+        first = false;
+        out.push_str(line);
+    }
+    write!(out, " ({width}x{height}, {format:?}, {alpha:?}, {present:?})").ok();
+    out
 }
 
 /// Configures `surface` on WebGL2, whose `wgpu-core` error scopes answer at once. A WebGPU

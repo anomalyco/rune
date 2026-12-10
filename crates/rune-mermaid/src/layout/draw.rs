@@ -277,9 +277,20 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
     };
     let cluster_border = crate::canvas::group_border(paint);
     let paths: Vec<Vec<[f32; 2]>> = placed.paths.iter().map(|p| p.iter().map(|&q| pt(q)).collect()).collect();
-    let mut title_boxes = Vec::new();
+    let depth_of = |mut c_opt: Option<usize>| {
+        let mut d = 0;
+        while let Some(i) = c_opt {
+            if d > clusters.len() {
+                break;
+            }
+            d += 1;
+            c_opt = clusters[i].parent;
+        }
+        d
+    };
+    let mut title_boxes = Vec::with_capacity(clusters.len());
     let mut order: Vec<usize> = (0..clusters.len()).collect();
-    order.sort_by_key(|&i| chain_of(Some(i)).len());
+    order.sort_by_key(|&i| depth_of(Some(i)));
     for i in order {
         let b = placed.clusters[i];
         if b == [0.0; 4] {

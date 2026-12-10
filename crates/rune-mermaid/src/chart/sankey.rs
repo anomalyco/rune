@@ -39,11 +39,13 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Sankey,
             continue;
         }
         let mut node = |name: String| {
+            if let Some(&id) = ids.get(&name) {
+                return id;
+            }
             let next = ids.len();
-            *ids.entry(name.clone()).or_insert_with(|| {
-                s.nodes.push(name);
-                next
-            })
+            s.nodes.push(name.clone());
+            ids.insert(name, next);
+            next
         };
         let (from, to) = (node(a), node(b));
         s.links.push((from, to, v));
@@ -59,7 +61,7 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Sankey,
 
 /// One CSV row: commas split fields outside `"…"`, and `""` inside quotes is a quote.
 fn fields(l: &str) -> Vec<String> {
-    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+    let (mut out, mut cur, mut quoted) = (Vec::with_capacity(3), String::new(), false);
     let mut chars = l.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -117,7 +119,10 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
         ins[b] += v;
     }
     let value: Vec<f32> = (0..n).map(|i| ins[i].max(outs[i])).collect();
-    let members: Vec<Vec<usize>> = (0..cols).map(|c| (0..n).filter(|&i| col[i] == c).collect()).collect();
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); cols];
+    for (i, &c) in col.iter().enumerate() {
+        members[c].push(i);
+    }
     let ky = members
         .iter()
         .map(|m| (HEIGHT - PAD * (m.len() as f32 - 1.0)) / m.iter().map(|&i| value[i]).sum::<f32>().max(1e-6))
@@ -135,10 +140,11 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
             at += h[i] + PAD;
         }
     };
-    let mut order = members.clone();
+    let mut order = members;
     for m in &order {
         stack(&mut y, m);
     }
+    let mut keyed: Vec<(f32, usize)> = Vec::new();
     for pass in 0..4 {
         let forward = pass % 2 == 0;
         for c in 0..cols {
@@ -152,9 +158,11 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
                 }
                 if w > 0.0 { sum / w } else { y[i] + h[i] / 2.0 }
             };
-            let mut keyed: Vec<(f32, usize)> = order[c].iter().map(|&i| (mid(i), i)).collect();
+            keyed.clear();
+            keyed.extend(order[c].iter().map(|&i| (mid(i), i)));
             keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
-            order[c] = keyed.into_iter().map(|k| k.1).collect();
+            order[c].clear();
+            order[c].extend(keyed.iter().map(|k| k.1));
             stack(&mut y, &order[c]);
         }
     }

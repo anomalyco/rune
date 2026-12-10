@@ -490,7 +490,8 @@ impl<'a> Ctx<'a> {
         pts[n - 1] = end;
 
         // Greedy: from each kept point, jump to the farthest point the curve reaches cleanly.
-        let mut kept = vec![0];
+        let mut kept = Vec::with_capacity(n);
+        kept.push(0);
         let mut k = 0;
         while k < n - 1 {
             let stop = (k + 1..n).find(|&j| j == n - 1 || keep(j)).unwrap_or(n - 1);
@@ -503,7 +504,11 @@ impl<'a> Ctx<'a> {
         let near = |v: usize, toward: [f32; 2], s: f32, slotted: Option<f32>| {
             let (c, r) = (self.centers[v][0], self.port_reach(v));
             let (span, aim) = if r > 0.0 { (r, toward[0]) } else { (self.shape_reach(v), c) };
-            let mut xs: Vec<f32> = (0..=8).map(|k| c - span + 2.0 * span * k as f32 / 8.0).chain([aim.clamp(c - span, c + span)]).collect();
+            let mut xs = [0.0f32; 10];
+            for (k, slot) in xs[..9].iter_mut().enumerate() {
+                *slot = c - span + 2.0 * span * k as f32 / 8.0;
+            }
+            xs[9] = aim.clamp(c - span, c + span);
             xs.sort_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()));
             slotted.into_iter().chain(xs).map(|x| self.port_within(v, x, s)).find(|&p| self.clear(i, p, toward, ends))
         };
@@ -593,7 +598,8 @@ impl<'a> Ctx<'a> {
         let (from, to) = self.ends[i];
         let (c0, c1) = (self.centers[from][0], self.centers[to][0]);
         let (r0, r1) = (self.port_reach(from), self.port_reach(to));
-        let mut xs: Vec<f32> = path[1..path.len() - 1].iter().map(|p| p[0]).collect();
+        let mut xs: Vec<f32> = Vec::with_capacity(path.len().saturating_sub(2) + 6);
+        xs.extend(path[1..path.len() - 1].iter().map(|p| p[0]));
         xs.extend([c0, c1, c0 - r0, c0 + r0, c1 - r1, c1 + r1]);
         let mut xa: Vec<f32> = Vec::with_capacity(xs.len().min(16));
         let mut xb: Vec<f32> = Vec::with_capacity(xs.len().min(16));
@@ -607,7 +613,12 @@ impl<'a> Ctx<'a> {
                 xb.push(b);
             }
         }
-        let pairs: Vec<(f32, f32)> = xa.iter().flat_map(|&a| xb.iter().map(move |&b| (a, b))).collect();
+        let mut pairs: Vec<(f32, f32)> = Vec::with_capacity(xa.len() * xb.len());
+        for &a in &xa {
+            for &b in &xb {
+                pairs.push((a, b));
+            }
+        }
         let cost = |&(a, b): &(f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
         let best = |mut pairs: Vec<(f32, f32)>| {
             pairs.sort_by(|p, q| cost(p).total_cmp(&cost(q)));
@@ -621,7 +632,10 @@ impl<'a> Ctx<'a> {
         // `None` so `anchors` falls through to lane/bend routing instead of snapping onto center.
         let slot = self.slot(i);
         if slot != [None, None] {
-            return best(pairs.into_iter().map(|(a, b)| (slot[0].unwrap_or(a), slot[1].unwrap_or(b))).collect());
+            for pair in &mut pairs {
+                *pair = (slot[0].unwrap_or(pair.0), slot[1].unwrap_or(pair.1));
+            }
+            return best(pairs);
         }
         best(pairs)
     }

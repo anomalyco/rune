@@ -272,7 +272,16 @@ fn worded(s: &str) -> Option<(&str, Head, Line, Head, &str)> {
 }
 
 fn card(s: &str) -> Option<Head> {
-    Some(match s.to_ascii_lowercase().as_str() {
+    let bytes = s.as_bytes();
+    if !s.is_ascii() || bytes.len() > 16 {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    Some(match lower {
         "only one" | "1" | "one" | "exactly one" => Head::OnlyOne,
         "zero or one" | "one or zero" => Head::ZeroOrOne,
         "one or more" | "one or many" | "many(1)" | "1+" => Head::OneOrMore,

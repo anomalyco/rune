@@ -196,7 +196,7 @@ impl WindowOpacity {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline] pub(crate) fn mark_native_dirty(&mut self) { if self.touched { self.dirty_native = true; } }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[inline] pub(crate) fn take_native_dirty(&mut self) -> bool { std::mem::replace(&mut self.dirty_native, false) }
+    #[inline] pub(crate) fn take_native_dirty(&mut self) -> bool { std::mem::take(&mut self.dirty_native) }
     pub(crate) fn set(&mut self, request: OpacityRequest, now: f64, reduced_motion: bool, painting: bool) {
         self.binding = None;
         self.live_dirty = false;
