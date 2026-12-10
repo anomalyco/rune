@@ -7,8 +7,8 @@
 //! atomic load and perform zero per-glyph work or heap allocations.
 
 use std::fmt::{self, Write as _};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use super::classify::{GlyphInstanceClass, GlyphStyleKey, classify_glyph_instance};
 use super::{RunKind, RunPipeline};
@@ -615,9 +615,8 @@ impl GlyphPackRecorder {
     }
 
     pub fn merge(&self, local: &GlyphPackStats) {
-        if let Ok(mut guard) = self.stats.lock() {
-            guard.merge(local);
-        }
+        let mut guard = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.merge(local);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -651,19 +650,16 @@ impl GlyphPackRecorder {
     }
 
     pub fn snapshot(&self) -> GlyphPackStats {
-        self.stats.lock().map(|g| *g).unwrap_or_default()
+        *self.stats.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn take(&self) -> GlyphPackStats {
-        self.stats
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default()
+        let mut guard = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
     }
 
     pub fn reset(&self) {
-        if let Ok(mut guard) = self.stats.lock() {
-            *guard = GlyphPackStats::new();
-        }
+        let mut guard = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = GlyphPackStats::new();
     }
 }

@@ -247,7 +247,8 @@ fn rest() -> impl std::future::Future<Output = ()> {
         }
         parked = true;
         QUEUE.with(|q| {
-            if let Some(idle) = &mut q.borrow_mut().fibers {
+            let mut q = q.borrow_mut();
+            if let Some(idle) = &mut q.fibers {
                 idle.push(cx.waker().clone());
             }
         });
@@ -294,16 +295,20 @@ fn run() {
 fn drain_all() {
     let count = QUEUE.with(|q| q.borrow().drains.len());
     for i in 0..count {
-        let Some(mut drain) = QUEUE.with(|q| match q.borrow_mut().drains.get_mut(i) {
-            Some(slot @ Slot::Ready(_)) => match std::mem::replace(slot, Slot::Out) {
-                Slot::Ready(drain) => Some(drain),
+        let Some(mut drain) = QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            match q.drains.get_mut(i) {
+                Some(slot @ Slot::Ready(_)) => match std::mem::replace(slot, Slot::Out) {
+                    Slot::Ready(drain) => Some(drain),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
+            }
         }) else { continue };
         let served = drain();
         QUEUE.with(|q| {
-            if let Some(slot) = q.borrow_mut().drains.get_mut(i) {
+            let mut q = q.borrow_mut();
+            if let Some(slot) = q.drains.get_mut(i) {
                 *slot = match served {
                     Served::Idle => Slot::Ready(drain),
                     Served::Done => Slot::Gone,

@@ -95,7 +95,13 @@ impl SystemDllCache {
         } else {
             Cow::Borrowed(name)
         };
-        if let Some(&handle) = self.modules.lock().unwrap_or_else(|e| e.into_inner()).get(key.as_ref()) {
+        let cached = self
+            .modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key.as_ref())
+            .copied();
+        if let Some(handle) = cached {
             return Some(handle);
         }
         let loaded = load(name).filter(|&h| h != 0)?;

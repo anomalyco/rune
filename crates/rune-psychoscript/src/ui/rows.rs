@@ -285,8 +285,9 @@ fn cached_row_key(
     i: usize,
     compute_batch: impl FnOnce(usize, usize) -> Option<Vec<String>>,
 ) -> Rc<str> {
-    if let Some(cached) = cache.borrow().get(&i) {
-        return Rc::clone(cached);
+    let cached = cache.borrow().get(&i).cloned();
+    if let Some(cached) = cached {
+        return cached;
     }
     if i >= count {
         return Rc::from(i.to_string());
