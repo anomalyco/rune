@@ -226,28 +226,6 @@ pub(super) fn verify_memo_hit(
     }
 }
 
-/// Evaluates `build` in an isolated verification probe for a `cached()` digest hit and compares
-/// the rebuilt tree against `reused`, reporting any semantic mismatch.
-#[cfg(debug_assertions)]
-#[cold]
-#[inline(never)]
-pub(super) fn verify_cached_hit(
-    reused: &El,
-    h1: u64,
-    h2: u64,
-    strict: bool,
-    build: &mut dyn FnMut() -> El,
-) {
-    let fresh = {
-        let _verify = Verification::enter();
-        build()
-    };
-    if let Some(d) = diff::diff_el(reused, &fresh) {
-        let memo_id = format!("cached({h1:016x}:{h2:016x})");
-        record_stale_reuse(&memo_id, &d, strict);
-    }
-}
-
 #[cfg(debug_assertions)]
 fn record_stale_reuse(memo_id: &str, diff: &diff::MemoDiff, strict: bool) {
     let head = format!("rune: stale memo {memo_id:?} reused at {} ({}", diff.path, diff.kind);

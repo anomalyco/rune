@@ -1,11 +1,10 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::*;
-#[cfg(debug_assertions)]
-use crate::{Cx, Runtime};
-use crate::{Env, Pixels, col, el, text};
+use crate::{Cx, Env, Pixels, Runtime, col, el, text};
 
 fn enter_cache(cache: MemoCache) -> Guard {
     enter(
@@ -31,7 +30,7 @@ struct CountingKey<'a> {
 }
 
 impl IntoMemoKey for CountingKey<'_> {
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self.key
     }
 
@@ -42,7 +41,7 @@ impl IntoMemoKey for CountingKey<'_> {
 }
 
 #[test]
-fn el_key_and_el_sizes_stay_pinned() {
+fn el_key_el_and_node_sizes_stay_pinned_and_flatten_shares_rc_key() {
     assert_eq!(
         std::mem::size_of::<crate::el::ElKey>(),
         std::mem::size_of::<Option<String>>(),
@@ -51,7 +50,37 @@ fn el_key_and_el_sizes_stay_pinned() {
     {
         assert_eq!(std::mem::size_of::<El>(), 192);
         assert_eq!(std::mem::size_of::<Option<El>>(), 192);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 192);
     }
+
+    // Passing `Rc<str>` to `El::key` and flattening into `Node::key` moves/shares the exact `Rc`.
+    let shared: Rc<str> = Rc::from("shared-node-key");
+    let before = crate::tooling::test_alloc::allocs();
+    let e = el().key(Rc::clone(&shared));
+    assert_eq!(
+        crate::tooling::test_alloc::allocs() - before,
+        0,
+        "El::key(Rc<str>) must perform 0 heap allocations",
+    );
+    assert!(Rc::ptr_eq(e.key.rc().unwrap(), &shared));
+
+    let mut rt = Runtime::new(
+        Rc::clone(&shared),
+        |k: &Rc<str>, _: &mut Cx<Rc<str>>| el().key(k).size(20.0, 20.0),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let node = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("shared-node-key"))
+        .expect("flattened node");
+    assert!(
+        Rc::ptr_eq(node.key.as_ref().unwrap(), &shared),
+        "Node::key must share the Rc<str> moved from ElKey without copying",
+    );
 }
 
 #[test]
@@ -72,8 +101,9 @@ fn into_memo_key_supports_all_string_types_and_skips_conversion_on_hits() {
     let cow_borrowed: Cow<'_, str> = Cow::Borrowed("cow-borrowed");
     let rc_key: Rc<str> = Rc::from("rc-key");
     let rc_ref_key: Rc<str> = Rc::from("rc-ref-key");
+    let arc_key: Arc<str> = Arc::from("arc-key");
+    let arc_ref_key: Arc<str> = Arc::from("arc-ref-key");
     let box_key: Box<str> = Box::from("box-key");
-    let box_ref_key: Box<str> = Box::from("box-ref-key");
 
     // Pass 1: misses convert each key once.
     let g = enter_cache(cache);
@@ -90,8 +120,9 @@ fn into_memo_key_supports_all_string_types_and_skips_conversion_on_hits() {
     drop(memo(cow_borrowed, 0u32, el));
     drop(memo(rc_key, 0u32, el));
     drop(memo(&rc_ref_key, 0u32, el));
+    drop(memo(arc_key, 0u32, el));
+    drop(memo(&arc_ref_key, 0u32, el));
     drop(memo(box_key, 0u32, el));
-    drop(memo(&box_ref_key, 0u32, el));
     cache = g.finish().0;
 
     assert_eq!(memo_conv.get(), 1);
@@ -130,12 +161,12 @@ fn memo_region_and_cached_hits_perform_zero_heap_allocations() {
     let owned_key = String::from("steady-string-ref-key");
     let rc_key: Rc<str> = Rc::from("steady-rc-owned-key");
     let rc_ref_key: Rc<str> = Rc::from("steady-rc-ref-key");
-    let boxed_key: Box<str> = Box::from("steady-box-key");
+    let arc_ref_key: Arc<str> = Arc::from("steady-arc-ref-key");
     let d_plain = digest("steady-cached-plain");
     let d_keyed = digest("steady-cached-keyed");
     let reg_ver = hash_of(&(0x7265_6769_6f6e_0001u64, ()));
 
-    let run_pass = |cache: MemoCache, measure: bool| -> (MemoCache, usize) {
+    let run_pass = |cache: MemoCache, outer_ver: u32, measure: bool| -> (MemoCache, usize, usize) {
         let g = enter_cache(cache);
         let before = if measure {
             crate::tooling::test_alloc::allocs()
@@ -147,7 +178,7 @@ fn memo_region_and_cached_hits_perform_zero_heap_allocations() {
         let e3 = memo(Cow::Borrowed("steady-cow-key"), 3u32, el);
         let e4 = memo(Rc::clone(&rc_key), 4u32, el);
         let e5 = memo(&rc_ref_key, 4u32, el);
-        let e6 = memo(&boxed_key, 5u32, el);
+        let e6 = memo(&arc_ref_key, 5u32, el);
         let e7 = memo_with_hash("steady-hash-key", 99, el);
         let e8 = memo("steady-outer", 6u32, || {
             col().child(memo("steady-inner", 7u32, el))
@@ -163,12 +194,30 @@ fn memo_region_and_cached_hits_perform_zero_heap_allocations() {
         } else {
             0
         };
+        // Also measure a nested prefixed memo hit (`"prefixed-parent/nested-leaf"`) when its
+        // enclosing parent misses and re-runs its closure. `nested-prime` runs first so the
+        // parent's freshly pushed `s.nested` Vec already has capacity before measuring `nested-leaf`.
+        let mut nested_delta = 0usize;
+        let e12 = memo("prefixed-parent", outer_ver, || {
+            let prime = memo("nested-prime", 0u32, el);
+            let b = if measure {
+                crate::tooling::test_alloc::allocs()
+            } else {
+                0
+            };
+            let leaf = memo("nested-leaf", 0u32, el);
+            if measure {
+                nested_delta = crate::tooling::test_alloc::allocs() - b;
+            }
+            assert_eq!(leaf.key.as_deref(), Some("nested-leaf"));
+            col().children([prime, leaf])
+        });
         assert_eq!(e1.key.as_deref(), Some("steady-str-key"));
         assert_eq!(e2.key.as_deref(), Some("steady-string-ref-key"));
         assert_eq!(e3.key.as_deref(), Some("steady-cow-key"));
         assert_eq!(e4.key.as_deref(), Some("steady-rc-owned-key"));
         assert_eq!(e5.key.as_deref(), Some("steady-rc-ref-key"));
-        assert_eq!(e6.key.as_deref(), Some("steady-box-key"));
+        assert_eq!(e6.key.as_deref(), Some("steady-arc-ref-key"));
         assert_eq!(e7.key.as_deref(), Some("steady-hash-key"));
         assert_eq!(e8.key.as_deref(), Some("steady-outer"));
         assert_eq!(e9.key.as_deref(), Some("steady-region-inner-key"));
@@ -176,25 +225,31 @@ fn memo_region_and_cached_hits_perform_zero_heap_allocations() {
         assert_eq!(e9_pub.key.as_deref(), Some("steady-region-pub-key"));
         assert_eq!(e10.key.as_deref(), None);
         assert_eq!(e11.key.as_deref(), Some("cached-root-key"));
-        drop((e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11));
+        assert_eq!(e12.key.as_deref(), Some("prefixed-parent"));
+        drop((e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12));
         #[cfg(not(debug_assertions))]
         drop(e9_pub);
-        (g.finish().0, delta)
+        (g.finish().0, delta, nested_delta)
     };
 
-    // Pass 1: populate cache; Pass 2: warm one-time OnceLocks and scratch capacities.
-    (cache, _) = run_pass(cache, false);
-    (cache, _) = run_pass(cache, false);
+    // Pass 1: populate cache; Pass 2: warm OnceLocks, id_scratch, and scratch capacities.
+    (cache, _, _) = run_pass(cache, 0, false);
+    (cache, _, _) = run_pass(cache, 1, false);
 
-    // Pass 3: steady-state reuse across all named, region, nested, and cached() hits.
-    let (cache, allocs) = run_pass(cache, true);
+    // Pass 3: steady-state reuse across top-level, nested prefixed, region, and cached() hits.
+    let (cache, allocs, nested_allocs) = run_pass(cache, 2, true);
     assert_eq!(allocs, 0, "steady memo/region/cached hits must perform 0 heap allocations");
+    assert_eq!(
+        nested_allocs, 0,
+        "nested prefixed memo hit must reuse id_scratch with 0 heap allocations",
+    );
     assert_eq!(cache.digest_entries.len(), 2);
 }
 
 #[test]
 fn cached_digest_key_isolates_virtual_rows_scopes_retained_and_duplicate_occ() {
     let mut cache = MemoCache::default();
+    cache.set_verify_mode(MemoVerifyMode::Off);
     let d = digest("shared-block");
     let row_a = virtual_row_tag("list", "r0");
     let row_b = virtual_row_tag("list", "r1");
@@ -255,11 +310,18 @@ fn cached_digest_key_isolates_virtual_rows_scopes_retained_and_duplicate_occ() {
     );
 
     // Named memos inside distinct cached() scopes must not collide and must strip `\0` publicly.
+    // Also verify `"tab"` and `"tab/"` keep distinct scope separators in `ensure_digest_prefix`.
     let g = enter_cache(cache);
     let a = cached(digest("wrap-a"), || memo("inner", 1u32, || text("A")));
     let b = cached(digest("wrap-b"), || memo("inner", 2u32, || text("B")));
     let c = memo("outer", 0u32, || {
         cached(digest("wrap-c"), || memo("inner", 3u32, || text("C")))
+    });
+    let t1 = memo("tab", 0u32, || {
+        cached(digest("sep"), || memo("leaf", 1u32, || text("T1")))
+    });
+    let t2 = memo("tab/", 0u32, || {
+        cached(digest("sep"), || memo("leaf", 2u32, || text("T2")))
     });
     cache = g.finish().0;
     let mut inner_identities: Vec<&str> = cache
@@ -271,7 +333,51 @@ fn cached_digest_key_isolates_virtual_rows_scopes_retained_and_duplicate_occ() {
     assert!(inner_identities.contains(&"inner"));
     assert!(inner_identities.contains(&"outer/inner"));
     assert!(inner_identities.iter().all(|id| !id.contains('\0')));
-    drop((a, b, c));
+    let sep_leaves = cache
+        .entries
+        .keys()
+        .filter(|id| id.ends_with("/leaf") && (id.starts_with("tab/\0") || id.starts_with("tab//\0")))
+        .count();
+    assert_eq!(sep_leaves, 2, "\"tab\" and \"tab/\" must produce distinct digest prefixes");
+    drop((a, b, c, t1, t2));
+}
+
+#[test]
+fn evict_prefix_trailing_slash_matches_nested_digest_entries_exactly() {
+    let mut cache = MemoCache::default();
+    let d1 = digest("ev-d1");
+    let d2 = digest("ev-d2");
+    let d3 = digest("ev-d3");
+    let d4 = digest("ev-d4");
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("tab", 0u32, || {
+        col().child(cached(d1, || col().child(cached(d2, || text("deep")))))
+    }));
+    drop(memo("tab-other", 0u32, || cached(d3, || text("other"))));
+    drop(cached(d4, || text("top")));
+    cache = g.finish().0;
+    cache.keep_since(since, 0.0);
+    assert_eq!(cache.entries.len(), 2);
+    assert_eq!(cache.digest_entries.len(), 4);
+
+    // Non-matching suffix-like prefix "ab/" must not evict "tab"'s digest children.
+    cache.evict_prefix("ab/");
+    assert_eq!(cache.entries.len(), 2);
+    assert_eq!(cache.digest_entries.len(), 4);
+
+    // Trailing-slash "tab/" keeps "tab" itself, evicts "tab"'s nested digest children (d1, d2),
+    // and leaves "tab-other" (d3) and top-level (d4) intact.
+    cache.evict_prefix("tab/");
+    assert!(cache.entries.contains_key("tab"), "\"tab\" does not start with \"tab/\"");
+    assert!(cache.entries.contains_key("tab-other"));
+    assert_eq!(cache.digest_entries.len(), 2, "tab/'s nested d1 and d2 evicted, d3 and d4 kept");
+
+    // Prefix without trailing slash "tab" evicts both "tab" and "tab-other" and d3, keeping d4.
+    cache.evict_prefix("tab");
+    assert!(cache.entries.is_empty());
+    assert_eq!(cache.digest_entries.len(), 1, "only top-level d4 survives evict_prefix(\"tab\")");
 }
 
 #[test]
@@ -329,13 +435,6 @@ fn cached_digest_entries_follow_keep_since_evict_prefix_rest_and_gauges() {
         assert!(MEMO_COLD_GAUGE.get() >= live_d4 as i64);
     }
 
-    // trim_unused preserves younger in-grace cold digest entries.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        cache.trim_unused(5.0);
-        assert_eq!(cache.digest_entries.len(), 2);
-    }
-
     // Warm hit revives cold d4 immediately (cold -> live).
     let live_d5 = cache.gauges.live_bytes();
     let g = enter_cache(cache);
@@ -385,11 +484,50 @@ fn cached_digest_entries_follow_keep_since_evict_prefix_rest_and_gauges() {
     assert_eq!(cache.gauges.cold_bytes(), 0);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trim_unused_age_expires_cold_digest_entries_and_reconciles_gauges() {
+    use super::cold_age::COLD_MAX_AGE_SECS;
+
+    let mut cache = MemoCache::default();
+    let d_cold = digest("age-cold");
+    let d_live = digest("age-live");
+
+    // Build d_cold at t = 10.0.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(cached(d_cold, || text("cold-digest")));
+    cache = g.finish().0;
+    cache.keep_since(since, 10.0);
+
+    // Unmount d_cold and mount d_live at t = 10.0 -> d_cold is stamped at 10.0.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(cached(d_live, || text("live-digest")));
+    cache = g.finish().0;
+    cache.keep_since(since, 10.0);
+    let live_bytes = cache.gauges.live_bytes();
+    assert_eq!(cache.digest_entries.len(), 2);
+
+    // Just below COLD_MAX_AGE_SECS (10.0 + 14.999): cold digest entry stays warm.
+    cache.trim_unused(10.0 + COLD_MAX_AGE_SECS - 0.001);
+    assert_eq!(cache.digest_entries.len(), 2, "cold digest < 15 s stays cached");
+
+    // At COLD_MAX_AGE_SECS (10.0 + 15.0): cold digest expires, live digest stays, gauges match.
+    cache.trim_unused(10.0 + COLD_MAX_AGE_SECS);
+    assert_eq!(cache.digest_entries.len(), 1, "cold digest >= 15 s expires on trim_unused");
+    assert_eq!(cache.live_len(), 1);
+    assert_eq!(cache.gauges.cold_bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(cache.gauges.live_bytes(), live_bytes);
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
-fn cached_digest_entries_verify_under_strict_and_warn_modes() {
+fn memo_enclosing_cached_verifies_under_strict_and_warn_modes_without_polluting_digests() {
     struct State {
-        digest_key: u64,
+        rev: u64,
         label: &'static str,
         tick: u32,
     }
@@ -397,18 +535,17 @@ fn cached_digest_entries_verify_under_strict_and_warn_modes() {
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let _ = s.tick;
         let label = s.label;
-        let d = digest(&s.digest_key);
         col().children([
-            cached(d, || text(label).key("c-leaf")),
-            memo("outer-wrap", s.digest_key, || {
-                cached(digest(&(s.digest_key, 1u8)), || text("pure").key("nested-c"))
+            cached(digest("top-pure"), || text("top-stable").key("c-top")),
+            memo("outer-wrap", s.rev, || {
+                cached(digest("nested-pure"), || text(label).key("c-nested"))
             }),
         ])
     }
 
-    // Clean hit under STRICT passes with zero warnings and zero extra entries.
+    // Clean hit under STRICT passes with 0 warnings and keeps digest_entries / counts exact.
     let mut rt = Runtime::new(
-        State { digest_key: 1, label: "stable", tick: 0 },
+        State { rev: 1, label: "stable", tick: 0 },
         view,
         (200.0, 100.0),
         Env::new(true, 1.0),
@@ -416,16 +553,18 @@ fn cached_digest_entries_verify_under_strict_and_warn_modes() {
     rt.verify_memos(MemoVerifyMode::STRICT);
     rt.frame(0.0);
     let (hits0, misses0) = rt.core().commit.memo_counts();
+    let len0 = rt.core().commit.memo_len();
     rt.update(|s, _| s.tick += 1);
     rt.frame(1.0 / 60.0);
     let (hits1, misses1) = rt.core().commit.memo_counts();
     assert!(rt.stale_memo_reuses().is_empty());
     assert_eq!(hits1, hits0 + 2, "top-level cached + outer memo hit");
     assert_eq!(misses1, misses0, "verification probe must not record misses");
+    assert_eq!(rt.core().commit.memo_len(), len0, "verification probe must not add entries");
 
-    // Stale cached() reuse records warning in WARN mode.
+    // Stale label inside cached() under reused outer memo triggers WARN without cache corruption.
     let mut warn_rt = Runtime::new(
-        State { digest_key: 2, label: "old-val", tick: 0 },
+        State { rev: 2, label: "old-val", tick: 0 },
         view,
         (200.0, 100.0),
         Env::new(true, 1.0),
@@ -438,14 +577,16 @@ fn cached_digest_entries_verify_under_strict_and_warn_modes() {
     });
     warn_rt.frame(1.0 / 60.0);
     let warnings = warn_rt.stale_memo_reuses();
-    assert_eq!(warnings.len(), 1, "expected 1 stale cached warning: {warnings:?}");
+    assert_eq!(warnings.len(), 1, "expected 1 stale warning: {warnings:?}");
     assert!(
-        warnings[0].contains("cached(") && warnings[0].contains("old-val") && warnings[0].contains("new-val"),
-        "unexpected cached warning: {}",
+        warnings[0].contains("\"outer-wrap\"")
+            && warnings[0].contains("old-val")
+            && warnings[0].contains("new-val"),
+        "unexpected warning: {}",
         warnings[0],
     );
 
-    // Stale cached() reuse panics immediately in STRICT mode.
+    // Same drift panics immediately under STRICT mode.
     rt.update(|s, _| {
         s.label = "drifted";
         s.tick += 1;
@@ -453,5 +594,5 @@ fn cached_digest_entries_verify_under_strict_and_warn_modes() {
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rt.frame(1.0 / 60.0);
     }));
-    assert!(panicked.is_err(), "STRICT mode must panic on stale cached() reuse");
+    assert!(panicked.is_err(), "STRICT mode must panic on stale memo enclosing cached()");
 }

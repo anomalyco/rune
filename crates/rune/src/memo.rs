@@ -299,6 +299,15 @@ impl MemoCache {
             id.starts_with(prefix)
                 || id.match_indices('/').any(|(i, _)| id[i + 1..].starts_with(prefix))
         }
+        #[inline]
+        fn owner_matches_prefix(owner: &str, prefix: &str) -> bool {
+            let prefix_dir = prefix.strip_suffix('/');
+            let matches_tail = |tail: &str| {
+                tail.starts_with(prefix) || prefix_dir.is_some_and(|dir| tail == dir)
+            };
+            matches_tail(owner)
+                || owner.match_indices('/').any(|(i, _)| matches_tail(&owner[i + 1..]))
+        }
         let before = self.entries.len() + self.digest_entries.len();
         self.entries.retain(|id, _| !id_matches_prefix(id, prefix));
         if !self.digest_entries.is_empty() {
@@ -306,7 +315,7 @@ impl MemoCache {
                 self.digest_entries.clear();
             } else {
                 self.digest_entries.retain(|_, e| {
-                    !e.owner_path.as_deref().is_some_and(|id| id_matches_prefix(id, prefix))
+                    !e.owner_path.as_deref().is_some_and(|id| owner_matches_prefix(id, prefix))
                 });
             }
         }

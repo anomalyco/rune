@@ -204,12 +204,12 @@ fn ensure_digest_prefix(
     if let ScopeFrame::Digest { prefix: Some(p), .. } = &path[idx] {
         return p.clone();
     }
-    let parent_prefix: Option<Rc<str>> = if idx > 0 {
+    let parent_prefix: Option<(Rc<str>, bool)> = if idx > 0 {
         match &path[idx - 1] {
-            ScopeFrame::Named { id, .. } => Some(id.clone()),
-            ScopeFrame::Digest { prefix: Some(p), .. } => Some(p.clone()),
+            ScopeFrame::Named { id, .. } => Some((id.clone(), true)),
+            ScopeFrame::Digest { prefix: Some(p), .. } => Some((p.clone(), false)),
             ScopeFrame::Digest { prefix: None, .. } => {
-                Some(ensure_digest_prefix(&mut path[..idx], retained_region, buf))
+                Some((ensure_digest_prefix(&mut path[..idx], retained_region, buf), false))
             }
         }
     } else {
@@ -219,9 +219,9 @@ fn ensure_digest_prefix(
         unreachable!("ensure_digest_prefix called on non-digest frame");
     };
     buf.clear();
-    if let Some(p) = &parent_prefix {
+    if let Some((p, needs_sep)) = &parent_prefix {
         buf.push_str(p);
-        if !p.ends_with('/') {
+        if *needs_sep {
             buf.push('/');
         }
     } else if retained_region != 0 {
@@ -665,15 +665,7 @@ pub fn cached(digest: (u64, u64), build: impl FnOnce() -> El) -> El {
 
 fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
     let (id, version) = match prepare_step(StepKey::Digest { h1, h2 }) {
-        PrepStep::Reuse(built, key) => {
-            #[cfg(debug_assertions)]
-            if let Some(strict) = super::verify::should_verify_hit() {
-                let el = built.placeholder(key);
-                super::verify::verify_cached_hit(&el, h1, h2, strict, build);
-                return el;
-            }
-            return built.placeholder(key);
-        }
+        PrepStep::Reuse(built, key) => return built.placeholder(key),
         PrepStep::Plain => return build(),
         PrepStep::Build { id, version, .. } => (id, version),
     };

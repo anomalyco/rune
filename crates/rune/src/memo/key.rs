@@ -4,23 +4,24 @@
 
 use std::borrow::Cow;
 use std::rc::Rc;
+use std::sync::Arc;
 
-/// A key identifying a [`memo`](super::memo) or [`region`](super::region) subtree without
-/// allocating on cache hits.
+/// A key identifying an [`El::key`](crate::El::key), [`memo`](super::memo), or
+/// [`region`](super::region) subtree without allocating on cache hits.
 ///
-/// On a cache hit, Rune looks up the entry through [`as_str`](Self::as_str) and reuses the
-/// cached `Rc<str>` key in O(1) with zero heap allocations. [`into_rc_str`](Self::into_rc_str)
-/// is only called on a cache miss (or outside a view build).
+/// On a cache hit, Rune looks up the entry through [`memo_key_str`](Self::memo_key_str) and
+/// reuses the cached `Rc<str>` key in O(1) with zero heap allocations.
+/// [`into_rc_str`](Self::into_rc_str) is only called on a cache miss (or outside a view build).
 pub trait IntoMemoKey {
     /// Borrows the key for cache lookup without allocating.
-    fn as_str(&self) -> &str;
+    fn memo_key_str(&self) -> &str;
     /// Converts the key into a shared `Rc<str>` on a cache miss.
     fn into_rc_str(self) -> Rc<str>;
 }
 
 impl IntoMemoKey for &str {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
@@ -32,7 +33,7 @@ impl IntoMemoKey for &str {
 
 impl IntoMemoKey for &mut str {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
@@ -45,7 +46,7 @@ impl IntoMemoKey for &mut str {
 
 impl IntoMemoKey for String {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
@@ -57,7 +58,7 @@ impl IntoMemoKey for String {
 
 impl IntoMemoKey for &String {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
@@ -69,22 +70,19 @@ impl IntoMemoKey for &String {
 
 impl IntoMemoKey for Cow<'_, str> {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
     #[inline]
     fn into_rc_str(self) -> Rc<str> {
-        match self {
-            Cow::Borrowed(s) => Rc::from(s),
-            Cow::Owned(s) => Rc::from(s),
-        }
+        Rc::from(self)
     }
 }
 
 impl IntoMemoKey for &Cow<'_, str> {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
@@ -97,7 +95,7 @@ impl IntoMemoKey for &Cow<'_, str> {
 
 impl IntoMemoKey for Rc<str> {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
@@ -109,7 +107,7 @@ impl IntoMemoKey for Rc<str> {
 
 impl IntoMemoKey for &Rc<str> {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
@@ -119,21 +117,22 @@ impl IntoMemoKey for &Rc<str> {
     }
 }
 
-impl IntoMemoKey for Box<str> {
+impl IntoMemoKey for Arc<str> {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
     #[inline]
     fn into_rc_str(self) -> Rc<str> {
-        Rc::from(self)
+        let s: &str = &self;
+        Rc::from(s)
     }
 }
 
-impl IntoMemoKey for &Box<str> {
+impl IntoMemoKey for &Arc<str> {
     #[inline]
-    fn as_str(&self) -> &str {
+    fn memo_key_str(&self) -> &str {
         self
     }
 
@@ -141,6 +140,18 @@ impl IntoMemoKey for &Box<str> {
     fn into_rc_str(self) -> Rc<str> {
         let s: &str = self;
         Rc::from(s)
+    }
+}
+
+impl IntoMemoKey for Box<str> {
+    #[inline]
+    fn memo_key_str(&self) -> &str {
+        self
+    }
+
+    #[inline]
+    fn into_rc_str(self) -> Rc<str> {
+        Rc::from(self)
     }
 }
 
@@ -154,7 +165,7 @@ pub(super) trait MemoKeySlot {
 impl<K: IntoMemoKey> MemoKeySlot for Option<K> {
     #[inline]
     fn as_str(&self) -> &str {
-        self.as_ref().expect("memo key taken once").as_str()
+        self.as_ref().expect("memo key taken once").memo_key_str()
     }
 
     #[inline]
@@ -167,6 +178,10 @@ impl<K: IntoMemoKey> MemoKeySlot for Option<K> {
 /// eliminating `core::fmt` string formatting on cache lookups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DigestKey {
+    /// `0` at root, else a domain-tagged 64-bit `FxHash` of the enclosing named memo path,
+    /// parent `DigestKey`, or `RetainedRegion` id. Combined with the 128-bit `PairHasher`
+    /// `(h1, h2)` digest, `virtual_row`, and per-scope `occ`, cross-scope collisions are
+    /// negligible in practice while avoiding heap string keys.
     pub(super) scope: u64,
     pub(super) virtual_row: u64,
     pub(super) h1: u64,

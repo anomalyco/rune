@@ -308,9 +308,10 @@ impl Empty for ElCold {
 }
 
 /// An element's optional sibling key (`El::key`), stored as `Option<Rc<str>>` so memo/region
-/// reuse clones keys in O(1) with zero heap allocations, carrying its caller source location in
-/// debug builds within the same three-word inline footprint (`24` bytes on 64-bit, `12` bytes on
-/// 32-bit) so `size_of::<El>() == 192` in both debug and release without allocating `ElCold`.
+/// reuse and flatten move or clone keys in O(1) with zero heap allocations, carrying its caller
+/// source location in debug builds within the same three-word inline footprint (`24` bytes on
+/// 64-bit, `12` bytes on 32-bit) so `size_of::<El>() == 192` on 64-bit in both debug and release
+/// without allocating `ElCold`.
 #[derive(Clone)]
 pub(crate) struct ElKey {
     text: Option<Rc<str>>,
@@ -348,21 +349,19 @@ impl ElKey {
     }
 
     #[inline]
-    pub(crate) fn into_boxed_str(self) -> Option<Box<str>> {
-        self.text.as_deref().map(Box::<str>::from)
+    pub(crate) fn into_rc(self) -> Option<Rc<str>> {
+        self.text
+    }
+
+    #[inline]
+    pub(crate) fn clone_rc(&self) -> Option<Rc<str>> {
+        self.text.clone()
     }
 
     /// Takes the shared key text while preserving any debug caller location on `self` (for `Built::new`).
     #[inline]
     pub(crate) fn take_rc(&mut self) -> Option<Rc<str>> {
         self.text.take()
-    }
-
-    /// Sets the key text and, in debug builds, records the caller location.
-    #[cfg_attr(debug_assertions, track_caller)]
-    #[inline]
-    pub(crate) fn set(&mut self, key: String) {
-        self.set_rc(Rc::from(key));
     }
 
     /// Sets the shared key text and, in debug builds, records the caller location.

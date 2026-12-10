@@ -256,7 +256,7 @@ impl RuntimeCore {
             self.host.field_menu_fallback = Some(Box::new(PendingFieldMenu { token, menu: menu.clone(), field }));
             one.cold_mut().field_menu_opened = true;
             self.trace_event("field-menu:open");
-            let request = crate::FieldMenuRequest::new(field_key.map(|k| k.into_string()), path, crate::PointerPress { x: at.0, y: at.1 }, menu);
+            let request = crate::FieldMenuRequest::new(field_key.as_deref().map(str::to_owned), path, crate::PointerPress { x: at.0, y: at.1 }, menu);
             app.on_field_menu(request, one);
             return true;
         }
