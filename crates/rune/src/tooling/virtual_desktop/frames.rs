@@ -180,7 +180,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     }
 
     let wall = crate::time::now();
-    let mut cpu_ms = Vec::with_capacity(last_frame + 1);
+    let mut cpu_ms = Vec::new();
     let mut next_ev = 0;
     let mut last_down = (0.0f32, 0.0f32);
     let mut drag_target: Option<(f32, f32)> = None;
