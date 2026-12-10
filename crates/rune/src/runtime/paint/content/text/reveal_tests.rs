@@ -758,10 +758,9 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
     }
     fn field_view(s: &FieldDoc, _: &mut Cx<FieldDoc>) -> El {
         col().w(300.0).h(180.0).child(
-            text_input(&s.edit)
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
                 .key("inp")
                 .w_full()
-                .font(TextStyle::new(14.0, 400.0))
                 .reveal(0.20),
         )
     }
