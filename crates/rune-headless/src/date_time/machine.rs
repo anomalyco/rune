@@ -32,25 +32,23 @@ pub enum TimeSegment {
     Period,
 }
 
+/// `(key_suffix, label)` per [`TimeSegment`], indexed by declaration order.
+const TIME_NAMES: [(&str, &str); 4] = [
+    ("hour", "Hour"),
+    ("minute", "Minute"),
+    ("second", "Second"),
+    ("period", "AM/PM"),
+];
+
 impl TimeSegment {
     /// Key suffix appended after the field prefix (`"hour"`, `"minute"`, `"second"`, `"period"`).
     pub const fn key_suffix(self) -> &'static str {
-        match self {
-            TimeSegment::Hour => "hour",
-            TimeSegment::Minute => "minute",
-            TimeSegment::Second => "second",
-            TimeSegment::Period => "period",
-        }
+        TIME_NAMES[self as usize].0
     }
 
     /// Default accessible label for this segment (`"Hour"`, `"Minute"`, `"Second"`, `"AM/PM"`).
     pub const fn label(self) -> &'static str {
-        match self {
-            TimeSegment::Hour => "Hour",
-            TimeSegment::Minute => "Minute",
-            TimeSegment::Second => "Second",
-            TimeSegment::Period => "AM/PM",
-        }
+        TIME_NAMES[self as usize].1
     }
 }
 
@@ -72,23 +70,18 @@ pub enum DateSegment {
     Day,
 }
 
+/// `(key_suffix, label)` per [`DateSegment`], indexed by declaration order.
+const DATE_NAMES: [(&str, &str); 3] = [("year", "Year"), ("month", "Month"), ("day", "Day")];
+
 impl DateSegment {
     /// Key suffix appended after the field prefix (`"year"`, `"month"`, `"day"`).
     pub const fn key_suffix(self) -> &'static str {
-        match self {
-            DateSegment::Year => "year",
-            DateSegment::Month => "month",
-            DateSegment::Day => "day",
-        }
+        DATE_NAMES[self as usize].0
     }
 
     /// Default accessible label for this segment (`"Year"`, `"Month"`, `"Day"`).
     pub const fn label(self) -> &'static str {
-        match self {
-            DateSegment::Year => "Year",
-            DateSegment::Month => "Month",
-            DateSegment::Day => "Day",
-        }
+        DATE_NAMES[self as usize].1
     }
 }
 
@@ -197,10 +190,7 @@ impl<T: PartialEq> Change<T> {
         if previous == next {
             Change::Unchanged
         } else {
-            match next {
-                Some(value) => Change::Set(value),
-                None => Change::Cleared,
-            }
+            next.map_or(Change::Cleared, Change::Set)
         }
     }
 }
@@ -211,7 +201,7 @@ pub fn step_segment_phase<Seg: Copy + Eq>(
     event: SegmentEditEvent<Seg>,
 ) -> Effects<SegmentEditEffect<Seg>> {
     match event {
-        SegmentEditEvent::SegmentFocused(seg) => {
+        SegmentEditEvent::SegmentFocused(seg) | SegmentEditEvent::Settled(seg) => {
             *phase = SegmentEditPhase::Focused { segment: seg };
             Effects::none()
         }
@@ -225,47 +215,35 @@ pub fn step_segment_phase<Seg: Copy + Eq>(
             *phase = SegmentEditPhase::Idle;
             Effects::one(SegmentEditEffect::CommitField)
         }
-        SegmentEditEvent::Settled(seg) => {
-            *phase = SegmentEditPhase::Focused { segment: seg };
-            Effects::none()
-        }
         SegmentEditEvent::Digit { segment, digit, max_digits, min, max, zero_to_max } => {
-            let (prev_buf, prev_digits) = match *phase {
-                SegmentEditPhase::Typing { segment: s, buffer, digits } if s == segment => {
-                    (buffer, digits)
-                }
-                _ => (0, 0),
-            };
+            let (prev_buf, prev_digits) = phase.typing_for(segment).unwrap_or((0, 0));
             let next_buf = prev_buf.saturating_mul(10).saturating_add(digit);
             let next_digits = prev_digits.saturating_add(1);
             // Finish immediately once `max_digits` have been entered, or when no further digit
             // could keep `next_buf * 10` within `max` (e.g. typing `3` in a 0..=23 hour slot).
-            let can_continue = next_digits < max_digits && next_buf.saturating_mul(10) <= max;
-            if can_continue {
-                *phase =
-                    SegmentEditPhase::Typing { segment, buffer: next_buf, digits: next_digits };
-                if next_buf >= min {
-                    Effects::one(SegmentEditEffect::ApplyDigit {
-                        segment,
-                        value: next_buf.clamp(min, max),
-                        advance: false,
-                    })
-                } else {
-                    Effects::none()
-                }
+            let advance = next_digits >= max_digits || next_buf.saturating_mul(10) > max;
+            *phase = if advance {
+                SegmentEditPhase::Focused { segment }
             } else {
-                *phase = SegmentEditPhase::Focused { segment };
-                let resolved = if next_buf == 0 && zero_to_max && min > 0 {
-                    max
-                } else {
-                    next_buf.clamp(min, max)
-                };
-                Effects::one(SegmentEditEffect::ApplyDigit {
+                SegmentEditPhase::Typing {
                     segment,
-                    value: resolved,
-                    advance: true,
-                })
+                    buffer: next_buf,
+                    digits: next_digits,
+                }
+            };
+            if !advance && next_buf < min {
+                return Effects::none();
             }
+            let value = if advance && next_buf == 0 && zero_to_max && min > 0 {
+                max
+            } else {
+                next_buf.clamp(min, max)
+            };
+            Effects::one(SegmentEditEffect::ApplyDigit {
+                segment,
+                value,
+                advance,
+            })
         }
     }
 }
@@ -282,14 +260,9 @@ pub(crate) fn apply_no_effect<Seg: Copy + Eq>(
 /// Ordered visible segments for a [`TimeField`](super::TimeField).
 pub fn time_segments(cycle: HourCycle, show_seconds: bool) -> Vec<TimeSegment> {
     let mut out = Vec::with_capacity(4);
-    out.push(TimeSegment::Hour);
-    out.push(TimeSegment::Minute);
-    if show_seconds {
-        out.push(TimeSegment::Second);
-    }
-    if cycle == HourCycle::H12 {
-        out.push(TimeSegment::Period);
-    }
+    out.extend([TimeSegment::Hour, TimeSegment::Minute]);
+    out.extend(show_seconds.then_some(TimeSegment::Second));
+    out.extend((cycle == HourCycle::H12).then_some(TimeSegment::Period));
     out
 }
 
@@ -309,9 +282,7 @@ pub fn date_time_segments(
     show_seconds: bool,
 ) -> Vec<DateTimeSegment> {
     let mut out = Vec::with_capacity(7);
-    for d in date_segments(order) {
-        out.push(DateTimeSegment::Date(d));
-    }
+    out.extend(date_segments(order).map(DateTimeSegment::Date));
     for t in time_segments(cycle, show_seconds) {
         out.push(DateTimeSegment::Time(t));
     }
@@ -320,13 +291,8 @@ pub fn date_time_segments(
 
 /// Adjacent segment in `segments` when moving by `offset` (`-1` or `+1`), stopping at ends.
 pub(crate) fn neighbor<Seg: Copy + Eq>(segments: &[Seg], current: Seg, offset: isize) -> Option<Seg> {
-    let idx = segments.iter().position(|&s| s == current)? as isize;
-    let next = idx + offset;
-    if next < 0 || (next as usize) >= segments.len() {
-        None
-    } else {
-        Some(segments[next as usize])
-    }
+    let idx = segments.iter().position(|&s| s == current)?;
+    segments.get(idx.checked_add_signed(offset)?).copied()
 }
 
 /// Steps an integer segment `cur` within `min..=max` by `delta` multiples of `step`.
@@ -337,35 +303,27 @@ pub(crate) fn step_segment(cur: i32, delta: i32, min: i32, max: i32, step: i32, 
     if min >= max {
         return min;
     }
+    // Align stepping to multiples of `step` anchored at `min` (a `step` of 1 is `cur + delta`).
     let step = step.max(1);
-    let span = max - min + 1;
-    if step == 1 {
-        let raw = cur + delta;
-        if wrap {
-            min + (raw - min).rem_euclid(span)
+    let offset = cur - min;
+    let next = if delta > 0 {
+        ((offset / step) + 1) * step + (delta - 1) * step
+    } else if delta < 0 {
+        let snapped_down = if offset % step == 0 {
+            offset - step
         } else {
-            raw.clamp(min, max)
-        }
-    } else {
-        // Align stepping to multiples of `step` anchored at `min`.
-        let offset = cur - min;
-        let next = if delta > 0 {
-            let snapped_up = ((offset / step) + 1) * step;
-            snapped_up + (delta - 1) * step
-        } else if delta < 0 {
-            let snapped_down =
-                if offset % step == 0 { offset - step } else { (offset / step) * step };
-            snapped_down + (delta + 1) * step
-        } else {
-            offset
+            (offset / step) * step
         };
-        if wrap {
-            let max_aligned = ((span - 1) / step) * step;
-            let grid_span = max_aligned + step;
-            min + next.rem_euclid(grid_span).min(max - min)
-        } else {
-            (min + next).clamp(min, max)
-        }
+        snapped_down + (delta + 1) * step
+    } else {
+        offset
+    };
+    if wrap {
+        // Wrap within the `step`-aligned grid that covers `min..=max`.
+        let grid_span = ((max - min) / step) * step + step;
+        min + next.rem_euclid(grid_span).min(max - min)
+    } else {
+        (min + next).clamp(min, max)
     }
 }
 
@@ -519,14 +477,8 @@ impl TimeSpec {
     }
 
     pub(crate) fn clamp(&self, v: TimeValue) -> TimeValue {
-        let mut out = v;
-        if let Some(lo) = self.min && out < lo {
-            out = lo;
-        }
-        if let Some(hi) = self.max && out > hi {
-            out = hi;
-        }
-        out
+        let v = self.min.map_or(v, |lo| v.max(lo));
+        self.max.map_or(v, |hi| v.min(hi))
     }
 }
 
@@ -572,13 +524,7 @@ impl DateTimeSpec {
     }
 
     pub(crate) fn clamp(&self, v: DateTimeValue) -> DateTimeValue {
-        let mut out = v;
-        if let Some(lo) = self.min && out < lo {
-            out = lo;
-        }
-        if let Some(hi) = self.max && out > hi {
-            out = hi;
-        }
-        out
+        let v = self.min.map_or(v, |lo| v.max(lo));
+        self.max.map_or(v, |hi| v.min(hi))
     }
 }

@@ -83,6 +83,12 @@ pub enum RecognizerOutput {
     },
 }
 
+/// Whether `pos` strayed more than `slop` from `origin` (or the distance is not finite).
+fn out_of_slop(origin: (f32, f32), pos: (f32, f32), slop: f32) -> bool {
+    let d = dist(origin, pos);
+    !d.is_finite() || d > slop
+}
+
 // ---------------------------------------------------------------------------
 // TapRecognizer
 // ---------------------------------------------------------------------------
@@ -145,6 +151,12 @@ impl TapRecognizer {
         } else {
             self.flags &= !bit;
         }
+    }
+
+    /// Ends this recognizer's participation in the current gesture.
+    fn reject(&mut self) -> ArenaDecision {
+        self.phase = TapPhase::Done;
+        ArenaDecision::Reject
     }
 
     /// Creates an immediate single-tap recognizer (`exclusive_hold: false`, `slop: 8.0 pt`),
@@ -214,8 +226,7 @@ impl ArenaMember for TapRecognizer {
             TapPhase::Idle => {
                 if ev.kind == ArenaPointerKind::Down {
                     if contacts.len() > 1 {
-                        self.phase = TapPhase::Done;
-                        return ArenaDecision::Reject;
+                        return self.reject();
                     }
                     self.phase = TapPhase::Armed {
                         contact_id: ev.contact_id,
@@ -231,53 +242,36 @@ impl ArenaMember for TapRecognizer {
                 down_time,
             } => {
                 if contacts.len() > 1 {
-                    self.phase = TapPhase::Done;
-                    return ArenaDecision::Reject;
+                    return self.reject();
                 }
                 if ev.contact_id != contact_id {
                     return ArenaDecision::Pending;
                 }
+                let too_slow = self.max_duration > 0.0 && (ev.time - down_time) > self.max_duration;
                 match ev.kind {
-                    ArenaPointerKind::Move => {
-                        let d = dist(origin, ev.pos);
-                        if !d.is_finite() || d > self.slop {
-                            self.phase = TapPhase::Done;
-                            return ArenaDecision::Reject;
-                        }
-                        ArenaDecision::Pending
+                    ArenaPointerKind::Move | ArenaPointerKind::Up
+                        if out_of_slop(origin, ev.pos, self.slop) =>
+                    {
+                        self.reject()
                     }
+                    ArenaPointerKind::Move | ArenaPointerKind::Down => ArenaDecision::Pending,
+                    ArenaPointerKind::Up if too_slow => self.reject(),
                     ArenaPointerKind::Up => {
-                        let d = dist(origin, ev.pos);
-                        let too_far = !d.is_finite() || d > self.slop;
-                        let too_slow =
-                            self.max_duration > 0.0 && (ev.time - down_time) > self.max_duration;
-                        if too_far || too_slow {
-                            self.phase = TapPhase::Done;
-                            return ArenaDecision::Reject;
-                        }
-                        if self.arena_won() {
-                            self.phase = TapPhase::Done;
-                            out.push(RecognizerOutput::Tap {
-                                pos: ev.pos,
-                                time: ev.time,
-                            });
-                            return ArenaDecision::Pending;
-                        }
                         self.phase = TapPhase::WaitingForArena {
                             pos: ev.pos,
                             time: ev.time,
                         };
-                        if self.exclusive_hold() {
+                        if self.arena_won() {
+                            // Already accepted by the arena: emit the tap right away.
+                            self.on_resolve(ArenaResolution::Accepted, out);
+                            ArenaDecision::Pending
+                        } else if self.exclusive_hold() {
                             ArenaDecision::Pending
                         } else {
                             ArenaDecision::Accept
                         }
                     }
-                    ArenaPointerKind::Cancel => {
-                        self.phase = TapPhase::Done;
-                        ArenaDecision::Reject
-                    }
-                    ArenaPointerKind::Down => ArenaDecision::Pending,
+                    ArenaPointerKind::Cancel => self.reject(),
                 }
             }
             TapPhase::WaitingForArena { .. } | TapPhase::Done => ArenaDecision::Pending,
@@ -293,9 +287,7 @@ impl ArenaMember for TapRecognizer {
                     out.push(RecognizerOutput::Tap { pos, time });
                 }
             }
-            ArenaResolution::Rejected | ArenaResolution::Cancelled => {
-                self.phase = TapPhase::Done;
-            }
+            ArenaResolution::Rejected | ArenaResolution::Cancelled => self.phase = TapPhase::Done,
         }
     }
 
@@ -411,6 +403,12 @@ impl DoubleTapRecognizer {
             ArenaDecision::Accept
         }
     }
+
+    /// Ends this recognizer's participation in the current gesture.
+    fn reject(&mut self) -> ArenaDecision {
+        self.phase = DoubleTapPhase::Done;
+        ArenaDecision::Reject
+    }
 }
 
 impl ArenaMember for DoubleTapRecognizer {
@@ -440,25 +438,16 @@ impl ArenaMember for DoubleTapRecognizer {
         out: &mut Vec<RecognizerOutput>,
     ) -> ArenaDecision {
         match *event {
-            ArenaEvent::Tick { now } => {
-                if let DoubleTapPhase::AwaitingSecondTap { deadline, .. } = self.phase {
-                    if now >= deadline {
-                        self.phase = DoubleTapPhase::Done;
-                        return ArenaDecision::Reject;
-                    }
-                }
-                ArenaDecision::Pending
+            ArenaEvent::Tick { now } if self.next_deadline().is_some_and(|d| now >= d) => {
+                self.reject()
             }
-            ArenaEvent::Blur { .. } => {
-                self.phase = DoubleTapPhase::Done;
-                ArenaDecision::Reject
-            }
+            ArenaEvent::Tick { .. } => ArenaDecision::Pending,
+            ArenaEvent::Blur { .. } => self.reject(),
             ArenaEvent::Pointer(ev) => match self.phase {
                 DoubleTapPhase::Idle => {
                     if ev.kind == ArenaPointerKind::Down {
                         if contacts.len() > 1 {
-                            self.phase = DoubleTapPhase::Done;
-                            return ArenaDecision::Reject;
+                            return self.reject();
                         }
                         self.phase = DoubleTapPhase::FirstDown {
                             contact_id: ev.contact_id,
@@ -467,59 +456,45 @@ impl ArenaMember for DoubleTapRecognizer {
                     }
                     ArenaDecision::Pending
                 }
-                DoubleTapPhase::FirstDown { contact_id, origin } => {
+                DoubleTapPhase::FirstDown { contact_id, origin }
+                | DoubleTapPhase::SecondDown { contact_id, origin } => {
                     if contacts.len() > 1 {
-                        self.phase = DoubleTapPhase::Done;
-                        return ArenaDecision::Reject;
+                        return self.reject();
                     }
                     if ev.contact_id != contact_id {
                         return ArenaDecision::Pending;
                     }
+                    let second = matches!(self.phase, DoubleTapPhase::SecondDown { .. });
                     match ev.kind {
-                        ArenaPointerKind::Move => {
-                            let d = dist(origin, ev.pos);
-                            if !d.is_finite() || d > self.slop {
-                                self.phase = DoubleTapPhase::Done;
-                                return ArenaDecision::Reject;
-                            }
-                            ArenaDecision::Pending
+                        ArenaPointerKind::Move | ArenaPointerKind::Up
+                            if out_of_slop(origin, ev.pos, self.slop) =>
+                        {
+                            self.reject()
                         }
+                        ArenaPointerKind::Move | ArenaPointerKind::Down => ArenaDecision::Pending,
+                        ArenaPointerKind::Up if second => self.commit(ev.pos, ev.time, out),
                         ArenaPointerKind::Up => {
-                            let d = dist(origin, ev.pos);
-                            if !d.is_finite() || d > self.slop {
-                                self.phase = DoubleTapPhase::Done;
-                                return ArenaDecision::Reject;
-                            }
                             self.phase = DoubleTapPhase::AwaitingSecondTap {
                                 first_origin: origin,
                                 deadline: ev.time + self.interval,
                             };
                             ArenaDecision::Pending
                         }
-                        ArenaPointerKind::Cancel => {
-                            self.phase = DoubleTapPhase::Done;
-                            ArenaDecision::Reject
-                        }
-                        ArenaPointerKind::Down => ArenaDecision::Pending,
+                        ArenaPointerKind::Cancel => self.reject(),
                     }
                 }
                 DoubleTapPhase::AwaitingSecondTap {
                     first_origin,
                     deadline,
                 } => {
-                    if ev.kind == ArenaPointerKind::Cancel {
-                        self.phase = DoubleTapPhase::Done;
-                        return ArenaDecision::Reject;
-                    }
-                    if ev.time >= deadline {
-                        self.phase = DoubleTapPhase::Done;
-                        return ArenaDecision::Reject;
+                    if ev.kind == ArenaPointerKind::Cancel || ev.time >= deadline {
+                        return self.reject();
                     }
                     if ev.kind == ArenaPointerKind::Down {
-                        let d = dist(first_origin, ev.pos);
-                        if contacts.len() > 1 || !d.is_finite() || d > self.multi_tap_slop {
-                            self.phase = DoubleTapPhase::Done;
-                            return ArenaDecision::Reject;
+                        if contacts.len() > 1
+                            || out_of_slop(first_origin, ev.pos, self.multi_tap_slop)
+                        {
+                            return self.reject();
                         }
                         if self.accept_on_second_down {
                             return self.commit(ev.pos, ev.time, out);
@@ -530,38 +505,6 @@ impl ArenaMember for DoubleTapRecognizer {
                         };
                     }
                     ArenaDecision::Pending
-                }
-                DoubleTapPhase::SecondDown { contact_id, origin } => {
-                    if contacts.len() > 1 {
-                        self.phase = DoubleTapPhase::Done;
-                        return ArenaDecision::Reject;
-                    }
-                    if ev.contact_id != contact_id {
-                        return ArenaDecision::Pending;
-                    }
-                    match ev.kind {
-                        ArenaPointerKind::Move => {
-                            let d = dist(origin, ev.pos);
-                            if !d.is_finite() || d > self.slop {
-                                self.phase = DoubleTapPhase::Done;
-                                return ArenaDecision::Reject;
-                            }
-                            ArenaDecision::Pending
-                        }
-                        ArenaPointerKind::Up => {
-                            let d = dist(origin, ev.pos);
-                            if !d.is_finite() || d > self.slop {
-                                self.phase = DoubleTapPhase::Done;
-                                return ArenaDecision::Reject;
-                            }
-                            self.commit(ev.pos, ev.time, out)
-                        }
-                        ArenaPointerKind::Cancel => {
-                            self.phase = DoubleTapPhase::Done;
-                            ArenaDecision::Reject
-                        }
-                        ArenaPointerKind::Down => ArenaDecision::Pending,
-                    }
                 }
                 DoubleTapPhase::Ready { .. } | DoubleTapPhase::Done => ArenaDecision::Pending,
             },
@@ -578,7 +521,7 @@ impl ArenaMember for DoubleTapRecognizer {
                 }
             }
             ArenaResolution::Rejected | ArenaResolution::Cancelled => {
-                self.phase = DoubleTapPhase::Done;
+                self.phase = DoubleTapPhase::Done
             }
         }
     }
