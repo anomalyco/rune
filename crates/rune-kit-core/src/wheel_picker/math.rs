@@ -114,7 +114,7 @@ pub fn edge_enabled_index(
         return None;
     }
     if last {
-        (0..len).rev().find(|&i| !is_disabled(i))
+        (0..len).rfind(|&i| !is_disabled(i))
     } else {
         (0..len).find(|&i| !is_disabled(i))
     }
@@ -185,7 +185,7 @@ fn step_enabled_index_inner(
     }
     // Past the end, fall back inward to the furthest enabled item (which may be `base`).
     if dir > 0 {
-        (0..=max as usize).rev().find(|&i| !is_disabled(i))
+        (0..=max as usize).rfind(|&i| !is_disabled(i))
     } else {
         (0..=max as usize).find(|&i| !is_disabled(i))
     }

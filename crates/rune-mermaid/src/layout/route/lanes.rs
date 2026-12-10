@@ -21,7 +21,7 @@ impl Ctx<'_> {
             let dx = (x - p[0]).abs();
             let (lo, hi) = ((0.75 * dx).max(20.0).min(cap), (2.8 * dx).max(52.0).min(cap));
             (hi >= lo - 1e-3).then_some(())?;
-            let step = (0..12).rev().find(|&k| ok_ramp(p, dir, [x, p[1] + dir * (lo + (hi - lo) * k as f32 / 11.0)]))?;
+            let step = (0..12).rfind(|&k| ok_ramp(p, dir, [x, p[1] + dir * (lo + (hi - lo) * k as f32 / 11.0)]))?;
             let d = lo + (hi - lo) * step as f32 / 11.0;
             let eased = (d * 0.92).max(lo);
             Some(if step < 11 && ok_ramp(p, dir, [x, p[1] + dir * eased]) { eased } else { d })

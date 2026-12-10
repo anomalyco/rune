@@ -148,7 +148,7 @@ impl RovingFocus {
 
     /// Last enabled index in `0..len`.
     pub fn last_enabled(len: usize, is_disabled: impl Fn(usize) -> bool) -> Option<usize> {
-        (0..len).rev().find(|&i| !is_disabled(i))
+        (0..len).rfind(|&i| !is_disabled(i))
     }
 
     /// Resolves `step` from the current active index across `len` items, skipping disabled items,
@@ -319,7 +319,7 @@ fn resolve_step(
     let valid_at = at.filter(|&i| i < len);
     match step {
         NavStep::Home => (0..len).find(|&i| !is_disabled(i)),
-        NavStep::End => (0..len).rev().find(|&i| !is_disabled(i)),
+        NavStep::End => (0..len).rfind(|&i| !is_disabled(i)),
         NavStep::Down => match valid_at {
             None => (0..len).find(|&i| !is_disabled(i)),
             Some(cur) => {
@@ -328,17 +328,17 @@ fn resolve_step(
                 } else if wrap {
                     (0..=cur).find(|&i| !is_disabled(i))
                 } else {
-                    (!is_disabled(cur)).then_some(cur).or_else(|| (0..cur).rev().find(|&i| !is_disabled(i)))
+                    (!is_disabled(cur)).then_some(cur).or_else(|| (0..cur).rfind(|&i| !is_disabled(i)))
                 }
             }
         },
         NavStep::Up => match valid_at {
-            None => (0..len).rev().find(|&i| !is_disabled(i)),
+            None => (0..len).rfind(|&i| !is_disabled(i)),
             Some(cur) => {
-                if let Some(prev) = (0..cur).rev().find(|&i| !is_disabled(i)) {
+                if let Some(prev) = (0..cur).rfind(|&i| !is_disabled(i)) {
                     Some(prev)
                 } else if wrap {
-                    (cur..len).rev().find(|&i| !is_disabled(i))
+                    (cur..len).rfind(|&i| !is_disabled(i))
                 } else {
                     (!is_disabled(cur)).then_some(cur).or_else(|| ((cur + 1)..len).find(|&i| !is_disabled(i)))
                 }
@@ -349,14 +349,13 @@ fn resolve_step(
             let target = valid_at.map_or(0, |cur| cur.saturating_add(page).min(len - 1));
             (target..len)
                 .find(|&i| !is_disabled(i))
-                .or_else(|| (0..target).rev().find(|&i| !is_disabled(i)))
+                .or_else(|| (0..target).rfind(|&i| !is_disabled(i)))
         }
         NavStep::PageUp(page) => {
             let page = page.max(1);
             let target = valid_at.map_or(0, |cur| cur.saturating_sub(page));
             (0..=target)
-                .rev()
-                .find(|&i| !is_disabled(i))
+                .rfind(|&i| !is_disabled(i))
                 .or_else(|| ((target + 1)..len).find(|&i| !is_disabled(i)))
         }
     }

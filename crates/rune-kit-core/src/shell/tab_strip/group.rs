@@ -246,7 +246,7 @@ impl PreparedGroups {
             .enumerate()
             .map(|(gi, g)| {
                 let u_idx = group_unit[gi];
-                let lo_unit = (0..=u_idx).rev().find(|&u| barrier[u]).unwrap_or(0);
+                let lo_unit = (0..=u_idx).rfind(|&u| barrier[u]).unwrap_or(0);
                 let hi_unit = ((u_idx + 1)..units_rc.len()).find(|&u| barrier[u]).unwrap_or(units_rc.len());
                 GroupLane {
                     id: g.id.clone(),

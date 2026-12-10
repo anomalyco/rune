@@ -27,8 +27,7 @@ impl focus_machine::KeyboardState {
             .as_ref()?
             .layers
             .iter()
-            .rev()
-            .find(|l| l.host.is_none())
+            .rfind(|l| l.host.is_none())
             .map(|l| l.index)
     }
 
@@ -62,8 +61,7 @@ impl focus_machine::KeyboardState {
             .as_ref()?
             .layers
             .iter()
-            .rev()
-            .find(|l| l.own.get(i).copied().unwrap_or(false))
+            .rfind(|l| l.own.get(i).copied().unwrap_or(false))
             .map(|l| l.index)
     }
 

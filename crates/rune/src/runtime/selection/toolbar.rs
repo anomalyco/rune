@@ -255,7 +255,7 @@ impl RuntimeCore {
             return Some((j, self.text_index_at(j, x, y)?));
         }
         let texts = |b: &(f32, f32, usize, usize)| boxes[b.2..b.3].iter().map(|t| t.0);
-        let above = bands.iter().rev().find(|b| b.1 <= y);
+        let above = bands.iter().rfind(|b| b.1 <= y);
         let below = bands.iter().find(|b| b.0 > y);
         match (above, below) {
             (None, Some(b)) => texts(b).min().map(|j| (j, 0)),
