@@ -14,7 +14,6 @@ macro_rules! builder_setters {
         #[doc = concat!("Sets `", stringify!($m), "`.")]
         pub fn $m(mut self, $v: $ty) -> Self { self.$f = $rhs; self }
     };
-    ($( $group:tt )*) => { $( $crate::popover::builder_setters!(@g $group); )* };
     (@g (set($ty:ty): $($f:ident),+)) => { $( $crate::popover::builder_setters!(@fn $f, $f, $ty, v => v); )+ };
     (@g (set: $($m:ident => $f:ident : $ty:ty),+)) => { $( $crate::popover::builder_setters!(@fn $m, $f, $ty, v => v); )+ };
     (@g (some($ty:ty): $($f:ident),+)) => { $( $crate::popover::builder_setters!(@fn $f, $f, $ty, v => Some(v)); )+ };
@@ -46,6 +45,7 @@ macro_rules! builder_setters {
     (@g (get_copy($ty:ty): $($m:ident => $f:ident),+)) => {
         $( #[doc = concat!("Returns `", stringify!($f), "`.")] pub fn $m(&self) -> $ty { self.$f } )+
     };
+    ($( $group:tt )*) => { $( $crate::popover::builder_setters!(@g $group); )* };
 }
 pub(crate) use builder_setters;
 
@@ -108,6 +108,12 @@ pub(crate) use tx_handler_setters;
 
 /// Generates `(on_X, on_X_tx)` typed callback pairs forwarding to an erased `Rc` handler setter.
 macro_rules! handler_pair_setters {
+    (@wrap cast $S:ident, $self:ident, $on_handler:ident, $f:ident, ($($arg:ident),+)) => {
+        $self.$on_handler(std::rc::Rc::new(move |s, $($arg),+, tx| { if let Some(s) = s.cast::<$S>() { $f(s, $($arg),+, tx); } }))
+    };
+    (@wrap downcast $S:ident, $self:ident, $on_handler:ident, $f:ident, ($($arg:ident),+)) => {
+        $self.$on_handler(std::rc::Rc::new(move |s, $($arg),+, tx| $f(s.downcast::<$S>(), $($arg),+, tx)))
+    };
     ($mode:ident : $( $on:ident, $on_tx:ident => $on_handler:ident ($($arg:ident : $ty:ty),+); )+) => {
         $(
             #[doc = concat!("Registers a typed `", stringify!($on), "` callback.")]
@@ -119,12 +125,6 @@ macro_rules! handler_pair_setters {
                 $crate::popover::handler_pair_setters!(@wrap $mode S, self, $on_handler, f, ($($arg),+))
             }
         )+
-    };
-    (@wrap cast $S:ident, $self:ident, $on_handler:ident, $f:ident, ($($arg:ident),+)) => {
-        $self.$on_handler(std::rc::Rc::new(move |s, $($arg),+, tx| { if let Some(s) = s.cast::<$S>() { $f(s, $($arg),+, tx); } }))
-    };
-    (@wrap downcast $S:ident, $self:ident, $on_handler:ident, $f:ident, ($($arg:ident),+)) => {
-        $self.$on_handler(std::rc::Rc::new(move |s, $($arg),+, tx| $f(s.downcast::<$S>(), $($arg),+, tx)))
     };
 }
 pub(crate) use handler_pair_setters;
@@ -139,8 +139,9 @@ pub(crate) use apply_opt;
 
 /// Generates 1-for-1 builder forwarding methods onto an inner builder field (`self.$field`).
 macro_rules! delegate_builder_methods {
-    ($field:tt => $target:literal; $( $entry:tt )*) => {
-        $( $crate::popover::delegate_builder_methods!(@e $field, $target, $entry); )*
+    (@m $field:tt, $target:literal, $method:ident $(< $gen:ident : $bound:lifetime >)? ($($arg:ident : $ty:ty),*)) => {
+        #[doc = concat!("Delegates to [`", $target, "::", stringify!($method), "`].")]
+        pub fn $method $(< $gen : $bound >)? (mut self, $($arg : $ty),*) -> Self { self.$field = self.$field.$method($($arg),*); self }
     };
     (@e $field:tt, $target:literal, (($ty:ty): $($method:ident),+)) => {
         $( $crate::popover::delegate_builder_methods!(@m $field, $target, $method(v: $ty)); )+
@@ -152,9 +153,8 @@ macro_rules! delegate_builder_methods {
         #[doc = concat!("Delegates to [`", $target, "::", stringify!($method), "`].")]
         pub fn $method(self, $($arg : $ty),*) -> $ret { self.$field.$method($($arg),*) }
     };
-    (@m $field:tt, $target:literal, $method:ident $(< $gen:ident : $bound:lifetime >)? ($($arg:ident : $ty:ty),*)) => {
-        #[doc = concat!("Delegates to [`", $target, "::", stringify!($method), "`].")]
-        pub fn $method $(< $gen : $bound >)? (mut self, $($arg : $ty),*) -> Self { self.$field = self.$field.$method($($arg),*); self }
+    ($field:tt => $target:literal; $( $entry:tt )*) => {
+        $( $crate::popover::delegate_builder_methods!(@e $field, $target, $entry); )*
     };
 }
 pub(crate) use delegate_builder_methods;
