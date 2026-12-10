@@ -39,6 +39,13 @@ fn path_err(path: &Path, e: &dyn std::fmt::Display) -> String {
     format!("{}: {e}", path.display())
 }
 
+/// An ffmpeg failure message, outlined off the video writer's frame loop.
+#[cold]
+#[inline(never)]
+fn ffmpeg_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// A device poll failed while a readback was waited on; outlined off the per-frame readback loop.
 #[cold]
 #[inline(never)]
@@ -339,7 +346,7 @@ impl Writer {
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null())
             .spawn().map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => "--video needs ffmpeg on PATH (macOS: brew install ffmpeg; Debian/Ubuntu: apt install ffmpeg)".to_owned(),
-                _ => format!("ffmpeg: {e}"),
+                _ => ffmpeg_err(format_args!("ffmpeg: {e}")),
             })?;
         self.video_high_depth = config.pipes_high_depth();
         self.encode(child, path)
@@ -359,11 +366,11 @@ impl Writer {
                 }
             }
             drop(stdin);
-            let status = child.0.wait().map_err(|e| format!("ffmpeg: {e}"))?;
+            let status = child.0.wait().map_err(|e| ffmpeg_err(format_args!("ffmpeg: {e}")))?;
             match (status.success(), failed) {
                 (true, None) => Ok(()),
-                (_, Some(e)) => Err(format!("ffmpeg stopped reading frames ({e}; {status}); see its message above")),
-                (false, None) => Err(format!("ffmpeg failed writing {} ({status})", out.display())),
+                (_, Some(e)) => Err(ffmpeg_err(format_args!("ffmpeg stopped reading frames ({e}; {status}); see its message above"))),
+                (false, None) => Err(ffmpeg_err(format_args!("ffmpeg failed writing {} ({status})", out.display()))),
             }
         }).map_err(|e| e.to_string())?;
         self.video = Some((tx, thread, path.to_owned()));

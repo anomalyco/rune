@@ -12,13 +12,13 @@ impl PreviewManifest {
     /// Parses and validates `manifest.json` text under [`MAX_MANIFEST_BYTES`].
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
         if raw.len() > MAX_MANIFEST_BYTES {
-            return Err(format!(
+            return Err(read_err(format_args!(
                 "manifest size {} bytes exceeds maximum {MAX_MANIFEST_BYTES}",
                 raw.len()
-            ));
+            )));
         }
         let val: Value =
-            serde_json::from_str(raw).map_err(|e| format!("invalid preview manifest JSON: {e}"))?;
+            serde_json::from_str(raw).map_err(|e| read_err(format_args!("invalid preview manifest JSON: {e}")))?;
         let obj = as_object(&val, "manifest")?;
         let manifest = Self {
             format: req_str(obj, "format")?,
@@ -27,8 +27,8 @@ impl PreviewManifest {
             viewport_widths: vec_of(obj, "viewport_widths", |i, v| {
                 let n = v
                     .as_u64()
-                    .ok_or_else(|| format!("viewport_widths[{i}] must be a u32"))?;
-                u32::try_from(n).map_err(|_| format!("viewport_widths[{i}] out of u32 range"))
+                    .ok_or_else(|| read_err(format_args!("viewport_widths[{i}] must be a u32")))?;
+                u32::try_from(n).map_err(|_| read_err(format_args!("viewport_widths[{i}] out of u32 range")))
             })?,
             viewports: obj_vec(obj, "", "viewports", viewport_from_json)?,
             actions: obj_vec(obj, "", "actions", action_from_json)?,
@@ -48,9 +48,16 @@ impl PreviewManifest {
     }
 }
 
+/// Formats a rejected manifest value out of line: only a bad manifest pays for the message.
+#[cold]
+#[inline(never)]
+fn read_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 fn as_object<'a>(val: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>, String> {
     val.as_object()
-        .ok_or_else(|| format!("{ctx} must be a JSON object"))
+        .ok_or_else(|| read_err(format_args!("{ctx} must be a JSON object")))
 }
 
 #[cold]
@@ -74,7 +81,7 @@ fn out_of_range_err(key: &str, ty: &str, n: u64) -> String {
 fn req_obj<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Map<String, Value>, String> {
     let val = obj
         .get(key)
-        .ok_or_else(|| format!("missing required field '{key}'"))?;
+        .ok_or_else(|| read_err(format_args!("missing required field '{key}'")))?;
     as_object(val, key)
 }
 
@@ -85,7 +92,11 @@ fn vec_of<T>(
     parse: impl Fn(usize, &Value) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
     let arr = req(obj, key, "array", Value::as_array)?;
-    arr.iter().enumerate().map(|(i, v)| parse(i, v)).collect()
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, v) in arr.iter().enumerate() {
+        out.push(parse(i, v)?);
+    }
+    Ok(out)
 }
 
 /// Parses the object array at `key`, labelling element errors `{prefix}{key}[i]`.
@@ -99,7 +110,7 @@ fn obj_vec<T>(
         // Label the element only on failure: no per-element `format!` on the success path.
         let item = v
             .as_object()
-            .ok_or_else(|| format!("{prefix}{key}[{i}] must be a JSON object"))?;
+            .ok_or_else(|| read_err(format_args!("{prefix}{key}[{i}] must be a JSON object")))?;
         parse(item)
     })
 }
@@ -108,7 +119,7 @@ fn str_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
     vec_of(obj, key, |i, v| {
         v.as_str()
             .map(str::to_owned)
-            .ok_or_else(|| format!("{key}[{i}] must be a string"))
+            .ok_or_else(|| read_err(format_args!("{key}[{i}] must be a string")))
     })
 }
 

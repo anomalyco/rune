@@ -56,7 +56,7 @@ fn strip_block_comments(src: &str) -> String {
             continue;
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            if depth == 0 && out.bytes().last().is_some_and(is_ident) {
+            if depth == 0 && out.as_bytes().last().copied().is_some_and(is_ident) {
                 out.push(' ');
             }
             depth += 1;

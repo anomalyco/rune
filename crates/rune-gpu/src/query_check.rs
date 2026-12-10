@@ -17,6 +17,13 @@ pub(crate) const QUERY_BYTES: u64 = wgpu::QUERY_SIZE as u64;
 #[cfg(test)]
 pub(crate) const RESOLVE_ALIGNMENT: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
 
+/// Formats a rejected query call out of line: only a bad call pays for the message.
+#[cold]
+#[inline(never)]
+fn query_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Supported query set kinds on Rune's native Metal backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueryKind {
@@ -39,16 +46,16 @@ impl QueryKind {
 /// backing byte size (`count * QUERY_SIZE`) for occlusion query visibility buffers.
 pub(crate) fn validate_query_set_count(count: u32, label: &str) -> Result<u64, String> {
     if count == 0 {
-        return Err(format!("{label}: query set count must be greater than 0"));
+        return Err(query_err(format_args!("{label}: query set count must be greater than 0")));
     }
     if count > MAX_QUERIES {
-        return Err(format!(
+        return Err(query_err(format_args!(
             "{label}: query set count {count} exceeds maximum {MAX_QUERIES}"
-        ));
+        )));
     }
     u64::from(count)
         .checked_mul(QUERY_BYTES)
-        .ok_or_else(|| format!("{label}: query set byte size overflows u64"))
+        .ok_or_else(|| query_err(format_args!("{label}: query set byte size overflows u64")))
 }
 
 /// Validates that `query_set` has the expected [`QueryKind`] and that `index < count`, returning
@@ -61,20 +68,20 @@ pub(crate) fn validate_query_index(
     call: &str,
 ) -> Result<u64, String> {
     if actual != expected {
-        return Err(format!(
+        return Err(query_err(format_args!(
             "{call}: query set has type {}, expected {}",
             actual.label(),
             expected.label(),
-        ));
+        )));
     }
     if index >= count {
-        return Err(format!(
+        return Err(query_err(format_args!(
             "{call}: query index {index} is out of bounds for query set of size {count}"
-        ));
+        )));
     }
     u64::from(index)
         .checked_mul(QUERY_BYTES)
-        .ok_or_else(|| format!("{call}: query index {index} byte offset overflows u64"))
+        .ok_or_else(|| query_err(format_args!("{call}: query index {index} byte offset overflows u64")))
 }
 
 /// Validates render or compute pass `timestamp_writes` (`QueryKind::Timestamp`, indices within
@@ -88,31 +95,31 @@ pub(crate) fn validate_pass_timestamp_writes(
     call: &str,
 ) -> Result<bool, String> {
     if actual != QueryKind::Timestamp {
-        return Err(format!(
+        return Err(query_err(format_args!(
             "{call}: timestamp_writes requires a Timestamp query set, got {}",
             actual.label(),
-        ));
+        )));
     }
     if let Some(i) = beginning
         && i >= count
     {
-        return Err(format!(
+        return Err(query_err(format_args!(
             "{call}: beginning_of_pass_write_index {i} is out of bounds for query set of size {count}"
-        ));
+        )));
     }
     if let Some(i) = end
         && i >= count
     {
-        return Err(format!(
+        return Err(query_err(format_args!(
             "{call}: end_of_pass_write_index {i} is out of bounds for query set of size {count}"
-        ));
+        )));
     }
     if let (Some(b), Some(e)) = (beginning, end)
         && b == e
     {
-        return Err(format!(
+        return Err(query_err(format_args!(
             "{call}: beginning_of_pass_write_index and end_of_pass_write_index must differ (both are {b})"
-        ));
+        )));
     }
     Ok(beginning.is_some() || end.is_some())
 }
@@ -133,9 +140,9 @@ pub(crate) fn occlusion_copy_span(first: u32, count: u32) -> Option<(usize, usiz
 fn query_byte_offset(index: u32, call: &str) -> Result<usize, String> {
     let bytes = u64::from(index)
         .checked_mul(QUERY_BYTES)
-        .ok_or_else(|| format!("{call}: query index {index} byte offset overflows u64"))?;
+        .ok_or_else(|| query_err(format_args!("{call}: query index {index} byte offset overflows u64")))?;
     usize::try_from(bytes)
-        .map_err(|_| format!("{call}: query index {index} byte offset exceeds platform address space"))
+        .map_err(|_| query_err(format_args!("{call}: query index {index} byte offset exceeds platform address space")))
 }
 
 #[cold]

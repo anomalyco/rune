@@ -19,6 +19,13 @@ impl fmt::Display for StoryPaths<'_> {
     }
 }
 
+/// Formats the unknown-story error out of line: only a bad name pays for it.
+#[cold]
+#[inline(never)]
+fn no_story(core: &LiveCore, name: &str) -> String {
+    format!("no story {name:?} in the playground; it has: {}", StoryPaths(core))
+}
+
 /// A story's path as a link takes it: lowercased, with each run of characters that aren't
 /// letters or digits (the `/` between group and name, spaces, punctuation) made one `-`, and
 /// none at either end. `"Timeline/Send"` is `"timeline-send"` and `"Lists/Many devices"` is
@@ -70,7 +77,7 @@ impl LiveCore {
     /// Resolves `story` and optional `variant` (defaulting to variant `0`) without mutating state.
     pub(super) fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(usize, usize), String> {
         let Some(idx) = self.find(story) else {
-            return Err(format!("no story {story:?} in the playground; it has: {}", StoryPaths(self)));
+            return Err(no_story(self, story));
         };
         let variant_idx = match variant {
             Some(v) => self.resolve_variant(idx, v)?,
@@ -82,7 +89,7 @@ impl LiveCore {
     /// Checks that story `name` (else the one selected) is there, and picks `variant` of it.
     pub(super) fn open_at(&mut self, name: Option<&str>, variant: Option<&str>) -> Result<(), String> {
         if let Some(name) = name && self.find(name).is_none() {
-            return Err(format!("no story {name:?} in the playground; it has: {}", StoryPaths(self)));
+            return Err(no_story(self, name));
         }
         match variant {
             Some(variant) => self.pick(name, variant),
