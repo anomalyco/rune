@@ -219,18 +219,25 @@ impl Kit {
         self.text_floors().0
     }
 
-    /// Contrast-safe placeholder / hint colour for form fields ([`crate::TextInput`],
-    /// [`crate::TextArea`], [`crate::NumberField`], [`crate::Select`], [`crate::TimeField`],
-    /// [`crate::DateField`], [`crate::DateTimeField`], [`crate::ShortcutRecorder`], and
-    /// [`crate::CodeEditor`]).
+    /// Placeholder / hint colour for form fields ([`crate::TextInput`], [`crate::TextArea`],
+    /// [`crate::NumberField`], [`crate::Select`], [`crate::TimeField`], [`crate::DateField`],
+    /// [`crate::DateTimeField`], [`crate::ShortcutRecorder`], and [`crate::CodeEditor`]).
     ///
-    /// Keeps `c.text_faint` when it already meets the kit's body-text contrast floor (`4.5:1`
-    /// WCAG 2.1 AA by default, `7.0:1` under [`Self::increased_contrast`]) against both
-    /// `c.bg_base` (boxed fields) and `c.page` (plain fields) in both linear-light and sRGB
-    /// blending; otherwise lifts `c.text_faint` in OKLab along its hue via [`legible_on_all`] to
-    /// clear that floor.
+    /// At normal contrast (`!self.is_increased_contrast()`), returns the authored `c.text_faint`
+    /// verbatim without mutating theme tokens. Callers that want opt-in contrast auditing or
+    /// adjustment at normal contrast can use [`Self::text_short_of_floor`],
+    /// [`Self::legible_text`], or [`legible_on_all`] directly.
+    ///
+    /// Under OS Increased Contrast ([`Self::increased_contrast`], where
+    /// [`Self::is_increased_contrast`] is `true`), keeps `c.text_faint` when it already meets
+    /// the kit's `7.0:1` body-text contrast floor against both `c.bg_base` (boxed fields) and
+    /// `c.page` (plain fields) in both linear-light and sRGB blending; otherwise lifts
+    /// `c.text_faint` in OKLab along its hue via [`legible_on_all`] to clear that floor.
     pub fn field_placeholder_color(&self) -> Color {
         let fg = self.c.text_faint;
+        if !self.is_increased_contrast() {
+            return fg;
+        }
         let fg_clean = Color {
             a: if fg.a.is_finite() { fg.a.clamp(0.0, 1.0) } else { 0.0 },
             ..fg
