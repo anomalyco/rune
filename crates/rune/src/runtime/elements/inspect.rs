@@ -499,7 +499,7 @@ impl RuntimeCore {
             0.0
         };
         let is_native_material =
-            n.material.is_some() && self.paint.native_materials() && !self.paint.material_fallback(node_id);
+            n.material.is_some() && self.paint.tracks_native_materials() && !self.paint.material_fallback(node_id);
         let rest_fill = if is_native_material {
             Color::TRANSPARENT
         } else if n.material.is_some() {
