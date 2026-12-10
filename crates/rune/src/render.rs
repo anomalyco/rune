@@ -177,6 +177,7 @@ pub use device::set_gpu_experimental_features;
 pub use device::set_gpu_limits;
 pub use device::set_gpu_memory_policy;
 pub use device::set_gpu_power_preference;
+pub use device::set_pipeline_cache;
 pub use effect_warm::PrewarmEffects;
 pub use element_shader::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use renderer_kind::RendererKind;

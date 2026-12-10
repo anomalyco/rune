@@ -1,8 +1,12 @@
 //! Startup GPU prewarm and process-wide policy setters (`prewarm_gpu`,
 //! `set_gpu_experimental_features`, `set_gpu_memory_policy`, `set_gpu_limits`,
-//! `set_gpu_power_preference`).
+//! `set_gpu_power_preference`, `set_pipeline_cache`).
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::prewarm;
+
+static PIPELINE_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Starts the GPU device and Rune's render pipeline on a thread, so they're ready when the first
 /// window opens instead of being made after AppKit starts, which is most of a first launch after
@@ -231,6 +235,72 @@ pub(in crate::render) fn apply_gpu_experimental_features(
     invalidate: impl FnOnce(),
 ) {
     if choose(features) {
+        invalidate();
+    }
+}
+
+/// Returns whether Rune's persistent Vulkan `wgpu::PipelineCache` is enabled by the API policy
+/// (defaults to `true`; overridden by `RUNE_PIPELINE_CACHE=on|off`).
+#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+pub(crate) fn pipeline_cache_enabled() -> bool {
+    PIPELINE_CACHE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Updates the process-wide persistent Vulkan pipeline cache API flag and returns `true` when
+/// the value changed.
+pub(crate) fn choose_pipeline_cache(enabled: bool) -> bool {
+    PIPELINE_CACHE_ENABLED.swap(enabled, Ordering::AcqRel) != enabled
+}
+
+fn invalidate_prewarm_for_pipeline_cache() {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        use super::super::pipelines::vulkan_cache::{EnvOverride, parse_env_override};
+        if matches!(
+            parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref()),
+            EnvOverride::Default
+        ) {
+            invalidate_prewarm_for_policy();
+        }
+    }
+}
+
+/// Enables or opts out of Rune's persistent on-disk Vulkan `wgpu::PipelineCache` for devices
+/// created from now on, process-wide.
+///
+/// Defaults to `true`. On Android and Linux Mesa (RADV/ANV/NVK) and llvmpipe, Rune persists
+/// compiled Vulkan pipelines in `vk-*.bin`, drops the `wgpu::PipelineCache` handle after
+/// flushing on idle rest (`give_back()`) or park (`clear_for_park()`), and reopens it lazily if
+/// another pipeline compiles later. On Linux proprietary NVIDIA (`vendor == 0x10DE`, non-NVK/Mesa),
+/// Rune automatically skips opening a `wgpu::PipelineCache` by default because NVIDIA's own shader
+/// disk cache already matches warm-start latency without pinning `~12.4 MiB` of resident compiler
+/// memory (unless `__GL_SHADER_DISK_CACHE=0` or `RUNE_PIPELINE_CACHE=on`).
+///
+/// Call with `false` before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`],
+/// or [`crate::App::run`] (or use [`crate::App::pipeline_cache`]) to disable persistent Vulkan
+/// pipeline caching process-wide. Explicit `RUNE_PIPELINE_CACHE=on` / `RUNE_PIPELINE_CACHE=off`
+/// overrides this setting. On Android and Linux (when not overridden by `RUNE_PIPELINE_CACHE`),
+/// changing the flag discards any prewarmed or parked GPU built under the previous setting; live
+/// devices keep their current cache state. Ignored on macOS, Windows, non-Vulkan backends, and
+/// the web.
+///
+/// # Example
+///
+/// ```no_run
+/// rune::set_pipeline_cache(false);
+/// ```
+pub fn set_pipeline_cache(enabled: bool) {
+    apply_pipeline_cache(enabled, choose_pipeline_cache, invalidate_prewarm_for_pipeline_cache);
+}
+
+/// Updates the pipeline cache flag before invalidating any prewarmed or parked GPU so a
+/// recreated device always reads the new setting.
+pub(in crate::render) fn apply_pipeline_cache(
+    enabled: bool,
+    choose: impl FnOnce(bool) -> bool,
+    invalidate: impl FnOnce(),
+) {
+    if choose(enabled) {
         invalidate();
     }
 }
