@@ -11,7 +11,9 @@ use std::sync::{Arc, Weak};
 
 use crate::render::{EffectBackdropHook, Instance, Kind, Renderer};
 use crate::runtime::Runtime;
-pub use crate::runtime::ScaledPaint;
+pub use crate::runtime::{PaintBuffers, ScaledPaint};
+
+mod paint;
 
 /// Draws a frame in place of Rune's default.
 ///
@@ -35,7 +37,7 @@ pub use crate::runtime::ScaledPaint;
 /// impl Compositor<App> for Hud {
 ///     fn render(&mut self, f: &mut Frame<'_, App>) {
 ///         let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
-///         f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
+///         f.prepare_ui();
 ///         self.seen.clear();
 ///         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
 ///             self.seen.insert(site.mark);
@@ -605,15 +607,6 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.request_compositor_redraw();
     }
 
-    /// The default frame: every instance into the target, cleared to the window colour.
-    pub fn draw_ui(&mut self) {
-        let clear = self.rt.clear_color();
-        self.ui.set_fade_stops(self.rt.fade_stops());
-        self.ui.set_element_shaders(self.rt.element_shaders()); self.ui.set_layer_masks(self.rt.layer_masks()); self.ui.set_layer_motion_blurs(self.rt.layer_motion_blurs());
-        self.ui.prepare_ui(self.device, self.queue, &mut self.rt.text.atlas, &self.rt.instances, self.size);
-        self.ui.draw(self.encoder, self.target, clear);
-    }
-
     /// Repaints the window's live UI into an isolated [`ScaledPaint`] at `scale` device pixels per
     /// view point (with grayscale text smoothing for off-window / 3D-plane textures) without
     /// changing the window's `env.scale` or live frame state.
@@ -666,26 +659,23 @@ impl<S: 'static> Frame<'_, S> {
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
-        let had_live_surfaces = !self.rt.surfaces.is_empty();
-        let had_scaled_surfaces = !scaled.surfaces.is_empty();
-        {
-            let core = self.rt.core_mut();
-            self.ui.draw_scaled_target_range_with(
-                self.device,
-                self.queue,
-                self.encoder,
-                &mut core.images,
-                &mut core.text.atlas,
-                scaled,
-                view,
-                format,
-                load,
-                range,
-                hook,
-            );
-        }
-        if had_live_surfaces || had_scaled_surfaces {
-            self.ui.prepare_surfaces(self.device, self.queue, &self.rt.surfaces, self.size);
+        let paint = self.rt.paint_buffers_mut();
+        let had_live_surfaces = !paint.surfaces.is_empty();
+        self.ui.draw_scaled_target_range_with(
+            self.device,
+            self.queue,
+            self.encoder,
+            paint.images,
+            paint.atlas,
+            scaled,
+            view,
+            format,
+            load,
+            range,
+            hook,
+        );
+        if had_live_surfaces || !scaled.surfaces.is_empty() {
+            self.ui.prepare_surfaces(self.device, self.queue, paint.surfaces, self.size);
         }
     }
 }
@@ -716,7 +706,7 @@ impl<S: 'static> Frame<'_, S> {
 ///             self.render_offscreen(f.device, f.queue, f.encoder, rect, scale);
 ///         }
 ///         let clear = f.rt.clear_color();
-///         f.ui.prepare(f.device, f.queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
+///         f.prepare_ui();
 ///         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
 ///             if site.mark == VIEWPORT {
 ///                 self.blit(pass, site);

@@ -436,8 +436,10 @@ impl Compositor<Cursed> for Gfx {
         let flushing = out.flush.is_some();
 
         // ---- partition Rune's instances
-        let inst = &rt.instances;
-        let marks = &rt.marks;
+        let clear = rt.clear_color();
+        let paint = rt.paint_buffers_mut();
+        let inst = paint.instances;
+        let marks = paint.marks;
         let mut main: Vec<Instance> = Vec::with_capacity(inst.len());
         let (mut base, mut text, mut nodel, mut top) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut prims: Vec<Prim> = Vec::new();
@@ -525,8 +527,7 @@ impl Compositor<Cursed> for Gfx {
         self.max_layers = self.max_layers.max(layers.len());
 
         // ---- upload and draw
-        let clear = rt.clear_color();
-        let ranges = f.ui.prepare_lists(f.device, f.queue, &mut rt.text.atlas, &[&main, &base, &text, &nodel, &top], f.size);
+        let ranges = f.ui.prepare_lists(f.device, f.queue, paint.atlas, &[&main, &base, &text, &nodel, &top], f.size);
         let sources = [&res.node.view];
         res.fx.prepare_with_encoder(
             f.device, f.queue, &mut *f.encoder,

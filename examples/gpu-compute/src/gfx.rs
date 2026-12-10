@@ -236,9 +236,8 @@ impl Compositor<crate::State> for Pattern {
             pass.set_bind_group(0, &engine.draw_group, &[]);
             pass.dispatch_workgroups_indirect(&engine.counts, 0);
         }
-        let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
-        f.ui.set_fade_stops(f.rt.fade_stops());
-        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
+        let (device, clear) = (f.device, f.rt.clear_color());
+        f.prepare_ui();
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
             if site.mark != SLOT { return }
             let [x, y, w, h] = site.instance.rect;

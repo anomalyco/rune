@@ -139,7 +139,7 @@ pub use color::oklch_wide;
 pub use color::oklcha;
 pub use color::oklcha_mapped;
 pub use color::oklcha_wide;
-pub use compose::{Compositor, EffectSlot, Frame, GpuHandle, OffscreenUpdate, ScaledPaint};
+pub use compose::{Compositor, EffectSlot, Frame, GpuHandle, OffscreenUpdate, PaintBuffers, ScaledPaint};
 pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
 pub use edit::Block;
 pub use edit::BudgetScope;
