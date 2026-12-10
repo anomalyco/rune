@@ -300,8 +300,8 @@ impl CacheInner {
         let old_seq = entry.last_used;
         entry.last_used = seq;
         let sample = entry.sample.clone();
-        drop(self.lru_order.remove(&old_seq));
-        drop(self.lru_order.insert(seq, key));
+        let _ = self.lru_order.remove(&old_seq);
+        let _ = self.lru_order.insert(seq, key);
         Some(sample)
     }
 
@@ -309,7 +309,7 @@ impl CacheInner {
         let Some(old) = self.entries.remove(&key) else {
             return false;
         };
-        drop(self.lru_order.remove(&old.last_used));
+        let _ = self.lru_order.remove(&old.last_used);
         self.resident_memory = self.resident_memory.saturating_sub(old.memory);
         dropped.push(old.sample);
         true
@@ -482,16 +482,16 @@ impl ThumbnailStripCache {
                 dropped.push(sample);
                 ThumbnailCacheInsert::RejectedOverBudget
             } else {
-                drop(inner.remove_key(key, &mut dropped));
+                let _ = inner.remove_key(key, &mut dropped);
                 if key.quality == ThumbnailQuality::Exact {
                     let preview_key =
                         ThumbnailCacheKey::preview(key.asset_id, key.pts, key.size_spec);
-                    drop(inner.remove_key(preview_key, &mut dropped));
+                    let _ = inner.remove_key(preview_key, &mut dropped);
                 }
                 let evicted = inner.evict_for_incoming(mem, &mut dropped);
                 let seq = inner.next_seq();
                 drop(inner.entries.insert(key, CacheEntry { sample, memory: mem, last_used: seq }));
-                drop(inner.lru_order.insert(seq, key));
+                let _ = inner.lru_order.insert(seq, key);
                 inner.resident_memory = inner.resident_memory.saturating_add(mem);
                 ThumbnailCacheInsert::Cached { evicted }
             }

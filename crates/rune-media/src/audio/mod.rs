@@ -209,7 +209,7 @@ impl AudioOutput {
         })
     }
 
-    pub(crate) fn downgrade(&self) -> std::sync::Weak<Shared> {
+    fn downgrade(&self) -> std::sync::Weak<Shared> {
         Arc::downgrade(&self.shared)
     }
 

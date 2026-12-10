@@ -397,7 +397,7 @@ impl PcmWindowStreamer {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            drop(timeout);
+            let _ = timeout;
             drop(self.fill_sync(range.start, false));
             let cur = self.buffered_range();
             cur.start <= range.start && cur.end >= want_end

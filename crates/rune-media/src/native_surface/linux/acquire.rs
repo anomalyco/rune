@@ -55,8 +55,7 @@ pub(super) fn import_sync_file_semaphore(
     match unsafe { ext.import_semaphore_fd(&info) } {
         Ok(()) => {
             // Vulkan now owns `raw_fd`; release `OwnedFd` without closing it.
-            let transferred = fd.into_raw_fd();
-            drop(transferred);
+            let _transferred = fd.into_raw_fd();
             Ok(semaphore)
         }
         Err(e) => {

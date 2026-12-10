@@ -421,11 +421,10 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_app_src_push_buffer: dlsym_fn(gstapp, c"gst_app_src_push_buffer")?,
             gst_app_src_end_of_stream: dlsym_fn(gstapp, c"gst_app_src_end_of_stream")?,
 
-            gst_video_meta_api_get_type: gstvideo.and_then(|h| {
-                // SAFETY: `h` is a live `libgstvideo-1.0.so.0` handle and the ABI matches
-                // `GType gst_video_meta_api_get_type(void)`.
-                unsafe { dlsym_opt(h, c"gst_video_meta_api_get_type") }
-            }),
+            gst_video_meta_api_get_type: match gstvideo {
+                Some(h) => dlsym_opt(h, c"gst_video_meta_api_get_type"),
+                None => None,
+            },
         }
     };
 

@@ -21,10 +21,9 @@ use parley::fontique::Blob;
 use crate::TextSystem;
 use crate::fonts::fallback;
 
-use super::{
-    SYMBOL_FAMILIES, load_preloaded, present_families, shared_primary_family_ids,
-    system_fonts_enabled,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use super::system_fonts_enabled;
+use super::{SYMBOL_FAMILIES, load_preloaded, present_families, shared_primary_family_ids};
 
 impl TextSystem {
     #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]

@@ -5,7 +5,7 @@
 //! Designed with `@aakshintala` in `anomalyco/rune#4048`.
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 

@@ -501,6 +501,15 @@ index 7ae54ed..4d92a72 100644
              ),
              // Header.
              Part::new(
+@@ -128,7 +139,7 @@ impl DecorationParts {
+         Self { parts }
+     }
+ 
+-    pub fn parts(&self) -> std::iter::Enumerate<std::slice::Iter<Part>> {
++    pub fn parts(&self) -> std::iter::Enumerate<std::slice::Iter<'_, Part>> {
+         self.parts.iter().enumerate()
+     }
+ 
 @@ -154,10 +165,11 @@ impl DecorationParts {
          self.parts[Self::HEADER].surface_rect.width = width;
  
@@ -1136,3 +1145,51 @@ index 1067f65..a7f999d 100644
  #[cfg(all(not(feature = "crossfont"), not(feature = "ab_glyph")))]
  mod dumb;
  
+diff --git a/src/theme.rs b/src/theme.rs
+index 8feeddf..c6615ed 100644
+--- a/src/theme.rs
++++ b/src/theme.rs
+@@ -99,7 +99,7 @@ pub struct ColorMap {
+ }
+ 
+ impl ColorMap {
+-    pub(crate) fn headerbar_paint(&self) -> Paint {
++    pub(crate) fn headerbar_paint(&self) -> Paint<'_> {
+         Paint {
+             shader: Shader::SolidColor(self.headerbar),
+             anti_alias: true,
+@@ -107,7 +107,7 @@ impl ColorMap {
+         }
+     }
+ 
+-    pub(crate) fn button_idle_paint(&self) -> Paint {
++    pub(crate) fn button_idle_paint(&self) -> Paint<'_> {
+         Paint {
+             shader: Shader::SolidColor(self.button_idle),
+             anti_alias: true,
+@@ -115,7 +115,7 @@ impl ColorMap {
+         }
+     }
+ 
+-    pub(crate) fn button_hover_paint(&self) -> Paint {
++    pub(crate) fn button_hover_paint(&self) -> Paint<'_> {
+         Paint {
+             shader: Shader::SolidColor(self.button_hover),
+             anti_alias: true,
+@@ -123,14 +123,14 @@ impl ColorMap {
+         }
+     }
+ 
+-    pub(crate) fn button_icon_paint(&self) -> Paint {
++    pub(crate) fn button_icon_paint(&self) -> Paint<'_> {
+         Paint {
+             shader: Shader::SolidColor(self.button_icon),
+             ..Default::default()
+         }
+     }
+ 
+-    pub(crate) fn border_paint(&self) -> Paint {
++    pub(crate) fn border_paint(&self) -> Paint<'_> {
+         Paint {
+             shader: Shader::SolidColor(self.border_color),
+             ..Default::default()

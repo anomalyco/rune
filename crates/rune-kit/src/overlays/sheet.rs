@@ -7,7 +7,7 @@
 //! area, keyboard inset, and Reduce Motion from `&Cx<S>`.
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 

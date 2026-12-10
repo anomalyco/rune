@@ -463,7 +463,7 @@ impl ProducerFence {
     /// Configures whether Rune waits on the GPU ([`FenceWaitMode::GpuOrDefer`], default) or waits
     /// off the UI thread while continuing to draw the previous ready frame
     /// ([`FenceWaitMode::DeferUntilSignaled`]).
-    pub fn with_wait_mode(mut self, mode: FenceWaitMode) -> Self {
+    pub fn with_wait_mode(self, mode: FenceWaitMode) -> Self {
         #[cfg(not(any(
             target_os = "macos",
             target_os = "linux",
@@ -481,7 +481,8 @@ impl ProducerFence {
             target_os = "windows"
         ))]
         {
-            match &mut self.0 {
+            let mut this = self;
+            match &mut this.0 {
                 #[cfg(target_os = "macos")]
                 FenceInner::Metal(m) => m.mode = mode,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -489,7 +490,7 @@ impl ProducerFence {
                 #[cfg(target_os = "windows")]
                 FenceInner::Win(w) => w.mode = mode,
             }
-            self
+            this
         }
     }
 

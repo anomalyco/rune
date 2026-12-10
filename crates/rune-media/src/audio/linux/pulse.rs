@@ -116,6 +116,7 @@ pub(super) fn pa_format(format: SampleFormat) -> c_int {
 
 /// Computes frame-aligned `pa_buffer_attr` targeting ~60 ms `tlength` and ~10 ms `minreq`,
 /// leaving `maxlength`, `prebuf`, and `fragsize` at `u32::MAX` (server defaults).
+#[cfg(test)]
 pub(super) fn buffer_attr(sample_rate: u32, frame_bytes: usize) -> PaBufferAttr {
     buffer_attr_with_latency(sample_rate, frame_bytes, TARGET_LATENCY_MS)
 }

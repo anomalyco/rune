@@ -88,8 +88,7 @@ impl DmabufBuffer {
             // SAFETY: `lseek` queries the size of a live descriptor owned by `plane.fd`.
             let len = unsafe { libc::lseek(raw_fd, 0, libc::SEEK_END) };
             // SAFETY: rewinds the same owned descriptor back to offset 0.
-            let rewind = unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) };
-            drop(rewind);
+            let _ = unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) };
             let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
             // SAFETY: `fstat` writes into `stat` for a live descriptor owned by `plane.fd`.
             let dev_ino = if unsafe { libc::fstat(raw_fd, stat.as_mut_ptr()) } == 0 {

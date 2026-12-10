@@ -73,7 +73,8 @@ pub struct LottieCacheStats {
 }
 
 struct LruSlot {
-    state: Arc<State>,
+    /// Retained strongly so `weak_map` upgrades succeed while resident in the LRU.
+    _state: Arc<State>,
     bytes: usize,
     last_used: u64,
 }
@@ -154,7 +155,7 @@ impl CacheInner {
         self.lru.insert(
             id,
             LruSlot {
-                state,
+                _state: state,
                 bytes,
                 last_used: tick,
             },

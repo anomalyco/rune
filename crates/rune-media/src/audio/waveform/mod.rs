@@ -419,7 +419,7 @@ impl WaveformMipmap {
         target_bins: usize,
     ) -> Vec<WaveformBin> {
         let mut out = vec![WaveformBin::SILENT; target_bins];
-        drop(self.query_range_into(start_frame, end_frame, &mut out));
+        let _ = self.query_range_into(start_frame, end_frame, &mut out);
         out
     }
 }

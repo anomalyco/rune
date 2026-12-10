@@ -65,6 +65,7 @@ mod win_format_tests;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+#[cfg(test)]
 pub(crate) use draw::NO_CLIP;
 pub use draw::SurfaceDraw;
 #[doc(hidden)]
@@ -82,6 +83,7 @@ pub use pipeline::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
     ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,
 };
+#[cfg(any(target_os = "windows", test))]
 pub(crate) use reference::{gamut_to_linear_srgb, matrix_kr_kb};
 pub use reference::{linear, nv12_reference, p010_reference, synthetic};
 pub(crate) use release::replace as replace_release;

@@ -681,7 +681,7 @@ impl DisplayLinkCore {
     }
 
     pub fn stop(&mut self) -> Effects<LinkEffect> {
-        drop(self.take_urgent());
+        let _ = self.take_urgent();
         self.last_tick = None;
         self.precise_scroll_until = None;
         self.drain.reset_queue();
@@ -817,7 +817,7 @@ impl DisplayLinkCore {
         }
         if let Some(orig_target) = retry_target {
             if now < orig_target && self.last_target == Some(orig_target) {
-                drop(self.take_urgent());
+                let _ = self.take_urgent();
                 return (Opportunity::Tick(orig_target), None);
             }
         } else if retry_urgent && !self.is_urgent() {
