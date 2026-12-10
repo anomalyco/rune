@@ -230,7 +230,7 @@ mod builtin_lex {
         DIFF_LEXER.with_borrow_mut(|l| {
             let tokens = l.hl.highlight(lang, code);
             l.sync_gauge();
-            let mut runs = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
+            let mut runs: Vec<PackedChunkRun> = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
             for (r, token) in tokens {
                 let Some(kind) = crate::syntax::kind(token) else { continue };
                 let (Ok(start), Ok(end)) = (u32::try_from(r.start), u32::try_from(r.end)) else {
