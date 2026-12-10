@@ -1,7 +1,6 @@
 //! Offscreen GPU fallback rendering for `--inspect-socket` commands targeting covered, occluded,
 //! minimized, or screen-locked native windows.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +9,7 @@ use crate::render::Gpu;
 use crate::time::Instant;
 use crate::window::DriverBridge;
 use crate::window::host::{CompositorFrame, Host};
+use rustc_hash::FxHashMap;
 
 /// Grace period before an awaited frame or `snap` on an apparently uncovered window falls back to
 /// offscreen GPU rendering (for example when the desktop is locked or display-link ticks stall).
@@ -24,10 +24,11 @@ struct CachedTarget {
 }
 
 /// Event-loop-owned cache of offscreen fallback textures keyed by window key so repeated occluded
-/// captures reuse GPU textures without reallocation and drop cleanly on shutdown.
+/// captures reuse GPU textures without reallocation and drop cleanly on shutdown. Keys are this
+/// app's own window keys (trusted internal keys), so the map hashes with Fx.
 #[derive(Default)]
 pub(super) struct OffscreenFallbackCache {
-    targets: HashMap<String, CachedTarget>,
+    targets: FxHashMap<String, CachedTarget>,
 }
 
 impl OffscreenFallbackCache {
@@ -38,11 +39,8 @@ impl OffscreenFallbackCache {
         size: (u32, u32),
         format: wgpu::TextureFormat,
     ) -> &CachedTarget {
-        let gpu_ptr = Arc::as_ptr(gpu) as usize;
-        let needs_new = self.targets.get(key).is_none_or(|t| {
-            t.gpu_ptr != gpu_ptr || t.size != size || t.format != format
-        });
-        if needs_new {
+        let gpu_ptr = Arc::as_ptr(gpu).addr();
+        let create = || {
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("inspect offscreen fallback"),
                 size: wgpu::Extent3d {
@@ -58,16 +56,24 @@ impl OffscreenFallbackCache {
                 view_formats: &[],
             });
             let view = texture.create_view(&Default::default());
-            self.targets.insert(
-                key.to_owned(),
-                CachedTarget {
-                    gpu_ptr,
-                    size,
-                    format,
-                    texture,
-                    view,
-                },
-            );
+            CachedTarget {
+                gpu_ptr,
+                size,
+                format,
+                texture,
+                view,
+            }
+        };
+        // A stale target is replaced in place, so a resize or GPU swap keeps the key's `String`
+        // instead of allocating a new one only for `insert` to drop it.
+        match self.targets.get_mut(key) {
+            Some(t) if t.gpu_ptr != gpu_ptr || t.size != size || t.format != format => {
+                *t = create();
+            }
+            Some(_) => {}
+            None => {
+                self.targets.insert(key.to_owned(), create());
+            }
         }
         &self.targets[key]
     }

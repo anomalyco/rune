@@ -306,7 +306,10 @@ impl OverlayCore {
             );
         }
         layer.set_secure_focus(secure_focus);
-        if let Some(wake) = crate::sync::lock_unpoisoned(&self.shared.wake).clone() {
+        // Clone the waker out first: an `if let` scrutinee's guard lives through its body, which
+        // would hold `shared.wake` across `watch_exclusive_keys`.
+        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
+        if let Some(wake) = wake {
             layer.watch_exclusive_keys(wake, hold_keys);
         }
         self.wayland_globals = Some(layer.globals_handle());
