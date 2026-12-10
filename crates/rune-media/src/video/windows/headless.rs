@@ -108,16 +108,16 @@ pub(crate) fn unlayer(shared: &Arc<Shared>, surface: &NativeSurface) {
     );
 }
 
-pub(super) fn created(shared: &Arc<Shared>) {
+pub(in crate::video) fn created(shared: &Arc<Shared>) {
     // Media Foundation's network source sends no headers of ours.
     if !shared.headers.is_empty() {
         lock(&shared.ctl).fail("request headers aren't supported for clips on Windows yet".into());
     }
 }
 
-pub(super) fn enable() {}
+pub(in crate::video) fn enable() {}
 
-pub(super) fn probe(
+pub(in crate::video) fn probe(
     native: &mut Native,
     source: &MediaSource,
     _: &[(String, String)],
@@ -128,7 +128,7 @@ pub(super) fn probe(
     Ok(meta)
 }
 
-pub(super) fn decode(
+pub(in crate::video) fn decode(
     native: &mut Native,
     source: &MediaSource,
     headers: &[(String, String)],
@@ -140,7 +140,7 @@ pub(super) fn decode(
     native.still.as_mut().ok_or("no video track")?.frame(at)
 }
 
-pub(super) fn preload(shared: &Arc<Shared>) {
+pub(in crate::video) fn preload(shared: &Arc<Shared>) {
     let mut native = lock(&shared.native);
     let c = lock(&shared.ctl);
     if !c.failed() && native.pipe.is_none() {
@@ -150,7 +150,7 @@ pub(super) fn preload(shared: &Arc<Shared>) {
 }
 
 /// Whether a seek or step is still waiting for its picture to land.
-pub(super) fn is_seeking(shared: &Shared) -> bool {
+pub(in crate::video) fn is_seeking(shared: &Shared) -> bool {
     let native = lock(&shared.native);
     let c = lock(&shared.ctl);
     if c.failed() {
@@ -163,7 +163,7 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
 }
 
 /// Media presentation timestamp of the picture currently on screen (surface or layer).
-pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
+pub(in crate::video) fn presented_time(shared: &Shared) -> Option<f64> {
     if shared.kind == Kind::Audio {
         return None;
     }
@@ -180,7 +180,7 @@ pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
 
 /// Audio, and video on its layer: where the clock has it now. The clock runs only while the sound
 /// does (or the layer shows the pictures), so it's always the one to read.
-pub(super) fn live_time(shared: &Shared, _: bool) -> Option<f64> {
+pub(in crate::video) fn live_time(shared: &Shared, _: bool) -> Option<f64> {
     let native = shared.native.try_lock().ok()?;
     if shared.kind != Kind::Audio && native.screen != Screen::Layer {
         return None;
@@ -191,6 +191,6 @@ pub(super) fn live_time(shared: &Shared, _: bool) -> Option<f64> {
 }
 
 /// When the frame that draws the clip next should come; None while nothing is due.
-pub(super) fn due(shared: &Shared) -> Option<Instant> {
+pub(in crate::video) fn due(shared: &Shared) -> Option<Instant> {
     shared.native.try_lock().ok()?.due
 }

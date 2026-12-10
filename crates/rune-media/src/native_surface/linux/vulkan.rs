@@ -5,11 +5,11 @@ use super::DmabufBuffer;
 use crate::native_surface::dmabuf_barrier::{
     BarrierSpec, ExternalQueueFamily, ReadTarget, TransferPhase,
 };
-use crate::native_surface::vk_sync_fd;
 use crate::native_surface::dmabuf_format::{
     self, BarrierAspects, BindingPlan, ImportMode, ImportPlan, MAX_DMABUF_PLANES, ModifierProps,
     RawModifierCandidate, VkFormatTag,
 };
+use crate::native_surface::vk_sync_fd;
 use ash::vk;
 use std::os::fd::{IntoRawFd, OwnedFd};
 use wgpu::hal::api::Vulkan;
@@ -59,12 +59,6 @@ pub(super) fn encode_barrier_cb(
             }
         }
     }
-    let memory_barrier = spec.memory_barrier.map(|m| {
-        vk::MemoryBarrier::default()
-            .src_access_mask(vk_access(m.src_access))
-            .dst_access_mask(vk_access(m.dst_access))
-    });
-    let memory_barriers: &[vk::MemoryBarrier<'_>] = memory_barrier.as_slice();
     let label = match (phase, target) {
         (TransferPhase::Acquire, ReadTarget::TransferSrc) => "dmabuf copy acquire barrier",
         (TransferPhase::Release, ReadTarget::TransferSrc) => "dmabuf copy release barrier",
