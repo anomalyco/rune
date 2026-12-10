@@ -128,6 +128,15 @@ fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
     return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
 }
 
+fn image_texel_srgb(t: vec2<i32>) -> vec4<f32> {
+    let c = textureLoad(images, t, 0);
+    if (c.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let lin = select(c.rgb / c.a, c.rgb, c.a >= 1.0);
+    return vec4<f32>(srgb_encode(lin) * c.a, c.a);
+}
+
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
     let screen = i.pos.xy + projection.xy;
@@ -146,19 +155,26 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let uv_pos = (screen - i.rect_half.xy) * i.uv_xform.zw;
-    let tex_dim = vec2<f32>(textureDimensions(images, 0));
-    let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
-    let c = textureSampleLevel(images, image_sampler, sample_uv, 0.0);
-    var col = c;
+    var col: vec4<f32>;
     if (g.flags.x > 0.5) {
-        if (c.a <= 0.0) {
-            return vec4<f32>(0.0);
-        }
-        if (c.a < 1.0) {
-            col = vec4<f32>(srgb_encode(c.rgb / c.a) * c.a, c.a);
-        } else {
-            col = vec4<f32>(srgb_encode(c.rgb), c.a);
-        }
+        // sRGB-blend frame: filter in premultiplied sRGB encoding so scaled images match vector
+        // anti-aliasing in the same frame, clamped to the slot's own texels.
+        let lo = vec2<i32>(i.uv_xform.xy);
+        let hi = vec2<i32>(i.uv_bounds.zw - vec2<f32>(0.5));
+        let local = uv_pos - vec2<f32>(0.5);
+        let base = floor(local);
+        let f = local - base;
+        let t0 = clamp(lo + vec2<i32>(base), lo, hi);
+        let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
+        col = mix(
+            mix(image_texel_srgb(t0), image_texel_srgb(vec2<i32>(t1.x, t0.y)), f.x),
+            mix(image_texel_srgb(vec2<i32>(t0.x, t1.y)), image_texel_srgb(t1), f.x),
+            f.y,
+        );
+    } else {
+        let tex_dim = vec2<f32>(textureDimensions(images, 0));
+        let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
+        col = textureSampleLevel(images, image_sampler, sample_uv, 0.0);
     }
     return (col * (i.img_meta.x * cov)) * alpha;
 }
