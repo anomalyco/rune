@@ -239,10 +239,11 @@ fn invalidate_prewarm_for_pipeline_cache() {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
         use super::super::pipelines::vulkan_cache::{EnvOverride, parse_env_override};
-        if matches!(
-            parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref()),
-            EnvOverride::Default
-        ) {
+        static OVERRIDE: std::sync::OnceLock<EnvOverride> = std::sync::OnceLock::new();
+        let env_override = *OVERRIDE.get_or_init(|| {
+            parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref())
+        });
+        if env_override == EnvOverride::Default {
             invalidate_prewarm_for_policy();
         }
     }

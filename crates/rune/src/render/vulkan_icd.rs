@@ -60,7 +60,8 @@ pub(crate) fn has_override_env(lookup: impl Fn(&str) -> Option<OsString>) -> boo
 /// Checks [`has_override_env`] against the current process environment.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn has_override_env_process() -> bool {
-    has_override_env(rune_core::env::var_os)
+    static OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| has_override_env(rune_core::env::var_os))
 }
 
 /// Maps a Linux DRM kernel driver name (the file name of
@@ -666,8 +667,10 @@ fn x11_display_device() -> Option<crate::gpu::pick::CompositorDevice> {
 
 #[cfg(target_os = "linux")]
 fn display_server_device() -> Option<crate::gpu::pick::CompositorDevice> {
+    static SESSION: std::sync::OnceLock<DisplaySession> = std::sync::OnceLock::new();
+    let session = *SESSION.get_or_init(|| select_display_session(rune_core::env::var_os));
     resolve_display_device(
-        select_display_session(rune_core::env::var_os),
+        session,
         crate::gpu::pick::compositor_device,
         x11_display_device,
     )
