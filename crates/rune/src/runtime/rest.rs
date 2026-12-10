@@ -488,6 +488,7 @@ impl RuntimeCore {
         self.commit.dirty = true;
         self.commit.relayout = true;
         self.tree.sync_nodes_gauge();
+        self.commit.sync_scene_gauge(&self.scene);
     }
 
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
@@ -508,6 +509,7 @@ impl RuntimeCore {
         self.frame.rest();
         shrink_vec(&mut self.events, 32);
         self.scene.shrink_to_live();
+        self.commit.sync_scene_gauge(&self.scene);
         if let Some(a11y) = self.host.a11y_mut() {
             a11y.rest();
         }

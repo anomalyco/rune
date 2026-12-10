@@ -48,3 +48,32 @@ fn shrink_to_live_compacts_unmounted_nodes_and_tracks_preserving_live_state() {
     scene.shrink_to_live();
     assert!(scene.store.is_animating_any());
 }
+
+#[test]
+fn scene_estimated_bytes_tracks_growth_and_shrink_to_live() {
+    let mut scene = Scene::new();
+    let empty_bytes = scene.estimated_bytes();
+    let root = NodeId(1);
+    scene.insert(root, NodeSpec::new(Rect::new(0.0, 0.0, 900.0, 700.0)), Mount::Initial);
+    for i in 0..1000u64 {
+        let id = NodeId(10 + i);
+        scene.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 20.0, 400.0, 18.0)).parent(root), Mount::Initial);
+        scene.set(id, prop::OPACITY, 0.8);
+    }
+    scene.frame_at(0.0);
+    let peak_scene = scene.estimated_bytes();
+    let peak_store = scene.store().estimated_bytes();
+    assert!(peak_scene > empty_bytes + 1000 * std::mem::size_of::<crate::scene::Node>(), "peak scene bytes: {peak_scene}");
+    assert!(peak_store > 0, "store bytes must be positive with active tracks");
+    assert!(peak_scene > peak_store, "scene bytes include both node tables and store");
+
+    for i in 0..1000u64 {
+        scene.remove(NodeId(10 + i));
+    }
+    scene.frame_at(1.0);
+    scene.shrink_to_live();
+    let rested_scene = scene.estimated_bytes();
+    let rested_store = scene.store().estimated_bytes();
+    assert!(rested_scene < peak_scene / 4, "shrink_to_live must drop scene bytes: {rested_scene} vs {peak_scene}");
+    assert!(rested_store < peak_store / 4, "shrink_to_live must drop store bytes: {rested_store} vs {peak_store}");
+}

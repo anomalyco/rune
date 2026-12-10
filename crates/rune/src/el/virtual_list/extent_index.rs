@@ -329,12 +329,16 @@ impl RowExtentIndex {
     }
 
     /// Approximate heap bytes retained by B-tree nodes and run buffers (`0` while empty or uniform).
-    #[cfg(test)]
-    pub(crate) fn heap_bytes(&self) -> usize {
+    pub(crate) fn estimated_bytes(&self) -> usize {
         match &self.root {
             Root::Empty | Root::Single(..) => 0,
-            Root::Tree(n) => std::mem::size_of::<Node>() + n.heap_bytes(),
+            Root::Tree(n) => std::mem::size_of::<Node>().saturating_add(n.heap_bytes()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.estimated_bytes()
     }
 
     fn raw_extent_and_gen_of(&self, index: usize) -> Option<(f64, u32)> {
