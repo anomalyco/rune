@@ -26,8 +26,10 @@ use crate::{
 pub const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_000);
 
 /// Minimum spacing between passive live bar chart (`El::shape_with_rev`) revision bumps during
-/// continuous high-refresh drawing (~30 Hz).
-pub(crate) const LIVE_CHART_PACE: Duration = Duration::from_millis(33);
+/// continuous high-refresh drawing. Set below one 120 Hz refresh period (7 ms vs 8.33 ms) so
+/// 60 Hz and 120 Hz ProMotion displays step smoothly 1 bar per drawn frame without 33↔50 ms
+/// beat judder or multi-bar jumps, while still coalescing uncapped >150 Hz synthetic bursts.
+pub(crate) const LIVE_CHART_PACE: Duration = Duration::from_millis(7);
 
 /// Common monotonic process launch origin shared across per-window frame and shared process
 /// memory projections so `at_ms` and `last_rest_reclaim_at_ms` align on one timeline.
@@ -380,25 +382,30 @@ impl PerfObserverHandle {
             return None;
         }
         let just_froze = !was_frozen && core.monitor.snapshot(at).capture() == Capture::Frozen;
+        let is_unprompted_self_draw =
+            core.self_draw == SelfDraw::IgnoreNextUnprompted && !has_input && !just_froze;
         if is_drawn && let Some(sample) = core.monitor.latest_frame().copied() {
             let bar = LiveBar::from_sample(&sample);
-            core.live_ring.push(bar);
             let budget_ms = dur_ms(core.config.work_budget) as f32;
-            let latest_p995 = bar.p995_ms_opt();
-            let raw_rung = core.live_ring.raw_ceil_rung(budget_ms, latest_p995);
-            step_ceil(
-                &mut core.ceil_state,
-                CeilEvent::Sample { raw_rung, now: at },
-            );
-            let ceil_changed = core.ceil_state.rung_ms() != prev_ceil;
-            if step_live_chart_pace(
-                &mut core.live_chart_pace,
-                LiveChartEvent::BarPushed {
-                    now: at,
-                    immediate: just_froze || ceil_changed,
-                },
-            ) {
-                self.bump_drawn_gen();
+            let breaches_or_spikes = bar.work_ms_pos().is_some_and(|ms| ms > budget_ms || ms > prev_ceil);
+            if !is_unprompted_self_draw || breaches_or_spikes {
+                core.live_ring.push(bar);
+                let latest_p995 = bar.p995_ms_opt();
+                let raw_rung = core.live_ring.raw_ceil_rung(budget_ms, latest_p995);
+                step_ceil(
+                    &mut core.ceil_state,
+                    CeilEvent::Sample { raw_rung, now: at },
+                );
+                let ceil_changed = core.ceil_state.rung_ms() != prev_ceil;
+                if step_live_chart_pace(
+                    &mut core.live_chart_pace,
+                    LiveChartEvent::BarPushed {
+                        now: at,
+                        immediate: just_froze || ceil_changed,
+                    },
+                ) {
+                    self.bump_drawn_gen();
+                }
             }
         }
         let ceil_stepped_up = core.ceil_state.rung_ms() > prev_ceil;

@@ -229,6 +229,11 @@ impl PerfPanelState {
         self.observer.core.borrow().live_ring.to_vec()
     }
 
+    /// Copies retained [`LiveRing`] bars into `dst` with zero heap allocation.
+    pub fn copy_live_ring_into(&self, dst: &mut crate::ui::ring::LiveRing) {
+        self.observer.core.borrow().live_ring.copy_into(dst);
+    }
+
     /// Returns `true` when displaying a deterministic seeded preview snapshot.
     #[inline]
     pub fn is_seeded(&self) -> bool {

@@ -219,6 +219,14 @@ impl LiveRing {
         self.iter_tail(self.len).collect()
     }
 
+    /// Copies the ring contents into `dst` in place with zero heap allocation.
+    #[inline]
+    pub fn copy_into(&self, dst: &mut Self) {
+        dst.buf = self.buf;
+        dst.head = self.head;
+        dst.len = self.len;
+    }
+
     /// Maximum retained UI allocation bytes across the full ring so bars do not jump vertically
     /// when a single spike exits the leftmost visible pixel column.
     pub fn max_alloc_bytes(&self) -> u64 {

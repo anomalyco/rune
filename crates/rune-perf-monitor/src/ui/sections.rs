@@ -290,7 +290,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             let zero_top = (tray_h - 11.0).max(14.0);
             axis = axis.child(axis_tick(axis_w, zero_top, "0", theme.text_faint));
             let hist_opts = ChartOpts {
-                ceil_ms: Some(ceil),
+                ceil_ms: (!ctx.live_bars).then_some(ceil),
                 ..ChartOpts::default()
             };
             let hist_tray = chart_tray(

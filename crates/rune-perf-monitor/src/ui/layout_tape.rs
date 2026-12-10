@@ -240,7 +240,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         );
         let tray = rune::memo("bt-tray", tray_ver, || {
             let opts = ChartOpts {
-                ceil_ms: Some(ceil),
+                ceil_ms: (!ctx.live_bars).then_some(ceil),
                 ..ChartOpts::default()
             };
             chart_tray(
