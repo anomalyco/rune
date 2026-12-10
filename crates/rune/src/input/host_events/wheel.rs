@@ -14,7 +14,7 @@ fn is_pinch_wheel_mods(mods: crate::Mods) -> bool {
 /// global hotkeys, or ordinary scrolling.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
-pub(crate) fn delta_pinch_enabled(is_macos: bool) -> bool {
+pub(crate) const fn delta_pinch_enabled(is_macos: bool) -> bool {
     !is_macos
 }
 
@@ -314,6 +314,7 @@ pub(crate) fn wheel_from_delta_with_cancel(
     );
     wheel_core(rt, input)
 }
+
 
 #[cfg(test)]
 pub(crate) fn windows_wheel_from_delta_with_count(

@@ -266,7 +266,7 @@ pub(super) fn resolve_tick(
     raw_target: u64,
     raw_fired: u64,
     host_frequency: f64,
-    is_fresh: impl FnOnce(Duration) -> bool,
+    is_fresh: impl FnOnce(Duration, Duration) -> bool,
 ) -> (Option<Instant>, bool) {
     if raw_target == 0 {
         return (None, false);
@@ -275,15 +275,10 @@ pub(super) fn resolve_tick(
         Some(NativeBackend::Ca(_)) => {
             let media_now = current_media_time();
             let age = media_tick_age(media_now, f64::from_bits(raw_fired));
-            if is_fresh(age) {
-                (
-                    Some(media_target_time(
-                        now,
-                        media_now,
-                        f64::from_bits(raw_target),
-                    )),
-                    false,
-                )
+            let target = media_target_time(now, media_now, f64::from_bits(raw_target));
+            let lead = target.saturating_duration_since(now);
+            if is_fresh(age, lead) {
+                (Some(target), false)
             } else {
                 (None, true)
             }
@@ -295,11 +290,10 @@ pub(super) fn resolve_tick(
             } else {
                 Duration::ZERO
             };
-            if is_fresh(age) {
-                (
-                    Some(target_time(now, host_now, raw_target, host_frequency)),
-                    false,
-                )
+            let target = target_time(now, host_now, raw_target, host_frequency);
+            let lead = target.saturating_duration_since(now);
+            if is_fresh(age, lead) {
+                (Some(target), false)
             } else {
                 (None, true)
             }

@@ -148,6 +148,8 @@ pub(in crate::runtime) struct PaintFastState {
     /// Set when window-level animated image playback resumes (`true -> false`) so the host paints
     /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
     pub(in crate::runtime) image_resume_pending: bool,
+    /// Monotonic counter bumped whenever `loop_step` patches `RuntimeCore::instances` in place.
+    pub(in crate::runtime) loop_steps: u64,
     /// Whether the prior non-snapshot paint frame dropped glyphs from atlas overflow, bounding
     /// automatic recovery wakes to one retry so permanently overflowing frames cannot spin idly.
     pub(in crate::runtime) prev_frame_missed_glyphs: bool,
@@ -226,6 +228,25 @@ impl PaintFastState {
     #[inline]
     pub(super) fn record_painted_rev(&mut self, id: NodeId, epoch: u32, rev: u64) {
         self.painted_revs.insert(id, (epoch, rev));
+    }
+
+    /// Advances a local `painted_revs` entry from `old_epoch` to `new_epoch` when a commit rebuilds
+    /// `id` with a `ShapeBuilder` bound to the same revision source, returning this window's stored
+    /// painted revision (or `None` when absent or from a different epoch).
+    #[inline]
+    pub(in crate::runtime) fn carry_painted_rev_epoch(
+        &mut self,
+        id: NodeId,
+        old_epoch: u32,
+        new_epoch: u32,
+    ) -> Option<u64> {
+        let entry = self.painted_revs.get_mut(&id)?;
+        if entry.0 == old_epoch {
+            entry.0 = new_epoch;
+            Some(entry.1)
+        } else {
+            None
+        }
     }
 
     #[cfg(test)]

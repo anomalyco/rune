@@ -2,6 +2,42 @@
 
 use super::*;
 
+/// Whether a presented or settled window frame is eligible to record or promote a resting
+/// [`Presented`] snapshot.
+///
+/// Excludes hidden windows, in-flight async GPU pipeline builds, active frame-trace captures,
+/// unconfigured swap chains (`surface_swap == 0`), and 16-byte GPU pose-only frames
+/// (`no_pose_plan == false`, where `rt.instances` remains intentionally un-spliced at the armed
+/// base scroll offset).
+#[inline]
+pub(super) const fn window_frame_rests(
+    hidden: bool,
+    async_pending: bool,
+    trace_frames: bool,
+    surface_swap: u64,
+    no_pose_plan: bool,
+) -> bool {
+    !hidden && !async_pending && !trace_frames && surface_swap != 0 && no_pose_plan
+}
+
+/// Evaluates `(idle, keep_active)` for post-present (`settle_window_frame`) and unchanged
+/// quiet-frame (`handle_unchanged`) settlement so both paths share identical live, dirty,
+/// pending-input, async-fallback, host-window, paint-clock, timer, wheel-gesture, and
+/// frame-trace checks.
+#[inline]
+pub(super) fn evaluate_window_keep_active(
+    rt: &RuntimeCore,
+    animating: bool,
+    window_moving: bool,
+    next_tick: Option<Instant>,
+    gesture_active: bool,
+    trace_frames: bool,
+) -> (bool, bool) {
+    let moving = animating || window_moving || rt.retained_present_animating();
+    let idle = Presented::runtime_idle(rt, moving, next_tick);
+    (idle, !idle || gesture_active || trace_frames)
+}
+
 /// Snapshots cumulative per-window remount and (when `renderer` is `Some`) GPU upload fast-path
 /// counters into a borrowed [`crate::FrameFastPaths`] and delivers it strictly when a gated
 /// `FrameObservation` consumer is enabled for this `Drawn` attempt, immediately before the
@@ -294,7 +330,13 @@ impl WindowFrame<'_> {
             .as_ref()
             .is_some_and(|(_, r)| r.async_pipelines_pending());
         let surface = quiet_app::presented_surface(l, self.state.corners);
-        let rests = !self.state.hidden && !async_pending && !trace_frames && surface.swap != 0;
+        let rests = window_frame_rests(
+            self.state.hidden,
+            async_pending,
+            trace_frames,
+            surface.swap,
+            self.state.pose_plan.is_none(),
+        );
         self.host.idle = Presented::settle_surface(
             &mut l.presented,
             self.host.app.rt(),
@@ -319,7 +361,11 @@ impl WindowFrame<'_> {
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
-        if !self.state.hidden && (!self.host.idle || trace_frames) {
+        #[cfg(target_os = "macos")]
+        let gesture_active = self.host.app.rt().wheel_gesture_active();
+        #[cfg(not(target_os = "macos"))]
+        let gesture_active = false;
+        if !self.state.hidden && (!self.host.idle || gesture_active || trace_frames) {
             #[cfg(target_os = "macos")]
             if !crate::platform::display_link::DisplayLink::start_slot(
                 &mut l.native.pacing,

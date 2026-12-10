@@ -57,12 +57,21 @@ impl Callback {
     /// Clears `wake_pending` before reading a coherent `(target, fired_at)` snapshot so a tick
     /// arriving after this read is guaranteed to wake the main thread and never pairs a stale
     /// target with a newer fire timestamp.
+    #[cfg(test)]
     pub(super) fn take_target(&self) -> (u64, u64) {
+        let (target, fired_at, _) = self.take_target_seq();
+        (target, fired_at)
+    }
+
+    /// Like `take_target`, also returning `Some((consumed_seq, prev_consumed_seq))` so an
+    /// unchanged quiet display tick can restore the tick if no newer tick has arrived.
+    pub(super) fn take_target_seq(&self) -> (u64, u64, Option<(u64, u64)>) {
         self.wake_pending.store(false, Ordering::SeqCst);
         loop {
             let s1 = self.seq.load(Ordering::SeqCst);
-            if s1 == self.consumed_seq.load(Ordering::Relaxed) {
-                return (0, 0);
+            let prev = self.consumed_seq.load(Ordering::Relaxed);
+            if s1 == prev {
+                return (0, 0, None);
             }
             if s1 & 1 != 0 {
                 std::hint::spin_loop();
@@ -74,7 +83,21 @@ impl Callback {
             let s2 = self.seq.load(Ordering::Relaxed);
             if s1 == s2 {
                 self.consumed_seq.store(s1, Ordering::Relaxed);
-                return (target, fired_at);
+                return (target, fired_at, Some((s1, prev)));
+            }
+        }
+    }
+
+    /// Restores `consumed_seq` back to `prev` if no newer tick has overwritten `consumed`.
+    pub(super) fn unconsume(&self, consumed: u64, prev: u64) {
+        if self.seq.load(Ordering::Acquire) == consumed {
+            match self.consumed_seq.compare_exchange(
+                consumed,
+                prev,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) | Err(_) => {}
             }
         }
     }

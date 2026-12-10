@@ -36,7 +36,7 @@ use self::callback::{Callback, INITIAL_PERIOD_NS};
 use self::timing::millihertz_period_ns;
 pub(crate) use super::display_link_machine::Opportunity;
 use super::display_link_machine::{
-    DisplayLinkCore, LinkEffect, pacing_of, power_poll_due, tick_is_fresh_for_scroll,
+    ClaimRollback, DisplayLinkCore, LinkEffect, pacing_of, power_poll_due, tick_is_fresh_for_scroll,
 };
 use super::macos::display_link_recovery::{
     AttachmentEffect, AttachmentEvent, AttachmentState, DisplayWakeObserver, WakeSignal, retry_due,
@@ -59,6 +59,9 @@ pub(crate) struct DisplayLink {
     display: Option<u32>,
     screen_max_hz: Option<f64>,
     last_power_check: Option<Instant>,
+    /// Saved rollback for the most recent `next_frame_with_retry` claim so an unchanged quiet
+    /// `DisplayTick` can release the vsync slot without advancing `last_target` or losing the tick.
+    last_claim: Option<(ClaimRollback, Option<(u64, u64)>)>,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -171,6 +174,7 @@ impl DisplayLink {
             display: None,
             screen_max_hz: None,
             last_power_check: None,
+            last_claim: None,
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -203,6 +207,7 @@ impl DisplayLink {
     }
 
     fn reset_core_for_rebuild(&mut self) {
+        self.last_claim = None;
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();
@@ -212,6 +217,7 @@ impl DisplayLink {
     }
 
     fn record_attachment_failure(&mut self, what: &str, status: i32) {
+        self.last_claim = None;
         let now = crate::time::now();
         for effect in step_attachment(&mut self.attachment, AttachmentEvent::Failed { status }) {
             match effect {
@@ -417,12 +423,13 @@ impl DisplayLink {
         &mut self,
         slot_retry: Option<(Option<Instant>, bool)>,
     ) -> Opportunity {
+        self.last_claim = None;
         let was_coasting = !self.core.paced();
         if !self.start() {
             let _ = self.core.take_urgent();
             return Opportunity::Now;
         }
-        let (raw_target, raw_fired) = self.callback.take_target();
+        let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
         let now = crate::time::now();
         if power_poll_due(self.last_power_check, now) {
             self.refresh_power_state(now);
@@ -436,8 +443,11 @@ impl DisplayLink {
             raw_target,
             raw_fired,
             self.callback.host_frequency,
-            |age| tick_is_fresh_for_scroll(age, hw_period, was_coasting, precise_scroll),
+            |age, lead| {
+                tick_is_fresh_for_scroll(age, lead, hw_period, was_coasting, precise_scroll)
+            },
         );
+        let rollback = self.core.rollback_snapshot();
         let (opportunity, skip) = match slot_retry {
             Some((retry_target, retry_urgent)) => {
                 self.core
@@ -445,6 +455,9 @@ impl DisplayLink {
             }
             None => self.core.claim_with_skip(tick, stale_tick, now),
         };
+        if opportunity.target().is_some() {
+            self.last_claim = Some((rollback, consumed));
+        }
         #[cfg(feature = "frame-profile")]
         if let Some(reason) = skip {
             crate::frame::live_log::pacing_skip(reason);
@@ -453,6 +466,17 @@ impl DisplayLink {
         let _ = skip;
         self.sync_promotion(now);
         opportunity
+    }
+
+    /// Rolls back the tentative claim from `next_frame_slot` when a quiet `DisplayTick` produced
+    /// no visual change and skipped acquiring/presenting a drawable.
+    pub(crate) fn unclaim(&mut self) {
+        if let Some((rollback, consumed)) = self.last_claim.take() {
+            self.core.unclaim(rollback);
+            if let Some((seq, prev)) = consumed {
+                self.callback.unconsume(seq, prev);
+            }
+        }
     }
 
     /// Whether a frame that may draw nothing (a timer's, on a resting surface) can decide that
@@ -497,6 +521,7 @@ impl DisplayLink {
     }
 
     pub(crate) fn presented(&mut self, at: Instant) {
+        self.last_claim = None;
         self.core.presented(at);
         self.sync_promotion(at);
     }
@@ -527,6 +552,7 @@ impl DisplayLink {
     /// Keeps an active link coasting briefly (~150 ms) with zero draws and zero presents after
     /// a visible window settles idle. A stopped link stays stopped.
     pub(crate) fn coast(&mut self) {
+        self.last_claim = None;
         self.sync_period();
         for effect in self.core.coast() {
             if let LinkEffect::ArmCoast { ticks_left } = effect {
@@ -554,6 +580,7 @@ impl DisplayLink {
     /// Hard-stops the link immediately (occlusion, hide, minimize, backoff, zero resize,
     /// prewarm, device loss, or drop).
     pub(crate) fn stop(&mut self) {
+        self.last_claim = None;
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();

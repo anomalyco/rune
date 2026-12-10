@@ -159,6 +159,27 @@ impl ScrollTables {
         self.wheel_lock.phased()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn wheel_active_phased(&self, now: f64) -> bool {
+        self.wheel_lock.active_phased(now)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn wheel_phased_carries(&self, id: NodeId, now: f64) -> bool {
+        self.wheel_lock.phased_carries_viewport(id, now)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn wheel_phased_carrying(&self, now: f64) -> bool {
+        self.wheel_lock.phased_carrying(now)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn wheel_phased_hover_hold_due(&self, now: f64) -> Option<f64> {
+        self.wheel_lock.phased_hover_hold_due(now)
+    }
+
     #[inline]
     pub(in crate::runtime) fn wheel_notched(&mut self, now: f64, notch: bool) -> bool {
         self.wheel_lock.notched(now, notch)

@@ -129,7 +129,7 @@ impl Host {
                 #[cfg(not(target_os = "macos"))]
                 let fallback_draw = false;
                 if fallback_draw || self.win.as_ref().is_some_and(Win::paced) {
-                    self.redraw();
+                    self.redraw_display_tick();
                     self.shell(event_loop);
                 } else {
                     #[cfg(target_os = "macos")]

@@ -11,6 +11,14 @@ pub(super) const PHASED_IDLE: f64 = 1.0;
 /// A gesture that begins within this many seconds of one ending is its momentum (AppKit
 /// reports momentum as a phase of its own), so it keeps the axis.
 pub(super) const MOMENTUM_GAP: f64 = 0.05;
+/// Seconds without a delta while a phased trackpad or OS-momentum gesture stays hot for
+/// display-link pacing and hover hold (long enough to bridge slow momentum tails, short enough
+/// that fingers resting motionless or a missed `Ended` event release cleanly).
+const ACTIVE_GESTURE_IDLE: f64 = 0.2;
+/// Deadline comparison slack (matching `Nudge`'s `SLACK`) so a wake landing within sub-microsecond
+/// IEEE-754 / `time_scale` round-trip error of `due` releases the phased hover hold instead of
+/// scheduling a `dt = 0.0` wake spin.
+const PHASED_HOLD_SLACK: f64 = 1e-6;
 /// A run of vertical deltas stays with the viewport it began on while each comes within this
 /// many seconds of the last and the pointer within this many points of where it began, as
 /// Chromium latches a wheel's scroll (`content/browser/renderer_host/input/
@@ -342,6 +350,60 @@ impl WheelLock {
     /// The gesture is the momentum of one that ended (`WheelEvent::momentum`).
     pub(in crate::runtime) fn momentum(&self) -> bool {
         self.phase.momentum()
+    }
+
+    /// Whether a platform-phased trackpad gesture or its OS momentum is currently active at `now`
+    /// (deltas still arriving before `at + ACTIVE_GESTURE_IDLE` and not yet `Ended`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) fn active_phased(&self, now: f64) -> bool {
+        matches!(self.phase, WheelPhase::Phased { at } | WheelPhase::Momentum { at } if now < at + ACTIVE_GESTURE_IDLE)
+    }
+
+    /// Clock deadline until which an active phased trackpad/momentum gesture (or the brief
+    /// `MOMENTUM_GAP` bridge immediately after a normal finger lift before OS momentum starts)
+    /// carries content under a stationary pointer.
+    #[inline]
+    fn phased_hold_deadline(&self) -> Option<f64> {
+        match self.phase {
+            WheelPhase::Phased { at } | WheelPhase::Momentum { at } => Some(at + ACTIVE_GESTURE_IDLE),
+            WheelPhase::Ended { at, from: GestureKind::Phased, cancelled: false } => Some(at + MOMENTUM_GAP),
+            WheelPhase::Unphased { .. } | WheelPhase::Ended { .. } => None,
+        }
+    }
+
+    /// Whether an active phased trackpad/momentum gesture (or the brief `MOMENTUM_GAP` bridge
+    /// immediately after a normal finger lift before OS momentum starts) is currently carrying
+    /// content under a stationary pointer at `now`.
+    #[inline]
+    fn phased_hold_window(&self, now: f64) -> bool {
+        self.phased_hold_deadline()
+            .is_some_and(|due| now + PHASED_HOLD_SLACK < due)
+    }
+
+    /// Whether `id` is the latched viewport being scrolled by an active phased trackpad/momentum
+    /// gesture at `now` (used to hold hover under a stationary pointer until the gesture ends).
+    pub(in crate::runtime) fn phased_carries_viewport(&self, id: NodeId, now: f64) -> bool {
+        if !self.phased_hold_window(now) {
+            return false;
+        }
+        self.vertical.is_some_and(|v| v.phased && v.id == id)
+            || matches!(self.run.arriving(), WheelOwner::Horizontal(h) if *h == id)
+    }
+
+    /// Whether any latched viewport is carried by an active phased trackpad/momentum gesture at `now`.
+    #[inline]
+    pub(in crate::runtime) fn phased_carrying(&self, now: f64) -> bool {
+        self.phased_hover_hold_due(now).is_some()
+    }
+
+    /// Clock deadline when the phased trackpad hover hold should wake once to re-sync hover if
+    /// no further deltas or OS momentum arrive.
+    pub(in crate::runtime) fn phased_hover_hold_due(&self, now: f64) -> Option<f64> {
+        let due = self.phased_hold_deadline()?;
+        (now + PHASED_HOLD_SLACK < due
+            && (self.vertical.is_some_and(|v| v.phased)
+                || matches!(self.run.arriving(), WheelOwner::Horizontal(_))))
+            .then_some(due)
     }
 
     /// The next gesture starts, unphased. Only an owner whose gesture still has a delta waiting

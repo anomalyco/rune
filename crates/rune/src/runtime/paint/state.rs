@@ -599,6 +599,16 @@ impl PaintState {
         self.videos_active
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_videos_active_for_test(&mut self, active: bool) {
+        self.videos_active = active;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_animated_icons_for_test(&mut self, active: bool) {
+        self.animated_icons = active;
+    }
+
     #[inline]
     pub(crate) fn shader_clocks_active(&self) -> bool {
         self.shader_clocks_active

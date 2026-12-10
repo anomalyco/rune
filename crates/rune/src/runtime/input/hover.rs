@@ -133,6 +133,9 @@ impl RuntimeCore {
         let within_top = (!touch).then_some(pos_top).flatten();
         let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
         if tracked { self.within_next(within_top, &mut within); }
+        if self.tree.has_group_motion || self.tree.has_hover_share || self.tree.has_group_scale {
+            let _ = self.node_lists();
+        }
         let held = if for_build {
             let (mut candidates, mut flips, mut shared) = (
                 std::mem::take(&mut self.pointer.hover_hold.candidates),
@@ -339,8 +342,16 @@ impl RuntimeCore {
             }
         }
         if self.tree.has_group_motion || self.tree.has_hover_share || self.tree.has_group_scale {
-            for i in 0..n_nodes {
-                if !paint_seen[i] && self.include_offscreen_group_candidate(i, paint_seen) { add_chain(Some(i)); }
+            if let Some(lists) = self.tree.fresh_node_lists(self.commit.commit_gen()) {
+                for &i in &lists.hover_group_members {
+                    if i < n_nodes && !paint_seen[i] && self.include_offscreen_group_candidate(i, paint_seen) {
+                        add_chain(Some(i));
+                    }
+                }
+            } else {
+                for i in 0..n_nodes {
+                    if !paint_seen[i] && self.include_offscreen_group_candidate(i, paint_seen) { add_chain(Some(i)); }
+                }
             }
         }
         if out.len() > sorted_len {
@@ -654,6 +665,9 @@ impl RuntimeCore {
         let next_alone = if flips_ready {
             self.pointer.hover_hold.pending_alone
         } else if self.tree.has_hover_or_press_visuals {
+            if self.tree.has_group_motion || self.tree.has_hover_share || self.tree.has_group_scale {
+                let _ = self.node_lists();
+            }
             let top = self.pos_top();
             top_cached = Some(top);
             self.fill_candidates(top, None, &mut candidates);

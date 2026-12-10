@@ -281,3 +281,133 @@ fn caps_compose_monotonically_across_ambient_unfocused_low_power_and_thermal() {
     let (draws, _) = drive_ticks(&mut unfocused_lowest, t0, period_120, frame_work, 120, |_, _, _| {});
     assert_eq!(draws, 15, "unfocused_fps(15.0) must win over thermal 30 Hz and Low Power 60 Hz");
 }
+
+#[test]
+fn active_precise_trackpad_scroll_avoids_coasting_cutoff_and_returns_to_idle_rest() {
+    let t0 = crate::time::now();
+    let p120 = Duration::from_nanos(1_000_000_000 / 120); // 8.333 ms (idle coast max 6.25 ms, active max 7.83 ms)
+    let p60 = Duration::from_nanos(1_000_000_000 / 60); // 16.667 ms (idle coast max 12.5 ms, active max 16.17 ms)
+    let lead2 = |period: Duration, age: Duration| (period * 2).saturating_sub(age);
+
+    // Active precise scroll widens Coasting -> Active freshness past the 3/4 * hw_period idle
+    // coasting cutoff up to the active window while still rejecting stalled or low-lead ticks.
+    assert!(!tick_is_fresh_for_scroll(Duration::from_millis(7), lead2(p120, Duration::from_millis(7)), p120, true, false));
+    assert!(tick_is_fresh_for_scroll(Duration::from_millis(7), lead2(p120, Duration::from_millis(7)), p120, true, true));
+    assert!(!tick_is_fresh_for_scroll(Duration::from_millis(9), lead2(p120, Duration::from_millis(9)), p120, true, true));
+    assert!(!tick_is_fresh_for_scroll(Duration::from_millis(14), lead2(p60, Duration::from_millis(14)), p60, true, false));
+    assert!(tick_is_fresh_for_scroll(Duration::from_millis(14), lead2(p60, Duration::from_millis(14)), p60, true, true));
+    assert!(!tick_is_fresh_for_scroll(Duration::from_millis(17), lead2(p60, Duration::from_millis(17)), p60, true, true));
+    assert!(!tick_is_fresh_for_scroll(Duration::from_millis(3), Duration::from_millis(2), p120, true, true));
+
+    // Simulate 120 Hz and 60 Hz continuous precise trackpad scrolling where each delta lands past
+    // hw/4 (3 ms at 120 Hz, 6 ms at 60 Hz) after a coasting tick: zero stalls, zero restarts, and
+    // clean zero-CPU coasting to Stopped once scrolling ends.
+    for (period, phase_offset, count) in [
+        (p120, Duration::from_millis(3), 120u32),
+        (p60, Duration::from_millis(6), 60u32),
+    ] {
+        let mut core = DisplayLinkCore::new(period);
+        assert_eq!(core.start(), Effects::one(LinkEffect::StartLink));
+        let mut draws = 0u32;
+        let mut last_t = t0;
+        let expected_ticks = keep_alive_ticks(period);
+        for i in 0..count {
+            let tick_at = t0 + period * i;
+            let now = tick_at + phase_offset;
+            last_t = now;
+            let was_coasting = !core.paced();
+            let start_eff = core.start();
+            assert_eq!(start_eff, if i == 0 { Effects::none() } else { Effects::one(LinkEffect::ResumeActive) });
+            core.note_precise_scroll(now, true);
+            let age = now.saturating_duration_since(tick_at);
+            let target = tick_at + period * 2;
+            let lead = target.saturating_duration_since(now);
+            assert!(
+                tick_is_fresh_for_scroll(age, lead, period, was_coasting, core.is_precise_scrolling(now)),
+                "active precise scroll delta at +{age:?} must stay fresh on Coasting -> Active"
+            );
+            assert_eq!(core.claim(Some(target), now), Opportunity::Tick(target));
+            core.presented(now + Duration::from_millis(1));
+            assert_eq!(core.coast(), Effects::one(LinkEffect::ArmCoast { ticks_left: expected_ticks }));
+            draws += 1;
+        }
+        assert_eq!(draws, count);
+        // Scrolling stops: precise-scroll state clears immediately and coasting drains to Stopped.
+        core.note_precise_scroll(last_t + Duration::from_millis(2), false);
+        assert!(!core.is_precise_scrolling(last_t + Duration::from_millis(2)));
+        let ticks = keep_alive_ticks(period);
+        for k in 0..ticks {
+            let eff = core.coast_tick();
+            assert_eq!(eff.is_empty(), k + 1 < ticks);
+        }
+        assert_eq!(core.stop_if_expired(true), Effects::one(LinkEffect::StopLink));
+        assert_eq!(core.state(), LinkState::Stopped);
+    }
+}
+
+#[test]
+fn delayed_callbacks_at_60hz_and_120hz_avoid_half_rate_cliff_while_rejecting_overrun_bursts() {
+    let t0 = crate::time::now();
+    let p60 = Duration::from_nanos(1_000_000_000 / 60);
+    let p120 = Duration::from_nanos(1_000_000_000 / 120);
+
+    // Delayed callbacks (+3 ms / +6 ms offset + 15 ms work at 60 Hz; +2 ms / +4 ms offset + 7 ms
+    // work at 120 Hz) cross their 1-refresh hardware target (e.g. 21 ms > 16.67 ms at 60 Hz where
+    // 21 + 12.5 = 33.5 ms > 33.33 ms) while finishing within their refresh budget and must hold
+    // full 60/60 and 120/120 fps against the prior hardware target.
+    for (label, period, offset, work, count) in [
+        ("60 Hz (+3 ms offset, 15 ms work)", p60, Duration::from_millis(3), Duration::from_millis(15), 60u32),
+        ("60 Hz (+6 ms offset, 15 ms work)", p60, Duration::from_millis(6), Duration::from_millis(15), 60u32),
+        ("120 Hz (+2 ms offset, 7 ms work)", p120, Duration::from_millis(2), Duration::from_millis(7), 120u32),
+        ("120 Hz (+4 ms offset, 7 ms work)", p120, Duration::from_millis(4), Duration::from_millis(7), 120u32),
+    ] {
+        let mut core = DisplayLinkCore::new(period);
+        assert_eq!(core.start(), Effects::one(LinkEffect::StartLink));
+        let mut draws = 0u32;
+        for i in 0..count {
+            let vsync = t0 + period * i;
+            let now = vsync + offset;
+            let target = vsync + period;
+            match core.claim_with_skip(Some(target), false, now) {
+                (Opportunity::Tick(admitted), None) if admitted == target => {
+                    core.presented(now + work);
+                    draws += 1;
+                }
+                other => {
+                    panic!("{label}: tick {i} must admit advancing refresh target, got {other:?}");
+                }
+            }
+        }
+        assert_eq!(draws, count, "{label} must hold full refresh rate");
+    }
+
+    // Same-target burst after delayed-callback submit still rejects as TargetGap, and a true
+    // >= period overrun clears `last_tick` so an immediate <= 2 ms burst still rejects as SubmitGap.
+    let mut core = DisplayLinkCore::new(p60);
+    assert_eq!(core.start(), Effects::one(LinkEffect::StartLink));
+    let t1 = t0 + p60;
+    assert_eq!(
+        core.claim_with_skip(Some(t1), false, t0 + Duration::from_millis(3)),
+        (Opportunity::Tick(t1), None)
+    );
+    core.presented(t0 + Duration::from_millis(18));
+    assert_eq!(
+        core.claim_with_skip(Some(t0 + Duration::from_millis(25)), false, t0 + Duration::from_millis(19)),
+        (Opportunity::Wait, Some(PacingSkip::TargetGap)),
+        "insufficiently advancing target after late submit must skip as TargetGap"
+    );
+
+    let mut overrun = DisplayLinkCore::new(p60);
+    assert_eq!(overrun.start(), Effects::one(LinkEffect::StartLink));
+    assert_eq!(
+        overrun.claim_with_skip(Some(t1), false, t0 + Duration::from_millis(3)),
+        (Opportunity::Tick(t1), None)
+    );
+    // 17 ms of work (>= 16.67 ms period) submits at 20 ms -> clears `last_tick`.
+    overrun.presented(t0 + Duration::from_millis(20));
+    assert_eq!(
+        overrun.claim_with_skip(Some(t0 + p60 * 2), false, t0 + Duration::from_millis(21)),
+        (Opportunity::Wait, Some(PacingSkip::SubmitGap)),
+        "burst 1 ms after a >= period overrun must still skip as SubmitGap"
+    );
+}

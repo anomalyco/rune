@@ -194,7 +194,12 @@ impl RuntimeCore {
     pub(super) fn hand_carries(&self, i: usize) -> bool {
         !self.scroll.scrolls.is_empty()
             && std::iter::successors(self.tree.nodes[i].parent(), |&k| self.tree.nodes[k].parent())
-                .any(|k| self.scroll.scrolls.get(&self.tree.nodes[k].id).is_some_and(|s| scroll_hand_carries(s, self.clock)))
+                .any(|k| {
+                    let id = self.tree.nodes[k].id;
+                    self.scroll.scrolls.get(&id).is_some_and(|s| {
+                        scroll_hand_carries(s, self.clock) || self.scroll.wheel_phased_carries(id, self.clock)
+                    })
+                })
     }
 
     /// Whether a previously hovered element at `prev` stays while hover is held: under a hand
@@ -418,7 +423,10 @@ impl RuntimeCore {
             if (moves && !self.flies_to_pointer(k))
                 || (!self.motion.stacks.is_empty() && self.motion.stacks.get(&id).is_some_and(|s| s.moving))
                 || (!self.motion.grows.is_empty() && self.motion.grows.get(&id).is_some_and(|g| g.moving()))
-                || (!self.scroll.scrolls.is_empty() && self.scroll.scrolls.get(&id).is_some_and(|s| scroll_carries(s, self.clock)))
+                || (!self.scroll.scrolls.is_empty()
+                    && self.scroll.scrolls.get(&id).is_some_and(|s| {
+                        scroll_carries(s, self.clock) || self.scroll.wheel_phased_carries(id, self.clock)
+                    }))
             {
                 return true;
             }
@@ -435,6 +443,7 @@ impl RuntimeCore {
             || self.motion.stacks.values().any(|s| s.moving)
             || self.motion.grows.values().any(|g| g.moving())
             || self.scroll.scrolls.values().any(|s| scroll_carries(s, self.clock))
+            || self.scroll.wheel_phased_carrying(self.clock)
             || (self.scene.store().active_len() > 0 && self.scene.store().active().any(|(_, p)| layout.contains(&p)))
     }
 }

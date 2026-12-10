@@ -221,10 +221,10 @@ impl ShapeBuilder {
     }
 
     /// Carries `last_painted_rev` from `old` when a view rebuild swaps in a fresh builder bound
-    /// to the same revision handle (`Rc<Cell<u64>>`, `LiveRev`, or `LiveShape`), so a quiet no-op
-    /// rebuild does not drop the held revision.
+    /// to the same revision handle (`Rc<Cell<u64>>`, `LiveRev`, or `LiveShape`), returning whether
+    /// both builders share that revision source.
     #[inline]
-    pub(crate) fn carry_last_painted_from(&self, old: &Self) {
+    pub(crate) fn carry_last_painted_from(&self, old: &Self) -> bool {
         let same = match (&self.source, &old.source) {
             (ShapeSource::PassiveRev { rev: a, .. }, ShapeSource::PassiveRev { rev: b, .. }) => Rc::ptr_eq(a, b),
             (ShapeSource::LiveRev { rev: a, .. }, ShapeSource::LiveRev { rev: b, .. }) => {
@@ -236,6 +236,12 @@ impl ShapeBuilder {
         if self.last_painted_rev.get().is_none() && same {
             self.last_painted_rev.set(old.last_painted_rev.get());
         }
+        same
+    }
+
+    #[inline]
+    pub(crate) fn sync_carried_painted_rev(&self, local_rev: Option<u64>) {
+        self.last_painted_rev.set(local_rev);
     }
 
     /// Resolves the cached shape for `(size, scale, rev)`. Intentionally does **not** update

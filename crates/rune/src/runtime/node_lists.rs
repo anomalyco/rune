@@ -29,6 +29,9 @@ pub(in crate::runtime) struct NodeLists {
     pub(in crate::runtime) live: Vec<usize>,
     /// Scroll viewports with active `El::scroll_snap_type` or `El::on_scroll_snap`.
     pub(in crate::runtime) scroll_snaps: Vec<usize>,
+    /// Nodes with `El::group_motion`, `El::hover_group_shared`, or `El::group_scale`: what
+    /// `fill_candidates` inspects offscreen instead of scanning `0..nodes.len()`.
+    pub(in crate::runtime) hover_group_members: Vec<usize>,
 }
 
 impl NodeLists {
@@ -38,14 +41,14 @@ impl NodeLists {
         lists
     }
 
-    fn lists(&self) -> [&Vec<usize>; 12] {
-        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, reveal_caret, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps } = self;
-        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect, reveal_caret]
+    fn lists(&self) -> [&Vec<usize>; 13] {
+        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, reveal_caret, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, hover_group_members } = self;
+        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect, reveal_caret, hover_group_members]
     }
 
-    fn lists_mut(&mut self) -> [&mut Vec<usize>; 12] {
-        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, reveal_caret, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps } = self;
-        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect, reveal_caret]
+    fn lists_mut(&mut self) -> [&mut Vec<usize>; 13] {
+        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, reveal_caret, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, hover_group_members } = self;
+        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect, reveal_caret, hover_group_members]
     }
 
     /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].
@@ -82,13 +85,17 @@ impl NodeLists {
         if has_scroll_chrome && !put_scroll_offset {
             put(6, i);
         }
-        if has_live
-            || n.text().is_some_and(|t| t.cold.live.is_some())
-            || n.vis.cold.get().is_some_and(|v| {
-                v.shader.as_ref().is_some_and(|s| s.has_live())
-                    || v.shape_builder.as_ref().is_some_and(|sb| sb.is_active())
-            })
-        {
+        if let Some(v) = n.vis.cold.get() {
+            if v.shader.as_ref().is_some_and(|s| s.has_live())
+                || v.shape_builder.as_ref().is_some_and(|sb| sb.is_active())
+            {
+                has_live = true;
+            }
+            if v.group_motion.is_some() || v.hover_share.is_some() || v.group_scale.is_some() {
+                put(12, i);
+            }
+        }
+        if has_live || n.text().is_some_and(|t| t.cold.live.is_some()) {
             put(8, i);
         }
     }
@@ -164,7 +171,7 @@ impl NodeLists {
     #[cfg(test)]
     fn describe(&self, nodes: &[Node]) -> bool {
         let lists = self.lists();
-        let mut next = [0usize; 12];
+        let mut next = [0usize; 13];
         let mut same = true;
         Self::sort(nodes, |k, i| {
             same &= lists[k].get(next[k]) == Some(&i);
@@ -206,6 +213,13 @@ impl KeptLists {
 }
 
 impl types::TreeState {
+    /// Returns the cached `NodeLists` in O(1) when they already match `self.nodes` as of `commit`.
+    #[inline]
+    pub(in crate::runtime) fn fresh_node_lists(&self, commit: u64) -> Option<&NodeLists> {
+        let made = MadeFrom { commit, nodes_gen: self.nodes_gen(), len: self.nodes.len(), at: self.nodes.as_ptr() };
+        (self.lists.made == Some(made)).then_some(self.lists.lists.as_deref()).flatten()
+    }
+
     /// The lists of `self.nodes` as of `commit`, made again when the nodes changed.
     pub(in crate::runtime) fn node_lists(&mut self, commit: u64) -> Rc<NodeLists> {
         let made = MadeFrom { commit, nodes_gen: self.nodes_gen(), len: self.nodes.len(), at: self.nodes.as_ptr() };

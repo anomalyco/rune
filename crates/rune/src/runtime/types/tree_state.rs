@@ -74,7 +74,7 @@ pub(crate) struct TreeState {
     /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
     pub(in crate::runtime) fade_stops: [f32; 2],
     /// Incremented on each `build()`.
-    pub(in crate::runtime) build_gen: u64,
+    pub(crate) build_gen: u64,
     /// Incremented in `finish_paint_frame` only when hit targets, hover-relevant node geometry,
     /// clips, visibility across the `0.001` opacity threshold, turns, scale, or order state changed.
     pub(in crate::runtime) hit_geom_gen: u64,

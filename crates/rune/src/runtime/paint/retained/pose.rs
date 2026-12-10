@@ -141,12 +141,16 @@ impl RuntimeCore {
         // wheel bursts slide the trailing hover-resolve deadline forward instead of expiring the
         // stale deadline from the arming frame 100 ms into a continuous scroll gesture.
         if moved {
+            let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
+                .then(|| self.scroll.wheel_phased_hover_hold_due(self.now_clock()))
+                .flatten();
             let earliest_hold_due = self
                 .scroll
                 .scrolls
                 .values()
                 .flat_map(|st| [st.nudge.due(), st.hand.due()])
                 .flatten()
+                .chain(phased_hold_due)
                 .min_by(f64::total_cmp);
             self.wake_for_scroll_hold(earliest_hold_due);
         }

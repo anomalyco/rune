@@ -323,7 +323,16 @@ impl RuntimeCore {
         if let Some(at) = self.paint.icon_anim_wake() { self.wake_for_icon_anim(at); }
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
-        if hold_wake.is_some() { self.wake_for_scroll_hold(hold_wake); }
+        let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
+            .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
+            .flatten();
+        let scroll_hold_wake = [hold_wake, phased_hold_wake]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp);
+        if scroll_hold_wake.is_some() {
+            self.wake_for_scroll_hold(scroll_hold_wake);
+        }
         self.note_atlas_miss_recovery();
         self.images.end_frame();
         if self.track_marks {
