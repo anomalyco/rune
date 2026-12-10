@@ -447,9 +447,11 @@ impl RuntimeCore {
     /// modal, or inside a host-scoped modal's host container outside that modal's own surface.
     pub(in crate::runtime) fn modal_blocking_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
-        let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == self.tree.nodes.len();
+        let len = self.tree.nodes.len();
+        let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
         let mut top_allowed: Option<Option<usize>> = None;
         for layer in scope.layers.iter().rev() {
+            if layer.index >= len { continue; }
             if let Some(Some(t)) = top_allowed
                 && layer.own.get(t).copied().unwrap_or(false)
             {
@@ -480,8 +482,9 @@ impl RuntimeCore {
     /// Innermost active modal layer whose own surface contains `(x, y)`, if any.
     pub(in crate::runtime) fn modal_at_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
-        let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == self.tree.nodes.len();
-        scope.layers.iter().rev().find(|l| self.point_in_modal_layer(l, fresh, x, y)).map(|l| l.index)
+        let len = self.tree.nodes.len();
+        let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
+        scope.layers.iter().rev().find(|l| l.index < len && self.point_in_modal_layer(l, fresh, x, y)).map(|l| l.index)
     }
 
     /// Whether `(x, y)` lies inside any active modal's own live surface.
@@ -510,17 +513,14 @@ impl RuntimeCore {
 
     /// Whether node `j` and every ancestor have authored `El::opacity` above the hit threshold
     /// (independent of presence entrance fades).
-    fn authored_opaque(&self, mut j: usize) -> bool {
-        loop {
-            if self.tree.nodes[j].vis.opacity <= 0.001 { return false; }
-            let Some(p) = self.tree.nodes[j].parent() else { return true };
-            j = p;
-        }
+    fn authored_opaque(&self, j: usize) -> bool {
+        let nodes = &self.tree.nodes;
+        j < nodes.len() && crate::runtime::input::focus::ancestor_indices(nodes, Some(j)).all(|k| nodes[k].vis.opacity > 0.001)
     }
 
     /// Whether node `i` is `target` or an ancestor of it.
     pub(in crate::runtime) fn node_holds(&self, i: usize, target: usize) -> bool {
-        std::iter::successors(Some(target), |&p| self.tree.nodes[p].parent()).any(|p| p == i)
+        crate::runtime::input::focus::ancestor_indices(&self.tree.nodes, Some(target)).any(|p| p == i)
     }
 
     /// Whether node `i` is a direct [`El::line_widget`] child of a text field: presses in the

@@ -159,9 +159,9 @@ impl focus_machine::KeyboardState {
 }
 
 impl RuntimeCore {
-    fn is_menu_or_listbox_modal(&self, i: usize) -> bool {
-        let menu = |j: usize| MENU_ROLES.contains(&self.tree.nodes[j].role());
-        menu(i) || (i + 1..self.tree.nodes.len())
+    pub(in crate::runtime::input) fn is_menu_or_listbox_modal(&self, i: usize) -> bool {
+        let menu = |j: usize| self.tree.nodes.get(j).is_some_and(|n| MENU_ROLES.contains(&n.role()));
+        menu(i) || (i.saturating_add(1)..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
             .any(|j| self.tree.nodes[j].parent() == Some(i) && menu(j))
     }
@@ -178,7 +178,7 @@ impl RuntimeCore {
         // `dialogA.close(); dialogB.showModal()` in the HTML specification.
         let new_layers: Vec<usize> = self.kbd.modal_scope.as_ref()
             .map(|scope| scope.layers.iter().map(|l| l.index)
-                .filter(|&idx| !self.kbd.modal_holds(&self.tree.nodes[idx].path))
+                .filter(|&idx| self.tree.nodes.get(idx).is_some_and(|n| !self.kbd.modal_holds(&n.path)))
                 .collect())
             .unwrap_or_default();
         if let Some(&first_new) = new_layers.first() {
@@ -238,11 +238,15 @@ impl RuntimeCore {
             cb_dirty |= self.modal_step(app, ModalEvent::Removed { path: gone, kept });
         }
         let layers: Vec<(usize, bool)> = match self.kbd.modal_scope.as_ref() {
-            Some(scope) => scope.layers.iter().map(|l| (l.index, l.host.is_some())).collect(),
+            Some(scope) => scope.layers.iter()
+                .filter(|l| l.index < self.tree.nodes.len())
+                .map(|l| (l.index, l.host.is_some()))
+                .collect(),
             None => return cb_dirty,
         };
         for (i, scoped) in layers {
-            let path = self.tree.nodes[i].path.clone();
+            let Some(node) = self.tree.nodes.get(i) else { continue };
+            let path = node.path.clone();
             let was_new = !self.kbd.modal_holds(&path);
             let inside = self.focused_index().is_some_and(|j| self.modal_own_member(i, j));
             if was_new {

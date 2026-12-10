@@ -9,7 +9,8 @@ impl RuntimeCore {
         let Some(i) = self.live(path) else { return false };
         self.tree.nodes[i].input.is_none()
             && !self.commit.virtual_inputs.contains_key(path)
-            && std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent()).any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
+            && ancestor_indices(&self.tree.nodes, Some(i))
+                .any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
     }
 
     /// Wrapping counter incremented whenever keyboard focus moves to a different element path.
@@ -499,12 +500,10 @@ impl RuntimeCore {
         };
         // Each surviving container, nearest first, with its descendants' span in the old tree.
         let mut scopes = Vec::new();
-        let mut scope = self.tree.nodes[at].parent();
-        while let Some(s) = scope {
+        for s in ancestor_indices(&self.tree.nodes, self.tree.nodes[at].parent()) {
             if at_new(s).is_some() {
                 scopes.push((s, (s + 1..self.tree.nodes.len()).find(|&j| !within(j, s)).unwrap_or(self.tree.nodes.len())));
             }
-            scope = self.tree.nodes[s].parent();
         }
         // The container itself counts after its children, when it takes focus (a list row whose
         // comment box closed under it).
