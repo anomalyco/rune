@@ -688,7 +688,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
             cp_cold.first_fade = 1.0;
             let is_default_cold = cp_cold == InhCold::DEFAULT;
             let origin = crate::runtime::motion::growth_rows::virtual_growth_origin_in(&rt.tree.nodes, &rt.motion, &rt.commit.virtuals, idx);
-            let row_dy = (f64::from(rt.paint.row_dy_at(idx)) + origin) as f32;
+            let row_dy = (f64::from(rt.paint.row_dy.get(idx).copied().unwrap_or(0.0)) + origin) as f32;
             cpinh.dy += row_dy;
             cpinh.grow_rigid(row_dy);
             let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, idx, &cpinh, &cp_cold, is_default_cold);
