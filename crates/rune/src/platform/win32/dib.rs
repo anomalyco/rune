@@ -210,10 +210,28 @@ unsafe fn blit_rect(dst: HDC, src: HDC, bounds: damage::PixelRect) -> i32 {
     }
 }
 
+/// Outcome of attempting one atomic clipped `BitBlt` (`try_clipped_blit`).
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipOutcome {
+    /// Clipped `BitBlt` ran and succeeded.
+    Blitted,
+    /// Clip-region setup (`SaveDC`, region construction, or `SelectClipRgn`) failed before
+    /// `BitBlt` was invoked; `dst` is restored so the caller can fall back to one unclipped
+    /// bounding-box `BitBlt`.
+    Fallback,
+    /// Clip setup succeeded and `BitBlt` ran, but `BitBlt` itself returned failure; `dst` is
+    /// restored and the caller must not issue a second `BitBlt`.
+    Failed,
+}
+
 /// Executes one atomic clipped `BitBlt` over `bounds` constrained to the disjoint `rects` region
-/// on `dst` (`SaveDC` / `SelectClipRgn` / one `BitBlt` / `RestoreDC`). Returns `false` if DC
-/// saving, region creation, clipping, or the clipped `BitBlt` fails, leaving `dst` restored and
-/// all temporary `HRGN`s freed so the caller can fall back to one unclipped bounding-box `BitBlt`.
+/// on `dst` (`SaveDC` / `SelectClipRgn` / one `BitBlt` / `RestoreDC`).
+///
+/// Distinguishes pre-`BitBlt` clip-region setup failure (`ClipOutcome::Fallback`, allowing one
+/// unclipped bounding-box `BitBlt`) from a failed `BitBlt` itself (`ClipOutcome::Failed`, so the
+/// caller never issues a second `BitBlt` in the same frame). In all outcomes `dst` is restored and
+/// all temporary `HRGN`s are freed.
 ///
 /// # Safety
 /// `dst` and `src` must be valid DCs and `bounds` (as well as every rect in `rects`) must lie
@@ -224,24 +242,24 @@ unsafe fn try_clipped_blit(
     src: HDC,
     bounds: damage::PixelRect,
     rects: &[damage::PixelRect],
-) -> bool {
+) -> ClipOutcome {
     // SAFETY: caller guarantees `dst` is a valid DC; `SavedDc` restores it on drop.
     let Some(saved) = (unsafe { SavedDc::save(dst) }) else {
-        return false;
+        return ClipOutcome::Fallback;
     };
     let Some(region) = OwnedRgn::from_rects(rects) else {
-        return false;
+        return ClipOutcome::Fallback;
     };
     // SAFETY: `dst` is a valid DC and `region` is a live non-null `HRGN`. `SelectClipRgn` copies
     // the region internally, so `region` stays owned here and is freed via `DeleteObject` on drop.
     if unsafe { SelectClipRgn(dst, region.raw()) } == RGN_ERROR {
-        return false;
+        return ClipOutcome::Fallback;
     }
     drop(region);
     // SAFETY: caller guarantees valid DCs and `bounds` clamped to `src`.
     let ok = unsafe { blit_rect(dst, src, bounds) } != 0;
     drop(saved);
-    ok
+    if ok { ClipOutcome::Blitted } else { ClipOutcome::Failed }
 }
 
 /// A DIB section and the memory DC it's selected into.
@@ -333,36 +351,37 @@ impl Dib {
     }
 
     /// Copies what `blit` says of the buffer to the window's client area of `client` pixels, at
-    /// the same place, in at most one visible `BitBlt`.
-    pub(crate) fn present(&self, hwnd: HWND, client: (u32, u32), blit: Blit<'_>) {
+    /// the same place, in at most one visible `BitBlt`. Returns `true` if nothing needed copying
+    /// or the single `BitBlt` succeeded, and `false` if acquiring the window DC or `BitBlt` failed.
+    pub(crate) fn present(&self, hwnd: HWND, client: (u32, u32), blit: Blit<'_>) -> bool {
         let size = (client.0.min(self.width), client.1.min(self.height));
         let plan = match blit {
             Blit::Rects(rects) => damage::plan_damage(rects, size),
             Blit::All => damage::plan_all(size),
         };
         if plan == damage::BlitPlan::Empty {
-            return;
+            return true;
         }
         // SAFETY: `hwnd` is a window this thread owns; `WindowDc` releases it before returning.
         let Some(window) = (unsafe { WindowDc::get(hwnd) }) else {
-            return;
+            return false;
         };
         match plan {
-            damage::BlitPlan::Empty => {}
+            damage::BlitPlan::Empty => true,
             damage::BlitPlan::Bounds(bounds) => {
                 // SAFETY: `window` and `self.dc` are valid DCs and `bounds` fits inside `self`.
-                unsafe {
-                    blit_rect(window.dc(), self.dc, bounds);
-                }
+                unsafe { blit_rect(window.dc(), self.dc, bounds) != 0 }
             }
             damage::BlitPlan::Clipped { bounds, .. } => {
                 // SAFETY: `window` and `self.dc` are valid DCs and `bounds` + `rects` fit inside `self`.
-                let clipped = unsafe { try_clipped_blit(window.dc(), self.dc, bounds, plan.rects()) };
-                if !clipped {
-                    // SAFETY: `try_clipped_blit` restored `window` and freed temporary regions;
-                    // fall back to one plain bounding-box `BitBlt`.
-                    unsafe {
-                        blit_rect(window.dc(), self.dc, bounds);
+                match unsafe { try_clipped_blit(window.dc(), self.dc, bounds, plan.rects()) } {
+                    ClipOutcome::Blitted => true,
+                    ClipOutcome::Failed => false,
+                    ClipOutcome::Fallback => {
+                        // SAFETY: `try_clipped_blit` failed during clip setup before calling
+                        // `BitBlt`, restored `window`, and freed temporary regions; fall back to
+                        // one plain bounding-box `BitBlt`.
+                        unsafe { blit_rect(window.dc(), self.dc, bounds) != 0 }
                     }
                 }
             }

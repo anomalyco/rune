@@ -265,8 +265,8 @@ fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
     };
 
     // SAFETY: `dst` and `src` hold live DIB memory DCs and `bounds`/`rects` fit inside `w x h`.
-    let ok = unsafe { super::try_clipped_blit(dst.dc(), src.dc(), bounds, plan.rects()) };
-    assert!(ok, "clipped single BitBlt must succeed on memory DCs");
+    let outcome = unsafe { super::try_clipped_blit(dst.dc(), src.dc(), bounds, plan.rects()) };
+    assert_eq!(outcome, super::ClipOutcome::Blitted, "clipped single BitBlt must succeed on memory DCs");
 
     // SAFETY: `GdiFlush` flushes batched GDI writes before reading DIB section memory.
     unsafe {
@@ -297,4 +297,42 @@ fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
             assert_eq!(got, want, "pixel mismatch at ({x}, {y}) (inside={inside})");
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn gdi_try_clipped_blit_distinguishes_clip_setup_fallback_from_bitblt_failure() {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetClipRgn};
+
+    let (w, h) = (64u32, 32u32);
+    let src = super::Dib::new(w, h).expect("src DIB");
+    let dst = super::Dib::new(w, h).expect("dst DIB");
+    let bounds = PixelRect { x0: 0, y0: 0, x1: w, y1: h };
+
+    // Empty clip rect slice fails region construction before BitBlt is called -> Fallback.
+    // SAFETY: `dst` and `src` are live DIB memory DCs and `bounds` lies inside `w x h`.
+    let setup_fail = unsafe { super::try_clipped_blit(dst.dc(), src.dc(), bounds, &[]) };
+    assert_eq!(setup_fail, super::ClipOutcome::Fallback);
+
+    // Valid clip region on `dst` with an invalid null `src` DC lets clip setup succeed and causes
+    // `BitBlt` itself to fail -> Failed (caller must not issue a second `BitBlt`).
+    let rects = [
+        PixelRect { x0: 0, y0: 0, x1: 8, y1: 8 },
+        PixelRect { x0: 56, y0: 24, x1: 64, y1: 32 },
+    ];
+    // SAFETY: `dst` is a valid memory DC; passing a null `src` DC to GDI `BitBlt` with `SRCCOPY`
+    // is rejected cleanly by GDI handle validation with return value 0.
+    let blit_fail = unsafe { super::try_clipped_blit(dst.dc(), std::ptr::null_mut(), bounds, &rects) };
+    assert_eq!(blit_fail, super::ClipOutcome::Failed);
+
+    // Verify `RestoreDC` still cleared the temporary clip region after `BitBlt` failure.
+    // SAFETY: `CreateRectRgn` yields a probe `HRGN` for `GetClipRgn`, freed immediately after.
+    let has_clip = unsafe {
+        let probe = CreateRectRgn(0, 0, 1, 1);
+        assert!(!probe.is_null());
+        let res = GetClipRgn(dst.dc(), probe);
+        DeleteObject(probe);
+        res
+    };
+    assert_eq!(has_clip, 0, "RestoreDC must clear the clip region even when BitBlt fails");
 }
