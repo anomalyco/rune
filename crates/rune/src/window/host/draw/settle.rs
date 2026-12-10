@@ -327,7 +327,25 @@ impl WindowFrame<'_> {
             ) {
                 l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            {
+                // Poll or arm the DXGI waitable handle right after `presented()` before asking for
+                // another `RedrawRequested`: if the swap chain is full (`Take::Later`), the
+                // reusable thread-pool wait posts `WakeEvent::FrameSlot` at VBlank, skipping the
+                // wasted pre-VBlank `RedrawRequested -> Host::paint() -> Gate::Skip` turn and
+                // coalescing all input arriving during the VBlank wait into the VBlank draw. If
+                // room is already open (`Take::Draw`), `Slot` enters `Ready` so `gate()` consumes
+                // it cleanly without re-calling `WaitForSingleObject`.
+                let should_redraw = if let Some(surface) = l.surface.as_ref() {
+                    l.native.slot.arm_after_present_surface(surface) == slot::Take::Draw
+                } else {
+                    true
+                };
+                if should_redraw {
+                    l.request_redraw();
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             l.request_redraw();
             self.host.meter.set_pacing(l.pacing_state(true));
         } else if self.state.hidden {

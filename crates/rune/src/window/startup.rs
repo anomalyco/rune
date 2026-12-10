@@ -285,10 +285,16 @@ impl Windows {
             let slot = reused.unwrap_or(self.hosts.len());
             let proxy = self.proxy.clone();
             let frame_proxy = proxy.clone();
+            #[cfg(target_os = "windows")]
+            let ticket_proxy = proxy.clone();
             let slot_proxy = proxy.clone();
             let app_woken = WakeGate::new();
             let wake = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
             overlay.set_app_wake_gate(app_woken);
+            #[cfg(target_os = "windows")]
+            overlay.set_slot_wake_ticketed(Arc::new(move |ticket| {
+                ticket_proxy.send_event(WakeEvent::FrameSlot(slot, ticket)).ok();
+            }));
             overlay.connect(wake,
                 Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
                 Arc::new(move || { slot_proxy.send_event(WakeEvent::FrameSlot(slot, 0)).ok(); }), self.gpu.clone());
