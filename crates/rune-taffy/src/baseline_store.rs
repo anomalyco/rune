@@ -46,9 +46,7 @@ pub fn baseline_storage_stats<NodeContext>(
             if count > 0 {
                 let cap = count.max(4).next_power_of_two();
                 child_heap_bytes += cap * core::mem::size_of::<NodeId>();
-                for i in 0..count {
-                    stack.push(tree.get_child_id(id, i));
-                }
+                stack.extend((0..count).map(|i| tree.get_child_id(id, i)));
             }
         }
     }

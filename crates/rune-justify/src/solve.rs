@@ -285,7 +285,14 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
         }
     }
     let terminal = cheapest(&costs, n * s.states + s.finals_from, s.finals);
-    let mut lines = Vec::new();
+    // Walk the break chain once so `lines` is allocated at its exact length.
+    let mut breaks = 0;
+    let mut slot = terminal;
+    while slot >= s.states {
+        breaks += 1;
+        slot = previous[slot];
+    }
+    let mut lines = Vec::with_capacity(breaks);
     let mut slot = terminal;
     while slot >= s.states {
         let source = previous[slot];

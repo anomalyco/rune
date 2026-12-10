@@ -157,9 +157,11 @@ impl Demo {
         if !g.live {
             return;
         }
-        let pts: Vec<_> = g.pts.iter().filter(|(t, _)| now - t < 0.1).collect();
-        let v = match (pts.first(), pts.last()) {
-            (Some(a), Some(b)) if pts.len() > 1 => (b.1 - a.1) / ((b.0 - a.0) as f32).max(0.008),
+        // The first and last recent points, read without collecting: `last()` after `next()`
+        // is `Some` only when at least two points are recent.
+        let mut recent = g.pts.iter().filter(|(t, _)| now - t < 0.1);
+        let v = match (recent.next(), recent.last()) {
+            (Some(a), Some(b)) => (b.1 - a.1) / ((b.0 - a.0) as f32).max(0.008),
             _ => 0.0,
         };
         let x = self.anim.sample(now);
@@ -211,12 +213,12 @@ fn travel(w: f32) -> f32 {
 /// `points` dashed `on` then `off` points along their length.
 fn dashed(mut shape: Shape, points: &[[f32; 2]], on: f32, off: f32, width: f32, color: Color) -> Shape {
     let mut phase = 0.0f32;
+    let period = on + off;
     for w in points.windows(2) {
         let (a, b) = (w[0], w[1]);
         let len = (b[0] - a[0]).hypot(b[1] - a[1]);
         let mut d = 0.0;
         while d < len {
-            let period = on + off;
             let into = phase % period;
             let left = if into < on { on - into } else { period - into };
             let step = left.min(len - d);

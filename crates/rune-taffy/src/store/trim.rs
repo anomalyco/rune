@@ -326,9 +326,10 @@ impl LayoutStore {
             return;
         }
         let prev_len = self.slots.len();
-        while self.node_idx.last().copied() == Some(UNMOUNTED) {
-            self.slots.pop();
-            self.node_idx.pop();
+        let dead = self.node_idx.iter().rev().take_while(|&&n| n == UNMOUNTED).count();
+        if dead > 0 {
+            self.node_idx.truncate(self.node_idx.len() - dead);
+            self.slots.truncate(prev_len.saturating_sub(dead));
         }
         let new_len = self.slots.len();
         if new_len < prev_len {

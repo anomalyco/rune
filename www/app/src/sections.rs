@@ -14,7 +14,7 @@ use crate::{BRAND, COMPONENTS, DOCS, REPO, REV, State};
 pub fn section(id: &str, title: &str, bp: Bp) -> El {
     let h2 = bp.h2();
     col().key(id).role("region").label(title).w_full().pt(if bp.phone() { 32.0 } else { 64.0 }).pb(32.0)
-        .child(text(title.to_owned()).key(format!("{id}-h")).role("heading").level(2)
+        .child(text(title).key(format!("{id}-h")).role("heading").level(2)
             .font(h2).color(fg()).wrap().selectable(true).max_w(h2.size * 22.0))
 }
 
@@ -144,7 +144,7 @@ fn tile(cx: &Cx<State>, images: Option<&ImageCache>, p: &Picture, caption: &str,
     let img = p.el(images, cx, SurfaceFit::Fill).h_full();
     col().key(format!("{}-tile", p.name)).role("figure").w_full()
         .child(frame(el().key(key).w_full().radius(R2).clip_rounded(R2).child(img).child(vignette)))
-        .child(text(caption.to_owned()).key("caption").font(TEXT_13).color(fg3()).w_full().align(rune::Align::Center))
+        .child(text(caption).key("caption").font(TEXT_13).color(fg3()).w_full().align(rune::Align::Center))
 }
 
 pub fn gallery(cx: &Cx<State>, images: Option<&ImageCache>, bp: Bp) -> El {
@@ -239,14 +239,16 @@ pub fn cargo_line() -> String {
 fn cargo_spans(line: &str) -> Vec<Span> {
     let mut spans = vec![Span::new(0, 4).color(code_call())];
     let mut in_string = None;
-    for (i, c) in line.char_indices() {
-        match (c, in_string) {
-            ('"', None) => in_string = Some(i),
-            ('"', Some(start)) => {
+    // Every delimiter is ASCII, and UTF-8 never reuses ASCII bytes inside a multi-byte
+    // character, so byte offsets match `char_indices` for every span pushed here.
+    for (i, b) in line.bytes().enumerate() {
+        match (b, in_string) {
+            (b'"', None) => in_string = Some(i),
+            (b'"', Some(start)) => {
                 spans.push(Span::new(start, i + 1).color(code_string()));
                 in_string = None;
             }
-            ('=' | '{' | '}' | ',', None) => spans.push(Span::new(i, i + 1).color(fg2())),
+            (b'=' | b'{' | b'}' | b',', None) => spans.push(Span::new(i, i + 1).color(fg2())),
             _ => {}
         }
     }
@@ -255,6 +257,7 @@ fn cargo_spans(line: &str) -> Vec<Span> {
 
 pub fn cta(bp: Bp, copied: bool) -> El {
     let cargo = cargo_line();
+    let spans = cargo_spans(&cargo);
     let copy = row().key("copy").role("button").label(if copied { "Copied" } else { "Copy" }).focusable(true)
         .h(28.0).px(12.0).mr(8.0).radius(14.0).center_y().fill(surface2()).hover(Color::WHITE.alpha(0.04))
         .on_press(|s: &mut State, tx: &mut Tx| {
@@ -264,7 +267,7 @@ pub fn cta(bp: Bp, copied: bool) -> El {
         .child(text(if copied { "Copied" } else { "Copy" }).font(TEXT_12_MEDIUM).color(fg2()).a11y_hidden());
     let copyline = row().key("copyline").w_full().max_w(832.0).mt(32.0).center_y().radius(R2).fill(surface1()).border(1.0, line())
         .child(col().key("scroll").w(0.0).grow(1.0).min_w(0.0).scroll_x().scroll_edge_fade(24.0)
-            .child(rich(cargo.clone(), cargo_spans(&cargo)).key("cargo").font(MONO_13).color(fg()).selectable(true).px(16.0).py(12.0)))
+            .child(rich(cargo, spans).key("cargo").font(MONO_13).color(fg()).selectable(true).px(16.0).py(12.0)))
         .child(copy);
     section("cta", "Pin a commit and start with one view.", bp).pb(96.0)
         .child(intro("cta-p", "Rune isn't on crates.io yet. Add it from Git at a commit, then start from `examples/hello`."))
