@@ -327,6 +327,41 @@ fn linux_display_handle() -> Option<winit::event_loop::OwnedDisplayHandle> {
     LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
 }
 
+/// Active Linux display-handle generation (`0` before `EventLoop::run_app` registers a Wayland/X11
+/// display handle, or during headless work).
+#[cfg(target_os = "linux")]
+pub(super) fn linux_display_gen() -> u64 {
+    let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.1.is_some() { slot.0 } else { 0 }
+}
+
+/// Whether `instance` is one of Rune's cached Linux `Backends::VULKAN`-only instances (excluding
+/// caller-supplied/empty test instances and already-switched `Backends::GL` instances).
+#[cfg(target_os = "linux")]
+pub(super) fn is_cached_vulkan_instance(instance: &wgpu::Instance) -> bool {
+    MADE_INSTANCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|((backends, _), _, cached)| *backends == wgpu::Backends::VULKAN && cached == instance)
+}
+
+/// Whether pre-window GL warm-up must be deferred on Linux because no windowing display handle has
+/// been registered yet (`display_gen == 0`), avoiding a surfaceless EGL GL device before
+/// `EventLoop::run_app` registers its Wayland/X11 display handle.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) const fn defer_linux_gl_warmup(backends: wgpu::Backends, display_gen: u64) -> bool {
+    backends.contains(wgpu::Backends::GL) && display_gen == 0
+}
+
+/// Whether lazy Linux GL fallback may probe a `Backends::GL` instance: headless work
+/// (`!presented`) may use surfaceless EGL, whereas display-bound warm-up (`presented`) waits
+/// until `EventLoop::run_app` registers the display handle (`display_gen != 0`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) const fn allow_linux_lazy_gl_for_display(presented: bool, display_gen: u64) -> bool {
+    !presented || display_gen != 0
+}
+
 /// Builds the base `wgpu::InstanceDescriptor`, attaching the active Linux display handle when
 /// `backends` includes `Backends::GL` so Wayland and X11 EGL surfaces configure cleanly.
 pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
@@ -342,8 +377,8 @@ pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
 }
 
 /// Looks up or creates a cached native `wgpu::Instance`, scoping Linux GL-capable instances to
-/// the active display handle generation so windowed apps bind to Wayland/X11 EGL while headless
-/// work uses surfaceless EGL.
+/// the active display handle generation so Vulkan-only and lazy GL instances never collide,
+/// windowed apps bind to Wayland/X11 EGL, and headless work uses surfaceless EGL.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn cached_wgpu_instance(
     backends: wgpu::Backends,
@@ -351,12 +386,7 @@ pub(super) fn cached_wgpu_instance(
     create: impl FnOnce() -> (wgpu::Instance, bool),
 ) -> wgpu::Instance {
     #[cfg(target_os = "linux")]
-    let display_gen = if backends.contains(wgpu::Backends::GL) {
-        let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.1.is_some() { slot.0 } else { 0 }
-    } else {
-        0
-    };
+    let display_gen = if backends.contains(wgpu::Backends::GL) { linux_display_gen() } else { 0 };
     #[cfg(not(target_os = "linux"))]
     let display_gen = 0u64;
     let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,6 +400,258 @@ pub(super) fn cached_wgpu_instance(
 }
 
 impl super::Gpu {
+    /// Whether pre-window `warm_gpu` on Linux should defer until `EventLoop::run_app` registers
+    /// the windowing display handle (avoids creating a surfaceless EGL GL device).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn defer_linux_gl_warmup() -> bool {
+        defer_linux_gl_warmup(Self::active_backends(), linux_display_gen())
+    }
+
+    /// Whether pre-display warm-up on Linux deferred lazy GL fallback because no windowing
+    /// display handle is registered yet (`display_gen == 0`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_pre_display_gl_deferred() -> bool {
+        linux_display_gen() == 0 && crate::gpu::backend::linux_lazy_gl_enabled()
+    }
+
+    /// Whether a pre-display warmed software Vulkan device (`lavapipe`) should be deferred until
+    /// `EventLoop::run_app` registers the display handle so hardware GL/GLES is not preempted.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn defer_linux_software_warmup(gpu: &super::Gpu) -> bool {
+        Self::linux_pre_display_gl_deferred()
+            && crate::gpu::fallback::is_software_adapter(&gpu.adapter.get_info())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_cached_vulkan_instance(instance: &wgpu::Instance) -> bool {
+        is_cached_vulkan_instance(instance)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn allow_linux_gl_for_pick(instance: &wgpu::Instance, presented: bool) -> bool {
+        crate::gpu::backend::linux_lazy_gl_enabled()
+            && is_cached_vulkan_instance(instance)
+            && allow_linux_lazy_gl_for_display(presented, linux_display_gen())
+    }
+
+    /// Runs `pick_quiet` on `instance`, lazily probing a cached `Backends::GL` instance on Linux
+    /// only when no usable hardware Vulkan adapter is found (never loading `libEGL` on healthy
+    /// Vulkan machines, and skipping GL during pre-display warm-up when `display_gen == 0`).
+    /// Caller must hold `GPU_INIT`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn pick_quiet_with_linux_gl_locked(
+        instance: &mut wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        presented: bool,
+    ) -> Result<crate::gpu::pick::Pick, String> {
+        let primary = crate::gpu::pick::pick_quiet(instance, surface, presented);
+        #[cfg(target_os = "linux")]
+        {
+            let allow_gl = surface.is_none() && Self::allow_linux_gl_for_pick(instance, presented);
+            let mut gl_inst = None;
+            let choice = crate::gpu::fallback::pick_with_lazy_gl(
+                primary,
+                allow_gl,
+                |p| p.policy() == crate::gpu::fallback::Policy::Pinned,
+                |p| crate::gpu::fallback::is_software_adapter(&p.adapter.get_info()),
+                || {
+                    let gl = Self::wgpu_instance_on(wgpu::Backends::GL, false);
+                    let picked = crate::gpu::pick::pick_quiet(&gl, None, presented)?;
+                    gl_inst = Some(gl);
+                    Ok(picked)
+                },
+            )?;
+            return Ok(match choice {
+                crate::gpu::fallback::LazyGlChoice::Primary(pick) => pick,
+                crate::gpu::fallback::LazyGlChoice::Gl(pick) => {
+                    *instance = gl_inst.expect("lazy GL pick must record its instance");
+                    pick
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        primary
+    }
+
+    /// Lazily switches `instance` to `Backends::GL` after all Vulkan adapters failed device
+    /// creation in `try_picked_once_locked`. Caller must hold `GPU_INIT`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn try_linux_gl_fallback_locked(
+        instance: &mut wgpu::Instance,
+        tried_gl: &mut bool,
+        tried: &mut Vec<crate::gpu::fallback::Candidate>,
+        allow_fallback: bool,
+        presented: bool,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if !allow_fallback || *tried_gl || !Self::allow_linux_gl_for_pick(instance, presented) {
+                return false;
+            }
+            *tried_gl = true;
+            tried.clear();
+            *instance = Self::wgpu_instance_on(wgpu::Backends::GL, false);
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (instance, tried_gl, tried, allow_fallback, presented);
+            false
+        }
+    }
+
+    /// Returns a lazy `Backends::GL` `SwitchBackend` fallback for `surface_setup::instance_fallback`
+    /// on Linux once Vulkan adapters on an unlimited instance fail.
+    #[cfg(target_os = "linux")]
+    pub(in crate::render) fn linux_gl_instance_fallback(
+        can_switch_gl: bool,
+        allow_widen: bool,
+        kind: crate::gpu::fallback::Failure,
+    ) -> Option<super::super::surface_setup::InstanceFallback> {
+        use crate::gpu::fallback::Failure;
+        if can_switch_gl
+            && allow_widen
+            && matches!(
+                kind,
+                Failure::DeviceCreate
+                    | Failure::SurfaceUnsupported
+                    | Failure::SurfaceRefused
+                    | Failure::ShaderRejected
+            )
+        {
+            Some(super::super::surface_setup::InstanceFallback::SwitchBackend(
+                Self::wgpu_instance_for(wgpu::Backends::GL),
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Picks the initial adapter for `try_setup_on_with_fallback`. On Linux, keeps the default
+    /// `Backends::VULKAN`-only probe untouched whenever a usable hardware Vulkan adapter exists
+    /// (zero `libEGL` init), and lazily creates a `Backends::GL` instance only when no hardware
+    /// Vulkan adapter is found (recreating a window surface on GL only if GL has a better adapter).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::render) fn pick_first_adapter_for_setup<S>(
+        instance: &mut wgpu::Instance,
+        surface: &mut Option<S>,
+        tried_linux_gl: &mut bool,
+        policy_override: Option<crate::gpu::fallback::Policy>,
+        translucent: bool,
+        make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<S, String>,
+        surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
+    ) -> Result<(wgpu::Adapter, crate::gpu::fallback::Policy, Option<String>), super::super::SurfaceSetupError> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (tried_linux_gl, make_surface);
+            let surf = surface.as_ref().and_then(&surface_ref);
+            Self::pick_first_adapter(instance, surf, policy_override, translucent)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use crate::gpu::fallback::{self, Failure, LazyGlChoice, Policy};
+            let surf = surface.as_ref().and_then(&surface_ref);
+            let allow_gl = !*tried_linux_gl
+                && crate::gpu::backend::linux_lazy_gl_enabled()
+                && is_cached_vulkan_instance(instance)
+                && !Self::is_direct_driver_instance(instance);
+            if !allow_gl {
+                return Self::pick_first_adapter(instance, surf, policy_override, translucent);
+            }
+            let has_surface = surf.is_some();
+            let primary = Self::pick_first_adapter_quiet(instance, surf, policy_override, translucent);
+            let pinned_by_env = Self::env_fallback_policy() == Policy::Pinned;
+            let vk_had_adapter = primary.is_ok();
+            let mut switched: Option<(wgpu::Instance, Option<S>)> = None;
+            let mut restore_err: Option<super::super::SurfaceSetupError> = None;
+            let choice = fallback::pick_with_lazy_gl(
+                primary,
+                true,
+                |_| pinned_by_env,
+                |(adapter, _, _)| fallback::is_software_adapter(&adapter.get_info()),
+                || {
+                    *tried_linux_gl = true;
+                    let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
+                    let gl_adapters = Self::enumerate_adapters_serialized(&gl);
+                    let worth_trying = if vk_had_adapter {
+                        gl_adapters.iter().any(|a| !fallback::is_software_adapter(&a.get_info()))
+                    } else {
+                        !gl_adapters.is_empty()
+                    };
+                    if !worth_trying {
+                        return Err(super::super::SurfaceSetupError {
+                            kind: Failure::DeviceCreate,
+                            message: "no better GL adapter".into(),
+                        });
+                    }
+                    if !has_surface {
+                        let picked = Self::pick_first_adapter_quiet(&gl, None, policy_override, translucent)?;
+                        switched = Some((gl, None));
+                        return Ok(picked);
+                    }
+                    drop(surface.take());
+                    let gl_surface = match make_surface(&gl) {
+                        Ok(s) => s,
+                        Err(message) => {
+                            if vk_had_adapter
+                                && let Err(msg) = make_surface(instance).map(|s| *surface = Some(s))
+                            {
+                                restore_err = Some(super::super::SurfaceSetupError {
+                                    kind: Failure::SurfaceCreate,
+                                    message: msg,
+                                });
+                            }
+                            return Err(super::super::SurfaceSetupError {
+                                kind: Failure::SurfaceCreate,
+                                message,
+                            });
+                        }
+                    };
+                    match Self::pick_first_adapter_quiet(&gl, surface_ref(&gl_surface), policy_override, translucent) {
+                        Ok(picked) if !vk_had_adapter || !fallback::is_software_adapter(&picked.0.get_info()) => {
+                            switched = Some((gl, Some(gl_surface)));
+                            Ok(picked)
+                        }
+                        res => {
+                            drop(gl_surface);
+                            if vk_had_adapter
+                                && let Err(msg) = make_surface(instance).map(|s| *surface = Some(s))
+                            {
+                                restore_err = Some(super::super::SurfaceSetupError {
+                                    kind: Failure::SurfaceCreate,
+                                    message: msg,
+                                });
+                            }
+                            Err(res.err().unwrap_or_else(|| super::super::SurfaceSetupError {
+                                kind: Failure::DeviceCreate,
+                                message: "no hardware GL adapter for surface".into(),
+                            }))
+                        }
+                    }
+                },
+            );
+            if let Some(err) = restore_err {
+                return Err(err);
+            }
+            match choice {
+                Ok(LazyGlChoice::Primary(picked)) => Ok(picked),
+                Ok(LazyGlChoice::Gl(picked)) => {
+                    let (gl, gl_surface) = switched.expect("lazy GL pick must record its instance");
+                    *instance = gl;
+                    if let Some(s) = gl_surface {
+                        *surface = Some(s);
+                    }
+                    Ok(picked)
+                }
+                Err(err) => {
+                    crate::gpu::pick::report_failure(&err.message);
+                    Err(err)
+                }
+            }
+        }
+    }
+
     /// Why this adapter requires whole-frame rendering and presentation (skipping partial-damage
     /// redraws and DX12 `Present1` `pDirtyRects`), or `None` when partial presentation is safe.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -468,3 +750,39 @@ pub(super) fn report_gpu_allocations(device: wgpu::Device) {
 #[cfg(test)]
 #[path = "experimental_tests.rs"]
 mod experimental_tests;
+
+#[cfg(test)]
+mod linux_gl_policy_tests {
+    use super::{allow_linux_lazy_gl_for_display, defer_linux_gl_warmup};
+
+    #[test]
+    fn linux_gl_warmup_and_lazy_probe_defer_until_display_handle_is_registered() {
+        assert!(defer_linux_gl_warmup(wgpu::Backends::GL, 0));
+        assert!(!defer_linux_gl_warmup(wgpu::Backends::GL, 1));
+        assert!(!defer_linux_gl_warmup(wgpu::Backends::VULKAN, 0));
+        assert!(!defer_linux_gl_warmup(wgpu::Backends::VULKAN, 1));
+
+        // Pre-display warm-up (presented = true, display_gen = 0) skips lazy GL fallback;
+        // once run_app registers the display handle (display_gen > 0) or for headless work
+        // (presented = false), lazy GL fallback is allowed.
+        assert!(!allow_linux_lazy_gl_for_display(true, 0));
+        assert!(allow_linux_lazy_gl_for_display(true, 1));
+        assert!(allow_linux_lazy_gl_for_display(false, 0));
+        assert!(allow_linux_lazy_gl_for_display(false, 1));
+    }
+
+    #[test]
+    fn instance_cache_keys_separate_vulkan_and_gl_across_display_generations() {
+        let mut cache: Vec<((wgpu::Backends, u64), bool, &'static str)> = Vec::new();
+        let vk = crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::VULKAN, 0), false, |_| true, || ("vk", false));
+        let gl_headless = crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::GL, 0), false, |_| true, || ("gl-headless", false));
+        let gl_window = crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::GL, 1), false, |_| true, || ("gl-window", false));
+        assert_eq!(vk, "vk");
+        assert_eq!(gl_headless, "gl-headless");
+        assert_eq!(gl_window, "gl-window");
+        assert_eq!(cache.len(), 3);
+        // Re-querying returns the exact matching entry without colliding.
+        assert_eq!(crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::VULKAN, 0), false, |_| true, || panic!("cache hit")), "vk");
+        assert_eq!(crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::GL, 1), false, |_| true, || panic!("cache hit")), "gl-window");
+    }
+}

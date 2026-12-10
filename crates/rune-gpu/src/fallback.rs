@@ -191,20 +191,62 @@ pub fn pick_best_adapter(
         .map(|(index, _)| index)
 }
 
-/// On Linux with both Vulkan and GL enabled, ranks usable adapters explicitly so hardware Vulkan
-/// stays #1, hardware GL/GLES beats software Vulkan (`lavapipe`), and software Vulkan beats
-/// software GL (`llvmpipe`/`softpipe`/`swrast`).
+/// Result of a Vulkan-first adapter probe with lazy Linux GL/GLES fallback ([`pick_with_lazy_gl`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LazyGlChoice<T> {
+    /// Kept the primary (Vulkan-only) pick without needing GL, or GL was not ranked higher.
+    Primary(T),
+    /// Switched to the lazily probed GL/GLES pick (hardware GL beat software/missing Vulkan, or
+    /// software GL rescued a Vulkan-less host).
+    Gl(T),
+}
+
+/// Pure lazy-GL selection combinator for Linux: keeps the primary Vulkan-only pick immediately
+/// whenever it is hardware or explicitly pinned (`probe_gl` is never called, so healthy Vulkan
+/// machines never load `libEGL`). Only when the primary pass yields software Vulkan or an error
+/// (and `allow_gl` is true) does it invoke `probe_gl`, enforcing:
+/// `hardware Vulkan > hardware GL/GLES > software Vulkan > software GL > CPU`.
+pub fn pick_with_lazy_gl<T, E>(
+    primary: Result<T, E>,
+    allow_gl: bool,
+    is_pinned: impl Fn(&T) -> bool,
+    is_software: impl Fn(&T) -> bool,
+    probe_gl: impl FnOnce() -> Result<T, E>,
+) -> Result<LazyGlChoice<T>, E> {
+    match primary {
+        Ok(vk) if is_pinned(&vk) || !is_software(&vk) => Ok(LazyGlChoice::Primary(vk)),
+        Ok(sw_vk) => {
+            if !allow_gl {
+                return Ok(LazyGlChoice::Primary(sw_vk));
+            }
+            match probe_gl() {
+                Ok(gl) if !is_software(&gl) => Ok(LazyGlChoice::Gl(gl)),
+                _ => Ok(LazyGlChoice::Primary(sw_vk)),
+            }
+        }
+        Err(vk_err) => {
+            if !allow_gl {
+                return Err(vk_err);
+            }
+            match probe_gl() {
+                Ok(gl) => Ok(LazyGlChoice::Gl(gl)),
+                Err(_) => Err(vk_err),
+            }
+        }
+    }
+}
+
+/// On Linux, ranks usable adapters on `instance` explicitly so hardware Vulkan stays #1,
+/// hardware GL/GLES beats software Vulkan (`lavapipe`), and software Vulkan beats software GL
+/// (`llvmpipe`/`softpipe`/`swrast`). `enumerate_adapters(Backends::all())` queries only the HAL
+/// backends already initialized on `instance` (never loading `libEGL` on a Vulkan-only instance).
 #[cfg(target_os = "linux")]
 pub(crate) fn pick_linux_ranked(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
     power_preference: wgpu::PowerPreference,
 ) -> Option<wgpu::Adapter> {
-    let backends = crate::backend::active_wgpu_backends();
-    if !(backends.contains(wgpu::Backends::VULKAN) && backends.contains(wgpu::Backends::GL)) {
-        return None;
-    }
-    let mut adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     let infos: Vec<_> = adapters
         .iter()
         .map(|a| (a.get_info(), surface.is_none_or(|s| a.is_surface_supported(s))))

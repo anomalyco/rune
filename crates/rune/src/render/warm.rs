@@ -318,18 +318,30 @@ fn make_owned(features: wgpu::Features, owner: Option<Arc<GpuLossLatch>>) -> Opt
     if SLOT.is_stopped() || owner.as_ref().is_some_and(|l| l.is_failed()) {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    if Gpu::defer_linux_gl_warmup() {
+        return None;
+    }
     super::gpu_events::starting();
     let instance = Gpu::instance_for(features);
     if SLOT.is_stopped() { return None; }
     let gpu = match Gpu::try_for_display(instance, features) {
         Ok(gpu) => gpu,
         Err(err) => {
+            #[cfg(target_os = "linux")]
+            if Gpu::linux_pre_display_gl_deferred() {
+                return None;
+            }
             if let Some(owner) = &owner {
                 let _ = owner.record_failure(GpuFailureKind::InitFailed, err);
             }
             return None;
         }
     };
+    #[cfg(target_os = "linux")]
+    if Gpu::defer_linux_software_warmup(&gpu) {
+        return None;
+    }
     if let Some(owner) = &owner {
         owner.rearm();
         gpu.attach_terminal_latch(Arc::clone(owner));

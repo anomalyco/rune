@@ -214,7 +214,7 @@ pub fn pick_quiet(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>
         surface.is_some(),
         presented,
         || {
-            let adapters = pollster::block_on(instance.enumerate_adapters(crate::backend::active_wgpu_backends()));
+            let adapters = pollster::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
             let infos: Vec<_> = adapters.iter().map(|a| (a.get_info(), usable(a))).collect();
             (adapters, infos)
         },
