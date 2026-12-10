@@ -4,7 +4,9 @@ use super::machine::{
     PresentTiming, SettlePaceAction, UNPACED_PROBE_INTERVAL, UNPACED_STREAK, UnpacedMode,
     UnpacedPresent,
 };
+use crate::PresentedOutcome;
 use crate::time::Instant;
+use crate::window::host::after_presented::has_wayland_presented_feedback;
 use crate::window::surface::TIMER_FRAME;
 use crate::window::surface::poll_pace::VSyncGrid;
 
@@ -318,6 +320,58 @@ fn unpaced_present_exits_immediately_on_compositor_callback_before_probe() {
     dxgi_wait.on_compositor_wait(now);
     assert_eq!(dxgi_wait.mode(), UnpacedMode::Authoritative);
     assert_eq!(dxgi_wait.deadline(), None);
+}
+
+#[test]
+fn wayland_presented_none_feedback_exits_unpaced_immediately() {
+    let t0 = crate::time::now();
+    let (mut pace, _) = enter_unpaced_60hz(t0);
+    let pending = pace.deadline().expect("deferred deadline armed");
+
+    // Empty and Discarded-only Wayland feedback batches must not trigger compositor handoff.
+    assert!(!has_wayland_presented_feedback(&[]));
+    let discarded = [(1, PresentedOutcome::Discarded)];
+    let woke_on_discard =
+        has_wayland_presented_feedback(&discarded) && pace.on_compositor_feedback();
+    assert!(!woke_on_discard);
+    assert_eq!(pace.mode(), UnpacedMode::Unpaced { paced_frames: 0 });
+    assert_eq!(pace.deadline(), Some(pending));
+
+    // A valid Wayland `Presented(None)` event (timestamp conversion unavailable) still proves
+    // authoritative compositor feedback and exits Unpaced immediately without waiting for probe.
+    let presented_none = [(2, PresentedOutcome::Presented(None))];
+    let woke_on_presented_none =
+        has_wayland_presented_feedback(&presented_none) && pace.on_compositor_feedback();
+    assert!(
+        woke_on_presented_none,
+        "Presented(None) compositor feedback must cancel deferred deadline and request redraw"
+    );
+    assert_eq!(pace.mode(), UnpacedMode::Authoritative);
+    assert_eq!(pace.deadline(), None);
+
+    // Mixed batch (`Discarded` + `Presented(None)`) and timestamped `Presented(Some(_))` also
+    // report compositor feedback.
+    assert!(has_wayland_presented_feedback(&[
+        (3, PresentedOutcome::Discarded),
+        (4, PresentedOutcome::Presented(None)),
+    ]));
+    assert!(has_wayland_presented_feedback(&[(
+        5,
+        PresentedOutcome::Presented(Some(t0)),
+    )]));
+
+    // Late `Presented(None)` arriving while idle exits Unpaced without requesting a redraw.
+    let (mut idle_pace, _) = enter_unpaced_60hz(t0);
+    idle_pace.on_idle();
+    let woke_while_idle =
+        has_wayland_presented_feedback(&[(6, PresentedOutcome::Presented(None))])
+            && idle_pace.on_compositor_feedback();
+    assert!(
+        !woke_while_idle,
+        "late Presented(None) while idle must never wake an idle window"
+    );
+    assert_eq!(idle_pace.mode(), UnpacedMode::Authoritative);
+    assert_eq!(idle_pace.deadline(), None);
 }
 
 #[test]
