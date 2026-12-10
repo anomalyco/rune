@@ -65,7 +65,6 @@ mod live {
         mark_first_paint, paint_cpu_frames, run_cpu_frame,
     };
     use crate::window::host::Host;
-    use crate::window::state::{RestEvent, rest};
     use crate::window::surface::{
         BackoffEvent, HiddenDrawable, LaunchDrawables, Missed, Native, TIMER_FRAME, Win,
         drawable_size, max_surface_dim, native,
@@ -96,6 +95,11 @@ mod live {
                 SurfaceMode::Cpu(cpu) => Some(cpu),
                 SurfaceMode::Gpu => None,
             }
+        }
+
+        /// Mutable access to the active CPU painter for rest/trim reclamation.
+        pub(in crate::window) fn cpu_painter_mut(&mut self) -> Option<&mut CpuPainter> {
+            self.cpu().map(|cpu| &mut cpu.painter)
         }
     }
 
@@ -364,6 +368,7 @@ mod live {
             let sent = native.native_views.present_cpu(win_ref, nv_draws, nv_scale, || {
                 native.materials.present(mat_draws, mat_scale, || cpu.frames.present(put))
             });
+            state.presented = sent;
             if sent
                 && state.owed
                 && host.options.transparent
@@ -387,10 +392,7 @@ mod live {
             (info.animating || host.window_motion_moving(), !state.hidden && !host.has_trace_frames())
         }
 
-        fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) {
-            if !state.hidden {
-                let _ = rest::step(&mut host.rest, RestEvent::Drew { now, low: rest::low_memory() });
-            }
+        fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, _now: Instant) {
             let trace_frames = host.has_trace_frames();
             let Some(l) = host.win.as_mut() else { return };
             let pacing = next_cpu_pacing(state.hidden, host.idle, trace_frames);

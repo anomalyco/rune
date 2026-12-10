@@ -188,7 +188,7 @@ impl CpuPainter {
     /// Periodic soft trim during sustained activity: drops unshown cached layers untouched for
     /// several frames and removes them from `resident`.
     #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", test)),
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
         allow(dead_code)
     )]
     pub(crate) fn trim_unused(&mut self, resident: &mut HashMap<u64, u64>) {
@@ -197,12 +197,15 @@ impl CpuPainter {
         self.pool.trim_scratch();
     }
 
-    /// Releases cached layer bitmaps on window rest: always drops entries not used by the last
-    /// frame; with `all = true` (hidden/minimized rest), frees every retained bitmap and shrinks
-    /// storage to zero. Returns `true` if an active last-frame entry was evicted (callers should
-    /// invalidate `RuntimeCore` so the next frame rebuilds un-elided instances).
+    /// Releases cached layer bitmaps and retained per-frame scratch buffers on window rest: always
+    /// drops layer cache entries not used by the last frame plus previous-frame/scratch buffers
+    /// (`prev`, `spare_bins`, `bins_scratch`, and per-frame vectors) while keeping tile `hashes`
+    /// intact so the next visible wake still skips unchanged tiles; with `all = true`
+    /// (hidden/minimized rest), frees every retained bitmap and tile hash buffer to zero capacity.
+    /// Returns `true` if an active last-frame entry was evicted (callers should invalidate
+    /// `RuntimeCore` so the next frame rebuilds un-elided instances).
     #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", test)),
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
         allow(dead_code)
     )]
     pub(crate) fn give_back(&mut self, all: bool, resident: &mut HashMap<u64, u64>) -> bool {
@@ -210,8 +213,27 @@ impl CpuPainter {
         self.image_stamps.give_back(all);
         self.pool.give_back_scratch(all);
         if dropped_active {
-            self.prev = None;
             self.image_stamps.clear_observed();
+        }
+        self.generation = next_generation(self.generation);
+        self.prev = None;
+        self.next = Vec::new();
+        self.each = Vec::new();
+        self.dirty = Vec::new();
+        self.dirty_rects = Vec::new();
+        self.changed = Vec::new();
+        self.marked = Vec::new();
+        self.spare_bins = Bins::default();
+        self.bins_scratch = BinsScratch::default();
+        self.flats = Vec::new();
+        self.redo = Vec::new();
+        if all {
+            self.hashes = Vec::new();
+            self.flags = None;
+            self.size = (0, 0);
+            self.stride = 0;
+        } else if self.hashes.capacity() > self.hashes.len().saturating_mul(2).max(256) {
+            self.hashes.shrink_to_fit();
         }
         dropped_active
     }

@@ -18,7 +18,7 @@ use crate::window::DriverBridge;
 use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
 use crate::window::host::Host;
-use crate::window::state::FirstFrame;
+use crate::window::state::{FirstFrame, Rest, RestEvent, rest};
 use crate::window::surface::{
     Backoff, BackoffEvent, FRAME_LATENCY, HiddenPace, LoopFrame, Native, Presented, Redraw,
     SurfaceRetries, TimerFrame, Win,
@@ -33,6 +33,8 @@ pub(in crate::window) struct CpuFrameState {
     pub(in crate::window) resizing: bool,
     pub(in crate::window) owed: bool,
     pub(in crate::window) hidden: bool,
+    /// Set by [`CpuFrameBackend::render`] only when pixels actually reached the display.
+    pub(in crate::window) presented: bool,
     pub(in crate::window) frame_scope: FrameStageScope,
 }
 
@@ -165,6 +167,7 @@ pub(in crate::window) fn run_cpu_frame<B: CpuFrameBackend>(
         resizing,
         owed: false,
         hidden: false,
+        presented: false,
         frame_scope,
     };
     let mut frame = CpuFrame {
@@ -347,10 +350,36 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
             rests,
             false,
         );
+        note_cpu_frame_rest(
+            &mut self.host.rest,
+            self.state.hidden,
+            self.state.presented,
+            now,
+            rest::low_memory(),
+        );
         self.backend.after_settle(self.host, &self.state, now);
         if B::LATCH_POST_FRAME && !self.state.hidden && !self.state.resizing {
             self.host.latch_post_frame_requests(now);
         }
+    }
+}
+
+/// Notifies the window's rest state machine once when a visible CPU frame actually presented
+/// pixels to the display, skipping hidden ticks, failed paints, blocked slots, and idle no-ops.
+pub(in crate::window) fn note_cpu_frame_rest(
+    rest_state: &mut Rest,
+    hidden: bool,
+    presented: bool,
+    now: Instant,
+    low: bool,
+) -> bool {
+    if !hidden && presented {
+        for _effect in rest::step(rest_state, RestEvent::Drew { now, low }) {
+            debug_assert!(false, "RestEvent::Drew must not emit rest effects");
+        }
+        true
+    } else {
+        false
     }
 }
 

@@ -209,14 +209,11 @@ impl Host {
     /// A frame drawn by the CPU renderer: the runtime steps, the painter repaints the tiles that
     /// changed, and only those rectangles go to the display.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
-        run_cpu_frame(self, resizing, LinuxCpuFrame { sent: false });
+        run_cpu_frame(self, resizing, LinuxCpuFrame);
     }
 }
 
-struct LinuxCpuFrame {
-    /// This frame sent pixels to the display.
-    sent: bool,
-}
+struct LinuxCpuFrame;
 
 impl CpuFrameBackend for LinuxCpuFrame {
     const LATCH_POST_FRAME: bool = false;
@@ -346,9 +343,10 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         // winit asks the compositor for the next frame's time with what is committed now.
         if owed || !plan.is_empty() { l.window.pre_present_notify(); }
-        self.sent = cpu.frames.present(put);
+        let sent = cpu.frames.present(put);
+        state.presented = sent;
         #[cfg(x11)]
-        if !host.wayland && self.sent {
+        if !host.wayland && sent {
             crate::platform::x11::resize_sync::ack_after_present(&l.window);
         }
         false
@@ -369,12 +367,12 @@ impl CpuFrameBackend for LinuxCpuFrame {
         (info.animating || FrameMove::moving(&host.frame_move), true)
     }
 
-    fn after_settle(&mut self, host: &mut Host, _state: &CpuFrameState, _now: Instant) {
+    fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, _now: Instant) {
         let Some(l) = host.win.as_mut() else { return };
         // Motion's next frame: a Wayland compositor says when (its frame callback holds winit's
         // redraw until then) once we ask for the redraw, if this frame sent it anything; otherwise
         // the display's refresh interval from now, as nothing else paces a CPU frame.
-        let paced = self.sent && l.native.mode.cpu().is_some_and(|cpu| cpu.frames.paced());
+        let paced = state.presented && l.native.mode.cpu().is_some_and(|cpu| cpu.frames.paced());
         match next_cpu_frame(host.idle, paced) {
             NextCpuFrame::Idle => {}
             NextCpuFrame::RequestRedraw => l.request_redraw(),

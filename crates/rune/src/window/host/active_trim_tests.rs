@@ -687,3 +687,106 @@ fn wake_after_with_false_return_is_scheduled_immediately() {
         "scheduled wake {due} must be at least seen_clock ({seen_clock}) + 5 s",
     );
 }
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[test]
+fn cpu_frame_rest_arms_on_visible_present_and_ignores_hidden_or_noop() {
+    use crate::render::cpu_boot::{CpuPainter, Scene, Target};
+    use crate::window::cpu_first::frame_host::note_cpu_frame_rest;
+
+    let app = App::new(stream_spec())
+        .on_active_trim(on_trim)
+        .on_rest(on_rest);
+    let mut win = TypedWindowApp::from_app(app, noop_waker());
+    assert!(render_frame(&mut win, 0.0), "spinner loop animates");
+
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; 64 * 64 * 4];
+    {
+        let rt = win.rt();
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), rt.clear_color())
+            .degraded(true);
+        assert!(painter.paint(&scene, &mut Target::new(&mut buf, 64, 64)).is_ok());
+    }
+
+    let mut rest = Rest::default();
+    let t0 = crate::time::now();
+
+    // Hidden ticks, idle no-ops (`Put::Rects([])` / empty blit), failed paints, and blocked slots
+    // never transition `Rest` out of `Rested`.
+    assert!(!note_cpu_frame_rest(&mut rest, true, true, t0, false));
+    assert!(!note_cpu_frame_rest(&mut rest, false, false, t0, false));
+    assert!(!note_cpu_frame_rest(&mut rest, true, false, t0, false));
+    assert_eq!(rest, Rest::Rested);
+    assert_eq!(rest.deadline(), None);
+
+    // First visible CPU presentation arms both the 10 s idle give-back and 30 s sustained trim.
+    assert!(note_cpu_frame_rest(&mut rest, false, true, t0, false));
+    assert_eq!(
+        rest,
+        Rest::Drawing {
+            due: t0 + REST_AFTER,
+            soft_due: t0 + SUSTAINED_TRIM_AFTER,
+        }
+    );
+
+    // A later idle no-op or hidden tick must NOT push out the armed idle or sustained deadlines.
+    let t5 = t0 + Duration::from_secs(5);
+    assert!(!note_cpu_frame_rest(&mut rest, false, false, t5, false));
+    assert!(!note_cpu_frame_rest(&mut rest, true, true, t5, false));
+    assert_eq!(
+        rest,
+        Rest::Drawing {
+            due: t0 + REST_AFTER,
+            soft_due: t0 + SUSTAINED_TRIM_AFTER,
+        }
+    );
+
+    // Continued visible draws push `due` out while preserving the earliest `soft_due`.
+    for sec in [8u64, 16, 24] {
+        let now = t0 + Duration::from_secs(sec);
+        assert!(note_cpu_frame_rest(&mut rest, false, true, now, false));
+        assert_eq!(
+            rest,
+            Rest::Drawing {
+                due: now + REST_AFTER,
+                soft_due: t0 + SUSTAINED_TRIM_AFTER,
+            }
+        );
+    }
+
+    // At 30 s sustained drawing, `Woke` fires `TrimUnused` (active trim, not idle rest).
+    let t30 = t0 + SUSTAINED_TRIM_AFTER;
+    dispatch_rest(&mut rest, RestEvent::Woke { now: t30 }, &mut win);
+    painter.trim_unused(&mut win.rt_mut().text.atlas.resident_caches);
+    assert_eq!(win.rt.with_state_ref(|s| (s.trims, s.rests)), (1, 0));
+
+    // After 10 s idle past the last draw at t=24s (t=34s), `GiveBackUnused` fires once.
+    let t34 = t0 + Duration::from_secs(24) + REST_AFTER;
+    let effects: Vec<_> = step(&mut rest, RestEvent::Woke { now: t34 }).into_iter().collect();
+    assert_eq!(effects, vec![RestEffect::GiveBackUnused]);
+    assert_eq!(rest, Rest::Idle);
+    assert!(!give_back_app(&mut win, false, false));
+    assert!(!painter.give_back(false, &mut win.rt_mut().text.atlas.resident_caches));
+    assert_eq!(win.rt.with_state_ref(|s| (s.trims, s.rests)), (1, 1));
+    assert!(step(&mut rest, RestEvent::Woke { now: t34 + REST_AFTER }).is_empty());
+
+    // Low-memory mode arms the 1 s (`PRESSED_AFTER`) deadline and fires give-back once.
+    let t40 = t34 + Duration::from_secs(6);
+    assert!(note_cpu_frame_rest(&mut rest, false, true, t40, true));
+    assert_eq!(rest.deadline(), Some(t40 + PRESSED_AFTER));
+    assert_eq!(
+        step(&mut rest, RestEvent::Woke { now: t40 + PRESSED_AFTER }).into_iter().collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackUnused]
+    );
+
+    // Hide (`Unseen`) fires `GiveBackAll` once (`Idle`/`Drawing` -> `Rested`), then ignores repeat.
+    assert_eq!(
+        step(&mut rest, RestEvent::Unseen).into_iter().collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackAll]
+    );
+    assert_eq!(rest, Rest::Rested);
+    assert!(step(&mut rest, RestEvent::Unseen).is_empty());
+    assert!(note_cpu_frame_rest(&mut rest, false, true, t40 + Duration::from_secs(2), false));
+    assert_eq!(rest.deadline(), Some(t40 + Duration::from_secs(2) + REST_AFTER));
+}
