@@ -410,9 +410,13 @@ impl RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
-        k.ranged.clear(); k.ranged.resize(n, false);
-        for r in sel.iter().chain(marks) {
-            if let Some(at) = k.ranged.get_mut(r.0) { *at = true; }
+        let has_ranged = !sel.is_empty() || !marks.is_empty();
+        k.ranged.clear();
+        if has_ranged {
+            k.ranged.resize(n, false);
+            for r in sel.iter().chain(marks) {
+                if let Some(at) = k.ranged.get_mut(r.0) { *at = true; }
+            }
         }
         if has_lifted { scan::prepare_lifted(self, tree_order); }
         // Last paint's index of each node: cursor advance + 1-step lookahead + suffix-only by_id.
@@ -435,7 +439,7 @@ impl RuntimeCore {
         k.end.clear(); k.end.resize(n, n as u32);
         k.clean.clear(); k.clean.resize(n, false);
         k.open.clear(); k.own_at.clear(); k.keep_at.clear();
-        let scan_ctx = scan::ScanCtx::new(self);
+        let scan_ctx = scan::ScanCtx::new(self, has_ranged);
         for i in 0..n {
             let parent = self.tree.nodes[i].parent();
             let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);

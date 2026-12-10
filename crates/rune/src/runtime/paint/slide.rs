@@ -186,7 +186,7 @@ impl paint_state::PaintState {
         reduced_motion: bool,
         i: usize,
     ) -> bool {
-        if cfg!(target_arch = "wasm32") || reduced_motion { return false; }
+        if cfg!(target_arch = "wasm32") || reduced_motion || motion.loops_is_empty() { return false; }
         let n = &nodes[i];
         if !slides(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
         Self::slide_pair(nodes, motion, i) || n.parent().is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
@@ -202,11 +202,21 @@ impl paint_state::PaintState {
         motion: &crate::runtime::tracks::MotionState,
         i: usize,
     ) -> bool {
+        if motion.loops_is_empty() { return false; }
         let n = &nodes[i];
-        let (counter, end) = (i + 1, subtree_end(nodes, i));
-        n.vis.clip.is_some() && counter < end && subtree_end(nodes, counter) == end
-            && sideways(n.looping.as_deref()) && sideways(nodes[counter].looping.as_deref())
-            && motion.has_loop(n.id) && motion.has_loop(nodes[counter].id)
+        let counter = i + 1;
+        if n.vis.clip.is_none()
+            || !sideways(n.looping.as_deref())
+            || counter >= nodes.len()
+            || !nodes[counter].parent().is_some_and(|p| p >= i)
+            || !sideways(nodes[counter].looping.as_deref())
+            || !motion.has_loop(n.id)
+            || !motion.has_loop(nodes[counter].id)
+        {
+            return false;
+        }
+        let end = subtree_end(nodes, i);
+        subtree_end(nodes, counter) == end
     }
 
     /// Parent index of a counter-sliding shimmer child (`i == p + 1` inside a `slide_pair` window).
@@ -216,6 +226,7 @@ impl paint_state::PaintState {
         motion: &crate::runtime::tracks::MotionState,
         i: usize,
     ) -> Option<usize> {
+        if motion.loops_is_empty() || !sideways(nodes[i].looping.as_deref()) { return None; }
         nodes[i].parent().filter(|&p| p + 1 == i && Self::slide_pair(nodes, motion, p))
     }
 

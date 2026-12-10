@@ -470,14 +470,23 @@ impl RuntimeCore {
     }
 
     fn collect_keyed_descendants(&self, root: usize, x: f32, y: f32, paths: &mut Vec<String>) {
-        let end = (root + 1..self.tree.nodes.len())
-            .take_while(|&j| self.tree.is_descendant(j, root))
-            .last();
-        let Some(end) = end else { return };
-        let mut found: Vec<usize> = (root + 1..=end)
-            .rev()
-            .filter(|&j| self.tree.nodes[j].key.is_some() && self.node_visually_contains(j, x, y))
-            .collect();
+        let nodes = &self.tree.nodes;
+        let mut end = root;
+        while end + 1 < nodes.len() && nodes[end + 1].parent().is_some_and(|p| p >= root && p <= end) {
+            end += 1;
+        }
+        if end == root { return; }
+        let mut found: Vec<usize> = Vec::new();
+        for j in (root + 1..=end).rev() {
+            if nodes[j].key.is_some() && self.node_visually_contains(j, x, y) {
+                found.push(j);
+            }
+        }
+        if found.is_empty() { return; }
+        if found.len() == 1 {
+            paths.push(nodes[found[0]].path.to_string());
+            return;
+        }
         let order = self.paint.layer_paint_order();
         if found.len() > 1 && !order.is_empty() {
             let n_nodes = self.tree.nodes.len();

@@ -584,7 +584,18 @@ impl RuntimeCore {
         elements
     }
 
+    #[inline]
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+        let Some(cold) = tx.cold() else { return };
+        if cold.pick_reads.is_empty() && cold.highlight_reads.is_empty() && cold.gpu_resource_reads.is_empty() {
+            return;
+        }
+        self.run_pick_reads_cold(app, tx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_pick_reads_cold(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         self.capture_highlight_read_anchors(tx);
         let mut elements: Option<Vec<ElementInfo>> = None;
         let mut frame_damage: Option<FrameDamage> = None;

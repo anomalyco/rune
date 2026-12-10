@@ -266,29 +266,6 @@ impl RuntimeCore {
         self.top_hit_where(x, y, |_| true)
     }
 
-    /// Queues `Action::PointerMove` for every allowed ancestor of `top` (including `top`) whose
-    /// hit rect contains `(x, y)` and carries `El::on_pointer_move`, in ascending paint order.
-    pub(in crate::runtime) fn queue_pointer_move_hits(&mut self, x: f32, y: f32, top: usize) {
-        if self.tree.fresh_input_indices().is_some_and(|idx| !idx.has_pointer_move) {
-            return;
-        }
-        let mut matched = Vec::new();
-        self.for_each_hit_at(x, y, |id, rect| {
-            if self.hit_contains(id, rect, x, y)
-                && let Some(&i) = self.tree.node_index.get(&id)
-                && self.allowed(i)
-                && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_pointer_move.is_some())
-                && self.node_holds(i, top)
-            {
-                matched.push(i);
-            }
-        });
-        for i in matched {
-            let point = self.pointer_event(i, x, y);
-            self.frame.queue.push(Action::PointerMove(self.tree.nodes[i].path.to_string(), point));
-        }
-    }
-
     /// Whether a `Ctrl` + primary press at view point `(x, y)` stays a primary press on macOS
     /// ([`crate::El::control_click_presses`]): true when the topmost live, allowed hit target at
     /// `(x, y)` or an ancestor up to an enclosing modal opted in.
@@ -739,11 +716,15 @@ impl RuntimeCore {
     /// `top` is the `top_hover_hit` at `(x, y)`.
     pub(in crate::runtime) fn hover_target(&self, top: Option<usize>, x: f32, y: f32) -> Option<usize> {
         let top = top?;
-        let i = self.find_hit_at(x, y, |id, r| {
-            if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.tree.node_index.get(&id)?;
-            (!self.tree.nodes[i].focus.hover_below && self.is_primary_target(i)).then_some(i)
-        })?;
+        let i = if !self.tree.nodes[top].focus.hover_below && self.is_primary_target(top) {
+            top
+        } else {
+            self.find_hit_at(x, y, |id, r| {
+                if !self.hit_contains(id, r, x, y) { return None; }
+                let i = *self.tree.node_index.get(&id)?;
+                (!self.tree.nodes[i].focus.hover_below && self.is_primary_target(i)).then_some(i)
+            })?
+        };
         let h = self.resolve_selectable_target(i, x, y);
         (self.node_holds(h, top) || self.node_holds(top, h)).then_some(h)
     }

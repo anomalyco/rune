@@ -23,14 +23,14 @@ const MAX_DIM: usize = 64;
 const MAX_INDEXED_LEN: usize = (u32::MAX as usize) / MAX_CELLS_PER_RECT;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct GridStamp {
-    seq: u64,
-    len: usize,
-    ptr: *const (),
-    viewport: [u32; 2],
-    scale_bits: u32,
-    turn_len: usize,
-    nodes_gen: u64,
+pub(super) struct GridStamp {
+    pub(super) seq: u64,
+    pub(super) len: usize,
+    pub(super) ptr: *const (),
+    pub(super) viewport: [u32; 2],
+    pub(super) scale_bits: u32,
+    pub(super) turn_len: usize,
+    pub(super) nodes_gen: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -44,7 +44,7 @@ enum Placement {
 
 #[derive(Default)]
 pub(super) struct SpatialGrid {
-    stamp: Option<GridStamp>,
+    pub(super) stamp: Option<GridStamp>,
     active: bool,
     vw: f32,
     vh: f32,
@@ -63,8 +63,8 @@ pub(super) struct SpatialGrid {
 }
 
 #[derive(Default)]
-struct PresentIds {
-    stamp: Option<(u64, usize, *const ())>,
+pub(super) struct PresentIds {
+    pub(super) stamp: Option<(u64, usize, *const ())>,
     ids: HashSet<NodeId>,
     #[cfg(test)]
     rebuilds: usize,
@@ -76,7 +76,7 @@ pub(super) struct HitGrids {
     pub(super) wheel: SpatialGrid,
     pub(super) help: SpatialGrid,
     pub(super) drops: SpatialGrid,
-    present_hits: PresentIds,
+    pub(super) present_hits: PresentIds,
     pub(super) presented_runs: super::presented_cursor::PresentedRunCache,
 }
 
@@ -578,7 +578,7 @@ impl RuntimeCore {
 
     /// Visits `hits` candidates at `(x, y)` in ascending paint order.
     #[inline]
-    pub(super) fn for_each_hit_at(&self, x: f32, y: f32, f: impl FnMut(NodeId, [f32; 4])) {
+    pub(in crate::runtime::input) fn for_each_hit_at(&self, x: f32, y: f32, f: impl FnMut(NodeId, [f32; 4])) {
         if self.paint.has_active_retained_layers() { self.for_each_hit_with_presented(x, y, f); return; }
         self.for_each_base_hit_at(x, y, f);
     }
