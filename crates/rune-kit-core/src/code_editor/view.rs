@@ -211,9 +211,10 @@ impl CodeEditor {
         {
             let bg = c.border_focus.alpha(if k.dark { 0.24 } else { 0.16 });
             let ring = c.border_focus.alpha(if k.dark { 0.55 } else { 0.45 });
+            let r = k.radius_xs().min(2.0);
             field = field.text_highlights([
-                TextHighlight::new(open..open + 1, bg).ring(ring, 1.0).pad(0.5).radius(2.0).vpad(0.0),
-                TextHighlight::new(close..close + 1, bg).ring(ring, 1.0).pad(0.5).radius(2.0).vpad(0.0),
+                TextHighlight::new(open..open + 1, bg).ring(ring, 1.0).pad(0.5).radius(r).vpad(0.0),
+                TextHighlight::new(close..close + 1, bg).ring(ring, 1.0).pad(0.5).radius(r).vpad(0.0),
             ]);
         }
 

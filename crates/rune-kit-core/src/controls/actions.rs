@@ -87,10 +87,11 @@ impl ButtonSkin {
     /// Paints this button skin onto `e` for `state`. `State::Rest` leaves live hover/press
     /// overlays to the runtime when `interactive` is true.
     pub fn paint(&self, k: &Kit, e: El, state: State, interactive: bool) -> El {
+        let fr = k.focus_ring_metrics();
         let e = k.focus_ring_state(
             e.focusable(interactive && state != State::Disabled),
-            2.0,
-            2.0,
+            fr.width,
+            fr.offset,
             state == State::Focus && interactive,
         );
         let mut e = k.elevate(k.surface_state(e, state, self.fill, self.hover, self.pressed, interactive), &self.shadows);

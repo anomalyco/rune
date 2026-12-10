@@ -22,6 +22,16 @@ pub enum CalloutVariant {
     Neutral,
 }
 
+/// Visual framing of a [`Callout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CalloutAppearance {
+    /// Rounded card framed by a border on all four sides (the default).
+    #[default]
+    Card,
+    /// Full-bleed edge-to-edge banner with square (`0.0`) corners and a bottom divider rule.
+    Banner,
+}
+
 enum Leading {
     Default,
     Icon(&'static Icon),
@@ -48,6 +58,7 @@ enum Leading {
 /// ```
 pub struct Callout {
     variant: CalloutVariant,
+    appearance: CalloutAppearance,
     leading: Leading,
     title: Option<String>,
     description: Option<String>,
@@ -64,6 +75,7 @@ impl Callout {
     pub fn new() -> Callout {
         Callout {
             variant: CalloutVariant::Info,
+            appearance: CalloutAppearance::Card,
             leading: Leading::Default,
             title: None,
             description: None,
@@ -104,6 +116,19 @@ impl Callout {
     /// Sets the semantic severity variant ([`CalloutVariant::Info`] by default).
     pub fn variant(mut self, v: CalloutVariant) -> Self {
         self.variant = v;
+        self
+    }
+
+    /// Sets the visual framing ([`CalloutAppearance::Card`] by default).
+    pub fn appearance(mut self, appearance: CalloutAppearance) -> Self {
+        self.appearance = appearance;
+        self
+    }
+
+    /// Shorthand for `self.appearance(CalloutAppearance::Banner)`: edge-to-edge square banner
+    /// with a bottom rule instead of an all-around border.
+    pub fn banner(mut self) -> Self {
+        self.appearance = CalloutAppearance::Banner;
         self
     }
 
@@ -202,6 +227,7 @@ impl Callout {
     /// (`.build(k).key(id)`) when sibling callouts can reorder.
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
+        let cm = k.callout_metrics();
         let (fill, border, icon_color, title_color, default_icon) = match self.variant {
             CalloutVariant::Info => (c.info.bg, c.info.border, c.info.icon, c.info.fg, Some(&glyphs::INFO)),
             CalloutVariant::Warning => {
@@ -211,7 +237,13 @@ impl Callout {
             CalloutVariant::Success => {
                 (c.success.bg, c.success.border, c.success.icon, c.success.fg, Some(&glyphs::CIRCLE_CHECK))
             }
-            CalloutVariant::Neutral => (c.layer_02, c.border_base, c.icon_muted, c.text_base, None),
+            CalloutVariant::Neutral => (
+                cm.neutral_fill.unwrap_or(c.layer_02),
+                cm.neutral_border.unwrap_or(c.border_base),
+                c.icon_muted,
+                c.text_base,
+                None,
+            ),
         };
 
         let title = self.title.and_then(nonblank);
@@ -240,17 +272,25 @@ impl Callout {
             body = body.child(row().key("actions").pt(4.0).gap(8.0).flex_wrap().children(self.actions));
         }
 
+        let radius = match self.appearance {
+            CalloutAppearance::Card => cm.radius,
+            CalloutAppearance::Banner => 0.0,
+        };
         let mut root = row()
             .role(self.role)
             .w_full()
             .items_start()
-            .px(12.0)
-            .py(10.0)
-            .gap(10.0)
-            .radius(k.radius.md)
-            .fill(fill)
-            .border(1.0, border)
-            .border_layout();
+            .px(cm.padding_x)
+            .py(cm.padding_y)
+            .gap(cm.gap)
+            .radius(radius)
+            .fill(fill);
+        if cm.border_width > 0.0 && border.a > 0.0 {
+            root = match self.appearance {
+                CalloutAppearance::Card => root.border(cm.border_width, border).border_layout(),
+                CalloutAppearance::Banner => root.border_sides([0.0, 0.0, cm.border_width, 0.0], border).border_layout(),
+            };
+        }
         if let Some(l) = accessible_label {
             root = root.label(l);
         }

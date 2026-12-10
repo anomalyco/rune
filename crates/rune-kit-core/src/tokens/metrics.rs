@@ -7,8 +7,10 @@ use rune::{Color, TextStyle};
 
 use crate::{ControlSize, Kit};
 
+mod controls;
 mod overlays;
 
+pub use controls::{BadgeMetrics, CalloutMetrics, FocusRingMetrics, ImageZoomMetrics, RadioLook};
 pub use overlays::{DialogMetrics, MenuMetrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, SelectMetrics};
 
 pub(crate) fn non_neg(v: f32) -> f32 {
@@ -221,18 +223,39 @@ impl TextAreaMetrics {
     }
 }
 
-/// A checked or mixed [`Checkbox`](crate::Checkbox)'s colours at rest and focused.
+/// A [`Checkbox`](crate::Checkbox)'s checked/unchecked colours and box geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CheckboxColors {
     pub fill: Color,
     pub border: Color,
     pub mark: Color,
+    /// Optional fill colour while unchecked (`None` keeps `Color::TRANSPARENT`).
+    pub unchecked_fill: Option<Color>,
+    /// Optional border colour while unchecked (`None` keeps `k.c.border_weak`).
+    pub unchecked_border: Option<Color>,
+    /// Square box width and height in points (`16.0` by default).
+    pub size: f32,
+    /// Corner radius of the checkbox box (`k.radius.sm` by default).
+    pub radius: f32,
+    /// Border width in points (`1.0` by default; `0.0` omits the border).
+    pub border_width: f32,
 }
 
 impl CheckboxColors {
-    /// The built-in colours: `c.surface_weak` with a `c.std_border` edge and a `c.std_icon` mark.
+    /// The built-in colours and box geometry: `c.surface_weak` with a `c.std_border` edge and a
+    /// `c.std_icon` mark while checked, transparent with `c.border_weak` while unchecked, 16 × 16
+    /// box with `k.radius.sm` corners and a 1-point border.
     pub fn kit(k: &Kit) -> CheckboxColors {
-        CheckboxColors { fill: k.c.surface_weak, border: k.c.std_border, mark: k.c.std_icon }
+        CheckboxColors {
+            fill: k.c.surface_weak,
+            border: k.c.std_border,
+            mark: k.c.std_icon,
+            unchecked_fill: None,
+            unchecked_border: None,
+            size: 16.0,
+            radius: k.radius.sm,
+            border_width: 1.0,
+        }
     }
 }
 
@@ -270,7 +293,8 @@ impl SegmentedMetrics {
     }
 }
 
-/// A linear [`Progress`](crate::Progress) bar's track height, rim width and fill corner radius.
+/// A linear [`Progress`](crate::Progress) bar's track height, rim width, track corner radius,
+/// and fill corner radius.
 ///
 /// ```
 /// # use rune_kit_core::{Kit, Progress, ProgressMetrics};
@@ -279,7 +303,7 @@ impl SegmentedMetrics {
 /// let _ = Progress::new(Some(0.6)).build(&k);
 ///
 /// // A slim 4-point bar with no rim and a square fill end inside the rounded track.
-/// k.metrics.progress = Some(ProgressMetrics { height: 4.0, border_width: 0.0, fill_radius: 0.0 });
+/// k.metrics.progress = Some(ProgressMetrics { height: 4.0, border_width: 0.0, fill_radius: 0.0, ..ProgressMetrics::kit(&k) });
 /// let _ = Progress::new(Some(0.4)).build(&k);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -287,15 +311,18 @@ pub struct ProgressMetrics {
     pub height: f32,
     /// Track rim width; `0.0` omits the border.
     pub border_width: f32,
+    /// Corner radius of the outer track (`999.0` for a pill track; `0.0` for square ends).
+    pub track_radius: f32,
     /// Corner radius of the filled bar (`999.0` for a pill end; `0.0` ends the fill square while
-    /// the track still clips it inside its rounded ends).
+    /// a rounded track still clips it inside its rounded ends).
     pub fill_radius: f32,
 }
 
 impl ProgressMetrics {
-    /// The built-in track: 8 points tall with a 1 point rim and a pill fill (`fill_radius: 999.0`).
+    /// The built-in track: 8 points tall with a 1 point rim and pill ends
+    /// (`track_radius: 999.0`, `fill_radius: 999.0`).
     pub fn kit(_k: &Kit) -> ProgressMetrics {
-        ProgressMetrics { height: 8.0, border_width: 1.0, fill_radius: 999.0 }
+        ProgressMetrics { height: 8.0, border_width: 1.0, track_radius: 999.0, fill_radius: 999.0 }
     }
 }
 
@@ -327,12 +354,18 @@ pub struct KeybindMetrics {
     pub border_color: Color,
     /// Label text style.
     pub label: TextStyle,
+    /// Optional fill colour on `Neutral` keycaps (`None` keeps `k.c.layer_03`). `Ghost` stays
+    /// transparent.
+    pub fill: Option<Color>,
+    /// Optional text colour on `Neutral` keycaps (`None` keeps `k.c.text_muted`). `Ghost` keeps
+    /// `k.c.text_faint`.
+    pub text_color: Option<Color>,
 }
 
 impl KeybindMetrics {
     /// The built-in keycap: 14 points tall, 4 points of side padding, `k.radius.xs` corners, no
-    /// border (`k.c.border_base` once [`Self::border_width`] is positive), and `k.ty.small_medium`
-    /// on an 11 point line.
+    /// border (`k.c.border_base` once [`Self::border_width`] is positive), `k.ty.small_medium`
+    /// on an 11 point line, and default `k.c.layer_03` / `k.c.text_muted` neutral colours.
     pub fn kit(k: &Kit) -> KeybindMetrics {
         KeybindMetrics {
             height: 14.0,
@@ -341,6 +374,8 @@ impl KeybindMetrics {
             border_width: 0.0,
             border_color: k.c.border_base,
             label: TextStyle { line_height: 11.0, ..k.ty.small_medium },
+            fill: None,
+            text_color: None,
         }
     }
 }
@@ -440,8 +475,12 @@ pub struct Metrics {
     pub field: Option<FieldMetrics>,
     /// [`TextArea`](crate::TextArea); else [`TextAreaMetrics::kit`].
     pub text_area: Option<TextAreaMetrics>,
-    /// Checked [`Checkbox`](crate::Checkbox) colours; else [`CheckboxColors::kit`].
+    /// Keyboard focus-ring width and offset for buttons and controls; else [`FocusRingMetrics::kit`].
+    pub focus_ring: Option<FocusRingMetrics>,
+    /// [`Checkbox`](crate::Checkbox) colours and box geometry; else [`CheckboxColors::kit`].
     pub checkbox: Option<CheckboxColors>,
+    /// [`RadioItem`](crate::RadioItem) / [`RadioGroup`](crate::RadioGroup) look; else [`RadioLook::kit`].
+    pub radio_look: Option<RadioLook>,
 
     // Controls and containers (#2362).
     /// [`SegmentedControl`](crate::SegmentedControl) height, side padding and corner radius; else
@@ -463,6 +502,14 @@ pub struct Metrics {
     /// Standard [`Switch`](crate::Switch) (`Switch::standard`) track and thumb geometry; else
     /// [`StandardSwitchMetrics::kit`].
     pub standard_switch: Option<StandardSwitchMetrics>,
+    /// [`Badge`](crate::Badge) box geometry and border width; else [`BadgeMetrics::kit`].
+    pub badge: Option<BadgeMetrics>,
+    /// [`Callout`](crate::Callout) padding, gap, radius, border width, and neutral surface; else
+    /// [`CalloutMetrics::kit`].
+    pub callout: Option<CalloutMetrics>,
+    /// [`Preview`](crate::Preview), [`PreviewFrame`](crate::PreviewFrame), and
+    /// [`Stage`](crate::Stage) control-bar and backdrop surfaces; else [`ImageZoomMetrics::kit`].
+    pub image_zoom: Option<ImageZoomMetrics>,
 
     // Overlays (#2362, #2364).
     /// [`Dialog`](crate::Dialog) radius, header padding, and title style; else [`DialogMetrics::kit`].
@@ -509,7 +556,13 @@ impl Kit {
         self.metrics.text_area.unwrap_or_else(|| TextAreaMetrics::kit(self))
     }
     pub(crate) fn checkbox_colors(&self) -> CheckboxColors {
-        self.metrics.checkbox.unwrap_or_else(|| CheckboxColors::kit(self))
+        let m = self.metrics.checkbox.unwrap_or_else(|| CheckboxColors::kit(self));
+        CheckboxColors {
+            size: non_neg(m.size),
+            radius: non_neg(m.radius),
+            border_width: non_neg(m.border_width),
+            ..m
+        }
     }
 
     pub(crate) fn segmented_metrics(&self) -> SegmentedMetrics {
@@ -531,6 +584,7 @@ impl Kit {
         ProgressMetrics {
             height: non_neg(m.height),
             border_width: non_neg(m.border_width),
+            track_radius: non_neg(m.track_radius),
             fill_radius: non_neg(m.fill_radius),
         }
     }
@@ -546,6 +600,8 @@ impl Kit {
             border_width: non_neg(m.border_width),
             border_color: m.border_color,
             label: m.label,
+            fill: m.fill,
+            text_color: m.text_color,
         }
     }
     pub(crate) fn text_area_min_height(&self) -> f32 {
@@ -560,10 +616,16 @@ impl Kit {
             inset: non_neg(m.inset),
         }
     }
+    pub(crate) fn radius_xs(&self) -> f32 {
+        non_neg(self.radius.xs)
+    }
     pub(crate) fn radius_sm(&self) -> f32 {
         non_neg(self.radius.sm)
     }
     pub(crate) fn radius_md(&self) -> f32 {
         non_neg(self.radius.md)
+    }
+    pub(crate) fn radius_lg(&self) -> f32 {
+        non_neg(self.radius.lg)
     }
 }

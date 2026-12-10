@@ -5,7 +5,7 @@ use rune::TextStyle;
 
 use super::kit::{Kit, Type};
 use super::metrics::{
-    ButtonMetrics, BySize, DialogMetrics, FieldMetrics, IconButtonMetrics, KeybindMetrics, Metrics,
+    BadgeMetrics, ButtonMetrics, BySize, DialogMetrics, FieldMetrics, IconButtonMetrics, KeybindMetrics, Metrics,
     PopoverMetrics, PopupRowMetrics, SegmentedMetrics, SelectMetrics, TextAreaMetrics, non_neg,
 };
 use crate::ControlSize;
@@ -168,7 +168,10 @@ impl Kit {
         m.popover = Some(PopoverMetrics {
             min_width: scale_by(p.min_width, from, to),
             max_width: scale_by(p.max_width, from, to),
+            ..p
         });
+        let bd = self.badge_metrics();
+        m.badge = Some(BadgeMetrics { height: scale_by(bd.height, from, to), ..bd });
         m
     }
 

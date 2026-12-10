@@ -229,21 +229,23 @@ impl Progress {
         }
         root = report(root, self.value, self.value_text);
         let m = k.progress_metrics();
-        let (height, border_width, fill_radius) = (m.height, m.border_width, m.fill_radius);
+        let (height, border_width, track_radius, fill_radius) =
+            (m.height, m.border_width, m.track_radius, m.fill_radius);
         let mut track = row()
             .key("track")
             .w_full()
             .h(height)
-            .radius(999.0)
+            .radius(track_radius)
             .fill(c.surface_base);
         if border_width > 0.0 {
             track = track.border(border_width, c.border_weak);
         }
-        // Keep the rectangular clip when the fill is already a full pill so default bars emit
-        // identical paint instances; clip to the rounded capsule whenever a sharper fill could
-        // otherwise poke past the track's rounded ends.
-        track = if fill_radius < height * 0.5 {
-            track.clip_rounded(999.0)
+        // Keep the rectangular clip when the track is square or the fill is already at least as
+        // rounded as the track's ends, so default pill bars and square bars emit no extra clip
+        // mask; clip to the track's rounded corners whenever a sharper fill could poke past them.
+        let eff_track_radius = track_radius.min(height * 0.5);
+        track = if eff_track_radius > 0.0 && fill_radius < eff_track_radius {
+            track.clip_rounded(track_radius)
         } else {
             track.clip_soft(0.0)
         };

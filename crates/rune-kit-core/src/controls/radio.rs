@@ -61,54 +61,77 @@ impl RadioItem {
         let c = &k.c;
         let disabled = self.state == State::Disabled;
         let hover = self.state == State::Hover;
+        let look = k.radio_look();
+        let checked_fill = look.checked_fill.unwrap_or(c.bg_accent);
         // radio.css: only a selected control has the top light; one that is not is flat, on its
         // surface (or the danger background when invalid, with a ring in the danger foreground).
         let (base, sheen) = if self.checked {
-            (c.bg_accent, k.light_on(0.2, c.bg_accent))
+            (checked_fill, k.light_on(0.2, checked_fill))
         } else if self.invalid {
             (c.danger.bg, k.light(0.0))
         } else {
-            let surface = match self.surface {
+            let surface = look.unchecked_fill.unwrap_or(match self.surface {
                 RadioSurface::Base => c.bg_base,
                 RadioSurface::Layer1 => c.layer_01,
-            };
+            });
             (surface, k.light(0.0))
         };
-        let overlay = if self.checked { k.on(c.contrast_hover, c.bg_accent) } else { c.hover };
-        let ring = if self.invalid && !self.checked { c.danger.fg } else { c.border_strong };
+        let overlay = if self.checked { k.on(c.contrast_hover, checked_fill) } else { c.hover };
+        let ring = if self.invalid && !self.checked {
+            c.danger.fg
+        } else if self.checked {
+            look.checked_border.unwrap_or(c.border_strong)
+        } else {
+            look.unchecked_border.unwrap_or(c.border_strong)
+        };
+        let stack_h = k.text_size(20.0).max(look.size);
+        let top_y = ((stack_h - look.size) * 0.5).max(0.0);
+        let mut raw = el()
+            .key("control")
+            .size(look.size, look.size)
+            .absolute(0.0, top_y)
+            .radius(look.size * 0.5);
+        if look.sheen {
+            raw = raw.gradient(sheen, k.light(0.0));
+        }
+        if look.border_width > 0.0 {
+            raw = raw.box_shadow(Shadow { spread: look.border_width, color: ring, inset: true, ..Shadow::default() });
+        }
         let mut control = k.hover_surface(
-            el().key("control")
-                .size(16.0, 16.0)
-                .absolute(0.0, 2.0)
-                .radius(8.0)
-                .gradient(sheen, k.light(0.0))
-                .box_shadow(Shadow { spread: 0.5, color: ring, inset: true, ..Shadow::default() })
-                .token_motion(k.motion.control),
+            raw.token_motion(k.motion.control),
             base,
             overlay,
             hover,
             self.state == State::Rest && !self.checked,
         );
-        control = k.focus_ring_state(control, 2.0, 2.0, self.state == State::Focus);
+        let fr = k.focus_ring_metrics();
+        control = k.focus_ring_state(control, fr.width, fr.offset, self.state == State::Focus);
         if self.checked {
             // The dot: the depth gradient over its grey, a ring in the contrast icon colour and
             // the small elements' drop (radio.css, `radio-v2-item-indicator`).
-            let dot = c.knob_on;
-            let indicator = el()
+            let dot = look.dot_fill.unwrap_or(c.knob_on);
+            let dot_inset = (look.size - look.dot_size) * 0.5;
+            let mut indicator = el()
                 .key("dot")
-                .size(6.0, 6.0)
-                .absolute(5.0, 5.0)
-                .radius(3.0)
-                .fill(dot)
-                .gradient(k.on(c.depth_top, dot), k.on(c.depth_bottom, dot))
-                .box_shadow(Shadow { spread: 0.5, color: c.icon_contrast, inset: true, ..Shadow::default() });
-            control = control.child(k.elevate(indicator, &k.elevation.elements));
+                .size(look.dot_size, look.dot_size)
+                .absolute(dot_inset, dot_inset)
+                .radius(look.dot_size * 0.5)
+                .fill(dot);
+            if look.dot_depth {
+                indicator = k.elevate(
+                    indicator
+                        .gradient(k.on(c.depth_top, dot), k.on(c.depth_bottom, dot))
+                        .box_shadow(Shadow { spread: 0.5, color: c.icon_contrast, inset: true, ..Shadow::default() }),
+                    &k.elevation.elements,
+                );
+            }
+            control = control.child(indicator);
         }
         control = k.disabled_dim(control, disabled);
         let mut root = row()
             .gap(8.0)
             .items_start()
-            .child(el().key("stack").size(16.0, k.text_size(20.0)).child(control).a11y_hidden());
+            .child(el().key("stack").size(look.size, stack_h).child(control).a11y_hidden());
         if let Some(key) = key {
             root = root.key(key);
         }

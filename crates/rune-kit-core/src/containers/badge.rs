@@ -1,6 +1,6 @@
 //! Badge / tag (`@opencode/ui` data-display/badge) and Divider (`layout/divider`).
 
-use rune::{El, Icon, TextStyle, el, icon, row, text};
+use rune::{Color, El, Icon, TextStyle, el, icon, row, text};
 
 use crate::Kit;
 
@@ -24,6 +24,7 @@ struct BadgeLayout {
     height: f32,
     padding_x: f32,
     radius: f32,
+    border_width: f32,
     font: TextStyle,
     icon_size: f32,
 }
@@ -40,6 +41,10 @@ pub struct Badge {
     high_contrast: bool,
     mono: bool,
     leading: Option<BadgeLeading>,
+    trailing: Option<El>,
+    fill_override: Option<Color>,
+    fg_override: Option<Color>,
+    border_override: Option<Option<Color>>,
 }
 
 impl Badge {
@@ -51,6 +56,10 @@ impl Badge {
             high_contrast: false,
             mono: false,
             leading: None,
+            trailing: None,
+            fill_override: None,
+            fg_override: None,
+            border_override: None,
         }
     }
     pub fn variant(mut self, v: BadgeVariant) -> Self {
@@ -80,6 +89,34 @@ impl Badge {
         self.leading = Some(BadgeLeading::El(el));
         self
     }
+    /// Trailing element after the label (a count, dismiss button, or custom glyph). Hidden from
+    /// assistive technology so the status node reads its label cleanly.
+    pub fn trailing(mut self, el: El) -> Self {
+        self.trailing = Some(el);
+        self
+    }
+    /// Overrides the badge's fill colour.
+    pub fn fill(mut self, color: Color) -> Self {
+        self.fill_override = Some(color);
+        self
+    }
+    /// Overrides the badge's label and icon ink colour.
+    pub fn color(mut self, color: Color) -> Self {
+        self.fg_override = Some(color);
+        self
+    }
+    /// Overrides the badge's border colour (`Color::TRANSPARENT` omits the border).
+    pub fn border_color(mut self, color: Color) -> Self {
+        self.border_override = Some((color.a > 0.0).then_some(color));
+        self
+    }
+    /// Overrides fill, foreground ink, and optional border colour in one call.
+    pub fn colors(mut self, fill: Color, fg: Color, border: Option<Color>) -> Self {
+        self.fill_override = Some(fill);
+        self.fg_override = Some(fg);
+        self.border_override = Some(border.filter(|c| c.a > 0.0));
+        self
+    }
     /// Set the label in the theme's monospace face (`k.ty.mono`), keeping the badge's size,
     /// weight and line height (for codes, versions and counts).
     pub fn mono(mut self) -> Self {
@@ -88,13 +125,14 @@ impl Badge {
     }
 
     fn layout_metrics(&self, k: &Kit) -> BadgeLayout {
+        let bm = k.badge_metrics();
         let (height, padding_x, radius, base_font, icon_size) = if self.standard {
-            (k.text_size(18.0), 6.0, k.radius.xs, k.ty.text_small_medium, k.text_size(14.0))
+            (k.text_size(18.0), 6.0, bm.radius, k.ty.text_small_medium, k.text_size(14.0))
         } else {
             (
-                k.text_size(16.0),
-                4.0,
-                2.0,
+                bm.height,
+                bm.padding_x,
+                bm.radius,
                 TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium },
                 k.text_size(12.0),
             )
@@ -109,19 +147,21 @@ impl Badge {
         } else {
             base_font
         };
-        BadgeLayout { height, padding_x, radius, font, icon_size }
+        BadgeLayout { height, padding_x, radius, border_width: bm.border_width, font, icon_size }
     }
 
     /// Pre-layout `[width, height]` in logical points under `k` (honouring
-    /// [`Kit::with_text_scale`], [`Self::standard`], [`Self::mono`], and [`Self::icon`]).
+    /// [`Kit::with_text_scale`], [`Kit::metrics`](crate::Kit::metrics)'s `badge`,
+    /// [`Self::standard`], [`Self::mono`], and [`Self::icon`]).
     ///
-    /// Borders are inset and take no layout space. A custom [`Self::leading`] element has unknown
-    /// pre-layout width and contributes `0.0` (while keeping the 4 pt gap when a non-empty label
-    /// is present); add that element's width when budgeting a bar.
+    /// Borders are inset and take no layout space. Custom [`Self::leading`] and [`Self::trailing`]
+    /// elements have unknown pre-layout width and contribute `0.0` (while keeping the 4 pt gap
+    /// between adjacent slots); add their widths when budgeting a bar.
     pub fn size(&self, k: &Kit) -> [f32; 2] {
         let m = self.layout_metrics(k);
         let has_leading = self.leading.is_some();
-        let show_label = !self.label.is_empty() || !has_leading;
+        let has_trailing = self.trailing.is_some();
+        let show_label = !self.label.is_empty() || (!has_leading && !has_trailing);
         let leading_w = match self.leading {
             Some(BadgeLeading::Icon(_)) => m.icon_size,
             Some(BadgeLeading::El(_)) | None => 0.0,
@@ -132,7 +172,8 @@ impl Badge {
         } else {
             0.0
         };
-        let gap_w = if has_leading && show_label { BADGE_GAP } else { 0.0 };
+        let slots = usize::from(has_leading) + usize::from(show_label) + usize::from(has_trailing);
+        let gap_w = if slots > 1 { BADGE_GAP * (slots - 1) as f32 } else { 0.0 };
         [m.padding_x * 2.0 + leading_w + gap_w + label_w, m.height]
     }
 
@@ -143,7 +184,7 @@ impl Badge {
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
-        let (fill, ink, border) = match self.variant {
+        let (default_fill, default_ink, default_border) = match self.variant {
             BadgeVariant::Neutral if self.standard => (c.surface_raised_base, c.std_text, Some(c.border_weak)),
             BadgeVariant::Neutral => {
                 (c.layer_02, c.text_muted, Some(if self.high_contrast { c.border_strong } else { c.border_base }))
@@ -154,6 +195,9 @@ impl Badge {
             BadgeVariant::Danger => (c.danger.bg, c.danger.fg, Some(c.danger.border)),
             BadgeVariant::Success => (c.success.bg, c.success.fg, Some(c.success.border)),
         };
+        let fill = self.fill_override.unwrap_or(default_fill);
+        let ink = self.fg_override.unwrap_or(default_ink);
+        let border = self.border_override.unwrap_or(default_border);
         let m = self.layout_metrics(k);
         let mut e = row()
             .role("status")
@@ -165,6 +209,7 @@ impl Badge {
             .radius(m.radius)
             .fill(fill);
         let has_leading = self.leading.is_some();
+        let has_trailing = self.trailing.is_some();
         // A status: assistive technology announces a change to its label, politely.
         if let Some(leading) = self.leading {
             let lead_el = match leading {
@@ -173,12 +218,15 @@ impl Badge {
             };
             e = e.child(lead_el);
         }
-        if !self.label.is_empty() || !has_leading {
+        if !self.label.is_empty() || (!has_leading && !has_trailing) {
             e = e.child(text(self.label).key("label").font(m.font).color(ink).a11y_hidden());
         }
+        if let Some(trailing) = self.trailing {
+            e = e.child(trailing.a11y_hidden());
+        }
         match border {
-            Some(b) => e.border(0.5, b),
-            None => e,
+            Some(b) if m.border_width > 0.0 && b.a > 0.0 => e.border(m.border_width, b),
+            _ => e,
         }
     }
 }

@@ -62,15 +62,21 @@ impl Checkbox {
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let on = self.checked || self.indeterminate;
-        // A kit's own checked colours hold under the pointer too, with the hover overlay on top.
-        let custom = on && k.metrics.checkbox.is_some();
-        let checked = k.checkbox_colors();
+        let cb = k.checkbox_colors();
+        let unchecked_fill = cb.unchecked_fill.unwrap_or(Color::TRANSPARENT);
+        let unchecked_border = cb.unchecked_border.unwrap_or(c.border_weak);
+        // A kit's own checked colours (or explicit unchecked colours) hold under the pointer too,
+        // with the hover overlay on top.
+        let custom_checked = on && k.metrics.checkbox.is_some();
+        let custom_unchecked = !on && (cb.unchecked_fill.is_some() || cb.unchecked_border.is_some());
+        let custom_hover = custom_checked || custom_unchecked;
         let (fill, border, ink) = match self.state {
             State::Disabled => (c.surface_disabled, c.border_disabled, c.std_icon),
-            State::Hover if custom => (crate::over(c.hover, checked.fill), checked.border, checked.mark),
+            State::Hover if custom_checked => (crate::over(c.hover, cb.fill), cb.border, cb.mark),
+            State::Hover if custom_unchecked => (crate::over(c.hover, unchecked_fill), unchecked_border, c.std_icon),
             State::Hover => (c.surface_hover, c.border_hover, c.std_icon),
-            _ if on => (checked.fill, checked.border, checked.mark),
-            _ => (Color::TRANSPARENT, c.border_weak, c.std_icon),
+            _ if on => (cb.fill, cb.border, cb.mark),
+            _ => (unchecked_fill, unchecked_border, c.std_icon),
         };
         let mark = match self.glyph {
             Some(g) => icon(g, 14.0),
@@ -79,21 +85,24 @@ impl Checkbox {
         };
         let mut control = el()
             .key("control")
-            .size(16.0, 16.0)
+            .size(cb.size, cb.size)
             .center()
-            .radius(k.radius.sm)
+            .radius(cb.radius)
             .fill(fill)
-            .border(1.0, border)
             .token_motion(k.motion.control)
             .child(mark.key("mark").color(ink).opacity(if on { 1.0 } else { 0.0 }));
+        if cb.border_width > 0.0 {
+            control = control.border(cb.border_width, border);
+        }
         if self.state == State::Rest {
-            control = k.apply_hover_motion(control.hover(if custom { c.hover } else { c.surface_hover }));
+            control = k.apply_hover_motion(control.hover(if custom_hover { c.hover } else { c.surface_hover }));
         }
         let disabled = self.state == State::Disabled;
+        let fr = k.focus_ring_metrics();
         let mut root = row()
             .gap(12.0)
             .center_y()
-            .child(k.focus_ring_state(control, 2.0, 2.0, self.state == State::Focus).a11y_hidden());
+            .child(k.focus_ring_state(control, fr.width, fr.offset, self.state == State::Focus).a11y_hidden());
         if let Some(l) = self.label.as_deref() {
             // The label and description above say it.
             let mut content = col().key("content").shrink().a11y_hidden();

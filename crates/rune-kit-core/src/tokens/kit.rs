@@ -202,13 +202,20 @@ impl Type {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Radius {
     pub xs: f32,
     pub sm: f32,
     pub md: f32,
     pub lg: f32,
     pub xl: f32,
+}
+
+impl Radius {
+    /// Sharp, square corners (`0.0` for every stop).
+    pub const fn square() -> Radius {
+        Radius { xs: 0.0, sm: 0.0, md: 0.0, lg: 0.0, xl: 0.0 }
+    }
 }
 
 /// Hashes the radii's bits, `-0.0` as `0.0` and every NaN alike, as `Color` does.
