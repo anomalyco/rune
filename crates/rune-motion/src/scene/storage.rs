@@ -1,6 +1,7 @@
 //! Compact per-node storage for [`super::Scene`]: 28-byte [`LastPose`] with sparse
-//! [`PresentedExtra`], 8-byte [`PresenceSlot`] backed by [`PresenceSlab`], and 4 inline hot
-//! tracks plus a `u16` presence bitmask backed by a sparse cold-track table.
+//! [`PresentedExtra`], 8-byte [`PresenceSlot`] backed by [`PresenceSlab`], and a dense recycled
+//! [`HotTrackSlab`] (indexed by 4-byte `Node::hot_slot`) plus a `u16` presence bitmask backed by
+//! a sparse cold-track table.
 
 mod slab;
 
@@ -62,8 +63,8 @@ const LAST_HAS_EXTRA: u8 = 1 << 3;
 
 /// Compact 28-byte snapshot of the non-derived fields of the last [`Presented`] frame.
 /// Geometry (`rect`, `anchor`) and base visuals (`radius`, `fill`, `mask`) reconstruct from
-/// `Node::{world, origin, anchor, radius, fill}` plus sparse [`PresentedExtra`] entries when
-/// non-default visuals, a mask, a pre-frame anchor change, or an exiting generation apply.
+/// `Node::{world, origin, visual}` and sparse `Scene::anchors` plus [`PresentedExtra`] entries
+/// when non-default visuals, a mask, a pre-frame anchor change, or an exiting generation apply.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LastPose {
     pub(super) opacity: f32,
@@ -186,16 +187,109 @@ pub(super) fn fx_bits_eq(a: &phase::Fx, b: &phase::Fx) -> bool {
     a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
+/// Dense recycled slab holding `[Option<TrackId>; HOT_TRACK_COUNT]` arrays for nodes with at
+/// least one cached hot built-in track (`OPACITY`, `FRAME`, `OFFSET`, `PRESENCE`). Resting nodes
+/// hold `Node::hot_slot == NONE` and consume zero slab memory.
+pub(super) struct HotTrackSlab {
+    slots: Vec<[Option<TrackId>; HOT_TRACK_COUNT]>,
+    free: Vec<u32>,
+}
+
+impl HotTrackSlab {
+    pub(super) const fn new() -> Self {
+        Self { slots: Vec::new(), free: Vec::new() }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, slot: u32, h: usize) -> Option<TrackId> {
+        self.slots[slot as usize][h]
+    }
+
+    #[inline]
+    pub(super) fn slot_mut(&mut self, slot: u32) -> &mut [Option<TrackId>; HOT_TRACK_COUNT] {
+        &mut self.slots[slot as usize]
+    }
+
+    pub(super) fn alloc(&mut self) -> u32 {
+        if let Some(idx) = self.free.pop() {
+            self.slots[idx as usize] = [None; HOT_TRACK_COUNT];
+            idx
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push([None; HOT_TRACK_COUNT]);
+            idx
+        }
+    }
+
+    #[inline]
+    pub(super) fn free(&mut self, idx: u32) {
+        debug_assert!((idx as usize) < self.slots.len(), "HotTrackSlab::free out-of-bounds idx {idx}");
+        debug_assert!(!self.free.contains(&idx), "HotTrackSlab::free double-free idx {idx}");
+        self.slots[idx as usize] = [None; HOT_TRACK_COUNT];
+        self.free.push(idx);
+    }
+
+    #[inline]
+    pub(super) fn live_len(&self) -> usize {
+        self.slots.len().saturating_sub(self.free.len())
+    }
+
+    pub(super) fn compact(&mut self, nodes: &mut [Node]) {
+        let live = self.live_len();
+        if live == 0 {
+            if self.slots.capacity() > 0 {
+                self.slots = Vec::new();
+            }
+            if self.free.capacity() > 0 {
+                self.free = Vec::new();
+            }
+            return;
+        }
+        let floor = (live.saturating_mul(2)).max(16);
+        let sparse = self.slots.capacity() > floor
+            || self.free.capacity() > 16
+            || (!self.free.is_empty() && self.slots.len() > floor);
+        if !sparse {
+            return;
+        }
+        let mut next = Vec::with_capacity(live);
+        for node in nodes.iter_mut() {
+            if !node.is_alive() || node.hot_slot == NONE {
+                continue;
+            }
+            let new_idx = next.len() as u32;
+            next.push(self.slots[node.hot_slot as usize]);
+            node.hot_slot = new_idx;
+        }
+        self.slots = next;
+        self.free = Vec::new();
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(size_of::<[Option<TrackId>; HOT_TRACK_COUNT]>())
+            .saturating_add(self.free.capacity().saturating_mul(size_of::<u32>()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn slots_capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+}
+
 impl Scene {
     #[inline]
     pub(super) fn node_track_parts(
         nodes: &[Node],
+        hot_tracks: &HotTrackSlab,
         cold_tracks: &FxMap<u64, TrackId>,
         i: usize,
         p: PropId,
     ) -> Option<TrackId> {
         if let Some(h) = hot_track_index(p) {
-            nodes[i].hot_tracks[h]
+            let slot = nodes[i].hot_slot;
+            if slot == NONE { None } else { hot_tracks.get(slot, h) }
         } else if (p.0 as usize) < B {
             if (nodes[i].track_mask & (1u16 << p.0)) == 0 {
                 None
@@ -210,13 +304,21 @@ impl Scene {
     #[inline]
     pub(super) fn set_node_track_parts(
         nodes: &mut [Node],
+        hot_tracks: &mut HotTrackSlab,
         cold_tracks: &mut FxMap<u64, TrackId>,
         i: usize,
         p: PropId,
         id: TrackId,
     ) {
         if let Some(h) = hot_track_index(p) {
-            nodes[i].hot_tracks[h] = Some(id);
+            let slot = if nodes[i].hot_slot == NONE {
+                let s = hot_tracks.alloc();
+                nodes[i].hot_slot = s;
+                s
+            } else {
+                nodes[i].hot_slot
+            };
+            hot_tracks.slot_mut(slot)[h] = Some(id);
             nodes[i].track_mask |= 1u16 << p.0;
         } else if (p.0 as usize) < B {
             nodes[i].track_mask |= 1u16 << p.0;
@@ -226,19 +328,26 @@ impl Scene {
 
     #[inline]
     pub(super) fn node_track(&self, i: usize, p: PropId) -> Option<TrackId> {
-        Self::node_track_parts(&self.nodes, &self.cold_tracks, i, p)
+        Self::node_track_parts(&self.nodes, &self.hot_tracks, &self.cold_tracks, i, p)
     }
 
     #[inline]
     pub(super) fn set_node_track(&mut self, i: usize, p: PropId, id: TrackId) {
-        Self::set_node_track_parts(&mut self.nodes, &mut self.cold_tracks, i, p, id);
+        Self::set_node_track_parts(&mut self.nodes, &mut self.hot_tracks, &mut self.cold_tracks, i, p, id);
     }
 
     #[inline]
     pub(super) fn clear_node_track(&mut self, i: usize, p: PropId) {
         if let Some(h) = hot_track_index(p) {
-            self.nodes[i].hot_tracks[h] = None;
-            self.nodes[i].track_mask &= !(1u16 << p.0);
+            let slot = self.nodes[i].hot_slot;
+            if slot != NONE {
+                self.hot_tracks.slot_mut(slot)[h] = None;
+                self.nodes[i].track_mask &= !(1u16 << p.0);
+                if (self.nodes[i].track_mask & HOT_TRACK_MASK) == 0 {
+                    self.hot_tracks.free(slot);
+                    self.nodes[i].hot_slot = NONE;
+                }
+            }
         } else if (p.0 as usize) < B && (self.nodes[i].track_mask & (1u16 << p.0)) != 0 {
             self.nodes[i].track_mask &= !(1u16 << p.0);
             self.cold_tracks.remove(&cold_track_key(i as u32, p));
@@ -252,7 +361,11 @@ impl Scene {
             cold &= cold - 1;
             self.cold_tracks.remove(&cold_track_key(i as u32, PropId(k)));
         }
-        self.nodes[i].hot_tracks = [None; HOT_TRACK_COUNT];
+        let slot = self.nodes[i].hot_slot;
+        if slot != NONE {
+            self.hot_tracks.free(slot);
+            self.nodes[i].hot_slot = NONE;
+        }
         self.nodes[i].track_mask = 0;
     }
 
@@ -268,11 +381,17 @@ impl Scene {
             .flatten();
         let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
         let anchor = extra.map_or_else(
-            || Vec2::new(shown.x + n.anchor.x * shown.w, shown.y + n.anchor.y * shown.h),
+            || {
+                let a = self.node_anchor(i);
+                Vec2::new(shown.x + a.x * shown.w, shown.y + a.y * shown.h)
+            },
             |e| e.anchor,
         );
-        let (radius, fill, mask, exiting_gen) = extra.map_or(
-            (n.radius, n.fill, Mask::default(), n.generation),
+        let (radius, fill, mask, exiting_gen) = extra.map_or_else(
+            || {
+                let (radius, fill) = self.node_visual(i);
+                (radius, fill, Mask::default(), n.generation)
+            },
             |e| (e.radius, e.fill, e.mask, e.exiting_gen),
         );
         let phase = match n.last.phase_tag() {
@@ -304,10 +423,8 @@ impl Scene {
     }
 
     pub(super) fn store_last_pose(&mut self, i: usize, p: &Presented) {
-        let (base_radius, base_fill, had_extra) = {
-            let n = &self.nodes[i];
-            (n.radius, n.fill, n.last.has_extra())
-        };
+        let (base_radius, base_fill) = self.node_visual(i);
+        let had_extra = self.nodes[i].last.has_extra();
         let exiting_gen = match p.phase {
             Phase::Exiting { generation } => Some(generation),
             Phase::Present | Phase::Entering => None,
@@ -332,19 +449,21 @@ impl Scene {
     }
 
     pub(super) fn snapshot_anchor_before_change(&mut self, i: usize, next_anchor: Vec2) {
+        let cur_anchor = self.node_anchor(i);
         let n = &self.nodes[i];
         if !n.last.is_presented()
             || n.last.has_extra()
-            || (n.anchor.x.to_bits() == next_anchor.x.to_bits()
-                && n.anchor.y.to_bits() == next_anchor.y.to_bits())
+            || (cur_anchor.x.to_bits() == next_anchor.x.to_bits()
+                && cur_anchor.y.to_bits() == next_anchor.y.to_bits())
         {
             return;
         }
         let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
-        let anchor = Vec2::new(shown.x + n.anchor.x * shown.w, shown.y + n.anchor.y * shown.h);
+        let anchor = Vec2::new(shown.x + cur_anchor.x * shown.w, shown.y + cur_anchor.y * shown.h);
+        let (radius, fill) = self.node_visual(i);
         let extra = PresentedExtra {
-            radius: n.radius,
-            fill: n.fill,
+            radius,
+            fill,
             mask: Mask::default(),
             anchor,
             exiting_gen: 0,

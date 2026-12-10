@@ -1,8 +1,9 @@
-use crate::scene::intern::{TransitionId, TransitionTable};
+use crate::scene::NONE;
+use crate::scene::intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use crate::scene::storage::PresenceSlot;
 use crate::{
-    AnimExt, Choreography, Color, Cue, Curve, LayoutAnim, MotionEvent, Mount, NodeId, NodeSpec,
-    Rect, Scene, Spring, Transition, Vec2, Velocity, prop,
+    AnimExt, Choreography, Color, Corners, Cue, Curve, Edge, LayoutAnim, MotionEvent, Mount,
+    NodeId, NodeSpec, Rect, Scene, Spring, Transition, Vec2, Velocity, prop,
 };
 
 #[test]
@@ -356,4 +357,306 @@ fn direct_store_mut_set_pixel_scale_re_presents_without_presented_scale_drift() 
     let emitted = out.changed[0];
     assert_eq!(scene.presented(id).unwrap(), emitted, "reconstructed presented() matches 1.5x emitted pose");
     assert_ne!(emitted.rect, at_1x.rect, "1.5x snapping differs from 1.0x snapping");
+}
+
+#[test]
+fn hot_track_slab_alloc_retire_and_live_compact_parity() {
+    let mut compacted = Scene::new();
+    let mut reference = Scene::new();
+
+    // Resting nodes consume zero hot-track slab entries.
+    let root = NodeId(1);
+    let mover = NodeId(2);
+    let fader = NodeId(3);
+    let enterer = NodeId(4);
+    compacted.insert(root, NodeSpec::new(Rect::new(0.0, 0.0, 800.0, 600.0)), Mount::Initial);
+    reference.insert(root, NodeSpec::new(Rect::new(0.0, 0.0, 800.0, 600.0)), Mount::Initial);
+    assert_eq!(compacted.nodes[compacted.slot(root).unwrap()].hot_slot, NONE);
+    assert_eq!(compacted.hot_tracks.live_len(), 0);
+    assert_eq!(compacted.hot_tracks.slots_capacity(), 0);
+
+    // Populate 300 temporary nodes with hot tracks ahead of surviving nodes on `compacted`.
+    let fast = Spring::new(0.25, 0.0);
+    for i in 0..300u64 {
+        let id = NodeId(4000 + i);
+        compacted.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)).parent(root), Mount::Initial);
+        compacted.set(id, prop::OPACITY, 0.7);
+        compacted.set_frame(id, Rect::new(8.0, i as f32 * 4.0, 40.0, 4.0), LayoutAnim::new(fast));
+    }
+    compacted.frame_at(0.0);
+    reference.frame_at(0.0);
+    assert_eq!(compacted.hot_tracks.live_len(), 300);
+    assert!(compacted.hot_tracks.slots_capacity() >= 300);
+
+    for s in [&mut compacted, &mut reference] {
+        s.insert(mover, NodeSpec::new(Rect::new(10.0, 10.0, 100.0, 30.0)).parent(root), Mount::Initial);
+        s.insert(fader, NodeSpec::new(Rect::new(10.0, 50.0, 100.0, 30.0)).parent(root), Mount::Initial);
+        s.insert(
+            enterer,
+            NodeSpec::new(Rect::new(10.0, 90.0, 100.0, 30.0)).parent(root).transition(Transition::opacity()),
+            Mount::Animated,
+        );
+    }
+
+    // Unmount temporary nodes on `compacted`, leaving 3 live animating nodes with hot tracks.
+    for i in 0..300u64 {
+        compacted.unmount(NodeId(4000 + i));
+    }
+    let slow = Spring::new(0.6, 0.1);
+    for s in [&mut compacted, &mut reference] {
+        s.set_frame(mover, Rect::new(120.0, 40.0, 160.0, 44.0), LayoutAnim::new(slow));
+        s.animate(mover, prop::OFFSET, Vec2::new(14.0, -8.0), slow);
+        s.animate(fader, prop::OPACITY, 0.35, slow);
+        s.frame_at(0.05);
+    }
+
+    let mover_frame_tid = compacted.store().track_id(mover, prop::FRAME).expect("mover FRAME track");
+    let fader_op_tid = compacted.store().track_id(fader, prop::OPACITY).expect("fader OPACITY track");
+    assert_eq!(compacted.hot_tracks.live_len(), 3, "exactly mover, fader, enterer hold hot slots");
+
+    // Compact while animations run: hot slab shrinks without disturbing active TrackIds.
+    compacted.shrink_to_live();
+    assert_eq!(compacted.hot_tracks.live_len(), 3);
+    assert!(
+        compacted.hot_tracks.slots_capacity() <= 16,
+        "hot track slab compacted while animating: {}",
+        compacted.hot_tracks.slots_capacity()
+    );
+    assert!(compacted.store().contains(mover_frame_tid));
+    assert!(compacted.store().contains(fader_op_tid));
+    let bytes_once = compacted.estimated_bytes();
+    compacted.shrink_to_live();
+    assert_eq!(compacted.estimated_bytes(), bytes_once, "live compact is idempotent");
+
+    // Step frame-by-frame to settle: exact parity against uncompacted reference.
+    let mut t = 0.05;
+    for step in 1..=600 {
+        t = 0.05 + step as f64 / 120.0;
+        let a = compacted.frame_at(t).animating;
+        let b = reference.frame_at(t).animating;
+        assert_eq!(a, b, "step {step}: animating flag diverged");
+        for id in [root, mover, fader, enterer] {
+            assert_eq!(compacted.presented(id), reference.presented(id), "step {step}: {id:?}");
+        }
+        if !a {
+            break;
+        }
+    }
+    assert!(!compacted.store().is_animating_any());
+
+    // Partial retirement: `fader` stays at non-base 0.35 while `mover` returns `OFFSET` to base.
+    compacted.animate(mover, prop::OFFSET, Vec2::ZERO, fast);
+    compacted.frame_at(t + 3.0);
+    compacted.shrink_to_live();
+    assert_eq!(compacted.nodes[compacted.slot(mover).unwrap()].hot_slot, NONE, "mover retired FRAME & OFFSET");
+    assert_eq!(compacted.nodes[compacted.slot(enterer).unwrap()].hot_slot, NONE, "enterer retired PRESENCE");
+    assert_ne!(compacted.nodes[compacted.slot(fader).unwrap()].hot_slot, NONE, "fader keeps non-base OPACITY");
+    assert_eq!(compacted.hot_tracks.live_len(), 1);
+
+    // Return `fader` to base opacity 1.0 and retire: hot slab frees all heap capacity.
+    compacted.animate(fader, prop::OPACITY, 1.0, fast);
+    compacted.frame_at(t + 6.0);
+    compacted.shrink_to_live();
+    assert_eq!(compacted.nodes[compacted.slot(fader).unwrap()].hot_slot, NONE);
+    assert_eq!(compacted.hot_tracks.live_len(), 0);
+    assert_eq!(compacted.hot_tracks.slots_capacity(), 0);
+}
+
+#[test]
+fn visual_table_default_zero_alloc_dedup_overflow_and_compaction() {
+    let mut scene = Scene::new();
+    // Default `(Corners::ZERO, Color::TRANSPARENT)` nodes share `VisualId::DEFAULT` with zero table alloc.
+    for i in 0..200u64 {
+        scene.insert(NodeId(i), NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)), Mount::Initial);
+        let slot = scene.slot(NodeId(i)).unwrap();
+        assert_eq!(scene.nodes[slot].visual, VisualId::DEFAULT);
+    }
+    assert_eq!(scene.visuals.len(), 0);
+    assert_eq!(scene.visuals.entries_capacity(), 0);
+    assert_eq!(scene.visuals.overflow_len(), 0);
+
+    // Deduplicate custom visuals, keeping bitwise-distinct colors separate.
+    let c_a = Color::rgba(0.2, 0.4, 0.8, 1.0);
+    let r_a = Corners::all(8.0);
+    let c_b = Color::rgba(0.9, 0.1, 0.3, 0.75);
+    let r_b = Corners([2.0, 4.0, 6.0, 8.0]);
+    let transparent_red = Color::rgba(1.0, 0.0, 0.0, 0.0);
+    for i in 0..100u64 {
+        let (r, c) = if i % 2 == 0 { (r_a, c_a) } else { (r_b, c_b) };
+        scene.insert(
+            NodeId(1000 + i),
+            NodeSpec::new(Rect::new(0.0, 0.0, 40.0, 20.0)).radius(r).fill(c),
+            Mount::Initial,
+        );
+    }
+    scene.insert(
+        NodeId(2000),
+        NodeSpec::new(Rect::new(0.0, 0.0, 40.0, 20.0)).fill(transparent_red),
+        Mount::Initial,
+    );
+    // Slot 0 = default + 3 distinct custom pairs = 4 entries.
+    assert_eq!(scene.visuals.len(), 4);
+    assert_eq!(scene.visuals.overflow_len(), 0);
+    scene.frame_at(0.0);
+    assert_eq!(scene.presented(NodeId(1000)).unwrap().radius, r_a);
+    assert_eq!(scene.presented(NodeId(1000)).unwrap().fill, c_a);
+    assert_eq!(scene.presented(NodeId(1001)).unwrap().radius, r_b);
+    assert_eq!(scene.presented(NodeId(1001)).unwrap().fill, c_b);
+    assert_eq!(scene.presented(NodeId(2000)).unwrap().fill.r.to_bits(), transparent_red.r.to_bits());
+
+    // Unmount all custom-visual nodes: `shrink_to_live()` drops VisualTable back to 0 capacity.
+    for i in 0..100u64 {
+        scene.unmount(NodeId(1000 + i));
+    }
+    scene.unmount(NodeId(2000));
+    scene.shrink_to_live();
+    assert_eq!(scene.visuals.len(), 0);
+    assert_eq!(scene.visuals.entries_capacity(), 0);
+
+    // Exercise > 65,534 custom visuals: overflow to `VisualId::OVERFLOW` and promote on compact.
+    let mut table = VisualTable::new();
+    assert_eq!(table.intern(NodeId(0), Corners::ZERO, Color::TRANSPARENT), VisualId::DEFAULT);
+    let mut overflow_node = NodeId(0);
+    let mut overflow_visual = (Corners::ZERO, Color::TRANSPARENT);
+    let mut overflow_vid = VisualId::OVERFLOW;
+    for i in 1..=(u16::MAX as u32 + 1) {
+        let r = Corners([i as f32, 0.0, 0.0, 0.0]);
+        let c = Color::rgba(0.5, 0.25, 0.75, 1.0);
+        let nid = NodeId(10_000 + u64::from(i));
+        let vid = table.intern(nid, r, c);
+        assert_eq!(table.get(vid, nid), (r, c));
+        if i == u16::MAX as u32 {
+            overflow_node = nid;
+            overflow_visual = (r, c);
+            overflow_vid = vid;
+        }
+    }
+    assert_eq!(table.len(), u16::MAX as usize, "slot 0 default + 65,534 custom entries");
+    assert_eq!(overflow_vid, VisualId::OVERFLOW);
+    assert_eq!(table.overflow_len(), 2);
+    assert_eq!(table.intern(NodeId(99_999), Corners::ZERO, Color::TRANSPARENT), VisualId::DEFAULT);
+
+    let second_overflow = NodeId(10_000 + u64::from(u16::MAX) + 1);
+    table.release(VisualId::OVERFLOW, second_overflow);
+    assert_eq!(table.overflow_len(), 1);
+
+    let mut compact_scene = Scene::new();
+    compact_scene.insert(overflow_node, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 20.0)), Mount::Initial);
+    compact_scene.visuals = table;
+    compact_scene.nodes[0].visual = overflow_vid;
+    compact_scene.visuals.compact(&mut compact_scene.nodes);
+    assert_eq!(compact_scene.visuals.len(), 2, "slot 0 default + promoted live overflow entry");
+    assert_eq!(compact_scene.visuals.overflow_len(), 0);
+    assert_ne!(compact_scene.nodes[0].visual, VisualId::OVERFLOW);
+    assert_eq!(compact_scene.node_visual(0), overflow_visual);
+}
+
+#[test]
+fn sparse_reveal_anchor_and_ride_vertical_remap_across_shrink_to_live() {
+    let mut compacted = Scene::new();
+    let mut reference = Scene::new();
+
+    let parent = NodeId(1);
+    let wiped = NodeId(2);
+    let anchored = NodeId(3);
+    let rider = NodeId(4);
+    let bottom_rider = NodeId(5);
+
+    // Dead holes before and between live nodes on `compacted` force physical slot relocation.
+    for i in 0..250u64 {
+        compacted.insert(NodeId(8000 + i), NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)), Mount::Initial);
+    }
+    assert!(compacted.reveals.is_empty() && compacted.reveals.capacity() == 0);
+    assert!(compacted.anchors.is_empty() && compacted.anchors.capacity() == 0);
+    assert!(compacted.ride_verticals.is_empty() && compacted.ride_verticals.capacity() == 0);
+
+    for s in [&mut compacted, &mut reference] {
+        s.insert(parent, NodeSpec::new(Rect::new(10.0, 20.0, 300.0, 200.0)), Mount::Initial);
+    }
+    for i in 250..500u64 {
+        compacted.insert(
+            NodeId(8000 + i),
+            NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)).parent(parent),
+            Mount::Initial,
+        );
+    }
+    let anchor_in = Vec2::new(0.2, 0.8);
+    let anchor_out = Vec2::new(0.9, 0.1);
+    for s in [&mut compacted, &mut reference] {
+        s.insert(
+            wiped,
+            NodeSpec::new(Rect::new(12.0, 16.0, 140.0, 48.0)).parent(parent).transition(Transition::reveal(Edge::Top)),
+            Mount::Animated,
+        );
+        s.insert(
+            anchored,
+            NodeSpec::new(Rect::new(20.0, 70.0, 100.0, 40.0))
+                .parent(parent)
+                .transition(Transition::asymmetric(
+                    Transition::scale_anchor(0.92, anchor_in),
+                    Transition::scale_anchor(0.95, anchor_out),
+                )),
+            Mount::Initial,
+        );
+        s.insert(rider, NodeSpec::new(Rect::new(220.0, 80.0, 60.0, 24.0)).parent(parent), Mount::Initial);
+        s.insert(bottom_rider, NodeSpec::new(Rect::new(20.0, 160.0, 80.0, 24.0)).parent(parent), Mount::Initial);
+        s.set_ride_trailing(rider, true);
+        s.set_ride_vertical(rider, 0.5);
+        s.set_ride_vertical(bottom_rider, 1.0);
+        s.frame_at(0.0);
+    }
+
+    let wiped_slot_before = compacted.slot(wiped).unwrap();
+    let anchored_slot_before = compacted.slot(anchored).unwrap();
+    let rider_slot_before = compacted.slot(rider).unwrap();
+    let bottom_slot_before = compacted.slot(bottom_rider).unwrap();
+    for i in 0..500u64 {
+        compacted.unmount(NodeId(8000 + i));
+    }
+
+    let slow = Spring::new(0.5, 0.0);
+    for s in [&mut compacted, &mut reference] {
+        s.set_frame(parent, Rect::new(10.0, 20.0, 420.0, 320.0), LayoutAnim::new(slow));
+        s.animate(anchored, prop::SCALE, 1.15, slow);
+        s.frame_at(0.05);
+    }
+
+    compacted.shrink_to_live();
+    assert!(compacted.slot(wiped).unwrap() < wiped_slot_before);
+    assert!(compacted.slot(anchored).unwrap() < anchored_slot_before);
+    assert!(compacted.slot(rider).unwrap() < rider_slot_before);
+    assert!(compacted.slot(bottom_rider).unwrap() < bottom_slot_before);
+    assert_eq!(compacted.reveals.len(), 1);
+    assert_eq!(compacted.anchors.len(), 1);
+    assert_eq!(compacted.ride_verticals.len(), 2);
+    assert_eq!(compacted.anchor_frac(anchored), Some(anchor_in));
+    assert_eq!(compacted.ride_vertical(rider), 0.5);
+    assert_eq!(compacted.ride_vertical(bottom_rider), 1.0);
+
+    // Every frame through settle matches the uncompacted reference bit-for-bit.
+    let ids = [parent, wiped, anchored, rider, bottom_rider];
+    for step in 1..=600 {
+        let t = 0.05 + step as f64 / 120.0;
+        let a = compacted.frame_at(t).animating;
+        let b = reference.frame_at(t).animating;
+        assert_eq!(a, b, "step {step}: animating flag diverged");
+        for id in ids {
+            assert_eq!(compacted.presented(id), reference.presented(id), "step {step}: {id:?}");
+        }
+        if !a {
+            break;
+        }
+    }
+
+    // Resetting `ride_vertical` to 0 and unmounting sparse nodes frees every sparse map to 0 capacity.
+    compacted.set_ride_vertical(rider, 0.0);
+    assert_eq!(compacted.ride_vertical(rider), 0.0);
+    assert_eq!(compacted.ride_verticals.len(), 1);
+    compacted.unmount(wiped);
+    compacted.unmount(anchored);
+    compacted.unmount(bottom_rider);
+    compacted.shrink_to_live();
+    assert!(compacted.reveals.is_empty() && compacted.reveals.capacity() == 0);
+    assert!(compacted.anchors.is_empty() && compacted.anchors.capacity() == 0);
+    assert!(compacted.ride_verticals.is_empty() && compacted.ride_verticals.capacity() == 0);
 }

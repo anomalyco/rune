@@ -41,7 +41,7 @@ impl Scene {
                     self.revive(i);
                 }
             }
-            if self.nodes[i].frame != spec.frame && !self.nodes[i].has_path {
+            if self.nodes[i].frame != spec.frame && !self.nodes[i].has_path() {
                 self.set_frame(id, spec.frame, LayoutAnim::new(crate::tokens::REFLOW));
             }
             return;
@@ -147,6 +147,7 @@ impl Scene {
         let mut presence = Presence::LANDED;
         let acts = phase::step(&mut presence, &mut generation, PhaseEvent::Mount { ins, animate, entrance, fx_entrance });
         let transition = self.transitions.intern(id, spec.transition);
+        let visual = self.visuals.intern(id, spec.radius, spec.fill);
         let presence = self.alloc_presence_slot(presence, transition, id);
         let node = Node {
             id,
@@ -155,25 +156,15 @@ impl Scene {
             last_child: NONE,
             next_sibling: NONE,
             prev_sibling: NONE,
-            alive: true,
             frame: spec.frame,
             opacity: spec.opacity,
-            radius: spec.radius,
-            fill: spec.fill,
             transition,
+            visual,
             presence,
             generation,
-            anchor: ins.anchor,
-            reveal: ins.reveal,
-            has_path: false,
-            ride_trailing: false,
-            ride_vertical: 0.0,
-            hot_tracks: [None; HOT_TRACK_COUNT],
+            hot_slot: NONE,
             track_mask: 0,
-            dirty: false,
-            paint_dirty: false,
-            cascades: false,
-            retiring: false,
+            node_flags: FLAG_ALIVE,
             world: Rect::ZERO,
             origin: Vec2::ZERO,
             last: LastPose::NONE,
@@ -190,6 +181,12 @@ impl Scene {
                 (self.nodes.len() - 1) as u32
             }
         };
+        if !is_default_anchor(ins.anchor) {
+            self.set_node_anchor(i as usize, ins.anchor);
+        }
+        if ins.reveal.is_some() {
+            self.set_node_reveal(i as usize, ins.reveal);
+        }
         // Link as the last child (siblings keep insertion order).
         let tail = if parent == NONE { self.root_tail } else { self.nodes[parent as usize].last_child };
         self.nodes[i as usize].prev_sibling = tail;
@@ -491,12 +488,12 @@ impl Scene {
                 Act::Dirty => self.mark_dirty(i),
                 Act::Anchor(a) => {
                     self.snapshot_anchor_before_change(i, a);
-                    self.nodes[i].anchor = a;
+                    self.set_node_anchor(i, a);
                 }
-                Act::Reveal(r) => self.nodes[i].reveal = r,
+                Act::Reveal(r) => self.set_node_reveal(i, r),
                 Act::Retire => {
-                    if !self.nodes[i].retiring {
-                        self.nodes[i].retiring = true;
+                    if !self.nodes[i].is_retiring() {
+                        self.nodes[i].set_retiring(true);
                         self.to_remove.push(i as u32);
                     }
                 }
