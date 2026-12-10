@@ -20,6 +20,9 @@ use super::handover::{
 };
 use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
 use crate::platform::win32::dib::{Blit, Dib, Prefault, cpu_dib_capacity, exceeds_dib_limit};
+use crate::platform::win32::paint_wake::{
+    BlitDecision, FullBlitReasons, acknowledge_os_expose, decide_cpu_blit,
+};
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu};
 use crate::time::Instant;
 use crate::window::{DriverBridge, WakeEvent};
@@ -40,6 +43,10 @@ pub(in crate::window) struct Cpu {
     pub(super) painter: CpuPainter,
     /// What the window has of the buffer.
     pub(super) shown: Shown,
+    /// `scale_factor() as f32` bits at the last copied frame, so DPI changes always blit whole.
+    shown_scale_bits: u32,
+    /// Whether the DIB backing was missing, newly created, or replaced since the last full blit.
+    backing_lost: bool,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
     show: Option<bool>,
     /// Outcome of the most recent CPU `prepare_render` attempt (so `count_drift` only compares
@@ -78,23 +85,39 @@ enum FirstCopy {
 impl Shown {
     /// Advances `self` after `render` attempts to present a painted frame of `size`.
     ///
-    /// Returns `(next, present_failed)`. When `self` is [`Shown::Copied`], calls `present` with
-    /// `Blit::Rects` (or `Blit::All` on size change or an OS-owed repaint) and transitions to
-    /// [`Shown::Copied`] only when `present` returns `true`. A failed present drops back to
-    /// [`Shown::Nothing`] (uncopied) with `present_failed = true` rather than [`Shown::Waiting`]
-    /// so `copy_first` does not issue a second `BitBlt` in the same frame; the retry redraw then
-    /// promotes `Nothing -> Waiting` and retries a full `Blit::All` copy.
+    /// Returns `(next, present_failed)`. When `self` is [`Shown::Copied`], routes through
+    /// [`decide_cpu_blit`] so unchanged internal-wake frames skip blitting (`BlitDecision::Skip`),
+    /// dirty-only frames blit `Blit::Rects`, and OS expose / resize / DPI change / lost backing
+    /// blit `Blit::All`, transitioning to [`Shown::Copied`] only when `present` returns `true`.
+    /// A failed present drops back to [`Shown::Nothing`] (uncopied) with `present_failed = true`
+    /// rather than [`Shown::Waiting`] so `copy_first` does not issue a second `BitBlt` in the same
+    /// frame; the retry redraw then promotes `Nothing -> Waiting` and retries a full `Blit::All`.
     fn advance_render<'a>(
         self,
         size: (u32, u32),
         owed: bool,
+        dpi_changed: bool,
+        backing_lost: bool,
         rects: &'a [[u32; 4]],
         present: impl FnOnce(Blit<'a>) -> bool,
     ) -> (Self, bool) {
         match self {
             Self::Copied(prev) => {
-                let blit = if prev == size && !owed { Blit::Rects(rects) } else { Blit::All };
-                if present(blit) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
+                let reasons = FullBlitReasons {
+                    os_expose: owed,
+                    resized: prev != size,
+                    dpi_changed,
+                    backing_lost,
+                };
+                match decide_cpu_blit(reasons, !rects.is_empty()) {
+                    BlitDecision::Skip => (Self::Copied(size), false),
+                    BlitDecision::DirtyRects => {
+                        if present(Blit::Rects(rects)) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
+                    }
+                    BlitDecision::Full => {
+                        if present(Blit::All) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
+                    }
+                }
             }
             Self::PendingFull(_) => {
                 if present(Blit::All) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
@@ -163,27 +186,34 @@ enum Buffer {
 }
 
 /// The buffer for a client area of `size`: the one there is while it fits; a bigger one (the
-/// painter then repaints every tile) when the window outgrew it.
-fn ready<'a>(buffer: &'a mut Buffer, painter: &mut CpuPainter, size: (u32, u32)) -> Option<&'a mut Dib> {
+/// painter then repaints every tile) when the window outgrew it. Also reports whether the backing
+/// buffer was newly created or replaced since the previous ready DIB.
+fn ready<'a>(buffer: &'a mut Buffer, painter: &mut CpuPainter, size: (u32, u32)) -> (Option<&'a mut Dib>, bool) {
     let was = std::mem::replace(buffer, Buffer::Missing);
-    let grown = |at: (u32, u32), painter: &mut CpuPainter| {
+    let mut replaced = false;
+    let grown = |at: (u32, u32), painter: &mut CpuPainter, replaced: &mut bool| {
+        *replaced = true;
         painter.forget();
         Dib::new(size.0.max(at.0), size.1.max(at.1)).map_or(Buffer::Missing, Buffer::Ready)
     };
     *buffer = match was {
         Buffer::Ready(dib) if dib.fits(size) => Buffer::Ready(dib),
-        Buffer::Ready(dib) => grown(dib.size(), painter),
+        Buffer::Ready(dib) => grown(dib.size(), painter, &mut replaced),
         Buffer::Touching(prefault, at) if size.0 <= at.0 && size.1 <= at.1 => match prefault.take() {
-            Some(dib) => Buffer::Ready(dib),
-            None => grown(at, painter),
+            Some(dib) => {
+                replaced = true;
+                Buffer::Ready(dib)
+            }
+            None => grown(at, painter, &mut replaced),
         },
-        Buffer::Touching(_, at) => grown(at, painter),
-        Buffer::Missing => grown((0, 0), painter),
+        Buffer::Touching(_, at) => grown(at, painter, &mut replaced),
+        Buffer::Missing => grown((0, 0), painter, &mut replaced),
     };
-    match buffer {
+    let dib = match buffer {
         Buffer::Ready(dib) => Some(dib),
         Buffer::Touching(..) | Buffer::Missing => None,
-    }
+    };
+    (dib, replaced)
 }
 
 impl Cpu {
@@ -201,10 +231,21 @@ impl Cpu {
 /// Returns `true` when `Dib::present` failed and the caller must schedule a retry redraw.
 fn copy_last(cpu: &mut Cpu, window: &Window, owed: bool) -> bool {
     let Buffer::Ready(dib) = &cpu.buffer else { return false };
+    let mut copied_hwnd = None;
     let (next, failed) = cpu.shown.advance_last(owed, |size| {
-        crate::platform::win32::hwnd(window).is_some_and(|hwnd| dib.present(hwnd, size, Blit::All))
+        let Some(hwnd) = crate::platform::win32::hwnd(window) else { return false };
+        if dib.present(hwnd, size, Blit::All) {
+            copied_hwnd = Some(hwnd);
+            true
+        } else {
+            false
+        }
     });
     cpu.shown = next;
+    if let Some(hwnd) = copied_hwnd {
+        acknowledge_os_expose(hwnd);
+        cpu.backing_lost = false;
+    }
     failed
 }
 
@@ -213,11 +254,27 @@ fn copy_last(cpu: &mut Cpu, window: &Window, owed: bool) -> bool {
 fn copy_first(cpu: &mut Cpu, window: &Window, size: (u32, u32)) -> FirstCopy {
     if !matches!(cpu.shown, Shown::Waiting) { return FirstCopy::Skipped; }
     let Buffer::Ready(dib) = &cpu.buffer else { return FirstCopy::Failed };
+    let mut copied_hwnd = None;
     let (next, outcome) = cpu.shown.advance_first(size, || {
-        crate::platform::win32::hwnd(window).is_some_and(|hwnd| dib.present(hwnd, size, Blit::All))
+        let Some(hwnd) = crate::platform::win32::hwnd(window) else { return false };
+        if dib.present(hwnd, size, Blit::All) {
+            copied_hwnd = Some(hwnd);
+            true
+        } else {
+            false
+        }
     });
     cpu.shown = next;
-    if outcome == FirstCopy::Copied { crate::marks::mark("frame.first.copied"); }
+    if outcome == FirstCopy::Copied {
+        if let Some(hwnd) = copied_hwnd {
+            acknowledge_os_expose(hwnd);
+        }
+        cpu.shown_scale_bits = (window.scale_factor() as f32).to_bits();
+        cpu.backing_lost = false;
+        crate::marks::mark("frame.first.copied");
+    } else if outcome == FirstCopy::Failed {
+        cpu.backing_lost = true;
+    }
     outcome
 }
 
@@ -346,7 +403,16 @@ impl Host {
         self.app.rt_mut().set_transparent(false);
         let native = {
             let mode = SurfaceMode::Cpu {
-                cpu: Cpu { buffer, painter, shown: Shown::Nothing, show: Some(focus), last_frame: CpuLastFrame::None, needs_gpu_log: NeedsGpuLogGate::default() },
+                cpu: Cpu {
+                    buffer,
+                    painter,
+                    shown: Shown::Nothing,
+                    shown_scale_bits: scale.to_bits(),
+                    backing_lost: false,
+                    show: Some(focus),
+                    last_frame: CpuLastFrame::None,
+                    needs_gpu_log: NeedsGpuLogGate::default(),
+                },
                 job: GpuJob::Waiting { tries: 0, retry_at: None },
             };
             let aspect_ratio = self.aspect_ratio.and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
@@ -503,8 +569,12 @@ impl CpuFrameBackend for Win32CpuFrame {
         let gpu_failed = gpu_state == CpuGpuState::Failed;
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return RenderPrep::Abort };
         fill_cpu_masks(&mut cpu.painter, rt);
-        let Cpu { buffer, painter, .. } = &mut *cpu;
-        let Some(dib) = ready(buffer, painter, (width, height)) else {
+        let Cpu { buffer, painter, backing_lost, .. } = &mut *cpu;
+        let (dib, replaced) = ready(buffer, painter, (width, height));
+        if replaced || dib.is_none() {
+            *backing_lost = true;
+        }
+        let Some(dib) = dib else {
             if exceeds_dib_limit((width, height)) {
                 cpu.last_frame = CpuLastFrame::Held;
                 if handing_over {
@@ -642,14 +712,39 @@ impl CpuFrameBackend for Win32CpuFrame {
         let Some(rects) = prepared.as_deref() else { return false };
         let Some(l) = host.win.as_mut() else { return false };
         let (width, height) = (l.config.width, l.config.height);
+        let scale_bits = (l.window.scale_factor() as f32).to_bits();
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return false };
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         let mut present_failed = false;
         if let Buffer::Ready(dib) = &cpu.buffer {
-            let (next, failed) = cpu.shown.advance_render((width, height), state.owed, rects, |blit| {
-                crate::platform::win32::hwnd(&l.window).is_some_and(|hwnd| dib.present(hwnd, (width, height), blit))
-            });
+            let mut full_copied_hwnd = None;
+            let (next, failed) = cpu.shown.advance_render(
+                (width, height),
+                state.owed,
+                cpu.shown_scale_bits != scale_bits,
+                cpu.backing_lost,
+                rects,
+                |blit| {
+                    let Some(hwnd) = crate::platform::win32::hwnd(&l.window) else { return false };
+                    let copied = dib.present(hwnd, (width, height), blit);
+                    if copied && matches!(blit, Blit::All) {
+                        full_copied_hwnd = Some(hwnd);
+                    }
+                    copied
+                },
+            );
             cpu.shown = next;
+            if failed {
+                cpu.backing_lost = true;
+            } else {
+                if let Some(hwnd) = full_copied_hwnd {
+                    acknowledge_os_expose(hwnd);
+                    cpu.backing_lost = false;
+                }
+                if matches!(cpu.shown, Shown::Copied(_)) {
+                    cpu.shown_scale_bits = scale_bits;
+                }
+            }
             present_failed |= failed;
         }
         if let Some(hwnd) = crate::platform::win32::hwnd(&l.window) {

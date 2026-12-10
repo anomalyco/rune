@@ -23,6 +23,7 @@ mod nccalcsize;
 pub(crate) mod occlusion;
 pub(crate) mod opacity;
 mod overlay_window;
+pub(crate) mod paint_wake;
 mod placement;
 pub(crate) mod popup;
 pub(crate) mod press_point;
@@ -245,14 +246,12 @@ pub(crate) fn screen_reader() -> bool {
     unsafe { SystemParametersInfoW(SPI_GETSCREENREADER, 0, (&raw mut on).cast(), 0) != 0 && on != 0 }
 }
 
-/// Whether the system asks `window` to paint part of itself again (an update region): it threw
-/// away what the window showed, as when a window covered whole comes back.
-#[allow(unsafe_code)]
+/// Whether the system asks `window` to paint part of itself again (a real OS update region): it
+/// threw away what the window showed, as when a window covered whole comes back. Internal-only
+/// scheduling wakes (`paint_wake::request_internal_paint`) do not set this.
 pub(crate) fn repaint_owed(window: &winit::window::Window) -> bool {
-    use windows_sys::Win32::Graphics::Gdi::GetUpdateRect;
     let Some(hwnd) = hwnd(window) else { return false };
-    // SAFETY: a live window this thread owns; no rectangle asked for.
-    unsafe { GetUpdateRect(hwnd, std::ptr::null_mut(), 0) != 0 }
+    paint_wake::repaint_owed(hwnd)
 }
 
 /// Raises D3D12's "D3D Background Thread"s, once, from idle priority to below normal, on a thread of
@@ -357,13 +356,11 @@ fn thread_name(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<String>
     }
 }
 
-/// Drops the paint the system still owes `window`, which the loop just painted itself.
-#[allow(unsafe_code)]
+/// Drops an internal paint the system still owes `window`, which the loop just painted itself,
+/// without validating or erasing any real OS update region.
 pub(crate) fn drop_paint(window: &winit::window::Window) {
-    use windows_sys::Win32::Graphics::Gdi::{RDW_NOINTERNALPAINT, RedrawWindow};
     let Some(hwnd) = hwnd(window) else { return };
-    // SAFETY: a live window this thread owns; no region or rectangle.
-    unsafe { RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_NOINTERNALPAINT) };
+    paint_wake::drop_internal_paint(hwnd);
 }
 
 #[allow(unsafe_code)]
