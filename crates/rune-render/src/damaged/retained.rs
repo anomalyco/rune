@@ -44,6 +44,82 @@ pub const APPLE_TBDR_BEHIND_RELEASE_FRAMES: u32 = 30;
 const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES >= 2);
 const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES <= BEHIND_RELEASE_FRAMES);
 
+/// Tracks the clear-quad `Instance` bytes confirmed resident in `Renderer::clear_quad` via
+/// [`crate::layers::descriptor::SlotMeta`] + [`crate::layers::descriptor::DescriptorCommit`].
+///
+/// Staged writes stay pending until the flushing `CommandEncoder` finishes on the GPU
+/// (`on_submitted_work_done`), so held unsubmitted encoders, dropped encoders (`Staging::lost()`),
+/// GPU errors (`GpuHost::error_gen()`), device loss, and detached renderers (`host_hooks == None`)
+/// always fail closed and re-upload.
+pub struct ClearQuadCache {
+    fills: [crate::Instance; super::MAX_RECTS],
+    len: u8,
+    meta: crate::layers::descriptor::SlotMeta,
+}
+
+impl Default for ClearQuadCache {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            fills: [bytemuck::Zeroable::zeroed(); super::MAX_RECTS],
+            len: 0,
+            meta: crate::layers::descriptor::SlotMeta::new(),
+        }
+    }
+}
+
+impl ClearQuadCache {
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.len = 0;
+        self.meta.invalidate();
+    }
+
+    #[inline]
+    pub fn cached_len(&self) -> usize { usize::from(self.len) }
+
+    /// Returns `true` when `fills` must be uploaded into `Renderer::clear_quad`.
+    #[inline]
+    pub fn needs_upload(
+        &self,
+        fills: &[crate::Instance],
+        ctx: crate::layers::descriptor::DescriptorCtx,
+    ) -> bool {
+        if fills.is_empty() {
+            return false;
+        }
+        if ctx.device_lost
+            || self.len == 0
+            || usize::from(self.len) < fills.len()
+            || !self.meta.is_confirmed_for(ctx)
+        {
+            return true;
+        }
+        bytemuck::cast_slice::<crate::Instance, u8>(&self.fills[..fills.len()])
+            != bytemuck::cast_slice::<crate::Instance, u8>(fills)
+    }
+
+    /// Records `fills` as staged into `Renderer::clear_quad` for `ctx`, remaining pending until
+    /// `commit` flushes into an encoder that completes on the GPU.
+    #[inline]
+    pub fn record_upload(
+        &mut self,
+        fills: &[crate::Instance],
+        ctx: crate::layers::descriptor::DescriptorCtx,
+        commit: &mut crate::layers::descriptor::DescriptorCommit,
+    ) {
+        if ctx.device_lost || fills.is_empty() || fills.len() > super::MAX_RECTS {
+            self.len = 0;
+            self.meta.invalidate();
+            return;
+        }
+        self.fills[..fills.len()].copy_from_slice(fills);
+        self.len = fills.len() as u8;
+        self.meta.stage_new_value(ctx);
+        self.meta.record_flushed_write(ctx, commit);
+    }
+}
+
 /// Total clamped pixel area covered by up to [`super::MAX_RECTS`] armed `[x, y, w, h]`
 /// rectangles within a `size` viewport (conservative upper bound if rectangles overlap).
 #[inline]

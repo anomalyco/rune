@@ -26,11 +26,13 @@ pub use trim::DAMAGE_GAUGE;
 pub use hazards::{HazardScratch, RetainedHazards};
 pub use retained::{
     ACTIVE_TRIM_RELEASE_FRAMES, APPLE_TBDR_BEHIND_RELEASE_FRAMES, APPLE_TBDR_GATE_MIN_BYTES,
-    APPLE_TBDR_RETAINED_MAX_BYTES, APPLE_TBDR_SMALL_AREA_FRAMES, Blit, Clear,
+    APPLE_TBDR_RETAINED_MAX_BYTES, APPLE_TBDR_SMALL_AREA_FRAMES, Blit, Clear, ClearQuadCache,
     IS_APPLE_SILICON_TBDR, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState,
     TbdrDamageGate, armed_rect_pixels,
 };
 pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32};
+#[cfg(not(target_arch = "wasm32"))]
+pub use arm::gather_bounds_inline;
 #[cfg(not(target_arch = "wasm32"))]
 pub use restore::restore_via_copy;
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,6 +42,161 @@ use super::*;
 
 /// Rectangles a frame redraws at most.
 pub const MAX_RECTS: usize = 8;
+
+const _: () = assert!(MAX_RECTS <= u8::MAX as usize);
+
+/// Fixed-capacity inline list of at most [`MAX_RECTS`] damage rectangles (`Copy`, zero heap
+/// allocations).
+#[derive(Clone, Copy, Debug)]
+pub struct RectList<T> {
+    items: [T; MAX_RECTS],
+    len: u8,
+}
+
+impl<T: Copy + Default> RectList<T> {
+    /// Creates an empty inline rectangle list.
+    #[inline]
+    pub fn new() -> Self {
+        Self { items: [T::default(); MAX_RECTS], len: 0 }
+    }
+
+    /// Creates a one-element inline rectangle list.
+    #[inline]
+    pub fn single(item: T) -> Self {
+        let mut out = Self::new();
+        out.items[0] = item;
+        out.len = 1;
+        out
+    }
+
+    /// Copies `slice` into an inline list, returning `None` when `slice.len() > MAX_RECTS`.
+    #[inline]
+    pub fn try_from_slice(slice: &[T]) -> Option<Self> {
+        if slice.len() > MAX_RECTS {
+            return None;
+        }
+        let mut out = Self::new();
+        out.items[..slice.len()].copy_from_slice(slice);
+        out.len = slice.len() as u8;
+        Some(out)
+    }
+
+    /// Transforms every rectangle in place into a new inline list without allocating.
+    #[inline]
+    pub fn map<U: Copy + Default>(self, mut f: impl FnMut(T) -> U) -> RectList<U> {
+        let mut out = RectList::new();
+        let n = usize::from(self.len);
+        for (dst, &src) in out.items[..n].iter_mut().zip(&self.items[..n]) {
+            *dst = f(src);
+        }
+        out.len = self.len;
+        out
+    }
+}
+
+impl<T> RectList<T> {
+    #[inline]
+    pub fn len(&self) -> usize { usize::from(self.len) }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] { &self.items[..usize::from(self.len)] }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] { &mut self.items[..usize::from(self.len)] }
+
+    #[inline]
+    pub fn clear(&mut self) { self.len = 0; }
+
+    /// Appends `item`, returning `false` without mutating when already at [`MAX_RECTS`].
+    #[inline]
+    #[must_use]
+    pub fn try_push(&mut self, item: T) -> bool {
+        let idx = usize::from(self.len);
+        if idx >= MAX_RECTS {
+            return false;
+        }
+        self.items[idx] = item;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    pub fn swap_remove(&mut self, index: usize) -> T
+    where
+        T: Copy,
+    {
+        let len = usize::from(self.len);
+        assert!(index < len, "RectList::swap_remove index out of bounds");
+        let last = len - 1;
+        let removed = self.items[index];
+        self.items[index] = self.items[last];
+        self.len = last as u8;
+        removed
+    }
+
+    #[inline]
+    pub fn retain(&mut self, mut f: impl FnMut(&T) -> bool)
+    where
+        T: Copy,
+    {
+        let len = usize::from(self.len);
+        let mut write = 0usize;
+        for read in 0..len {
+            let item = self.items[read];
+            if f(&item) {
+                self.items[write] = item;
+                write += 1;
+            }
+        }
+        self.len = write as u8;
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<T>
+    where
+        T: Copy,
+    {
+        self.as_slice().to_vec()
+    }
+}
+
+impl<T: Copy + Default> Default for RectList<T> {
+    #[inline]
+    fn default() -> Self { Self::new() }
+}
+
+impl<T: PartialEq> PartialEq for RectList<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { self.as_slice() == other.as_slice() }
+}
+
+impl<T: Eq> Eq for RectList<T> {}
+
+impl<T> std::ops::Deref for RectList<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] { self.as_slice() }
+}
+
+impl<T> std::ops::DerefMut for RectList<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] { self.as_mut_slice() }
+}
+
+impl<T> AsRef<[T]> for RectList<T> {
+    #[inline]
+    fn as_ref(&self) -> &[T] { self.as_slice() }
+}
+
+impl<'a, T> IntoIterator for &'a RectList<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter { self.as_slice().iter() }
+}
 
 /// Fullscreen exact-texel blit shader used when the presentation drawable lacks `COPY_DST`
 /// (for example WebGL2 canvas targets): copies every texel via `textureLoad` with no filtering
@@ -123,6 +280,11 @@ pub struct DamageState {
     /// Cleanliness of the previous presented frame and whether this frame ran a matching hooked draw.
     #[cfg(not(target_arch = "wasm32"))]
     pub present_baseline: PresentBaseline,
+    /// Resident clear-quad bytes and staging/error epochs for `arm_damage_target` staging dedup.
+    pub clear_quad_cache: ClearQuadCache,
+    /// Reusable filtered patched-index scratch for `arm_loop_inline`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub filtered_patched: Vec<u32>,
     /// Rust-heap gauge lease feeding `rune.render.damage`.
     pub gauge: procwatch::Lease,
 }
@@ -144,8 +306,9 @@ pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_,
         d.scratch.clear_units_cache();
         d.runs = None;
         (d.layers_reached, d.loop_armed, d.use_copy, d.drawn, d.last_restore) = (false, false, false, None, Default::default());
+        d.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
-        { d.present_baseline = PresentBaseline::Stale; d.loop_units.invalidate(); }
+        { d.present_baseline = PresentBaseline::Stale; d.loop_units.invalidate(); d.filtered_patched.clear(); }
         d.sync_gauge();
         damage.clear_poison();
         d
@@ -195,6 +358,7 @@ impl Renderer {
         let slots = std::mem::replace(&mut d.slots, Slots::Off);
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
         let retired = if drawn.is_err() {
+            d.clear_quad_cache.invalidate();
             d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1
         } else {
             None
@@ -230,6 +394,7 @@ impl Renderer {
         d.layers_reached = false;
         d.drawn = None;
         d.slots = Slots::Off;
+        d.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         {
             d.looped = false;

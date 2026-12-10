@@ -71,8 +71,92 @@ const _: () = {
     assert!(std::mem::size_of::<Option<PlanGuard>>() <= 72);
 };
 
+#[inline]
+fn mix_u64(h1: &mut u64, h2: &mut u64, v: u64) {
+    *h1 = (*h1 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+    *h2 = h2
+        .wrapping_add(v.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        .rotate_left(27);
+}
+
+#[inline]
+const fn pack_u32(lo: u32, hi: u32) -> u64 {
+    (lo as u64) | ((hi as u64) << 32)
+}
+
+#[inline]
+fn element_shader_eq(
+    a: &element_shader::ElementShaderDraw,
+    b: &element_shader::ElementShaderDraw,
+) -> bool {
+    a.layer_instance == b.layer_instance
+        && a.state_hash == b.state_hash
+        && a.param_count == b.param_count
+        && a.scale.to_bits() == b.scale.to_bits()
+        && a.time.to_bits() == b.time.to_bits()
+        && a.logical_size.map(f32::to_bits) == b.logical_size.map(f32::to_bits)
+        && a.element_rect.map(f32::to_bits) == b.element_rect.map(f32::to_bits)
+        && a.spec.content_hash() == b.spec.content_hash()
+        && (std::ptr::eq(a.spec.entry_point(), b.spec.entry_point())
+            || a.spec.entry_point() == b.spec.entry_point())
+        && (std::ptr::eq(a.spec.source(), b.spec.source())
+            || a.spec.source() == b.spec.source())
+        && a.params
+            .iter()
+            .zip(&b.params)
+            .all(|(x, y)| x.map(f32::to_bits) == y.map(f32::to_bits))
+}
+
 impl Renderer {
+    /// Syncs per-frame shader, mask, motion-blur, scroll-fade-blur, and backdrop-filter slices
+    /// into `self.layers`, skipping any slice whose pending records already match.
+    pub fn sync_effect_slices(
+        &mut self,
+        shaders: &[element_shader::ElementShaderDraw],
+        masks: &[mask::LayerMaskDraw],
+        motion_blurs: &[motion_blur::LayerMotionBlurDraw],
+        scroll_fade_blurs: &[scroll_fade_blur::LayerScrollFadeBlurDraw],
+        backdrop_filters: &[backdrop_blur::BackdropFilterDraw],
+    ) {
+        if self.layers.pending_shaders.len() != shaders.len()
+            || !self
+                .layers
+                .pending_shaders
+                .iter()
+                .zip(shaders)
+                .all(|(a, b)| element_shader_eq(a, b))
+        {
+            self.set_element_shaders(shaders);
+        }
+        if self.layers.pending_masks.as_slice() != masks {
+            self.set_layer_masks(masks);
+        }
+        if self.layers.pending_motion_blurs.as_slice() != motion_blurs {
+            self.set_layer_motion_blurs(motion_blurs);
+        }
+        if self.layers.pending_scroll_fade_blurs.as_slice() != scroll_fade_blurs {
+            self.set_layer_scroll_fade_blurs(scroll_fade_blurs);
+        }
+        if self.layers.pending_backdrop_filters.as_slice() != backdrop_filters {
+            self.set_backdrop_filters(backdrop_filters);
+        }
+    }
+
     pub fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
+        let lost_gen = self
+            .uploads
+            .staging
+            .as_ref()
+            .map_or(0, rune_staging::Staging::lost);
+        self.layer_plan_guard_with_lost(instance_len, viewport, lost_gen)
+    }
+
+    fn layer_plan_guard_with_lost(
+        &self,
+        instance_len: usize,
+        viewport: (u32, u32),
+        lost_gen: u64,
+    ) -> PlanGuard {
         let bits = |feature| match self.breakers.health(feature) {
             breaker::Health::Untried => 0u8,
             breaker::Health::Checking { .. } => 1,
@@ -94,21 +178,80 @@ impl Renderer {
         let layer_and_uber =
             NonZeroU8::new(0x80 | super::policy::layer_format_tag(self.layer_format()) | uber_bits)
                 .expect("0x80 sentinel is non-zero");
-        let (surface_count, surface_hash) = match &self.surfaces {
+        let (surface_count, mut h1, mut h2) = match &self.surfaces {
             Some(s) => {
                 let count = s.len();
                 let (mut h1, mut h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
                 for idx in 0..count {
-                    let b = u64::from(s.before_instance(idx));
-                    h1 = (h1 ^ b).wrapping_mul(0x0000_0100_0000_01b3);
-                    h2 = h2
-                        .wrapping_add(b.wrapping_mul(0xbf58_476d_1ce4_e5b9))
-                        .rotate_left(27);
+                    mix_u64(&mut h1, &mut h2, u64::from(s.before_instance(idx)));
                 }
-                (count as u32, [h1, h2])
+                (count as u32, h1, h2)
             }
-            None => (0, [0, 0]),
+            None => (0, 0, 0),
         };
+        let layers = &self.layers;
+        let has_retained_effects = !layers.pending_masks.is_empty()
+            || !layers.pending_scroll_fade_blurs.is_empty()
+            || !layers.tiled.active.is_empty();
+        if has_retained_effects {
+            if !layers.pending_masks.is_empty() {
+                mix_u64(&mut h1, &mut h2, 0x4d41_534b);
+                mix_u64(&mut h1, &mut h2, layers.pending_masks.len() as u64);
+                for m in &layers.pending_masks {
+                    mix_u64(&mut h1, &mut h2, pack_u32(m.layer_instance, u32::from(m.stop_count)));
+                    mix_u64(&mut h1, &mut h2, pack_u32(m.box_rect[0].to_bits(), m.box_rect[1].to_bits()));
+                    mix_u64(&mut h1, &mut h2, pack_u32(m.box_rect[2].to_bits(), m.box_rect[3].to_bits()));
+                    mix_u64(&mut h1, &mut h2, u64::from(m.angle.to_bits()));
+                    mix_u64(&mut h1, &mut h2, m.state_hash);
+                    let count = usize::from(m.stop_count).min(MAX_MASK_STOPS);
+                    for &[t, a] in &m.stops[..count] {
+                        mix_u64(&mut h1, &mut h2, pack_u32(t.to_bits(), a.to_bits()));
+                    }
+                }
+            }
+            if !layers.pending_scroll_fade_blurs.is_empty() {
+                mix_u64(&mut h1, &mut h2, 0x5346_4231);
+                mix_u64(&mut h1, &mut h2, layers.pending_scroll_fade_blurs.len() as u64);
+                for sfb in &layers.pending_scroll_fade_blurs {
+                    mix_u64(&mut h1, &mut h2, pack_u32(sfb.layer_instance, sfb.exempt_ranges.len() as u32));
+                    mix_u64(&mut h1, &mut h2, pack_u32(sfb.clip_rect[0].to_bits(), sfb.clip_rect[1].to_bits()));
+                    mix_u64(&mut h1, &mut h2, pack_u32(sfb.clip_rect[2].to_bits(), sfb.clip_rect[3].to_bits()));
+                    for e in sfb.edges {
+                        mix_u64(&mut h1, &mut h2, pack_u32(e.strip_width_px.to_bits(), e.sigma_edge_px.to_bits()));
+                    }
+                    for ex in &sfb.exempt_ranges {
+                        mix_u64(&mut h1, &mut h2, pack_u32(ex.start, ex.end));
+                        mix_u64(&mut h1, &mut h2, u64::from(ex.edge_mask));
+                    }
+                    mix_u64(&mut h1, &mut h2, sfb.state_hash);
+                }
+                mix_u64(&mut h1, &mut h2, layers.atlas_content_gen);
+                mix_u64(&mut h1, &mut h2, layers.image_content_gen);
+                mix_u64(&mut h1, &mut h2, pack_u32(self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()));
+                mix_u64(&mut h1, &mut h2, layers.slabs.generation());
+            }
+            if !layers.tiled.active.is_empty() {
+                mix_u64(&mut h1, &mut h2, 0x5449_4c45);
+                mix_u64(&mut h1, &mut h2, layers.tiled.active.len() as u64);
+                mix_u64(&mut h1, &mut h2, layers.slabs.generation());
+                for al in &layers.tiled.active {
+                    mix_u64(&mut h1, &mut h2, pack_u32(al.layer_index as u32, al.tiles.len() as u32));
+                    mix_u64(&mut h1, &mut h2, al.node);
+                    mix_u64(&mut h1, &mut h2, al.sig);
+                    mix_u64(&mut h1, &mut h2, pack_u32(al.tile_size, u32::from(al.complete)));
+                    mix_u64(&mut h1, &mut h2, pack_u32(al.layer_size[0], al.layer_size[1]));
+                    for tile in &al.tiles {
+                        mix_u64(&mut h1, &mut h2, pack_u32(tile.key.col, tile.key.row));
+                        mix_u64(&mut h1, &mut h2, pack_u32(tile.rect[0].to_bits(), tile.rect[1].to_bits()));
+                        mix_u64(&mut h1, &mut h2, pack_u32(tile.rect[2].to_bits(), tile.rect[3].to_bits()));
+                        mix_u64(&mut h1, &mut h2, tile.target.identity);
+                        mix_u64(&mut h1, &mut h2, u64::from(tile.target.slab_slot.index()));
+                    }
+                }
+            }
+            mix_u64(&mut h1, &mut h2, lost_gen);
+            mix_u64(&mut h1, &mut h2, self.host_hooks.as_ref().map_or(0, |h| h.error_gen()));
+        }
         PlanGuard {
             instance_len,
             viewport,
@@ -119,8 +262,15 @@ impl Renderer {
             layer_and_uber,
             bindings: self.layers.binding_generation(),
             surface_count,
-            surface_hash,
+            surface_hash: [h1, h2],
         }
+    }
+
+    fn all_active_formats_satisfy(&self, mut check: impl FnMut(wgpu::TextureFormat) -> bool) -> bool {
+        check(self.layer_format())
+            && check(self.format)
+            && self.extra.iter().all(|(f, _)| check(*f))
+            && self.layers.explicit_formats.iter().all(|f| check(*f))
     }
 
     /// Returns `true` when the cached layer plan, targets, and pipelines remain valid for a
@@ -133,30 +283,38 @@ impl Renderer {
     ) -> bool {
         let layers = &self.layers;
         let ctx = self.descriptor_ctx(staging);
+        let has_retained_effects = !layers.pending_masks.is_empty()
+            || !layers.pending_scroll_fade_blurs.is_empty()
+            || !layers.tiled.active.is_empty();
         if layers.plan.is_empty()
             || layers.targets.len() != layers.plan.len()
             || layers.planner.dispositions.len() != layers.plan.len()
-            || !layers.tiled.active.is_empty()
             || !layers.pending_shaders.is_empty()
-            || !layers.pending_masks.is_empty()
             || !layers.pending_motion_blurs.is_empty()
-            || !layers.pending_scroll_fade_blurs.is_empty()
+            || !layers.pending_masks.is_sorted_by_key(|m| m.layer_instance)
+            || !layers
+                .pending_scroll_fade_blurs
+                .is_sorted_by_key(|m| m.layer_instance)
+            || (has_retained_effects && ctx.device_lost)
             || self.breakers.checking()
             || layers
                 .element_shaders
                 .as_ref()
                 .is_some_and(element_shader::Cache::checking)
             || layers.has_pending_cache_renders()
-            || layers.plan_guard != Some(self.layer_plan_guard(instance_len, viewport))
+            || layers.plan_guard
+                != Some(self.layer_plan_guard_with_lost(instance_len, viewport, staging.lost()))
         {
             return false;
         }
+        let any_plus_lighter = layers.plan.iter().any(|l| l.blend == Blend::PlusLighter);
         let mut any_target = false;
+        let mut tiled_count = 0usize;
+        let mut sfb_count = 0usize;
         for (i, l) in layers.plan.iter().enumerate() {
             if l.shader.is_some()
-                || l.mask.is_some()
                 || l.motion_blur.is_some()
-                || l.scroll_fade_blur.is_some()
+                || (l.mask.is_some() && l.scroll_fade_blur.is_some())
             {
                 return false;
             }
@@ -164,12 +322,79 @@ impl Renderer {
             match disp {
                 Disposition::Skip | Disposition::Inline => continue,
                 Disposition::Render { cache: Some(_), .. }
-                | Disposition::Cached { cache: None, .. }
-                | Disposition::Tiled { .. }
-                | Disposition::ScrollFadeBlur { .. } => return false,
+                | Disposition::Cached { cache: None, .. } => return false,
+                Disposition::Tiled { .. } => {
+                    if l.mask.is_some() || l.scroll_fade_blur.is_some() {
+                        return false;
+                    }
+                    let Some(al) = layers.tiled.get(i) else {
+                        return false;
+                    };
+                    if !al.complete
+                        || al.tiles.is_empty()
+                        || l.cache != Some((al.node, al.sig))
+                        || !al.tiles.iter().all(|tile| {
+                            !tile.needs_render
+                                && tile.target.cache == Some((al.node, al.sig))
+                                && tile.target.binding == layers.bindings
+                                && layers.slabs.quad_has_bytes(tile.target.slab_slot.index())
+                                && layers.slabs.quad_is_confirmed(tile.target.slab_slot.index(), ctx)
+                        })
+                    {
+                        return false;
+                    }
+                    tiled_count += 1;
+                    any_target = true;
+                }
+                Disposition::ScrollFadeBlur { .. } => {
+                    let Some(sfb_idx) = l.scroll_fade_blur else {
+                        return false;
+                    };
+                    let Some(draw) = layers.pending_scroll_fade_blurs.get(sfb_idx) else {
+                        return false;
+                    };
+                    if l.mask.is_some() || draw.layer_instance != l.begin {
+                        return false;
+                    }
+                    let Some(active) = layers.scroll_fade_blur.get(i) else {
+                        return false;
+                    };
+                    if !active.strips.iter().any(Option::is_some)
+                        || active.exempt_ranges != draw.exempt_ranges
+                        || !active.strips.iter().flatten().all(|st| {
+                            st.skip_render
+                                && st.src.binding == layers.bindings
+                                && st.encoded.load(std::sync::atomic::Ordering::Acquire)
+                                && layers
+                                    .slabs
+                                    .projection_is_confirmed(st.src.slab_slot.index(), ctx)
+                                && st.descriptors_confirmed(ctx)
+                        })
+                    {
+                        return false;
+                    }
+                    let Some(pipelines) = layers.scroll_fade_blur.pipelines.as_ref() else {
+                        return false;
+                    };
+                    if pipelines.get_pass1(self.layer_format()).is_none()
+                        || !self.all_active_formats_satisfy(|fmt| {
+                            pipelines.get_pass2(fmt, l.blend_mode).is_some()
+                                && pipelines.get_pass2(fmt, BlendMode::Normal).is_some()
+                                && (!any_plus_lighter
+                                    || pipelines.get_pass2(fmt, BlendMode::PlusLighter).is_some())
+                        })
+                    {
+                        return false;
+                    }
+                    sfb_count += 1;
+                    any_target = true;
+                }
                 Disposition::Cached {
                     cache: Some(key), ..
                 } => {
+                    if l.scroll_fade_blur.is_some() {
+                        return false;
+                    }
                     any_target = true;
                     if !layers.targets[i].as_ref().is_some_and(|t| {
                         t.cache == Some(key) && layers.slabs.quad_has_bytes(t.slab_slot.index())
@@ -178,6 +403,9 @@ impl Renderer {
                     }
                 }
                 Disposition::Render { cache: None, .. } => {
+                    if l.scroll_fade_blur.is_some() {
+                        return false;
+                    }
                     any_target = true;
                     if !layers.targets[i].as_ref().is_some_and(|t| {
                         let slot = t.slab_slot.index();
@@ -193,16 +421,46 @@ impl Renderer {
                     }
                 }
             }
+            if let Some(mask_idx) = l.mask {
+                let Some(mask_cache) = layers.mask.as_ref() else {
+                    return false;
+                };
+                if !mask_cache.is_confirmed_for(ctx)
+                    || layers
+                        .pending_masks
+                        .get(mask_idx)
+                        .is_none_or(|m| m.layer_instance != l.begin)
+                    || !self.all_active_formats_satisfy(|fmt| {
+                        mask_cache.get(fmt, l.blend_mode).is_some()
+                            && mask_cache.get(fmt, BlendMode::Normal).is_some()
+                            && (!any_plus_lighter
+                                || mask_cache.get(fmt, BlendMode::PlusLighter).is_some())
+                    })
+                {
+                    return false;
+                }
+            }
+            let uses_standard_composite =
+                l.mask.is_none() && !matches!(disp, Disposition::ScrollFadeBlur { .. });
             if (l.blend == Blend::PlusLighter && layers.additive.is_none())
                 || (l.blur > 0.0 && layers.blur.is_none())
-                || (matches!(
-                    l.turn,
-                    Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))
-                ) && layers.affine.is_none())
-                || (!l.blend_mode.is_normal() && layers.blend_pipelines.is_empty())
+                || (uses_standard_composite
+                    && matches!(
+                        l.turn,
+                        Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))
+                    )
+                    && layers.affine.is_none())
+                || (uses_standard_composite
+                    && !l.blend_mode.is_normal()
+                    && layers.blend_pipelines.is_empty())
             {
                 return false;
             }
+        }
+        if tiled_count != layers.tiled.active.len()
+            || sfb_count != layers.scroll_fade_blur.active.len()
+        {
+            return false;
         }
         if !any_target {
             return true;

@@ -353,6 +353,7 @@ pub struct MaskPipelines {
     capacity: usize,
     uniforms: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
+    upload_meta: super::descriptor::SlotMeta,
 }
 
 impl MaskPipelines {
@@ -384,7 +385,27 @@ impl MaskPipelines {
         let stride = (size_of::<MaskUniforms>() as u32).next_multiple_of(align);
         let capacity = 8;
         let (uniforms, bind_group) = make_uniform_slab(device, &mask_layout, stride, capacity);
-        Self { layout, mask_layout, shader: None, entries: Vec::new(), stride, capacity, uniforms, bind_group }
+        Self {
+            layout,
+            mask_layout,
+            shader: None,
+            entries: Vec::new(),
+            stride,
+            capacity,
+            uniforms,
+            bind_group,
+            upload_meta: super::descriptor::SlotMeta::new(),
+        }
+    }
+
+    #[inline]
+    pub fn forget_descriptors(&mut self) {
+        self.upload_meta.invalidate();
+    }
+
+    #[inline]
+    pub fn is_confirmed_for(&self, ctx: super::descriptor::DescriptorCtx) -> bool {
+        self.upload_meta.is_confirmed_for(ctx)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -453,7 +474,14 @@ impl MaskPipelines {
         }
     }
 
-    fn upload(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging, masks: &[LayerMaskDraw]) {
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &rune_staging::Staging,
+        masks: &[LayerMaskDraw],
+        ctx: super::descriptor::DescriptorCtx,
+        commit: &mut super::descriptor::DescriptorCommit,
+    ) {
         if masks.is_empty() {
             return;
         }
@@ -463,11 +491,19 @@ impl MaskPipelines {
             self.uniforms = uniforms;
             self.bind_group = bind_group;
             self.capacity = new_cap;
+            self.upload_meta.on_new_buffer();
+            self.upload_meta.reset();
         }
         for (idx, draw) in masks.iter().enumerate() {
             let u = draw.to_uniforms();
             let offset = u64::from(self.stride) * (idx as u64);
             staging.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(&u));
+        }
+        if !ctx.device_lost {
+            self.upload_meta.stage_new_value(ctx);
+            self.upload_meta.record_flushed_write(ctx, commit);
+        } else {
+            self.upload_meta.invalidate();
         }
     }
 
@@ -525,10 +561,12 @@ impl Renderer {
 
     /// Uploads uniform blocks for this frame's pending linear-mask draws when the cache is active.
     pub fn upload_layer_masks(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging) {
-        if let Some(cache) = self.layers.mask.as_mut()
-            && self.layers.plan.iter().any(|l| l.mask.is_some())
-        {
-            cache.upload(device, staging, &self.layers.pending_masks);
+        if self.layers.mask.is_some() && self.layers.plan.iter().any(|l| l.mask.is_some()) {
+            let ctx = self.descriptor_ctx(staging);
+            let layers = &mut self.layers;
+            if let Some(cache) = layers.mask.as_mut() {
+                cache.upload(device, staging, &layers.pending_masks, ctx, &mut layers.descriptor_commit);
+            }
         }
     }
 

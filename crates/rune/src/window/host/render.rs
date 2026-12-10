@@ -22,9 +22,9 @@ pub(super) struct PreparedWindowFrame {
     pub(super) encoder: wgpu::CommandEncoder,
     pub(super) target_format: wgpu::TextureFormat,
     pub(super) size: (u32, u32),
-    pub(super) part: Option<Vec<[i32; 4]>>,
+    pub(super) part: Option<damage::RectList<[i32; 4]>>,
     pub(super) whole_why: Option<&'static str>,
-    pub(super) present_rect: Option<Vec<[i32; 4]>>,
+    pub(super) present_rect: Option<damage::RectList<[i32; 4]>>,
     pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
     pub(super) encoded_present_frame_id: Option<crate::present::FrameId>,
     pub(super) pose_only: bool,
@@ -334,7 +334,7 @@ pub(super) fn prepare_window_render(
             Err(why) => { profile.set_loop_why(why); false }
         });
         let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok && dirty_images.is_none()).and_then(|p| {
-            match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
+            match renderer.core.arm_loop_inline(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
                 Ok(rects) => Some(rects),
                 Err(why) => { profile.set_loop_why(why); None }
             }
@@ -343,10 +343,10 @@ pub(super) fn prepare_window_render(
             (Some(present), None)
         } else {
             let skip_prefix = renderer.damage_skip_prefix(rt.upload_prefix_proof(looped.is_some()), &rt.instances);
-            let planned = l.damage.plan_with_images(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects(), skip_prefix);
+            let planned = l.damage.plan_with_images_inline(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects(), skip_prefix);
             match planned.plan {
-                damage::Plan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
-                damage::Plan::Part { draw, present } => {
+                damage::InlinePlan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
+                damage::InlinePlan::Part { draw, present } => {
                     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color(), size, l.config.format, copy_dst);
                     renderer.note_armed_dirty_image(&rt.instances, planned.first_dirty_image);
                     (Some(present), None)
@@ -558,8 +558,10 @@ pub(super) fn submit_and_present_window(
         // SAFETY: only names the rectangles the next present changed.
         && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() } {
         let mut buf = [windows::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 }; crate::render::MAX_RECTS];
-        if rects.len() <= buf.len() { for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects) { *d = windows::Win32::Foundation::RECT { left, top, right, bottom }; } hal.set_present_rects(&buf[..rects.len()]); }
-        else { hal.set_present_rects(&rects.iter().map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom }).collect::<Vec<_>>()); }
+        for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects.as_slice()) {
+            *d = windows::Win32::Foundation::RECT { left, top, right, bottom };
+        }
+        hal.set_present_rects(&buf[..rects.len()]);
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     if host.wayland
@@ -728,7 +730,7 @@ pub(super) fn submit_and_present_window(
         host,
         info.animating,
         looped,
-        present_rect,
+        present_rect.map(|r| r.to_vec()),
     );
     #[cfg(not(feature = "frame-profile"))]
     let _ = (looped, info);
