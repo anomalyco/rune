@@ -1,0 +1,551 @@
+//! [`PopupBackend`] implementation for macOS using non-activating `NSPanel` child windows and
+//! Metal `CAMetalLayer` surfaces sharing the parent window's live [`Gpu`](crate::render::Gpu).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use objc2::MainThreadMarker;
+use objc2::rc::{Retained, Weak};
+use objc2_app_kit::{NSApplication, NSEventType, NSWindow};
+
+use super::geometry::{
+    MacScreenMetrics, ResolvedMacPopupFrame, parent_local_to_screen_top_left,
+    physical_drawable_size, pick_screen_for_anchor, resolve_macos_popup_frame,
+};
+use super::input::{MacPopupMailbox, MacPopupMonitors, PanelHitEntry, ParentWindowObservers};
+use super::lifecycle::{self, PanelEffect, PanelEvent, PanelLifecycle};
+use super::panel::{NativePopupPanel, query_screen_metrics, window_content_origin_top_left};
+use super::surface::{MacPopupSurface, has_live_gpu};
+use crate::WindowHandle;
+use crate::platform::macos::ns_window;
+use crate::popup::{
+    BackendEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend, PopupFallbackReason, PopupId,
+    PopupInputKind, PopupPlacement, PresentOutcome, sanitize_scale_factor,
+};
+use crate::runtime::RuntimeCore;
+
+struct MacPopupEntry {
+    // Field declaration order guarantees `surface` is dropped strictly before `panel` even on
+    // implicit drop, mirroring the explicit `PanelLifecycle` teardown order.
+    lifecycle: PanelLifecycle,
+    surface: Option<MacPopupSurface>,
+    panel: NativePopupPanel,
+    parent_window: Retained<NSWindow>,
+    parent_popup: Option<PopupId>,
+    resolved: ResolvedMacPopupFrame,
+    dismiss_on_escape: bool,
+}
+
+/// Native macOS `NSPanel` + Metal [`PopupBackend`] owned by [`crate::popup::PopupHost`].
+pub(crate) struct MacPopupBackend {
+    _host_id: u64,
+    next_configure_serial: u32,
+    last_input_serial: Option<(u32, u32, PopupInputKind)>,
+    custom_waker: Option<Rc<dyn Fn()>>,
+    parent_observers: Option<ParentWindowObservers>,
+    monitors: Option<MacPopupMonitors>,
+    mailbox: Rc<RefCell<MacPopupMailbox>>,
+    entries: HashMap<PopupId, MacPopupEntry>,
+    order: Vec<PopupId>,
+}
+
+impl MacPopupBackend {
+    pub(crate) fn new(host_id: u64) -> Self {
+        Self {
+            _host_id: host_id,
+            next_configure_serial: 1,
+            last_input_serial: None,
+            custom_waker: None,
+            parent_observers: None,
+            monitors: None,
+            mailbox: Rc::new(RefCell::new(MacPopupMailbox::default())),
+            entries: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    fn alloc_configure_serial(&mut self) -> u32 {
+        let s = self.next_configure_serial;
+        self.next_configure_serial = self.next_configure_serial.wrapping_add(1).max(1);
+        s
+    }
+
+    fn effective_waker(&self, parent: Option<&WindowHandle>) -> Option<Rc<dyn Fn()>> {
+        if let Some(w) = &self.custom_waker {
+            return Some(Rc::clone(w));
+        }
+        let handle = parent?.clone();
+        let waker: Rc<dyn Fn()> = Rc::new(move || handle.wake_app());
+        Some(waker)
+    }
+
+    fn sync_monitors(&mut self) {
+        let has_panels = self.mailbox.borrow().has_live_panels();
+        if has_panels && self.monitors.is_none() {
+            self.monitors = Some(MacPopupMonitors::install(self.mailbox.clone()));
+        } else if !has_panels {
+            self.monitors = None;
+        }
+    }
+
+    fn resolve_parent_context(
+        &self,
+        mtm: MainThreadMarker,
+        parent: Option<&WindowHandle>,
+        parent_popup: Option<PopupId>,
+    ) -> Result<(Retained<NSWindow>, (f32, f32)), PopupFallbackReason> {
+        if let Some(parent_id) = parent_popup {
+            let entry = self
+                .entries
+                .get(&parent_id)
+                .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+            let origin = (
+                entry.resolved.global_top_left.x(),
+                entry.resolved.global_top_left.y(),
+            );
+            return Ok((entry.panel.retained_ns_window(), origin));
+        }
+        let handle = parent.ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        let winit_win = handle
+            .native_window()
+            .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        let ns_win = ns_window(&winit_win).ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        let origin = window_content_origin_top_left(mtm, &ns_win)
+            .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        Ok((ns_win, origin))
+    }
+
+    fn pick_screen(
+        mtm: MainThreadMarker,
+        parent_window: &NSWindow,
+        anchor_global_top_left: PopupAnchorRect,
+        fallback_scale: f32,
+    ) -> Option<MacScreenMetrics> {
+        let screens = query_screen_metrics(mtm);
+        if let Some(picked) = pick_screen_for_anchor(anchor_global_top_left, &screens) {
+            return Some(picked);
+        }
+        let screen = parent_window.screen()?;
+        let primary_height = screens
+            .first()
+            .map_or_else(|| screen.frame().size.height, |s| s.primary_height);
+        let scale = sanitize_scale_factor(screen.backingScaleFactor() as f32);
+        let backing_scale = if scale > 0.0 {
+            scale
+        } else {
+            sanitize_scale_factor(fallback_scale)
+        };
+        Some(MacScreenMetrics {
+            primary_height,
+            frame: super::panel::ns_rect_to_appkit(screen.frame()),
+            visible_frame: super::panel::ns_rect_to_appkit(screen.visibleFrame()),
+            backing_scale,
+        })
+    }
+
+    fn run_close_lifecycle(&mut self, id: PopupId) {
+        let Some(mut entry) = self.entries.remove(&id) else {
+            return;
+        };
+        self.order.retain(|live| *live != id);
+        self.mailbox.borrow_mut().unregister_panel(id);
+
+        // Drive explicit `PanelLifecycle` teardown strictly in order:
+        // `DropGpuSurface` -> `DetachChildWindow` (if attached) -> `OrderOutAndClosePanel`.
+        let mut effects: Vec<PanelEffect> =
+            lifecycle::step(&mut entry.lifecycle, PanelEvent::BeginClose)
+                .into_iter()
+                .collect();
+        while let Some(effect) = effects.pop() {
+            match effect {
+                PanelEffect::DropGpuSurface => {
+                    if let Some(mut surface) = entry.surface.take() {
+                        surface.teardown();
+                    }
+                    effects.extend(lifecycle::step(
+                        &mut entry.lifecycle,
+                        PanelEvent::SurfaceDropped,
+                    ));
+                }
+                PanelEffect::DetachChildWindow => {
+                    entry.panel.detach_from_parent(&entry.parent_window);
+                    effects.extend(lifecycle::step(
+                        &mut entry.lifecycle,
+                        PanelEvent::ChildDetached,
+                    ));
+                }
+                PanelEffect::OrderOutAndClosePanel => {
+                    entry.panel.order_out_and_close();
+                    effects.extend(lifecycle::step(
+                        &mut entry.lifecycle,
+                        PanelEvent::PanelClosed,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        debug_assert!(entry.surface.is_none());
+        debug_assert!(entry.lifecycle.is_closed());
+        self.sync_monitors();
+    }
+
+    fn current_appkit_press_serial(
+        &mut self,
+        mtm: MainThreadMarker,
+    ) -> Option<(u32, u32, PopupInputKind)> {
+        let app = NSApplication::sharedApplication(mtm);
+        let ev = app.currentEvent()?;
+        let kind = match ev.r#type() {
+            NSEventType::LeftMouseDown
+            | NSEventType::RightMouseDown
+            | NSEventType::OtherMouseDown
+            | NSEventType::LeftMouseUp
+            | NSEventType::RightMouseUp
+            | NSEventType::OtherMouseUp => PopupInputKind::Pointer,
+            NSEventType::KeyDown | NSEventType::KeyUp => PopupInputKind::Keyboard,
+            _ => return self.last_input_serial,
+        };
+        let ts_bits = ev.timestamp().to_bits();
+        let raw = ((ts_bits ^ (ts_bits >> 32)) as u32).max(1);
+        let serial = (0, raw, kind);
+        self.last_input_serial = Some(serial);
+        Some(serial)
+    }
+}
+
+impl PopupBackend for MacPopupBackend {
+    fn is_supported(&self, parent: Option<&WindowHandle>, _scale_factor: f32) -> bool {
+        if MainThreadMarker::new().is_none() {
+            return false;
+        }
+        let Some(winit_win) = parent.and_then(WindowHandle::native_window) else {
+            return false;
+        };
+        ns_window(&winit_win).is_some() && has_live_gpu()
+    }
+
+    fn needs_runtime(&self) -> bool {
+        true
+    }
+
+    fn attach_parent(&mut self, parent: &WindowHandle) {
+        self.parent_observers = None;
+        let waker = self.effective_waker(Some(parent));
+        self.mailbox.borrow_mut().set_waker(waker);
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        if let Some(winit_win) = parent.native_window()
+            && let Some(ns_win) = ns_window(&winit_win)
+        {
+            self.parent_observers = Some(ParentWindowObservers::install(
+                &ns_win,
+                self.mailbox.clone(),
+            ));
+        }
+    }
+
+    fn release_serial_guard(&mut self) {
+        self.parent_observers = None;
+        self.last_input_serial = None;
+    }
+
+    fn set_waker(&mut self, parent: Option<&WindowHandle>, waker: Option<Rc<dyn Fn()>>) {
+        self.custom_waker = waker;
+        let effective = self.effective_waker(parent);
+        self.mailbox.borrow_mut().set_waker(effective);
+    }
+
+    fn peek_input_serial(
+        &self,
+        _parent: Option<&WindowHandle>,
+    ) -> Option<(u32, u32, PopupInputKind)> {
+        self.last_input_serial
+    }
+
+    fn latest_input_serial(
+        &mut self,
+        _parent: Option<&WindowHandle>,
+    ) -> Option<(u32, u32, PopupInputKind)> {
+        let mtm = MainThreadMarker::new()?;
+        self.current_appkit_press_serial(mtm)
+    }
+
+    #[allow(unsafe_code)]
+    fn open(
+        &mut self,
+        parent: Option<&WindowHandle>,
+        req: BackendOpenRequest<'_>,
+    ) -> Result<bool, PopupFallbackReason> {
+        if let Some(parent_id) = req.parent_popup {
+            if !self.entries.contains_key(&parent_id) {
+                return Err(PopupFallbackReason::ParentPopupNotMapped);
+            }
+        } else if parent.and_then(WindowHandle::native_window).is_none() {
+            return Err(PopupFallbackReason::ParentNotAvailable);
+        }
+        let mtm = MainThreadMarker::new().ok_or(PopupFallbackReason::OffUiThread)?;
+        if !has_live_gpu() {
+            return Err(PopupFallbackReason::NoSurfaceRenderer);
+        }
+        let (parent_window, parent_origin) =
+            self.resolve_parent_context(mtm, parent, req.parent_popup)?;
+        let anchor_global =
+            parent_local_to_screen_top_left(parent_origin, req.placement.anchor_rect());
+        let screen = Self::pick_screen(mtm, &parent_window, anchor_global, req.scale_factor)
+            .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        let max_dim = crate::window::max_surface_dim(crate::render::live_surface_gpu().as_deref());
+        let resolved = resolve_macos_popup_frame(req.placement, parent_origin, screen, max_dim)
+            .ok_or(PopupFallbackReason::InvalidPlacement)?;
+
+        let panel = NativePopupPanel::new(mtm, resolved.appkit_frame, req.passive)
+            .ok_or(PopupFallbackReason::BackendError)?;
+
+        // SAFETY: `panel.view()` is a live layer-backed `NSView` on the AppKit main thread, and
+        // `MacPopupEntry` + `run_close_lifecycle` guarantee `surface.teardown()` runs strictly
+        // before `removeChildWindow` / `orderOut` / `close`.
+        let surface = match unsafe { MacPopupSurface::try_create(panel.view()) } {
+            Ok(surface) => surface,
+            Err(reason) => {
+                panel.order_out_and_close();
+                return Err(reason);
+            }
+        };
+
+        let configure_serial = self.alloc_configure_serial();
+        let mut lc = PanelLifecycle::Closed;
+        let effects = lifecycle::step(
+            &mut lc,
+            PanelEvent::Open {
+                configure_serial,
+                passive: req.passive,
+            },
+        );
+
+        let waker = self.effective_waker(parent);
+        {
+            let mut mb = self.mailbox.borrow_mut();
+            mb.set_waker(waker);
+            for effect in effects {
+                if let PanelEffect::EmitConfigured { serial } = effect {
+                    mb.push(BackendEvent::Configured {
+                        id: req.id,
+                        serial,
+                        rect: resolved.parent_local_rect,
+                    });
+                    mb.push(BackendEvent::PreferredScale {
+                        id: req.id,
+                        scale_factor: resolved.scale_factor,
+                    });
+                }
+            }
+            mb.wake();
+        }
+
+        self.entries.insert(
+            req.id,
+            MacPopupEntry {
+                lifecycle: lc,
+                surface: Some(surface),
+                panel,
+                parent_window,
+                parent_popup: req.parent_popup,
+                resolved,
+                dismiss_on_escape: req.dismiss_on_escape,
+            },
+        );
+        self.order.push(req.id);
+        Ok(req.grab.is_some())
+    }
+
+    fn commit_configured(
+        &mut self,
+        id: PopupId,
+        serial: u32,
+        rect: PopupAnchorRect,
+        scale_factor: f32,
+        rt: Option<&mut RuntimeCore>,
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
+        let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+        let is_initial = entry.lifecycle.is_opening();
+        let surface = entry
+            .surface
+            .as_mut()
+            .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+        let max_dim = surface.max_texture_dim();
+        let phys_size = physical_drawable_size(rect.width(), rect.height(), scale_factor, max_dim)
+            .ok_or(PopupFallbackReason::InvalidPlacement)?;
+
+        if !is_initial {
+            entry.panel.set_frame(entry.resolved.appkit_frame);
+        }
+        let outcome = surface.configure_and_present(phys_size, scale_factor, rt, is_initial)?;
+        if outcome != PresentOutcome::Presented {
+            return Ok(outcome);
+        }
+
+        let effects = lifecycle::step(
+            &mut entry.lifecycle,
+            PanelEvent::FrameCommitted {
+                configure_serial: serial,
+            },
+        );
+        let mut attached_now = false;
+        for effect in effects {
+            match effect {
+                PanelEffect::AttachChildAndOrderFront => {
+                    entry.panel.attach_and_show(&entry.parent_window);
+                    attached_now = true;
+                }
+                PanelEffect::ApplyPanelFrame => {
+                    entry.panel.set_frame(entry.resolved.appkit_frame);
+                }
+                _ => {}
+            }
+        }
+        if attached_now {
+            let win_retained = entry.panel.retained_ns_window();
+            let hit_entry = PanelHitEntry {
+                id,
+                window_number: entry.panel.window_number(),
+                window: Weak::from_retained(&win_retained),
+                passive: entry.panel.is_passive(),
+                dismiss_on_escape: entry.dismiss_on_escape,
+            };
+            self.mailbox.borrow_mut().register_panel(hit_entry);
+            self.sync_monitors();
+        }
+        Ok(PresentOutcome::Presented)
+    }
+
+    fn present_frame(
+        &mut self,
+        id: PopupId,
+        rect: PopupAnchorRect,
+        scale_factor: f32,
+        rt: Option<&mut RuntimeCore>,
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
+        let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+        let surface = entry
+            .surface
+            .as_mut()
+            .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+        let max_dim = surface.max_texture_dim();
+        let phys_size = physical_drawable_size(rect.width(), rect.height(), scale_factor, max_dim)
+            .ok_or(PopupFallbackReason::InvalidPlacement)?;
+        surface.configure_and_present(phys_size, scale_factor, rt, false)
+    }
+
+    fn reposition(
+        &mut self,
+        parent: Option<&WindowHandle>,
+        id: PopupId,
+        placement: &PopupPlacement,
+        scale_factor: f32,
+        token: u32,
+    ) -> Result<(), PopupFallbackReason> {
+        let mtm = MainThreadMarker::new().ok_or(PopupFallbackReason::OffUiThread)?;
+        let (parent_popup, max_dim) = {
+            let entry = self
+                .entries
+                .get(&id)
+                .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+            let dim = entry
+                .surface
+                .as_ref()
+                .map_or(8192, MacPopupSurface::max_texture_dim);
+            (entry.parent_popup, dim)
+        };
+        let (parent_window, parent_origin) =
+            self.resolve_parent_context(mtm, parent, parent_popup)?;
+        let anchor_global = parent_local_to_screen_top_left(parent_origin, placement.anchor_rect());
+        let screen = Self::pick_screen(mtm, &parent_window, anchor_global, scale_factor)
+            .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        let resolved = resolve_macos_popup_frame(placement, parent_origin, screen, max_dim)
+            .ok_or(PopupFallbackReason::InvalidPlacement)?;
+
+        let configure_serial = self.alloc_configure_serial();
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+        entry.resolved = resolved;
+        let effects = lifecycle::step(
+            &mut entry.lifecycle,
+            PanelEvent::Reposition {
+                token,
+                configure_serial,
+            },
+        );
+        let mut mb = self.mailbox.borrow_mut();
+        for effect in effects {
+            if let PanelEffect::EmitRepositionedAndConfigured { token, serial } = effect {
+                mb.push(BackendEvent::Repositioned { id, token });
+                mb.push(BackendEvent::Configured {
+                    id,
+                    serial,
+                    rect: resolved.parent_local_rect,
+                });
+            }
+        }
+        mb.wake();
+        Ok(())
+    }
+
+    fn set_buffer_scale(
+        &mut self,
+        id: PopupId,
+        scale_factor: f32,
+    ) -> Result<(), PopupFallbackReason> {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return Ok(());
+        };
+        let effects = lifecycle::step(
+            &mut entry.lifecycle,
+            PanelEvent::ScaleChanged { scale_factor },
+        );
+        for effect in effects {
+            if let PanelEffect::SyncBackingScale(scale) = effect {
+                entry.resolved.scale_factor = scale;
+                if let Some(surface) = entry.surface.as_ref() {
+                    surface.sync_scale(scale);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn destroy(&mut self, id: PopupId) {
+        self.run_close_lifecycle(id);
+    }
+
+    fn drain_events(&mut self) -> Vec<BackendEvent> {
+        self.mailbox.borrow_mut().drain()
+    }
+
+    fn shutdown(&mut self) {
+        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
+        for id in ids {
+            self.run_close_lifecycle(id);
+        }
+        self.monitors = None;
+        self.parent_observers = None;
+        self.custom_waker = None;
+        self.mailbox.borrow_mut().set_waker(None);
+    }
+}
+
+impl Drop for MacPopupBackend {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
