@@ -27,7 +27,7 @@ impl Presence {
     /// overlay follows the pointer.
     fn step(self, point: (i32, i32), canvas: [i32; 4], displays: &[[i32; 4]], follow: bool) -> (Self, bool) {
         let on_canvas = contains(&canvas, point);
-        let display = displays.iter().position(|d| contains(d, point)).or(self.display());
+        let display = displays.iter().position(|d| contains(d, point)).or_else(|| self.display());
         let changed = follow && display != self.display();
         let next = match (on_canvas, display) {
             (true, display) => Self::OnCanvas { display },

@@ -399,7 +399,7 @@ async fn run(commands: Receiver<Command>) {
         match timeout(PROBE_TIMEOUT, Connection::session()).await {
             Some(Ok(conn)) => {
                 backoff = RECONNECT_INITIAL;
-                if !run_session(&commands, conn, sandboxed).await {
+                if !Box::pin(run_session(&commands, conn, sandboxed)).await {
                     return;
                 }
                 publish_status(BackendStatus::Unavailable);
@@ -584,7 +584,7 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
     };
     drop(bus);
 
-    let (mut active, initial_status) = probe_backend(&conn, sandboxed, None).await;
+    let (mut active, initial_status) = Box::pin(probe_backend(&conn, sandboxed, None)).await;
     publish_status(initial_status);
     if fdo_owners.is_none() && portal_owners.is_none() && matches!(active, ActiveBackend::None) {
         return true;
@@ -603,8 +603,8 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
             | SessionEvent::PortalOwner(None)
             | SessionEvent::PortalSignal(None)
             | SessionEvent::FdoSignal(None) => return true,
-            SessionEvent::Command(Some(Command::Post(post))) => handle_post(&mut active, post).await,
-            SessionEvent::Command(Some(Command::Remove(ids))) => handle_remove(&mut active, ids).await,
+            SessionEvent::Command(Some(Command::Post(post))) => Box::pin(handle_post(&mut active, post)).await,
+            SessionEvent::Command(Some(Command::Remove(ids))) => Box::pin(handle_remove(&mut active, ids)).await,
             SessionEvent::FdoOwner(Some(message)) => {
                 let Ok((name, old_owner, new_owner)) =
                     message.body().deserialize::<(String, String, String)>()
@@ -624,7 +624,7 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
                         {
                             let _prev = std::mem::replace(&mut active, ActiveBackend::None);
                         }
-                        let (next_active, next_status) = probe_fdo(&conn).await;
+                        let (next_active, next_status) = Box::pin(probe_fdo(&conn)).await;
                         active = next_active;
                         publish_status(next_status);
                     }
@@ -643,7 +643,7 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
                             {
                                 let _prev = std::mem::replace(&mut active, ActiveBackend::None);
                             }
-                            let (next_active, next_status) = probe_fdo(&conn).await;
+                            let (next_active, next_status) = Box::pin(probe_fdo(&conn)).await;
                             active = next_active;
                             publish_status(next_status);
                         }
@@ -654,7 +654,7 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
                             _ => None,
                         };
                         let (next_active, next_status) =
-                            probe_backend(&conn, true, prev_shown).await;
+                            Box::pin(probe_backend(&conn, true, prev_shown)).await;
                         active = next_active;
                         publish_status(next_status);
                     }

@@ -272,10 +272,21 @@ impl Summary {
 
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let spread = |s: Option<Spread>| s.map_or("none".into(), |s| format!("p50 {:.2} p95 {:.2} max {:.2} ms", s.p50, s.p95, s.max));
-        write!(f, "present: {} frames, {} presented, {} skipped at {:.0} Hz; interval {}; {} bunched (<{} ms), {} missed (>{:.2} ms); lag {}",
-            self.frames, self.presented, self.skipped, self.hz, spread(self.interval), self.bunched, BUNCHED_MS,
-            self.missed, 1.5 * 1000.0 / self.hz, spread(self.lag))
+        struct OptSpread(Option<Spread>);
+        impl std::fmt::Display for OptSpread {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self.0 {
+                    Some(s) => write!(f, "p50 {:.2} p95 {:.2} max {:.2} ms", s.p50, s.p95, s.max),
+                    None => f.write_str("none"),
+                }
+            }
+        }
+        write!(
+            f,
+            "present: {} frames, {} presented, {} skipped at {:.0} Hz; interval {}; {} bunched (<{} ms), {} missed (>{:.2} ms); lag {}",
+            self.frames, self.presented, self.skipped, self.hz, OptSpread(self.interval), self.bunched, BUNCHED_MS,
+            self.missed, 1.5 * 1000.0 / self.hz, OptSpread(self.lag),
+        )
     }
 }
 

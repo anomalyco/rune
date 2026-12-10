@@ -540,7 +540,7 @@ impl Options {
     }
     pub fn smoothing(&self) -> FontSmoothing { self.smoothing.unwrap_or_default() }
     pub fn srgb_blend(&self) -> bool { self.srgb_blend.unwrap_or(true) }
-    pub fn reference(&self) -> Reference { self.reference.unwrap_or(Reference::for_mode(self.smoothing())) }
+    pub fn reference(&self) -> Reference { self.reference.unwrap_or_else(|| Reference::for_mode(self.smoothing())) }
 }
 
 /// Every case of every pair at every scale. Errs when the set can't be compared here

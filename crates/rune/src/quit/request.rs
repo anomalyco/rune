@@ -239,19 +239,20 @@ pub(crate) fn has_hooks() -> bool {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn asking_reason() -> Option<QuitReason> {
-    match *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) {
+    let state = *crate::sync::lock_unpoisoned(&REQUEST);
+    match state {
         RequestState::Asking { reason } => Some(reason),
         _ => None,
     }
 }
 
 pub(crate) fn pending_reason() -> Option<QuitReason> {
-    REQUEST.lock().unwrap_or_else(|e| e.into_inner()).pending_reason()
+    crate::sync::lock_unpoisoned(&REQUEST).pending_reason()
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn send(event: RequestEvent) -> Effects<RequestEffect> {
-    let mut state = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = crate::sync::lock_unpoisoned(&REQUEST);
     step_with_cleanup(
         &mut state,
         event,

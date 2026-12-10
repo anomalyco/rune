@@ -321,12 +321,12 @@ mod imp {
                     if active.is_some() {
                         continue;
                     }
-                    if let Some(fd) = acquire_logind(&mut sys_conn, &app, &reason).await {
+                    if let Some(fd) = Box::pin(acquire_logind(&mut sys_conn, &app, &reason)).await {
                         active = Some(ActiveSystemHold::Logind(fd));
                         continue;
                     }
                     if let Some(handle) =
-                        acquire_portal(&mut session_conn, KeepAwakeScope::System, &reason).await
+                        Box::pin(acquire_portal(&mut session_conn, KeepAwakeScope::System, &reason)).await
                     {
                         active = Some(ActiveSystemHold::Portal(handle));
                         continue;
@@ -343,7 +343,7 @@ mod imp {
                         match hold {
                             ActiveSystemHold::Logind(fd) => drop(fd),
                             ActiveSystemHold::Portal(handle) => {
-                                release_portal(&session_conn, handle).await;
+                                Box::pin(release_portal(&session_conn, handle)).await;
                             }
                         }
                     }
@@ -367,13 +367,13 @@ mod imp {
                         continue;
                     }
                     if let Some((cookie, path)) =
-                        acquire_screensaver(&mut session_conn, &app, &reason).await
+                        Box::pin(acquire_screensaver(&mut session_conn, &app, &reason)).await
                     {
                         active = Some(ActiveDisplayHold::ScreenSaver { cookie, path });
                         continue;
                     }
                     if let Some(handle) =
-                        acquire_portal(&mut session_conn, KeepAwakeScope::Display, &reason).await
+                        Box::pin(acquire_portal(&mut session_conn, KeepAwakeScope::Display, &reason)).await
                     {
                         active = Some(ActiveDisplayHold::Portal(handle));
                         continue;
@@ -389,10 +389,10 @@ mod imp {
                     if let Some(hold) = active.take() {
                         match hold {
                             ActiveDisplayHold::ScreenSaver { cookie, path } => {
-                                release_screensaver(&session_conn, cookie, path).await;
+                                Box::pin(release_screensaver(&session_conn, cookie, path)).await;
                             }
                             ActiveDisplayHold::Portal(handle) => {
-                                release_portal(&session_conn, handle).await;
+                                Box::pin(release_portal(&session_conn, handle)).await;
                             }
                         }
                     }
