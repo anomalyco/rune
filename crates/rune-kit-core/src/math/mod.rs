@@ -11,7 +11,7 @@
 //!   and full `RM01` wire validation) is enforced outside the guest. Any failure falls back to
 //!   syntax-highlighted code and is negatively cached so it is never retried on scroll or hover.
 
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -145,7 +145,7 @@ impl Hash for dyn MathKeyRef + '_ {
     }
 }
 
-impl<'a> Borrow<dyn MathKeyRef + 'a> for MathKey {
+impl<'a> std::borrow::Borrow<dyn MathKeyRef + 'a> for MathKey {
     #[inline]
     fn borrow(&self) -> &(dyn MathKeyRef + 'a) {
         self
