@@ -220,10 +220,8 @@ fn layer_pools_zero_writes_measured_empty_object() {
 
     let raw = export.to_json_string();
     assert!(raw.contains("\n      },\n      \"layerPools\": {}\n    }"));
-    let residency = Parser::parse(&raw)
-        .get("memory")
-        .get("residency")
-        .get("layerPools");
+    let parsed = Parser::parse(&raw);
+    let residency = parsed.get("memory").get("residency").get("layerPools");
     assert_eq!(*residency, Json::Obj(Vec::new()));
 }
 
