@@ -530,6 +530,18 @@ fn retained_damage_texture_is_its_own_layer_surface_class() {
         damage.allocated_bytes >= u64::from(size.0) * u64::from(size.1) * 4,
         "{damage:?}"
     );
+    assert_eq!(
+        damage.evictable_bytes, damage.allocated_bytes,
+        "native retained damage must be classified as evictable: {damage:?}"
+    );
+    assert_eq!(
+        damage.pinned_bytes, 0,
+        "native retained damage must not be pinned: {damage:?}"
+    );
+    assert_eq!(
+        damage.used_bytes, damage.allocated_bytes,
+        "current retained damage counts as used: {damage:?}"
+    );
 
     {
         let core = rt.core_mut();

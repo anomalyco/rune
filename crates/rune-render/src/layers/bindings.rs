@@ -417,11 +417,11 @@ pub fn rebind_target(
         slabs.projection_binding(t.slab_slot.index()),
     );
     // Rebuild `composite` against the current `atlas`/`outlines` so old texture views are
-    // dropped immediately, and mark `composite_parent = Some(0)` so parented composites rebind.
+    // dropped immediately, and mark `composite_parent = Some((0, 0))` so parented composites rebind.
     t.composite = Renderer::bind_group(
         device, layout, globals, outlines, atlas, &t.texture, image_sampler, None,
     );
-    t.composite_parent = Some(0);
+    t.composite_parent = Some((0, 0));
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only
     // the pages `t` actually draws.
     t.clear_bound_pages();
@@ -470,22 +470,20 @@ impl Renderer {
             let Some(t) = self.layers.targets.get(index).and_then(Option::as_ref) else { continue };
             let parent = self.layer_target(self.layers.plan[index].parent);
             let parent_target = parent.and_then(|p| self.layers.targets.get(p).and_then(Option::as_ref));
-            let parent_identity = parent_target.map(|p| p.identity);
-            if t.composite_parent == parent_identity
-                && (parent_identity.is_none() || t.composite_slab_gen == slab_gen)
+            let parent_key = parent_target.map(|p| (p.identity, p.slab_slot.index()));
+            if t.composite_parent == parent_key
+                && (parent_key.is_none() || t.composite_slab_gen == slab_gen)
             {
                 continue;
             }
-            let parent_proj = parent_target.and_then(|p| {
-                self.layers.slabs.projection_binding(p.slab_slot.index())
-            });
+            let parent_proj = parent_key.and_then(|(_, slot)| self.layers.slabs.projection_binding(slot));
             let composite = slab::bind_group(
                 device, &self.bind_layout, &self.globals, self.uber.outlines(),
                 &self.atlas, &t.texture, &self.image_sampler, parent_proj,
             );
             if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
                 t.composite = composite;
-                t.composite_parent = parent_identity;
+                t.composite_parent = parent_key;
                 t.composite_slab_gen = slab_gen;
             }
         }
@@ -510,7 +508,7 @@ impl Renderer {
                 slabs.projection_binding(t.slab_slot.index()),
             );
             t.composite = Self::bind_group(device, layout, globals, outlines, atlas, &t.texture, sampler, None);
-            t.composite_parent = Some(0);
+            t.composite_parent = Some((0, 0));
             t.clear_bound_pages();
         }
     }
@@ -529,15 +527,20 @@ impl Renderer {
             self.layers.slabs.shrink_scratch(None);
             return;
         };
-        let device = self.live_device_for_trim();
-        if self.layers.slabs.shrink_scratch(device.as_ref())
-            && let Some(device) = device
-        {
+        let Some(device) = self.live_device_for_trim() else {
+            self.layers.slabs.shrink_scratch(None);
+            return;
+        };
+        let compacted = self.layers.compact_spare_slots();
+        if self.layers.slabs.shrink_scratch(Some(&device)) {
             self.layers.slabs.upload_surviving(&staging);
             staging.submit();
             self.rebind_stale_slab_targets(&device);
             self.rebind_active_composites(&device);
             self.refresh_layer_bindings(&device);
+        } else if compacted {
+            self.rebind_stale_slab_targets(&device);
+            self.rebind_active_composites(&device);
         }
     }
 
@@ -567,7 +570,7 @@ impl Renderer {
                 t.composite = Self::bind_group(
                     device, layout, globals, outlines, atlas, &t.texture, sampler, None,
                 );
-                t.composite_parent = Some(0);
+                t.composite_parent = Some((0, 0));
                 t.composite_slab_gen = slab_gen;
             }
             t.clear_bound_pages();

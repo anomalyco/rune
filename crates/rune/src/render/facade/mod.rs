@@ -501,8 +501,8 @@ impl Renderer {
         all: bool,
         resident: &mut std::collections::HashMap<u64, u64>,
         images: &ImageAtlas,
-    ) {
-        self.core.give_back(all, resident, images);
+    ) -> bool {
+        self.core.give_back(all, resident, images)
     }
 
     #[cfg(target_os = "windows")]
