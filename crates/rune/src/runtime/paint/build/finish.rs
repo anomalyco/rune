@@ -549,7 +549,8 @@ impl RuntimeCore {
         self.record_scroll_slots([0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale]);
         self.prune_versioned_shape_slots();
         self.finish_versioned_shape_frame();
-        if self.paint.tracks_native_materials()
+        if !self.paint.is_snapshot()
+            && self.paint.tracks_native_materials()
             && !self.paint.material_fallbacks.is_empty()
             && !self.paint.material_fallback_warned
         {

@@ -11,7 +11,7 @@ impl RuntimeCore {
     pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) {
         let primitives::NodePaint {
             i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
-            radii, w, h, sc, o, effective_opacity, m, clip,
+            radii, w, h, sc, o, effective_opacity, m, clip, hit_clip,
             vp, pressed, press_to, loop_value, effect_emitted, cover, scale_motion,
             scale_lands_at_one, snap_rest, default_ring, turn_index, direct_shape_turn,
             caret, video_clock, sel_ranges, mark_ranges, video_signature, gliding,
@@ -33,10 +33,13 @@ impl RuntimeCore {
             rec.push(PaintCommand::PushTransform(mat));
         }
 
-        // System material diagnostic (resolve fallback fill matching headless GPU path).
+        // System material diagnostic + fallback tracking (resolve fallback fill matching headless path).
         let has_material = self.tree.nodes[i].material.is_some();
         if has_material && effective_opacity * self.tree.nodes[i].vis.paint_alpha > 0.001 {
             self.paint.snapshot_warn("system_material", key_arc.as_deref());
+            if cold::material_box_in_view(&self.paint, r, clip, hit_clip, vp, turn_index, false) {
+                self.paint.material_fallbacks.push(node_id);
+            }
         }
 
         let stuck_k = self.stuck_shadow_alpha(i);
@@ -146,10 +149,13 @@ impl RuntimeCore {
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
             {
                 rec.push(PaintCommand::Fill {
+                    element_index: Some(i),
                     key: key_arc.clone(),
                     role: "surface",
                     shape,
                     color: base_c,
+                    text_line_index: None,
+                    decoration_style: None,
                 });
             }
             let grad_keep = (1.0 - fill_replace_w).clamp(0.0, 1.0);
@@ -192,10 +198,13 @@ impl RuntimeCore {
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
             {
                 rec.push(PaintCommand::Fill {
+                    element_index: Some(i),
                     key: key_arc.clone(),
                     role: "surface",
                     shape,
                     color: unpremul_to_color(ov, srgb),
+                    text_line_index: None,
+                    decoration_style: None,
                 });
             }
         } else if has_area {
@@ -209,10 +218,13 @@ impl RuntimeCore {
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
             {
                 rec.push(PaintCommand::Fill {
+                    element_index: Some(i),
                     key: key_arc.clone(),
                     role: "surface",
                     shape,
                     color: final_fill,
+                    text_line_index: None,
+                    decoration_style: None,
                 });
             }
         }
@@ -266,6 +278,7 @@ impl RuntimeCore {
             }
             if border_visible {
                 rec.push(PaintCommand::Border {
+                    element_index: Some(i),
                     shape,
                     widths: padding_px.map(|v| v * inv_s),
                     color: border_c,
@@ -295,6 +308,7 @@ impl RuntimeCore {
                 }
                 if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                     rec.push(PaintCommand::Outline {
+                        element_index: Some(i),
                         shape: ol_shape,
                         width: ol.width * sc,
                         offset: ol.offset * sc,
@@ -501,6 +515,7 @@ impl RuntimeCore {
             rec.push(PaintCommand::PushOpacityGroup(o));
         }
         rec.push(PaintCommand::Image {
+            element_index: Some(i),
             rect: xywh_pt(rect_px, inv_s),
             size_px,
             rgba8,
@@ -582,6 +597,7 @@ impl RuntimeCore {
             rec.push(PaintCommand::PushTransform([-1.0, 0.0, 0.0, 1.0, 2.0 * cx, 0.0]));
         }
         rec.push(PaintCommand::Icon {
+            element_index: Some(i),
             rect,
             name: ic.name_cow(),
             svg: ic.body_cow(),

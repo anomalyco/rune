@@ -138,7 +138,7 @@ pub fn span_box_decorations_in_lines(
                 ring,
                 corners,
                 byte,
-            ));
+            ).with_line(line_idx as u32));
         }
     }
 }

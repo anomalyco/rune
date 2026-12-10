@@ -161,7 +161,7 @@ fn logical_coordinates_radii_border_sides_dash_and_outline_at_hidpi() {
         .commands
         .iter()
         .find_map(|c| match c {
-            PaintCommand::Fill { key: Some(k), shape, color, role: "surface" } if k.as_ref() == "card" => {
+            PaintCommand::Fill { key: Some(k), shape, color, role: "surface", .. } if k.as_ref() == "card" => {
                 Some((*shape, *color))
             }
             _ => None,
@@ -175,7 +175,7 @@ fn logical_coordinates_radii_border_sides_dash_and_outline_at_hidpi() {
         .commands
         .iter()
         .filter_map(|c| match c {
-            PaintCommand::Border { shape, widths, color, dash } => Some((*shape, *widths, *color, *dash)),
+            PaintCommand::Border { shape, widths, color, dash, .. } => Some((*shape, *widths, *color, *dash)),
             _ => None,
         })
         .collect();
@@ -190,7 +190,7 @@ fn logical_coordinates_radii_border_sides_dash_and_outline_at_hidpi() {
         .commands
         .iter()
         .find_map(|c| match c {
-            PaintCommand::Outline { shape, width, offset, color } => Some((*shape, *width, *offset, *color)),
+            PaintCommand::Outline { shape, width, offset, color, .. } => Some((*shape, *width, *offset, *color)),
             _ => None,
         })
         .expect("card outline");
@@ -489,7 +489,7 @@ fn icon_and_pixels_image_bypass_atlases() {
         .commands
         .iter()
         .filter_map(|c| match c {
-            PaintCommand::Icon { rect, name, svg, view_box, tint, rotation } => {
+            PaintCommand::Icon { rect, name, svg, view_box, tint, rotation, .. } => {
                 Some((*rect, name.as_ref(), svg.as_ref(), *view_box, *tint, *rotation))
             }
             _ => None,
@@ -507,7 +507,7 @@ fn icon_and_pixels_image_bypass_atlases() {
         .commands
         .iter()
         .find_map(|c| match c {
-            PaintCommand::Image { rect, size_px, rgba8, tint } => Some((*rect, *size_px, rgba8.clone(), *tint)),
+            PaintCommand::Image { rect, size_px, rgba8, tint, .. } => Some((*rect, *size_px, rgba8.clone(), *tint)),
             _ => None,
         })
         .expect("image command");

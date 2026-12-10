@@ -142,6 +142,12 @@ impl ParagraphLayout {
         self.lazy.as_deref().filter(|_| self.align == Alignment::Start).map(|l| &*l.ascii)
     }
 
+    /// 0-based visual line index where paragraph `index` begins within this document.
+    #[doc(hidden)]
+    pub fn paragraph_line_offset(&self, index: usize) -> usize {
+        self.paragraphs[..index.min(self.paragraphs.len())].iter().map(flow::para_visual_lines).sum()
+    }
+
     /// Paragraphs whose byte range or trailing newline intersects `a..b`.
     pub(crate) fn paragraph_window(&self, a: usize, b: usize) -> impl Iterator<Item = Piece<'_>> {
         let (from, disjoint) = (self.paragraphs.partition_point(|q| q.end < a), self.disjoint_spans);
