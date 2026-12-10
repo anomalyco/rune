@@ -479,7 +479,7 @@ pub(super) fn finish_wayland_teardown(event_loop: &ActiveEventLoop, has_display_
             // will drop after winit disconnects `wl_display`; mark it dead now so its `Drop`
             // skips `libwayland-client` calls. Normal exits already dropped the last handle above.
             if let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw() {
-                crate::platform::layer_shell::SharedGlobals::mark_display_dead(wl.display.as_ptr() as usize);
+                crate::platform::layer_shell::SharedGlobals::mark_display_dead(wl.display.as_ptr().addr());
             }
         }
     }
