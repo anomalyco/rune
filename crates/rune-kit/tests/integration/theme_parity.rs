@@ -384,7 +384,8 @@ fn sortable_code_editor_and_image_zoom_respect_default_and_square_radii_and_surf
         rt.pointer_down(40.0, ra[1] + 16.0);
         rt.pointer_move(40.0, rb[1] + rb[3] * 0.5);
         rt.frame(1.0 / 60.0);
-        let bar = by_key(&rt.elements(), "slist-drop-bar");
+        let els = rt.elements();
+        let bar = by_key(&els, "slist-drop-bar");
         assert_eq!(bar.radius, expected_r, "SortableList drop bar radius");
     }
 
@@ -413,7 +414,8 @@ fn sortable_code_editor_and_image_zoom_respect_default_and_square_radii_and_surf
         );
         rt.frame(0.0);
         rt.frame(0.0);
-        let fold = by_key(&rt.elements(), "fold-0");
+        let els = rt.elements();
+        let fold = by_key(&els, "fold-0");
         assert_eq!(fold.radius, expected_r, "CodeEditor fold button radius");
         let bracket_insts: Vec<&rune::render::Instance> = rt
             .instances
@@ -525,4 +527,100 @@ fn theme_parity_metrics_sanitize_bad_floats_without_panicking() {
             assert!(e.radius.is_finite() && e.radius >= 0.0, "bad={bad}: invalid radius on {}", e.path);
         }
     }
+}
+
+#[test]
+fn text_scale_preserves_radio_offset_dialog_close_roundtrip_and_callout_border_inset() {
+    fn view(k: &Kit, _: &mut Cx<Kit>) -> El {
+        let mut layer = Vec::new();
+        Dialog::new("dlg", "Settings")
+            .open(true)
+            .fit()
+            .on_close(|_: &mut Kit| {})
+            .child(text("Body"))
+            .build(k, &mut layer);
+        let body = col()
+            .w(360.0)
+            .padding(16.0)
+            .gap(10.0)
+            .items_start()
+            .child(RadioGroup::new().item(RadioItem::new("Option", true)).build(k).key("radio"))
+            .child(Callout::neutral().title("Notice").build(k).key("callout"));
+        root(body, layer)
+    }
+
+    let render = |k: Kit| {
+        let mut rt = Runtime::new(k, view, (600.0, 600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.elements()
+    };
+
+    let base = Kit::neutral(true);
+    let els_1x = render(base.clone());
+    let els_2x = render(base.with_text_scale(2.0));
+    let els_rt = render(base.with_text_scale(2.0).with_text_scale(1.0));
+
+    // 1. RadioGroup preserves legacy y = 2.0 vertical offset at 1x and 2x text scale.
+    for (label, els, expected_stack_h) in [("1x", &els_1x, 20.0), ("2x", &els_2x, 40.0)] {
+        let stack = under(els, "radio", "stack");
+        let ctrl = under(els, "radio", "control");
+        assert_eq!(stack.rect[3], expected_stack_h, "{label}: radio stack height");
+        assert_eq!((ctrl.rect[2], ctrl.rect[3]), (16.0, 16.0), "{label}: radio circle size");
+        assert!(
+            (ctrl.rect[1] - stack.rect[1] - 2.0).abs() < 1e-3,
+            "{label}: expected y=2.0 offset, got {}",
+            ctrl.rect[1] - stack.rect[1]
+        );
+    }
+
+    // 2. Dialog with_text_scale(2.0).with_text_scale(1.0) keeps compact 20x20 (-2, -2) close button.
+    let close_1x = under(&els_1x, "dlg-dialog", "close");
+    let header_1x = under(&els_1x, "dlg-dialog", "header");
+    let close_rt = under(&els_rt, "dlg-dialog", "close");
+    let close_2x = under(&els_2x, "dlg-dialog", "close");
+    let header_2x = under(&els_2x, "dlg-dialog", "header");
+    assert_eq!((close_1x.rect[2], close_1x.rect[3]), (20.0, 20.0), "1x dialog close is 20x20");
+    assert_eq!((close_rt.rect[2], close_rt.rect[3]), (20.0, 20.0), "2x->1x dialog close stays 20x20");
+    for (i, (got, want)) in close_rt.rect.into_iter().zip(close_1x.rect).enumerate() {
+        assert!(
+            (got - want).abs() < 1e-3,
+            "2x->1x roundtrip changed dialog close rect[{i}]: {:?} vs {:?}",
+            close_rt.rect,
+            close_1x.rect
+        );
+    }
+    assert!(
+        (close_1x.rect[1] - header_1x.rect[1] - 14.0).abs() < 1e-3,
+        "1x dialog close keeps -2pt top margin inside 16pt header padding"
+    );
+    assert_eq!((close_2x.rect[2], close_2x.rect[3]), (40.0, 40.0), "2x dialog close scales to 40x40");
+    assert!(
+        (close_2x.rect[1] - header_2x.rect[1] - 14.0).abs() < 1e-3,
+        "2x dialog close keeps -2pt top margin inside 16pt header padding"
+    );
+
+    // 3. Callout preserves 1pt layout inset when border_width > 0 even with a transparent border,
+    //    and omits the border inset only when border_width == 0.
+    let mut transparent_border = base.clone();
+    transparent_border.metrics.callout = Some(CalloutMetrics {
+        neutral_border: Some(Color::TRANSPARENT),
+        ..CalloutMetrics::kit(&base)
+    });
+    let els_tb = render(transparent_border);
+    assert_eq!(
+        by_key(&els_tb, "callout").inset,
+        [13.0, 11.0, 13.0, 11.0],
+        "transparent callout border still preserves 1pt layout inset"
+    );
+
+    let mut zero_border = base.clone();
+    zero_border.metrics.callout = Some(CalloutMetrics { border_width: 0.0, ..CalloutMetrics::kit(&base) });
+    let els_zb = render(zero_border);
+    assert_eq!(
+        by_key(&els_zb, "callout").inset,
+        [12.0, 10.0, 12.0, 10.0],
+        "border_width == 0.0 omits callout border inset"
+    );
 }

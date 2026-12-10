@@ -625,7 +625,4 @@ impl Kit {
     pub(crate) fn radius_md(&self) -> f32 {
         non_neg(self.radius.md)
     }
-    pub(crate) fn radius_lg(&self) -> f32 {
-        non_neg(self.radius.lg)
-    }
 }

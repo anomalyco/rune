@@ -19,7 +19,8 @@ use crate::Kit;
 /// # use rune_kit_core::{Button, FocusRingMetrics, Kit};
 /// let mut k = Kit::neutral(true);
 /// k.metrics.focus_ring = Some(FocusRingMetrics::inset(1.0));
-/// let _ = Button::new("Save").build(&k);
+/// let btn = Button::new("Save").build(&k).key("save");
+/// assert_eq!(btn.key_ref(), Some("save"));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FocusRingMetrics {
@@ -50,7 +51,8 @@ impl FocusRingMetrics {
 /// # use rune_kit_core::{Kit, RadioGroup, RadioItem, RadioLook};
 /// let mut k = Kit::neutral(true);
 /// k.metrics.radio_look = Some(RadioLook { border_width: 1.0, ..RadioLook::flat(&k) });
-/// let _ = RadioGroup::new().item(RadioItem::new("Compact", true)).build(&k);
+/// let group = RadioGroup::new().item(RadioItem::new("Compact", true)).build(&k).key("radio");
+/// assert_eq!(group.key_ref(), Some("radio"));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RadioLook {
@@ -111,7 +113,8 @@ impl RadioLook {
 /// # use rune_kit_core::{Badge, BadgeMetrics, Kit};
 /// let mut k = Kit::neutral(true);
 /// k.metrics.badge = Some(BadgeMetrics { height: 20.0, padding_x: 6.0, border_width: 1.0, ..BadgeMetrics::kit(&k) });
-/// let _ = Badge::new("Beta").build(&k);
+/// let badge = Badge::new("Beta").build(&k).key("beta");
+/// assert_eq!(badge.key_ref(), Some("beta"));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BadgeMetrics {
@@ -140,7 +143,8 @@ impl BadgeMetrics {
 /// # use rune_kit_core::{Callout, CalloutMetrics, Kit};
 /// let mut k = Kit::neutral(true);
 /// k.metrics.callout = Some(CalloutMetrics { padding_x: 16.0, padding_y: 12.0, ..CalloutMetrics::kit(&k) });
-/// let _ = Callout::neutral().title("Notice").build(&k);
+/// let callout = Callout::neutral().title("Notice").build(&k).key("notice");
+/// assert_eq!(callout.key_ref(), Some("notice"));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CalloutMetrics {

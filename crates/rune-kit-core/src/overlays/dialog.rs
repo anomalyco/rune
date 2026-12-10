@@ -623,18 +623,15 @@ impl Dialog {
                 // `IconButtonMetrics` directly whenever a theme customizes `metrics.icon_button`
                 // or sets `DialogMetrics::close_button_size`.
                 let use_icon_button_metrics = dm.close_button_size.is_some()
-                    || match (k.metrics.icon_button, k.metrics.text_scale) {
-                        (Some(_), None) => true,
-                        (Some(ib), Some(scale)) => {
-                            let def = crate::IconButtonMetrics::kit(k).regular;
-                            let expected_icon = (def.icon as f64 * scale as f64) as f32;
-                            let expected_size = (def.size as f64 + (expected_icon as f64 - def.icon as f64)) as f32;
-                            (ib.regular.size - expected_size).abs() > 1e-3
-                                || (ib.regular.icon - expected_icon).abs() > 1e-3
-                                || (ib.regular.radius - def.radius).abs() > 1e-3
-                        }
-                        (None, _) => false,
-                    };
+                    || k.metrics.icon_button.is_some_and(|ib| {
+                        let scale = k.text_scale();
+                        let def = crate::IconButtonMetrics::kit(k).regular;
+                        let expected_icon = (def.icon as f64 * scale as f64) as f32;
+                        let expected_size = (def.size as f64 + (expected_icon as f64 - def.icon as f64)) as f32;
+                        (ib.regular.size - expected_size).abs() > 1e-3
+                            || (ib.regular.icon - expected_icon).abs() > 1e-3
+                            || (ib.regular.radius - def.radius).abs() > 1e-3
+                    });
                 let dismiss = if use_icon_button_metrics {
                     dismiss
                 } else {

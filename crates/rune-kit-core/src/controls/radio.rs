@@ -85,7 +85,7 @@ impl RadioItem {
             look.unchecked_border.unwrap_or(c.border_strong)
         };
         let stack_h = k.text_size(20.0).max(look.size);
-        let top_y = ((stack_h - look.size) * 0.5).max(0.0);
+        let top_y = ((20.0 - look.size) * 0.5).max(0.0);
         let mut raw = el()
             .key("control")
             .size(look.size, look.size)

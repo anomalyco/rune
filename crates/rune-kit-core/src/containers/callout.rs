@@ -285,7 +285,7 @@ impl Callout {
             .gap(cm.gap)
             .radius(radius)
             .fill(fill);
-        if cm.border_width > 0.0 && border.a > 0.0 {
+        if cm.border_width > 0.0 {
             root = match self.appearance {
                 CalloutAppearance::Card => root.border(cm.border_width, border).border_layout(),
                 CalloutAppearance::Banner => root.border_sides([0.0, 0.0, cm.border_width, 0.0], border).border_layout(),
