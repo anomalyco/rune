@@ -276,7 +276,7 @@ impl Renderer<'_> {
         // list stays flush at its indent, inside the measure that caps its container.
         let center = top_level && s.prose_center && s.prose_width.is_some();
         let n = t.align.len().max(t.head.len()).max(1);
-        let cols = self.columns(t, pre, n);
+        let cols = self.columns(t, pre, head_maps, row_maps, n);
         let total: f32 = cols.natural.iter().sum();
         // Without an outline the corners stay square, so the rules run the full width, and no
         // border inset moves the cells off the text around the table. Either way columns too
@@ -560,8 +560,15 @@ impl Renderer<'_> {
                 a => a,
             };
             let shortcuts = self.shortcut_hits(&resolved);
-            let highlights = self.text_highlights_ranked(&inl.text, maps.get(j));
-            let (spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font);
+            let mut highlights = self.text_highlights_ranked(&inl.text, maps.get(j));
+            let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font);
+            let kind = if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
+            let images = maps.get(j).map_or(&[][..], |m| &*m.1);
+            let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
+            if let Some(d) = &mut decor {
+                spans.extend(d.spans.drain(..));
+                highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
+            }
             let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
             if !span_styles.is_empty() {
                 cell_text = cell_text.span_styles(span_styles);
@@ -577,6 +584,7 @@ impl Renderer<'_> {
                 font,
                 color,
             );
+            let content = self.with_inline_decorations(content, decor);
             let content = self.with_reveal(content).w_full();
             let content = super::bidi::directed(super::bidi::isolated(content, inl), dir);
             // Full width: each column's share of the row is its share of the natural width, so
