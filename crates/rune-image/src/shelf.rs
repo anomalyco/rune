@@ -8,7 +8,73 @@
 //!   trailing empty bands pop, shrinking `used_rows` so bottom rows can be reclaimed at rest or
 //!   under memory pressure without moving any live slot.
 
+use rune_core::machine::Effects;
+
 use crate::pixels::{IMAGE_ATLAS_SIZE, IMAGE_PAGE_START_ROWS};
+
+/// Consecutive sparse active trims required before shrinking a `2×` oversized shelf page
+/// (`used_rows <= height / 2`, `< 4×`).
+const SPARSE_TRIMS_BEFORE_2X_SHRINK: u8 = 2;
+
+/// Explicit hysteresis state machine governing active shelf-page shrinking during `trim_unused`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShelfShrinkState {
+    #[default]
+    Active,
+    Sparse { streak: u8 },
+}
+
+/// Input event for [`ShelfShrinkState::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShelfShrinkEvent {
+    /// Active trim tick observing the page's current `(used_rows, height)` and rounded `target_h`.
+    Trim { used_rows: u32, height: u32, target_h: u32 },
+    /// Shelf height grew, crossed above half-height, or reset (`empty`, direct shrink, or page reset).
+    Reset,
+}
+
+/// Effect emitted by [`ShelfShrinkState::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShelfShrinkEffect {
+    ShrinkToFit,
+}
+
+impl ShelfShrinkState {
+    pub(crate) fn step(&mut self, event: ShelfShrinkEvent) -> Effects<ShelfShrinkEffect> {
+        match event {
+            ShelfShrinkEvent::Reset => {
+                *self = Self::Active;
+                Effects::none()
+            }
+            ShelfShrinkEvent::Trim { used_rows, height, target_h } => {
+                if used_rows == 0 || height <= IMAGE_PAGE_START_ROWS || target_h >= height {
+                    *self = Self::Active;
+                    return Effects::none();
+                }
+                if height >= target_h.saturating_mul(4) {
+                    *self = Self::Active;
+                    return Effects::one(ShelfShrinkEffect::ShrinkToFit);
+                }
+                if used_rows <= height / 2 {
+                    let next_streak = match *self {
+                        Self::Active => 1,
+                        Self::Sparse { streak } => streak.saturating_add(1),
+                    };
+                    if next_streak >= SPARSE_TRIMS_BEFORE_2X_SHRINK {
+                        *self = Self::Active;
+                        Effects::one(ShelfShrinkEffect::ShrinkToFit)
+                    } else {
+                        *self = Self::Sparse { streak: next_streak };
+                        Effects::none()
+                    }
+                } else {
+                    *self = Self::Active;
+                    Effects::none()
+                }
+            }
+        }
+    }
+}
 
 struct Band {
     y: u32,
@@ -329,6 +395,8 @@ pub struct ImagePage {
     pub(crate) shown: bool,
     /// Drawn from in this frame so far; only ever set until the frame ends.
     pub(crate) touched: bool,
+    /// Active-trim hysteresis state for `2×` shelf-page shrinking.
+    pub(crate) shrink_state: ShelfShrinkState,
     /// `ImageAtlas` slots on this page, kept exact by `Slots` on every insert and removal.
     pub(crate) live_slots: usize,
 }
@@ -426,6 +494,7 @@ impl ImagePage {
             dirty_overflow: false,
             shown: false,
             touched: false,
+            shrink_state: ShelfShrinkState::Active,
             live_slots: 0,
         }
     }
@@ -512,6 +581,12 @@ impl ImagePage {
         }
     }
 
+    pub(crate) fn reset_shelves(&mut self) {
+        self.shelves.reset();
+        self.pending.clear();
+        let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+    }
+
     pub(crate) fn empty(&mut self) {
         debug_assert_eq!(self.live_slots, 0, "emptied a page that still holds slots");
         self.shelves.release();
@@ -522,6 +597,7 @@ impl ImagePage {
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
         self.dirty_overflow = false;
+        let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         self.data = Vec::new();
     }
 
@@ -543,19 +619,31 @@ impl ImagePage {
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
+            let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         }
     }
 
-    /// Shrinks an active shelf page during sustained drawing when its allocated height is at least
-    /// 4x its rounded power-of-two target height (hysteresis prevents thrashing on oscillating load).
+    /// Shrinks an active shelf page during sustained drawing: immediately when `>= 4×` oversized
+    /// relative to its rounded power-of-two target height, or after 2 consecutive sparse active
+    /// trims when `>= 2×` oversized (`used_rows <= height / 2`, `height > IMAGE_PAGE_START_ROWS`).
     pub(crate) fn shrink_if_oversized(&mut self) -> bool {
-        if !self.active || !self.is_shelf() || self.shelves.used_rows() == 0 { return false; }
+        if !self.active || !self.is_shelf() { return false; }
+        let used_rows = self.shelves.used_rows();
         let target_h = self.target_rows();
-        if self.height >= target_h.saturating_mul(4) {
-            self.shrink_to_fit_rows();
-            return true;
+        let mut shrunk = false;
+        for effect in self.shrink_state.step(ShelfShrinkEvent::Trim {
+            used_rows,
+            height: self.height,
+            target_h,
+        }) {
+            match effect {
+                ShelfShrinkEffect::ShrinkToFit => {
+                    self.shrink_to_fit_rows();
+                    shrunk = true;
+                }
+            }
         }
-        false
+        shrunk
     }
 
     pub(crate) fn allocate_below(&mut self, w: u32, h: u32, max_y: u32) -> Option<(u32, u32)> {
@@ -578,6 +666,9 @@ impl ImagePage {
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
+            let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+        } else if self.shelves.used_rows() > self.height / 2 {
+            let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         }
         Some(at)
     }
