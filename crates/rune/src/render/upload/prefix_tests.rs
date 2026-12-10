@@ -3,7 +3,7 @@
 
 use crate::pixels::Pixels;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::window::surface::damage::{Damage, GlyphAtlas, Plan};
+use crate::window::damage::{Damage, GlyphAtlas, Plan};
 use crate::{Color, Cx, El, Env, LiveText, Runtime, ScrollSpec, TextStyle, col, el, row, text};
 
 use super::*;
@@ -70,7 +70,7 @@ fn build_stream_view(s: &StreamScene, _: &mut Cx<StreamScene>) -> El {
         .fill(rgb(0.14, 0.16, 0.22))
         .child(el().key("hdr_dot").size(8.0, 8.0).fill(rgb(0.2, 0.8, 0.5)));
     if let Some(px) = &s.badge {
-        header = header.child(el().key("hdr_badge").size(12.0, 12.0).pixels(px.clone()));
+        header = header.child(el().key("hdr_badge").size(12.0, 12.0).pixels(px));
     }
 
     let mut list = col().key("list").w_full().gap(2.0);
@@ -193,8 +193,8 @@ fn runtime_certifies_bit_exact_prefix_and_stops_on_scroll_clip_and_portal() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct ParityRig {
-    gpu: Gpu,
+struct ParityRig<'a> {
+    gpu: &'a Gpu,
     size: (u32, u32),
     rt_fast: Runtime<StreamScene>,
     rt_ref: Runtime<StreamScene>,
@@ -205,8 +205,8 @@ struct ParityRig {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl ParityRig {
-    fn new(gpu: Gpu, s_fast: StreamScene, s_ref: StreamScene, copies_mode: bool) -> Self {
+impl<'a> ParityRig<'a> {
+    fn new(gpu: &'a Gpu, s_fast: StreamScene, s_ref: StreamScene, copies_mode: bool) -> Self {
         let size = (320u32, 240u32);
         let vp = (320.0, 240.0);
         let mut rt_fast = Runtime::new(s_fast, build_stream_view, vp, Env::new(true, 1.0));
@@ -216,9 +216,9 @@ impl ParityRig {
         rt_ref.set_paint_keep_strict(true);
 
         let mut fast = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        fast.attach_gpu(&gpu);
+        fast.attach_gpu(gpu);
         let mut ref_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        ref_renderer.attach_gpu(&gpu);
+        ref_renderer.attach_gpu(gpu);
         let fast_target = Offscreen::new(&gpu.device, size.0, size.1);
         let ref_target = Offscreen::new(&gpu.device, size.0, size.1);
         Self {
@@ -345,11 +345,14 @@ impl ParityRig {
             &self.rt_ref.instances,
             self.size,
         );
-        assert_eq!(
-            self.fast.image_batches, self.ref_renderer.image_batches,
+        assert!(
+            self.fast.image_batches == self.ref_renderer.image_batches,
             "{label}: batches"
         );
-        assert_eq!(self.fast.kinds, self.ref_renderer.kinds, "{label}: RunKind");
+        assert!(
+            self.fast.kinds == self.ref_renderer.kinds,
+            "{label}: RunKind"
+        );
 
         let mut enc_ref = device.create_command_encoder(&Default::default());
         self.ref_renderer
@@ -377,7 +380,7 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
 
     for copies_mode in [false, true] {
         let (s_fast, s_ref, _) = make_pair_scenes(72, 170.0, "token 0", false);
-        let mut rig = ParityRig::new(gpu.clone(), s_fast, s_ref, copies_mode);
+        let mut rig = ParityRig::new(&gpu, s_fast, s_ref, copies_mode);
         let mut damage_fast = Damage::default();
         let mut damage_ref = Damage::default();
 
@@ -407,7 +410,7 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
         assert_eq!((stats0.prefix_hits, stats0.prefix_fallbacks), (0, 0));
 
         for step in 1..=5 {
-            if step % 2 == 1 {
+            if !step.is_multiple_of(2) {
                 let msg = format!("streaming token {step} extra {}", "x".repeat(step * 3));
                 rig.step_tail(dt, &msg);
             } else {
@@ -439,7 +442,7 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
                 plan_fast, plan_ref,
                 "copies={copies_mode} step={step}: Damage plan parity"
             );
-            if step % 2 == 0 {
+            if step.is_multiple_of(2) {
                 assert!(matches!(plan_fast, Plan::Part { .. }));
             }
 
@@ -466,7 +469,7 @@ fn scroll_shift_and_clip_change_fail_closed_and_resume_on_settled_next_frame() {
     };
     let dt = 1.0 / 60.0;
     let (s_fast, s_ref, _) = make_pair_scenes(80, 160.0, "settled", false);
-    let mut rig = ParityRig::new(gpu, s_fast, s_ref, true);
+    let mut rig = ParityRig::new(&gpu, s_fast, s_ref, true);
 
     let _ = rig.frame(0.0);
     rig.render_and_check("seed");
@@ -511,7 +514,7 @@ fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
     let dt = 1.0 / 60.0;
     let (s_fast, s_ref, badges) = make_pair_scenes(70, 165.0, "v0", true);
     let (badge_fast, badge_ref) = badges.unwrap();
-    let mut rig = ParityRig::new(gpu, s_fast, s_ref, true);
+    let mut rig = ParityRig::new(&gpu, s_fast, s_ref, true);
 
     let _ = rig.frame(0.0);
     rig.render_and_check("seed");

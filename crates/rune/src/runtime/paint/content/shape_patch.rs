@@ -82,10 +82,12 @@ pub(in crate::runtime::paint) struct PendingShapeSlot {
     pub(super) emit: ShapeEmitArgs,
 }
 
+static NEXT_UPLOAD_STREAM_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 /// Per-runtime stream generation and last certified same-offset prefix proof emitted by `build()`.
 #[derive(Clone, Copy, Default)]
 pub(in crate::runtime) struct UploadPrefixTracker {
-    pub(in crate::runtime) next_gen: u64,
     pub(in crate::runtime) active_stream_gen: u64,
     pub(in crate::runtime) active_len: usize,
     pub(in crate::runtime) prev_paint: u64,
@@ -100,9 +102,10 @@ pub(in crate::runtime) struct UploadPrefixTracker {
 
 impl UploadPrefixTracker {
     #[inline]
-    pub(in crate::runtime) fn alloc_stream_gen(&mut self) -> u64 {
-        self.next_gen = self.next_gen.wrapping_add(1).max(1);
-        self.next_gen
+    pub(in crate::runtime) fn alloc_stream_gen(&self) -> u64 {
+        NEXT_UPLOAD_STREAM_GEN
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .max(1)
     }
 
     #[inline]

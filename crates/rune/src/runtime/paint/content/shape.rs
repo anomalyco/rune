@@ -239,6 +239,7 @@ impl RuntimeCore {
             if self.track_marks {
                 self.marks.resize(self.instances.len(), 0);
             }
+            self.paint.fast.invalidate_upload_prefix();
         }
         self.images.end_frame();
         if was_idle && self.motion.flights().is_empty() {

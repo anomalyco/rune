@@ -111,7 +111,7 @@ impl RuntimeCore {
     /// `self.instances` into `PaintKeep::instances` and advances `cycles.paint`.
     #[inline]
     pub(in crate::runtime) fn begin_upload_prefix_frame(&mut self) {
-        let prev_paint = self.paint.keep.cycles.paint;
+        let prev_paint = self.paint_count();
         let cur_len = self.instances.len();
         let tracker = &mut self.paint.fast.upload_prefix;
         tracker.prev_paint = prev_paint;
