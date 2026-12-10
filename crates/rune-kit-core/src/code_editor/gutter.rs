@@ -54,6 +54,10 @@ impl GutterCaches {
         self.wrap_rows.rest_at(commit_gen);
     }
 
+    fn trim_unused(&mut self, commit_gen: u64) {
+        self.wrap_rows.trim_unused_at(commit_gen);
+    }
+
     pub(crate) fn wrap_width(&self, site: u64) -> Option<f32> {
         self.wrap_widths.get(&site).copied()
     }
@@ -90,7 +94,11 @@ impl GutterCaches {
 }
 
 pub(crate) fn gutter_caches_slot() -> Rc<RefCell<GutterCaches>> {
-    rune::runtime_slot(GutterCaches::new, Some(GutterCaches::rest))
+    rune::runtime_slot_with_trim(
+        GutterCaches::new,
+        Some(GutterCaches::rest),
+        Some(GutterCaches::trim_unused),
+    )
 }
 
 /// Computes the outer gutter width in points for a `digits`-wide digit lane in `style`

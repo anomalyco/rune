@@ -54,7 +54,10 @@ impl View {
                 .focus_selected(selected)
                 .label(self.cell_label(&c))
                 .child(gutter)
-                .child(self.code_or_field(st, f, &c, copy, hover_side, &st.keys[i], hl, fill).key("code")),
+                .child(
+                    self.code_or_field(st, f, &c, copy, hover_side, st.keys[i].format_buf().as_str(), hl, fill)
+                        .key("code"),
+                ),
         );
         if is_cursor {
             line = line.outline(1.0, -1.0, l.focus);
@@ -104,7 +107,10 @@ impl View {
                 .label(self.label(DiffLabel::Line { kind: cell.kind, number, text: cell.text }))
                 .child(self.bar(kind, side_marked))
                 .child(self.number(st, i, f, n, side, kind, lit, is_cursor, digits).key("n"))
-                .child(self.code_or_field(st, f, &cell, copy, side, &st.keys[i], side_hl, fill).key("code"));
+                .child(
+                    self.code_or_field(st, f, &cell, copy, side, st.keys[i].format_buf().as_str(), side_hl, fill)
+                        .key("code"),
+                );
             if let Some(at) = n.map(|n| LineRef::new(side, n)).filter(|&at| self.bind.can_comment(f, at)) {
                 h = h.child(self.plus(f, at, is_cursor).absolute(BAR + l.number_w(digits) - 10.0, l.plus_y()));
             }

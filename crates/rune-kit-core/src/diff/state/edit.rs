@@ -211,5 +211,5 @@ impl DiffState {
 /// The key of the row the caret is on, the same whichever line that is, so the field keeps its
 /// focus as the caret moves and the line's kind changes under it.
 pub(super) fn edit_row_key(file: usize) -> String {
-    format!("df{file}.edit")
+    super::CompactDiffKey::edit(file).to_key_string()
 }

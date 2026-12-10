@@ -114,6 +114,7 @@ pub(super) struct Cache {
 impl Cache {
     fn new(bytes: usize) -> Self {
         rune::register_thread_rest_hook(rest_caches);
+        rune::register_thread_trim_hook(trim_unused);
         let verified_bytes = (bytes / 4).clamp(1, STREAM_BYTES);
         let docs_bytes = bytes.saturating_sub(verified_bytes).max(1);
         Cache {

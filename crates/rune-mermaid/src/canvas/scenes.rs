@@ -209,6 +209,25 @@ impl Cache {
         self.recount();
     }
 
+    /// Sweeps scenes untouched for more than [`STALE_COMMITS`] commits relative to `now` and
+    /// shrinks sparse backing storage while keeping recently used scenes warm.
+    pub(crate) fn trim_unused_at(&mut self, now: u64) {
+        if now > 0 {
+            self.entries.retain(|e| e.commit == 0 || now.saturating_sub(e.commit) <= STALE_COMMITS);
+        }
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 {
+                self.entries.shrink_to_fit();
+            }
+        } else {
+            let cap = self.entries.len().saturating_mul(2).max(4);
+            if self.entries.capacity() > cap.saturating_mul(2) {
+                self.entries.shrink_to(cap);
+            }
+        }
+        self.recount();
+    }
+
     #[cfg(test)]
     fn rest(&mut self) {
         self.rest_at(rune::runtime_commit_generation());
@@ -253,7 +272,7 @@ fn built_bytes(src: &str, built: &Built) -> usize {
 }
 
 pub(crate) fn scenes_slot() -> Rc<RefCell<Cache>> {
-    rune::runtime_slot(Cache::default, Some(Cache::rest_at))
+    rune::runtime_slot_with_trim(Cache::default, Some(Cache::rest_at), Some(Cache::trim_unused_at))
 }
 
 #[cfg(test)]
