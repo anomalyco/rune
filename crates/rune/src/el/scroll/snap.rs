@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 
+use super::super::layout::el_setter_pairs;
 use super::super::{El, downcast};
 
 /// Axis along which a scroll-snap container locks onto snap points (CSS `scroll-snap-type`).
@@ -55,41 +56,32 @@ pub enum ScrollSnapType {
     Proximity(ScrollSnapAxis),
 }
 
+macro_rules! snap_type_ctors {
+    ($( $(#[$m:meta])* $f:ident => $Kind:ident($Axis:ident); )*) => {
+        $(
+            $(#[$m])*
+            #[inline]
+            pub const fn $f() -> Self {
+                Self::$Kind(ScrollSnapAxis::$Axis)
+            }
+        )*
+    };
+}
+
 impl ScrollSnapType {
-    /// Horizontal mandatory snapping (`x mandatory`).
-    #[inline]
-    pub const fn x_mandatory() -> Self {
-        Self::Mandatory(ScrollSnapAxis::X)
-    }
-
-    /// Vertical mandatory snapping (`y mandatory`).
-    #[inline]
-    pub const fn y_mandatory() -> Self {
-        Self::Mandatory(ScrollSnapAxis::Y)
-    }
-
-    /// Two-axis mandatory snapping (`both mandatory`).
-    #[inline]
-    pub const fn both_mandatory() -> Self {
-        Self::Mandatory(ScrollSnapAxis::Both)
-    }
-
-    /// Horizontal proximity snapping (`x proximity`).
-    #[inline]
-    pub const fn x_proximity() -> Self {
-        Self::Proximity(ScrollSnapAxis::X)
-    }
-
-    /// Vertical proximity snapping (`y proximity`).
-    #[inline]
-    pub const fn y_proximity() -> Self {
-        Self::Proximity(ScrollSnapAxis::Y)
-    }
-
-    /// Two-axis proximity snapping (`both proximity`).
-    #[inline]
-    pub const fn both_proximity() -> Self {
-        Self::Proximity(ScrollSnapAxis::Both)
+    snap_type_ctors! {
+        /// Horizontal mandatory snapping (`x mandatory`).
+        x_mandatory => Mandatory(X);
+        /// Vertical mandatory snapping (`y mandatory`).
+        y_mandatory => Mandatory(Y);
+        /// Two-axis mandatory snapping (`both mandatory`).
+        both_mandatory => Mandatory(Both);
+        /// Horizontal proximity snapping (`x proximity`).
+        x_proximity => Proximity(X);
+        /// Vertical proximity snapping (`y proximity`).
+        y_proximity => Proximity(Y);
+        /// Two-axis proximity snapping (`both proximity`).
+        both_proximity => Proximity(Both);
     }
 
     /// Whether scroll snapping is active on at least one axis.
@@ -140,7 +132,11 @@ impl ScrollSnapType {
     /// Whether snapping is active on `horizontal` (`true` for X, `false` for Y).
     #[inline]
     pub const fn snaps(self, horizontal: bool) -> bool {
-        if horizontal { self.snaps_x() } else { self.snaps_y() }
+        if horizontal {
+            self.snaps_x()
+        } else {
+            self.snaps_y()
+        }
     }
 }
 
@@ -208,7 +204,11 @@ impl ScrollSnapSpec {
 
     #[inline]
     pub(crate) fn align(&self, horizontal: bool) -> ScrollSnapAlign {
-        if horizontal { self.align_x } else { self.align_y }
+        if horizontal {
+            self.align_x
+        } else {
+            self.align_y
+        }
     }
 
     /// Effective viewport snapport inset `[top, right, bottom, left]`, falling back to the uniform
@@ -235,7 +235,12 @@ fn sanitize_signed(v: f32) -> f32 {
 
 impl El {
     fn edit_scroll_snap(&mut self, f: impl FnOnce(&mut ScrollSnapSpec)) {
-        let mut spec = self.cold.scroll_snap.as_deref().copied().unwrap_or_default();
+        let mut spec = self
+            .cold
+            .scroll_snap
+            .as_deref()
+            .copied()
+            .unwrap_or_default();
         f(&mut spec);
         if spec.is_default() {
             if self.cold.scroll_snap.is_some() {
@@ -250,135 +255,62 @@ impl El {
         }
     }
 
-    /// Configures CSS Scroll Snap on a scroll viewport (`x`/`y`/`both`, `mandatory`/`proximity`).
-    ///
-    /// Applies to user scrolls (wheel notches, trackpad pan/momentum, touch drag/fling, keyboard
-    /// scrolling), programmatic scrolls (`Tx::scroll_to*`, `Tx::scroll_page`), and post-layout /
-    /// resize re-snapping across mounted descendants (stopping at nested scroll viewports).
-    #[inline]
-    pub fn scroll_snap_type(mut self, snap: ScrollSnapType) -> Self {
-        self.set_scroll_snap_type(snap);
-        self
-    }
-
-    /// [`El::scroll_snap_type`] in place.
-    pub fn set_scroll_snap_type(&mut self, snap: ScrollSnapType) -> &mut Self {
-        self.edit_scroll_snap(|s| s.snap_type = snap);
-        self
-    }
-
-    /// Sets how this element aligns inside its nearest ancestor scroll-snap viewport on both axes
-    /// (CSS `scroll-snap-align`). Use [`El::scroll_snap_align_xy`] for independent X/Y alignment.
-    #[inline]
-    pub fn scroll_snap_align(mut self, align: ScrollSnapAlign) -> Self {
-        self.set_scroll_snap_align(align);
-        self
-    }
-
-    /// [`El::scroll_snap_align`] in place.
-    pub fn set_scroll_snap_align(&mut self, align: ScrollSnapAlign) -> &mut Self {
-        self.edit_scroll_snap(|s| {
-            s.align_x = align;
-            s.align_y = align;
-        });
-        self
-    }
-
-    /// Sets independent horizontal (`x`) and vertical (`y`) snap alignment inside a 2D
-    /// scroll-snap viewport ([`ScrollSnapAxis::Both`]).
-    #[inline]
-    pub fn scroll_snap_align_xy(mut self, x: ScrollSnapAlign, y: ScrollSnapAlign) -> Self {
-        self.set_scroll_snap_align_xy(x, y);
-        self
-    }
-
-    /// [`El::scroll_snap_align_xy`] in place.
-    pub fn set_scroll_snap_align_xy(&mut self, x: ScrollSnapAlign, y: ScrollSnapAlign) -> &mut Self {
-        self.edit_scroll_snap(|s| {
-            s.align_x = x;
-            s.align_y = y;
-        });
-        self
-    }
-
-    /// Controls whether fast flings, wheel steps, and paging scrolls may pass over this snap item
-    /// without stopping (CSS `scroll-snap-stop`).
-    #[inline]
-    pub fn scroll_snap_stop(mut self, stop: ScrollSnapStop) -> Self {
-        self.set_scroll_snap_stop(stop);
-        self
-    }
-
-    /// [`El::scroll_snap_stop`] in place.
-    pub fn set_scroll_snap_stop(&mut self, stop: ScrollSnapStop) -> &mut Self {
-        self.edit_scroll_snap(|s| s.stop = stop);
-        self
-    }
-
-    /// Sets a uniform snapport inset in points on all four sides of a scroll-snap viewport
-    /// (CSS `scroll-padding`). Negative and non-finite values clamp to `0.0`.
-    ///
-    /// When unset, the snapport inset falls back to [`El::scroll_margin`] for backward
-    /// compatibility; calling `scroll_padding(0.0)` explicitly overrides it to zero.
-    #[inline]
-    pub fn scroll_padding(mut self, pts: f32) -> Self {
-        self.set_scroll_padding(pts);
-        self
-    }
-
-    /// [`El::scroll_padding`] in place.
-    pub fn set_scroll_padding(&mut self, pts: f32) -> &mut Self {
-        let p = sanitize_non_neg(pts);
-        self.set_scroll_padding_sides([p, p, p, p])
-    }
-
-    /// Sets per-side snapport insets `[top, right, bottom, left]` in points on a scroll-snap
-    /// viewport (CSS `scroll-padding`). Negative and non-finite values clamp to `0.0`.
-    #[inline]
-    pub fn scroll_padding_sides(mut self, sides: [f32; 4]) -> Self {
-        self.set_scroll_padding_sides(sides);
-        self
-    }
-
-    /// [`El::scroll_padding_sides`] in place.
-    pub fn set_scroll_padding_sides(&mut self, sides: [f32; 4]) -> &mut Self {
-        let clean = sides.map(sanitize_non_neg);
-        self.edit_scroll_snap(|s| s.padding = Some(clean));
-        self
-    }
-
-    /// Sets a uniform snap-area outset in points on all four sides of a snap child
-    /// (CSS `scroll-margin`). Positive values expand the snap area; negative values shrink it.
-    /// Non-finite values normalize to `0.0`.
-    ///
-    /// Distinct from [`El::scroll_margin`] (which sets the viewport's legacy reveal inset) so a
-    /// nested scroll container can declare both viewport padding and child snap margin cleanly.
-    #[inline]
-    pub fn scroll_snap_margin(mut self, pts: f32) -> Self {
-        self.set_scroll_snap_margin(pts);
-        self
-    }
-
-    /// [`El::scroll_snap_margin`] in place.
-    pub fn set_scroll_snap_margin(&mut self, pts: f32) -> &mut Self {
-        let m = sanitize_signed(pts);
-        self.set_scroll_snap_margin_sides([m, m, m, m])
-    }
-
-    /// Sets per-side snap-area outsets `[top, right, bottom, left]` in points on a snap child
-    /// (CSS `scroll-margin`). Signed finite values are preserved; non-finite values normalize to
-    /// `0.0`.
-    #[inline]
-    pub fn scroll_snap_margin_sides(mut self, sides: [f32; 4]) -> Self {
-        self.set_scroll_snap_margin_sides(sides);
-        self
-    }
-
-    /// [`El::scroll_snap_margin_sides`] in place.
-    pub fn set_scroll_snap_margin_sides(&mut self, sides: [f32; 4]) -> &mut Self {
-        let clean = sides.map(sanitize_signed);
-        self.edit_scroll_snap(|s| s.margin = clean);
-        self
+    el_setter_pairs! {
+        /// Configures CSS Scroll Snap on a scroll viewport (`x`/`y`/`both`, `mandatory`/`proximity`).
+        ///
+        /// Applies to user scrolls (wheel notches, trackpad pan/momentum, touch drag/fling, keyboard
+        /// scrolling), programmatic scrolls (`Tx::scroll_to*`, `Tx::scroll_page`), and post-layout /
+        /// resize re-snapping across mounted descendants (stopping at nested scroll viewports).
+        [fn(e)] scroll_snap_type / set_scroll_snap_type(snap: ScrollSnapType) => {
+            e.edit_scroll_snap(|s| s.snap_type = snap);
+        };
+        /// Sets how this element aligns inside its nearest ancestor scroll-snap viewport on both axes
+        /// (CSS `scroll-snap-align`). Use [`El::scroll_snap_align_xy`] for independent X/Y alignment.
+        [fn(e)] scroll_snap_align / set_scroll_snap_align(align: ScrollSnapAlign) => {
+            e.edit_scroll_snap(|s| { s.align_x = align; s.align_y = align; });
+        };
+        /// Sets independent horizontal (`x`) and vertical (`y`) snap alignment inside a 2D
+        /// scroll-snap viewport ([`ScrollSnapAxis::Both`]).
+        [fn(e)] scroll_snap_align_xy / set_scroll_snap_align_xy(x: ScrollSnapAlign, y: ScrollSnapAlign) => {
+            e.edit_scroll_snap(|s| { s.align_x = x; s.align_y = y; });
+        };
+        /// Controls whether fast flings, wheel steps, and paging scrolls may pass over this snap item
+        /// without stopping (CSS `scroll-snap-stop`).
+        [fn(e)] scroll_snap_stop / set_scroll_snap_stop(stop: ScrollSnapStop) => {
+            e.edit_scroll_snap(|s| s.stop = stop);
+        };
+        /// Sets a uniform snapport inset in points on all four sides of a scroll-snap viewport
+        /// (CSS `scroll-padding`). Negative and non-finite values clamp to `0.0`.
+        ///
+        /// When unset, the snapport inset falls back to [`El::scroll_margin`] for backward
+        /// compatibility; calling `scroll_padding(0.0)` explicitly overrides it to zero.
+        [fn(e)] scroll_padding / set_scroll_padding(pts: f32) => {
+            let p = sanitize_non_neg(pts);
+            e.set_scroll_padding_sides([p, p, p, p]);
+        };
+        /// Sets per-side snapport insets `[top, right, bottom, left]` in points on a scroll-snap
+        /// viewport (CSS `scroll-padding`). Negative and non-finite values clamp to `0.0`.
+        [fn(e)] scroll_padding_sides / set_scroll_padding_sides(sides: [f32; 4]) => {
+            let clean = sides.map(sanitize_non_neg);
+            e.edit_scroll_snap(|s| s.padding = Some(clean));
+        };
+        /// Sets a uniform snap-area outset in points on all four sides of a snap child
+        /// (CSS `scroll-margin`). Positive values expand the snap area; negative values shrink it.
+        /// Non-finite values normalize to `0.0`.
+        ///
+        /// Distinct from [`El::scroll_margin`] (which sets the viewport's legacy reveal inset) so a
+        /// nested scroll container can declare both viewport padding and child snap margin cleanly.
+        [fn(e)] scroll_snap_margin / set_scroll_snap_margin(pts: f32) => {
+            let m = sanitize_signed(pts);
+            e.set_scroll_snap_margin_sides([m, m, m, m]);
+        };
+        /// Sets per-side snap-area outsets `[top, right, bottom, left]` in points on a snap child
+        /// (CSS `scroll-margin`). Signed finite values are preserved; non-finite values normalize to
+        /// `0.0`.
+        [fn(e)] scroll_snap_margin_sides / set_scroll_snap_margin_sides(sides: [f32; 4]) => {
+            let clean = sides.map(sanitize_signed);
+            e.edit_scroll_snap(|s| s.margin = clean);
+        };
     }
 
     /// On a scroll-snap viewport, called once when scroll motion settles (and once after initial
