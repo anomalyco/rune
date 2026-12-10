@@ -802,6 +802,12 @@ impl RuntimeCore {
     fn steps_frames(&self) -> bool {
         self.frame.next_wake_deadline().is_some_and(|t| t <= self.clock)
     }
+
+    /// Whether a pending or scheduled poll wake is already due at the current clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_immediate_wake_pending(&self) -> bool {
+        self.frame.pending.has_immediate_wake(self.clock) || self.steps_frames()
+    }
 }
 
 

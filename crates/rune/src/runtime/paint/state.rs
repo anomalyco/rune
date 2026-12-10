@@ -576,12 +576,12 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn videos_active(&self) -> bool {
+    pub(crate) fn videos_active(&self) -> bool {
         self.videos_active
     }
 
     #[inline]
-    pub(in crate::runtime) fn shader_clocks_active(&self) -> bool {
+    pub(crate) fn shader_clocks_active(&self) -> bool {
         self.shader_clocks_active
     }
 
@@ -602,7 +602,7 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn animated_icons(&self) -> bool {
+    pub(crate) fn animated_icons(&self) -> bool {
         self.animated_icons
     }
 

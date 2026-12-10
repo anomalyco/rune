@@ -63,8 +63,8 @@ pub(in crate::window) use loop_frame::{FrameDecision, LoopFrame, LoopGate, PoseG
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use pacing::{
-    HiddenPace, TIMEOUT_RETRY, TimerFrame, acquire, acquire_checked, poll_timer_deadline_core,
-    timer_deadline_core, timer_wants_frame_core,
+    HiddenPace, QuietOrigin, TIMEOUT_RETRY, TimerFrame, acquire, acquire_checked,
+    poll_timer_deadline_core, timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use pacing::{TimeoutCause, acquire_with_cause};
@@ -79,6 +79,8 @@ pub(crate) use pacing::{
     timer_wants_frame, wall_wake_deadline,
 };
 pub(crate) use presented::Presented;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use presented::{PresentedSurface, resting_app_runtime_eligible};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use setup::{SurfaceParams, alpha_pass, build_renderer, configure_surface};
 #[cfg(not(target_arch = "wasm32"))]

@@ -415,8 +415,7 @@ impl Host {
             if self.life.finished() || event_loop.exiting() || self.gpu_loss_failed() { return; }
         }
         let _ = self.app.rt_mut().take_hold_frame();
-        let shown = self.shown_win().is_some();
-        let stale_before = self.app.rt().needs_commit();
+        let (shown, stale_before) = (self.shown_win().is_some(), self.app.rt().needs_commit());
         #[cfg(target_os = "linux")]
         if self.app.rt().primary_selection_wanted() {
             self.app.driver(|rt, app| rt.serve_primary(app));
@@ -424,6 +423,7 @@ impl Host {
         let clipboard = self.clipboard.receive_core(self.app.rt_mut());
         let captured = self.frame_capture.receive_core(self.app.rt_mut());
         let answered = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut()) | self.app.rt_mut().take_share_answers();
+        let producer_only = !(clipboard || captured || answered);
         let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
         let changed = clipboard || captured || answered || updated || self.app.rt().drag_ends_pending() || self.app.rt().has_pending_frame_captures() || self.app.rt().has_pending_after_presented();
         // Only updates that changed nothing (`AppHandle::update_if`), or an empty startup drain
@@ -472,6 +472,7 @@ impl Host {
         let answered = quiet && ((!stale_before && self.app.rt().needs_commit()) || self.app.rt().has_pending_input());
         if quiet { self.clipboard.flush_core(self.app.rt_mut()); }
         let (changed, quiet) = (changed || answered || offscreen_changed, quiet && !answered && !offscreen_changed);
+        let untouched_before = self.win.as_ref().is_some_and(|w| w.loop_frame.is_untouched());
         if wake && !quiet && let Some(w) = &mut self.win { w.loop_frame.touched(); }
         let urgent = requests.urgent || self.app.rt_mut().take_urgent_frame();
         let asked_hold = self.app.rt_mut().take_hold_frame();
@@ -506,14 +507,11 @@ impl Host {
             }
             WakeWork::Paint => {
                 let now = crate::time::now();
-                if let Some(w) = &mut self.win
-                    && urgent
-                    && !w.backing_off(now)
-                {
-                    w.admit_urgent_frame();
-                }
+                if let Some(w) = &mut self.win && urgent && !w.backing_off(now) { w.admit_urgent_frame(); }
                 let can_hold = shown && self.can_hold_frame(self.app.compositor_animating(), now);
+                let quiet_app = self.can_arm_quiet_app_wake(wake, producer_only && !answered && !offscreen_changed, !stale_before, untouched_before, requests.poll_only(), urgent, asked_hold.is_none(), shown, now);
                 let requested = self.arm_or_redraw_frame_hold(asked_hold, can_hold, now);
+                if quiet_app && requested && let Some(w) = self.win.as_mut() { w.timer_frame.asked_quiet_app(); }
                 if !requested && self.frame_hold.is_holding() {
                     self.idle = false;
                     if let Some(w) = self.win.as_mut() {
