@@ -555,11 +555,6 @@ impl GpuFrame {
         frame_id: u64,
         orient: Orient,
     ) -> Result<Frame, crate::frame::FrameError> {
-        let GpuFrame { handle, fence, orient: _, color, hdr_peak_nits, release } = self;
-        let handle = attach_sync(handle, fence, release);
-        if !orient.is_valid() {
-            return Err(crate::frame::FrameError::InvalidOrient(orient));
-        }
         #[cfg(not(any(
             target_os = "macos",
             target_os = "linux",
@@ -567,8 +562,8 @@ impl GpuFrame {
             target_os = "android"
         )))]
         {
-            let _ = (frame_id, color, hdr_peak_nits);
-            match handle {}
+            let _ = (frame_id, orient);
+            match self.handle {}
         }
         #[cfg(any(
             target_os = "macos",
@@ -576,6 +571,12 @@ impl GpuFrame {
             target_os = "windows",
             target_os = "android"
         ))]
+        {
+        let GpuFrame { handle, fence, orient: _, color, hdr_peak_nits, release } = self;
+        let handle = attach_sync(handle, fence, release);
+        if !orient.is_valid() {
+            return Err(crate::frame::FrameError::InvalidOrient(orient));
+        }
         match handle {
             #[cfg(target_os = "macos")]
             GpuFrameHandle::PixelBuffer(buffer) => {
@@ -630,6 +631,7 @@ impl GpuFrame {
                     resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
                 Ok(Frame::from_source(frame_id, Source::HardwareBuffer(buffer), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
             }
+        }
         }
     }
 }

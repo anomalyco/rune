@@ -152,11 +152,11 @@ impl PoolInner {
             q.shutdown = true;
             std::mem::take(&mut q.heap).into_iter().map(|item| item.batch).collect()
         };
-        drop(self.global_generation.fetch_add(1, Ordering::AcqRel));
+        let _ = self.global_generation.fetch_add(1, Ordering::AcqRel);
         for batch in drained_batches {
             batch.cancel_if_queued();
         }
-        drop(self.clear_idle_decoders());
+        let _ = self.clear_idle_decoders();
     }
 
     fn prune_cancelled_queued(&self) {

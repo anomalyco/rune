@@ -4,45 +4,14 @@
 #![allow(unsafe_code)]
 
 use super::worker::Signal;
+use crate::audio::coreaudio::{
+    AudioObjectAddPropertyListener, AudioObjectPropertyAddress,
+    AudioObjectRemovePropertyListener, K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
+    K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE, K_AUDIO_OBJECT_SYSTEM_OBJECT,
+};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-
-const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
-const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
-const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
-const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: u32 = u32::from_be_bytes(*b"dIn ");
-const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
-
-#[repr(C)]
-struct AudioObjectPropertyAddress {
-    selector: u32,
-    scope: u32,
-    element: u32,
-}
-
-type AudioObjectPropertyListenerProc = unsafe extern "C" fn(
-    in_object_id: u32,
-    in_number_addresses: u32,
-    in_addresses: *const AudioObjectPropertyAddress,
-    in_client_data: *mut c_void,
-) -> i32;
-
-#[link(name = "CoreAudio", kind = "framework")]
-unsafe extern "C" {
-    fn AudioObjectAddPropertyListener(
-        object: u32,
-        address: *const AudioObjectPropertyAddress,
-        listener: AudioObjectPropertyListenerProc,
-        client_data: *mut c_void,
-    ) -> i32;
-    fn AudioObjectRemovePropertyListener(
-        object: u32,
-        address: *const AudioObjectPropertyAddress,
-        listener: AudioObjectPropertyListenerProc,
-        client_data: *mut c_void,
-    ) -> i32;
-}
 
 unsafe extern "C" fn default_device_listener(
     _in_object_id: u32,
@@ -94,11 +63,7 @@ impl Drop for MacDeviceListeners {
 }
 
 fn register_one(selector: u32, signal: &Signal) -> Option<*const Signal> {
-    let address = AudioObjectPropertyAddress {
-        selector,
-        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-    };
+    let address = AudioObjectPropertyAddress::global(selector);
     let raw = Arc::into_raw(Arc::new(signal.clone()));
     // SAFETY: `address` is valid and `raw` points to a leaked `Arc<Signal>` reclaimed either below
     // on error or in `remove_one` during `Drop`.
@@ -120,11 +85,7 @@ fn register_one(selector: u32, signal: &Signal) -> Option<*const Signal> {
 }
 
 fn remove_one(selector: u32, raw: *const Signal) {
-    let address = AudioObjectPropertyAddress {
-        selector,
-        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
-    };
+    let address = AudioObjectPropertyAddress::global(selector);
     // SAFETY: Removes the exact listener previously registered with `raw`, then drops its `Arc`.
     unsafe {
         let _status = AudioObjectRemovePropertyListener(

@@ -65,6 +65,7 @@ pub enum IconCacheKey {
 /// rasterization paths with zero string allocation.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IconData<'a> {
+    #[cfg_attr(not(all(debug_assertions, not(all(target_arch = "wasm32", target_os = "unknown")))), allow(dead_code))]
     pub(crate) name: &'a str,
     pub(crate) view: f32,
     pub(crate) body: &'a str,

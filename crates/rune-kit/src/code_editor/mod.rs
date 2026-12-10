@@ -176,7 +176,7 @@ impl CodeSurfaceOpts {
         }
     }
 
-    pub(super) fn take_merged_spans(
+    fn take_merged_spans(
         &mut self,
         k: &Kit,
         highlighter: Option<&HighlightSource>,
@@ -445,7 +445,7 @@ pub struct CodeEditor {
     pub(super) edit: TextEdit,
     pub(super) surface: CodeSurfaceOpts,
     pub(super) language: Option<String>,
-    pub(super) highlighter: Option<HighlightSource>,
+    highlighter: Option<HighlightSource>,
     pub(super) highlight_key: Option<u64>,
     pub(super) gutter_width: Option<f32>,
     pub(super) wrap: bool,

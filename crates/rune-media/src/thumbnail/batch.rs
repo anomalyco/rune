@@ -430,7 +430,7 @@ impl BatchState {
             ThumbnailQuality::Exact => {
                 let key =
                     ThumbnailCacheKey::exact(self.asset_id, sample.requested_pts, self.size_spec);
-                drop(pool.cache.insert(key, sample.clone()));
+                let _outcome = pool.cache.insert(key, sample.clone());
                 if let Some(slots) = target_slots.get(&sample.requested_pts) {
                     let applied = self.apply_ready(slots, &sample);
                     if applied > 0 {
@@ -442,12 +442,12 @@ impl BatchState {
             ThumbnailQuality::KeyframePreview => {
                 if sample.requested_pts == seek_pts {
                     let key = ThumbnailCacheKey::preview(self.asset_id, seek_pts, self.size_spec);
-                    drop(pool.cache.insert(key, sample.clone()));
+                    let _outcome = pool.cache.insert(key, sample.clone());
                     for &target_pts in gop_targets {
                         if let Some(slots) = target_slots.get(&target_pts) {
                             let mut preview_sample = sample.clone();
                             preview_sample.requested_pts = target_pts;
-                            drop(self.apply_preview(slots, &preview_sample));
+                            let _ = self.apply_preview(slots, &preview_sample);
                         }
                     }
                 } else {
@@ -456,9 +456,9 @@ impl BatchState {
                         sample.requested_pts,
                         self.size_spec,
                     );
-                    drop(pool.cache.insert(key, sample.clone()));
+                    let _outcome = pool.cache.insert(key, sample.clone());
                     if let Some(slots) = target_slots.get(&sample.requested_pts) {
-                        drop(self.apply_preview(slots, &sample));
+                        let _ = self.apply_preview(slots, &sample);
                     }
                 }
             }

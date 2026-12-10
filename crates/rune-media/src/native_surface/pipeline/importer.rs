@@ -170,7 +170,7 @@ impl SurfaceImporter {
             let pending = self.pending_submit.lock().unwrap_or_else(|e| e.into_inner());
             for imp in pending.iter() {
                 if let Source::PixelBuffer(b) = &imp.frame.source {
-                    drop(b.encode_native_wait(encoder));
+                    let _ = b.encode_native_wait(encoder);
                 }
             }
         }
