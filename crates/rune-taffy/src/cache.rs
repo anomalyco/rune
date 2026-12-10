@@ -8,12 +8,17 @@
 
 #![forbid(unsafe_code)]
 
+mod key;
+mod pool;
+
 use taffy::geometry::{Point, Rect, Size};
-use taffy::style::AvailableSpace;
 use taffy::tree::{
-    Baselines, ClearState, CollapsibleMarginSet, LayoutInput, LayoutOutput, NodeId, OofCandidates, RequestedAxis,
-    RunMode, SizingMode,
+    Baselines, ClearState, CollapsibleMarginSet, LayoutInput, LayoutOutput, NodeId, RunMode,
 };
+
+use key::{CacheKey, cache_mode};
+pub use pool::CacheOverflowPool;
+use pool::{ColdFinalOutput, CompactMeasureEntry};
 
 const CACHE_SIZE: usize = 9;
 const INLINE_MEASURES: usize = 1;
@@ -34,110 +39,6 @@ const M0_DEF_SHIFT: u32 = 26; // bits 26..28
 // bits 28..30 spare
 const FINAL_DEF_SHIFT: u32 = 30; // bits 30..32
 
-const INFINITY_BITS: u32 = f32::INFINITY.to_bits();
-const NEG_INFINITY_BITS: u32 = f32::NEG_INFINITY.to_bits();
-
-const SIGN_BIT_1: u64 = 1u64 << 63;
-const SIGN_BIT_2: u64 = 1u64 << 31;
-const BOTH_SIGN_BITS_MASK: u64 = SIGN_BIT_1 | SIGN_BIT_2;
-const NON_SIGN_BITS_MASK: u64 = !BOTH_SIGN_BITS_MASK;
-const X_AXIS_VALUE_MASK: u64 = (u32::MAX as u64) << 32;
-
-#[inline(always)]
-fn option_cache_key(input: Option<f32>) -> u32 {
-    match input {
-        Some(value) => value.to_bits(),
-        None => INFINITY_BITS,
-    }
-}
-
-#[inline(always)]
-fn size_option_cache_key(input: Size<Option<f32>>) -> u64 {
-    (option_cache_key(input.width) as u64) << 32 | option_cache_key(input.height) as u64
-}
-
-#[inline(always)]
-fn available_space_cache_key(input: AvailableSpace) -> u32 {
-    match input {
-        AvailableSpace::Definite(value) => (-value).to_bits(),
-        AvailableSpace::MinContent => NEG_INFINITY_BITS,
-        AvailableSpace::MaxContent => INFINITY_BITS,
-    }
-}
-
-#[inline(always)]
-fn mixed_cache_key(kd: Option<f32>, avs: AvailableSpace) -> u32 {
-    kd.map(f32::to_bits).unwrap_or_else(|| available_space_cache_key(avs))
-}
-
-#[inline(always)]
-fn size_mixed_cache_key(kd: Size<Option<f32>>, avs: Size<AvailableSpace>) -> u64 {
-    (mixed_cache_key(kd.width, avs.width) as u64) << 32 | mixed_cache_key(kd.height, avs.height) as u64
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CacheKey {
-    kd_available_space: u64,
-    parent_size: u64,
-    kd_def: u8,
-}
-
-impl CacheKey {
-    #[inline(always)]
-    fn from_input(input: &LayoutInput) -> Self {
-        let extra_bits = match input.axis {
-            RequestedAxis::Horizontal => SIGN_BIT_1,
-            RequestedAxis::Vertical => SIGN_BIT_2,
-            RequestedAxis::Both => SIGN_BIT_1 | SIGN_BIT_2,
-        };
-        let def_w = input.known_dimensions_are_definite.width || input.known_dimensions.width.is_none();
-        let def_h = input.known_dimensions_are_definite.height || input.known_dimensions.height.is_none();
-        Self {
-            kd_available_space: size_mixed_cache_key(input.known_dimensions, input.available_space),
-            parent_size: (size_option_cache_key(input.parent_size) & NON_SIGN_BITS_MASK) | extra_bits,
-            kd_def: (def_w as u8) | ((def_h as u8) << 1),
-        }
-    }
-
-    #[inline(always)]
-    fn x_axis_parent_size(parent_size: u64) -> u64 {
-        parent_size & (X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK)
-    }
-
-    #[inline(always)]
-    fn requested_axis_bits(parent_size: u64) -> u64 {
-        parent_size & BOTH_SIGN_BITS_MASK
-    }
-
-    #[inline(always)]
-    fn size_is_valid_for(entry_parent_size: u64, query_parent_size: u64) -> bool {
-        let entry_axis = Self::requested_axis_bits(entry_parent_size);
-        entry_axis == BOTH_SIGN_BITS_MASK || entry_axis == Self::requested_axis_bits(query_parent_size)
-    }
-}
-
-#[inline(always)]
-fn cache_mode(input: &LayoutInput) -> u8 {
-    let inherent = matches!(input.sizing_mode, SizingMode::InherentSize) as u8;
-    let c = input.vertical_margins_are_collapsible;
-    inherent | ((c.start as u8) << 1) | ((c.end as u8) << 2)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CompactMeasureEntry {
-    kd_available_space: u64,
-    parent_size: u64,
-    size: Size<f32>,
-}
-
-impl CompactMeasureEntry {
-    const ZERO: Self = Self {
-        kd_available_space: 0,
-        parent_size: 0,
-        size: Size::ZERO,
-    };
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CompactFinalEntry {
     kd_available_space: u64,
@@ -157,170 +58,6 @@ impl CompactFinalEntry {
         baseline_first: f32::NAN,
         meta: 0,
     };
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct ColdFinalOutput {
-    overflow_lt: Point<f32>,
-    baseline_last: Option<f32>,
-    top_margin: CollapsibleMarginSet,
-    bottom_margin: CollapsibleMarginSet,
-    margins_can_collapse_through: bool,
-    oof_candidates: OofCandidates,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CacheOverflow {
-    measures: [CompactMeasureEntry; OVERFLOW_MEASURES],
-    /// 2-bit `kd_def` for overflow slots `1..9` (all 16 bits used).
-    kd_defs: u16,
-    cold_final: Option<ColdFinalOutput>,
-}
-
-impl Default for CacheOverflow {
-    fn default() -> Self {
-        Self {
-            measures: [CompactMeasureEntry::ZERO; OVERFLOW_MEASURES],
-            kd_defs: 0,
-            cold_final: None,
-        }
-    }
-}
-
-/// Recycled slab of [`CacheOverflow`] entries shared across all slots in a [`crate::LayoutStore`].
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct CacheOverflowPool {
-    pub(crate) entries: Vec<CacheOverflow>,
-    pub(crate) free: Vec<u32>,
-}
-
-impl CacheOverflowPool {
-    /// Creates an empty pool with zero heap allocation.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-            free: Vec::new(),
-        }
-    }
-
-    /// Number of currently allocated overflow entries in the slab.
-    #[inline]
-    pub fn live_count(&self) -> usize {
-        self.entries.len().saturating_sub(self.free.len())
-    }
-
-    /// Backing `Vec` capacity in overflow entries.
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.entries.capacity()
-    }
-
-    #[inline]
-    pub(crate) fn alloc(&mut self) -> u32 {
-        if let Some(idx) = self.free.pop() {
-            self.entries[idx as usize] = CacheOverflow::default();
-            idx
-        } else {
-            let idx = self.entries.len() as u32;
-            debug_assert!(idx != NO_OVERFLOW);
-            self.entries.push(CacheOverflow::default());
-            idx
-        }
-    }
-
-    #[inline]
-    pub(crate) fn release(&mut self, handle: &mut u32) {
-        let idx = *handle;
-        if idx != NO_OVERFLOW {
-            *handle = NO_OVERFLOW;
-            let ov = &mut self.entries[idx as usize];
-            ov.kd_defs = 0;
-            ov.cold_final = None;
-            self.free.push(idx);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn clear_and_release(&mut self) {
-        self.entries = Vec::new();
-        self.free = Vec::new();
-    }
-
-    /// Compacts overflow entries in place, updating each live slot's handle without altering any
-    /// `SlotId` or discarding preserved cache entries. On `idle_rest`, shrinks to exact live
-    /// occupancy; otherwise uses 2x hysteresis with 1.5x target capacity.
-    pub(crate) fn compact_handles<'a>(&mut self, idle_rest: bool, handles: impl Iterator<Item = &'a mut u32>) {
-        let live = self.live_count();
-        if live == 0 {
-            if self.entries.capacity() > 0 || self.free.capacity() > 0 {
-                self.clear_and_release();
-            }
-            return;
-        }
-        if idle_rest {
-            if self.free.is_empty() && self.entries.capacity() == live {
-                if self.free.capacity() > 0 {
-                    self.free = Vec::new();
-                }
-                return;
-            }
-            let mut next = Vec::with_capacity(live);
-            for handle in handles {
-                let old = *handle;
-                if old != NO_OVERFLOW {
-                    let new_idx = next.len() as u32;
-                    next.push(core::mem::take(&mut self.entries[old as usize]));
-                    *handle = new_idx;
-                }
-            }
-            next.shrink_to_fit();
-            self.entries = next;
-            self.free = Vec::new();
-            return;
-        }
-        let limit = live.saturating_mul(2).max(16);
-        if self.entries.capacity() <= limit {
-            let fcap = self.free.len().saturating_mul(2).max(16);
-            if self.free.capacity() > fcap {
-                self.free.shrink_to(fcap);
-            }
-            return;
-        }
-        let cap = live.saturating_add(live / 2).max(8);
-        let mut next = Vec::with_capacity(cap);
-        for handle in handles {
-            let old = *handle;
-            if old != NO_OVERFLOW {
-                let new_idx = next.len() as u32;
-                next.push(core::mem::take(&mut self.entries[old as usize]));
-                *handle = new_idx;
-            }
-        }
-        self.entries = next;
-        self.free = Vec::new();
-    }
-
-    /// Total retained heap bytes for the slab, its free list, and any `OofCandidates` buffers.
-    pub fn heap_bytes(&self) -> usize {
-        let entries_bytes = self.entries.capacity() * core::mem::size_of::<CacheOverflow>();
-        let free_bytes = self.free.capacity() * core::mem::size_of::<u32>();
-        let oof_bytes: usize = self
-            .entries
-            .iter()
-            .filter_map(|ov| ov.cold_final.as_ref())
-            .map(|c| {
-                let slice = c.oof_candidates.as_slice();
-                if slice.is_empty() {
-                    0
-                } else {
-                    core::mem::size_of::<Vec<taffy::tree::OofCandidate>>()
-                        + core::mem::size_of_val(slice)
-                }
-            })
-            .sum();
-        entries_bytes + free_bytes + oof_bytes
-    }
 }
 
 /// Compact per-node layout cache (64 bytes inline: `final_entry` + `m0`).
