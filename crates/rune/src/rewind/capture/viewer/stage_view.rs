@@ -4,8 +4,7 @@
 //! before-ghost outlines), element motion trails across neighboring frames, and explicit banners
 //! for geometry-trim gaps and Rewind-disabled (freeze-time semantic-only) captures.
 
-use std::collections::HashSet;
-
+use crate::runtime::HashSet;
 use crate::tok::{self, radius, type_};
 use crate::{Color, El, Spring, col, el, oklch, row, spacer, text};
 
@@ -252,11 +251,12 @@ pub(crate) fn stage_panel(
         );
     }
 
-    let susp_here = loaded
-        .current_retained_frame()
-        .map(|k| analysis.suspicious_at_retained(k))
-        .unwrap_or_default();
-    if let Some(first_here) = susp_here.first() {
+    if let Some(k) = loaded.current_retained_frame()
+        && let Some(first_here) = analysis
+            .suspicious_frames()
+            .iter()
+            .find(|s| s.retained_frame == Some(k))
+    {
         foot = foot.child(suspicious_pill(first_here));
     }
 
@@ -271,10 +271,10 @@ fn draw_timeline_stage(
 ) -> (El, usize) {
     let analysis = &loaded.analysis;
     let elements = loaded.cached_elements();
-    let changed_ids: HashSet<u32> = deltas.iter().map(|d| d.id).collect();
 
     // 1. Unchanged recorded boxes (muted outlines, capped for very large trees).
     if loaded.show_unchanged {
+        let changed_ids: HashSet<u32> = deltas.iter().map(|d| d.id).collect();
         let mut drawn = 0usize;
         for item in elements {
             if changed_ids.contains(&item.id) {

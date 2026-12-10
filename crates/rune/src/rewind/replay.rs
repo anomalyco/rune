@@ -348,12 +348,17 @@ pub enum ReplayOutcome {
 }
 
 fn missing_effects_outcome(missing: Vec<MissingEffect>) -> ReplayOutcome {
-    let names: Vec<&str> = missing.iter().map(|m| m.as_str()).collect();
-    let message = format!(
-        "deterministic replay unavailable: missing declared external effects [{}]. \
-         Arbitrary live apps cannot be replayed without supplying explicit clock, seed, \
+    let mut message = String::with_capacity(256);
+    message.push_str("deterministic replay unavailable: missing declared external effects [");
+    for (i, effect) in missing.iter().enumerate() {
+        if i > 0 {
+            message.push_str(", ");
+        }
+        message.push_str(effect.as_str());
+    }
+    message.push_str(
+        "]. Arbitrary live apps cannot be replayed without supplying explicit clock, seed, \
          network_responses, ipc_responses, and assets in the fixture plan.",
-        names.join(", ")
     );
     ReplayOutcome::MissingExternalEffects { missing, message }
 }

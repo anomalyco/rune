@@ -8,6 +8,7 @@
 //! projection + recorded-box hit-testing.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use crate::rewind::Shot;
 use crate::rewind::capture::{
@@ -138,26 +139,38 @@ impl ElementDelta {
             DeltaKind::Appeared => "appears".to_owned(),
             DeltaKind::Disappeared => "disappears".to_owned(),
             _ => {
-                let mut parts = Vec::new();
+                let mut out = String::new();
+                let sep = |buf: &mut String| {
+                    if buf.is_empty() {
+                        buf.reserve(48);
+                    } else {
+                        buf.push_str("  ");
+                    }
+                };
                 if self.dx.abs() >= 0.005 {
-                    parts.push(format!("dx {:+.1}", self.dx));
+                    sep(&mut out);
+                    write!(out, "dx {:+.1}", self.dx).ok();
                 }
                 if self.dy.abs() >= 0.005 {
-                    parts.push(format!("dy {:+.1}", self.dy));
+                    sep(&mut out);
+                    write!(out, "dy {:+.1}", self.dy).ok();
                 }
                 if self.dw.abs() >= 0.005 {
-                    parts.push(format!("dw {:+.1}", self.dw));
+                    sep(&mut out);
+                    write!(out, "dw {:+.1}", self.dw).ok();
                 }
                 if self.dh.abs() >= 0.005 {
-                    parts.push(format!("dh {:+.1}", self.dh));
+                    sep(&mut out);
+                    write!(out, "dh {:+.1}", self.dh).ok();
                 }
                 if self.d_opacity.abs() >= 0.0005 {
-                    parts.push(format!("op {:+.2}", self.d_opacity));
+                    sep(&mut out);
+                    write!(out, "op {:+.2}", self.d_opacity).ok();
                 }
-                if parts.is_empty() {
+                if out.is_empty() {
                     "unchanged".to_owned()
                 } else {
-                    parts.join("  ")
+                    out
                 }
             }
         }
@@ -287,12 +300,13 @@ impl CaptureAnalysis {
             .enumerate()
             .map(|(idx, node)| (node.id, idx))
             .collect();
-        let interval_by_observed: HashMap<u64, f32> = runecap
-            .frame_intervals
-            .iter()
-            .filter(|s| s.dt_ms.is_finite() && s.dt_ms >= 0.0)
-            .map(|s| (s.frame_index, s.dt_ms))
-            .collect();
+        let mut interval_by_observed: HashMap<u64, f32> = HashMap::default();
+        interval_by_observed.reserve(runecap.frame_intervals.len());
+        for s in &runecap.frame_intervals {
+            if s.dt_ms.is_finite() && s.dt_ms >= 0.0 {
+                interval_by_observed.insert(s.frame_index, s.dt_ms);
+            }
+        }
 
         let index = build_timeline_index(&runecap);
         let suspicious_frames = collect_suspicious_frames(&runecap, &summary, index.jump_findings);
@@ -420,29 +434,34 @@ impl CaptureAnalysis {
     /// Finds the next retained suspicious frame from `current_local` in direction `dir` (`-1` or
     /// `+1`), wrapping cleanly around the suspicious list if needed.
     pub fn next_suspicious_retained(&self, current_local: usize, dir: isize) -> Option<usize> {
-        let mut retained: Vec<usize> = self
-            .suspicious_frames
-            .iter()
-            .filter_map(|s| s.retained_frame)
-            .collect();
-        retained.sort_unstable();
-        retained.dedup();
-        if retained.is_empty() {
-            return None;
-        }
         if dir >= 0 {
-            retained
+            let mut first: Option<usize> = None;
+            let mut after: Option<usize> = None;
+            for f in self
+                .suspicious_frames
                 .iter()
-                .copied()
-                .find(|&f| f > current_local)
-                .or_else(|| retained.first().copied())
+                .filter_map(|s| s.retained_frame)
+            {
+                first = Some(first.map_or(f, |cur| cur.min(f)));
+                if f > current_local {
+                    after = Some(after.map_or(f, |cur| cur.min(f)));
+                }
+            }
+            after.or(first)
         } else {
-            retained
+            let mut last: Option<usize> = None;
+            let mut before: Option<usize> = None;
+            for f in self
+                .suspicious_frames
                 .iter()
-                .rev()
-                .copied()
-                .find(|&f| f < current_local)
-                .or_else(|| retained.last().copied())
+                .filter_map(|s| s.retained_frame)
+            {
+                last = Some(last.map_or(f, |cur| cur.max(f)));
+                if f < current_local {
+                    before = Some(before.map_or(f, |cur| cur.max(f)));
+                }
+            }
+            before.or(last)
         }
     }
 
@@ -516,7 +535,8 @@ impl CaptureAnalysis {
             ));
         }
 
-        deltas.sort_by(|a, b| {
+        // Total order with unique element IDs from `touched` — zero ties possible.
+        deltas.sort_unstable_by(|a, b| {
             b.jump
                 .cmp(&a.jump)
                 .then_with(|| b.distance_pt.total_cmp(&a.distance_pt))
@@ -648,7 +668,8 @@ impl CaptureAnalysis {
                 }
             })
             .collect();
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // Equal keys carry identical `(area, id)` tuples, so unstable sort is order-identical.
+        hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         hits.into_iter().map(|(_, id)| id).collect()
     }
 
