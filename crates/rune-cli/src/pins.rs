@@ -12,7 +12,7 @@ use std::process::Command;
 use serde_json::Value as JsonValue;
 use toml_edit::{DocumentMut, Item};
 
-use crate::args::CheckArgs;
+use crate::args::{CheckArgs, error_fmt};
 use crate::config::{find_manifest, find_workspace_root, parse_toml};
 use crate::git_rev;
 use crate::{CliError, DEFAULT_REPO_URL, default_patches};
@@ -125,7 +125,7 @@ pub fn read_rune_pin(path: &Path) -> Result<Option<RunePin>, CliError> {
         .map_err(|err| read_failed(path, err))?;
     RunePin::parse(&text)
         .map(Some)
-        .map_err(|err| CliError::new(format!("{}: {err}", path.display())))
+        .map_err(|err| error_fmt(format_args!("{}: {err}", path.display())))
 }
 
 /// `invalid .rune-pin.json: <err>`, built off [`RunePin::parse`]'s success path.
@@ -263,7 +263,7 @@ pub fn check_pins(
         .parse::<DocumentMut>()
         .map_err(|err| toml_err("app manifest", &err))?;
 
-    let wanted: BTreeSet<String> = required_patches.iter().cloned().collect();
+    let wanted: BTreeSet<&str> = required_patches.iter().map(String::as_str).collect();
     let entries = collect_dep_entries(&doc);
 
     let git_urls: BTreeSet<String> = entries
@@ -278,7 +278,7 @@ pub fn check_pins(
         .filter(|e| {
             is_rune_crate(&e.crate_name)
                 || e.git_url.as_ref().is_some_and(|u| git_urls.contains(u))
-                || (e.where_key == "patch.crates-io" && wanted.contains(&e.crate_name))
+                || (e.where_key == "patch.crates-io" && wanted.contains(e.crate_name.as_str()))
         })
         .collect();
 
@@ -289,10 +289,10 @@ pub fn check_pins(
 
     if git_rune_lines.is_empty() {
         if !path_rune_lines.is_empty() {
-            let patched: BTreeSet<String> = entries
+            let patched: BTreeSet<&str> = entries
                 .iter()
                 .filter(|e| e.where_key == "patch.crates-io")
-                .map(|e| e.crate_name.clone())
+                .map(|e| e.crate_name.as_str())
                 .collect();
             let mut problems = Vec::new();
             for name in wanted.difference(&patched) {
@@ -334,10 +334,10 @@ pub fn check_pins(
         }
     }
 
-    let mut patched: BTreeSet<String> = git_rune_lines
+    let mut patched: BTreeSet<&str> = git_rune_lines
         .iter()
         .filter(|l| l.where_key == "patch.crates-io")
-        .map(|l| l.crate_name.clone())
+        .map(|l| l.crate_name.as_str())
         .collect();
 
     let all_rune_urls: BTreeSet<String> = git_rune_lines
@@ -356,7 +356,7 @@ pub fn check_pins(
                 && let Some(git) = tbl.get("git").and_then(Item::as_str)
                 && all_rune_urls.contains(norm_url(git))
             {
-                patched.insert(key.to_string());
+                patched.insert(key);
             }
         }
     }
@@ -407,7 +407,7 @@ pub fn resolve_required_patches(rune_manifest: Option<&Path>) -> Result<Vec<Stri
 /// Runs `rune check`.
 pub fn run_check(opts: &CheckArgs) -> Result<(), CliError> {
     let cwd = std::env::current_dir()
-        .map_err(|err| CliError::new(format!("cannot read current directory: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("cannot read current directory: {err}")))?;
     let manifest_path = find_manifest(opts.manifest_path.as_deref(), &cwd)?;
     let crate_dir = manifest_path
         .parent()
@@ -464,7 +464,7 @@ pub fn run_check(opts: &CheckArgs) -> Result<(), CliError> {
         for problem in &problems {
             eprintln!("rune check: {problem}");
         }
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "found {} Rune pin issue(s)",
             problems.len()
         )));
@@ -482,7 +482,7 @@ pub fn run_check(opts: &CheckArgs) -> Result<(), CliError> {
         .args(&opts.cargo_args);
     let status = cmd
         .status()
-        .map_err(|err| CliError::new(format!("failed to invoke cargo check: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("failed to invoke cargo check: {err}")))?;
     if !status.success() {
         return Err(CliError::with_code("", status.code().unwrap_or(1)));
     }

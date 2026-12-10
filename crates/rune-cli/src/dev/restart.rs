@@ -6,6 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::CliError;
+use crate::args::error_fmt;
 use crate::config::ResolvedDevConfig;
 use crate::dev::mirror::discover_layout;
 use crate::dev::proc::ChildGuard;
@@ -96,7 +97,7 @@ where
         let layout = discover_layout(&cfg.meta.manifest_path)?;
         let sources = layout.source_entries();
         let baseline = scan_sources(&mut cache, &sources).map_err(|err| {
-            CliError::new(format!("failed to scan project files: {err}"))
+            error_fmt(format_args!("failed to scan project files: {err}"))
         })?;
 
         let cargo_args = build_cargo_run_args(&cfg);
@@ -110,7 +111,7 @@ where
         }
 
         let mut child = ChildGuard::spawn(&mut cmd)
-            .map_err(|err| CliError::new(format!("failed to invoke cargo run: {err}")))?;
+            .map_err(|err| error_fmt(format_args!("failed to invoke cargo run: {err}")))?;
 
         let mut waiting_after_error = false;
 
@@ -118,7 +119,7 @@ where
             if !waiting_after_error
                 && let Some(status) = child
                     .try_wait()
-                    .map_err(|err| CliError::new(format!("failed waiting on cargo run: {err}")))?
+                    .map_err(|err| error_fmt(format_args!("failed waiting on cargo run: {err}")))?
             {
                 if status.success() {
                     return Ok(());
