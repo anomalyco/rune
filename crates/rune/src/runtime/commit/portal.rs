@@ -45,13 +45,14 @@ impl PortalWarnings {
     }
 
     pub(in crate::runtime) fn warn(&mut self, key: String, message: String) {
+        // Print first so `message` can move into `current` instead of being cloned.
+        if self.printed.len() < MAX_PORTAL_WARNINGS && self.printed.insert(key) {
+            eprintln!("{message}");
+        }
         if self.current.len() < MAX_PORTAL_WARNINGS
             && !self.current.iter().any(|existing| existing == &message)
         {
-            self.current.push(message.clone());
-        }
-        if self.printed.len() < MAX_PORTAL_WARNINGS && self.printed.insert(key) {
-            eprintln!("{message}");
+            self.current.push(message);
         }
     }
 
@@ -324,7 +325,7 @@ fn collect_targets(
             && let Some(w) = warnings.as_deref_mut()
         {
             w.warn(
-                format!("dup:{name}"),
+                ["dup:", name].concat(),
                 format!(
                     "rune: duplicate OverlayTarget {name:?} mounted in the same window; last host in tree order wins"
                 ),
@@ -519,7 +520,7 @@ pub(super) fn relocate_portals(
                     if let Some(w) = meas.portal_warnings.as_deref_mut() {
                         if name.is_empty() {
                             w.warn(
-                                format!("empty:{}", item.owner_path),
+                                ["empty:", &*item.owner_path].concat(),
                                 format!(
                                     "rune: El::portal at {:?} has an empty OverlayTarget name; falling back to root layer",
                                     item.owner_path
@@ -527,7 +528,7 @@ pub(super) fn relocate_portals(
                             );
                         } else {
                             w.warn(
-                                format!("missing:{}:{name}", item.owner_path),
+                                ["missing:", &*item.owner_path, ":", name].concat(),
                                 format!(
                                     "rune: El::portal at {:?} could not find OverlayTarget {name:?} in this window; falling back to root layer",
                                     item.owner_path

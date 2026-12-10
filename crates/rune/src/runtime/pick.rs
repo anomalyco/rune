@@ -375,7 +375,7 @@ impl RuntimeCore {
         let mut at = Some(i);
         while let Some(j) = at {
             let n = &self.tree.nodes[j];
-            if let Some(c) = n.cold.get() { data.extend(c.data.iter().cloned()); }
+            if let Some(c) = n.cold.get() { data.extend_from_slice(&c.data); }
             at = n.parent();
         }
         data

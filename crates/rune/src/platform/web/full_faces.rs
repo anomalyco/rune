@@ -35,7 +35,7 @@ pub(super) fn fetch(late: Vec<String>, share: bool, wake: impl Fn() + Clone + 's
     let wake: Rc<dyn Fn()> = Rc::new(wake);
     let later = LATER.with_borrow_mut(|later| {
         later.ready = Some((share, wake.clone()));
-        later.seen.extend(late.iter().cloned());
+        later.seen.extend_from_slice(&late);
         std::mem::take(&mut later.asked)
     });
     let mut late = late;

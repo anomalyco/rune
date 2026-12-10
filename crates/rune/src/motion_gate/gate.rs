@@ -207,12 +207,12 @@ fn report_with(cells: &[Cell], rows: &[AllowRow], list_allowed: bool, whole: boo
     }
     let frames: usize = cells.iter().map(|c| c.frames).sum();
     let summary = format!("motion gate: {} cells, {frames} frames, {failing} findings ({allowed_n} allowed, {} unused allow rows) in {secs:.1} s\n", cells.len(), unused.len());
-    failed_kinds.sort();
+    failed_kinds.sort_unstable();
     failed_kinds.dedup();
     for r in RULES.iter().filter(|r| failed_kinds.contains(&r.kind)) {
         writeln!(text, "  {}: {} ({})", r.kind, r.means, r.threshold).ok();
     }
-    Report { text: summary.clone() + &text, summary, failing, allowed: allowed_n, unused: unused.len() }
+    Report { text: [summary.as_str(), text.as_str()].concat(), summary, failing, allowed: allowed_n, unused: unused.len() }
 }
 
 /// The gate as a test: runs the cells `MOTION_GATE` keeps, writes the report to

@@ -5,6 +5,14 @@ mod residency;
 
 use super::*;
 
+/// [`Renderer::new`] and [`Renderer::new_classic`]'s shared failure, outlined so the panic
+/// formatting stays off their inlined paths.
+#[cold]
+#[inline(never)]
+fn renderer_init_panic(error: String) -> ! {
+    panic!("{error}")
+}
+
 struct AttachedHostHooks {
     callbacks: super::gpu_loss::GpuCallbacks,
     #[cfg(not(target_arch = "wasm32"))]
@@ -124,7 +132,7 @@ impl Renderer {
     }
 
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
-        Self::try_new(device, format).unwrap_or_else(|error| panic!("{error}"))
+        Self::try_new(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }
 
     pub fn try_new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, String> {
@@ -153,7 +161,7 @@ impl Renderer {
 
     #[doc(hidden)]
     pub fn new_classic(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
-        Self::try_new_classic(device, format).unwrap_or_else(|error| panic!("{error}"))
+        Self::try_new_classic(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }
 
     #[doc(hidden)]

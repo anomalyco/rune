@@ -13,7 +13,7 @@ const FIELD_SELECTION: &str = "\u{1}field_selection:";
 
 /// The layout-read key `Cx::field_selection_rects(key)` is noted under.
 pub(crate) fn field_selection_key(key: &str) -> String {
-    format!("{FIELD_SELECTION}{key}")
+    [FIELD_SELECTION, key].concat()
 }
 
 /// The field key a `Cx::field_selection_rects` read key stands for, or `None` for other reads.

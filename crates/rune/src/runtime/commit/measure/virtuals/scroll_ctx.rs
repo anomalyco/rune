@@ -122,7 +122,7 @@ impl<'a> ScrollCtx<'a> {
         let ctx = scroll.unwrap_or_else(|| {
             warn_virtual_once(
                 warnings,
-                format!("missing-scroll:{path}"),
+                ["missing-scroll:", path].concat(),
                 format!("virtual stack at {path:?} is not inside a scroll viewport; wrap it in `.scroll(..)` or set `scrollY = true`"),
             );
             Self {
@@ -135,7 +135,7 @@ impl<'a> ScrollCtx<'a> {
         if has_scroll && horizontal && !ctx.axes.x() {
             warn_virtual_once(
                 warnings,
-                format!("wrong-scroll-axis:{path}"),
+                ["wrong-scroll-axis:", path].concat(),
                 format!("horizontal virtual list at {path:?} is inside a vertical-only scroll viewport; wrap it in `.scroll_x()` or `.scroll_xy()`"),
             );
         }
