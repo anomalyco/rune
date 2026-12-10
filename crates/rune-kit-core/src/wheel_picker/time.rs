@@ -29,11 +29,11 @@ pub const fn normalize_minute_step(step: u8) -> u8 {
 /// Builds the minute wheel options for `step` (`0, step, 2*step, ... < 60`).
 pub fn minute_options(step: u8) -> Vec<WheelOption<u8>> {
     let step = normalize_minute_step(step);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(usize::from(59 / step) + 1);
     let mut m: u16 = 0;
     while m < 60 {
         let mv = m as u8;
-        out.push(WheelOption::new(mv, format!("{mv:02}")));
+        out.push(WheelOption::new(mv, super::format_two_digits(mv)));
         m += u16::from(step);
     }
     out
@@ -491,7 +491,7 @@ impl<'a> TimeWheel<'a> {
             HourCycle::H24 => (0u8..24)
                 .map(|h| {
                     let disabled = span_out_of_range(TimeValue::new(h, 0, 0), TimeValue::new(h, 59, 59), min_t, max_t);
-                    WheelOption::new(h, format!("{h:02}")).disabled(disabled)
+                    WheelOption::new(h, super::format_two_digits(h)).disabled(disabled)
                 })
                 .collect(),
             HourCycle::H12 => (1u8..=12)
@@ -499,7 +499,7 @@ impl<'a> TimeWheel<'a> {
                     let h24 = TimeValue::MIDNIGHT.with_hour12(h12, cur_pm).map_or(0, TimeValue::hour);
                     let disabled =
                         span_out_of_range(TimeValue::new(h24, 0, 0), TimeValue::new(h24, 59, 59), min_t, max_t);
-                    WheelOption::new(h12, format!("{h12:02}")).disabled(disabled)
+                    WheelOption::new(h12, super::format_two_digits(h12)).disabled(disabled)
                 })
                 .collect(),
         };

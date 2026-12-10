@@ -284,18 +284,23 @@ fn handle_arrow_nav(
 }
 
 fn resolve_rows(spec: &RenderSpec) -> ResolvedRows {
-    let mut extras: Vec<PadKey> = Vec::new();
-    let mut utilities: Vec<PadKey> = Vec::new();
+    let mut utilities = [PadKey::Decimal; 3];
+    let mut util_len = 0usize;
     if spec.show_decimal {
-        utilities.push(PadKey::Decimal);
+        utilities[util_len] = PadKey::Decimal;
+        util_len += 1;
     }
     if spec.show_negative {
-        utilities.push(PadKey::Sign);
+        utilities[util_len] = PadKey::Sign;
+        util_len += 1;
     }
     if spec.show_clear {
-        utilities.push(PadKey::Clear);
+        utilities[util_len] = PadKey::Clear;
+        util_len += 1;
     }
+    let utils = &utilities[..util_len];
 
+    let mut extras: Vec<PadKey> = Vec::new();
     let mut bottom_left = None;
     let mut bottom_right = spec.show_backspace.then_some(PadKey::Backspace);
     let mut action_in_extra_row = false;
@@ -304,40 +309,45 @@ fn resolve_rows(spec: &RenderSpec) -> ResolvedRows {
         match action.placement {
             PadActionPlacement::BottomLeft => {
                 bottom_left = Some(PadKey::Action);
-                extras.extend(utilities);
+                extras.extend_from_slice(utils);
             }
             PadActionPlacement::BottomRight => {
                 if let Some(bs) = bottom_right.take() {
                     bottom_left = Some(bs);
-                    extras.extend(utilities);
-                } else if !utilities.is_empty() {
-                    bottom_left = Some(utilities.remove(0));
-                    extras.extend(utilities);
+                    extras.extend_from_slice(utils);
+                } else if let Some((&first, rest)) = utils.split_first() {
+                    bottom_left = Some(first);
+                    extras.extend_from_slice(rest);
                 }
                 bottom_right = Some(PadKey::Action);
             }
             PadActionPlacement::BottomRow => {
-                if !utilities.is_empty() {
-                    bottom_left = Some(utilities.remove(0));
-                }
-                extras.extend(utilities);
+                let rest = if let Some((&first, rest)) = utils.split_first() {
+                    bottom_left = Some(first);
+                    rest
+                } else {
+                    &[]
+                };
+                extras.reserve(rest.len() + 1);
+                extras.extend_from_slice(rest);
                 extras.push(PadKey::Action);
                 action_in_extra_row = true;
             }
             PadActionPlacement::Auto => {
-                if utilities.is_empty() {
-                    bottom_left = Some(PadKey::Action);
-                } else {
-                    bottom_left = Some(utilities.remove(0));
-                    extras.extend(utilities);
+                if let Some((&first, rest)) = utils.split_first() {
+                    bottom_left = Some(first);
+                    extras.reserve(rest.len() + 1);
+                    extras.extend_from_slice(rest);
                     extras.push(PadKey::Action);
                     action_in_extra_row = true;
+                } else {
+                    bottom_left = Some(PadKey::Action);
                 }
             }
         }
-    } else if !utilities.is_empty() {
-        bottom_left = Some(utilities.remove(0));
-        extras.extend(utilities);
+    } else if let Some((&first, rest)) = utils.split_first() {
+        bottom_left = Some(first);
+        extras.extend_from_slice(rest);
     }
 
     ResolvedRows { bottom_left, bottom_right, extra_row: extras, action_in_extra_row }

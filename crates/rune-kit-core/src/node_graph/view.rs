@@ -338,7 +338,7 @@ impl<S: 'static> NodeGraph<S> {
         let visible_world = state.visible_world_rect(viewport, self.overscan);
         let node_count = state.nodes().len();
 
-        let mut world_children: Vec<El> = Vec::new();
+        let mut world_children: Vec<El> = Vec::with_capacity(node_count.min(64));
         for (idx, node) in state.nodes().iter().enumerate() {
             let Some(world_pos) = state.world_position(&node.id) else {
                 continue;
@@ -529,7 +529,8 @@ fn push_edge_labels(
             continue;
         }
         let selected = state.is_edge_selected(&edge.id);
-        let pill_w = ((label.chars().count() as f32) * 6.5 + 14.0).clamp(32.0, 160.0);
+        let char_count = if label.is_ascii() { label.len() } else { label.chars().count() };
+        let pill_w = ((char_count as f32) * 6.5 + 14.0).clamp(32.0, 160.0);
         let pill_h = 20.0;
         let border_c = if selected { k.c.border_focus } else { k.c.border_base };
         let text_c = if selected { k.c.text_base } else { k.c.text_muted };

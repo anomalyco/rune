@@ -356,8 +356,11 @@ impl<S: 'static> Timeline<S> {
             .size(lane_w, ruler_h)
             .a11y_hidden();
 
-        let mut ruler_children = vec![ruler_canvas];
-        for tick in state.visible_ruler_ticks() {
+        let ticks = state.visible_ruler_ticks();
+        let major_count = ticks.iter().filter(|t| t.major).count();
+        let mut ruler_children = Vec::with_capacity(1 + major_count);
+        ruler_children.push(ruler_canvas);
+        for tick in ticks {
             if !tick.major || tick.x < -8.0 || tick.x > lane_w - 12.0 {
                 continue;
             }
@@ -610,20 +613,18 @@ fn default_track_header(track: &TimelineTrack, theme: TimelineTheme, k: &Kit) ->
                 ),
         );
 
-    let mut flags = String::new();
-    if track.locked {
-        flags.push('L');
-    }
-    if track.muted {
-        flags.push('M');
-    }
-    if track.solo {
-        flags.push('S');
-    }
+    let flags = match (track.locked, track.muted, track.solo) {
+        (false, false, false) => "",
+        (true, false, false) => "L",
+        (false, true, false) => "M",
+        (false, false, true) => "S",
+        (true, true, false) => "LM",
+        (true, false, true) => "LS",
+        (false, true, true) => "MS",
+        (true, true, true) => "LMS",
+    };
     if !flags.is_empty() {
-        header = header.child(
-            text(flags).font(k.ty.mono).color(k.c.text_faint).shrink(),
-        );
+        header = header.child(text(flags).font(k.ty.mono).color(k.c.text_faint).shrink());
     }
     header
 }

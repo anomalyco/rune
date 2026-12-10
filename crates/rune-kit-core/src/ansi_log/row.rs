@@ -1,7 +1,9 @@
 //! Shared row-look, styling, gutter, scroll-wrapper, and frame helpers for
 //! [`AnsiLogView`](super::AnsiLogView) and [`LogView`](super::LogView).
 
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
+use std::hash::Hasher as _;
 
 use rune::{
     Align, Color, El, ScrollSpec, SelectionStyle, TextHighlight, TextStyle, col, rich, row, text,
@@ -80,7 +82,7 @@ impl RowLook {
         let gutter_bg = k.c.layer_01;
         let gutter_border = k.c.border_muted;
         let gutter_fg = k.c.text_faint;
-        let sel_style_hash = selection_style.map(|ss| hash_of(format!("{ss:?}")));
+        let sel_style_hash = selection_style.as_ref().map(hash_debug);
         let hash = hash_of((
             (
                 style,
@@ -132,17 +134,19 @@ impl RowLook {
 
     pub(super) fn build_row(&self, line: &AnsiLine, index: usize, extra_highlights: Vec<TextHighlight>) -> El {
         let resolved = line.resolve_with_bold(&self.palette, self.bold_weight);
-        let mut highlights = Vec::new();
-        if let Some(query) = self.search_query.as_deref()
-            && !query.is_empty()
-        {
+        let highlights = if let Some(query) = self.search_query.as_deref().filter(|q| !q.is_empty()) {
             let fold = Fold::default();
-            for range in find_in_line(line.text(), query, self.search_case_sensitive, fold) {
+            let ranges = find_in_line(line.text(), query, self.search_case_sensitive, fold);
+            let mut out = Vec::with_capacity(ranges.len() + extra_highlights.len());
+            for range in ranges {
                 let is_active = self.active_match_at == Some((index, range.start));
-                highlights.push(self.highlight_colors.highlight(range, is_active));
+                out.push(self.highlight_colors.highlight(range, is_active));
             }
-        }
-        highlights.extend(extra_highlights);
+            out.extend(extra_highlights);
+            out
+        } else {
+            extra_highlights
+        };
 
         let mut t = build_styled_text(line.text(), resolved)
             .key("text")
@@ -363,6 +367,19 @@ pub(super) fn compute_gutter_width(
     };
     let digits = decimal_digits(last_num).max(min_digits.unwrap_or(2)).max(2);
     gutter_width_for_digits(digits, style)
+}
+
+fn hash_debug<T: std::fmt::Debug>(value: &T) -> u64 {
+    struct HashWriter(DefaultHasher);
+    impl std::fmt::Write for HashWriter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(DefaultHasher::new());
+    write!(writer, "{value:?}").ok();
+    writer.0.finish()
 }
 
 #[inline]

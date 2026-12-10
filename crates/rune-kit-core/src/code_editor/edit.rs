@@ -205,7 +205,8 @@ pub fn auto_indent_enter(edit: &mut TextEdit, style: IndentStyle) {
     let (a, b) = edit.range();
     let line_start = edit.line_range(edit.line_of_byte(a)).start;
     let prefix = &edit.text[line_start..a];
-    let indent: String = prefix.chars().take_while(|&c| c == ' ' || c == '\t').collect();
+    let indent_len = prefix.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let indent = &prefix[..indent_len];
     let before_last = prefix.trim_end_matches([' ', '\t']).chars().next_back();
     let after_line_end = edit.line_range(edit.line_of_byte(b)).end;
     let after_first = edit.text[b..after_line_end].trim_start_matches([' ', '\t']).chars().next();
@@ -218,19 +219,33 @@ pub fn auto_indent_enter(edit: &mut TextEdit, style: IndentStyle) {
     let opens_block = matches!(before_last, Some('{' | '(' | '[' | ':'));
 
     if splits_pair {
-        let insert = format!("\n{indent}{unit}\n{indent}");
-        let caret = a + 1 + indent.len() + unit.len();
+        let mut insert = String::with_capacity(2 + indent.len() * 2 + unit.len());
+        insert.push('\n');
+        insert.push_str(indent);
+        insert.push_str(&unit);
+        insert.push('\n');
+        insert.push_str(indent);
+        let caret = a + 1 + indent_len + unit.len();
         edit.undo_group(|e| {
             e.insert(&insert);
             e.set_caret(caret);
         });
     } else if opens_block {
-        let insert = format!("\n{indent}{unit}");
+        let mut insert = String::with_capacity(1 + indent.len() + unit.len());
+        insert.push('\n');
+        insert.push_str(indent);
+        insert.push_str(&unit);
         edit.undo_group(|e| {
             e.insert(&insert);
         });
+    } else if indent.is_empty() {
+        edit.undo_group(|e| {
+            e.insert("\n");
+        });
     } else {
-        let insert = format!("\n{indent}");
+        let mut insert = String::with_capacity(1 + indent.len());
+        insert.push('\n');
+        insert.push_str(indent);
         edit.undo_group(|e| {
             e.insert(&insert);
         });

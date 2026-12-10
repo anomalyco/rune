@@ -165,11 +165,18 @@ fn live_slot(key: &str) -> Rc<LiveSwipeSlot> {
     let slot = rune::runtime_slot(SwipeSlotMap::default, None);
     let mut guard = slot.borrow_mut();
     let map = &mut guard.0;
-    if map.len() >= KEPT_ROWS && !map.contains_key(key) {
-        map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
-        if map.len() >= KEPT_ROWS { map.retain(|_, v| v.drag_active.get()); }
+    if let Some(existing) = map.get(key) {
+        return Rc::clone(existing);
     }
-    Rc::clone(map.entry(key.to_owned()).or_insert_with(|| Rc::new(LiveSwipeSlot::new())))
+    if map.len() >= KEPT_ROWS {
+        map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
+        if map.len() >= KEPT_ROWS {
+            map.retain(|_, v| v.drag_active.get());
+        }
+    }
+    let created = Rc::new(LiveSwipeSlot::new());
+    map.insert(key.to_owned(), Rc::clone(&created));
+    created
 }
 
 fn is_context_menu_key(ev: &KeyEvent) -> bool {

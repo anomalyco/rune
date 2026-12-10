@@ -193,11 +193,20 @@ fn build_port_el<S: 'static>(
         PortDirection::Input => "input",
         PortDirection::Output => "output",
     };
-    let type_desc = port
-        .data_type
-        .as_deref()
-        .map(|t| format!(", type {t}"))
-        .unwrap_or_default();
+    let hint = if is_kbd_target {
+        ". Press Enter or Space to complete connection."
+    } else {
+        ". Drag or press Enter to connect."
+    };
+    let type_len = port.data_type.as_deref().map_or(0, |t| 7 + t.len());
+    let mut description = String::with_capacity(8 + node.title.len() + type_len + hint.len());
+    description.push_str("On node ");
+    description.push_str(&node.title);
+    if let Some(t) = port.data_type.as_deref() {
+        description.push_str(", type ");
+        description.push_str(t);
+    }
+    description.push_str(hint);
 
     let drag_ctx = shared.clone();
     let drag_ep = endpoint.clone();
@@ -218,15 +227,7 @@ fn build_port_el<S: 'static>(
         .role("button")
         .role_description("connection port")
         .label(format!("{} {} port", port.label, dir_name))
-        .description(format!(
-            "On node {}{type_desc}.{}",
-            node.title,
-            if is_kbd_target {
-                " Press Enter or Space to complete connection."
-            } else {
-                " Drag or press Enter to connect."
-            }
-        ))
+        .description(description)
         .absolute(anchor[0] - PORT_HIT_SIZE * 0.5, anchor[1] - PORT_HIT_SIZE * 0.5)
         .size(PORT_HIT_SIZE, PORT_HIT_SIZE)
         .center()

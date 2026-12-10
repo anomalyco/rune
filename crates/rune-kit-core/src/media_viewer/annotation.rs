@@ -135,12 +135,16 @@ pub fn distance_to_segment_aspect(
     let vy = by - ay;
     let len_sq = vx * vx + vy * vy;
     if len_sq <= 1e-12 {
-        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+        let dx = px - ax;
+        let dy = py - ay;
+        return (dx * dx + dy * dy).sqrt();
     }
     let t = (((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0);
     let qx = ax + t * vx;
     let qy = ay + t * vy;
-    ((px - qx).powi(2) + (py - qy).powi(2)).sqrt()
+    let dx = px - qx;
+    let dy = py - qy;
+    (dx * dx + dy * dy).sqrt()
 }
 
 /// Shortest aspect-corrected distance between two normalized segments `a0..=a1` and `b0..=b1`.
