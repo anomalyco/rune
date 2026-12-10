@@ -243,13 +243,11 @@ struct RawKey<T> {
 /// Converts raw signed-second keyframes into a non-negative [`Track<T>`], preserving exact
 /// interpolated values across `t = 0.0` when keyframes precede the composition `ip`.
 fn build_track_from_raw<T: VectorLerp>(mut keys: Vec<RawKey<T>>, default: T) -> Track<T> {
-    if keys.is_empty() {
-        return Track::constant(default);
+    if keys.len() <= 1 {
+        return Track::constant(keys.pop().map_or(default, |k| k.value));
     }
+    // Keep stable sort so equal-timestamp keyframes preserve step-discontinuity order.
     keys.sort_by(|a, b| a.time.total_cmp(&b.time));
-    if keys.len() == 1 {
-        return Track::constant(keys.remove(0).value);
-    }
     let mut out: Vec<TrackKey<T>> = Vec::with_capacity(keys.len());
     let mut started = false;
     for idx in 0..keys.len() {

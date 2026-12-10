@@ -682,7 +682,7 @@ impl PointerState {
 
     #[inline]
     pub(super) fn take_hover_gone(&mut self, path: &str) -> Option<crate::el::WindowFocusFn> {
-        self.hover_gone.iter().position(|g| g.0 == path).map(|i| self.hover_gone.remove(i).1)
+        self.hover_gone.iter().position(|g| g.0 == path).map(|i| self.hover_gone.swap_remove(i).1)
     }
 
     #[inline]
@@ -692,7 +692,7 @@ impl PointerState {
 
     #[inline]
     pub(in crate::runtime) fn take_link_hover_gone(&mut self, path: &str) -> Option<crate::el::LinkHoverFn> {
-        self.link_hover_gone.iter().position(|g| g.0 == path).map(|i| self.link_hover_gone.remove(i).1)
+        self.link_hover_gone.iter().position(|g| g.0 == path).map(|i| self.link_hover_gone.swap_remove(i).1)
     }
 
     #[inline]
@@ -702,7 +702,7 @@ impl PointerState {
 
     #[inline]
     pub(super) fn take_drag_gone(&mut self, path: &str) -> Option<crate::el::DragFn> {
-        self.drag_gone.iter().position(|g| g.0 == path).map(|i| self.drag_gone.remove(i).1)
+        self.drag_gone.iter().position(|g| g.0 == path).map(|i| self.drag_gone.swap_remove(i).1)
     }
 
     #[inline]

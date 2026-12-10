@@ -377,15 +377,13 @@ pub(crate) fn growing(src: &str, style: &DiagramStyle, hover: Option<(Hover, Col
         }
         chain.push(shorter);
     }
-    let last = chain.remove(0);
+    let last = chain[0];
     // On a large cold burst with no cached prefix within `MAX_HELD_LINES`, nobody ever saw the
     // earlier intermediate lines: keep only `before` (the line right before `last`, cached for
     // subsequent tokens on `last`'s line) so a burst never replays dozens of throwaway layouts.
-    if truncated && chain.len() > 1 {
-        chain.truncate(1);
-    }
-    let before = chain.first().copied();
-    for s in chain.into_iter().rev() {
+    let prefixes = if truncated && chain.len() > 2 { &chain[1..2] } else { &chain[1..] };
+    let before = prefixes.first().copied();
+    for &s in prefixes.iter().rev() {
         let pre = (Some(s) == before).then(|| Lookup::new(s, style, hover, true));
         let b = build(s, style, hover, Some(prev));
         if let Some(pre) = pre {

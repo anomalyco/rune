@@ -48,12 +48,11 @@ pub(super) fn acquire_copy_slot(
     }
     // Prefer an idle slot and rotate it to the back so slots cycle evenly.
     if let Some(i) = ring.slots.iter().position(|s| s.in_use.strong_count() == 0) {
-        let mut slot = ring.slots.remove(i);
+        ring.slots[i..].rotate_left(1);
+        let slot = ring.slots.last_mut().expect("position guarantees non-empty");
         let lease = Arc::new(());
         slot.in_use = Arc::downgrade(&lease);
-        let textures = slot.textures.clone();
-        ring.slots.push(slot);
-        return (textures, Some(lease));
+        return (slot.textures.clone(), Some(lease));
     }
     let mut d0 = pipeline::descriptor(size[0], size[1], formats[0]);
     d0.usage |= wgpu::TextureUsages::COPY_DST;

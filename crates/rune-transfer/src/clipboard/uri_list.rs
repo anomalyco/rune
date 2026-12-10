@@ -154,18 +154,15 @@ fn bytes_to_path(bytes: Vec<u8>) -> Option<PathBuf> {
 
 #[cfg(not(unix))]
 fn bytes_to_path(bytes: Vec<u8>) -> Option<PathBuf> {
-    let mut text = String::from_utf8(bytes).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
     let raw = text.as_bytes();
     // `file:///C:/…` (a drive path) needs that leading slash for the authority's path. Only a
     // single letter plus `:` followed by the path (or nothing) is a drive; `/ab/c` is not.
-    if raw.first() == Some(&b'/')
+    let strip_leading_slash = raw.first() == Some(&b'/')
         && raw.get(1).is_some_and(u8::is_ascii_alphabetic)
         && raw.get(2) == Some(&b':')
-        && matches!(raw.get(3), None | Some(b'/'))
-    {
-        text.remove(0);
-    }
-    Some(PathBuf::from(text))
+        && matches!(raw.get(3), None | Some(b'/'));
+    if strip_leading_slash { Some(PathBuf::from(&text[1..])) } else { Some(PathBuf::from(text)) }
 }
 
 #[cfg(test)]
