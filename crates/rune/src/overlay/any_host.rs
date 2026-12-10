@@ -480,6 +480,16 @@ impl AnyHost for OverlayHost {
                 core.release_frame_hold();
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if core.options.keys.takes_keys() => {
+                #[cfg(target_os = "macos")]
+                if (matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape))
+                    || matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)))
+                    && rune_transfer::drag_out::macos::consume_escape(
+                        event.state == winit::event::ElementState::Pressed,
+                        event.repeat,
+                    )
+                {
+                    return;
+                }
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 if crate::platform::wayland::serial::wire::has_listeners() {
                     crate::platform::wayland::serial::wire::drain_all();

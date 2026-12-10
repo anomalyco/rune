@@ -12,12 +12,16 @@ pub mod full_faces;
 pub(crate) mod hidden_axes;
 pub(crate) mod language;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) mod platform_face;
+#[doc(hidden)]
+pub mod platform_face;
 pub(crate) mod script_fonts;
 #[doc(hidden)]
 pub mod system_fonts;
 pub(crate) mod system_weight;
 pub(crate) mod trak;
+pub(crate) mod web_fallback;
+#[doc(hidden)]
+pub mod woff2;
 
 /// Rust-heap metadata gauge for loaded font collections, aliases, file tables, installed-family
 /// catalogs, tracking tables, and face caches (never OS-mapped font bytes).

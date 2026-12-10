@@ -4,15 +4,15 @@ use super::*;
 
 /// Updates pending frame pacing flags before dispatching a `WakeEvent`.
 ///
-/// `DisplayTick` draws the timer's own frame, `FrameSlot` signals swap-chain readiness for an
-/// already-scheduled frame, and `Flash` only updates OS user-attention hints without mutating
-/// app state or requesting a redraw.
+/// `DisplayTick` draws the timer's own frame, `FrameSlot` defers its quiet-timer decision until
+/// `Slot::came_back` resolves the wait outcome, and `Flash` only updates OS user-attention hints
+/// without mutating app state or requesting a redraw.
 pub(in crate::window) fn note_wake_pacing(
     event: &WakeEvent,
     timer_frame: &mut crate::window::surface::TimerFrame,
     loop_frame: &mut crate::window::surface::LoopFrame,
 ) {
-    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::Flash(_, _)) {
+    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_) | WakeEvent::Flash(_, _)) {
         timer_frame.no_longer_quiet();
     }
     // App wakes decide after draining/polling whether they changed anything.
@@ -155,7 +155,11 @@ impl Host {
                 // as Escape closing a modal menu behind a slow WARP or saturated-GPU frame), drain
                 // the input with a zero-draw step so app state, focus, and UI Automation update in
                 // this turn without queueing extra GPU frames.
-                let Some(outcome) = self.win.as_mut().map(|w| w.native.slot.came_back()) else {
+                let Some(outcome) = self.win.as_mut().map(|w| {
+                    let outcome = w.native.slot.came_back();
+                    outcome.apply_quiet_timer(&mut w.timer_frame);
+                    outcome
+                }) else {
                     return;
                 };
                 if outcome.should_drain_input() && self.run_immediate_dispatch(event_loop) {

@@ -34,6 +34,8 @@ extern "C" {
     pub(super) fn style_inline_canvas(canvas: &web_sys::HtmlCanvasElement, spec_height: f32, fit_height: bool);
     #[wasm_bindgen(js_name = nextIdle)]
     pub(crate) fn next_idle(timeout: u32) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = watchDocumentFonts)]
+    pub(crate) fn watch_document_fonts(callback: &js_sys::Function) -> js_sys::Function;
     pub(super) fn viewport(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool) -> js_sys::Function;
     #[wasm_bindgen(js_name = preferredLanguages)]
     pub(crate) fn preferred_languages() -> js_sys::Array;

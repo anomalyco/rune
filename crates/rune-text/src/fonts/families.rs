@@ -55,11 +55,12 @@ pub fn choose_emoji_family(family: Option<&str>) {
     });
 }
 
-/// The slot strings for `sans` and `mono`. Web has no system fonts to fall back on, so its
-/// slots end in the bundled faces.
+/// The slot strings for `sans` and `mono`. On web with `embedded-fonts`, slots end in the
+/// bundled faces before falling through to browser/system fonts; without `embedded-fonts`, the
+/// caller's family lists pass straight through to browser/system fallback.
 pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
     if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
-        (format!("{sans}, Inter"), format!("{mono}, IBM Plex Mono"))
+        super::web_fallback::web_slot_families(sans, mono, cfg!(feature = "embedded-fonts"))
     } else {
         (sans.to_owned(), mono.to_owned())
     }
@@ -268,7 +269,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn families_behind(&self) -> bool {
         if self.isolated {
-            return self.async_fallbacks_ready();
+            return self.full_faces_behind() || self.async_fallbacks_ready();
         }
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
             || self.script_fonts_behind()
@@ -314,7 +315,7 @@ impl TextSystem {
             }?;
             collection.family_name(id).map(str::to_owned)
         };
-        match family {
+        let resolved = match family {
             Family::Sans => family_list(&self.sans, system, &self.sans).into_iter().find_map(&mut find),
             Family::Mono => family_list(&self.mono, system, &self.sans).into_iter().find_map(&mut find),
             Family::Named(list) => named_list(list, system)
@@ -326,7 +327,16 @@ impl TextSystem {
                 .map(|name| FontFamilyName::named(name.as_str()))
                 .chain(family_list(&self.mono, system, &self.sans))
                 .find_map(&mut find),
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if resolved.is_none() {
+            return super::platform_face::FAMILY
+                .iter()
+                .copied()
+                .map(FontFamilyName::named)
+                .find_map(&mut find);
         }
+        resolved
     }
 }
 

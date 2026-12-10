@@ -372,15 +372,23 @@ mod win32 {
     fn came_back_policy_drains_input_only_on_timeout_and_skips_stale_redraw() {
         assert!(CameBack::Ready.should_redraw());
         assert!(!CameBack::Ready.should_drain_input());
+        assert!(CameBack::Ready.preserves_quiet_timer());
 
         assert!(CameBack::TimedOut.should_redraw());
         assert!(CameBack::TimedOut.should_drain_input());
+        assert!(!CameBack::TimedOut.preserves_quiet_timer());
 
         assert!(CameBack::Probe.should_redraw());
         assert!(!CameBack::Probe.should_drain_input());
+        assert!(!CameBack::Probe.preserves_quiet_timer());
+
+        assert!(CameBack::Failed.should_redraw());
+        assert!(!CameBack::Failed.should_drain_input());
+        assert!(!CameBack::Failed.preserves_quiet_timer());
 
         assert!(!CameBack::Stale.should_redraw());
         assert!(!CameBack::Stale.should_drain_input());
+        assert!(CameBack::Stale.preserves_quiet_timer());
     }
 
     /// Regression test for anomalyco/rune#4114: when a heavy/WARP modal-menu frame keeps the DXGI
@@ -610,6 +618,351 @@ mod win32 {
         assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.escapes, 1, "Escape must not fire twice when the GPU frame eventually draws");
+    }
+
+    /// Verifies that a genuine `WAIT_SIGNALLED` `WakeEvent::FrameSlot` preserves an already-quiet
+    /// `Gate::QuietTimer` frame (skipping swapchain acquire/present on unchanged turns and leaving
+    /// the slot `Free` with zero re-wait), while any interrupting key/IME/live update, resize,
+    /// expose, capture, or `after_presented` callback arriving before or after readiness draws new
+    /// content immediately and delivers callbacks without added input latency.
+    #[test]
+    fn slot_quiet_timer_preserves_ready_and_draws_on_input_live_resize_expose_or_capture() {
+        use std::sync::Arc;
+
+        use crate::frame::capture::CapturedData;
+        use crate::input::host_events::{ImeSync, ime_event_core, ime_sync_step};
+        use crate::window::host::events::note_wake_pacing;
+        use crate::window::surface::{LoopFrame, TimerFrame};
+        use crate::window::{Presented, WakeEvent};
+        use crate::{
+            Cx, El, Env, FramePixels, Ime, Key, KeyEvent, Mods, PhysicalInput,
+            PhysicalKeyCode as Code, PresentedOutcome, Runtime, TextEdit, TextStyle, col, text,
+            text_input,
+        };
+
+        struct State { field: TextEdit, ticks: u32, label: String, captures: u32, presented_cbs: u32 }
+        fn view(s: &State, _: &mut Cx<State>) -> El {
+            col().key("root").size(320.0, 120.0).child(text(&s.label)).child(
+                text_input(&s.field, TextStyle::new(14.0, 400.0))
+                    .key("field").label("Field").size(200.0, 32.0).caret_blink(false)
+                    .on_edit(|st: &mut State| &mut st.field),
+            )
+        }
+        fn cfg(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
+            wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                width, height,
+                present_mode: wgpu::PresentMode::AutoVsync,
+                desired_maximum_frame_latency: 1,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                view_formats: vec![],
+                color_space: Default::default(),
+            }
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum GateStep { Skip, QuietUnchanged, QuietDrew, FullDraw }
+        struct Harness {
+            rt: Runtime<State>, ime: ImeSync, config: wgpu::SurfaceConfiguration,
+            presented: Option<Presented>, slot: Slot, timer: TimerFrame, loops: LoopFrame, presents: u32,
+        }
+        impl Harness {
+            fn gate(&mut self, handle: HANDLE, wake: impl Fn() + Send + 'static) -> GateStep {
+                if self.slot.take(Some(handle), wake) == Take::Later { return GateStep::Skip; }
+                self.timer.drawn();
+                let quiet = self.timer.take_quiet()
+                    && Presented::is_valid(&self.presented)
+                    && !self.rt.core().has_pending_frame_captures()
+                    && !self.rt.core().has_pending_after_presented();
+                let _only_loops = self.loops.only_loops();
+                let animating = self.rt.frame(1.0 / 60.0);
+                if quiet {
+                    if self.presented.as_ref().is_some_and(|p| p.unchanged(&self.rt, &self.config, animating, None)) {
+                        return GateStep::QuietUnchanged;
+                    }
+                    self.present(animating);
+                    return GateStep::QuietDrew;
+                }
+                self.present(animating);
+                GateStep::FullDraw
+            }
+            fn present(&mut self, animating: bool) {
+                self.presents += 1;
+                self.slot.presented();
+                let now = crate::time::now();
+                let captures = self.rt.core_mut().take_frame_captures();
+                let after = self.rt.core_mut().take_after_presented();
+                // Simulate the GPU renderer consuming pending glyph/image atlas uploads on present.
+                {
+                    let core = self.rt.core_mut();
+                    core.text.atlas.dirty = None;
+                    for p in &mut core.text.atlas.pages {
+                        p.dirty = None;
+                    }
+                    let _ = core.text.atlas.take_fills();
+                    for p in &mut core.images.pages {
+                        p.dirty = None;
+                    }
+                }
+                let idle = Presented::settle(&mut self.presented, &self.rt, &self.config, animating, None, true, false);
+                assert!(idle || animating);
+                for cap in captures {
+                    let px = FramePixels { width: 1, height: 1, scale: 1.0, rgba: Arc::from([255u8, 0, 0, 255]) };
+                    self.rt.core_mut().answer_frame_capture(cap.id, Ok(CapturedData::Srgb8(px)));
+                }
+                for id in after {
+                    self.rt.core_mut().answer_after_presented(id, PresentedOutcome::Presented(Some(now)));
+                }
+            }
+            fn deliver_slot(&mut self) -> CameBack {
+                note_wake_pacing(&WakeEvent::FrameSlot(0), &mut self.timer, &mut self.loops);
+                let out = self.slot.came_back();
+                out.apply_quiet_timer(&mut self.timer);
+                out
+            }
+            fn wait_quiet(&mut self, sem: &Semaphore, now: crate::time::Instant) -> mpsc::Receiver<()> {
+                let (tx, rx) = mpsc::channel();
+                self.timer.asked_quiet(now);
+                assert_eq!(self.gate(sem.0, move || { tx.send(()).ok(); }), GateStep::Skip);
+                assert!(self.slot.waiting());
+                rx
+            }
+        }
+
+        let now = crate::time::now();
+        let mut field = TextEdit::default();
+        field.focused = true;
+        let mut rt = Runtime::new(
+            State { field, ticks: 0, label: "idle".into(), captures: 0, presented_cbs: 0 },
+            view, (320.0, 120.0), Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let mut ime = ImeSync::default();
+        assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true).set_allowed, Some(true));
+
+        let sem = Semaphore::new(0, 64);
+        let mut h = Harness {
+            rt, ime, config: cfg(320, 120), presented: None,
+            slot: Slot::default(), timer: TimerFrame::default(), loops: LoopFrame::default(), presents: 0,
+        };
+        h.present(false);
+        assert_eq!(h.presents, 1);
+
+        // 1. Unchanged timer across FrameSlot::Ready skips acquire/present and leaves Slot::Free.
+        let rx = h.wait_quiet(&sem, now);
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(h.deliver_slot(), CameBack::Ready);
+        assert_eq!(h.gate(sem.0, || {}), GateStep::QuietUnchanged);
+        assert_eq!(h.presents, 1);
+        assert!(!h.slot.waiting());
+        h.timer.asked_quiet(now);
+        assert_eq!(h.gate(sem.0, || {}), GateStep::QuietUnchanged, "Slot stays Free after no-present turn");
+
+        // 2. Changed timer step on Gate::QuietTimer still draws and presents normally.
+        h.present(false);
+        let rx = h.wait_quiet(&sem, now);
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(h.deliver_slot(), CameBack::Ready);
+        h.rt.update(|s, _| { s.ticks += 1; s.label = format!("tick:{}", s.ticks); });
+        assert_eq!(h.gate(sem.0, || {}), GateStep::QuietDrew);
+        assert_eq!(h.rt.state.label, "tick:1");
+
+        // 3. Key input before FrameSlot readiness is never promoted back to quiet.
+        let rx = h.wait_quiet(&sem, now);
+        let none = Mods::default();
+        let ev = PhysicalInput::Key {
+            key: Code::KeyA, mods: none, pressed: true, repeat: false,
+            text: Some("a".into()), consumed_mods: none,
+        };
+        h.rt.physical_key_input(ev, KeyEvent { key: Key::Text("a".into()), mods: none }, None);
+        h.timer.no_longer_quiet();
+        h.loops.touched();
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(h.deliver_slot(), CameBack::Ready);
+        assert_eq!(h.gate(sem.0, || {}), GateStep::FullDraw);
+        assert_eq!(h.rt.state.field.text, "a");
+
+        // 4. IME commit arriving AFTER FrameSlot readiness (before paint) draws immediately.
+        let rx = h.wait_quiet(&sem, now);
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(h.deliver_slot(), CameBack::Ready);
+        assert!(ime_event_core(h.rt.core_mut(), false, &mut h.ime, None, Ime::Commit("hi".into())).redraw);
+        h.timer.no_longer_quiet();
+        h.loops.touched();
+        assert_eq!(h.gate(sem.0, || {}), GateStep::FullDraw);
+        assert_eq!(h.rt.state.field.text, "ahi");
+
+        // 5. WakeEvent::Live before readiness clears quiet and draws immediately.
+        let rx = h.wait_quiet(&sem, now);
+        note_wake_pacing(&WakeEvent::Live(0), &mut h.timer, &mut h.loops);
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(h.deliver_slot(), CameBack::Ready);
+        assert_eq!(h.gate(sem.0, || {}), GateStep::FullDraw);
+
+        // 6. Resize (in-place reconfigure) before readiness keeps waiting, clears quiet, draws new size.
+        let resized = sem.duplicate();
+        let rx = h.wait_quiet(&sem, now);
+        h.slot.reconfigured(true);
+        h.config = cfg(480, 240);
+        h.rt.set_viewport((480.0, 240.0), 1.0);
+        Presented::invalidate(&mut h.presented);
+        h.timer.no_longer_quiet();
+        h.loops.touched();
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(h.deliver_slot(), CameBack::Ready);
+        assert_eq!(h.gate(resized.0, || {}), GateStep::FullDraw);
+        assert_eq!(h.rt.viewport(), (480.0, 240.0));
+
+        // 7. Expose (invalidated Presented) forces FullDraw even after FrameSlot::Ready.
+        let rx = h.wait_quiet(&sem, now);
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(h.deliver_slot(), CameBack::Ready);
+        Presented::invalidate(&mut h.presented);
+        assert_eq!(h.gate(sem.0, || {}), GateStep::FullDraw);
+
+        // 8. Frame capture & after_presented callbacks before/after readiness force FullDraw and deliver.
+        let rx = h.wait_quiet(&sem, now);
+        h.rt.update(|_, tx| tx.capture_frame::<State>(|s, r, _| { assert!(r.is_ok()); s.captures += 1; }));
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(h.deliver_slot(), CameBack::Ready);
+        assert_eq!(h.gate(sem.0, || {}), GateStep::FullDraw);
+        h.rt.frame(1.0 / 60.0);
+        assert_eq!(h.rt.state.captures, 1);
+
+        let rx = h.wait_quiet(&sem, now);
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert_eq!(h.deliver_slot(), CameBack::Ready);
+        h.rt.update(|_, tx| {
+            tx.after_presented::<State>(|s, o, _| {
+                assert!(matches!(o, PresentedOutcome::Presented(Some(_))));
+                s.presented_cbs += 1;
+            });
+        });
+        assert_eq!(h.gate(sem.0, || {}), GateStep::FullDraw);
+        h.rt.frame(1.0 / 60.0);
+        assert_eq!(h.rt.state.presented_cbs, 1);
+    }
+
+    /// Verifies conservative non-quiet recovery and slot accounting across stale callbacks (after
+    /// reconfigure), wait timeouts with input drain, unknown/failed wait outcomes, repeated probes,
+    /// terminal GPU loss, and no-present quiet turns.
+    #[test]
+    fn slot_quiet_timer_non_quiet_recovery_on_timeout_stale_failed_probe_and_loss() {
+        use crate::frame::clock::FrameClock;
+        use crate::window::host::events::note_wake_pacing;
+        use crate::window::host::gpu_loss::{LatchedWakeAction, classify_latched_wake_event};
+        use crate::window::surface::{LoopFrame, TimerFrame};
+        use crate::window::{WakeEvent, step_immediate_input_core};
+        use crate::{Cx, El, Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode as Code, Runtime, el};
+
+        let now = crate::time::now();
+        let sem = Semaphore::new(0, 64);
+        let resized = sem.duplicate();
+        let mut slot = Slot::default();
+        let mut timer = TimerFrame::default();
+        let mut loops = LoopFrame::default();
+
+        // 1. Stale callback after in-place reconfigure is NOT new work: keeps wait & quiet intact.
+        slot.presented();
+        timer.asked_quiet(now);
+        timer.drawn();
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(slot.take_with_timeout(Some(sem.0), 5_000, move || { tx.send(()).ok(); }), Take::Later);
+        slot.reconfigured(true);
+        assert_eq!(slot.take(Some(resized.0), || {}), Take::Later);
+        note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+        let stale = slot.came_back();
+        assert_eq!(stale, CameBack::Stale);
+        assert!(!stale.should_redraw() && !stale.should_drain_input());
+        stale.apply_quiet_timer(&mut timer);
+        assert!(slot.waiting());
+        sem.release(1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+        let ready = slot.came_back();
+        assert_eq!(ready, CameBack::Ready);
+        ready.apply_quiet_timer(&mut timer);
+        assert!(timer.take_quiet() && loops.only_loops());
+        assert_eq!(slot.take(Some(resized.0), || {}), Take::Draw, "no-present turn leaves Slot::Free");
+
+        // 2. Timeout clears quiet eligibility, drains queued input, and preserves backpressure.
+        #[derive(Default)]
+        struct InputState { keys: u32 }
+        fn input_view(_: &InputState, _: &mut Cx<InputState>) -> El { el().key("root").size(100.0, 100.0) }
+        let mut rt = Runtime::new(InputState::default(), input_view, (100.0, 100.0), Env::default());
+        rt.on_key = Some(|s, ev, _| { if ev.key == Key::Escape { s.keys += 1; return true; } false });
+        rt.frame(0.0);
+        let mut clock = FrameClock::new(now);
+        let none = Mods::default();
+        let esc = PhysicalInput::Key {
+            key: Code::Escape, mods: none, pressed: true, repeat: false, text: None, consumed_mods: none,
+        };
+        rt.physical_key_input(esc, KeyEvent { key: Key::Escape, mods: none }, None);
+        slot.presented();
+        timer.asked_quiet(now);
+        timer.drawn();
+        let timed_out = run_timeout_wait(&mut slot, sem.0, 0);
+        assert_eq!(timed_out, CameBack::TimedOut);
+        timed_out.apply_quiet_timer(&mut timer);
+        assert!(!timer.take_quiet() && timed_out.should_drain_input());
+        let drained = {
+            let (core, mut app) = rt.split_mut();
+            step_immediate_input_core(timed_out.should_drain_input(), core, &mut app, &mut clock, now, false)
+        };
+        assert!(drained && rt.state.keys == 1);
+        assert_eq!(slot.take_with_timeout(Some(sem.0), 5_000, || {}), Take::Later);
+        slot.reset();
+
+        // 3. Unknown/failed wait outcome maps to CameBack::Failed (never Ready) and clears quiet.
+        let unsignalled = Event::new(false);
+        slot.presented();
+        timer.asked_quiet(now);
+        timer.drawn();
+        assert_eq!(slot.take_with_timeout(Some(unsignalled.0), u32::MAX, || {}), Take::Later);
+        let Slot::Waiting { wait, .. } = &slot else { panic!("expected Slot::Waiting") };
+        // SAFETY: `wait.context` is live while owned by `Slot::Waiting`; an unsignalled manual
+        // event with `u32::MAX` (INFINITE) timeout cannot fire concurrently.
+        unsafe { (*wait.context).outcome.store(0xFF, Ordering::Release); }
+        note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+        let failed = slot.came_back();
+        assert_eq!(failed, CameBack::Failed);
+        assert!(failed.should_redraw() && !failed.should_drain_input() && !failed.preserves_quiet_timer());
+        failed.apply_quiet_timer(&mut timer);
+        assert!(!timer.take_quiet() && !slot.waiting());
+        assert_eq!(slot.take(Some(unsignalled.0), || {}), Take::Draw);
+
+        // 4. Repeated timeouts reaching probe budget clear quiet and keep exponential backoff.
+        slot.presented();
+        for _ in 0..(timeout_budget(0) - 1) {
+            assert_eq!(run_timeout_wait(&mut slot, sem.0, 0), CameBack::TimedOut);
+        }
+        timer.asked_quiet(now);
+        timer.drawn();
+        let probe = run_timeout_wait(&mut slot, sem.0, 0);
+        assert_eq!(probe, CameBack::Probe);
+        probe.apply_quiet_timer(&mut timer);
+        assert!(!timer.take_quiet());
+        assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
+        slot.presented();
+        for _ in 0..(timeout_budget(1) - 1) {
+            assert_eq!(run_timeout_wait(&mut slot, sem.0, 0), CameBack::TimedOut);
+        }
+        assert_eq!(run_timeout_wait(&mut slot, sem.0, 0), CameBack::Probe);
+
+        // 5. Terminal GPU loss resets the slot cleanly and drops subsequent FrameSlot wakes.
+        slot.reset();
+        assert!(!slot.waiting());
+        assert_eq!(slot.came_back(), CameBack::Stale);
+        assert_eq!(classify_latched_wake_event(&WakeEvent::FrameSlot(0)), LatchedWakeAction::Drop);
     }
 
     #[test]

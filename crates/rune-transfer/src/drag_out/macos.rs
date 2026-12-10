@@ -6,19 +6,45 @@
 
 use super::{DragImage, DragItem, DragOperation, DragOutStart, DragOutcome, PromisedFile, path_text};
 use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
     runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject}};
 use objc2_app_kit::{NSApplication, NSDragOperation, NSDraggingContext, NSDraggingFormation, NSDraggingItem,
-    NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType,
+    NSDraggingSession, NSDraggingSource, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
     NSFilePromiseProvider, NSFilePromiseProviderDelegate, NSImage, NSPasteboardItem,
     NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
     NSPasteboardTypeURL, NSPasteboardWriting, NSView, NSWindow};
 use objc2_core_foundation::{CFRetained, CFString};
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSLocalizedDescriptionKey, NSObject,
-    NSOperationQueue, NSPOSIXErrorDomain, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{NSArray, NSCocoaErrorDomain, NSData, NSDictionary, NSError,
+    NSLocalizedDescriptionKey, NSObject, NSOperationQueue, NSPOSIXErrorDomain, NSPoint, NSRect,
+    NSSize, NSString, NSURL};
 
 type Done = Box<dyn FnOnce(DragOutcome)>;
 type Muted = Vec<(Retained<NSWindow>, Retained<NSArray<NSPasteboardType>>)>;
+
+const ESCAPE_KEYCODE: u16 = 53;
+/// `NSUserCancelledError` in `NSCocoaErrorDomain`: silent user cancellation in AppKit/Finder.
+const NS_USER_CANCELLED_ERROR: isize = 3072;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionPhase { Active, Escaped, Ended }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeDecision { PassThrough, Consume { cancel_active: bool } }
+
+#[derive(Default)]
+struct EscapeMonitor { token: Option<Retained<AnyObject>> }
+
+impl Drop for EscapeMonitor {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            // SAFETY: `token` came from `NSEvent::addLocalMonitorForEventsMatchingMask_handler`
+            // on the main thread and is removed at most once here on the main thread.
+            unsafe { NSEvent::removeMonitor(&token) };
+        }
+    }
+}
 
 struct Ivars {
     done: RefCell<Option<Done>>,
@@ -28,6 +54,13 @@ struct Ivars {
     /// The app's windows that stop taking drops while this session runs, with the types each
     /// had registered.
     muted: RefCell<Muted>,
+    /// Explicit lifecycle phase (`Active` -> `Escaped` -> `Ended`).
+    phase: Cell<SessionPhase>,
+    /// Shared cancellation flag checked by `PromiseDelegate` on its background `NSOperationQueue`
+    /// so cancelled sessions never invoke `PromisedFile::fulfill_to`.
+    cancelled: Arc<AtomicBool>,
+    /// Local `KeyDown` monitor installed while this drag session is live.
+    monitor: RefCell<EscapeMonitor>,
 }
 
 /// Runs the end callback, which must not unwind into AppKit.
@@ -37,12 +70,42 @@ fn report(done: Done, outcome: DragOutcome) {
     }
 }
 
+impl Ivars {
+    fn settle(&self, out: Option<DragOutcome>) {
+        let monitor = std::mem::take(&mut *self.monitor.borrow_mut());
+        let muted = std::mem::take(&mut *self.muted.borrow_mut());
+        let done = self.done.borrow_mut().take();
+        drop(monitor);
+        unmute(muted);
+        if let (Some(done), Some(out)) = (done, out) { report(done, out); }
+    }
+    fn finish(&self, operation: NSDragOperation) {
+        let mut phase = self.phase.get();
+        let out = finish_session(&mut phase, operation, &self.cancelled);
+        self.phase.set(phase);
+        self.settle(out);
+    }
+    fn cancel_stale(&self) {
+        let mut phase = self.phase.get();
+        let out = drop_session(&mut phase, &self.cancelled);
+        self.phase.set(phase);
+        self.settle(out);
+    }
+}
+
 impl Drop for Ivars {
     /// A session AppKit never ended (say, one started after the button was already up) still
-    /// reports once, when the next drag replaces its source.
+    /// removes its monitor, suppresses unfulfilled file promises, restores muted windows, and
+    /// reports `Cancelled` once when the next drag replaces its source.
     fn drop(&mut self) {
+        let mut phase = self.phase.get();
+        let out = drop_session(&mut phase, &self.cancelled);
+        self.phase.set(phase);
+        drop(std::mem::take(self.monitor.get_mut()));
         unmute(std::mem::take(self.muted.get_mut()));
-        if let Some(done) = self.done.get_mut().take() { report(done, DragOutcome::Cancelled); }
+        if let (Some(done), Some(out)) = (self.done.get_mut().take(), out) {
+            report(done, out);
+        }
     }
 }
 
@@ -60,23 +123,34 @@ define_class!(
     unsafe impl NSDraggingSource for Source {
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn mask(&self, _session: &NSDraggingSession, context: NSDraggingContext) -> NSDragOperation {
-            mask_in(self.ivars().mask.get(), context, self.ivars().within_app.get())
+            let ivars = self.ivars();
+            mask_for(ivars.phase.get(), ivars.mask.get(), context, ivars.within_app.get())
         }
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
         fn ended(&self, _session: &NSDraggingSession, _point: NSPoint, operation: NSDragOperation) {
-            unmute(std::mem::take(&mut *self.ivars().muted.borrow_mut()));
-            let done = self.ivars().done.borrow_mut().take();
-            if let Some(done) = done { report(done, outcome(operation)); }
+            self.ivars().finish(operation);
         }
         #[unsafe(method(ignoreModifierKeysForDraggingSession:))]
-        fn ignore_modifiers(&self, _session: &NSDraggingSession) -> bool { single(self.ivars().mask.get()) }
+        fn ignore_modifiers(&self, _session: &NSDraggingSession) -> bool {
+            let ivars = self.ivars();
+            ivars.phase.get() != SessionPhase::Active || single(ivars.mask.get())
+        }
     }
 );
+
+trait AsIvars { fn as_ivars(&self) -> &Ivars; }
+impl AsIvars for Retained<Source> { fn as_ivars(&self) -> &Ivars { self.ivars() } }
 
 thread_local! {
     // AppKit's session doesn't document retaining its source; one drag runs at a time, so the
     // newest source is kept until the next drag replaces it.
     static LIVE: RefCell<Option<Retained<Source>>> = const { RefCell::new(None) };
+    // Tracks an Escape press that cancelled a live drag so its auto-repeats and release do not
+    // leak into app key handlers.
+    static EAT_ESCAPE_UP: Cell<bool> = const { Cell::new(false) };
+    // Timestamp bits of the cancelling Escape `KeyDown` observed by the local monitor so that
+    // exact event is swallowed once if AppKit also forwards it to winit, never a fresh press.
+    static CANCEL_EVENT_TIME: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 fn outcome(operation: NSDragOperation) -> DragOutcome {
@@ -84,6 +158,55 @@ fn outcome(operation: NSDragOperation) -> DragOutcome {
     else if operation.intersects(NSDragOperation::Move | NSDragOperation::Delete | NSDragOperation::Generic) { DragOutcome::Moved }
     else if operation.contains(NSDragOperation::Link) { DragOutcome::Linked }
     else { DragOutcome::Cancelled }
+}
+
+fn cancel_on_escape(phase: &mut SessionPhase, cancelled: &AtomicBool) -> bool {
+    if *phase != SessionPhase::Active { return false; }
+    *phase = SessionPhase::Escaped;
+    cancelled.store(true, Ordering::Release);
+    true
+}
+
+/// Finalizes a session on `draggingSession:endedAtPoint:operation:`; accepted drops keep
+/// `cancelled == false` so async `NSFilePromiseProvider` writes continue on `NSOperationQueue`.
+fn finish_session(phase: &mut SessionPhase, operation: NSDragOperation, cancelled: &AtomicBool) -> Option<DragOutcome> {
+    if *phase == SessionPhase::Ended { return None; }
+    let escaped = *phase == SessionPhase::Escaped;
+    *phase = SessionPhase::Ended;
+    let result = if escaped { DragOutcome::Cancelled } else { outcome(operation) };
+    if result == DragOutcome::Cancelled { cancelled.store(true, Ordering::Release); }
+    Some(result)
+}
+
+/// Finalizes a dropped source (e.g. replaced before `ended`); leaves `cancelled` untouched if
+/// `ended` already settled an accepted drop.
+fn drop_session(phase: &mut SessionPhase, cancelled: &AtomicBool) -> Option<DragOutcome> {
+    if *phase == SessionPhase::Ended { return None; }
+    *phase = SessionPhase::Ended;
+    cancelled.store(true, Ordering::Release);
+    Some(DragOutcome::Cancelled)
+}
+
+fn step_escape_filter(phase: Option<SessionPhase>, eat_escape_up: &mut bool, pressed: bool, repeat: bool) -> EscapeDecision {
+    if phase == Some(SessionPhase::Active) {
+        if pressed {
+            *eat_escape_up = true;
+            return EscapeDecision::Consume { cancel_active: true };
+        }
+        if *eat_escape_up {
+            *eat_escape_up = false;
+            return EscapeDecision::Consume { cancel_active: false };
+        }
+        return EscapeDecision::PassThrough;
+    }
+    // While `Escaped`, `Ended`, or idle, only swallow auto-repeats and the matching latched
+    // release of the Escape that cancelled a drag — never a fresh non-repeat Escape press.
+    if *eat_escape_up {
+        if !pressed { *eat_escape_up = false; return EscapeDecision::Consume { cancel_active: false }; }
+        if repeat { return EscapeDecision::Consume { cancel_active: false }; }
+        *eat_escape_up = false;
+    }
+    EscapeDecision::PassThrough
 }
 
 /// The operations the source offers: what the item allows, ignoring modifier keys.
@@ -99,9 +222,127 @@ fn mask_in(mask: NSDragOperation, context: NSDraggingContext, within_app: bool) 
     if context == NSDraggingContext::WithinApplication && !within_app { NSDragOperation::None } else { mask }
 }
 
+fn mask_for(phase: SessionPhase, mask: NSDragOperation, context: NSDraggingContext, within_app: bool) -> NSDragOperation {
+    if phase != SessionPhase::Active { NSDragOperation::None } else { mask_in(mask, context, within_app) }
+}
+
 /// Modifier keys pick among several offered operations (Cmd+Option for a link in Finder); with
 /// one on offer they'd only turn the drop into a refusal.
 fn single(mask: NSDragOperation) -> bool { mask.bits().count_ones() <= 1 }
+
+fn is_escape_key_down(ev: &NSEvent) -> bool { ev.r#type() == NSEventType::KeyDown && ev.keyCode() == ESCAPE_KEYCODE }
+fn primary_mouse_button_down() -> bool { NSEvent::pressedMouseButtons() & 1 != 0 }
+fn event_time_bits(ts: f64) -> Option<u64> { (ts > 0.0).then(|| ts.to_bits()) }
+fn current_event_time_bits() -> Option<u64> {
+    let mtm = MainThreadMarker::new()?;
+    event_time_bits(NSApplication::sharedApplication(mtm).currentEvent()?.timestamp())
+}
+
+fn detect_escape_on(
+    slot: &RefCell<Option<impl AsIvars + Clone>>,
+    eat_escape_up: &Cell<bool>,
+    cancel_event_time: &Cell<Option<u64>>,
+    event_time: Option<u64>,
+    mouse_down: impl FnOnce() -> bool,
+) {
+    let Some(phase) = slot.borrow().as_ref().map(|s| s.as_ivars().phase.get()) else { return };
+    if phase == SessionPhase::Ended { return; }
+    if !mouse_down() {
+        // Leave `Source` alive in `LIVE` (now `Ended` and inert) until `begin_in` replaces it so
+        // AppKit's unretained `NSDraggingSource` delegate stays valid if `ended` fires later
+        // (e.g. after a slide-back animation). Clone outside the borrow before `cancel_stale`
+        // runs the `done` callback.
+        let stale = slot.borrow().as_ref().cloned();
+        if phase == SessionPhase::Active { eat_escape_up.set(false); }
+        cancel_event_time.set(None);
+        if let Some(stale) = stale { stale.as_ivars().cancel_stale(); }
+        return;
+    }
+    if phase == SessionPhase::Active {
+        let transitioned = slot.borrow().as_ref().is_some_and(|s| {
+            let ivars = s.as_ivars();
+            let mut p = ivars.phase.get();
+            let t = cancel_on_escape(&mut p, &ivars.cancelled);
+            ivars.phase.set(p);
+            t
+        });
+        if transitioned {
+            eat_escape_up.set(true);
+            cancel_event_time.set(event_time);
+        }
+    }
+}
+
+fn on_escape_detected(event_time: Option<u64>) {
+    LIVE.with(|live| EAT_ESCAPE_UP.with(|eat| CANCEL_EVENT_TIME.with(|ts| {
+        detect_escape_on(live, eat, ts, event_time, primary_mouse_button_down);
+    })));
+}
+
+fn install_escape_monitor() -> EscapeMonitor {
+    let local = block2::RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+        let raw = event.as_ptr();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: AppKit passes a live `NSEvent` pointer to the local monitor on main.
+            let ev = unsafe { event.as_ref() };
+            if is_escape_key_down(ev) {
+                on_escape_detected((!ev.isARepeat()).then(|| ev.timestamp()).and_then(event_time_bits));
+            }
+        })).is_err() {
+            eprintln!("rune: drag-out local escape monitor panicked");
+        }
+        raw
+    });
+    // SAFETY: main thread; `local` returns the live incoming `event` unchanged so AppKit's drag
+    // loop still sees Escape; AppKit copies the block and `EscapeMonitor::drop` removes the token.
+    let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &local) };
+    EscapeMonitor { token }
+}
+
+fn consume_escape_on(
+    slot: &RefCell<Option<impl AsIvars + Clone>>,
+    eat_escape_up: &Cell<bool>,
+    cancel_event_time: &Cell<Option<u64>>,
+    event_time: Option<u64>,
+    pressed: bool,
+    repeat: bool,
+    mouse_down: impl FnOnce() -> bool,
+) -> bool {
+    let mut phase = slot.borrow().as_ref().map(|s| s.as_ivars().phase.get());
+    if matches!(phase, Some(SessionPhase::Active | SessionPhase::Escaped)) && !mouse_down() {
+        // Leave `Source` alive in `LIVE` (now `Ended` and inert) until `begin_in` replaces it so
+        // AppKit's unretained `NSDraggingSource` delegate stays valid if `ended` fires later.
+        let stale = slot.borrow().as_ref().cloned();
+        if phase == Some(SessionPhase::Active) { eat_escape_up.set(false); }
+        if let Some(stale) = stale { stale.as_ivars().cancel_stale(); }
+        phase = Some(SessionPhase::Ended);
+    }
+    let pending_ts = cancel_event_time.take();
+    if pressed && !repeat && pending_ts.is_some() && pending_ts == event_time { return true; }
+    let mut flag = eat_escape_up.get();
+    let decision = step_escape_filter(phase, &mut flag, pressed, repeat);
+    eat_escape_up.set(flag);
+    match decision {
+        EscapeDecision::PassThrough => false,
+        EscapeDecision::Consume { cancel_active } => {
+            if cancel_active && let Some(s) = slot.borrow().as_ref() {
+                let ivars = s.as_ivars();
+                let mut p = ivars.phase.get();
+                if cancel_on_escape(&mut p, &ivars.cancelled) { ivars.phase.set(p); }
+            }
+            true
+        }
+    }
+}
+
+/// Intercepts an Escape key event delivered through winit while a macOS drag-out session is live
+/// (or swallows the matching auto-repeat / release of an Escape that just cancelled a drag).
+pub fn consume_escape(pressed: bool, repeat: bool) -> bool {
+    let event_time = current_event_time_bits();
+    LIVE.with(|live| EAT_ESCAPE_UP.with(|eat| CANCEL_EVENT_TIME.with(|ts| {
+        consume_escape_on(live, eat, ts, event_time, pressed, repeat, primary_mouse_button_down)
+    })))
+}
 
 /// winit's windows accept any file drag and answer Copy whatever the source offers, ignoring an
 /// empty mask, so a drag let go over the app would end Copied without sliding back (and hand
@@ -142,10 +383,13 @@ pub fn begin_in(
     picture: Option<DragImage>,
     done: Done,
 ) {
-    // The previous source drops first (reporting if it never ended, and giving back the drag
-    // types it took), so this session's muting isn't undone. Outside the borrow: it reports.
+    // The previous source settles and drops first (reporting if it never ended, removing its
+    // monitor, suppressing unfulfilled promises, and giving back the drag types it took), so this
+    // session's muting and monitor aren't undone. Outside the borrow: it reports.
     let previous = LIVE.with(|live| live.take());
-    drop(previous);
+    if let Some(previous) = previous { previous.ivars().cancel_stale(); }
+    EAT_ESCAPE_UP.with(|eat| eat.set(false));
+    CANCEL_EVENT_TIME.with(|ts| ts.set(None));
     let Some(mtm) = MainThreadMarker::new() else { return report(done, DragOutcome::Cancelled) };
     let Some(view) = content_view() else { return report(done, DragOutcome::Cancelled) };
     let Some(event) = drag_event(mtm, &view) else { return report(done, DragOutcome::Cancelled) };
@@ -153,7 +397,8 @@ pub fn begin_in(
     // session through LIVE.
     unsafe {
         let (image, frame) = image_and_frame(&start, picture.as_ref());
-        let writers = dragging_writers(&start);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let writers = dragging_writers(&start, &cancelled);
         if writers.is_empty() { return report(done, DragOutcome::Cancelled); }
         let dragging: Vec<Retained<NSDraggingItem>> = writers.iter().enumerate().map(|(i, writer)| {
             let d = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &**writer);
@@ -166,11 +411,20 @@ pub fn begin_in(
         // A drag the app's windows take leaves their drop registration alone.
         let within_app = start.item.drops_within_app();
         let muted = if within_app { Muted::new() } else { mute(mtm) };
-        let source = mtm.alloc::<Source>().set_ivars(Ivars { done: RefCell::new(Some(done)), mask: Cell::new(mask(&start.item)), within_app: Cell::new(within_app), muted: RefCell::new(muted) });
+        let monitor = install_escape_monitor();
+        let source = mtm.alloc::<Source>().set_ivars(Ivars {
+            done: RefCell::new(Some(done)),
+            mask: Cell::new(mask(&start.item)),
+            within_app: Cell::new(within_app),
+            muted: RefCell::new(muted),
+            phase: Cell::new(SessionPhase::Active),
+            cancelled,
+            monitor: RefCell::new(monitor),
+        });
         let source: Retained<Source> = msg_send![super(source), init];
         LIVE.with(|live| *live.borrow_mut() = Some(source.clone()));
         let session = view.beginDraggingSessionWithItems_event_source(&NSArray::from_retained_slice(&dragging), &event, ProtocolObject::from_ref(&*source));
-        // A drop nowhere slides the image back over the element.
+        // A drop nowhere or Escape cancel slides the image back over the element.
         session.setAnimatesToStartingPositionsOnCancelOrFail(true);
         session.setDraggingFormation(NSDraggingFormation::None);
     }
@@ -187,7 +441,7 @@ fn drag_event(mtm: MainThreadMarker, view: &NSView) -> Option<Retained<NSEvent>>
         return current;
     }
     // With the button already up, AppKit would never end the session.
-    if NSEvent::pressedMouseButtons() & 1 == 0 { return None; }
+    if !primary_mouse_button_down() { return None; }
     let window = view.window()?;
     let at = window.mouseLocationOutsideOfEventStream();
     let time = current.as_ref().map_or(0.0, |e| e.timestamp());
@@ -333,6 +587,7 @@ fn pasteboard_items(start: &DragOutStart) -> Vec<Retained<NSPasteboardItem>> {
 struct PromiseDelegateIvars {
     promise: PromisedFile,
     queue: Retained<NSOperationQueue>,
+    cancelled: Arc<AtomicBool>,
 }
 
 define_class!(
@@ -345,9 +600,10 @@ define_class!(
     // SAFETY: `PromiseDelegate` inherits from `NSObject`, which implements `NSObjectProtocol`.
     unsafe impl NSObjectProtocol for PromiseDelegate {}
 
-    // SAFETY: `PromiseDelegate` is `AnyThread` (`PromisedFile` and `NSOperationQueue` are
-    // `Send + Sync`), every method matches AppKit's `NSFilePromiseProviderDelegate` selector ABI,
-    // and every Rust callback boundary is guarded with `catch_unwind`.
+    // SAFETY: `PromiseDelegate` is `AnyThread` (`PromisedFile`, `NSOperationQueue`, and
+    // `Arc<AtomicBool>` are `Send + Sync`), every method matches AppKit's
+    // `NSFilePromiseProviderDelegate` selector ABI, and every Rust callback boundary is guarded
+    // with `catch_unwind`.
     unsafe impl NSFilePromiseProviderDelegate for PromiseDelegate {
         #[unsafe(method_id(filePromiseProvider:fileNameForType:))]
         fn file_name_for_type(
@@ -369,6 +625,11 @@ define_class!(
             url: &NSURL,
             completion_handler: &block2::DynBlock<dyn Fn(*mut NSError)>,
         ) {
+            if self.ivars().cancelled.load(Ordering::Acquire) {
+                let err = cancelled_nserror();
+                completion_handler.call((Retained::as_ptr(&err) as *mut NSError,));
+                return;
+            }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let path = url.to_file_path().ok_or_else(|| {
                     std::io::Error::new(
@@ -376,10 +637,14 @@ define_class!(
                         "promised file destination URL is not a file path",
                     )
                 })?;
-                self.ivars().promise.fulfill_to(&path)
+                if self.ivars().cancelled.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                self.ivars().promise.fulfill_to(&path).map(|()| true)
             }));
             let err = match result {
-                Ok(Ok(())) => None,
+                Ok(Ok(true)) => None,
+                Ok(Ok(false)) => Some(cancelled_nserror()),
                 Ok(Err(e)) => Some(io_error_to_nserror(&e)),
                 Err(_) => Some(io_error_to_nserror(&std::io::Error::other(
                     "promised file writer panicked",
@@ -400,6 +665,14 @@ define_class!(
         }
     }
 );
+
+fn cancelled_nserror() -> Retained<NSError> {
+    // SAFETY: `NSCocoaErrorDomain` is an immutable Foundation static; passing `None` for
+    // `userInfo` creates a standard `NSUserCancelledError` (`3072`) `NSError`.
+    unsafe {
+        NSError::errorWithDomain_code_userInfo(NSCocoaErrorDomain, NS_USER_CANCELLED_ERROR, None)
+    }
+}
 
 fn io_error_to_nserror(err: &std::io::Error) -> Retained<NSError> {
     let code = err.raw_os_error().map_or(5isize, |c| c as isize);
@@ -469,10 +742,12 @@ fn promise_uti(promise: &PromisedFile) -> Retained<NSString> {
 fn promise_provider(
     promise: &PromisedFile,
     queue: Retained<NSOperationQueue>,
+    cancelled: Arc<AtomicBool>,
 ) -> Retained<NSFilePromiseProvider> {
     let alloc = PromiseDelegate::alloc().set_ivars(PromiseDelegateIvars {
         promise: promise.clone(),
         queue,
+        cancelled,
     });
     // SAFETY: `PromiseDelegate` inherits directly from `NSObject`; `super.init` initializes it.
     let delegate: Retained<PromiseDelegate> = unsafe { msg_send![super(alloc), init] };
@@ -497,6 +772,7 @@ fn promise_provider(
 /// `NSFilePromiseProvider` per promised file.
 fn dragging_writers(
     start: &DragOutStart,
+    cancelled: &Arc<AtomicBool>,
 ) -> Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
     let mut out: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = pasteboard_items(start)
         .into_iter()
@@ -505,7 +781,11 @@ fn dragging_writers(
     if !start.item.promises().is_empty() {
         let queue = NSOperationQueue::new();
         for promise in start.item.promises() {
-            out.push(ProtocolObject::from_retained(promise_provider(promise, queue.clone())));
+            out.push(ProtocolObject::from_retained(promise_provider(
+                promise,
+                queue.clone(),
+                Arc::clone(cancelled),
+            )));
         }
     }
     out
@@ -552,26 +832,275 @@ mod tests {
         assert_eq!(outcome(NSDragOperation::None), DragOutcome::Cancelled);
     }
 
+    impl AsIvars for std::rc::Rc<Ivars> {
+        fn as_ivars(&self) -> &Ivars {
+            self
+        }
+    }
+
     fn ivars(log: &std::rc::Rc<RefCell<Vec<DragOutcome>>>) -> Ivars {
         let log = log.clone();
-        Ivars { done: RefCell::new(Some(Box::new(move |o| log.borrow_mut().push(o)))), mask: Cell::new(NSDragOperation::Copy), within_app: Cell::new(false), muted: RefCell::default() }
+        Ivars {
+            done: RefCell::new(Some(Box::new(move |o| log.borrow_mut().push(o)))),
+            mask: Cell::new(NSDragOperation::Copy),
+            within_app: Cell::new(false),
+            muted: RefCell::default(),
+            phase: Cell::new(SessionPhase::Active),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            monitor: RefCell::default(),
+        }
     }
 
     #[test]
     fn a_session_that_never_ended_reports_cancelled_once_on_drop() {
         let log = std::rc::Rc::default();
-        drop(ivars(&log));
+        let iv = ivars(&log);
+        let cancelled = Arc::clone(&iv.cancelled);
+        drop(iv);
         assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        assert!(cancelled.load(Ordering::Acquire), "dropped active session suppresses promises");
     }
 
     #[test]
     fn an_ended_session_does_not_report_again_on_drop() {
         let log = std::rc::Rc::default();
-        let ivars = ivars(&log);
-        let done = ivars.done.borrow_mut().take().unwrap();
-        report(done, DragOutcome::Copied);
-        drop(ivars);
+        let iv = ivars(&log);
+        let cancelled = Arc::clone(&iv.cancelled);
+        let mut phase = iv.phase.get();
+        let out = finish_session(&mut phase, NSDragOperation::Copy, &iv.cancelled).unwrap();
+        iv.phase.set(phase);
+        let done = iv.done.borrow_mut().take().unwrap();
+        report(done, out);
+        drop(iv);
         assert_eq!(*log.borrow(), [DragOutcome::Copied]);
+        assert!(!cancelled.load(Ordering::Acquire), "accepted drop keeps async promises enabled after source drop");
+    }
+
+    #[test]
+    fn escape_cancels_active_session_clears_mask_and_reports_cancelled_once() {
+        let mut phase = SessionPhase::Active;
+        let cancelled = AtomicBool::new(false);
+        let offered = NSDragOperation::Copy | NSDragOperation::Move;
+        assert_eq!(mask_for(phase, offered, NSDraggingContext::OutsideApplication, false), offered);
+        assert_eq!(mask_for(phase, offered, NSDraggingContext::WithinApplication, false), NSDragOperation::None);
+        assert_eq!(mask_for(phase, offered, NSDraggingContext::WithinApplication, true), offered);
+
+        assert!(cancel_on_escape(&mut phase, &cancelled));
+        assert_eq!(phase, SessionPhase::Escaped);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(!cancel_on_escape(&mut phase, &cancelled), "repeat Escape transition is idempotent");
+
+        // Once escaped, no operation is offered to external or in-app destinations.
+        assert_eq!(mask_for(phase, offered, NSDraggingContext::OutsideApplication, false), NSDragOperation::None);
+        assert_eq!(mask_for(phase, offered, NSDraggingContext::WithinApplication, true), NSDragOperation::None);
+
+        // Even if AppKit reports a non-None operation in a race, Escaped always settles Cancelled once.
+        assert_eq!(finish_session(&mut phase, NSDragOperation::Copy, &cancelled), Some(DragOutcome::Cancelled));
+        assert_eq!(phase, SessionPhase::Ended);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(finish_session(&mut phase, NSDragOperation::None, &cancelled), None);
+        assert_eq!(drop_session(&mut phase, &cancelled), None);
+    }
+
+    #[test]
+    fn unaccepted_end_cancels_promises_while_accepted_drop_leaves_them_enabled() {
+        let mut phase = SessionPhase::Active;
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(finish_session(&mut phase, NSDragOperation::None, &cancelled), Some(DragOutcome::Cancelled));
+        assert!(cancelled.load(Ordering::Acquire));
+
+        let mut ok_phase = SessionPhase::Active;
+        let ok_cancelled = AtomicBool::new(false);
+        assert_eq!(finish_session(&mut ok_phase, NSDragOperation::Copy, &ok_cancelled), Some(DragOutcome::Copied));
+        assert!(!ok_cancelled.load(Ordering::Acquire));
+        assert_eq!(drop_session(&mut ok_phase, &ok_cancelled), None);
+        assert!(!ok_cancelled.load(Ordering::Acquire));
+        assert!(!cancel_on_escape(&mut ok_phase, &ok_cancelled));
+        assert!(!ok_cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn escape_filter_swallows_drag_cancel_press_repeats_and_release_only() {
+        let mut eat_up = false;
+        assert_eq!(step_escape_filter(None, &mut eat_up, true, false), EscapeDecision::PassThrough);
+        assert_eq!(step_escape_filter(None, &mut eat_up, false, false), EscapeDecision::PassThrough);
+
+        // Pressing Escape during an active drag consumes and requests cancellation.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Active), &mut eat_up, true, false),
+            EscapeDecision::Consume { cancel_active: true },
+        );
+        assert!(eat_up);
+
+        // Auto-repeat while still Escaped or after Ended is swallowed; release clears the latch.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, true, true),
+            EscapeDecision::Consume { cancel_active: false },
+        );
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Ended), &mut eat_up, true, true),
+            EscapeDecision::Consume { cancel_active: false },
+        );
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Ended), &mut eat_up, false, false),
+            EscapeDecision::Consume { cancel_active: false },
+        );
+        assert!(!eat_up);
+
+        // Next Escape after the drag ended passes through normally.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Ended), &mut eat_up, true, false),
+            EscapeDecision::PassThrough,
+        );
+
+        // Lost KeyUp recovery: a fresh non-repeat Escape press after Ended clears a stale latch.
+        eat_up = true;
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Ended), &mut eat_up, true, false),
+            EscapeDecision::PassThrough,
+        );
+        assert!(!eat_up);
+    }
+
+    #[test]
+    fn escape_filter_passes_fresh_non_repeat_escape_through_while_escaped() {
+        let mut eat_up = true;
+        // Auto-repeat of the cancelling press is consumed while Escaped.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, true, true),
+            EscapeDecision::Consume { cancel_active: false },
+        );
+        assert!(eat_up);
+        // Matching KeyUp clears the latch and is consumed.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, false, false),
+            EscapeDecision::Consume { cancel_active: false },
+        );
+        assert!(!eat_up);
+        // A fresh non-repeat Escape press while still Escaped must pass through to the app.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, true, false),
+            EscapeDecision::PassThrough,
+        );
+        assert!(!eat_up);
+        // Its repeats and release also pass through once unlatched.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, true, true),
+            EscapeDecision::PassThrough,
+        );
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, false, false),
+            EscapeDecision::PassThrough,
+        );
+        // Even if the cancelling KeyUp was lost, a fresh non-repeat press in Escaped clears the
+        // stale latch and passes through instead of swallowing future Escapes.
+        eat_up = true;
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, true, false),
+            EscapeDecision::PassThrough,
+        );
+        assert!(!eat_up);
+    }
+
+    #[test]
+    fn stale_drag_auto_cleans_and_passes_escape_through_when_mouse_button_is_up() {
+        // 1. Stale Active session encountered via `consume_escape_on` with mouse button up.
+        let log = std::rc::Rc::default();
+        let kept = std::rc::Rc::new(ivars(&log));
+        let slot = RefCell::new(Some(std::rc::Rc::clone(&kept)));
+        let eat = Cell::new(false);
+        let ts = Cell::new(None);
+
+        assert!(!consume_escape_on(&slot, &eat, &ts, Some(20), true, false, || false));
+        assert!(slot.borrow().is_some(), "stale Source must stay alive in LIVE until next drag");
+        assert_eq!(kept.phase.get(), SessionPhase::Ended);
+        assert!(kept.cancelled.load(Ordering::Acquire));
+        assert!(kept.done.borrow().is_none());
+        assert!(!eat.get());
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        assert_eq!(mask_for(kept.phase.get(), NSDragOperation::Copy, NSDraggingContext::OutsideApplication, false), NSDragOperation::None);
+        // Late AppKit `ended` callback (e.g. after a slide-back animation) is a safe no-op.
+        kept.finish(NSDragOperation::Copy);
+        kept.finish(NSDragOperation::None);
+        assert_eq!(kept.phase.get(), SessionPhase::Ended);
+        assert!(kept.cancelled.load(Ordering::Acquire));
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        // Subsequent replacement in `begin_in` and drop do not double-report.
+        if let Some(prev) = slot.take() { prev.cancel_stale(); }
+        drop(kept);
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled], "drop after stale cleanup must not double-report");
+
+        // 2. Stale Active session encountered via `detect_escape_on` (local monitor) with mouse up.
+        let log2 = std::rc::Rc::default();
+        let kept2 = std::rc::Rc::new(ivars(&log2));
+        let slot2 = RefCell::new(Some(std::rc::Rc::clone(&kept2)));
+        let eat2 = Cell::new(false);
+        let ts2 = Cell::new(None);
+
+        detect_escape_on(&slot2, &eat2, &ts2, Some(30), || false);
+        assert!(slot2.borrow().is_some(), "stale Source must stay alive in LIVE until next drag");
+        assert_eq!(kept2.phase.get(), SessionPhase::Ended);
+        assert!(kept2.cancelled.load(Ordering::Acquire));
+        assert!(kept2.done.borrow().is_none());
+        assert!(!eat2.get());
+        assert_eq!(ts2.get(), None);
+        assert_eq!(*log2.borrow(), [DragOutcome::Cancelled]);
+        // Late AppKit `ended` callback is a safe no-op while the inert Source stays in LIVE.
+        kept2.finish(NSDragOperation::Copy);
+        assert_eq!(kept2.phase.get(), SessionPhase::Ended);
+        assert!(kept2.cancelled.load(Ordering::Acquire));
+        assert_eq!(*log2.borrow(), [DragOutcome::Cancelled]);
+        // The same Escape press reaches winit and passes through cleanly.
+        assert!(!consume_escape_on(&slot2, &eat2, &ts2, Some(30), true, false, || false));
+        if let Some(prev) = slot2.take() { prev.cancel_stale(); }
+        drop(kept2);
+        assert_eq!(*log2.borrow(), [DragOutcome::Cancelled]);
+    }
+
+    #[test]
+    fn live_drag_escape_swallows_cancelling_press_and_release_but_passes_fresh_escape() {
+        let log = std::rc::Rc::default();
+        let kept = std::rc::Rc::new(ivars(&log));
+        let slot = RefCell::new(Some(std::rc::Rc::clone(&kept)));
+        let eat = Cell::new(false);
+        let ts = Cell::new(None);
+
+        // Local monitor observes Escape during a live drag (mouse button down).
+        detect_escape_on(&slot, &eat, &ts, Some(10), || true);
+        assert_eq!(kept.phase.get(), SessionPhase::Escaped);
+        assert!(kept.cancelled.load(Ordering::Acquire));
+        assert!(eat.get());
+        assert_eq!(ts.get(), Some(10));
+        assert!(log.borrow().is_empty(), "live Escaped session waits for ended or mouse-up");
+
+        // If AppKit also forwards that exact cancelling KeyDown to winit, it is swallowed once.
+        assert!(consume_escape_on(&slot, &eat, &ts, Some(10), true, false, || true));
+        assert_eq!(ts.get(), None);
+        assert!(eat.get());
+
+        // Auto-repeat and matching release are swallowed while still Escaped.
+        assert!(consume_escape_on(&slot, &eat, &ts, Some(11), true, true, || true));
+        assert!(consume_escape_on(&slot, &eat, &ts, Some(12), false, false, || true));
+        assert!(!eat.get());
+
+        // A fresh non-repeat Escape press while still Escaped passes through (even with mouse down).
+        detect_escape_on(&slot, &eat, &ts, Some(13), || true);
+        assert!(!eat.get(), "second Escape in Escaped state must not re-arm latch");
+        assert!(!consume_escape_on(&slot, &eat, &ts, Some(13), true, false, || true));
+
+        // Releasing the mouse while Escaped auto-cleans the session on the next Escape event,
+        // while still swallowing a latched matching KeyUp if Escape was held across mouse-up.
+        eat.set(true);
+        assert!(consume_escape_on(&slot, &eat, &ts, Some(14), false, false, || false));
+        assert!(slot.borrow().is_some(), "cancelled Source must stay alive in LIVE until next drag");
+        assert_eq!(kept.phase.get(), SessionPhase::Ended);
+        assert!(kept.cancelled.load(Ordering::Acquire));
+        assert!(!eat.get());
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        // Late AppKit `ended` callback after mouse-up is a safe no-op.
+        kept.finish(NSDragOperation::Copy);
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        assert!(!consume_escape_on(&slot, &eat, &ts, Some(15), true, false, || false));
     }
 
     #[test]
@@ -668,7 +1197,7 @@ mod tests {
 
     #[test]
     fn promise_provider_delegate_selectors_lazy_cancel_write_and_error() {
-        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{Mutex, atomic::AtomicUsize};
 
         // 1. Cancelled drag (dropped provider) never invokes writer.
         let cancel_calls = Arc::new(AtomicUsize::new(0));
@@ -678,7 +1207,8 @@ mod tests {
             Ok(b"nope".to_vec())
         });
         let queue = NSOperationQueue::new();
-        let provider = promise_provider(&cancel_promise, queue.clone());
+        let active = Arc::new(AtomicBool::new(false));
+        let provider = promise_provider(&cancel_promise, queue.clone(), Arc::clone(&active));
         let delegate = provider.delegate().expect("delegate retained via userInfo");
         assert!(delegate.respondsToSelector(sel!(filePromiseProvider:fileNameForType:)));
         assert!(delegate.respondsToSelector(sel!(filePromiseProvider:writePromiseToURL:completionHandler:)));
@@ -702,7 +1232,7 @@ mod tests {
             write_calls_c.fetch_add(1, Ordering::SeqCst);
             std::fs::write(dest, b"hello mac")
         });
-        let provider = promise_provider(&ok_promise, queue.clone());
+        let provider = promise_provider(&ok_promise, queue.clone(), Arc::clone(&active));
         let delegate = provider.delegate().expect("delegate");
         let dest_url = NSURL::fileURLWithPath(&NSString::from_str(&tmp.to_string_lossy()));
         let got_err: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
@@ -728,7 +1258,7 @@ mod tests {
         .on_error(move |_| {
             err_logged_c.fetch_add(1, Ordering::SeqCst);
         });
-        let provider = promise_provider(&fail_promise, queue);
+        let provider = promise_provider(&fail_promise, queue, active);
         let delegate = provider.delegate().expect("delegate");
         let got_err2: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let got_err2_c = Arc::clone(&got_err2);
@@ -746,12 +1276,61 @@ mod tests {
     }
 
     #[test]
+    fn promise_provider_suppresses_write_when_session_cancelled_by_escape() {
+        use std::sync::{Mutex, atomic::AtomicUsize};
+
+        let tmp = std::env::temp_dir().join(format!("rune-mac-promise-esc-{}.txt", std::process::id()));
+        std::fs::remove_file(&tmp).ok();
+
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let write_calls_c = Arc::clone(&write_calls);
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let err_calls_c = Arc::clone(&err_calls);
+        let promise = PromisedFile::new("escaped.txt", move |dest| {
+            write_calls_c.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(dest, b"should never be written")
+        })
+        .on_error(move |_| {
+            err_calls_c.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let queue = NSOperationQueue::new();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let provider = promise_provider(&promise, queue, Arc::clone(&cancelled));
+        let delegate = provider.delegate().expect("delegate");
+
+        // Escape flips the session's shared cancellation flag before drop fulfillment.
+        let mut phase = SessionPhase::Active;
+        assert!(cancel_on_escape(&mut phase, &cancelled));
+
+        let dest_url = NSURL::fileURLWithPath(&NSString::from_str(&tmp.to_string_lossy()));
+        let seen: Arc<Mutex<Option<(String, isize)>>> = Arc::new(Mutex::new(None));
+        let seen_c = Arc::clone(&seen);
+        let block = block2::RcBlock::new(move |err: *mut NSError| {
+            // SAFETY: `err` is the live `NSError` created by `cancelled_nserror()`.
+            let info = unsafe { err.as_ref().map(|e| (e.domain().to_string(), e.code())) };
+            *seen_c.lock().unwrap() = info;
+        });
+        // SAFETY: invoking our delegate's write selector with a live file URL and completion block.
+        unsafe {
+            let _: () = msg_send![&*delegate, filePromiseProvider: &*provider, writePromiseToURL: &*dest_url, completionHandler: &*block];
+        }
+        // SAFETY: `NSCocoaErrorDomain` is an immutable Foundation static.
+        let expected_domain = unsafe { NSCocoaErrorDomain }.to_string();
+        assert_eq!(*seen.lock().unwrap(), Some((expected_domain, NS_USER_CANCELLED_ERROR)));
+        assert_eq!(write_calls.load(Ordering::SeqCst), 0, "Escape-cancelled promise must never run writer");
+        assert_eq!(err_calls.load(Ordering::SeqCst), 0, "Escape cancel must not fire on_error");
+        assert!(!tmp.exists(), "Escape-cancelled promise must not write destination file");
+    }
+
+    #[test]
     fn dragging_writers_include_promised_files_alongside_eager_items() {
         let item = DragItem::new()
             .text("caption")
             .promise_bytes("first.pdf", || Ok(b"1".to_vec()))
             .promise_bytes("second.txt", || Ok(b"2".to_vec()));
-        let writers = dragging_writers(&start_for(item));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let writers = dragging_writers(&start_for(item), &cancelled);
         assert_eq!(writers.len(), 3, "1 pasteboard item + 2 file promise providers");
     }
 }

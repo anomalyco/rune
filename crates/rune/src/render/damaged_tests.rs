@@ -545,11 +545,11 @@ fn arm_loop_partial_redraw_presents_full_drawable_across_copy_and_blit_paths() {
             let atlas = GlyphAtlas::of(&rt.text.atlas);
             let mut used_arm_loop = false;
             if let Some(p) = looped
-                && damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas).is_ok()
+                && damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas, rt.fade_stops()).is_ok()
                 && renderer.arm_loop(&gpu.device, &gpu.queue, rt.core().paint_count(), &rt.instances, p, clear, size, OFFSCREEN_FORMAT, copy_dst).is_ok()
             {
                 used_arm_loop = true;
-            } else if let Plan::Part { draw, .. } = damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, true) {
+            } else if let Plan::Part { draw, .. } = damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, rt.fade_stops(), true) {
                 renderer.arm_damage(&gpu.device, &gpu.queue, &draw, clear, size, OFFSCREEN_FORMAT, copy_dst);
             }
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
@@ -720,7 +720,7 @@ fn changed_group_partial_redraw_updates_shadow_overflowing_child_nested_and_life
     let mut damage = Damage::default();
     let mut draw_step = |rt: &mut Runtime<u8>| {
         rt.frame(0.0);
-        let plan = damage.plan(renderer.last_instances(), &rt.instances, size, rt.clear_color(), 1, GlyphAtlas::of(&rt.text.atlas), true);
+        let plan = damage.plan(renderer.last_instances(), &rt.instances, size, rt.clear_color(), 1, GlyphAtlas::of(&rt.text.atlas), rt.fade_stops(), true);
         let rects = match &plan {
             Plan::Part { draw, .. } => Some(&draw[..]),
             Plan::All(_) => None,
@@ -827,12 +827,12 @@ fn arm_loop_transparent_overlay_rotating_icon_matches_fresh_across_copy_and_blit
             let atlas = GlyphAtlas::of(&rt.text.atlas);
             let mut used_arm_loop = false;
             if let Some(p) = looped
-                && damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas).is_ok()
+                && damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas, rt.fade_stops()).is_ok()
                 && renderer.arm_loop(&gpu.device, &gpu.queue, rt.core().paint_count(), &rt.instances, p, clear, size, OFFSCREEN_FORMAT, copy_dst).is_ok()
             {
                 used_arm_loop = true;
             } else {
-                let _ = damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, true);
+                let _ = damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, rt.fade_stops(), true);
             }
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());

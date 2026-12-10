@@ -963,18 +963,18 @@ fn prepare_matches_expected_ui_slice_and_offscreen_invalidates_baseline() {
     let clear = [0.0, 0.0, 0.0, 1.0];
     let ga = GlyphAtlas::default();
     let mut ui = vec![square(10.0, 10.0)];
-    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, true, false), Plan::All(_)));
+    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, [0.0; 2], true, false), Plan::All(_)));
     renderer.next_instances(1, None, &ui);
     renderer.prepare(device, queue, &mut atlas, &ui, SIZE);
     assert!(renderer.last_instances().is_some(), "matching prepare keeps UI baseline for Compositor::partial_frames");
     #[cfg(not(target_arch = "wasm32"))]
     assert!(renderer.held_instances(1, ui.len()).is_some());
     ui[0] = square(30.0, 10.0);
-    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, true, false), Plan::Part { .. }));
+    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, [0.0; 2], true, false), Plan::Part { .. }));
     // Second prepare without next_instances (or with a custom slice) invalidates the baseline.
     renderer.prepare(device, queue, &mut atlas, &ui, SIZE);
     assert!(renderer.last_instances().is_none());
-    assert_eq!(damage.can_patch_loop_with(renderer.last_instances(), &ui, &[0], SIZE, clear, 1, ga, false), Err("no previous frame"));
+    assert_eq!(damage.can_patch_loop_with(renderer.last_instances(), &ui, &[0], SIZE, clear, 1, ga, [0.0; 2], false), Err("no previous frame"));
     let other = vec![square(0.0, 0.0)];
     renderer.next_instances(2, None, &ui);
     renderer.prepare(device, queue, &mut atlas, &other, SIZE);

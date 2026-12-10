@@ -111,6 +111,9 @@ pub(crate) enum CameBack {
     /// Consecutive timeouts reached `timeout_budget(probes)` with no signal: allow one fallback
     /// probe draw so a swap chain whose signal was lost can still recover.
     Probe,
+    /// The wait returned an unknown or failed outcome: drop the wait (`Free`) and recover with a
+    /// conservative non-quiet redraw so `acquire` can inspect the surface and device.
+    Failed,
     /// Not waiting, or the current wait has not completed yet (a stale wake from an earlier wait):
     /// leave the active wait undisturbed.
     Stale,
@@ -118,8 +121,9 @@ pub(crate) enum CameBack {
 
 #[cfg(target_os = "windows")]
 impl CameBack {
-    /// Whether this wake belongs to a completed wait and should re-run the frame gate (`Ready` and
-    /// `Probe` draw; `TimedOut` re-checks GPU and swap-chain liveness and re-arms the wait).
+    /// Whether this wake belongs to a completed wait and should re-run the frame gate (`Ready`,
+    /// `Probe`, and `Failed` draw; `TimedOut` re-checks GPU and swap-chain liveness and re-arms
+    /// the wait).
     #[inline]
     pub(crate) const fn should_redraw(self) -> bool {
         !matches!(self, Self::Stale)
@@ -131,6 +135,25 @@ impl CameBack {
     #[inline]
     pub(crate) const fn should_drain_input(self) -> bool {
         matches!(self, Self::TimedOut)
+    }
+
+    /// Whether this wake leaves an existing quiet timer frame eligible for `Gate::QuietTimer`.
+    ///
+    /// Only a genuine swap-chain signal (`Ready`) or an ignored stale wake (`Stale`) preserves
+    /// quiet eligibility; timeout, fallback probe, and failed/unknown wait recovery keep
+    /// conservative non-quiet redraws.
+    #[inline]
+    pub(crate) const fn preserves_quiet_timer(self) -> bool {
+        matches!(self, Self::Ready | Self::Stale)
+    }
+
+    /// Updates `timer_frame` for this resolved `WakeEvent::FrameSlot` outcome without ever
+    /// promoting a non-quiet (`Owed` or `Idle`) frame into a quiet one.
+    #[inline]
+    pub(crate) fn apply_quiet_timer(self, timer_frame: &mut crate::window::surface::TimerFrame) {
+        if !self.preserves_quiet_timer() {
+            timer_frame.no_longer_quiet();
+        }
     }
 }
 
@@ -219,7 +242,9 @@ impl Slot {
     /// The registered wait came back. Signalled: the swap chain has room (its count is ours now).
     /// Timed out: the frame is still queued, so it stays owed until the next gate checks liveness
     /// and re-arms the wait, granting at most exponentially backed-off probe draws if the object
-    /// never signals. Stale wakes (while the active wait is still pending) are ignored.
+    /// never signals. Any unknown or failed wait outcome resets the slot to `Free` and returns
+    /// `CameBack::Failed` for conservative non-quiet recovery. Stale wakes (while the active wait
+    /// is still pending) are ignored.
     pub(crate) fn came_back(&mut self) -> CameBack {
         let Slot::Waiting { wait, timeouts, probes } = self else {
             return CameBack::Stale;
@@ -243,7 +268,7 @@ impl Slot {
             }
             _ => {
                 *self = Slot::Free;
-                CameBack::Ready
+                CameBack::Failed
             }
         }
     }

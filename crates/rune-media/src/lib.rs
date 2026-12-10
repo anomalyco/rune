@@ -2,6 +2,7 @@
 //! reach these types through `rune`, which re-exports them.
 
 pub mod audio;
+pub mod clock;
 mod lock;
 pub mod native_surface;
 pub mod recorder;
@@ -36,6 +37,20 @@ pub use audio::AudioRenderInfo;
 pub use audio::AudioTrim;
 pub use audio::SampleFormat;
 pub use audio::list_audio_input_devices;
+pub use clock::BarrierFailure;
+pub use clock::BarrierStatus;
+pub use clock::ClockError;
+pub use clock::ClockMode;
+pub use clock::FrameBarrier;
+pub use clock::FrameClock;
+pub use clock::FrameIndex;
+pub use clock::FrameRate;
+pub use clock::RationalTime;
+pub use clock::ReadinessKind;
+pub use clock::ReadinessToken;
+pub use clock::RealtimeStep;
+pub use clock::SeekReceipt;
+pub use clock::TokenResolution;
 pub use native_surface::NativeSurface;
 pub use native_surface::SurfaceFit;
 pub use native_surface::SurfacePlace;

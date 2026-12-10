@@ -1,12 +1,31 @@
-// Text Rune's fonts can't draw, shaped, measured and drawn by the browser (`text/platform_face.rs`):
-// an offscreen 2D canvas with the system's fonts, shaping and colour emoji, at zero bytes.
+// Text Rune's loaded SFNT/WOFF2 fonts can't draw (or browser/system fallback text when bundled
+// fonts are omitted or late fonts are loading), shaped, measured and drawn by the browser
+// (`text/platform_face.rs`): a 2D canvas with the system's and page's fonts, shaping and colour
+// emoji, at zero extra bytes.
 let context = null;
 // The state last set: setting a font costs a parse each time.
 let last = '';
 
+function createCanvas2d() {
+    if (typeof globalThis.OffscreenCanvas === 'function') {
+        try {
+            const ctx = new globalThis.OffscreenCanvas(64, 64).getContext('2d', { willReadFrequently: true });
+            if (ctx) return ctx;
+        } catch {}
+    }
+    if (typeof globalThis.document?.createElement === 'function') {
+        const canvas = globalThis.document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 64;
+        return canvas.getContext?.('2d', { willReadFrequently: true }) ?? null;
+    }
+    return null;
+}
+
 function setup(font, rtl, lang) {
-    context ??= new OffscreenCanvas(64, 64).getContext('2d', { willReadFrequently: true });
+    context ??= createCanvas2d();
     const c = context;
+    if (!c) return null;
     const state = `${font}|${rtl}|${lang}`;
     if (state === last) return c;
     last = state;
@@ -19,9 +38,16 @@ function setup(font, rtl, lang) {
     return c;
 }
 
+// Test-only hook so unit tests can reset cached canvas state cleanly between scenarios.
+export function _resetCanvasForTests() {
+    context = null;
+    last = '';
+}
+
 // The width of each prefix of `text` that ends at the UTF-16 offsets `ends`, in px.
 export function measurePrefixes(font, text, rtl, lang, ends) {
     const c = setup(font, rtl, lang);
+    if (!c) return new Float64Array(ends.length);
     return Float64Array.from(ends, (end) => c.measureText(text.slice(0, end)).width);
 }
 
@@ -31,6 +57,7 @@ export function measurePrefixes(font, text, rtl, lang, ends) {
 // (emoji). Empty when nothing is drawn.
 export function rasterize(font, text, rtl, lang, phase) {
     const c = setup(font, rtl, lang);
+    if (!c) return new Uint8Array(0);
     const m = c.measureText(text);
     const left = Math.floor(phase - m.actualBoundingBoxLeft) - 1;
     const right = Math.ceil(phase + m.actualBoundingBoxRight) + 1;
