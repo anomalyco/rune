@@ -1,3 +1,17 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index af3df8048..f2db9c66c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,7 +12,7 @@
+ [package]
+ edition = "2024"
+ rust-version = "1.87"
+-name = "accesskit_windows"
++name = "rune-accesskit-windows"
+ version = "0.35.2"
+ authors = ["The AccessKit contributors"]
+ build = false
+
 diff --git a/src/adapter.rs b/src/adapter.rs
 index 38044d3..59bf60f 100644
 --- a/src/adapter.rs

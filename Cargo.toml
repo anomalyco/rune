@@ -173,55 +173,6 @@ sctk-adwaita = { path = "vendor/sctk-adwaita" }
 # a text's shaping, layouts identical). Re-made by `scripts/vendor-parley-engine.sh <version>` when parley is bumped; apps that build
 # Rune patch it too.
 parley_engine = { path = "vendor/parley_engine" }
-# accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks reach
-# UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and NVDA's
-# heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its text
-# pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); item roles
-# read their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled
-# items in a flat tree report their own level's set size without leaking container sizes onto
-# containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`, and
-# `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
-# disconnects all cached UIA COM providers on window teardown; and table cells and tables have
-# UIA's GridItem and Grid patterns (a merged cell's span). Re-made by
-# `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped; apps that build Rune
-# patch it too.
-accesskit_windows = { path = "vendor/accesskit_windows" }
-# accesskit_atspi_common as published plus `vendor/accesskit_atspi_common.patch`: item roles read
-# their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled items in
-# a flat tree report their own level's `setsize` to AT-SPI without leaking container sizes onto
-# containers; `aria_current` maps to the AT-SPI2 `current` object attribute (W3C Core-AAM 1.2);
-# and custom accessibility actions (`Action::CustomAction`) are exposed on AT-SPI's `Action`
-# interface; and a table cell with its row and column has the TableCell interface's place, span
-# and table (`accesskit_unix` serves it). Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
-# bumped; apps that build Rune patch it too.
-accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
-# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and column
-# reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged cell; the
-# published adapter registers none. Re-made by `scripts/vendor-accesskit-unix.sh <version>` when
-# AccessKit is bumped; apps that build Rune patch it with accesskit_atspi_common (that one lists the
-# TableCell interface this one serves: without it, Linux readers are told of an interface nobody answers).
-accesskit_unix = { path = "vendor/accesskit_unix" }
-# accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility as
-# AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none VoiceOver
-# knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll views reach
-# NSAccessibility as AppKit's `AXScrollArea` (`NSAccessibilityScrollAreaRole`, matching WebKit and
-# Chromium) instead of `AXUnknown`; `aria_current` reaches VoiceOver as WebKit/Chromium's
-# `AXARIACurrent` attribute; custom accessibility actions reach VoiceOver's Actions rotor as
-# `NSAccessibilityCustomAction` via `accessibilityCustomActions`; and the accessibility
-# children, focused element and hit test leave the adapter alone off the main thread, which AppKit
-# calls them on while the process queries itself, so they answer from the superclass instead of
-# racing or panicking on the main thread's borrow; on the main thread those three methods also
-# include native AppKit subviews (merging `[super accessibilityChildren]`, delegating
-# `accessibilityHitTest:` to visible native subviews before AccessKit, and forwarding
-# `accessibilityFocusedUIElement` to a focused descendant native `NSView`) so embedded native
-# views such as `WKWebView` remain reachable by VoiceOver; and a field past Rune's 64 KiB text-run
-# limit keeps its line, string and selection ranges, answered from its value when a reader asks;
-# a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`) for
-# a merged cell; and outline/table rows expose `AXIndex`, 0-based `AXDisclosureLevel`,
-# `AXDisclosing`, `AXExpanded`, `AXVisibleRows`, and row expand/collapse notifications.
-# Re-made by
-# `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped; apps that build Rune patch it too.
-accesskit_macos = { path = "vendor/accesskit_macos" }
 
 [workspace.package]
 edition = "2024"

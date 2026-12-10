@@ -1,3 +1,17 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 1be3d331f..b932a26f3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,7 +12,7 @@
+ [package]
+ edition = "2024"
+ rust-version = "1.87"
+-name = "accesskit_atspi_common"
++name = "rune-accesskit-atspi-common"
+ version = "0.21.1"
+ authors = ["The AccessKit contributors"]
+ build = false
+
 diff --git a/src/adapter.rs b/src/adapter.rs
 index 58255cf..1ab76ef 100644
 --- a/src/adapter.rs

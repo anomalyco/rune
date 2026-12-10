@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 rust-version = "1.87"
-name = "accesskit_unix"
+name = "rune-accesskit-unix"
 version = "0.24.1"
 authors = ["The AccessKit contributors"]
 build = false
@@ -53,7 +53,9 @@ path = "src/lib.rs"
 version = "0.25.2"
 
 [dependencies.accesskit_atspi_common]
+package = "rune-accesskit-atspi-common"
 version = "0.21.1"
+path = "../accesskit_atspi_common"
 
 [dependencies.async-channel]
 version = "2.1.1"
