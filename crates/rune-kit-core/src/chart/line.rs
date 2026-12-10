@@ -51,9 +51,14 @@ pub struct LineChart {
 
 impl LineChart {
     /// `key` names the chart's elements; give each chart on screen its own.
+    #[inline]
     pub fn new(key: impl Into<String>) -> LineChart {
+        LineChart::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> LineChart {
         LineChart {
-            key: key.into(),
+            key,
             label: None,
             labels: Vec::new(),
             series: Vec::new(),

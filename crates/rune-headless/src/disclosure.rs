@@ -111,9 +111,14 @@ pub struct Disclosure {
 
 impl Disclosure {
     /// Creates a headless disclosure keyed `key` in state `open`.
+    #[inline]
     pub fn new(key: impl Into<String>, open: bool) -> Self {
+        Self::new_inner(key.into(), open)
+    }
+
+    fn new_inner(key: String, open: bool) -> Self {
         Self {
-            key: key.into(),
+            key,
             trigger_key: None,
             content_key: None,
             open,
