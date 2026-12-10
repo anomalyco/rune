@@ -148,6 +148,7 @@ const _: () = {
     assert!(COMPACT_STYLE_BLOCK_BYTES == 4096);
     assert!(COMPACT_STYLE_BLOCK_BYTES <= 16_384);
     assert!(COMPACT_MAX_STYLES >= MIN_COMPACT_GLYPH_RUN);
+    assert!(COMPACT_MAX_STYLES <= u8::MAX as usize);
 };
 
 /// One contiguous root-level eligible gray-glyph run backed by the `24 B` compact vertex buffer
@@ -292,11 +293,13 @@ pub(crate) fn span_overlaps_ranges(ranges: &[Range<u32>], span: &Range<usize>) -
 /// Returns `true` when a `Baseline::Shadow` UI commit frame's changed `spans` are guaranteed not
 /// to alter the synchronized `24 B` compact gray-glyph plan or overlap `wide_skipped`.
 ///
-/// Requiring `prev_len == instances.len()` and `!rebatch` proves every changed slot kept
-/// bit-identical `Instance::params` (and therefore identical `Kind`), so checking
-/// [`affects_compact_plan`] on the new instances catches both additions and removals of
-/// `Kind::Glyph`, `Kind::Layer`, and `Kind::LayerEnd` — including `< MIN_COMPACT_GLYPH_RUN`
-/// glyphs and layer boundaries that were not recorded in `wide_skipped`.
+/// Invariant: when `prev_len == instances.len()` and `!rebatch` (`!diff.rebatch` from
+/// `block_hash::diff_with_shadow_from_occ_spans`), `classify_shadow_span_counted` never exits
+/// early and verifies `bytemuck::cast::<[f32; 4], u128>(old.params) == new.params` on every slot
+/// in every dirty span, proving `old.kind() == new.kind()`. Checking [`affects_compact_plan`] on
+/// the new instances therefore catches both additions and removals of `Kind::Glyph`,
+/// `Kind::Layer`, and `Kind::LayerEnd` — including `< MIN_COMPACT_GLYPH_RUN` glyphs and layer
+/// boundaries absent from `wide_skipped`.
 #[inline]
 pub(crate) fn can_bypass_compact_for_shadow_spans(
     prev_len: usize,

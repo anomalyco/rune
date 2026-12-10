@@ -599,14 +599,15 @@ impl CompactGlyphGpu {
             now.saturating_duration_since(self.last_uploaded)
                 >= crate::upload::block_hash::SHADOW_QUIET_AFTER
         });
+        let ws_target = self.wide_skipped.len().max(16);
         if should_release {
             self.apply_sync(CompactSyncEvent::ShadowReleased);
             self.new_skipped_scratch = Vec::new();
             self.flushed_ranges_scratch = Vec::new();
         } else {
             self.new_skipped_scratch.clear();
-            if self.new_skipped_scratch.capacity() > 32 {
-                self.new_skipped_scratch.shrink_to(16);
+            if self.new_skipped_scratch.capacity() > ws_target.saturating_mul(2) {
+                self.new_skipped_scratch.shrink_to(ws_target);
             }
             self.flushed_ranges_scratch.clear();
             if self.flushed_ranges_scratch.capacity() > 32 {
@@ -614,7 +615,6 @@ impl CompactGlyphGpu {
             }
         }
         self.plan.shrink_oversized();
-        let ws_target = self.wide_skipped.len().max(16);
         if self.wide_skipped.capacity() > ws_target.saturating_mul(2) {
             self.wide_skipped.shrink_to(ws_target);
         }

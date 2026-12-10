@@ -316,7 +316,7 @@ fn pack_from_differential_fuzz_bit_identical_to_fresh_pack() {
             0..=4 if !scene.is_empty() => {
                 // Edit a contiguous run of 1..=14 slots anywhere in the scene.
                 let start = (next_u64() as usize) % scene.len();
-                let count = 1 + ((next_u64() as usize) % 14).min(scene.len() - start);
+                let count = (1 + ((next_u64() as usize) % 14)).min(scene.len() - start);
                 let burst_glyph = (next_u64() % 3) != 0;
                 let burst_page = ((next_u64() >> 3) % 2) as u32;
                 let burst_style = ((next_u64() >> 6) % 74) as usize;
