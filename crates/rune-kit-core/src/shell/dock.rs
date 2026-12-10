@@ -10,13 +10,11 @@
 //! bumps in multi-window apps), while leaving terminal `Leave` unrestricted on drop/end.
 
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
     AcceptsPayloadHandler, Color, DragPayload, El, PayloadDropHandler, PayloadHover,
-    PayloadHoverHandler, PointerEvent, StateAccess, StateRef, Transition, Tx, el,
+    PayloadHoverHandler, PointerEvent, StateAccess, StateRef, Tx, el,
 };
 
 pub use rune_headless::dock::{
@@ -29,16 +27,22 @@ pub use rune_headless::dock::{
 use crate::Kit;
 use crate::shell::{MinApplies, SplitAxis, SplitPane};
 
+pub use preview::DockDropPreview;
+use runtime::{
+    DockRuntime, DropCallback, HoverCallback, PaneBuilder, PaneKeyFn, PreviewBuilder, PreviewStyle, SourceIdFn,
+    SplitBinder, SplitStyle, kept_runtime, resolve_pointer_target,
+};
+
+mod preview;
+mod runtime;
+
 #[cfg(test)]
 #[path = "dock_tests.rs"]
 mod tests;
 
-const DEFAULT_PREVIEW_FILL_ALPHA: f32 = 0.14;
 const DEFAULT_PREVIEW_BORDER_WIDTH: f32 = 2.0;
 const DEFAULT_PREVIEW_INSET: f32 = 4.0;
 const DEFAULT_DOCK_KEY: &str = "dock";
-const DEFAULT_PREVIEW_KEY: &str = "dock-drop-preview";
-const KEPT_DOCKS: usize = 64;
 
 impl From<DockAxis> for SplitAxis {
     #[inline]
@@ -57,214 +61,6 @@ impl From<SplitAxis> for DockAxis {
 fn sanitize_nonneg(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value.max(0.0) } else { fallback }
 }
-
-/// Standalone `Kit`-styled drop-zone preview overlay for a [`DockEdge`].
-///
-/// Mount inside any pane or workspace wrapper after its content child. Uses physical edge pinning
-/// and fractional sizing so it paints accurately on the first frame without RTL inversion, and
-/// takes no ordinary pointer hits (`a11y_hidden`).
-pub struct DockDropPreview {
-    edge: DockEdge,
-    fraction: f32,
-    inset: f32,
-    fill: Option<Color>,
-    border_color: Option<Color>,
-    border_width: f32,
-    radius: Option<f32>,
-    key: Option<String>,
-}
-
-impl DockDropPreview {
-    /// Creates a drop-zone preview overlay highlighting `edge`.
-    pub fn new(edge: DockEdge) -> Self {
-        Self {
-            edge,
-            fraction: DEFAULT_LEAF_SPLIT_RATIO,
-            inset: DEFAULT_PREVIEW_INSET,
-            fill: None,
-            border_color: None,
-            border_width: DEFAULT_PREVIEW_BORDER_WIDTH,
-            radius: None,
-            key: None,
-        }
-    }
-    /// Sets the element key of the overlay wrapper (default `"dock-drop-preview"`).
-    pub fn key(mut self, key: impl Into<String>) -> Self { self.key = Some(key.into()); self }
-    /// Sets the fractional width (`Left`/`Right`) or height (`Top`/`Bottom`) covered (`0.0..=1.0`).
-    pub fn fraction(mut self, fraction: f32) -> Self { self.fraction = clamp_dock_ratio(fraction, 0.0, 1.0); self }
-    /// Sets the inner padding inset in logical points around the highlight box (default `4.0`).
-    pub fn inset(mut self, points: f32) -> Self { self.inset = sanitize_nonneg(points, DEFAULT_PREVIEW_INSET); self }
-    /// Overrides the translucent fill colour (default `kit.c.bg_accent.alpha(0.14)`).
-    pub fn fill(mut self, color: Color) -> Self { self.fill = Some(color); self }
-    /// Overrides the border colour (default `kit.c.border_focus`).
-    pub fn border_color(mut self, color: Color) -> Self { self.border_color = Some(color); self }
-    /// Overrides the border thickness in logical points (default `2.0`).
-    pub fn border_width(mut self, points: f32) -> Self {
-        self.border_width = sanitize_nonneg(points, DEFAULT_PREVIEW_BORDER_WIDTH);
-        self
-    }
-    /// Overrides the corner radius in logical points (default `kit.radius.md`).
-    pub fn radius(mut self, points: f32) -> Self { self.radius = Some(sanitize_nonneg(points, 0.0)); self }
-
-    /// Builds the non-hit-tested preview overlay element using semantic tokens from `k`.
-    pub fn build(self, k: &Kit) -> El {
-        let key = self.key.unwrap_or_else(|| DEFAULT_PREVIEW_KEY.to_owned());
-        let fill = self.fill.unwrap_or_else(|| k.c.bg_accent.alpha(DEFAULT_PREVIEW_FILL_ALPHA));
-        let border_color = self.border_color.unwrap_or(k.c.border_focus);
-        let radius = self.radius.unwrap_or(k.radius.md);
-        let frac = self.fraction;
-
-        let slot = match self.edge {
-            DockEdge::Left => el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w_frac(frac),
-            DockEdge::Right => el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w_frac(frac),
-            DockEdge::Top => el().pin(Some(0.0), Some(0.0), Some(0.0), None).h_frac(frac),
-            DockEdge::Bottom => el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h_frac(frac),
-            DockEdge::Center => el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
-        };
-
-        let mut highlight = el()
-            .key([key.as_str(), "-fill"].concat())
-            .w_full()
-            .h_full()
-            .fill(fill)
-            .radius(radius)
-            .a11y_hidden()
-            .transition(Transition::none());
-        if self.border_width > 0.0 {
-            highlight = highlight.border(self.border_width, border_color);
-        }
-        slot.key(key).padding(self.inset).a11y_hidden().transition(Transition::none()).child(highlight)
-    }
-}
-
-struct DockRuntime<Id> {
-    hovered: RefCell<Option<DockDropTarget<Id>>>,
-    leaf_rects: RefCell<Vec<(Id, [f32; 4])>>,
-}
-
-impl<Id: PartialEq> DockRuntime<Id> {
-    fn new() -> Self {
-        Self { hovered: RefCell::new(None), leaf_rects: RefCell::new(Vec::new()) }
-    }
-    fn record_leaf(&self, id: Id, rect: [f32; 4]) {
-        let mut rects = self.leaf_rects.borrow_mut();
-        if let Some((_, slot)) = rects.iter_mut().find(|(existing, _)| existing == &id) {
-            *slot = rect;
-        } else {
-            rects.push((id, rect));
-        }
-    }
-    fn prune_for_layout(&self, layout: &DockLayout<Id>) {
-        self.leaf_rects.borrow_mut().retain(|(id, _)| {
-            if let Some(max_id) = layout.maximized() { id == max_id && layout.contains(id) } else { layout.contains(id) }
-        });
-        let mut hovered = self.hovered.borrow_mut();
-        let stale = match hovered.as_ref() {
-            Some(DockDropTarget::Empty) => !layout.is_empty(),
-            Some(DockDropTarget::Leaf { pane, .. }) => {
-                !layout.contains(pane) || layout.maximized().is_some_and(|m| m != pane)
-            }
-            Some(DockDropTarget::Outer(_)) => layout.is_empty(),
-            None => false,
-        };
-        if stale { *hovered = None; }
-    }
-}
-
-/// One map per dock id type: the runtime slot is keyed by `DockMap<Id>`'s type, so a lookup
-/// borrows `key` as `&str` with no owned `(String, TypeId)` key and no `dyn Any` downcast.
-struct DockMap<Id>(HashMap<String, Rc<DockRuntime<Id>>>);
-
-impl<Id> Default for DockMap<Id> {
-    fn default() -> Self {
-        Self(HashMap::new())
-    }
-}
-
-fn kept_runtime<Id: PartialEq + 'static>(key: &str) -> Rc<DockRuntime<Id>> {
-    if rune::current_runtime_id() == 0 {
-        return Rc::new(DockRuntime::new());
-    }
-    let slot = rune::runtime_slot(DockMap::<Id>::default, None);
-    let mut guard = slot.borrow_mut();
-    let map = &mut guard.0;
-    // Every build looks its dock up: a hit borrows `key` and never allocates one.
-    if let Some(hit) = map.get(key) {
-        return Rc::clone(hit);
-    }
-    if map.len() >= KEPT_DOCKS {
-        map.retain(|_, v| Rc::strong_count(v) > 1);
-        if map.len() >= KEPT_DOCKS {
-            map.clear();
-        }
-    }
-    let created = Rc::new(DockRuntime::new());
-    map.insert(key.to_owned(), Rc::clone(&created));
-    created
-}
-
-fn resolve_pointer_target<Id: Clone + PartialEq>(
-    layout: &DockLayout<Id>,
-    rt: &DockRuntime<Id>,
-    pt: PointerEvent,
-    zones: DockZoneConfig,
-) -> Option<DockDropTarget<Id>> {
-    if layout.is_empty() {
-        let inside = pt.w > 0.0 && pt.h > 0.0 && pt.x >= 0.0 && pt.y >= 0.0 && pt.x <= pt.w && pt.y <= pt.h;
-        return inside.then_some(DockDropTarget::Empty);
-    }
-    if let Some(edge) = hit_test_outer_edge(pt.x, pt.y, pt.w, pt.h, zones.outer_edge_band) {
-        return Some(DockDropTarget::Outer(edge));
-    }
-    let frac = zones.effective_edge_fraction();
-    for (id, [lx, ly, lw, lh]) in rt.leaf_rects.borrow().iter() {
-        if let Some(edge) = hit_test_leaf(pt.window_x - lx, pt.window_y - ly, *lw, *lh, frac) {
-            return Some(DockDropTarget::Leaf { pane: id.clone(), edge });
-        }
-    }
-    resolve_drop_target(layout, [0.0, 0.0, pt.w, pt.h], [pt.x, pt.y], zones)
-}
-
-#[derive(Clone, Copy, Default)]
-struct SplitStyle {
-    min_pane_size: f32,
-    min_applies: MinApplies,
-    divider_width: Option<f32>,
-    handle_size: Option<f32>,
-    divider_color: Option<Color>,
-    active_divider_color: Option<Color>,
-    tab_stop: bool,
-    step: Option<[f32; 2]>,
-}
-
-#[derive(Clone, Copy)]
-struct PreviewStyle {
-    inset: f32,
-    fill: Option<Color>,
-    border_color: Option<Color>,
-    border_width: f32,
-    radius: Option<f32>,
-}
-
-impl Default for PreviewStyle {
-    fn default() -> Self {
-        Self {
-            inset: DEFAULT_PREVIEW_INSET,
-            fill: None,
-            border_color: None,
-            border_width: DEFAULT_PREVIEW_BORDER_WIDTH,
-            radius: None,
-        }
-    }
-}
-
-type SplitBinder = Rc<dyn Fn(SplitPane, DockPath) -> SplitPane>;
-type HoverCallback<Id> = Rc<dyn Fn(StateAccess<'_>, Option<DockDropTarget<Id>>, &mut Tx)>;
-type DropCallback<Id> = Rc<dyn Fn(StateAccess<'_>, &DragPayload, DockDropTarget<Id>, &mut Tx)>;
-type SourceIdFn<Id> = Rc<dyn Fn(&DragPayload) -> Option<Id>>;
-type PaneBuilder<'a, Id> = Box<dyn Fn(&Id) -> El + 'a>;
-type PaneKeyFn<'a, Id> = Box<dyn Fn(&Id) -> String + 'a>;
-type PreviewBuilder<'a, Id> = Box<dyn Fn(&DockDropTarget<Id>, &Kit) -> El + 'a>;
 
 /// Thin docking container composing nested [`SplitPane`]s and Rune payload drag/drop.
 ///
