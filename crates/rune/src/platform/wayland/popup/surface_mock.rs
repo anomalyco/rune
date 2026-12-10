@@ -8,16 +8,17 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
-use wayland_client::globals::GlobalListContents;
+use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use super::super::positioner::PopupBufferLayout;
 use super::super::surface::{PopupSurfaceFactory, PopupSurfaceOps};
+use super::super::wire::{register_display_thread, shutdown};
 use crate::platform::wayland::wire_test_support::{
     push_str, push_u32, send_done, send_msg, u32_at,
 };
@@ -26,7 +27,7 @@ use crate::runtime::RuntimeCore;
 use crate::{Color, Env, Runtime, el};
 
 #[derive(Default)]
-pub(super) struct HostState;
+struct HostState;
 impl Dispatch<WlRegistry, GlobalListContents> for HostState {
     fn event(
         _: &mut Self,
@@ -256,18 +257,104 @@ pub(super) fn sample_rt() -> Runtime<()> {
     rt
 }
 
-pub(super) fn display_handle(host: &Connection) -> RawDisplayHandle {
+fn display_handle(host: &Connection) -> RawDisplayHandle {
     RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
         NonNull::new(host.display().id().as_ptr().cast()).expect("wl_display ptr"),
     ))
 }
 
+/// Owns the client-side Wayland `Connection`, `EventQueue`, `GlobalList`, and parent proxies
+/// so `shutdown()` always runs before `Connection` drops and every connection clone drops
+/// before `MockCompositor` joins (including while unwinding from a panic).
+pub(super) struct TestHost {
+    _parent_xdg: XdgSurface,
+    _parent_wl: WlSurface,
+    _wm_base: XdgWmBase,
+    _compositor: WlCompositor,
+    _qh: QueueHandle<HostState>,
+    _globals: GlobalList,
+    _queue: EventQueue<HostState>,
+    pub(super) conn: Connection,
+    pub(super) display_ptr: usize,
+    pub(super) parent_ptr: NonNull<std::ffi::c_void>,
+}
+
+impl TestHost {
+    pub(super) fn new(client: UnixStream) -> Self {
+        let conn = Connection::from_socket(client).expect("socket");
+        let display_ptr = conn.display().id().as_ptr() as usize;
+        register_display_thread(display_ptr);
+        let (globals, queue) = registry_queue_init::<HostState>(&conn).expect("globals");
+        let qh = queue.handle();
+        let compositor = globals
+            .bind::<WlCompositor, _, _>(&qh, 1..=6, ())
+            .expect("compositor");
+        let wm_base = globals
+            .bind::<XdgWmBase, _, _>(&qh, 1..=5, ())
+            .expect("wm_base");
+        let parent_wl = compositor.create_surface(&qh, ());
+        let parent_xdg = wm_base.get_xdg_surface(&parent_wl, &qh, ());
+        let parent_ptr = NonNull::new(parent_xdg.id().as_ptr().cast()).expect("parent xdg ptr");
+        conn.flush().ok();
+        Self {
+            _parent_xdg: parent_xdg,
+            _parent_wl: parent_wl,
+            _wm_base: wm_base,
+            _compositor: compositor,
+            _qh: qh,
+            _globals: globals,
+            _queue: queue,
+            conn,
+            display_ptr,
+            parent_ptr,
+        }
+    }
+
+    pub(super) fn display_handle(&self) -> RawDisplayHandle {
+        display_handle(&self.conn)
+    }
+}
+
+impl Drop for TestHost {
+    fn drop(&mut self) {
+        shutdown();
+    }
+}
+
 pub(super) struct MockCompositor {
     pub(super) op_rx: mpsc::Receiver<WireOp>,
-    pub(super) cmd_tx: mpsc::Sender<ServerCmd>,
+    cmd_tx: Option<mpsc::Sender<ServerCmd>>,
     pub(super) timeline: Arc<Mutex<Vec<TimelineEvent>>>,
     pub(super) violations: Arc<Mutex<Vec<String>>>,
-    pub(super) thread: std::thread::JoinHandle<()>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl MockCompositor {
+    pub(super) fn send(&self, cmd: ServerCmd) {
+        if let Some(tx) = self.cmd_tx.as_ref() {
+            tx.send(cmd).ok();
+        }
+    }
+
+    pub(super) fn finish(mut self) {
+        drop(self.cmd_tx.take());
+        if let Some(thread) = self.thread.take() {
+            let saw_eof = thread.join().expect("mock compositor thread panicked");
+            assert!(
+                saw_eof,
+                "mock compositor exited via channel close while client socket was still open"
+            );
+        }
+    }
+}
+
+impl Drop for MockCompositor {
+    fn drop(&mut self) {
+        drop(self.cmd_tx.take());
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
 }
 
 pub(super) fn spawn_compositor(
@@ -285,7 +372,7 @@ pub(super) fn spawn_compositor(
         .set_read_timeout(Some(Duration::from_millis(20)))
         .ok();
 
-    let thread = std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || -> bool {
         let mut emit = |op: WireOp| {
             tl_thread
                 .lock()
@@ -310,42 +397,50 @@ pub(super) fn spawn_compositor(
         let mut header = [0u8; 8];
 
         loop {
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    ServerCmd::ConfigurePopup {
-                        popup,
-                        xdg_surface,
-                        x,
-                        y,
-                        w,
-                        h,
-                        serial,
-                    } => {
-                        let mut p = Vec::new();
-                        push_i32(&mut p, x);
-                        push_i32(&mut p, y);
-                        push_i32(&mut p, w);
-                        push_i32(&mut p, h);
-                        send_msg(&mut server, popup, 0, &p).ok();
-                        let mut s = Vec::new();
-                        push_u32(&mut s, serial);
-                        send_msg(&mut server, xdg_surface, 0, &s).ok();
-                    }
-                    ServerCmd::PopupDone { popup } => {
-                        send_msg(&mut server, popup, 1, &[]).ok();
-                    }
-                    ServerCmd::FrameDone { callback } => {
-                        send_done(&mut server, callback, 0).ok();
-                    }
-                    ServerCmd::PreferredFractionalScale { frac, scale_120 } => {
-                        let mut p = Vec::new();
-                        push_u32(&mut p, scale_120);
-                        send_msg(&mut server, frac, 0, &p).ok();
-                    }
-                    ServerCmd::PreferredBufferScale { surface, factor } => {
-                        let mut p = Vec::new();
-                        push_i32(&mut p, factor);
-                        send_msg(&mut server, surface, 2, &p).ok();
+            let mut cmd_closed = false;
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(cmd) => match cmd {
+                        ServerCmd::ConfigurePopup {
+                            popup,
+                            xdg_surface,
+                            x,
+                            y,
+                            w,
+                            h,
+                            serial,
+                        } => {
+                            let mut p = Vec::new();
+                            push_i32(&mut p, x);
+                            push_i32(&mut p, y);
+                            push_i32(&mut p, w);
+                            push_i32(&mut p, h);
+                            send_msg(&mut server, popup, 0, &p).ok();
+                            let mut s = Vec::new();
+                            push_u32(&mut s, serial);
+                            send_msg(&mut server, xdg_surface, 0, &s).ok();
+                        }
+                        ServerCmd::PopupDone { popup } => {
+                            send_msg(&mut server, popup, 1, &[]).ok();
+                        }
+                        ServerCmd::FrameDone { callback } => {
+                            send_done(&mut server, callback, 0).ok();
+                        }
+                        ServerCmd::PreferredFractionalScale { frac, scale_120 } => {
+                            let mut p = Vec::new();
+                            push_u32(&mut p, scale_120);
+                            send_msg(&mut server, frac, 0, &p).ok();
+                        }
+                        ServerCmd::PreferredBufferScale { surface, factor } => {
+                            let mut p = Vec::new();
+                            push_i32(&mut p, factor);
+                            send_msg(&mut server, surface, 2, &p).ok();
+                        }
+                    },
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        cmd_closed = true;
+                        break;
                     }
                 }
             }
@@ -357,19 +452,22 @@ pub(super) fn spawn_compositor(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
+                    if cmd_closed {
+                        return false;
+                    }
                     continue;
                 }
-                Err(_) => break,
+                Err(_) => return true,
             }
             let sender = u32_at(&header, 0);
             let w1 = u32_at(&header, 4);
             let (size, opcode) = ((w1 >> 16) as usize, (w1 & 0xffff) as u16);
             if size < 8 {
-                break;
+                return false;
             }
             let mut payload = vec![0u8; size - 8];
             if server.read_exact(&mut payload).is_err() {
-                break;
+                return true;
             }
 
             if sender == 1 && opcode == 1 && payload.len() >= 4 {
@@ -605,10 +703,10 @@ pub(super) fn spawn_compositor(
     });
     MockCompositor {
         op_rx,
-        cmd_tx,
+        cmd_tx: Some(cmd_tx),
         timeline,
         violations,
-        thread,
+        thread: Some(thread),
     }
 }
 

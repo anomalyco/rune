@@ -11,9 +11,9 @@ use super::memo::{PairHasher, PreBlock, PreItem, PreRow};
 use super::*;
 
 /// Estimated bytes of text-linked blocks kept beyond those on screen.
-const BLOCK_CACHE_BYTES: usize = 4 << 20;
+const BLOCK_CACHE_BYTES: usize = 2 << 20;
 /// Estimated bytes of text-linked table rows kept beyond those on screen.
-const ROW_CACHE_BYTES: usize = 2 << 20;
+const ROW_CACHE_BYTES: usize = 1 << 20;
 /// Recently linked whole documents kept for zero-clone frame-to-frame hits (matched by `Weak`
 /// identity on the underlying cached parse `Rc`s plus the hook's key and closure type).
 const RECENT_DOCS: usize = 4;

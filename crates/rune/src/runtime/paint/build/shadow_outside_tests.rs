@@ -230,7 +230,9 @@ fn unfilled_shadow_outside_keeps_interior_white_and_outer_pixels_identical_cpu_a
             }
         }
         assert!(interior_checked > 20_000);
-        assert!(exterior_shadowed > 5_000, "{label}: shadow must still render outside the box");
+        // Linear-light blending onto `Rgba8UnormSrgb` gamma-lifts faint shadow tails closer to 255,
+        // yielding ~4,774 exterior pixels below 245 vs ~8,868 under sRGB blending.
+        assert!(exterior_shadowed > 4_000, "{label}: shadow must still render outside the box");
     };
 
     let mut rt_full = make_rt(false, true);

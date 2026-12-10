@@ -272,4 +272,20 @@ fn deferred_open_urls_queue_only_when_native_and_deferred_and_preserve_callbacks
     assert!(rt.keys_queued());
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state, [Ok(())]);
+
+    // Redacted launches preserve redact_logs = true through the deferred Wayland queue.
+    rt.update(|_, tx| {
+        tx.open_url_redacted("https://auth.example.com/start?state=secret1").unwrap();
+        tx.open_url_redacted_then(
+            "https://auth.example.com/start?state=secret2",
+            |seen: &mut Seen, res, _| seen.push(res),
+        )
+        .unwrap();
+    });
+    let redacted_deferred = rt.core_mut().host.take_pending_open_urls();
+    assert_eq!(redacted_deferred.len(), 2);
+    assert!(redacted_deferred[0].redact_logs);
+    assert!(redacted_deferred[0].opened.is_none());
+    assert!(redacted_deferred[1].redact_logs);
+    assert!(redacted_deferred[1].opened.is_some());
 }

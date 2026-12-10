@@ -3,8 +3,8 @@
 use super::*;
 
 /// Estimated bytes of column widths kept beyond the tables on screen.
-const WIDTHS_BYTES: usize = 1 << 20;
-const ROW_WIDTHS_BYTES: usize = 512 << 10;
+const WIDTHS_BYTES: usize = 512 << 10;
+const ROW_WIDTHS_BYTES: usize = 256 << 10;
 
 /// Per column: the content's width on one line and its longest word (capped, then whole),
 /// padding included.

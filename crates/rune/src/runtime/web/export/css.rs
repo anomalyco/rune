@@ -113,9 +113,31 @@ pub(super) fn color(c: Color) -> String {
     }
 }
 
+/// How the exported root sizes vertically in CSS (`Child` for non-root elements).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum RootBox {
+    /// A non-root element: emit its authored width/height/min/max declarations.
+    Child,
+    /// A content-sized root (`fit_content_height`, `web_document`, or scrollable playground
+    /// stage): fill width and grow vertically with content.
+    FitHeight,
+    /// A fixed-viewport window root: fill width and hold a definite height so `h_full` /
+    /// percentage-height descendants resolve against the exported viewport height.
+    FixedHeight(f32),
+}
+
+fn push_root_height_bound(d: &mut Decls, prop: &'static str, raw: CompactLength, viewport_h: f32) {
+    match raw.tag() {
+        CompactLength::LENGTH_TAG if raw.value().is_finite() => d.push((prop, px(raw.value().max(0.0)))),
+        CompactLength::PERCENT_TAG if raw.value().is_finite() => d.push((prop, px((raw.value() * viewport_h).max(0.0)))),
+        CompactLength::FIT_CONTENT_KEYWORD_TAG => d.push((prop, "fit-content".into())),
+        _ => {}
+    }
+}
+
 /// The element's box: what differs from a Rune element's defaults, which the page's base rule
 /// (`display: flex; position: relative; box-sizing: border-box`) already sets.
-pub(super) fn layout(s: &Style, root: bool) -> Decls {
+pub(super) fn layout(s: &Style, root_box: RootBox) -> Decls {
     let mut d: Decls = Vec::new();
     let push_len = |d: &mut Decls, prop: &'static str, raw: CompactLength, default: &str| {
         if let Some(v) = len(raw).filter(|v| v != default) { d.push((prop, v)); }
@@ -166,16 +188,41 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
         push_len(&mut d, "top", s.inset.top.into_raw(), "auto");
         push_len(&mut d, "bottom", s.inset.bottom.into_raw(), "auto");
     }
-    if root {
-        // The root fills the page's width and grows with its content.
-        d.push(("width", "100%".into()));
-    } else {
-        push_len(&mut d, "width", s.size.width.into_raw(), "auto");
-        push_len(&mut d, "height", s.size.height.into_raw(), "auto");
-        push_len(&mut d, "min-width", s.min_size.width.into_raw(), "auto");
-        push_len(&mut d, "min-height", s.min_size.height.into_raw(), "auto");
-        push_len(&mut d, "max-width", s.max_size.width.into_raw(), "auto");
-        push_len(&mut d, "max-height", s.max_size.height.into_raw(), "auto");
+    match root_box {
+        RootBox::FitHeight => {
+            // The root fills the page's width and grows with its content.
+            d.push(("width", "100%".into()));
+        }
+        RootBox::FixedHeight(viewport_h) => {
+            // A window root fills the page's width and holds a definite height from `--size` so
+            // `h_full` / percentage-height descendants do not collapse to zero.
+            d.push(("width", "100%".into()));
+            let raw_h = s.size.height.into_raw();
+            match raw_h.tag() {
+                CompactLength::LENGTH_TAG if raw_h.value().is_finite() => {
+                    d.push(("height", px(raw_h.value().max(0.0))));
+                }
+                CompactLength::PERCENT_TAG if raw_h.value().is_finite() => {
+                    d.push(("height", px((raw_h.value() * viewport_h).max(0.0))));
+                }
+                CompactLength::FIT_CONTENT_KEYWORD_TAG => {
+                    d.push(("height", "fit-content".into()));
+                }
+                _ => {
+                    d.push(("height", px(viewport_h)));
+                }
+            }
+            push_root_height_bound(&mut d, "min-height", s.min_size.height.into_raw(), viewport_h);
+            push_root_height_bound(&mut d, "max-height", s.max_size.height.into_raw(), viewport_h);
+        }
+        RootBox::Child => {
+            push_len(&mut d, "width", s.size.width.into_raw(), "auto");
+            push_len(&mut d, "height", s.size.height.into_raw(), "auto");
+            push_len(&mut d, "min-width", s.min_size.width.into_raw(), "auto");
+            push_len(&mut d, "min-height", s.min_size.height.into_raw(), "auto");
+            push_len(&mut d, "max-width", s.max_size.width.into_raw(), "auto");
+            push_len(&mut d, "max-height", s.max_size.height.into_raw(), "auto");
+        }
     }
     if let Some(r) = s.aspect_ratio { d.push(("aspect-ratio", num(r))); }
     let sides = |r: &taffy::geometry::Rect<CompactLength>| [r.top, r.right, r.bottom, r.left].map(len);

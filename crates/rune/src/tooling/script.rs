@@ -23,7 +23,7 @@ pub(crate) const MAX_SCRIPT_SECS: f64 = 86_400.0;
 
 #[cfg(test)]
 pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
-    try_parse_script(list).unwrap_or_else(|e| die(&e))
+    try_parse_script(list).unwrap_or_else(|e| panic!("invalid test script: {e}"))
 }
 
 pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {

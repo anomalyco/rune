@@ -276,8 +276,22 @@ fn a_show_whose_display_went_before_its_surface_was_made_reads_no_failure() {
 #[test]
 fn resolve_wayland_output_returns_gone_for_disconnected_targets() {
     use super::lifetime::{WaylandOutputTarget, resolve_wayland_output};
-    use crate::{DisplayTarget, NativeDisplayId};
+    use crate::{DisplayId, DisplayTarget, NativeDisplayId};
 
+    // Explicit DisplayId -> Output(id) when present, Gone when absent (including synthetic IDs).
+    assert_eq!(
+        resolve_wayland_output(
+            &DisplayTarget::Id(DisplayId::from_raw(7)),
+            |id| id.raw().and_then(|n| u32::try_from(n).ok()),
+            |_| false,
+            None,
+        ),
+        WaylandOutputTarget::Output(7),
+    );
+    assert_eq!(
+        resolve_wayland_output(&DisplayTarget::Id(DisplayId::from_raw(7)), |_| None, |id| id == 7, Some(7)),
+        WaylandOutputTarget::Gone,
+    );
     // Connected Wayland native ID -> Output(id); disconnected -> Gone (never Any).
     assert_eq!(
         resolve_wayland_output(&DisplayTarget::Native(NativeDisplayId::Wayland(7)), |_| None, |id| id == 7, None),

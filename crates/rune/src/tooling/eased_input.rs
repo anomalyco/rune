@@ -117,7 +117,8 @@ mod tests {
         } else if gesture == "resize" {
             resize(&mut out, &e, 0.0).unwrap_or_else(|why| super::super::args::die(&why));
         } else {
-            out = super::super::script::parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]));
+            out = super::super::script::try_parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]))
+                .unwrap_or_else(|why| super::super::args::die(&why));
         }
         println!("a {gesture} with a {dur} s dur pushed {} events", out.len());
     }

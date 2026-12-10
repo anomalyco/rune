@@ -51,7 +51,7 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "bad-handover", threshold: 2.0, means: "a recorded matched handover whose target was not born on the same frame, within this many pt of the source's last drawn rect, or at its opacity" },
     Rule { kind: "jump", threshold: 2.0, means: "an edge moves at least this many pt in one frame between still frames, where it shows (its visible part, or what it holds that shows, moves with it, or it brings what it holds into view with no input)" },
     Rule { kind: "step-snap", threshold: 3.0, means: "a visible edge steps at least this many pt in one frame from rest with no user input, even when followed by settle frames" },
-    Rule { kind: "excursion", threshold: 2.0, means: "a visible element's screen-space y travels out and back by at least this many pt within 2 s with no user input (total variation minus net displacement)" },
+    Rule { kind: "excursion", threshold: 2.0, means: "a visible element's screen-space vertical center travels out and back by at least this many pt within 2 s with no user input (total variation minus net displacement)" },
     Rule { kind: "ink-overlap", threshold: 0.15, means: "two non-ancestor visible ink leaves not sharing a MotionIntent::COMPOSITE ancestor overlap by more than this share of the smaller leaf" },
     Rule { kind: "scroll-fight", threshold: 2.0, means: "a pinned scroll's offset moves against its content extent or reverses by at least this many pt within 0.5 s with no user scroll" },
     Rule { kind: "transient-dwell", threshold: 0.12, means: "a visible element or its words appear and vanish or change again in under this many seconds with no user input" },
@@ -670,7 +670,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                     }
                 }
                 let reversals = signs.len().saturating_sub(1);
-                if reversals == 0 { continue; }
+                if reversals == 0 || excursion::centered_rotation_aabb(seg) { continue; }
                 let dir = if travel.abs() > 0.5 { travel.signum() } else { signs[0] };
                 let past = vals.iter().map(|v| (v - rest) * dir).fold(0.0f32, f32::max);
                 let back = vals.iter().map(|v| (start - v) * dir).fold(0.0f32, f32::max);

@@ -692,11 +692,15 @@ mod secret_service_seam_tests {
     }
 
     impl SecretOps for FakeOps {
-        async fn search_items(&self, service: &str) -> Result<(Vec<String>, Vec<String>), CredentialError> {
+        async fn search_items(
+            &self,
+            service: &str,
+            account: Option<&str>,
+        ) -> Result<(Vec<String>, Vec<String>), CredentialError> {
             let st = self.0.borrow();
             let (mut unlocked, mut locked) = (Vec::new(), Vec::new());
             for (path, item) in &st.items {
-                if item.service == service {
+                if item.service == service && account.is_none_or(|a| item.account == a) {
                     if item.locked { locked.push(path.clone()); } else { unlocked.push(path.clone()); }
                 }
             }

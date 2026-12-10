@@ -342,9 +342,9 @@ fn unregistered_hook_has_zero_overhead_and_leaves_runtime_clean() {
     let mut typed = TypedWindowApp::from_app(app, noop_waker());
     assert!(!typed.has_window_event());
 
-    // Build once so runtime starts settled.
+    // Build once so runtime starts settled (idle view is not animating).
     typed.rt.with_driver(&mut |core, driver| {
-        assert!(core.frame(driver, 0.0));
+        assert!(!core.frame(driver, 0.0));
     });
     assert!(!typed.rt.core().stale());
 
@@ -511,7 +511,7 @@ fn tx_drag_window_and_drag_resize_window_latch_synchronously() {
 #[test]
 fn tx_set_cursor_overrides_el_cursor_survives_consumed_move_and_clears_on_leave() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        el().key("canvas").size(200.0, 200.0).cursor(Cursor::Crosshair)
+        el().key("canvas").size(200.0, 200.0).hit().cursor(Cursor::Crosshair)
     }
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::default());

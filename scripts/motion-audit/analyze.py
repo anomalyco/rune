@@ -137,6 +137,39 @@ def fmt_runs(rs, limit=4):
     return s + (f" (+{len(rs) - limit} more)" if len(rs) > limit else "")
 
 
+def centered_rotation_aabb(pts):
+    """True when `pts`'s bounding-box reversal is the symmetric AABB expansion/contraction of
+    centered rotation: monotonic center (cx, cy) against scroll, and both w and h bowing
+    outward within the rotated diagonal without dipping below their endpoints."""
+    if len(pts) < 3:
+        return False
+    w0, h0 = pts[0][3], pts[0][4]
+    w1, h1 = pts[-1][3], pts[-1][4]
+    if w0 <= 0 or h0 <= 0 or w1 <= 0 or h1 <= 0:
+        return False
+    diag = min(math.hypot(w0, h0), math.hypot(w1, h1))
+    w_min = w_max = w0
+    h_min = h_max = h0
+    prev_cx = pts[0][1] + w0 * 0.5
+    prev_cy = pts[0][2] + h0 * 0.5
+    tv_cx = tv_cy = 0.0
+    for p in pts[1:]:
+        w, hh = p[3], p[4]
+        w_min, w_max = min(w_min, w), max(w_max, w)
+        h_min, h_max = min(h_min, hh), max(h_max, hh)
+        cx, cy = p[1] + w * 0.5, p[2] + hh * 0.5
+        tv_cx += abs(cx - prev_cx)
+        tv_cy += abs(cy - prev_cy)
+        prev_cx, prev_cy = cx, cy
+    exc_cx = max(0.0, tv_cx - abs((pts[-1][1] + w1 * 0.5) - (pts[0][1] + w0 * 0.5)))
+    exc_cy = max(0.0, tv_cy - abs((pts[-1][2] + h1 * 0.5) - (pts[0][2] + h0 * 0.5)))
+    if exc_cx > 0.5 or exc_cy > 0.5:
+        return False
+    return (w_min >= min(w0, w1) - 0.25 and h_min >= min(h0, h1) - 0.25
+            and w_max > max(w0, w1) + 0.5 and h_max > max(h0, h1) + 0.5
+            and w_max <= diag + 0.5 and h_max <= diag + 0.5)
+
+
 def loop_ids(els, moved):
     """A loop (a spinner, a sheen, a busy ring's dots) keeps changing on most frames it's alive,
     as one element or as a group of siblings taking turns. Its wraps and turns are its design."""
@@ -711,8 +744,12 @@ def analyze(path, script=None):
                     reversals = sum(1 for a, b in zip(signs, signs[1:]) if a != b)
                     past = max(((v - rest) * math.copysign(1, travel) for v in vals), default=0) if abs(travel) > 0.5 else 0
                     k0, k1 = h[seg[0]][0], h[seg[-1]][0]
+                    seg_pts = [h[seg[0] - 1]] + [h[j] for j in seg]
+                    rot_aabb = (past > 1.0 or reversals >= 1) and centered_rotation_aabb(seg_pts)
                     found = len(findings)
-                    if past > 1.0:
+                    if rot_aabb:
+                        pass
+                    elif past > 1.0:
                         findings.append(dict(kind="overshoot", element=e.name, frames=k1 - k0 + 1, longest=k1 - k0 + 1, at=f"{k0}–{k1}",
                                              detail=f"{label} {start:.1f} → {rest:.1f}, overshoots by {past:.1f}pt ({100 * past / abs(travel):.0f}%)"))
                     elif reversals >= 2:
@@ -731,8 +768,8 @@ def analyze(path, script=None):
                         if back > 1.0:
                             findings.append(dict(kind="reversal", element=e.name, frames=k1 - k0 + 1, longest=k1 - k0 + 1, at=f"{k0}–{k1}",
                                                  detail=what))
-                    if len(findings) == found and abs(travel) > 0.5:
-                        stall = stalled(theirs, edge, [h[seg[0] - 1]] + [h[j] for j in seg], travel)
+                    if not rot_aabb and len(findings) == found and abs(travel) > 0.5:
+                        stall = stalled(theirs, edge, seg_pts, travel)
                         if stall and not wheeled & {stall[0] - 1, stall[0], stall[0] + 1}:
                             k, u = stall
                             findings.append(dict(kind="stall", element=e.name, frames=1, longest=1, at=str(k),
@@ -766,8 +803,12 @@ def analyze(path, script=None):
                 rides = all(p[0] in ph and p[0] - 1 in ph and abs((ph[p[0]][1] - ph[p[0] - 1][1]) - (p[1] - q[1])) < 0.05
                             and abs((ph[p[0]][2] - ph[p[0] - 1][2]) - (p[2] - q[2])) < 0.05 for q, p in zip(pts, pts[1:]))
                 if not (hidden or held or rides or interrupted(k0, k1)):
-                    route = sum(math.hypot(p[1] - q[1], p[2] - q[2]) for q, p in zip(pts, pts[1:]))
-                    chord = math.hypot(pts[-1][1] - pts[0][1], pts[-1][2] - pts[0][2])
+                    if centered_rotation_aabb(pts):
+                        xy = [(p[1] + p[3] * 0.5, p[2] + p[4] * 0.5) for p in pts]
+                    else:
+                        xy = [(p[1], p[2]) for p in pts]
+                    route = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(xy, xy[1:]))
+                    chord = math.hypot(xy[-1][0] - xy[0][0], xy[-1][1] - xy[0][1])
                     # Its own move on a moving parent (a chevron sliding along a row as the list
                     # scrolls) bends only by the parent's: straight against the parent is one path.
                     if all(p[0] in ph for p in pts):

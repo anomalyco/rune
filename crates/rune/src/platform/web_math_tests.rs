@@ -464,14 +464,16 @@ fn web_surface_alpha_mode_follows_transparent_option_and_backend() {
     assert_eq!(
         select_surface_alpha(
             CompositeAlphaMode::Opaque,
-            &[CompositeAlphaMode::Opaque],
+            &[CompositeAlphaMode::Opaque, CompositeAlphaMode::PreMultiplied],
             Backend::Gl,
             false,
         ),
         SurfaceAlpha { mode: CompositeAlphaMode::Opaque, transparent: false },
     );
 
-    // Transparent WebGPU selects PreMultiplied when offered, and falls back to opaque otherwise.
+    // Transparent WebGPU always selects PreMultiplied: W3C WebGPU guarantees "premultiplied" on
+    // every GPUCanvasContext and wgpu's webgpu backend maps PreMultiplied in Surface::configure
+    // even though pinned wgpu 30.0.1 statically reports only [Opaque] in get_capabilities.
     assert_eq!(
         select_surface_alpha(
             CompositeAlphaMode::Opaque,
@@ -488,11 +490,21 @@ fn web_surface_alpha_mode_follows_transparent_option_and_backend() {
             Backend::BrowserWebGpu,
             true,
         ),
-        SurfaceAlpha { mode: CompositeAlphaMode::Opaque, transparent: false },
+        SurfaceAlpha { mode: CompositeAlphaMode::PreMultiplied, transparent: true },
     );
 
-    // Transparent WebGL2 keeps Opaque to satisfy wgpu-hal's GLES advertised capabilities while
-    // keeping runtime transparency enabled (WebGL2 contexts default to alpha: true, premultiplied).
+    // Transparent WebGL2 selects PreMultiplied when vendored wgpu-hal advertises it, and falls
+    // back to Opaque while keeping runtime transparency enabled if an unpatched GLES backend
+    // advertises only [Opaque] (WebGL2 contexts use { alpha: true, premultipliedAlpha: true }).
+    assert_eq!(
+        select_surface_alpha(
+            CompositeAlphaMode::Opaque,
+            &[CompositeAlphaMode::Opaque, CompositeAlphaMode::PreMultiplied],
+            Backend::Gl,
+            true,
+        ),
+        SurfaceAlpha { mode: CompositeAlphaMode::PreMultiplied, transparent: true },
+    );
     assert_eq!(
         select_surface_alpha(
             CompositeAlphaMode::Opaque,
@@ -502,28 +514,40 @@ fn web_surface_alpha_mode_follows_transparent_option_and_backend() {
         ),
         SurfaceAlpha { mode: CompositeAlphaMode::Opaque, transparent: true },
     );
+
+    // Non-web backends that omit PreMultiplied keep the default opaque mode.
+    assert_eq!(
+        select_surface_alpha(
+            CompositeAlphaMode::Opaque,
+            &[CompositeAlphaMode::Opaque],
+            Backend::Vulkan,
+            true,
+        ),
+        SurfaceAlpha { mode: CompositeAlphaMode::Opaque, transparent: false },
+    );
 }
 
 #[test]
 fn start_web_runtime_honors_window_options_transparent() {
     let wake: crate::Waker = std::sync::Arc::new(|| {});
-    let make = |transparent: bool| {
-        let spec = crate::AppSpec::new("Web", (320.0, 200.0), || (), |_, _| crate::el().w_full().h_full());
-        let app = if transparent {
-            crate::App::new(spec).window_options(crate::WindowOptions { transparent: true, ..Default::default() })
-        } else {
-            crate::App::new(spec)
-        };
+    let start = |app: crate::App<()>| {
         let (mut rt, _, _, _, _) = start_web_runtime(app, (320.0, 200.0), crate::Env::new(true, 1.0), wake.clone(), wake.clone());
         rt.frame(0.0);
         rt
     };
+    let spec = || crate::AppSpec::new("Web", (320.0, 200.0), || (), |_, _| crate::el().w_full().h_full());
 
-    let opaque = make(false);
+    let opaque = start(crate::App::new(spec()));
     assert!(!opaque.core().transparent, "web runtime defaults to opaque");
     assert_eq!(opaque.clear_color()[3], 1.0, "opaque web runtime clears with alpha 1");
 
-    let transparent = make(true);
-    assert!(transparent.core().transparent, "WindowOptions::transparent propagates to web runtime");
-    assert_eq!(transparent.clear_color(), [0.0; 4], "transparent web runtime clears to transparent black");
+    let via_options = start(
+        crate::App::new(spec()).window_options(crate::WindowOptions { transparent: true, ..Default::default() }),
+    );
+    assert!(via_options.core().transparent, "WindowOptions::transparent propagates to web runtime");
+    assert_eq!(via_options.clear_color(), [0.0; 4], "transparent web runtime clears to transparent black");
+
+    let via_builder = start(crate::App::new(spec()).transparent(true));
+    assert!(via_builder.core().transparent, "App::transparent(true) propagates to web runtime");
+    assert_eq!(via_builder.clear_color(), [0.0; 4], "App::transparent(true) clears to transparent black");
 }

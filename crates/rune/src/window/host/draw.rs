@@ -615,6 +615,27 @@ pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|hz| hz as f64 / 1000.0)
 }
 
+/// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer step can skip acquisition and
+/// presentation only when neither loop patching, compositor animation/custom drawing, uncomposited
+/// retained layers, nor a blend change occurred and the built frame still matches `presented`.
+#[inline]
+pub(super) fn quiet_frame_unchanged(
+    app: &dyn super::WindowApp,
+    presented: Option<&Presented>,
+    config: &wgpu::SurfaceConfiguration,
+    renderer_srgb: bool,
+    looped: bool,
+    animating: bool,
+    next_tick: Option<Instant>,
+) -> bool {
+    !looped
+        && !app.compositor_animating()
+        && !app.compositor_draws_own()
+        && !app.rt().has_uncomposited_retained_frame()
+        && renderer_srgb == app.rt().srgb_blend()
+        && presented.is_some_and(|p| p.unchanged_core(app.rt(), config, animating, next_tick))
+}
+
 /// Whether macOS native window presentation state currently blocks `only_loops` and
 /// `Gate::QuietTimer` (`PresumeShown` launch priming or unsettled/transactional native materials).
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
@@ -630,6 +651,10 @@ mod tests;
 #[cfg(test)]
 #[path = "draw/material_gate_tests.rs"]
 mod material_gate_tests;
+
+#[cfg(test)]
+#[path = "draw/quiet_compositor_tests.rs"]
+mod quiet_compositor_tests;
 
 #[cfg(test)]
 #[path = "draw/skip_tests.rs"]

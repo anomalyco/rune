@@ -29,6 +29,7 @@ pub enum DisplayEvent {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum DisplayKey<'a> {
     Native(crate::NativeDisplayId),
+    Synthetic(u64),
     Fallback(Option<&'a str>, usize),
 }
 
@@ -36,9 +37,12 @@ fn build_keys(displays: &[Display]) -> Vec<DisplayKey<'_>> {
     let mut seen_fallback: HashMap<Option<&str>, usize> = HashMap::new();
     displays
         .iter()
-        .map(|d| match d.native_id() {
-            Some(id) => DisplayKey::Native(id),
-            None => {
+        .map(|d| {
+            if let Some(id) = d.native_id() {
+                DisplayKey::Native(id)
+            } else if let Some(id) = d.id.as_ref().and_then(crate::DisplayId::synthetic_id) {
+                DisplayKey::Synthetic(id)
+            } else {
                 let name = d.name.as_deref();
                 let ordinal = *seen_fallback.entry(name).and_modify(|n| *n += 1).or_insert(0);
                 DisplayKey::Fallback(name, ordinal)

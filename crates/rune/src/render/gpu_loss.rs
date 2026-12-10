@@ -519,6 +519,7 @@ impl Gpu {
             callbacks,
             removal,
             lease,
+            device_key: crate::compose::DeviceKey::next(),
         }
     }
 
@@ -619,6 +620,10 @@ impl Gpu {
         }
     }
 
+    /// Process-unique key identifying this GPU's device (`Frame::device_key`).
+    #[inline]
+    pub(crate) fn device_key(&self) -> crate::compose::DeviceKey { self.device_key }
+
     /// A handle to this GPU's device for worker threads, for the frames whose key is `key` (the
     /// renderer drawing them).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -651,6 +656,7 @@ impl Renderer {
     /// Attaches the owning [`Gpu`]'s instance, adapter, and callback state once at renderer setup
     /// so custom compositors can borrow them through [`crate::compose::Frame`].
     pub(crate) fn attach_gpu(&mut self, gpu: &Gpu) {
+        self.device_key = gpu.device_key();
         self.gpu_host = Some(gpu.host());
     }
 

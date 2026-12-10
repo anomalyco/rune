@@ -90,3 +90,35 @@ fn touch_wheel_claims_unzoomed_stage_while_mouse_wheel_declines() {
     assert!(z.wheel(WheelEvent::new(10.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
     assert_eq!(z.pan, [0.0, 0.0]);
 }
+
+#[test]
+fn ctrl_option_wheel_pans_stage_while_ctrl_and_cmd_wheel_zoom() {
+    let mut z = stage();
+    let mut tx = Tx::default();
+    let plain = Mods::default();
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..plain };
+    let cmd_alt = Mods { cmd: true, alt: true, ..plain };
+    let ctrl = Mods { ctrl: true, ..plain };
+    let cmd = Mods { cmd: true, ..plain };
+
+    // Unzoomed stage declines Ctrl+Option+wheel (allowing enclosing scroll views to scroll).
+    assert!(!z.wheel(WheelEvent::new(0.0, 20.0).at(200.0, 150.0).mods(ctrl_alt), &mut tx));
+    assert!((z.zoom - 1.0).abs() < 1e-5);
+
+    // Zoomed stage pans on Ctrl+Option+wheel and Cmd+Option+wheel without zooming.
+    z.zoom_by(2.0, &mut tx);
+    assert!(z.wheel(WheelEvent::new(30.0, -20.0).at(200.0, 150.0).mods(ctrl_alt), &mut tx));
+    assert!((z.zoom - 2.0).abs() < 1e-5);
+    assert_eq!(z.pan, [30.0, -20.0]);
+
+    assert!(z.wheel(WheelEvent::new(-10.0, 5.0).at(200.0, 150.0).mods(cmd_alt), &mut tx));
+    assert!((z.zoom - 2.0).abs() < 1e-5);
+    assert_eq!(z.pan, [20.0, -15.0]);
+
+    // Plain Ctrl+wheel and Cmd+wheel still zoom.
+    assert!(z.wheel(WheelEvent::new(0.0, 10.0).at(200.0, 150.0).mods(ctrl), &mut tx));
+    assert!((z.zoom - 2.0 * 0.1f32.exp()).abs() < 1e-4);
+
+    assert!(z.wheel(WheelEvent::new(0.0, -10.0).at(200.0, 150.0).mods(cmd), &mut tx));
+    assert!((z.zoom - 2.0).abs() < 1e-4);
+}

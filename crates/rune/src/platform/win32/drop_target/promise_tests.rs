@@ -6,13 +6,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{HGLOBAL, HWND, POINTL};
 use windows::Win32::System::Com::{
-    DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    DVASPECT_CONTENT, FORMATETC, IBindCtx, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Ole::{
-    DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget, OleInitialize,
+    CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget, OleInitialize,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::{FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW, SHCreateDataObject};
+use windows::Win32::UI::Shell::{
+    BHID_DataObject, FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW, IShellItem, SHCreateDataObject,
+    SHCreateItemFromParsingName,
+};
+use windows::core::PCWSTR;
 use windows_sys::Win32::Foundation::{GlobalFree, HWND as SysHwnd, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -642,13 +646,205 @@ fn reentrant_uninstall_during_promise_materialization_does_not_panic_or_enqueue(
     drop(guard);
 }
 
+struct TempTestDir(PathBuf);
+
+impl TempTestDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rune-win32-drop-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn write_file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).expect("write temp test file");
+        path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn same_existing_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn is_under_rune_drops(path: &std::path::Path) -> bool {
+    path.components().any(|c| c.as_os_str() == DROP_STAGING_ROOT_NAME)
+}
+
+fn rune_drops_has_file_named(name: &str) -> bool {
+    let root = std::env::temp_dir().join(DROP_STAGING_ROOT_NAME);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| entry.path().join(name).exists())
+}
+
+fn build_hdrop_bytes(path: &std::path::Path) -> Vec<u8> {
+    let units: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0, 0]).collect();
+    // DROPFILES: pFiles (20), pt (0, 0), fNC (0), fWide (1).
+    let header: [u32; 5] = [20, 0, 0, 0, 1];
+    let mut bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
+    bytes.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+    bytes
+}
+
+#[test]
+fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
+    let win = MessageWindow::new();
+    let guard = install_hwnd(win.hwnd()).expect("install");
+    let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
+
+    let tmp = TempTestDir::new("shell-nodup");
+    let file_name = format!("explorer-real-{}.txt", std::process::id());
+    let real_file = tmp.write_file(&file_name, b"real explorer bytes");
+    let wide_path: Vec<u16> = real_file.to_string_lossy().encode_utf16().chain([0]).collect();
+
+    // SAFETY: in-process COM calls on live Shell `IDataObject`s and `IDropTarget`.
+    unsafe {
+        OleInitialize(None).ok();
+
+        // 1. Real Explorer shell data object (`SHCreateItemFromParsingName` -> `BHID_DataObject`).
+        let shell_item: IShellItem =
+            SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None::<&IBindCtx>)
+                .expect("SHCreateItemFromParsingName");
+        let shell_data: IDataObject = shell_item
+            .BindToHandler(None::<&IBindCtx>, &BHID_DataObject)
+            .expect("BindToHandler(BHID_DataObject)");
+        assert!(!is_rune_promise_object(&shell_data));
+
+        let mut eff = DROPEFFECT_COPY;
+        target
+            .DragEnter(&shell_data, MODIFIERKEYS_FLAGS(0), POINTL { x: 10, y: 10 }, &mut eff)
+            .unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY);
+        match take_hwnd(win.key()).as_slice() {
+            [FileStep::EnterWith { paths, .. } | FileStep::EnterFilesAndTextWith { paths, .. }] => {
+                assert_eq!(paths.len(), 1, "Shell DragEnter must not duplicate CF_HDROP: {paths:?}");
+                assert!(same_existing_path(&paths[0], &real_file));
+            }
+            other => panic!("expected Enter step for shell drag, got {other:?}"),
+        }
+
+        let mut eff = DROPEFFECT_COPY;
+        target
+            .Drop(&shell_data, MODIFIERKEYS_FLAGS(0), POINTL { x: 10, y: 10 }, &mut eff)
+            .unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY);
+        match take_hwnd(win.key()).as_slice() {
+            [FileStep::DropWith { paths, .. } | FileStep::DropFilesAndTextWith { paths, .. }] => {
+                assert_eq!(paths.len(), 1, "Shell Drop must not duplicate CF_HDROP: {paths:?}");
+                assert!(same_existing_path(&paths[0], &real_file));
+                assert!(!is_under_rune_drops(&paths[0]));
+            }
+            other => panic!("expected Drop step for shell drag, got {other:?}"),
+        }
+        assert!(
+            !rune_drops_has_file_named(&file_name),
+            "Shell drop must not materialize copies under rune-drops/"
+        );
+
+        // 2. Rune-internal real-file-only drag (`SHCreateDataObject` with real ITEMIDLIST, no promises).
+        let file_only_item = DragItem::new().file(real_file.clone()).within_app();
+        let file_only_data = populate_data_object(&file_only_item).expect("file-only data");
+        assert!(!is_rune_promise_object(&file_only_data));
+
+        let mut eff = DROPEFFECT_COPY;
+        target
+            .DragEnter(&file_only_data, MODIFIERKEYS_FLAGS(0), POINTL { x: 12, y: 12 }, &mut eff)
+            .unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY);
+        match take_hwnd(win.key()).as_slice() {
+            [FileStep::EnterWith { paths, .. } | FileStep::EnterFilesAndTextWith { paths, .. }] => {
+                assert_eq!(paths.len(), 1);
+                assert!(same_existing_path(&paths[0], &real_file));
+            }
+            other => panic!("expected Enter step for file-only drag, got {other:?}"),
+        }
+
+        let mut eff = DROPEFFECT_COPY;
+        target
+            .Drop(&file_only_data, MODIFIERKEYS_FLAGS(0), POINTL { x: 12, y: 12 }, &mut eff)
+            .unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY);
+        match take_hwnd(win.key()).as_slice() {
+            [FileStep::DropWith { paths, .. } | FileStep::DropFilesAndTextWith { paths, .. }] => {
+                assert_eq!(paths.len(), 1);
+                assert!(same_existing_path(&paths[0], &real_file));
+                assert!(!is_under_rune_drops(&paths[0]));
+            }
+            other => panic!("expected Drop step for file-only drag, got {other:?}"),
+        }
+        assert!(!rune_drops_has_file_named(&file_name));
+
+        // 3. Explicit external object advertising BOTH CF_HDROP and FileGroupDescriptorW/FileContents
+        //    without Rune's private marker (guaranteed coverage across all Windows builds).
+        let dup_name = format!("shell-dup-{}.txt", std::process::id());
+        let mut desc = 1u32.to_le_bytes().to_vec();
+        push_descriptor(&mut desc, &dup_name, FILE_ATTRIBUTE_NORMAL, Some(19));
+        let dual_external: IDataObject = SHCreateDataObject(None, None, None).expect("dual data");
+        attach_hglobal(&dual_external, CF_HDROP.0, -1, &build_hdrop_bytes(&real_file));
+        attach_hglobal(&dual_external, file_descriptor_format(), -1, &desc);
+        attach_hglobal(&dual_external, file_contents_format(), -1, b"real explorer bytes");
+        assert!(!is_rune_promise_object(&dual_external));
+        assert!(!read_descriptors(&dual_external).is_empty());
+
+        let mut eff = DROPEFFECT_COPY;
+        target
+            .DragEnter(&dual_external, MODIFIERKEYS_FLAGS(0), POINTL { x: 14, y: 14 }, &mut eff)
+            .unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY);
+        match take_hwnd(win.key()).as_slice() {
+            [FileStep::EnterWith { paths, .. }] => {
+                assert_eq!(paths.len(), 1);
+                assert!(same_existing_path(&paths[0], &real_file));
+            }
+            other => panic!("expected EnterWith for external CF_HDROP+FileContents, got {other:?}"),
+        }
+
+        let mut eff = DROPEFFECT_COPY;
+        target
+            .Drop(&dual_external, MODIFIERKEYS_FLAGS(0), POINTL { x: 14, y: 14 }, &mut eff)
+            .unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY);
+        match take_hwnd(win.key()).as_slice() {
+            [FileStep::DropWith { paths, .. }] => {
+                assert_eq!(paths.len(), 1);
+                assert!(same_existing_path(&paths[0], &real_file));
+                assert!(!is_under_rune_drops(&paths[0]));
+            }
+            other => panic!("expected DropWith for external CF_HDROP+FileContents, got {other:?}"),
+        }
+        assert!(
+            !rune_drops_has_file_named(&dup_name),
+            "External CF_HDROP drop must not materialize FileContents under rune-drops/"
+        );
+    }
+
+    drop(guard);
+}
+
 #[test]
 fn mixed_hdrop_and_promise_drag_preserves_existing_path_and_materializes_promise() {
     let win = MessageWindow::new();
     let guard = install_hwnd(win.hwnd()).expect("install");
     let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
 
-    let existing = PathBuf::from(r"C:\rune-nonexistent-test-dir\existing.txt");
+    let tmp = TempTestDir::new("mixed-real");
+    let existing_name = format!("existing-real-{}.txt", std::process::id());
+    let existing = tmp.write_file(&existing_name, b"real-file-bytes");
     let item = DragItem::new()
         .file(existing.clone())
         .promise_bytes("virtual.txt", || Ok(b"virt-bytes".to_vec()))
@@ -658,16 +854,20 @@ fn mixed_hdrop_and_promise_drag_preserves_existing_path_and_materializes_promise
     let dropped = unsafe {
         OleInitialize(None).ok();
         let data = populate_data_object(&item).expect("data");
+        assert!(is_rune_promise_object(&data));
         let mut eff = DROPEFFECT_COPY;
         target
             .DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 11, y: 13 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
-        assert!(matches!(
-            take_hwnd(win.key()).as_slice(),
-            [FileStep::EnterFilesAndTextWith { paths, .. }]
-                if paths == &[existing.clone(), PathBuf::from("virtual.txt")]
-        ));
+        match take_hwnd(win.key()).as_slice() {
+            [FileStep::EnterFilesAndTextWith { paths, .. }] => {
+                assert_eq!(paths.len(), 2);
+                assert!(same_existing_path(&paths[0], &existing));
+                assert_eq!(paths[1], PathBuf::from("virtual.txt"));
+            }
+            other => panic!("expected EnterFilesAndTextWith, got {other:?}"),
+        }
 
         let mut eff = DROPEFFECT_COPY;
         target
@@ -682,7 +882,9 @@ fn mixed_hdrop_and_promise_drag_preserves_existing_path_and_materializes_promise
     };
 
     assert_eq!(dropped.len(), 2);
-    assert_eq!(dropped[0], existing);
+    assert!(same_existing_path(&dropped[0], &existing));
+    assert!(!is_under_rune_drops(&dropped[0]));
+    assert!(!rune_drops_has_file_named(&existing_name));
     assert_eq!(dropped[1].file_name().and_then(|n| n.to_str()), Some("virtual.txt"));
     assert_eq!(std::fs::read(&dropped[1]).expect("read virtual file"), b"virt-bytes");
 

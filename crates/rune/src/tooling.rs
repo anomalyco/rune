@@ -410,7 +410,10 @@ pub use flags::{FlagSpec, FlagValue, flags};
 pub use frame_sink::{CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest, GpuFrameSink, capture_color_info, frame_sink_fn};
 pub(crate) use args::*;
 pub(crate) use events::*;
-pub use headless::headless;
+pub use headless::{
+    HeadlessPixelFormat, HeadlessStepper, HeadlessStepperConfig, LinearRgbaFrame, PassTimings,
+    RenderPassTiming, RgbaFrame, headless,
+};
 pub use perf_warn::launch::process_age;
 pub(crate) use headless::*;
 pub(crate) use key_names::{key_named, script_key_base, script_mods};

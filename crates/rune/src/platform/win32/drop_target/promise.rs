@@ -27,7 +27,9 @@ use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use crate::drag_out::promise::{
     sanitize_promise_name, sweep_stale_staging_dirs_in, unique_sanitized_names,
 };
-use crate::drag_out::windows_promise::{file_contents_format, file_descriptor_format};
+use crate::drag_out::windows_promise::{
+    file_contents_format, file_descriptor_format, rune_promise_marker_format,
+};
 
 /// Hard upper bound on `FILEGROUPDESCRIPTORW::cItems` accepted from a single drag object.
 const MAX_PROMISED_ITEMS: usize = 4096;
@@ -164,6 +166,28 @@ pub(super) fn parse_descriptor_bytes(bytes: &[u8]) -> PromisedGroup {
         .map(|((lindex, _, size_hint), name)| PromisedEntry { lindex, name, size_hint })
         .collect();
     PromisedGroup { total_descriptors: count, entries }
+}
+
+/// Returns `true` when `data` advertises Rune's private `"Rune.PromisedFiles"` marker format,
+/// identifying Rune's `PromiseDataObject` wrapper whose `FileGroupDescriptorW` / `FileContents`
+/// entries are explicit promised files rather than Windows Shell's redundant synthesis for
+/// `CF_HDROP` filesystem items.
+pub(super) fn is_rune_promise_object(data: &IDataObject) -> bool {
+    let marker_fmt = rune_promise_marker_format();
+    if marker_fmt == 0 {
+        return false;
+    }
+    let query = FORMATETC {
+        cfFormat: marker_fmt,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    // Require exact `S_OK`: shell data objects (`SHCreateDataObject` / `CIDLDataObj`) return
+    // `S_FALSE` (which satisfies `HRESULT::is_ok()`) when a format is absent.
+    // SAFETY: read-only COM format probe on the UI thread's live `IDataObject`.
+    unsafe { data.QueryGetData(&query) == S_OK }
 }
 
 /// Reads lazy `FileGroupDescriptorW` entries from `data` when `FileContents` is also advertised.

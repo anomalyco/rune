@@ -568,7 +568,7 @@ impl ZoomPan {
     /// Returns `false` when a plain mouse wheel cannot pan further so an enclosing scroll view
     /// may consume it. Two-finger touch pans (`WheelEvent::touch`) are always claimed.
     pub fn handle_wheel(&mut self, e: WheelEvent, tx: &mut Tx) -> bool {
-        if e.mods.ctrl || e.mods.cmd {
+        if (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
             self.zoom_at(self.scale() * wheel_zoom_factor(-e.dy), [e.x, e.y], tx);
             return true;
         }
@@ -700,8 +700,14 @@ mod tests {
         let mut z = ZoomPan::new_unbounded();
         z.measure(ZoomPanGeom::unbounded([400.0, 400.0]));
         let mut tx = Tx::default();
+        assert!(z.handle_wheel(WheelEvent::new(30.0, -20.0).at(200.0, 200.0).mods(Mods { ctrl: true, alt: true, ..plain }), &mut tx));
+        assert!(close(z.scale(), 1.0));
+        assert_eq!(z.resolved().1, [30.0, -20.0]);
         assert!(z.handle_wheel(WheelEvent::new(0.0, 20.0).at(200.0, 200.0).mods(Mods { ctrl: true, ..plain }), &mut tx));
-        assert!(z.scale() > 1.0);
+        let after_ctrl = z.scale();
+        assert!(after_ctrl > 1.0);
+        assert!(z.handle_wheel(WheelEvent::new(0.0, 20.0).at(200.0, 200.0).mods(cmd), &mut tx));
+        assert!(z.scale() > after_ctrl);
     }
 
     #[test]

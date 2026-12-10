@@ -1,4 +1,4 @@
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Transition, Tx, el, row, text};
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Transition, Tx, WheelEvent, el, row, text};
 
 use super::{CLOSE_KEY, ImageZoom, KEY, Preview, PreviewFrame};
 use crate::Kit;
@@ -807,4 +807,35 @@ fn preview_frame_controls_and_backdrop_expose_no_unnamed_buttons() {
     // Clicking the backdrop itself still closes PreviewFrame.
     click_point(&mut rt, 20.0, 20.0, 0.4);
     assert!(!rt.state.open, "clicking backdrop must close PreviewFrame");
+}
+
+#[test]
+fn ctrl_option_wheel_pans_preview_while_ctrl_and_cmd_wheel_zoom() {
+    let mut z = ImageZoom::new();
+    let (body, _) = z.measure([800.0, 600.0], [1600.0, 1200.0], 56.0);
+    let (cx, cy) = (body[2] / 2.0, body[3] / 2.0);
+    let mut tx = Tx::default();
+    z.follow(super::math::ZoomView { scale: 2.0, x: 0.0, y: 0.0 }, &mut tx);
+
+    let plain = Mods::default();
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..plain };
+    let cmd_alt = Mods { cmd: true, alt: true, ..plain };
+    let ctrl = Mods { ctrl: true, ..plain };
+    let cmd = Mods { cmd: true, ..plain };
+
+    // Ctrl+Option+wheel and Cmd+Option+wheel pan without changing scale.
+    assert!(z.wheel(WheelEvent::new(30.0, -20.0).at(cx, cy).mods(ctrl_alt), &mut tx));
+    assert!((z.view().scale - 2.0).abs() < 1e-5, "Ctrl+Option+wheel must not zoom: {:?}", z.view());
+    assert!((z.view().x - 30.0).abs() < 1e-4 && (z.view().y - (-20.0)).abs() < 1e-4);
+
+    assert!(z.wheel(WheelEvent::new(-10.0, 5.0).at(cx, cy).mods(cmd_alt), &mut tx));
+    assert!((z.view().scale - 2.0).abs() < 1e-5, "Cmd+Option+wheel must not zoom: {:?}", z.view());
+    assert!((z.view().x - 20.0).abs() < 1e-4 && (z.view().y - (-15.0)).abs() < 1e-4);
+
+    // Plain Ctrl+wheel and Cmd+wheel still zoom.
+    assert!(z.wheel(WheelEvent::new(0.0, 10.0).at(cx, cy).mods(ctrl), &mut tx));
+    assert!((z.view().scale - 2.0 * 0.1f32.exp()).abs() < 1e-4, "Ctrl+wheel must zoom: {:?}", z.view());
+
+    assert!(z.wheel(WheelEvent::new(0.0, -10.0).at(cx, cy).mods(cmd), &mut tx));
+    assert!((z.view().scale - 2.0).abs() < 1e-4, "Cmd+wheel must zoom: {:?}", z.view());
 }

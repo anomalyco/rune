@@ -66,8 +66,9 @@ impl Slot {
                 let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()) else { failed(); return None };
                 #[cfg(test)]
                 let loads_before = super::metallib::thread_loads();
-                let Ok(renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else { failed(); return None };
-                if is_global { PREPARED.made(generation, gpu.handle(renderer.device_key)); }
+                let Ok(mut renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else { failed(); return None };
+                renderer.device_key = gpu.device_key();
+                if is_global { PREPARED.made(generation, gpu.handle(gpu.device_key())); }
                 #[cfg(test)]
                 if super::metallib::metallib_enabled() {
                     assert_eq!(super::metallib::thread_loads(), loads_before + 1, "prewarm_gpu loads the precompiled metallib");

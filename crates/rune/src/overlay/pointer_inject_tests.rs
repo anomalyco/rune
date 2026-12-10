@@ -328,7 +328,11 @@ fn native_and_injected_pointer_streams_produce_identical_handler_traces() {
         assert!(injected.0.iter().any(|e| e == "btn:Middle"), "middle button fired");
         assert!(injected.0.iter().any(|e| e.contains("c=true")), "Cancel delivered cancelled drag");
         assert!(injected.1 > 0.0, "wheel scrolled the ScrollSpec container");
-        assert!(injected.2 != 0.0, "Ctrl+wheel triggered on_magnify");
+        if cfg!(target_os = "macos") {
+            assert_eq!(injected.2, 0.0, "macOS Ctrl+wheel scrolls instead of triggering on_magnify");
+        } else {
+            assert!(injected.2 != 0.0, "Ctrl+wheel triggered on_magnify");
+        }
     }
 }
 

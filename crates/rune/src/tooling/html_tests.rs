@@ -428,3 +428,116 @@ fn html_exports_elements_only_present_at_wider_and_narrower_viewports() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn html_window_root_keeps_size_height_and_inert_spacers_while_fit_content_omits_height() {
+    let dir = std::env::temp_dir().join(format!("rune-html-window-spacers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let make_spec = || {
+        AppSpec::new("shell", (960.0, 720.0), || (), |_, cx| {
+            let sidebar_w = if cx.window_size().0 >= 1200.0 { 260.0 } else { 200.0 };
+            crate::row()
+                .key("root")
+                .w_full()
+                .h_full()
+                .child(crate::el().key("sidebar-slot").w(sidebar_w).h_full().inert())
+                .child(
+                    crate::col()
+                        .key("panel")
+                        .grow(1.0)
+                        .h_full()
+                        .child(crate::text("Shell panel").key("title")),
+                )
+        })
+    };
+
+    let win_out = dir.join("window.html");
+    crate::App::new(make_spec())
+        .args(
+            [
+                "--html",
+                win_out.to_str().unwrap(),
+                "--size",
+                "960x720",
+                "--html-widths",
+                "960,1280",
+            ]
+            .map(String::from),
+        )
+        .try_run()
+        .unwrap();
+    let win_html = std::fs::read_to_string(&win_out).expect("window html written");
+    let (style_part, body) = win_html
+        .split_once("<style data-rune-static>")
+        .expect("static style opens")
+        .1
+        .split_once("</style>")
+        .expect("static style closes");
+    let (base_css, wide_css) = style_part
+        .split_once("@media (min-width:1280px){")
+        .expect("wide media query");
+
+    assert!(base_css.contains("height:720px"), "window root missing --size height: {base_css}");
+    assert!(base_css.contains("width:200px"), "narrow inert spacer missing: {base_css}");
+    assert!(wide_css.contains("width:260px"), "wide inert spacer override missing: {wide_css}");
+    let spacer_pos = body.find("aria-hidden=\"true\"").expect("inert spacer emitted in body");
+    let panel_pos = body.find("Shell panel").expect("panel text in body");
+    assert!(spacer_pos < panel_pos, "inert sidebar spacer must precede panel: {body}");
+
+    let fit_out = dir.join("fit.html");
+    crate::App::new(make_spec())
+        .fit_content_height()
+        .args(["--html", fit_out.to_str().unwrap(), "--size", "960x720"].map(String::from))
+        .try_run()
+        .unwrap();
+    let fit_html = std::fs::read_to_string(&fit_out).expect("fit html written");
+    assert!(!fit_html.contains("height:720px"), "fit_content_height must omit fixed root height: {fit_html}");
+
+    // Playground Stage::Scroll omits fixed root height, while Stage::Fill preserves stage height.
+    let make_pg = || {
+        let scroll_story = crate::Story::new("Pages/Scroll", || (), |_, _| {
+            crate::col().key("scroll-root").w_full().child(crate::text("Long page").key("scroll-txt"))
+        })
+        .stage(crate::Stage::Scroll);
+        let fill_story = crate::Story::new("Pages/Fill", || (), |_, _| {
+            crate::row()
+                .key("fill-root")
+                .w_full()
+                .h_full()
+                .child(crate::el().key("slot").w(180.0).h_full().inert())
+                .child(crate::col().key("main").grow(1.0).h_full().child(crate::text("Filled stage")))
+        })
+        .stage(crate::Stage::Fill);
+        let pg = crate::Playground::<()>::new()
+            .enabled(true)
+            .story(scroll_story)
+            .story(fill_story);
+        crate::App::new(AppSpec::new("pg", (640.0, 480.0), || (), |_, _| crate::el())).playground(pg)
+    };
+
+    let fill_out = dir.join("stage-fill.html");
+    make_pg()
+        .args(
+            ["--html", fill_out.to_str().unwrap(), "--playground", "Pages/Fill", "--stage", "640x480"]
+                .map(String::from),
+        )
+        .try_run()
+        .unwrap();
+    let fill_html = std::fs::read_to_string(&fill_out).unwrap();
+    assert!(fill_html.contains("height:480px"), "Stage::Fill must preserve stage height: {fill_html}");
+    assert!(fill_html.contains("width:180px"), "Stage::Fill must preserve inert spacer: {fill_html}");
+
+    let scroll_out = dir.join("stage-scroll.html");
+    make_pg()
+        .args(
+            ["--html", scroll_out.to_str().unwrap(), "--playground", "Pages/Scroll", "--stage", "640x480"]
+                .map(String::from),
+        )
+        .try_run()
+        .unwrap();
+    let scroll_html = std::fs::read_to_string(&scroll_out).unwrap();
+    assert!(!scroll_html.contains("height:480px"), "Stage::Scroll must not lock stage height: {scroll_html}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

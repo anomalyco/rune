@@ -181,3 +181,25 @@ fn incoming_dispatch_returns_false_after_settle_when_no_listener_exists() {
     inbox.settle(&glue);
     assert!(!dispatch_incoming_url(inbox, "myapp://ignored"));
 }
+
+#[test]
+fn ios_open_failure_log_redacts_sensitive_parts_and_omits_url_when_requested() {
+    let url = "https://auth.example.com/oauth/authorize?state=s3cr3t&code_challenge=pkce#frag";
+
+    let default_log = format_open_failure(url, false);
+    assert_eq!(
+        default_log,
+        "rune: open_url(https://auth.example.com/<redacted>): UIApplication failed to open URL",
+    );
+    assert!(!default_log.contains("s3cr3t"));
+    assert!(!default_log.contains("pkce"));
+    assert!(!default_log.contains("frag"));
+
+    let redacted_log = format_open_failure(url, true);
+    assert_eq!(
+        redacted_log,
+        "rune: open_url(<redacted>): UIApplication failed to open URL",
+    );
+    assert!(!redacted_log.contains("auth.example.com"));
+    assert!(!redacted_log.contains("https"));
+}
