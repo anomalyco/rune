@@ -23,6 +23,30 @@ pub(super) use self::pace::{FrameEntry, IN_FLIGHT, PaceWake};
 
 /// Emptied keep lists kept for the next encoders, so a steady frame allocates none.
 const SPARE_KEEPS: usize = 8;
+/// Hard spike threshold: capacities above this shrink immediately when `used <= capacity / 4`.
+const KEEP_SHRINK_THRESHOLD: usize = 2048;
+/// Soft spike threshold: capacities above this shrink after `KEEP_SMALL_STREAK` consecutive
+/// small-use recycles (`used <= capacity / 4`), avoiding per-frame grow/shrink thrash on
+/// sustained medium frames.
+const KEEP_SOFT_THRESHOLD: usize = 512;
+const KEEP_SMALL_STREAK: u8 = 4;
+const KEEP_SHRINK_TARGET: usize = 128;
+
+fn trim_reused_vec<T>(vec: &mut Vec<T>, used: usize, small_streak: &mut u8) {
+    let cap = vec.capacity();
+    if cap > KEEP_SHRINK_THRESHOLD && used <= cap / 4 {
+        vec.shrink_to(KEEP_SHRINK_TARGET);
+        *small_streak = 0;
+    } else if cap > KEEP_SOFT_THRESHOLD && used <= cap / 4 {
+        *small_streak = small_streak.saturating_add(1);
+        if *small_streak >= KEEP_SMALL_STREAK {
+            vec.shrink_to(KEEP_SHRINK_TARGET);
+            *small_streak = 0;
+        }
+    } else {
+        *small_streak = 0;
+    }
+}
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
 /// usage guards decremented when the buffer retires or is dropped.
@@ -30,6 +54,8 @@ const SPARE_KEEPS: usize = 8;
 pub(super) struct Keep {
     objects: Vec<Arc<dyn Any + Send + Sync>>,
     texture_uses: Vec<Arc<AtomicUsize>>,
+    objects_small_streak: u8,
+    texture_uses_small_streak: u8,
 }
 
 impl Keep {
@@ -37,6 +63,8 @@ impl Keep {
         Keep {
             objects: Vec::with_capacity(capacity),
             texture_uses: Vec::new(),
+            objects_small_streak: 0,
+            texture_uses_small_streak: 0,
         }
     }
 
@@ -74,6 +102,17 @@ impl Keep {
             uses.fetch_sub(1, Ordering::AcqRel);
         }
         self.objects.clear();
+    }
+
+    /// Empties the keep list and trims spike-bloated backing storage before returning it to
+    /// `State::spare` (immediately above 2048 when `used <= cap / 4`, or after 4 consecutive
+    /// small-use recycles above 512 so sustained medium frames do not thrash).
+    pub(super) fn clear_for_reuse(&mut self) {
+        let objects_used = self.objects.len();
+        let textures_used = self.texture_uses.len();
+        self.clear();
+        trim_reused_vec(&mut self.objects, objects_used, &mut self.objects_small_streak);
+        trim_reused_vec(&mut self.texture_uses, textures_used, &mut self.texture_uses_small_streak);
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -148,7 +187,7 @@ pub(crate) struct State {
     running: usize,
     pub(super) frames: VecDeque<FrameEntry>,
     pub(super) spare: Vec<Keep>,
-    pace_waiter: Option<Arc<PaceWaiter>>,
+    pace_thread: crate::pace_state::PaceThreadState<Arc<PaceWaiter>>,
 }
 
 impl State {
@@ -244,9 +283,10 @@ impl Shared {
         self.lock().take_keep(32)
     }
 
-    /// Empties `keep`, releasing what it held, and saves it for a later encoder.
+    /// Empties `keep`, releasing what it held, trims spike-bloated capacities, and saves it for
+    /// a later encoder.
     pub(super) fn recycle(&self, mut keep: Keep) {
-        keep.clear();
+        keep.clear_for_reuse();
         if keep.capacity() == 0 {
             return;
         }
@@ -275,7 +315,7 @@ impl Drop for Shared {
         let waiter = {
             let mut st = self.lock();
             self.flush_pre_submit(&mut st);
-            st.pace_waiter.take()
+            crate::pace_state::step(&mut st.pace_thread, crate::pace_state::PaceThreadEvent::Close)
         };
         if let Some(waiter) = waiter {
             waiter.close();

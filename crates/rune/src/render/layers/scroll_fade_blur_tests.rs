@@ -557,3 +557,58 @@ fn scroll_fade_blur_gpu_horizontal_scroll_x() {
     // Interior (`x = 120 >= 48`) stays sharp.
     assert_eq!(pixel_at(&img_b, W, 120, 58), pixel_at(&img_p, W, 120, 58));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scroll_fade_blur_give_back_all_releases_strips_and_slabs() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    const W: u32 = 200;
+    const H: u32 = 300;
+    let view = |_: &(), _: &mut Cx<()>| {
+        col()
+            .key("vp")
+            .size(W as f32, H as f32)
+            .scroll(ScrollSpec::default())
+            .scroll_fade(ScrollFade::strength(48.0).blur(7.7).with_end(ScrollFade::strength(16.0)))
+            .children((0..25).map(|i| {
+                el().key(format!("row-{i}"))
+                    .size(W as f32, 32.0)
+                    .fill(srgb_color(0.8, 0.2, 0.2))
+            }))
+    };
+    let mut rt = Runtime::new((), view, (W as f32, H as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+    rt.frame(1.0 / 60.0);
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let core = rt.core_mut();
+    renderer.set_fade_stops(core.fade_stops());
+    renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
+
+    assert!(renderer.layers.scroll_fade_blur.has_targets(), "scrolled blur edge allocates strip targets");
+    assert_eq!(renderer.layer_stats().targets, 1);
+    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+
+    // Visible idle rest (`all = false`) keeps active strip targets resident.
+    renderer.give_back(false, &mut core.text.atlas.resident_caches, &core.images);
+    assert!(renderer.layers.scroll_fade_blur.has_targets(), "visible idle rest keeps active strips");
+    assert!(renderer.residency().check_invariants());
+
+    // Hidden/minimized rest (`all = true`) releases strip targets and unpins LayerSlabs.
+    renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
+    assert!(!renderer.layers.scroll_fade_blur.has_targets(), "give_back(true) must release strip targets");
+    assert_eq!(renderer.layer_stats().targets, 0);
+    assert_eq!(renderer.layer_stats().bytes, 0);
+    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers.slabs.capacity(), 0);
+    assert!(renderer.residency().check_invariants());
+
+    // Resuming after give_back(true) recreates strip targets and slabs cleanly.
+    renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
+    assert!(renderer.layers.scroll_fade_blur.has_targets());
+    assert_eq!(renderer.layer_stats().targets, 1);
+    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+}

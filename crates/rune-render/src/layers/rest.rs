@@ -595,6 +595,7 @@ impl Renderer {
             for slot in &mut self.layers.targets {
                 if slot.as_ref().is_some_and(|t| t.cache.is_none()) { *slot = None; }
             }
+            self.layers.scroll_fade_blur.release_targets();
             self.clear_images();
             self.uploads.give_back_rect();
             self.uploads.give_back_instances();
@@ -603,11 +604,7 @@ impl Renderer {
             self.uploads.shrink_idle();
             self.clear_damage_loop_units();
         }
-        if !self.layers.has_any_targets() {
-            self.layers.slabs.clear();
-        } else {
-            self.layers.slabs.shrink_scratch();
-        }
+        self.trim_layer_slabs();
         self.drop_cached_hit_scratches();
         self.layers.forget_descriptors();
         // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
@@ -649,13 +646,15 @@ impl Renderer {
             .map_or(0, |hal| hal.clear_shader_cache())
     }
 
-    /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
-    /// (keeping compiled `RenderPipeline`s and layouts warm; uncached pipelines rebuild lazily).
-    /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache` via the attached GPU.
+    /// Drops retained `wgpu::ShaderModule` handles on this renderer, its lazy layer effect
+    /// pipelines, and its device pipeline cache (keeping compiled `RenderPipeline`s and layouts
+    /// warm). On Windows DX12, clears `wgpu-hal`'s `shader_cache`. Apple Metal's
+    /// `builtin_native.metallib` stays warm across `trim_unused` and drops in `release_pipeline_cache`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_modules(&mut self) {
         self.shader = None;
         if let Some(blur) = &mut self.backdrop_blur { blur.drop_shader_module(); }
+        self.layers.drop_effect_shader_modules();
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.drop_shader_modules();
         }
@@ -667,13 +666,17 @@ impl Renderer {
         }
     }
 
-    /// Releases (or flushes then releases) the persistent Vulkan `wgpu::PipelineCache` handle at
-    /// idle rest (`give_back`) or park (`clear_for_park`), never during active `trim_unused`.
+    /// Releases persistent Vulkan `wgpu::PipelineCache` and Apple Metal's `builtin_native.metallib`
+    /// at idle rest (`give_back`) or park (`clear_for_park`), never during active `trim_unused`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn release_pipeline_cache(&mut self) {
         #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.release_disk_cache();
+        }
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        if let Some(device) = self.live_device_for_trim() {
+            rune_gpu::metal::drop_builtin_shader_library(&device);
         }
     }
 
@@ -700,13 +703,9 @@ impl Renderer {
         }
         self.drop_cached_hit_scratches();
         self.layers.trim_spare(WARM_SPARE_BYTES);
-        if !self.layers.has_any_targets() {
-            self.layers.slabs.clear();
-        } else {
-            self.layers.slabs.shrink_scratch();
-        }
-        self.layers.forget_descriptors();
         self.prune_images(images);
+        self.trim_layer_slabs();
+        self.layers.forget_descriptors();
         if !self.backdrop_used {
             self.backdrops.clear();
             if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }

@@ -220,6 +220,15 @@ pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8,
 #[doc(hidden)]
 pub fn builtin_misses() -> usize { builtin::misses() }
 
+/// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` on `device` when it
+/// belongs to Rune's native Metal backend (`Loaded -> Cold`), dropping the Metal object outside
+/// the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
+pub fn drop_builtin_shader_library(device: &wgpu::Device) -> bool {
+    device
+        .as_custom::<MetalDevice>()
+        .is_some_and(MetalDevice::drop_builtin_shader_library)
+}
+
 /// The wgpu features this backend can offer when supported by the `MTLDevice`: a compositor
 /// that wants others draws with wgpu unless the app or `RUNE_GPU_BACKEND` asked for this
 /// backend (`backend::wgpu_for`).
