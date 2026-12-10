@@ -4,7 +4,7 @@
 //! Strictly local to the parent process's stdio pipes and gated by `dev_tooling_enabled()`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use super::transport::{IncomingRequest, serve_client};
@@ -21,6 +21,7 @@ pub(crate) fn start(
     req_tx: mpsc::SyncSender<IncomingRequest>,
     wake: crate::runtime::Waker,
     idle_disconnect: Arc<AtomicBool>,
+    global_inflight: Arc<AtomicUsize>,
 ) -> Result<StdinGuard, String> {
     let stopped = Arc::new(AtomicBool::new(false));
     let worker_stopped = Arc::clone(&stopped);
@@ -29,7 +30,7 @@ pub(crate) fn start(
         .spawn(move || {
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
-            serve_client(stdin, stdout, worker_stopped, req_tx, wake);
+            serve_client(stdin, stdout, worker_stopped, req_tx, wake, global_inflight);
             idle_disconnect.store(true, Ordering::Release);
         })
         .map_err(|err| format!("failed to start inspect stdin thread: {err}"))?;

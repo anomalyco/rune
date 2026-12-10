@@ -2,13 +2,16 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
 use crate::frame::capture::{CaptureKind, CapturedData};
-use crate::tooling::inspect_socket::protocol::{ERR_CAPTURE, ERR_WINDOW};
-use crate::tooling::inspect_socket::transport::{ReplyHandle, SnapWriteJob, SnapWriter};
+use crate::tooling::inspect_socket::MAX_PENDING_SNAPS;
+use crate::tooling::inspect_socket::protocol::{ERR_CAPTURE, ERR_OVERLOADED, ERR_WINDOW};
+use crate::tooling::inspect_socket::transport::{
+    ReplyHandle, SnapWriteJob, SnapWriter, try_increment_bounded,
+};
 use crate::tooling::{
     Ev, Kind, LivePrefs, SyntheticDragOut, cancel_batch_app_drag, dispatch_inspect_runtime_event,
     leave_window_on_inspect_switch, step_resize,
@@ -35,8 +38,16 @@ pub(super) fn enqueue_headless_snap(
     path: PathBuf,
     rect: Option<[f32; 4]>,
     writer: SnapWriter,
+    pending_snaps: Arc<AtomicUsize>,
     reply: ReplyHandle,
 ) {
+    struct PendingSnapGuard(Arc<AtomicUsize>);
+    impl Drop for PendingSnapGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     let before_frame = win.inspect.presented_frame;
     if !win.visible() {
         reply.send_err(
@@ -46,11 +57,21 @@ pub(super) fn enqueue_headless_snap(
         );
         return;
     }
+    if !try_increment_bounded(&pending_snaps, MAX_PENDING_SNAPS) {
+        reply.send_err(
+            ERR_OVERLOADED,
+            format!("too many pending snapshot captures (limit {MAX_PENDING_SNAPS})"),
+            Some(json!({ "window": window, "frame": before_frame })),
+        );
+        return;
+    }
+    let snap_guard = PendingSnapGuard(pending_snaps);
     let counter = Arc::clone(&win.inspect.presented_counter);
     win.app.rt_mut().host.frame_captures.enqueue_raw(
         rect,
         CaptureKind::Srgb8,
         Box::new(move |_states, result, _tx| {
+            let _snap_guard = snap_guard;
             let current = counter.load(Ordering::Acquire);
             let frame = current.min(before_frame.saturating_add(1));
             match result {
@@ -215,7 +236,10 @@ fn dispatch_headless_input_inner(
                 continue;
             }
             Kind::QuitRequest(reason) => {
-                pool.handle_quit_request(reason.unwrap_or(crate::QuitReason::User), now_t);
+                let reason = reason.unwrap_or(crate::QuitReason::User);
+                if pool.handle_quit_request(reason, now_t) && !pool.quitting() {
+                    pool.begin_quit(reason, now_t);
+                }
                 dispatched += 1;
                 if pool.exited() {
                     break;

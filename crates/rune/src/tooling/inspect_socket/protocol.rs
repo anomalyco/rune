@@ -11,7 +11,7 @@ use super::query::{
     parse_record_stop, parse_wait, parse_window_appearance, parse_window_foreground,
     parse_window_resize,
 };
-use super::recording::RecordConfig;
+use super::recording::{RecordConfig, validate_output_path};
 use super::{
     DEFAULT_WAIT_TIMEOUT_S, MAX_ALLOW_KEYS, MAX_INPUT_EVENTS, MAX_PACED_INPUT_SPAN_S,
     MAX_WAIT_TIMEOUT_S, PROTOCOL_MIN_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, RUNE_BUILD_REV,
@@ -21,7 +21,7 @@ use crate::rewind::capture::{
     DEFAULT_CAPTURE_MAX_BYTES, MAX_DECODE_BYTES, MIN_CAPTURE_MAX_BYTES,
 };
 use crate::runtime::RuntimeCore;
-use crate::tooling::{Ev, try_parse_script};
+use crate::tooling::{Ev, try_parse_script_bounded};
 
 // Standard JSON-RPC 2.0 error codes.
 pub(crate) const ERR_PARSE: i64 = -32700;
@@ -291,6 +291,15 @@ pub(crate) enum Method {
     Quit {
         confirm: bool,
     },
+}
+
+impl Method {
+    /// Whether this method is purely observational with no side effects when called as a
+    /// notification (missing `"id"`), so notification floods can be dropped before waking the UI.
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    pub(crate) const fn is_wait_only(&self) -> bool {
+        matches!(self, Self::Wait { .. })
+    }
 }
 
 /// Outcome of parsing one request line.
@@ -567,16 +576,7 @@ fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> 
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "capture.save requires a non-empty string \"path\"".to_owned())?;
-    if path_str.contains('\0') {
-        return Err("capture.save \"path\" must not contain NUL bytes".into());
-    }
-    let has_runecap_ext = std::path::Path::new(path_str)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|e| e.eq_ignore_ascii_case("runecap"));
-    if !has_runecap_ext {
-        return Err("capture.save \"path\" must end with the .runecap extension".into());
-    }
+    let (path, _) = validate_output_path(path_str, "capture.save", &["runecap"])?;
     let max_bytes = match params.get("maxBytes") {
         None | Some(Value::Null) => DEFAULT_CAPTURE_MAX_BYTES,
         Some(v) => v
@@ -597,7 +597,7 @@ fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> 
     };
     Ok(Method::CaptureSave {
         window,
-        path: PathBuf::from(path_str),
+        path,
         max_bytes,
         allow_keys,
         build_id,
@@ -611,9 +611,7 @@ fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "snap requires a non-empty string \"path\"".to_owned())?;
-    if path_str.contains('\0') {
-        return Err("snap \"path\" must not contain NUL bytes".into());
-    }
+    let (path, _) = validate_output_path(path_str, "snap", &["png"])?;
     let rect = match params.get("rect") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) if arr.len() == 4 => {
@@ -636,7 +634,7 @@ fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
     };
     Ok(Method::Snap {
         window,
-        path: PathBuf::from(path_str),
+        path,
         rect,
     })
 }
@@ -666,13 +664,7 @@ fn parse_input(mut params: Map<String, Value>) -> Result<Method, String> {
         Value::Array(vec![Value::Object(params)])
     };
 
-    let events = try_parse_script(list)?;
-    if events.len() > MAX_INPUT_EVENTS {
-        return Err(format!(
-            "input expanded to {} events, exceeding the {MAX_INPUT_EVENTS}-event limit",
-            events.len()
-        ));
-    }
+    let events = try_parse_script_bounded(list, Some(MAX_INPUT_EVENTS), false)?;
     if paced && let (Some(first), Some(last)) = (events.first(), events.last()) {
         let span = (last.t - first.t).max(0.0);
         if !span.is_finite() || span > MAX_PACED_INPUT_SPAN_S {

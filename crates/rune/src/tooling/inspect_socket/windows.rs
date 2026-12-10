@@ -19,19 +19,15 @@
 
 #![allow(unsafe_code)]
 
-use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use serde_json::Value;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid, GetTokenInformation,
@@ -41,20 +37,21 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
-    ReadFile, WriteFile,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject,
-};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+mod io;
+use io::{ConnectedPipe, OwnedHandle, PipeReader, PipeWriter, StopEvent, overlapped_io, wait_backoff};
 
 use super::protocol::{ERR_OVERLOADED, error_response};
-use super::transport::{IncomingRequest, serve_client, write_json_line};
+use super::transport::{
+    IncomingRequest, LoopDoneGuard, LoopDoneSignal, SHUTDOWN_JOIN_TIMEOUT, serve_client,
+    write_json_line,
+};
 use super::{MAX_CLIENTS, normalize_windows_pipe_name};
 
 /// Win32 documented `SECURITY_DESCRIPTOR_REVISION` constant (`1`).
@@ -64,97 +61,6 @@ const PIPE_BUF_BYTES: u32 = 64 * 1024;
 /// Extra temporary pipe instances solely to pre-create the next listener and deliver structured
 /// `ERR_OVERLOADED` JSON-RPC replies without hitting a zero-instance gap.
 const MAX_PIPE_INSTANCES: u32 = (MAX_CLIENTS as u32) + 4;
-/// Per-write deadline matching the Unix client socket's 5-second write timeout.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-
-struct OwnedHandle(HANDLE);
-
-// SAFETY: Win32 kernel handles (`HANDLE`) returned by `OpenProcessToken`, `CreateEventW`, and
-// `CreateNamedPipeW` are safe to transfer across threads and are closed once on `Drop`.
-unsafe impl Send for OwnedHandle {}
-// SAFETY: Shared Win32 calls on `OwnedHandle` here (`SetEvent`, `WaitFor*`, overlapped I/O with
-// distinct per-call `OVERLAPPED` structs) are thread-safe per Win32 documentation.
-unsafe impl Sync for OwnedHandle {}
-
-impl OwnedHandle {
-    fn into_raw(self) -> HANDLE {
-        let raw = self.0;
-        std::mem::forget(self);
-        raw
-    }
-}
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: handle is owned exclusively by `self` and closed exactly once here.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-}
-
-struct ConnectedPipe(HANDLE);
-
-// SAFETY: Connected overlapped named-pipe handles may move across threads and be shared across
-// sequential `PipeReader`/`PipeWriter` wrappers using independent per-call `OVERLAPPED` events.
-unsafe impl Send for ConnectedPipe {}
-// SAFETY: Overlapped `ReadFile`/`WriteFile` with distinct `OVERLAPPED` structures and `CancelIoEx`
-// are thread-safe.
-unsafe impl Sync for ConnectedPipe {}
-
-impl Drop for ConnectedPipe {
-    fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: closes the server handle once without `DisconnectNamedPipe`, allowing the
-            // client to drain already-buffered error/response bytes before observing EOF.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-}
-
-struct StopEvent(OwnedHandle);
-
-impl StopEvent {
-    fn new_manual() -> Result<Self, String> {
-        // SAFETY: creates an unnamed, unsignalled manual-reset event closed by `OwnedHandle::drop`.
-        let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        if h.is_null() {
-            // SAFETY: queries last error on this thread.
-            let err = unsafe { GetLastError() };
-            return Err(format!(
-                "failed to create inspect stop event (Win32 error {err})"
-            ));
-        }
-        Ok(Self(OwnedHandle(h)))
-    }
-
-    fn new_auto() -> Result<Self, String> {
-        // SAFETY: creates an unnamed, unsignalled auto-reset event closed by `OwnedHandle::drop`.
-        let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-        if h.is_null() {
-            // SAFETY: queries last error on this thread.
-            let err = unsafe { GetLastError() };
-            return Err(format!(
-                "failed to create inspect slot event (Win32 error {err})"
-            ));
-        }
-        Ok(Self(OwnedHandle(h)))
-    }
-
-    fn raw(&self) -> HANDLE {
-        self.0.0
-    }
-
-    fn signal(&self) {
-        // SAFETY: `self.0.0` is an open Win32 event handle until `Drop`.
-        unsafe { SetEvent(self.0.0) };
-    }
-
-    fn is_set(&self) -> bool {
-        // SAFETY: `self.0.0` is an open Win32 event handle until `Drop`.
-        unsafe { WaitForSingleObject(self.0.0, 0) == WAIT_OBJECT_0 }
-    }
-}
 
 /// Heap-owned current-user token SID and explicit single-ACE DACL buffer.
 ///
@@ -378,139 +284,6 @@ fn create_pipe_instance(
     }
 }
 
-fn overlapped_io(
-    handle: HANDLE,
-    timeout: Option<Duration>,
-    stop: HANDLE,
-    start: impl FnOnce(*mut OVERLAPPED) -> i32,
-) -> Result<u32, u32> {
-    // SAFETY: unnamed manual-reset event closed before returning.
-    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-    if event.is_null() {
-        // SAFETY: reads thread-local Win32 error code.
-        return Err(unsafe { GetLastError() });
-    }
-    let _event_guard = OwnedHandle(event);
-
-    // SAFETY: zeroed `OVERLAPPED` with valid `hEvent`; remains on stack until
-    // `GetOverlappedResult(..., 1)` completes after either signalling or `CancelIoEx`.
-    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-    ov.hEvent = event;
-
-    // SAFETY: `handle` is an open overlapped pipe handle and `ov` outlives the operation.
-    unsafe {
-        if start(&raw mut ov) == 0 {
-            let err = GetLastError();
-            if err != ERROR_IO_PENDING {
-                return Err(err);
-            }
-            let wait_ms = match timeout {
-                Some(d) => u32::try_from(d.as_millis())
-                    .unwrap_or(u32::MAX - 1)
-                    .clamp(1, u32::MAX - 1),
-                None => INFINITE,
-            };
-            let handles = [event, stop];
-            let waited = WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms);
-            if waited != WAIT_OBJECT_0 {
-                CancelIoEx(handle, &raw const ov);
-                let mut transferred = 0u32;
-                let ok = GetOverlappedResult(handle, &raw const ov, &mut transferred, 1) != 0;
-                if ok {
-                    return Ok(transferred);
-                }
-                let final_err = GetLastError();
-                if waited == WAIT_TIMEOUT && final_err == ERROR_OPERATION_ABORTED {
-                    return Err(WAIT_TIMEOUT);
-                }
-                return Err(final_err);
-            }
-        }
-        let mut transferred = 0u32;
-        if GetOverlappedResult(handle, &raw const ov, &mut transferred, 1) != 0 {
-            Ok(transferred)
-        } else {
-            Err(GetLastError())
-        }
-    }
-}
-
-fn win32_to_io_error(code: u32) -> io::Error {
-    match code {
-        ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED => io::Error::new(
-            ErrorKind::BrokenPipe,
-            format!("pipe closed (Win32 error {code})"),
-        ),
-        WAIT_TIMEOUT => io::Error::new(ErrorKind::TimedOut, "pipe operation timed out"),
-        ERROR_OPERATION_ABORTED => {
-            io::Error::new(ErrorKind::Interrupted, "pipe operation cancelled")
-        }
-        other => io::Error::from_raw_os_error(other as i32),
-    }
-}
-
-struct PipeReader {
-    pipe: Arc<ConnectedPipe>,
-    stop: Arc<StopEvent>,
-}
-
-impl Read for PipeReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.stop.is_set() {
-            return Ok(0);
-        }
-        let want = buf.len().min(u32::MAX as usize) as u32;
-        match overlapped_io(self.pipe.0, None, self.stop.raw(), |ov| {
-            // SAFETY: `buf` is writable for `want` bytes and stays alive until `overlapped_io` ends.
-            unsafe {
-                ReadFile(
-                    self.pipe.0,
-                    buf.as_mut_ptr(),
-                    want,
-                    std::ptr::null_mut(),
-                    ov,
-                )
-            }
-        }) {
-            Ok(n) => Ok(n as usize),
-            Err(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) => Ok(0),
-            Err(_) if self.stop.is_set() => Ok(0),
-            Err(code) => Err(win32_to_io_error(code)),
-        }
-    }
-}
-
-struct PipeWriter {
-    pipe: Arc<ConnectedPipe>,
-    stop: Arc<StopEvent>,
-}
-
-impl Write for PipeWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.stop.is_set() {
-            return Err(io::Error::new(
-                ErrorKind::BrokenPipe,
-                "inspector pipe shutting down",
-            ));
-        }
-        let want = buf.len().min(u32::MAX as usize) as u32;
-        match overlapped_io(self.pipe.0, Some(WRITE_TIMEOUT), self.stop.raw(), |ov| {
-            // SAFETY: `buf` is readable for `want` bytes and stays alive until `overlapped_io` ends.
-            unsafe { WriteFile(self.pipe.0, buf.as_ptr(), want, std::ptr::null_mut(), ov) }
-        }) {
-            Ok(n) => Ok(n as usize),
-            Err(code) => Err(win32_to_io_error(code)),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 struct ClientSlot {
     active: Arc<AtomicUsize>,
     freed: Arc<StopEvent>,
@@ -534,6 +307,7 @@ impl Drop for ClientSlot {
 pub(super) struct WindowsGuard {
     stopped: Arc<AtomicBool>,
     stop_event: Arc<StopEvent>,
+    done: LoopDoneSignal,
     listener_thread: Option<JoinHandle<()>>,
 }
 
@@ -542,7 +316,7 @@ impl WindowsGuard {
         self.stopped.store(true, Ordering::Release);
         self.stop_event.signal();
         if let Some(handle) = self.listener_thread.take() {
-            handle.join().ok();
+            self.done.join_bounded(handle, SHUTDOWN_JOIN_TIMEOUT);
         }
     }
 }
@@ -559,6 +333,7 @@ pub(super) fn start(
     req_tx: mpsc::SyncSender<IncomingRequest>,
     wake: crate::runtime::Waker,
     idle_disconnect: Arc<AtomicBool>,
+    global_inflight: Arc<AtomicUsize>,
 ) -> Result<WindowsGuard, String> {
     let raw = path
         .to_str()
@@ -580,6 +355,7 @@ pub(super) fn start(
     let stop_event = Arc::new(StopEvent::new_manual()?);
     let slot_freed = Arc::new(StopEvent::new_auto()?);
     let active_clients = Arc::new(AtomicUsize::new(0));
+    let (done, done_guard) = LoopDoneSignal::new();
 
     let stopped_bg = Arc::clone(&stopped);
     let stop_bg = Arc::clone(&stop_event);
@@ -592,11 +368,13 @@ pub(super) fn start(
                 first_pipe,
                 stopped_bg,
                 stop_bg,
+                done_guard,
                 slot_freed,
                 active_clients,
                 idle_disconnect,
                 req_tx,
                 wake,
+                global_inflight,
             );
         })
         .map_err(|err| format!("failed to spawn inspect pipe accept thread: {err}"))?;
@@ -604,14 +382,9 @@ pub(super) fn start(
     Ok(WindowsGuard {
         stopped,
         stop_event,
+        done,
         listener_thread: Some(listener_thread),
     })
-}
-
-fn wait_backoff(slot_freed: &StopEvent, stop_event: &StopEvent, ms: u32) {
-    let handles = [slot_freed.raw(), stop_event.raw()];
-    // SAFETY: both Win32 event handles stay open for the lifetime of `accept_loop`.
-    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -621,11 +394,13 @@ fn accept_loop(
     first_pipe: OwnedHandle,
     stopped: Arc<AtomicBool>,
     stop_event: Arc<StopEvent>,
+    _done_guard: LoopDoneGuard,
     slot_freed: Arc<StopEvent>,
     active_clients: Arc<AtomicUsize>,
     idle_disconnect: Arc<AtomicBool>,
     req_tx: mpsc::SyncSender<IncomingRequest>,
     wake: crate::runtime::Waker,
+    global_inflight: Arc<AtomicUsize>,
 ) {
     let mut next_pipe = Some(first_pipe);
     let mut connect_err_backoff_ms = 0u32;
@@ -716,11 +491,12 @@ fn accept_loop(
         let tx = req_tx.clone();
         let wake_c = Arc::clone(&wake);
         let stopped_c = Arc::clone(&stopped);
+        let inflight_c = Arc::clone(&global_inflight);
         std::thread::Builder::new()
             .name("rune-inspect-pipe-client".into())
             .spawn(move || {
                 let _slot = slot;
-                serve_client(reader, writer, stopped_c, tx, wake_c);
+                serve_client(reader, writer, stopped_c, tx, wake_c, inflight_c);
             })
             .ok();
     }

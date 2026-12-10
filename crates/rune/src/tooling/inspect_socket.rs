@@ -26,9 +26,14 @@ pub(crate) mod transport;
 pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) mod writer;
 
 #[cfg(test)]
 mod background_tests;
+#[cfg(test)]
+mod hardening_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -59,6 +64,21 @@ pub(crate) const MAX_CLIENTS: usize = 8;
 /// Maximum queued incoming requests waiting for the UI thread.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_PENDING_REQUESTS: usize = 256;
+/// Maximum in-flight requests (including notifications and deferred waits/snaps) per client.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+pub(crate) const MAX_INFLIGHT_PER_CLIENT: usize = 8;
+/// Maximum total in-flight requests across all connected inspect clients.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+pub(crate) const MAX_INFLIGHT_GLOBAL: usize = 64;
+/// Maximum deferred `wait` / `awaitFrame` entries parked on the UI coordinator.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+pub(crate) const MAX_PENDING_WAITS: usize = 64;
+/// Maximum concurrent paced `input` batches parked on the UI coordinator.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+pub(crate) const MAX_PACED_BATCHES: usize = 16;
+/// Maximum concurrent in-flight `snap` GPU readback callbacks across all windows.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+pub(crate) const MAX_PENDING_SNAPS: usize = 32;
 /// Maximum UTF-16 code units allowed in a Win32 named pipe path (`\\.\pipe\<name>`).
 pub(crate) const MAX_WINDOWS_PIPE_UNITS: usize = 256;
 /// Maximum explicit `allowKeys` entries accepted in a single `tree.diff` or `capture.save` call.

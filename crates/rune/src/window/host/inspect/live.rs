@@ -11,9 +11,10 @@ use winit::event_loop::ActiveEventLoop;
 
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::time::Instant;
+use crate::tooling::inspect_socket::MAX_PACED_BATCHES;
 use crate::tooling::inspect_socket::protocol::{
-    ERR_GUARD_REQUIRED, ERR_INPUT, ERR_INPUT_DENIED, ERR_RECORDING, ERR_SHUTDOWN, ERR_TIMEOUT,
-    ERR_WINDOW, WaitCondition,
+    ERR_GUARD_REQUIRED, ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_RECORDING, ERR_SHUTDOWN,
+    ERR_TIMEOUT, ERR_WINDOW, WaitCondition,
 };
 use crate::tooling::inspect_socket::query::{AppearancePatch, FindQuery, eval_find};
 use crate::tooling::inspect_socket::recording::{
@@ -390,6 +391,14 @@ impl InspectBridge {
         now: Instant,
         reply: ReplyHandle,
     ) {
+        if self.paced_batches.len() >= MAX_PACED_BATCHES {
+            reply.send_err(
+                ERR_OVERLOADED,
+                format!("too many active paced input batches (limit {MAX_PACED_BATCHES})"),
+                Some(json!({ "window": initial_key })),
+            );
+            return;
+        }
         let base_t = events.first().map_or(0.0, |e| e.t);
         let batch = PacedBatch {
             events,

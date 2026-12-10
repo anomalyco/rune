@@ -1,6 +1,8 @@
 //! UI-thread coordinator connecting `--inspect-socket` (`tooling::inspect_socket`) to live native
 //! window [`Host`] instances.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use serde_json::json;
@@ -10,9 +12,11 @@ use crate::rewind::capture::{
     CaptureOptions, ObservedSurfaceCounts, PrivacyPolicy, prepare_runecap_core,
 };
 use crate::time::Instant;
+use crate::tooling::inspect_socket::MAX_PENDING_WAITS;
 use crate::tooling::inspect_socket::protocol::{
-    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_SHUTDOWN,
-    ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition, hello_result_with_meta,
+    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED,
+    ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition,
+    hello_result_with_meta,
 };
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
@@ -59,6 +63,7 @@ pub(in crate::window) struct InspectBridge {
     paced_batches: Vec<live::PacedBatch>,
     recordings: Vec<live::ActiveRecording>,
     snap_fallbacks: Vec<(String, Instant)>,
+    pending_snaps: Arc<AtomicUsize>,
     offscreen: offscreen::OffscreenFallbackCache,
     server: InspectServer,
     default_window: Option<String>,
@@ -81,6 +86,7 @@ impl InspectBridge {
             paced_batches: Vec::new(),
             recordings: Vec::new(),
             snap_fallbacks: Vec::new(),
+            pending_snaps: Arc::new(AtomicUsize::new(0)),
             offscreen: offscreen::OffscreenFallbackCache::default(),
         }
     }
@@ -231,8 +237,19 @@ impl InspectBridge {
         }
     }
 
+    /// Cancels pending frame captures across all live hosts before shutting down the inspector
+    /// server so parked capture callbacks release their writer handles before teardown.
+    pub(in crate::window) fn shutdown_with_hosts(&mut self, hosts: &mut [Option<Box<dyn AnyHost>>]) {
+        for slot in hosts.iter_mut().flatten() {
+            if let Some(host) = slot.as_inspect_host() {
+                host.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
+            }
+        }
+        self.shutdown();
+    }
+
     /// Cancels pending waits/batches, stops active recordings, closes the listener, unlinks the
-    /// owned socket file, and drains the off-UI-thread snapshot writer.
+    /// owned socket file, and stops the off-UI-thread snapshot writer.
     pub(in crate::window) fn shutdown(&mut self) {
         for item in self.waits.drain(..) {
             item.reply.send_err(
@@ -485,7 +502,7 @@ impl InspectBridge {
                 };
                 let occluded = host.is_occluded_for_inspect();
                 let can_offscreen = host.can_offscreen_render();
-                if host.enqueue_inspect_snap(key.clone(), path, rect, writer, reply) {
+                if host.enqueue_inspect_snap(key.clone(), path, rect, writer, Arc::clone(&self.pending_snaps), reply) {
                     if occluded && can_offscreen {
                         let _rendered = offscreen::render_inspect_offscreen_frame(host, &mut self.offscreen, now);
                     } else if can_offscreen {
@@ -559,6 +576,9 @@ impl InspectBridge {
                 }
             }
             Method::Wait { window, condition, timeout } => {
+                if !reply.expects_reply() {
+                    return;
+                }
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
@@ -682,6 +702,14 @@ impl InspectBridge {
         kind: PendingKind,
         reply: ReplyHandle,
     ) {
+        if self.waits.len() >= MAX_PENDING_WAITS {
+            reply.send_err(
+                ERR_OVERLOADED,
+                format!("too many pending inspector waits (limit {MAX_PENDING_WAITS})"),
+                Some(json!({ "window": window })),
+            );
+            return;
+        }
         let deadline = now.checked_add(timeout);
         let fallback_at = match (fallback_at, deadline) {
             (Some(fb), Some(dl)) => Some(fb.min(dl)),
