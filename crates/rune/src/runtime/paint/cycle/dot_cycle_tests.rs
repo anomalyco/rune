@@ -651,27 +651,27 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
     assert_eq!(rt.wake_deadline(), None);
 
     // 2. Vertical TabStrip-style feather & explicit-stops `scroll_fade`.
-    for use_stops in [false, true] {
-        let vert_view = move |_: &(), _: &mut Cx<()>| {
-            let fade = if use_stops {
-                crate::ScrollFade::feather(16.0).stops(&[(0.25, 0.16), (0.5, 0.5), (0.75, 0.84)])
-            } else {
-                crate::ScrollFade::feather(16.0)
-            };
-            el().key("root").size(140.0, 140.0).child(
-                col()
-                    .key("vstrip")
-                    .size(120.0, 120.0)
-                    .scroll(crate::ScrollSpec::default())
-                    .scroll_fade(fade)
-                    .child(
-                        el().key("vcontent")
-                            .size(120.0, 300.0)
-                            .child(spinner_el(Color::WHITE, 30.0).key("vspin").absolute(20.0, 50.0)),
-                    ),
-            )
+    fn vert_view(use_stops: &bool, _: &mut Cx<bool>) -> El {
+        let fade = if *use_stops {
+            crate::ScrollFade::feather(16.0).stops(&[(0.25, 0.16), (0.5, 0.5), (0.75, 0.84)])
+        } else {
+            crate::ScrollFade::feather(16.0)
         };
-        let mut vrt = Runtime::new((), vert_view, (140.0, 140.0), Env::new(true, 2.0));
+        el().key("root").size(140.0, 140.0).child(
+            col()
+                .key("vstrip")
+                .size(120.0, 120.0)
+                .scroll(crate::ScrollSpec::default())
+                .scroll_fade(fade)
+                .child(
+                    el().key("vcontent")
+                        .size(120.0, 300.0)
+                        .child(spinner_el(Color::WHITE, 30.0).key("vspin").absolute(20.0, 50.0)),
+                ),
+        )
+    }
+    for use_stops in [false, true] {
+        let mut vrt = Runtime::new(use_stops, vert_view, (140.0, 140.0), Env::new(true, 2.0));
         vrt.core_mut().paint.set_native_dot_cycles(true);
         vrt.frame(0.0);
 
