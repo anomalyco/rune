@@ -42,7 +42,7 @@ const _: () = assert!(MAX_HOST_SPANS <= 16);
 fn encode_opt_us(v: Option<u32>, saturated: &mut bool) -> u32 {
     match v {
         Some(us) => {
-            if us >= NONE_US {
+            if us == NONE_US {
                 *saturated = true;
                 NONE_US - 1
             } else {
