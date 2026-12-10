@@ -149,7 +149,6 @@ struct BuiltScene {
 fn sync_rich_scene(store: &mut LayoutStore, filler_count: usize) -> BuiltScene {
     store.begin_commit();
     let mut slots = Vec::new();
-    // Reserve node_idx 0 for root.
     slots.push(SlotId(0));
 
     // Grid container with 2 children.
@@ -360,6 +359,7 @@ fn trim_active_and_idle_rest_remap_all_side_tables_and_shrink_on_two_x_slack() {
     let g3_idx = store.mounted_node_index(10).unwrap();
     let l3_idx = store.mounted_node_index(20).unwrap();
     let b3_idx = store.mounted_node_index(30).unwrap();
+    let w3_idx = store.mounted_node_index(40).unwrap();
     let a3_idx = store.mounted_node_index(41).unwrap();
     let pre_idle_grid_box = store.box_layout(s3.grid);
     let pre_idle_border_box = store.box_layout(s3.border_box);
@@ -369,12 +369,13 @@ fn trim_active_and_idle_rest_remap_all_side_tables_and_shrink_on_two_x_slack() {
     let g3 = s3.slots[g3_idx];
     let l3 = s3.slots[l3_idx];
     let b3 = s3.slots[b3_idx];
+    let w3 = s3.slots[w3_idx];
     let a3 = s3.slots[a3_idx];
 
     let idle_stats = store.storage_stats();
-    assert_eq!(idle_stats.cold_cache_bytes, 0, "idle_rest trim must release cache_overflows");
     assert!(idle_stats.slot_capacity <= 45, "idle_rest trim should compact slots to live count");
     assert!(idle_stats.total_retained_bytes < pre_idle_stats.total_retained_bytes);
+    assert!(store.has_cached_layout(w3), "idle_rest keeps cold_final to preserve dirty propagation");
     assert_eq!(store.box_layout(g3), pre_idle_grid_box);
     assert_eq!(store.box_layout(b3), pre_idle_border_box);
     assert_eq!(store.box_layout(a3), pre_idle_abs_box);
@@ -382,11 +383,38 @@ fn trim_active_and_idle_rest_remap_all_side_tables_and_shrink_on_two_x_slack() {
     assert_eq!(store.measure_hash(20), Some(Some(0xDEAD_BEEF)));
     assert_eq!(store.first_baseline(l3), Some(13.5));
 
-    // Layout still computes identically after idle rest stripped overflow caches.
-    store.mark_all_dirty();
-    solve_scene(&mut store, s3.root);
-    assert_eq!(store.box_layout(a3), pre_idle_abs_box);
-    assert_eq!(store.box_layout(b3), pre_idle_border_box);
+    // Measure-only overflow entries (no cold_final) are released completely on idle rest.
+    let mut mstore = LayoutStore::new();
+    mstore.begin_commit();
+    let lm = mstore.begin_children();
+    let (leaf, _) = mstore.sync_node(
+        2,
+        1,
+        CompactStyle::rune_base(FlexDirection::Row),
+        Some(9),
+        false,
+        lm,
+        false,
+    );
+    let rm = mstore.begin_children();
+    mstore.push_child(leaf);
+    let (mut mroot, _) = mstore.sync_node(1, 0, CompactStyle::rune_base(FlexDirection::Row), None, false, rm, false);
+    mstore.end_commit(&mut mroot, |_, _| {});
+    for avail_w in [
+        AvailableSpace::Definite(300.0),
+        AvailableSpace::Definite(200.0),
+        AvailableSpace::MaxContent,
+    ] {
+        mstore.compute_layout(
+            mroot,
+            Size { width: avail_w, height: AvailableSpace::Definite(100.0) },
+            |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size { width: 80.0, height: 20.0 }),
+        );
+    }
+    assert!(mstore.storage_stats().cold_cache_bytes > 0, "multi-width probes allocate measure overflow");
+    mstore.trim(true, Some(&mut mroot), |_, _| {});
+    assert_eq!(mstore.storage_stats().cold_cache_bytes, 0, "measure-only overflow pool drops to 0 on idle rest");
+    assert!(mstore.has_cached_layout(leaf));
 }
 
 #[test]
@@ -408,7 +436,6 @@ fn trim_in_place_preserves_slot_ids_and_keeps_zero_capacity_empty() {
     assert!(store.storage_stats().cold_cache_bytes > 0);
 
     store.trim_in_place(true);
-    assert_eq!(store.storage_stats().cold_cache_bytes, 0);
     assert!(store.mounted_style(1, s2.root).is_some());
     assert!(store.mounted_style(10, s2.grid).is_some());
     assert_eq!(store.box_layout(s2.abs_child), pre_abs);
@@ -431,7 +458,7 @@ fn storage_stats_accounts_for_by_key_side_tables_and_overflow_pool() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(stats.bytes_per_slot, 164);
 
-    let min_inline = stats.slot_capacity * stats.bytes_per_slot
+    let min_inline = stats.slot_capacity * size_of::<RetainedSlot>()
         + stats.sparse_capacity * (size_of::<(u64, u32)>() + 1);
     assert!(
         stats.inline_buffer_bytes >= min_inline,
@@ -448,5 +475,198 @@ fn storage_stats_accounts_for_by_key_side_tables_and_overflow_pool() {
     assert_eq!(
         stats.total_retained_bytes,
         stats.inline_buffer_bytes + stats.cold_style_bytes + stats.cold_cache_bytes + stats.cold_aux_bytes
+    );
+}
+
+#[test]
+fn idle_rest_preserves_cold_final_dirty_propagation_to_root() {
+    let mut store = LayoutStore::new();
+    store.begin_commit();
+
+    let abs_mark = store.begin_children();
+    let mut abs_style = CompactStyle::rune_base(FlexDirection::Row);
+    abs_style.set_position_absolute();
+    abs_style.set_width(length(40.0));
+    abs_style.set_height(length(16.0));
+    let (abs_child, _) = store.sync_node(3, 2, abs_style, None, false, abs_mark, false);
+
+    let leaf_mark = store.begin_children();
+    let (leaf, _) = store.sync_node(4, 3, CompactStyle::rune_base(FlexDirection::Row), Some(1), false, leaf_mark, false);
+
+    let wrap_mark = store.begin_children();
+    store.push_child(abs_child);
+    store.push_child(leaf);
+    let wrap_style = CompactStyle::from_style(Style {
+        display: Display::Flex,
+        flex_direction: FlexDirection::Column,
+        position: Position::Static,
+        ..Style::DEFAULT
+    });
+    let (wrapper, _) = store.sync_node(2, 1, wrap_style, None, false, wrap_mark, false);
+
+    let root_mark = store.begin_children();
+    store.push_child(wrapper);
+    let mut root_style = CompactStyle::rune_base(FlexDirection::Column);
+    root_style.set_width(length(400.0));
+    root_style.set_height(length(300.0));
+    let (mut root, _) = store.sync_node(1, 0, root_style, None, false, root_mark, false);
+    store.end_commit(&mut root, |_, _| {});
+
+    let room = Size { width: AvailableSpace::Definite(400.0), height: AvailableSpace::Definite(300.0) };
+    let mut leaf_h = 20.0_f32;
+    store.compute_layout(root, room, |inputs, _, style| {
+        crate::compute_leaf_layout(inputs, style, |_, _| Size { width: 100.0, height: leaf_h })
+    });
+    assert_eq!(store.box_layout(wrapper).h, 20.0);
+    assert!(store.has_cached_layout(wrapper));
+    assert!(store.has_cached_layout(root));
+
+    // Idle rest must NOT empty `wrapper` underneath warm `root`.
+    store.trim_in_place(true);
+    assert!(store.has_cached_layout(wrapper));
+    assert!(store.has_cached_layout(root));
+
+    // Descendant dirtying propagates through `wrapper` all the way to `root` without `mark_all_dirty()`.
+    leaf_h = 90.0;
+    store.mark_dirty_and_ancestors(leaf, [wrapper, root]);
+    assert!(!store.has_cached_layout(wrapper));
+    assert!(!store.has_cached_layout(root));
+
+    store.compute_layout(root, room, |inputs, _, style| {
+        crate::compute_leaf_layout(inputs, style, |_, _| Size { width: 100.0, height: leaf_h })
+    });
+    assert_eq!(store.box_layout(wrapper).h, 90.0);
+}
+
+#[test]
+fn trim_and_trim_in_place_preserve_mutated_bit_and_can_reuse_guard() {
+    let mut store = LayoutStore::with_capacity(256);
+    let s1 = sync_rich_scene(&mut store, 212);
+    solve_scene(&mut store, s1.root);
+    let mut s2 = sync_rich_scene(&mut store, 72);
+    solve_scene(&mut store, s2.root);
+
+    let border_node_idx = store.mounted_node_index(30).unwrap();
+    let leaf_node_idx = store.mounted_node_index(20).unwrap();
+
+    // Mutate border_box between commits (like `live_size` / `content_height` probes).
+    let mut next_border = store.style(s2.border_box).clone();
+    next_border.set_width(length(150.0));
+    store.set_style_and_mark_ancestors(s2.border_box, next_border, [s2.root]);
+
+    // All trim variants must keep `MUTATED_BIT` and remap `mutated_slots`.
+    store.trim_in_place(false);
+    store.trim_in_place(true);
+    store.trim(false, Some(&mut s2.root), |me, slot| s2.slots[me as usize] = slot);
+    let border_after = s2.slots[border_node_idx];
+    let leaf_after = s2.slots[leaf_node_idx];
+
+    store.begin_commit();
+    assert!(!store.can_reuse(30, border_after), "MUTATED_BIT must survive trim_in_place and trim");
+    assert!(store.can_reuse(20, leaf_after), "unmutated sibling remains reusable");
+    // Re-sync key 30 with its already-mutated style (so sync_node does not push a new mutated_slots
+    // entry) and end_commit: only the remapped mutated_slots entry can clear MUTATED_BIT on border_after.
+    let kept_style = store.style(border_after).clone();
+    let bm = store.begin_children();
+    let (b_synced, _) = store.sync_node(30, 1, kept_style, None, false, bm, false);
+    assert_eq!(b_synced, border_after);
+    let rm = store.begin_children();
+    store.push_child(b_synced);
+    let r_style = store.style(s2.root).clone();
+    let (mut next_root, _) = store.sync_node(1, 0, r_style, None, false, rm, false);
+    let mut b_after_commit = b_synced;
+    store.end_commit(&mut next_root, |me, slot| {
+        if me == 1 {
+            b_after_commit = slot;
+        }
+    });
+
+    store.begin_commit();
+    assert!(store.can_reuse(30, b_after_commit), "remapped mutated_slots must clear on end_commit");
+    store.finish_flatten();
+}
+
+#[test]
+fn preserve_inline_inset_and_remap_oof_candidates_after_compaction() {
+    // Part A: `preserve_inline_inset` retains prior laid-out inset across style mutation and handles -0.0 / negative padding.
+    let mut istore = LayoutStore::new();
+    istore.begin_commit();
+    let ma = istore.begin_children();
+    let mut sa = CompactStyle::rune_base(FlexDirection::Row);
+    sa.set_width(length(100.0));
+    sa.set_height(length(50.0));
+    sa.set_padding_all(10.0);
+    let (a, _) = istore.sync_node(2, 1, sa, None, false, ma, false);
+
+    let mb = istore.begin_children();
+    let sb = CompactStyle::from_style(Style {
+        display: Display::Flex,
+        size: Size { width: length(80.0), height: length(40.0) },
+        padding: Rect { left: length(8.0), top: length(-0.0), right: length(-4.0), bottom: length(3.0) },
+        ..Style::DEFAULT
+    });
+    let (b, _) = istore.sync_node(3, 2, sb, None, false, mb, false);
+
+    let mr = istore.begin_children();
+    istore.push_child(a);
+    istore.push_child(b);
+    let (mut r, _) = istore.sync_node(1, 0, CompactStyle::rune_base(FlexDirection::Column), None, false, mr, false);
+    istore.end_commit(&mut r, |_, _| {});
+
+    let iroom = Size { width: AvailableSpace::Definite(200.0), height: AvailableSpace::Definite(200.0) };
+    istore.compute_layout(r, iroom, |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO));
+    assert_eq!(istore.box_layout(a).inset, [10.0, 10.0, 10.0, 10.0]);
+    let b_inset_bits = istore.box_layout(b).inset.map(f32::to_bits);
+    assert_eq!(b_inset_bits[0], 8.0_f32.to_bits());
+    assert_eq!(b_inset_bits[1], 0.0_f32.to_bits());
+    assert_eq!(b_inset_bits[3], 3.0_f32.to_bits());
+
+    // Mutate inline padding on `a` without re-solving: prior laid-out inset must stay intact.
+    let mut sa2 = istore.style(a).clone();
+    sa2.set_padding_all(2.0);
+    istore.set_style_and_mark_ancestors(a, sa2, [r]);
+    assert_eq!(istore.box_layout(a).inset, [10.0, 10.0, 10.0, 10.0]);
+    istore.compute_layout(r, iroom, |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO));
+    assert_eq!(istore.box_layout(a).inset, [2.0, 2.0, 2.0, 2.0]);
+
+    // Part B: widening containing block after compaction re-positions absolute child via remapped oof_candidates.
+    let mut store = LayoutStore::with_capacity(256);
+    let s1 = sync_rich_scene(&mut store, 212);
+    solve_scene(&mut store, s1.root);
+    let mut s2 = sync_rich_scene(&mut store, 72);
+    solve_scene(&mut store, s2.root);
+    let before_abs = store.box_layout(s2.abs_child);
+
+    let wrap_idx = store.mounted_node_index(40).unwrap();
+    let abs_idx = store.mounted_node_index(41).unwrap();
+    store.trim(false, Some(&mut s2.root), |me, slot| s2.slots[me as usize] = slot);
+    let wrap_slot = s2.slots[wrap_idx];
+    let abs_slot = s2.slots[abs_idx];
+    assert!(store.has_cached_layout(wrap_slot), "wrapper keeps warm cached oof_candidates");
+
+    // Update abs_child's right inset (12 -> 42) and dirty only abs_child + root so wrapper hits
+    // its warm cache and bubbles its remapped oof_candidates to root's OOF positioning pass.
+    let mut moved_abs = store.style(abs_slot).clone();
+    moved_abs.set_absolute_inset(Rect {
+        left: auto(),
+        right: length(42.0),
+        top: length(8.0),
+        bottom: auto(),
+    });
+    store.set_style_and_mark_ancestors(abs_slot, moved_abs, [s2.root]);
+    assert!(store.has_cached_layout(wrap_slot));
+
+    solve_scene(&mut store, s2.root);
+    assert!(
+        store.last_computed_nodes() <= 3,
+        "wrapper and siblings must hit warm cache (computed={})",
+        store.last_computed_nodes()
+    );
+    let after_abs = store.box_layout(abs_slot);
+    assert!(
+        (after_abs.x - (before_abs.x - 30.0)).abs() < 0.01,
+        "abs_child must shift -30px via remapped oof_candidates: before={} after={}",
+        before_abs.x,
+        after_abs.x
     );
 }

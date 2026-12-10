@@ -789,7 +789,10 @@ impl RuntimeCore {
         self.commit.memo.keep_since(self.commit.memo_since, self.memo_cold_clock());
         if self.commit.layout.needs_compact() {
             let nodes = &mut self.tree.nodes;
-            self.commit.layout.trim(false, None, |me, slot| if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; });
+            self.commit.layout.trim(false, None, |me, slot| {
+                debug_assert!((me as usize) < nodes.len());
+                if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; }
+            });
         }
         if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();

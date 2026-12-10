@@ -247,14 +247,36 @@ impl CacheOverflowPool {
         self.free = Vec::new();
     }
 
-    /// Compacts sparse overflow entries in place, updating each live slot's handle without
-    /// altering any `SlotId` or discarding warm cache entries.
-    pub(crate) fn compact_handles<'a>(&mut self, handles: impl Iterator<Item = &'a mut u32>) {
+    /// Compacts overflow entries in place, updating each live slot's handle without altering any
+    /// `SlotId` or discarding preserved cache entries. On `idle_rest`, shrinks to exact live
+    /// occupancy; otherwise uses 2x hysteresis with 1.5x target capacity.
+    pub(crate) fn compact_handles<'a>(&mut self, idle_rest: bool, handles: impl Iterator<Item = &'a mut u32>) {
         let live = self.live_count();
         if live == 0 {
             if self.entries.capacity() > 0 || self.free.capacity() > 0 {
                 self.clear_and_release();
             }
+            return;
+        }
+        if idle_rest {
+            if self.free.is_empty() && self.entries.capacity() == live {
+                if self.free.capacity() > 0 {
+                    self.free = Vec::new();
+                }
+                return;
+            }
+            let mut next = Vec::with_capacity(live);
+            for handle in handles {
+                let old = *handle;
+                if old != NO_OVERFLOW {
+                    let new_idx = next.len() as u32;
+                    next.push(core::mem::take(&mut self.entries[old as usize]));
+                    *handle = new_idx;
+                }
+            }
+            next.shrink_to_fit();
+            self.entries = next;
+            self.free = Vec::new();
             return;
         }
         let limit = live.saturating_mul(2).max(16);
@@ -271,8 +293,7 @@ impl CacheOverflowPool {
             let old = *handle;
             if old != NO_OVERFLOW {
                 let new_idx = next.len() as u32;
-                let entry = core::mem::take(&mut self.entries[old as usize]);
-                next.push(entry);
+                next.push(core::mem::take(&mut self.entries[old as usize]));
                 *handle = new_idx;
             }
         }
@@ -288,7 +309,15 @@ impl CacheOverflowPool {
             .entries
             .iter()
             .filter_map(|ov| ov.cold_final.as_ref())
-            .map(|c| core::mem::size_of_val(c.oof_candidates.as_slice()))
+            .map(|c| {
+                let slice = c.oof_candidates.as_slice();
+                if slice.is_empty() {
+                    0
+                } else {
+                    core::mem::size_of::<Vec<taffy::tree::OofCandidate>>()
+                        + core::mem::size_of_val(slice)
+                }
+            })
             .sum();
         entries_bytes + free_bytes + oof_bytes
     }
@@ -601,37 +630,41 @@ impl CompactCache {
         ClearState::Cleared
     }
 
-    /// Detaches an overflow slab entry during idle rest while keeping inline `m0` and any
-    /// non-cold `final_entry` (including `first_baseline`) intact.
+    /// Drops overflow `ComputeSize` entries (`1..9`) during idle rest while preserving inline
+    /// `m0` and `final_entry` (including any `cold_final` payload) so no warm ancestor ever sits
+    /// above an emptied intermediate node and breaks `mark_dirty_and_ancestors` early-stop.
+    /// Releases the slab entry when no `cold_final` payload remains.
     #[inline]
-    pub(crate) fn strip_overflow(&mut self, overflow: &mut u32, pool: &CacheOverflowPool) {
+    pub(crate) fn strip_overflow_measures(&mut self, overflow: &mut u32, pool: &mut CacheOverflowPool) {
         let idx = *overflow;
         if idx == NO_OVERFLOW {
             return;
         }
-        let has_cold_final = pool.entries[idx as usize].cold_final.is_some();
         self.final_entry.meta &= !(OVERFLOW_MEASURE_MASK | (OVERFLOW_MEASURE_MASK << RECENT_SHIFT));
-        if has_cold_final {
-            self.final_entry.meta &= !FINAL_VALID_BIT;
-        }
         let next = if (self.final_entry.meta & INLINE_MEASURE_MASK) != 0 { 1 } else { 0 };
         self.set_next_measure_entry(next);
-        *overflow = NO_OVERFLOW;
+        let ov = &mut pool.entries[idx as usize];
+        ov.kd_defs = 0;
+        if ov.cold_final.is_none() {
+            pool.release(overflow);
+        }
     }
 
     /// Remaps `NodeId`s held in cached `OofCandidates` after slot compaction, invalidating
-    /// `FINAL_VALID_BIT` if any referenced candidate slot is no longer mounted.
+    /// `FINAL_VALID_BIT` (and releasing the slab entry when no overflow measures remain) if any
+    /// referenced candidate slot is no longer mounted.
     pub(crate) fn remap_oof_candidates(
         &mut self,
-        overflow: u32,
+        overflow: &mut u32,
         pool: &mut CacheOverflowPool,
         remap_table: &[u32],
         unmounted: u32,
     ) {
-        if overflow == NO_OVERFLOW {
+        let idx = *overflow;
+        if idx == NO_OVERFLOW {
             return;
         }
-        let Some(cold) = pool.entries[overflow as usize].cold_final.as_mut() else {
+        let Some(cold) = pool.entries[idx as usize].cold_final.as_mut() else {
             return;
         };
         let mut all_valid = true;
@@ -648,7 +681,10 @@ impl CompactCache {
         }
         if !all_valid {
             self.final_entry.meta &= !FINAL_VALID_BIT;
-            pool.entries[overflow as usize].cold_final = None;
+            pool.entries[idx as usize].cold_final = None;
+            if (self.final_entry.meta & OVERFLOW_MEASURE_MASK) == 0 {
+                pool.release(overflow);
+            }
         }
     }
 

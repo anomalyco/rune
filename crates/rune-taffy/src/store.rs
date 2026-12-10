@@ -30,7 +30,7 @@ use taffy::tree::{ClearState, DetailedLayoutInfo, Layout, LayoutInput, LayoutOut
 use crate::cache::{CacheOverflowPool, CompactCache, NO_OVERFLOW};
 use crate::style::CompactStyle;
 use crate::view::LayoutStoreView;
-use slot::{HAS_CTX_BIT, INSET_INLINE_PAD, INSET_MODE_MASK, INSET_SIDE, INSET_ZERO, MUTATED_BIT};
+use slot::{CHILD_LEN_MASK, HAS_CTX_BIT, INSET_INLINE_PAD, INSET_MODE_MASK, INSET_SIDE, INSET_ZERO, MUTATED_BIT};
 
 /// Memory breakdown for a layout store instance.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,6 +48,13 @@ pub struct StorageStats {
 }
 
 const UNMOUNTED: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CommitPhase {
+    #[default]
+    BetweenCommits,
+    Flattening,
+}
 
 #[derive(Default)]
 pub(crate) struct FxU64(u64);
@@ -135,6 +142,7 @@ pub struct LayoutStore {
     pub(crate) grid_infos: KeyMap<DetailedLayoutInfo>,
     measures: KeyMap<u64>,
     resolved_insets: KeyMap<[f32; 4]>,
+    phase: CommitPhase,
     prev_live: usize,
     visited_existing: usize,
     last_computed: usize,
@@ -162,6 +170,7 @@ impl LayoutStore {
             grid_infos: KeyMap::default(),
             measures: KeyMap::default(),
             resolved_insets: KeyMap::default(),
+            phase: CommitPhase::BetweenCommits,
             prev_live: 0,
             visited_existing: 0,
             last_computed: 0,
@@ -177,6 +186,7 @@ impl LayoutStore {
     /// Starts a new flatten pass, swapping the flat child arena without deallocating.
     #[inline]
     pub fn begin_commit(&mut self) {
+        self.phase = CommitPhase::Flattening;
         core::mem::swap(&mut self.prev_children, &mut self.curr_children);
         self.curr_children.clear();
         self.child_scratch.clear();
@@ -278,6 +288,7 @@ impl LayoutStore {
         let new_kids = &self.child_scratch[child_mark..];
         let child_start = self.curr_children.len() as u32;
         let child_len = new_kids.len() as u32;
+        debug_assert!(child_len <= CHILD_LEN_MASK);
         self.curr_children.extend_from_slice(new_kids);
 
         if let Some(&s) = self.by_key.get(&key) {
@@ -384,6 +395,7 @@ impl LayoutStore {
     /// measurement retries still see stable `SlotId`s on `old_nodes`.
     #[inline]
     pub fn finish_flatten(&mut self) {
+        self.phase = CommitPhase::BetweenCommits;
         if self.visited_existing == self.prev_live {
             return;
         }
@@ -420,9 +432,7 @@ impl LayoutStore {
     /// Finishes a flatten pass, recycling unvisited slots and compacting when sparse.
     #[inline]
     pub fn end_commit(&mut self, root: &mut SlotId, remap: impl FnMut(u32, SlotId)) {
-        if self.visited_existing != self.prev_live {
-            self.finish_flatten();
-        }
+        self.finish_flatten();
         self.compact_with_root(root, remap);
     }
 

@@ -78,7 +78,7 @@ pub(super) const INSET_MODE_MASK: u32 = 0b11 << INSET_MODE_SHIFT;
 pub(super) const INSET_ZERO: u32 = 0 << INSET_MODE_SHIFT;
 pub(super) const INSET_INLINE_PAD: u32 = 1 << INSET_MODE_SHIFT;
 pub(super) const INSET_SIDE: u32 = 2 << INSET_MODE_SHIFT;
-const CHILD_LEN_MASK: u32 = !(HAS_CTX_BIT | MUTATED_BIT | INSET_MODE_MASK);
+pub(super) const CHILD_LEN_MASK: u32 = !(HAS_CTX_BIT | MUTATED_BIT | INSET_MODE_MASK);
 
 #[derive(Debug, Clone)]
 pub(crate) struct RetainedSlot {
@@ -90,8 +90,6 @@ pub(crate) struct RetainedSlot {
     pub(crate) cache_overflow: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<RetainedSlot>() <= 160);
-#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<RetainedSlot>() <= 160);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<RetainedSlot>() == 160);
