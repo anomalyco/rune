@@ -249,7 +249,7 @@ impl Report {
             self.memo_hit.0.json(),
             self.memo_hit.1,
             self.rebuild20.0.json(),
-            self.rebuild20.1.map_or("null".to_owned(), |s| s.json()),
+            self.rebuild20.1.map_or_else(|| "null".to_owned(), |s| s.json()),
             self.scroll.0.json(),
             self.scroll.1.json(),
             self.scroll.2,

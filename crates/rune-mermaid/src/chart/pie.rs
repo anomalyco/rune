@@ -94,7 +94,7 @@ pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
 
     let mut c = Canvas::default();
     let mut a = -90.0f32;
-    let mut edges = Vec::new();
+    let mut edges = Vec::with_capacity(p.slices.len());
     for (i, s) in p.slices.iter().enumerate() {
         let sweep = (s.1 / total) as f32 * 360.0;
         let steps = ((sweep / 4.0).ceil() as usize).max(2);
