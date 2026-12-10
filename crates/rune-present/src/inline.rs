@@ -21,17 +21,28 @@ use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
 
 /// Generates [`InlinePresenter`] methods forwarding their arguments unchanged to `self.engine`.
 macro_rules! forward {
-    ($(
+    () => {};
+    (
         $(#[$m:meta])*
-        fn $name:ident(&$($mut_:ident)? self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?
-            => $target:ident;
-    )+) => {
-        $(
-            $(#[$m])*
-            pub fn $name(&$($mut_)? self $(, $arg: $ty)*) $(-> $ret)? {
-                self.engine.$target($($arg),*)
-            }
-        )+
+        fn $name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)? => $target:ident;
+        $($rest:tt)*
+    ) => {
+        $(#[$m])*
+        pub fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+            self.engine.$target($($arg),*)
+        }
+        forward!($($rest)*);
+    };
+    (
+        $(#[$m:meta])*
+        fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)? => $target:ident;
+        $($rest:tt)*
+    ) => {
+        $(#[$m])*
+        pub fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? {
+            self.engine.$target($($arg),*)
+        }
+        forward!($($rest)*);
     };
 }
 
