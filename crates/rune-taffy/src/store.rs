@@ -50,7 +50,7 @@ pub struct StorageStats {
 const UNMOUNTED: u32 = u32::MAX;
 
 #[derive(Default)]
-struct FxU64(u64);
+pub(crate) struct FxU64(u64);
 
 impl Hasher for FxU64 {
     #[inline(always)]
@@ -78,7 +78,7 @@ impl Hasher for FxU64 {
     }
 }
 
-type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<FxU64>>;
+pub(crate) type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<FxU64>>;
 
 #[inline]
 fn clear_slot_resources(
