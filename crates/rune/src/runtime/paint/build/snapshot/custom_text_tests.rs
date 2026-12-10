@@ -612,3 +612,91 @@ fn custom_text_minimal_measurer_without_clusters_still_emits_text_run() {
     assert!(approx(runs[0].clusters[0].x, 0.0, 1e-3));
     assert!(approx(runs[0].clusters[0].advance, 50.0, 1e-3));
 }
+
+#[test]
+fn custom_text_field_placeholder_empty_and_non_empty_frame_snapshot() {
+    const INK: Color = Color { r: 0.9, g: 0.9, b: 0.95, a: 1.0 };
+    const PL_COLOR: Color = Color { r: 0.5, g: 0.55, b: 0.6, a: 1.0 };
+
+    struct State {
+        field: TextEdit,
+        hint: &'static str,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let base_style = TextStyle::new(14.0, 400.0).lh(16.0);
+        let pl_style = TextStyle::new(13.0, 400.0).lh(16.0);
+        col().size(200.0, 60.0).child(
+            text_input(&s.field, base_style)
+                .key("field")
+                .color(INK)
+                .size(160.0, 24.0)
+                .placeholder(s.hint, PL_COLOR)
+                .placeholder_font(pl_style)
+                .on_edit(|st: &mut State| &mut st.field),
+        )
+    }
+
+    let (m, seen) = GridMeasurer::new(10.0, 16.0);
+    let mut rt = Runtime::with_text(
+        State { field: TextEdit::new(""), hint: "Hint" },
+        view,
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+        text_system_with(m),
+    );
+
+    // 1. Empty field with non-empty placeholder: spec holds a cached shape key for "", and
+    //    snapshot_text_field lays out the placeholder under the custom measurer without panic.
+    let empty_out = rt.frame_snapshot(0.0);
+    let empty_snap = &empty_out.snapshot;
+    assert_balanced(empty_snap);
+    assert!(empty_snap.diagnostics.is_empty(), "unexpected diagnostics: {:?}", empty_snap.diagnostics);
+    assert_eq!(rt.core().text.shaped, 0, "custom placeholder must invoke zero Parley shaping");
+    assert_eq!(rt.core().text.atlas.rasterized(), 0);
+    let pl_runs = runs_for(empty_snap, "field");
+    assert_eq!(pl_runs.len(), 1, "expected one placeholder run, got {pl_runs:?}");
+    assert!(pl_runs[0].placeholder);
+    assert!(!pl_runs[0].redacted);
+    assert_eq!(pl_runs[0].display.as_ref(), "Hint");
+    assert_eq!(pl_runs[0].bytes, 0..4);
+    assert_eq!(pl_runs[0].style, TextStyle::new(13.0, 400.0).lh(16.0));
+    assert!(approx_color(pl_runs[0].color, PL_COLOR, 1e-4));
+    assert!(seen.borrow().iter().any(|(d, _, _, _, _)| d == "Hint"));
+
+    // 2. Non-empty field: emits the entered text run with base style/color and no placeholder run.
+    rt.update(|s, _| {
+        s.field = TextEdit::new("Hello");
+    });
+    let filled_out = rt.frame_snapshot(1.0 / 60.0);
+    let filled_snap = &filled_out.snapshot;
+    assert_balanced(filled_snap);
+    assert!(filled_snap.diagnostics.is_empty(), "unexpected diagnostics: {:?}", filled_snap.diagnostics);
+    assert_eq!(rt.core().text.shaped, 0, "custom entered text must invoke zero Parley shaping");
+    let text_runs = runs_for(filled_snap, "field");
+    assert_eq!(text_runs.len(), 1, "expected one entered text run, got {text_runs:?}");
+    assert!(!text_runs[0].placeholder);
+    assert!(!text_runs[0].redacted);
+    assert_eq!(text_runs[0].display.as_ref(), "Hello");
+    assert_eq!(text_runs[0].bytes, 0..5);
+    assert_eq!(text_runs[0].style, TextStyle::new(14.0, 400.0).lh(16.0));
+    assert!(approx_color(text_runs[0].color, INK, 1e-4));
+
+    // 3. Clearing back to empty with a new placeholder re-emits the placeholder cleanly at 2x scale.
+    rt.update(|s, _| {
+        s.field = TextEdit::new("");
+        s.hint = "Type again";
+    });
+    rt.set_viewport((200.0, 60.0), 2.0);
+    let cleared_out = rt.frame_snapshot(2.0 / 60.0);
+    let cleared_snap = &cleared_out.snapshot;
+    assert_balanced(cleared_snap);
+    assert!(cleared_snap.diagnostics.is_empty(), "unexpected diagnostics: {:?}", cleared_snap.diagnostics);
+    assert_eq!(rt.core().text.shaped, 0, "cleared custom placeholder must invoke zero Parley shaping");
+    let cleared_runs = runs_for(cleared_snap, "field");
+    assert_eq!(cleared_runs.len(), 1, "expected one cleared placeholder run, got {cleared_runs:?}");
+    assert!(cleared_runs[0].placeholder);
+    assert_eq!(cleared_runs[0].display.as_ref(), "Type again");
+    assert_eq!(cleared_runs[0].bytes, 0..10);
+    assert!(approx_color(cleared_runs[0].color, PL_COLOR, 1e-4));
+}
