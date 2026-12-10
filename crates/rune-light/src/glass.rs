@@ -556,9 +556,18 @@ impl GlassRenderer {
         target: &wgpu::TextureView,
     ) {
         if let Err(err) = self.try_render(device, queue, encoder, glass, lights, settings, backdrop, fluence, target) {
-            panic!("{err}");
+            capacity_panic(&err);
         }
     }
+}
+
+/// Out-of-line panic for [`GlassRenderer::render`], so the formatting stays off its hot path;
+/// `#[track_caller]` still reports the `render` call site.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn capacity_panic(err: &GlassCapacityError) -> ! {
+    panic!("{err}");
 }
 
 #[cfg(test)]

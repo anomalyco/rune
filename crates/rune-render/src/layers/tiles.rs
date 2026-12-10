@@ -238,6 +238,8 @@ impl TiledLayers {
     /// Moves all active tiles into the retained LRU pool at the start of `prepare_layers`.
     pub fn park_active_to_retained(&mut self) {
         self.by_layer.clear();
+        // One reservation for every parked tile instead of regrowing `retained` push by push.
+        self.retained.reserve(self.active.iter().map(|layer| layer.tiles.len()).sum());
         for layer in self.active.drain(..) {
             for tile in layer.tiles {
                 self.retained.push(RetainedTile {

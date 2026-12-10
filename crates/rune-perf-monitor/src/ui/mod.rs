@@ -385,14 +385,19 @@ impl<'a> PerfPanel<'a> {
     /// (for example `"Ctrl+Shift+F3"` -> `"Hide performance monitor (Ctrl+Shift+F3)"`).
     /// Empty or whitespace-only hints are ignored.
     pub fn close_shortcut_hint(mut self, hint: impl Into<Cow<'a, str>>) -> Self {
-        let cow = hint.into();
-        let trimmed = cow.trim();
-        self.close_shortcut_hint = if trimmed.is_empty() {
-            None
-        } else if trimmed.len() == cow.len() {
-            Some(cow)
-        } else {
-            Some(Cow::Owned(trimmed.to_owned()))
+        self.close_shortcut_hint = match hint.into() {
+            // A borrowed hint re-borrows its trimmed slice: no copy even when it had padding.
+            Cow::Borrowed(s) => Some(s.trim()).filter(|t| !t.is_empty()).map(Cow::Borrowed),
+            Cow::Owned(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() == s.len() {
+                    Some(Cow::Owned(s))
+                } else {
+                    Some(Cow::Owned(trimmed.to_owned()))
+                }
+            }
         };
         self
     }

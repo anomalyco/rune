@@ -71,7 +71,8 @@ impl CullScratch {
                 shrink_vec_hysteresis(r, 32);
             }
         }
-        if !self.spare.is_empty() || self.spare.capacity() > 0 {
+        // A non-empty `Vec` of a non-zero-sized type always has capacity.
+        if self.spare.capacity() > 0 {
             self.spare = Vec::new();
         }
     }
@@ -150,24 +151,18 @@ impl DamageState {
             .capacity()
             .saturating_mul(std::mem::size_of::<[u32; 4]>());
         let scratch_runs_ptr = self.scratch.runs.as_ref().map(std::sync::Arc::as_ptr);
-        let cycle_runs_ptr = self
-            .cycle
-            .as_ref()
-            .and_then(|(_, res)| res.as_ref().ok())
-            .map(|cull| std::sync::Arc::as_ptr(&cull.1));
-        let cycle_bytes = self
-            .cycle
-            .as_ref()
-            .and_then(|(_, res)| res.as_ref().ok())
-            .map_or(0, |cull| {
-                let rects = cull.0.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>());
-                let runs = if Some(std::sync::Arc::as_ptr(&cull.1)) == scratch_runs_ptr {
-                    0
-                } else {
-                    runs_heap_bytes(&cull.1)
-                };
-                rects.saturating_add(runs)
-            });
+        // `Option<&_>` is `Copy`: resolve the cycle's cull once for both readings below.
+        let cycle_cull = self.cycle.as_ref().and_then(|(_, res)| res.as_ref().ok());
+        let cycle_runs_ptr = cycle_cull.map(|cull| std::sync::Arc::as_ptr(&cull.1));
+        let cycle_bytes = cycle_cull.map_or(0, |cull| {
+            let rects = cull.0.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>());
+            let runs = if Some(std::sync::Arc::as_ptr(&cull.1)) == scratch_runs_ptr {
+                0
+            } else {
+                runs_heap_bytes(&cull.1)
+            };
+            rects.saturating_add(runs)
+        });
         let active_runs = self.runs.as_ref().map_or(0, |arc| {
             let ptr = std::sync::Arc::as_ptr(arc);
             if Some(ptr) == scratch_runs_ptr || Some(ptr) == cycle_runs_ptr {

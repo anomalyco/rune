@@ -63,8 +63,15 @@ impl Blit {
             if let Some(c) = &cache { c.put_damage_blit(format, p.clone()); }
             p
         });
-        if base_missing && let Some(c) = &cache { c.put_damage_blit_base(base.clone()); }
-        Self { layout: base.layout, pipeline, format }
+        // Move `base` into the cache and clone only the layout kept here, not every handle in it.
+        let layout = if base_missing && let Some(c) = &cache {
+            let layout = base.layout.clone();
+            c.put_damage_blit_base(base);
+            layout
+        } else {
+            base.layout
+        };
+        Self { layout, pipeline, format }
     }
 
     pub fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {

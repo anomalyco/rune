@@ -195,9 +195,9 @@ pub const DXBC_PINNED_KINDS: &[u32] = &variant::DXBC_PINNED_KINDS;
 #[doc(hidden)]
 pub fn pinned_wgsl_blake3(kind: u32) -> Option<String> {
     variant::pinned_wgsl(kind).map(|wgsl| {
-        blake3::hash(wgsl.replace("\r\n", "\n").as_bytes())
-            .to_hex()
-            .to_string()
+        // `wgsl` is owned: copy it only when it has a `\r` to normalize, else hash it as it is.
+        let lf = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n") } else { wgsl };
+        blake3::hash(lf.as_bytes()).to_hex().to_string()
     })
 }
 
