@@ -4,41 +4,47 @@ use std::sync::atomic::Ordering;
 
 use crate::{Chunk, IDLE_KEEP_BYTES, IDLE_KEEP_CHUNKS, KeepGen, ReturnedQueue, Staging, StagingAtomics, oversized, ring};
 
-impl StagingAtomics {
-    fn lock_returned(&self) -> std::sync::MutexGuard<'_, ReturnedQueue> {
-        self.returned.lock().unwrap_or_else(|e| e.into_inner())
+impl ReturnedQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<Chunk>>> {
+        self.chunks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn invalidate_normal_burst(&self) {
-        let _q = self.lock_returned();
-        self.normal_burst_gen.fetch_add(1, Ordering::Release);
+    pub(crate) fn invalidate_normal_burst(&self, atomics: &StagingAtomics) {
+        let _q = self.lock();
+        atomics.normal_burst_gen.fetch_add(1, Ordering::Release);
     }
 
-    pub(crate) fn invalidate_oversized(&self) {
-        let _q = self.lock_returned();
-        self.oversized_gen.fetch_add(1, Ordering::Release);
+    pub(crate) fn invalidate_oversized(&self, atomics: &StagingAtomics) {
+        let _q = self.lock();
+        atomics.oversized_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Enqueues a returning chunk if the queue is still open and `keep` is still live under the
     /// returned lock, returning `Some(chunk)` to drop outside the lock otherwise.
-    pub(crate) fn push_returned(&self, chunk: Chunk, done_size: u64, keep: Option<KeepGen>) -> Option<Chunk> {
-        let mut q = self.lock_returned();
-        if keep.is_some_and(|k| !k.is_live(self)) {
+    pub(crate) fn push(
+        &self,
+        atomics: &StagingAtomics,
+        chunk: Chunk,
+        done_size: u64,
+        keep: Option<KeepGen>,
+    ) -> Option<Chunk> {
+        let mut q = self.lock();
+        if keep.is_some_and(|k| !k.is_live(atomics)) {
             return Some(chunk);
         }
-        let Some(chunks) = q.0.as_mut() else {
+        let Some(chunks) = q.as_mut() else {
             return Some(chunk);
         };
         chunks.push(chunk);
-        self.counters.returned_bytes.fetch_add(done_size, Ordering::Relaxed);
-        self.counters.returned_chunks.fetch_add(1, Ordering::Relaxed);
+        atomics.counters.returned_bytes.fetch_add(done_size, Ordering::Relaxed);
+        atomics.counters.returned_chunks.fetch_add(1, Ordering::Relaxed);
         None
     }
 
     /// Drains all currently returned chunks in FIFO order and decrements residency counters.
-    pub(crate) fn take_returned(&self) -> Vec<Chunk> {
-        let mut q = self.lock_returned();
-        let Some(chunks) = q.0.as_mut() else {
+    pub(crate) fn take(&self, atomics: &StagingAtomics) -> Vec<Chunk> {
+        let mut q = self.lock();
+        let Some(chunks) = q.as_mut() else {
             return Vec::new();
         };
         if chunks.is_empty() {
@@ -46,29 +52,29 @@ impl StagingAtomics {
         }
         let drained = std::mem::take(chunks);
         let bytes: u64 = drained.iter().map(|c| c.buffer.size()).sum();
-        self.counters.returned_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        self.counters.returned_chunks.fetch_sub(drained.len(), Ordering::Relaxed);
+        atomics.counters.returned_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        atomics.counters.returned_chunks.fetch_sub(drained.len(), Ordering::Relaxed);
         drained
     }
 
     /// Closes the returned queue on teardown and returns queued chunks to drop outside the lock.
-    pub(crate) fn close_returned(&self) -> Vec<Chunk> {
-        let mut q = self.lock_returned();
-        let Some(chunks) = q.0.take() else {
+    pub(crate) fn close(&self, atomics: &StagingAtomics) -> Vec<Chunk> {
+        let mut q = self.lock();
+        let Some(chunks) = q.take() else {
             return Vec::new();
         };
         if !chunks.is_empty() {
             let bytes: u64 = chunks.iter().map(|c| c.buffer.size()).sum();
-            self.counters.returned_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            self.counters.returned_chunks.fetch_sub(chunks.len(), Ordering::Relaxed);
+            atomics.counters.returned_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            atomics.counters.returned_chunks.fetch_sub(chunks.len(), Ordering::Relaxed);
         }
         chunks
     }
 
     #[cfg(test)]
-    pub(crate) fn returned_is_empty(&self) -> bool {
-        let q = self.lock_returned();
-        q.0.as_ref().is_none_or(Vec::is_empty)
+    pub(crate) fn is_empty(&self) -> bool {
+        let q = self.lock();
+        q.as_ref().is_none_or(Vec::is_empty)
     }
 }
 
@@ -125,15 +131,15 @@ impl Staging {
     /// Frees the chunks kept for reuse, those the GPU has handed back included; the next write
     /// makes a new one. Chunks holding pending writes stay.
     pub fn trim(&self) {
-        self.with_locked(|s, atomics, retired| {
+        self.with_locked(|s, atomics, returned, retired| {
             if matches!(
                 ring::step(&mut s.normal, ring::Event::TrimAll),
                 Some(ring::Effect::InvalidateBurstReturns)
             ) {
-                atomics.invalidate_normal_burst();
+                returned.invalidate_normal_burst(atomics);
             }
-            s.step_oversized_no_receive(atomics, oversized::Event::Trim, retired);
-            retired.extend(atomics.take_returned());
+            s.step_oversized_no_receive(atomics, returned, oversized::Event::Trim, retired);
+            retired.extend(returned.take(atomics));
             retired.append(&mut s.free);
         });
     }
@@ -144,15 +150,15 @@ impl Staging {
     /// `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total), keeping one small chunk
     /// warm so the next typical frame allocates nothing while releasing larger burst chunks.
     pub fn trim_oversized(&self) {
-        self.with_locked(|s, atomics, retired| {
+        self.with_locked(|s, atomics, returned, retired| {
             if matches!(
                 ring::step(&mut s.normal, ring::Event::SoftTrim),
                 Some(ring::Effect::InvalidateBurstReturns)
             ) {
-                atomics.invalidate_normal_burst();
+                returned.invalidate_normal_burst(atomics);
             }
-            s.step_oversized_no_receive(atomics, oversized::Event::Trim, retired);
-            for mut chunk in atomics.take_returned() {
+            s.step_oversized_no_receive(atomics, returned, oversized::Event::Trim, retired);
+            for mut chunk in returned.take(atomics) {
                 if chunk.buffer.size() <= IDLE_KEEP_BYTES {
                     chunk.used = 0;
                     s.free.push(chunk);

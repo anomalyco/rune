@@ -92,20 +92,25 @@ const TEX_OFFSET_ALIGN: u64 = 512;
 /// Returned-chunk queue closed on `StagingShared::drop` (`None`), serialized with burst/oversized
 /// generation bumps so completion callbacks re-checking `KeepGen::is_live` under this lock can
 /// never enqueue a stale chunk after a concurrent trim invalidates and drains the queue.
-struct ReturnedQueue(Option<Vec<Chunk>>);
+///
+/// Kept in its own `Arc` (separate from `StagingAtomics`) so `StagingAtomics` stays `Send + Sync`
+/// on `wasm32` (where `wgpu::Buffer` is `!Send` and `on_submitted_work_done` still requires `Send`),
+/// while `map_buffer_on_submit` callbacks never retain `Inner` or its `wgpu::Device`.
+pub(crate) struct ReturnedQueue {
+    chunks: Mutex<Option<Vec<Chunk>>>,
+}
 
 impl Default for ReturnedQueue {
     fn default() -> Self {
-        Self(Some(Vec::new()))
+        Self { chunks: Mutex::new(Some(Vec::new())) }
     }
 }
 
-/// Cacheline-isolated fast-path flags, monotonic eviction generations, residency counters, and
-/// the returned-chunk queue.
+/// Cacheline-isolated fast-path flags, monotonic eviction generations, and residency counters.
 ///
 /// Kept in a separate `Arc` from `StagingShared` so in-flight `wgpu` completion callbacks never
-/// retain `Inner` (or its `wgpu::Device`) after all `Staging` handles drop; `StagingShared::drop`
-/// closes the returned queue so late callbacks drop buffers immediately.
+/// retain `Inner` (or its `wgpu::Device`) after all `Staging` handles drop and `LostGuard` stays
+/// `Send` on `wasm32`.
 #[repr(align(64))]
 #[derive(Default)]
 pub(crate) struct StagingAtomics {
@@ -116,14 +121,22 @@ pub(crate) struct StagingAtomics {
     normal_burst_gen: AtomicU64,
     oversized_gen: AtomicU64,
     counters: InFlightCounters,
-    returned: Mutex<ReturnedQueue>,
 }
 
-struct StagingShared { atomics: Arc<StagingAtomics>, inner: Mutex<Inner> }
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<StagingAtomics>();
+};
+
+struct StagingShared {
+    atomics: Arc<StagingAtomics>,
+    returned: Arc<ReturnedQueue>,
+    inner: Mutex<Inner>,
+}
 
 impl Drop for StagingShared {
     fn drop(&mut self) {
-        let dropped = self.atomics.close_returned();
+        let dropped = self.returned.close(&self.atomics);
         drop(dropped);
     }
 }
@@ -242,6 +255,7 @@ impl KeepGen {
 struct Return {
     chunk: Option<Chunk>,
     atomics: Arc<StagingAtomics>,
+    returned: Arc<ReturnedQueue>,
     track_oversized_in_flight: bool,
     keep: Option<KeepGen>,
     in_flight_size: u64,
@@ -291,6 +305,7 @@ impl Staging {
         Staging {
             shared: Arc::new(StagingShared {
                 atomics: Arc::default(),
+                returned: Arc::default(),
                 inner: Mutex::new(Inner {
                     device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
                     normal: ring::State::Burst, oversized_free: VecDeque::new(),
@@ -306,9 +321,12 @@ impl Staging {
     }
 
     /// Runs `f` under `self.lock()` and drops any retired `wgpu::Buffer` chunks after unlocking.
-    fn with_locked<R>(&self, f: impl FnOnce(&mut Inner, &Arc<StagingAtomics>, &mut Vec<Chunk>) -> R) -> R {
+    fn with_locked<R>(
+        &self,
+        f: impl FnOnce(&mut Inner, &Arc<StagingAtomics>, &Arc<ReturnedQueue>, &mut Vec<Chunk>) -> R,
+    ) -> R {
         let mut retired = Vec::new();
-        let out = { f(&mut self.lock(), &self.shared.atomics, &mut retired) };
+        let out = { f(&mut self.lock(), &self.shared.atomics, &self.shared.returned, &mut retired) };
         drop(retired);
         out
     }
@@ -319,10 +337,10 @@ impl Staging {
         if let Some(direct) = DIRECT.get() && direct(buffer, offset, data) {
             return self.lock().stats.record_direct(data.len() as u64);
         }
-        self.with_locked(|s, atomics, retired| {
+        self.with_locked(|s, atomics, returned, retired| {
             if cfg!(target_arch = "wasm32") { return s.queue.write_buffer(buffer, offset, data); }
             let size = data.len() as u64;
-            let (src, at) = s.stage(size, wgpu::MAP_ALIGNMENT, atomics, retired, |view| {
+            let (src, at) = s.stage(size, wgpu::MAP_ALIGNMENT, atomics, returned, retired, |view| {
                 view.slice(..data.len()).copy_from_slice(data);
             });
             s.pending.push(Pending::Write { src, offset: at, size, dst: Dst::Buffer(buffer.clone(), offset) });
@@ -374,7 +392,7 @@ impl Staging {
                 }
             }
         }
-        self.with_locked(|s, atomics, retired| {
+        self.with_locked(|s, atomics, returned, retired| {
             if cfg!(target_arch = "wasm32") {
                 return s.queue.write_texture(
                     wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
@@ -385,7 +403,7 @@ impl Staging {
             }
             let padded = u64::from(row).next_multiple_of(ROW_ALIGN);
             let size = padded * u64::from(height);
-            let (src, at) = s.stage(size, TEX_OFFSET_ALIGN, atomics, retired, |view| {
+            let (src, at) = s.stage(size, TEX_OFFSET_ALIGN, atomics, returned, retired, |view| {
                 if padded == u64::from(row) { return view.copy_from_slice(data); }
                 for (r, line) in data.chunks_exact(row as usize).enumerate() {
                     let start = r * padded as usize;
@@ -426,12 +444,12 @@ impl Staging {
     /// `encoder` must be submitted: dropped, the writes never land (`lost` counts it).
     pub fn flush(&self, encoder: &mut wgpu::CommandEncoder) {
         if !self.busy() && !self.shared.atomics.oversized_active.load(Ordering::Acquire) { return; }
-        self.with_locked(|s, atomics, retired| {
+        self.with_locked(|s, atomics, returned, retired| {
             if s.pending.is_empty() && s.active.is_empty() {
                 atomics.busy.store(false, Ordering::Release);
-                s.step_oversized(atomics, oversized::Event::Flush { had_oversized: false }, retired);
+                s.step_oversized(atomics, returned, oversized::Event::Flush { had_oversized: false }, retired);
             } else {
-                s.encode(encoder, atomics, retired);
+                s.encode(encoder, atomics, returned, retired);
                 s.stats.flushes += 1;
             }
         });
@@ -457,7 +475,7 @@ impl Staging {
 
     /// Submits the pending writes now, ahead of anything submitted later.
     pub fn submit(&self) {
-        if self.busy() { self.with_locked(|s, atomics, retired| s.submit(atomics, retired)); }
+        if self.busy() { self.with_locked(|s, atomics, returned, retired| s.submit(atomics, returned, retired)); }
     }
 
     /// Whether writes are pending or chunks still mapped since the last `flush` or `submit`.
@@ -503,26 +521,46 @@ impl Inner {
 
     /// Advances the oversized state machine and, on `Effect::Evict`, invalidates in-flight
     /// recyclable oversized callbacks and drains `oversized_free` into `retired`.
-    fn step_oversized_no_receive(&mut self, atomics: &StagingAtomics, event: oversized::Event, retired: &mut Vec<Chunk>) -> Option<oversized::Effect> {
+    fn step_oversized_no_receive(
+        &mut self,
+        atomics: &StagingAtomics,
+        returned: &ReturnedQueue,
+        event: oversized::Event,
+        retired: &mut Vec<Chunk>,
+    ) -> Option<oversized::Effect> {
         let effect = oversized::step(&mut self.oversized, event);
         atomics.oversized_active.store(self.oversized.is_active(), Ordering::Release);
         if matches!(effect, Some(oversized::Effect::Evict)) {
-            atomics.invalidate_oversized();
+            returned.invalidate_oversized(atomics);
             retired.extend(self.oversized_free.drain(..));
         }
         effect
     }
 
-    fn step_oversized(&mut self, atomics: &StagingAtomics, event: oversized::Event, retired: &mut Vec<Chunk>) -> Option<oversized::Effect> {
-        let effect = self.step_oversized_no_receive(atomics, event, retired);
-        if matches!(effect, Some(oversized::Effect::Evict)) { self.receive(atomics, retired); }
+    fn step_oversized(
+        &mut self,
+        atomics: &StagingAtomics,
+        returned: &ReturnedQueue,
+        event: oversized::Event,
+        retired: &mut Vec<Chunk>,
+    ) -> Option<oversized::Effect> {
+        let effect = self.step_oversized_no_receive(atomics, returned, event, retired);
+        if matches!(effect, Some(oversized::Effect::Evict)) { self.receive(atomics, returned, retired); }
         effect
     }
 
     /// Reserves `size` bytes (rounded up to 4) at `align` in a mapped chunk and fills them.
-    fn stage(&mut self, size: u64, align: u64, atomics: &Arc<StagingAtomics>, retired: &mut Vec<Chunk>, fill: impl FnOnce(&mut wgpu::WriteOnly<'_, [u8]>)) -> (wgpu::Buffer, u64) {
+    fn stage(
+        &mut self,
+        size: u64,
+        align: u64,
+        atomics: &Arc<StagingAtomics>,
+        returned: &Arc<ReturnedQueue>,
+        retired: &mut Vec<Chunk>,
+        fill: impl FnOnce(&mut wgpu::WriteOnly<'_, [u8]>),
+    ) -> (wgpu::Buffer, u64) {
         let size = size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
-        if self.pending_bytes + size > MAX_PENDING { self.submit(atomics, retired); }
+        if self.pending_bytes + size > MAX_PENDING { self.submit(atomics, returned, retired); }
         let is_oversized = size > KEEP_CHUNK_MAX;
         if size > ring::ACTIVE_SMALL_FLUSH_BYTES {
             ring::step(&mut self.normal, ring::Event::LargeWrite);
@@ -530,7 +568,7 @@ impl Inner {
         let recyclable = if is_oversized {
             let poolable = oversized::alloc_size(size) <= oversized::OVERSIZED_KEEP_BYTES;
             matches!(
-                self.step_oversized(atomics, oversized::Event::OversizedWrite { poolable }, retired),
+                self.step_oversized(atomics, returned, oversized::Event::OversizedWrite { poolable }, retired),
                 Some(oversized::Effect::Chunk(oversized::Disposition::Recycle))
             )
         } else {
@@ -543,7 +581,7 @@ impl Inner {
         let index = match self.active.iter().position(fits) {
             Some(i) => i,
             None => {
-                self.receive(atomics, retired);
+                self.receive(atomics, returned, retired);
                 let chunk = if is_oversized {
                     let reused = recyclable.then(|| {
                         self.oversized_free.iter().enumerate()
@@ -595,8 +633,8 @@ impl Inner {
     }
 
     /// Moves chunks the GPU is done with to the free lists, pushing overflow/evicted chunks to `retired`.
-    fn receive(&mut self, atomics: &StagingAtomics, retired: &mut Vec<Chunk>) {
-        for mut chunk in atomics.take_returned() {
+    fn receive(&mut self, atomics: &StagingAtomics, returned: &ReturnedQueue, retired: &mut Vec<Chunk>) {
+        for mut chunk in returned.take(atomics) {
             let size = chunk.buffer.size();
             chunk.used = 0;
             if size <= KEEP_CHUNK_MAX {
@@ -615,7 +653,13 @@ impl Inner {
         }
     }
 
-    fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, atomics: &Arc<StagingAtomics>, retired: &mut Vec<Chunk>) {
+    fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        atomics: &Arc<StagingAtomics>,
+        returned: &Arc<ReturnedQueue>,
+        retired: &mut Vec<Chunk>,
+    ) {
         let had_pending = !self.pending.is_empty();
         self.copy(encoder);
         if had_pending && self.active.is_empty() {
@@ -629,8 +673,8 @@ impl Inner {
         );
         let normal_keep_chunk_max = self.normal.keep_chunk_max();
         if trim_normal {
-            atomics.invalidate_normal_burst();
-            self.receive(atomics, retired);
+            returned.invalidate_normal_burst(atomics);
+            self.receive(atomics, returned, retired);
             ring::trim_active_free(
                 &mut self.free,
                 &mut self.active,
@@ -669,6 +713,7 @@ impl Inner {
             let mut back = Return {
                 chunk: Some(chunk),
                 atomics: Arc::clone(atomics),
+                returned: Arc::clone(returned),
                 track_oversized_in_flight: is_oversized,
                 keep,
                 in_flight_size: size,
@@ -679,13 +724,13 @@ impl Inner {
                     && let Some(chunk) = back.chunk.take()
                     && back.keep.is_none_or(|k| k.is_live(&back.atomics))
                 {
-                    let dropped = back.atomics.push_returned(chunk, done_size, back.keep);
+                    let dropped = back.returned.push(&back.atomics, chunk, done_size, back.keep);
                     drop(dropped);
                 }
             });
         }
         atomics.busy.store(false, Ordering::Release);
-        self.step_oversized(atomics, oversized::Event::Flush { had_oversized }, retired);
+        self.step_oversized(atomics, returned, oversized::Event::Flush { had_oversized }, retired);
     }
 
     /// Records the pending copies; their chunks stay mapped and active.
@@ -715,10 +760,10 @@ impl Inner {
         self.pending_bytes = 0;
     }
 
-    fn submit(&mut self, atomics: &Arc<StagingAtomics>, retired: &mut Vec<Chunk>) {
+    fn submit(&mut self, atomics: &Arc<StagingAtomics>, returned: &Arc<ReturnedQueue>, retired: &mut Vec<Chunk>) {
         if self.pending.is_empty() { return; }
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rune uploads") });
-        self.encode(&mut encoder, atomics, retired);
+        self.encode(&mut encoder, atomics, returned, retired);
         self.queue.submit([encoder.finish()]);
         self.stats.submits += 1;
     }

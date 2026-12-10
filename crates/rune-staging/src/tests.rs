@@ -206,7 +206,7 @@ pub(crate) fn kept_normal_bytes(staging: &Staging) -> u64 {
     let mut retired = Vec::new();
     let sum = {
         let mut s = staging.lock();
-        s.receive(&staging.shared.atomics, &mut retired);
+        s.receive(&staging.shared.atomics, &staging.shared.returned, &mut retired);
         s.free.iter().map(|c| c.buffer.size()).sum()
     };
     drop(retired);
@@ -217,7 +217,7 @@ fn kept_oversized(staging: &Staging) -> (usize, u64) {
     let mut retired = Vec::new();
     let out = {
         let mut s = staging.lock();
-        s.receive(&staging.shared.atomics, &mut retired);
+        s.receive(&staging.shared.atomics, &staging.shared.returned, &mut retired);
         (s.oversized_free.len(), s.oversized_bytes())
     };
     drop(retired);
@@ -475,7 +475,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
         assert!(s.oversized_free.is_empty(), "empty flushes clear oversized_free");
     }
     assert!(
-        st.shared.atomics.returned_is_empty(),
+        st.shared.returned.is_empty(),
         "empty-flush eviction drains already-returned oversized chunks immediately",
     );
     assert_eq!(kept_oversized(&st), (0, 0), "empty flushes also age out oversized chunks");
@@ -521,7 +521,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     assert!(!st3.has_oversized_in_flight(), "in-flight clears after late completion");
     assert!(st3.lock().oversized_free.is_empty());
     assert!(
-        st3.shared.atomics.returned_is_empty(),
+        st3.shared.returned.is_empty(),
         "late-returned oversized chunk drops inside callback instead of queuing in returned",
     );
 
