@@ -7,6 +7,10 @@
 mod transparency;
 #[cfg(any(test, target_os = "windows"))]
 mod windows_dark;
+#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
+mod cached_pref;
+#[cfg(test)]
+pub(crate) mod test_overrides;
 
 pub(crate) use transparency::reduced_transparency_preset;
 #[cfg(target_os = "windows")]
@@ -23,6 +27,10 @@ pub(crate) use transparency::parse_kwinrc_reduced_transparency;
 pub(crate) use transparency::read_reduced_transparency_fallback;
 #[cfg(test)]
 pub(crate) use transparency::windows_enable_transparency_is_reduced;
+#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
+pub(crate) use cached_pref::CachedPref;
+#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
+use cached_pref::{CachedDoubleClick, CachedReducedMotion};
 
 #[cfg(any(test, target_os = "linux"))]
 static LEAVE_TO_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -164,218 +172,6 @@ pub(crate) fn double_click_interval() -> f64 {
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
 pub(crate) fn double_click_interval() -> f64 {
     CACHED_DOUBLE_CLICK.get_or_init_notifying(read_double_click_fallback, redraw_fallback_windows)
-}
-
-#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CacheState<T> {
-    /// No worker started yet.
-    Unstarted,
-    /// Worker is reading the platform setting; `timed_out` records that at least one caller
-    /// returned `default` before the worker finished.
-    Pending { timed_out: bool },
-    /// Worker finished and stored the resolved setting; `late_changed` is true when a caller
-    /// already returned `default` and the resolved setting differs from it.
-    Ready { value: T, late_changed: bool },
-}
-
-/// One-shot off-UI-thread cache for Linux fallback preference reads when `dbus` is disabled:
-/// spawns one short-lived worker thread per process, waits at most `FIRST_ANSWER` so launch does
-/// not stall, and notifies open windows if a non-default answer arrives after that wait expires.
-#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
-pub(crate) struct CachedPref<T: Copy + Eq + Send + Sync + 'static> {
-    default: T,
-    state: std::sync::Mutex<CacheState<T>>,
-    ready: std::sync::Condvar,
-}
-
-#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
-impl<T: Copy + Eq + Send + Sync + 'static> CachedPref<T> {
-    pub(crate) const FIRST_ANSWER: std::time::Duration = std::time::Duration::from_millis(100);
-
-    pub(crate) const fn new(default: T) -> Self {
-        Self {
-            default,
-            state: std::sync::Mutex::new(CacheState::Unstarted),
-            ready: std::sync::Condvar::new(),
-        }
-    }
-
-    pub(crate) fn get_or_init_with(
-        &'static self,
-        name: &'static str,
-        wait: std::time::Duration,
-        read: impl FnOnce() -> T + Send + 'static,
-        on_late: impl FnOnce() + Send + 'static,
-    ) -> T {
-        if left_to_app() {
-            return self.default;
-        }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match *state {
-            CacheState::Ready { value, .. } => return value,
-            CacheState::Pending { ref mut timed_out } => {
-                *timed_out = true;
-                return self.default;
-            }
-            CacheState::Unstarted => *state = CacheState::Pending { timed_out: false },
-        }
-        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
-            let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or(self.default);
-            let notify_late = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let was_timed_out = matches!(*state, CacheState::Pending { timed_out: true });
-                let late_changed = was_timed_out && value != self.default;
-                *state = CacheState::Ready { value, late_changed };
-                self.ready.notify_all();
-                late_changed
-            };
-            if notify_late {
-                on_late();
-            }
-        });
-        if spawned.is_err() {
-            *state = CacheState::Ready { value: self.default, late_changed: false };
-            self.ready.notify_all();
-            return self.default;
-        }
-        let (mut state, _) = self
-            .ready
-            .wait_timeout_while(state, wait, |s| matches!(*s, CacheState::Pending { .. }))
-            .unwrap_or_else(|e| e.into_inner());
-        match *state {
-            CacheState::Ready { value, .. } => value,
-            CacheState::Pending { ref mut timed_out } => {
-                *timed_out = true;
-                self.default
-            }
-            CacheState::Unstarted => self.default,
-        }
-    }
-
-    pub(crate) fn late_changed(&self) -> bool {
-        matches!(
-            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
-            CacheState::Ready { late_changed: true, .. }
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_unstarted(&self) -> bool {
-        matches!(*self.state.lock().unwrap_or_else(|e| e.into_inner()), CacheState::Unstarted)
-    }
-
-    #[cfg(test)]
-    pub(super) fn wait_ready(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !matches!(*state, CacheState::Ready { .. }) {
-            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-/// One-shot off-UI-thread cache for the Linux fallback reduced-motion read when the `dbus`
-/// feature is disabled: spawns one short-lived worker thread per process so focus changes never
-/// touch the filesystem or `dlopen` libgio on the UI thread.
-#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
-struct CachedReducedMotion(CachedPref<bool>);
-
-#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
-impl CachedReducedMotion {
-    const fn new() -> Self {
-        Self(CachedPref::new(false))
-    }
-
-    fn get_or_init_notifying(&'static self, read: fn() -> bool, on_late: fn()) -> bool {
-        self.0.get_or_init_with("rune-reduced-motion", CachedPref::<bool>::FIRST_ANSWER, read, on_late)
-    }
-
-    fn late_changed(&self) -> bool {
-        self.0.late_changed()
-    }
-
-    #[cfg(test)]
-    fn get_or_init(&'static self, read: fn() -> bool) -> bool {
-        self.get_or_init_notifying(read, || {})
-    }
-
-    #[cfg(test)]
-    fn get_or_init_with(
-        &'static self,
-        wait: std::time::Duration,
-        read: impl FnOnce() -> bool + Send + 'static,
-        on_late: impl FnOnce() + Send + 'static,
-    ) -> bool {
-        self.0.get_or_init_with("rune-reduced-motion", wait, read, on_late)
-    }
-
-    #[cfg(test)]
-    fn is_unstarted(&self) -> bool {
-        self.0.is_unstarted()
-    }
-
-    #[cfg(test)]
-    fn wait_ready(&self) {
-        self.0.wait_ready();
-    }
-}
-
-/// One-shot off-UI-thread cache for the Linux fallback double-click interval when the `dbus`
-/// feature is disabled: spawns one short-lived worker thread per process so window creation or
-/// redraws never touch the filesystem or `dlopen` libgio on the UI thread.
-#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
-struct CachedDoubleClick(CachedPref<u32>);
-
-#[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
-impl CachedDoubleClick {
-    const fn new() -> Self {
-        Self(CachedPref::new(DEFAULT_DOUBLE_CLICK_MS))
-    }
-
-    fn get_or_init_notifying(&'static self, read: fn() -> Option<u32>, on_late: fn()) -> f64 {
-        let ms = self.0.get_or_init_with(
-            "rune-double-click",
-            CachedPref::<u32>::FIRST_ANSWER,
-            move || read().and_then(clamp_double_click_ms).unwrap_or(DEFAULT_DOUBLE_CLICK_MS),
-            on_late,
-        );
-        f64::from(ms) / 1000.0
-    }
-
-    fn late_changed(&self) -> bool {
-        self.0.late_changed()
-    }
-
-    #[cfg(test)]
-    fn get_or_init(&'static self, read: fn() -> Option<u32>) -> f64 {
-        self.get_or_init_notifying(read, || {})
-    }
-
-    #[cfg(test)]
-    fn get_or_init_with(
-        &'static self,
-        wait: std::time::Duration,
-        read: impl FnOnce() -> Option<u32> + Send + 'static,
-        on_late: impl FnOnce() + Send + 'static,
-    ) -> f64 {
-        let ms = self.0.get_or_init_with(
-            "rune-double-click",
-            wait,
-            move || read().and_then(clamp_double_click_ms).unwrap_or(DEFAULT_DOUBLE_CLICK_MS),
-            on_late,
-        );
-        f64::from(ms) / 1000.0
-    }
-
-    #[cfg(test)]
-    fn is_unstarted(&self) -> bool {
-        self.0.is_unstarted()
-    }
-
-    #[cfg(test)]
-    fn wait_ready(&self) {
-        self.0.wait_ready();
-    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -841,72 +637,6 @@ pub(crate) fn full_keyboard_access() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn full_keyboard_access() -> bool { true }
-
-#[cfg(test)]
-pub(crate) mod test_overrides {
-    use std::cell::Cell;
-    use super::SystemContrast;
-
-    thread_local! {
-        static CONTRAST: Cell<Option<Option<SystemContrast>>> = const { Cell::new(None) };
-        static INCREASED_CONTRAST: Cell<Option<bool>> = const { Cell::new(None) };
-        static REDUCED_TRANSPARENCY: Cell<Option<bool>> = const { Cell::new(None) };
-        static LEFT_TO_APP: Cell<Option<bool>> = const { Cell::new(None) };
-    }
-
-    pub(super) fn contrast() -> Option<Option<SystemContrast>> { CONTRAST.with(Cell::get) }
-    pub(super) fn increased_contrast() -> Option<bool> { INCREASED_CONTRAST.with(Cell::get) }
-    pub(super) fn reduced_transparency() -> Option<bool> { REDUCED_TRANSPARENCY.with(Cell::get) }
-    pub(super) fn left_to_app() -> Option<bool> { LEFT_TO_APP.with(Cell::get) }
-
-    pub(crate) struct Guard {
-        prev_contrast: Option<Option<SystemContrast>>,
-        prev_increased: Option<bool>,
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            CONTRAST.with(|c| c.set(self.prev_contrast));
-            INCREASED_CONTRAST.with(|c| c.set(self.prev_increased));
-        }
-    }
-
-    pub(crate) fn set_contrast(contrast: Option<SystemContrast>, increased_contrast: bool) -> Guard {
-        let prev_contrast = CONTRAST.with(|c| c.replace(Some(contrast)));
-        let prev_increased = INCREASED_CONTRAST.with(|c| c.replace(Some(increased_contrast)));
-        Guard { prev_contrast, prev_increased }
-    }
-
-    pub(crate) struct ReducedTransparencyGuard {
-        prev: Option<bool>,
-    }
-
-    impl Drop for ReducedTransparencyGuard {
-        fn drop(&mut self) {
-            REDUCED_TRANSPARENCY.with(|c| c.set(self.prev));
-        }
-    }
-
-    pub(crate) fn set_reduced_transparency(reduced: bool) -> ReducedTransparencyGuard {
-        let prev = REDUCED_TRANSPARENCY.with(|c| c.replace(Some(reduced)));
-        ReducedTransparencyGuard { prev }
-    }
-
-    pub(crate) struct LeftToAppGuard {
-        prev: Option<bool>,
-    }
-
-    impl Drop for LeftToAppGuard {
-        fn drop(&mut self) {
-            LEFT_TO_APP.with(|c| c.set(self.prev));
-        }
-    }
-
-    pub(crate) fn set_left_to_app(leave: bool) -> LeftToAppGuard {
-        let prev = LEFT_TO_APP.with(|c| c.replace(Some(leave)));
-        LeftToAppGuard { prev }
-    }
-}
 
 #[cfg(test)]
 #[path = "preferences_tests.rs"]
