@@ -78,6 +78,21 @@ pub(crate) fn placement_has_size(placement: &WindowPlacement) -> bool {
     w > 0 && h > 0
 }
 
+/// `scale` when it is positive and finite.
+fn valid_scale(scale: f64) -> Option<f64> {
+    (scale > 0.0 && scale.is_finite()).then_some(scale)
+}
+
+/// Physical `(x, y)` in logical points at `scale`.
+fn logical_point((x, y): (i32, i32), scale: f64) -> (f64, f64) {
+    (f64::from(x) / scale, f64::from(y) / scale)
+}
+
+/// Physical `(w, h)` in logical points at `scale`.
+fn logical_size((w, h): (u32, u32), scale: f64) -> (f32, f32) {
+    ((f64::from(w) / scale) as f32, (f64::from(h) / scale) as f32)
+}
+
 impl WindowPlacement {
     /// Frame top-left in logical desktop points (`position / scale`).
     ///
@@ -87,30 +102,22 @@ impl WindowPlacement {
     /// [`WindowHandle::set_logical_position`](crate::WindowHandle::set_logical_position). Falls
     /// back to unscaled `position` if `scale` is non-positive or non-finite.
     pub fn logical_position(&self) -> (f64, f64) {
-        let scale = if self.scale > 0.0 && self.scale.is_finite() { self.scale } else { 1.0 };
-        (f64::from(self.position.0) / scale, f64::from(self.position.1) / scale)
+        logical_point(self.position, valid_scale(self.scale).unwrap_or(1.0))
     }
 
     /// Content size in logical points (`content_size / scale`). Falls back to unscaled
     /// `content_size` if `scale` is non-positive or non-finite.
     pub fn logical_content_size(&self) -> (f32, f32) {
-        let scale = if self.scale > 0.0 && self.scale.is_finite() { self.scale } else { 1.0 };
-        (
-            (f64::from(self.content_size.0) / scale) as f32,
-            (f64::from(self.content_size.1) / scale) as f32,
-        )
+        logical_size(self.content_size, valid_scale(self.scale).unwrap_or(1.0))
     }
 
     /// Usable work area of the window's display in logical desktop points (`work_area / scale`).
     /// Falls back to unscaled `work_area` if `scale` is non-positive or non-finite, and returns
     /// `None` when `work_area` is absent.
     pub fn logical_work_area(&self) -> Option<((f64, f64), (f32, f32))> {
-        let ((x, y), (w, h)) = self.work_area?;
-        let scale = if self.scale > 0.0 && self.scale.is_finite() { self.scale } else { 1.0 };
-        Some((
-            (f64::from(x) / scale, f64::from(y) / scale),
-            ((f64::from(w) / scale) as f32, (f64::from(h) / scale) as f32),
-        ))
+        let (origin, size) = self.work_area?;
+        let scale = valid_scale(self.scale).unwrap_or(1.0);
+        Some((logical_point(origin, scale), logical_size(size, scale)))
     }
 }
 
@@ -340,20 +347,12 @@ impl PlacementWatch {
         force_dirty: bool,
         sample: impl FnOnce() -> Option<WindowPlacement>,
     ) -> Option<WindowPlacement> {
-        if !watches {
-            self.dirty = false;
+        let dirty = std::mem::take(&mut self.dirty);
+        if !watches || !(dirty || force_dirty) {
             return None;
         }
-        if !self.dirty && !force_dirty {
-            return None;
-        }
-        self.dirty = false;
         let current = sample()?;
-        if self.last == Some(current) {
-            return None;
-        }
-        self.last = Some(current);
-        Some(current)
+        (self.last.replace(current) != Some(current)).then_some(current)
     }
 }
 
@@ -384,20 +383,6 @@ fn monitor_work_area_for(
     {
         fallback
     }
-}
-
-fn monitor_work_area(
-    #[cfg_attr(not(x11), allow(unused_variables))] window: &Window,
-    monitor: &winit::monitor::MonitorHandle,
-) -> ((i32, i32), (u32, u32)) {
-    #[cfg(x11)]
-    let wayland = {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
-    };
-    #[cfg(not(x11))]
-    let wayland = false;
-    monitor_work_area_for(monitor, wayland)
 }
 
 /// Reads a live native window's [`WindowPlacement`]. Shared by `WindowHandle::placement` and
@@ -447,7 +432,14 @@ pub(in crate::window) fn sample_native_placement(
     let display = monitor
         .as_ref()
         .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height)));
-    let work_area = monitor.as_ref().map(|m| monitor_work_area(window, m));
+    #[cfg(x11)]
+    let wayland = {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+    };
+    #[cfg(not(x11))]
+    let wayland = false;
+    let work_area = monitor.as_ref().map(|m| monitor_work_area_for(m, wayland));
     Some(WindowPlacement {
         position,
         content_position,
@@ -517,38 +509,21 @@ pub(in crate::window) fn placement_to_reopen_state(
     macos: bool,
     wayland: bool,
 ) -> (Option<Position>, Option<RestoredSize>) {
-    let (raw_pos, raw_size) = if !macos && let Some(restore) = placement.restore {
-        restore
-    } else {
-        (placement.position, placement.content_size)
-    };
-    let valid_scale = (placement.scale > 0.0 && placement.scale.is_finite()).then_some(placement.scale);
-    let position = if wayland {
-        None
-    } else if macos {
-        match valid_scale {
-            Some(scale) => Some(Position::Logical(LogicalPosition::new(
-                f64::from(raw_pos.0) / scale,
-                f64::from(raw_pos.1) / scale,
-            ))),
-            None => Some(Position::Physical(PhysicalPosition::new(raw_pos.0, raw_pos.1))),
+    let saved = (placement.position, placement.content_size);
+    let (raw_pos, raw_size) = placement.restore.filter(|_| !macos).unwrap_or(saved);
+    let scale = valid_scale(placement.scale);
+    let position = (!wayland).then(|| match scale.filter(|_| macos) {
+        Some(scale) => Position::Logical(logical_point(raw_pos, scale).into()),
+        None => Position::Physical(PhysicalPosition::new(raw_pos.0, raw_pos.1)),
+    });
+    let has_size = raw_size.0 != 0 && raw_size.1 != 0;
+    let size = has_size.then(|| match scale.filter(|_| macos || wayland) {
+        Some(scale) => {
+            let (w, h) = logical_size(raw_size, scale);
+            RestoredSize::Logical(w, h)
         }
-    } else {
-        Some(Position::Physical(PhysicalPosition::new(raw_pos.0, raw_pos.1)))
-    };
-    let size = if raw_size.0 == 0 || raw_size.1 == 0 {
-        None
-    } else if macos || wayland {
-        match valid_scale {
-            Some(scale) => Some(RestoredSize::Logical(
-                (f64::from(raw_size.0) / scale) as f32,
-                (f64::from(raw_size.1) / scale) as f32,
-            )),
-            None => Some(RestoredSize::Physical(raw_size.0, raw_size.1)),
-        }
-    } else {
-        Some(RestoredSize::Physical(raw_size.0, raw_size.1))
-    };
+        None => RestoredSize::Physical(raw_size.0, raw_size.1),
+    });
     (position, size)
 }
 
@@ -566,38 +541,29 @@ pub(crate) struct MacScreenBounds {
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 impl MacScreenBounds {
     fn valid(self) -> bool {
-        self.scale > 0.0
-            && self.scale.is_finite()
-            && self.size_pt.0 > 0.0
-            && self.size_pt.1 > 0.0
-            && self.origin_pt.0.is_finite()
-            && self.origin_pt.1.is_finite()
-            && self.size_pt.0.is_finite()
-            && self.size_pt.1.is_finite()
+        let ((x, y), (w, h)) = (self.origin_pt, self.size_pt);
+        valid_scale(self.scale).is_some()
+            && w > 0.0
+            && h > 0.0
+            && [x, y, w, h].iter().all(|v| v.is_finite())
     }
 
     /// Physical origin matching winit's macOS `MonitorHandle::position`.
     pub(crate) fn physical_origin(self) -> (i32, i32) {
-        (
-            (self.origin_pt.0 * self.scale).round() as i32,
-            (self.origin_pt.1 * self.scale).round() as i32,
-        )
+        let px = |pt: f64| (pt * self.scale).round() as i32;
+        (px(self.origin_pt.0), px(self.origin_pt.1))
     }
 
     /// Physical size matching winit's macOS `MonitorHandle::size`.
     pub(crate) fn physical_size(self) -> (u32, u32) {
-        (
-            (self.size_pt.0 * self.scale).round().max(0.0) as u32,
-            (self.size_pt.1 * self.scale).round().max(0.0) as u32,
-        )
+        let px = |pt: f64| (pt * self.scale).round().max(0.0) as u32;
+        (px(self.size_pt.0), px(self.size_pt.1))
     }
 
     fn physical_rect(self) -> (i64, i64, i64, i64) {
-        let min_x = (self.origin_pt.0 * self.scale).round() as i64;
-        let min_y = (self.origin_pt.1 * self.scale).round() as i64;
-        let max_x = ((self.origin_pt.0 + self.size_pt.0) * self.scale).round() as i64;
-        let max_y = ((self.origin_pt.1 + self.size_pt.1) * self.scale).round() as i64;
-        (min_x, min_y, max_x, max_y)
+        let px = |pt: f64| (pt * self.scale).round() as i64;
+        let ((x, y), (w, h)) = (self.origin_pt, self.size_pt);
+        (px(x), px(y), px(x + w), px(y + h))
     }
 
     fn contains_physical(self, pos: (i32, i32)) -> bool {
@@ -646,11 +612,7 @@ pub(crate) fn resolve_mac_physical_position(
     screens: &[MacScreenBounds],
     fallback_scale: f64,
 ) -> ResolvedMacPlacement {
-    let fallback = if fallback_scale > 0.0 && fallback_scale.is_finite() {
-        fallback_scale
-    } else {
-        1.0
-    };
+    let fallback = valid_scale(fallback_scale).unwrap_or(1.0);
     let valid_screens = || screens.iter().copied().filter(|s| s.valid());
 
     if let Some(size) = physical_size
@@ -662,43 +624,18 @@ pub(crate) fn resolve_mac_physical_position(
         };
     }
 
-    let mut contained: Option<MacScreenBounds> = None;
-    for screen in valid_screens().filter(|s| s.contains_physical(position)) {
-        match contained {
-            None => contained = Some(screen),
-            Some(prev) if (prev.scale - fallback).abs() > f64::EPSILON
-                && (screen.scale - fallback).abs() <= f64::EPSILON =>
-            {
-                contained = Some(screen);
-            }
-            _ => {}
-        }
-    }
-
-    let scale = if let Some(screen) = contained {
-        screen.scale
-    } else {
-        let mut nearest: Option<(i128, MacScreenBounds)> = None;
-        for screen in valid_screens() {
-            let dist = screen.physical_distance_sq(position);
-            match nearest {
-                None => nearest = Some((dist, screen)),
-                Some((best_dist, best_screen))
-                    if dist < best_dist
-                        || (dist == best_dist
-                            && (best_screen.scale - fallback).abs() > f64::EPSILON
-                            && (screen.scale - fallback).abs() <= f64::EPSILON) =>
-                {
-                    nearest = Some((dist, screen));
-                }
-                _ => {}
-            }
-        }
-        nearest.map_or(fallback, |(_, s)| s.scale)
-    };
+    let preferred = |s: &MacScreenBounds| (s.scale - fallback).abs() <= f64::EPSILON;
+    let contained = || valid_screens().filter(move |s| s.contains_physical(position));
+    let nearest =
+        || valid_screens().min_by_key(|s| (s.physical_distance_sq(position), !preferred(s)));
+    let scale = contained()
+        .find(preferred)
+        .or_else(|| contained().next())
+        .or_else(nearest)
+        .map_or(fallback, |s| s.scale);
 
     ResolvedMacPlacement {
-        logical_position: (f64::from(position.0) / scale, f64::from(position.1) / scale),
+        logical_position: logical_point(position, scale),
         logical_size: physical_size.map(|(w, h)| (f64::from(w) / scale, f64::from(h) / scale)),
     }
 }
@@ -717,10 +654,7 @@ pub(in crate::window) fn apply_initial_position_attrs(
     }
     if let (Some(pos), Some((screens, fallback))) = (options.position, mac_screens) {
         let resolved = resolve_mac_physical_position(pos, options.physical_size, screens, fallback);
-        attrs = attrs.with_position(Position::Logical(LogicalPosition::new(
-            resolved.logical_position.0,
-            resolved.logical_position.1,
-        )));
+        attrs = attrs.with_position(Position::Logical(resolved.logical_position.into()));
         if let Some((w, h)) = resolved.logical_size {
             attrs = attrs.with_inner_size(Size::Logical(LogicalSize::new(w, h)));
         }
@@ -764,19 +698,14 @@ pub(in crate::window) fn centered_physical_position(
     work_size: (u32, u32),
     scale: f64,
 ) -> (i32, i32) {
-    let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
-    let mut size: (u32, u32) = inner_size
-        .map(|s| s.to_physical::<u32>(scale).into())
-        .unwrap_or((800, 600));
-    if let Some(max) = max_inner_size {
-        let max: (u32, u32) = max.to_physical::<u32>(scale).into();
-        size.0 = size.0.min(max.0);
-        size.1 = size.1.min(max.1);
+    let scale = valid_scale(scale).unwrap_or(1.0);
+    let to_physical = |s: Size| -> (u32, u32) { s.to_physical::<u32>(scale).into() };
+    let mut size = inner_size.map_or((800, 600), to_physical);
+    if let Some(max) = max_inner_size.map(to_physical) {
+        size = (size.0.min(max.0), size.1.min(max.1));
     }
-    if let Some(min) = min_inner_size {
-        let min: (u32, u32) = min.to_physical::<u32>(scale).into();
-        size.0 = size.0.max(min.0);
-        size.1 = size.1.max(min.1);
+    if let Some(min) = min_inner_size.map(to_physical) {
+        size = (size.0.max(min.0), size.1.max(min.1));
     }
     let visible = [
         work_origin.0 as f32,

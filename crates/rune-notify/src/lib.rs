@@ -58,6 +58,17 @@ mod windows;
 #[cfg(any(target_os = "windows", test))]
 mod windows_format;
 
+mod permission;
+pub use permission::Permission;
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+pub(crate) use permission::permission_from_un_authorization_status;
+
+// The Apple backend: iOS and macOS share one `UNUserNotificationCenter` surface.
+#[cfg(target_os = "ios")]
+use crate::ios as apple;
+#[cfg(target_os = "macos")]
+use crate::mac as apple;
+
 /// One notification to post, built with `Notification::new(id, title)`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Notification {
@@ -225,9 +236,9 @@ impl Identity {
 /// package or Start-menu shortcut posts toasts with, and the activation scheme, if any, under
 /// `HKEY_CURRENT_USER\Software\Classes\<scheme>`. When `Identity::icon` is omitted, any existing
 /// `IconUri` value on the key (for example written by an installer) is preserved. Linux writes
-/// nothing: notifications carry the
-/// name, and the id as their desktop entry (`<id>.desktop`, where the server finds the app's
-/// icon). macOS reads the identity from the bundle, so this does nothing there, nor elsewhere.
+/// nothing: notifications carry the name, and the id as their desktop entry (`<id>.desktop`,
+/// where the server finds the app's icon). macOS reads the identity from the bundle, so this does
+/// nothing there, nor elsewhere.
 pub fn register(identity: &Identity) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -347,49 +358,6 @@ fn deliver_or_buffer(click: Click, dedup_key: Option<String>) {
     }
 }
 
-/// Whether the system allows this app to deliver notifications.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Permission {
-    /// Notifications are allowed (macOS `Authorized` / `Ephemeral`, Windows `Enabled`, Linux
-    /// with an active notification backend).
-    Allowed,
-    /// Notifications are allowed quietly, delivered to Notification Center without banners or
-    /// sound (macOS `Provisional`).
-    Provisional,
-    /// The user has not been asked yet (macOS `NotDetermined`); call [`request_permission`] to
-    /// ask without posting a notification.
-    NotDetermined,
-    /// Notifications are turned off or explicitly blocked (macOS `Denied`; Windows
-    /// `DisabledForApplication`, `DisabledForUser`, `DisabledByGroupPolicy`, or
-    /// `DisabledByManifest`; Linux D-Bus `AccessDenied` / `InteractiveAuthorizationRequired` or
-    /// portal `NotAllowed`).
-    Denied,
-    /// This process cannot check or post notifications (not a `.app` bundle on macOS, not
-    /// registered or adopted on Windows, no notification server on Linux, or an unsupported
-    /// platform).
-    Unavailable,
-}
-
-impl Permission {
-    /// Whether notifications can be delivered (`Allowed` or `Provisional`).
-    pub const fn is_allowed(self) -> bool {
-        matches!(self, Self::Allowed | Self::Provisional)
-    }
-}
-
-/// Maps Apple's `UNAuthorizationStatus` (`NSInteger`) to [`Permission`].
-#[cfg(any(target_os = "ios", target_os = "macos", test))]
-pub(crate) fn permission_from_un_authorization_status(status: isize) -> Permission {
-    match status {
-        0 => Permission::NotDetermined,
-        1 => Permission::Denied,
-        2 | 4 => Permission::Allowed,
-        3 => Permission::Provisional,
-        _ => Permission::Unavailable,
-    }
-}
-
 /// Whether this process can post: on macOS and iOS it runs from a `.app` bundle with a bundle
 /// identifier; on Windows `register` gave it an identity; on Linux a notification server answers
 /// on the session bus.
@@ -398,17 +366,13 @@ pub fn available() -> bool {
     {
         android::available()
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     {
-        ios::bundled()
+        apple::bundled()
     }
     #[cfg(target_os = "linux")]
     {
         linux::available()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        mac::bundled()
     }
     #[cfg(target_os = "windows")]
     {
@@ -442,37 +406,19 @@ pub fn available() -> bool {
 /// - **Elsewhere:** reports `Unavailable`.
 pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
     #[cfg(target_os = "android")]
-    {
-        android::permission(cb);
-    }
-    #[cfg(target_os = "ios")]
-    {
-        if available() {
-            ios::permission(cb);
-        } else {
-            cb(Permission::Unavailable);
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux::permission(cb);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if available() {
-            mac::permission(cb);
-        } else {
-            cb(Permission::Unavailable);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        cb(windows::permission());
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
+    android::permission(cb);
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if available() {
+        apple::permission(cb);
+    } else {
         cb(Permission::Unavailable);
     }
+    #[cfg(target_os = "linux")]
+    linux::permission(cb);
+    #[cfg(target_os = "windows")]
+    cb(windows::permission());
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
+    cb(Permission::Unavailable);
 }
 
 /// Asks the user for notification permission without posting a notification, and passes the
@@ -490,29 +436,15 @@ pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
 /// - **Elsewhere:** reports `Unavailable`.
 pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
     #[cfg(target_os = "android")]
-    {
-        android::request_permission(cb);
-    }
-    #[cfg(target_os = "ios")]
-    {
-        if available() {
-            ios::request_permission(cb);
-        } else {
-            cb(Permission::Unavailable);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if available() {
-            mac::request_permission(cb);
-        } else {
-            cb(Permission::Unavailable);
-        }
+    android::request_permission(cb);
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if available() {
+        apple::request_permission(cb);
+    } else {
+        cb(Permission::Unavailable);
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
-    {
-        permission(cb);
-    }
+    permission(cb);
 }
 
 /// Posts `n` now (on macOS and iOS, asking for permission first if the person hasn't been asked).
@@ -528,19 +460,14 @@ pub fn post(n: &Notification) -> bool {
     {
         android::post(n)
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     {
-        ios::post(n.clone());
+        apple::post(n.clone());
         true
     }
     #[cfg(target_os = "linux")]
     {
         linux::post(n)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        mac::post(n.clone());
-        true
     }
     #[cfg(target_os = "windows")]
     {
@@ -561,12 +488,10 @@ pub fn remove(ids: &[&str]) {
     }
     #[cfg(target_os = "android")]
     android::remove(ids);
-    #[cfg(target_os = "ios")]
-    ios::remove(ids);
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    apple::remove(ids);
     #[cfg(target_os = "linux")]
     linux::remove(ids);
-    #[cfg(target_os = "macos")]
-    mac::remove(ids);
     #[cfg(target_os = "windows")]
     windows::remove(ids);
 }
@@ -653,13 +578,9 @@ pub fn on_click(f: impl Fn(Click) + Send + Sync + 'static) {
         h.replace(f)
     };
     drop(prev);
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     if available() {
-        ios::install_delegate();
-    }
-    #[cfg(target_os = "macos")]
-    if available() {
-        mac::install_delegate();
+        apple::install_delegate();
     }
     #[cfg(target_os = "android")]
     {
@@ -771,13 +692,9 @@ pub fn app_focused() -> bool {
     {
         android::app_focused()
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     {
-        ios::app_focused()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        mac::app_focused()
+        apple::app_focused()
     }
     #[cfg(target_os = "windows")]
     {
