@@ -204,6 +204,7 @@ impl SecretOps for RaceSecretOps {
     async fn search_items(
         &self,
         _service: &str,
+        _account: Option<&str>,
     ) -> Result<(Vec<String>, Vec<String>), CredentialError> {
         self.search_calls.set(self.search_calls.get() + 1);
         let unlocked: Vec<String> = self.items.borrow().iter().cloned().collect();

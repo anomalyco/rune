@@ -1,5 +1,5 @@
-//! The Keychain: one generic password per service (`kSecAttrService`), its account
-//! `kSecAttrAccount`.
+//! The Keychain: generic passwords keyed by `kSecAttrService` (service-only calls) or exact
+//! `(kSecAttrService, kSecAttrAccount)` pairs (exact-account calls).
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
@@ -152,19 +152,59 @@ pub(super) fn write_with<B: KeychainOps>(
     status("SecItemAdd", ops.sec_item_add(attributes.ptr))
 }
 
-pub(super) fn read_with<B: KeychainOps>(ops: &B, service: &str) -> Result<Option<Credential>, CredentialError> {
+pub(super) fn write_account_with<B: KeychainOps>(
+    ops: &B,
+    service: &str,
+    account: &str,
+    secret: &[u8],
+) -> Result<(), CredentialError> {
     let c = ops.constants();
     let service = make_string(ops, service)?;
+    let account = make_string(ops, account)?;
+    let secret = make_data(ops, secret)?;
     let query = make_dictionary(
         ops,
         &[
             (c.k_class, c.k_class_generic_password),
             (c.k_attr_service, service.ptr),
-            (c.k_return_data, c.k_bool_true),
-            (c.k_return_attributes, c.k_bool_true),
-            (c.k_match_limit, c.k_match_limit_one),
+            (c.k_attr_account, account.ptr),
         ],
     )?;
+    let changes = make_dictionary(ops, &[(c.k_value_data, secret.ptr)])?;
+    let code = ops.sec_item_update(query.ptr, changes.ptr);
+    if code != ERR_SEC_ITEM_NOT_FOUND {
+        return status("SecItemUpdate", code);
+    }
+    let attributes = make_dictionary(
+        ops,
+        &[
+            (c.k_class, c.k_class_generic_password),
+            (c.k_attr_service, service.ptr),
+            (c.k_attr_account, account.ptr),
+            (c.k_value_data, secret.ptr),
+        ],
+    )?;
+    status("SecItemAdd", ops.sec_item_add(attributes.ptr))
+}
+
+fn read_matching_with<B: KeychainOps>(
+    ops: &B,
+    service: &str,
+    account: Option<&str>,
+) -> Result<Option<Credential>, CredentialError> {
+    let c = ops.constants();
+    let service = make_string(ops, service)?;
+    let account_cf = account.map(|a| make_string(ops, a)).transpose()?;
+    let mut pairs = Vec::with_capacity(6);
+    pairs.push((c.k_class, c.k_class_generic_password));
+    pairs.push((c.k_attr_service, service.ptr));
+    if let Some(acct) = &account_cf {
+        pairs.push((c.k_attr_account, acct.ptr));
+    }
+    pairs.push((c.k_return_data, c.k_bool_true));
+    pairs.push((c.k_return_attributes, c.k_bool_true));
+    pairs.push((c.k_match_limit, c.k_match_limit_one));
+    let query = make_dictionary(ops, &pairs)?;
     let (code, raw_result) = ops.sec_item_copy_matching(query.ptr);
     if code == ERR_SEC_ITEM_NOT_FOUND {
         return Ok(None);
@@ -174,11 +214,23 @@ pub(super) fn read_with<B: KeychainOps>(ops: &B, service: &str) -> Result<Option
     if result.ptr.is_null() {
         return Ok(None);
     }
-    let account = ops.cf_string_to_rust(ops.cf_dictionary_get_value(result.ptr, c.k_attr_account));
+    let found_account = ops.cf_string_to_rust(ops.cf_dictionary_get_value(result.ptr, c.k_attr_account));
     let bytes = ops.cf_dictionary_get_value(result.ptr, c.k_value_data);
     let len = if bytes.is_null() { 0 } else { usize::try_from(ops.cf_data_length(bytes)).unwrap_or(0) };
     let secret = if len == 0 { Vec::new() } else { ops.cf_data_copy_bytes(bytes, len) };
-    Ok(Some(Credential::new(account, secret)))
+    Ok(Some(Credential::new(found_account, secret)))
+}
+
+pub(super) fn read_with<B: KeychainOps>(ops: &B, service: &str) -> Result<Option<Credential>, CredentialError> {
+    read_matching_with(ops, service, None)
+}
+
+pub(super) fn read_account_with<B: KeychainOps>(
+    ops: &B,
+    service: &str,
+    account: &str,
+) -> Result<Option<Credential>, CredentialError> {
+    read_matching_with(ops, service, Some(account))
 }
 
 pub(super) fn delete_with<B: KeychainOps>(ops: &B, service: &str) -> Result<bool, CredentialError> {
@@ -196,13 +248,39 @@ pub(super) fn delete_with<B: KeychainOps>(ops: &B, service: &str) -> Result<bool
     status("SecItemDelete", code).map(|()| true)
 }
 
+pub(super) fn delete_account_with<B: KeychainOps>(
+    ops: &B,
+    service: &str,
+    account: &str,
+) -> Result<bool, CredentialError> {
+    let c = ops.constants();
+    let service = make_string(ops, service)?;
+    let account = make_string(ops, account)?;
+    // Omit `kSecMatchLimit`: deletes only the exact `(service, account)` item on macOS without
+    // touching siblings, and avoids `errSecParam` on iOS where `SecItemDelete` rejects it.
+    let query = make_dictionary(
+        ops,
+        &[
+            (c.k_class, c.k_class_generic_password),
+            (c.k_attr_service, service.ptr),
+            (c.k_attr_account, account.ptr),
+        ],
+    )?;
+    let code = ops.sec_item_delete(query.ptr);
+    if code == ERR_SEC_ITEM_NOT_FOUND {
+        return Ok(false);
+    }
+    status("SecItemDelete", code).map(|()| true)
+}
+
 #[cfg(target_vendor = "apple")]
 mod native {
     use std::ffi::c_void;
 
     use super::{
         CFDataRef, CFDictionaryRef, CFIndex, CFStringRef, CFTypeRef, Constants, KeychainOps, OSStatus,
-        delete_with, read_with, write_with,
+        delete_account_with, delete_with, read_account_with, read_with, write_account_with,
+        write_with,
     };
     use crate::credentials::{Credential, CredentialError};
 
@@ -406,7 +484,29 @@ mod native {
     pub(in super::super) fn delete(service: &str) -> Result<bool, CredentialError> {
         delete_with(&RealKeychain, service)
     }
+
+    pub(in super::super) fn write_account(
+        service: &str,
+        account: &str,
+        secret: &[u8],
+    ) -> Result<(), CredentialError> {
+        write_account_with(&RealKeychain, service, account, secret)
+    }
+
+    pub(in super::super) fn read_account(
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Credential>, CredentialError> {
+        read_account_with(&RealKeychain, service, account)
+    }
+
+    pub(in super::super) fn delete_account(
+        service: &str,
+        account: &str,
+    ) -> Result<bool, CredentialError> {
+        delete_account_with(&RealKeychain, service, account)
+    }
 }
 
 #[cfg(target_vendor = "apple")]
-pub(super) use native::{delete, read, write};
+pub(super) use native::{delete, delete_account, read, read_account, write, write_account};
