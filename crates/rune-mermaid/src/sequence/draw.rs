@@ -2,7 +2,7 @@
 
 use rune::{Align, Color, TextStyle};
 
-use super::{Event, Kind, NotePos, Sequence, Tip};
+use super::{Event, Kind, NotePos, Participant, Sequence, Tip};
 use crate::canvas::parts::{Kind as PartKind, Part};
 use crate::canvas::shape::{self, NodeShape};
 use crate::canvas::{Canvas, Measured, Scene, arrowhead, ellipse, measure, rounded_rect};
@@ -253,8 +253,14 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
     // Participant `box` columns behind everything else.
     let box_border = crate::canvas::group_border(paint);
     for (b_idx, b) in s.boxes.iter().enumerate() {
-        let members: Vec<usize> = (0..n).filter(|&i| s.participants[i].group == Some(b_idx)).collect();
-        let (Some(&first), Some(&last)) = (members.first(), members.last()) else { continue };
+        // First and last member found in place: no per-box index list.
+        let in_box = |p: &Participant| p.group == Some(b_idx);
+        let (Some(first), Some(last)) = (
+            s.participants.iter().position(in_box),
+            s.participants.iter().rposition(in_box),
+        ) else {
+            continue;
+        };
         let mut x0 = cx[first] - boxes[first][0] / 2.0 - 10.0;
         let mut x1 = cx[last] + boxes[last][0] / 2.0 + 10.0;
         let title = &box_titles[b_idx];
@@ -269,7 +275,15 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
         groups_bg.label(title, [(x0 + x1) / 2.0, 7.0 + title.size[1] / 2.0], bold, paint.muted, Align::Center);
     }
 
-    let created: Vec<bool> = (0..n).map(|i| s.events.iter().any(|e| matches!(e, Event::Create(a) if *a == i))).collect();
+    // One pass over the events, not one per participant (O(events), was O(participants * events)).
+    let mut created = vec![false; n];
+    for e in &s.events {
+        if let Event::Create(a) = e
+            && let Some(c) = created.get_mut(*a)
+        {
+            *c = true;
+        }
+    }
     for (i, p) in s.participants.iter().enumerate() {
         let size = boxes[i];
         let stop = ends[i].unwrap_or(end);

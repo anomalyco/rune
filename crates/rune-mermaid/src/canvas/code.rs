@@ -45,7 +45,8 @@ pub(crate) fn mono_size(font: TextStyle) -> f32 {
 
 /// `s` without the backticks that mark its code spans, and where its code is.
 pub(crate) fn split(s: &str) -> (String, Code) {
-    if s.matches('`').count() >= 2 {
+    // Stops at the second backtick instead of counting every one.
+    if s.bytes().filter(|&b| b == b'`').nth(1).is_some() {
         let (text, ranges) = ticked(s);
         if !ranges.is_empty() {
             let whole = ranges.len() == 1 && ranges[0] == (0..text.len());
@@ -53,7 +54,7 @@ pub(crate) fn split(s: &str) -> (String, Code) {
         }
     }
     if reads_as_code(s) {
-        return (s.to_owned(), Code { ranges: std::iter::once(0..s.len()).collect(), whole: !s.is_empty() });
+        return (s.to_owned(), Code { ranges: vec![0..s.len()], whole: !s.is_empty() });
     }
     let ranges = code_words(s);
     let whole = ranges.len() == 1 && ranges[0] == (0..s.len());
@@ -86,12 +87,18 @@ pub(crate) fn reads_as_code(s: &str) -> bool {
     if t.is_empty() {
         return false;
     }
-    let words: Vec<&str> = t.split_whitespace().collect();
-    if words.len() == 1 {
-        return code_word(trim_word(t)) || has_mark(t) && words[0].chars().any(|c| c.is_alphabetic());
+    // Words counted in one pass, not collected into a list per label. The marks are all ASCII,
+    // so a byte scan matches the char scan (UTF-8 continuation bytes are never ASCII).
+    let (mut words, mut codeish) = (0usize, 0usize);
+    for w in t.split_whitespace() {
+        words += 1;
+        codeish += usize::from(w.bytes().any(|b| b"()[]{}=<>.:_$*+/&|!".contains(&b)));
     }
-    let codeish = words.iter().filter(|w| w.chars().any(|c| "()[]{}=<>.:_$*+/&|!".contains(c))).count();
-    has_mark(t) && codeish * 2 > words.len()
+    if words == 1 {
+        // `t` is trimmed with the same whitespace `split_whitespace` uses, so its one word is `t`.
+        return code_word(trim_word(t)) || has_mark(t) && t.chars().any(|c| c.is_alphabetic());
+    }
+    has_mark(t) && codeish * 2 > words
 }
 
 /// A call (`name(`), an arrow, an assignment, a spread, an index or a type's brackets.
@@ -105,7 +112,8 @@ fn has_mark(t: &str) -> bool {
 fn code_words(s: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     for word in s.split(|c: char| c.is_whitespace()) {
-        let start = word.as_ptr() as usize - s.as_ptr() as usize;
+        // Strict provenance: compare addresses, never round-trip pointers through `usize` casts.
+        let start = word.as_ptr().addr() - s.as_ptr().addr();
         let core = trim_word(word);
         if core.is_empty() || !code_word(core) {
             continue;
