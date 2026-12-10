@@ -549,7 +549,7 @@ mod tests {
         assert!(os_cursor.contains("crate::platform::macos::in_live_resize(&window)"));
 
         let macos_cursor = read("src/platform/macos/cursor.rs");
-        assert!(macos_cursor.contains("objc2::sel!(columnResizeCursor)"));
-        assert!(macos_cursor.contains("objc2::sel!(rowResizeCursor)"));
+        assert!(macos_cursor.contains("sel!(columnResizeCursor)"));
+        assert!(macos_cursor.contains("sel!(rowResizeCursor)"));
     }
 }

@@ -36,6 +36,8 @@ pub struct Gpu {
     pub(super) removal: rune_gpu::health::Removal,
     /// The device and queue `Frame::gpu_handle` lends; this holds the only strong reference.
     pub(super) lease: std::sync::Arc<crate::compose::Lease>,
+    /// Process-unique key for this GPU's device (`Frame::device_key`), shared by attached renderers.
+    pub(super) device_key: crate::compose::DeviceKey,
 }
 
 /// Latched process-wide once a Linux direct-driver Vulkan instance fails to serve a device or
