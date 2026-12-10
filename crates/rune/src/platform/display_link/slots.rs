@@ -88,7 +88,7 @@ impl DisplayLink {
 
     /// Starts a previously deferred quiet-timer frame's link, clearing `*slot` on failure.
     pub(crate) fn start_deferred_slot(slot: &mut Option<Self>, window: &Window) {
-        drop(Self::next_frame_slot(slot, window, |_| {}));
+        let _ = Self::next_frame_slot(slot, window, |_| {});
     }
 
     /// Refreshes if stale and starts/resumes the link, clearing `*slot` on failure.

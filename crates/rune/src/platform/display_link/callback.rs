@@ -97,7 +97,7 @@ impl Callback {
         self.seq.store(s.wrapping_add(2), Ordering::SeqCst);
         let prev = self
             .coast
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |m| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |m| {
                 (m > MODE_EXPIRED).then(|| m - 1)
             });
         match prev {

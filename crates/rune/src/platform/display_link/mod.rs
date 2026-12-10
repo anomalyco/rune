@@ -218,7 +218,7 @@ impl DisplayLink {
                 AttachmentEffect::StopAndDetachLink => self.stop_and_detach_link(),
                 AttachmentEffect::ResetCore => {
                     self.core.start_failed();
-                    drop(self.core.take_urgent());
+                    let _ = self.core.take_urgent();
                     self.core.reset_display_drain();
                 }
                 AttachmentEffect::RecordFailure { status } => record_failure(what, status, now),
@@ -242,7 +242,7 @@ impl DisplayLink {
     /// Unconditionally stops/detaches or invalidates the current display link and recreates it for
     /// `window` — even when `CGDirectDisplayID` and `NSView*` stay unchanged after sleep/wake.
     fn rebuild(&mut self, window: &Window) -> bool {
-        drop(self.wake_signal.take_stale());
+        let _ = self.wake_signal.take_stale();
         let was_active = self.core.paced();
         let mut create_restart = None;
         for effect in step_attachment(
@@ -294,7 +294,7 @@ impl DisplayLink {
     /// AppKit monitor lookup is only needed on creation and display/visibility changes.
     fn update_display(&mut self, window: &Window) {
         if self.wake_signal.take_stale() {
-            drop(self.rebuild(window));
+            let _ = self.rebuild(window);
             return;
         }
         self.apply_display(window);
@@ -306,7 +306,7 @@ impl DisplayLink {
             .as_ref()
             .is_some_and(|b| b.ca_view_mismatch(window))
         {
-            drop(self.rebuild(window));
+            let _ = self.rebuild(window);
             return;
         }
         self.screen_max_hz = screen_max_refresh_hz(window);
@@ -402,7 +402,7 @@ impl DisplayLink {
 
     /// Consumes any pending one-shot urgent admission when a frame draws without `next_frame`.
     pub(crate) fn consume_urgent(&mut self) {
-        drop(self.core.take_urgent());
+        let _ = self.core.take_urgent();
     }
 
     /// Whether a one-shot urgent admission is currently armed.
@@ -419,7 +419,7 @@ impl DisplayLink {
     ) -> Opportunity {
         let was_coasting = !self.core.paced();
         if !self.start() {
-            drop(self.core.take_urgent());
+            let _ = self.core.take_urgent();
             return Opportunity::Now;
         }
         let (raw_target, raw_fired) = self.callback.take_target();
@@ -450,7 +450,7 @@ impl DisplayLink {
             crate::frame::live_log::pacing_skip(reason);
         }
         #[cfg(not(feature = "frame-profile"))]
-        drop(skip);
+        let _ = skip;
         self.sync_promotion(now);
         opportunity
     }
