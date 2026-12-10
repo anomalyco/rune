@@ -257,6 +257,45 @@ fn startup_without_initial_seeds_snapshot_without_firing_hooks() {
     crate::window::displays::reset();
 }
 
+#[test]
+fn diff_displays_tracks_synthetic_display_ids_independently_of_names() {
+    let left = Display {
+        id: Some(crate::DisplayId::from_raw(1)),
+        name: Some("headless".into()),
+        position: (0, 0),
+        size: (1920, 1080),
+        scale: 1.0,
+        primary: true,
+    };
+    let right = Display {
+        id: Some(crate::DisplayId::from_raw(2)),
+        name: Some("headless".into()),
+        position: (1920, 0),
+        size: (2560, 1440),
+        scale: 2.0,
+        primary: false,
+    };
+    let right_resized = Display { size: (3840, 2160), ..right.clone() };
+    let third = Display {
+        id: Some(crate::DisplayId::from_raw(3)),
+        name: Some("headless".into()),
+        position: (5760, 0),
+        size: (1920, 1080),
+        scale: 1.0,
+        primary: false,
+    };
+
+    let events = diff_displays(&[left.clone(), right], &[right_resized.clone(), third.clone()]);
+    assert_eq!(
+        events,
+        vec![
+            DisplayEvent::Removed(left),
+            DisplayEvent::Changed(right_resized),
+            DisplayEvent::Added(third),
+        ],
+    );
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 #[allow(unsafe_code)]

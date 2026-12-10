@@ -228,7 +228,7 @@ pub(crate) fn monitor_at(event_loop: &ActiveEventLoop, target: &DisplayTarget, s
     #[cfg(x11)]
     let target = resolved.as_ref().unwrap_or(target);
     let requested = match target {
-        DisplayTarget::Id(id) => monitors.iter().position(|m| *m == id.0),
+        DisplayTarget::Id(id) => id.monitor().and_then(|target| monitors.iter().position(|m| m == target)),
         DisplayTarget::Native(id) => monitors.iter().position(|m| crate::DisplayId::from_monitor(m.clone(), crate::window::is_wayland(event_loop)).native_id() == Some(*id)),
         _ => None,
     };

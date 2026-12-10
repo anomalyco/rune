@@ -274,10 +274,11 @@ mod native {
                     .map(|m| monitor_hint(m, Some(NativeDisplayId::Wayland(id))))
             }
             DisplayTarget::Id(id) => {
-                if let Some(el) = event_loop && !el.available_monitors().any(|m| m == id.0) {
+                let monitor = id.monitor()?;
+                if let Some(el) = event_loop && !el.available_monitors().any(|m| &m == monitor) {
                     return None;
                 }
-                Some(monitor_hint(&id.0, id.native_id()))
+                Some(monitor_hint(monitor, id.native_id()))
             }
             DisplayTarget::Native(native) => match *native {
                 NativeDisplayId::X11Crtc(_) | NativeDisplayId::X11Output(_) => Some(DisplayHint {

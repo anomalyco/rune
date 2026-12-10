@@ -19,7 +19,7 @@ use crate::runtime::{AppDriver, RuntimeCore, Waker};
 use crate::tooling::Args;
 use crate::window::DriverBridge;
 use crate::{
-    DisplayTarget, NativeDisplayId, OverlayCapabilities, OverlayCreated, OverlayInput,
+    DisplayTarget, OverlayCapabilities, OverlayCreated, OverlayInput,
     OverlayLevel, OverlayPlacement, OverlaySupport,
 };
 
@@ -631,17 +631,10 @@ fn resolve_display(
         return (desktop.primary().id, (0.0, 0.0), (w.max(1.0), h.max(1.0)), local_ptr);
     }
     let id = match target {
-        DisplayTarget::Id(id) => id.native_id(),
-        DisplayTarget::Native(id) => Some(*id),
+        DisplayTarget::Id(id) => id.virtual_id(),
+        DisplayTarget::Native(id) => Some(id.virtual_id()),
         DisplayTarget::Primary | DisplayTarget::UnderPointer => None,
-    }
-    .map(|id| match id {
-        NativeDisplayId::MacOS(n)
-        | NativeDisplayId::X11Crtc(n)
-        | NativeDisplayId::X11Output(n)
-        | NativeDisplayId::Wayland(n) => i64::from(n),
-        NativeDisplayId::Windows(n) => n as i64,
-    });
+    };
     let bounds: Vec<_> = desktop
         .displays
         .iter()

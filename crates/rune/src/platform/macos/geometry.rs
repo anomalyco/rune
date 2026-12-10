@@ -266,7 +266,7 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>) -> Option<objc
         DisplayTarget::Id(_) | DisplayTarget::Native(_) => {
             let native = screen_id(screen);
             match options.display {
-                DisplayTarget::Id(ref id) => native == id.0.native_id(),
+                DisplayTarget::Id(ref id) => id.monitor().is_some_and(|m| native == m.native_id()),
                 DisplayTarget::Native(crate::NativeDisplayId::MacOS(id)) => native == id,
                 _ => false,
             }
