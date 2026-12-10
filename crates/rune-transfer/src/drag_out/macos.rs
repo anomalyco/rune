@@ -34,12 +34,12 @@ enum SessionPhase { Active, Escaped, Ended }
 enum EscapeDecision { PassThrough, Consume { cancel_active: bool } }
 
 #[derive(Default)]
-struct EscapeMonitors { tokens: Vec<Retained<AnyObject>> }
+struct EscapeMonitor { token: Option<Retained<AnyObject>> }
 
-impl Drop for EscapeMonitors {
+impl Drop for EscapeMonitor {
     fn drop(&mut self) {
-        for token in self.tokens.drain(..) {
-            // SAFETY: each token came from `NSEvent::add{Local,Global}MonitorForEventsMatchingMask_handler`
+        if let Some(token) = self.token.take() {
+            // SAFETY: `token` came from `NSEvent::addLocalMonitorForEventsMatchingMask_handler`
             // on the main thread and is removed at most once here on the main thread.
             unsafe { NSEvent::removeMonitor(&token) };
         }
@@ -59,8 +59,8 @@ struct Ivars {
     /// Shared cancellation flag checked by `PromiseDelegate` on its background `NSOperationQueue`
     /// so cancelled sessions never invoke `PromisedFile::fulfill_to`.
     cancelled: Arc<AtomicBool>,
-    /// Local and global `KeyDown` monitors installed while this drag session is live.
-    monitors: RefCell<EscapeMonitors>,
+    /// Local `KeyDown` monitor installed while this drag session is live.
+    monitor: RefCell<EscapeMonitor>,
 }
 
 /// Runs the end callback, which must not unwind into AppKit.
@@ -70,15 +70,32 @@ fn report(done: Done, outcome: DragOutcome) {
     }
 }
 
+impl Ivars {
+    fn settle(&self, out: Option<DragOutcome>) {
+        let monitor = std::mem::take(&mut *self.monitor.borrow_mut());
+        let muted = std::mem::take(&mut *self.muted.borrow_mut());
+        let done = self.done.borrow_mut().take();
+        drop(monitor);
+        unmute(muted);
+        if let (Some(done), Some(out)) = (done, out) { report(done, out); }
+    }
+    fn cancel_stale(&self) {
+        let mut phase = self.phase.get();
+        let out = drop_session(&mut phase, &self.cancelled);
+        self.phase.set(phase);
+        self.settle(out);
+    }
+}
+
 impl Drop for Ivars {
     /// A session AppKit never ended (say, one started after the button was already up) still
-    /// removes its monitors, suppresses unfulfilled file promises, restores muted windows, and
+    /// removes its monitor, suppresses unfulfilled file promises, restores muted windows, and
     /// reports `Cancelled` once when the next drag replaces its source.
     fn drop(&mut self) {
         let mut phase = self.phase.get();
         let out = drop_session(&mut phase, &self.cancelled);
         self.phase.set(phase);
-        drop(std::mem::take(self.monitors.get_mut()));
+        drop(std::mem::take(self.monitor.get_mut()));
         unmute(std::mem::take(self.muted.get_mut()));
         if let (Some(done), Some(out)) = (self.done.get_mut().take(), out) {
             report(done, out);
@@ -109,14 +126,7 @@ define_class!(
             let mut phase = ivars.phase.get();
             let out = finish_session(&mut phase, operation, &ivars.cancelled);
             ivars.phase.set(phase);
-            let monitors = std::mem::take(&mut *ivars.monitors.borrow_mut());
-            let muted = std::mem::take(&mut *ivars.muted.borrow_mut());
-            let done = ivars.done.borrow_mut().take();
-            drop(monitors);
-            unmute(muted);
-            if let (Some(done), Some(out)) = (done, out) {
-                report(done, out);
-            }
+            ivars.settle(out);
         }
         #[unsafe(method(ignoreModifierKeysForDraggingSession:))]
         fn ignore_modifiers(&self, _session: &NSDraggingSession) -> bool {
@@ -126,6 +136,9 @@ define_class!(
     }
 );
 
+trait AsIvars { fn as_ivars(&self) -> &Ivars; }
+impl AsIvars for Retained<Source> { fn as_ivars(&self) -> &Ivars { self.ivars() } }
+
 thread_local! {
     // AppKit's session doesn't document retaining its source; one drag runs at a time, so the
     // newest source is kept until the next drag replaces it.
@@ -133,6 +146,9 @@ thread_local! {
     // Tracks an Escape press that cancelled a live drag so its auto-repeats and release do not
     // leak into app key handlers.
     static EAT_ESCAPE_UP: Cell<bool> = const { Cell::new(false) };
+    // Timestamp bits of the cancelling Escape `KeyDown` observed by the local monitor so that
+    // exact event is swallowed once if AppKit also forwards it to winit, never a fresh press.
+    static CANCEL_EVENT_TIME: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 fn outcome(operation: NSDragOperation) -> DragOutcome {
@@ -170,10 +186,10 @@ fn drop_session(phase: &mut SessionPhase, cancelled: &AtomicBool) -> Option<Drag
 }
 
 fn step_escape_filter(phase: Option<SessionPhase>, eat_escape_up: &mut bool, pressed: bool, repeat: bool) -> EscapeDecision {
-    if matches!(phase, Some(SessionPhase::Active | SessionPhase::Escaped)) {
+    if phase == Some(SessionPhase::Active) {
         if pressed {
             *eat_escape_up = true;
-            return EscapeDecision::Consume { cancel_active: phase == Some(SessionPhase::Active) };
+            return EscapeDecision::Consume { cancel_active: true };
         }
         if *eat_escape_up {
             *eat_escape_up = false;
@@ -181,6 +197,8 @@ fn step_escape_filter(phase: Option<SessionPhase>, eat_escape_up: &mut bool, pre
         }
         return EscapeDecision::PassThrough;
     }
+    // While `Escaped`, `Ended`, or idle, only swallow auto-repeats and the matching latched
+    // release of the Escape that cancelled a drag — never a fresh non-repeat Escape press.
     if *eat_escape_up {
         if !pressed { *eat_escape_up = false; return EscapeDecision::Consume { cancel_active: false }; }
         if repeat { return EscapeDecision::Consume { cancel_active: false }; }
@@ -210,82 +228,112 @@ fn mask_for(phase: SessionPhase, mask: NSDragOperation, context: NSDraggingConte
 /// one on offer they'd only turn the drop into a refusal.
 fn single(mask: NSDragOperation) -> bool { mask.bits().count_ones() <= 1 }
 
-fn is_escape_key_down(ev: &NSEvent) -> bool {
-    ev.r#type() == NSEventType::KeyDown && ev.keyCode() == ESCAPE_KEYCODE
+fn is_escape_key_down(ev: &NSEvent) -> bool { ev.r#type() == NSEventType::KeyDown && ev.keyCode() == ESCAPE_KEYCODE }
+fn primary_mouse_button_down() -> bool { NSEvent::pressedMouseButtons() & 1 != 0 }
+fn event_time_bits(ts: f64) -> Option<u64> { (ts > 0.0).then(|| ts.to_bits()) }
+fn current_event_time_bits() -> Option<u64> {
+    let mtm = MainThreadMarker::new()?;
+    event_time_bits(NSApplication::sharedApplication(mtm).currentEvent()?.timestamp())
 }
 
-/// Posts a synthetic Escape `KeyDown` to the head of `NSApp`'s queue when a global monitor saw
-/// Escape while another app was active (`windowNumber = 0` avoids leaking to a Rune window).
-fn post_escape_key_event(mtm: MainThreadMarker) {
-    let app = NSApplication::sharedApplication(mtm);
-    let time = app.currentEvent().map_or(0.0, |e| e.timestamp());
-    let esc = NSString::from_str("\u{1b}");
-    if let Some(event) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-        NSEventType::KeyDown, NSPoint::new(0.0, 0.0), NSEventModifierFlags::empty(), time, 0, None, &esc, &esc, false, ESCAPE_KEYCODE,
-    ) {
-        app.postEvent_atStart(&event, true);
+fn detect_escape_on(
+    slot: &RefCell<Option<impl AsIvars>>,
+    eat_escape_up: &Cell<bool>,
+    cancel_event_time: &Cell<Option<u64>>,
+    event_time: Option<u64>,
+    mouse_down: impl FnOnce() -> bool,
+) {
+    let Some(phase) = slot.borrow().as_ref().map(|s| s.as_ivars().phase.get()) else { return };
+    if phase == SessionPhase::Ended { return; }
+    if !mouse_down() {
+        let stale = slot.take();
+        if phase == SessionPhase::Active { eat_escape_up.set(false); }
+        cancel_event_time.set(None);
+        if let Some(stale) = stale { stale.as_ivars().cancel_stale(); }
+        return;
+    }
+    if phase == SessionPhase::Active {
+        let transitioned = slot.borrow().as_ref().is_some_and(|s| {
+            let ivars = s.as_ivars();
+            let mut p = ivars.phase.get();
+            let t = cancel_on_escape(&mut p, &ivars.cancelled);
+            ivars.phase.set(p);
+            t
+        });
+        if transitioned {
+            eat_escape_up.set(true);
+            cancel_event_time.set(event_time);
+        }
     }
 }
 
-fn on_escape_detected(from_local: bool) {
-    let Some(source) = LIVE.with(|slot| slot.borrow().clone()) else { return };
-    let ivars = source.ivars();
-    let mut phase = ivars.phase.get();
-    let transitioned = cancel_on_escape(&mut phase, &ivars.cancelled);
-    ivars.phase.set(phase);
-    if from_local && phase == SessionPhase::Escaped { EAT_ESCAPE_UP.with(|eat| eat.set(true)); }
-    if transitioned && !from_local && let Some(mtm) = MainThreadMarker::new() { post_escape_key_event(mtm); }
+fn on_escape_detected(event_time: Option<u64>) {
+    LIVE.with(|live| EAT_ESCAPE_UP.with(|eat| CANCEL_EVENT_TIME.with(|ts| {
+        detect_escape_on(live, eat, ts, event_time, primary_mouse_button_down);
+    })));
 }
 
-fn install_escape_monitors() -> EscapeMonitors {
-    let mut tokens = Vec::new();
-    let global = block2::RcBlock::new(|event: NonNull<NSEvent>| {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: AppKit passes a live `NSEvent` pointer to the global monitor on main.
-            if is_escape_key_down(unsafe { event.as_ref() }) { on_escape_detected(false); }
-        })).is_err() {
-            eprintln!("rune: drag-out global escape monitor panicked");
-        }
-    });
-    tokens.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &global));
+fn install_escape_monitor() -> EscapeMonitor {
     let local = block2::RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         let raw = event.as_ptr();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: AppKit passes a live `NSEvent` pointer to the local monitor on main.
-            if is_escape_key_down(unsafe { event.as_ref() }) { on_escape_detected(true); }
+            let ev = unsafe { event.as_ref() };
+            if is_escape_key_down(ev) {
+                on_escape_detected((!ev.isARepeat()).then(|| ev.timestamp()).and_then(event_time_bits));
+            }
         })).is_err() {
             eprintln!("rune: drag-out local escape monitor panicked");
         }
         raw
     });
     // SAFETY: main thread; `local` returns the live incoming `event` unchanged so AppKit's drag
-    // loop still sees Escape; AppKit copies the block and `EscapeMonitors::drop` removes the token.
-    tokens.extend(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &local) });
-    EscapeMonitors { tokens }
+    // loop still sees Escape; AppKit copies the block and `EscapeMonitor::drop` removes the token.
+    let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &local) };
+    EscapeMonitor { token }
 }
 
-/// Intercepts an Escape key event delivered through winit while a macOS drag-out session is live
-/// (or swallows the matching auto-repeat / release of an Escape that just cancelled a drag).
-pub fn consume_escape(pressed: bool, repeat: bool) -> bool {
-    let live = LIVE.with(|slot| slot.borrow().clone());
-    let phase = live.as_ref().map(|s| s.ivars().phase.get());
-    let decision = EAT_ESCAPE_UP.with(|eat| {
-        let mut flag = eat.get();
-        let d = step_escape_filter(phase, &mut flag, pressed, repeat);
-        eat.set(flag);
-        d
-    });
+fn consume_escape_on(
+    slot: &RefCell<Option<impl AsIvars>>,
+    eat_escape_up: &Cell<bool>,
+    cancel_event_time: &Cell<Option<u64>>,
+    event_time: Option<u64>,
+    pressed: bool,
+    repeat: bool,
+    mouse_down: impl FnOnce() -> bool,
+) -> bool {
+    let mut phase = slot.borrow().as_ref().map(|s| s.as_ivars().phase.get());
+    if matches!(phase, Some(SessionPhase::Active | SessionPhase::Escaped)) && !mouse_down() {
+        let stale = slot.take();
+        if phase == Some(SessionPhase::Active) { eat_escape_up.set(false); }
+        if let Some(stale) = stale { stale.as_ivars().cancel_stale(); }
+        phase = None;
+    }
+    let pending_ts = cancel_event_time.take();
+    if pressed && !repeat && pending_ts.is_some() && pending_ts == event_time { return true; }
+    let mut flag = eat_escape_up.get();
+    let decision = step_escape_filter(phase, &mut flag, pressed, repeat);
+    eat_escape_up.set(flag);
     match decision {
         EscapeDecision::PassThrough => false,
         EscapeDecision::Consume { cancel_active } => {
-            if cancel_active && let Some(source) = live {
-                let ivars = source.ivars();
+            if cancel_active && let Some(s) = slot.borrow().as_ref() {
+                let ivars = s.as_ivars();
                 let mut p = ivars.phase.get();
                 if cancel_on_escape(&mut p, &ivars.cancelled) { ivars.phase.set(p); }
             }
             true
         }
     }
+}
+
+/// Intercepts an Escape key event delivered through winit while a macOS drag-out session is live
+/// (or swallows the matching auto-repeat / release of an Escape that just cancelled a drag).
+pub fn consume_escape(pressed: bool, repeat: bool) -> bool {
+    let event_time = current_event_time_bits();
+    LIVE.with(|live| EAT_ESCAPE_UP.with(|eat| CANCEL_EVENT_TIME.with(|ts| {
+        consume_escape_on(live, eat, ts, event_time, pressed, repeat, primary_mouse_button_down)
+    })))
 }
 
 /// winit's windows accept any file drag and answer Copy whatever the source offers, ignoring an
@@ -327,12 +375,13 @@ pub fn begin_in(
     picture: Option<DragImage>,
     done: Done,
 ) {
-    // The previous source drops first (reporting if it never ended, removing its monitors,
-    // suppressing unfulfilled promises, and giving back the drag types it took), so this
-    // session's muting and monitors aren't undone. Outside the borrow: it reports.
+    // The previous source settles and drops first (reporting if it never ended, removing its
+    // monitor, suppressing unfulfilled promises, and giving back the drag types it took), so this
+    // session's muting and monitor aren't undone. Outside the borrow: it reports.
     let previous = LIVE.with(|live| live.take());
-    drop(previous);
+    if let Some(previous) = previous { previous.ivars().cancel_stale(); }
     EAT_ESCAPE_UP.with(|eat| eat.set(false));
+    CANCEL_EVENT_TIME.with(|ts| ts.set(None));
     let Some(mtm) = MainThreadMarker::new() else { return report(done, DragOutcome::Cancelled) };
     let Some(view) = content_view() else { return report(done, DragOutcome::Cancelled) };
     let Some(event) = drag_event(mtm, &view) else { return report(done, DragOutcome::Cancelled) };
@@ -354,7 +403,7 @@ pub fn begin_in(
         // A drag the app's windows take leaves their drop registration alone.
         let within_app = start.item.drops_within_app();
         let muted = if within_app { Muted::new() } else { mute(mtm) };
-        let monitors = install_escape_monitors();
+        let monitor = install_escape_monitor();
         let source = mtm.alloc::<Source>().set_ivars(Ivars {
             done: RefCell::new(Some(done)),
             mask: Cell::new(mask(&start.item)),
@@ -362,7 +411,7 @@ pub fn begin_in(
             muted: RefCell::new(muted),
             phase: Cell::new(SessionPhase::Active),
             cancelled,
-            monitors: RefCell::new(monitors),
+            monitor: RefCell::new(monitor),
         });
         let source: Retained<Source> = msg_send![super(source), init];
         LIVE.with(|live| *live.borrow_mut() = Some(source.clone()));
@@ -384,7 +433,7 @@ fn drag_event(mtm: MainThreadMarker, view: &NSView) -> Option<Retained<NSEvent>>
         return current;
     }
     // With the button already up, AppKit would never end the session.
-    if NSEvent::pressedMouseButtons() & 1 == 0 { return None; }
+    if !primary_mouse_button_down() { return None; }
     let window = view.window()?;
     let at = window.mouseLocationOutsideOfEventStream();
     let time = current.as_ref().map_or(0.0, |e| e.timestamp());
@@ -775,6 +824,12 @@ mod tests {
         assert_eq!(outcome(NSDragOperation::None), DragOutcome::Cancelled);
     }
 
+    impl AsIvars for std::rc::Rc<Ivars> {
+        fn as_ivars(&self) -> &Ivars {
+            self
+        }
+    }
+
     fn ivars(log: &std::rc::Rc<RefCell<Vec<DragOutcome>>>) -> Ivars {
         let log = log.clone();
         Ivars {
@@ -784,7 +839,7 @@ mod tests {
             muted: RefCell::default(),
             phase: Cell::new(SessionPhase::Active),
             cancelled: Arc::new(AtomicBool::new(false)),
-            monitors: RefCell::default(),
+            monitor: RefCell::default(),
         }
     }
 
@@ -897,6 +952,126 @@ mod tests {
             EscapeDecision::PassThrough,
         );
         assert!(!eat_up);
+    }
+
+    #[test]
+    fn escape_filter_passes_fresh_non_repeat_escape_through_while_escaped() {
+        let mut eat_up = true;
+        // Auto-repeat of the cancelling press is consumed while Escaped.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, true, true),
+            EscapeDecision::Consume { cancel_active: false },
+        );
+        assert!(eat_up);
+        // Matching KeyUp clears the latch and is consumed.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, false, false),
+            EscapeDecision::Consume { cancel_active: false },
+        );
+        assert!(!eat_up);
+        // A fresh non-repeat Escape press while still Escaped must pass through to the app.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, true, false),
+            EscapeDecision::PassThrough,
+        );
+        assert!(!eat_up);
+        // Its repeats and release also pass through once unlatched.
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, true, true),
+            EscapeDecision::PassThrough,
+        );
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, false, false),
+            EscapeDecision::PassThrough,
+        );
+        // Even if the cancelling KeyUp was lost, a fresh non-repeat press in Escaped clears the
+        // stale latch and passes through instead of swallowing future Escapes.
+        eat_up = true;
+        assert_eq!(
+            step_escape_filter(Some(SessionPhase::Escaped), &mut eat_up, true, false),
+            EscapeDecision::PassThrough,
+        );
+        assert!(!eat_up);
+    }
+
+    #[test]
+    fn stale_drag_auto_cleans_and_passes_escape_through_when_mouse_button_is_up() {
+        // 1. Stale Active session encountered via `consume_escape_on` with mouse button up.
+        let log = std::rc::Rc::default();
+        let kept = std::rc::Rc::new(ivars(&log));
+        let slot = RefCell::new(Some(std::rc::Rc::clone(&kept)));
+        let eat = Cell::new(false);
+        let ts = Cell::new(None);
+
+        assert!(!consume_escape_on(&slot, &eat, &ts, Some(20), true, false, || false));
+        assert!(slot.borrow().is_none(), "stale session must be cleared from LIVE");
+        assert_eq!(kept.phase.get(), SessionPhase::Ended);
+        assert!(kept.cancelled.load(Ordering::Acquire));
+        assert!(!eat.get());
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        drop(kept);
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled], "drop after stale cleanup must not double-report");
+
+        // 2. Stale Active session encountered via `detect_escape_on` (local monitor) with mouse up.
+        let log2 = std::rc::Rc::default();
+        let kept2 = std::rc::Rc::new(ivars(&log2));
+        let slot2 = RefCell::new(Some(std::rc::Rc::clone(&kept2)));
+        let eat2 = Cell::new(false);
+        let ts2 = Cell::new(None);
+
+        detect_escape_on(&slot2, &eat2, &ts2, Some(30), || false);
+        assert!(slot2.borrow().is_none());
+        assert_eq!(kept2.phase.get(), SessionPhase::Ended);
+        assert!(kept2.cancelled.load(Ordering::Acquire));
+        assert!(!eat2.get());
+        assert_eq!(ts2.get(), None);
+        assert_eq!(*log2.borrow(), [DragOutcome::Cancelled]);
+        // The same Escape press reaches winit and passes through cleanly.
+        assert!(!consume_escape_on(&slot2, &eat2, &ts2, Some(30), true, false, || false));
+        drop(kept2);
+        assert_eq!(*log2.borrow(), [DragOutcome::Cancelled]);
+    }
+
+    #[test]
+    fn live_drag_escape_swallows_cancelling_press_and_release_but_passes_fresh_escape() {
+        let log = std::rc::Rc::default();
+        let kept = std::rc::Rc::new(ivars(&log));
+        let slot = RefCell::new(Some(std::rc::Rc::clone(&kept)));
+        let eat = Cell::new(false);
+        let ts = Cell::new(None);
+
+        // Local monitor observes Escape during a live drag (mouse button down).
+        detect_escape_on(&slot, &eat, &ts, Some(10), || true);
+        assert_eq!(kept.phase.get(), SessionPhase::Escaped);
+        assert!(kept.cancelled.load(Ordering::Acquire));
+        assert!(eat.get());
+        assert_eq!(ts.get(), Some(10));
+        assert!(log.borrow().is_empty(), "live Escaped session waits for ended or mouse-up");
+
+        // If AppKit also forwards that exact cancelling KeyDown to winit, it is swallowed once.
+        assert!(consume_escape_on(&slot, &eat, &ts, Some(10), true, false, || true));
+        assert_eq!(ts.get(), None);
+        assert!(eat.get());
+
+        // Auto-repeat and matching release are swallowed while still Escaped.
+        assert!(consume_escape_on(&slot, &eat, &ts, Some(11), true, true, || true));
+        assert!(consume_escape_on(&slot, &eat, &ts, Some(12), false, false, || true));
+        assert!(!eat.get());
+
+        // A fresh non-repeat Escape press while still Escaped passes through (even with mouse down).
+        detect_escape_on(&slot, &eat, &ts, Some(13), || true);
+        assert!(!eat.get(), "second Escape in Escaped state must not re-arm latch");
+        assert!(!consume_escape_on(&slot, &eat, &ts, Some(13), true, false, || true));
+
+        // Releasing the mouse while Escaped auto-cleans the session on the next Escape event,
+        // while still swallowing a latched matching KeyUp if Escape was held across mouse-up.
+        eat.set(true);
+        assert!(consume_escape_on(&slot, &eat, &ts, Some(14), false, false, || false));
+        assert!(slot.borrow().is_none());
+        assert_eq!(kept.phase.get(), SessionPhase::Ended);
+        assert!(!eat.get());
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        assert!(!consume_escape_on(&slot, &eat, &ts, Some(15), true, false, || false));
     }
 
     #[test]
