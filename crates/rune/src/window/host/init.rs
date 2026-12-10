@@ -449,6 +449,7 @@ impl Host {
             Some(native_handle.key()),
         );
         app.rt_mut().set_subtree_capture_hosted(true);
+        app.rt_mut().set_gpu_resources_hosted(true);
         app.rt_mut().host.set_color_scheme(color_scheme);
         app.rt_mut().host.set_theme_override(match args.theme.as_deref() {
             Some("light") => Some(crate::ColorScheme::Light),

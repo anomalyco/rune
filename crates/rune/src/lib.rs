@@ -609,12 +609,10 @@ pub use recorder::RecordFormat;
 pub use recorder::Recorder;
 pub use recorder::RecorderState;
 pub use recorder::Recording;
-pub use render::ELEMENT_SHADER_PRELUDE_WGSL;
-pub use render::Gpu;
-pub use render::GpuLossPolicy;
-pub use render::MAX_BACKDROP_BLURS;
-pub use render::PrewarmEffects;
-pub use render::RendererKind;
+pub use render::{
+    ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
+    GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RendererKind,
+};
 pub use render::gpu_events::GpuEvent;
 pub use render::gpu_events::gpu_ready_instant;
 pub use render::gpu_events::on_gpu;

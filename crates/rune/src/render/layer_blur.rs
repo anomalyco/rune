@@ -281,6 +281,10 @@ impl Scratch {
             .saturating_add(self.work.as_ref().map_or(0, |(t, _, _)| super::residency::texture_logical_bytes(t)))
     }
     pub(super) fn allocations(&self) -> u32 { 1 + u32::from(self.work.is_some()) }
+    pub(super) fn uniform_bytes(&self) -> u64 {
+        self.uniforms.iter().fold(0u64, |acc, b| acc.saturating_add(b.size()))
+    }
+    pub(super) fn uniform_allocations(&self) -> u32 { self.uniforms.len() as u32 }
     pub fn passes(&self) -> usize { self.mode.passes() }
 
     /// Makes the next `prepare` write the uniforms again.

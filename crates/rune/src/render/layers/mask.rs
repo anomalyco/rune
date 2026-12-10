@@ -357,6 +357,11 @@ pub(in crate::render) struct MaskPipelines {
 }
 
 impl MaskPipelines {
+    #[inline]
+    pub(in crate::render) fn uniform_bytes(&self) -> u64 {
+        self.uniforms.size()
+    }
+
     pub(super) fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
         let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("linear mask bind layout"),
