@@ -7,6 +7,7 @@ use std::time::Duration;
 
 /// Rolling sample capacity of [`LatencyHistogram`].
 pub const LATENCY_WINDOW: usize = 1_000;
+const BREACH_WORDS: usize = LATENCY_WINDOW.div_ceil(64);
 
 /// Number of fixed latency bins (`[0, 10 ms)` in 50 µs steps, `[10, 65 ms)` in 1 ms steps,
 /// plus `[65 ms, ∞)`).
@@ -72,18 +73,20 @@ pub enum BudgetVerdict {
 }
 
 /// Rolling 1,000-sample latency histogram with 256 fixed bins and exact budget/mean/max tracking
-/// (samples packed as saturating `u32` nanoseconds up to `4.295 s`).
+/// (samples packed as saturating `u32` nanoseconds up to `4.295 s`, with a per-slot bitset
+/// preserving exact raw `work >= budget` breach parity even past `u32::MAX` ns).
 #[derive(Clone, Debug)]
 pub struct LatencyHistogram {
     budget: Duration,
     samples: [u32; LATENCY_WINDOW],
+    breached: [u64; BREACH_WORDS],
     head: usize,
     len: usize,
     bins: [u16; LATENCY_BINS],
     breaches: usize,
     sum_nanos: u128,
 }
-const _: () = assert!(std::mem::size_of::<LatencyHistogram>() <= 4_608);
+const _: () = assert!(std::mem::size_of::<LatencyHistogram>() <= 4_736);
 
 impl LatencyHistogram {
     /// Creates an empty histogram comparing each sample against `budget` (`work >= budget` counts
@@ -92,11 +95,27 @@ impl LatencyHistogram {
         Self {
             budget,
             samples: [0; LATENCY_WINDOW],
+            breached: [0; BREACH_WORDS],
             head: 0,
             len: 0,
             bins: [0; LATENCY_BINS],
             breaches: 0,
             sum_nanos: 0,
+        }
+    }
+
+    #[inline]
+    fn is_slot_breached(&self, idx: usize) -> bool {
+        (self.breached[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    #[inline]
+    fn set_slot_breached(&mut self, idx: usize, is_breach: bool) {
+        let mask = 1u64 << (idx % 64);
+        if is_breach {
+            self.breached[idx / 64] |= mask;
+        } else {
+            self.breached[idx / 64] &= !mask;
         }
     }
 
@@ -110,25 +129,28 @@ impl LatencyHistogram {
     /// the 1,000-sample window is full.
     pub fn push(&mut self, work: Duration) {
         let ns = dur_to_ns_u32(work);
-        let budget_ns = self.budget.as_nanos();
+        let is_breach = work >= self.budget;
         if self.len == LATENCY_WINDOW {
-            let evicted = self.samples[self.head];
+            let slot = self.head;
+            let evicted = self.samples[slot];
             let old_bin = bin_of_ns(evicted);
             self.bins[old_bin] = self.bins[old_bin].saturating_sub(1);
-            if u128::from(evicted) >= budget_ns {
+            if self.is_slot_breached(slot) {
                 self.breaches = self.breaches.saturating_sub(1);
             }
             self.sum_nanos = self.sum_nanos.saturating_sub(u128::from(evicted));
-            self.samples[self.head] = ns;
+            self.samples[slot] = ns;
+            self.set_slot_breached(slot, is_breach);
             self.head = (self.head + 1) % LATENCY_WINDOW;
         } else {
             let idx = (self.head + self.len) % LATENCY_WINDOW;
             self.samples[idx] = ns;
+            self.set_slot_breached(idx, is_breach);
             self.len += 1;
         }
         let bin = bin_of_ns(ns);
         self.bins[bin] = self.bins[bin].saturating_add(1);
-        if u128::from(ns) >= budget_ns {
+        if is_breach {
             self.breaches += 1;
         }
         self.sum_nanos = self.sum_nanos.saturating_add(u128::from(ns));
@@ -228,6 +250,7 @@ impl LatencyHistogram {
     pub fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
+        self.breached = [0; BREACH_WORDS];
         self.bins = [0; LATENCY_BINS];
         self.breaches = 0;
         self.sum_nanos = 0;

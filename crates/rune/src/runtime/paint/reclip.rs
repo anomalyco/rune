@@ -390,6 +390,14 @@ impl super::PaintRec {
 }
 
 impl super::PaintKeep {
+    /// Invalidates cached keep records so the next paint repaints fresh rather than copying
+    /// against discarded side buffers (such as cleared `marks`).
+    #[inline]
+    pub(in crate::runtime) fn invalidate(&mut self) {
+        self.off_once = true;
+        self.key = None;
+    }
+
     /// Releases excess capacity in `PaintKeep`'s live record arrays (1.5x target, 64 floor) and
     /// trims cleared previous-frame twins: on periodic active `trim_unused` (`idle_rest = false`),
     /// cleared twins keep 1.5x of the current working set so steady scenes avoid 30s sawtooth
@@ -527,12 +535,12 @@ impl super::PaintKeep {
     }
 }
 
-/// Shrinks `PaintState` scratch buffers and caches; `RuntimeCore::shrink_frame_tables` invokes
-/// `self.paint.keep.rest(...)` immediately afterward with live hit, wheel, and mark counts.
 pub(in crate::runtime::paint) fn rest_paint_state(
     ps: &mut crate::runtime::paint::state::PaintState,
-    _live_nodes: usize,
-    _live_inst: usize,
+    live_nodes: usize,
+    live_inst: usize,
+    live_hits: (usize, usize),
+    live_marks: usize,
     idle_rest: bool,
     tree: &crate::runtime::types::TreeState,
 ) {
@@ -605,4 +613,5 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     });
     ps.gradient_glyphs.rest();
     ps.fast.rest(tree);
+    ps.keep.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest);
 }

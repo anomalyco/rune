@@ -366,9 +366,10 @@ fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         let uninstr =
             (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us()));
         write_opt(out, uninstr, write_us_as_ms)?;
+        let top_sys = f.top_system_from(&exp.top_system_names);
         out.write_all(b", \"topSystem\": ")?;
-        write_opt(out, f.top_system, write_json_str)?;
-        let top_ms = f.top_system.map(|_| u64::from(f.top_system_us()));
+        write_opt(out, top_sys, write_json_str)?;
+        let top_ms = top_sys.map(|_| u64::from(f.top_system_us()));
         out.write_all(b", \"topSystemMs\": ")?;
         write_opt(out, top_ms, write_us_as_ms)?;
         out.write_all(b" }")?;
@@ -522,9 +523,10 @@ fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         let uninstr =
             (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us()));
         write_comma_opt_u64(out, uninstr)?;
+        let top_sys = f.top_system_from(&exp.top_system_names);
         out.write_all(b",")?;
-        write_opt(out, f.top_system, write_json_str)?;
-        write_comma_opt_u64(out, f.top_system.map(|_| u64::from(f.top_system_us())))?;
+        write_opt(out, top_sys, write_json_str)?;
+        write_comma_opt_u64(out, top_sys.map(|_| u64::from(f.top_system_us())))?;
         out.write_all(b"]")?;
     }
     close_array(out, exp.frames.is_empty(), b"]\n  }")

@@ -286,7 +286,7 @@ fn rss_trend_preserves_precision_above_f64_exact_integer_limit() {
 #[test]
 fn latency_histogram_compact_size_and_u32_ns_saturation_eviction() {
     assert!(
-        std::mem::size_of::<LatencyHistogram>() <= 4_608,
+        std::mem::size_of::<LatencyHistogram>() <= 4_736,
         "LatencyHistogram grew to {} B",
         std::mem::size_of::<LatencyHistogram>()
     );
@@ -304,4 +304,15 @@ fn latency_histogram_compact_size_and_u32_ns_saturation_eviction() {
     assert_eq!(h.breaches(), 0);
     assert_eq!(h.max(), Some(Duration::from_millis(2)));
     assert_eq!(h.mean(), Some(Duration::from_millis(2)));
+
+    // Breach parity holds even when both budget and sample exceed u32::MAX ns (4.295 s).
+    let mut long_budget = LatencyHistogram::new(Duration::from_secs(5));
+    long_budget.push(Duration::from_secs(6));
+    assert_eq!(long_budget.breaches(), 1);
+    assert_eq!(long_budget.verdict(1), BudgetVerdict::Breach);
+    for _ in 0..LATENCY_WINDOW {
+        long_budget.push(Duration::from_secs(1));
+    }
+    assert_eq!(long_budget.breaches(), 0);
+    assert_eq!(long_budget.verdict(1), BudgetVerdict::Calm);
 }

@@ -255,6 +255,10 @@ impl RuntimeCore {
         if self.track_marks && !self.marks.is_empty() {
             shrink_vec(&mut self.marks, live_inst.max(128));
         } else {
+            if !self.marks.is_empty() {
+                self.paint.keep.invalidate();
+                self.paint.fast.invalidate_idle();
+            }
             self.marks = Vec::new();
         }
         let live_marks = self.marks.len();
@@ -267,8 +271,7 @@ impl RuntimeCore {
         if idle_rest {
             paint::shape::clear_stroke_cache();
         }
-        self.paint.rest(live_nodes, live_inst, idle_rest, &self.tree);
-        self.paint.keep.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest);
+        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest, &self.tree);
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();
         self.edit.rest();

@@ -341,8 +341,16 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool, tree: &types::TreeState) {
-        paint_keep::rest_paint_state(self, live_nodes, live_inst, idle_rest, tree);
+    pub(in crate::runtime) fn rest(
+        &mut self,
+        live_nodes: usize,
+        live_inst: usize,
+        live_hits: (usize, usize),
+        live_marks: usize,
+        idle_rest: bool,
+        tree: &types::TreeState,
+    ) {
+        paint_keep::rest_paint_state(self, live_nodes, live_inst, live_hits, live_marks, idle_rest, tree);
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
     }
 

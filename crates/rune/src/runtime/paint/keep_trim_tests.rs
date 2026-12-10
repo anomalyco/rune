@@ -553,8 +553,8 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
     assert!(keep.wheel.capacity() <= 32);
     assert_eq!(keep.marks.capacity(), 0);
 
-    // 2. End-to-end Runtime with ~6,000 nodes, 100 clickable hits, 5 scroll wheel hits, and
-    //    default track_marks == false: marks stay 0 capacity and hit twins shrink tightly.
+    // 2. End-to-end Runtime with ~6,000 nodes, 20 clickable hits, 5 scroll containers (25 wheel
+    //    hits), and default track_marks == false: marks stay 0 capacity and hit twins shrink tightly.
     struct DenseState {
         clicks: usize,
         marked: bool,
@@ -566,11 +566,11 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
                 .key(format!("scroll-{g}"))
                 .size(200.0, 40.0)
                 .scroll(ScrollSpec { stick_bottom: false });
-            for r in 0..20usize {
-                let idx = g * 20 + r;
+            for r in 0..4usize {
+                let idx = g * 4 + r;
                 let mut item = el()
                     .key(format!("hit-{idx}"))
-                    .size(180.0, 2.0)
+                    .size(180.0, 10.0)
                     .fill(CARD)
                     .on_press(|st: &mut DenseState| st.clicks += 1);
                 if s.marked && idx == 0 {
@@ -580,9 +580,9 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
             }
             root = root.child(group);
         }
-        // ~5,900 plain non-hit nodes to reach a 6,000-node tree.
+        // ~5,975 plain non-hit nodes to reach a 6,000-node tree.
         let mut filler = col().key("filler");
-        for i in 0..5_895usize {
+        for i in 0..5_975usize {
             filler = filler.child(el().key(format!("n-{i}")).size(1.0, 1.0));
         }
         root.child(filler)
@@ -607,18 +607,30 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
     rt.core_mut().paint.keep.wheel.reserve_exact(12_000);
     rt.rest();
     assert!(rt.core().hit.hits.capacity() <= 256, "got {}", rt.core().hit.hits.capacity());
-    assert!(rt.core().hit.wheel_hits.capacity() <= 256, "got {}", rt.core().hit.wheel_hits.capacity());
+    assert!(rt.core().hit.wheel_hits.capacity() <= 64, "got {}", rt.core().hit.wheel_hits.capacity());
     assert!(rt.core().paint.keep.hits.capacity() <= 64, "got {}", rt.core().paint.keep.hits.capacity());
     assert!(rt.core().paint.keep.wheel.capacity() <= 32, "got {}", rt.core().paint.keep.wheel.capacity());
     assert_eq!(rt.core().marks.capacity(), 0);
     assert_eq!(rt.core().paint.keep.marks.capacity(), 0);
 
-    // Turning track_marks on populates marks; turning it back off frees both mark buffers on frame/rest.
+    // Turning track_marks on populates marks; disabling -> rest() without an intervening frame ->
+    // re-enabling invalidates PaintKeep so kept copies never drop mark 7.
     rt.core_mut().track_marks = true;
     rt.update(|s, _| s.marked = true);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().marks.len(), rt.core().instances.len());
     assert!(rt.core().marks.contains(&7));
+
+    rt.core_mut().track_marks = false;
+    rt.rest();
+    assert_eq!(rt.core().marks.capacity(), 0, "marks freed on rest once track_marks turns off");
+    assert_eq!(rt.core().paint.keep.marks.capacity(), 0, "PaintKeep::marks freed on rest");
+
+    rt.core_mut().track_marks = true;
+    rt.set_paint_keep_copies(true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().marks.len(), rt.core().instances.len());
+    assert!(rt.core().marks.contains(&7), "re-enabling track_marks after rest must repaint mark 7");
 
     rt.core_mut().track_marks = false;
     rt.update(|s, _| s.marked = false);
