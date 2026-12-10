@@ -18,7 +18,7 @@ use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
 use crate::platform::cpu_frames::{Frames, Put, Retired};
 use crate::render::cpu_boot::CpuPainter;
 use crate::time::Instant;
-use crate::window::CpuFirst;
+use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint};
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, backoff_to_refresh, install_cpu_win,
     log_needs_gpu, mark_first_paint, paint_cpu_frames, run_cpu_frame, sync_cpu_win_after_create,
@@ -226,6 +226,8 @@ impl CpuFrameBackend for LinuxCpuFrame {
 
     fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<Option<Vec<[u32; 4]>>> {
         let has_comp = host.app.has_compositor();
+        let mode = host.effective_cpu_first();
+        let policy = crate::gpu::pick::env_policy();
         let radius = host.win.as_ref().map_or(0., |l| host.corner_radius(l));
         let Some(l) = host.win.as_mut() else { return RenderPrep::Abort };
         let size = (l.config.width, l.config.height);
@@ -235,7 +237,14 @@ impl CpuFrameBackend for LinuxCpuFrame {
             *latest.lock().unwrap_or_else(|e| e.into_inner()) = Latest { instances: warm_instances(&rt.instances), size };
         }
         let first_frame_ready = l.first_frame.ready();
-        let gpu_failed = matches!(l.native.mode, SurfaceMode::Cpu { job: GpuJob::Failed, .. });
+        let gpu_state = match &l.native.mode {
+            SurfaceMode::Cpu { job: GpuJob::Waiting { .. }, .. } => CpuGpuState::Waiting,
+            SurfaceMode::Cpu { job: GpuJob::Building { .. }, .. } => CpuGpuState::Building,
+            SurfaceMode::Cpu { job: GpuJob::SoftwareDeferred, .. } => CpuGpuState::SoftwareDeferred,
+            SurfaceMode::Cpu { job: GpuJob::Failed, .. } => CpuGpuState::Failed,
+            SurfaceMode::Gpu | SurfaceMode::Handing { .. } => return RenderPrep::Abort,
+        };
+        let gpu_failed = gpu_state == CpuGpuState::Failed;
         let Some(cpu) = l.native.mode.cpu() else { return RenderPrep::Abort };
         // The corners' arcs moved (the window was maximized, or left it): every pixel is painted
         // again, as nothing says which the last clearing changed.
@@ -247,11 +256,27 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: true, report_degraded_blocker: true };
         match paint_cpu_frames(
             frames, painter, rt, &host.frame_capture, opts,
-            |why| CpuFirst::linux_degraded_when_gpu_failed(gpu_failed, why),
+            |why| mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).paint == NeedsGpuPaint::PaintDegraded,
             |bytes, stride, rects| clear_corners(bytes, stride, size, radius, rects),
         ) {
             Ok((rects, kept, degraded)) => {
-                if degraded { mark_first_paint(); }
+                if let Some((why, cause_idx)) = degraded {
+                    crate::marks::mark("cpu_first.degraded_paint");
+                    mark_first_paint();
+                    match mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation {
+                        NeedsGpuEscalation::StayOnCpu => {}
+                        NeedsGpuEscalation::ProbeHardwareOnly => {
+                            host.start_gpu_probe_hardware_only(first_frame_ready);
+                        }
+                        NeedsGpuEscalation::EscalateAllowSoftware => {
+                            if !*needs_gpu_logged {
+                                *needs_gpu_logged = true;
+                                log_needs_gpu(rt, why, cause_idx, !first_frame_ready, !gpu_failed);
+                            }
+                            host.start_gpu_for_needs_gpu();
+                        }
+                    }
+                }
                 if !kept { state.owed = true; }
                 RenderPrep::Ready(Some(rects))
             }
@@ -261,16 +286,25 @@ impl CpuFrameBackend for LinuxCpuFrame {
                 RenderPrep::Abort
             }
             Err(Some((why, cause_idx))) => {
-                // The frame needs what only the GPU draws (a native surface, a compositor's
-                // scene): the GPU starts now if it hasn't, even a software one, and the window
-                // keeps its last frame until it's there.
                 if !*needs_gpu_logged {
                     *needs_gpu_logged = true;
                     log_needs_gpu(rt, why, cause_idx, !first_frame_ready, !gpu_failed);
                 }
-                host.start_gpu_for_needs_gpu();
-                host.idle = false;
-                if let Some(l) = host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
+                if gpu_failed && !first_frame_ready {
+                    host.give_up_surface("the window needs a GPU to draw, and none could be made".into());
+                    return RenderPrep::Abort;
+                }
+                match mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation {
+                    NeedsGpuEscalation::StayOnCpu => {}
+                    NeedsGpuEscalation::ProbeHardwareOnly => {
+                        host.start_gpu_probe_hardware_only(first_frame_ready);
+                    }
+                    NeedsGpuEscalation::EscalateAllowSoftware => host.start_gpu_for_needs_gpu(),
+                }
+                if !gpu_failed {
+                    host.idle = false;
+                    if let Some(l) = host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
+                }
                 RenderPrep::Abort
             }
         }

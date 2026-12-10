@@ -29,6 +29,90 @@ fn needs_gpu_degradable_classification_covers_every_variant() {
 }
 
 #[test]
+fn needs_gpu_cosmetic_classification_and_hard_cause_never_mask_hard_blockers() {
+    use super::super::NeedsGpu;
+    use crate::render::{KIND_EFFECT, KIND_LAYER, KIND_LAYER_END, LAYER_MASK_PARAM, LAYER_SHADER_PARAM};
+
+    for cosmetic in [
+        NeedsGpu::LayerBlur,
+        NeedsGpu::LayerMotionBlur,
+        NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::TurnedLayer,
+        NeedsGpu::BackdropBlur,
+    ] {
+        assert!(cosmetic.is_cosmetic_modifier(), "{cosmetic:?} must be cosmetic");
+        assert!(cosmetic.is_degradable(), "{cosmetic:?} must also be degradable");
+    }
+
+    for hard in [
+        NeedsGpu::NativeSurface,
+        NeedsGpu::LayerMask,
+        NeedsGpu::ElementShader,
+        NeedsGpu::Effect,
+        NeedsGpu::LinearBlend,
+        NeedsGpu::SlugText,
+        NeedsGpu::OutlineGlyph,
+        NeedsGpu::UnknownKind,
+        NeedsGpu::Target,
+    ] {
+        assert!(!hard.is_cosmetic_modifier(), "{hard:?} must NOT be cosmetic");
+    }
+
+    let size = (64u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let box_inst = rect([8.0, 8.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0], NO_CLIP);
+    let layer_blur = Instance {
+        rect: [8.0, 8.0, 16.0, 16.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_LAYER, 6.0, 0.0],
+        clip: NO_CLIP,
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+    let layer_end = Instance { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..rect([0.0; 4], [0.0; 4], NO_CLIP) };
+
+    // Cosmetic-only scene has no hard cause.
+    let cosmetic_only = [layer_blur, box_inst, layer_end];
+    let scene_cosmetic = Scene::new(&cosmetic_only, &atlas, &images, size, clear);
+    assert_eq!(scene_cosmetic.needs_gpu(), Some(NeedsGpu::LayerBlur));
+    assert_eq!(scene_cosmetic.hard_needs_gpu_cause(), None);
+
+    // Cosmetic modifier earlier in the frame must NEVER mask a later ElementShader, LayerMask, or Effect.
+    let shader_layer = Instance {
+        params: [0.0, KIND_LAYER, 0.0, LAYER_SHADER_PARAM],
+        ..layer_blur
+    };
+    let mixed_shader = [layer_blur, box_inst, layer_end, shader_layer, box_inst, layer_end];
+    let scene_shader = Scene::new(&mixed_shader, &atlas, &images, size, clear);
+    assert_eq!(scene_shader.needs_gpu(), Some(NeedsGpu::LayerBlur));
+    assert_eq!(scene_shader.hard_needs_gpu_cause(), Some((NeedsGpu::ElementShader, Some(3))));
+
+    let mask_layer = Instance {
+        params: [0.0, KIND_LAYER, 0.0, LAYER_MASK_PARAM],
+        ..layer_blur
+    };
+    let mixed_mask = [layer_blur, box_inst, layer_end, mask_layer, box_inst, layer_end];
+    let scene_mask = Scene::new(&mixed_mask, &atlas, &images, size, clear);
+    assert_eq!(scene_mask.needs_gpu(), Some(NeedsGpu::LayerBlur));
+    assert_eq!(scene_mask.hard_needs_gpu_cause(), Some((NeedsGpu::LayerMask, Some(3))));
+
+    let effect_inst = Instance {
+        rect: [32.0, 8.0, 16.0, 16.0],
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        ..box_inst
+    };
+    let mixed_effect = [layer_blur, box_inst, layer_end, effect_inst];
+    let scene_effect = Scene::new(&mixed_effect, &atlas, &images, size, clear).compositor(true);
+    assert_eq!(scene_effect.needs_gpu(), Some(NeedsGpu::LayerBlur));
+    assert_eq!(scene_effect.hard_needs_gpu_cause(), Some((NeedsGpu::Effect, Some(3))));
+
+    // NativeSurface always takes priority as a hard blocker even with cosmetic modifiers present.
+    let scene_native = Scene::new(&cosmetic_only, &atlas, &images, size, clear).native_surfaces(true);
+    assert_eq!(scene_native.hard_needs_gpu_cause(), Some((NeedsGpu::NativeSurface, None)));
+}
+
+#[test]
 fn degraded_mode_paints_all_degradable_needs_gpu_scenes_and_refuses_non_degradable() {
     use super::super::NeedsGpu;
     use crate::render::{KIND_EFFECT, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, shader_consts};

@@ -14,7 +14,10 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 use super::covered_draw::CoveredDrawEvent;
-use super::handover::{CpuLastFrame, GpuJob, NeedsGpuFrameAction, SurfaceMode, needs_gpu_frame_action, warm_instances};
+use super::handover::{
+    CpuGpuState, CpuLastFrame, GpuJob, NeedsGpuEscalation, NeedsGpuPaint, SurfaceMode,
+    Win32NeedsGpuDecision, warm_instances, win32_needs_gpu_decision,
+};
 use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
 use crate::platform::win32::dib::{Blit, Dib, Prefault, cpu_dib_capacity, exceeds_dib_limit};
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu};
@@ -23,7 +26,8 @@ use crate::window::{DriverBridge, WakeEvent};
 use crate::window::chrome;
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuPaintOutcome, CpuWinInit, fill_cpu_masks,
-    install_cpu_win, log_needs_gpu, paint_cpu_buffer, run_cpu_frame, sync_cpu_win_after_create,
+    install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_buffer, run_cpu_frame,
+    sync_cpu_win_after_create,
 };
 use crate::window::host::Host;
 use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim, native, win};
@@ -160,14 +164,24 @@ fn handover_frame_drawn(win: Option<&Win>) -> bool {
     })
 }
 
-fn log_and_start_gpu(host: &mut Host, why: NeedsGpu, cause_idx: Option<usize>, first_frame_ready: bool) {
+fn log_needs_gpu_once(
+    host: &mut Host,
+    why: NeedsGpu,
+    cause_idx: Option<usize>,
+    first_frame_ready: bool,
+    waits_for_gpu: bool,
+) {
     if let Some(l) = host.win.as_mut()
         && let SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } = &mut l.native.mode
         && !cpu.needs_gpu_logged
     {
         cpu.needs_gpu_logged = true;
-        log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, true);
+        log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, waits_for_gpu);
     }
+}
+
+fn log_and_start_gpu(host: &mut Host, why: NeedsGpu, cause_idx: Option<usize>, first_frame_ready: bool) {
+    log_needs_gpu_once(host, why, cause_idx, first_frame_ready, true);
     let begin = crate::marks::span_start();
     host.start_gpu_for_needs_gpu();
     if begin.is_some() {
@@ -353,12 +367,22 @@ impl CpuFrameBackend for Win32CpuFrame {
 
     fn prepare_render(&mut self, host: &mut Host, _state: &mut CpuFrameState) -> RenderPrep<Option<Vec<[u32; 4]>>> {
         let has_comp = host.app.has_compositor();
+        let mode = host.effective_cpu_first();
+        let policy = crate::gpu::pick::env_policy();
         let Some(l) = host.win.as_mut() else { return RenderPrep::Abort };
         let (width, height) = (l.config.width, l.config.height);
         let rt = host.app.rt_mut();
         let first_frame_ready = l.first_frame.ready();
         let handing_over = matches!(l.native.mode, SurfaceMode::HandingOver { .. });
-        let gpu_failed = matches!(l.native.mode, SurfaceMode::Cpu { job: GpuJob::Failed, .. });
+        let gpu_state = match &l.native.mode {
+            SurfaceMode::Cpu { job: GpuJob::Waiting { .. }, .. } => CpuGpuState::Waiting,
+            SurfaceMode::Cpu { job: GpuJob::Building { .. }, .. } => CpuGpuState::Building,
+            SurfaceMode::Cpu { job: GpuJob::SoftwareDeferred, .. } => CpuGpuState::SoftwareDeferred,
+            SurfaceMode::Cpu { job: GpuJob::Failed, .. } => CpuGpuState::Failed,
+            SurfaceMode::HandingOver { .. } => CpuGpuState::HandingOver,
+            SurfaceMode::Gpu | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => return RenderPrep::Abort,
+        };
+        let gpu_failed = gpu_state == CpuGpuState::Failed;
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return RenderPrep::Abort };
         fill_cpu_masks(&mut cpu.painter, rt);
         let Cpu { buffer, painter, .. } = &mut *cpu;
@@ -387,31 +411,83 @@ impl CpuFrameBackend for Win32CpuFrame {
         };
         let stride = dib.stride();
         let opts = CpuPaintOpts { size: (width, height), has_comp, sync_resident_caches: !handing_over, report_degraded_blocker: false };
-        // Mid-session degradable NeedsGpu frames paint live without their GPU-only modifier while
-        // the GPU builds off the UI thread, avoiding a full-window freeze. Frame 1 stays cloaked;
-        // non-degradable features and any NeedsGpu frame during SurfaceMode::HandingOver keep the
-        // previous CPU frame until the GPU commits.
-        match paint_cpu_buffer(
+        let mut decision: Option<Win32NeedsGpuDecision> = None;
+        let outcome = paint_cpu_buffer(
             painter, rt, &host.frame_capture, (dib.bytes(), stride), opts,
-            |why| needs_gpu_frame_action(first_frame_ready, handing_over, why) == NeedsGpuFrameAction::PaintDegraded,
+            |why| {
+                let d = win32_needs_gpu_decision(
+                    mode,
+                    policy,
+                    gpu_state,
+                    first_frame_ready,
+                    why,
+                    crate::gpu::pick::dxgi_has_hardware_adapter,
+                );
+                decision = Some(d);
+                d.policy.paint == NeedsGpuPaint::PaintDegraded
+            },
             |_, _, _| {},
-        ) {
+        );
+        match outcome {
             CpuPaintOutcome::Exact(rects) => {
                 cpu.last_frame = CpuLastFrame::Exact;
                 RenderPrep::Ready(Some(rects))
             }
             CpuPaintOutcome::Degraded { rects, why, cause_idx } => {
                 cpu.last_frame = CpuLastFrame::Degraded;
+                let d = decision.unwrap_or_else(|| {
+                    win32_needs_gpu_decision(
+                        mode,
+                        policy,
+                        gpu_state,
+                        first_frame_ready,
+                        why,
+                        crate::gpu::pick::dxgi_has_hardware_adapter,
+                    )
+                });
+                if d.defer_software_now
+                    && let Some(w) = host.win.as_mut()
+                    && let SurfaceMode::Cpu { job, .. } = &mut w.native.mode
+                {
+                    *job = GpuJob::SoftwareDeferred;
+                    crate::marks::mark("gpu.window.software_deferred");
+                }
+                mark_first_paint();
                 crate::marks::mark("cpu_first.degraded_paint");
-                if !handing_over { log_and_start_gpu(host, why, cause_idx, first_frame_ready); }
+                match d.policy.escalation {
+                    NeedsGpuEscalation::StayOnCpu => {}
+                    NeedsGpuEscalation::ProbeHardwareOnly => {
+                        host.start_gpu_probe_hardware_only(first_frame_ready);
+                    }
+                    NeedsGpuEscalation::EscalateAllowSoftware => {
+                        log_and_start_gpu(host, why, cause_idx, first_frame_ready);
+                    }
+                }
                 RenderPrep::Ready(Some(rects))
             }
             CpuPaintOutcome::NeedsGpu { why, cause_idx } => {
                 cpu.last_frame = CpuLastFrame::Held;
                 if !handing_over {
-                    log_and_start_gpu(host, why, cause_idx, first_frame_ready);
-                    host.idle = false;
-                    if let Some(l) = host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
+                    let escalation = decision.map_or_else(
+                        || mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation,
+                        |d| d.policy.escalation,
+                    );
+                    match escalation {
+                        NeedsGpuEscalation::StayOnCpu => {
+                            log_needs_gpu_once(host, why, cause_idx, first_frame_ready, false);
+                        }
+                        NeedsGpuEscalation::ProbeHardwareOnly => {
+                            log_needs_gpu_once(host, why, cause_idx, first_frame_ready, true);
+                            host.start_gpu_probe_hardware_only(first_frame_ready);
+                        }
+                        NeedsGpuEscalation::EscalateAllowSoftware => {
+                            log_and_start_gpu(host, why, cause_idx, first_frame_ready);
+                        }
+                    }
+                    if !gpu_failed {
+                        host.idle = false;
+                        if let Some(l) = host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
+                    }
                     return RenderPrep::Abort;
                 }
                 // The CPU held its previous frame for this handover turn, so do not leave

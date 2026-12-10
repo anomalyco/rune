@@ -350,6 +350,39 @@ impl<'a> Scene<'a> {
         self.blocking_needs_gpu_cause().map(|(why, _)| why)
     }
 
+    /// The first non-cosmetic (`!NeedsGpu::is_cosmetic_modifier`) reason this scene needs the GPU,
+    /// together with its offending instance index when the cause is a specific instance.
+    ///
+    /// Called when [`Scene::needs_gpu_cause`] reports a cosmetic modifier first so a later hard
+    /// blocker in the same frame (`ElementShader`, `LayerMask`, `Effect`, `OutlineGlyph`, or
+    /// `UnknownKind`) is never misclassified as cosmetic-only.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn hard_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
+        if !self.srgb_blend { return Some((NeedsGpu::LinearBlend, None)); }
+        if self.native_surfaces { return Some((NeedsGpu::NativeSurface, None)); }
+        if self.smoothing == Some(FontSmoothing::Slug) { return Some((NeedsGpu::SlugText, None)); }
+        self.instances.iter().enumerate().find_map(|(idx, i)| {
+            let why = match i.kind() {
+                Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == super::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
+                Some(Kind::Effect) if self.compositor => NeedsGpu::Effect,
+                Some(Kind::Glyph)
+                    if i.radii[3] > 0.0
+                        && (self.outlines.is_none()
+                            || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) =>
+                {
+                    NeedsGpu::OutlineGlyph
+                }
+                Some(_) => return None,
+                None => NeedsGpu::UnknownKind,
+            };
+            Some((why, Some(idx)))
+        })
+    }
+
     /// Like [`Scene::needs_gpu_cause`], returning only non-degradable reasons and their offending
     /// instance index when `self.degraded` is true.
     pub(crate) fn blocking_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
@@ -460,6 +493,27 @@ impl NeedsGpu {
                 | Self::TurnedLayer
                 | Self::BackdropBlur
                 | Self::Effect
+        )
+    }
+
+    /// Whether this `NeedsGpu` reason is a purely cosmetic visual modifier whose degraded
+    /// `CpuPainter` rendering preserves the underlying content cleanly (`LayerBlur` unblurred,
+    /// `TurnedLayer` unrotated, `ScrollFadeBlur` and `LayerMotionBlur` unblurred, nested
+    /// `BackdropBlur` unblurred).
+    ///
+    /// Hard content features (`NativeSurface`, semantic `LayerMask`, custom `ElementShader`,
+    /// compositor `Effect`, `LinearBlend`) and non-degradable blockers (`SlugText`,
+    /// `OutlineGlyph`, `UnknownKind`, `Target`) return `false` so software-only windows still
+    /// escalate rather than silently drawing blank or semantically wrong content.
+    #[doc(hidden)]
+    pub const fn is_cosmetic_modifier(self) -> bool {
+        matches!(
+            self,
+            Self::LayerBlur
+                | Self::LayerMotionBlur
+                | Self::ScrollFadeBlur
+                | Self::TurnedLayer
+                | Self::BackdropBlur
         )
     }
 }
