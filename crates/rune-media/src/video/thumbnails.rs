@@ -6,35 +6,23 @@
 //! hidden global pixel cache). Each frame writes straight into its [`Thumbnail::pixels`] handle so
 //! Rune wakes any window drawing it as soon as it lands.
 
-use super::{MediaSource, WakerSlot};
+mod batch;
+
+use batch::{BatchState, PHASE_DONE};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use batch::shrink_oversized_empty_queue_sample;
+
+use super::MediaSource;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lock::lock;
 use rune_image::{ColorGamut, Pixels};
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 /// Default longest-side thumbnail cap in pixels.
 const DEFAULT_MAX_SIZE: u32 = 320;
 /// Hard ceiling on thumbnail dimensions, matching `rune_image::MAX_SIDE`.
 const MAX_THUMBNAIL_SIDE: u32 = 8192;
-
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-const MAX_WORKERS: usize = 4;
-
-const PHASE_QUEUED: u8 = 0;
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-const PHASE_RUNNING: u8 = 1;
-const PHASE_DONE: u8 = 2;
-
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-const INVALID_TIMESTAMP: &str = "invalid timestamp";
-const CANCELLED: &str = "cancelled";
-#[cfg(any(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")), test))]
-const UNSUPPORTED: &str = "video thumbnails aren't supported on this platform yet";
 
 /// How accurately a thumbnail timestamp is decoded.
 ///
@@ -168,79 +156,21 @@ impl ThumbnailRequest {
     pub fn start(self) -> Thumbnails {
         #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
         {
-            self.start_inner(None)
+            BatchState::start_queued(
+                self,
+                #[cfg(all(test, not(target_arch = "wasm32")))]
+                None,
+            )
         }
         #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
         {
-            self.start_unsupported()
+            BatchState::start_unsupported(self)
         }
-    }
-
-    #[cfg(any(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")), test))]
-    fn start_unsupported(self) -> Thumbnails {
-        let frames = make_frames(&self.times);
-        let state = BatchState::new_settled(
-            self.source,
-            self.headers,
-            self.max_size,
-            self.precision,
-            frames.clone(),
-            self.waker,
-        );
-        if !frames.is_empty() {
-            state.fail_remaining(UNSUPPORTED);
-        } else {
-            state.finish_done();
-        }
-        Thumbnails(Arc::new(Handle { frames, state }))
-    }
-
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-    fn start_inner(
-        self,
-        #[cfg(test)] test_opener: Option<TestOpener>,
-        #[cfg(not(test))] _unused: Option<()>,
-    ) -> Thumbnails {
-        let frames = make_frames(&self.times);
-        let (plan, invalid) = build_plan(&self.times);
-        let state = Arc::new(BatchState {
-            source: self.source,
-            headers: self.headers,
-            max_size: self.max_size,
-            precision: self.precision,
-            frames: frames.clone(),
-            plan,
-            cancelled: AtomicBool::new(false),
-            phase: AtomicU8::new(PHASE_QUEUED),
-            completed: AtomicUsize::new(0),
-            generation: AtomicU64::new(0),
-            waker: WakerSlot::default(),
-            done_lock: Mutex::new(false),
-            done_cv: Condvar::new(),
-            #[cfg(test)]
-            test_opener,
-        });
-        if let Some(waker) = self.waker {
-            state.waker.set(waker);
-        }
-        for idx in invalid {
-            let _ = state.settle_error(idx, INVALID_TIMESTAMP.to_string());
-        }
-        if state.plan.is_empty() {
-            state.finish_done();
-        } else {
-            let generation = state.generation.load(Ordering::Acquire);
-            state.tell_caught(generation);
-            if !enqueue(state.clone()) {
-                state.fail_remaining("couldn't start a thumbnail decoder worker");
-            }
-        }
-        Thumbnails(Arc::new(Handle { frames, state }))
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn start_with_decoder(self, opener: TestOpener) -> Thumbnails {
-        self.start_inner(Some(opener))
+        BatchState::start_queued(self, Some(opener))
     }
 
     #[cfg(test)]
@@ -260,7 +190,7 @@ impl ThumbnailRequest {
 
     #[cfg(test)]
     pub(super) fn start_as_unsupported(self) -> Thumbnails {
-        self.start_unsupported()
+        BatchState::start_unsupported(self)
     }
 }
 
@@ -452,396 +382,6 @@ pub(super) type TestOpener = Arc<
         + Sync,
 >;
 
-#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", test)), allow(dead_code))]
-struct DecodeStep {
-    at: f64,
-    slots: Vec<usize>,
-}
-
-#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", test)), allow(dead_code))]
-struct BatchState {
-    source: MediaSource,
-    headers: Vec<(String, String)>,
-    max_size: u32,
-    precision: ThumbnailPrecision,
-    frames: Vec<Thumbnail>,
-    plan: Vec<DecodeStep>,
-    cancelled: AtomicBool,
-    phase: AtomicU8,
-    completed: AtomicUsize,
-    generation: AtomicU64,
-    waker: WakerSlot,
-    #[cfg(not(target_arch = "wasm32"))]
-    done_lock: Mutex<bool>,
-    #[cfg(not(target_arch = "wasm32"))]
-    done_cv: Condvar,
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    test_opener: Option<TestOpener>,
-}
-
-impl BatchState {
-    #[cfg(any(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")), test))]
-    fn new_settled(
-        source: MediaSource,
-        headers: Vec<(String, String)>,
-        max_size: u32,
-        precision: ThumbnailPrecision,
-        frames: Vec<Thumbnail>,
-        waker: Option<rune_core::Waker>,
-    ) -> Arc<Self> {
-        let state = Arc::new(Self {
-            source,
-            headers,
-            max_size,
-            precision,
-            frames,
-            plan: Vec::new(),
-            cancelled: AtomicBool::new(false),
-            phase: AtomicU8::new(PHASE_DONE),
-            completed: AtomicUsize::new(0),
-            generation: AtomicU64::new(0),
-            waker: WakerSlot::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            done_lock: Mutex::new(false),
-            #[cfg(not(target_arch = "wasm32"))]
-            done_cv: Condvar::new(),
-            #[cfg(all(test, not(target_arch = "wasm32")))]
-            test_opener: None,
-        });
-        if let Some(waker) = waker {
-            state.waker.set(waker);
-        }
-        state
-    }
-
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        if self.phase.compare_exchange(PHASE_QUEUED, PHASE_DONE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            self.fail_remaining(CANCELLED);
-        }
-    }
-
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-    fn settle_ok(&self, slots: &[usize], frame: DecodedFrame) {
-        let DecodedFrame { width, height, rgba, gamut, actual_time } = frame;
-        let last = slots.len().saturating_sub(1);
-        let mut rgba = Some(rgba);
-        let mut any = false;
-        for (pos, &idx) in slots.iter().enumerate() {
-            let slot = &self.frames[idx];
-            if slot.outcome.get().is_some() {
-                continue;
-            }
-            let buf = if pos == last {
-                rgba.take().unwrap_or_default()
-            } else {
-                rgba.as_ref().cloned().unwrap_or_default()
-            };
-            // Store pixels before publishing the outcome so any observer seeing `is_ready()`
-            // already observes the populated pixel buffer, dimensions, and gamut.
-            slot.pixels.set_gamut(width, height, buf, gamut);
-            if slot.outcome.set(Ok(actual_time)).is_ok() {
-                self.completed.fetch_add(1, Ordering::AcqRel);
-                any = true;
-            }
-        }
-        if any {
-            let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            self.tell_caught(generation);
-        }
-    }
-
-    fn tell_caught(&self, generation: u64) {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.waker.tell(generation);
-        }))
-        .ok();
-    }
-
-    fn settle_error(&self, idx: usize, message: String) -> bool {
-        if self.frames[idx].outcome.set(Err(message)).is_ok() {
-            self.completed.fetch_add(1, Ordering::AcqRel);
-            self.generation.fetch_add(1, Ordering::AcqRel);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn fail_remaining(&self, message: &str) {
-        for idx in 0..self.frames.len() {
-            if self.frames[idx].outcome.get().is_none() {
-                let _ = self.settle_error(idx, message.to_string());
-            }
-        }
-        self.finish_done();
-    }
-
-    fn finish_done(&self) {
-        self.phase.store(PHASE_DONE, Ordering::Release);
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let mut done = lock(&self.done_lock);
-            *done = true;
-            self.done_cv.notify_all();
-        }
-        self.tell_caught(generation);
-    }
-
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-    fn drive_decoder<D>(&self, mut decoder: D, mut decode: impl FnMut(&mut D, f64, u32, ThumbnailPrecision) -> Result<DecodedFrame, String>) {
-        for step in &self.plan {
-            if self.is_cancelled() {
-                drop(decoder);
-                self.fail_remaining(CANCELLED);
-                return;
-            }
-            let decoded = decode(&mut decoder, step.at, self.max_size, self.precision);
-            if self.is_cancelled() {
-                drop(decoder);
-                self.fail_remaining(CANCELLED);
-                return;
-            }
-            match decoded {
-                Ok(frame) => self.settle_ok(&step.slots, frame),
-                Err(err) => {
-                    let mut any = false;
-                    for &idx in &step.slots {
-                        any |= self.settle_error(idx, err.clone());
-                    }
-                    if any {
-                        let generation = self.generation.load(Ordering::Acquire);
-                        self.tell_caught(generation);
-                    }
-                }
-            }
-        }
-        drop(decoder);
-        self.finish_done();
-    }
-
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-    fn run(&self) {
-        if self.phase.compare_exchange(PHASE_QUEUED, PHASE_RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return;
-        }
-        struct RunGuard<'a>(&'a BatchState);
-        impl Drop for RunGuard<'_> {
-            fn drop(&mut self) {
-                if self.0.phase.load(Ordering::Acquire) != PHASE_DONE {
-                    let msg = if self.0.is_cancelled() { CANCELLED } else { "thumbnail decoder panicked" };
-                    self.0.fail_remaining(msg);
-                }
-            }
-        }
-        let _guard = RunGuard(self);
-        if self.is_cancelled() {
-            self.fail_remaining(CANCELLED);
-            return;
-        }
-        #[cfg(test)]
-        if let Some(opener) = &self.test_opener {
-            match opener(&self.source, &self.headers, self.max_size, self.precision) {
-                Ok(decoder) => self.drive_decoder(decoder, |d, at, max, prec| d.decode(at, max, prec)),
-                Err(err) => self.fail_remaining(&err),
-            }
-            return;
-        }
-        #[cfg(all(target_os = "macos", feature = "macos-media"))]
-        {
-            match super::macos::open_thumbnails(&self.source, &self.headers, self.max_size, self.precision) {
-                Ok(decoder) => self.drive_decoder(decoder, |d, at, max, prec| d.decode(at, max, prec)),
-                Err(err) => self.fail_remaining(&err),
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            match super::windows::still::open_thumbnails(&self.source, &self.headers) {
-                Ok(decoder) => self.drive_decoder(decoder, |d, at, max, prec| d.decode(at, max, prec)),
-                Err(err) => self.fail_remaining(&err),
-            }
-        }
-        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
-        {
-            self.fail_remaining(UNSUPPORTED);
-        }
-    }
-}
-
-fn make_frames(times: &[f64]) -> Vec<Thumbnail> {
-    times
-        .iter()
-        .map(|&requested_time| Thumbnail {
-            requested_time,
-            pixels: Pixels::new(),
-            outcome: Arc::new(OnceLock::new()),
-        })
-        .collect()
-}
-
-/// Groups finite timestamps (negative clamped to `0.0`) in ascending order, deduplicating equal
-/// clamped timestamps while recording every original slot index, and collects non-finite indices.
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-fn build_plan(times: &[f64]) -> (Vec<DecodeStep>, Vec<usize>) {
-    let mut invalid = Vec::new();
-    // All finite values >= 0.0 share the same total order under `to_bits()` once `-0.0` is
-    // normalized to `+0.0`.
-    let mut by_time: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-    for (idx, &t) in times.iter().enumerate() {
-        if !t.is_finite() {
-            invalid.push(idx);
-            continue;
-        }
-        let clamped = if t <= 0.0 { 0.0 } else { t };
-        by_time.entry(clamped.to_bits()).or_default().push(idx);
-    }
-    let plan = by_time
-        .into_iter()
-        .map(|(bits, slots)| DecodeStep { at: f64::from_bits(bits), slots })
-        .collect();
-    (plan, invalid)
-}
-
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-struct Queue {
-    jobs: VecDeque<Arc<BatchState>>,
-    workers: usize,
-}
-
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-impl Queue {
-    const fn new() -> Self {
-        Self { jobs: VecDeque::new(), workers: 0 }
-    }
-
-    fn push(&mut self, state: Arc<BatchState>, pruned: &mut Vec<Arc<BatchState>>) {
-        self.jobs.retain(|j| {
-            if j.is_cancelled() {
-                pruned.push(j.clone());
-                false
-            } else {
-                true
-            }
-        });
-        self.jobs.push_back(state);
-    }
-
-    fn pop_front(&mut self) -> Option<Arc<BatchState>> {
-        let job = self.jobs.pop_front();
-        if job.is_none() && self.jobs.capacity() > 64 {
-            self.jobs.shrink_to(16);
-        }
-        job
-    }
-}
-
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) fn shrink_oversized_empty_queue_sample(burst: usize) -> (usize, usize) {
-    let mut q = Queue::new();
-    let mut pruned = Vec::new();
-    for i in 0..burst {
-        let state = BatchState::new_settled(
-            MediaSource::from(format!("burst-{i}.mp4")),
-            Vec::new(),
-            DEFAULT_MAX_SIZE,
-            ThumbnailPrecision::Exact,
-            Vec::new(),
-            None,
-        );
-        q.push(state, &mut pruned);
-    }
-    let peak_cap = q.jobs.capacity();
-    while q.pop_front().is_some() {}
-    (peak_cap, q.jobs.capacity())
-}
-
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-fn enqueue(state: Arc<BatchState>) -> bool {
-    let mut pruned = Vec::new();
-    let mut q = lock(&QUEUE);
-    q.push(state, &mut pruned);
-    let most = MAX_WORKERS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
-    if q.workers >= most {
-        drop(q);
-        drop(pruned);
-        return true;
-    }
-    q.workers += 1;
-    drop(q);
-    drop(pruned);
-    if rune_core::task::spawn("rune-thumbnails", worker_loop).is_ok() {
-        return true;
-    }
-    let mut q = lock(&QUEUE);
-    q.workers -= 1;
-    if q.workers > 0 {
-        return true;
-    }
-    let popped = q.jobs.pop_back();
-    drop(q);
-    drop(popped);
-    false
-}
-
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-fn worker_loop() {
-    struct WorkerGuard {
-        active: bool,
-    }
-    impl Drop for WorkerGuard {
-        fn drop(&mut self) {
-            if !self.active {
-                return;
-            }
-            let respawn = {
-                let mut q = lock(&QUEUE);
-                if q.jobs.is_empty() {
-                    if q.jobs.capacity() > 64 {
-                        q.jobs.shrink_to(16);
-                    }
-                    q.workers -= 1;
-                    false
-                } else {
-                    true
-                }
-            };
-            if respawn && rune_core::task::spawn("rune-thumbnails", worker_loop).is_err() {
-                let mut q = lock(&QUEUE);
-                q.workers -= 1;
-                if q.workers == 0 {
-                    let drained: Vec<_> = q.jobs.drain(..).collect();
-                    drop(q);
-                    for job in drained {
-                        job.fail_remaining("couldn't start a thumbnail decoder worker");
-                    }
-                }
-            }
-        }
-    }
-    let mut guard = WorkerGuard { active: true };
-    loop {
-        let job = {
-            let mut q = lock(&QUEUE);
-            let Some(job) = q.pop_front() else {
-                q.workers -= 1;
-                guard.active = false;
-                return;
-            };
-            job
-        };
-        job.run();
-    }
-}
-
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod unwind_tests {
@@ -849,24 +389,28 @@ mod unwind_tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    fn wait_within(strip: &Thumbnails, msg: &str) {
+        let (tx, rx) = mpsc::channel();
+        let waiter = strip.clone();
+        std::thread::spawn(move || {
+            waiter.wait();
+            tx.send(()).ok();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_ok(), "{msg}");
+    }
+
     #[test]
     fn panicking_decoder_and_waker_settle_batch_and_preserve_workers() {
-        for i in 0..(MAX_WORKERS + 1) {
+        for i in 0..(batch::MAX_WORKERS + 1) {
             let strip = Thumbnails::request(format!("panic-{i}.mp4"))
                 .at(0.0)
                 .waker(Arc::new(|| panic!("thumbnail waker panic")))
                 .start_with_decoder(Arc::new(|_, _, _, _| -> Result<Box<dyn TestDecoder>, String> {
                     panic!("thumbnail opener panic");
                 }));
-            let (tx, rx) = mpsc::channel();
-            let waiter = strip.clone();
-            std::thread::spawn(move || {
-                waiter.wait();
-                tx.send(()).ok();
-            });
-            assert!(
-                rx.recv_timeout(Duration::from_millis(500)).is_ok(),
-                "Thumbnails::wait() deadlocked after panicking opener/waker on batch {i}"
+            wait_within(
+                &strip,
+                &format!("Thumbnails::wait() deadlocked after panicking opener/waker on batch {i}"),
             );
             assert!(strip.is_done());
             assert_eq!(strip.completed(), 1);
@@ -883,16 +427,7 @@ mod unwind_tests {
         let healthy = Thumbnails::request("healthy.mp4")
             .at(0.0)
             .start_with_decoder(Arc::new(|_, _, _, _| Ok(Box::new(OkDec))));
-        let (tx, rx) = mpsc::channel();
-        let waiter = healthy.clone();
-        std::thread::spawn(move || {
-            waiter.wait();
-            tx.send(()).ok();
-        });
-        assert!(
-            rx.recv_timeout(Duration::from_millis(500)).is_ok(),
-            "healthy batch stalled because panicking workers leaked QUEUE.workers"
-        );
+        wait_within(&healthy, "healthy batch stalled because panicking workers leaked QUEUE.workers");
         assert!(healthy.frame(0).unwrap().is_ready());
 
         // Mid-batch decode panic settles remaining slots while preserving frame 0.
@@ -909,13 +444,7 @@ mod unwind_tests {
             .times([0.0, 1.0])
             .waker(Arc::new(|| panic!("mid-batch waker panic")))
             .start_with_decoder(Arc::new(|_, _, _, _| Ok(Box::new(PanicSecond))));
-        let (tx, rx) = mpsc::channel();
-        let waiter = mid.clone();
-        std::thread::spawn(move || {
-            waiter.wait();
-            tx.send(()).ok();
-        });
-        assert!(rx.recv_timeout(Duration::from_millis(500)).is_ok());
+        wait_within(&mid, "mid-batch panic deadlocked wait()");
         assert!(mid.is_done());
         assert!(mid.frame(0).unwrap().is_ready());
         assert!(mid.frame(1).unwrap().error().is_some());
