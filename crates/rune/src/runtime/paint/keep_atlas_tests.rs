@@ -420,3 +420,177 @@ fn mid_frame_atlas_eviction_keeps_copied_prefix_valid_and_repaints_evicted_suffi
     assert_eq!(strict.paint_keep_mismatches(), 0);
     assert_copy_and_fresh_match(&copy, &fresh, "prefix kept + suffix repainted after eviction");
 }
+
+static ATLAS_DOT_ICON: crate::Icon = crate::Icon {
+    name: "atlas-dot",
+    view: 16.0,
+    body: r#"<rect x="0" y="0" width="1" height="1" fill="currentColor"/>"#,
+};
+
+fn glyph_instance_count<S: 'static>(rt: &Runtime<S>) -> usize {
+    rt.core()
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+        .count()
+}
+
+#[test]
+fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_frame() {
+    #[derive(Clone, Default)]
+    struct State {
+        show_anchors: bool,
+        show_target: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full().fill(BG);
+        if s.show_anchors {
+            for p in 0..8u32 {
+                root = root.child(
+                    crate::icon(&ATLAS_DOT_ICON, (32 + p) as f32)
+                        .key(format!("anchor-{p}"))
+                        .color(Color::WHITE)
+                        .absolute(p as f32 * 44.0, 0.0),
+                );
+            }
+        }
+        if s.show_target {
+            root = root.child(
+                text("MMMM")
+                    .key("target")
+                    .font(TextStyle::new(120.0, 400.0))
+                    .color(Color::WHITE)
+                    .absolute(0.0, 80.0),
+            );
+        }
+        root
+    }
+
+    let dt = 1.0 / 60.0;
+    let mut rt = Runtime::new(State::default(), view, (1200.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Populate all 8 overflow pages so each page holds one small anchor icon (32..=39 px) plus
+    // four large filler icons leaving < 22 vertical rows free, with page 7 not yet marked `full`
+    // (`full_count == 7 < needed == 8`). Frame 1's `begin_frame(0)` then keeps all 8 pages intact,
+    // the 8 anchors mark every page `Use::ThisFrame` with tiny `live_texels`, and the new 120 px
+    // target glyphs overflow `MAX_OVERFLOW_PAGES` transiently.
+    {
+        let ts = &mut rt.core_mut().text;
+        for p in 0..8u32 {
+            let anchor = ts
+                .icon_quad(&ATLAS_DOT_ICON, 32 + p, [0.0, 0.0])
+                .expect("anchor icon fits on fresh atlas page");
+            assert_eq!(anchor.atlas_page(), p as usize, "anchor {p} must land on page {p}");
+            for filler in [1000 + p, 960 + p, 1020 + p, 990 + p] {
+                let q = ts
+                    .icon_quad(&ATLAS_DOT_ICON, filler, [0.0, 0.0])
+                    .expect("filler icon fits on page");
+                assert_eq!(q.atlas_page(), p as usize, "filler {filler} must stay on page {p}");
+            }
+        }
+        assert_eq!(ts.atlas.page_count(), 8);
+        assert_eq!(ts.atlas.resets(), 0);
+        assert_eq!(ts.atlas.missed(), 0);
+    }
+
+    // Frame 1: transient capacity overflow drops the target glyphs and schedules ONE immediate wake.
+    rt.update(|s, _| {
+        s.show_anchors = true;
+        s.show_target = true;
+    });
+    let animating = rt.frame(dt);
+    assert!(!animating, "static view must not claim continuous animation");
+    assert!(rt.core().text.atlas.missed_this_frame(), "target glyphs must overflow on frame 1");
+    assert!(rt.core().text.atlas.missed() > 0);
+    assert_eq!(
+        glyph_instance_count(&rt),
+        8,
+        "frame 1 must emit only the 8 anchors while target glyphs are dropped",
+    );
+    assert_eq!(
+        rt.next_wake(),
+        Some(std::time::Duration::ZERO),
+        "transient atlas miss must schedule an immediate recovery repaint",
+    );
+    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+
+    // Frame 2 (no user input or state change): `begin_frame(0)` reclaims the low-live overflow
+    // pages, recovers all 4 dropped target glyphs, clears the latch, and returns to idle.
+    let animating = rt.frame(dt);
+    assert!(!animating);
+    assert!(!rt.core().text.atlas.missed_this_frame(), "recovery frame must place all glyphs");
+    assert_eq!(
+        glyph_instance_count(&rt),
+        12,
+        "recovery frame must draw all 8 anchors plus all 4 recovered target glyphs",
+    );
+    assert_eq!(rt.next_wake(), None, "recovered runtime must go cleanly idle");
+    assert!(!rt.core().paint.fast.prev_frame_missed_glyphs);
+}
+
+#[test]
+fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
+    #[derive(Clone)]
+    struct State {
+        overflow_count: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full().fill(BG);
+        for i in 0..s.overflow_count {
+            root = root.child(
+                crate::icon(&ATLAS_DOT_ICON, (1030 + i) as f32)
+                    .key(format!("big-{i}"))
+                    .color(Color::WHITE)
+                    .absolute(0.0, 0.0),
+            );
+        }
+        root
+    }
+
+    let dt = 1.0 / 60.0;
+    let mut rt = Runtime::new(State { overflow_count: 9 }, view, (1200.0, 1200.0), Env::new(true, 1.0));
+
+    // Frame 1: 9 icons of 1030..=1038 px genuinely exceed `MAX_OVERFLOW_PAGES` (8), dropping the
+    // 9th icon and scheduling ONE immediate recovery wake.
+    let animating = rt.frame(dt);
+    assert!(!animating);
+    assert!(rt.core().text.atlas.missed_this_frame());
+    assert_eq!(rt.core().text.atlas.missed(), 1);
+    assert_eq!(glyph_instance_count(&rt), 8);
+    assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
+    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+
+    // Frame 2: the recovery frame still genuinely exceeds `MAX_OVERFLOW_PAGES`; it must NOT
+    // schedule another wake (zero infinite idle spin).
+    let animating = rt.frame(dt);
+    assert!(!animating);
+    assert!(rt.core().text.atlas.missed_this_frame());
+    assert_eq!(rt.core().text.atlas.missed(), 2);
+    assert_eq!(glyph_instance_count(&rt), 8);
+    assert_eq!(
+        rt.next_wake(),
+        None,
+        "consecutive overflowing frames must stop re-waking to avoid an infinite idle spin",
+    );
+    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+
+    // Frame 3: once a clean frame succeeds, `prev_frame_missed_glyphs` resets to `false`.
+    rt.update(|s, _| s.overflow_count = 2);
+    let animating = rt.frame(dt);
+    assert!(!animating);
+    assert!(!rt.core().text.atlas.missed_this_frame());
+    assert_eq!(glyph_instance_count(&rt), 2);
+    assert_eq!(rt.next_wake(), None);
+    assert!(!rt.core().paint.fast.prev_frame_missed_glyphs);
+
+    // Frame 4: a later overflow after a clean frame is re-armed for one-shot recovery.
+    rt.update(|s, _| s.overflow_count = 9);
+    let animating = rt.frame(dt);
+    assert!(!animating);
+    assert!(rt.core().text.atlas.missed_this_frame());
+    assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
+    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+}
