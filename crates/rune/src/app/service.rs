@@ -420,7 +420,7 @@ impl ServiceInbox {
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn filter_valid(messages: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(messages.len());
     for msg in messages {
         if is_valid_service_message(msg) && !out.iter().any(|existing| existing == msg) {
             out.push(msg.clone());

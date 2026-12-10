@@ -249,7 +249,14 @@ pub(crate) fn try_write_tree_file(path: &std::path::Path, text: &str) -> Result<
     if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(path, text).map_err(|e| path_error(path, &e))
+}
+
+/// `"{path}: {err}"` for a failed file operation, outlined so callers' success paths stay small.
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cold] #[inline(never)]
+pub(crate) fn path_error(path: &std::path::Path, err: &dyn std::fmt::Display) -> String {
+    format!("{}: {err}", path.display())
 }
 
 /// The default application id windows report to the desktop (Wayland `app_id`, X11 `WM_CLASS`),
@@ -733,7 +740,7 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
         None => {
             #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
             {
-                let (w, h) = ::image::image_dimensions(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let (w, h) = ::image::image_dimensions(path).map_err(|e| path_error(path, &e))?;
                 Ok((f64::from(w) / scale, f64::from(h) / scale))
             }
             #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
