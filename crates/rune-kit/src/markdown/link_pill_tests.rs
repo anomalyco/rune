@@ -384,13 +384,13 @@ fn link_pill_wraps_whole_in_narrow_container_and_widens_table_column() {
         logo: Pixels,
         as_pill: bool,
     }
-    let table_src = "| App | Action |\n| --- | --- |\n| [Gmail](plugin:gmail) | Inbox |";
+    const TABLE_SRC: &str = "| App | Action |\n| --- | --- |\n| [Gmail](plugin:gmail) | Inbox |";
     let measure_col0 = |as_pill: bool| -> f32 {
         let mut rt = Runtime::new(
             TableApp { logo: make_pill_logo(220, 60, 50), as_pill },
-            move |s: &TableApp, _: &mut Cx<TableApp>| {
+            |s: &TableApp, _: &mut Cx<TableApp>| {
                 let logo = s.logo.clone();
-                let mut md = Markdown::new(table_src);
+                let mut md = Markdown::new(TABLE_SRC);
                 if s.as_pill {
                     md = md.link_pill(move |url| {
                         (url == "plugin:gmail").then(|| {
