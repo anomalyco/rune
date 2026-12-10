@@ -402,12 +402,13 @@ impl Host {
         #[cfg(not(target_os = "windows"))]
         let dcomp_invalidated = false;
         let surface_missing = self.win.as_ref().is_some_and(|w| !w.surface_ok || w.surface.is_none()) || dcomp_invalidated;
-        match crate::window::host::gpu_loss::decide_lost_surface(
+        let action = crate::window::host::gpu_loss::decide_lost_surface(
             if self.is_terminal_gpu_policy() { crate::GpuLossPolicy::Terminal } else { crate::GpuLossPolicy::Recover },
             self.gpu_loss_failed(),
             lost,
             surface_missing,
-        ) {
+        );
+        match action {
             crate::window::host::gpu_loss::LostSurfaceAction::Healthy => return true,
             crate::window::host::gpu_loss::LostSurfaceAction::LatchTerminal => {
                 if !self.poll_gpu_loss() {
@@ -415,10 +416,8 @@ impl Host {
                 }
                 return false;
             }
-            crate::window::host::gpu_loss::LostSurfaceAction::RecreateSurfaceSameDevice => {
-                return self.recreate_surface_same_device();
-            }
-            crate::window::host::gpu_loss::LostSurfaceAction::Recover => {}
+            crate::window::host::gpu_loss::LostSurfaceAction::RecreateSurfaceSameDevice
+            | crate::window::host::gpu_loss::LostSurfaceAction::Recover => {}
         }
         let (minimized, inner_size) = match self.win.as_ref() {
             Some(w) => {
@@ -439,6 +438,19 @@ impl Host {
             RecoveryGate::Proceed => {}
         }
         let now = crate::time::now();
+        if action == crate::window::host::gpu_loss::LostSurfaceAction::RecreateSurfaceSameDevice {
+            let Some(retry) = self.win.as_mut().map(|w| charge_terminal_surface_retry(&mut w.surface_retries, now)) else {
+                return false;
+            };
+            if retry == TerminalSurfaceRetry::Exhausted {
+                self.latch_loss_latch(
+                    crate::render::loss_latch::GpuFailureKind::SurfaceFailed,
+                    format!("the window's GPU surface failed {SURFACE_TRIES} times"),
+                );
+                return false;
+            }
+            return self.recreate_surface_same_device();
+        }
         let policy = Gpu::env_fallback_policy();
         let software_available = crate::gpu::fallback::software_fallback_available();
         let Some(step) = self.win.as_mut().map(|w| w.surface_retries.attempt(now, policy, software_available)) else { return false };

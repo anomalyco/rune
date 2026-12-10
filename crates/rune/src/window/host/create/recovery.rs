@@ -29,6 +29,114 @@ pub(in crate::window) const fn recovery_gate(
     }
 }
 
+/// Result of charging a `GpuLossPolicy::Terminal` same-device surface recovery against the
+/// window's bounded `SurfaceRetries` budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum TerminalSurfaceRetry {
+    Proceed,
+    Exhausted,
+}
+
+/// Charges one `GpuLossPolicy::Terminal` same-device surface recovery against `surface_retries`
+/// using `Policy::Pinned` and `software_available = false` (a terminal window never replaces its
+/// device or falls back to software). Exhausts cleanly after `SURFACE_TRIES` failures within the
+/// forgiveness window so a broken composition device can never spin in an unbounded retry loop.
+pub(in crate::window) fn charge_terminal_surface_retry(
+    surface_retries: &mut crate::window::surface::SurfaceRetries,
+    now: crate::time::Instant,
+) -> TerminalSurfaceRetry {
+    match surface_retries.attempt(now, crate::gpu::fallback::Policy::Pinned, false) {
+        crate::window::surface::SurfaceStep::Replace { .. } => TerminalSurfaceRetry::Proceed,
+        crate::window::surface::SurfaceStep::GiveUp => TerminalSurfaceRetry::Exhausted,
+    }
+}
+
+/// Bounded retry outcome when a rebinding DirectComposition swap chain's first-present
+/// `IDCompositionDevice::Commit` fails.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum RebindCommitFailure {
+    RetryAt(crate::time::Instant),
+    RetryNow,
+    LatchTerminal,
+}
+
+/// Plans bounded retry/latch handling after a first-present DirectComposition commit failure.
+///
+/// Under `GpuLossPolicy::Terminal`, repeated failures are charged against `SurfaceRetries`
+/// (`Policy::Pinned`, `software_available = false`): arming backoff while retry budget remains,
+/// or consuming the final retry slot and latching terminal `SurfaceFailed` once `SURFACE_TRIES`
+/// failures are reached. Under `GpuLossPolicy::Recover`, `Host::replace_lost_surface` owns the
+/// replacement retry budget on the next redraw (including WARP HWND fallback or `GiveUp`).
+#[cfg(any(test, target_os = "windows"))]
+pub(in crate::window) fn on_rebind_commit_failure(
+    policy: crate::GpuLossPolicy,
+    surface_retries: &mut crate::window::surface::SurfaceRetries,
+    now: crate::time::Instant,
+    fallback_policy: crate::gpu::fallback::Policy,
+    software_available: bool,
+) -> RebindCommitFailure {
+    surface_retries.note_lost();
+    match policy {
+        crate::GpuLossPolicy::Terminal => {
+            match surface_retries.loss_retry(now, crate::gpu::fallback::Policy::Pinned, false) {
+                Some(at) => RebindCommitFailure::RetryAt(at),
+                None => {
+                    let _ = surface_retries.attempt(now, crate::gpu::fallback::Policy::Pinned, false);
+                    RebindCommitFailure::LatchTerminal
+                }
+            }
+        }
+        crate::GpuLossPolicy::Recover => {
+            match surface_retries.loss_retry(now, fallback_policy, software_available) {
+                Some(at) => RebindCommitFailure::RetryAt(at),
+                None => RebindCommitFailure::RetryNow,
+            }
+        }
+    }
+}
+
+/// Applies a Windows first-present DirectComposition commit failure to `win`, invalidating the
+/// broken `Handover`, marking the surface unconfigured, and returning `Some(reason)` when a
+/// `GpuLossPolicy::Terminal` window has exhausted its bounded `SurfaceRetries` budget.
+#[cfg(target_os = "windows")]
+pub(in crate::window) fn handle_rebind_commit_failure(
+    win: &mut crate::window::surface::Win,
+    handover: crate::platform::win32::dcomp_handover::Handover,
+    terminal_policy: bool,
+    error: String,
+) -> Option<String> {
+    eprintln!("rune: the window's new swap chain couldn't take over: {error}");
+    handover.invalidate();
+    win.native.mode = crate::window::win32::handover::SurfaceMode::Rebinding { handover };
+    win.surface_ok = false;
+    win.presented = None;
+    let policy = if terminal_policy {
+        crate::GpuLossPolicy::Terminal
+    } else {
+        crate::GpuLossPolicy::Recover
+    };
+    match on_rebind_commit_failure(
+        policy,
+        &mut win.surface_retries,
+        crate::time::now(),
+        crate::render::Gpu::env_fallback_policy(),
+        crate::gpu::fallback::software_fallback_available(),
+    ) {
+        RebindCommitFailure::RetryAt(at) => {
+            win.backoff_step(BackoffEvent::At(at));
+            None
+        }
+        RebindCommitFailure::RetryNow => {
+            win.request_redraw();
+            None
+        }
+        RebindCommitFailure::LatchTerminal => {
+            Some(format!("the window's new swap chain couldn't take over: {error}"))
+        }
+    }
+}
+
 /// Pure decision for a Windows session (`WM_WTSSESSION_CHANGE`) or display (`WM_DISPLAYCHANGE`)
 /// surface revalidation pass: never unconditionally recreates a healthy device or visual.
 #[cfg(any(test, target_os = "windows"))]
@@ -155,6 +263,14 @@ pub(in crate::window) fn should_fallback_reattach_to_warp_hwnd(
 
 #[cfg(target_os = "windows")]
 impl Host {
+    /// Latches terminal `SurfaceFailed` and fails pending GPU subtree captures once a `Terminal`
+    /// window exhausts its bounded `SurfaceRetries` budget on repeated first-present DComp commit
+    /// failures.
+    pub(in crate::window) fn fail_terminal_rebind_commit(&mut self, reason: String) {
+        self.app.rt_mut().fail_gpu_subtree_captures(&mut self.subtree_readbacks, &reason);
+        self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::SurfaceFailed, reason);
+    }
+
     /// Revalidates this window's GPU and DirectComposition surface after a Windows session
     /// (`WM_WTSSESSION_CHANGE`) or display (`WM_DISPLAYCHANGE`) transition.
     ///

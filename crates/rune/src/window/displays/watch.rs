@@ -156,7 +156,16 @@ pub(crate) struct DisplayWatch {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DisplayWatch {
-    /// Registers `hooks` and starts the platform display watch on the first registration.
+    /// Whether `add_hooks` must start the platform display watcher given `hooks_empty` and
+    /// `is_windows`. On Windows, `WM_DISPLAYCHANGE` also drives lightweight DirectComposition
+    /// surface revalidation after RDP/display topology transitions, so the hidden Win32 listener
+    /// stays wired even when the app registered no user `App::on_displays` callbacks.
+    pub(crate) const fn should_start_platform(hooks_empty: bool, is_windows: bool) -> bool {
+        is_windows || !hooks_empty
+    }
+
+    /// Registers `hooks` and starts the platform display watch on the first registration
+    /// (and unconditionally on Windows so `WM_DISPLAYCHANGE` always revalidates surfaces).
     pub(crate) fn add_hooks(
         &mut self,
         hooks: Vec<crate::app::OnDisplays>,
@@ -164,15 +173,18 @@ impl DisplayWatch {
         initial: Option<&[Display]>,
         proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
     ) {
-        if hooks.is_empty() {
-            return;
-        }
+        let had_hooks = !self.hooks.is_empty();
         self.hooks.extend(hooks);
-        if self.started {
+        if !Self::should_start_platform(self.hooks.is_empty(), cfg!(target_os = "windows")) {
             return;
         }
-        self.started = true;
-        self.start_platform(event_loop, initial, proxy);
+        if !self.started {
+            self.started = true;
+            self.start_platform(event_loop, initial, proxy);
+        } else if !had_hooks && !self.hooks.is_empty() {
+            let first_read = super::read(event_loop);
+            self.seed_from_first_read(initial, first_read);
+        }
     }
 
     fn start_platform(
@@ -209,8 +221,10 @@ impl DisplayWatch {
             if let Some(watch) = win32::Win32DisplayWatch::new(wake) {
                 self.platform = PlatformWatch::Win32(watch);
             }
-            let first_read = super::read(event_loop);
-            self.seed_from_first_read(initial, first_read);
+            if !self.hooks.is_empty() {
+                let first_read = super::read(event_loop);
+                self.seed_from_first_read(initial, first_read);
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -369,6 +383,32 @@ impl DisplayWatch {
             last: initial,
             started: true,
             platform: PlatformWatch::None,
+        }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn test_start_win32_without_hooks(wake: crate::runtime::Waker) -> Option<Self> {
+        let watch = win32::Win32DisplayWatch::new(wake)?;
+        Some(Self {
+            hooks: Vec::new(),
+            last: Vec::new(),
+            started: true,
+            platform: PlatformWatch::Win32(watch),
+        })
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn test_win32_hwnd(&self) -> Option<windows_sys::Win32::Foundation::HWND> {
+        match &self.platform {
+            PlatformWatch::Win32(watch) => Some(watch.hwnd()),
+            PlatformWatch::None => None,
+        }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn test_clear_win32_queued(&self) {
+        if let PlatformWatch::Win32(watch) = &self.platform {
+            watch.clear_queued();
         }
     }
 }

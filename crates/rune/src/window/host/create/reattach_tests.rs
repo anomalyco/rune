@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use super::gpu::{DcompHandoverPlan, dcomp_handover_plan, should_fallback_create_to_warp_hwnd};
 use super::recovery::{
-    HandoverStatus, ReattachTargetInput, ReattachTargetPlan, RecoveryGate, RevalidateAction,
-    decide_session_revalidate, plan_reattach_target, recovery_gate,
+    HandoverStatus, ReattachTargetInput, ReattachTargetPlan, RebindCommitFailure, RecoveryGate,
+    RevalidateAction, TerminalSurfaceRetry, charge_terminal_surface_retry,
+    decide_session_revalidate, on_rebind_commit_failure, plan_reattach_target, recovery_gate,
     should_fallback_reattach_to_warp_hwnd,
 };
+use crate::window::displays::DisplayWatch;
 use crate::gpu::fallback::{GpuMode, Policy};
 use crate::window::surface::win::{SURFACE_BACKOFF, SURFACE_TRIES, SurfaceRetries, SurfaceStep};
 
@@ -344,12 +346,13 @@ fn valid_visual_is_reused_on_surface_only_recovery_and_commit_failure_invalidate
 
     // If first-present commit fails on the reused visual, generation is invalidated and the next
     // recovery tears down and constructs a fresh generation instead of wedging in Handed.
+    let t1 = now + crate::gpu::fallback::FORGIVE_LOSS;
     harness.surface_ok = false;
-    assert!(!harness.recover_step(now + Duration::from_secs(1), true, false, false));
+    assert!(!harness.recover_step(t1, true, false, false));
     assert!(!harness.handover.expect("invalidated handover").valid);
     assert!(!harness.surface_ok);
 
-    assert!(harness.recover_step(now + Duration::from_secs(2), true, true, false));
+    assert!(harness.recover_step(t1 + Duration::from_secs(1), true, true, false));
     let gen2 = harness.handover.expect("fresh handover").generation;
     assert!(gen2 > gen1, "failed commit must force new generation on next recovery");
     assert!(harness.handover_committed);
@@ -489,29 +492,29 @@ fn zero_size_suspended_bounded_retries_and_cancellation_on_close() {
     //    gives up cleanly without leaking targets or spinning forever.
     let mut harness = FakeRecoveryHarness::new(false, true, false);
     harness.lose_composition_device();
-    for i in 0..SURFACE_TRIES {
+    for i in 0..(SURFACE_TRIES - 1) {
         let at = t0 + SURFACE_BACKOFF * u32::from(i);
         assert!(!harness.recover_step(at, false, true, false));
         assert_eq!(harness.active_targets_on_hwnd, 0, "failed DWM retry must not leak a target");
     }
     assert_eq!(harness.retries.mode(), Some(GpuMode::Hardware));
-    // Next attempt switches automatically to opaque WARP HWND and recovers even while DWM is down!
-    let at_sw = t0 + SURFACE_BACKOFF * u32::from(SURFACE_TRIES);
+    // The SURFACE_TRIES-th failure switches automatically to opaque WARP HWND and recovers!
+    let at_sw = t0 + SURFACE_BACKOFF * u32::from(SURFACE_TRIES - 1);
     assert!(harness.recover_step(at_sw, false, true, false));
     assert_eq!(harness.retries.mode(), Some(GpuMode::Software));
     assert_eq!(harness.active_targets_on_hwnd, 0, "opaque automatic WARP uses plain HWND");
     assert_eq!(harness.live_surfaces, 1);
 
-    // Bounded software exhaustion eventually yields GiveUp.
+    // Bounded software exhaustion eventually yields GiveUp on the SURFACE_TRIES-th loss.
     let mut bounded = SurfaceRetries::for_mode(GpuMode::Software);
-    for i in 0..SURFACE_TRIES {
+    for i in 0..(SURFACE_TRIES - 1) {
         assert_eq!(
             bounded.attempt(t0 + SURFACE_BACKOFF * u32::from(i), Policy::Automatic, true),
             SurfaceStep::Replace { mode: GpuMode::Software, switched_to_software: false },
         );
     }
     assert_eq!(
-        bounded.attempt(t0 + SURFACE_BACKOFF * u32::from(SURFACE_TRIES), Policy::Automatic, true),
+        bounded.attempt(t0 + SURFACE_BACKOFF * u32::from(SURFACE_TRIES - 1), Policy::Automatic, true),
         SurfaceStep::GiveUp,
     );
 
@@ -590,4 +593,127 @@ fn win32_session_change_classifier_maps_attach_detach_lock_unlock() {
     assert!(SessionChange::Unlocked.should_revalidate_surface());
     assert!(!SessionChange::Detached.should_revalidate_surface());
     assert!(!SessionChange::Locked.should_revalidate_surface());
+}
+
+#[test]
+#[cfg_attr(target_os = "windows", allow(unsafe_code))]
+fn display_watch_stays_wired_on_windows_without_user_callbacks_for_revalidation() {
+    // Windows MUST install the WM_DISPLAYCHANGE listener even with zero user App::on_displays
+    // callbacks so DComp surface revalidation always runs after RDP/display topology changes.
+    assert!(DisplayWatch::should_start_platform(true, true));
+    assert!(DisplayWatch::should_start_platform(false, true));
+    // Non-Windows skips starting the platform display watcher when no user callback is registered.
+    assert!(!DisplayWatch::should_start_platform(true, false));
+    assert!(DisplayWatch::should_start_platform(false, false));
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_DISPLAYCHANGE};
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let watch = DisplayWatch::test_start_win32_without_hooks(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }))
+        .expect("hookless Win32 display watch must start");
+        let hwnd = watch.test_win32_hwnd().expect("Win32 display watch HWND");
+
+        // SAFETY: `hwnd` is a live hidden window owned by this thread for the lifetime of `watch`.
+        unsafe {
+            SendMessageW(hwnd, WM_DISPLAYCHANGE, 32, (1080 << 16) | 1920);
+            SendMessageW(hwnd, WM_DISPLAYCHANGE, 32, (1440 << 16) | 2560);
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "WM_DISPLAYCHANGE must wake with zero user callbacks");
+        assert_eq!(
+            decide_session_revalidate(false, true, false, false, false, (1920, 1080), false, false, true),
+            RevalidateAction::InvalidateAndRedraw,
+            "wake from hookless WM_DISPLAYCHANGE must revalidate invalidated DComp handover",
+        );
+
+        // Clearing the coalescing flag (as DisplayWatch::refresh does with empty hooks) re-arms it.
+        watch.test_clear_win32_queued();
+        // SAFETY: `hwnd` is still live.
+        unsafe {
+            SendMessageW(hwnd, WM_DISPLAYCHANGE, 32, (1080 << 16) | 1920);
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
+fn terminal_first_present_commit_failures_are_bounded_by_surface_retries() {
+    let t0 = crate::time::now();
+
+    // 1. Terminal window entering Rebinding with zero prior losses (e.g. rebind_alpha): repeated
+    //    IDCompositionDevice::Commit failures charge SurfaceRetries and latch Terminal at
+    //    SURFACE_TRIES instead of spinning forever.
+    let mut retries = SurfaceRetries::for_mode(GpuMode::Hardware);
+    let mut now = t0;
+    for attempt_idx in 0..(SURFACE_TRIES - 1) {
+        let outcome = on_rebind_commit_failure(
+            crate::GpuLossPolicy::Terminal,
+            &mut retries,
+            now,
+            Policy::Automatic,
+            true,
+        );
+        let RebindCommitFailure::RetryAt(at) = outcome else {
+            panic!("expected bounded backoff retry on commit failure {attempt_idx}, got {outcome:?}");
+        };
+        assert!(at > now, "retry deadline must advance with backoff");
+        now = at;
+        assert_eq!(
+            charge_terminal_surface_retry(&mut retries, now),
+            TerminalSurfaceRetry::Proceed,
+            "same-device recreation #{attempt_idx} stays within Terminal retry budget",
+        );
+        assert_eq!(retries.mode(), Some(GpuMode::Hardware), "Terminal never switches to software");
+    }
+    assert_eq!(
+        on_rebind_commit_failure(crate::GpuLossPolicy::Terminal, &mut retries, now, Policy::Automatic, true),
+        RebindCommitFailure::LatchTerminal,
+        "SURFACE_TRIES-th commit failure under Terminal must exhaust budget and latch permanently",
+    );
+    assert_eq!(retries.mode(), None, "exhausted Terminal retry budget must transition to GivenUp");
+    assert_eq!(charge_terminal_surface_retry(&mut retries, now), TerminalSurfaceRetry::Exhausted);
+
+    // 2. Repeated Terminal same-device recreations (surface.rs:418) also terminate at SURFACE_TRIES.
+    let mut same_dev = SurfaceRetries::for_mode(GpuMode::Hardware);
+    for i in 0..(SURFACE_TRIES - 1) {
+        assert_eq!(
+            charge_terminal_surface_retry(&mut same_dev, t0 + SURFACE_BACKOFF * u32::from(i)),
+            TerminalSurfaceRetry::Proceed,
+        );
+    }
+    assert_eq!(
+        charge_terminal_surface_retry(&mut same_dev, t0 + SURFACE_BACKOFF * u32::from(SURFACE_TRIES - 1)),
+        TerminalSurfaceRetry::Exhausted,
+    );
+
+    // 3. Recover policy never latches Terminal on commit failure: backs off while retries or WARP
+    //    fallback remain, then asks for an immediate redraw once the final software slot is spent.
+    let mut recover = SurfaceRetries::for_mode(GpuMode::Software);
+    for i in 0..(SURFACE_TRIES - 1) {
+        let at = t0 + SURFACE_BACKOFF * u32::from(i);
+        assert!(matches!(
+            on_rebind_commit_failure(crate::GpuLossPolicy::Recover, &mut recover, at, Policy::Automatic, true),
+            RebindCommitFailure::RetryAt(_),
+        ));
+        assert_eq!(
+            recover.attempt(at, Policy::Automatic, true),
+            SurfaceStep::Replace { mode: GpuMode::Software, switched_to_software: false },
+        );
+    }
+    assert_eq!(
+        on_rebind_commit_failure(
+            crate::GpuLossPolicy::Recover,
+            &mut recover,
+            t0 + SURFACE_BACKOFF * u32::from(SURFACE_TRIES),
+            Policy::Automatic,
+            true,
+        ),
+        RebindCommitFailure::RetryNow,
+    );
 }
