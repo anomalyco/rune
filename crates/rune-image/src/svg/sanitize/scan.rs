@@ -8,6 +8,9 @@
 
 use super::{SanitizeResult, SvgDiagnostic, SvgDiagnosticKind};
 
+/// Bytes that end an opening-tag or attribute name besides ASCII whitespace.
+const NAME_STOPS: &[u8] = b"/<=>\"'";
+
 pub(super) enum Token<'a> {
     Open {
         name: &'a str,
@@ -26,6 +29,39 @@ pub(super) struct Scanner<'a> {
     seen_comment: bool,
     seen_markup: bool,
     seen_non_ws_text: bool,
+}
+
+/// Fails with a document-level [`SvgDiagnosticKind::MalformedXml`] diagnostic.
+fn malformed<T>(message: impl Into<String>) -> SanitizeResult<T> {
+    Err(SvgDiagnostic::err_new(
+        SvgDiagnosticKind::MalformedXml,
+        message,
+    ))
+}
+
+/// Fails with a document-level [`SvgDiagnosticKind::DisallowedProlog`] diagnostic.
+fn prolog<T>(message: impl Into<String>) -> SanitizeResult<T> {
+    Err(SvgDiagnostic::err_new(
+        SvgDiagnosticKind::DisallowedProlog,
+        message,
+    ))
+}
+
+/// Index of the first non-whitespace byte at or after `i`.
+fn skip_ws(bytes: &[u8], i: usize) -> usize {
+    i + bytes[i.min(bytes.len())..]
+        .iter()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count()
+}
+
+/// Index of the first ASCII whitespace or `stops` byte at or after `i`.
+fn skip_name(bytes: &[u8], i: usize, stops: &[u8]) -> usize {
+    let rest = &bytes[i.min(bytes.len())..];
+    i + rest
+        .iter()
+        .take_while(|&&b| !b.is_ascii_whitespace() && !stops.contains(&b))
+        .count()
 }
 
 impl<'a> Scanner<'a> {
@@ -59,34 +95,22 @@ impl<'a> Scanner<'a> {
             }
             if let Some(comment) = rem.strip_prefix("<!--") {
                 let Some(end) = comment.find("-->") else {
-                    return Err(SvgDiagnostic::err_new(
-                        SvgDiagnosticKind::MalformedXml,
-                        "unterminated XML comment",
-                    ));
+                    return malformed("unterminated XML comment");
                 };
                 let body = &comment[..end];
                 if body.contains("--") || body.ends_with('-') {
-                    return Err(SvgDiagnostic::err_new(
-                        SvgDiagnosticKind::MalformedXml,
-                        "XML comment contains disallowed '--'",
-                    ));
+                    return malformed("XML comment contains disallowed '--'");
                 }
                 self.seen_comment = true;
                 self.pos += 4 + end + 3;
                 continue;
             }
             if rem.starts_with("<!") {
-                return Err(SvgDiagnostic::err_new(
-                    SvgDiagnosticKind::DisallowedProlog,
-                    "XML DTD, entity declaration, or CDATA is not allowed",
-                ));
+                return prolog("XML DTD, entity declaration, or CDATA is not allowed");
             }
             if let Some(pi_rest) = rem.strip_prefix("<?") {
                 let Some(end) = pi_rest.find("?>") else {
-                    return Err(SvgDiagnostic::err_new(
-                        SvgDiagnosticKind::MalformedXml,
-                        "unterminated processing instruction",
-                    ));
+                    return malformed("unterminated processing instruction");
                 };
                 let pi = &pi_rest[..end];
                 if self.seen_xml_decl
@@ -94,10 +118,7 @@ impl<'a> Scanner<'a> {
                     || self.seen_markup
                     || self.seen_non_ws_text
                 {
-                    return Err(SvgDiagnostic::err_new(
-                        SvgDiagnosticKind::DisallowedProlog,
-                        "XML processing instruction is not allowed",
-                    ));
+                    return prolog("XML processing instruction is not allowed");
                 }
                 validate_xml_decl(pi)?;
                 self.seen_xml_decl = true;
@@ -106,24 +127,15 @@ impl<'a> Scanner<'a> {
             }
             if rem.starts_with("</") {
                 let Some(close) = rem.find('>') else {
-                    return Err(SvgDiagnostic::err_new(
-                        SvgDiagnosticKind::MalformedXml,
-                        "unterminated closing tag",
-                    ));
+                    return malformed("unterminated closing tag");
                 };
                 let inner = &rem[2..close];
                 if inner.contains('<') {
-                    return Err(SvgDiagnostic::err_new(
-                        SvgDiagnosticKind::MalformedXml,
-                        "unexpected '<' in closing tag",
-                    ));
+                    return malformed("unexpected '<' in closing tag");
                 }
                 let name = inner.trim();
                 if !is_xml_name(name) {
-                    return Err(SvgDiagnostic::err_new(
-                        SvgDiagnosticKind::MalformedXml,
-                        format!("invalid closing tag name {name:?}"),
-                    ));
+                    return malformed(format!("invalid closing tag name {name:?}"));
                 }
                 self.seen_markup = true;
                 self.pos += close + 1;
@@ -138,35 +150,34 @@ impl<'a> Scanner<'a> {
     /// like `<path a">b">` fail immediately, and requires ASCII whitespace before each attribute.
     fn scan_open_tag(&mut self, rem: &'a str) -> SanitizeResult<Token<'a>> {
         let bytes = rem.as_bytes();
-        let mut i = 1usize;
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && !matches!(bytes[i], b'>' | b'/' | b'<' | b'=' | b'"' | b'\'')
-        {
-            i += 1;
-        }
-        let name = &rem[name_start..i];
+        let mut i = skip_name(bytes, 1, NAME_STOPS);
+        let name = &rem[1..i];
         if !is_xml_name(name) {
-            return Err(SvgDiagnostic::err_new(
-                SvgDiagnosticKind::MalformedXml,
-                format!("invalid opening tag name {name:?}"),
-            ));
+            return malformed(format!("invalid opening tag name {name:?}"));
         }
+        let element_err = |message: String| -> SanitizeResult<Token<'a>> {
+            Err(SvgDiagnostic::err_element(
+                SvgDiagnosticKind::MalformedXml,
+                name,
+                message,
+            ))
+        };
+        let attr_err = |attr: &str, message: String| -> SanitizeResult<Token<'a>> {
+            Err(SvgDiagnostic::err_attr(
+                SvgDiagnosticKind::MalformedXml,
+                name,
+                attr,
+                message,
+            ))
+        };
 
         let mut attrs: Vec<(&'a str, String)> = Vec::new();
         loop {
             let ws_start = i;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
+            i = skip_ws(bytes, i);
             let saw_ws = i > ws_start;
             if i >= bytes.len() {
-                return Err(SvgDiagnostic::err_element(
-                    SvgDiagnosticKind::MalformedXml,
-                    name,
-                    format!("unterminated opening tag <{name}>"),
-                ));
+                return element_err(format!("unterminated opening tag <{name}>"));
             }
             if bytes[i] == b'>' {
                 self.pos += i + 1;
@@ -178,11 +189,7 @@ impl<'a> Scanner<'a> {
             }
             if bytes[i] == b'/' {
                 if bytes.get(i + 1) != Some(&b'>') {
-                    return Err(SvgDiagnostic::err_element(
-                        SvgDiagnosticKind::MalformedXml,
-                        name,
-                        format!("malformed self-closing tag <{name}/>"),
-                    ));
+                    return element_err(format!("malformed self-closing tag <{name}/>"));
                 }
                 self.pos += i + 2;
                 return Ok(Token::Open {
@@ -192,70 +199,36 @@ impl<'a> Scanner<'a> {
                 });
             }
             if !saw_ws {
-                return Err(SvgDiagnostic::err_element(
-                    SvgDiagnosticKind::MalformedXml,
-                    name,
-                    format!("missing whitespace before attribute on <{name}>"),
-                ));
+                return element_err(format!("missing whitespace before attribute on <{name}>"));
             }
             let attr_start = i;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'=' | b'>' | b'/' | b'<' | b'"' | b'\'')
-            {
-                i += 1;
-            }
+            i = skip_name(bytes, i, NAME_STOPS);
             let attr_name = &rem[attr_start..i];
             if !is_xml_name(attr_name) {
-                return Err(SvgDiagnostic::err_element(
-                    SvgDiagnosticKind::MalformedXml,
-                    name,
-                    format!("invalid attribute name {attr_name:?} on <{name}>"),
-                ));
+                return element_err(format!("invalid attribute name {attr_name:?} on <{name}>"));
             }
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
+            i = skip_ws(bytes, i);
             if bytes.get(i) != Some(&b'=') {
-                return Err(SvgDiagnostic::err_attr(
-                    SvgDiagnosticKind::MalformedXml,
-                    name,
-                    attr_name,
-                    format!("expected '=' after attribute {attr_name:?} on <{name}>"),
-                ));
+                let msg = format!("expected '=' after attribute {attr_name:?} on <{name}>");
+                return attr_err(attr_name, msg);
             }
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
+            i = skip_ws(bytes, i + 1);
             let Some(&quote) = bytes.get(i).filter(|&&b| b == b'"' || b == b'\'') else {
-                return Err(SvgDiagnostic::err_attr(
-                    SvgDiagnosticKind::MalformedXml,
-                    name,
-                    attr_name,
-                    format!("attribute {attr_name:?} on <{name}> must be quoted"),
-                ));
+                let msg = format!("attribute {attr_name:?} on <{name}> must be quoted");
+                return attr_err(attr_name, msg);
             };
             i += 1;
             let val_start = i;
             while i < bytes.len() && bytes[i] != quote {
                 if bytes[i] == b'<' {
-                    return Err(SvgDiagnostic::err_attr(
-                        SvgDiagnosticKind::MalformedXml,
-                        name,
-                        attr_name,
-                        format!("unescaped '<' in attribute {attr_name:?} on <{name}>"),
-                    ));
+                    let msg = format!("unescaped '<' in attribute {attr_name:?} on <{name}>");
+                    return attr_err(attr_name, msg);
                 }
                 i += 1;
             }
             if i >= bytes.len() {
-                return Err(SvgDiagnostic::err_attr(
-                    SvgDiagnosticKind::MalformedXml,
-                    name,
-                    attr_name,
-                    format!("unterminated attribute {attr_name:?} on <{name}>"),
-                ));
+                let msg = format!("unterminated attribute {attr_name:?} on <{name}>");
+                return attr_err(attr_name, msg);
             }
             let raw_val = &rem[val_start..i];
             i += 1;
@@ -267,12 +240,8 @@ impl<'a> Scanner<'a> {
                 ));
             }
             if attrs.iter().any(|(k, _)| *k == attr_name) {
-                return Err(SvgDiagnostic::err_attr(
-                    SvgDiagnosticKind::MalformedXml,
-                    name,
-                    attr_name,
-                    format!("duplicate attribute {attr_name:?} on <{name}>"),
-                ));
+                let msg = format!("duplicate attribute {attr_name:?} on <{name}>");
+                return attr_err(attr_name, msg);
             }
             attrs.push((attr_name, decode_entities(raw_val)?));
         }
@@ -284,66 +253,35 @@ impl<'a> Scanner<'a> {
 /// `<?xml-stylesheet ...?>` whose prefix starts with `"xml"`.
 fn validate_xml_decl(pi: &str) -> SanitizeResult<()> {
     let Some(after_xml) = pi.strip_prefix("xml") else {
-        return Err(SvgDiagnostic::err_new(
-            SvgDiagnosticKind::DisallowedProlog,
-            "XML processing instruction is not allowed",
-        ));
+        return prolog("XML processing instruction is not allowed");
     };
-    if !after_xml
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_whitespace)
-    {
-        return Err(SvgDiagnostic::err_new(
-            SvgDiagnosticKind::DisallowedProlog,
-            "XML processing instruction is not allowed",
-        ));
-    }
     let bytes = after_xml.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_whitespace) {
+        return prolog("XML processing instruction is not allowed");
+    }
     let mut i = 0usize;
     let mut seen_version = false;
     let mut seen_encoding = false;
     let mut seen_standalone = false;
     loop {
         let ws_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = skip_ws(bytes, i);
         if i >= bytes.len() {
             break;
         }
         if i == ws_start {
-            return Err(SvgDiagnostic::err_new(
-                SvgDiagnosticKind::DisallowedProlog,
-                "malformed XML declaration",
-            ));
+            return prolog("malformed XML declaration");
         }
         let start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && !matches!(bytes[i], b'=' | b'"' | b'\'' | b'<' | b'>' | b'?')
-        {
-            i += 1;
-        }
+        i = skip_name(bytes, i, b"=\"'<>?");
         let key = &after_xml[start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = skip_ws(bytes, i);
         if bytes.get(i) != Some(&b'=') {
-            return Err(SvgDiagnostic::err_new(
-                SvgDiagnosticKind::DisallowedProlog,
-                "malformed XML declaration",
-            ));
+            return prolog("malformed XML declaration");
         }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = skip_ws(bytes, i + 1);
         let Some(&quote) = bytes.get(i).filter(|&&b| b == b'"' || b == b'\'') else {
-            return Err(SvgDiagnostic::err_new(
-                SvgDiagnosticKind::DisallowedProlog,
-                "malformed XML declaration attribute",
-            ));
+            return prolog("malformed XML declaration attribute");
         };
         i += 1;
         let val_start = i;
@@ -351,10 +289,7 @@ fn validate_xml_decl(pi: &str) -> SanitizeResult<()> {
             i += 1;
         }
         if i >= bytes.len() {
-            return Err(SvgDiagnostic::err_new(
-                SvgDiagnosticKind::MalformedXml,
-                "unterminated XML declaration attribute",
-            ));
+            return malformed("unterminated XML declaration attribute");
         }
         let val = &after_xml[val_start..i];
         i += 1;
@@ -371,19 +306,11 @@ fn validate_xml_decl(pi: &str) -> SanitizeResult<()> {
             "standalone" if !seen_standalone && matches!(val, "yes" | "no") => {
                 seen_standalone = true;
             }
-            _ => {
-                return Err(SvgDiagnostic::err_new(
-                    SvgDiagnosticKind::DisallowedProlog,
-                    format!("disallowed XML declaration parameter {key:?}"),
-                ));
-            }
+            _ => return prolog(format!("disallowed XML declaration parameter {key:?}")),
         }
     }
     if !seen_version {
-        return Err(SvgDiagnostic::err_new(
-            SvgDiagnosticKind::DisallowedProlog,
-            "XML declaration missing version",
-        ));
+        return prolog("XML declaration missing version");
     }
     Ok(())
 }
@@ -397,25 +324,36 @@ fn is_xml_name(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
 }
 
-pub(super) fn validate_entities(raw: &str) -> SanitizeResult<()> {
+/// Walks `raw`'s entity references, handing each preceding literal run and its decoded character
+/// to `emit`, and returns the literal tail after the last reference.
+fn walk_entities<'r>(raw: &'r str, mut emit: impl FnMut(&str, char)) -> SanitizeResult<&'r str> {
     let mut rest = raw;
     while let Some(i) = rest.find('&') {
         let after = &rest[i + 1..];
         let Some(semi) = after.find(';') else {
-            return Err(SvgDiagnostic::err_new(
-                SvgDiagnosticKind::MalformedXml,
-                "malformed XML entity",
-            ));
+            return malformed("malformed XML entity");
         };
-        let ent = &after[..semi];
-        if !matches!(ent, "amp" | "lt" | "gt" | "quot" | "apos") {
-            return Err(SvgDiagnostic::err_new(
-                SvgDiagnosticKind::DisallowedEntity,
-                format!("disallowed XML entity &{ent};"),
-            ));
-        }
+        let ch = match &after[..semi] {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            ent => {
+                return Err(SvgDiagnostic::err_new(
+                    SvgDiagnosticKind::DisallowedEntity,
+                    format!("disallowed XML entity &{ent};"),
+                ));
+            }
+        };
+        emit(&rest[..i], ch);
         rest = &after[semi + 1..];
     }
+    Ok(rest)
+}
+
+pub(super) fn validate_entities(raw: &str) -> SanitizeResult<()> {
+    walk_entities(raw, |_, _| {})?;
     Ok(())
 }
 
@@ -424,36 +362,13 @@ fn decode_entities(raw: &str) -> SanitizeResult<String> {
         return Ok(raw.to_owned());
     }
     let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        let Some(semi) = after.find(';') else {
-            return Err(SvgDiagnostic::err_new(
-                SvgDiagnosticKind::MalformedXml,
-                "malformed XML entity",
-            ));
-        };
-        let ent = &after[..semi];
-        match ent {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            _ => {
-                return Err(SvgDiagnostic::err_new(
-                    SvgDiagnosticKind::DisallowedEntity,
-                    format!("disallowed XML entity &{ent};"),
-                ));
-            }
-        }
-        rest = &after[semi + 1..];
-    }
-    out.push_str(rest);
+    let tail = walk_entities(raw, |text, ch| {
+        out.push_str(text);
+        out.push(ch);
+    })?;
+    out.push_str(tail);
     Ok(out)
 }
-
 pub(super) fn emit_attrs(out: &mut String, attrs: &[(&str, String)]) {
     for (k, v) in attrs {
         out.push(' ');
