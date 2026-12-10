@@ -286,12 +286,18 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
             *generation = self::generation();
             checked.clear();
         }
+        #[cfg(target_os = "macos")]
+        platform::drain_async(*generation, checked);
         if let Some(found) = checked.get(&key) {
             return found.clone();
         }
         // Typing checks a new text per key: keep the cache to the latest few hundred.
         if checked.len() > 256 {
             checked.clear();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(wake) = wake {
+            return platform::request_misspelled(key, *generation, text, wake);
         }
         // macOS finds each text's language from the text, so it checks the whole of it.
         // A page fetches its dictionaries the first time it checks: until they're in, nothing is
@@ -447,8 +453,13 @@ impl Words {
     }
 }
 
-/// How many times the checker thread has brought words back, for a window to draw them.
+/// How many times the checker thread (or native async spell checker) has brought results back.
 pub(crate) fn arrivals() -> u64 { worker::ARRIVED.load(Ordering::Acquire) }
+
+#[cfg(target_os = "macos")]
+pub(crate) fn note_async_arrival() {
+    worker::ARRIVED.fetch_add(1, Ordering::AcqRel);
+}
 
 /// The checker thread, where the platform's checker is slow to call.
 mod worker {
