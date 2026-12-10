@@ -1,0 +1,268 @@
+//! Shelf packing: each page's shelves, their use across frames, and how [`Atlas`] places a mask,
+//! opens a page, and evicts the oldest idle page when every shelf is full.
+
+use super::*;
+
+/// A shelf's use, relative to the frame now in progress: `LastFrame` means it drew a frame ago
+/// and has not been asked for anything since.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Use {
+    /// Untouched in both the last frame and this one.
+    #[default]
+    Idle,
+    /// Touched in the last frame, not yet in this one.
+    LastFrame,
+    /// Touched in this frame.
+    ThisFrame,
+}
+
+pub(super) struct Shelf {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) h: u32,
+    pub(super) used: Use,
+    pub(super) full: bool,
+    pub(super) evicted: bool,
+    pub(super) age: u64,
+    pub(crate) live_texels: u32,
+}
+
+impl Shelf {
+    pub(super) fn new(age: u64) -> Self {
+        Shelf { x: 1, y: 1, h: 0, used: Use::Idle, full: false, evicted: false, age, live_texels: 0 }
+    }
+
+    pub(super) fn reset(&mut self, age: u64) {
+        *self = Self::new(age);
+    }
+
+    pub(super) fn non_empty(&self) -> bool {
+        self.x > 1 || self.y > 1 || self.h > 0
+    }
+
+    /// Rows `[0, y1)` holding every glyph placed since the last reset, with the gutter below.
+    pub(super) fn used_rows(&self) -> Option<(u32, u32)> {
+        self.non_empty().then(|| (0, (self.y + self.h + 1).min(ATLAS_SIZE)))
+    }
+
+    pub(super) fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if self.x + w + 1 > ATLAS_SIZE {
+            self.y += self.h + 1;
+            self.x = 1;
+            self.h = 0;
+        }
+        if self.y + h + 1 > ATLAS_SIZE {
+            self.full = true;
+            return None;
+        }
+        let pos = (self.x, self.y);
+        self.x += w + 1;
+        self.h = self.h.max(h);
+        Some(pos)
+    }
+
+    pub(super) fn touch(&mut self, texels: u32) {
+        self.used = Use::ThisFrame;
+        self.live_texels = self.live_texels.saturating_add(texels);
+    }
+
+    pub(super) fn end_frame(&mut self) {
+        self.used = match self.used {
+            Use::ThisFrame => Use::LastFrame,
+            Use::Idle | Use::LastFrame => Use::Idle,
+        };
+        self.live_texels = 0;
+    }
+}
+
+impl Atlas {
+    pub(super) fn shelf(&self, page: usize) -> &Shelf {
+        if page == 0 { &self.shelf } else { &self.pages[page - 1].shelf }
+    }
+
+    pub(crate) fn shelf_mut(&mut self, page: usize) -> &mut Shelf {
+        if page == 0 { &mut self.shelf } else { &mut self.pages[page - 1].shelf }
+    }
+
+    pub(crate) fn touch(&mut self, page: u16, texels: u32) {
+        if page == 0 {
+            self.shelf.touch(texels);
+        } else if let Some(p) = self.pages.get_mut(page as usize - 1) {
+            p.shelf.touch(texels);
+        }
+    }
+
+    pub(super) fn alloc_page_gen(&mut self) -> u64 {
+        let id = self.next_page_gen;
+        self.next_page_gen = self.next_page_gen.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn evict_page(&mut self, page: usize) {
+        let (mut blanks, mut outline_fills) = (0, false);
+        self.map.retain(|_, v| {
+            let keep = v.mask().is_none_or(|g| usize::from(g.page) != page);
+            if keep {
+                blanks += matches!(v, Residency::Blank) as usize;
+                outline_fills |= v.outline_filled();
+            }
+            keep
+        });
+        if blanks > MAX_BLANKS {
+            self.map.retain(|_, v| !matches!(v, Residency::Blank));
+        }
+        self.outline_fills = outline_fills;
+        if let Some(queue) = self.fills.get_mut(page) { queue.clear(); }
+        let mut empty_icons = 0;
+        self.icons.retain(|_, v| {
+            let keep = v.is_none_or(|g| usize::from(g.page) != page);
+            if keep && v.is_none() { empty_icons += 1; }
+            keep
+        });
+        if empty_icons > MAX_EMPTY_ICONS {
+            self.icons.retain(|_, v| v.is_some());
+        }
+        self.clock += 1;
+        self.resets += 1;
+        let age = self.clock;
+        let next_gen = self.alloc_page_gen();
+        if page == 0 {
+            self.dirty = None;
+            self.dirty_rect = None;
+            self.shelf.reset(age);
+            self.shelf.evicted = true;
+            self.sparse.clear_and_free();
+            self.page0_gen = next_gen;
+        } else if let Some(p) = self.pages.get_mut(page - 1) {
+            p.dirty = None;
+            p.dirty_rect = None;
+            p.shelf.reset(age);
+            p.shelf.evicted = true;
+            p.sparse.clear_and_free();
+            p.epoch = next_gen;
+        }
+        self.sync_gauge();
+    }
+
+    pub(crate) fn page_gen(&self, page: u16) -> u64 {
+        if page == 0 {
+            self.page0_gen
+        } else {
+            self.pages.get(page as usize - 1).map_or(0, |p| p.epoch)
+        }
+    }
+
+    pub(crate) fn begin_frame_with_pins(&mut self, pinned_mask: u32, pin_outlines: bool) {
+        self.missed_this_frame = false;
+        self.begin_outline_frame(pin_outlines);
+        let total = self.page_count();
+        let total_live: u64 = (0..total).map(|p| self.shelf(p).live_texels as u64).sum();
+        let half_page = (ATLAS_SIZE * ATLAS_SIZE / 2) as u64;
+        let needed = ((total_live / half_page) as usize + MAX_STEADY_PAGES)
+            .clamp(MAX_STEADY_PAGES, MAX_OVERFLOW_PAGES);
+        let full_count = (0..total).filter(|&p| self.shelf(p).full).count();
+        if full_count >= needed || total > needed {
+            let keep = needed.min(total);
+            if let Some(oldest) = (0..keep)
+                .filter(|&p| self.shelf(p).full && (pinned_mask & (1u32 << p.min(31))) == 0)
+                .min_by_key(|&p| self.shelf(p).age)
+            {
+                self.evict_page(oldest);
+            }
+            for p in keep..total {
+                if (pinned_mask & (1u32 << p.min(31))) == 0 && self.shelf(p).non_empty() {
+                    self.evict_page(p);
+                }
+            }
+            while self.page_count() > needed {
+                let last = self.page_count() - 1;
+                if (pinned_mask & (1u32 << last.min(31))) != 0 || self.shelf(last).non_empty() {
+                    break;
+                }
+                self.pages.pop();
+            }
+            self.sync_gauge();
+        }
+        for p in 0..self.page_count() {
+            self.shelf_mut(p).end_frame();
+            if (pinned_mask & (1u32 << p.min(31))) != 0 {
+                self.touch(p as u16, 0);
+            }
+        }
+    }
+
+    /// Room for a `w`x`h` mask: its page and place. Each page's CPU copy starts at
+    /// `ATLAS_CPU_START_ROWS` (256 KiB) on its first mask and doubles in row steps up to
+    /// `ATLAS_SIZE` (4 MiB) as shelves fill, so a small overlay or a measure-only text system
+    /// never allocates 4 MiB eagerly.
+    pub(crate) fn alloc(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
+        let (page, ax, ay) = self.place(w, h)?;
+        let sparse = self.backing == AtlasBacking::Gpu
+            && !self.sparse(page).is_some_and(|s| s.external_data)
+            && self.page_data(page).is_none_or(<[u8]>::is_empty);
+        if !sparse {
+            let need_rows = (ay + h + 1).min(ATLAS_SIZE);
+            let data = if page == 0 { &mut self.data } else { &mut self.pages[page - 1].data };
+            trim::ensure_rows(data, need_rows);
+            self.sync_gauge();
+        }
+        Some((page, ax, ay))
+    }
+
+    pub(crate) fn place(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
+        if w == 0 || h == 0 || w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
+            return None;
+        }
+        let total = self.page_count();
+        for p in 0..total {
+            if !self.shelf(p).full && let Some((x, y)) = self.shelf_mut(p).alloc(w, h) {
+                return Some((p, x, y));
+            }
+        }
+        // Try shelf tails on full pages for small glyphs before opening or resetting a page.
+        for p in 0..total {
+            if let Some((x, y)) = self.shelf_mut(p).alloc(w, h) {
+                return Some((p, x, y));
+            }
+        }
+        // Recycle an idle page (untouched in both the last frame and this frame so far).
+        if let Some(p) = (0..total)
+            .filter(|&p| {
+                let s = self.shelf(p);
+                s.used == Use::Idle && s.non_empty()
+            })
+            .min_by_key(|&p| self.shelf(p).age)
+        {
+            self.evict_page(p);
+            let (x, y) = self.shelf_mut(p).alloc(w, h).unwrap();
+            return Some((p, x, y));
+        }
+        // Once we have the steady-state page pair, recycle the oldest page not touched this frame.
+        if total >= MAX_STEADY_PAGES
+            && let Some(p) = (0..total)
+                .filter(|&p| {
+                    let s = self.shelf(p);
+                    s.used != Use::ThisFrame && s.non_empty()
+                })
+                .min_by_key(|&p| self.shelf(p).age)
+        {
+            self.evict_page(p);
+            let (x, y) = self.shelf_mut(p).alloc(w, h).unwrap();
+            return Some((p, x, y));
+        }
+        if total < MAX_OVERFLOW_PAGES {
+            self.clock += 1;
+            let epoch = self.alloc_page_gen();
+            let mut page = AtlasPage::new(self.clock, epoch);
+            let (x, y) = page.shelf.alloc(w, h).unwrap();
+            self.pages.push(page);
+            return Some((self.pages.len(), x, y));
+        }
+        // Every page is referenced by this frame (or pinned by a text flight). Never
+        // overwrite emitted quads to satisfy a later request. Failure is not cached,
+        // so the request can succeed after a subsequent frame frees capacity.
+        self.missed = self.missed.wrapping_add(1);
+        self.missed_this_frame = true;
+        None
+    }
+}
