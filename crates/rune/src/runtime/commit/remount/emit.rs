@@ -60,6 +60,14 @@ impl Plan {
             Plan::Items(p) => p.old_idx,
         }
     }
+
+    #[inline]
+    pub(super) fn path(&self) -> &str {
+        match self {
+            Plan::List(p) => p.path.as_str(),
+            Plan::Items(p) => p.path.as_str(),
+        }
+    }
 }
 
 impl Node {

@@ -332,6 +332,11 @@ impl Requests {
     pub(in crate::runtime) fn glide_reveal(&self) -> &GlideRevealState { &self.glide_reveal }
 
     #[inline]
+    pub(in crate::runtime) fn glide_reveal_is_idle(&self) -> bool {
+        self.glide_reveal.is_idle()
+    }
+
+    #[inline]
     pub(in crate::runtime) fn glide_reveal_viewport(&self) -> Option<NodeId> {
         self.glide_reveal.viewport_id()
     }
@@ -341,11 +346,19 @@ impl Requests {
         self.glide_reveal.reveal()
     }
 
+    #[inline]
+    pub(in crate::runtime) fn glide_reveal_detached(&self) -> bool {
+        self.glide_reveal.detached()
+    }
+
     pub(in crate::runtime) fn take_glide_reveal(&mut self) -> Option<(super::reveal::ScrollReveal, bool)> {
         match std::mem::take(&mut self.glide_reveal) {
             GlideRevealState::Idle => None,
-            GlideRevealState::Approaching { reveal, detached, .. }
-            | GlideRevealState::SettlingExact { reveal, detached, .. } => Some((reveal, detached)),
+            GlideRevealState::Approaching { viewport, reveal, detached, .. }
+            | GlideRevealState::SettlingExact { viewport, reveal, detached, .. } => {
+                self.reveals.retain(|r| r.viewport != viewport);
+                Some((reveal, detached))
+            }
         }
     }
 
@@ -354,16 +367,28 @@ impl Requests {
         step_glide_reveal(&mut self.glide_reveal, event)
     }
 
-    #[inline]
-    pub(in crate::runtime) fn cancel_glide_reveal_for(&mut self, id: NodeId) {
-        if self.glide_reveal.viewport_id() == Some(id) {
+    /// Cancels any active glide reveal and companion `Reveal` targeting viewport `(id, path)`.
+    /// Returns whether a `GlideRevealState` was active on that viewport.
+    pub(in crate::runtime) fn cancel_reveal_for_viewport(&mut self, id: NodeId, path: Option<&str>) -> bool {
+        let was_glide = self.glide_reveal.viewport_id() == Some(id)
+            || path.is_some_and(|vp| self.glide_reveal.viewport() == Some(vp));
+        if let Some(vp) = path {
+            self.reveals.retain(|r| r.viewport != vp);
+        } else if let Some(vp) = self.glide_reveal.viewport_of(id) {
+            self.reveals.retain(|r| r.viewport != vp);
+        }
+        if was_glide {
             let _ = step_glide_reveal(&mut self.glide_reveal, GlideRevealEvent::Cancel);
         }
+        was_glide
     }
 
     #[inline]
     pub(in crate::runtime) fn prune_missing_viewport(&mut self, exists: impl Fn(NodeId) -> bool) {
         if let Some(id) = self.glide_reveal.viewport_id() && !exists(id) {
+            if let Some(vp) = self.glide_reveal.viewport() {
+                self.reveals.retain(|r| r.viewport != vp);
+            }
             let _ = step_glide_reveal(&mut self.glide_reveal, GlideRevealEvent::Cancel);
         }
     }
@@ -438,16 +463,23 @@ impl Transition for Event<'_> {
                     r.scope = None;
                     r.key = key.to_owned();
                     r.highlight = None;
+                    let _ = step_glide_reveal(&mut requests.glide_reveal, GlideRevealEvent::NewTail { viewport, key });
                 }
             }
             Event::Cancel => {
                 requests.keeps.clear();
-                requests.reveals.clear();
-                let _ = step_glide_reveal(&mut requests.glide_reveal, GlideRevealEvent::Cancel);
+                if let Some(vp) = requests.glide_reveal.viewport() {
+                    requests.reveals.retain(|r| r.viewport == vp);
+                } else {
+                    requests.reveals.clear();
+                }
             }
             Event::Destination => {
-                requests.reveals.clear();
-                let _ = step_glide_reveal(&mut requests.glide_reveal, GlideRevealEvent::Cancel);
+                if let Some(vp) = requests.glide_reveal.viewport() {
+                    requests.reveals.retain(|r| r.viewport == vp);
+                } else {
+                    requests.reveals.clear();
+                }
             }
             Event::Stop { viewport } => {
                 requests.reveals.retain(|r| r.viewport != viewport);

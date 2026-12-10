@@ -308,6 +308,48 @@ fn glide_reveal_state_machine_transitions_and_cancellations() {
     assert_eq!(eff, Effects::none());
     assert_eq!(state, GlideRevealState::Idle);
 
+    // BeginApproach clears unless_visible; shared passes_left decrements across SettlingExact -> Approaching
+    // without resetting; ClampEstimate clamps estimated_end; NewTail updates key when not detached;
+    // NoProgress terminates cleanly to Idle.
+    let mut reveal_uv = reveal.clone();
+    reveal_uv.unless_visible = true;
+    let _ = step_glide_reveal(
+        &mut state,
+        GlideRevealEvent::BeginApproach {
+            id,
+            viewport: "root/vp".into(),
+            reveal: reveal_uv,
+            detached: false,
+            estimated_end: 3000.0,
+        },
+    );
+    assert!(matches!(&state, GlideRevealState::Approaching { reveal, passes_left, .. } if !reveal.unless_visible && *passes_left == GLIDE_SETTLE_PASSES));
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::ClampEstimate { max: 2500.0 });
+    assert!(matches!(state, GlideRevealState::Approaching { estimated_end, .. } if (estimated_end - 2500.0).abs() < 1e-6));
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::NewTail { viewport: "root/vp", key: "r120" });
+    assert!(matches!(&state, GlideRevealState::Approaching { reveal, .. } if reveal.key == "r120" && reveal.scope.is_none()));
+    // Enter SettlingExact, then target shifts > viewport away -> re-approaches with decremented shared budget.
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 2400.0, viewport_h: 200.0, gliding: true });
+    let eff = step_glide_reveal(
+        &mut state,
+        GlideRevealEvent::Refined {
+            mounted: false,
+            target_offset: 3200.0,
+            current_offset: 2400.0,
+            aim_offset: Some(2500.0),
+            viewport_h: 200.0,
+            gliding: true,
+        },
+    );
+    assert_eq!(eff, Effects::one(GlideRevealEffect::Retarget { target_offset: 3200.0, detached: false }));
+    assert!(matches!(state, GlideRevealState::Approaching { passes_left, .. } if passes_left == GLIDE_SETTLE_PASSES - 1));
+    // Re-entering SettlingExact preserves decremented passes_left (never resets).
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 3100.0, viewport_h: 200.0, gliding: false });
+    assert!(matches!(state, GlideRevealState::SettlingExact { passes_left, .. } if passes_left == GLIDE_SETTLE_PASSES - 1));
+    // NoProgress terminates cleanly to Idle.
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::NoProgress);
+    assert_eq!(state, GlideRevealState::Idle);
+
     // Stop on another viewport leaves active state alone; Cancel resets to Idle.
     let _ = step_glide_reveal(
         &mut state,
@@ -453,4 +495,260 @@ fn long_jump_animated_reveal_commits_once_on_frame_zero_and_lands_exact() {
         scroll_offset(&rt),
         before_wheel
     );
+}
+
+#[test]
+fn stick_bottom_long_jump_reveal_lands_handles_new_tail_and_repins() {
+    use std::borrow::Cow;
+    use crate::el::{GrowthSpec, col, el, text};
+    use crate::{Cx, El, Env, Runtime, ScrollSpec};
+
+    const DT: f64 = 1.0 / 60.0;
+
+    fn chat_view(rows: &usize, _: &mut Cx<usize>) -> El {
+        let count = *rows;
+        col().size(300.0, 200.0).child(
+            col()
+                .key("chat")
+                .size(300.0, 200.0)
+                .scroll(ScrollSpec::stick_bottom())
+                .child(
+                    col()
+                        .key("list")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .virtual_overscan(0.5, 0.25)
+                        .virtual_rows(
+                            count,
+                            30.0,
+                            |_: &usize, i| Cow::Owned(format!("r{i}")),
+                            |_: &usize, i| el().w_full().h(44.0).child(text(format!("msg {i}"))),
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(100usize, chat_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Scroll to the top so we are unpinned and far from the tail.
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("chat", 0.0);
+        false
+    });
+    rt.frame(DT);
+    assert_eq!(rt.scroll_pinned("chat"), Some(false));
+
+    // Long-jump animated reveal to the last row (not detached): enters Approaching without
+    // prematurely pinning mid-glide.
+    rt.update_if(|_, tx| {
+        tx.scroll_center_in("chat", "r99");
+        false
+    });
+    rt.frame(DT);
+    assert!(matches!(rt.scroll.requests.glide_reveal(), GlideRevealState::Approaching { .. }));
+    assert_eq!(rt.scroll_pinned("chat"), Some(false), "must not pin prematurely while approaching");
+
+    // Append a new tail row mid-glide and fire NewTail: GlideRevealState updates target key.
+    let vp_path = rt.scroll.requests.glide_reveal().viewport().expect("active vp").to_owned();
+    rt.update(|rows, _| *rows = 101);
+    rt.scroll.requests.step(Event::NewTail { viewport: &vp_path, key: "r100" });
+    assert_eq!(
+        rt.scroll.requests.glide_reveal().reveal().map(|r| r.key.as_str()),
+        Some("r100"),
+        "NewTail must update active GlideRevealState target key"
+    );
+
+    for _ in 0..400 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
+    assert!(rt.scroll.requests.glide_reveal().is_idle(), "stick_bottom glide reveal must settle to Idle");
+    assert_eq!(rt.scroll_pinned("chat"), Some(true), "stick_bottom long-jump reveal to tail must re-pin on landing");
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("r100") && !e.exiting),
+        "new tail row r100 must be mounted after landing"
+    );
+}
+
+#[test]
+fn unrelated_viewport_wheel_keeps_approaching_and_touch_cancels_settling_without_snap_back() {
+    use std::borrow::Cow;
+    use crate::el::{col, el, row, text};
+    use crate::{Cx, El, Env, Runtime, ScrollSpec};
+
+    const DT: f64 = 1.0 / 60.0;
+
+    fn two_panes(_: &(), _: &mut Cx<()>) -> El {
+        let pane = |name: &'static str| {
+            col()
+                .key(name)
+                .size(150.0, 200.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .key("list")
+                        .w_full()
+                        .virtual_overscan(0.5, 0.25)
+                        .virtual_rows(
+                            120,
+                            30.0,
+                            |_: &(), i| Cow::Owned(format!("r{i}")),
+                            |_: &(), i| {
+                                let h = if i.is_multiple_of(2) { 44.0 } else { 52.0 };
+                                el().w_full().h(h).child(text(format!("{name} {i}")))
+                            },
+                        ),
+                )
+        };
+        row().size(300.0, 200.0).child(pane("left")).child(pane("right"))
+    }
+
+    let offset_of = |rt: &Runtime<()>, name: &str| -> f64 {
+        let i = rt.tree.nodes.iter().position(|n| n.named(name)).expect(name);
+        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
+    };
+
+    let mut rt = Runtime::new((), two_panes, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Start long-jump glide reveal on `left`, then wheel on unrelated `right` pane.
+    rt.update_if(|_, tx| {
+        tx.scroll_center_in("left", "r90");
+        false
+    });
+    rt.frame(DT);
+    assert!(matches!(rt.scroll.requests.glide_reveal(), GlideRevealState::Approaching { .. }));
+
+    rt.wheel(225.0, 100.0, -80.0);
+    rt.frame(DT);
+    assert!(
+        !rt.scroll.requests.glide_reveal().is_idle(),
+        "wheeling unrelated right pane must not cancel left's active GlideRevealState"
+    );
+    assert!(offset_of(&rt, "right") > 0.0, "right pane scrolled from wheel");
+
+    for _ in 0..360 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
+    assert!(rt.scroll.requests.glide_reveal().is_idle());
+    let left_r90 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.contains("left") && e.key.as_deref() == Some("r90") && !e.exiting)
+        .expect("left r90 must mount and settle even after right pane wheel");
+    let mid = left_r90.rect[1] + left_r90.rect[3] * 0.5;
+    assert!((mid - 100.0).abs() < 1.5, "left r90 centred at 100.0, got {mid}");
+
+    // 2. Restart long-jump on `left`, advance until SettlingExact, then cancel via vertical touch pan
+    //    and verify companion Reveal is also cleared so follow_keeps never snaps back.
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("left", 0.0);
+        false
+    });
+    rt.frame(DT);
+    rt.update_if(|_, tx| {
+        tx.scroll_center_in("left", "r90");
+        false
+    });
+    let mut entered_settling = false;
+    for _ in 0..120 {
+        rt.frame(DT);
+        if matches!(rt.scroll.requests.glide_reveal(), GlideRevealState::SettlingExact { .. }) {
+            entered_settling = true;
+            break;
+        }
+    }
+    assert!(entered_settling, "must enter SettlingExact while gliding to r90");
+
+    let touched = rt.touch_scroll_start(75.0, 100.0);
+    let (pan_id, horiz) = rt.touch_scroll_pan(75.0, 100.0, false, touched);
+    assert!(!horiz);
+    let pan_id = pan_id.expect("vertical touch pan on left");
+    rt.touch_scroll_move(pan_id, 60.0);
+    rt.touch_scroll_end(Some(pan_id), 0.0);
+    rt.frame(DT);
+    assert!(rt.scroll.requests.glide_reveal().is_idle(), "touch pan must cancel SettlingExact");
+    assert!(
+        rt.scroll.requests.reveals().all(|r| !r.viewport.ends_with("left")),
+        "touch pan must also clear companion sticky::Reveal so follow_keeps cannot snap back"
+    );
+    let after_touch = offset_of(&rt, "left");
+    for _ in 0..60 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
+    assert!(
+        (offset_of(&rt, "left") - after_touch).abs() < 2.0,
+        "left viewport must stay where touch dragged it ({after_touch} -> {})",
+        offset_of(&rt, "left")
+    );
+}
+
+#[test]
+fn gross_under_and_over_estimation_converge_to_exact_measured_row() {
+    use std::borrow::Cow;
+    use crate::el::{col, el, text};
+    use crate::{Cx, El, Env, Runtime, ScrollSpec};
+
+    const DT: f64 = 1.0 / 60.0;
+
+    for (label, estimate, actual) in [("under-est", 16.0f32, 64.0f32), ("over-est", 120.0f32, 24.0f32)] {
+        let mut rt = Runtime::new(
+            (estimate, actual),
+            |&(est, act): &(f32, f32), _: &mut Cx<(f32, f32)>| {
+                col().size(300.0, 200.0).child(
+                    col()
+                        .key("vp")
+                        .size(300.0, 200.0)
+                        .scroll(ScrollSpec::default())
+                        .child(
+                            col()
+                                .key("list")
+                                .w_full()
+                                .virtual_overscan(0.5, 0.25)
+                                .virtual_rows(
+                                    80,
+                                    est,
+                                    |_: &(f32, f32), i| Cow::Owned(format!("r{i}")),
+                                    move |_: &(f32, f32), i| el().w_full().h(act).child(text(format!("r {i}"))),
+                                ),
+                        ),
+                )
+            },
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let commits0 = rt.stats.commits;
+        rt.update_if(|_, tx| {
+            tx.scroll_center_in("vp", "r60");
+            false
+        });
+        rt.frame(DT);
+        assert!(rt.stats.commits - commits0 <= 1, "{label}: frame 0 must run at most 1 commit");
+
+        for _ in 0..480 {
+            if !rt.frame(DT) {
+                break;
+            }
+        }
+        assert!(rt.scroll.requests.glide_reveal().is_idle(), "{label}: must converge to Idle without stranding");
+        let r60 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("r60") && !e.exiting)
+            .unwrap_or_else(|| panic!("{label}: r60 must be mounted after landing"));
+        let mid = r60.rect[1] + r60.rect[3] * 0.5;
+        assert!(
+            (mid - 100.0).abs() < 1.5,
+            "{label}: r60 must land centred at 100.0, got {mid} (rect={:?})",
+            r60.rect
+        );
+    }
 }

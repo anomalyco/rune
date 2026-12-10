@@ -218,16 +218,9 @@ impl RuntimeCore {
     pub(in crate::runtime) fn measure_commit(&mut self, app: &dyn ViewDriver, tx: &Tx) -> Measured {
         self.stats.reset_layout_pass();
         let (kind, blocker) = self.commit_kind_with_blocker(tx);
-        #[cfg(debug_assertions)]
-        if kind == CommitKind::Rebuild
-            && self.commit.watch.cause == CommitWhy::VIRTUAL
-            && let Some((path, blocker)) = blocker
-            && let Some(reason) = blocker.warning()
-        {
-            crate::tooling::perf_warn::virtual_remount_fallback(&path, reason);
+        if kind == CommitKind::Rebuild && let Some((path, blocker)) = blocker {
+            blocker.warn_virtual_fallback(self.commit.watch.cause, &path);
         }
-        #[cfg(not(debug_assertions))]
-        let _ = blocker;
         if kind == CommitKind::Relayout {
             // The view keeps what it last read; `settle_layout_reads` and the caret check run it
             // when the new layout moves them.
@@ -261,6 +254,11 @@ impl RuntimeCore {
                     commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
                     commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
                     commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }
+                    commit::remount::RemountOutcome::FallbackBlocked(path, blocker) => {
+                        blocker.warn_virtual_fallback(this.commit.watch.cause, &path);
+                        this.refresh_layout_seen();
+                        this.measure(app, tx)
+                    }
                 }
             });
         }

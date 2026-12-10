@@ -46,8 +46,21 @@ impl RemountBlocker {
             Self::NestedVirtualItems => Some("it contains a nested `.virtual_items(..)` container"),
             Self::VirtualItemsScrollX => Some("the `.virtual_items(..)` container itself scrolls horizontally; put `.virtual_items(..)` on a child inside the scroll viewport so entering items can remount without rebuilding the view"),
             Self::NestedVirtual => Some("the `.virtual_items(..)` container holds a nested virtual list"),
-            Self::ContainsRetained => Some("the list container itself is a mounted `RetainedRegion`; place `RetainedRegion` inside row children so staying rows can remount without rebuilding the view"),
+            Self::ContainsRetained => Some("it hosted, mounted, or unmounted a `RetainedRegion` during virtual scroll; falling back to full rebuild so retained regions stay synchronized"),
         }
+    }
+
+    /// Emits the debug fallback warning when a scroll-only virtual commit falls back to rebuild.
+    #[inline]
+    pub(in crate::runtime) fn warn_virtual_fallback(self, cause: u16, path: &str) {
+        #[cfg(debug_assertions)]
+        if cause == CommitWhy::VIRTUAL
+            && let Some(reason) = self.warning()
+        {
+            crate::tooling::perf_warn::virtual_remount_fallback(path, reason);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (cause, path);
     }
 }
 

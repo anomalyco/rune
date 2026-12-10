@@ -4,8 +4,10 @@ use super::*;
 use crate::el::virtual_list::VirtualList;
 
 mod glide;
+#[cfg(test)]
+pub(in crate::runtime) use glide::GLIDE_SETTLE_PASSES;
 pub(in crate::runtime) use glide::{
-    GLIDE_SETTLE_PASSES, GlideRevealEffect, GlideRevealEvent, GlideRevealState, step_glide_reveal,
+    GlideRevealEffect, GlideRevealEvent, GlideRevealState, step_glide_reveal,
 };
 
 /// One `Tx::scroll_into_view`, `Tx::scroll_center` or `Tx::scroll_center_highlight_*` request.
@@ -202,7 +204,6 @@ impl RuntimeCore {
         self.resolve_stale_virtuals_for_reveal(app, scope, key);
         let glide = r.animated && !instant && !self.reduced_motion && !self.settled;
         if glide && self.try_begin_glide_reveal(app, r, released) {
-            self.reveal_row_x(app, scope, key, highlight, true);
             return;
         }
         let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, released);
@@ -231,10 +232,23 @@ impl RuntimeCore {
         self.reveal_row_x(app, scope, key, highlight, instant || glide);
     }
 
-    /// Cancels any active long-jump glide reveal targeting `id` (e.g. on user touch/drag scroll).
+    /// Cancels any active long-jump glide reveal and companion `sticky::Reveal` targeting `id`.
     #[inline]
     pub(in crate::runtime) fn cancel_glide_reveal_for(&mut self, id: NodeId) {
-        self.scroll.requests.cancel_glide_reveal_for(id);
+        let path = self.tree.node_index.get(&id).map(|&i| self.tree.nodes[i].path.as_str());
+        let _ = self.scroll.requests.cancel_reveal_for_viewport(id, path);
+    }
+
+    /// Cancels any active glide reveal and companion `sticky::Reveal` on `id`, and halts any
+    /// programmatic glide left running toward an unrefined estimate.
+    pub(in crate::runtime) fn cancel_and_halt_glide_reveal_for(&mut self, id: NodeId) {
+        let path = self.tree.node_index.get(&id).map(|&i| self.tree.nodes[i].path.as_str());
+        if self.scroll.requests.cancel_reveal_for_viewport(id, path)
+            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+            && matches!(st.mode, ScrollMode::Glide { direct: false, .. })
+        {
+            st.halt();
+        }
     }
 
     /// Advances an active long-jump animated reveal (`GlideRevealState`) once per frame after
@@ -245,20 +259,20 @@ impl RuntimeCore {
             return false;
         };
         let Some(&s_idx) = self.tree.node_index.get(&id) else {
-            let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::Missing);
+            self.cancel_glide_reveal_for(id);
             return false;
         };
         if self.tree.nodes[s_idx].hidden || self.subtree_exiting(s_idx) {
-            let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::Missing);
+            self.cancel_glide_reveal_for(id);
             return false;
         }
         let viewport_h = f64::from(self.tree.nodes[s_idx].local.h);
         let Some((offset, mode)) = self.scroll.scrolls.get(&id).map(|st| (st.offset, st.mode)) else {
-            let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::Missing);
+            self.cancel_glide_reveal_for(id);
             return false;
         };
         if !matches!(mode, ScrollMode::Glide { direct: false, .. } | ScrollMode::Rest(_)) {
-            let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::Cancel);
+            self.cancel_glide_reveal_for(id);
             return false;
         }
         if self.reduced_motion || self.settled {
@@ -279,12 +293,16 @@ impl RuntimeCore {
                 armed |= self.refine_glide_reveal(app, id);
             }
         }
-        armed
+        armed || !self.scroll.requests.glide_reveal_is_idle()
     }
 
     fn try_begin_glide_reveal(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, released: &[NodeId]) -> bool {
         let Some(g) = self.resolve_reveal_geometry(r) else { return false };
         if !g.estimated || g.viewport <= 0.0 {
+            return false;
+        }
+        // Keep another viewport's in-flight glide reveal intact: fall back to synchronous placement.
+        if self.scroll.requests.glide_reveal_viewport().is_some_and(|active| active != g.id) {
             return false;
         }
         let Some((start, v0, pinned)) = self.scroll.scrolls.get(&g.id).map(|st| (st.offset, st.glide(), st.pinned())) else {
@@ -343,7 +361,20 @@ impl RuntimeCore {
                 let max = self.scroll_overflow(i).max(0.0);
                 if let Some(st) = self.scroll.scrolls.get_mut(&g.id) {
                     st.max = max;
+                    st.offset = st.offset.clamp(0.0, max);
+                    if let ScrollMode::Glide { v, to, direct, .. } = st.mode
+                        && let Some(aim) = to.offset()
+                        && aim > max
+                    {
+                        let new_to = if detached { GlideTo::OffsetDetached(max) } else { GlideTo::Offset(max) };
+                        st.mode = st.mode.to_glide_with(
+                            scroll_offset::retarget_v(st.glide_spring(), st.offset, v, max),
+                            new_to,
+                            direct,
+                        );
+                    }
                 }
+                let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::ClampEstimate { max });
             }
         }
         true
@@ -353,21 +384,22 @@ impl RuntimeCore {
         let Some(reveal) = self.scroll.requests.glide_reveal_request().cloned() else {
             return false;
         };
+        let detached_before = self.scroll.requests.glide_reveal_detached();
         let mut armed = false;
         for _ in 0..2 {
             let Some(g) = self.resolve_reveal_geometry(&reveal) else {
-                let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::Missing);
+                self.cancel_glide_reveal_for(id);
                 return armed;
             };
             if g.id != id {
-                let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::Missing);
+                self.cancel_glide_reveal_for(id);
                 return armed;
             }
             let Some((cur, mode)) = self.scroll.scrolls.get_mut(&id).map(|st| {
                 st.max = g.max;
                 (st.offset, st.mode)
             }) else {
-                let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::Missing);
+                self.cancel_glide_reveal_for(id);
                 return armed;
             };
             let aim_offset = match mode {
@@ -405,31 +437,54 @@ impl RuntimeCore {
                             armed = true;
                         }
                     }
-                    GlideRevealEffect::MountAndRefine { target_offset, detached } => {
-                        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                            if (target_offset - st.offset).abs() >= 0.5 {
-                                let before = st.offset;
-                                st.offset = target_offset;
-                                st.moved();
-                                if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                            }
-                            if detached && st.offset >= st.max - 0.5 { st.let_down = true; }
+                    GlideRevealEffect::MountAndRefine { detached } => {
+                        if detached && let Some(st) = self.scroll.scrolls.get_mut(&id) && st.offset >= st.max - 0.5 {
+                            st.let_down = true;
                         }
                         if self.virtual_window_changed() {
                             self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
                             if let Some(&i) = self.tree.node_index.get(&id) {
                                 let max = self.scroll_overflow(i).max(0.0);
-                                if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.max = max; }
+                                if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                                    st.max = max;
+                                    st.offset = st.offset.clamp(0.0, max);
+                                }
                             }
                             remounted = true;
                             armed = true;
+                        } else if !self.virtual_filling() {
+                            let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::NoProgress);
+                            self.cancel_glide_reveal_for(id);
+                            return armed;
                         }
                     }
                     GlideRevealEffect::Launch { .. } | GlideRevealEffect::RefineExact => {}
                 }
             }
-            if !g.estimated && self.scroll.requests.glide_reveal_viewport().is_none() {
-                self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true);
+            if self.scroll.requests.glide_reveal_is_idle() {
+                if !g.estimated {
+                    self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true);
+                }
+                if g.stick && !self.viewport_growing(g.s_idx) {
+                    let mut pinned_now = false;
+                    if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                        if detached_before && st.offset >= st.max - 0.5 {
+                            st.let_down = true;
+                        } else if !detached_before
+                            && !st.let_down
+                            && st.glide().is_none()
+                            && st.mode.wheel().is_none()
+                            && st.offset >= st.max - 0.5
+                            && st.coast().abs() <= 1.0
+                        {
+                            st.pin();
+                            pinned_now = true;
+                        }
+                    }
+                    if pinned_now {
+                        self.disarm_stop_if_past(g.s_idx);
+                    }
+                }
             }
             if !remounted { break; }
         }

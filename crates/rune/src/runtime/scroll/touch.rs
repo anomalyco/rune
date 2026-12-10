@@ -326,7 +326,7 @@ impl RuntimeCore {
                         st.note_source(crate::ScrollSource::Direct);
                         if track_hand { st.hand_moved(now); }
                     }
-                    self.cancel_glide_reveal_for(id);
+                    if !horizontal { self.cancel_glide_reveal_for(id); }
                     self.pointer.scroll_cancels_press(&self.tree, id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {

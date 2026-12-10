@@ -10,8 +10,8 @@ use rune_motion::NodeId;
 use super::ScrollReveal;
 use crate::machine::Effects;
 
-/// Maximum exact-geometry refinement passes once a long-jump animated reveal enters the
-/// destination overscan window.
+/// Maximum exact-geometry refinement and re-approach passes across the entire lifetime of one
+/// long-jump animated reveal.
 pub(in crate::runtime) const GLIDE_SETTLE_PASSES: u8 = 8;
 
 /// Explicit state machine for long-jump animated virtual reveals.
@@ -25,6 +25,7 @@ pub(in crate::runtime) enum GlideRevealState {
         reveal: ScrollReveal,
         detached: bool,
         estimated_end: f64,
+        passes_left: u8,
     },
     SettlingExact {
         id: NodeId,
@@ -60,10 +61,30 @@ impl GlideRevealState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn viewport_of(&self, target: NodeId) -> Option<&str> {
+        match self {
+            Self::Approaching { id, viewport, .. } | Self::SettlingExact { id, viewport, .. }
+                if *id == target =>
+            {
+                Some(viewport.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub(in crate::runtime) fn reveal(&self) -> Option<&ScrollReveal> {
         match self {
             Self::Idle => None,
             Self::Approaching { reveal, .. } | Self::SettlingExact { reveal, .. } => Some(reveal),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn detached(&self) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Approaching { detached, .. } | Self::SettlingExact { detached, .. } => *detached,
         }
     }
 }
@@ -75,6 +96,13 @@ pub(in crate::runtime) enum GlideRevealEvent<'a> {
         reveal: ScrollReveal,
         detached: bool,
         estimated_end: f64,
+    },
+    ClampEstimate {
+        max: f64,
+    },
+    NewTail {
+        viewport: &'a str,
+        key: &'a str,
     },
     Tick {
         offset: f64,
@@ -89,7 +117,7 @@ pub(in crate::runtime) enum GlideRevealEvent<'a> {
         viewport_h: f64,
         gliding: bool,
     },
-    Missing,
+    NoProgress,
     ReleasePin {
         viewport: &'a str,
     },
@@ -111,7 +139,6 @@ pub(in crate::runtime) enum GlideRevealEffect {
         detached: bool,
     },
     MountAndRefine {
-        target_offset: f64,
         detached: bool,
     },
 }
@@ -122,7 +149,7 @@ pub(in crate::runtime) fn step_glide_reveal(
     event: GlideRevealEvent<'_>,
 ) -> Effects<GlideRevealEffect> {
     match event {
-        GlideRevealEvent::Cancel | GlideRevealEvent::Missing => {
+        GlideRevealEvent::Cancel | GlideRevealEvent::NoProgress => {
             *state = GlideRevealState::Idle;
             Effects::none()
         }
@@ -144,13 +171,36 @@ pub(in crate::runtime) fn step_glide_reveal(
             }
             Effects::none()
         }
-        GlideRevealEvent::BeginApproach { id, viewport, reveal, detached, estimated_end } => {
+        GlideRevealEvent::NewTail { viewport: target, key } => {
+            match state {
+                GlideRevealState::Approaching { viewport, reveal, detached, .. }
+                | GlideRevealState::SettlingExact { viewport, reveal, detached, .. }
+                    if viewport == target && !*detached =>
+                {
+                    reveal.scope = None;
+                    reveal.key.clear();
+                    reveal.key.push_str(key);
+                    reveal.highlight = None;
+                }
+                _ => {}
+            }
+            Effects::none()
+        }
+        GlideRevealEvent::ClampEstimate { max } => {
+            if let GlideRevealState::Approaching { estimated_end, .. } = state {
+                *estimated_end = estimated_end.clamp(0.0, max.max(0.0));
+            }
+            Effects::none()
+        }
+        GlideRevealEvent::BeginApproach { id, viewport, mut reveal, detached, estimated_end } => {
+            reveal.unless_visible = false;
             *state = GlideRevealState::Approaching {
                 id,
                 viewport,
                 reveal,
                 detached,
                 estimated_end,
+                passes_left: GLIDE_SETTLE_PASSES,
             };
             Effects::one(GlideRevealEffect::Launch { estimated_end, detached })
         }
@@ -158,7 +208,7 @@ pub(in crate::runtime) fn step_glide_reveal(
             GlideRevealState::Idle => Effects::none(),
             GlideRevealState::Approaching { estimated_end, .. } => {
                 if (offset - *estimated_end).abs() <= viewport_h.max(0.0) || !gliding {
-                    if let GlideRevealState::Approaching { id, viewport, reveal, detached, .. } =
+                    if let GlideRevealState::Approaching { id, viewport, reveal, detached, passes_left, .. } =
                         std::mem::take(state)
                     {
                         *state = GlideRevealState::SettlingExact {
@@ -166,7 +216,7 @@ pub(in crate::runtime) fn step_glide_reveal(
                             viewport,
                             reveal,
                             detached,
-                            passes_left: GLIDE_SETTLE_PASSES,
+                            passes_left,
                         };
                     }
                     Effects::one(GlideRevealEffect::RefineExact)
@@ -216,6 +266,7 @@ pub(in crate::runtime) fn step_glide_reveal(
                     }
                 } else if (target_offset - current_offset).abs() > viewport_h.max(0.0) {
                     if *passes_left > 0 {
+                        let next_passes = *passes_left - 1;
                         if let GlideRevealState::SettlingExact { id, viewport, reveal, detached, .. } =
                             std::mem::take(state)
                         {
@@ -225,6 +276,7 @@ pub(in crate::runtime) fn step_glide_reveal(
                                 reveal,
                                 detached,
                                 estimated_end: target_offset,
+                                passes_left: next_passes,
                             };
                         }
                         if !gliding || aim_offset.is_none_or(|aim| (target_offset - aim).abs() >= 0.5) {
@@ -243,9 +295,17 @@ pub(in crate::runtime) fn step_glide_reveal(
                     } else {
                         Effects::none()
                     }
+                } else if (target_offset - current_offset).abs() >= 0.5 {
+                    if *passes_left > 0 {
+                        *passes_left -= 1;
+                        Effects::one(GlideRevealEffect::Retarget { target_offset, detached })
+                    } else {
+                        *state = GlideRevealState::Idle;
+                        Effects::none()
+                    }
                 } else if *passes_left > 0 {
                     *passes_left -= 1;
-                    Effects::one(GlideRevealEffect::MountAndRefine { target_offset, detached })
+                    Effects::one(GlideRevealEffect::MountAndRefine { detached })
                 } else {
                     *state = GlideRevealState::Idle;
                     Effects::none()

@@ -727,7 +727,7 @@ impl RuntimeCore {
         }
         for r in self.scroll.requests.reveals() {
             if r.at_end && let Some(&id) = self.tree.path_ids.get(r.viewport.as_str())
-                && let Some(scroll) = self.scroll.scrolls.get_mut(&id) && scroll.glide().is_none()
+                && self.scroll.requests.glide_reveal_viewport() != Some(id) && let Some(scroll) = self.scroll.scrolls.get_mut(&id)
             {
                 scroll.pin();
             }

@@ -791,3 +791,76 @@ fn retained_region_in_staying_virtual_row_remounts_and_leaving_or_entering_falls
     assert!(rt.stats.rebuilds > rb2, "entering RetainedRegion row must fall back to full Rebuild");
     assert!(rt.state.row45.is_mounted(), "entering RetainedRegion row must mount");
 }
+
+#[test]
+fn cloned_entering_retained_region_row_falls_back_from_remount() {
+    use crate::RetainedRegion;
+    use crate::el::el;
+
+    struct State {
+        header: RetainedRegion,
+        row45: RetainedRegion,
+        cached_row45: El,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .size(300.0, 240.0)
+            .child(
+                s.header
+                    .view("hdr", |s: &State, _| text(format!("hdr:{}", s.tick)).key("hdr-txt").size(300.0, 40.0))
+                    .size(300.0, 40.0),
+            )
+            .child(
+                col()
+                    .key("vp")
+                    .size(300.0, 200.0)
+                    .scroll(ScrollSpec::default())
+                    .child(col().key("list").w(300.0).virtual_overscan(1.0, 0.5).virtual_rows(
+                        60,
+                        40.0,
+                        |_: &State, i| Cow::Owned(format!("r{i}")),
+                        |s: &State, i| {
+                            if i == 45 {
+                                // Cloned pre-built El bypasses `RetainedRegion::view` during `build_rows`,
+                                // so `replayed.retained_seen` stays false; `may_have_retained_in` must catch it.
+                                s.cached_row45.clone()
+                            } else {
+                                el().size(300.0, 40.0).child(text(format!("plain-{i}")))
+                            }
+                        },
+                    )),
+            )
+    }
+
+    let row45 = RetainedRegion::new();
+    let cached_row45 = col().size(300.0, 40.0).child(
+        row45
+            .view("vr-45", |s: &State, _| text(format!("r45:{}", s.tick)).key("vr45-txt").size(300.0, 40.0))
+            .size(300.0, 40.0),
+    );
+    let mut rt = Runtime::new(
+        State { header: RetainedRegion::new(), row45, cached_row45, tick: 0 },
+        view,
+        (300.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.header.is_mounted());
+    assert!(!rt.state.row45.is_mounted());
+
+    let rb0 = rt.stats.rebuilds;
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 1760.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.stats.rebuilds > rb0, "cloned entering RetainedRegion row must fall back to full Rebuild");
+    assert!(rt.state.row45.is_mounted(), "cloned entering RetainedRegion row must expand and mount");
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("vr45-txt") && !e.exiting),
+        "cloned entering RetainedRegion child must mount"
+    );
+}
