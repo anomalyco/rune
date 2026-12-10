@@ -6,8 +6,10 @@
 //! selection, accessibility, remount eligibility and prune tests stay unchanged. Each table
 //! remembers the exact [`VirtualParkEnv`] under which its `measured` heights were laid out
 //! (stored inside `VirtualList::heights_cache`) rather than the unmount commit's environment.
-//! All parked tables are flushed immediately on `CommitState::rest()` and
-//! `CommitState::clear_memo()`.
+//! On native targets, periodic active `CommitState::trim_unused(now_s)` sweeps also expire parked
+//! tables aged `>= MemoCache::COLD_MAX_AGE_SECS` (`15 s`) and shrink slack buffer capacity while
+//! leaving mounted `CommitState::virtuals` intact. All parked tables are flushed immediately on
+//! `CommitState::rest()` and `CommitState::clear_memo()`.
 
 use std::collections::VecDeque;
 
@@ -20,9 +22,32 @@ pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 16;
 /// Upper bound on total row keys held across all parked virtual tables.
 pub(in crate::runtime) const RECENT_VIRTUALS_MAX_KEYS: usize = 65_536;
 
+/// Clock stamp of a parked [`VirtualList`] for native `TrimUnused` age expiry.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ParkedAt {
+    /// Parked during `apply` or `prune_exited` before `commit` stamps it with `now_clock()`.
+    Pending,
+    /// Stamped with a finite `RuntimeCore::now_clock()` reading (seconds).
+    At(f64),
+    /// Explicitly stamped with a non-finite reading (`NaN`/`±inf`): never age-expires
+    /// (still bounded by LRU cap, key cap, and `rest()`/`clear()`).
+    Unstamped,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ParkedAt {
+    #[inline]
+    fn from_clock(now_s: f64) -> Self {
+        if now_s.is_finite() { Self::At(now_s) } else { Self::Unstamped }
+    }
+}
+
 struct ParkedVirtual {
     path: Box<str>,
     list: VirtualList,
+    #[cfg(not(target_arch = "wasm32"))]
+    parked_at: ParkedAt,
 }
 
 /// Small oldest-first LRU cache of recently-unmounted [`VirtualList`] tables (newest at back),
@@ -58,7 +83,95 @@ impl RecentVirtuals {
             }
         }
         self.total_keys += keys_len;
-        self.entries.push_back(ParkedVirtual { path: path.into_boxed_str(), list });
+        self.entries.push_back(ParkedVirtual {
+            path: path.into_boxed_str(),
+            list,
+            #[cfg(not(target_arch = "wasm32"))]
+            parked_at: ParkedAt::Pending,
+        });
+    }
+
+    /// Stamps any newly-parked entries (`ParkedAt::Pending`) with one `RuntimeCore::now_clock()`
+    /// sample at the end of a commit, matching `MemoCache::keep_since`'s first-cold stamp.
+    /// Already-stamped entries keep their original timestamp so subsequent commits never extend
+    /// their expiry. No-op on `wasm32`, which has no periodic `TrimUnused` sweep.
+    #[inline]
+    pub(in crate::runtime) fn stamp_pending(&mut self, now_s: f64) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = now_s;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.entries.is_empty() {
+            let stamp = ParkedAt::from_clock(now_s);
+            for entry in &mut self.entries {
+                if entry.parked_at == ParkedAt::Pending {
+                    entry.parked_at = stamp;
+                }
+            }
+        }
+    }
+
+    /// Evicts parked virtual tables aged `>= MemoCache::COLD_MAX_AGE_SECS` (`15 s`) at `now_s`
+    /// during sustained active drawing (`RestEffect::TrimUnused`) and shrinks `VecDeque` and
+    /// `probe_paths` slack capacity (releasing backing storage completely when empty).
+    ///
+    /// Non-finite `now_s` readings evict nothing. Any `Pending` entry parked outside `commit()`
+    /// (for example `prune_exited` finishing an exit transition during loop-only frames) is
+    /// stamped with `now_s` on its first sweep so it stays warm for that grace window and expires
+    /// on the next.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
+        if now_s.is_finite() && !self.entries.is_empty() {
+            let mut kept_keys = 0usize;
+            self.entries.retain_mut(|entry| match entry.parked_at {
+                ParkedAt::Pending => {
+                    entry.parked_at = ParkedAt::At(now_s);
+                    kept_keys += entry.list.keys.len();
+                    true
+                }
+                ParkedAt::Unstamped => {
+                    kept_keys += entry.list.keys.len();
+                    true
+                }
+                ParkedAt::At(parked_at_s) => {
+                    if crate::memo::MemoCache::cold_aged(
+                        parked_at_s,
+                        now_s,
+                        crate::memo::MemoCache::COLD_MAX_AGE_SECS,
+                    ) {
+                        false
+                    } else {
+                        kept_keys += entry.list.keys.len();
+                        true
+                    }
+                }
+            });
+            self.total_keys = kept_keys;
+        }
+        self.shrink_slack();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shrink_slack(&mut self) {
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 {
+                self.entries.shrink_to_fit();
+            }
+        } else {
+            let cap = self.entries.len().saturating_mul(2);
+            if self.entries.capacity() > cap {
+                self.entries.shrink_to(cap);
+            }
+        }
+        if self.probe_paths.is_empty() {
+            if self.probe_paths.capacity() > 0 {
+                self.probe_paths.shrink_to_fit();
+            }
+        } else {
+            let cap = self.probe_paths.len().saturating_mul(2);
+            if self.probe_paths.capacity() > cap {
+                self.probe_paths.shrink_to(cap);
+            }
+        }
     }
 
     /// Pops a parked table for `path` and marks it `restored_pending` for the active commit,
@@ -146,6 +259,24 @@ impl RecentVirtuals {
     pub(crate) fn contains_key(&self, path: &str) -> bool {
         self.entries.iter().any(|e| &*e.path == path)
     }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn total_keys(&self) -> usize {
+        self.total_keys
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn parked_at_s(&self, path: &str) -> Option<f64> {
+        self.entries.iter().find(|e| &*e.path == path).map(|e| match e.parked_at {
+            ParkedAt::At(t) => t,
+            ParkedAt::Pending | ParkedAt::Unstamped => f64::NAN,
+        })
+    }
 }
 
 /// Per-`CommitState` `procwatch::Gauge::heap` leases for layout, virtual lists, and motion scene.
@@ -225,3 +356,7 @@ pub(super) fn virtuals_estimated_bytes(
 #[cfg(test)]
 #[path = "parked_virtuals_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "parked_virtuals_trim_tests.rs"]
+mod trim_tests;

@@ -64,7 +64,7 @@ pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 
 /// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
 /// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
-pub(crate) const COLD_MAX_BYTES: u64 = 6 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 3 << 20;
 
 /// Marks `e` live (`cold_since = 0`, cold clock stamp cleared), transferring its bytes from
 /// `cold` to `live` when gauges are enabled and it was previously cold.

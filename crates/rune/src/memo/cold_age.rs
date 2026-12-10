@@ -71,6 +71,16 @@ fn proven_cold(e: &super::Entry, live_since: u64) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl super::MemoCache {
+    /// Seconds an unmounted cold memo or parked virtual table stays cached before the native
+    /// `TrimUnused` sweep drops it.
+    pub(crate) const COLD_MAX_AGE_SECS: f64 = self::COLD_MAX_AGE_SECS;
+
+    /// Whether a clock stamp `stamped_s` is at least `max_age_s` old at `now_s`.
+    #[inline]
+    pub(crate) fn cold_aged(stamped_s: f64, now_s: f64, max_age_s: f64) -> bool {
+        aged(stamped_s, now_s, max_age_s)
+    }
+
     /// Drops proven-cold entries whose stamp is at least `max_age_s` old at `now_s`, then every
     /// proven-cold parent whose `nested` references a dropped entry, to a fixed point. Never
     /// drops a live entry or one a live entry reaches through `nested`. Prunes orphaned
