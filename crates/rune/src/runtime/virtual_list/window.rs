@@ -83,9 +83,10 @@ impl RuntimeCore {
     /// since last reported, updating `reported_visible` and dropping stale queued reports. When
     /// `quiet`, updates `reported_visible` without returning actions to run or queue.
     ///
-    /// Lists whose viewport still reaches unmounted/estimated rows (`viewport_uncovered`) are
-    /// deferred until their window mounts and measures; returns whether any eager (non-indexed)
-    /// list was deferred and needs a follow-up frame to mount its viewport.
+    /// Lists whose viewport still reaches unmounted/estimated rows (`viewport_uncovered`) drop
+    /// any pending queued report (clearing `reported_visible` only if an undelivered report was
+    /// cancelled) and defer until their window mounts and measures; returns whether any eager
+    /// (non-indexed) list was deferred and needs a follow-up frame to mount its viewport.
     fn take_visible_row_reports(&mut self, quiet: bool) -> (Vec<(String, std::ops::Range<usize>)>, bool) {
         if self.commit.virtuals.is_empty() { return (Vec::new(), false); }
         let mut reports = Vec::new();
@@ -97,6 +98,11 @@ impl RuntimeCore {
             let Some(v) = self.commit.virtuals.get_mut(path.as_str()) else { continue };
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
             if v.viewport_uncovered(offset, pinned) {
+                let before = self.frame.queue.len();
+                self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if q.as_str() == path.as_str()));
+                if self.frame.queue.len() != before {
+                    v.reported_visible = None;
+                }
                 uncovered_eager |= !v.indexed;
                 continue;
             }

@@ -216,3 +216,86 @@ fn uncovered_viewport_defers_visible_rows_until_remount_measures_it() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.reports, [0..10, 150..160]);
 }
+
+#[test]
+fn uncovered_jump_cancels_queued_stale_visible_rows_report() {
+    struct State {
+        reports: Vec<Range<usize>>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("scroll")
+            .size(300.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        200,
+                        20.0,
+                        |_: &State, i| Cow::Owned(format!("r{i}")),
+                        |_: &State, _| el().w_full().h(20.0),
+                    )
+                    .virtual_rows_version(0u32)
+                    .on_visible_rows(|s: &mut State, r| {
+                        s.reports.push(r);
+                        false
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State { reports: Vec::new() },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    assert_eq!(rt.state.reports, [0..10]);
+
+    // Queue a covered intermediate range A (2..12), matching momentum queueing a visible-rows
+    // report at the end of a frame before the next frame dispatches the action queue.
+    let scroll_id = rt.node("scroll").expect("scroll node").id;
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = 40.0;
+    assert!(rt.core_mut().report_visible_rows(), "covered range A queues VisibleRows");
+    assert!(
+        rt.core()
+            .frame
+            .queue
+            .iter()
+            .any(|a| matches!(a, Action::VisibleRows(_, Range { start: 2, end: 12 }))),
+        "range A (2..12) must be queued pending dispatch"
+    );
+
+    // Before the next frame dispatches, a wheel jump moves past the mounted rows to range B
+    // (150..160). Frame start must cancel stale A so only settled B fires.
+    rt.wheel(150.0, 100.0, -2960.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.reports,
+        [0..10, 150..160],
+        "stale queued range A (2..12) must be cancelled so only settled B (150..160) fires"
+    );
+
+    // Verify cancelling an undelivered queued report does not leave reported_visible stuck on
+    // the cancelled range if scroll returns to that range before remounting.
+    settle(&mut rt);
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = 3040.0;
+    assert!(rt.core_mut().report_visible_rows(), "covered range 152..162 queues VisibleRows");
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = 0.0;
+    assert!(!rt.core_mut().report_visible_rows(), "uncovered jump cancels queued 152..162");
+    assert!(
+        !rt.core().frame.queue.iter().any(|a| matches!(a, Action::VisibleRows(..))),
+        "uncovered jump must drop stale queued VisibleRows"
+    );
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = 3040.0;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.reports,
+        [0..10, 150..160, 152..162],
+        "returning to cancelled range must still report it"
+    );
+}
