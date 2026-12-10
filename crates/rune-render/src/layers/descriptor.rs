@@ -324,7 +324,7 @@ impl DescriptorCommit {
         } else {
             self.skips += 1;
         }
-        #[cfg(not(all(test, not(target_arch = "wasm32"))))]
+        #[cfg(not(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
         let _ = wrote;
     }
 
@@ -385,7 +385,7 @@ impl DescriptorCommit {
         Some(BatchGuard { entries, completed: false })
     }
 
-    #[cfg(test)]
+    #[inline]
     pub fn has_pending(&self) -> bool {
         self.has_pending.load(Ordering::Acquire)
     }
