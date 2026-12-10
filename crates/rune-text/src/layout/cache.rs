@@ -1,10 +1,12 @@
 //! The shaped-layout caches' eviction: what stale text stays shaped between commits.
 
+mod maintenance;
+
 use std::rc::Rc;
 
 use rune_core::HashMap;
 
-use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
+use crate::{Ink, Layout};
 
 static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.layouts");
 pub(crate) static CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.caches");
@@ -202,7 +204,7 @@ fn retain_shapes<S: std::hash::BuildHasher>(shapes: &mut std::collections::HashM
     }
 }
 
-/// Where a layout [`TextSystem::layout_keyed`] makes is kept.
+/// Where a layout [`TextSystem::layout_keyed`](crate::TextSystem::layout_keyed) makes is kept.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
@@ -230,7 +232,7 @@ pub(crate) struct Entry<T> {
     pub(crate) used: u32,
     /// About how many heap bytes it holds.
     pub(crate) cost: u32,
-    /// The [`shape_key`](super::shape_key) it lays out, or 0 for a run.
+    /// The [`shape_key`](crate::shape_key) it lays out, or 0 for a run.
     shape: u64,
     /// Low 30 bits: the `Tx::prepare_text` pass that made it, numbered from 1 (0 when a view
     /// made it). Bit 31 (`UNCONSTRAINED_BIT`): broken with `max_width == None` and not yet used
@@ -396,349 +398,10 @@ pub(crate) use evict::{
 };
 use evict::evict_to;
 
-impl TextSystem {
-    /// Marks the layouts of `shape` as replaced by an edit of its text, as typing or streaming
-    /// makes. Unless this commit used them, they go when it ends, rather than each edit's copy
-    /// taking the stale budget from views that may be shown again.
-    #[doc(hidden)]
-    pub fn supersede(&mut self, shape: u64) {
-        self.superseded.insert(shape);
-    }
-
-    /// Drops replaced layouts this commit didn't use, then keeps layouts used in the last two
-    /// A layout pass begins: a text compared before it may have gone, and another taken its
-    /// address.
-    #[doc(hidden)]
-    pub fn forget_diff(&mut self) {
-        self.last_diff = None;
-        self.line_scan = None;
-    }
-
-    /// commits, and older ones, most recently used first, within each cache's stale byte budget
-    /// (`STALE_BYTES`, `STALE_PARAGRAPH_BYTES`, `STALE_ELISION_BYTES`, `STALE_RUN_BYTES`).
-    pub fn end_commit(&mut self) {
-        let g = self.generation;
-        let layouts_before = self.layouts.len();
-        if !self.superseded.is_empty() {
-            let gone = &self.superseded;
-            self.layouts.retain(|_, e| e.used == g || !gone.contains(&e.shape));
-            self.elisions.retain(|_, e| e.used == g || !gone.contains(&e.shape));
-            self.paragraphs.retain(|_, e| e.used == g || !gone.contains(&e.shape));
-            self.superseded.clear();
-        }
-        evict_to(&mut self.layouts, g, STALE_BYTES);
-        evict_to(&mut self.paragraphs, g, STALE_PARAGRAPH_BYTES);
-        self.last_paragraphs = None;
-        self.last_diff = None;
-        self.line_scan = None;
-        // `superseded` and `evict_to` only remove entries; every mid-commit removal keeps `shapes`
-        // consistent (`layout_live` checks `prev` still exists, and in-place re-break updates
-        // `shape_key` to its new `key`), so skip scanning `shapes` when no layout left.
-        if self.layouts.len() < layouts_before {
-            retain_shapes(&mut self.shapes, &self.layouts);
-        }
-        evict_to(&mut self.elisions, g, STALE_ELISION_BYTES);
-        evict_to(&mut self.runs, g, STALE_RUN_BYTES);
-        if self.layout_cx_scratch.step(LayoutCxScratchEvent::EndCommit) == LayoutCxScratchEffect::ResetLayoutCx {
-            #[cfg(test)]
-            LAYOUT_CX_RESETS.with(|c| c.set(c.get() + 1));
-            self.layout_cx.reset();
-        } else {
-            super::shaper_gauge::sync_shaper_gauge();
-        }
-        self.generation = g.wrapping_add(1);
-    }
-
-    /// A window at rest (`window::rest`): drops every layout not used by the last commit,
-    /// shrinks sparse cache tables and scratch buffers, evicts cold glyph runs not painted on
-    /// the latest frame, and caps retained glyph cache storage. The two-commit grace stays in
-    /// `end_commit` for active view flips; at rest only what redraws the current screen stays cached.
-    /// Marks cached glyph runs belonging to `layout` as used on the current frame so an upcoming
-    /// [`Self::rest`] preserves them even when the last frame reused `PaintKeep` or `TextQuads`.
-    #[doc(hidden)]
-    pub fn touch_glyph_cache_layout(&mut self, layout: &crate::TextLayout) {
-        self.glyph_cache.touch_text_layouts(std::iter::once(layout));
-    }
-
-    /// Marks cached glyph runs belonging to any visible `TextLayout` in `layouts` as used on the
-    /// current frame in a single pass before [`Self::rest`].
-    #[doc(hidden)]
-    pub fn touch_glyph_cache_layouts<'a>(&mut self, layouts: impl Iterator<Item = &'a crate::TextLayout>) {
-        self.glyph_cache.touch_text_layouts(layouts);
-    }
-
-    #[doc(hidden)]
-    pub fn rest(&mut self) {
-        self.trim_caches(false, true);
-    }
-
-    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): drops
-    /// stale entries outside the last commit unless a mounted node still holds a strong `Rc`
-    /// reference to them, shrinks sparse cache tables and scratch buffers, resets peak Parley
-    /// layout scratch, sweeps unreferenced `BlobCache` mappings (`strong_count == 1`), evicts
-    /// orphaned, stale cache-only, and cold offscreen glyph runs (within the active soft byte cap),
-    /// and trims this thread's fallback measurer.
-    #[doc(hidden)]
-    pub fn trim_unused(&mut self) {
-        self.trim_caches(true, true);
-    }
-
-    /// Like [`Self::trim_unused`], without invoking `crate::measure::rest()` so the thread-local
-    /// fallback `Measurer` can trim itself while its `RefCell` is borrowed.
-    pub(crate) fn trim_unused_local(&mut self) {
-        self.trim_caches(true, false);
-    }
-
-    fn trim_caches(&mut self, keep_held: bool, trim_measurer: bool) {
-        fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
-            let cap = (m.len().saturating_mul(2)).max(floor);
-            if m.capacity() > cap {
-                m.shrink_to(cap);
-            }
-        }
-        fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
-            let cap = (v.len().saturating_mul(2)).max(floor);
-            if v.capacity() > cap {
-                v.shrink_to(cap);
-            }
-        }
-        if self.generation > 0 {
-            // `end_commit` moved the generation on after the last commit.
-            let g = self.generation.wrapping_sub(1);
-            self.layouts.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
-            self.paragraphs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
-            self.elisions.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value.layout) > 1));
-            self.runs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
-        }
-        fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
-            let cap = (c.len().saturating_mul(2)).max(floor);
-            if c.capacity() > cap {
-                c.shrink_to(cap);
-            }
-        }
-        retain_shapes(&mut self.shapes, &self.layouts);
-        self.superseded.clear();
-        self.last_paragraphs = None;
-        self.last_diff = None;
-        self.line_scan = None;
-        shrink_cache(&mut self.layouts, 64);
-        shrink_cache(&mut self.paragraphs, 32);
-        shrink_cache(&mut self.elisions, 32);
-        shrink_cache(&mut self.runs, 32);
-        shrink_map(&mut self.shapes, 64);
-        if self.ascii.len() > 64 {
-            self.ascii.clear();
-        }
-        shrink_map(&mut self.ascii, 32);
-        if self.primary_traks.len() > 64 {
-            self.primary_traks.clear();
-        }
-        shrink_map(&mut self.primary_traks, 32);
-        if self.primary_axes.len() > 64 {
-            self.primary_axes.clear();
-        }
-        shrink_map(&mut self.primary_axes, 32);
-        if self.superseded.capacity() > 64 {
-            self.superseded.shrink_to(0);
-        }
-        self.layout_cx.reset();
-        parley_engine::trim_thread_caches();
-        self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
-        self.cluster_scratch.clear();
-        self.ink_spans.clear();
-        self.coords_scratch.clear();
-        shrink_vec(&mut self.cluster_scratch, 64);
-        shrink_vec(&mut self.ink_spans, 64);
-        shrink_vec(&mut self.coords_scratch, 32);
-        let idle_rest = !keep_held;
-        self.atlas.trim_unused();
-        if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
-            self.evict_unused_color_glyphs(true);
-        }
-        shrink_map(&mut self.color_glyphs, 16);
-        shrink_vec(&mut self.color_pixels, 16);
-        shrink_vec(&mut self.color_used, 16);
-        self.trim_masks(idle_rest);
-        self.paths.trim();
-        crate::outline::trim_thread_scratch(idle_rest);
-        self.windows.trim(idle_rest);
-        self.apple.trim();
-        self.family_stacks.clear();
-        self.color_icons.trim();
-        self.animated_icons.trim(keep_held);
-        self.dynamic_icons.trim();
-        if idle_rest || self.glyph_cache.is_empty() {
-            self.glyph_cache.trim(idle_rest);
-        } else {
-            let mut cache_only = rune_core::HashSet::default();
-            for e in self.layouts.values() {
-                if Rc::strong_count(&e.value) == 1 && Rc::weak_count(&e.value) > 0 {
-                    cache_only.insert(Rc::as_ptr(&e.value).addr());
-                }
-            }
-            for e in self.elisions.values() {
-                if Rc::strong_count(&e.value.layout) == 1 && Rc::weak_count(&e.value.layout) > 0 {
-                    cache_only.insert(Rc::as_ptr(&e.value.layout).addr());
-                }
-            }
-            self.glyph_cache.trim_with(false, |ptr| cache_only.contains(&ptr));
-        }
-        if idle_rest {
-            self.feature_cache.clear();
-            self.color_faces.clear();
-            if !self.isolated {
-                crate::fonts::system_fonts::rest_platform();
-            }
-        }
-        if !self.isolated {
-            crate::fonts::system_fonts::blobs::trim_idle();
-        }
-        self.sync_fonts_gauge();
-        if trim_measurer {
-            crate::measure::rest();
-        }
-    }
-
-    /// The keys of the layouts held now, for [`Self::keep_prepared`].
-    #[doc(hidden)]
-    pub fn layout_keys(&self) -> rune_core::HashSet<u64> {
-        self.layouts.keys().copied().collect()
-    }
-
-    /// Marks the layouts made since `before` was read as prepared, then keeps at most `budget`
-    /// bytes of prepared layouts no view holds, by the cache's own count: past it the oldest pass's
-    /// go first, and never one a mounted text holds. How many this pass added.
-    #[doc(hidden)]
-    pub fn keep_prepared<S: std::hash::BuildHasher>(&mut self, before: &std::collections::HashSet<u64, S>, budget: usize) -> usize {
-        thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
-        let pass = PASS.with(|p| { let next = (p.get().wrapping_add(1) & PREPARED_MASK).max(1); p.set(next); next });
-        let mut added = 0;
-        for (k, e) in self.layouts.iter_mut() {
-            if !before.contains(k) { e.set_prepared_pass(pass); added += 1; }
-        }
-        let held = |e: &Entry<Rc<Layout<Ink>>>| Rc::strong_count(&e.value) > 1;
-        let mut loose: Vec<(u32, u64, usize)> = self.layouts.iter().filter(|(_, e)| e.prepared_pass() != 0 && !held(e)).map(|(k, e)| (pass.wrapping_sub(e.prepared_pass()) & PREPARED_MASK, *k, e.cost as usize)).collect();
-        let mut total: usize = loose.iter().map(|l| l.2).sum();
-        // Oldest pass first: the largest age.
-        loose.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
-        let layouts_before = self.layouts.len();
-        for (_, k, cost) in loose {
-            if total <= budget { break; }
-            self.layouts.remove(&k);
-            total -= cost;
-        }
-        if self.layouts.len() < layouts_before {
-            retain_shapes(&mut self.shapes, &self.layouts);
-        }
-        added
-    }
-
-    #[inline]
-    #[doc(hidden)]
-    pub fn get_elision(&mut self, key: u64) -> Option<CachedElision> {
-        let g = self.generation;
-        let e = self.elisions.get_mut(&key)?;
-        e.used = g;
-        Some(e.value.clone())
-    }
-
-    #[inline]
-    #[doc(hidden)]
-    pub fn insert_elision(&mut self, key: u64, shape: u64, drawn_len: usize, value: CachedElision) {
-        let g = self.generation;
-        self.elisions.insert(key, Entry::new(value, g, drawn_len, shape));
-    }
-
-    /// A live run owns its latest layout; don't retain every timer tick in the commit cache.
-    #[doc(hidden)]
-    pub fn layout_live(&mut self, text: &str, style: TextStyle, scale: f32) -> Rc<Layout<Ink>> {
-        let key = shape_key(text, &[], style, scale, false, &[]);
-        let cached = self.layouts.contains_key(&key);
-        let prev_shape = self.shapes.get(&key).copied();
-        let layout = self.layout_rich(text, &[], style, scale, None);
-        if !cached {
-            self.layouts.remove(&key);
-            match prev_shape {
-                // `layout_rich` can move an unheld stale layout out of `prev` during in-place re-break.
-                Some(prev) if self.layouts.contains_key(&prev) => { self.shapes.insert(key, prev); }
-                _ => { self.shapes.remove(&key); }
-            }
-        }
-        layout
-    }
-
-    /// Refreshes `used` to the current commit generation for cached layouts, paragraphs, and
-    /// elisions still held by mounted nodes (`Rc::strong_count > 1`) when a commit fast-pathed
-    /// reused text nodes past [`Self::layout_text`]. Keeps those entries live across
-    /// [`Self::end_commit`] and [`Self::rest`] so a subsequent resize can still re-break in place.
-    #[doc(hidden)]
-    pub fn touch_kept_layouts(&mut self) {
-        let g = self.generation;
-        for (_, e) in self.layouts.iter_mut() {
-            if Rc::strong_count(&e.value) > 1 {
-                e.used = g;
-            }
-        }
-        for (_, e) in self.paragraphs.iter_mut() {
-            if Rc::strong_count(&e.value) > 1 {
-                e.used = g;
-            }
-        }
-        for (_, e) in self.elisions.iter_mut() {
-            if Rc::strong_count(&e.value.layout) > 1 {
-                e.used = g;
-            }
-        }
-        for (_, e) in self.runs.iter_mut() {
-            if Rc::strong_count(&e.value) > 1 {
-                e.used = g;
-            }
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn cached_layout_count(&self) -> usize { self.layouts.len() }
-
-    #[doc(hidden)]
-    pub fn cached_elision_count(&self) -> usize { self.elisions.len() }
-}
-
 #[cfg(test)]
 #[path = "cache_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-mod shape_fallback_tests {
-    use std::rc::Rc;
-    use parley::Alignment;
-    use crate::{TextInput, TextStyle, TextSystem};
-
-    #[test]
-    fn evicting_definite_layout_repoints_shapes_to_surviving_repeat_probe() {
-        let style = TextStyle::new(14.0, 400.0);
-        let sample = "Definite layout evicted while repeat MaxContent probe survives must still re-break without shaping from scratch.";
-        for shape_key in [None, Some(0)] {
-            let mut text = TextSystem::default();
-            let spec = TextInput { shape_key, ..TextInput::plain(sample, &[], style) };
-            drop(text.layout_for_spec(&spec, 1.0, Some(240.0), Alignment::Start));
-            text.end_commit();
-            let probe = text.layout_for_spec(&spec, 1.0, None, Alignment::Start);
-            assert_eq!((probe.len(), text.shaped, text.cached_layout_count()), (1, 1, 2));
-            drop(probe);
-            text.end_commit();
-            text.rest();
-            assert_eq!((text.cached_layout_count(), text.shapes.len()), (1, 1));
-            if let Some(sk) = shape_key { assert!(text.shapes.contains_key(&sk)); }
-            assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
-            let rebroken_before = text.rebroken;
-            let def_b = text.layout_for_spec(&spec, 1.0, Some(180.0), Alignment::Start);
-            let ptr_b = Rc::as_ptr(&def_b);
-            assert!(def_b.len() > 1);
-            assert_eq!((text.shaped, text.rebroken), (1, rebroken_before + 1));
-            drop(def_b);
-            text.end_commit();
-            let def_c = text.layout_for_spec(&spec, 1.0, Some(140.0), Alignment::Start);
-            assert_eq!((Rc::as_ptr(&def_c), text.shaped), (ptr_b, 1));
-        }
-    }
-}
+#[path = "cache/shape_fallback_tests.rs"]
+mod shape_fallback_tests;
