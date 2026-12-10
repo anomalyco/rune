@@ -111,6 +111,8 @@ pub(crate) enum ParseFail {
 }
 
 impl ParseFail {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn into_error(self, diagram: &str) -> MermaidError {
         let diagram = diagram.to_owned();
         match self {

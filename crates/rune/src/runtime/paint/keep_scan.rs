@@ -699,6 +699,7 @@ impl RuntimeCore {
 impl RuntimeCore {
     /// Debug builds: subtree `r` painted what its copy from the last paint would have.
     pub(super) fn keep_check(&mut self, r: usize) {
+        if self.keep_atlas_stamp() != self.paint.keep.atlas_stamp { return; }
         let o = self.paint.keep.verify[r] as usize;
         if let Some(plan) = self.paint.keep.verify_shift[r] {
             shift::check_shifted(self, r, o, plan);

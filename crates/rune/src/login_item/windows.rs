@@ -121,6 +121,8 @@ pub(super) mod live {
     };
     use crate::login_item::{LoginItemError, LoginItemOptions, LoginItemStatus, resolve_app_id};
 
+    #[cold]
+    #[inline(never)]
     fn map_reg_err(what: &str, code: i32, err: &dyn std::fmt::Display) -> LoginItemError {
         if is_hresult_access_denied(code) {
             LoginItemError::Denied(format!("{what}: {err}"))

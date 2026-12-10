@@ -242,6 +242,7 @@ impl RuntimeCore {
             }
             self.paint.fast.invalidate_upload_prefix();
         }
+        self.note_atlas_miss_recovery();
         self.images.end_frame();
         if was_idle && self.motion.flights().is_empty() {
             self.record_idle_paint_stamp(self.animating, build_anim);

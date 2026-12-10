@@ -8,7 +8,7 @@ use crate::*;
 
 #[inline]
 fn static_icon_key(icon: &'static Icon) -> IconCacheKey {
-    IconCacheKey::Static(icon::swapped(icon) as *const Icon as usize)
+    IconCacheKey::Static(std::ptr::from_ref(icon::swapped(icon)).addr())
 }
 
 macro_rules! with_dynamic_evict {
@@ -344,7 +344,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn icon_quad_sized_scaled(&mut self, icon: &'static Icon, (px, size): (u32, f32), origin: [f32; 2], facing: Facing, stroke_scale: f32) -> Option<GlyphQuad> {
         let icon = icon::swapped(icon);
-        let key_id = IconCacheKey::Static(icon as *const Icon as usize);
+        let key_id = IconCacheKey::Static(std::ptr::from_ref(icon).addr());
         self.icon_quad_inner(Some(icon), IconData::from_icon(icon), key_id, (px, size), origin, facing, stroke_scale)
     }
 

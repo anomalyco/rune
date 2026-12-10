@@ -237,6 +237,7 @@ impl Atlas {
         self.pages = Vec::new();
         self.clock += 1;
         self.resets += 1;
+        self.missed_this_frame = false;
         self.shelf.reset(self.clock);
         if reset_backing {
             self.backing = AtlasBacking::Cpu;

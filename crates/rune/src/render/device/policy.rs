@@ -738,9 +738,18 @@ pub(super) fn report_gpu_allocations(device: wgpu::Device) {
             c.memory_allocations.read()
         );
         if let Some(r) = device.generate_allocator_report() {
-            out.push_str(&format!("gpu {} {} {}\n", r.total_allocated_bytes, r.total_reserved_bytes, r.blocks.len()));
+            use std::fmt::Write as _;
+            // Formats straight into `out`: no temporary `String` per allocation line.
+            writeln!(
+                out,
+                "gpu {} {} {}",
+                r.total_allocated_bytes,
+                r.total_reserved_bytes,
+                r.blocks.len()
+            )
+            .ok();
             for a in &r.allocations {
-                out.push_str(&format!("alloc {} {}\n", a.size, a.name));
+                writeln!(out, "alloc {} {}", a.size, a.name).ok();
             }
         }
         out

@@ -334,6 +334,8 @@ unsafe fn dlsym_opt<F: Copy>(handle: *mut c_void, symbol: &CStr) -> Option<F> {
     Some(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
+#[cold]
+#[inline(never)]
 fn last_dlerror() -> String {
     // SAFETY: `dlerror` returns NULL or a thread-local NUL-terminated string.
     let ptr = unsafe { libc::dlerror() };
@@ -443,6 +445,8 @@ fn load_and_init_api() -> Result<GstApi, String> {
     Ok(api)
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn take_gerror(api: GstApi, err: *mut GError) -> String {
     if err.is_null() {
         return "unknown GStreamer error".to_owned();

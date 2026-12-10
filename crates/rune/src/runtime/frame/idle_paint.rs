@@ -68,6 +68,7 @@ impl RuntimeCore {
         };
         self.tree.built
             && self.tree.built_matches()
+            && !self.text.atlas.missed_this_frame()
             && self.paint.idle_paint_state_ready()
             && !self.tracing()
             && !raster_check::on()
