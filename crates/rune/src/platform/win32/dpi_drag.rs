@@ -396,7 +396,8 @@ pub(crate) fn register_resize_sync(window: &winit::window::Window, wake: impl Fn
 pub(crate) fn set_resize_sync_active(hwnd: HWND, active: bool) {
     let key = hwnd.addr();
     SYNC.with(|list| {
-        if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == key) {
+        let mut list = list.borrow_mut();
+        if let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) {
             entry.flags.active = active;
         }
     });
@@ -474,19 +475,20 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             impl Drop for SizeCommandGuard {
                 fn drop(&mut self) {
                     SYNC.with(|list| {
-                        if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == self.0) {
+                        let mut list = list.borrow_mut();
+                        if let Some(entry) = list.iter_mut().find(|e| e.hwnd == self.0) {
                             entry.flags.pop_size_command();
                         }
                     });
                 }
             }
             let tracked = SYNC.with(|list| {
-                if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == key) {
-                    entry.flags.push_size_command();
-                    true
-                } else {
-                    false
-                }
+                let mut list = list.borrow_mut();
+                let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) else {
+                    return false;
+                };
+                entry.flags.push_size_command();
+                true
             });
             let _guard = tracked.then_some(SizeCommandGuard(key));
             // SAFETY: forwards `WM_SYSCOMMAND` unchanged to the next window procedure on this

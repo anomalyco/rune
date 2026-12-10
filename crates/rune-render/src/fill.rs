@@ -317,7 +317,7 @@ impl Renderer {
     pub fn fill_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, staging: &rune_staging::Staging, atlas: &mut Atlas) -> bool {
         if !matches!(self.uber, variant::Uber::Windfoil { .. }) { return false; }
         let mut fills = atlas.take_fills();
-        if cfg!(debug_assertions) && std::env::var_os("RUNE_FILL_STATS").is_some() && fills.iter().any(|(_, f)| !f.is_empty()) {
+        if cfg!(debug_assertions) && fill_stats_enabled() && fills.iter().any(|(_, f)| !f.is_empty()) {
             let masks: usize = fills.iter().map(|(_, f)| f.len()).sum();
             let texels: u64 = fills.iter().flat_map(|(_, f)| f.iter().map(|q| u64::from(q.rect[2] * q.rect[3]))).sum();
             eprintln!("rune: fill stats: {masks} masks, {texels} texels this frame");
@@ -332,7 +332,18 @@ impl Renderer {
         self.submit_fills();
         let variant::Uber::Windfoil { fill, .. } = &mut self.uber else { return false };
         let pages = fill.stage(device, staging, &fills);
-        *self.fills.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingFills { device: device.clone(), queue: queue.clone(), pages });
+        let pending = PendingFills {
+            device: device.clone(),
+            queue: queue.clone(),
+            pages,
+        };
+        // Swap under the lock; the replaced fills (device, queue, page ranges) drop after it.
+        let replaced = self
+            .fills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(pending);
+        drop(replaced);
         true
     }
 
@@ -351,15 +362,25 @@ impl Renderer {
     /// Submits the fills `prepare` staged on their own, the uploads ahead of them, for a draw
     /// into a pass its caller opened (`draw_range`), or a prepare no draw followed.
     pub fn submit_fills(&self) {
-        let (device, queue) = match &*self.fills.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(p) => (p.device.clone(), p.queue.clone()),
-            None => return,
+        let handles = {
+            let fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
+            fills.as_ref().map(|p| (p.device.clone(), p.queue.clone()))
+        };
+        let Some((device, queue)) = handles else {
+            return;
         };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("atlas fill") });
         self.flush_uploads(&mut encoder);
         queue.submit([encoder.finish()]);
     }
 }
+
+/// Whether `RUNE_FILL_STATS` is set, read once per process instead of every frame.
+fn fill_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUNE_FILL_STATS").is_some())
+}
+
 /// How far the GPU's atlas fills are from the CPU's (`Renderer::fill_drift`): texels compared,
 /// and how many differ by 1, 2, and 3 or more.
 #[doc(hidden)]

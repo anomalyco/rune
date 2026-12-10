@@ -428,7 +428,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             s.placed = Some(record);
         }
         info.update_ms = self.frame_start.elapsed().as_secs_f64() * 1000.0;
-        if let Some(tool) = s.cpu_boot.borrow_mut().as_mut() {
+        let mut boot = s.cpu_boot.borrow_mut();
+        if let Some(tool) = boot.as_mut() {
             tool.frame(self.app.rt_mut(), (s.wp, s.hp), self.k, (info.update_ms * 1e6) as u64, self.k == s.snap_frame);
         }
     }
