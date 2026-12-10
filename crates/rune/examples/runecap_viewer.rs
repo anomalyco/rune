@@ -251,11 +251,29 @@ fn build_demo_runecap() -> Vec<u8> {
 
 fn init() -> ViewerApp {
     let mut viewer = CaptureViewer::new();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--demo") {
+    let mut after_double_dash = false;
+    let mut demo = false;
+    let mut path_arg: Option<String> = None;
+    for arg in std::env::args().skip(1) {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg == "--demo" {
+            demo = true;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            continue;
+        }
+        if path_arg.is_none() {
+            path_arg = Some(arg);
+        }
+    }
+    if demo {
         viewer.load_bytes(build_demo_runecap(), Some("demo.runecap".into()), None);
-    } else if let Some(path_arg) = args.iter().find(|a| !a.starts_with('-')) {
-        load_path_into(&mut viewer, Path::new(path_arg), None);
+    } else if let Some(path) = path_arg {
+        load_path_into(&mut viewer, Path::new(&path), None);
     }
     ViewerApp { viewer }
 }

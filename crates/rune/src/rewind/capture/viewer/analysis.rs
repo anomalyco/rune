@@ -28,7 +28,9 @@ pub const DEFAULT_CHECKPOINT_STRIDE: usize = 64;
 pub const MAX_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Minimum hit-test margin in viewport points so hairline or 1 pt boxes stay selectable.
-const MIN_HIT_SLOP_PT: f32 = 2.0;
+pub(super) const MIN_HIT_SLOP_PT: f32 = 2.0;
+
+pub use super::index::StageTransform;
 
 /// Quantized `[x, y, w, h, opacity]` state matching `.runecap` v1 (`1/100 pt`, `1/1000` opacity).
 pub(super) type Q5 = [i32; 5];
@@ -235,89 +237,6 @@ pub struct InitialFocus {
     pub landing_frame: Option<usize>,
     /// True when `target` exists on an observed frame whose geometry was dropped or not recorded.
     pub geometry_gap: bool,
-}
-
-/// Aspect-ratio-preserving projection from captured viewport coordinates to stage widget points.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StageTransform {
-    pub viewport_w: f32,
-    pub viewport_h: f32,
-    pub scale: f32,
-    pub offset_x: f32,
-    pub offset_y: f32,
-}
-
-impl StageTransform {
-    /// Fits `viewport` inside `stage` with `pad` points of margin on every edge.
-    pub fn fit(viewport: [f32; 2], stage: [f32; 2], pad: f32) -> Self {
-        let vw = if viewport[0].is_finite() && viewport[0] > 0.0 {
-            viewport[0]
-        } else {
-            800.0
-        };
-        let vh = if viewport[1].is_finite() && viewport[1] > 0.0 {
-            viewport[1]
-        } else {
-            600.0
-        };
-        let avail_w = (stage[0] - pad * 2.0).max(1.0);
-        let avail_h = (stage[1] - pad * 2.0).max(1.0);
-        let scale = (avail_w / vw).min(avail_h / vh).max(0.01);
-        let draw_w = vw * scale;
-        let draw_h = vh * scale;
-        Self {
-            viewport_w: vw,
-            viewport_h: vh,
-            scale,
-            offset_x: (stage[0] - draw_w) * 0.5,
-            offset_y: (stage[1] - draw_h) * 0.5,
-        }
-    }
-
-    /// Maps a viewport rect `[x, y, w, h]` into stage points `[x, y, w, h]`.
-    #[inline]
-    pub fn viewport_to_stage(&self, rect: [f32; 4]) -> [f32; 4] {
-        [
-            self.offset_x + rect[0] * self.scale,
-            self.offset_y + rect[1] * self.scale,
-            rect[2] * self.scale,
-            rect[3] * self.scale,
-        ]
-    }
-
-    /// Maps a viewport point `(vx, vy)` into stage points.
-    #[inline]
-    pub fn point_to_stage(&self, vx: f32, vy: f32) -> [f32; 2] {
-        [
-            self.offset_x + vx * self.scale,
-            self.offset_y + vy * self.scale,
-        ]
-    }
-
-    /// Maps a stage-local point `(sx, sy)` back into viewport points, or `None` outside the
-    /// captured viewport frame.
-    pub fn stage_to_viewport(&self, sx: f32, sy: f32) -> Option<[f32; 2]> {
-        if self.scale <= 0.0 {
-            return None;
-        }
-        let vx = (sx - self.offset_x) / self.scale;
-        let vy = (sy - self.offset_y) / self.scale;
-        let margin = MIN_HIT_SLOP_PT;
-        if vx < -margin
-            || vy < -margin
-            || vx > self.viewport_w + margin
-            || vy > self.viewport_h + margin
-        {
-            return None;
-        }
-        Some([vx, vy])
-    }
-
-    /// The outer viewport border rect in stage coordinates.
-    #[inline]
-    pub fn viewport_stage_rect(&self) -> [f32; 4] {
-        self.viewport_to_stage([0.0, 0.0, self.viewport_w, self.viewport_h])
-    }
 }
 
 /// Offline analysis index built once when opening a `.runecap` v1 bundle.
@@ -564,24 +483,31 @@ impl CaptureAnalysis {
     /// Computes the exact element delta table (`dx`, `dy`, `dw`, `dh`, `d_opacity`, appeared,
     /// disappeared, jump) for `local_frame`, sorted with jumps first then furthest moved.
     pub fn frame_deltas(&self, local_frame: usize) -> Vec<ElementDelta> {
+        self.frame_snapshot(local_frame).1
+    }
+
+    /// Reconstructs both the post-frame element states and sorted element deltas for
+    /// `local_frame` in a single checkpoint replay.
+    pub fn frame_snapshot(&self, local_frame: usize) -> (Vec<ElementState>, Vec<ElementDelta>) {
         let Some(frame) = self.runecap.timeline_frames.get(local_frame) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let mut state = self.reconstruct_before(local_frame);
-        let before_frame = state.clone();
-        let mut touched: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut touched: BTreeMap<u32, (Option<Q5>, bool)> = BTreeMap::new();
 
         for d in &frame.deltas {
+            let entry = touched
+                .entry(d.id)
+                .or_insert_with(|| (state.get(&d.id).copied(), false));
+            entry.1 |= d.jump;
             apply_delta(&mut state, d.id, d.mask, d.values);
-            let entry = touched.entry(d.id).or_insert(false);
-            *entry |= d.jump;
         }
 
-        let mut out = Vec::with_capacity(touched.len());
-        for (id, jump) in touched {
-            let before = before_frame.get(&id).copied().map(shot_from_q5);
+        let mut deltas = Vec::with_capacity(touched.len());
+        for (id, (before_q, jump)) in touched {
+            let before = before_q.map(shot_from_q5);
             let after = state.get(&id).copied().map(shot_from_q5);
-            out.push(build_element_delta(
+            deltas.push(build_element_delta(
                 id,
                 self.element_name(id).map(str::to_owned),
                 before,
@@ -590,16 +516,26 @@ impl CaptureAnalysis {
             ));
         }
 
-        out.sort_by(|a, b| {
+        deltas.sort_by(|a, b| {
             b.jump
                 .cmp(&a.jump)
                 .then_with(|| b.distance_pt.total_cmp(&a.distance_pt))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        out
+
+        let elements = state
+            .into_iter()
+            .map(|(id, q)| ElementState {
+                id,
+                static_name: self.element_name(id).map(str::to_owned),
+                shot: shot_from_q5(q),
+            })
+            .collect();
+        (elements, deltas)
     }
 
-    /// Extracts an element's motion trail across `center_frame ± half_window` retained frames.
+    /// Extracts one element's motion trail across `center_frame ± half_window` retained frames
+    /// without replaying unrelated elements.
     pub fn element_trail(
         &self,
         id: u32,
@@ -613,19 +549,20 @@ impl CaptureAnalysis {
         let center = center_frame.min(len - 1);
         let start = center.saturating_sub(half_window);
         let end = (center.saturating_add(half_window).saturating_add(1)).min(len);
-        let mut state = self.reconstruct_before(start);
+        let mut current = self.reconstruct_single_before(id, start);
         let mut trail = Vec::new();
 
         for k in start..end {
             let frame = &self.runecap.timeline_frames[k];
             let mut jumped = false;
             for d in &frame.deltas {
-                apply_delta(&mut state, d.id, d.mask, d.values);
-                if d.id == id && d.jump {
-                    jumped = true;
+                if d.id != id {
+                    continue;
                 }
+                apply_single_delta(&mut current, d.mask, d.values);
+                jumped |= d.jump;
             }
-            if let Some(&q) = state.get(&id) {
+            if let Some(q) = current {
                 trail.push(TrailSample {
                     local_frame: k,
                     observed_frame: self.observed_frame_index(k),
@@ -666,15 +603,26 @@ impl CaptureAnalysis {
         stage_y: f32,
         transform: StageTransform,
     ) -> Vec<u32> {
-        let Some([vx, vy]) = transform.stage_to_viewport(stage_x, stage_y) else {
-            return Vec::new();
-        };
         let boxes = match local_frame {
             Some(k) if !self.runecap.timeline_frames.is_empty() => self.frame_elements(k),
             _ => self.freeze_time_boxes(),
         };
+        Self::hit_test_boxes(&boxes, stage_x, stage_y, transform)
+    }
+
+    /// Hit-tests a pre-reconstructed slice of recorded boxes at stage point `(stage_x, stage_y)`,
+    /// returning every overlapping capture-local ID sorted smallest-area first.
+    pub fn hit_test_boxes(
+        boxes: &[ElementState],
+        stage_x: f32,
+        stage_y: f32,
+        transform: StageTransform,
+    ) -> Vec<u32> {
+        let Some([vx, vy]) = transform.stage_to_viewport(stage_x, stage_y) else {
+            return Vec::new();
+        };
         let mut hits: Vec<(f32, u32)> = boxes
-            .into_iter()
+            .iter()
             .filter_map(|el| {
                 let [x, y, w, h] = el.shot.rect;
                 let w_eff = w.max(0.0);
@@ -745,6 +693,25 @@ impl CaptureAnalysis {
             .map_or(0, |(f, _)| *f)
     }
 
+    fn reconstruct_single_before(&self, id: u32, local_frame: usize) -> Option<Q5> {
+        let cp_idx = self.checkpoint_index_for(local_frame);
+        let mut current = self.checkpoints.get(cp_idx).and_then(|(_, entries)| {
+            entries
+                .binary_search_by_key(&id, |(eid, _)| *eid)
+                .ok()
+                .map(|pos| entries[pos].1)
+        });
+        let start = self.checkpoints.get(cp_idx).map_or(0, |(f, _)| *f);
+        for k in start..local_frame.min(self.runecap.timeline_frames.len()) {
+            for d in &self.runecap.timeline_frames[k].deltas {
+                if d.id == id {
+                    apply_single_delta(&mut current, d.mask, d.values);
+                }
+            }
+        }
+        current
+    }
+
     fn seed_from_checkpoint(&self, local_frame: usize) -> BTreeMap<u32, Q5> {
         let mut state = BTreeMap::new();
         if let Some((_, entries)) = self.checkpoints.get(self.checkpoint_index_for(local_frame)) {
@@ -754,4 +721,18 @@ impl CaptureAnalysis {
         }
         state
     }
+}
+
+fn apply_single_delta(current: &mut Option<Q5>, mask: u8, values: Q5) {
+    if mask == 0 {
+        *current = None;
+        return;
+    }
+    let mut q = current.unwrap_or([0; 5]);
+    for (bit, slot) in q.iter_mut().enumerate() {
+        if mask & (1 << bit) != 0 {
+            *slot = values[bit];
+        }
+    }
+    *current = Some(q);
 }

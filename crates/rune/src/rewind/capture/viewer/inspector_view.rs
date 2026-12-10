@@ -270,10 +270,7 @@ fn selected_element_card(loaded: &LoadedViewer, id: u32, deltas: &[ElementDelta]
             ),
         ));
     } else if !analysis.is_rewind_disabled()
-        && let Some(el_state) = analysis
-            .frame_elements(loaded.frame)
-            .into_iter()
-            .find(|e| e.id == id)
+        && let Some(el_state) = loaded.cached_elements().iter().find(|e| e.id == id)
     {
         let r = el_state.shot.rect;
         inner = inner.child(kv_line(

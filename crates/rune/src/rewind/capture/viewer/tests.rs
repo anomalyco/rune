@@ -638,3 +638,100 @@ fn headless_runtime_renders_viewer_handles_keys_and_zero_frame_capture() {
     assert!(rt.presented("runecap-banner-rewind-off").is_some());
     assert!(rt.presented("runecap-timeline-empty").is_some());
 }
+
+#[test]
+fn polish_invariants_finite_stage_bounds_activity_cache_and_overlap_clear() {
+    // 1. Non-finite coordinates return None from stage_to_viewport.
+    let tf = StageTransform::fit([320.0, 200.0], [640.0, 400.0], 20.0);
+    assert_eq!(tf.stage_to_viewport(f32::NAN, 100.0), None);
+    assert_eq!(tf.stage_to_viewport(100.0, f32::INFINITY), None);
+
+    // 2. Appear-only and disappear-only frames produce non-zero frame_activity (0.35).
+    let mut cap = make_sample_runecap(0, 0, None, Vec::new(), Vec::new());
+    cap.timeline_frames = vec![
+        TimelineFrame {
+            rel_ms: -16.67,
+            deltas: vec![TimelineDelta {
+                id: 2,
+                mask: 0b11111,
+                values: [1000, 1000, 4000, 2000, 1000],
+                jump: false,
+            }],
+        },
+        TimelineFrame {
+            rel_ms: 0.0,
+            deltas: vec![TimelineDelta {
+                id: 2,
+                mask: 0,
+                values: [0; 5],
+                jump: false,
+            }],
+        },
+    ];
+    cap.coverage.retained_frames = 2;
+    cap.coverage.observed_frames = 2;
+    let analysis = CaptureAnalysis::from_runecap(cap);
+    assert!((analysis.frame_activity(0) - 0.35).abs() < 1e-6);
+    assert!((analysis.frame_activity(1) - 0.35).abs() < 1e-6);
+
+    // 3. No-op StepFrame at bounds returns no Redraw; TimerDue clears overlap_candidates and
+    //    keeps cached_elements / cached_deltas synchronized with the new frame.
+    let cap2 = make_sample_runecap(0, 5, None, Vec::new(), Vec::new());
+    let mut seq = Seq::default();
+    let mut state = ViewerState::Empty;
+    let _ = step(
+        &mut seq,
+        &mut state,
+        ViewerEvent::LoadRunecap {
+            source_label: None,
+            runecap: Box::new(cap2),
+        },
+    );
+    let _ = step(&mut seq, &mut state, ViewerEvent::SeekFrame(0));
+    assert!(
+        step(&mut seq, &mut state, ViewerEvent::StepFrame(-1)).is_empty(),
+        "already paused at frame 0 must not request Redraw"
+    );
+
+    let pt = tf.point_to_stage(25.0, 10.0);
+    let _ = step(
+        &mut seq,
+        &mut state,
+        ViewerEvent::StageClick {
+            x: pt[0],
+            y: pt[1],
+            stage_w: 640.0,
+            stage_h: 400.0,
+        },
+    );
+    let ViewerState::Loaded(v) = &state else {
+        panic!("expected Loaded");
+    };
+    assert!(!v.overlap_candidates.is_empty());
+
+    let _ = step(&mut seq, &mut state, ViewerEvent::TogglePlay { now: 1.0 });
+    let (attempt, due) = match &state {
+        ViewerState::Loaded(v) => match v.playback {
+            PlaybackState::Playing {
+                attempt, next_due, ..
+            } => (attempt, next_due),
+            PlaybackState::Paused => panic!("expected Playing"),
+        },
+        _ => panic!("expected Loaded"),
+    };
+    let _ = step(
+        &mut seq,
+        &mut state,
+        ViewerEvent::TimerDue { attempt, now: due },
+    );
+    let ViewerState::Loaded(v) = &state else {
+        panic!("expected Loaded");
+    };
+    assert_eq!(v.frame, 1);
+    assert!(
+        v.overlap_candidates.is_empty(),
+        "TimerDue frame advance must clear stale stage overlap candidates"
+    );
+    assert_eq!(v.cached_elements(), v.analysis.frame_elements(1).as_slice());
+    assert_eq!(v.cached_deltas(), v.analysis.frame_deltas(1).as_slice());
+}

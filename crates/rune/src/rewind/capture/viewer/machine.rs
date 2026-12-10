@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use crate::machine::{Attempt, Effects, Seq};
 
-use super::analysis::{CaptureAnalysis, StageTransform, SuspiciousKind};
+use super::analysis::{
+    CaptureAnalysis, ElementDelta, ElementState, StageTransform, SuspiciousKind,
+};
 use crate::rewind::capture::Runecap;
 
 /// Padding inside the stage canvas used for both rendering and hit-testing.
@@ -111,6 +113,14 @@ pub enum InspectorTab {
     Diagnostics,
 }
 
+/// Cached reconstruction for the active frame so rendering and stage hit-testing never replay
+/// checkpoints multiple times per frame.
+#[derive(Clone, Debug, Default)]
+struct FrameCache {
+    elements: Vec<ElementState>,
+    deltas: Vec<ElementDelta>,
+}
+
 /// State valid only while a `.runecap` v1 bundle is loaded and analyzed.
 #[derive(Clone, Debug)]
 pub struct LoadedViewer {
@@ -128,6 +138,7 @@ pub struct LoadedViewer {
     pub selected_semantic_delta: usize,
     pub show_trails: bool,
     pub show_unchanged: bool,
+    cache: FrameCache,
 }
 
 impl LoadedViewer {
@@ -145,7 +156,7 @@ impl LoadedViewer {
         } else {
             InspectorTab::Deltas
         };
-        Self {
+        let mut loaded = Self {
             analysis: Arc::new(analysis),
             source_label,
             frame: landing_frame,
@@ -158,13 +169,49 @@ impl LoadedViewer {
             selected_semantic_delta: 0,
             show_trails: true,
             show_unchanged: true,
+            cache: FrameCache::default(),
+        };
+        loaded.refresh_cache();
+        loaded
+    }
+
+    fn refresh_cache(&mut self) {
+        if self.analysis.is_rewind_disabled() {
+            self.cache.elements = self.analysis.freeze_time_boxes();
+            self.cache.deltas.clear();
+        } else {
+            let (elements, deltas) = self.analysis.frame_snapshot(self.frame);
+            self.cache.elements = elements;
+            self.cache.deltas = deltas;
         }
+    }
+
+    fn set_frame(&mut self, next: usize) {
+        if self.frame != next {
+            self.frame = next;
+            self.refresh_cache();
+        }
+        self.overlap_candidates.clear();
+        self.overlap_index = 0;
     }
 
     /// Retained frame index if the capture has at least one retained timeline frame.
     #[inline]
     pub fn current_retained_frame(&self) -> Option<usize> {
         (!self.analysis.is_rewind_disabled()).then_some(self.frame)
+    }
+
+    /// Cached recorded boxes for the active frame (or freeze-time semantic boxes when Rewind was
+    /// disabled).
+    #[inline]
+    pub fn cached_elements(&self) -> &[ElementState] {
+        &self.cache.elements
+    }
+
+    /// Cached sorted element deltas for the active retained frame (empty when Rewind was disabled).
+    #[inline]
+    pub fn cached_deltas(&self) -> &[ElementDelta] {
+        &self.cache.deltas
     }
 }
 
@@ -311,9 +358,7 @@ fn step_loaded(
             let was_playing = loaded.playback.is_playing();
             loaded.playback = PlaybackState::Paused;
             if loaded.frame != clamped || was_playing {
-                loaded.frame = clamped;
-                loaded.overlap_candidates.clear();
-                loaded.overlap_index = 0;
+                loaded.set_frame(clamped);
                 Effects::one(ViewerEffect::Redraw)
             } else {
                 Effects::none()
@@ -323,34 +368,48 @@ fn step_loaded(
             if frame_count == 0 {
                 return Effects::none();
             }
+            let was_playing = loaded.playback.is_playing();
             loaded.playback = PlaybackState::Paused;
             let next = loaded
                 .frame
                 .saturating_add_signed(delta)
                 .min(frame_count - 1);
             if next != loaded.frame {
-                loaded.frame = next;
-                loaded.overlap_candidates.clear();
-                loaded.overlap_index = 0;
+                loaded.set_frame(next);
+                Effects::one(ViewerEffect::Redraw)
+            } else if was_playing {
                 Effects::one(ViewerEffect::Redraw)
             } else {
-                Effects::one(ViewerEffect::Redraw)
+                Effects::none()
             }
         }
         ViewerEvent::JumpFirstSuspicious => {
             loaded.playback = PlaybackState::Paused;
-            let focus = loaded.analysis.initial_focus();
-            if let Some(target_frame) = focus.landing_frame {
-                loaded.frame = target_frame.min(frame_count.saturating_sub(1));
+            let landing = loaded
+                .analysis
+                .initial_focus()
+                .landing_frame
+                .map(|f| f.min(frame_count.saturating_sub(1)));
+            let jump_el = loaded
+                .analysis
+                .initial_focus()
+                .target
+                .as_ref()
+                .and_then(|susp| match &susp.kind {
+                    SuspiciousKind::GeometryJump { element_ids, .. } => {
+                        element_ids.first().copied()
+                    }
+                    _ => None,
+                });
+            if let Some(target_frame) = landing {
+                loaded.set_frame(target_frame);
+            } else {
+                loaded.overlap_candidates.clear();
+                loaded.overlap_index = 0;
             }
-            if let Some(susp) = &focus.target
-                && let SuspiciousKind::GeometryJump { element_ids, .. } = &susp.kind
-                && let Some(&first_id) = element_ids.first()
-            {
+            if let Some(first_id) = jump_el {
                 loaded.selected_element = Some(first_id);
             }
-            loaded.overlap_candidates.clear();
-            loaded.overlap_index = 0;
             Effects::one(ViewerEffect::Redraw)
         }
         ViewerEvent::JumpNextSuspicious(dir) => {
@@ -362,7 +421,7 @@ fn step_loaded(
             else {
                 return Effects::none();
             };
-            loaded.frame = next_frame;
+            loaded.set_frame(next_frame);
             if let Some(jump_id) = loaded
                 .analysis
                 .suspicious_at_retained(next_frame)
@@ -376,8 +435,6 @@ fn step_loaded(
             {
                 loaded.selected_element = Some(jump_id);
             }
-            loaded.overlap_candidates.clear();
-            loaded.overlap_index = 0;
             Effects::one(ViewerEffect::Redraw)
         }
         ViewerEvent::TogglePlay { now } => {
@@ -429,7 +486,7 @@ fn step_loaded(
             if active != attempt || now < next_due || frame_count <= 1 {
                 return Effects::none();
             }
-            loaded.frame = (loaded.frame + 1) % frame_count;
+            loaded.set_frame((loaded.frame + 1) % frame_count);
             let dt = cadence.step_secs(loaded.analysis.frame_interval_ms(loaded.frame));
             let next = (next_due + dt).max(now + 1.0 / 480.0);
             loaded.playback = PlaybackState::Playing {
@@ -468,10 +525,7 @@ fn step_loaded(
                 [stage_w, stage_h],
                 STAGE_PAD_PT,
             );
-            let hits =
-                loaded
-                    .analysis
-                    .hit_test_stage(loaded.current_retained_frame(), x, y, transform);
+            let hits = CaptureAnalysis::hit_test_boxes(loaded.cached_elements(), x, y, transform);
             if hits.is_empty() {
                 loaded.selected_element = None;
                 loaded.overlap_candidates.clear();

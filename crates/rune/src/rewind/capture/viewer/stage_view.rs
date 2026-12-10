@@ -4,6 +4,8 @@
 //! before-ghost outlines), element motion trails across neighboring frames, and explicit banners
 //! for geometry-trim gaps and Rewind-disabled (freeze-time semantic-only) captures.
 
+use std::collections::HashSet;
+
 use crate::tok::{self, radius, type_};
 use crate::{Color, El, Spring, col, el, oklch, row, spacer, text};
 
@@ -16,6 +18,10 @@ const TRAIL_HALF_WINDOW: usize = 45;
 
 /// Cap rendered unchanged boxes on stage so 30k-element captures stay crisp and fast.
 const MAX_UNCHANGED_STAGE_BOXES: usize = 512;
+
+/// Cap rendered changed boxes on stage (preserving jumps and the selected element) so dense
+/// 30k-delta frames never stall layout or rendering.
+const MAX_CHANGED_STAGE_BOXES: usize = 512;
 
 pub(crate) fn jump_color() -> Color {
     oklch(0.68, 0.20, 25.0)
@@ -96,15 +102,27 @@ pub(crate) fn stage_panel(
         && let Some(target) = &focus.target
     {
         let start_obs = analysis.runecap().coverage.dropped_oldest_frames;
-        panel = panel.child(banner(
-            "runecap-banner-gap",
-            moved_color(),
+        let end_obs = start_obs.saturating_add(analysis.retained_frame_count() as u64);
+        let msg = if analysis.is_rewind_disabled() {
+            format!(
+                "Earliest suspicious event ({}) occurred at observed frame #{} (no timeline geometry was recorded).",
+                target.kind.short_label(),
+                target.observed_frame,
+            )
+        } else if target.observed_frame < start_obs {
             format!(
                 "Geometry gap: earliest suspicious event ({}) occurred at observed frame #{}, before retained geometry starts at #{start_obs}.",
                 target.kind.short_label(),
                 target.observed_frame,
-            ),
-        ));
+            )
+        } else {
+            format!(
+                "Geometry gap: earliest suspicious event ({}) occurred at observed frame #{}, outside the retained geometry window (#{start_obs}..#{end_obs}).",
+                target.kind.short_label(),
+                target.observed_frame,
+            )
+        };
+        panel = panel.child(banner("runecap-banner-gap", moved_color(), msg));
     }
 
     let [_, _, stage_w, stage_h] = crate::memo::layout_with("runecap-stage-canvas", |r| {
@@ -137,11 +155,14 @@ pub(crate) fn stage_panel(
             .border(1.0, Color::WHITE.alpha(0.16)),
     );
 
-    if analysis.is_rewind_disabled() {
+    let omitted_deltas = if analysis.is_rewind_disabled() {
         canvas = draw_freeze_time_stage(canvas, loaded, transform);
+        0
     } else {
-        canvas = draw_timeline_stage(canvas, loaded, deltas, transform);
-    }
+        let (next_canvas, omitted) = draw_timeline_stage(canvas, loaded, deltas, transform);
+        canvas = next_canvas;
+        omitted
+    };
 
     // Subtle top-left scale & viewport badge inside the stage.
     let vp = analysis.viewport_pt();
@@ -213,6 +234,24 @@ pub(crate) fn stage_panel(
         foot = foot.child(cycle_btn);
     }
 
+    if omitted_deltas > 0 {
+        foot = foot.child(
+            row()
+                .key("runecap-stage-omitted-deltas")
+                .h(20.0)
+                .px(8.0)
+                .center_y()
+                .radius(4.0)
+                .fill(moved_color().alpha(0.16))
+                .border(0.5, moved_color().alpha(0.55))
+                .child(
+                    text(format!("+{omitted_deltas} more deltas capped on stage"))
+                        .font(type_::MONO_CAPTION.mono())
+                        .color(moved_color()),
+                ),
+        );
+    }
+
     let susp_here = loaded
         .current_retained_frame()
         .map(|k| analysis.suspicious_at_retained(k))
@@ -229,15 +268,16 @@ fn draw_timeline_stage(
     loaded: &LoadedViewer,
     deltas: &[ElementDelta],
     transform: StageTransform,
-) -> El {
+) -> (El, usize) {
     let analysis = &loaded.analysis;
-    let elements = analysis.frame_elements(loaded.frame);
+    let elements = loaded.cached_elements();
+    let changed_ids: HashSet<u32> = deltas.iter().map(|d| d.id).collect();
 
     // 1. Unchanged recorded boxes (muted outlines, capped for very large trees).
     if loaded.show_unchanged {
         let mut drawn = 0usize;
-        for item in &elements {
-            if deltas.iter().any(|d| d.id == item.id) {
+        for item in elements {
+            if changed_ids.contains(&item.id) {
                 continue;
             }
             if drawn >= MAX_UNCHANGED_STAGE_BOXES {
@@ -310,8 +350,21 @@ fn draw_timeline_stage(
         }
     }
 
-    // 3. Changed elements in this frame (before ghost + after highlight + inline badge).
-    for d in deltas.iter().rev() {
+    // 3. Changed elements in this frame (capped to prevent dense-frame layout DoS while
+    //    always retaining jumps, top movers, and the user's selected element).
+    let mut visible_deltas: Vec<&ElementDelta> =
+        deltas.iter().take(MAX_CHANGED_STAGE_BOXES).collect();
+    if let Some(sel_id) = loaded.selected_element
+        && deltas.len() > MAX_CHANGED_STAGE_BOXES
+        && !visible_deltas.iter().any(|d| d.id == sel_id)
+        && let Some(sel_delta) = deltas[MAX_CHANGED_STAGE_BOXES..]
+            .iter()
+            .find(|d| d.id == sel_id)
+    {
+        visible_deltas.push(sel_delta);
+    }
+    let omitted = deltas.len().saturating_sub(visible_deltas.len());
+    for d in visible_deltas.into_iter().rev() {
         let color = delta_color(d);
         let is_selected = loaded.selected_element == Some(d.id);
         if let (Some(b), Some(_)) = (d.before, d.after) {
@@ -367,11 +420,11 @@ fn draw_timeline_stage(
         }
     }
 
-    canvas
+    (canvas, omitted)
 }
 
 fn draw_freeze_time_stage(mut canvas: El, loaded: &LoadedViewer, transform: StageTransform) -> El {
-    let boxes = loaded.analysis.freeze_time_boxes();
+    let boxes = loaded.cached_elements();
     for item in boxes.iter().take(MAX_UNCHANGED_STAGE_BOXES) {
         let r = transform.viewport_to_stage(item.shot.rect);
         let is_selected = loaded.selected_element == Some(item.id);

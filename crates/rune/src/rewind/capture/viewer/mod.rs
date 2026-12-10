@@ -362,11 +362,7 @@ impl CaptureViewer {
                 )
                 .child(text(message.as_str()).font(type_::BODY).color(t.text).wrap()),
             ViewerState::Loaded(loaded) => {
-                let deltas = if loaded.analysis.is_rewind_disabled() {
-                    Vec::new()
-                } else {
-                    loaded.analysis.frame_deltas(loaded.frame)
-                };
+                let deltas = loaded.cached_deltas();
                 col()
                     .key("runecap-viewer-root")
                     .w_full()
@@ -380,8 +376,8 @@ impl CaptureViewer {
                             .grow(1.0)
                             .w_full()
                             .min_h(0.0)
-                            .child(stage_view::stage_panel(loaded, &deltas, actions))
-                            .child(inspector_view::inspector_panel(loaded, &deltas, actions)),
+                            .child(stage_view::stage_panel(loaded, deltas, actions))
+                            .child(inspector_view::inspector_panel(loaded, deltas, actions)),
                     )
                     .child(timeline_view::timeline_panel(loaded, actions))
             }

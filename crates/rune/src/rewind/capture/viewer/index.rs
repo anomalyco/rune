@@ -9,9 +9,95 @@ use crate::rewind::capture::{
 };
 
 use super::analysis::{
-    DEFAULT_CHECKPOINT_STRIDE, DeltaKind, ElementDelta, InitialFocus, MAX_CHECKPOINT_BYTES, Q5,
-    SuspiciousFrame, SuspiciousKind, shot_from_q5, shot_from_semantic,
+    DEFAULT_CHECKPOINT_STRIDE, DeltaKind, ElementDelta, InitialFocus, MAX_CHECKPOINT_BYTES,
+    MIN_HIT_SLOP_PT, Q5, SuspiciousFrame, SuspiciousKind, shot_from_q5, shot_from_semantic,
 };
+
+/// Aspect-ratio-preserving projection from captured viewport coordinates to stage widget points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StageTransform {
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+    pub scale: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
+impl StageTransform {
+    /// Fits `viewport` inside `stage` with `pad` points of margin on every edge.
+    pub fn fit(viewport: [f32; 2], stage: [f32; 2], pad: f32) -> Self {
+        let vw = if viewport[0].is_finite() && viewport[0] > 0.0 {
+            viewport[0]
+        } else {
+            800.0
+        };
+        let vh = if viewport[1].is_finite() && viewport[1] > 0.0 {
+            viewport[1]
+        } else {
+            600.0
+        };
+        let avail_w = (stage[0] - pad * 2.0).max(1.0);
+        let avail_h = (stage[1] - pad * 2.0).max(1.0);
+        let scale = (avail_w / vw).min(avail_h / vh).max(0.01);
+        let draw_w = vw * scale;
+        let draw_h = vh * scale;
+        Self {
+            viewport_w: vw,
+            viewport_h: vh,
+            scale,
+            offset_x: (stage[0] - draw_w) * 0.5,
+            offset_y: (stage[1] - draw_h) * 0.5,
+        }
+    }
+
+    /// Maps a viewport rect `[x, y, w, h]` into stage points `[x, y, w, h]`.
+    #[inline]
+    pub fn viewport_to_stage(&self, rect: [f32; 4]) -> [f32; 4] {
+        [
+            self.offset_x + rect[0] * self.scale,
+            self.offset_y + rect[1] * self.scale,
+            rect[2] * self.scale,
+            rect[3] * self.scale,
+        ]
+    }
+
+    /// Maps a viewport point `(vx, vy)` into stage points.
+    #[inline]
+    pub fn point_to_stage(&self, vx: f32, vy: f32) -> [f32; 2] {
+        [
+            self.offset_x + vx * self.scale,
+            self.offset_y + vy * self.scale,
+        ]
+    }
+
+    /// Maps a stage-local point `(sx, sy)` back into viewport points, or `None` outside the
+    /// captured viewport frame.
+    pub fn stage_to_viewport(&self, sx: f32, sy: f32) -> Option<[f32; 2]> {
+        if !self.scale.is_finite() || self.scale <= 0.0 || !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        let vx = (sx - self.offset_x) / self.scale;
+        let vy = (sy - self.offset_y) / self.scale;
+        if !vx.is_finite() || !vy.is_finite() {
+            return None;
+        }
+        let margin = MIN_HIT_SLOP_PT;
+        if vx < -margin
+            || vy < -margin
+            || vx > self.viewport_w + margin
+            || vy > self.viewport_h + margin
+        {
+            return None;
+        }
+        Some([vx, vy])
+    }
+
+    /// The outer viewport border rect in stage coordinates.
+    #[inline]
+    pub fn viewport_stage_rect(&self) -> [f32; 4] {
+        self.viewport_to_stage([0.0, 0.0, self.viewport_w, self.viewport_h])
+    }
+}
 
 /// Approximate byte footprint of one `(u32, Q5)` checkpoint entry.
 const CHECKPOINT_ENTRY_BYTES: usize = std::mem::size_of::<(u32, Q5)>();
@@ -167,6 +253,7 @@ pub(super) fn build_timeline_index(runecap: &Runecap) -> TimelineIndex {
 
         let mut max_dist = 0.0f32;
         let mut faded = false;
+        let mut topology_changed = false;
         let mut max_jump = 0.0f32;
         let mut jump_ids = Vec::new();
 
@@ -174,19 +261,28 @@ pub(super) fn build_timeline_index(runecap: &Runecap) -> TimelineIndex {
             let before = state.get(&d.id).copied();
             apply_delta(&mut state, d.id, d.mask, d.values);
             if d.mask == 0 {
+                if before.is_some() {
+                    topology_changed = true;
+                }
                 continue;
             }
-            if let (Some(prev), Some(&next)) = (before, state.get(&d.id)) {
-                let dist = shot_from_q5(prev).distance(&shot_from_q5(next));
-                if dist > max_dist {
-                    max_dist = dist;
+            match (before, state.get(&d.id)) {
+                (Some(prev), Some(&next)) => {
+                    let dist = shot_from_q5(prev).distance(&shot_from_q5(next));
+                    if dist > max_dist {
+                        max_dist = dist;
+                    }
+                    if prev[4] != next[4] {
+                        faded = true;
+                    }
+                    if d.jump {
+                        max_jump = max_jump.max(dist);
+                    }
                 }
-                if prev[4] != next[4] {
-                    faded = true;
+                (None, Some(_)) => {
+                    topology_changed = true;
                 }
-                if d.jump {
-                    max_jump = max_jump.max(dist);
-                }
+                _ => {}
             }
             if d.jump && !jump_ids.contains(&d.id) {
                 jump_ids.push(d.id);
@@ -194,11 +290,16 @@ pub(super) fn build_timeline_index(runecap: &Runecap) -> TimelineIndex {
         }
 
         let has_jump = !jump_ids.is_empty();
-        frame_activity.push(if max_dist == 0.0 && faded {
+        let activity = if max_dist > 0.0 {
+            max_dist
+        } else if topology_changed {
+            0.35
+        } else if faded {
             0.25
         } else {
-            max_dist
-        });
+            0.0
+        };
+        frame_activity.push(activity);
         frame_has_jump.push(has_jump);
         if has_jump {
             jump_findings.push(SuspiciousFrame {

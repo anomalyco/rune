@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -266,11 +266,11 @@ fn cli_mcp_adapter_pipe_validation_and_args_parsing() {
 
     assert!(matches!(
         parse(&svec(&["rune", "capture", "inspect", "a.runecap", "--json"])).unwrap(),
-        Command::Capture(CaptureCommand::Inspect(ref a)) if a.path == PathBuf::from("a.runecap") && a.json
+        Command::Capture(CaptureCommand::Inspect(ref a)) if a.path == Path::new("a.runecap") && a.json
     ));
     assert!(matches!(
         parse(&svec(&["rune", "replay", "plan.json", "--actual-revisions", "run.json"])).unwrap(),
-        Command::Replay(ref r) if r.plan == PathBuf::from("plan.json") && !r.validate_only
+        Command::Replay(ref r) if r.plan == Path::new("plan.json") && !r.validate_only
     ));
     assert!(matches!(
         parse(&svec(&["rune", "replay", "plan.json", "--validate-only"])).unwrap(),
@@ -278,7 +278,7 @@ fn cli_mcp_adapter_pipe_validation_and_args_parsing() {
     ));
     assert!(matches!(
         parse(&svec(&["rune", "inspect", "mcp", "--socket", r"\\.\pipe\rune"])).unwrap(),
-        Command::Inspect(InspectCommand::Mcp(ref m)) if m.socket == PathBuf::from(r"\\.\pipe\rune")
+        Command::Inspect(InspectCommand::Mcp(ref m)) if m.socket == Path::new(r"\\.\pipe\rune")
     ));
 }
 
@@ -304,13 +304,58 @@ fn capture_view_parses_flags_validates_untrusted_files_and_resolves_plan() {
     assert!(view_args.json);
 
     let plan = crate::capture::view::resolve_launch_plan(
-        std::path::Path::new("glitch.runecap"),
-        Some(std::path::Path::new("custom-viewer")),
+        Path::new("glitch.runecap"),
+        Some(Path::new("custom-viewer")),
         None,
     )
     .unwrap();
-    assert_eq!(plan.program, PathBuf::from("custom-viewer"));
-    assert_eq!(plan.args, vec!["glitch.runecap".to_owned()]);
+    assert_eq!(plan.program, Path::new("custom-viewer"));
+    assert_eq!(
+        plan.args,
+        vec!["--".to_owned(), "glitch.runecap".to_owned()]
+    );
+
+    // Explicit --manifest-path produces a cargo run plan for the standalone example target.
+    let manifest_plan = crate::capture::view::resolve_launch_plan(
+        Path::new("glitch.runecap"),
+        None,
+        Some(Path::new("Cargo.toml")),
+    )
+    .unwrap();
+    assert_eq!(manifest_plan.program, Path::new("cargo"));
+    assert!(manifest_plan.args.iter().any(|a| a == "runecap_viewer"));
+
+    // Inline values on boolean flags are rejected instead of silently enabling them.
+    assert_eq!(
+        parse(&svec(&[
+            "rune",
+            "capture",
+            "view",
+            "a.runecap",
+            "--dry-run=false"
+        ]))
+        .unwrap_err()
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        parse(&svec(&[
+            "rune",
+            "capture",
+            "view",
+            "a.runecap",
+            "--json=false"
+        ]))
+        .unwrap_err()
+        .exit_code,
+        2
+    );
+
+    // `--` allows capture filenames beginning with `-`.
+    assert!(matches!(
+        parse(&svec(&["rune", "capture", "view", "--", "-leading.runecap"])).unwrap(),
+        Command::Capture(CaptureCommand::View(ref v)) if v.path == Path::new("-leading.runecap")
+    ));
 
     // Missing path fails with usage error.
     let err = parse(&svec(&["rune", "capture", "view"])).unwrap_err();
@@ -319,7 +364,7 @@ fn capture_view_parses_flags_validates_untrusted_files_and_resolves_plan() {
     // Valid and 0-frame `.runecap` files pass `--dry-run` validation; corrupted files are rejected.
     let dir =
         std::env::temp_dir().join(format!("rune-cli-capture-view-test-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
 
     let valid_path = dir.join("valid.runecap");
     let valid_bytes = pack_for_test(&sample_payload(3, 4800, 1), 3);
@@ -368,5 +413,5 @@ fn capture_view_parses_flags_validates_untrusted_files_and_resolves_plan() {
         bad_err.message
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
