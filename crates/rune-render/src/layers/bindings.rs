@@ -416,7 +416,11 @@ pub fn rebind_target(
         device, layout, globals, outlines, atlas, atlas, image_sampler,
         slabs.projection_binding(t.slab_slot.index()),
     );
-    // No target's identity is 0, so the composite is made again.
+    // Rebuild `composite` against the current `atlas`/`outlines` so old texture views are
+    // dropped immediately, and mark `composite_parent = Some(0)` so parented composites rebind.
+    t.composite = Renderer::bind_group(
+        device, layout, globals, outlines, atlas, &t.texture, image_sampler, None,
+    );
     t.composite_parent = Some(0);
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only
     // the pages `t` actually draws.
@@ -454,6 +458,61 @@ impl Renderer {
         }
         self.layers.scroll_fade_blur.invalidate_render_reuse();
         self.layers.forget_descriptors();
+    }
+
+    /// Refreshes active layer composites (root, nested parent-slab, tiled, and scroll-fade-blur)
+    /// after an out-of-frame atlas/outline shrink so a subsequent `layers_kept` or loop-only frame
+    /// never draws a nested layer with a cleared `composite_parent` or stale texture binding.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn rebind_active_composites(&mut self, device: &wgpu::Device) {
+        let slab_gen = self.layers.slabs.generation();
+        for index in 0..self.layers.plan.len() {
+            let Some(t) = self.layers.targets.get(index).and_then(Option::as_ref) else { continue };
+            let parent = self.layer_target(self.layers.plan[index].parent);
+            let parent_target = parent.and_then(|p| self.layers.targets.get(p).and_then(Option::as_ref));
+            let parent_identity = parent_target.map(|p| p.identity);
+            if t.composite_parent == parent_identity
+                && (parent_identity.is_none() || t.composite_slab_gen == slab_gen)
+            {
+                continue;
+            }
+            let parent_proj = parent_target.and_then(|p| {
+                self.layers.slabs.projection_binding(p.slab_slot.index())
+            });
+            let composite = slab::bind_group(
+                device, &self.bind_layout, &self.globals, self.uber.outlines(),
+                &self.atlas, &t.texture, &self.image_sampler, parent_proj,
+            );
+            if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
+                t.composite = composite;
+                t.composite_parent = parent_identity;
+                t.composite_slab_gen = slab_gen;
+            }
+        }
+        if !self.layers.tiled.active.is_empty() {
+            self.rebind_tiled_composites(device);
+        }
+        self.rebind_scroll_fade_blur_composites(device);
+    }
+
+    /// Drops stale texture views held by warm spare layer targets after an atlas/outline shrink
+    /// during `trim_unused`, without changing `t.binding` or `layers.binds`, so the old oversized
+    /// texture is released immediately rather than pinned by parked spares.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn rebind_spare_targets_for_shrink(&mut self, device: &wgpu::Device) {
+        let layers = &mut self.layers;
+        let (layout, globals, outlines, atlas, sampler, slabs) = (
+            &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler, &layers.slabs,
+        );
+        for t in &mut layers.spare {
+            t.base = slab::bind_group(
+                device, layout, globals, outlines, atlas, atlas, sampler,
+                slabs.projection_binding(t.slab_slot.index()),
+            );
+            t.composite = Self::bind_group(device, layout, globals, outlines, atlas, &t.texture, sampler, None);
+            t.composite_parent = Some(0);
+            t.clear_bound_pages();
+        }
     }
 
     /// Rebinds every live and parked target whose `base`, page, or parented-`composite` bind

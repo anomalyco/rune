@@ -3,7 +3,10 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use bytemuck::Zeroable;
 
-use super::{Effect, Event, PrewarmEffects, State, pace, step};
+use super::{
+    Effect, Event, PrewarmEffects, StartupShaderDrop, StartupShaderDropEffect,
+    StartupShaderDropEvent, State, pace, step,
+};
 use crate::render::{
     Blend, Gpu, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_RECT, LayerSpec, NO_CLIP,
     OFFSCREEN_FORMAT, Offscreen, Renderer, breaker, variant,
@@ -255,11 +258,15 @@ fn effect_warm_is_disabled_by_default_and_one_shot_offscreen_never_warms() {
     let target = Offscreen::new(&gpu.device, 32, 16);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let plain = [rect([0.0, 0.0, 32.0, 16.0], [0.2, 0.4, 0.8, 1.0])];
-    // Even across multiple frames and an explicit warm_effects call, default-off stays Idle.
+    // Even across multiple frames and an explicit warm_effects call, default-off settles to
+    // Consumed with no background worker, allowing startup shader modules to drop promptly.
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
+    renderer.wait_pinned();
     renderer.warm_effects(&gpu.device);
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
-    assert!(renderer.effect_warm.is_idle(), "default-off renderer must never start background warming");
+    assert!(renderer.effect_warm.is_consumed(), "default-off renderer must settle to Consumed without starting background warming");
+    assert!(!renderer.has_active_effect_warm_worker());
+    assert!(renderer.shader.is_none(), "default-off renderer must drop startup shader modules once settled");
 
     // One-shot render_runtime_to_offscreen must not trigger background warming even when opted in.
     renderer.set_prewarm_effects(true);
@@ -834,5 +841,103 @@ fn renderer_drop_cancels_and_drains_worker_cleanly() {
     drop(renderer);
     releaser.join().unwrap();
     assert_eq!(steps.load(Ordering::SeqCst), 1, "cancelled worker must stop before building remaining steps");
+}
+
+#[test]
+fn startup_shader_drop_runs_once_after_effect_warm_and_pinned_settle() {
+    // Pure state machine: one-shot Pending -> Dropped, re-armed on ShaderChanged.
+    let mut drop_state = StartupShaderDrop::default();
+    assert_eq!(drop_state, StartupShaderDrop::Pending);
+    assert_eq!(drop_state.step(StartupShaderDropEvent::Settled), StartupShaderDropEffect::DropShaderModules);
+    assert_eq!(drop_state, StartupShaderDrop::Dropped);
+    assert_eq!(drop_state.step(StartupShaderDropEvent::Settled), StartupShaderDropEffect::None);
+    assert_eq!(drop_state.step(StartupShaderDropEvent::ShaderChanged), StartupShaderDropEffect::None);
+    assert_eq!(drop_state, StartupShaderDrop::Pending);
+    assert_eq!(drop_state.step(StartupShaderDropEvent::Settled), StartupShaderDropEffect::DropShaderModules);
+
+    // GPU integration: never drops while effect_warm is Idle or Warming; drops immediately once
+    // both pinned and effect_warm settle, while keeping warmed pipelines reusable with 0 compiles.
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
+    let target = Offscreen::new(&gpu.device, 32, 16);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let plain = [rect([0.0, 0.0, 32.0, 16.0], [0.2, 0.4, 0.8, 1.0])];
+
+    // Hold worker on a gate so we verify Warming keeps renderer.shader resident.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_worker = gate.clone();
+    renderer.effect_warm.on_step = Some(Arc::new(move || {
+        let (lock, cv) = &*gate_worker;
+        let mut guard = lock.lock().unwrap();
+        guard.0 = true;
+        cv.notify_all();
+        while !guard.1 {
+            guard = cv.wait(guard).unwrap();
+        }
+    }));
+
+    // Frame 1 (Idle): shader stays resident.
+    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
+    renderer.wait_pinned();
+    assert!(renderer.effect_warm.is_idle());
+    assert!(renderer.shader.is_some(), "Idle effect_warm must keep shader resident");
+    assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Pending);
+
+    // Start warming and pause worker inside Warming: preparing another frame keeps shader resident.
+    renderer.warm_effects(&gpu.device);
+    {
+        let (lock, cv) = &*gate;
+        let mut guard = lock.lock().unwrap();
+        while !guard.0 {
+            guard = cv.wait(guard).unwrap();
+        }
+    }
+    assert!(renderer.effect_warm.is_warming());
+    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
+    assert!(renderer.shader.is_some(), "Warming effect_warm must keep shader resident");
+    assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Pending);
+
+    // Let worker finish -> next prepare immediately drops shader modules and DX12 shader_cache.
+    {
+        let (lock, cv) = &*gate;
+        let mut guard = lock.lock().unwrap();
+        guard.1 = true;
+        cv.notify_all();
+    }
+    renderer.wait_effect_warm();
+    assert!(renderer.effect_warm.is_ready());
+    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
+    assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Dropped);
+    assert!(renderer.shader.is_none(), "settled startup must drop Renderer::shader immediately");
+    if let Some(cache) = crate::render::pipelines::cache::for_device(&gpu.device) {
+        assert!(
+            cache.get_uber(renderer.uber_key).is_some_and(|u| u.shader.is_none()),
+            "settled startup must drop DevicePipelineCache uber shader",
+        );
+    }
+    #[cfg(target_os = "windows")]
+    if gpu.backend() == wgpu::Backend::Dx12 {
+        assert_eq!(
+            Renderer::clear_dx12_shader_cache(&gpu.device),
+            0,
+            "settled startup must drain DX12 shader_cache",
+        );
+    }
+
+    // Warmed backdrop blur still harvests with 0 new pipelines after startup shader drop.
+    #[cfg(feature = "test-gpu-counters")]
+    let before_blur = live_render_pipelines(&gpu.device);
+    let frosted = [
+        rect([0.0, 0.0, 32.0, 16.0], [1.0, 0.0, 0.0, 1.0]),
+        backdrop_blur_instance([0.0, 0.0, 32.0, 16.0], 6.0),
+    ];
+    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &frosted);
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(live_render_pipelines(&gpu.device) - before_blur, 0);
+
+    // Shader change re-arms startup_shader_drop to Pending.
+    renderer.effect_warm.shader_changed();
+    assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Pending);
 }
 

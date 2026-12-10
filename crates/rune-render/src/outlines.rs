@@ -35,30 +35,59 @@ impl Renderer {
         })
     }
 
-    /// Hands text's new outline records to the GPU, growing the texture first if they don't fit.
-    /// Returns `true` when the outline texture grew or received dirty texels.
+    /// Hands text's new outline records to the GPU, growing the texture if they don't fit or
+    /// shrinking it when emptied / below `height / 4` (4× hysteresis). Returns `true` when the
+    /// outline texture resized or received dirty texels.
     pub fn upload_outlines(&mut self, device: &wgpu::Device, staging: &Staging, atlas: &mut Atlas) -> bool {
         let store = &mut atlas.outlines;
         let max_rows = self.max_texture_dim;
-        let variant::Uber::Windfoil { outlines, .. } = &mut self.uber else { return false };
+        let Some(cur_rows) = self.uber.outlines().map(wgpu::Texture::height) else { return false };
         store.limit_rows(max_rows);
         // Rows past the device's limit start again next frame (`limit_rows`); none go up.
-        if store.rows() > max_rows { store.clear_dirty(); return false; }
+        let rows = store.rows();
+        if rows > max_rows { store.clear_dirty(); return false; }
+        let min_rows = MIN_ROWS.min(max_rows);
+        let target_rows = rows.max(min_rows).next_power_of_two().min(max_rows);
         let mut mutated = false;
-        if store.rows() > outlines.height() {
-            let new_rows = store.rows().next_power_of_two().min(max_rows);
-            let grown = Self::outline_texture(device, new_rows);
-            let old = std::mem::replace(outlines, grown);
-            if store.has_full_cpu_texels() {
-                store.invalidate();
-            } else {
-                let copy_rows = store.gpu_uploaded_rows().min(old.height());
-                if copy_rows > 0 {
-                    staging.copy_texture_rows(&old, outlines, copy_rows);
+        if rows > cur_rows {
+            self.submit_fills();
+            if let variant::Uber::Windfoil { outlines, .. } = &mut self.uber {
+                let grown = Self::outline_texture(device, target_rows);
+                let old = std::mem::replace(outlines, grown);
+                if store.has_full_cpu_texels() {
+                    store.invalidate();
+                } else {
+                    let copy_rows = store.gpu_uploaded_rows().min(old.height());
+                    if copy_rows > 0 {
+                        staging.copy_texture_rows(&old, outlines, copy_rows);
+                    }
                 }
             }
             self.rebind_all(device);
             mutated = true;
+        } else if rows == 0 && cur_rows > min_rows {
+            // Emptied outline store: shrink straight back to `MIN_ROWS` on all backends with zero `COPY_SRC`.
+            self.submit_fills();
+            if let variant::Uber::Windfoil { outlines, .. } = &mut self.uber {
+                *outlines = Self::outline_texture(device, min_rows);
+            }
+            self.rebind_all(device);
+            mutated = true;
+        } else if !GPU_OUTLINE_BACKING && cur_rows >= target_rows.saturating_mul(4) && store.has_full_cpu_texels() {
+            // Apple / CPU-backed 4× hysteresis shrink: re-upload the smaller prefix via zero-blit
+            // `replaceRegion` without adding `COPY_SRC`. Non-Apple GPU-backed stores defer
+            // non-empty 4× shrink to `shrink_idle_outlines` on `trim_unused` / `give_back`.
+            self.submit_fills();
+            if let variant::Uber::Windfoil { outlines, .. } = &mut self.uber {
+                *outlines = Self::outline_texture(device, target_rows);
+                store.invalidate();
+            }
+            self.rebind_all(device);
+            mutated = true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.uploads.outline_used_rows = rows;
         }
         let variant::Uber::Windfoil { outlines, .. } = &self.uber else { return mutated };
         store.drain_dirty_rects(|x, y, w, h, bytes| {
@@ -66,6 +95,69 @@ impl Renderer {
             staging.write_texture_rect(outlines, x, y, w, h, bytes);
         });
         mutated
+    }
+
+    /// Shrinks an oversized Windfoil GPU outline texture during idle rest (`give_back` /
+    /// `trim_unused`) when `OutlineStore::rows()` has dropped to `0` (all backends, zero
+    /// `COPY_SRC`) or below `height / 4` (non-Apple `GPU_OUTLINE_BACKING`, copying live rows
+    /// `0..used_rows` GPU-to-GPU before rebinding).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn shrink_idle_outlines(&mut self) -> bool {
+        let Some(cur_rows) = self.uber.outlines().map(wgpu::Texture::height) else {
+            return false;
+        };
+        let max_rows = self.max_texture_dim;
+        let min_rows = MIN_ROWS.min(max_rows);
+        let used_rows = self.uploads.outline_used_rows;
+        let target_rows = used_rows.max(min_rows).next_power_of_two().min(max_rows);
+        let shrink_empty = used_rows == 0 && cur_rows > min_rows;
+        let shrink_hysteresis = GPU_OUTLINE_BACKING && cur_rows >= target_rows.saturating_mul(4);
+        if !shrink_empty && !shrink_hysteresis {
+            return false;
+        }
+        let Some(device) = self.live_device_for_trim() else { return false };
+        let new_rows = if shrink_empty { min_rows } else { target_rows };
+        let staging = if !shrink_empty && used_rows > 0 {
+            let Some(s) = self.uploads.staging.clone() else { return false };
+            Some(s)
+        } else {
+            None
+        };
+        self.submit_fills();
+        let old = if let variant::Uber::Windfoil { outlines, .. } = &mut self.uber {
+            let shrunk = Self::outline_texture(&device, new_rows);
+            let old = std::mem::replace(outlines, shrunk);
+            if let Some(s) = &staging {
+                let copy_rows = used_rows.min(old.height()).min(new_rows);
+                if copy_rows > 0 {
+                    s.copy_texture_rows(&old, outlines, copy_rows);
+                }
+            }
+            Some(old)
+        } else {
+            None
+        };
+        if old.is_some() {
+            self.rebind_all(&device);
+            self.rebind_spare_targets_for_shrink(&device);
+            self.rebind_active_composites(&device);
+            self.refresh_layer_bindings(&device);
+            self.layers.bump_atlas_content_gen();
+            if let Some(s) = staging {
+                s.submit();
+            }
+            drop(old);
+            return true;
+        }
+        false
+    }
+
+    /// Shrinks oversized glyph atlas pages and idle Windfoil outline textures during `trim_unused`
+    /// and `give_back`, refreshing live layer bindings and releasing stale spare views.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn shrink_idle_text_textures(&mut self) {
+        self.shrink_oversized_glyph_atlas();
+        self.shrink_idle_outlines();
     }
 
     /// Transitions `OutlineStore` to `OutlineBacking::Gpu` after `fill_atlas` has

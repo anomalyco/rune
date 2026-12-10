@@ -108,9 +108,13 @@ impl GeneralHeap {
         })?;
         self.live.add(count as isize);
         let live = self.live.read();
-        if live > self.peak.read() {
+        let new_peak = (live > self.peak.read()).then(|| {
             self.peak.set(live);
-            std::eprintln!("dx12: peak live view descriptors {live}/{} ({} B each)", self.total_handles, self.handle_size);
+            live
+        });
+        drop(ranges);
+        if let Some(peak) = new_peak {
+            log::debug!("dx12: peak live view descriptors {peak}/{} ({} B each)", self.total_handles, self.handle_size);
         }
         Ok(range.start)
     }

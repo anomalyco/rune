@@ -20,7 +20,7 @@ pub mod restore;
 pub mod retained;
 pub use cull::{Cull, CullScratch, Runs, cycle_cull, rect_to_u32, u32_rect_to_i32};
 pub use hazards::{HazardScratch, RetainedHazards};
-pub use retained::{Blit, Clear, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState};
+pub use retained::{APPLE_TBDR_RETAINED_MAX_BYTES, Blit, Clear, IS_APPLE_SILICON_TBDR, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState};
 pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32};
 #[cfg(not(target_arch = "wasm32"))]
 pub use restore::restore_via_copy;
@@ -244,6 +244,15 @@ impl Renderer {
         let needs_blit = !copy_dst;
         let spec = RetainedSpec { size, format, view_format: self.format, needs_blit };
         let (effect, retired) = d.retained.step(RetainedEvent::Arm(spec));
+        if effect == RetainedEffect::None {
+            d.armed.clear(); d.loop_armed = false; d.hazard_scratch.reset_armed();
+            let old_runs = d.runs.take(); d.scratch.stash_runs(old_runs);
+            (d.layers_reached, d.use_copy, d.drawn) = (false, false, Some(Err("apple tbdr size")));
+            #[cfg(not(target_arch = "wasm32"))]
+            d.present_baseline.begin_frame();
+            drop(d); drop(retired);
+            return;
+        }
         if effect != RetainedEffect::PrimeDirect {
             if clear_transparent && d.clear_transparent.as_ref().is_none_or(|c| c.format != self.format) {
                 d.clear_transparent = Some(Clear::new(device, self.format));
@@ -321,7 +330,7 @@ impl Renderer {
         copy_dst: bool,
     ) {
         let target = DamageTarget { clear, size, format, copy_dst };
-        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 {
+        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || (IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format)) {
             self.arm_damage_target(device, queue, rects, target);
             return;
         }
@@ -365,6 +374,7 @@ impl Renderer {
         plan: impl FnOnce(&Self) -> Result<(C, R), &'static str>,
     ) -> Result<R, &'static str> {
         if !supports_clear(target.clear) { return Err("clear"); }
+        if IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(target.size, target.format) { self.arm_damage_target(device, queue, &[], target); return Err("apple tbdr size"); }
         let (cull, out) = plan(self)?;
         let (draw, runs, layers) = cull.borrow();
         self.arm_damage_target(device, queue, draw, target);
@@ -402,6 +412,7 @@ impl Renderer {
     pub fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<Vec<[i32; 4]>, &'static str> {
         let target = DamageTarget { clear, size, format, copy_dst };
         if !supports_clear(clear) { return Err("clear"); }
+        if IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format) { self.arm_damage_target(device, queue, &[], target); return Err("apple tbdr size"); }
         let compositor = self.armed_for_compositor();
         self.non_spatial_in_place(compositor)?;
         let held = self.held_instances(paint, instances.len()).ok_or("buffer")?;

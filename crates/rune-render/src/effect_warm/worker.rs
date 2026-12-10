@@ -286,9 +286,6 @@ impl Renderer {
         }
         self.warm_element_shaders(device);
         let wanted = self.effect_warm.wanted;
-        if wanted.is_empty() {
-            return;
-        }
         let plan = wanted.without(self.built_effects());
         let effects = step(&mut self.effect_warm.state, Event::FirstFrameFinished { has_work: !plan.is_empty() });
         if !self.effect_warm.apply_effects(effects) {
@@ -370,6 +367,33 @@ impl Renderer {
 
     #[cfg(target_arch = "wasm32")]
     pub fn poll_effect_warm(&mut self) {}
+
+    /// Drops retained `wgpu::ShaderModule`s (and DX12 HAL `shader_cache` COM blobs) once per
+    /// shader as soon as both pinned-pipeline compilation and post-first-frame `effect_warm`
+    /// have settled (`State::Ready(_) | State::Consumed`).
+    ///
+    /// Never fires while `effect_warm` is `Idle` or `Warming` so startup warming does not
+    /// recompile the uber shader from WGSL.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn maybe_drop_startup_shader_modules(&mut self, device: &wgpu::Device) {
+        if self.pinned.is_none()
+            || self.pinned_building.is_building()
+            || !matches!(self.effect_warm.state, State::Ready(_) | State::Consumed)
+        {
+            return;
+        }
+        if self.effect_warm.step_startup_shader_drop(StartupShaderDropEvent::Settled)
+            == StartupShaderDropEffect::DropShaderModules
+        {
+            self.drop_shader_modules();
+            #[cfg(target_os = "windows")]
+            if self.host_hooks.is_none() && !self.is_host_lost_or_terminal_failed() {
+                Self::clear_dx12_shader_cache(device);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = device;
+        }
+    }
 
     /// Harvests a warmed feature pipeline for `breaker`, returning its error-scope verdict if the
     /// worker built it (waiting for the rest of a build it is in the middle of,

@@ -54,6 +54,84 @@ fn retained_state_machine_requires_two_consecutive_matching_frames_before_alloca
     assert!(matches!(st, RetainedState::Cold));
 }
 
+#[test]
+fn apple_tbdr_bypasses_retained_damage_above_32_mib_and_keeps_laptop_windows() {
+    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 32 << 20);
+    assert_eq!(IS_APPLE_SILICON_TBDR, cfg!(all(target_vendor = "apple", target_arch = "aarch64")));
+    let exact_cap = spec((4096, 2048), wgpu::TextureFormat::Bgra8Unorm, true);
+    let macbook_air = spec((2880, 1864), wgpu::TextureFormat::Bgra8Unorm, true);
+    let macbook_pro_14 = spec((3024, 1964), wgpu::TextureFormat::Bgra8Unorm, true);
+    let uhd_4k_sdr = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
+    let retina_5k = spec((5120, 2696), wgpu::TextureFormat::Bgra8Unorm, true);
+    let uhd_4k_hdr = spec((3840, 2160), wgpu::TextureFormat::Rgba16Float, true);
+
+    assert_eq!(exact_cap.logical_bytes(), APPLE_TBDR_RETAINED_MAX_BYTES);
+    assert!(!exact_cap.exceeds_apple_tbdr_cap());
+    assert!(!macbook_air.exceeds_apple_tbdr_cap());
+    assert!(!macbook_pro_14.exceeds_apple_tbdr_cap());
+    assert!(!uhd_4k_sdr.exceeds_apple_tbdr_cap());
+    assert!(retina_5k.exceeds_apple_tbdr_cap());
+    assert!(uhd_4k_hdr.exceeds_apple_tbdr_cap());
+
+    // Apple Silicon TBDR bypasses retained allocation on > 32 MiB targets across consecutive arms.
+    let mut st = RetainedState::Cold;
+    for target in [retina_5k, uhd_4k_hdr] {
+        for _ in 0..3 {
+            let (effect, retired) = st.step_with_apple_tbdr(RetainedEvent::Arm(target), true);
+            assert_eq!(effect, RetainedEffect::None);
+            assert!(retired.is_none());
+            assert!(matches!(st, RetainedState::Cold));
+        }
+    }
+
+    // Laptop displays and <= 32 MiB targets still walk Cold -> Priming -> Primed -> Allocate.
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(macbook_pro_14), true).0, RetainedEffect::PrimeDirect);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw, true).0, RetainedEffect::None);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(macbook_pro_14), true).0, RetainedEffect::Allocate);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(exact_cap), true).0, RetainedEffect::PrimeDirect);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw, true).0, RetainedEffect::None);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(exact_cap), true).0, RetainedEffect::Allocate);
+
+    // Non-Apple / Intel Mac backends keep retained partial damage even at 5K.
+    let mut non_apple = RetainedState::Cold;
+    assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::Arm(retina_5k), false).0, RetainedEffect::PrimeDirect);
+    assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::FinishDraw, false).0, RetainedEffect::None);
+    assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::Arm(retina_5k), false).0, RetainedEffect::Allocate);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apple_tbdr_resize_above_32_mib_retires_existing_retained_texture_to_cold() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("apple-tbdr-retire-test"),
+        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let mut st = RetainedState::Cold;
+    st.install(Retained {
+        texture: tex,
+        view,
+        view_format: OFFSCREEN_FORMAT,
+        blit_bind: None,
+        hazards: RetainedHazards::default(),
+    });
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw, true).0, RetainedEffect::None);
+    assert!(st.is_current());
+
+    let retina_5k = spec((5120, 2696), wgpu::TextureFormat::Bgra8Unorm, true);
+    let (effect, retired) = st.step_with_apple_tbdr(RetainedEvent::Arm(retina_5k), true);
+    assert_eq!(effect, RetainedEffect::None);
+    assert!(retired.is_some(), "resizing onto a 5K Apple TBDR display must retire the smaller texture");
+    assert!(matches!(st, RetainedState::Cold));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn retained_behind_expires_to_cold_after_threshold_and_resets_on_recovery() {

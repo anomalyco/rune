@@ -76,6 +76,16 @@ pub struct Uploads {
     pub strict_prefix_check: bool,
     /// The last `prepare` wrote only a loop-only frame's slots.
     pub patched: bool,
+    /// Highest row uploaded via direct external `Atlas::dirty` writes past `shelf.used_rows()`
+    /// per page, so subsequent unchanged `prepare` / `trim_unused` calls never wipe externally
+    /// populated glyph pages; cleared when `Atlas::resets()` advances.
+    pub atlas_external_rows: Vec<u32>,
+    /// Last-seen live row counts (`atlas.page_rows(p)`) per glyph atlas page for rest/trim shrink.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub atlas_used_rows: Vec<u32>,
+    /// Last-seen `OutlineStore::rows()` count for idle GPU outline texture shrink.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub outline_used_rows: u32,
     /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
     /// reused across frames (bounded by [`RECT_GATHER_MAX`]).
     pub atlas_rect: Vec<u8>,
@@ -97,7 +107,7 @@ pub struct Uploads {
 impl Default for Uploads {
     fn default() -> Uploads {
         static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
-        Uploads { staging: None, #[cfg(not(target_arch = "wasm32"))] device: None, frame_writes: None, baseline: Baseline::Empty, buffer_gen: 1, unsubmitted_flush: AtomicBool::new(false), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, next_prefix: None, shadow_stamp: None, prefix_stats: prefix::UploadPrefixStats::new(), strict_prefix_check: false, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
+        Uploads { staging: None, #[cfg(not(target_arch = "wasm32"))] device: None, frame_writes: None, baseline: Baseline::Empty, buffer_gen: 1, unsubmitted_flush: AtomicBool::new(false), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, next_prefix: None, shadow_stamp: None, prefix_stats: prefix::UploadPrefixStats::new(), strict_prefix_check: false, patched: false, atlas_external_rows: Vec::new(), #[cfg(not(target_arch = "wasm32"))] atlas_used_rows: Vec::new(), #[cfg(not(target_arch = "wasm32"))] outline_used_rows: 0, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))] globals_writes: 0, #[cfg(any(test, feature = "test-hooks"))] batch_runs: 0 }
     }
 }
@@ -125,6 +135,17 @@ impl Uploads {
 
     #[inline]
     pub fn shadow_instances(&self) -> Option<&[Instance]> { self.baseline.shadow_instances() }
+
+    #[inline]
+    pub(crate) fn note_external_atlas_rows(&mut self, page: usize, rows: u32) {
+        if self.atlas_external_rows.len() <= page { self.atlas_external_rows.resize(page + 1, 0); }
+        self.atlas_external_rows[page] = self.atlas_external_rows[page].max(rows);
+    }
+
+    #[inline]
+    pub(crate) fn external_atlas_rows(&self, page: usize) -> u32 {
+        self.atlas_external_rows.get(page).copied().unwrap_or(0)
+    }
 
     pub fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
         #[cfg(not(target_arch = "wasm32"))]
@@ -472,6 +493,8 @@ impl Renderer {
         if self.pinned.is_none() && !self.pinned_building.is_building() { self.start_pinned(device); }
         self.take_pinned();
         self.poll_effect_warm();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.maybe_drop_startup_shader_modules(device);
         #[cfg(feature = "frame-profile")]
         super::report_pinned();
         let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel);
@@ -502,6 +525,7 @@ impl Renderer {
         let atlas_reset = self.uploads.atlas_resets != atlas.resets();
         if atlas_reset {
             self.uploads.atlas_resets = atlas.resets();
+            self.uploads.atlas_external_rows.clear();
         }
         let mut atlas_mutated = false;
         // The Windfoil shader, built the first time text draws from outlines (render/variant.rs),
@@ -523,23 +547,34 @@ impl Renderer {
         // GPU-filled mask is filled again (rows_uploaded). Only this page's texture changed: pages
         // 1..N keep theirs and everything they uploaded.
         let rows = atlas.page_rows(0);
+        let filled = self.uber.outlines().is_some();
         if rows > self.atlas.height() {
+            self.submit_fills();
             let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            self.atlas = Self::atlas_texture(device, self.uber.outlines().is_some(), height);
+            self.atlas = Self::atlas_texture(device, filled, height);
             self.rebind_all(device);
             atlas.resend_page(0);
+            atlas_mutated = true;
+        } else if rows == 0 && self.uploads.external_atlas_rows(0) == 0 && self.atlas.height() > ATLAS_START_ROWS {
+            // Emptied shelf-managed page 0: shrink straight back to `ATLAS_START_ROWS` on all backends (zero `COPY_SRC`).
+            self.submit_fills();
+            self.atlas = Self::atlas_texture(device, filled, ATLAS_START_ROWS);
+            self.rebind_all(device);
             atlas_mutated = true;
         }
         atlas.outlines.set_support(self.uber.support());
         self.lcd_frame = self.lcd_ready(device, atlas.lcd_wanted) && atlas.lcd;
-        atlas_mutated |= Self::upload_atlas_page(&staging, &self.atlas, atlas, 0, false, &mut self.uploads.atlas_rect);
+        let wrote0 = Self::upload_atlas_page(&staging, &self.atlas, atlas, 0, false, &mut self.uploads.atlas_rect);
+        if wrote0 && atlas.page_rows(0) < rows { self.uploads.note_external_atlas_rows(0, rows); }
+        atlas_mutated |= wrote0;
         let mut glyph_dropped_or_replaced = self.atlas_pages.len() > atlas.pages.len();
         let mut atlas_changed = glyph_dropped_or_replaced;
         self.atlas_pages.truncate(atlas.pages.len());
+        self.uploads.atlas_external_rows.truncate(1 + atlas.pages.len());
         self.layers.truncate_glyph_versions(atlas.pages.len());
-        let filled = self.uber.outlines().is_some();
         for index in 0..atlas.pages.len() {
-            let needed = atlas.page_rows(index + 1).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            let page_rows = atlas.page_rows(index + 1);
+            let needed = page_rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             let mut created = false;
             if index >= self.atlas_pages.len() {
                 let texture = Self::atlas_texture(device, filled, needed);
@@ -549,6 +584,7 @@ impl Renderer {
                 atlas_changed = true;
                 created = true;
             } else if needed > self.atlas_pages[index].0.height() {
+                self.submit_fills();
                 let texture = Self::atlas_texture(device, filled, needed);
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, &self.image_sampler, None);
                 self.atlas_pages[index] = (texture, bind);
@@ -556,9 +592,21 @@ impl Renderer {
                 atlas_changed = true;
                 glyph_dropped_or_replaced = true;
                 atlas.resend_page(index + 1);
+            } else if page_rows == 0 && self.uploads.external_atlas_rows(index + 1) == 0 && self.atlas_pages[index].0.height() > ATLAS_START_ROWS {
+                self.submit_fills();
+                let texture = Self::atlas_texture(device, filled, ATLAS_START_ROWS);
+                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, &self.image_sampler, None);
+                self.atlas_pages[index] = (texture, bind);
+                self.layers.bump_glyph_version(index);
+                atlas_changed = true;
+                glyph_dropped_or_replaced = true;
             }
-            atlas_mutated |= Self::upload_atlas_page(&staging, &self.atlas_pages[index].0, atlas, index + 1, created, &mut self.uploads.atlas_rect);
+            let wrote = Self::upload_atlas_page(&staging, &self.atlas_pages[index].0, atlas, index + 1, created, &mut self.uploads.atlas_rect);
+            if wrote && atlas.page_rows(index + 1) < page_rows { self.uploads.note_external_atlas_rows(index + 1, page_rows); }
+            atlas_mutated |= wrote;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_atlas_used_rows(atlas);
         if !retain_cpu { atlas.release_cpu_pages(); }
         if glyph_dropped_or_replaced { self.layers.prune_stale_glyph_bindings(); }
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
