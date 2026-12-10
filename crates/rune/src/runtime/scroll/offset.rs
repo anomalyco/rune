@@ -597,6 +597,15 @@ impl ScrollState {
     /// An app's instant scroll landed less than `scroll_nudge::NUDGE_HOLD` ago: content moved
     /// under a still pointer, so hover waits as it does for a glide it stepped itself.
     pub(in crate::runtime) fn hold_at(&self, now: f64) -> bool { self.nudge.hold_at(now) }
+
+    /// A hand scroll moved this viewport less than `scroll_nudge::HAND_HOLD` ago: leaves land now
+    /// while new hover entries wait for the scroll to pause.
+    pub(in crate::runtime) fn hand_at(&self, now: f64) -> bool { self.hand.hold_at(now) }
+
+    /// Arms or extends this viewport's hand-scroll hover hold at `now`.
+    pub(in crate::runtime) fn hand_moved(&mut self, now: f64) {
+        let _ = self.hand.arm_for(now, scroll_nudge::HAND_HOLD);
+    }
 }
 
 /// Shifts viewport `id`'s anchor offset on `horizontal` (or vertical) by `delta` points while
@@ -662,13 +671,28 @@ impl requests::ScrollTables {
         let mut due: Option<f64> = None;
         for st in self.scrolls.values_mut() {
             st.nudge.tick(now);
-            if let Some(at) = st.nudge.due() { due = Some(due.map_or(at, |d: f64| d.min(at))); }
+            st.hand.tick(now);
+            for at in [st.nudge.due(), st.hand.due()].into_iter().flatten() {
+                due = Some(due.map_or(at, |d: f64| d.min(at)));
+            }
         }
         due
     }
 }
 
 impl RuntimeCore {
+    /// Whether a hand scroll should arm its hover-hold timer: a non-touch pointer is inside the
+    /// window and not holding a press or drag.
+    #[inline]
+    pub(in crate::runtime) fn tracks_hand_scroll_hover(&self) -> bool {
+        self.pointer.pos.is_some()
+            && !self.pointer.left()
+            && !self.pointer.is_touch_input()
+            && !self.pointer.press.is_held()
+            && !self.pointer.long_press.has_active_drag()
+            && !self.edit.selectable.phase.dragging()
+    }
+
     #[inline]
     pub(in crate::runtime) fn step_nudges(&mut self) -> Option<f64> {
         self.scroll.step_nudges(self.clock)

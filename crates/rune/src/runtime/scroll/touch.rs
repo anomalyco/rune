@@ -312,6 +312,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::Pan { id, origin, horizontal, d } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
+                    let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.now_clock());
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                     let toward = if horizontal { st.x.toward(f64::from(d)) } else { -f64::from(d) };
                     let (offset, max) = st.axis(horizontal);
@@ -320,7 +321,10 @@ impl RuntimeCore {
                     let moved = (*offset - before).abs() > 1e-6;
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
-                    if moved { st.note_source(crate::ScrollSource::Direct); }
+                    if moved {
+                        st.note_source(crate::ScrollSource::Direct);
+                        if track_hand { st.hand_moved(now); }
+                    }
                     self.pointer.scroll_cancels_press(&self.tree, id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
@@ -365,6 +369,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::Coast { id, horizontal, overflow, dt } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
+                    let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
                     let moving = {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                         if horizontal { st.x.max = overflow.max(0.0); } else { st.max = overflow.max(0.0); }
@@ -387,9 +392,11 @@ impl RuntimeCore {
                             v *= decay;
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
                         };
+                        let moved = (*offset - before).abs() > 1e-6;
                         let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max;
                         let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0 || before != edge, source });
                         if horizontal { st.x.set_coast(v); } else if v != 0.0 { st.mode = st.mode.to_momentum(v); } else { st.halt(); }
+                        if moved && track_hand { st.hand_moved(now); }
                         moving
                     };
                     self.step_touch(TouchEvent::Settled { moving });

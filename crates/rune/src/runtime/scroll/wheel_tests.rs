@@ -234,7 +234,7 @@ fn interactive_list(s: &HandState, _: &mut Cx<HandState>) -> El {
 }
 
 #[test]
-fn wheel_notch_from_rest_releases_hover_hold_immediately() {
+fn wheel_notch_from_rest_holds_entries_until_ease_settles() {
     let mut rt = Runtime::new(HandState::default(), interactive_list, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.pointer_move(100.0, 110.0);
@@ -242,26 +242,39 @@ fn wheel_notch_from_rest_releases_hover_hold_immediately() {
     rt.frame(DT_120);
     assert_eq!(rt.state.hover_changes, [(5, true)], "hovering r5 at rest");
 
-    // A single mouse-wheel notch from rest must release hover hold after entering ScrollMode::Wheel,
-    // so hover updates while the ease is still in flight (not held on r5 until landing).
+    // A mouse-wheel notch leaves r5 as it scrolls off the pointer and holds new entries until
+    // the ease has landed and the hand-scroll settle window ends.
     rt.wheel_event(WheelEvent::new(0.0, -200.0).at(100.0, 110.0).notch(true));
-    assert!(rt.pointer.hover_hold().released(), "wheel_notch must transition HoverHold to Released from rest");
+    assert!(!rt.pointer.hover_hold().released(), "wheel_notch must not release HoverHold");
 
-    let mut changed_mid_ease = false;
+    let mut ease_frames = 0usize;
     for _ in 0..120 {
-        let animating = rt.frame(DT_120);
-        if animating && rt.state.hover_changes.len() > 1 {
-            changed_mid_ease = true;
+        rt.frame(DT_120);
+        let easing = rt.scroll.has_active_wheel_ease();
+        if easing {
+            ease_frames += 1;
+            assert!(
+                !rt.state.hover_changes.iter().any(|&(k, inside)| inside && k != 5),
+                "no passing row may enter mid-ease: {:?}",
+                rt.state.hover_changes
+            );
+        } else {
+            break;
         }
-        if !animating { break; }
     }
-    assert!(changed_mid_ease, "hover must follow rows under the pointer during wheel notch ease: {:?}", rt.state.hover_changes);
-    assert_eq!(rt.state.hover_changes.last(), Some(&(15, true)));
+    assert!(ease_frames > 3, "notch eased across multiple frames");
+    assert_eq!(rt.state.hover_changes, [(5, true), (5, false)], "r5 left as carried off; r15 still waits");
+
+    let due = rt.wake_deadline().expect("hand-scroll settle wake armed after ease lands");
+    rt.frame((due - rt.clock).max(0.0));
+    rt.frame(DT_120);
+    assert_eq!(rt.state.hover_changes, [(5, true), (5, false), (15, true)]);
     assert!(!rt.pointer.hover_hold().held());
+    assert_eq!(rt.wake_deadline(), None, "no lingering wake after hover resolves");
 }
 
 #[test]
-fn horizontal_wheel_notch_from_rest_releases_hover_hold_immediately() {
+fn horizontal_wheel_notch_from_rest_holds_entries_until_ease_settles() {
     fn tiles(_: &Vec<(usize, bool)>, _: &mut Cx<Vec<(usize, bool)>>) -> El {
         let strip = row().h_full().children((0..30).map(|k| {
             el().key(format!("t{k}")).size(40.0, 100.0)
@@ -277,18 +290,32 @@ fn horizontal_wheel_notch_from_rest_releases_hover_hold_immediately() {
     assert_eq!(rt.state, [(2, true)]);
 
     rt.wheel_event(WheelEvent::new(-200.0, 0.0).at(100.0, 50.0).notch(true));
-    assert!(rt.pointer.hover_hold().released(), "horizontal wheel notch must release HoverHold from rest");
+    assert!(!rt.pointer.hover_hold().released(), "horizontal wheel notch must not release HoverHold");
 
-    let mut changed_mid_ease = false;
+    let mut ease_frames = 0usize;
     for _ in 0..120 {
-        let animating = rt.frame(DT_120);
-        if animating && rt.state.len() > 1 {
-            changed_mid_ease = true;
+        rt.frame(DT_120);
+        let easing = rt.scroll.has_active_wheel_ease();
+        if easing {
+            ease_frames += 1;
+            assert!(
+                !rt.state.iter().any(|&(k, inside)| inside && k != 2),
+                "no passing tile may enter mid-ease: {:?}",
+                rt.state
+            );
+        } else {
+            break;
         }
-        if !animating { break; }
     }
-    assert!(changed_mid_ease, "hover must track tiles moving under pointer during horizontal wheel ease: {:?}", rt.state);
-    assert_eq!(rt.state.last(), Some(&(7, true)));
+    assert!(ease_frames > 3, "horizontal notch eased across multiple frames");
+    assert_eq!(rt.state, [(2, true), (2, false)], "t2 left as carried off; t7 still waits");
+
+    let due = rt.wake_deadline().expect("hand-scroll settle wake armed after ease lands");
+    rt.frame((due - rt.clock).max(0.0));
+    rt.frame(DT_120);
+    assert_eq!(rt.state, [(2, true), (2, false), (7, true)]);
+    assert!(!rt.pointer.hover_hold().held());
+    assert_eq!(rt.wake_deadline(), None, "no lingering wake after horizontal hover resolves");
 }
 
 #[test]

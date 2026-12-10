@@ -451,6 +451,10 @@ pub(crate) struct ScrollState {
     /// for it to pass while the app steps its own glide frame by frame
     /// (`runtime/input/hover.rs`).
     pub(super) nudge: scroll_nudge::Nudge,
+    /// A hand scroll (wheel, trackpad pan, notch ease, fling coast, or snap settling one) moved
+    /// this viewport less than `scroll_nudge::HAND_HOLD` ago: leaves land as content scrolls off
+    /// a still pointer, while entries wait for the scroll to pause (`runtime/input/hover.rs`).
+    pub(super) hand: scroll_nudge::Nudge,
     /// One-shot per-key disarm state for `El::stick_bottom_stop_at` (`runtime/scroll/stop.rs`).
     pub(super) stop: super::scroll::stop::StopState,
     /// Retained CSS Scroll Snap target and settle-report state (`runtime/scroll/snap.rs`).
