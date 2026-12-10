@@ -73,9 +73,10 @@ pub(super) fn collect_subtree_order(
     order
 }
 
-/// Computes the isolated parent inheritance for `root_idx`: preserves ancestor scale, hover-group
-/// and press state, and layout offsets, while clearing ancestor clips, fades, blur, opacity
-/// isolation, cache flags, and turns so the subtree renders cleanly on its own.
+/// Computes the isolated parent inheritance for `root_idx`: preserves ancestor scale, screen-unit
+/// scaling flags, hover-group and press state, and layout offsets, while clearing ancestor clips,
+/// fades, blur, brightness, colour-matrix filters, opacity isolation, cache flags, and turns so
+/// the subtree renders cleanly on its own.
 fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
     let mut pinh = core.tree.nodes[root_idx]
         .parent()
@@ -85,7 +86,7 @@ fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
     (pinh.opacity, pinh.paint_opacity, pinh.hit_opacity, pinh.clip, pinh.paint_clip, pinh.turn) = (1.0, 1.0, 1.0, NO_CLIP, NO_CLIP, 0);
     pinh.set_in_cache(false); pinh.set_skip_paint(false); pinh.set_anchor_hidden(false);
     (pcold.first_fade, pcold.fade, pcold.fade_origin, pcold.paint_fade, pcold.paint_fade_origin) = (1.0, [0.0; 4], NO_CLIP, [0.0; 4], NO_CLIP);
-    (pcold.rounded, pcold.outer, pcold.blur, pcold.snap_parent) = (None, None, 0.0, None);
+    (pcold.rounded, pcold.outer, pcold.blur, pcold.brightness, pcold.color_matrix, pcold.snap_parent) = (None, None, 0.0, 1.0, None, None);
     (pinh, pcold)
 }
 

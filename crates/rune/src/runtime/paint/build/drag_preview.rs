@@ -638,7 +638,7 @@ impl RuntimeCore {
             let (faded_slot, text_start) = if painted {
                 self.paint_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact, raw_edges,
-                    shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc,
+                    shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
                     o: o * hairline_alpha, base_own: 1.0, hairline_alpha, effective_opacity, base_opacity: effective_opacity,
                     draw: p.draw, m, clip, hit_clip, fade, fade_origin, vp, pressed: 0.0, press_to: None,
                     loop_value: None, blur_hole, effect_emitted, cover: None,

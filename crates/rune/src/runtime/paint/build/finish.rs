@@ -238,26 +238,7 @@ impl RuntimeCore {
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
             own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded, loop_drawn, layers,
         } = d;
-            let eff_brightness = {
-                let n = &self.tree.nodes[i];
-                let mut own_b = self.scene.get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness);
-                if let Some(vc) = n.vis.cold.get() {
-                    let focus_flat = n.focus.flat_within && self.focus_within(i);
-                    if !focus_flat && let Some(hb) = vc.hover_brightness {
-                        let hov_v = self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0);
-                        if hov_v > 0.0 {
-                            own_b += (hb - own_b) * hov_v;
-                        }
-                    }
-                    if let Some(pb) = vc.press_brightness {
-                        let prs_v = self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0);
-                        if prs_v > 0.0 {
-                            own_b += (pb - own_b) * prs_v;
-                        }
-                    }
-                }
-                (pcold.brightness * own_b).max(0.0)
-            };
+            let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
             if (eff_brightness - 1.0).abs() > 1e-6 {
                 if self.paint.is_snapshot() { self.snapshot_apply_brightness(i, eff_brightness); }
                 else { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
@@ -608,6 +589,30 @@ impl RuntimeCore {
         let build_changed = self.frame.queue.len() > queued || interaction;
         self.paint.fast.last_build_interaction = build_changed;
         build_changed
+    }
+
+    /// Composed `El::brightness` (including animated `P_BRIGHTNESS`, `hover_brightness`, and
+    /// `press_brightness`) multiplied onto `inherited` and clamped `>= 0.0`.
+    #[inline]
+    pub(super) fn node_eff_brightness(&self, i: usize, inherited: f32) -> f32 {
+        let n = &self.tree.nodes[i];
+        let mut own_b = self.scene.get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness);
+        if let Some(vc) = n.vis.cold.get() {
+            let focus_flat = n.focus.flat_within && self.focus_within(i);
+            if !focus_flat && let Some(hb) = vc.hover_brightness {
+                let hov_v = self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0);
+                if hov_v > 0.0 {
+                    own_b += (hb - own_b) * hov_v;
+                }
+            }
+            if let Some(pb) = vc.press_brightness {
+                let prs_v = self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0);
+                if prs_v > 0.0 {
+                    own_b += (pb - own_b) * prs_v;
+                }
+            }
+        }
+        (inherited * own_b).max(0.0)
     }
 
     #[inline]

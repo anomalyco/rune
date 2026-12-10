@@ -464,7 +464,7 @@ impl RuntimeCore {
                 self.paint_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact, raw_edges,
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size),
-                    radii, w, h, sc,
+                    radii, w, h, sc, scale_ratio: mode.ratio().unwrap_or(1.0),
                     o: o * hairline_alpha,
                     base_own: 1.0, hairline_alpha, effective_opacity, base_opacity,
                     draw: p.draw,
@@ -490,19 +490,14 @@ impl RuntimeCore {
                 (None, None)
             };
 
-            let (eff_brightness, eff_color_matrix) = if mode.is_live() {
-                (pcold.brightness, pcold.color_matrix)
-            } else {
-                let b = self.node_eff_brightness(i, pcold.brightness);
-                if (b - 1.0).abs() > 1e-6 {
-                    blend::apply_instances_brightness(&mut self.instances[first_instance..], b, self.paint.srgb_blend);
-                }
-                let cm = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
-                if let Some(matrix) = cm {
-                    blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend);
-                }
-                (b, cm)
-            };
+            let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
+            if (eff_brightness - 1.0).abs() > 1e-6 {
+                blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend);
+            }
+            let eff_color_matrix = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+            if let Some(matrix) = eff_color_matrix {
+                blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend);
+            }
             let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
             for instance in &mut self.instances[first_instance..] {
                 instance.fade = if instance.clip == clip {
@@ -649,26 +644,5 @@ impl RuntimeCore {
             self.marks.resize(self.instances.len(), 0);
         }
         Ok((origin_px, target_size))
-    }
-
-    fn node_eff_brightness(&self, i: usize, inherited: f32) -> f32 {
-        let n = &self.tree.nodes[i];
-        let mut own_b = self.scene.get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness);
-        if let Some(vc) = n.vis.cold.get() {
-            let focus_flat = n.focus.flat_within && self.focus_within(i);
-            if !focus_flat && let Some(hb) = vc.hover_brightness {
-                let hov_v = self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0);
-                if hov_v > 0.0 {
-                    own_b += (hb - own_b) * hov_v;
-                }
-            }
-            if let Some(pb) = vc.press_brightness {
-                let prs_v = self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0);
-                if prs_v > 0.0 {
-                    own_b += (pb - own_b) * prs_v;
-                }
-            }
-        }
-        (inherited * own_b).max(0.0)
     }
 }

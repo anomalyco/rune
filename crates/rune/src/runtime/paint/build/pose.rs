@@ -715,9 +715,27 @@ pub(super) fn resolve_screen_text_scale(
     own_sc: f32,
     scale_motion: ScaleMotion,
 ) -> (bool, f32, f32, ScaleMotion) {
+    resolve_screen_text_scale_at(n, screen_units, is_flight, pinh_scale, own_sc, scale_motion, 1.0)
+}
+
+/// Variant of [`resolve_screen_text_scale`] for scaled paint passes whose inherited scale includes
+/// a target DPI factor `target_ratio = target_scale / env.scale`. Cancels only user zoom
+/// (`pinh_scale / target_ratio`) so screen-unit text stays at `target_ratio` (1x points at
+/// `target_scale`).
+#[inline]
+pub(super) fn resolve_screen_text_scale_at(
+    n: &Node,
+    screen_units: crate::el::ScreenScale,
+    is_flight: bool,
+    pinh_scale: f32,
+    own_sc: f32,
+    scale_motion: ScaleMotion,
+    target_ratio: f32,
+) -> (bool, f32, f32, ScaleMotion) {
     let sc = pinh_scale * own_sc;
-    if screen_units.screen_text && n.text().is_some() && !is_flight && sc > 1e-6 && pinh_scale > 1e-6 {
-        (true, 1.0 / pinh_scale, 1.0, ScaleMotion::Still)
+    let eps = 1e-6 * target_ratio;
+    if screen_units.screen_text && n.text().is_some() && !is_flight && target_ratio > 0.0 && sc > eps && pinh_scale > eps {
+        (true, target_ratio / pinh_scale, target_ratio, ScaleMotion::Still)
     } else {
         (false, own_sc, sc, scale_motion)
     }
