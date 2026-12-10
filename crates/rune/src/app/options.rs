@@ -488,6 +488,21 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Defers static embedded Private Use Area (PUA) font slices (such as Nerd Font icon faces)
+    /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`,
+    /// `U+F0000..=U+FFFFD`, or `U+100000..=U+10FFFD`).
+    ///
+    /// Keeps deferred slices completely unloaded (zero fontique metadata and zero heap copies)
+    /// while no PUA glyph is shaped, then materializes them synchronously via zero-copy
+    /// [`crate::text::add_static_font`] before Parley shapes the first PUA run so frame 1 draws
+    /// without `.notdef`.
+    pub fn lazy_pua_fonts(mut self, fonts: &'static [&'static [u8]]) -> Self {
+        if !fonts.is_empty() {
+            self.runtime.lazy_pua_fonts.push(fonts);
+        }
+        self
+    }
+
     /// Portable and platform options for this app's window (transparency, size limits,
     /// resizability, `.macos(...)`, `.windows(...)`, `WindowOptions::launcher_panel()`, ...).
     /// Replaces prior `macos_window` / `windows_window` settings while preserving prior

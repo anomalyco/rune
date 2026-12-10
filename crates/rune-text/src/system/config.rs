@@ -48,6 +48,7 @@ enum FontData {
 #[derive(Clone)]
 pub struct FontConfig {
     fonts: Vec<FontData>,
+    lazy_pua_fonts: Vec<&'static [u8]>,
     bundled_fonts: Option<bool>,
     sans: String,
     mono: String,
@@ -68,6 +69,7 @@ impl fmt::Debug for FontConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FontConfig")
             .field("font_count", &self.fonts.len())
+            .field("lazy_pua_font_count", &self.lazy_pua_fonts.len())
             .field("bundled_fonts", &self.bundled_fonts)
             .field("sans", &self.sans)
             .field("mono", &self.mono)
@@ -87,6 +89,7 @@ impl FontConfig {
     pub fn new() -> Self {
         Self {
             fonts: Vec::new(),
+            lazy_pua_fonts: Vec::new(),
             bundled_fonts: None,
             sans: "Inter".to_owned(),
             mono: "ui-monospace".to_owned(),
@@ -113,6 +116,14 @@ impl FontConfig {
         if !arc.is_empty() {
             self.fonts.push(FontData::Owned(arc));
         }
+        self
+    }
+
+    /// Defers static embedded Private Use Area (PUA) font slices (such as Nerd Font icon faces)
+    /// until shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`, `U+F0000..=U+FFFFD`, or
+    /// `U+100000..=U+10FFFD`), keeping them unloaded and zero-copy until needed.
+    pub fn lazy_pua_fonts(mut self, fonts: &[&'static [u8]]) -> Self {
+        self.lazy_pua_fonts.extend(fonts.iter().copied().filter(|b| !b.is_empty()));
         self
     }
 
@@ -251,6 +262,14 @@ impl TextSystem {
             config.emoji_family,
             config.measurer,
         );
+        if !config.lazy_pua_fonts.is_empty() {
+            let mut state = crate::fonts::lazy_pua::LazyPuaState::Idle;
+            let _effect = crate::fonts::lazy_pua::step(
+                &mut state,
+                crate::fonts::lazy_pua::LazyPuaEvent::Register(&config.lazy_pua_fonts),
+            );
+            text.local_lazy_pua = Some(Box::new(state));
+        }
         text.load_installed(&config.sans);
         text.load_installed(&config.mono);
         text.sync_cjk_fallbacks();
@@ -270,18 +289,31 @@ impl TextSystem {
         self.add_font_bytes_inner(bytes.into())
     }
 
+    /// Registers static embedded font bytes (`&'static [u8]`) into this `TextSystem`'s collection
+    /// with zero heap copy for raw SFNT (TTF, OTF, TTC, or variable font) slices, returning the
+    /// registered family names in registration order without mutating process-wide measurement or
+    /// epoch state.
+    pub fn add_static_font_bytes(&mut self, bytes: &'static [u8]) -> Vec<String> {
+        let Some(blob) = crate::fonts::woff2::normalize_static_font(bytes) else {
+            return Vec::new();
+        };
+        self.register_local_blob(blob)
+    }
+
     fn add_font_bytes_inner(&mut self, bytes: Arc<[u8]>) -> Vec<String> {
         let Some(arc) =
             crate::fonts::woff2::decode_if_woff2(bytes, crate::fonts::full_faces::MAX_FONT_BYTES)
         else {
             return Vec::new();
         };
-        let blob = Blob::new(Arc::new(Arc::clone(&arc)));
-        let ids = face_weights::register_blob(
+        self.register_local_blob(Blob::new(Arc::new(arc)))
+    }
+
+    fn register_local_blob(&mut self, blob: Blob<u8>) -> Vec<String> {
+        let ids = face_weights::register_blob_normalized(
             &mut self.font_cx.collection,
             &mut self.family_aliases,
             blob,
-            arc.as_ref(),
         );
         let mut names = Vec::with_capacity(ids.len());
         for id in ids {
