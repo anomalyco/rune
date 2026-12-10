@@ -16,7 +16,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::super::{Instance, LayerSpec, Renderer};
+use super::super::{Instance, LayerSpec, LayerTransform, Renderer};
 use super::{Layers, Target};
 
 pub const PROJECTION_BYTES: usize = 16;
@@ -118,15 +118,13 @@ impl SlotSync {
         (self.epoch_and_same.load(Ordering::Acquire) >> 32) as u32
     }
 
-    /// True iff:
-    /// 1. Zero conflicting unsubmitted or in-flight writers remain (`total == same` at `epoch`),
-    /// 2. The most recent submission on this slot actually wrote `epoch` (`last_submitted_epoch == epoch`), AND
-    /// 3. A submission at or after the latest transition to `epoch` has completed on the GPU
-    ///    (`completed_submit_seq >= required_submit_seq`).
+    /// Returns `Some(required_submit_seq)` iff zero conflicting unsubmitted or in-flight writers
+    /// remain (`total == same` at `epoch`) and the most recent submission on this slot actually
+    /// wrote `epoch` (`req_seq != 0 && last_submitted_epoch == epoch`).
     #[inline]
-    fn is_confirmed(&self, epoch: u32) -> bool {
+    fn submitted_req_seq(&self, epoch: u32) -> Option<u32> {
         if epoch == 0 {
-            return false;
+            return None;
         }
         // Acquire `total_outstanding` first (paired with `on_complete`/`on_drop`'s final Release
         // fetch_sub): observing zero conflicting writers guarantees `last_submitted` and
@@ -137,12 +135,24 @@ impl SlotSync {
         let submitted = self.last_submitted.load(Ordering::Acquire);
         let req_seq = (submitted >> 32) as u32;
         let last_sub_epoch = submitted as u32;
-        let completed = self.completed_submit_seq.load(Ordering::Acquire);
-        total == same
+        (total == same
             && (packed >> 32) as u32 == epoch
             && req_seq != 0
-            && last_sub_epoch == epoch
-            && completed >= req_seq
+            && last_sub_epoch == epoch)
+            .then_some(req_seq)
+    }
+
+    #[inline]
+    fn is_submitted(&self, epoch: u32) -> bool {
+        self.submitted_req_seq(epoch).is_some()
+    }
+
+    /// True iff [`Self::is_submitted`] holds AND a submission at or after the latest transition to
+    /// `epoch` has completed on the GPU (`completed_submit_seq >= required_submit_seq`).
+    #[inline]
+    fn is_confirmed(&self, epoch: u32) -> bool {
+        self.submitted_req_seq(epoch)
+            .is_some_and(|req_seq| self.completed_submit_seq.load(Ordering::Acquire) >= req_seq)
     }
 
     #[inline]
@@ -457,6 +467,17 @@ impl SlotMeta {
                 .is_some_and(|s| s.is_confirmed(self.epoch))
     }
 
+    /// True iff this physical slot is valid for `ctx`, has no conflicting-epoch writers, and its
+    /// most recent submission wrote `self.epoch`.
+    #[inline]
+    pub fn is_submitted_for(&self, ctx: DescriptorCtx) -> bool {
+        self.is_valid_for(ctx)
+            && self
+                .sync
+                .as_ref()
+                .is_some_and(|s| s.is_submitted(self.epoch))
+    }
+
     /// Invalidates confirmation while retaining cached bytes and `sync` (for held encoders).
     #[inline]
     pub fn invalidate(&mut self) {
@@ -618,6 +639,7 @@ impl Target {
     #[inline]
     pub fn recycle(&mut self) {
         self.cache = None;
+        self.cached_images.clear();
         self.invalidate_render_reuse();
         self.clear_page_bindings();
     }
@@ -701,6 +723,9 @@ impl Renderer {
         }
         if let Some(lt) = l.turn {
             quad = quad.with_layer_transform(lt);
+            if l.hw_bilinear && matches!(lt, LayerTransform::Affine(_)) {
+                quad.fill[0] = 1.0;
+            }
         }
         layers.slabs.write_quad_cached(
             t.slab_slot.index(),

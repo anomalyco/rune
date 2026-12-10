@@ -60,6 +60,9 @@ pub struct Layers {
     /// implicit frame-to-frame reuse of unchanged isolated layer targets.
     pub atlas_content_gen: u64,
     pub image_content_gen: u64,
+    /// Per-encoder layer encode tracker confirming only targets encoded into the
+    /// exact `CommandEncoder` passed to `Renderer::before_submit`.
+    pub encode_tracker: encode::EncodeTracker,
     pub cache_budget: u64,
     pub budget_sync: BudgetSync,
     pub frame_stamp: u64,
@@ -220,6 +223,7 @@ impl Default for Layers {
             bindings: 0,
             atlas_content_gen: 1,
             image_content_gen: 1,
+            encode_tracker: encode::EncodeTracker::default(),
             cache_budget: DEFAULT_CACHE_BUDGET,
             budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
             frame_stamp: 0,
@@ -279,9 +283,13 @@ pub struct Target {
     /// The `Layers::bindings` generation the base bind group was made against.
     pub binding: u64,
     /// Content fingerprint of this target's last uncached render, whether `encode_layers_timed`
-    /// has encoded it, and whether the current frame may reuse it without re-rendering.
+    /// has encoded it, its submission/loss/error epochs and image-page bitmask, and whether the
+    /// current frame may reuse it without re-rendering.
     pub rendered_sig: Option<scan::LayerRenderSig>,
-    pub encoded: std::sync::atomic::AtomicBool,
+    pub rendered_image_mask: u64,
+    pub encoded_lost_gen: u64,
+    pub encoded_error_gen: u64,
+    pub encode_sync: std::sync::Arc<encode::TargetEncodeSync>,
     pub skip_render: bool,
     /// Test-only: the outline texture's height the base bind group was made against.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -568,7 +576,8 @@ impl Renderer {
             bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(),
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
-            rendered_sig: None, encoded: std::sync::atomic::AtomicBool::new(false), skip_render: false,
+            rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
+            encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false,
             #[cfg(any(test, feature = "test-hooks"))]
             outline_rows: self.uber.outlines().map_or(0, wgpu::Texture::height) }
     }

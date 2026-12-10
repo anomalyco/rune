@@ -489,7 +489,7 @@ impl RuntimeCore {
                     target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
                     opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
                     layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
-                    scale: if flight.is_some() { 1.0 } else { self.paint.inh_scratch.get(i).map_or(p.transform.scale.x, |h| h.scale) },
+                    scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },
                     blur: if flight.is_some() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
                     backdrop_blur: if flight.is_some() || self.host.system_reduced_transparency { 0.0 } else { n.vis.backdrop_blur },
                     radius: p.radius.0[0],

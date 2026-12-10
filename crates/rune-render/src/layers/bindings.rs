@@ -63,6 +63,9 @@ impl PageBits {
 pub struct PageBindings {
     /// Monotonic version for each slot in `Renderer::images` (`0` when `None`).
     image_versions: Vec<u64>,
+    /// Monotonic content version for each slot in `Renderer::images` (bumped on recreate or rect
+    /// upload of that specific page, so unrelated page uploads never invalidate other layers).
+    image_content_versions: Vec<u64>,
     /// Monotonic version for each slot in `Renderer::atlas_pages` (always `>= 1`).
     glyph_versions: Vec<u64>,
     /// Strictly increasing version allocator (starts at `1`; `0` means absent/unbound).
@@ -79,6 +82,7 @@ impl Default for PageBindings {
     fn default() -> Self {
         Self {
             image_versions: Vec::new(),
+            image_content_versions: Vec::new(),
             glyph_versions: Vec::new(),
             next_version: 1,
             skip_to: Vec::new(),
@@ -118,6 +122,21 @@ impl PageBindings {
         }
     }
 
+    /// Hash of per-page content versions in `mask` (`0` when empty; mixes `global_image_gen` for page `>= 63`).
+    #[inline]
+    pub fn image_content_hash(&self, mask: u64, global_image_gen: u64) -> u64 {
+        if mask == 0 { return 0; }
+        let (mut h, mut bits) = (0xcbf2_9ce4_8422_2325u64 ^ mask, mask & !(1u64 << 63));
+        while bits != 0 {
+            let page = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let ver = self.image_content_versions.get(page).copied().unwrap_or(0);
+            h = ((h ^ (page as u64)).wrapping_mul(0x0000_0100_0000_01b3) ^ ver).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if (mask & (1u64 << 63)) != 0 { h = (h ^ global_image_gen).wrapping_mul(0x0000_0100_0000_01b3); }
+        h.max(1)
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn image_version(&self, page: usize) -> Option<u64> {
         self.image_versions.get(page).copied()
@@ -146,12 +165,12 @@ impl Target {
     }
 
     /// Drops all per-page bind groups and clears `needed_*` lists while preserving `Vec`
-    /// capacities (used when parking a target or leaving a retained cache unshown).
+    /// capacities and `cached_images` (cleared only on `Target::recycle` or invalidation so hidden
+    /// retained `El::cache` targets still invalidate if an image atlas page mutates while hidden).
     pub fn clear_page_bindings(&mut self) {
         self.clear_bound_pages();
         self.needed_images.clear();
         self.needed_glyphs.clear();
-        self.cached_images.clear();
     }
 
     /// Drops only image page bind groups while preserving capacity.
@@ -165,6 +184,7 @@ impl Target {
 impl Layers {
     pub fn resize_image_versions(&mut self, len: usize) {
         self.page_bindings.image_versions.resize(len, 0);
+        self.page_bindings.image_content_versions.resize(len, 0);
     }
 
     pub fn clear_image_version(&mut self, index: usize) {
@@ -174,6 +194,25 @@ impl Layers {
     pub fn bump_image_version(&mut self, index: usize) {
         let v = self.page_bindings.alloc_version();
         self.page_bindings.image_versions[index] = v;
+    }
+
+    pub fn bump_all_image_content_versions(&mut self) {
+        for index in 0..self.page_bindings.image_content_versions.len() {
+            self.page_bindings.image_content_versions[index] = self.page_bindings.alloc_version();
+        }
+    }
+
+    /// Bumps the content version for image atlas `page` and invalidates only isolated targets that
+    /// actually sampled `page` (plus `scroll_fade_blur`), leaving layers on other pages reusable.
+    pub fn bump_image_page_content(&mut self, page: usize) {
+        let v = self.page_bindings.alloc_version();
+        if let Some(slot) = self.page_bindings.image_content_versions.get_mut(page) { *slot = v; }
+        self.image_content_gen = self.image_content_gen.wrapping_add(1).max(1);
+        let bit = 1u64 << page.min(63);
+        for t in self.targets.iter_mut().flatten() {
+            if (t.rendered_image_mask & bit) != 0 { t.invalidate_render_reuse(); }
+        }
+        self.scroll_fade_blur.invalidate_image_reuse();
     }
 
     pub fn truncate_glyph_versions(&mut self, len: usize) {
@@ -231,6 +270,7 @@ impl Layers {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_images(&mut self) {
         self.page_bindings.image_versions.clear();
+        self.page_bindings.image_content_versions.clear();
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             t.clear_bound_images();
         }
