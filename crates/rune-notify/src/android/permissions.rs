@@ -98,30 +98,33 @@ pub(super) fn mark_permission_requested() {
     }
 }
 
-fn persist_previously_requested<'a>(env: Env<'a>, ctx: &LocalRef<'a>) -> Option<()> {
-    let prefs = shared_prefs(env, ctx)?;
-    let prefs_cls = env.get_object_class(&prefs)?;
-    let edit_m = env.get_method_id(
-        &prefs_cls,
-        c"edit",
-        c"()Landroid/content/SharedPreferences$Editor;",
-    )?;
-    // SAFETY: `edit_m` is a zero-arg method resolved on `prefs`'s runtime class.
-    let editor = unsafe { env.call_object_method(&prefs, edit_m, &[]) }?;
-    let ed_cls = env.get_object_class(&editor)?;
-    let put_m = env.get_method_id(
-        &ed_cls,
-        c"putBoolean",
-        c"(Ljava/lang/String;Z)Landroid/content/SharedPreferences$Editor;",
-    )?;
-    let apply_m = env.get_method_id(&ed_cls, c"apply", c"()V")?;
-    let key_j = env.to_jstring(PREF_POST_NOTIFICATIONS_REQUESTED)?;
-    let args = [jvalue { l: key_j.obj() }, jvalue { z: JNI_TRUE }];
-    // SAFETY: `put_m` was resolved on `editor`'s runtime class taking `(String, boolean)`.
-    drop(unsafe { env.call_object_method(&editor, put_m, &args) });
-    // SAFETY: `apply_m` is a zero-arg `V`-returning method resolved on `editor`'s runtime class.
-    unsafe { env.call_void_method(&editor, apply_m, &[]) };
-    Some(())
+fn persist_previously_requested<'a>(env: Env<'a>, ctx: &LocalRef<'a>) {
+    let _ = (|| -> Option<()> {
+        let prefs = shared_prefs(env, ctx)?;
+        let prefs_cls = env.get_object_class(&prefs)?;
+        let edit_m = env.get_method_id(
+            &prefs_cls,
+            c"edit",
+            c"()Landroid/content/SharedPreferences$Editor;",
+        )?;
+        // SAFETY: `edit_m` is a zero-arg method resolved on `prefs`'s runtime class.
+        let editor = unsafe { env.call_object_method(&prefs, edit_m, &[]) }?;
+        let ed_cls = env.get_object_class(&editor)?;
+        let put_m = env.get_method_id(
+            &ed_cls,
+            c"putBoolean",
+            c"(Ljava/lang/String;Z)Landroid/content/SharedPreferences$Editor;",
+        )?;
+        let apply_m = env.get_method_id(&ed_cls, c"apply", c"()V")?;
+        let key_j = env.to_jstring(PREF_POST_NOTIFICATIONS_REQUESTED)?;
+        let args = [jvalue { l: key_j.obj() }, jvalue { z: JNI_TRUE }];
+        // SAFETY: `put_m` was resolved on `editor`'s runtime class taking `(String, boolean)`.
+        drop(unsafe { env.call_object_method(&editor, put_m, &args) });
+        // SAFETY: `apply_m` is a zero-arg `V`-returning method resolved on `editor`'s runtime class.
+        unsafe { env.call_void_method(&editor, apply_m, &[]) };
+        Some(())
+    })()
+    .is_some();
 }
 
 pub(super) fn probe_permission() -> Option<PermissionProbe> {
