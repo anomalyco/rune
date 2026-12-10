@@ -96,7 +96,6 @@ impl AnimTrack {
 }
 
 /// Streaming buffers keep one slot. Static images keep a slot per sampled mip level.
-#[derive(Default)]
 pub struct ImageAtlas {
     pub pages: Vec<ImagePage>,
     pub(crate) slots: Slots,
@@ -114,6 +113,8 @@ pub struct ImageAtlas {
     /// Page-backing mode: `Backing::Cpu` keeps `ImagePage::data`; `Backing::Gpu` drops it and
     /// uploads dirty rectangles directly from `Pixels`.
     backing: Backing,
+    /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
+    gauge: procwatch::Lease,
     /// Frames copied in so far, so the idle meter sees new pixels in a slot it already drew.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
@@ -266,7 +267,11 @@ impl ImageAtlas {
         let bytes: &[u8] = match &data {
             FrameData::Mips(decoded) => {
                 animated = decoded.motion.is_some();
-                let mips: &[crate::Mip] = match (&decoded.motion, &pixels.control, now) {
+                enum SelectedMips<'a> {
+                    Chain(&'a crate::MipChain),
+                    Slice(&'a [crate::Mip]),
+                }
+                let selected = match (&decoded.motion, &pixels.control, now) {
                     (Some(motion), Some(control), now) => {
                         let sample = now.map(|t| self.anim_clock.sample(t));
                         let eff_now = sample.map(|s| s.eff);
@@ -275,44 +280,54 @@ impl ImageAtlas {
                         if motion.is_stream_backed() {
                             self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(eff_now.unwrap_or(0.0), motion));
                         }
-                        let target_level = crate::mips::pick_mip_level(&decoded.mips, drawn, filter, limit);
-                        let (mw, mh) = (decoded.mips[target_level].width, decoded.mips[target_level].height);
+                        let (target_level, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
                         let existing = self.slots.get(&(pixels.id, target_level))
                             .filter(|s| s.generation == generation && s.w == mw && s.h == mh && !s.relocate)
                             .map(|s| s.frame);
                         let (i, change, streamed) = control.select_for_atlas(motion, eff_now, existing, &pixels.source, paused, Some(stamp));
                         (shown, next) = (i, change.zip(sample).map(|(at, s)| s.to_raw(at)));
-                        if let Some(arc) = streamed { &stream_frame.insert(arc)[..] }
-                        else if existing == Some(i) { &decoded.mips[..] }
-                        else { motion.eager_frame(&decoded.mips, i) }
+                        if let Some(arc) = streamed { SelectedMips::Slice(&stream_frame.insert(arc)[..]) }
+                        else if existing == Some(i) { SelectedMips::Chain(&decoded.mips) }
+                        else { SelectedMips::Chain(motion.eager_frame(&decoded.mips, i)) }
                     }
                     (Some(motion), None, Some(now)) => {
                         let sample = self.anim_clock.sample(now);
                         let start = self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(sample.eff, motion)).start;
                         if sample.paused {
-                            let target_level = crate::mips::pick_mip_level(&decoded.mips, drawn, filter, limit);
-                            let (mw, mh) = (decoded.mips[target_level].width, decoded.mips[target_level].height);
+                            let (target_level, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
                             let existing = self.slots.get(&(pixels.id, target_level))
                                 .filter(|s| s.generation == generation && s.w == mw && s.h == mh && !s.relocate)
                                 .map(|s| s.frame);
                             let (i, streamed) = motion.select_paused(sample.eff - start, existing, &pixels.source);
                             (shown, next) = (i, None);
-                            if let Some(arc) = streamed { &stream_frame.insert(arc)[..] }
-                            else if existing == Some(i) { &decoded.mips[..] }
-                            else { motion.eager_frame(&decoded.mips, i) }
+                            if let Some(arc) = streamed { SelectedMips::Slice(&stream_frame.insert(arc)[..]) }
+                            else if existing == Some(i) { SelectedMips::Chain(&decoded.mips) }
+                            else { SelectedMips::Chain(motion.eager_frame(&decoded.mips, i)) }
                         } else {
                             let (i, change, streamed) = motion.select(sample.eff - start);
                             (shown, next) = (i, change.map(|t| sample.to_raw(start + t)));
-                            if let Some(arc) = streamed { &stream_frame.insert(arc)[..] }
-                            else { motion.eager_frame(&decoded.mips, i) }
+                            if let Some(arc) = streamed { SelectedMips::Slice(&stream_frame.insert(arc)[..]) }
+                            else { SelectedMips::Chain(motion.eager_frame(&decoded.mips, i)) }
                         }
                     }
-                    _ => &decoded.mips[..],
+                    _ => SelectedMips::Chain(&decoded.mips),
                 };
-                level = crate::mips::pick_mip_level(mips, drawn, filter, limit);
-                let mip = &mips[level];
-                (w, h) = (mip.width, mip.height);
-                &mip.pixels
+                match selected {
+                    SelectedMips::Chain(chain) => {
+                        let (lv, mw, mh) = chain.pick_level(drawn, filter, limit);
+                        level = lv;
+                        (w, h) = (mw, mh);
+                        &chain.get(lv)?.pixels
+                    }
+                    SelectedMips::Slice(mips) => {
+                        let base = mips.first()?;
+                        let (lv, _, _) = crate::mips::pick_mip_level_for_size(base.width, base.height, drawn, filter, limit);
+                        level = lv.min(mips.len().saturating_sub(1));
+                        let mip = &mips[level];
+                        (w, h) = (mip.width, mip.height);
+                        &mip.pixels
+                    }
+                }
             }
             FrameData::Rgba(rgba, _) => rgba,
             FrameData::SharedRgba(rgba, _) => rgba,
@@ -414,6 +429,7 @@ impl ImageAtlas {
         }
         let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut };
         let held = (!animated).then_some(Held { id: pixels.id, level, generation, limit, placed });
+        self.sync_gauge();
         Some((placed, next, held))
     }
 
@@ -519,6 +535,7 @@ impl ImageAtlas {
             }
         }
         std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
+        self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
     }
@@ -547,6 +564,7 @@ impl ImageAtlas {
         let keep = self.pages.iter().rposition(|page| page.live_slots > 0).map_or(0, |i| i + 1);
         self.pages.truncate(keep);
         self.shrink_sparse_tables();
+        self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
     }
@@ -602,6 +620,7 @@ impl ImageAtlas {
         self.pages.truncate(keep);
         self.flag_sparse_high_slots(&deferred);
         self.shrink_sparse_tables();
+        self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
     }
@@ -657,10 +676,12 @@ impl ImageAtlas {
         for (_, track) in self.starts.drain() {
             track.trim();
         }
-        self.pages.clear();
-        self.slots.clear();
-        self.deferred_this_frame.clear();
-        self.deferred_prev_frame.clear();
+        self.pages = Vec::new();
+        self.slots.clear_and_shrink();
+        self.starts = HashMap::new();
+        self.deferred_this_frame = Vec::new();
+        self.deferred_prev_frame = Vec::new();
+        self.sync_gauge();
         had
     }
 
@@ -732,13 +753,8 @@ impl ImageAtlas {
         self.deferred_this_frame.iter().chain(&self.deferred_prev_frame).any(|&(p, ..)| p == page)
     }
 
-    fn total_bytes(&self) -> usize {
-        self.pages.iter().map(ImagePage::pixel_bytes).sum()
-    }
-
-    fn active_pages(&self) -> usize {
-        self.pages.iter().filter(|p| p.is_active()).count()
-    }
+    fn total_bytes(&self) -> usize { self.pages.iter().map(ImagePage::pixel_bytes).sum() }
+    fn active_pages(&self) -> usize { self.pages.iter().filter(|p| p.is_active()).count() }
 
     fn enforce_bounds(&mut self) {
         // Emptying a page is the only change here to the page bytes and active count, so both
@@ -768,14 +784,6 @@ impl ImageAtlas {
         }
         if self.total_bytes() > IMAGE_ATLAS_MAX_BYTES {
             for page in &mut self.pages { page.shrink_to_fit_rows(); }
-        }
-    }
-}
-
-impl Drop for ImageAtlas {
-    fn drop(&mut self) {
-        for (_, track) in self.starts.drain() {
-            track.trim();
         }
     }
 }

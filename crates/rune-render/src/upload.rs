@@ -31,6 +31,7 @@ pub use block_hash::{
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
+pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
 
 #[cfg(test)]
@@ -635,9 +636,13 @@ impl Renderer {
                 *effect = instances[*at as usize];
             }
         }
+        let occ_before = self.uploads.occlusion.heap_bytes();
         self.uploads
             .occlusion
             .ensure(instances, self.surfaces.as_ref());
+        if self.uploads.occlusion.heap_bytes() != occ_before {
+            self.uploads.sync_gauge();
+        }
         let has_layers = self.uploads.has_layers;
         // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
         // scope untouched under matching renderer state, keeps the last frame's layer plan.

@@ -1,6 +1,6 @@
 //! Linear-light mip chains, built whole on a cache worker or a slice at a time where the
 //! same thread also draws frames (the browser's main thread), so it can stop between slices.
-use super::{ColorGamut, Decoded, ImageError, Mip};
+use super::{ColorGamut, Decoded, ImageError, Mip, MipChain};
 
 pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded, ImageError> {
     mip_chain_with_gamut(width, height, bytes, ColorGamut::Srgb)
@@ -23,25 +23,68 @@ pub(super) fn mip_chain_with_intrinsic(
     bytes: &[u8],
     intrinsic: Option<[f32; 2]>,
 ) -> Result<Decoded, ImageError> {
-    let mut steps = MipSteps::new(width, height, bytes)?;
-    while !steps.step(usize::MAX) {}
-    let mut decoded = steps.finish();
-    decoded.intrinsic = intrinsic;
-    Ok(decoded)
+    let mip0 = build_mip0(width, height, bytes)?;
+    Ok(Decoded { mips: MipChain::from_mip0(mip0), motion: None, intrinsic, gamut: ColorGamut::Srgb })
 }
 
-/// Chooses the smallest prefiltered mip level in `mips` whose dimensions still cover both axes of
-/// `drawn` (in target device pixels, clamped to `[1, base_side]`; `NaN` behaves as `1.0`).
-/// Returns `None` when `mips` is empty.
-pub(crate) fn select_mip_level(mips: &[Mip], drawn: [f32; 2]) -> Option<usize> {
-    let base = mips.first()?;
-    let target_w = if drawn[0].is_nan() { 1.0 } else { drawn[0].clamp(1.0, base.width as f32) };
-    let target_h = if drawn[1].is_nan() { 1.0 } else { drawn[1].clamp(1.0, base.height as f32) };
-    let mut level = 0;
-    while let Some(next) = mips.get(level + 1) {
-        if (next.width as f32) < target_w || (next.height as f32) < target_h {
+/// Eagerly builds every mip level down to `1 × 1` into a flat `Vec<Mip>` (used by bounded
+/// streaming animation workers that store `Arc<[Mip]>`).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn mip_chain_eager(width: u32, height: u32, bytes: &[u8]) -> Result<Vec<Mip>, ImageError> {
+    let mip0 = build_mip0(width, height, bytes)?;
+    let subs = build_sub_mips(&mip0);
+    let mut out = Vec::with_capacity(1 + subs.len());
+    out.push(mip0);
+    out.extend(subs);
+    Ok(out)
+}
+
+/// Number of mip levels from `w × h` down to `1 × 1` inclusive (0 when either side is 0).
+#[inline]
+pub(crate) fn mip_count_for(mut w: u32, mut h: u32) -> usize {
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let mut count = 1;
+    while w > 1 || h > 1 {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        count += 1;
+    }
+    count
+}
+
+/// Dimensions of mip `level` for a base image of `w × h`.
+#[inline]
+pub(crate) fn mip_dimensions(mut w: u32, mut h: u32, level: usize) -> (u32, u32) {
+    for _ in 0..level {
+        if w == 1 && h == 1 {
             break;
         }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    (w, h)
+}
+
+/// Chooses the smallest prefiltered mip level for a `w × h` base image whose dimensions still
+/// cover both axes of `drawn` (in target device pixels, clamped to `[1, base_side]`; `NaN`
+/// behaves as `1.0`). Returns `None` when either side is 0.
+pub(crate) fn select_mip_level_for_size(mut w: u32, mut h: u32, drawn: [f32; 2]) -> Option<usize> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let target_w = if drawn[0].is_nan() { 1.0 } else { drawn[0].clamp(1.0, w as f32) };
+    let target_h = if drawn[1].is_nan() { 1.0 } else { drawn[1].clamp(1.0, h as f32) };
+    let mut level = 0;
+    while w > 1 || h > 1 {
+        let nw = (w / 2).max(1);
+        let nh = (h / 2).max(1);
+        if (nw as f32) < target_w || (nh as f32) < target_h {
+            break;
+        }
+        w = nw;
+        h = nh;
         level += 1;
     }
     Some(level)
@@ -304,40 +347,74 @@ fn downsample_area<P: SourcePixel>(w: u32, h: u32, src: &[P], nw: u32, nh: u32) 
     out
 }
 
+/// Builds mip level 0 (linear-premultiplied sRGB RGBA8) from straight-alpha `bytes`.
+pub(crate) fn build_mip0(width: u32, height: u32, bytes: &[u8]) -> Result<Mip, ImageError> {
+    if width == 0 || height == 0 || width > super::MAX_SIDE || height > super::MAX_SIDE
+        || bytes.len() != width as usize * height as usize * 4
+    {
+        return Err(ImageError("RGBA image dimensions or byte length are invalid".into()));
+    }
+    let srgb = &*SRGB;
+    // Mip 0 is the source with RGB premultiplied in linear light; an opaque pixel is unchanged.
+    let mut top = bytes.to_vec();
+    let dec = &srgb.decode_u16;
+    for p in top.as_chunks_mut::<4>().0 {
+        let a = p[3];
+        if a == 255 { continue; }
+        if a == 0 {
+            *p = [0; 4];
+            continue;
+        }
+        let a32 = u32::from(a);
+        for c in 0..3 {
+            let lin = ((u32::from(dec[p[c] as usize]) * a32 + 127) / 255) as u16;
+            p[c] = srgb.encode_u16(lin, a);
+        }
+    }
+    Ok(Mip { width, height, pixels: top.into_boxed_slice() })
+}
+
+/// Lazily builds sub-mips `level 1..` down to `1 × 1` from already-premultiplied `mip0`.
+pub(crate) fn build_sub_mips(mip0: &Mip) -> Box<[Mip]> {
+    let count = mip_count_for(mip0.width, mip0.height).saturating_sub(1);
+    if count == 0 {
+        return Box::new([]);
+    }
+    let srgb = &*SRGB;
+    let mut out: Vec<Mip> = Vec::with_capacity(count);
+    let mut next = Vec::new();
+    for _ in 0..count {
+        let last = out.last().unwrap_or(mip0);
+        let (w, h) = (last.width, last.height);
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        next.reserve_exact(nw as usize * nh as usize * 4);
+        if w.is_multiple_of(2) && h.is_multiple_of(2) {
+            downsample_rows_2x2_premul_u16(w, &last.pixels, 0..nh, &mut next, srgb);
+        } else {
+            downsample_rows_odd(w, h, &last.pixels, 0..nh, &mut next, srgb, |p| {
+                [srgb.decode[p[0] as usize], srgb.decode[p[1] as usize], srgb.decode[p[2] as usize], p[3] as f32 / 255.0]
+            });
+        }
+        out.push(Mip { width: nw, height: nh, pixels: std::mem::take(&mut next).into_boxed_slice() });
+    }
+    out.into_boxed_slice()
+}
+
 /// A mip chain under construction: mip 0 at once, then the smaller levels a slice of rows
 /// at a time.
-pub(super) struct MipSteps<'a> {
-    /// The straight-alpha source, which mip 1 filters.
-    source: &'a [u8],
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) struct MipSteps {
     mips: Vec<Mip>,
     /// The level being built, and the row it continues from.
     next: Vec<u8>,
     row: u32,
 }
 
-impl<'a> MipSteps<'a> {
-    pub(super) fn new(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self, ImageError> {
-        if width == 0 || height == 0 || width > super::MAX_SIDE || height > super::MAX_SIDE
-            || bytes.len() != width as usize * height as usize * 4
-        { return Err(ImageError("RGBA image dimensions or byte length are invalid".into())); }
-        let srgb = &*SRGB;
-        // Mip 0 is the source with RGB premultiplied in linear light; an opaque pixel is unchanged.
-        let mut top = bytes.to_vec();
-        let dec = &srgb.decode_u16;
-        for p in top.as_chunks_mut::<4>().0 {
-            let a = p[3];
-            if a == 255 { continue; }
-            if a == 0 {
-                *p = [0; 4];
-                continue;
-            }
-            let a32 = u32::from(a);
-            for c in 0..3 {
-                let lin = ((u32::from(dec[p[c] as usize]) * a32 + 127) / 255) as u16;
-                p[c] = srgb.encode_u16(lin, a);
-            }
-        }
-        Ok(MipSteps { source: bytes, mips: vec![Mip { width, height, pixels: top.into_boxed_slice() }], next: Vec::new(), row: 0 })
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+impl MipSteps {
+    pub(super) fn new(width: u32, height: u32, bytes: &[u8]) -> Result<Self, ImageError> {
+        let mip0 = build_mip0(width, height, bytes)?;
+        Ok(MipSteps { mips: vec![mip0], next: Vec::new(), row: 0 })
     }
 
     /// Build at most about `budget` more pixels (whole rows, at least one); true once the
@@ -353,19 +430,8 @@ impl<'a> MipSteps<'a> {
             if self.row == 0 { self.next.reserve_exact(nw as usize * nh as usize * 4); }
             let rows = (budget / nw as usize).clamp(1, (nh - self.row) as usize) as u32;
             let range = self.row..self.row + rows;
-            // Mip 1 filters the straight source, so a translucent edge is premultiplied once,
-            // not quantized first. Each later mip filters the bytes of the one above it.
             if w.is_multiple_of(2) && h.is_multiple_of(2) {
-                if self.mips.len() == 1 {
-                    downsample_rows_2x2_straight_u16(w, self.source, range, &mut self.next, srgb);
-                } else {
-                    downsample_rows_2x2_premul_u16(w, &last.pixels, range, &mut self.next, srgb);
-                }
-            } else if self.mips.len() == 1 {
-                downsample_rows_odd(w, h, self.source, range, &mut self.next, srgb, |p| {
-                    let a = p[3] as f32 / 255.0;
-                    [srgb.decode[p[0] as usize] * a, srgb.decode[p[1] as usize] * a, srgb.decode[p[2] as usize] * a, a]
-                });
+                downsample_rows_2x2_premul_u16(w, &last.pixels, range, &mut self.next, srgb);
             } else {
                 downsample_rows_odd(w, h, &last.pixels, range, &mut self.next, srgb, |p| {
                     [srgb.decode[p[0] as usize], srgb.decode[p[1] as usize], srgb.decode[p[2] as usize], p[3] as f32 / 255.0]
@@ -381,80 +447,7 @@ impl<'a> MipSteps<'a> {
     }
 
     pub(super) fn finish(self) -> Decoded {
-        Decoded { mips: self.mips, motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
-    }
-}
-
-/// Pure-integer `u16` linear-light 2×2 box halving for straight-alpha sRGB RGBA8 (`mip 0 → mip 1`),
-/// premultiplying each pixel once before averaging so translucent edges keep full precision.
-fn downsample_rows_2x2_straight_u16(
-    w: u32,
-    src: &[u8],
-    rows: std::ops::Range<u32>,
-    out: &mut Vec<u8>,
-    srgb: &Srgb,
-) {
-    let src = src.as_chunks::<4>().0;
-    let w = w as usize;
-    let nw = w / 2;
-    let dec = &srgb.decode_u16;
-    let row_count = (rows.end - rows.start) as usize;
-    let start = out.len();
-    out.resize(start + row_count * nw * 4, 0);
-    let dst_rows = out[start..].as_chunks_mut::<4>().0.chunks_exact_mut(nw);
-    for (y, dst_row) in (rows.start as usize..rows.end as usize).zip(dst_rows) {
-        let row0 = &src[2 * y * w..(2 * y + 1) * w];
-        let row1 = &src[(2 * y + 1) * w..(2 * y + 2) * w];
-        for ((&[p0, p1], &[p2, p3]), dst) in row0.as_chunks::<2>().0.iter().zip(row1.as_chunks::<2>().0).zip(dst_row) {
-            if (p0[3] & p1[3] & p2[3] & p3[3]) == 255 {
-                let r = ((u32::from(dec[p0[0] as usize])
-                    + u32::from(dec[p1[0] as usize])
-                    + u32::from(dec[p2[0] as usize])
-                    + u32::from(dec[p3[0] as usize])
-                    + 2) >> 2) as u16;
-                let g = ((u32::from(dec[p0[1] as usize])
-                    + u32::from(dec[p1[1] as usize])
-                    + u32::from(dec[p2[1] as usize])
-                    + u32::from(dec[p3[1] as usize])
-                    + 2) >> 2) as u16;
-                let b = ((u32::from(dec[p0[2] as usize])
-                    + u32::from(dec[p1[2] as usize])
-                    + u32::from(dec[p2[2] as usize])
-                    + u32::from(dec[p3[2] as usize])
-                    + 2) >> 2) as u16;
-                *dst = [
-                    srgb.encode_u16_opaque(r),
-                    srgb.encode_u16_opaque(g),
-                    srgb.encode_u16_opaque(b),
-                    255,
-                ];
-                continue;
-            }
-            let a0 = u32::from(p0[3]);
-            let a1 = u32::from(p1[3]);
-            let a2 = u32::from(p2[3]);
-            let a3 = u32::from(p3[3]);
-            let a = ((a0 + a1 + a2 + a3 + 2) >> 2) as u8;
-            if a == 0 {
-                continue;
-            }
-            let r = ((u32::from(dec[p0[0] as usize]) * a0
-                + u32::from(dec[p1[0] as usize]) * a1
-                + u32::from(dec[p2[0] as usize]) * a2
-                + u32::from(dec[p3[0] as usize]) * a3
-                + 510) / 1020) as u16;
-            let g = ((u32::from(dec[p0[1] as usize]) * a0
-                + u32::from(dec[p1[1] as usize]) * a1
-                + u32::from(dec[p2[1] as usize]) * a2
-                + u32::from(dec[p3[1] as usize]) * a3
-                + 510) / 1020) as u16;
-            let b = ((u32::from(dec[p0[2] as usize]) * a0
-                + u32::from(dec[p1[2] as usize]) * a1
-                + u32::from(dec[p2[2] as usize]) * a2
-                + u32::from(dec[p3[2] as usize]) * a3
-                + 510) / 1020) as u16;
-            *dst = [srgb.encode_u16(r, a), srgb.encode_u16(g, a), srgb.encode_u16(b, a), a];
-        }
+        Decoded { mips: MipChain::from_eager(self.mips), motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
     }
 }
 
@@ -535,23 +528,28 @@ fn downsample_rows_odd(
         out.extend_from_slice(&[srgb.encode(r, a), srgb.encode(g, a), srgb.encode(b, a), a]);
     }}
 }
-/// Chooses the mip level for `drawn` under `filter`, stepping down until both sides fit `limit`
-/// (or reaching the smallest available level).
-pub(crate) fn pick_mip_level(
-    mips: &[Mip],
+/// Chooses the mip level and dimensions for a `w × h` base image drawn at `drawn` under
+/// `filter`, stepping down until both sides fit `limit` (or reaching `1 × 1`), without
+/// materializing sub-mip pixel buffers.
+pub(crate) fn pick_mip_level_for_size(
+    w: u32,
+    h: u32,
     drawn: [f32; 2],
     filter: crate::place::ImageFilter,
     limit: u32,
-) -> usize {
+) -> (usize, u32, u32) {
     let mut level = if filter == crate::place::ImageFilter::Linear {
-        select_mip_level(mips, drawn).unwrap_or(0)
+        select_mip_level_for_size(w, h, drawn).unwrap_or(0)
     } else {
         0
     };
-    while mips[level].width.max(mips[level].height) > limit && level + 1 < mips.len() {
+    let (mut mw, mut mh) = mip_dimensions(w, h, level);
+    while mw.max(mh) > limit && (mw > 1 || mh > 1) {
+        mw = (mw / 2).max(1);
+        mh = (mh / 2).max(1);
         level += 1;
     }
-    level
+    (level, mw, mh)
 }
 
 /// Linear-premultiplied mip bytes back to straight-alpha RGBA8 in the stored pixels' native
@@ -564,7 +562,7 @@ pub(crate) fn straight_rgba_native(pixels: &[u8]) -> Vec<u8> {
     straight_rgba_for_gamut(pixels, ColorGamut::Srgb)
 }
 
-/// Linear-premultiplied mip bytes back to straight-alpha sRGB RGBA8, undoing [`MipSteps::new`]:
+/// Linear-premultiplied mip bytes back to straight-alpha sRGB RGBA8, undoing [`build_mip0`]:
 /// opaque sRGB pixels are unchanged, translucent ones un-premultiply in linear light, and
 /// [`ColorGamut::DisplayP3`] pixels convert to clamped sRGB in linear light.
 pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u8> {

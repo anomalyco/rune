@@ -61,6 +61,16 @@ impl Shelves {
         self.used_rows = 0;
     }
 
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let bands = self.bands.capacity().saturating_mul(std::mem::size_of::<Band>());
+        let free: usize = self
+            .bands
+            .iter()
+            .map(|b| b.free.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>()))
+            .sum();
+        bands.saturating_add(free)
+    }
+
     fn alloc_standalone(&mut self, page_w: u32, page_h: u32, w: u32, h: u32) -> Option<(u32, u32)> {
         if self.used_rows == 0 && w == page_w && h == page_h {
             self.used_rows = h;
@@ -246,6 +256,16 @@ impl PendingData {
     pub(crate) fn is_patch(&self) -> bool {
         matches!(self, PendingData::Patch(_))
     }
+
+    /// Owned heap bytes not already shared with `Decoded` or caller `Pixels` buffers.
+    pub(crate) fn owned_heap_bytes(&self) -> usize {
+        match self {
+            PendingData::Patch(bytes) => bytes.capacity(),
+            PendingData::Frame(_) => 0,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            PendingData::StreamFrame(_) => 0,
+        }
+    }
 }
 
 /// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
@@ -342,6 +362,23 @@ impl ImagePage {
     /// CPU heap bytes currently retained in `self.data`.
     pub fn cpu_bytes(&self) -> usize {
         self.data.len()
+    }
+
+    /// Total CPU heap bytes owned by this page (`data`, shelf tables, pending queue, and dirty
+    /// rects; excludes `Arc`-shared `Decoded` pixel buffers).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let pending_vec = self.pending.capacity().saturating_mul(std::mem::size_of::<PendingWrite>());
+        let pending_patches: usize = self.pending.iter().map(|p| p.data.owned_heap_bytes()).sum();
+        let dirty_rects = self
+            .dirty_rects
+            .capacity()
+            .saturating_mul(std::mem::size_of::<([u32; 4], [u32; 4])>());
+        self.data
+            .capacity()
+            .saturating_add(self.shelves.heap_bytes())
+            .saturating_add(pending_vec)
+            .saturating_add(pending_patches)
+            .saturating_add(dirty_rects)
     }
 
     /// Logical RGBA8 bytes currently occupied by live shelf rows (`<= pixel_bytes()`).

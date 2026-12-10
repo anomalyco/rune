@@ -98,7 +98,10 @@ impl Image {
     /// let cache = ImageCache::new(Arc::new(|| {}));
     /// let img = cache.rgba(4, 4, vec![255u8; 4 * 4 * 4]);
     /// assert_eq!(img.wait(), Ok([4, 4]));
-    /// // 4x4 + 2x2 + 1x1 mips = 21 pixels * 4 bytes = 84 bytes.
+    /// // 4x4 mip 0 = 16 pixels * 4 bytes = 64 bytes (sub-mips build lazily on downscaled draw).
+    /// assert_eq!(img.decoded_bytes(), 64);
+    /// assert!(img.with_mip(1, |w, h, _| (w, h)) == Some((2, 2)));
+    /// // 4x4 + 2x2 + 1x1 mips = 21 pixels * 4 bytes = 84 bytes once sub-mips materialize.
     /// assert_eq!(img.decoded_bytes(), 84);
     /// assert!(!img.is_animated());
     /// ```

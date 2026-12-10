@@ -97,6 +97,12 @@ pub(crate) use image::Input;
 use mips::byte;
 #[cfg(test)]
 use mips::mip_chain;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+use mips::mip_chain_eager;
+
+/// Rust-heap breakdown gauge tracking `ImageAtlas` CPU slot/page tables, `ImageCache` index
+/// storage, and `Decoded` pixel/mip heap bytes (strictly disjoint from `rune.image.lottie`).
+pub(crate) static IMAGE_CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.image.caches");
 
 /// Largest image side Rune decodes or accepts on native and web: 8192 pixels, so 8-bit RGBA
 /// stays within [`MAX_ALLOC`] before mips.
@@ -143,9 +149,119 @@ pub(crate) struct Mip {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Mip>() == 24);
+
+/// Full-resolution linear-premultiplied mip 0 paired with lazily materialized sub-mips (`1..`).
+///
+/// Images drawn only at 1:1 / Retina / upscaled resolution (`level == 0`) never allocate or
+/// compute CPU sub-mips, saving ~25–33% CPU pixel RAM. First downscaled sample/upload or
+/// `with_mip(level >= 1)` builds the sub-mip pyramid once in a `OnceLock`, tracks its bytes in
+/// `rune.image.caches`, and borrows zero-copy thereafter.
+pub(crate) struct MipChain {
+    mip0: Mip,
+    _mip0_lease: procwatch::Lease,
+    sub: OnceLock<(Box<[Mip]>, procwatch::Lease)>,
+}
+
+impl MipChain {
+    pub(crate) fn from_mip0(mip0: Mip) -> Self {
+        let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
+        Self { mip0, _mip0_lease: lease, sub: OnceLock::new() }
+    }
+
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn from_eager(mut mips: Vec<Mip>) -> Self {
+        let mip0 = mips.remove(0);
+        let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
+        let sub = OnceLock::new();
+        if !mips.is_empty() {
+            let sub_bytes: usize = mips.iter().map(|m| m.pixels.len()).sum();
+            let sub_lease = IMAGE_CACHES_GAUGE.track(sub_bytes);
+            sub.set((mips.into_boxed_slice(), sub_lease)).ok();
+        }
+        Self { mip0, _mip0_lease: lease, sub }
+    }
+
+    #[inline]
+    pub(crate) fn first(&self) -> Option<&Mip> {
+        Some(&self.mip0)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        mips::mip_count_for(self.mip0.width, self.mip0.height)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mip0.width == 0 || self.mip0.height == 0
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[inline]
+    pub(crate) fn has_sub_mips(&self) -> bool {
+        self.sub.get().is_some()
+    }
+
+    /// CPU pixel bytes currently allocated by this mip chain (mip 0 plus materialized sub-mips).
+    #[inline]
+    pub(crate) fn materialized_bytes(&self) -> usize {
+        let sub_bytes: usize = self
+            .sub
+            .get()
+            .map_or(0, |(subs, _)| subs.iter().map(|m| m.pixels.len()).sum());
+        self.mip0.pixels.len().saturating_add(sub_bytes)
+    }
+
+    /// Borrows mip `level` zero-copy, lazily generating sub-mips on the first `level >= 1` access.
+    pub(crate) fn get(&self, level: usize) -> Option<&Mip> {
+        if level == 0 {
+            return Some(&self.mip0);
+        }
+        if level >= self.len() {
+            return None;
+        }
+        let (subs, _) = self.sub.get_or_init(|| {
+            let subs = mips::build_sub_mips(&self.mip0);
+            let sub_bytes: usize = subs.iter().map(|m| m.pixels.len()).sum();
+            let lease = IMAGE_CACHES_GAUGE.track(sub_bytes);
+            (subs, lease)
+        });
+        subs.get(level - 1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last(&self) -> Option<&Mip> {
+        self.get(self.len().checked_sub(1)?)
+    }
+
+    #[inline]
+    pub(crate) fn select_level(&self, drawn: [f32; 2]) -> Option<usize> {
+        mips::select_mip_level_for_size(self.mip0.width, self.mip0.height, drawn)
+    }
+
+    #[inline]
+    pub(crate) fn pick_level(
+        &self,
+        drawn: [f32; 2],
+        filter: place::ImageFilter,
+        limit: u32,
+    ) -> (usize, u32, u32) {
+        mips::pick_mip_level_for_size(self.mip0.width, self.mip0.height, drawn, filter, limit)
+    }
+}
+
+impl std::ops::Index<usize> for MipChain {
+    type Output = Mip;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("mip level out of bounds")
+    }
+}
+
 pub(crate) struct Decoded {
-    /// The image, or an animation's first frame.
-    pub mips: Vec<Mip>,
+    /// The image, or an animation's first frame (mip 0 eager, sub-mips lazy).
+    pub mips: MipChain,
     /// An animation's other frames and timing.
     pub motion: Option<Box<animated::Motion>>,
     /// Intrinsic logical dimensions in CSS pixels when distinct from mip 0 (SVG documents).
@@ -155,8 +271,9 @@ pub(crate) struct Decoded {
 }
 impl Decoded {
     pub(crate) fn decoded_bytes(&self) -> usize {
-        let first: usize = self.mips.iter().map(|m| m.pixels.len()).sum();
-        first.saturating_add(self.motion.as_deref().map_or(0, animated::Motion::decoded_bytes))
+        self.mips
+            .materialized_bytes()
+            .saturating_add(self.motion.as_deref().map_or(0, animated::Motion::decoded_bytes))
     }
 }
 pub(crate) struct DecodeFailure {

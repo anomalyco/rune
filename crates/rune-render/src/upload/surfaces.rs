@@ -79,7 +79,11 @@ impl Renderer {
             importer.prune_stale();
         }
         if !draws.is_empty() { self.layers.invalidate_all_render_reuse(); }
+        let occ_before = self.uploads.occlusion.heap_bytes();
         self.uploads.occlusion.sync_surfaces(self.surfaces.as_ref());
+        if self.uploads.occlusion.heap_bytes() != occ_before {
+            self.uploads.sync_gauge();
+        }
         if self.layers.targets.iter().any(Option::is_some) { self.position_layer_surfaces(queue); }
     }
 

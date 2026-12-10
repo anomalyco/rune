@@ -62,6 +62,7 @@ const SWEEP_DIVISOR: usize = 8;
 pub(crate) struct CacheEntries {
     map: HashMap<ImageId, Weak<State>>,
     inserts_since_sweep: usize,
+    gauge: procwatch::Lease,
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
     sweeps: usize,
 }
@@ -71,9 +72,29 @@ impl CacheEntries {
         Self {
             map: HashMap::new(),
             inserts_since_sweep: 0,
+            gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
             sweeps: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn map_bytes(&self) -> usize {
+        self.map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(ImageId, Weak<State>)>() + 1)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.map_bytes());
+        }
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
     }
 
     pub(crate) fn get(&self, id: &ImageId) -> Option<&Weak<State>> {
@@ -111,6 +132,7 @@ impl CacheEntries {
             }
         }
         self.map.insert(id, state);
+        self.sync_gauge();
     }
 }
 

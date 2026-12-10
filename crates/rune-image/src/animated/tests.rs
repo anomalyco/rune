@@ -13,10 +13,10 @@ use super::stream::{
 use super::worker::{self, CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, MAX_DECODERS, MAX_DECODER_BYTES, WorkerCmd, WorkerEngine};
 use super::{Kind, Motion};
 use crate::pixels::{Backing, ImageAtlas};
-use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain};
+use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain_eager};
 
 fn solid_mips(rgba: [u8; 4]) -> Arc<[Mip]> {
-    Arc::from(mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips)
+    Arc::from(mip_chain_eager(4, 4, &rgba.repeat(16)).unwrap())
 }
 
 fn make_test_stream(frames: usize) -> Arc<StreamMotion> {
@@ -883,7 +883,7 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     let _sub = img.pixels().source.subscribe(&wake);
 
     // Seed frame 1 (green) deterministically into the stream's `next` slot.
-    let green_mips = Arc::from(mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips);
+    let green_mips = Arc::from(mip_chain_eager(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap());
     let _ = stream.test_step(SlotEvent::Request { target: 1, wake: false });
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     let _ = stream.finish(0, FinishOutcome::Frame { index: 1, mips: green_mips, reached_target: true });

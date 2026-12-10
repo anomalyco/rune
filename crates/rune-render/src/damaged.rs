@@ -18,7 +18,9 @@ pub mod cull;
 pub mod hazards;
 pub mod restore;
 pub mod retained;
+pub mod trim;
 pub use cull::{Cull, CullScratch, Runs, cycle_cull, rect_to_u32, u32_rect_to_i32};
+pub use trim::DAMAGE_GAUGE;
 pub use hazards::{HazardScratch, RetainedHazards};
 pub use retained::{APPLE_TBDR_RETAINED_MAX_BYTES, Blit, Clear, IS_APPLE_SILICON_TBDR, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState};
 pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32};
@@ -81,7 +83,6 @@ pub struct DamageTarget {
 pub type PaintKey = (u64, (u32, u32));
 pub type PaintCache<T> = Option<(PaintKey, T)>;
 /// The renderer's side of a partial frame.
-#[derive(Default)]
 pub struct DamageState {
     pub retained: RetainedState,
     pub blit: Option<Blit>,
@@ -115,6 +116,8 @@ pub struct DamageState {
     /// Cleanliness of the previous presented frame and whether this frame ran a matching hooked draw.
     #[cfg(not(target_arch = "wasm32"))]
     pub present_baseline: PresentBaseline,
+    /// Rust-heap gauge lease feeding `rune.render.damage`.
+    pub gauge: procwatch::Lease,
 }
 
 /// What a compositor that paints only through the renderer (`Compositor::partial_frames`) said of
@@ -122,21 +125,6 @@ pub struct DamageState {
 /// effect slots draw it whole), or its frame with unchanged slots (`Frame::effects_unchanged`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Slots { #[default] Off, Armed, Unchanged }
-
-impl DamageState {
-    fn clear_retained(&mut self) -> Option<Retained> {
-        let (_, retired) = self.retained.step(RetainedEvent::Release);
-        (self.runs, self.drawn, self.cycle) = (None, None, None);
-        self.armed.clear();
-        self.armed.shrink_to_fit();
-        self.scratch.clear_and_shrink();
-        self.hazard_scratch.clear_and_shrink();
-        (self.layers_reached, self.loop_armed, self.slots, self.use_copy, self.last_restore) = (false, false, Slots::Off, false, Default::default());
-        #[cfg(not(target_arch = "wasm32"))]
-        { (self.loop_units, self.pixel, self.looped, self.present_baseline) = (None, None, false, PresentBaseline::Stale); }
-        retired
-    }
-}
 
 /// The damage state. After a frame panicked holding it, the kept frame may not hold what the state
 /// says: it's marked behind and nothing stays armed, so the next armed frame draws whole.
@@ -151,6 +139,7 @@ pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_,
         (d.layers_reached, d.loop_armed, d.use_copy, d.drawn, d.last_restore) = (false, false, false, None, Default::default());
         #[cfg(not(target_arch = "wasm32"))]
         { d.present_baseline = PresentBaseline::Stale; }
+        d.sync_gauge();
         damage.clear_poison();
         d
     });
@@ -168,54 +157,6 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn lock_damage(&self) -> std::sync::MutexGuard<'_, DamageState> {
         lock(&self.damage)
-    }
-
-    /// Drops the retained frame and blit pipeline after the renderer's target format changed
-    /// (`Renderer::try_set_format`) so the next armed frame rebuilds them for the new format.
-    pub fn invalidate_damage(&mut self) {
-        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        drop(d.clear_retained());
-        d.blit = None;
-        d.clear_transparent = None;
-    }
-
-    /// Drops the retained full-window partial-damage `"last frame"` texture without rebuilding the
-    /// renderer or its blit/clear pipelines. The next eligible partial-damage sequence recreates
-    /// only the texture lazily on demand.
-    pub fn release_damage_copy(&mut self) {
-        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        drop(d.clear_retained());
-    }
-
-    /// Drops the retained full-window damage texture at rest (`give_back(true)`, macOS `give_back(false)`, `clear_for_park`).
-    /// Keeps blit/clear pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn release_damage_retained(&mut self) {
-        self.release_damage_copy();
-    }
-
-    /// Clears cached culling units when visible rest drops the UI instance shadow.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn clear_damage_loop_units(&mut self) {
-        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        d.loop_units = None;
-        d.scratch.clear_units_cache();
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn has_damage_loop_units(&self) -> bool { lock(&self.damage).loop_units.is_some() }
-
-    /// Logical bytes and `current` validity of the retained damage texture (`None` while deferred).
-    pub fn retained_damage_residency(&self) -> Option<(u64, bool)> {
-        let d = lock(&self.damage);
-        let r = d.retained.as_allocated()?;
-        Some((super::residency::texture_logical_bytes(&r.texture), d.retained.as_current().is_some()))
-    }
-
-    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-    pub fn has_retained_damage(&self) -> bool {
-        lock(&self.damage).retained.is_allocated()
     }
 
     /// The next `draw` may redraw only `rects` (`[x, y, width, height]` each, target pixels, at
@@ -350,6 +291,7 @@ impl Renderer {
         let mut d = lock(&self.damage);
         if let Some((runs, layers)) = culled { (d.runs, d.layers_reached) = (Some(runs), layers); }
         d.record_armed_prefix(instances);
+        d.sync_gauge();
     }
 
     fn cached_by_paint<T: Clone>(
@@ -481,6 +423,7 @@ impl Renderer {
         } else {
             None
         };
+        if retired.is_some() { d.sync_gauge(); }
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.finish_frame(
             drawn.is_ok() && self.in_place_besides_effects().is_ok(),
@@ -513,6 +456,7 @@ impl Renderer {
         {
             d.looped = false;
         }
+        d.sync_gauge();
     }
 
     /// Whether the frame about to be armed is an opted-in compositor's, set every frame before arming.
@@ -788,6 +732,7 @@ impl Renderer {
             k.hazards.pyramid_dirty_from = usize::MAX;
         }
         d.scratch.stash_runs(runs);
+        d.sync_gauge();
         #[cfg(not(target_arch = "wasm32"))]
         if pixel.is_some() { d.pixel = pixel; }
         d.last_restore.record(can_copy);

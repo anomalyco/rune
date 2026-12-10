@@ -53,6 +53,18 @@ impl Rasterizer {
 
     pub(crate) fn inks(&self) -> &[u8] { &self.inks }
 
+    #[inline]
+    pub(crate) fn direct_write_exceeds_soft_cap(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        return self
+            .direct_write
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|dw| dw.face_count() > direct_write::SOFT_TRIM_MAX_FACES);
+        #[cfg(not(target_os = "windows"))]
+        false
+    }
+
     pub(crate) fn trim(&mut self, idle_rest: bool) {
         let cap = self.inks.len().saturating_mul(2).max(16);
         if self.inks.capacity() > cap {
@@ -85,5 +97,12 @@ impl Rasterizer {
     #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn direct_write_loader_file_count(&self) -> u32 {
         self.direct_write.as_ref().and_then(Option::as_ref).map_or(0, |dw| dw.loader_file_count())
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn direct_write_insert_dummy_faces_for_test(&mut self, count: usize) {
+        if let Some(Some(dw)) = self.direct_write.as_mut() {
+            dw.insert_dummy_faces_for_test(count);
+        }
     }
 }
