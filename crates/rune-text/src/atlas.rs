@@ -72,8 +72,10 @@ pub(super) struct AtlasGlyph {
     pub(super) lcd: bool,
 }
 
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<AtlasGlyph>() <= 16);
+// Keeping `lcd: bool` separate preserves its niche so `Option<AtlasGlyph>` (`Atlas::icons`) stays
+// 14 B and `Residency` stays 44 B; `GlyphCache` packs masks into 12 B inside 32 B `Glyph`s.
+const _: () = assert!(size_of::<AtlasGlyph>() == 14);
+const _: () = assert!(size_of::<Option<AtlasGlyph>>() == 14);
 
 impl AtlasGlyph {
     #[inline]

@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use parley::fontique::Blob;
 
-use super::{BlobCache, load_blob, preload_paths, trim_idle, try_cached_blob, try_cached_paths};
+use super::{
+    BlobCache, IDLE_BLOB_BYTES, IDLE_BLOB_ENTRIES, load_blob, mapped_residency_bytes, preload_paths,
+    trim_idle, try_cached_blob, try_cached_paths,
+};
 
 fn bundled_font(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rune/assets").join(name)
@@ -103,4 +106,65 @@ fn blob_cache_trim_idle_evicts_unreferenced_blobs_and_preserves_held() {
 
     // Process-wide trim_idle() runs safely even alongside live cached fonts.
     trim_idle();
+}
+
+#[test]
+fn blob_cache_idle_budget_evicts_unheld_to_4mib_and_8_entries_keeping_held() {
+    assert_eq!(IDLE_BLOB_ENTRIES, 8);
+    assert_eq!(IDLE_BLOB_BYTES, 4 * 1024 * 1024);
+
+    let mut cache = BlobCache::new(64, 64 * 1024 * 1024);
+    let one_mib = 1024 * 1024;
+
+    // Two externally held blobs (strong_count == 2, 1 MiB each): must survive trim_idle intact.
+    let held_a = Blob::new(Arc::new(vec![1u8; one_mib]));
+    let held_b = Blob::new(Arc::new(vec![2u8; one_mib]));
+    let held_a_path = PathBuf::from("held-a.ttf");
+    let held_b_path = PathBuf::from("held-b.ttf");
+    cache.insert(held_a_path.clone(), Some(held_a.clone()));
+    cache.insert(held_b_path.clone(), Some(held_b.clone()));
+
+    // Ten unreferenced fallback blobs (strong_count == 1, 1 MiB each = 10 MiB total unheld).
+    for i in 0..10 {
+        cache.insert(PathBuf::from(format!("fallback-{i}.ttc")), Some(Blob::new(Arc::new(vec![3u8; one_mib]))));
+    }
+    assert_eq!(cache.len(), 12);
+    assert_eq!(cache.mapped_residency_bytes(), 12 * one_mib);
+
+    // Idle trim evicts unheld blobs down to <= IDLE_BLOB_BYTES (4 MiB) and <= IDLE_BLOB_ENTRIES (8)
+    // while keeping every held FontContext/layout blob resident.
+    cache.trim_idle(IDLE_BLOB_ENTRIES, IDLE_BLOB_BYTES);
+    assert!(cache.get(&held_a_path).is_some(), "held_a stays resident across idle trim");
+    assert!(cache.get(&held_b_path).is_some(), "held_b stays resident across idle trim");
+    assert!(cache.len() <= IDLE_BLOB_ENTRIES, "len {} exceeds idle cap {IDLE_BLOB_ENTRIES}", cache.len());
+    assert!(cache.bytes() <= IDLE_BLOB_BYTES, "bytes {} exceeds idle cap {IDLE_BLOB_BYTES}", cache.bytes());
+    assert_eq!(cache.mapped_residency_bytes(), cache.len() * one_mib);
+
+    // Entry-count cap alone (total bytes well below 4 MiB) also trims unheld entries to <= 8
+    // while preserving held entries.
+    let mut small_cache = BlobCache::new(64, 64 * 1024 * 1024);
+    let held_small = Blob::new(Arc::new(vec![4u8; 4096]));
+    let held_small_path = PathBuf::from("held-small.ttf");
+    small_cache.insert(held_small_path.clone(), Some(held_small.clone()));
+    for i in 0..12 {
+        small_cache.insert(PathBuf::from(format!("small-{i}.ttf")), Some(Blob::new(Arc::new(vec![5u8; 4096]))));
+    }
+    small_cache.trim_idle(IDLE_BLOB_ENTRIES, IDLE_BLOB_BYTES);
+    assert!(small_cache.get(&held_small_path).is_some());
+    assert_eq!(small_cache.len(), IDLE_BLOB_ENTRIES);
+    assert_eq!(small_cache.mapped_residency_bytes(), IDLE_BLOB_ENTRIES * 4096);
+
+    // Reused SourceCache prunes its internal strong Blob ref after mapping, so unheld blobs
+    // drop to strong_count() == 1 and stay evictable by trim_idle.
+    let bundled = bundled_font("Inter-Regular.ttf");
+    let mut sc = parley::fontique::SourceCache::default();
+    let mapped_a = super::map_font_file(&mut sc, &bundled).expect("bundled Inter-Regular.ttf must map");
+    assert_eq!(mapped_a.strong_count(), 1, "reused SourceCache must not retain a strong Blob ref");
+    let mapped_b = super::map_font_file(&mut sc, &bundled).expect("reused SourceCache maps again cleanly");
+    assert_eq!(mapped_b.strong_count(), 1, "subsequent misses on reused SourceCache keep strong_count == 1");
+
+    // Process-wide mapped_residency_bytes reflects live cached blobs (separate from rune.text.fonts).
+    let cached = load_blob(&bundled).expect("bundled Inter-Regular.ttf must map via BlobCache");
+    assert!(mapped_residency_bytes() >= cached.as_ref().len());
+    drop((held_a, held_b, held_small, mapped_a, mapped_b, cached));
 }

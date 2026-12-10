@@ -18,17 +18,23 @@ const MAX_BLOB_ENTRIES: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
-const IDLE_BLOB_ENTRIES: usize = 32;
+const IDLE_BLOB_ENTRIES: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
-const IDLE_BLOB_BYTES: usize = 16 * 1024 * 1024;
+const IDLE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct BlobCache {
     map: HashMap<PathBuf, Option<Blob<u8>>>,
     order: VecDeque<PathBuf>,
     bytes: usize,
+    /// Total OS-mapped font bytes pinned by resident `Some(Blob<u8>)` entries (kept separate
+    /// from the Rust-heap `rune.text.fonts` gauge so file-backed mappings never double-count).
+    mapped_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    /// Reusable fontique `SourceCache` borrowed across cache misses (outside the mutex) and
+    /// reset on `trim_idle` so misses avoid rebuilding a fresh `SourceCache` each time.
+    source_cache: SourceCache,
     gauge: procwatch::Lease,
 }
 
@@ -39,8 +45,10 @@ impl BlobCache {
             map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
+            mapped_bytes: 0,
             max_entries,
             max_bytes,
+            source_cache: SourceCache::default(),
             gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
         }
     }
@@ -56,8 +64,26 @@ impl BlobCache {
         self.gauge.set(map_table + order_buf + paths);
     }
 
+    fn blob_bytes(blob: &Option<Blob<u8>>) -> usize {
+        blob.as_ref().map_or(0, |b| b.as_ref().len())
+    }
+
     fn entry_bytes(path: &Path, blob: &Option<Blob<u8>>) -> usize {
-        path.as_os_str().len() + blob.as_ref().map_or(0, |b| b.as_ref().len())
+        path.as_os_str().len() + Self::blob_bytes(blob)
+    }
+
+    /// Total OS-mapped font file bytes currently retained by cached `Blob<u8>` handles.
+    /// Separate from `rune.text.fonts` (Rust heap metadata only).
+    fn mapped_residency_bytes(&self) -> usize {
+        self.mapped_bytes
+    }
+
+    fn take_source_cache(&mut self) -> SourceCache {
+        std::mem::take(&mut self.source_cache)
+    }
+
+    fn return_source_cache(&mut self, source_cache: SourceCache) -> SourceCache {
+        std::mem::replace(&mut self.source_cache, source_cache)
     }
 
     fn get(&self, path: &Path) -> Option<Option<Blob<u8>>> {
@@ -78,9 +104,11 @@ impl BlobCache {
             };
             if let Some(old_blob) = self.map.remove(&old_path) {
                 self.bytes = self.bytes.saturating_sub(Self::entry_bytes(&old_path, &old_blob));
+                self.mapped_bytes = self.mapped_bytes.saturating_sub(Self::blob_bytes(&old_blob));
             }
         }
         self.bytes = self.bytes.saturating_add(cost);
+        self.mapped_bytes = self.mapped_bytes.saturating_add(Self::blob_bytes(&blob));
         self.order.push_back(path.clone());
         self.map.insert(path, blob);
         self.sync_gauge();
@@ -99,14 +127,22 @@ impl BlobCache {
 
     /// Evicts oldest unreferenced entries (`Blob::strong_count() == 1`, or negative `None`
     /// entries) until the cache fits within `(max_entries, max_bytes)`, leaving blobs still held
-    /// by an active `FontContext` or layout intact.
-    fn trim_idle(&mut self, max_entries: usize, max_bytes: usize) {
+    /// by an active `FontContext` or layout intact. Collects evicted `Blob<u8>` handles into
+    /// `evicted` and returns the retired `SourceCache` so callers can drop/unmap outside locks.
+    fn trim_idle_into(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        evicted: &mut Vec<Blob<u8>>,
+    ) -> SourceCache {
+        let retired_sc = std::mem::take(&mut self.source_cache);
         if self.map.len() <= max_entries && self.bytes <= max_bytes {
             self.shrink_tables();
-            return;
+            return retired_sc;
         }
         let map = &mut self.map;
         let bytes = &mut self.bytes;
+        let mapped_bytes = &mut self.mapped_bytes;
         self.order.retain(|path| {
             if map.len() <= max_entries && *bytes <= max_bytes {
                 return true;
@@ -119,6 +155,10 @@ impl BlobCache {
             if evictable {
                 if let Some(old_blob) = map.remove(path) {
                     *bytes = bytes.saturating_sub(Self::entry_bytes(path, &old_blob));
+                    *mapped_bytes = mapped_bytes.saturating_sub(Self::blob_bytes(&old_blob));
+                    if let Some(b) = old_blob {
+                        evicted.push(b);
+                    }
                 }
                 false
             } else {
@@ -126,6 +166,13 @@ impl BlobCache {
             }
         });
         self.shrink_tables();
+        retired_sc
+    }
+
+    #[cfg(test)]
+    fn trim_idle(&mut self, max_entries: usize, max_bytes: usize) {
+        let mut evicted = Vec::new();
+        let _retired_sc = self.trim_idle_into(max_entries, max_bytes, &mut evicted);
     }
 
     #[cfg(test)]
@@ -151,38 +198,73 @@ fn shared_cache() -> &'static Mutex<BlobCache> {
 /// to the idle budget (`IDLE_BLOB_ENTRIES` / `IDLE_BLOB_BYTES`). Called on `TextSystem::rest()`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn trim_idle() {
-    if let Some(cache) = CACHE.get() {
+    let mut evicted = Vec::new();
+    let retired_sc = CACHE.get().map(|cache| {
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .trim_idle(IDLE_BLOB_ENTRIES, IDLE_BLOB_BYTES);
-    }
+            .trim_idle_into(IDLE_BLOB_ENTRIES, IDLE_BLOB_BYTES, &mut evicted)
+    });
+    // Unmap evicted OS font blobs and drop the retired `SourceCache` outside the mutex.
+    drop(retired_sc);
+    drop(evicted);
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn trim_idle() {}
 
-/// Memory-maps `path` into a `Blob<u8>` through fontique's `SourceCache` (no heap copy for
-/// large CJK TTC files).
+/// Total OS-mapped font file bytes currently pinned by the process-wide blob cache
+/// (kept separate from the Rust-heap `rune.text.fonts` gauge).
 #[cfg(not(target_arch = "wasm32"))]
-fn map_font_file(path: &Path) -> Option<Blob<u8>> {
+#[allow(dead_code)]
+pub(crate) fn mapped_residency_bytes() -> usize {
+    CACHE.get().map_or(0, |cache| {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).mapped_residency_bytes()
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub(crate) fn mapped_residency_bytes() -> usize {
+    0
+}
+
+/// Memory-maps `path` into a `Blob<u8>` through a reused fontique `SourceCache` (no heap copy for
+/// large CJK TTC files), immediately pruning the `SourceCache` entry so it retains its backing
+/// table without holding a strong `Blob` reference that would block `trim_idle` eviction.
+#[cfg(not(target_arch = "wasm32"))]
+fn map_font_file(source_cache: &mut SourceCache, path: &Path) -> Option<Blob<u8>> {
     let source = SourceInfo::new(SourceId::new(), SourceKind::Path(Arc::from(path)));
-    SourceCache::default().get(&source)
+    let blob = source_cache.get(&source);
+    source_cache.prune(0, true);
+    blob
 }
 
 /// Returns the memory-mapped `Blob<u8>` for `path`, mapping the file at most once per process
 /// while the entry stays resident in the bounded cache.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn load_blob(path: &Path) -> Option<Blob<u8>> {
-    if let Some(hit) = try_cached_blob(path) {
-        return hit;
-    }
-    let blob = map_font_file(path);
-    shared_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf(), blob.clone());
-    blob
+    let mut source_cache = {
+        let mut cache = shared_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(path) {
+            return hit;
+        }
+        cache.take_source_cache()
+    };
+    let blob = map_font_file(&mut source_cache, path);
+    let (result, retired_sc, retired_blob) = {
+        let mut cache = shared_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let retired_sc = cache.return_source_cache(source_cache);
+        if let Some(existing) = cache.get(path) {
+            (existing, retired_sc, blob)
+        } else {
+            cache.insert(path.to_path_buf(), blob.clone());
+            (blob, retired_sc, None)
+        }
+    };
+    drop(retired_sc);
+    drop(retired_blob);
+    result
 }
 
 #[cfg(target_arch = "wasm32")]

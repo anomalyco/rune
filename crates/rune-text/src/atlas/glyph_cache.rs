@@ -34,27 +34,123 @@ const UNKNOWN: u8 = 0;
 const PLACED: u8 = 1;
 const EMPTY: u8 = 2;
 const COLOR: u8 = 3;
-const NO_MASK: AtlasGlyph = AtlasGlyph { page: 0, x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, lcd: false };
 
-/// Packs a `ColorGlyph` into `Glyph::mask` without growing `size_of::<Glyph>()`.
-/// Returns `None` when dimensions or offsets exceed packed `u16`/`i16` bounds.
+/// Maximum run (`Entry::faces`) index representable in `Glyph`'s 10-bit `face` field (`0..=1023`).
+const MAX_FACE_IDX: u16 = (1 << 10) - 1;
+/// Maximum ink luminance bucket representable in `Glyph`'s 4-bit `bucket` field (`0..=15`).
+/// Windows Skia gamma (`0..=7`) and macOS CoreText smoothing (`0..=4`) both fit with headroom.
+const MAX_BUCKET: u8 = (1 << 4) - 1;
+/// Maximum x subpixel phase (`0..60`, `coretext_match::PHASES = 60.0`) in 6 bits (`0..=63`).
+const MAX_SUBPX: u8 = (1 << 6) - 1;
+/// Maximum y subpixel phase (`0..4`, `GLIDE_PHASES = 4`) in 2 bits (`0..=3`).
+const MAX_SUBPY: u8 = (1 << 2) - 1;
+/// Maximum atlas coordinate/dimension (`<= ATLAS_SIZE = 2048`) in 12 bits (`0..=4095`).
+const MAX_ATLAS_COORD: u16 = (1 << 12) - 1;
+/// Maximum atlas page (`< MAX_OVERFLOW_PAGES = 8`) in 7 bits (`0..=127`).
+const MAX_ATLAS_PAGE: u8 = (1 << 7) - 1;
+
+const FACE_MASK: u16 = MAX_FACE_IDX;
+const BUCKET_SHIFT: u32 = 10;
+const BUCKET_MASK: u16 = 0xF << BUCKET_SHIFT;
+const STATE_SHIFT: u32 = 14;
+const _: () = assert!(UNKNOWN == 0);
+
+/// Packs `[subpx, subpy]` into one byte `(subpy << 6) | subpx`.
+/// Returns `None` when `subpx >= 64` or `subpy >= 4`.
 #[inline]
-fn color_as_mask(c: ColorGlyph) -> Option<AtlasGlyph> {
-    let (w, h) = (u16::try_from(c.w).ok()?, u16::try_from(c.h).ok()?);
-    let (left, top) = (i16::try_from(c.left).ok()?, i16::try_from(c.top).ok()?);
-    Some(AtlasGlyph { x: c.index as u16, y: (c.index >> 16) as u16, w, h, left, top, page: 0, lcd: false })
+const fn pack_sub(sub: [u8; 2]) -> Option<u8> {
+    if sub[0] <= MAX_SUBPX && sub[1] <= MAX_SUBPY {
+        Some((sub[1] << 6) | sub[0])
+    } else {
+        None
+    }
 }
 
-/// Unpacks a `ColorGlyph` stored when `Glyph::state == COLOR`.
+#[cfg(test)]
 #[inline]
-fn mask_as_color(m: AtlasGlyph) -> ColorGlyph {
+const fn unpack_sub(packed: u8) -> [u8; 2] {
+    [packed & MAX_SUBPX, packed >> 6]
+}
+
+/// 12-byte packed glyph mask payload stored inside [`Glyph`]:
+/// - `PLACED`: `a = x:12 | y:12 | page:7 | lcd:1`, `b = w:12 | h:12 | subpx:6 | subpy:2`,
+///   `left: i16`, `top: i16`.
+/// - `EMPTY`: `a = 0`, `b = ((subpy << 6) | subpx) << 24`, `left = 0`, `top = 0`.
+/// - `COLOR`: `a = c.index: u32`, `b = w:16 | h:16`, `left: i16`, `top: i16`.
+/// - `UNKNOWN`: all zeros.
+#[derive(Clone, Copy)]
+struct PackedMask {
+    a: u32,
+    b: u32,
+    left: i16,
+    top: i16,
+}
+
+const _: () = assert!(size_of::<PackedMask>() == 12);
+
+impl PackedMask {
+    const ZERO: Self = Self { a: 0, b: 0, left: 0, top: 0 };
+
+    #[inline]
+    fn pack_atlas(m: AtlasGlyph, sub: [u8; 2]) -> Option<Self> {
+        let sub = pack_sub(sub)?;
+        if m.x > MAX_ATLAS_COORD
+            || m.y > MAX_ATLAS_COORD
+            || m.w > MAX_ATLAS_COORD
+            || m.h > MAX_ATLAS_COORD
+            || m.page > MAX_ATLAS_PAGE
+        {
+            return None;
+        }
+        let a = u32::from(m.x)
+            | (u32::from(m.y) << 12)
+            | (u32::from(m.page) << 24)
+            | (u32::from(m.lcd) << 31);
+        let b = u32::from(m.w) | (u32::from(m.h) << 12) | (u32::from(sub) << 24);
+        Some(Self { a, b, left: m.left, top: m.top })
+    }
+
+    #[inline]
+    fn pack_empty(sub: [u8; 2]) -> Option<Self> {
+        let sub = pack_sub(sub)?;
+        Some(Self { a: 0, b: u32::from(sub) << 24, left: 0, top: 0 })
+    }
+
+    #[inline]
+    const fn unpack_atlas(self) -> AtlasGlyph {
+        AtlasGlyph {
+            x: (self.a & 0xFFF) as u16,
+            y: ((self.a >> 12) & 0xFFF) as u16,
+            w: (self.b & 0xFFF) as u16,
+            h: ((self.b >> 12) & 0xFFF) as u16,
+            left: self.left,
+            top: self.top,
+            page: ((self.a >> 24) & 0x7F) as u8,
+            lcd: (self.a >> 31) != 0,
+        }
+    }
+}
+
+/// Packs a `ColorGlyph` into `Glyph::mask` without growing `size_of::<Glyph>()`,
+/// preserving all 32 bits of `c.index`. Returns `None` when dimensions or offsets exceed
+/// packed `u16`/`i16` bounds.
+#[inline]
+fn color_as_mask(c: ColorGlyph) -> Option<PackedMask> {
+    let (w, h) = (u16::try_from(c.w).ok()?, u16::try_from(c.h).ok()?);
+    let (left, top) = (i16::try_from(c.left).ok()?, i16::try_from(c.top).ok()?);
+    Some(PackedMask { a: c.index, b: u32::from(w) | (u32::from(h) << 16), left, top })
+}
+
+/// Unpacks a `ColorGlyph` stored when `Glyph::state() == COLOR`.
+#[inline]
+fn mask_as_color(m: PackedMask) -> ColorGlyph {
     ColorGlyph {
-        index: u32::from(m.x) | (u32::from(m.y) << 16),
+        index: m.a,
         used: true,
         left: i32::from(m.left),
         top: i32::from(m.top),
-        w: u32::from(m.w),
-        h: u32::from(m.h),
+        w: m.b & 0xFFFF,
+        h: m.b >> 16,
     }
 }
 
@@ -101,23 +197,78 @@ struct Entry {
 
 #[derive(Clone, Copy)]
 struct Glyph {
-    id: u32,
     /// The run's pen before this glyph and the glyph's own offset (device px, before `k`).
     rel: f32,
     x: f32,
     y: f32,
     /// Start byte of the cluster this glyph belongs to (its first byte for a ligature).
     byte: u32,
-    mask: AtlasGlyph,
-    face: u16,
-    /// The x and y phases, and the ink's raster bucket, its mask was looked up at.
-    sub: [u8; 2],
-    bucket: u8,
-    state: u8,
+    /// Packed atlas mask (`PLACED`), subpixel phase (`EMPTY`), or colour glyph (`COLOR`).
+    mask: PackedMask,
+    /// Narrowed glyph ID (`u16`); runs containing IDs > `u16::MAX` fall back to direct emission.
+    id: u16,
+    /// Packed `face:10 | bucket:4 | state:2`.
+    meta: u16,
 }
 
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Glyph>() <= 40);
+const _: () = assert!(size_of::<Glyph>() == 32);
+
+impl Glyph {
+    #[inline]
+    const fn new(id: u16, rel: f32, x: f32, y: f32, byte: u32, face: u16) -> Self {
+        Self {
+            rel,
+            x,
+            y,
+            byte,
+            mask: PackedMask::ZERO,
+            id,
+            meta: face & FACE_MASK,
+        }
+    }
+
+    #[inline]
+    fn try_new(id: u32, rel: f32, x: f32, y: f32, byte: u32, face: usize) -> Option<Self> {
+        let glyph_id = u16::try_from(id).ok()?;
+        let face_idx = u16::try_from(face).ok().filter(|&idx| idx <= MAX_FACE_IDX)?;
+        Some(Self::new(glyph_id, rel, x, y, byte, face_idx))
+    }
+
+    #[inline]
+    const fn face(self) -> u16 {
+        self.meta & FACE_MASK
+    }
+
+    #[inline]
+    const fn bucket(self) -> u8 {
+        ((self.meta & BUCKET_MASK) >> BUCKET_SHIFT) as u8
+    }
+
+    #[inline]
+    const fn state(self) -> u8 {
+        (self.meta >> STATE_SHIFT) as u8
+    }
+
+    #[inline]
+    const fn sub_packed(self) -> u8 {
+        (self.mask.b >> 24) as u8
+    }
+
+    #[inline]
+    fn set_unknown(&mut self) {
+        self.meta &= FACE_MASK;
+        self.mask = PackedMask::ZERO;
+    }
+
+    #[inline]
+    fn set_state(&mut self, state: u8, bucket: u8, mask: PackedMask) {
+        debug_assert!(state <= COLOR && bucket <= MAX_BUCKET);
+        self.meta = (self.meta & FACE_MASK)
+            | (u16::from(bucket & MAX_BUCKET) << BUCKET_SHIFT)
+            | (u16::from(state & 0x3) << STATE_SHIFT);
+        self.mask = mask;
+    }
+}
 
 impl Entry {
     fn size(&self) -> usize {
@@ -145,8 +296,8 @@ impl Entry {
     }
 
     /// Records line `i`'s glyphs, as [`TextSystem::glyphs_in_band`] walks them.
-    /// Returns `false` if the entry's run table would exceed `u16::MAX` faces (caller falls back
-    /// to direct emission for the remaining lines).
+    /// Returns `false` if the entry's run table would exceed `MAX_FACE_IDX` faces or a glyph's ID
+    /// exceeds `u16::MAX` (caller falls back to direct emission for the remaining lines).
     fn flatten(&mut self, layout: &Layout<Ink>, i: usize, table: &mut Vec<u32>, coords: &mut Vec<i16>) -> bool {
         let Some(line) = layout.get(i) else { return true };
         let start = self.glyphs.len() as u32;
@@ -160,7 +311,7 @@ impl Entry {
                 gi += glyph_run.glyphs().count();
                 continue;
             }
-            let Ok(face_idx) = u16::try_from(self.faces.len()) else {
+            let Some(face_idx) = u16::try_from(self.faces.len()).ok().filter(|&idx| idx <= MAX_FACE_IDX) else {
                 self.glyphs.truncate(start as usize);
                 self.faces.truncate(faces_start);
                 self.coords.truncate(coords_start);
@@ -174,7 +325,13 @@ impl Entry {
             for g in glyph_run.glyphs() {
                 let byte = table.get(gi).copied().unwrap_or(0);
                 gi += 1;
-                self.glyphs.push(Glyph { id: g.id, rel, x: g.x, y: g.y, byte, mask: NO_MASK, face: face_idx, sub: [0; 2], bucket: 0, state: UNKNOWN });
+                let Some(packed) = Glyph::try_new(g.id, rel, g.x, g.y, byte, usize::from(face_idx)) else {
+                    self.glyphs.truncate(start as usize);
+                    self.faces.truncate(faces_start);
+                    self.coords.truncate(coords_start);
+                    return false;
+                };
+                self.glyphs.push(packed);
                 rel += g.advance;
             }
         }
@@ -524,8 +681,8 @@ impl TextSystem {
             // Colour glyphs compacted or cleared: re-resolve only colour glyph indices.
             entry.color_epoch = self.color_epoch;
             for g in &mut entry.glyphs {
-                if g.state == COLOR {
-                    g.state = UNKNOWN;
+                if g.state() == COLOR {
+                    g.set_unknown();
                 }
             }
         }
@@ -537,21 +694,23 @@ impl TextSystem {
                 // A page went: every alpha-atlas mask is looked up again; colour glyphs live outside it.
                 entry.clock = self.atlas.clock;
                 for g in &mut entry.glyphs {
-                    if g.state != COLOR {
-                        g.state = UNKNOWN;
+                    if g.state() != COLOR {
+                        g.set_unknown();
                     }
                 }
             }
             let g = entry.glyphs[gi];
-            let f = &entry.faces[g.face as usize];
-            if face != Some(g.face) {
-                (face, baseline, size) = (Some(g.face), (origin[1] + f.0.baseline * k).round(), f.0.size * k);
+            let g_face = g.face();
+            let f = &entry.faces[g_face as usize];
+            if face != Some(g_face) {
+                (face, baseline, size) = (Some(g_face), (origin[1] + f.0.baseline * k).round(), f.0.size * k);
             }
             let at = if k == 1.0 { [origin[0] + g.rel + g.x, baseline + g.y] }
                 else { [origin[0] + (g.rel + g.x) * k, baseline + g.y * k] };
             let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(g.byte, cursor) };
             let out_byte = if bytes { g.byte } else { 0 };
-            if g.state == COLOR {
+            let state = g.state();
+            if state == COLOR {
                 let c = mask_as_color(g.mask);
                 self.touch_color_glyph(c.index);
                 #[cfg(test)]
@@ -561,25 +720,38 @@ impl TextSystem {
             }
             let ([fx, fy], sub) = place(at, size, self.glide, quarters);
             let bucket = entry.inks.get(ink as usize).or(entry.inks.first()).copied().unwrap_or(0);
-            if g.sub == sub && g.bucket == bucket && g.state == PLACED {
-                self.atlas.touch(u16::from(g.mask.page), g.mask.texels());
-                out.push(atlas_quad(g.mask, fx, fy, ink, out_byte));
-                continue;
+            if let Some(sub_p) = pack_sub(sub)
+                && bucket <= MAX_BUCKET
+                && g.sub_packed() == sub_p
+                && g.bucket() == bucket
+            {
+                if state == PLACED {
+                    let mask = g.mask.unpack_atlas();
+                    self.atlas.touch(u16::from(mask.page), mask.texels());
+                    out.push(atlas_quad(mask, fx, fy, ink, out_byte));
+                    continue;
+                }
+                if state == EMPTY {
+                    continue;
+                }
             }
-            if g.sub == sub && g.bucket == bucket && g.state == EMPTY {
-                continue;
-            }
-            let placed = self.push_glyph(&f.0, &entry.coords[f.1 as usize..f.2 as usize], g.id, at, k, ink, out_byte, out);
+            let placed = self.push_glyph(&f.0, &entry.coords[f.1 as usize..f.2 as usize], u32::from(g.id), at, k, ink, out_byte, out);
             let g = &mut entry.glyphs[gi];
-            (g.state, g.sub, g.bucket, g.mask) = match placed {
-                Placed::Atlas(mask, sub) => (PLACED, sub, bucket, mask),
-                Placed::Empty(sub) => (EMPTY, sub, bucket, NO_MASK),
-                Placed::Color(c) => match color_as_mask(c) {
-                    Some(mask) => (COLOR, [0; 2], 0, mask),
-                    None => (UNKNOWN, [0; 2], 0, NO_MASK),
+            match placed {
+                Placed::Atlas(mask, sub) if bucket <= MAX_BUCKET => match PackedMask::pack_atlas(mask, sub) {
+                    Some(packed) => g.set_state(PLACED, bucket, packed),
+                    None => g.set_unknown(),
                 },
-                Placed::Other => (UNKNOWN, [0; 2], 0, NO_MASK),
-            };
+                Placed::Empty(sub) if bucket <= MAX_BUCKET => match PackedMask::pack_empty(sub) {
+                    Some(packed) => g.set_state(EMPTY, bucket, packed),
+                    None => g.set_unknown(),
+                },
+                Placed::Color(c) => match color_as_mask(c) {
+                    Some(packed) => g.set_state(COLOR, 0, packed),
+                    None => g.set_unknown(),
+                },
+                _ => g.set_unknown(),
+            }
         }
     }
 }
