@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use rune::{El, Key, KeyHandler, Mods, Orientation, Tx, TxHandler, col, el, row};
+use rune::{El, Key, KeyHandler, Mods, Orientation, TxHandler, col, el, row};
 
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
 use crate::{Acts, ItemHandler, format_shortcut, nonblank};
@@ -13,33 +13,27 @@ type RenderRadio = Box<dyn Fn(RadioItemState<'_>) -> El>;
 
 #[derive(Default)]
 pub(crate) enum RadioSelection {
-    /// Reads selection from each item's own `checked` / `selected` flag.
     #[default]
     FromItems,
-    /// Selects the item at this zero-based index when in bounds.
     Index(usize),
-    /// Preserves the caller's exact optional index (`None` leaves every item unselected).
     Exact(Option<usize>),
-    /// Selects the first item whose `id` matches, if any.
     Id(Option<String>),
 }
 
 impl RadioSelection {
-    pub(crate) fn resolve_by<'a>(
-        &self,
-        count: usize,
-        id_at: impl Fn(usize) -> &'a str,
-        checked_at: impl Fn(usize) -> bool,
-    ) -> Option<usize> {
+    fn resolve(&self, items: &[ChoiceItemMeta]) -> Option<usize> {
+        let count = items.len();
         match self {
-            Self::FromItems => (0..count).find(|&i| checked_at(i)),
+            Self::FromItems => (0..count).find(|&i| items[i].selected),
             Self::Index(idx) => (*idx < count).then_some(*idx),
             Self::Exact(opt) => opt.filter(|&i| i < count),
-            Self::Id(opt) => opt.as_deref().and_then(|id| (0..count).find(|&i| id_at(i) == id)),
+            Self::Id(opt) => opt
+                .as_deref()
+                .and_then(|id| (0..count).find(|&i| items[i].id == id)),
         }
     }
 
-    pub(crate) fn is_selected(&self, index: usize, item_flag: bool, resolved: Option<usize>) -> bool {
+    fn is_selected(&self, index: usize, item_flag: bool, resolved: Option<usize>) -> bool {
         match self {
             Self::FromItems => item_flag,
             Self::Index(_) | Self::Exact(_) | Self::Id(_) => resolved == Some(index),
@@ -47,81 +41,483 @@ impl RadioSelection {
     }
 }
 
-pub(crate) struct NavMeta {
+struct NavMeta {
+    id: String,
+    key: String,
+    label: String,
+    disabled: bool,
+}
+
+pub(crate) struct ChoiceItemMeta {
     pub(crate) id: String,
-    pub(crate) key: String,
     pub(crate) label: String,
+    pub(crate) description: Option<String>,
+    pub(crate) controls: Option<String>,
+    pub(crate) shortcut: Option<String>,
+    pub(crate) selected: bool,
+    pub(crate) disabled: bool,
+    pub(crate) return_activates: bool,
+    pub(crate) visual: Option<El>,
+    pub(crate) acts: Acts,
+}
+
+impl ChoiceItemMeta {
+    pub(crate) fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            description: None,
+            controls: None,
+            shortcut: None,
+            selected: false,
+            disabled: false,
+            return_activates: true,
+            visual: None,
+            acts: Acts::default(),
+        }
+    }
+
+    pub(crate) fn apply_shortcut(mut node: El, shortcut: Option<&str>) -> El {
+        if let Some(sc) = shortcut.map(format_shortcut).filter(|s| !s.is_empty()) {
+            node = node.shortcut_hint(sc);
+        }
+        node
+    }
+
+    pub(crate) fn apply_chrome(self, mut node: El, enabled: bool) -> El {
+        if let Some(label) = nonblank(self.label) {
+            node = node.label(label);
+        }
+        if let Some(desc) = self.description {
+            node = node.description(desc);
+        }
+        node = Self::apply_shortcut(node, self.shortcut.as_deref());
+        if let Some(ctrl) = self.controls.and_then(nonblank) {
+            node = node.controls(ctrl);
+        }
+        self.acts.apply(node, enabled)
+    }
+}
+
+pub(crate) struct ResolvedChoiceItem {
+    pub(crate) meta: ChoiceItemMeta,
+    pub(crate) visual: El,
+    pub(crate) item_key: String,
+    pub(crate) assign_key: bool,
+    pub(crate) selected: bool,
     pub(crate) disabled: bool,
 }
 
-pub(crate) struct RovingGroupConfig {
-    pub(crate) axis: RovingAxis,
+pub(crate) struct ChoiceGroupMeta {
+    pub(crate) key: String,
+    pub(crate) label: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) orientation: Option<Orientation>,
+    pub(crate) axis: Option<RovingAxis>,
+    pub(crate) selection: RadioSelection,
     pub(crate) wrap: bool,
+    pub(crate) disabled: bool,
     pub(crate) return_activates: bool,
-    pub(crate) select_on_move: bool,
-    pub(crate) fallback_active: Option<usize>,
+    pub(crate) items: Vec<ChoiceItemMeta>,
+    pub(crate) container: Option<El>,
+    pub(crate) on_select: Option<ItemHandler>,
 }
 
-pub(crate) fn make_roving_handler(
-    meta: Rc<[NavMeta]>,
-    cfg: RovingGroupConfig,
-    on_select: Option<ItemHandler>,
-) -> KeyHandler {
-    KeyHandler::from_erased(move |s, ev, tx| -> bool {
-        if ev.key == Key::Enter && !cfg.return_activates {
-            return false;
+impl ChoiceGroupMeta {
+    pub(crate) fn new(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            label: None,
+            description: None,
+            orientation: None,
+            axis: None,
+            selection: RadioSelection::FromItems,
+            wrap: true,
+            disabled: false,
+            return_activates: true,
+            items: Vec::new(),
+            container: None,
+            on_select: None,
         }
-        if matches!(ev.key, Key::PageUp | Key::PageDown) {
-            return false;
+    }
+
+    pub(crate) fn default_container(
+        orientation: Option<Orientation>,
+        default_horizontal: bool,
+    ) -> El {
+        match orientation {
+            Some(Orientation::Horizontal) => row(),
+            Some(Orientation::Vertical) => col(),
+            None if default_horizontal => row(),
+            None => col(),
         }
-        let focused_idx = tx
-            .focused()
-            .and_then(|k| meta.iter().position(|m| m.key == k))
-            .or(cfg.fallback_active);
-        let mut roving = RovingFocus::new()
-            .axis(cfg.axis)
-            .wrap(cfg.wrap)
-            .space_activates(true)
-            .type_ahead_enabled(false)
-            .active(focused_idx);
-        match roving.handle_key(
-            ev,
-            tx.key_direction(),
-            tx.clock(),
-            meta.len(),
-            |i| meta[i].label.as_str(),
-            |i| meta[i].disabled,
-        ) {
-            RovingOutcome::Moved(idx) => {
-                tx.focus(meta[idx].key.clone(), true);
-                if cfg.select_on_move
-                    && let Some(cb) = &on_select
-                {
-                    cb(s, idx, &meta[idx].id, tx);
-                }
-                true
+    }
+
+    pub(crate) fn resolve_selection(&self) -> Option<usize> {
+        self.selection.resolve(&self.items)
+    }
+
+    pub(crate) fn build_roving_root(&mut self, role: &'static str, default_horizontal: bool) -> El {
+        let mut root = self
+            .container
+            .take()
+            .unwrap_or_else(|| Self::default_container(self.orientation, default_horizontal));
+        if root.key_ref().is_none() && !self.key.is_empty() {
+            root = root.key(self.key.clone());
+        }
+        root = root.role(role).focus_group().disabled(self.disabled);
+        if let Some(orientation) = self.orientation {
+            root = root.orientation(orientation);
+        }
+        if let Some(label) = self.label.take() {
+            root = root.label(label);
+        }
+        if let Some(desc) = self.description.take() {
+            root = root.description(desc);
+        }
+        root
+    }
+
+    pub(crate) fn resolve_items(
+        &mut self,
+        resolved_sel: Option<usize>,
+        has_key_handler: bool,
+        mut render: impl FnMut(usize, &ChoiceItemMeta, bool, bool) -> Option<El>,
+    ) -> Vec<ResolvedChoiceItem> {
+        let items = std::mem::take(&mut self.items);
+        let mut resolved = Vec::with_capacity(items.len());
+        for (i, mut meta) in items.into_iter().enumerate() {
+            let disabled = self.disabled || meta.disabled;
+            let selected = self.selection.is_selected(i, meta.selected, resolved_sel);
+            let visual = render(i, &meta, selected, disabled)
+                .unwrap_or_else(|| meta.visual.take().unwrap_or_else(el));
+            let (item_key, has_explicit_key) = match visual.key_ref() {
+                Some(k) => (k.to_owned(), true),
+                None if !self.key.is_empty() => (format!("{}-item-{i}", self.key), false),
+                None => (format!("item-{i}"), false),
+            };
+            let assign_key = !has_explicit_key && (!self.key.is_empty() || has_key_handler);
+            resolved.push(ResolvedChoiceItem {
+                meta,
+                visual,
+                item_key,
+                assign_key,
+                selected,
+                disabled,
+            });
+        }
+        resolved
+    }
+
+    pub(crate) fn attach_roving_handler(
+        &self,
+        root: El,
+        resolved: &[ResolvedChoiceItem],
+        axis: RovingAxis,
+        select_on_move: bool,
+        fallback_active: Option<usize>,
+    ) -> El {
+        let meta: Rc<[NavMeta]> = resolved
+            .iter()
+            .map(|r| NavMeta {
+                id: r.meta.id.clone(),
+                key: r.item_key.clone(),
+                label: r.meta.label.clone(),
+                disabled: r.disabled,
+            })
+            .collect();
+        let wrap = self.wrap;
+        let return_activates = self.return_activates;
+        let on_select = self.on_select.clone();
+        root.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| -> bool {
+            if (ev.key == Key::Enter && !return_activates)
+                || matches!(ev.key, Key::PageUp | Key::PageDown)
+            {
+                return false;
             }
-            RovingOutcome::Activate(idx) => {
-                if let Some(cb) = &on_select {
-                    cb(s, idx, &meta[idx].id, tx);
-                    true
-                } else {
-                    false
-                }
-            }
-            RovingOutcome::Escape | RovingOutcome::Ignored => {
-                // Prevent Rune's generic `focus_group()` handler from mapping cross-axis arrows
-                // when the caller constrained this group to a single axis.
-                ev.mods == Mods::default()
-                    && match cfg.axis {
-                        RovingAxis::Horizontal => matches!(ev.key, Key::Up | Key::Down),
-                        RovingAxis::Vertical => matches!(ev.key, Key::Left | Key::Right),
-                        RovingAxis::Both => false,
+            let focused_idx = tx
+                .focused()
+                .and_then(|k| meta.iter().position(|m| m.key == k))
+                .or(fallback_active);
+            let mut roving = RovingFocus::new()
+                .axis(axis)
+                .wrap(wrap)
+                .space_activates(true)
+                .type_ahead_enabled(false)
+                .active(focused_idx);
+            match roving.handle_key(
+                ev,
+                tx.key_direction(),
+                tx.clock(),
+                meta.len(),
+                |i| meta[i].label.as_str(),
+                |i| meta[i].disabled,
+            ) {
+                RovingOutcome::Moved(idx) => {
+                    tx.focus(meta[idx].key.clone(), true);
+                    if select_on_move && let Some(cb) = &on_select {
+                        cb(s, idx, &meta[idx].id, tx);
                     }
+                    true
+                }
+                RovingOutcome::Activate(idx) => {
+                    if let Some(cb) = &on_select {
+                        cb(s, idx, &meta[idx].id, tx);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                RovingOutcome::Escape | RovingOutcome::Ignored => {
+                    // Prevent Rune's generic `focus_group()` handler from mapping cross-axis arrows
+                    // when the caller constrained this group to a single axis.
+                    ev.mods == Mods::default()
+                        && match axis {
+                            RovingAxis::Horizontal => matches!(ev.key, Key::Up | Key::Down),
+                            RovingAxis::Vertical => matches!(ev.key, Key::Left | Key::Right),
+                            RovingAxis::Both => false,
+                        }
+                }
+            }
+        }))
+    }
+
+    pub(crate) fn chain_select(&self, node: El, index: usize, id: String, disabled: bool) -> El {
+        if !disabled && let Some(on_select) = &self.on_select {
+            let cb = on_select.clone();
+            node.chain_on_press(TxHandler::from_erased(move |s, tx| cb(s, index, &id, tx)))
+        } else {
+            node
+        }
+    }
+}
+
+macro_rules! impl_choice_item_setters {
+    ($ty:ty, $sel_setter:ident, $sel_getter:ident, $noun:literal) => {
+        impl $ty {
+            #[doc = concat!("Creates a ", $noun, " with stable `id` and accessible `label`.")]
+            pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+                Self { meta: $crate::radio::ChoiceItemMeta::new(id, label) }
+            }
+
+            /// Optional accessible description (`aria-description`). Preserves `""` so callers can
+            /// suppress [`El::help`](rune::El::help) description fallback.
+            pub fn description(mut self, desc: impl Into<String>) -> Self {
+                self.meta.description = Some(desc.into());
+                self
+            }
+
+            #[doc = concat!("Sets `aria-controls` to the key of the element controlled by this ", $noun, ".")]
+            pub fn controls(mut self, key: impl Into<String>) -> Self {
+                self.meta.controls = Some(key.into());
+                self
+            }
+
+            /// Shortcut hint exposed to assistive technology (accepts display text or accelerator syntax).
+            pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
+                self.meta.shortcut = $crate::nonblank(shortcut);
+                self
+            }
+
+            #[doc = concat!("Marks this ", $noun, " selected / checked when no group-level selection setter is called.")]
+            pub fn $sel_setter(mut self, selected: bool) -> Self {
+                self.meta.selected = selected;
+                self
+            }
+
+            #[doc = concat!("Disables the ", $noun, ": removes it from focus/roving order and drops press handlers.")]
+            pub fn disabled(mut self, disabled: bool) -> Self {
+                self.meta.disabled = disabled;
+                self
+            }
+
+            #[doc = concat!("Whether `Enter` activates this ", $noun, " while focused in addition to `Space` (default `true`).")]
+            pub fn press_on_return(mut self, enabled: bool) -> Self {
+                self.meta.return_activates = enabled;
+                self
+            }
+
+            #[doc = concat!("Custom visual [`El`](rune::El) for this ", $noun, ". An explicit [`El::key`](rune::El::key) already set on `visual` is preserved.")]
+            pub fn visual(mut self, visual: rune::El) -> Self {
+                self.meta.visual = Some(visual);
+                self
+            }
+
+            #[doc = concat!("Per-", $noun, " activation handler invoked when enabled.")]
+            pub fn on_select<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
+                self.meta.acts.press(f);
+                self
+            }
+
+            /// [`Self::on_select`] receiving [`Tx`](rune::Tx).
+            pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut rune::Tx) + 'static) -> Self {
+                self.meta.acts.press_tx(f);
+                self
+            }
+
+            /// State-independent activation handler receiving [`Tx`](rune::Tx).
+            pub fn on_select_tx_any(mut self, f: impl Fn(&mut rune::Tx) + 'static) -> Self {
+                self.meta.acts.press_tx_any(f);
+                self
+            }
+
+            /// Installs a pre-erased [`TxHandler`](rune::TxHandler) activation handler (dropped when disabled).
+            pub fn on_select_handler(mut self, handler: rune::TxHandler) -> Self {
+                self.meta.acts.press_handler(handler);
+                self
+            }
+
+            /// Replaces any queued activation handlers with those collected in `acts`.
+            pub fn with_acts(mut self, acts: $crate::Acts) -> Self {
+                self.meta.acts = acts;
+                self
+            }
+
+            /// Returns this item's stable identifier.
+            pub fn id(&self) -> &str {
+                &self.meta.id
+            }
+
+            /// Returns this item's accessible label.
+            pub fn label(&self) -> &str {
+                &self.meta.label
+            }
+
+            /// Returns whether this item is marked selected / checked.
+            pub fn $sel_getter(&self) -> bool {
+                self.meta.selected
+            }
+
+            /// Returns whether this item is marked disabled.
+            pub fn is_disabled(&self) -> bool {
+                self.meta.disabled
             }
         }
-    })
+    };
 }
+pub(crate) use impl_choice_item_setters;
+
+macro_rules! impl_choice_group_setters {
+    ($ty:ty, $item:ty, $state:ident) => {
+        impl $ty {
+            /// Accessible name (`aria-label`) for the group container.
+            pub fn label(mut self, label: impl Into<String>) -> Self {
+                self.group.label = $crate::nonblank(label);
+                self
+            }
+
+            /// Accessible description (`aria-description`) for the group container.
+            pub fn description(mut self, desc: impl Into<String>) -> Self {
+                self.group.description = Some(desc.into());
+                self
+            }
+
+            /// Explicit `aria-orientation` for the group container.
+            pub fn orientation(mut self, orientation: rune::Orientation) -> Self {
+                self.group.orientation = Some(orientation);
+                self
+            }
+
+            /// Arrow-key navigation axis for roving keyboard focus.
+            pub fn axis(mut self, axis: $crate::RovingAxis) -> Self {
+                self.group.axis = Some(axis);
+                self
+            }
+
+            /// Selects the item at zero-based `index` when in bounds.
+            pub fn selected(mut self, index: usize) -> Self {
+                self.group.selection = $crate::radio::RadioSelection::Index(index);
+                self
+            }
+
+            /// Optional zero-based index of the selected item (`None` leaves all items unselected).
+            pub fn selected_opt(mut self, index: Option<usize>) -> Self {
+                self.group.selection = $crate::radio::RadioSelection::Exact(index);
+                self
+            }
+
+            /// Selects the first item whose `id` matches `id` (`None` leaves all items unselected).
+            pub fn selected_id(mut self, id: Option<&str>) -> Self {
+                self.group.selection = $crate::radio::RadioSelection::Id(id.map(str::to_owned));
+                self
+            }
+
+            /// Whether arrow navigation wraps around the ends (default `true`).
+            pub fn wrap(mut self, wrap: bool) -> Self {
+                self.group.wrap = wrap;
+                self
+            }
+
+            /// Disables the entire group and every item inside it, suppressing focus and activation.
+            pub fn disabled(mut self, disabled: bool) -> Self {
+                self.group.disabled = disabled;
+                self
+            }
+
+            /// Whether `Enter` activates the focused item in addition to `Space` (default `true`).
+            pub fn press_on_return(mut self, enabled: bool) -> Self {
+                self.group.return_activates = enabled;
+                self
+            }
+
+            /// Appends one item.
+            pub fn item(mut self, item: $item) -> Self {
+                self.group.items.push(item.meta);
+                self
+            }
+
+            /// Appends multiple items.
+            pub fn items(mut self, items: impl IntoIterator<Item = $item>) -> Self {
+                self.group
+                    .items
+                    .extend(items.into_iter().map(|item| item.meta));
+                self
+            }
+
+            /// Supplies a custom outer container [`El`](rune::El). An explicit
+            /// [`El::key`](rune::El::key) already set on `container` is preserved; otherwise
+            /// `key` is assigned when non-empty.
+            pub fn container(mut self, container: rune::El) -> Self {
+                self.group.container = Some(container);
+                self
+            }
+
+            /// Render-prop slot invoked for every item with its item state.
+            pub fn render_item(
+                mut self,
+                render: impl Fn($state<'_>) -> rune::El + 'static,
+            ) -> Self {
+                self.render_item = Some(Box::new(render));
+                self
+            }
+
+            /// Called when the user activates an enabled item.
+            pub fn on_select<S: 'static>(self, f: impl Fn(&mut S, usize, &str) + 'static) -> Self {
+                self.on_select_tx(move |s: &mut S, i, id, _: &mut rune::Tx| f(s, i, id))
+            }
+
+            /// [`Self::on_select`] receiving [`Tx`](rune::Tx).
+            pub fn on_select_tx<S: 'static>(
+                self,
+                f: impl Fn(&mut S, usize, &str, &mut rune::Tx) + 'static,
+            ) -> Self {
+                self.on_select_handler(std::rc::Rc::new(move |s, i, id, tx| {
+                    if let Some(s) = s.cast::<S>() {
+                        f(s, i, id, tx);
+                    }
+                }))
+            }
+
+            /// Installs a pre-erased [`ItemHandler`](crate::ItemHandler) for item activation,
+            /// chaining after any per-item press handler.
+            pub fn on_select_handler(mut self, handler: $crate::ItemHandler) -> Self {
+                self.group.on_select = Some(handler);
+                self
+            }
+        }
+    };
+}
+pub(crate) use impl_choice_group_setters;
 
 /// State passed to [`RadioGroup::render_item`] for each radio option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,132 +547,12 @@ struct RadioWire {
 /// Headless radio option (`role="radio"`, `aria-checked`) usable either standalone via
 /// [`RadioItem::build`] or inside a [`RadioGroup`].
 pub struct RadioItem {
-    id: String,
-    label: String,
-    description: Option<String>,
-    controls: Option<String>,
-    shortcut: Option<String>,
-    checked: bool,
-    disabled: bool,
-    return_activates: bool,
-    visual: Option<El>,
-    acts: Acts,
+    meta: ChoiceItemMeta,
 }
 
+impl_choice_item_setters!(RadioItem, checked, is_checked, "radio item");
+
 impl RadioItem {
-    /// Creates a radio item with stable `id` and accessible `label`.
-    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            description: None,
-            controls: None,
-            shortcut: None,
-            checked: false,
-            disabled: false,
-            return_activates: true,
-            visual: None,
-            acts: Acts::default(),
-        }
-    }
-
-    /// Optional accessible description (`aria-description`). Preserves `""` so callers can
-    /// suppress [`El::help`] description fallback.
-    pub fn description(mut self, desc: impl Into<String>) -> Self {
-        self.description = Some(desc.into());
-        self
-    }
-
-    /// Sets `aria-controls` to the key of the element controlled by this radio option.
-    pub fn controls(mut self, key: impl Into<String>) -> Self {
-        self.controls = Some(key.into());
-        self
-    }
-
-    /// Shortcut hint exposed to assistive technology (accepts display text or accelerator syntax).
-    pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
-        self.shortcut = nonblank(shortcut);
-        self
-    }
-
-    /// Marks this radio item checked (`aria-checked="true"`). Used by standalone
-    /// [`RadioItem::build`] and by [`RadioGroup`] when no group-level selection setter is called.
-    pub fn checked(mut self, checked: bool) -> Self {
-        self.checked = checked;
-        self
-    }
-
-    /// Disables the radio item: removes it from focus/roving order and drops press handlers.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Whether `Enter` selects this radio item while focused in addition to `Space`
-    /// (default `true`).
-    pub fn press_on_return(mut self, enabled: bool) -> Self {
-        self.return_activates = enabled;
-        self
-    }
-
-    /// Custom visual [`El`] for this radio item (used standalone or when
-    /// [`RadioGroup::render_item`] is unset). An explicit [`El::key`] already set on `visual` is
-    /// preserved.
-    pub fn visual(mut self, visual: El) -> Self {
-        self.visual = Some(visual);
-        self
-    }
-
-    /// Per-item selection handler invoked on click, `Space`, and `Enter` when enabled.
-    pub fn on_select<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-
-    /// [`Self::on_select`] receiving [`Tx`].
-    pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
-        self
-    }
-
-    /// State-independent selection handler receiving [`Tx`].
-    pub fn on_select_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
-        self.acts.press_tx_any(f);
-        self
-    }
-
-    /// Installs a pre-erased [`TxHandler`] selection handler (dropped when disabled).
-    pub fn on_select_handler(mut self, handler: TxHandler) -> Self {
-        self.acts.press_handler(handler);
-        self
-    }
-
-    /// Replaces any queued selection handlers with those collected in `acts`.
-    pub fn with_acts(mut self, acts: Acts) -> Self {
-        self.acts = acts;
-        self
-    }
-
-    /// Returns this item's stable identifier.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Returns this item's accessible label.
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    /// Returns whether this item is marked checked.
-    pub fn is_checked(&self) -> bool {
-        self.checked
-    }
-
-    /// Returns whether this item is marked disabled.
-    pub fn is_disabled(&self) -> bool {
-        self.disabled
-    }
-
     fn apply_to(self, visual: El, wire: RadioWire) -> El {
         let enabled = !wire.disabled;
         let mut e = match wire.assign_key {
@@ -292,31 +568,19 @@ impl RadioItem {
         if let Some((pos, size)) = wire.position {
             e = e.position_in_set(pos, size);
         }
-        if !self.label.trim().is_empty() {
-            e = e.label(self.label);
-        }
-        if let Some(desc) = self.description {
-            e = e.description(desc);
-        }
-        if let Some(sc) = self.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty()) {
-            e = e.shortcut_hint(sc);
-        }
-        if let Some(ctrl) = self.controls.and_then(nonblank) {
-            e = e.controls(ctrl);
-        }
         if enabled && wire.return_activates {
             e = e.press_on_return();
         }
-        self.acts.apply(e, enabled)
+        self.meta.apply_chrome(e, enabled)
     }
 
     /// Builds a standalone `role="radio"` [`El`] around [`Self::visual`] (or an empty `el()`).
     pub fn build(mut self) -> El {
-        let visual = self.visual.take().unwrap_or_else(el);
+        let visual = self.meta.visual.take().unwrap_or_else(el);
         let wire = RadioWire {
-            checked: self.checked,
-            disabled: self.disabled,
-            return_activates: self.return_activates,
+            checked: self.meta.selected,
+            disabled: self.meta.disabled,
+            return_activates: self.meta.return_activates,
             position: None,
             assign_key: None,
         };
@@ -338,129 +602,26 @@ impl RadioItem {
 /// - `Space` (and `Enter` unless [`Self::press_on_return`] is set to `false`) selects the focused
 ///   radio item.
 pub struct RadioGroup {
-    key: String,
-    label: Option<String>,
-    description: Option<String>,
-    orientation: Option<Orientation>,
-    axis: RovingAxis,
-    selection: RadioSelection,
-    wrap: bool,
-    disabled: bool,
-    return_activates: bool,
-    items: Vec<RadioItem>,
-    container: Option<El>,
+    group: ChoiceGroupMeta,
     items_container: Option<El>,
     render_item: Option<RenderRadio>,
-    on_select: Option<ItemHandler>,
 }
+
+impl_choice_group_setters!(RadioGroup, RadioItem, RadioItemState);
 
 impl RadioGroup {
     /// Creates a headless radio group keyed `key` with bidirectional wrapping roving focus
     /// ([`RovingAxis::Both`]).
     pub fn new(key: impl Into<String>) -> Self {
+        Self::from_group(ChoiceGroupMeta::new(key))
+    }
+
+    pub(crate) fn from_group(group: ChoiceGroupMeta) -> Self {
         Self {
-            key: key.into(),
-            label: None,
-            description: None,
-            orientation: None,
-            axis: RovingAxis::Both,
-            selection: RadioSelection::FromItems,
-            wrap: true,
-            disabled: false,
-            return_activates: true,
-            items: Vec::new(),
-            container: None,
+            group,
             items_container: None,
             render_item: None,
-            on_select: None,
         }
-    }
-
-    /// Accessible name (`aria-label`) for the `radiogroup`.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = nonblank(label);
-        self
-    }
-
-    /// Accessible description (`aria-description`) for the `radiogroup`.
-    pub fn description(mut self, desc: impl Into<String>) -> Self {
-        self.description = Some(desc.into());
-        self
-    }
-
-    /// Explicit `aria-orientation` for the `radiogroup` (omitted unless set). Also chooses the
-    /// default container layout (`row()` for horizontal, `col()` for vertical) when
-    /// [`Self::container`] is unset.
-    pub fn orientation(mut self, orientation: Orientation) -> Self {
-        self.orientation = Some(orientation);
-        self
-    }
-
-    /// Arrow-key navigation axis when [`Self::on_select`] or [`Self::on_select_handler`] is attached (default
-    /// [`RovingAxis::Both`] per the WAI-ARIA Radio Group pattern).
-    pub fn axis(mut self, axis: RovingAxis) -> Self {
-        self.axis = axis;
-        self
-    }
-
-    /// Selects the radio item at zero-based `index` when in bounds.
-    pub fn selected(mut self, index: usize) -> Self {
-        self.selection = RadioSelection::Index(index);
-        self
-    }
-
-    /// Optional zero-based index of the checked radio item (`None` leaves all items unchecked).
-    pub fn selected_opt(mut self, index: Option<usize>) -> Self {
-        self.selection = RadioSelection::Exact(index);
-        self
-    }
-
-    /// Selects the first radio item whose `id` matches `id` (`None` leaves all items unchecked).
-    pub fn selected_id(mut self, id: Option<&str>) -> Self {
-        self.selection = RadioSelection::Id(id.map(str::to_owned));
-        self
-    }
-
-    pub(crate) fn with_selection(mut self, selection: RadioSelection) -> Self {
-        self.selection = selection;
-        self
-    }
-
-    /// Whether arrow navigation wraps around the ends (default `true`).
-    pub fn wrap(mut self, wrap: bool) -> Self {
-        self.wrap = wrap;
-        self
-    }
-
-    /// Disables the entire radio group and every item inside it, suppressing focus and selection.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Whether `Enter` selects the focused radio item in addition to `Space` (default `true`).
-    pub fn press_on_return(mut self, enabled: bool) -> Self {
-        self.return_activates = enabled;
-        self
-    }
-
-    /// Appends one [`RadioItem`].
-    pub fn item(mut self, item: RadioItem) -> Self {
-        self.items.push(item);
-        self
-    }
-
-    /// Appends multiple [`RadioItem`]s.
-    pub fn items(mut self, items: impl IntoIterator<Item = RadioItem>) -> Self {
-        self.items.extend(items);
-        self
-    }
-
-    /// Supplies a custom outer `radiogroup` container [`El`]. An explicit [`El::key`] already set
-    /// on `container` is preserved; otherwise `key` is assigned when non-empty.
-    pub fn container(mut self, container: El) -> Self {
-        self.container = Some(container);
-        self
     }
 
     /// Optional inner container [`El`] that wraps the radio items inside the outer `radiogroup`
@@ -470,138 +631,55 @@ impl RadioGroup {
         self
     }
 
-    /// Render-prop slot invoked for every radio item with its [`RadioItemState`].
-    pub fn render_item(mut self, render: impl Fn(RadioItemState<'_>) -> El + 'static) -> Self {
-        self.render_item = Some(Box::new(render));
-        self
-    }
-
-    /// Called when the user selects an enabled radio item (by click, arrow, `Home`, `End`,
-    /// `Space`, or `Enter`).
-    pub fn on_select<S: 'static>(self, f: impl Fn(&mut S, usize, &str) + 'static) -> Self {
-        self.on_select_tx(move |s: &mut S, i, id, _: &mut Tx| f(s, i, id))
-    }
-
-    /// [`Self::on_select`] receiving [`Tx`]. Chains after any per-item [`RadioItem::on_select`]
-    /// handlers on pointer/keyboard press.
-    pub fn on_select_tx<S: 'static>(
-        self,
-        f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_select_handler(Rc::new(move |s, i, id, tx| {
-            if let Some(s) = s.cast::<S>() {
-                f(s, i, id, tx);
-            }
-        }))
-    }
-
-    /// Installs a pre-erased [`ItemHandler`] for group selection, wiring roving keyboard
-    /// navigation and chaining after any per-item press handler.
-    pub fn on_select_handler(mut self, handler: ItemHandler) -> Self {
-        self.on_select = Some(handler);
-        self
-    }
-
     /// Builds the decorated `radiogroup` [`El`] containing all radio items.
-    pub fn build(self) -> El {
-        let count = self.items.len();
-        let resolved_sel =
-            self.selection.resolve_by(count, |i| self.items[i].id.as_str(), |i| self.items[i].checked);
-
-        let mut root = self.container.unwrap_or_else(|| match self.orientation {
-            Some(Orientation::Horizontal) => row(),
-            Some(Orientation::Vertical) | None => col(),
-        });
-        if root.key_ref().is_none() && !self.key.is_empty() {
-            root = root.key(self.key.clone());
-        }
-        root = root.role("radiogroup").focus_group().disabled(self.disabled);
-        if let Some(orientation) = self.orientation {
-            root = root.orientation(orientation);
-        }
-        if let Some(label) = self.label {
-            root = root.label(label);
-        }
-        if let Some(desc) = self.description {
-            root = root.description(desc);
-        }
-
-        let has_key_handler = !self.disabled && self.on_select.is_some();
-        let mut resolved = Vec::with_capacity(count);
-        for (i, mut item) in self.items.into_iter().enumerate() {
-            let is_disabled = self.disabled || item.disabled;
-            let is_checked = self.selection.is_selected(i, item.checked, resolved_sel);
-            let visual = if let Some(render) = &self.render_item {
-                render(RadioItemState {
-                    index: i,
-                    id: &item.id,
-                    label: &item.label,
-                    description: item.description.as_deref(),
-                    checked: is_checked,
-                    disabled: is_disabled,
+    pub fn build(mut self) -> El {
+        let resolved_sel = self.group.resolve_selection();
+        let mut root = self.group.build_roving_root("radiogroup", false);
+        let has_key_handler = !self.group.disabled && self.group.on_select.is_some();
+        let render_item = self.render_item;
+        let resolved = self.group.resolve_items(
+            resolved_sel,
+            has_key_handler,
+            |i, item, checked, disabled| {
+                render_item.as_ref().map(|render| {
+                    render(RadioItemState {
+                        index: i,
+                        id: &item.id,
+                        label: &item.label,
+                        description: item.description.as_deref(),
+                        checked,
+                        disabled,
+                    })
                 })
-            } else {
-                item.visual.take().unwrap_or_else(el)
-            };
-            let (item_key, has_explicit_key) = match visual.key_ref() {
-                Some(k) => (k.to_owned(), true),
-                None if !self.key.is_empty() => (format!("{}-item-{i}", self.key), false),
-                None => (format!("item-{i}"), false),
-            };
-            let assign_key = !has_explicit_key && (!self.key.is_empty() || has_key_handler);
-            resolved.push((item, visual, item_key, assign_key, is_checked, is_disabled));
-        }
-
+            },
+        );
         if has_key_handler {
-            let meta: Rc<[NavMeta]> = resolved
-                .iter()
-                .map(|(item, _, key, _, _, is_disabled)| NavMeta {
-                    id: item.id.clone(),
-                    key: key.clone(),
-                    label: item.label.clone(),
-                    disabled: *is_disabled,
-                })
-                .collect();
-            let handler = make_roving_handler(
-                meta,
-                RovingGroupConfig {
-                    axis: self.axis,
-                    wrap: self.wrap,
-                    return_activates: self.return_activates,
-                    select_on_move: true,
-                    fallback_active: resolved_sel,
-                },
-                self.on_select.clone(),
-            );
-            root = root.on_key_handler(handler);
+            let axis = self.group.axis.unwrap_or(RovingAxis::Both);
+            root = self
+                .group
+                .attach_roving_handler(root, &resolved, axis, true, resolved_sel);
         }
 
-        let mut built_items = Vec::with_capacity(count);
-        for (i, (item, visual, item_key, assign_key, is_checked, is_disabled)) in
-            resolved.into_iter().enumerate()
-        {
-            let id = item.id.clone();
-            let item_return = self.return_activates && item.return_activates;
-            let mut node = item.apply_to(
-                visual,
-                RadioWire {
-                    checked: is_checked,
-                    disabled: is_disabled,
-                    return_activates: item_return,
-                    position: Some((i + 1, count)),
-                    assign_key: assign_key.then_some(item_key),
-                },
-            );
-            if !is_disabled
-                && let Some(on_select) = &self.on_select
-            {
-                let cb = on_select.clone();
-                node = node.chain_on_press(TxHandler::from_erased(move |s, tx| {
-                    cb(s, i, &id, tx);
-                }));
-            }
-            built_items.push(node);
-        }
+        let count = resolved.len();
+        let built_items: Vec<El> = resolved
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut r)| {
+                let id = std::mem::take(&mut r.meta.id);
+                let item_return = self.group.return_activates && r.meta.return_activates;
+                let node = RadioItem { meta: r.meta }.apply_to(
+                    r.visual,
+                    RadioWire {
+                        checked: r.selected,
+                        disabled: r.disabled,
+                        return_activates: item_return,
+                        position: Some((i + 1, count)),
+                        assign_key: r.assign_key.then_some(r.item_key),
+                    },
+                );
+                self.group.chain_select(node, i, id, r.disabled)
+            })
+            .collect();
 
         match self.items_container {
             Some(inner) => root.child(inner.children(built_items)),
