@@ -461,9 +461,10 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
         if s.error.is_some() {
             return false;
         }
+        let hdr_encode = s.has_hdr_gpu_encode();
         let (out_texture, out_view) = match prepared.gpu_frame.as_ref() {
-            Some(g) => (&g.texture, &g.view),
-            None => (s.target.texture(), &s.target.view),
+            Some(g) if !hdr_encode => (&g.texture, &g.view),
+            _ => (s.target.texture(), &s.target.view),
         };
         let view = s.alpha.as_ref().map_or(out_view, |a| &a.view);
         let comp_animating = if s.has_comp {
@@ -563,7 +564,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
                         if let Err(err) = (self.deliver)(shot, px) { s.record_error(err); }
                     }
                     if s.error.is_none() {
-                        let copy_src = prepared.gpu_frame.as_ref().map_or(s.target.texture(), |g| &g.texture);
+                        let copy_src = if hdr_encode { s.target.texture() } else { prepared.gpu_frame.as_ref().map_or(s.target.texture(), |g| &g.texture) };
                         if let Some(rb) = s.readback.as_mut() {
                             rb.copy_texture(&mut prepared.encoder, copy_src, prepared.shot);
                         }

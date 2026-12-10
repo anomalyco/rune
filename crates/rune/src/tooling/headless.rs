@@ -13,6 +13,7 @@ use super::*;
 #[path = "headless/chrome.rs"] mod chrome;
 #[path = "headless/frame.rs"] mod frame;
 #[path = "headless/gpu_sink.rs"] mod gpu_sink;
+#[path = "headless/hdr_encode.rs"] mod hdr_encode;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/inspect.rs"] mod inspect;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/overlay.rs"] mod overlay;
 #[path = "headless/plan.rs"] mod plan;
@@ -314,10 +315,8 @@ fn run_headless_pool(
         .transpose().map_err(StartError::Headless)?;
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
     let transparent = cap_win.is_some_and(|w| w.transparent);
-    let (target_format, srgb_blend) = gpu_sink::resolve_capture_format(
-        gpu_sink.as_ref().and_then(gpu_sink::GpuSinkDriver::requested_format),
-        cap_win.is_none_or(|w| w.app.rt().srgb_blend()),
-    );
+    let plan = gpu_sink::resolve_driver_plan(gpu_sink.as_ref(), cap_win.is_none_or(|w| w.app.rt().srgb_blend()));
+    let (target_format, srgb_blend) = (plan.render_format, plan.srgb_blend);
     let (gpu, mut renderer) = match pool.take_initial_gpu() {
         Some(gpu) => {
             if gpu.is_lost() {
@@ -341,9 +340,7 @@ fn run_headless_pool(
         rt.set_srgb_blend(srgb_blend);
         renderer.attach_text(&mut rt.text.atlas);
     }
-    let wants_snap = args.snap.is_some();
-    let copy_dst = wants_snap && args.until_idle.is_some() && args.at.is_none() && args.at_mark.is_none();
-    let target = gpu_sink::make_headless_target(&gpu.device, wp, hp, target_format, copy_dst, wants_snap);
+    let target = gpu_sink::make_initial_target(&gpu.device, wp, hp, plan, &args);
     let alpha = transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (wp, hp)));
     let overlay = if args.keys.is_some() || args.pointer {
         let mut ov = crate::input::keycaps::Overlay::try_new(size, scale, args.keys, args.keys_theme, args.pointer)
@@ -836,6 +833,9 @@ mod scene_window_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless/gpu_sink_tests.rs"]
 mod gpu_sink_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/hdr_encode_tests.rs"]
+mod hdr_encode_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless/overlay_tests.rs"]
 mod overlay_tests;

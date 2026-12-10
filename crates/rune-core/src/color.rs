@@ -107,6 +107,17 @@ pub fn linear_bt2020_to_srgb([r, g, b]: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// ITU-R BT.709 / extended-range linear sRGB to linear Rec. 2020 (D65 white point), the
+/// inverse of [`linear_bt2020_to_srgb`].
+#[inline]
+pub fn linear_srgb_to_bt2020([r, g, b]: [f32; 3]) -> [f32; 3] {
+    [
+        0.627_403_9 * r + 0.329_283_03 * g + 0.043_313_067 * b,
+        0.069_097_29 * r + 0.919_540_4 * g + 0.011_362_315 * b,
+        0.016_391_44 * r + 0.088_013_31 * g + 0.895_595_25 * b,
+    ]
+}
+
 /// CSS Color 4 extended-range linear sRGB to linear Display P3 (D65 white point; shared blue
 /// primary), the inverse of [`linear_p3_to_srgb`].
 #[inline]

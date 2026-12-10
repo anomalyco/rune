@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
-use crate::tooling::{CapturedGpuFrame, GpuFrameRequest, GpuFrameSink};
+use crate::tooling::{CaptureEncode, CapturedGpuFrame, GpuFrameRequest, GpuFrameSink};
+
+use super::hdr_encode::HdrEncodePass;
 
 /// Formats accepted by [`GpuFrameSink::format`].
 pub(super) const fn is_supported_format(format: wgpu::TextureFormat) -> bool {
@@ -20,6 +22,11 @@ pub(super) const fn is_supported_format(format: wgpu::TextureFormat) -> bool {
     )
 }
 
+/// Formats accepted as targets for BT.2020 PQ / HLG [`CaptureEncode`] passes.
+pub(super) const fn is_hdr_encode_format(format: wgpu::TextureFormat) -> bool {
+    matches!(format, wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float)
+}
+
 /// Validates an explicit [`GpuFrameSink::format`] declaration.
 pub(super) fn validate_format(format: wgpu::TextureFormat) -> Result<(), String> {
     if is_supported_format(format) {
@@ -29,6 +36,28 @@ pub(super) fn validate_format(format: wgpu::TextureFormat) -> Result<(), String>
             "unsupported GpuFrameSink texture format {format:?}; expected Rgba8Unorm, \
              Rgba8UnormSrgb, Bgra8Unorm, Bgra8UnormSrgb, Rgb10a2Unorm, or Rgba16Float"
         ))
+    }
+}
+
+/// Validates the combination of [`GpuFrameSink::format`] and [`GpuFrameSink::encode`].
+pub(super) fn validate_format_and_encode(
+    requested: Option<wgpu::TextureFormat>,
+    encode: CaptureEncode,
+) -> Result<(), String> {
+    if encode.is_hdr() {
+        if let Some(format) = requested
+            && !is_hdr_encode_format(format)
+        {
+            return Err(format!(
+                "unsupported GpuFrameSink texture format {format:?} for {encode:?}; \
+                 expected Rgb10a2Unorm or Rgba16Float"
+            ));
+        }
+        Ok(())
+    } else if let Some(format) = requested {
+        validate_format(format)
+    } else {
+        Ok(())
     }
 }
 
@@ -54,6 +83,69 @@ pub(super) const fn resolve_capture_format(
             matches!(format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm),
         ),
     }
+}
+
+/// Resolved render and sink formats for headless capture with an optional [`CaptureEncode`] pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CapturePlan {
+    /// Format `Renderer`, `Offscreen`, `AlphaSurface`, and companion `Readback` render into.
+    pub(super) render_format: wgpu::TextureFormat,
+    /// Format expected on textures lent by [`GpuFrameSink::acquire`].
+    pub(super) sink_format: wgpu::TextureFormat,
+    /// Whether `Renderer` blends in sRGB space (`false` for linear / wide-color / HDR).
+    pub(super) srgb_blend: bool,
+    /// Whether the BT.2020 PQ/HLG encode pass converts `render_format` (`Rgba16Float`) into
+    /// `sink_format`.
+    pub(super) needs_hdr_pass: bool,
+}
+
+/// Resolves the render target format, sink texture format, blend space, and whether the HDR
+/// encode pass is active.
+pub(super) const fn resolve_capture_plan(
+    requested: Option<wgpu::TextureFormat>,
+    encode: CaptureEncode,
+    rt_srgb_blend: bool,
+) -> CapturePlan {
+    if encode.is_hdr() {
+        let sink_format = match requested {
+            Some(fmt) => fmt,
+            None => wgpu::TextureFormat::Rgb10a2Unorm,
+        };
+        CapturePlan {
+            render_format: wgpu::TextureFormat::Rgba16Float,
+            sink_format,
+            srgb_blend: false,
+            needs_hdr_pass: true,
+        }
+    } else {
+        let (format, srgb_blend) = resolve_capture_format(requested, rt_srgb_blend);
+        CapturePlan {
+            render_format: format,
+            sink_format: format,
+            srgb_blend,
+            needs_hdr_pass: false,
+        }
+    }
+}
+
+/// Resolves the [`CapturePlan`] for an optional initialized [`GpuSinkDriver`].
+pub(super) fn resolve_driver_plan(driver: Option<&GpuSinkDriver>, rt_srgb_blend: bool) -> CapturePlan {
+    let requested = driver.and_then(GpuSinkDriver::requested_format);
+    let encode = driver.map_or(CaptureEncode::Native, GpuSinkDriver::encode);
+    resolve_capture_plan(requested, encode, rt_srgb_blend)
+}
+
+/// Allocates the initial headless offscreen target for `plan` and CLI `args`.
+pub(super) fn make_initial_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    plan: CapturePlan,
+    args: &crate::tooling::Args,
+) -> Offscreen {
+    let wants_snap = args.snap.is_some();
+    let copy_dst = wants_snap && !plan.needs_hdr_pass && args.until_idle.is_some() && args.at.is_none() && args.at_mark.is_none();
+    make_headless_target_with_binding(device, width, height, plan.render_format, copy_dst, wants_snap, plan.needs_hdr_pass)
 }
 
 /// Verifies a texture lent by [`GpuFrameSink::acquire`] matches `request`.
@@ -99,6 +191,7 @@ pub(super) fn validate_texture(
 
 /// Allocates the headless fallback/warmup offscreen target, skipping the single-frame staging
 /// readback buffer unless `with_readback` is needed (for `--snap` early-stop fallback).
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn make_headless_target(
     device: &wgpu::Device,
     width: u32,
@@ -107,9 +200,26 @@ pub(super) fn make_headless_target(
     with_copy_dst: bool,
     with_readback: bool,
 ) -> Offscreen {
+    make_headless_target_with_binding(device, width, height, format, with_copy_dst, with_readback, false)
+}
+
+/// Allocates the headless offscreen target, optionally adding `TEXTURE_BINDING` so the BT.2020
+/// PQ/HLG encode pass can read rendered `Rgba16Float` pixels directly without an extra copy.
+pub(super) fn make_headless_target_with_binding(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    with_copy_dst: bool,
+    with_readback: bool,
+    with_texture_binding: bool,
+) -> Offscreen {
     let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
     if with_copy_dst {
         usage |= wgpu::TextureUsages::COPY_DST;
+    }
+    if with_texture_binding {
+        usage |= wgpu::TextureUsages::TEXTURE_BINDING;
     }
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen"),
@@ -161,6 +271,8 @@ struct PendingGpuFrame {
 pub(super) struct GpuSinkDriver {
     sink: Box<dyn GpuFrameSink>,
     requested_format: Option<wgpu::TextureFormat>,
+    encode: CaptureEncode,
+    hdr_pass: Option<HdrEncodePass>,
     depth: usize,
     pending: VecDeque<PendingGpuFrame>,
     used: bool,
@@ -169,12 +281,13 @@ pub(super) struct GpuSinkDriver {
 impl GpuSinkDriver {
     pub(super) fn try_new(sink: Box<dyn GpuFrameSink>, depth: usize) -> Result<Self, String> {
         let requested_format = sink.format();
-        if let Some(format) = requested_format {
-            validate_format(format)?;
-        }
+        let encode = sink.encode();
+        validate_format_and_encode(requested_format, encode)?;
         Ok(Self {
             sink,
             requested_format,
+            encode,
+            hdr_pass: None,
             depth: depth.max(1),
             pending: VecDeque::with_capacity(depth.max(1)),
             used: false,
@@ -184,6 +297,32 @@ impl GpuSinkDriver {
     #[inline]
     pub(super) fn requested_format(&self) -> Option<wgpu::TextureFormat> {
         self.requested_format
+    }
+
+    #[inline]
+    pub(super) fn encode(&self) -> CaptureEncode {
+        self.encode
+    }
+
+    /// Runs the BT.2020 PQ/HLG fullscreen encode pass from `source_view` (`Rgba16Float` linear
+    /// extended sRGB) into `acquired.view` (`Rgb10a2Unorm` or `Rgba16Float`). No-op for
+    /// [`CaptureEncode::Native`].
+    pub(super) fn encode_hdr_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source_view: &wgpu::TextureView,
+        acquired: &AcquiredGpuFrame,
+    ) {
+        if !self.encode.is_hdr() {
+            return;
+        }
+        let encode = self.encode;
+        let pass = self.hdr_pass.get_or_insert_with(|| {
+            HdrEncodePass::new(device, queue, acquired.request.format, encode)
+        });
+        pass.encode(device, encoder, source_view, &acquired.view);
     }
 
     /// Reclaims any already-completed textures (and waits on the oldest when `depth` frames are in
@@ -289,10 +428,39 @@ impl super::frame::HeadlessLoop<'_> {
     }
 
     #[inline]
+    pub(super) fn gpu_encode(&self) -> CaptureEncode {
+        self.gpu_sink.as_ref().map_or(CaptureEncode::Native, GpuSinkDriver::encode)
+    }
+
+    #[inline]
+    pub(super) fn has_hdr_gpu_encode(&self) -> bool {
+        self.gpu_encode().is_hdr()
+    }
+
+    #[inline]
+    pub(super) fn sink_gpu_format(&self) -> wgpu::TextureFormat {
+        resolve_capture_plan(self.requested_gpu_format(), self.gpu_encode(), self.renderer.srgb_blend())
+            .sink_format
+    }
+
+    #[inline]
     pub(super) fn new_target(&self, width: u32, height: u32) -> Offscreen {
         let wants_snap = self.args.snap.is_some();
-        let copy_dst = wants_snap && self.args.until_idle.is_some() && self.args.at.is_none() && self.args.at_mark.is_none();
-        make_headless_target(&self.gpu.device, width, height, self.target_format, copy_dst, wants_snap)
+        let hdr_encode = self.has_hdr_gpu_encode();
+        let copy_dst = wants_snap
+            && !hdr_encode
+            && self.args.until_idle.is_some()
+            && self.args.at.is_none()
+            && self.args.at_mark.is_none();
+        make_headless_target_with_binding(
+            &self.gpu.device,
+            width,
+            height,
+            self.target_format,
+            copy_dst,
+            wants_snap,
+            hdr_encode,
+        )
     }
 
     pub(super) fn acquire_gpu_frame(
@@ -302,7 +470,9 @@ impl super::frame::HeadlessLoop<'_> {
         want_pixels: bool,
     ) -> (Option<AcquiredGpuFrame>, bool) {
         let in_range = k >= self.start_frame && k < self.start_frame.saturating_add(self.frames);
+        let hdr_encode = self.has_hdr_gpu_encode();
         let copy_for_implicit_snap = in_range
+            && !hdr_encode
             && self.gpu_sink.is_some()
             && self.args.snap.is_some()
             && self.args.until_idle.is_some()
@@ -313,17 +483,19 @@ impl super::frame::HeadlessLoop<'_> {
             return (None, copy_for_implicit_snap);
         }
         let mut required_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        if want_pixels || copy_for_implicit_snap {
+        if !hdr_encode && (want_pixels || copy_for_implicit_snap) {
             required_usage |= wgpu::TextureUsages::COPY_SRC;
         }
+        let encode = self.gpu_encode();
+        let format = self.sink_gpu_format();
         let request = GpuFrameRequest {
             width: self.wp,
             height: self.hp,
             scale: self.scale,
             index: k - self.start_frame,
             time_s,
-            format: self.target_format,
-            color: crate::tooling::capture_color_info(self.target_format, self.renderer.srgb_blend()),
+            format,
+            color: encode.color_info(format, self.renderer.srgb_blend()),
             required_usage,
         };
         let frame = match self.gpu_sink.as_mut() {
@@ -340,7 +512,8 @@ impl super::frame::HeadlessLoop<'_> {
     }
 
     pub(super) fn reblend_offscreen(&mut self, rt: &mut crate::runtime::RuntimeCore) {
-        let (new_format, new_srgb) = resolve_capture_format(self.requested_gpu_format(), rt.srgb_blend());
+        let plan = resolve_capture_plan(self.requested_gpu_format(), self.gpu_encode(), rt.srgb_blend());
+        let (new_format, new_srgb) = (plan.render_format, plan.srgb_blend);
         rt.set_srgb_blend(new_srgb);
         if self.target_format == new_format && self.renderer.srgb_blend() == new_srgb {
             return;
@@ -371,9 +544,11 @@ impl super::frame::HeadlessLoop<'_> {
         if self.error.is_none()
             && let Some(g) = gpu_frame
             && let Some(driver) = self.gpu_sink.as_mut()
-            && let Err(err) = driver.before_submit(encoder, &g.request)
         {
-            self.error.get_or_insert(err);
+            driver.encode_hdr_frame(&self.gpu.device, &self.gpu.queue, encoder, &self.target.view, g);
+            if let Err(err) = driver.before_submit(encoder, &g.request) {
+                self.error.get_or_insert(err);
+            }
         }
     }
 
