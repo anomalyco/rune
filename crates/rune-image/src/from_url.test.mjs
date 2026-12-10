@@ -618,7 +618,7 @@ test('fetchBytesStrict enforces redirect: error and rejects redirected responses
             seenInits.push(init);
             if (target.pathname.endsWith('/ok.json')) {
                 return makeStreamResponse({
-                    url: target.href,
+                    url: target.href.split('#')[0],
                     headers: { 'content-type': 'application/json', 'content-length': '2' },
                     chunks: [new Uint8Array([123, 125])],
                 }).response;
@@ -636,10 +636,14 @@ test('fetchBytesStrict enforces redirect: error and rejects redirected responses
         assert.deepEqual([...bytes], [123, 125]);
         assert.equal(seenInits[0]?.redirect, 'error');
 
+        const [, , fragBytes] = await fetchBytesStrict('ok.json#section', 1024, 5000);
+        assert.deepEqual([...fragBytes], [123, 125]);
+        assert.equal(seenInits[1]?.redirect, 'error');
+
         await assert.rejects(
             () => fetchBytesStrict('redirect.json', 1024, 5000),
             (err) => err.runeRedirect === true && /redirects are disallowed/.test(err.message),
         );
-        assert.equal(seenInits[1]?.redirect, 'error');
+        assert.equal(seenInits[2]?.redirect, 'error');
     });
 });

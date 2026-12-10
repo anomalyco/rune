@@ -690,7 +690,7 @@ fn apply_repeater(
 
 #[inline]
 fn track_heap_bytes<T>(track: &Track<T>) -> usize {
-    if track.is_constant() {
+    if track.as_constant().is_some() {
         0
     } else {
         track.key_count().saturating_sub(1).saturating_mul(std::mem::size_of::<TrackKey<T>>())

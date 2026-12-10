@@ -139,10 +139,11 @@ export async function fetchBytes(
         }, () => {});
         const response = await raceAbort(fetchPromise);
         if (rejectRedirects) {
+            const expectedUrl = target.href.split('#')[0];
             const redirected = Boolean(response.redirected)
                 || response.type === 'opaqueredirect'
                 || (response.status >= 300 && response.status < 400)
-                || (Boolean(response.url) && response.url !== target.href);
+                || (Boolean(response.url) && response.url !== expectedUrl);
             if (redirected) {
                 await cancelBody(response.body);
                 const err = new Error('HTTP redirects are disallowed');
