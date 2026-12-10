@@ -223,7 +223,7 @@ impl HeadlessDiff {
             let prefix_b = self.key.clone();
             let render_row = self.render_row;
             let list = col()
-                .key(format!("{}-rows", self.key))
+                .key([self.key.as_str(), "-rows"].concat())
                 .role("list")
                 .w_full()
                 .growth(GrowthSpec::default())

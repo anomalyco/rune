@@ -327,7 +327,7 @@ impl ComboboxCore {
     fn build_open_popover(self, k: &Kit, trigger: Option<El>, bind: &dyn ComboboxBind) -> Popover {
         let name = self.label.unwrap_or(self.placeholder);
         let menu_w = if self.menu_width.fixed.is_none() && self.menu_width.match_trigger {
-            let value_key = trigger_key(&format!("{}-value", self.key));
+            let value_key = trigger_key(&[self.key.as_str(), "-value"].concat());
             let anchor_key = trigger_key(&self.key);
             self.menu_width.resolve_fixed(Some((&value_key, &anchor_key)), self.width, 280.0)
         } else {

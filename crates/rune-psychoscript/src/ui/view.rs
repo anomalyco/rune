@@ -24,9 +24,7 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     let key_val = args.get(0);
     if !key_val.is_str() && key_val.as_f64().is_none() {
         let what = props::with_value(ctx, key_val, props::name);
-        return Err(ctx.error(&format!(
-            "view.Memo key must be a string or number, got {what}"
-        )));
+        return Err(memo_key_err(ctx, what));
     }
     let version = version_hash(ctx, args.get(1)).map_err(|m| ctx.error(&m))?;
     let build_fn = args.get(2);
@@ -48,11 +46,8 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
         return Err(ctx.error("view.Memo can only be called while rendering"));
     };
 
-    let memo_key = prefixed_val_id(ctx, key_val, &prefix, event_tag).map_err(|what| {
-        ctx.error(&format!(
-            "view.Memo key must be a string or number, got {what}"
-        ))
-    })?;
+    let memo_key = prefixed_val_id(ctx, key_val, &prefix, event_tag)
+        .map_err(|what| memo_key_err(ctx, what))?;
     let mut failed: Option<String> = None;
     let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
         // `key_val` is `args.get(0)` (rooted on the JS call stack) and read before invoking JS.
@@ -132,13 +127,8 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         let item = ctx.try_array_get(items, i)?;
         let key_val =
             eval_picker(ctx, item, i, key_by, key_field.as_deref()).map_err(|m| ctx.error(&m))?;
-        write_prefixed_val_id(&mut id_buf, ctx, key_val, &each_prefix, event_tag).map_err(
-            |what| {
-                ctx.error(&format!(
-                    "ui.each: item {i}'s key must be a string or a number, got {what}"
-                ))
-            },
-        )?;
+        write_prefixed_val_id(&mut id_buf, ctx, key_val, &each_prefix, event_tag)
+            .map_err(|what| each_key_err(ctx, i, what))?;
         let ver_val =
             eval_picker(ctx, item, i, ver_by, ver_field.as_deref()).map_err(|m| ctx.error(&m))?;
         let version = version_hash_budget(ctx, ver_val, &mut total_budget)
@@ -167,6 +157,18 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         ctx.truncate_slots(mark);
     }
     Ok(ctx.new_array_from(&out))
+}
+
+#[cold]
+#[inline(never)]
+fn memo_key_err(ctx: &mut HostCtx<'_>, what: &str) -> Val {
+    ctx.error(&format!("view.Memo key must be a string or number, got {what}"))
+}
+
+#[cold]
+#[inline(never)]
+fn each_key_err(ctx: &mut HostCtx<'_>, i: usize, what: &str) -> Val {
+    ctx.error(&format!("ui.each: item {i}'s key must be a string or a number, got {what}"))
 }
 
 fn eval_picker(

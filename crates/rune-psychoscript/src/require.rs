@@ -21,6 +21,20 @@ fn module_not_found(ctx: &mut HostCtx<'_>, spec: &str) -> Val {
     ctx.error(&format!("module not found: {spec:?}"))
 }
 
+/// The `require` error for a relative specifier that climbs above the script folder.
+#[cold]
+#[inline(never)]
+fn escapes_folder(ctx: &mut HostCtx<'_>, spec: &str) -> Val {
+    ctx.error(&format!("require path escapes script folder: {spec:?}"))
+}
+
+/// The `require` error for a resolved path the compiled bundle holds no module for.
+#[cold]
+#[inline(never)]
+fn no_module(ctx: &mut HostCtx<'_>, path: &str) -> Val {
+    ctx.error(&format!("no module {path}"))
+}
+
 #[derive(Clone)]
 enum CachedModule {
     Loaded(ValHandle),
@@ -195,7 +209,7 @@ impl ModuleLoader {
         };
 
         let Some(base) = resolved else {
-            return Err(ctx.error(&format!("require path escapes script folder: {spec:?}")));
+            return Err(escapes_folder(ctx, spec));
         };
 
         let Some(path) = self.find_file(&base) else {
@@ -289,7 +303,7 @@ impl ModuleLoader {
         }
 
         let Some(module) = self.compiled.module(path) else {
-            return Err(ctx.error(&format!("no module {path}")));
+            return Err(no_module(ctx, path));
         };
 
         let cycle_msg = {

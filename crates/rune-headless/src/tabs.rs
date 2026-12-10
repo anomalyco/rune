@@ -56,7 +56,7 @@ pub(crate) fn prepare_tablist(
         Orientation::Vertical => col(),
     });
     if list.key_ref().is_none() && !key.is_empty() {
-        list = list.key(format!("{key}-tablist"));
+        list = list.key([key, "-tablist"].concat());
     }
     list = list.role("tablist").orientation(orientation).focus_group();
     apply_opt!(list; label => label);

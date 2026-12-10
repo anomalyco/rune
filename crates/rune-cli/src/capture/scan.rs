@@ -39,6 +39,18 @@ fn hex_digit_err(pos: usize) -> String {
 
 #[cold]
 #[inline(never)]
+fn at_byte_err(what: &str, pos: usize) -> String {
+    format!("{what} at byte {pos}")
+}
+
+#[cold]
+#[inline(never)]
+fn f32_overflow_err(v: f64) -> String {
+    format!("number {v} overflows finite f32")
+}
+
+#[cold]
+#[inline(never)]
 fn non_finite_err(s: &str) -> String {
     format!("non-finite number {s:?}")
 }
@@ -159,10 +171,7 @@ impl<'a> JsonCursor<'a> {
     pub(super) fn finish(&mut self) -> Result<(), String> {
         self.skip_ws();
         if self.pos != self.src.len() {
-            return Err(format!(
-                "trailing characters after JSON payload at byte {}",
-                self.pos
-            ));
+            return Err(at_byte_err("trailing characters after JSON payload", self.pos));
         }
         Ok(())
     }
@@ -171,7 +180,7 @@ impl<'a> JsonCursor<'a> {
     pub(super) fn parse_null(&mut self) -> Result<bool, String> {
         match self.peek() {
             Some(b'n') if self.lit(b"null") => Ok(true),
-            Some(b'n') => Err(format!("invalid literal at byte {}", self.pos)),
+            Some(b'n') => Err(at_byte_err("invalid literal", self.pos)),
             _ => Ok(false),
         }
     }
@@ -180,7 +189,7 @@ impl<'a> JsonCursor<'a> {
         match self.peek() {
             Some(b't') if self.lit(b"true") => Ok(true),
             Some(b'f') if self.lit(b"false") => Ok(false),
-            _ => Err(format!("expected boolean at byte {}", self.pos)),
+            _ => Err(at_byte_err("expected boolean", self.pos)),
         }
     }
 
@@ -234,7 +243,7 @@ impl<'a> JsonCursor<'a> {
                 };
                 char::from_u32(cp).ok_or_else(|| "invalid Unicode scalar in JSON string".to_owned())
             }
-            _ => Err(format!("invalid JSON string escape at byte {}", self.pos)),
+            _ => Err(at_byte_err("invalid JSON string escape", self.pos)),
         }
     }
 
@@ -307,23 +316,23 @@ impl<'a> JsonCursor<'a> {
             Some(b'0') => {
                 self.pos += 1;
                 if self.digits() > 0 {
-                    return Err(format!("leading zero in JSON number at byte {start}"));
+                    return Err(at_byte_err("leading zero in JSON number", start));
                 }
             }
             Some(b'1'..=b'9') => {
                 self.digits();
             }
-            _ => return Err(format!("expected JSON number at byte {start}")),
+            _ => return Err(at_byte_err("expected JSON number", start)),
         }
         if self.lit(b".") && self.digits() == 0 {
-            return Err(format!("invalid fraction in JSON number at byte {start}"));
+            return Err(at_byte_err("invalid fraction in JSON number", start));
         }
         if self.lit(b"e") || self.lit(b"E") {
             if !self.lit(b"+") {
                 self.lit(b"-");
             }
             if self.digits() == 0 {
-                return Err(format!("invalid exponent in JSON number at byte {start}"));
+                return Err(at_byte_err("invalid exponent in JSON number", start));
             }
         }
         utf8(&self.src[start..self.pos], "number")
@@ -367,7 +376,7 @@ impl<'a> JsonCursor<'a> {
         let v = self.parse_f64()?;
         let f = v as f32;
         if !f.is_finite() {
-            return Err(format!("number {v} overflows finite f32"));
+            return Err(f32_overflow_err(v));
         }
         Ok(f)
     }
@@ -449,7 +458,7 @@ impl<'a> JsonCursor<'a> {
             Some(b't' | b'f') => self.parse_bool().map(|_| ()),
             Some(b'n') => self.parse_null().map(|_| ()),
             Some(b'-' | b'0'..=b'9') => self.scan_number_slice().map(|_| ()),
-            _ => Err(format!("unexpected token in JSON at byte {}", self.pos)),
+            _ => Err(at_byte_err("unexpected token in JSON", self.pos)),
         }
     }
 }

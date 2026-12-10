@@ -285,7 +285,9 @@ pub(super) fn try_cached_blob(path: &Path) -> Option<Option<Blob<u8>>> {
 /// mapped cleanly alongside their `Blob<u8>`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn preload_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, Blob<u8>)> {
-    let mut out = Vec::new();
+    // Callers mostly pass exact-size lists whose files all map, so the lower bound is the size.
+    let paths = paths.into_iter();
+    let mut out = Vec::with_capacity(paths.size_hint().0);
     for path in paths {
         if let Some(blob) = load_blob(&path) {
             out.push((path, blob));

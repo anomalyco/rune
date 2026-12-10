@@ -390,7 +390,7 @@ impl Tree {
             let get_k = state_ref.clone();
             let tk_k = rows.tree_key.clone();
             let list = col()
-                .key(format!("{tk_k}-rows"))
+                .key([tk_k.as_str(), "-rows"].concat())
                 .w_full()
                 .growth(self.growth)
                 .virtual_rows_erased(

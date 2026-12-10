@@ -121,8 +121,8 @@ pub fn discover_layout(manifest_path: &Path) -> Result<ProjectLayout, CliError> 
         }
     }
 
-    let mut all_paths = packages.clone();
-    all_paths.extend(roots.iter().cloned());
+    // One exact-size allocation for both halves instead of a clone that regrows on `extend`.
+    let all_paths = [packages.as_slice(), roots.as_slice()].concat();
     let base = common_ancestor(&all_paths).ok_or_else(|| {
         CliError::new(
             "could not compute a common ancestor directory for the app and its local path dependencies (they may live on different Windows drives)",
@@ -632,7 +632,8 @@ fn compute_workspace_overrides(
         if k == &ws_key || !k.ends_with("/Cargo.toml") {
             continue;
         }
-        let Some(rest) = k.strip_prefix(&format!("{ws_prefix}/")) else {
+        // Two borrowed strips match `"{ws_prefix}/"` without formatting a key per entry.
+        let Some(rest) = k.strip_prefix(ws_prefix).and_then(|r| r.strip_prefix('/')) else {
             continue;
         };
         let Some(pkg_rel) = rest.strip_suffix("/Cargo.toml") else {
