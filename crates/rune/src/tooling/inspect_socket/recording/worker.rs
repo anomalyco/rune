@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::path_guard::check_output_target;
+use super::path_guard::prepare_guarded_output_path;
 use super::{
     MAX_RECORD_FRAME_PIXELS, RECORD_QUEUE_DEPTH, RecordCapReason, RecordConfig,
     RecordStopSummary, ffmpeg_args_for_recording, fit_rgba_frame,
@@ -318,26 +318,15 @@ fn run_worker(
         stopped: Arc::clone(&stopped),
         disarmed: false,
     };
-    if let Err(err) = check_output_target(&config.path) {
-        start_reply.send_err(ERR_RECORDING, err, Some(json!({ "window": window })));
-        return;
-    }
-    if let Some(dir) = config.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if let Err(err) = std::fs::create_dir_all(dir) {
-            start_reply.send_err(
-                ERR_RECORDING,
-                format!("failed to create directory {}: {err}", dir.display()),
-                Some(json!({ "window": window })),
-            );
-            return;
-        }
-        if let Err(err) = check_output_target(&config.path) {
+    let resolved_path = match prepare_guarded_output_path(&config.path, "record.start") {
+        Ok(p) => p,
+        Err(err) => {
             start_reply.send_err(ERR_RECORDING, err, Some(json!({ "window": window })));
             return;
         }
-    }
+    };
     let args = match ffmpeg_args_for_recording(
-        &config.path,
+        &resolved_path,
         config.format,
         size,
         config.fps,
@@ -458,7 +447,7 @@ fn run_worker(
                 stopped.store(true, Ordering::Release);
             } else if frames > 0
                 && frames.is_multiple_of(15)
-                && std::fs::metadata(&config.path)
+                && std::fs::metadata(&resolved_path)
                     .map(|m| m.len())
                     .unwrap_or(0)
                     >= config.max_bytes
@@ -472,7 +461,7 @@ fn run_worker(
     stopped.store(true, Ordering::Release);
     drop(stdin);
     let status_res = guard.0.wait();
-    let final_bytes = std::fs::metadata(&config.path).map(|m| m.len()).unwrap_or(0);
+    let final_bytes = std::fs::metadata(&resolved_path).map(|m| m.len()).unwrap_or(0);
     if final_bytes > config.max_bytes && cap_reason.is_none() {
         cap_reason = Some(RecordCapReason::MaxBytes);
     }

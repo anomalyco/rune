@@ -22,7 +22,7 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -66,6 +66,10 @@ const PIPE_BUF_BYTES: u32 = 64 * 1024;
 const MAX_PIPE_INSTANCES: u32 = (MAX_CLIENTS as u32) + 4;
 /// Per-write deadline matching the Unix client socket's 5-second write timeout.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-read slice timeout so idle / partial-line timeouts are checked promptly.
+const READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bounded join timeout for the Windows pipe accept thread on shutdown.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct OwnedHandle(HANDLE);
 
@@ -460,7 +464,7 @@ impl Read for PipeReader {
             return Ok(0);
         }
         let want = buf.len().min(u32::MAX as usize) as u32;
-        match overlapped_io(self.pipe.0, None, self.stop.raw(), |ov| {
+        match overlapped_io(self.pipe.0, Some(READ_TIMEOUT), self.stop.raw(), |ov| {
             // SAFETY: `buf` is writable for `want` bytes and stays alive until `overlapped_io` ends.
             unsafe {
                 ReadFile(
@@ -534,6 +538,7 @@ impl Drop for ClientSlot {
 pub(super) struct WindowsGuard {
     stopped: Arc<AtomicBool>,
     stop_event: Arc<StopEvent>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     listener_thread: Option<JoinHandle<()>>,
 }
 
@@ -542,7 +547,16 @@ impl WindowsGuard {
         self.stopped.store(true, Ordering::Release);
         self.stop_event.signal();
         if let Some(handle) = self.listener_thread.take() {
-            handle.join().ok();
+            let (lock, cvar) = &*self.done;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, SHUTDOWN_JOIN_TIMEOUT, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            let finished = *guard;
+            drop(guard);
+            if finished {
+                handle.join().ok();
+            }
         }
     }
 }
@@ -553,12 +567,26 @@ impl Drop for WindowsGuard {
     }
 }
 
+struct LoopDoneGuard {
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for LoopDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        cvar.notify_all();
+    }
+}
+
 /// Starts an owner-only Windows named-pipe inspector listener on `path` (`\\.\pipe\<name>`).
 pub(super) fn start(
     path: &Path,
     req_tx: mpsc::SyncSender<IncomingRequest>,
     wake: crate::runtime::Waker,
     idle_disconnect: Arc<AtomicBool>,
+    global_inflight: Arc<AtomicUsize>,
 ) -> Result<WindowsGuard, String> {
     let raw = path
         .to_str()
@@ -580,9 +608,11 @@ pub(super) fn start(
     let stop_event = Arc::new(StopEvent::new_manual()?);
     let slot_freed = Arc::new(StopEvent::new_auto()?);
     let active_clients = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
 
     let stopped_bg = Arc::clone(&stopped);
     let stop_bg = Arc::clone(&stop_event);
+    let done_bg = Arc::clone(&done);
     let listener_thread = std::thread::Builder::new()
         .name("rune-inspect-pipe-accept".into())
         .spawn(move || {
@@ -592,11 +622,13 @@ pub(super) fn start(
                 first_pipe,
                 stopped_bg,
                 stop_bg,
+                done_bg,
                 slot_freed,
                 active_clients,
                 idle_disconnect,
                 req_tx,
                 wake,
+                global_inflight,
             );
         })
         .map_err(|err| format!("failed to spawn inspect pipe accept thread: {err}"))?;
@@ -604,6 +636,7 @@ pub(super) fn start(
     Ok(WindowsGuard {
         stopped,
         stop_event,
+        done,
         listener_thread: Some(listener_thread),
     })
 }
@@ -621,12 +654,15 @@ fn accept_loop(
     first_pipe: OwnedHandle,
     stopped: Arc<AtomicBool>,
     stop_event: Arc<StopEvent>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     slot_freed: Arc<StopEvent>,
     active_clients: Arc<AtomicUsize>,
     idle_disconnect: Arc<AtomicBool>,
     req_tx: mpsc::SyncSender<IncomingRequest>,
     wake: crate::runtime::Waker,
+    global_inflight: Arc<AtomicUsize>,
 ) {
+    let _done_guard = LoopDoneGuard { done };
     let mut next_pipe = Some(first_pipe);
     let mut connect_err_backoff_ms = 0u32;
     let is_stopping = || stopped.load(Ordering::Acquire) || stop_event.is_set();
@@ -716,11 +752,12 @@ fn accept_loop(
         let tx = req_tx.clone();
         let wake_c = Arc::clone(&wake);
         let stopped_c = Arc::clone(&stopped);
+        let inflight_c = Arc::clone(&global_inflight);
         std::thread::Builder::new()
             .name("rune-inspect-pipe-client".into())
             .spawn(move || {
                 let _slot = slot;
-                serve_client(reader, writer, stopped_c, tx, wake_c);
+                serve_client(reader, writer, stopped_c, tx, wake_c, inflight_c);
             })
             .ok();
     }

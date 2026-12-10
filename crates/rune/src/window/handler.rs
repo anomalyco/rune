@@ -553,7 +553,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
         }
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         if let Some(inspect) = self.inspect.as_mut() {
-            inspect.shutdown();
+            inspect.shutdown_with_hosts(&mut self.hosts);
         }
         self.session_lock.exiting();
         self.display_watch.shutdown();

@@ -19,10 +19,35 @@ pub(super) fn gesture_steps(dur: f64, gesture: &str) -> Result<(f64, usize), Str
     Ok((dur, ((dur * 120.0).ceil() as usize).clamp(1, MAX_GESTURE_STEPS)))
 }
 
+/// Checks that appending `add` expanded events will stay within `max_events` BEFORE allocating.
+pub(super) fn check_event_budget(
+    current: usize,
+    add: usize,
+    max_events: Option<usize>,
+) -> Result<(), String> {
+    if let Some(limit) = max_events
+        && current.saturating_add(add) > limit
+    {
+        return Err(format!(
+            "input expanded to {} events, exceeding the {limit}-event limit",
+            current.saturating_add(add)
+        ));
+    }
+    Ok(())
+}
+
 /// `{"type": "scroll"}`: a trackpad swipe, deltas eased over `dur`, then (with "fling") the
 /// release velocity.
-pub(super) fn swipe(out: &mut Vec<Ev>, e: &Value, t: f64, pos: Pos) -> Result<(), String> {
+pub(super) fn swipe(
+    out: &mut Vec<Ev>,
+    e: &Value,
+    t: f64,
+    pos: Pos,
+    max_events: Option<usize>,
+) -> Result<(), String> {
     let (dur, steps) = gesture_steps(e["dur"].as_f64().unwrap_or(0.2), "scroll")?;
+    let fling = e["fling"].as_bool().unwrap_or(false);
+    check_event_budget(out.len(), steps.saturating_add(1 + usize::from(fling)), max_events)?;
     let dx = e["dx"].as_f64().unwrap_or(0.0) as f32;
     let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
     out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
@@ -33,7 +58,7 @@ pub(super) fn swipe(out: &mut Vec<Ev>, e: &Value, t: f64, pos: Pos) -> Result<()
         out.push(Ev { t: t + dur * s as f64 / steps as f64, kind: Kind::Wheel(dx * f - prev.0, dy * f - prev.1), pos: pos.clone() });
         prev = (dx * f, dy * f);
     }
-    if e["fling"].as_bool().unwrap_or(false) {
+    if fling {
         let v = |d: f32| 2.0 * d / dur as f32 * 0.25;
         out.push(Ev { t: t + dur + 1e-4, kind: Kind::Fling(v(dx), v(dy)), pos });
     }
@@ -42,8 +67,14 @@ pub(super) fn swipe(out: &mut Vec<Ev>, e: &Value, t: f64, pos: Pos) -> Result<()
 
 /// `{"type": "resize", "dw": …, "dh": …, "dur": …}`: a person dragging the window's corner, one
 /// viewport step a frame on a smoothstep hand, as a live resize delivers it.
-pub(super) fn resize(out: &mut Vec<Ev>, e: &Value, t: f64) -> Result<(), String> {
+pub(super) fn resize(
+    out: &mut Vec<Ev>,
+    e: &Value,
+    t: f64,
+    max_events: Option<usize>,
+) -> Result<(), String> {
     let (dur, steps) = gesture_steps(e["dur"].as_f64().unwrap_or(0.3), "resize")?;
+    check_event_budget(out.len(), steps.saturating_add(1), max_events)?;
     let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
     for s in 0..=steps {
         let f = s as f32 / steps as f32;
@@ -113,9 +144,9 @@ mod tests {
         let e = json!({ "dur": dur, "dx": 40.0, "dy": 120.0, "dw": 40.0, "dh": 120.0 });
         let mut out = Vec::new();
         if gesture == "scroll" {
-            swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0)).unwrap_or_else(|why| super::super::args::die(&why));
+            swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0), None).unwrap_or_else(|why| super::super::args::die(&why));
         } else if gesture == "resize" {
-            resize(&mut out, &e, 0.0).unwrap_or_else(|why| super::super::args::die(&why));
+            resize(&mut out, &e, 0.0, None).unwrap_or_else(|why| super::super::args::die(&why));
         } else {
             out = super::super::script::try_parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]))
                 .unwrap_or_else(|why| super::super::args::die(&why));

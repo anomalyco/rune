@@ -1,6 +1,8 @@
 //! JSON-RPC 2.0 request dispatcher connecting `--inspect-socket` (`tooling::inspect_socket`) to a
 //! headless [`WindowPool`].
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -10,9 +12,11 @@ use crate::rewind::capture::{
     CaptureOptions, ObservedSurfaceCounts, PrivacyPolicy, prepare_runecap_core,
 };
 use crate::time::Instant;
+use crate::tooling::inspect_socket::MAX_PENDING_WAITS;
 use crate::tooling::inspect_socket::protocol::{
-    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_SHUTDOWN,
-    ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition, hello_result_with_meta,
+    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED,
+    ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition,
+    hello_result_with_meta,
 };
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
@@ -49,18 +53,31 @@ pub(super) struct HeadlessInspectBridge {
     /// struct drops directly without calling `shutdown()`.
     waits: Vec<PendingWait>,
     pub(super) recordings: Vec<HeadlessRecording>,
+    pending_snaps: Arc<AtomicUsize>,
     server: Option<InspectServer>,
     pub(super) default_window: Option<String>,
 }
 
 impl HeadlessInspectBridge {
     pub(super) fn new(server: InspectServer, default_window: Option<String>) -> Self {
-        Self { waits: Vec::new(), recordings: Vec::new(), server: Some(server), default_window }
+        Self {
+            waits: Vec::new(),
+            recordings: Vec::new(),
+            pending_snaps: Arc::new(AtomicUsize::new(0)),
+            server: Some(server),
+            default_window,
+        }
     }
 
     #[cfg(test)]
     pub(super) fn for_test(default_window: Option<String>) -> Self {
-        Self { waits: Vec::new(), recordings: Vec::new(), server: None, default_window }
+        Self {
+            waits: Vec::new(),
+            recordings: Vec::new(),
+            pending_snaps: Arc::new(AtomicUsize::new(0)),
+            server: None,
+            default_window,
+        }
     }
 
     /// Earliest timeout or recording tick deadline so the loop sleeps without polling.
@@ -169,7 +186,16 @@ impl HeadlessInspectBridge {
         }
     }
 
-    /// Cancels all pending waits, closes the listener, unlinks the owned socket file, and drains
+    /// Cancels pending frame captures across all headless windows before shutting down the
+    /// inspector server so parked capture callbacks release their writer handles before teardown.
+    pub(super) fn shutdown_with_pool(&mut self, pool: &mut WindowPool) {
+        for win in &mut pool.windows {
+            win.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+        }
+        self.shutdown();
+    }
+
+    /// Cancels all pending waits, closes the listener, unlinks the owned socket file, and stops
     /// the off-UI-thread snapshot writer.
     pub(super) fn shutdown(&mut self) {
         for item in self.waits.drain(..) {
@@ -360,7 +386,7 @@ impl HeadlessInspectBridge {
                     reply.send_err(ERR_SHUTDOWN, "snapshot writer is not running", None);
                     return;
                 };
-                enqueue_headless_snap(&mut pool.windows[idx], key, path, rect, writer, reply);
+                enqueue_headless_snap(&mut pool.windows[idx], key, path, rect, writer, Arc::clone(&self.pending_snaps), reply);
             }
             Method::Input { window, events, await_frame, paced: _, timeout } => {
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
@@ -427,6 +453,9 @@ impl HeadlessInspectBridge {
                 }
             }
             Method::Wait { window, condition, timeout } => {
+                if !reply.expects_reply() {
+                    return;
+                }
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let win = &pool.windows[idx];
                 let frame = win.inspect.presented_frame;
@@ -534,6 +563,14 @@ impl HeadlessInspectBridge {
         kind: PendingKind,
         reply: ReplyHandle,
     ) {
+        if self.waits.len() >= MAX_PENDING_WAITS {
+            reply.send_err(
+                ERR_OVERLOADED,
+                format!("too many pending inspector waits (limit {MAX_PENDING_WAITS})"),
+                Some(json!({ "window": window })),
+            );
+            return;
+        }
         self.waits.push(PendingWait {
             window,
             condition,

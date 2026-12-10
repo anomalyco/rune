@@ -271,7 +271,7 @@ pub(super) fn run(
         }
     }
 
-    bridge.shutdown();
+    bridge.shutdown_with_pool(&mut pool);
     for win in &mut pool.windows {
         win.app.rt_mut().interaction_flush();
     }

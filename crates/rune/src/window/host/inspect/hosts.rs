@@ -2,13 +2,17 @@
 //! readback helpers for native `--inspect-socket` hosts.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
 use crate::frame::capture::{CaptureKind, CapturedData};
-use crate::tooling::inspect_socket::protocol::{ERR_CAPTURE, ERR_WINDOW};
-use crate::tooling::inspect_socket::transport::{ReplyHandle, SnapWriteJob, SnapWriter};
+use crate::tooling::inspect_socket::MAX_PENDING_SNAPS;
+use crate::tooling::inspect_socket::protocol::{ERR_CAPTURE, ERR_OVERLOADED, ERR_WINDOW};
+use crate::tooling::inspect_socket::transport::{
+    ReplyHandle, SnapWriteJob, SnapWriter, try_increment_bounded,
+};
 use crate::tooling::{
     Ev, InspectDismiss, InspectWindowSet, Kind, SyntheticDragOut, dispatch_inspect_one_event,
 };
@@ -291,8 +295,16 @@ impl Host {
         path: PathBuf,
         rect: Option<[f32; 4]>,
         writer: SnapWriter,
+        pending_snaps: Arc<AtomicUsize>,
         reply: ReplyHandle,
     ) -> bool {
+        struct PendingSnapGuard(Arc<AtomicUsize>);
+        impl Drop for PendingSnapGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
         let before_frame = self.presented_frame();
         if self.shown_win().is_none() && !self.can_offscreen_render() {
             reply.send_err(
@@ -302,12 +314,22 @@ impl Host {
             );
             return false;
         }
+        if !try_increment_bounded(&pending_snaps, MAX_PENDING_SNAPS) {
+            reply.send_err(
+                ERR_OVERLOADED,
+                format!("too many pending snapshot captures (limit {MAX_PENDING_SNAPS})"),
+                Some(json!({ "window": window, "frame": before_frame })),
+            );
+            return false;
+        }
+        let snap_guard = PendingSnapGuard(pending_snaps);
         let meter_shared = self.meter.shared();
         let offscreen_counter = self.inspect.offscreen_counter();
         self.app.rt_mut().host.frame_captures.enqueue_raw(
             rect,
             CaptureKind::Srgb8,
             Box::new(move |_states, result, _tx| {
+                let _snap_guard = snap_guard;
                 let current_presents = crate::sync::lock_unpoisoned(&meter_shared)
                     .totals
                     .presents

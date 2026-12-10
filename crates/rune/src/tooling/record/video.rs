@@ -406,12 +406,7 @@ pub(crate) fn ffmpeg_args_with(
         }
     }
 
-    let output = path.display().to_string();
-    args.push(if path.is_relative() && output.starts_with('-') {
-        format!("./{output}")
-    } else {
-        output
-    });
+    args.push(crate::tooling::inspect_socket::recording::ffmpeg_local_output_arg(path));
     Ok(args)
 }
 
