@@ -9,7 +9,7 @@ use crate::a11y::{node as a11y_node, roles};
 use crate::runtime::RuntimeCore;
 
 impl RuntimeCore {
-    fn in_secure_subtree(&self, i: usize) -> bool {
+    fn mirror_in_secure_subtree(&self, i: usize) -> bool {
         std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .any(|j| self.tree.nodes[j].is_secure())
     }
@@ -76,7 +76,7 @@ impl RuntimeCore {
     /// Node `i`'s explicit value (`El::a11y_value`) for the web mirror and focus proxy, omitted
     /// for secure nodes (or descendants of secure containers) and empty values.
     pub(in super::super) fn mirror_value(&self, i: usize) -> Option<&str> {
-        if self.in_secure_subtree(i) { return None; }
+        if self.mirror_in_secure_subtree(i) { return None; }
         self.tree.nodes[i].a11y.more.as_ref().and_then(|m| m.value.as_deref()).filter(|s| !s.is_empty())
     }
 
@@ -117,7 +117,7 @@ impl RuntimeCore {
 
     pub(in super::super) fn mirror_aria(&self, i: usize) -> MirrorAria {
         let n = &self.tree.nodes[i];
-        let secure = self.in_secure_subtree(i);
+        let secure = self.mirror_in_secure_subtree(i);
         let mut aria = MirrorAria::default();
         if let Some(m) = n.a11y.more.as_deref() {
             aria.multiselectable = m.multiselectable;

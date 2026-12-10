@@ -58,7 +58,7 @@ fn push_stroke(body: &mut String, pts: &[[f32; 2]], closed: bool, width: f32, ca
 }
 
 /// A shape as inline SVG: fills as paths, strokes as polylines, stretched like Rune's.
-pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
+pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
     let [w, h] = shape.view_box.unwrap_or([size.0, size.1]);
     let mut out = format!(
         "<svg viewBox=\"0 0 {} {}\" preserveAspectRatio=\"none\" width=\"100%\" height=\"100%\" aria-hidden=\"true\" focusable=\"false\">",
