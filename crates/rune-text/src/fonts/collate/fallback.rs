@@ -49,6 +49,11 @@ pub(super) fn uses_turkish_case(tag: Option<&str>) -> bool {
 /// Appends the locale-aware lowercase UTF-8 encoding of `s` into `out`.
 #[cfg(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
 pub(super) fn push_lowercase(s: &str, turkish: bool, out: &mut Vec<u8>) {
+    if !turkish && s.is_ascii() {
+        out.extend(s.bytes().map(|b| b.to_ascii_lowercase()));
+        return;
+    }
+    out.reserve(s.len());
     let mut buf = [0u8; 4];
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -116,24 +121,30 @@ pub(super) fn parse_posix_lang(value: &str) -> Option<String> {
 /// Builds candidate NUL-terminated POSIX UTF-8 locale names for a BCP 47 tag (for `newlocale`).
 #[cfg(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
 pub(super) fn posix_locale_candidates(tag: &str) -> Vec<Vec<u8>> {
-    let parts: Vec<&str> = tag.split(['-', '_']).filter(|p| !p.is_empty()).collect();
-    let Some(&raw_lang) = parts.first() else {
+    let mut parts = tag.split(['-', '_']).filter(|p| !p.is_empty());
+    let Some(raw_lang) = parts.next() else {
         return Vec::new();
     };
     if !raw_lang.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Vec::new();
     }
-    let lang = raw_lang.to_ascii_lowercase();
-    let region = parts[1..]
-        .iter()
+    let region: Option<[u8; 2]> = parts
         .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
-        .map(|r| r.to_ascii_uppercase());
+        .map(|r| {
+            let b = r.as_bytes();
+            [b[0].to_ascii_uppercase(), b[1].to_ascii_uppercase()]
+        });
 
-    let mut out = Vec::new();
-    let mut push_pair = |base: String| {
+    let mut out = Vec::with_capacity(6);
+    let mut push_pair = |reg: Option<&[u8; 2]>| {
+        let extra = if reg.is_some() { 3 } else { 0 };
         for suffix in [".UTF-8", ".utf8"] {
-            let mut bytes = Vec::with_capacity(base.len() + suffix.len() + 1);
-            bytes.extend_from_slice(base.as_bytes());
+            let mut bytes = Vec::with_capacity(raw_lang.len() + extra + suffix.len() + 1);
+            bytes.extend(raw_lang.bytes().map(|b| b.to_ascii_lowercase()));
+            if let Some(r) = reg {
+                bytes.push(b'_');
+                bytes.extend_from_slice(r);
+            }
             bytes.extend_from_slice(suffix.as_bytes());
             bytes.push(0);
             if !out.contains(&bytes) {
@@ -143,61 +154,64 @@ pub(super) fn posix_locale_candidates(tag: &str) -> Vec<Vec<u8>> {
     };
 
     if let Some(ref reg) = region {
-        push_pair(format!("{lang}_{reg}"));
+        push_pair(Some(reg));
     }
-    if let Some(default_reg) = default_region(&lang)
-        && region.as_deref() != Some(default_reg)
+    if let Some(default_reg) = default_region(raw_lang)
+        && region.as_ref() != Some(default_reg)
     {
-        push_pair(format!("{lang}_{default_reg}"));
+        push_pair(Some(default_reg));
     }
-    push_pair(lang);
+    push_pair(None);
     out
 }
 
 #[cfg(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
-fn default_region(lang: &str) -> Option<&'static str> {
-    match lang {
-        "ar" => Some("EG"),
-        "az" => Some("AZ"),
-        "bg" => Some("BG"),
-        "bs" => Some("BA"),
-        "ca" => Some("ES"),
-        "cs" => Some("CZ"),
-        "da" => Some("DK"),
-        "de" => Some("DE"),
-        "el" => Some("GR"),
-        "en" => Some("US"),
-        "es" => Some("ES"),
-        "et" => Some("EE"),
-        "fi" => Some("FI"),
-        "fr" => Some("FR"),
-        "he" => Some("IL"),
-        "hi" => Some("IN"),
-        "hr" => Some("HR"),
-        "hu" => Some("HU"),
-        "id" => Some("ID"),
-        "is" => Some("IS"),
-        "it" => Some("IT"),
-        "ja" => Some("JP"),
-        "ko" => Some("KR"),
-        "lt" => Some("LT"),
-        "lv" => Some("LV"),
-        "nb" | "no" => Some("NO"),
-        "nl" => Some("NL"),
-        "nn" => Some("NO"),
-        "pl" => Some("PL"),
-        "pt" => Some("PT"),
-        "ro" => Some("RO"),
-        "ru" => Some("RU"),
-        "sk" => Some("SK"),
-        "sl" => Some("SI"),
-        "sr" => Some("RS"),
-        "sv" => Some("SE"),
-        "th" => Some("TH"),
-        "tr" => Some("TR"),
-        "uk" => Some("UA"),
-        "vi" => Some("VN"),
-        "zh" => Some("CN"),
+fn default_region(lang: &str) -> Option<&'static [u8; 2]> {
+    let [a, b] = lang.as_bytes() else {
+        return None;
+    };
+    match &[a.to_ascii_lowercase(), b.to_ascii_lowercase()] {
+        b"ar" => Some(b"EG"),
+        b"az" => Some(b"AZ"),
+        b"bg" => Some(b"BG"),
+        b"bs" => Some(b"BA"),
+        b"ca" => Some(b"ES"),
+        b"cs" => Some(b"CZ"),
+        b"da" => Some(b"DK"),
+        b"de" => Some(b"DE"),
+        b"el" => Some(b"GR"),
+        b"en" => Some(b"US"),
+        b"es" => Some(b"ES"),
+        b"et" => Some(b"EE"),
+        b"fi" => Some(b"FI"),
+        b"fr" => Some(b"FR"),
+        b"he" => Some(b"IL"),
+        b"hi" => Some(b"IN"),
+        b"hr" => Some(b"HR"),
+        b"hu" => Some(b"HU"),
+        b"id" => Some(b"ID"),
+        b"is" => Some(b"IS"),
+        b"it" => Some(b"IT"),
+        b"ja" => Some(b"JP"),
+        b"ko" => Some(b"KR"),
+        b"lt" => Some(b"LT"),
+        b"lv" => Some(b"LV"),
+        b"nb" | b"no" => Some(b"NO"),
+        b"nl" => Some(b"NL"),
+        b"nn" => Some(b"NO"),
+        b"pl" => Some(b"PL"),
+        b"pt" => Some(b"PT"),
+        b"ro" => Some(b"RO"),
+        b"ru" => Some(b"RU"),
+        b"sk" => Some(b"SK"),
+        b"sl" => Some(b"SI"),
+        b"sr" => Some(b"RS"),
+        b"sv" => Some(b"SE"),
+        b"th" => Some(b"TH"),
+        b"tr" => Some(b"TR"),
+        b"uk" => Some(b"UA"),
+        b"vi" => Some(b"VN"),
+        b"zh" => Some(b"CN"),
         _ => None,
     }
 }

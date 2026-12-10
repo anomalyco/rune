@@ -127,13 +127,23 @@ pub(crate) fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<Hin
     let head = font.head().ok()?;
     let upem = head.units_per_em() as f64;
     let max_y = head.y_max() as f64;
-    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+    let mut stack_loc = [NormalizedCoord::default(); 16];
+    let heap_loc: Vec<NormalizedCoord>;
+    let location: &[NormalizedCoord] = if coords.len() <= stack_loc.len() {
+        for (dst, &src) in stack_loc.iter_mut().zip(coords) {
+            *dst = NormalizedCoord::from_bits(src);
+        }
+        &stack_loc[..coords.len()]
+    } else {
+        heap_loc = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+        &heap_loc
+    };
     let outlines = font.outline_glyphs();
     let top = |name: (u16, &[u8])| {
         let id = post_glyph(font, name)?;
         let g = outlines.get(GlyphId::new(id as u32))?;
         let mut pen = MaxYPen(f64::NEG_INFINITY);
-        g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(&location)), &mut pen).ok()?;
+        g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(location)), &mut pen).ok()?;
         Some(pen.0)
     };
     let x_height = top(O)?;
@@ -155,19 +165,30 @@ fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16>
         [0, 1, 0, 0] => Some(standard),
         [0, 2, 0, 0] => {
             let count = u16_at(32)? as usize;
-            let indices = (0..count).map(|g| u16_at(34 + 2 * g)).collect::<Option<Vec<u16>>>()?;
-            if let Some(g) = indices.iter().position(|&i| i == standard) {
+            let index_end = 34usize.checked_add(count.checked_mul(2)?)?;
+            let index_bytes = post.get(34..index_end)?;
+            let indices = index_bytes.as_chunks::<2>().0;
+            if let Some(g) = indices.iter().position(|pair| u16::from_be_bytes(*pair) == standard) {
                 return Some(g as u16);
             }
             // The font's own names, in order, for indices from 258 up.
-            let mut at = 34 + 2 * count;
-            let mut own = Vec::new();
+            let mut at = index_end;
+            let mut k = 0usize;
+            let mut found_k = None;
             while let Some(&len) = post.get(at) {
-                own.push(post.get(at + 1..at + 1 + len as usize)?);
-                at += 1 + len as usize;
+                let next = at + 1 + len as usize;
+                let s = post.get(at + 1..next)?;
+                if found_k.is_none() && s == name {
+                    found_k = Some(k);
+                }
+                k += 1;
+                at = next;
             }
-            let k = own.iter().position(|n| *n == name)?;
-            indices.iter().position(|&i| i as usize == 258 + k).map(|g| g as u16)
+            let target = u16::try_from(258usize.checked_add(found_k?)?).ok()?;
+            indices
+                .iter()
+                .position(|pair| u16::from_be_bytes(*pair) == target)
+                .map(|g| g as u16)
         }
         _ => None,
     }
@@ -177,8 +198,16 @@ fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16>
 /// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the values
 /// macOS 15.3 reports for the faces measured; other TrueType faces, Inter among them, report 0.
 fn descriptor_stem_height(font: &FontRef<'_>) -> f64 {
-    let name = font.localized_strings(StringId::POSTSCRIPT_NAME).next().map(|s| s.chars().collect::<String>()).unwrap_or_default();
+    let Some(ps) = font.localized_strings(StringId::POSTSCRIPT_NAME).next() else {
+        return 0.0;
+    };
     // SF Pro (SFNS.ttf) at every weight and optical size tried, and Helvetica Regular. iOS's
     // file names the same design `.SFUI-...`; its stemH is unmeasured, so it reports 0 here.
-    if name.starts_with(".SFNS") { 79.0 } else if name == "Helvetica" { 85.0 } else { 0.0 }
+    if ps.chars().take(5).eq(".SFNS".chars()) {
+        79.0
+    } else if ps.chars().eq("Helvetica".chars()) {
+        85.0
+    } else {
+        0.0
+    }
 }

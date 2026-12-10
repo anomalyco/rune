@@ -9,12 +9,15 @@
 //! preloads the common fallback families (symbols, emoji, CJK, monospace) on the same background
 //! worker so warmed apps hit memory with zero UI-thread fontconfig or file I/O.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Language, Script, SourceKind};
+
+use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 
 use super::blobs;
 use super::coverage::{canonical_script_cache_key, script_tags};
@@ -51,7 +54,10 @@ impl<K: Eq + Hash + Clone> PathCache<K> {
         paths.iter().map(|p| p.as_os_str().len()).sum()
     }
 
-    fn get(&self, key: &K) -> Option<Vec<PathBuf>> {
+    fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<Vec<PathBuf>>
+    where
+        K: Borrow<Q>,
+    {
         self.map.get(key).cloned()
     }
 
@@ -222,7 +228,7 @@ pub(super) fn try_cached_family_files(names: &[&str]) -> Option<Vec<PathBuf>> {
     let cache = family_cache().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for name in names {
-        let paths = cache.get(&name.to_lowercase())?;
+        let paths = with_lowercase(name, |key| cache.get(key))?;
         push_unique(&mut out, paths);
     }
     Some(out)
@@ -238,11 +244,12 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     for name in names {
-        let key = name.to_lowercase();
-        let cached = family_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key);
+        let cached = with_lowercase(name, |key| {
+            family_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+        });
         let paths = match cached {
             Some(paths) => paths,
             None => {
@@ -256,7 +263,7 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
                 family_cache()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, resolved.clone());
+                    .insert(to_lowercase_owned(name), resolved.clone());
                 resolved
             }
         };
