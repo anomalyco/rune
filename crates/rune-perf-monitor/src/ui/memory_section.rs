@@ -290,7 +290,7 @@ pub(crate) fn render_memory_section<S: 'static>(
                 typo::MICRO,
                 theme.text_muted,
             ))
-            .child(sep_dot(&format!("{key_prefix}-rs"), theme));
+            .child(sep_dot(&[key_prefix, "-rs"].concat(), theme));
     }
     if show_slope {
         let slope_str = slope_mb.map_or_else(
@@ -313,7 +313,7 @@ pub(crate) fn render_memory_section<S: 'static>(
     }
 
     let header = row()
-        .key(format!("{key_prefix}-mhdr"))
+        .key([key_prefix, "-mhdr"].concat())
         .w_full()
         .h(18.0)
         .items_center()
@@ -330,26 +330,26 @@ pub(crate) fn render_memory_section<S: 'static>(
     let gauges_ver = has_gauges.then_some((max_gauges, gauges_digest, *theme));
     let body_col = || {
         col()
-            .key(format!("{key_prefix}-mbody"))
+            .key([key_prefix, "-mbody"].concat())
             .w_full()
             .grow(1.0)
             .min_h(0.0)
     };
     let gauges_el = |gv: (usize, u64, PerfTheme)| {
-        rune::memo(format!("{key_prefix}-gauges"), gv, || {
+        rune::memo([key_prefix, "-gauges"].concat(), gv, || {
             render_byte_gauges(key_prefix, ctx.attribution.gauges, max_gauges, theme)
         })
     };
 
     let body = if p.status != ProcessStatus::Available {
         let wait_ver = (p.status, gauges_ver, *theme);
-        rune::memo(format!("{key_prefix}-mbody-wait"), wait_ver, || {
+        rune::memo([key_prefix, "-mbody-wait"].concat(), wait_ver, || {
             let placeholder = if p.status == ProcessStatus::Unsupported {
                 "Process memory unavailable on web"
             } else {
                 "Waiting for memory sample"
             };
-            let tray_key = format!("{key_prefix}-mplaceholder");
+            let tray_key = [key_prefix, "-mplaceholder"].concat();
             let label = ltr(placeholder, typo::MICRO, theme.text_faint);
             let tray = col().w_full().h_full().center().child(label);
             let tray = chart_tray(&tray_key, theme, 6.0, 8.0, tray);
@@ -445,10 +445,10 @@ pub(crate) fn render_memory_section<S: 'static>(
             ),
         );
         let mem_body_ver = (hero_ver, spark_ver, split_ver, rows_ver, gauges_ver);
-        rune::memo(format!("{key_prefix}-mbody"), mem_body_ver, || {
-            let hero = rune::memo(format!("{key_prefix}-mhero"), hero_ver, || {
+        rune::memo([key_prefix, "-mbody"].concat(), mem_body_ver, || {
+            let hero = rune::memo([key_prefix, "-mhero"].concat(), hero_ver, || {
                 let mut hero = row()
-                    .key(format!("{key_prefix}-mhero"))
+                    .key([key_prefix, "-mhero"].concat())
                     .w_full()
                     .h(18.0)
                     .gap(5.0)
@@ -467,13 +467,13 @@ pub(crate) fn render_memory_section<S: 'static>(
                         write_bytes_mb(s, Some(pk), false);
                     });
                     hero = hero
-                        .child(sep_dot(&format!("{key_prefix}-mpk"), theme))
+                        .child(sep_dot(&[key_prefix, "-mpk"].concat(), theme))
                         .child(ltr(peak, typo::MICRO, theme.text_faint));
                 }
                 hero
             });
 
-            let spark = rune::memo(format!("{key_prefix}-mspark"), spark_ver, || {
+            let spark = rune::memo([key_prefix, "-mspark"].concat(), spark_ver, || {
                 let spark_help = match pm.kind {
                     PrimaryMemoryKind::PrivateWs => {
                         "Private WS (solid) and counted live heap (dashed)."
@@ -486,12 +486,12 @@ pub(crate) fn render_memory_section<S: 'static>(
                     }
                 };
                 chart_tray(
-                    &format!("{key_prefix}-mspark-tray"),
+                    &[key_prefix, "-mspark-tray"].concat(),
                     theme,
                     6.0,
                     3.0,
                     chart_el(
-                        &format!("{key_prefix}-mspark"),
+                        &[key_prefix, "-mspark"].concat(),
                         ctx,
                         PerfChartKind::MemorySpark,
                         ChartOpts::default(),
@@ -511,7 +511,7 @@ pub(crate) fn render_memory_section<S: 'static>(
             if let Some(sv) = split_ver
                 && let Some(b) = bd
             {
-                sec = sec.child(rune::memo(format!("{key_prefix}-msplit"), sv, || {
+                sec = sec.child(rune::memo([key_prefix, "-msplit"].concat(), sv, || {
                     let heap_frac = b.heap_frac.clamp(0.0, 1.0);
                     let gap_lbl = if pm.kind == PrimaryMemoryKind::PrivateWs {
                         "non-heap private"
@@ -519,7 +519,7 @@ pub(crate) fn render_memory_section<S: 'static>(
                         "overhead"
                     };
                     row()
-                        .key(format!("{key_prefix}-msplit"))
+                        .key([key_prefix, "-msplit"].concat())
                         .w_full()
                         .h(3.0)
                         .radius(1.5)
@@ -538,11 +538,11 @@ pub(crate) fn render_memory_section<S: 'static>(
                 }));
             }
 
-            let mrows = rune::memo(format!("{key_prefix}-mrows"), rows_ver, || {
+            let mrows = rune::memo([key_prefix, "-mrows"].concat(), rows_ver, || {
                 let rows = build_memory_rows(&pm, bd.as_ref(), spark_h, show_hero_peak, has_gauges);
                 let row_h = if compact_stack { 13.5 } else { 14.0 };
                 let mut mrows = col()
-                    .key(format!("{key_prefix}-mrows"))
+                    .key([key_prefix, "-mrows"].concat())
                     .w_full()
                     .gap(1.5)
                     .shrink_by(0.0);
@@ -575,7 +575,7 @@ pub(crate) fn render_memory_section<S: 'static>(
     };
 
     col()
-        .key(format!("{key_prefix}-memory"))
+        .key([key_prefix, "-memory"].concat())
         .w_full()
         .h_full()
         .grow(1.0)
@@ -604,11 +604,11 @@ fn render_byte_gauges(
         ranked.sort_unstable_by_key(|&(idx, g)| (std::cmp::Reverse(g.bytes), idx));
     }
     let mut gcol = col()
-        .key(format!("{key_prefix}-gauges"))
+        .key([key_prefix, "-gauges"].concat())
         .w_full()
         .gap(1.5)
         .shrink_by(0.0)
-        .child(h_rule(&format!("{key_prefix}-gr"), theme));
+        .child(h_rule(&[key_prefix, "-gr"].concat(), theme));
     for (idx, (_, g)) in ranked.into_iter().enumerate() {
         let mut r = row()
             .key(format!("{key_prefix}-g-{idx}"))

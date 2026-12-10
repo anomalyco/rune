@@ -165,7 +165,7 @@ pub fn dual_wgsl() -> Option<String> {
     marked.then(|| {
         let body = windfoil.replacen(FS_ENTRY, "fn fs_premul(i: Out) -> vec4<f32> {", 1)
             .replacen(SUBPIXEL_OFF, "const OUTLINE_SUBPIXEL: bool = true;", 1);
-        format!("enable dual_source_blending;\n{body}\n{DUAL_ENTRY}")
+        ["enable dual_source_blending;\n", body.as_str(), "\n", DUAL_ENTRY].concat()
     })
 }
 

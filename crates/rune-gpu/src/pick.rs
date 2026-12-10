@@ -617,8 +617,8 @@ fn log(pick: Pick, adapters: Option<usize>) -> Pick {
     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     if gpu_log() || (adapters.is_some_and(|n| n > 1) && FIRST.swap(false, std::sync::atomic::Ordering::Relaxed)) {
         let info = pick.adapter.get_info();
-        let pci = if info.device_pci_bus_id.is_empty() { String::new() } else { format!(", {}", info.device_pci_bus_id) };
-        let compositor = pick.compositor.as_deref().map(|c| format!("; compositor on {c}")).unwrap_or_default();
+        let pci = if info.device_pci_bus_id.is_empty() { String::new() } else { [", ", info.device_pci_bus_id.as_str()].concat() };
+        let compositor = pick.compositor.as_deref().map(|c| ["; compositor on ", c].concat()).unwrap_or_default();
         eprintln!("rune: GPU {:?} ({}; {:?}, {:?}{pci}): {}{compositor}", info.name, crate::backend::label(&pick.adapter), info.backend, info.device_type, pick.reason.describe());
     }
     pick
@@ -628,7 +628,7 @@ fn log(pick: Pick, adapters: Option<usize>) -> Pick {
 /// an internal lock (such as `GPU_INIT`) must release it before calling this.
 #[doc(hidden)]
 pub fn report_failure(error: &str) {
-    let msg = format!("no GPU: {error}");
+    let msg = ["no GPU: ", error].concat();
     eprintln!("rune: {msg}");
     rune_core::diagnostic::emit(
         rune_core::diagnostic::DiagnosticSubsystem::Gpu,

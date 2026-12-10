@@ -331,7 +331,14 @@ pub fn sanitize_promise_name(raw: &str) -> String {
 /// Returns collision-free leaf filenames (case-insensitively deduplicated with `" (2)"`, `" (3)"`,
 /// etc., preserving extensions and staying within `MAX_FILENAME_UNITS`) preserving input order.
 #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[inline]
 pub fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    unique_sanitized_names_inner(&mut names.into_iter())
+}
+
+/// Non-generic body of [`unique_sanitized_names`], compiled once for every caller's iterator.
+#[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn unique_sanitized_names_inner<'a>(iter: &mut dyn Iterator<Item = &'a str>) -> Vec<String> {
     use std::fmt::Write as _;
     #[inline]
     fn lowercase_key(s: &str) -> String {
@@ -341,7 +348,6 @@ pub fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> V
             s.to_lowercase()
         }
     }
-    let iter = names.into_iter();
     let cap = iter.size_hint().0;
     let mut seen: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(cap, Default::default());
     let mut out = Vec::with_capacity(cap);

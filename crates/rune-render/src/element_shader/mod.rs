@@ -707,10 +707,12 @@ fn compile_pipeline_web(
     compile_pipeline_sync(device, pipeline_layout, format, spec)
 }
 
+#[cold]
+#[inline(never)]
 fn report_compile_error(why: &str) {
     #[cfg(target_arch = "wasm32")]
     web_sys::console::error_1(
-        &format!("rune: element shader failed to compile ({why}); drawing element unshaded").into(),
+        &["rune: element shader failed to compile (", why, "); drawing element unshaded"].concat().into(),
     );
     #[cfg(not(target_arch = "wasm32"))]
     eprintln!("rune: element shader failed to compile ({why}); drawing element unshaded");

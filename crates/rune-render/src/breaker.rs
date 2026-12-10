@@ -410,6 +410,8 @@ fn checked(device: &wgpu::Device, wake: &super::shader_check::WakeSlot, build: i
     Verdict::Later(super::shader_check::pop_scope_answer(scopes, wake))
 }
 
+#[cold]
+#[inline(never)]
 fn report(device: &wgpu::Device, feature: Feature, why: &str) {
     let fallback = match feature {
         Feature::Isolation => "isolated layers draw straight into their parent, without their opacity, blur, clip or turn",
