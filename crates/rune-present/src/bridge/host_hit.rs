@@ -372,7 +372,7 @@ impl PresentBridge {
         dispatch_exec!(
             &mut self.executor,
             p => p.retire_gpu_frame(frame_id),
-            t => { let _ = t.retire_gpu_frame(frame_id); }
+            t => { t.retire_gpu_frame(frame_id).ok(); }
         );
     }
 

@@ -557,10 +557,8 @@ fn decode_entity_at(after_amp: &str) -> Option<(char, usize)> {
             .or_else(|| after_amp.strip_prefix("#X"))
     {
         (r, 2, 16, u8::is_ascii_hexdigit)
-    } else if let Some(r) = after_amp.strip_prefix('#') {
-        (r, 1, 10, u8::is_ascii_digit)
     } else {
-        return None;
+        (after_amp.strip_prefix('#')?, 1, 10, u8::is_ascii_digit)
     };
     let len = rest.bytes().take(8).take_while(is_digit).count();
     (len > 0)
