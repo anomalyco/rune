@@ -485,6 +485,7 @@ fn on_long_press_drag_lifecycle_data_escape_unmount_and_live_only() {
     }
 
     let mut rt = Runtime::new(S { show: true, ..S::default() }, view, (200.0, 200.0), Env::default());
+    rt.check_live_only(false);
     rt.frame(0.0);
     let base_commits = rt.stats.commits;
 
