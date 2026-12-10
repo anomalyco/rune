@@ -1,6 +1,7 @@
 //! Lazily-spawned off-UI-thread readiness waiter for deferred producer acquire fences.
 
 use super::super::{Frame, NativeSurface};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 
@@ -32,7 +33,7 @@ struct WaitJob {
 
 #[derive(Default)]
 struct WaiterState {
-    jobs: Vec<WaitJob>,
+    jobs: VecDeque<WaitJob>,
     /// Most recent `frame_ptr` actively being polled off-lock so duplicate `watch` calls for the
     /// same deferred frame are coalesced without spawning duplicate jobs.
     in_flight: Option<(usize, usize)>,
@@ -81,7 +82,7 @@ impl DeferredWaiter {
                 return;
             }
             st.jobs.retain(|j| j.surface_key != surface_key);
-            st.jobs.push(WaitJob {
+            st.jobs.push_back(WaitJob {
                 surface_key,
                 frame_ptr,
                 frame: Arc::downgrade(frame),
@@ -93,13 +94,13 @@ impl DeferredWaiter {
         }
         let shared = Arc::new(WaiterShared {
             state: Mutex::new(WaiterState {
-                jobs: vec![WaitJob {
+                jobs: VecDeque::from([WaitJob {
                     surface_key,
                     frame_ptr,
                     frame: Arc::downgrade(frame),
                     surface,
                     step,
-                }],
+                }]),
                 in_flight: None,
                 stopped: false,
             }),
@@ -141,7 +142,9 @@ impl DeferredWaiter {
             let mut i = 0;
             while i < st.jobs.len() {
                 if st.jobs[i].surface_key == surface_key {
-                    out.push(st.jobs.remove(i));
+                    if let Some(job) = st.jobs.remove(i) {
+                        out.push(job);
+                    }
                 } else {
                     i += 1;
                 }
@@ -162,8 +165,8 @@ impl DeferredWaiter {
             while i < st.jobs.len() {
                 if keep(st.jobs[i].surface_key) {
                     i += 1;
-                } else {
-                    out.push(st.jobs.remove(i));
+                } else if let Some(job) = st.jobs.remove(i) {
+                    out.push(job);
                 }
             }
             out
@@ -220,9 +223,8 @@ fn run_waiter(shared: Arc<WaiterShared>) {
                 if st.stopped {
                     return;
                 }
-                if !st.jobs.is_empty() {
-                    let count = st.jobs.len();
-                    let job = st.jobs.remove(0);
+                let count = st.jobs.len();
+                if let Some(job) = st.jobs.pop_front() {
                     st.in_flight = Some((job.surface_key, job.frame_ptr));
                     let slice_ms = if count == 1 { 8 } else { 2 };
                     break (job, slice_ms);
@@ -250,7 +252,7 @@ fn run_waiter(shared: Arc<WaiterShared>) {
                 let superseded = st.stopped
                     || st.jobs.iter().any(|j| j.surface_key == job.surface_key);
                 if !superseded {
-                    st.jobs.push(job);
+                    st.jobs.push_back(job);
                 }
             }
             PollStatus::Ready => {

@@ -15,6 +15,7 @@ use super::gpu::Device;
 use super::machine::{LayerColorSpace, layer_input_space};
 use super::mf::{self, Picture};
 use crate::native_surface::Orient;
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,7 +68,7 @@ pub(super) struct Layer {
     context: ID3D11VideoContext1,
     processor: Option<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, ID3D11VideoProcessorOutputView)>,
     /// Input views of the decoder's textures, by texture and array slice.
-    inputs: Vec<(usize, u32, ID3D11VideoProcessorInputView)>,
+    inputs: VecDeque<(usize, u32, ID3D11VideoProcessorInputView)>,
     picture: Picture,
 }
 
@@ -105,7 +106,7 @@ impl Layer {
             };
             let video: ID3D11VideoDevice = device.device.cast().map_err(|_| "no video processor")?;
             let context: ID3D11VideoContext1 = device.context.cast().map_err(|_| "no video processor")?;
-            Ok(Layer { id: next_id(), swap, handle, size, buffer, video, context, processor: None, inputs: Vec::new(), picture })
+            Ok(Layer { id: next_id(), swap, handle, size, buffer, video, context, processor: None, inputs: VecDeque::new(), picture })
         }
     }
 
@@ -148,9 +149,9 @@ impl Layer {
                 let view = view.ok_or("video input")?;
                 // A decoder cycles a handful of textures; a new decoder's are new keys.
                 if self.inputs.len() >= 32 {
-                    self.inputs.remove(0);
+                    self.inputs.pop_front();
                 }
-                self.inputs.push((key, index, view.clone()));
+                self.inputs.push_back((key, index, view.clone()));
                 view
             }
         };

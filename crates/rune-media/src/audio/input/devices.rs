@@ -87,7 +87,7 @@ pub fn list_audio_input_devices() -> Vec<AudioInputDevice> {
 
 /// Normalizes, deduplicates, and deterministically sorts raw platform device descriptors.
 pub(crate) fn normalize_input_devices(raw: Vec<AudioInputDevice>) -> Vec<AudioInputDevice> {
-    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(raw.len());
     let mut out: Vec<AudioInputDevice> = Vec::with_capacity(raw.len());
 
     for item in raw {
@@ -127,17 +127,34 @@ pub(crate) fn normalize_input_devices(raw: Vec<AudioInputDevice>) -> Vec<AudioIn
         }
     }
 
-    out.sort_by(|a, b| {
+    out.sort_unstable_by(|a, b| {
         b.is_default
             .cmp(&a.is_default)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.name
+                    .bytes()
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .cmp(b.name.bytes().map(|byte| byte.to_ascii_lowercase()))
+            })
             .then_with(|| a.id.cmp(&b.id))
     });
     out
 }
 
 pub(super) fn clean_device_string(raw: &str) -> String {
-    raw.chars().filter(|&c| c != '\0').collect::<String>().trim().to_owned()
+    if !raw.as_bytes().contains(&0) {
+        return raw.trim().to_owned();
+    }
+    let mut cleaned = String::with_capacity(raw.len());
+    for part in raw.split('\0') {
+        cleaned.push_str(part);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.len() == cleaned.len() {
+        cleaned
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn normalize_channels(channels: u16) -> u16 {

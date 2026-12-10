@@ -7,7 +7,7 @@ pub use super::imported::{ImportResidency, ImportedSurface};
 use super::{supports_16bit_unorm, upload};
 #[cfg(not(target_arch = "wasm32"))]
 use super::completion::{CompletionWorker, Parked};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum tracked frames queued in `pending_submit` when a standalone `SurfaceImporter` user
@@ -42,7 +42,7 @@ pub struct SurfaceImporter {
     cache: HashMap<usize, CachedImport>,
     frame_gen: AtomicU64,
     last_prune_gen: u64,
-    pending_submit: Mutex<Vec<Arc<Imported>>>,
+    pending_submit: Mutex<VecDeque<Arc<Imported>>>,
     #[cfg(not(target_arch = "wasm32"))]
     completion: Mutex<Option<CompletionWorker>>,
     #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
@@ -86,7 +86,7 @@ impl SurfaceImporter {
             cache: HashMap::new(),
             frame_gen: AtomicU64::new(0),
             last_prune_gen: 0,
-            pending_submit: Mutex::new(Vec::new()),
+            pending_submit: Mutex::new(VecDeque::new()),
             #[cfg(not(target_arch = "wasm32"))]
             completion: Mutex::new(None),
             #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
@@ -407,7 +407,7 @@ impl SurfaceImporter {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn take_pending_submit(&self) -> Vec<Arc<Imported>> {
+    pub(super) fn take_pending_submit(&self) -> VecDeque<Arc<Imported>> {
         std::mem::take(&mut *self.pending_submit.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -425,7 +425,7 @@ impl SurfaceImporter {
         &self,
         queue: &wgpu::Queue,
         encoder: wgpu::CommandEncoder,
-        in_flight: Vec<Arc<Imported>>,
+        in_flight: VecDeque<Arc<Imported>>,
         completion: Option<&CompletionWorker>,
     ) -> wgpu::SubmissionIndex {
         self.advance_gen();
@@ -548,10 +548,10 @@ impl SurfaceImporter {
             let mut pending = self.pending_submit.lock().unwrap_or_else(|e| e.into_inner());
             if pending.iter().any(|existing| Arc::ptr_eq(&existing.frame, &imported.frame)) { return; }
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "android"))]
-            let evicted = (pending.len() >= MAX_PENDING_SUBMIT).then(|| pending.remove(0));
+            let evicted = if pending.len() >= MAX_PENDING_SUBMIT { pending.pop_front() } else { None };
             #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "android")))]
             let evicted: Option<Arc<Imported>> = None;
-            pending.push(imported.clone());
+            pending.push_back(imported.clone());
             evicted
         };
         drop(evicted);

@@ -43,6 +43,13 @@ pub(super) fn format_missing_element_error(element: &str) -> String {
     format!("GStreamer element '{element}' is not installed; {MISSING_GSTREAMER_HINT}")
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Formats a GStreamer bus error message concisely without leaking raw multiline debug dumps.
 pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
     let msg = message.trim();
@@ -51,8 +58,7 @@ pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
         .map(str::trim)
         .filter(|d| !d.is_empty())
         .and_then(|d| {
-            let lower = d.to_ascii_lowercase();
-            if lower.contains("missing") && lower.contains("plugin") {
+            if contains_ascii_ignore_case(d, b"missing") && contains_ascii_ignore_case(d, b"plugin") {
                 Some("missing GStreamer codec plugin")
             } else {
                 None
@@ -133,25 +139,28 @@ pub(super) fn validate_url(url: &str) -> Result<String, String> {
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return Err("media URL is missing a scheme".into());
     };
-    let scheme_lower = scheme.to_ascii_lowercase();
-    match scheme_lower.as_str() {
-        "http" | "https" | "rtsp" | "rtsps" | "rtp" | "udp" => {
-            if rest.is_empty() {
-                return Err("media URL has an empty host".into());
-            }
+    if scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("rtsp")
+        || scheme.eq_ignore_ascii_case("rtsps")
+        || scheme.eq_ignore_ascii_case("rtp")
+        || scheme.eq_ignore_ascii_case("udp")
+    {
+        if rest.is_empty() {
+            return Err("media URL has an empty host".into());
+        }
+        Ok(trimmed.to_owned())
+    } else if scheme.eq_ignore_ascii_case("file") {
+        // Only local file URLs (`file:///...` or `file://localhost/...`) are permitted.
+        if rest.starts_with('/') {
             Ok(trimmed.to_owned())
+        } else if let Some(after) = rest.strip_prefix("localhost/") {
+            Ok(format!("file:///{after}"))
+        } else {
+            Err("unsupported file URL host (only local file:/// URLs are allowed)".into())
         }
-        "file" => {
-            // Only local file URLs (`file:///...` or `file://localhost/...`) are permitted.
-            if rest.starts_with('/') {
-                Ok(trimmed.to_owned())
-            } else if let Some(after) = rest.strip_prefix("localhost/") {
-                Ok(format!("file:///{after}"))
-            } else {
-                Err("unsupported file URL host (only local file:/// URLs are allowed)".into())
-            }
-        }
-        _ => Err(format!("unsupported media URL scheme '{scheme_lower}'")),
+    } else {
+        Err(format!("unsupported media URL scheme '{}'", scheme.to_ascii_lowercase()))
     }
 }
 
