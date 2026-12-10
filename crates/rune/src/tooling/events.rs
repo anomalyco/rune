@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[path = "events/inspect_dispatch.rs"]
 mod inspect_dispatch;
 #[allow(unused_imports)]
 pub(crate) use inspect_dispatch::*;
