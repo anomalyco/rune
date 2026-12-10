@@ -185,7 +185,7 @@ fn stale_layouts_stay_within_their_budget_newest_kept() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    // Each 451-byte entry costs 451 * 40 + 1280 = 19,320 B; 600 entries = ~11.05 MiB > 2 MiB.
+    // Each 451-byte entry costs 451 * 40 + 1280 = 19,320 B; 600 entries = ~11.05 MiB > 1 MiB.
     let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
     for label in &labels {
         text.layout_rich(label, &[], style, 2.0, None);

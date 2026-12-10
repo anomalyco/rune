@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Shaped-layout cache stale eviction budgets and oversized `parley::LayoutContext` scratch
 //! reset state machine.
 

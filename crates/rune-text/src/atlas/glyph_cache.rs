@@ -398,9 +398,11 @@ impl GlyphCache {
         self.sync_gauge();
     }
 
-    /// Drops orphaned entries and the spare buffer while shrinking per-entry buffers during soft
-    /// trims (`idle_rest == false`); at idle rest (`idle_rest == true`) additionally evicts cold
-    /// entries not painted on the latest frame and enforces `IDLE_BYTES` / `IDLE_ENTRIES`.
+    /// During soft trims (`idle_rest == false`), drops orphaned entries, the spare buffer, and
+    /// offscreen entries unpainted for `>= MOUNTED_COLD_FRAMES` frames, shrinks per-entry buffers,
+    /// and evicts `> SOFT_TRIM_STALE_FRAMES` LRU entries down to `ACTIVE_SOFT_BYTES`; at idle
+    /// rest (`idle_rest == true`), keeps only latest-frame entries within `IDLE_BYTES` /
+    /// `IDLE_ENTRIES`.
     pub(crate) fn trim(&mut self, idle_rest: bool) {
         self.trim_with(idle_rest, |_| false);
     }
@@ -795,3 +797,7 @@ impl TextSystem {
 #[cfg(test)]
 #[path = "glyph_cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "glyph_cache_trim_tests.rs"]
+mod trim_tests;

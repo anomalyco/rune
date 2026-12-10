@@ -469,19 +469,26 @@ impl TextSystem {
 
     #[doc(hidden)]
     pub fn rest(&mut self) {
-        self.trim_caches(false);
+        self.trim_caches(false, true);
     }
 
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): drops
     /// stale entries outside the last commit unless a mounted node still holds a strong `Rc`
     /// reference to them, shrinks sparse cache tables and scratch buffers, resets peak Parley
-    /// layout scratch, drops orphaned glyph runs, and trims this thread's fallback measurer.
+    /// layout scratch, evicts orphaned, stale cache-only, and cold offscreen glyph runs (within
+    /// the active soft byte cap), and trims this thread's fallback measurer.
     #[doc(hidden)]
     pub fn trim_unused(&mut self) {
-        self.trim_caches(true);
+        self.trim_caches(true, true);
     }
 
-    fn trim_caches(&mut self, keep_held: bool) {
+    /// Like [`Self::trim_unused`], without invoking `crate::measure::rest()` so the thread-local
+    /// fallback `Measurer` can trim itself while its `RefCell` is borrowed.
+    pub(crate) fn trim_unused_local(&mut self) {
+        self.trim_caches(true, false);
+    }
+
+    fn trim_caches(&mut self, keep_held: bool, trim_measurer: bool) {
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
             let cap = (m.len().saturating_mul(2)).max(floor);
             if m.capacity() > cap {
@@ -584,7 +591,9 @@ impl TextSystem {
             }
         }
         self.sync_fonts_gauge();
-        crate::measure::rest();
+        if trim_measurer {
+            crate::measure::rest();
+        }
     }
 
     /// The keys of the layouts held now, for [`Self::keep_prepared`].
