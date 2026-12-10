@@ -116,7 +116,7 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         return Err(ctx.error(&format!("ui.each: too many items ({len}; max {MAX_ITEMS})")));
     }
     if len == 0 {
-        return Ok(ctx.new_array_with_capacity(0));
+        return Ok(ctx.new_array(0));
     }
     let key_field = ctx.as_str(key_by);
     let ver_field = ctx.as_str(ver_by);
@@ -166,11 +166,7 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         out.push(wrap_handle(handle));
         ctx.truncate_slots(mark);
     }
-    let arr = ctx.new_array_with_capacity(out.len());
-    for handle in out {
-        ctx.array_push(arr, handle);
-    }
-    Ok(arr)
+    Ok(ctx.new_array_from(&out))
 }
 
 fn eval_picker(

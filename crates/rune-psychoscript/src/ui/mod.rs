@@ -511,7 +511,7 @@ impl Event {
     }
 }
 
-/// One render's built elements, addressed by generation-tagged 48-bit inline token handles.
+/// One render's built elements, addressed by generation-tagged 47-bit inline token handles (bit 47 reserved for UI handles).
 pub(crate) struct Arena {
     slots: Vec<Option<El>>,
     generation: u64,
@@ -538,10 +538,10 @@ pub(crate) fn next_render() -> u64 {
 
 const SLOT_BITS: u32 = 20;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
-const GEN_BITS: u32 = 28;
-const GEN_MASK: u64 = (1 << GEN_BITS) - 1; // 28-bit generation + 20-bit slot = 48 bits <= TOKEN_MASK
+const GEN_BITS: u32 = 27;
+const GEN_MASK: u64 = (1 << GEN_BITS) - 1; // 27-bit generation + 20-bit slot = 47 bits <= MAX_UI_HANDLE (bit 47 tags UI handles)
 const MAX_HANDLE: u64 = (GEN_MASK << SLOT_BITS) | SLOT_MASK;
-const _: () = assert!(MAX_HANDLE <= psychoscript::TOKEN_MASK);
+const _: () = assert!(MAX_HANDLE <= Val::MAX_UI_HANDLE);
 
 #[inline]
 pub(crate) const fn next_generation(cur: u64) -> u64 {
@@ -690,17 +690,16 @@ impl Slots<'_> {
     }
 }
 
-/// Wraps a 48-bit arena handle into an inline, zero-allocation NaN-boxed [`Val::Token`].
+/// Wraps a 47-bit arena handle into an inline, zero-allocation NaN-boxed UI [`Val::Token`] (bit 47 set).
 #[inline]
 pub(crate) const fn wrap_handle(handle: u64) -> Val {
-    debug_assert!(handle <= Val::MAX_TOKEN);
-    Val::token(handle)
+    Val::ui_handle(handle)
 }
 
-/// Extracts the 48-bit arena handle from an inline [`Val::Token`] element handle.
+/// Extracts the 47-bit arena handle from an internal UI [`Val::Token`], ignoring host tokens.
 #[inline]
 pub(crate) const fn unwrap_handle(v: Val) -> Option<u64> {
-    v.as_token()
+    v.as_ui_handle()
 }
 
 impl Env {

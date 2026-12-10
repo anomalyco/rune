@@ -171,7 +171,7 @@ impl<'a, 'b> RawCtx<'a, 'b> {
             return Val::Num(n);
         }
         if let Some(tok) = v.as_token() {
-            return Val::Token(tok);
+            return Val::from_raw_token(tok);
         }
         let kind = match self.inner.type_of(v) {
             "string" => SlotKind::Str,
@@ -204,7 +204,7 @@ impl<'a, 'b> RawCtx<'a, 'b> {
             Val::Null => psychoscript::Val::null(),
             Val::Bool(b) => psychoscript::Val::bool(b),
             Val::Num(n) => psychoscript::Val::num(n),
-            Val::Token(payload) => psychoscript::Val::token(payload),
+            Val::Token(bits) => psychoscript::Val::token(bits.raw()),
             Val::Slot(fgen, idx, _) => {
                 debug_assert_eq!(
                     fgen, self.frame_gen,
@@ -355,7 +355,10 @@ impl RawHost for RawCtx<'_, '_> {
             let arr = self.inner.array_with_capacity(items.len());
             for &item in items {
                 let iv = self.to_inner(item);
-                self.inner.array_push(arr, iv).ok();
+                match self.inner.array_push(arr, iv) {
+                    Ok(ok) => debug_assert!(ok),
+                    Err(_) => break,
+                }
             }
             arr
         };

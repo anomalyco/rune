@@ -665,7 +665,7 @@ fn data_from_val_checked(
         });
         return Data::Map(fields);
     }
-    // Functions inside arrays and `SlotKind::Other` (symbols, bigints, etc.) are not cached.
+    // Functions inside arrays, `Val::Token` handles, and `SlotKind::Other` (symbols, bigints, etc.) are not cached.
     *cacheable = false;
     Data::Nil
 }

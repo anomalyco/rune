@@ -258,12 +258,6 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow_mut().new_array_with_capacity(capacity)
     }
 
-    /// Creates an empty JS array with pre-reserved backing capacity for up to `capacity` elements.
-    #[inline]
-    pub fn new_array_with_capacity(&mut self, capacity: usize) -> Val {
-        self.raw.borrow_mut().new_array_with_capacity(capacity)
-    }
-
     /// Creates a JS array initialized from `items` in a single native allocation.
     #[inline]
     pub fn new_array_from(&mut self, items: &[Val]) -> Val {

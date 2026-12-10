@@ -192,6 +192,7 @@ fn data_to_val_presized_object_and_array_parity_and_bounded_slots() {
 
     let round_tripped = script
         .with_ctx(|ctx| {
+            assert_eq!(Data::from_val(ctx, crate::bridge::Val::token(1)), Data::Nil);
             let mark = ctx.slot_mark();
             let val = expected.to_val(ctx);
             // Only the returned root object occupies a `ValBuf` slot; nested child slots were freed.

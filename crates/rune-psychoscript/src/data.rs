@@ -298,7 +298,7 @@ fn to_val_inner(data: &Data, ctx: &mut HostCtx<'_>, depth: usize) -> Val {
         Data::Bytes(b) => ctx.new_bytes(b),
         Data::List(_) | Data::Map(_) if depth >= MAX_DEPTH => Val::NULL,
         Data::List(items) => {
-            let arr = ctx.new_array_with_capacity(items.len());
+            let arr = ctx.new_array(items.len());
             for item in items {
                 let mark = ctx.slot_mark();
                 let val = to_val_inner(item, ctx, depth + 1);
