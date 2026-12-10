@@ -10,9 +10,9 @@ use crate::live::{Live, LiveRev};
 use crate::shape::Shape;
 use crate::sync::lock_unpoisoned;
 
+use super::super::scene::VectorFit;
 use super::limits::LottieAnimation;
 use super::player::{LottiePlayer, LottieStep};
-use super::super::scene::VectorFit;
 
 type CompleteCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -27,6 +27,28 @@ struct ControlInner {
 #[derive(Clone)]
 pub struct LottieControl {
     inner: Arc<ControlInner>,
+}
+
+/// Forwards each `fn name(args)` to the locked [`LottiePlayer`]; `=> rev` also bumps
+/// [`LottieControl::rev`] so mounted elements wake.
+macro_rules! player_setters {
+    ($($(#[$doc:meta])* fn $name:ident($($arg:ident: $ty:ty),*) $(=> $rev:ident)?;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(&self, $($arg: $ty),*) {
+            lock_unpoisoned(&self.inner.player).$name($($arg),*);
+            $(self.inner.$rev.bump();)?
+        }
+    )*};
+}
+
+/// Reads each `fn name() -> T` from the locked [`LottiePlayer`].
+macro_rules! player_getters {
+    ($($(#[$doc:meta])* fn $name:ident() -> $ret:ty;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(&self) -> $ret {
+            lock_unpoisoned(&self.inner.player).$name()
+        }
+    )*};
 }
 
 impl fmt::Debug for LottieControl {
@@ -68,74 +90,35 @@ impl LottieControl {
         Arc::clone(lock_unpoisoned(&self.inner.player).animation())
     }
 
-    /// Starts or resumes playback.
-    pub fn play(&self) {
-        lock_unpoisoned(&self.inner.player).play();
-    }
-
-    /// Pauses playback at the current frame.
-    pub fn pause(&self) {
-        lock_unpoisoned(&self.inner.player).pause();
-    }
-
-    /// Stops playback and rewinds to frame 0 (or segment start), waking mounted elements.
-    pub fn stop(&self) {
-        lock_unpoisoned(&self.inner.player).stop();
-        self.inner.rev.bump();
-    }
-
-    /// Enables or disables continuous looping.
-    pub fn set_looping(&self, looping: bool) {
-        lock_unpoisoned(&self.inner.player).set_looping(looping);
-    }
-
-    /// Sets explicit [`AnimLoop`] mode.
-    pub fn set_loop_mode(&self, mode: AnimLoop) {
-        lock_unpoisoned(&self.inner.player).set_loop_mode(mode);
-    }
-
-    /// Sets signed playback speed multiplier.
-    pub fn set_speed(&self, speed: f32) {
-        lock_unpoisoned(&self.inner.player).set_speed(speed);
-    }
-
-    /// Sets sampling cadence cap.
-    pub fn set_rate(&self, rate: AnimRate) {
-        lock_unpoisoned(&self.inner.player).set_rate(rate);
-    }
-
-    /// Shorthand for `self.set_rate(AnimRate::from_fps(fps))`.
-    pub fn set_fps(&self, fps: f32) {
-        lock_unpoisoned(&self.inner.player).set_fps(fps);
-    }
-
-    /// Configures the static authored frame held under reduced motion.
-    pub fn set_reduced_motion_frame(&self, frame: f64) {
-        lock_unpoisoned(&self.inner.player).set_reduced_motion_frame(frame);
-    }
-
-    /// Seeks to scene seconds `secs` and wakes mounted elements.
-    pub fn seek_secs(&self, secs: f64) {
-        lock_unpoisoned(&self.inner.player).seek_secs(secs);
-        self.inner.rev.bump();
-    }
-
-    /// Seeks to authored composition `frame` and wakes mounted elements.
-    pub fn seek_frame(&self, frame: f64) {
-        lock_unpoisoned(&self.inner.player).seek_frame(frame);
-        self.inner.rev.bump();
-    }
-
-    /// Seeks to normalized `progress` (`0.0..=1.0`) and wakes mounted elements.
-    pub fn seek_progress(&self, progress: f32) {
-        lock_unpoisoned(&self.inner.player).seek_progress(progress);
-        self.inner.rev.bump();
-    }
-
-    /// Restricts playback to authored frame range `[from_frame, to_frame]`.
-    pub fn set_segment_frames(&self, from_frame: f64, to_frame: f64) {
-        lock_unpoisoned(&self.inner.player).set_segment_frames(from_frame, to_frame);
-        self.inner.rev.bump();
+    player_setters! {
+        /// Starts or resumes playback.
+        fn play();
+        /// Pauses playback at the current frame.
+        fn pause();
+        /// Stops playback and rewinds to frame 0 (or segment start), waking mounted elements.
+        fn stop() => rev;
+        /// Enables or disables continuous looping.
+        fn set_looping(looping: bool);
+        /// Sets explicit [`AnimLoop`] mode.
+        fn set_loop_mode(mode: AnimLoop);
+        /// Sets signed playback speed multiplier.
+        fn set_speed(speed: f32);
+        /// Sets sampling cadence cap.
+        fn set_rate(rate: AnimRate);
+        /// Shorthand for `self.set_rate(AnimRate::from_fps(fps))`.
+        fn set_fps(fps: f32);
+        /// Configures the static authored frame held under reduced motion.
+        fn set_reduced_motion_frame(frame: f64);
+        /// Seeks to scene seconds `secs` and wakes mounted elements.
+        fn seek_secs(secs: f64) => rev;
+        /// Seeks to authored composition `frame` and wakes mounted elements.
+        fn seek_frame(frame: f64) => rev;
+        /// Seeks to normalized `progress` (`0.0..=1.0`) and wakes mounted elements.
+        fn seek_progress(progress: f32) => rev;
+        /// Restricts playback to authored frame range `[from_frame, to_frame]`.
+        fn set_segment_frames(from_frame: f64, to_frame: f64) => rev;
+        /// Clears any active segment restriction.
+        fn clear_segment() => rev;
     }
 
     /// Plays a named marker segment. Returns `false` if no marker with `name` exists.
@@ -145,12 +128,6 @@ impl LottieControl {
             self.inner.rev.bump();
         }
         ok
-    }
-
-    /// Clears any active segment restriction.
-    pub fn clear_segment(&self) {
-        lock_unpoisoned(&self.inner.player).clear_segment();
-        self.inner.rev.bump();
     }
 
     /// Registers a completion callback invoked outside internal locks whenever a finite
@@ -197,39 +174,21 @@ impl LottieControl {
         }
     }
 
-    /// True when playing.
-    pub fn is_playing(&self) -> bool {
-        lock_unpoisoned(&self.inner.player).is_playing()
-    }
-
-    /// True when looping continuously.
-    pub fn is_looping(&self) -> bool {
-        lock_unpoisoned(&self.inner.player).is_looping()
-    }
-
-    /// True when a finite play has finished.
-    pub fn is_completed(&self) -> bool {
-        lock_unpoisoned(&self.inner.player).is_completed()
-    }
-
-    /// Current signed speed multiplier.
-    pub fn speed(&self) -> f32 {
-        lock_unpoisoned(&self.inner.player).speed()
-    }
-
-    /// Current sampled authored composition frame.
-    pub fn current_frame(&self) -> f64 {
-        lock_unpoisoned(&self.inner.player).current_frame()
-    }
-
-    /// Current sampled scene timestamp in seconds.
-    pub fn position_secs(&self) -> f64 {
-        lock_unpoisoned(&self.inner.player).position_secs()
-    }
-
-    /// Current normalized progress in `0.0..=1.0`.
-    pub fn progress(&self) -> f32 {
-        lock_unpoisoned(&self.inner.player).progress()
+    player_getters! {
+        /// True when playing.
+        fn is_playing() -> bool;
+        /// True when looping continuously.
+        fn is_looping() -> bool;
+        /// True when a finite play has finished.
+        fn is_completed() -> bool;
+        /// Current signed speed multiplier.
+        fn speed() -> f32;
+        /// Current sampled authored composition frame.
+        fn current_frame() -> f64;
+        /// Current sampled scene timestamp in seconds.
+        fn position_secs() -> f64;
+        /// Current normalized progress in `0.0..=1.0`.
+        fn progress() -> f32;
     }
 
     /// Samples the current frame fitted into `viewport` without holding internal locks during

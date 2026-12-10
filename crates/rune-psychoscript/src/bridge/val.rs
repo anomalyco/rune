@@ -97,9 +97,8 @@ impl Val {
     #[inline]
     pub(crate) const fn ui_handle(raw_47: u64) -> Self {
         debug_assert!(raw_47 <= Self::MAX_UI_HANDLE);
-        Val::Token(TokenBits(
-            Self::UI_TOKEN_BIT | (raw_47 & Self::MAX_UI_HANDLE),
-        ))
+        let bits = Self::UI_TOKEN_BIT | (raw_47 & Self::MAX_UI_HANDLE);
+        Val::Token(TokenBits(bits))
     }
 
     /// Extracts the 47-bit payload of an internal `@rune/ui` element handle, or `None` for
@@ -142,13 +141,10 @@ impl Val {
 
     #[inline]
     pub const fn is_obj_ref(self) -> bool {
+        use SlotKind as K;
         matches!(
             self,
-            Val::Slot(
-                _,
-                _,
-                SlotKind::Object | SlotKind::Array | SlotKind::Function | SlotKind::Bytes
-            )
+            Val::Slot(_, _, K::Object | K::Array | K::Function | K::Bytes)
         )
     }
 
@@ -181,34 +177,21 @@ impl Val {
     #[inline]
     pub fn as_i64(self) -> Option<i64> {
         let n = self.as_f64()?;
-        if n.is_finite()
-            && n.fract() == 0.0
-            && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&n)
-        {
-            Some(n as i64)
-        } else {
-            None
-        }
+        let safe = (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&n);
+        (n.is_finite() && n.fract() == 0.0 && safe).then_some(n as i64)
     }
 
     #[inline]
     pub fn as_u32(self) -> Option<u32> {
         let n = self.as_f64()?;
-        if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= u32::MAX as f64 {
-            Some(n as u32)
-        } else {
-            None
-        }
+        (n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= u32::MAX as f64).then_some(n as u32)
     }
 
     #[inline]
     pub fn as_i32(self) -> Option<i32> {
         let n = self.as_f64()?;
-        if n.is_finite() && n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-            Some(n as i32)
-        } else {
-            None
-        }
+        let in_range = n >= i32::MIN as f64 && n <= i32::MAX as f64;
+        (n.is_finite() && n.fract() == 0.0 && in_range).then_some(n as i32)
     }
 }
 
@@ -226,37 +209,16 @@ impl From<f64> for Val {
     }
 }
 
-impl From<i32> for Val {
-    #[inline]
-    fn from(n: i32) -> Self {
-        Val::Num(n as f64)
-    }
+/// Widens host integers to a JS number (`f64`, exact up to `2^53`).
+macro_rules! impl_from_int {
+    ($($int:ty),*) => {$(
+        impl From<$int> for Val {
+            #[inline]
+            fn from(n: $int) -> Self {
+                Val::Num(n as f64)
+            }
+        }
+    )*};
 }
 
-impl From<u32> for Val {
-    #[inline]
-    fn from(n: u32) -> Self {
-        Val::Num(n as f64)
-    }
-}
-
-impl From<i64> for Val {
-    #[inline]
-    fn from(n: i64) -> Self {
-        Val::Num(n as f64)
-    }
-}
-
-impl From<u64> for Val {
-    #[inline]
-    fn from(n: u64) -> Self {
-        Val::Num(n as f64)
-    }
-}
-
-impl From<usize> for Val {
-    #[inline]
-    fn from(n: usize) -> Self {
-        Val::Num(n as f64)
-    }
-}
+impl_from_int!(i32, u32, i64, u64, usize);
