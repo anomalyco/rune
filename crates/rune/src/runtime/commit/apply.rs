@@ -739,7 +739,7 @@ impl RuntimeCore {
                     self.commit.retained.commit_splice(&self.tree.nodes[..present_len], env_stamp, #[cfg(debug_assertions)] retained_snapshots);
                 }
                 relayout::CommitKind::Relayout => self.commit.retained.update_env_stamp(env_stamp),
-                relayout::CommitKind::Remount => {}
+                relayout::CommitKind::Remount => self.commit.retained.refresh_global_node_flags(&self.tree.nodes[..present_len]),
             }
         }
         skip_spans.clear();

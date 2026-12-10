@@ -226,3 +226,231 @@ fn release_pin_clears_at_end_and_marks_only_target_viewport_detached() {
     let a = reqs.reveals().find(|r| r.viewport == "a").unwrap();
     assert!(!a.at_end && a.detach, "follow-up place preserves detach");
 }
+
+#[test]
+fn glide_reveal_state_machine_transitions_and_cancellations() {
+    use super::super::reveal::{GLIDE_SETTLE_PASSES, ScrollReveal};
+
+    let mut state = GlideRevealState::Idle;
+    let id = NodeId(42);
+    let reveal = ScrollReveal::center(Some("vp".into()), "r90".into(), true);
+
+    // BeginApproach -> Approaching + Launch effect.
+    let eff = step_glide_reveal(
+        &mut state,
+        GlideRevealEvent::BeginApproach {
+            id,
+            viewport: "root/vp".into(),
+            reveal: reveal.clone(),
+            detached: false,
+            estimated_end: 2000.0,
+        },
+    );
+    assert_eq!(eff, Effects::one(GlideRevealEffect::Launch { estimated_end: 2000.0, detached: false }));
+    assert!(matches!(state, GlideRevealState::Approaching { estimated_end, detached: false, .. } if (estimated_end - 2000.0).abs() < 1e-6));
+
+    // Tick outside overscan window stays Approaching with zero effects.
+    let eff = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 1650.0, viewport_h: 200.0, gliding: true });
+    assert_eq!(eff, Effects::none());
+    assert!(matches!(state, GlideRevealState::Approaching { .. }));
+
+    // ReleasePin marks active glide reveal detached.
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::ReleasePin { viewport: "root/vp" });
+    assert!(matches!(state, GlideRevealState::Approaching { detached: true, .. }));
+
+    // Entering destination overscan window transitions Approaching -> SettlingExact + RefineExact.
+    let eff = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 1820.0, viewport_h: 200.0, gliding: true });
+    assert_eq!(eff, Effects::one(GlideRevealEffect::RefineExact));
+    assert!(matches!(state, GlideRevealState::SettlingExact { passes_left, detached: true, .. } if passes_left == GLIDE_SETTLE_PASSES));
+
+    // Measured geometry shift retargets GlideTo and decrements passes_left.
+    let eff = step_glide_reveal(
+        &mut state,
+        GlideRevealEvent::Refined {
+            mounted: true,
+            target_offset: 2060.0,
+            current_offset: 1820.0,
+            aim_offset: Some(2000.0),
+            viewport_h: 200.0,
+            gliding: true,
+        },
+    );
+    assert_eq!(eff, Effects::one(GlideRevealEffect::Retarget { target_offset: 2060.0, detached: true }));
+    assert!(matches!(state, GlideRevealState::SettlingExact { passes_left, .. } if passes_left == GLIDE_SETTLE_PASSES - 1));
+
+    // Matching aim while gliding burns zero passes.
+    let eff = step_glide_reveal(
+        &mut state,
+        GlideRevealEvent::Refined {
+            mounted: true,
+            target_offset: 2060.1,
+            current_offset: 1950.0,
+            aim_offset: Some(2060.0),
+            viewport_h: 200.0,
+            gliding: true,
+        },
+    );
+    assert_eq!(eff, Effects::none());
+    assert!(matches!(state, GlideRevealState::SettlingExact { passes_left, .. } if passes_left == GLIDE_SETTLE_PASSES - 1));
+
+    // Landing on the measured offset returns to Idle.
+    let eff = step_glide_reveal(
+        &mut state,
+        GlideRevealEvent::Refined {
+            mounted: true,
+            target_offset: 2060.0,
+            current_offset: 2060.0,
+            aim_offset: None,
+            viewport_h: 200.0,
+            gliding: false,
+        },
+    );
+    assert_eq!(eff, Effects::none());
+    assert_eq!(state, GlideRevealState::Idle);
+
+    // Stop on another viewport leaves active state alone; Cancel resets to Idle.
+    let _ = step_glide_reveal(
+        &mut state,
+        GlideRevealEvent::BeginApproach {
+            id,
+            viewport: "root/vp".into(),
+            reveal,
+            detached: false,
+            estimated_end: 2000.0,
+        },
+    );
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::Stop { viewport: "root/other" });
+    assert!(matches!(state, GlideRevealState::Approaching { .. }));
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::Cancel);
+    assert_eq!(state, GlideRevealState::Idle);
+}
+
+#[test]
+fn long_jump_animated_reveal_commits_once_on_frame_zero_and_lands_exact() {
+    use std::borrow::Cow;
+    use crate::el::{col, el, text};
+    use crate::{Cx, El, Env, Runtime, ScrollSpec};
+
+    const DT: f64 = 1.0 / 60.0;
+
+    fn list_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 200.0).child(
+            col()
+                .key("vp")
+                .size(300.0, 200.0)
+                .scroll(ScrollSpec::default())
+                .child(col().key("list").w_full().virtual_overscan(0.5, 0.25).virtual_rows(
+                    120,
+                    30.0, // estimate intentionally differs from actual 44/52pt heights
+                    |_: &(), i| Cow::Owned(format!("r{i}")),
+                    |_: &(), i| {
+                        let h = if i.is_multiple_of(2) { 44.0 } else { 52.0 };
+                        el().w_full().h(h).child(text(format!("row {i}")))
+                    },
+                )),
+        )
+    }
+
+    let scroll_offset = |rt: &Runtime<()>| -> f64 {
+        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
+    };
+
+    let mut rt = Runtime::new((), list_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(scroll_offset(&rt), 0.0);
+
+    // 1. `unless_visible` on an already-mounted visible row does 0 commits and 0 movement.
+    let commits0 = rt.stats.commits;
+    rt.update_if(|_, tx| {
+        tx.scroll_center_unless_visible_in("vp", "r1");
+        false
+    });
+    rt.frame(DT);
+    assert_eq!(rt.stats.commits, commits0, "unless_visible on mounted visible row must run 0 commits");
+    assert_eq!(scroll_offset(&rt), 0.0, "unless_visible on mounted visible row must not move");
+    assert!(rt.scroll.requests.glide_reveal().is_idle());
+
+    // 2. Animated long-jump reveal to unmounted r90 (> GLIDE_REACH * viewport away):
+    //    frame 0 runs at most 1 commit at the glide launch point without mounting r90.
+    let commits1 = rt.stats.commits;
+    rt.update_if(|_, tx| {
+        tx.scroll_center_in("vp", "r90");
+        false
+    });
+    let animating = rt.frame(DT);
+    assert!(animating, "long-jump animated reveal must glide across frames");
+    assert!(
+        rt.stats.commits - commits1 <= 1,
+        "frame 0 of long-jump animated reveal must run at most 1 commit, ran {}",
+        rt.stats.commits - commits1
+    );
+    assert!(
+        matches!(rt.scroll.requests.glide_reveal(), GlideRevealState::Approaching { .. }),
+        "expected Approaching state after frame 0, got {:?}",
+        rt.scroll.requests.glide_reveal()
+    );
+    assert!(
+        !rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("r90")),
+        "frame 0 must not mount destination row r90 before gliding into its window"
+    );
+
+    // Advance until glide finishes; r90 must mount and settle centred on its exact measured geometry.
+    for _ in 0..360 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
+    assert!(
+        rt.scroll.requests.glide_reveal().is_idle(),
+        "glide reveal must return to Idle on landing, got {:?}",
+        rt.scroll.requests.glide_reveal()
+    );
+    let r90 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("r90") && !e.exiting)
+        .expect("r90 must be mounted after glide lands");
+    let r90_mid = r90.rect[1] + r90.rect[3] * 0.5;
+    assert!(
+        (r90_mid - 100.0).abs() < 1.5,
+        "r90 must land centred at viewport midpoint 100.0, got {r90_mid} (rect={:?})",
+        r90.rect
+    );
+
+    // 3. User wheel scroll input cancels Approaching cleanly without pulling back to target.
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 0.0);
+        false
+    });
+    rt.frame(DT);
+    assert_eq!(scroll_offset(&rt), 0.0);
+
+    rt.update_if(|_, tx| {
+        tx.scroll_center_in("vp", "r90");
+        false
+    });
+    rt.frame(DT);
+    assert!(matches!(rt.scroll.requests.glide_reveal(), GlideRevealState::Approaching { .. }));
+    let before_wheel = scroll_offset(&rt);
+
+    rt.wheel(150.0, 100.0, 120.0);
+    rt.frame(DT);
+    assert!(
+        rt.scroll.requests.glide_reveal().is_idle(),
+        "user wheel scroll must cancel Approaching state, got {:?}",
+        rt.scroll.requests.glide_reveal()
+    );
+    for _ in 0..120 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
+    assert!(
+        scroll_offset(&rt) < before_wheel,
+        "cancelled glide must stay where user scrolled ({} vs launch {})",
+        scroll_offset(&rt),
+        before_wheel
+    );
+}

@@ -332,6 +332,59 @@ impl Measurement<'_> {
             }
         }
 
+        // Staying keyed rows/items keep their exact paths and moved subtrees (`Node::take_moved`),
+        // so mounted `RetainedRegion`s inside staying reused rows stay valid in `RetainedRegistry`
+        // even when rows enter or leave above them. Fall back to a full rebuild whenever any
+        // mounted `RetainedRegion` under a planned list or `virtual_items` container sits outside
+        // a staying reused row/item (so leaving regions disconnect cleanly). Entering rows with a
+        // `RetainedRegion` are caught below by `replayed.retained_seen`.
+        if !self.retained.path_to_id.is_empty() {
+            let under_row = |p: &str, row_path: &str| {
+                p == row_path
+                    || p.strip_prefix(row_path)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            };
+            for plan in &plans {
+                match plan {
+                    Plan::List(plan) => {
+                        if !self.retained.has_under(&plan.path) {
+                            continue;
+                        }
+                        let keys = &self.virtuals[&plan.path].keys;
+                        let all_stay = self.retained.paths_under(&plan.path).all(|p| {
+                            plan.mounted_indices().any(|row_i| {
+                                let key = &keys[row_i];
+                                plan.can_reuse_row(self.nodes, self.layout, key, row_i)
+                                    && plan.mounted_rows.get(key).is_some_and(|&(rs, _)| {
+                                        under_row(p, self.nodes[rs].path.as_str())
+                                    })
+                            })
+                        });
+                        if !all_stay {
+                            self.virtual_items.clear_staged();
+                            return RemountOutcome::Fallback;
+                        }
+                    }
+                    Plan::Items(plan) => {
+                        if !self.retained.has_under(&plan.path) {
+                            continue;
+                        }
+                        let all_stay = self.retained.paths_under(&plan.path).all(|p| {
+                            plan.next_mounted.iter().any(|key| {
+                                plan.mounted_items.get(key).is_some_and(|&(is, _)| {
+                                    under_row(p, self.nodes[is].path.as_str())
+                                })
+                            })
+                        });
+                        if !all_stay {
+                            self.virtual_items.clear_staged();
+                            return RemountOutcome::Fallback;
+                        }
+                    }
+                }
+            }
+        }
+
         let mut kept_rows = HashSet::default();
         for plan in &plans {
             match plan {
