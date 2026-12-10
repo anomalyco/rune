@@ -141,24 +141,26 @@ impl Keycaps {
 fn key_label(ev: &KeyEvent) -> (String, bool) {
     let m = ev.mods;
     let chord = m.cmd || m.ctrl || m.alt || m.logo;
-    let key = match &ev.key {
+    // Borrowed for the fixed labels: only the title-cased text and `F<n>` allocate, as the
+    // glyphs and the label are joined into `out` below.
+    let key: std::borrow::Cow<'_, str> = match &ev.key {
         Key::Text(s) if !chord => return (s.clone(), true),
-        Key::Text(s) if s == " " => "␣".to_owned(),
-        Key::Text(s) => key_table::title_case(s),
+        Key::Text(s) if s == " " => "␣".into(),
+        Key::Text(s) => key_table::title_case(s).into(),
         Key::Command(c) => {
             let mods = Mods { cmd: true, ..m };
             let mut out = key_table::modifier_glyphs(mods);
             out.push(if *c == ' ' { '␣' } else { key_table::cap_char(*c) });
             return (out, false);
         }
-        Key::Function(n) => format!("F{n}"),
+        Key::Function(n) => format!("F{n}").into(),
         // Its own flag is already in `mods`.
         Key::Modifier { modifier: crate::Modifier::Fn, .. } => "fn".into(),
         Key::Modifier { modifier: crate::Modifier::AltGraph, .. } => "AltGr".into(),
         Key::Modifier { modifier: crate::Modifier::HyperLeft | crate::Modifier::HyperRight, .. } => "Hyper".into(),
         Key::Modifier { modifier: crate::Modifier::MetaLeft | crate::Modifier::MetaRight, .. } => "Meta".into(),
         Key::Modifier { .. } => return (key_table::modifier_glyphs(m), false),
-        other => key_table::overlay_key_label(other).unwrap_or("").to_owned(),
+        other => key_table::overlay_key_label(other).unwrap_or("").into(),
     };
     let mut out = key_table::modifier_glyphs(m);
     out.push_str(&key);

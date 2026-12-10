@@ -27,7 +27,14 @@ impl LiveCore {
         let other = m.alt || (cfg!(target_os = "macos") && m.ctrl) || (cfg!(not(target_os = "macos")) && m.logo);
         if !self.is_open() || other || region == Region::Stage { return Nav::Pass; }
         let letter = match &ev.key {
-            Key::Text(t) if !m.cmd => t.chars().next().filter(|_| t.chars().count() == 1).map(|c| c.to_ascii_lowercase()),
+            // Exactly one char: two `next` calls, not a count of the whole text.
+            Key::Text(t) if !m.cmd => {
+                let mut chars = t.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Some(c.to_ascii_lowercase()),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         let in_side = region == Region::Side;

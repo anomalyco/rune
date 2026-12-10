@@ -76,8 +76,8 @@ fn rows(allow: &[Allow]) -> Vec<AllowRow> {
 /// the cell they name.
 pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
     let jobs: Vec<(usize, (String, Job))> = cells.into_iter().filter(|c| c.0.contains(filter)).enumerate().collect();
+    let out = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     let jobs = std::sync::Mutex::new(jobs);
-    let out = std::sync::Mutex::new(Vec::new());
     let one = |name: String, job: Job| {
         let rec = job();
         evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
@@ -107,7 +107,8 @@ pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
         });
     }
     let mut cells = out.into_inner().unwrap();
-    cells.sort_by_key(|c| c.0);
+    // Each index comes from `enumerate` once, so the unstable sort yields the same order.
+    cells.sort_unstable_by_key(|c| c.0);
     cells.into_iter().map(|c| c.1).collect()
 }
 

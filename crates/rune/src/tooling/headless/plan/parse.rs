@@ -191,6 +191,7 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
                 pairs.push((secs, path));
             }
             pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            out.reserve(pairs.len());
             for (secs, path) in pairs {
                 out.push(make(Some(secs), path));
             }
@@ -346,15 +347,24 @@ fn parse_crop(idx: usize, val: &Value) -> Result<PlanCrop, String> {
             return Err(format!("shot #{idx}: \"crop\" must not be empty"));
         }
         if s.contains(',') {
-            let parts: Vec<f64> = s
-                .split(',')
-                .map(|p| p.trim().parse::<f64>())
-                .collect::<Result<_, _>>()
-                .map_err(|_| format!("shot #{idx}: \"crop\" must be a key/path or x,y,w,h in points"))?;
-            if parts.len() != 4 {
+            // Parsed into a fixed array, no `Vec`: every part must parse (first error wins, as
+            // a collect would), then exactly 4 must be present.
+            let mut rect = [0.0f64; 4];
+            let mut count = 0usize;
+            for part in s.split(',') {
+                let v = part
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("shot #{idx}: \"crop\" must be a key/path or x,y,w,h in points"))?;
+                if let Some(slot) = rect.get_mut(count) {
+                    *slot = v;
+                }
+                count += 1;
+            }
+            if count != 4 {
                 return Err(format!("shot #{idx}: \"crop\" rectangle must have 4 values (x,y,w,h)"));
             }
-            return parse_crop_rect_f32(idx, [parts[0], parts[1], parts[2], parts[3]]);
+            return parse_crop_rect_f32(idx, rect);
         }
         return Ok(PlanCrop::Key(s.to_owned()));
     }

@@ -464,7 +464,14 @@ pub(crate) fn timed<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 /// one list share it.
 #[cfg(debug_assertions)]
 pub(crate) fn handler_site(name: &str, path: &str) -> String {
-    format!("{name} {}", path.chars().filter(|c| !c.is_ascii_digit()).collect::<String>())
+    // One exact-capacity buffer: the digit-free runs of `path` are copied as slices.
+    let mut site = String::with_capacity(name.len() + 1 + path.len());
+    site.push_str(name);
+    site.push(' ');
+    for run in path.split(|c: char| c.is_ascii_digit()) {
+        site.push_str(run);
+    }
+    site
 }
 
 /// Warns once in debug builds when a turn hits its follow-up round cap (`MAX_POLL_ROUNDS`)

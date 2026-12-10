@@ -253,7 +253,14 @@ pub(crate) fn translate_mac_key(input: MacKeyInput<'_>) -> TranslatedMacKey {
     if mods.cmd {
         let base = unmod
             .or(typed)
-            .and_then(|s| (s.chars().count() == 1).then(|| s.chars().next()).flatten())
+            .and_then(|s| {
+                // Exactly one char: two `next` calls, not a count of the whole text.
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Some(c),
+                    _ => None,
+                }
+            })
             .or_else(|| physical.and_then(crate::shortcuts::us_char));
         if let Some(c) = base {
             let key = if c == ' ' {

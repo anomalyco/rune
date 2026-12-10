@@ -382,7 +382,7 @@ pub(super) fn rebind_capture_target(
     state.frame_anim = win.frame_anim;
     state.idle = win.idle;
     state.has_comp = win.app.has_compositor();
-    state.placed = win.placed.clone();
+    state.placed.clone_from(&win.placed);
     if let Some(p) = win.early_place.take() { state.early_place = Some(p); }
     state.reports = crate::frame::encoded::FrameReports::with_observability(
         win.on_frame_encoded.take(),

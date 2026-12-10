@@ -176,8 +176,8 @@ pub(super) fn transient_dwell(
                     frame: *k0,
                     detail: format!(
                         "\"{}\" changed to \"{}\" after {:.0} ms (< 120 ms)",
-                        old.chars().take(32).collect::<String>(),
-                        new.chars().take(32).collect::<String>(),
+                        head(old, 32),
+                        head(new, 32),
                         (*k1 - *k0) as f64 / hz * 1000.0
                     ),
                 });
@@ -238,6 +238,11 @@ pub(super) fn transient_dwell(
             j = m;
         }
     }
+}
+
+/// The first `n` chars of `s`, borrowed: `s.chars().take(n)` without collecting a copy.
+pub(super) fn head(s: &str, n: usize) -> &str {
+    s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
 
 pub(crate) fn transient_flap_count(
