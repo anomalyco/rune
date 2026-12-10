@@ -38,6 +38,7 @@ mod pdf;
 pub mod pixels;
 #[doc(hidden)]
 pub mod place;
+mod probe;
 mod readback;
 mod scaled;
 #[cfg(test)]
@@ -50,8 +51,7 @@ mod tests;
 
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
-pub use cache::ImageCache;
-pub use cache::RgbaError;
+pub use cache::{ImageCache, RgbaError};
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;
@@ -71,15 +71,13 @@ pub use mips::scaled_dimensions;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
+pub use probe::{RasterInfo, probe_raster};
 #[doc(hidden)]
 pub use readback::CopyPixels;
 pub use readback::FrameRgba;
-pub use svg::sanitize::SanitizedSvg;
-pub use svg::sanitize::SvgDiagnostic;
-pub use svg::sanitize::SvgDiagnosticKind;
-pub use svg::sanitize::SvgLimits;
-pub use svg::sanitize::admit_icon_svg;
-pub use svg::sanitize::sanitize_svg;
+pub use svg::sanitize::{
+    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
+};
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;

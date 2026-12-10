@@ -180,8 +180,8 @@ pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
 pub use image::{
     AnimationControl, ColorGamut, FrameRgba, Image, ImageCache, ImageError, ImageFilter, ImageId,
     ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
-    LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RgbaError, SanitizedSvg,
-    SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
+    LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterInfo, RgbaError,
+    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, probe_raster, sanitize_svg,
 };
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,

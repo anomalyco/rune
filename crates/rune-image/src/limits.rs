@@ -305,6 +305,32 @@ impl ImageLimits {
         }
     }
 
+    /// Promotes source limits for [`crate::probe_raster`] so callers probing large rasters
+    /// before scaled loads validate against `max_source_side`, `max_source_pixels`, and
+    /// `max_source_alloc` (each inheriting the corresponding output limit when unset).
+    ///
+    /// When a caller explicitly raises `max_source_pixels` without tightening `max_alloc` or
+    /// setting `max_source_alloc`, the default 256 MiB RGBA8 buffer cap is lifted so probing
+    /// matches streaming/DCT-scaled decoders that never allocate a full-size source buffer.
+    pub(crate) const fn for_probe(self) -> Self {
+        let max_alloc = match self.max_source_alloc {
+            Some(v) => v,
+            None if self.max_alloc < MAX_ALLOC => self.max_alloc,
+            None if self.max_source_pixels.is_some() => u64::MAX,
+            None => self.max_alloc,
+        };
+        Self {
+            max_side: self.max_source_side(),
+            max_pixels: self.max_source_pixels(),
+            max_alloc,
+            max_source_side: self.max_source_side,
+            max_source_pixels: self.max_source_pixels,
+            max_source_alloc: self.max_source_alloc,
+            stream_animations_over: self.stream_animations_over,
+            first_frame_only: self.first_frame_only,
+        }
+    }
+
     /// Promotes source side and pixel limits for web header preflight on scaled loads, where the
     /// browser resizes during `createImageBitmap` without returning a full-size RGBA buffer to
     /// WASM. Output dimensions are still validated against `self.fits(nw, nh, 4)`.

@@ -204,7 +204,7 @@ fn check_webp(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageErro
     }
 }
 
-fn read_riff_chunk(bytes: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
+pub(crate) fn read_riff_chunk(bytes: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
     let header = bytes.get(pos..pos.checked_add(8)?)?;
     let fourcc: [u8; 4] = bytes_at(header, 0)?;
     let size = usize::try_from(le_u32(header, 4)?).ok()?;
@@ -293,7 +293,7 @@ fn check_bmp_dib(dib: &[u8], ico_halved_height: bool, limits: ImageLimits) -> Re
     Ok((w, h))
 }
 
-fn is_ico(bytes: &[u8]) -> bool {
+pub(crate) fn is_ico(bytes: &[u8]) -> bool {
     bytes.len() >= 6 && bytes[0] == 0 && bytes[1] == 0 && matches!(bytes[2], 1 | 2) && bytes[3] == 0
 }
 
