@@ -518,10 +518,10 @@ fn find_in_visible(src: &str, vis: &str, segments: &[Seg], needle: &Needle<'_>, 
             }
         }
         Needle::Insensitive { folded: q, ascii: true } if vis.is_ascii() => {
-            lower.clear();
-            lower.push_str(vis);
-            lower.make_ascii_lowercase();
-            for (v0, _) in lower.match_indices(q.as_str()) {
+            let hay = if vis.bytes().any(|b| b.is_ascii_uppercase()) {
+                lower.clear(); lower.push_str(vis); lower.make_ascii_lowercase(); lower.as_str()
+            } else { vis };
+            for (v0, _) in hay.match_indices(q.as_str()) {
                 let ranges = map_vis_range(src, segments, &mut seg_idx, v0..v0 + q.len());
                 if !ranges.is_empty() { out.push(ranges); }
             }

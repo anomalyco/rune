@@ -699,8 +699,10 @@ impl<K: Eq> SyntaxSessionPool<K> {
             if self.entries[0].1.compact_if_bloated() {
                 bytes = self.entries[0].1.memory_bytes();
             }
-            if drop_lone_oversized && bytes > self.max_bytes {
-                let (key, session) = self.entries.remove(0);
+            if drop_lone_oversized
+                && bytes > self.max_bytes
+                && let Some((key, session)) = self.entries.pop()
+            {
                 on_evict(key, session);
                 evicted += 1;
             }

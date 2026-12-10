@@ -220,7 +220,7 @@ impl DiffState {
         let key = (f as u32, side, c);
         let chunk = self.chunks.borrow().get(&key);
         let chunk = chunk.unwrap_or_else(|| {
-            let mut text = String::new();
+            let mut text = String::with_capacity(CHUNK as usize * 48);
             let mut starts = Vec::with_capacity(CHUNK as usize + 1);
             let base = c * CHUNK + 1;
             for i in 0..CHUNK {
@@ -396,10 +396,25 @@ pub(super) fn build_layout(
     only: Option<usize>,
     edit: Option<(usize, u32, u32)>,
 ) -> BuiltLayout {
-    let mut rows = Vec::new();
-    let mut keys = Vec::new();
+    let (mut est_rows, mut est_hunks) = (0usize, 0usize);
+    for (f, file) in files.iter().enumerate() {
+        if only.is_some_and(|o| o != f) {
+            continue;
+        }
+        est_rows += 1;
+        if !ui[f].collapsed {
+            est_hunks += file.hunks.len();
+            if file.hunks.is_empty() {
+                est_rows += 1;
+            } else {
+                est_rows += file.hunks.iter().map(|h| h.lines.len()).sum::<usize>();
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(est_rows);
+    let mut keys = Vec::with_capacity(est_rows);
     let mut file_rows = Vec::with_capacity(files.len());
-    let mut hunk_rows = Vec::new();
+    let mut hunk_rows = Vec::with_capacity(est_hunks);
     let mut seen: HashMap<(u8, u32), u32, BuildHasherDefault<rune_motion::Fx>> = HashMap::default();
     for (f, file) in files.iter().enumerate() {
         let fu = f as u32;

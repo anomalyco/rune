@@ -22,8 +22,8 @@ pub static GITHUB: Icon = Icon {
 /// What an app draws before an external link: the site's favicon, once it has it.
 pub(super) type FaviconWire = (Rc<dyn Fn(&str) -> Option<Pixels>>, std::any::TypeId);
 
-/// The host of an `http` or `https` URL, lowercased, without its user, port or path.
-pub(super) fn link_host(url: &str) -> Option<String> {
+/// The host of an `http` or `https` URL, borrowed without its user, port or path.
+pub(super) fn link_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).or_else(|| {
         let (scheme, rest) = url.split_once("://")?;
         (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")).then_some(rest)
@@ -31,7 +31,7 @@ pub(super) fn link_host(url: &str) -> Option<String> {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = if host.starts_with('[') { host.split_inclusive(']').next().unwrap_or(host) } else { host.split(':').next().unwrap_or(host) };
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    (!host.is_empty()).then_some(host)
 }
 
 impl MarkdownStyle {
@@ -96,9 +96,10 @@ impl Renderer<'_> {
             if inl.text.get(*a..*b).is_none_or(|t| t.trim().is_empty()) {
                 continue;
             }
-            let icon = match self.link_favicon.as_ref().filter(|_| host != "github.com").and_then(|(f, _)| f(url)) {
+            let is_github = host.eq_ignore_ascii_case("github.com");
+            let icon = match self.link_favicon.as_ref().filter(|_| !is_github).and_then(|(f, _)| f(url)) {
                 Some(pixels) => InlineIcon::image(pixels).radius(2.0),
-                None => InlineIcon::glyph(if host == "github.com" { &GITHUB } else { &GLOBE }).color(self.s.accent),
+                None => InlineIcon::glyph(if is_github { &GITHUB } else { &GLOBE }).color(self.s.accent),
             };
             e = e.inline_icon(*a, icon.size(size).gap(gap));
         }

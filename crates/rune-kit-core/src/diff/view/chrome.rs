@@ -120,7 +120,7 @@ impl View {
             let mut add = |how: Expand, glyph: &'static Icon, label: String| {
                 let btn = l.apply_hover_motion(
                     row()
-                        .key(format!("{how:?}"))
+                        .key(how.key())
                         .size(l.glyph(24.0), l.glyph(24.0))
                         .center()
                         .radius(6.0)
