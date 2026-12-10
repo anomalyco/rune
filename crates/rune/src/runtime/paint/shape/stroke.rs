@@ -1,5 +1,9 @@
-//! Zero-allocation TLS scratch reuse and bounded MRU expansion cache for styled and translucent
-//! strokes painted via [`super::push_expanded_stroke`].
+//! Bounded TLS scratch reuse and MRU expansion cache for styled and translucent strokes painted
+//! via [`super::push_expanded_stroke`].
+//!
+//! Both the scratch buffers and the MRU cache are thread-local (shared across all windows/runtimes
+//! painting on the same thread) and are cleared on idle rest and hidden-window release via
+//! [`clear_stroke_cache`].
 
 use std::cell::{RefCell, RefMut};
 use std::hash::{Hash, Hasher};

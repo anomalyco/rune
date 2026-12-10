@@ -5,6 +5,7 @@ use std::f64::consts::{PI, TAU};
 
 use crate::shape::LineCap;
 
+use super::dash::DashScratch;
 use super::{GEOM_EPS, LineJoin};
 
 /// Maximum chord sagitta error (in the caller's coordinate unit) when tessellating round arcs.
@@ -139,39 +140,64 @@ pub(super) fn arc_steps(r: f64, sweep: f64) -> usize {
     tol_steps.clamp(min_steps, max_steps.max(min_steps).min(MAX_CIRCLE_STEPS))
 }
 
-/// Clusters piece indices whose conservative AABBs overlap via X-sweep + union-find so
-/// disjoint dash pieces expand directly in O(N) while touching or overlapping dashes union
-/// together under `FillRule::NonZero`.
-pub(super) fn cluster_aabbs(boxes: &[[f64; 4]]) -> Vec<Vec<usize>> {
+/// Clusters piece indices whose conservative AABBs overlap via X-sweep + union-find into CSR
+/// ranges (`dash.group_ranges` slicing `dash.group_members`), reusing TLS scratch with zero
+/// per-group `Vec` allocations so disjoint dash pieces expand directly while touching or
+/// overlapping dashes union together under `FillRule::NonZero`.
+pub(super) fn cluster_aabbs_into(dash: &mut DashScratch) {
+    let boxes = &dash.boxes;
     let count = boxes.len();
-    let mut parent: Vec<usize> = (0..count).collect();
-    let mut order: Vec<usize> = (0..count).collect();
+    dash.parent.clear();
+    dash.parent.extend(0..count);
+    dash.order.clear();
+    dash.order.extend(0..count);
     // Unique indices break equal-`min_x` ties deterministically.
-    order.sort_unstable_by(|&a, &b| boxes[a][0].total_cmp(&boxes[b][0]).then(a.cmp(&b)));
+    dash.order.sort_unstable_by(|&a, &b| boxes[a][0].total_cmp(&boxes[b][0]).then(a.cmp(&b)));
     let pad_of = |b: [f64; 4]| (b[2] - b[0]).max(b[3] - b[1]).max(1.0) * 1e-5;
 
     for idx_a in 0..count {
-        let i = order[idx_a];
+        let i = dash.order[idx_a];
         let bi = boxes[i];
         let pad_i = pad_of(bi);
-        for &j in &order[idx_a + 1..] {
+        for &j in &dash.order[idx_a + 1..] {
             let bj = boxes[j];
             let pad = pad_i.max(pad_of(bj));
             if bj[0] > bi[2] + pad {
                 break;
             }
             if bj[1] <= bi[3] + pad && bi[1] <= bj[3] + pad {
-                uf_union(&mut parent, i, j);
+                uf_union(&mut dash.parent, i, j);
             }
         }
     }
 
-    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); count];
+    dash.group_counts.clear();
+    dash.group_counts.resize(count, 0);
     for i in 0..count {
-        let root = uf_find(&mut parent, i);
-        groups[root].push(i);
+        let root = uf_find(&mut dash.parent, i);
+        dash.parent[i] = root;
+        dash.group_counts[root] += 1;
     }
-    groups
+
+    dash.group_ranges.clear();
+    let mut offset = 0u32;
+    for c in &mut dash.group_counts {
+        let len = *c;
+        *c = offset;
+        if len > 0 {
+            dash.group_ranges.push((offset, len));
+            offset += len;
+        }
+    }
+
+    dash.group_members.clear();
+    dash.group_members.resize(count, 0);
+    for i in 0..count {
+        let root = dash.parent[i];
+        let pos = dash.group_counts[root] as usize;
+        dash.group_members[pos] = i;
+        dash.group_counts[root] += 1;
+    }
 }
 
 fn uf_find(parent: &mut [usize], mut x: usize) -> usize {

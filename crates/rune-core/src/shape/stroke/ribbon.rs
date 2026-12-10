@@ -1,4 +1,4 @@
-//! Direct O(N) non-overlapping ribbon triangulation and bounded TLS scratch buffers for
+//! Direct O(N)-expected non-overlapping ribbon triangulation and bounded TLS scratch buffers for
 //! [`expand_stroke_into`](super::expand_stroke_into).
 //!
 //! For locally-clean polylines whose ribbon boundary is simple (no self-intersections or inner
@@ -10,8 +10,9 @@
 use std::cell::{RefCell, RefMut};
 use std::f64::consts::{PI, TAU};
 
+use super::dash::DashScratch;
 use super::joins::{arc_steps, offset_pt};
-use super::simple::{BndSeg, boundary_is_simple};
+use super::simple::{SimpleScratch, boundary_is_simple};
 use super::{GEOM_EPS, LineCap, LineJoin, dist2_sq};
 
 const MAX_RETAINED_PTS: usize = 4_096;
@@ -50,7 +51,7 @@ pub(super) struct RibbonScratch {
     arc_ranges: Vec<(u32, u32)>,
     bnd_a: Vec<usize>,
     bnd_b: Vec<usize>,
-    sweep_segs: Vec<BndSeg>,
+    simple: SimpleScratch,
     pub(super) verts: Vec<[f32; 2]>,
     pub(super) tris: Vec<([usize; 3], u32)>,
 }
@@ -73,7 +74,7 @@ impl RibbonScratch {
             arc_ranges: Vec::new(),
             bnd_a: Vec::new(),
             bnd_b: Vec::new(),
-            sweep_segs: Vec::new(),
+            simple: SimpleScratch::new(),
             verts: Vec::new(),
             tris: Vec::new(),
         }
@@ -95,26 +96,28 @@ impl RibbonScratch {
         trim_vec(&mut self.arc_ranges, MAX_RETAINED_PTS);
         trim_vec(&mut self.bnd_a, MAX_RETAINED_VERTS);
         trim_vec(&mut self.bnd_b, MAX_RETAINED_VERTS);
-        trim_vec(&mut self.sweep_segs, MAX_RETAINED_VERTS);
+        self.simple.trim_retained(MAX_RETAINED_VERTS);
         trim_vec(&mut self.verts, MAX_RETAINED_VERTS);
         trim_vec(&mut self.tris, MAX_RETAINED_TRIS);
     }
 }
 
-/// Top-level TLS scratch owned by [`super::expand_stroke_into`], split so `local` and `ribbon`
-/// borrow disjointly.
+/// Top-level TLS scratch owned by [`super::expand_stroke_into`], split so `local`, `dash`, and
+/// `ribbon` borrow disjointly.
 pub(super) struct StrokeScratch {
     pub(super) local: Vec<[f64; 2]>,
+    pub(super) dash: DashScratch,
     pub(super) ribbon: RibbonScratch,
 }
 
 impl StrokeScratch {
     const fn new() -> Self {
-        Self { local: Vec::new(), ribbon: RibbonScratch::new() }
+        Self { local: Vec::new(), dash: DashScratch::new(), ribbon: RibbonScratch::new() }
     }
 
     fn trim_retained(&mut self) {
         trim_vec(&mut self.local, MAX_RETAINED_PTS);
+        self.dash.trim_retained(MAX_RETAINED_PTS);
         self.ribbon.trim_retained();
     }
 }
@@ -147,13 +150,15 @@ pub(super) fn with_stroke_scratch<R>(f: impl FnOnce(&mut StrokeScratch) -> R) ->
     })
 }
 
-/// Attempts direct O(N) non-overlapping ribbon triangulation for one centered `f64` polyline
-/// piece. On `true`, `scratch.verts` and `scratch.tris` hold the exact verified non-overlapping
-/// mesh (possibly empty if the piece had no vertices). On `false`, the caller falls back to the
-/// general contour + planar-arrangement path.
+/// Attempts direct O(N)-expected non-overlapping ribbon triangulation for one anchor-centered
+/// `f64` polyline piece, emitting final world-space `f32` vertices (`(local + anchor) as f32`)
+/// before triangle-area and boundary-simplicity verification so post-anchor `f32` rounding can
+/// never flip or overlap a triangle. On `true`, `scratch.verts` and `scratch.tris` hold the
+/// verified world-space mesh; on `false`, the caller falls back to contour + planar arrangement.
 pub(super) fn try_expand_direct_ribbon(
     points: &[[f64; 2]],
     closed: bool,
+    anchor: [f64; 2],
     hw: f64,
     cap: LineCap,
     join: LineJoin,
@@ -277,10 +282,10 @@ pub(super) fn try_expand_direct_ribbon(
     };
     if !closed {
         let (p0, pm, last) = (scratch.clean[0], scratch.clean[n_pts - 1], m - 1);
-        let Some(rs0) = push_vert(&mut scratch.verts, offset_pt(p0, ext_n(scratch.right_n[0], scratch.dirs[0], -1.0), hw)) else { return false; };
-        let Some(ls0) = push_vert(&mut scratch.verts, offset_pt(p0, ext_n(scratch.left_n[0], scratch.dirs[0], -1.0), hw)) else { return false; };
-        let Some(re1) = push_vert(&mut scratch.verts, offset_pt(pm, ext_n(scratch.right_n[last], scratch.dirs[last], 1.0), hw)) else { return false; };
-        let Some(le1) = push_vert(&mut scratch.verts, offset_pt(pm, ext_n(scratch.left_n[last], scratch.dirs[last], 1.0), hw)) else { return false; };
+        let Some(rs0) = push_vert(&mut scratch.verts, offset_pt(p0, ext_n(scratch.right_n[0], scratch.dirs[0], -1.0), hw), anchor) else { return false; };
+        let Some(ls0) = push_vert(&mut scratch.verts, offset_pt(p0, ext_n(scratch.left_n[0], scratch.dirs[0], -1.0), hw), anchor) else { return false; };
+        let Some(re1) = push_vert(&mut scratch.verts, offset_pt(pm, ext_n(scratch.right_n[last], scratch.dirs[last], 1.0), hw), anchor) else { return false; };
+        let Some(le1) = push_vert(&mut scratch.verts, offset_pt(pm, ext_n(scratch.left_n[last], scratch.dirs[last], 1.0), hw), anchor) else { return false; };
         scratch.r_start[0] = rs0;
         scratch.l_start[0] = ls0;
         scratch.r_end[last] = re1;
@@ -292,15 +297,15 @@ pub(super) fn try_expand_direct_ribbon(
         let p = scratch.starts[i];
         match scratch.corners[i] {
             CornerKind::Collinear => {
-                let Some(rv) = push_vert(&mut scratch.verts, offset_pt(p, scratch.right_n[i], hw)) else { return false; };
-                let Some(lv) = push_vert(&mut scratch.verts, offset_pt(p, scratch.left_n[i], hw)) else { return false; };
+                let Some(rv) = push_vert(&mut scratch.verts, offset_pt(p, scratch.right_n[i], hw), anchor) else { return false; };
+                let Some(lv) = push_vert(&mut scratch.verts, offset_pt(p, scratch.left_n[i], hw), anchor) else { return false; };
                 (scratch.r_end[prev], scratch.r_start[i]) = (rv, rv);
                 (scratch.l_end[prev], scratch.l_start[i]) = (lv, lv);
             }
             CornerKind::Turn { left_inner, inner, outer_miter, sweep, .. } => {
-                let Some(iv) = push_vert(&mut scratch.verts, inner) else { return false; };
+                let Some(iv) = push_vert(&mut scratch.verts, inner, anchor) else { return false; };
                 let (o_prev, o_cur) = if let Some(mpt) = outer_miter {
-                    let Some(ov) = push_vert(&mut scratch.verts, mpt) else { return false; };
+                    let Some(ov) = push_vert(&mut scratch.verts, mpt, anchor) else { return false; };
                     (ov, ov)
                 } else {
                     let (n_a, n_b) = if left_inner {
@@ -308,7 +313,7 @@ pub(super) fn try_expand_direct_ribbon(
                     } else {
                         (scratch.left_n[prev], scratch.left_n[i])
                     };
-                    let Some((va, vb)) = push_outer_pair(&mut scratch.verts, p, n_a, n_b, hw, join, sweep) else {
+                    let Some((va, vb)) = push_outer_pair(&mut scratch.verts, p, n_a, n_b, hw, join, sweep, anchor) else {
                         return false;
                     };
                     (va, vb)
@@ -324,16 +329,18 @@ pub(super) fn try_expand_direct_ribbon(
         }
     }
 
-    // Step 4: Emit segment quads (2 CCW triangles each).
+    // Step 4: Emit segment quads (2 CCW triangles each) along the `l0 <-> r1` diagonal, matching
+    // `triangulate::try_triangulate_strictly_convex` (`[l0, r0, r1]` and `[r1, l1, l0]`) so
+    // axis-aligned and square-cap corners keep identical AA edge ownership and pixel coverage.
     let flat_cap = cap != LineCap::Round;
     for s in 0..m {
         let (r0, r1, l1, l0) = (scratch.r_start[s], scratch.r_end[s], scratch.l_end[s], scratch.l_start[s]);
         let start_cap = !closed && s == 0 && flat_cap;
         let end_cap = !closed && s + 1 == m && flat_cap;
-        let m1 = 0b001 | if end_cap { 0b010 } else { 0 };
-        let m2 = 0b010 | if start_cap { 0b100 } else { 0 };
-        if !push_tri_checked(&scratch.verts, &mut scratch.tris, r0, r1, l1, m1)
-            || !push_tri_checked(&scratch.verts, &mut scratch.tris, r0, l1, l0, m2)
+        let m1 = 0b010 | if start_cap { 0b001 } else { 0 };
+        let m2 = 0b010 | if end_cap { 0b001 } else { 0 };
+        if !push_tri_checked(&scratch.verts, &mut scratch.tris, l0, r0, r1, m1)
+            || !push_tri_checked(&scratch.verts, &mut scratch.tris, r1, l1, l0, m2)
         {
             return false;
         }
@@ -352,7 +359,7 @@ pub(super) fn try_expand_direct_ribbon(
                 (scratch.left_n[i], scratch.r_end[prev], scratch.l_start[i], scratch.l_end[prev])
             };
             let Some(range) = emit_join_arc(
-                scratch.starts[i], u_start, sweep, hw, join, m_in, first_v, last_v,
+                scratch.starts[i], u_start, sweep, hw, join, m_in, first_v, last_v, anchor,
                 &mut scratch.verts, &mut scratch.tris, &mut scratch.arc_verts,
             ) else {
                 return false;
@@ -379,7 +386,7 @@ pub(super) fn try_expand_direct_ribbon(
         let last = m - 1;
         if cap == LineCap::Round && !emit_cap_arc(
             scratch.clean[n_pts - 1], scratch.right_n[last], hw, scratch.r_end[last], scratch.l_end[last],
-            &mut scratch.verts, &mut scratch.tris, &mut scratch.bnd_a,
+            anchor, &mut scratch.verts, &mut scratch.tris, &mut scratch.bnd_a,
         ) {
             return false;
         }
@@ -396,7 +403,7 @@ pub(super) fn try_expand_direct_ribbon(
         }
         if cap == LineCap::Round && !emit_cap_arc(
             scratch.clean[0], scratch.left_n[0], hw, scratch.l_start[0], scratch.r_start[0],
-            &mut scratch.verts, &mut scratch.tris, &mut scratch.bnd_a,
+            anchor, &mut scratch.verts, &mut scratch.tris, &mut scratch.bnd_a,
         ) {
             return false;
         }
@@ -425,9 +432,10 @@ pub(super) fn try_expand_direct_ribbon(
         }
     }
 
-    // Step 7: Topological simplicity proof — zero boundary intersections/touches plus positive
-    // winding guarantees every point in the plane is covered by at most one triangle.
-    boundary_is_simple(&scratch.verts, &scratch.bnd_a, &scratch.bnd_b, &mut scratch.sweep_segs)
+    // Step 7: Topological simplicity proof on the final emitted world-space `f32` vertices —
+    // zero boundary intersections/touches plus positive winding guarantees every point in the
+    // plane is covered by at most one triangle.
+    boundary_is_simple(&scratch.verts, &scratch.bnd_a, &scratch.bnd_b, &mut scratch.simple)
 }
 
 fn classify_corner(
@@ -508,6 +516,13 @@ fn corner_end_u(kind: CornerKind, len: f64) -> (f64, f64) {
     }
 }
 
+#[inline]
+fn to_world_f32(p: [f64; 2], anchor: [f64; 2]) -> Option<[f32; 2]> {
+    let (wx, wy) = (p[0] + anchor[0], p[1] + anchor[1]);
+    let (fx, fy) = (wx as f32, wy as f32);
+    (wx.is_finite() && wy.is_finite() && fx.is_finite() && fy.is_finite()).then_some([fx, fy])
+}
+
 fn push_outer_pair(
     verts: &mut Vec<[f32; 2]>,
     p: [f64; 2],
@@ -516,32 +531,26 @@ fn push_outer_pair(
     hw: f64,
     join: LineJoin,
     sweep: f64,
+    anchor: [f64; 2],
 ) -> Option<(usize, usize)> {
-    let va = push_vert(verts, offset_pt(p, n_prev, hw))?;
-    let pb = offset_pt(p, n_cur, hw);
-    let (fx, fy) = (pb[0] as f32, pb[1] as f32);
-    if !pb[0].is_finite() || !pb[1].is_finite() || !fx.is_finite() || !fy.is_finite() {
-        return None;
-    }
+    let va = push_vert(verts, offset_pt(p, n_prev, hw), anchor)?;
+    let vb_pt = to_world_f32(offset_pt(p, n_cur, hw), anchor)?;
     let steps = if join == LineJoin::Round && sweep > 1e-4 { arc_steps(hw, sweep) } else { 1 };
-    let vb = if steps <= 1 && [fx, fy] == verts[va] {
+    let vb = if steps <= 1 && vb_pt == verts[va] {
         va
     } else {
         let idx = verts.len();
-        verts.push([fx, fy]);
+        verts.push(vb_pt);
         idx
     };
     Some((va, vb))
 }
 
 #[inline]
-fn push_vert(verts: &mut Vec<[f32; 2]>, p: [f64; 2]) -> Option<usize> {
-    let (fx, fy) = (p[0] as f32, p[1] as f32);
-    if !p[0].is_finite() || !p[1].is_finite() || !fx.is_finite() || !fy.is_finite() {
-        return None;
-    }
+fn push_vert(verts: &mut Vec<[f32; 2]>, p: [f64; 2], anchor: [f64; 2]) -> Option<usize> {
+    let v = to_world_f32(p, anchor)?;
     let idx = verts.len();
-    verts.push([fx, fy]);
+    verts.push(v);
     Some(idx)
 }
 
@@ -573,6 +582,7 @@ fn emit_join_arc(
     m_in: usize,
     first_v: usize,
     last_v: usize,
+    anchor: [f64; 2],
     verts: &mut Vec<[f32; 2]>,
     tris: &mut Vec<([usize; 3], u32)>,
     arc_verts: &mut Vec<usize>,
@@ -585,16 +595,12 @@ fn emit_join_arc(
             let a0 = u_start[1].atan2(u_start[0]);
             for i in 1..steps {
                 let (s, c) = (a0 + sweep * (i as f64) / (steps as f64)).sin_cos();
-                let p = offset_pt(center, [c, s], hw);
-                let (fx, fy) = (p[0] as f32, p[1] as f32);
-                if !p[0].is_finite() || !p[1].is_finite() || !fx.is_finite() || !fy.is_finite() {
-                    return None;
-                }
-                if [fx, fy] == verts[prev_v] || [fx, fy] == verts[last_v] {
+                let v = to_world_f32(offset_pt(center, [c, s], hw), anchor)?;
+                if v == verts[prev_v] || v == verts[last_v] {
                     continue;
                 }
                 let cur_v = verts.len();
-                verts.push([fx, fy]);
+                verts.push(v);
                 arc_verts.push(cur_v);
                 if !push_tri_checked(verts, tris, m_in, prev_v, cur_v, 0b010) {
                     return None;
@@ -616,6 +622,7 @@ fn emit_cap_arc(
     hw: f64,
     start_v: usize,
     end_v: usize,
+    anchor: [f64; 2],
     verts: &mut Vec<[f32; 2]>,
     tris: &mut Vec<([usize; 3], u32)>,
     bnd: &mut Vec<usize>,
@@ -629,16 +636,14 @@ fn emit_cap_arc(
     let mut first_arc = true;
     for i in 1..steps {
         let (s, c) = (a0 + PI * (i as f64) / (steps as f64)).sin_cos();
-        let p = offset_pt(center, [c, s], hw);
-        let (fx, fy) = (p[0] as f32, p[1] as f32);
-        if !p[0].is_finite() || !p[1].is_finite() || !fx.is_finite() || !fy.is_finite() {
+        let Some(v) = to_world_f32(offset_pt(center, [c, s], hw), anchor) else {
             return false;
-        }
-        if [fx, fy] == verts[prev_v] || [fx, fy] == verts[end_v] {
+        };
+        if v == verts[prev_v] || v == verts[end_v] {
             continue;
         }
         let cur_v = verts.len();
-        verts.push([fx, fy]);
+        verts.push(v);
         bnd.push(cur_v);
         if prev_v != start_v {
             let mask = if first_arc { 0b011 } else { 0b010 };

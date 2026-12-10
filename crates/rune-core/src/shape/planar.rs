@@ -305,7 +305,8 @@ impl VertexPool {
     }
 }
 
-/// Non-horizontal arrangement edge cached for the O(E log E) Y-sweep winding pass.
+/// Non-horizontal arrangement edge cached for the Y-sweep winding pass (`O(E log E + E·A)` where
+/// `A` is the active Y-band depth; `O(E²)` worst-case).
 #[derive(Clone, Copy)]
 struct SweepEdge {
     idx: usize,

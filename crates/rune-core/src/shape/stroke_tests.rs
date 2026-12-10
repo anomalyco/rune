@@ -403,7 +403,11 @@ fn large_1024_segment_open_and_closed_polylines_expand_in_linear_tri_count_witho
         for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
             let style = StrokeStyle::new().with_cap(cap).with_join(join);
 
-            let (ov, ot) = expand_stroke(&open_wave, false, 3.0, &style);
+            let (ov, ot, open_direct) = super::expand_stroke_with_mode(&open_wave, false, 3.0, &style);
+            assert!(
+                open_direct,
+                "open 1024-seg {cap:?}/{join:?} must take the direct ribbon fast path"
+            );
             assert_all_finite(&ov);
             assert!(!ot.is_empty(), "open 1024-seg {cap:?}/{join:?} must emit triangles");
             assert!(
@@ -423,7 +427,11 @@ fn large_1024_segment_open_and_closed_polylines_expand_in_linear_tri_count_witho
                 );
             }
 
-            let (cv, ct) = expand_stroke(&closed_loop, true, 3.0, &style);
+            let (cv, ct, closed_direct) = super::expand_stroke_with_mode(&closed_loop, true, 3.0, &style);
+            assert!(
+                closed_direct,
+                "closed 1024-seg {cap:?}/{join:?} must take the direct ribbon fast path"
+            );
             assert_all_finite(&cv);
             assert!(!ct.is_empty(), "closed 1024-seg {cap:?}/{join:?} must emit triangles");
             assert!(
@@ -454,7 +462,8 @@ fn large_self_crossing_hairpin_and_coincident_polylines_never_double_cover() {
         })
         .collect();
     let round = StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Round);
-    let (fv, ft) = expand_stroke(&fig8, true, 4.0, &round);
+    let (fv, ft, fig8_direct) = super::expand_stroke_with_mode(&fig8, true, 4.0, &round);
+    assert!(!fig8_direct, "self-crossing figure-8 must fail closed to planar fallback");
     assert_all_finite(&fv);
     assert!(!ft.is_empty());
     // Exact center crossing (200, 200) must be covered at most once (zero double-blending).
@@ -472,7 +481,8 @@ fn large_self_crossing_hairpin_and_coincident_polylines_never_double_cover() {
             zigzag.push([x, y]);
         }
     }
-    let (zv, zt) = expand_stroke(&zigzag, false, 6.0, &round);
+    let (zv, zt, zigzag_direct) = super::expand_stroke_with_mode(&zigzag, false, 6.0, &round);
+    assert!(!zigzag_direct, "sharp hairpin zigzag must fail closed to planar fallback");
     assert_all_finite(&zv);
     assert!(!zt.is_empty());
     for probe in [[4.0, 9.0], [16.0, 9.0], [40.0, 9.0], [80.0, 9.0]] {
@@ -490,7 +500,8 @@ fn dashed_1024_segment_polyline_and_expand_stroke_into_buffer_reuse_match() {
         .with_join(LineJoin::Bevel)
         .with_dash_array([12.0, 8.0])
         .with_dash_offset(3.0);
-    let (v1, t1) = expand_stroke(&pts, false, 3.0, &dashed);
+    let (v1, t1, dashed_direct) = super::expand_stroke_with_mode(&pts, false, 3.0, &dashed);
+    assert!(dashed_direct, "disjoint 1024-seg dashed wave must take the direct ribbon fast path");
     assert_all_finite(&v1);
     assert!(!t1.is_empty());
 
@@ -501,4 +512,105 @@ fn dashed_1024_segment_polyline_and_expand_stroke_into_buffer_reuse_match() {
         assert_eq!(reuse_v, v1);
         assert_eq!(reuse_t, t1);
     }
+}
+
+/// Exact `f64` half-open triangle ownership for probing large-coordinate meshes without `f32`
+/// probe-rounding artifacts.
+fn point_in_tri_f64(p: [f64; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    let to64 = |v: [f32; 2]| [f64::from(v[0]), f64::from(v[1])];
+    let (a, b, c) = (to64(a), to64(b), to64(c));
+    let owns = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| {
+        let swap = u[0] > v[0] || (u[0] == v[0] && u[1] > v[1]);
+        let (lo, hi) = if swap { (v, u) } else { (u, v) };
+        let e = [hi[0] - lo[0], hi[1] - lo[1]];
+        let side = e[0] * (w[1] - lo[1]) - e[1] * (w[0] - lo[0]);
+        let val = e[0] * (p[1] - lo[1]) - e[1] * (p[0] - lo[0]);
+        if side > 0.0 { val >= 0.0 } else { val < 0.0 }
+    };
+    owns(a, b, c) && owns(b, c, a) && owns(c, a, b)
+}
+
+#[test]
+fn large_coordinate_post_anchor_f32_rounding_never_flips_or_overlaps_triangles() {
+    // Near 2^23 (ULP = 1.0 in f32), adding anchor back to local f32 vertices rounds vertices to
+    // integers and can flip a narrow local triangle unless validated on final world f32 coords.
+    let p = [8_388_624.0f32, 8_388_624.0f32];
+    let pts = [[p[0] - 2.0, p[1] - 4.0], p, [p[0] - 4.0, p[1] - 3.0]];
+    let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Bevel);
+    let (verts, tris, used_direct) = super::expand_stroke_with_mode(&pts, false, 2.0, &style);
+    assert!(!used_direct, "post-anchor flipped ribbon must fail closed to verified fallback");
+    assert_all_finite(&verts);
+    assert!(!tris.is_empty());
+
+    for &([a, b, c], _) in &tris {
+        let a2 = super::tri_area2_f64(verts[a], verts[b], verts[c]);
+        assert!(
+            a2.is_finite() && a2 > 0.0,
+            "emitted triangle ({a},{b},{c}) has non-positive final f32 area2={a2}"
+        );
+    }
+
+    let mut covered_samples = 0usize;
+    let base = [f64::from(p[0]) - 2.0, f64::from(p[1]) - 2.0];
+    for iy in -24..=24 {
+        for ix in -24..=24 {
+            let probe = [base[0] + f64::from(ix) * 0.25, base[1] + f64::from(iy) * 0.25];
+            let hits = tris
+                .iter()
+                .filter(|([a, b, c], _)| point_in_tri_f64(probe, verts[*a], verts[*b], verts[*c]))
+                .count();
+            assert!(
+                hits <= 1,
+                "overlapping triangles ({hits} hits) at {probe:?} after post-anchor f32 rounding"
+            );
+            if hits == 1 {
+                covered_samples += 1;
+            }
+        }
+    }
+    assert!(covered_samples > 0, "stroke must cover interior samples around P");
+}
+
+#[test]
+fn serpentine_parallel_runs_verify_in_linear_work_on_direct_path() {
+    // 64 parallel horizontal runs of 400 px spaced 8 px apart: worst-case overlapping X-intervals
+    // for a 1D X-sweep, cleanly linear on the 2D uniform spatial grid.
+    let mut pts = Vec::with_capacity(128);
+    for row in 0..64 {
+        let y = (row as f32) * 8.0;
+        if row % 2 == 0 {
+            pts.push([0.0, y]);
+            pts.push([400.0, y]);
+        } else {
+            pts.push([400.0, y]);
+            pts.push([0.0, y]);
+        }
+    }
+    for join in [LineJoin::Miter, LineJoin::Bevel, LineJoin::Round] {
+        let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(join);
+        let (v, t, used_direct) = super::expand_stroke_with_mode(&pts, false, 2.0, &style);
+        assert!(used_direct, "serpentine {join:?} must take direct ribbon path via 2D spatial grid");
+        assert_all_finite(&v);
+        assert!(!t.is_empty());
+        assert_eq!(hits_at(&v, &t, [200.0, 0.0]), 1);
+        assert_eq!(hits_at(&v, &t, [200.0, 248.0]), 1);
+        assert_eq!(hits_at(&v, &t, [200.0, 4.0]), 0, "gap between serpentine rows must stay unfilled");
+    }
+}
+
+#[test]
+fn axis_aligned_square_cap_segment_matches_legacy_quad_diagonal_and_aa_masks() {
+    let pts = [[3.25f32, 3.25], [9.25, 3.25]];
+    let style = StrokeStyle::new().with_cap(LineCap::Square).with_join(LineJoin::Miter);
+    let (v, t, used_direct) = super::expand_stroke_with_mode(&pts, false, 2.0, &style);
+    assert!(used_direct, "single axis-aligned square-cap segment must use direct ribbon");
+    assert_eq!(t.len(), 2);
+
+    // Must match triangulate::try_triangulate_strictly_convex diagonal l0 <-> r1:
+    // tri 0 = (l0, r0, r1) with AA mask 0b011; tri 1 = (r1, l1, l0) with AA mask 0b011.
+    let (r0, r1, l1, l0) = ([2.25f32, 2.25], [10.25, 2.25], [10.25, 4.25], [2.25, 4.25]);
+    assert_eq!([v[t[0].0[0]], v[t[0].0[1]], v[t[0].0[2]]], [l0, r0, r1]);
+    assert_eq!(t[0].1, 0b011, "first quad triangle must flag start-cap and right boundary edges");
+    assert_eq!([v[t[1].0[0]], v[t[1].0[1]], v[t[1].0[2]]], [r1, l1, l0]);
+    assert_eq!(t[1].1, 0b011, "second quad triangle must flag end-cap and left boundary edges");
 }
