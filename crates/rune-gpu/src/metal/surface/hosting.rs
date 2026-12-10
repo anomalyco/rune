@@ -1,0 +1,385 @@
+//! Look up the hosting window, display HDR headroom, and drawable occlusion for a Metal layer.
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use objc2::{msg_send, rc::{Retained, autoreleasepool}, runtime::{NSObject, NSObjectProtocol}, sel};
+#[cfg(target_os = "macos")]
+use objc2::{rc::Weak, runtime::ProtocolObject};
+use objc2_quartz_core::CALayer;
+#[cfg(target_os = "macos")]
+use objc2_quartz_core::CALayerDelegate;
+
+use super::MetalSurface;
+
+/// Zeroing Objective-C weak references to a shallow (depth 0 or depth 1) hosting delegate and
+/// `NSWindow` for a macOS `MetalSurface`. Steady-state `get_current_texture` calls validate
+/// superlayer, delegate, and window identity directly without `respondsToSelector:` or ancestor
+/// walks while immediately detecting reparenting, delegate swaps, view-to-window moves, and frees.
+#[cfg(target_os = "macos")]
+pub(super) struct CachedWindow {
+    /// `None` for a detached depth-0 host directly on `MetalSurface::layer`; `Some` when `layer`
+    /// has no delegate and the hosting delegate sits on `layer.superlayer()` (depth 1).
+    pub(super) superlayer: Option<Weak<CALayer>>,
+    delegate: Weak<ProtocolObject<dyn CALayerDelegate>>,
+    pub(super) window: Weak<NSObject>,
+    pub(super) responds_occlusion: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for CachedWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedWindow")
+            .field("has_superlayer", &self.superlayer.is_some())
+            .field("responds_occlusion", &self.responds_occlusion)
+            .finish()
+    }
+}
+
+impl MetalSurface {
+    /// Whether the window hosting this surface's layer is fully covered or hidden, where
+    /// `nextDrawable` would wait out its timeout for a vsync that never comes. On iOS the host
+    /// stops its display link while the app is in the background, so there is nothing to check.
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_occluded(&self) -> bool {
+        let Some(_mtm) = occlusion_main_thread() else {
+            return false;
+        };
+        // SAFETY: `_mtm` proves main-thread access for AppKit views and windows.
+        unsafe { self.is_occluded_on_main() }
+    }
+
+    /// Cached occlusion check running inside a single autorelease pool.
+    ///
+    /// # Safety
+    /// Caller must hold main-thread access for real AppKit views/windows (or thread-safe test doubles).
+    #[cfg(target_os = "macos")]
+    pub(super) unsafe fn is_occluded_on_main(&self) -> bool {
+        autoreleasepool(|_| {
+            let snapshot = {
+                let guard = self.window_cache.lock();
+                guard.as_ref().map(|c| (c.superlayer.as_ref().map(Weak::load), c.delegate.load(), c.window.load(), c.responds_occlusion))
+            };
+            if let Some((cached_sl, Some(cached_del), Some(cached_win), responds_occ)) = snapshot {
+                let cur_del = match cached_sl {
+                    Some(Some(exp_sl)) if self.layer.delegate().is_none() => self
+                        .layer
+                        .superlayer()
+                        .filter(|sl| same_obj(sl, &exp_sl))
+                        .and_then(|sl| sl.delegate()),
+                    Some(_) => None,
+                    None => self.layer.superlayer().is_none().then(|| self.layer.delegate()).flatten(),
+                };
+                if let Some(cur_del) = cur_del && same_obj(&cur_del, &cached_del) {
+                    // SAFETY: `cur_del` matches `cached_del` (`window` selector verified on insert); main-thread gated.
+                    let cur_win: Option<Retained<NSObject>> = unsafe { msg_send![&*cur_del, window] };
+                    if let Some(cur_win) = cur_win && same_obj(&cur_win, &cached_win) {
+                        // SAFETY: `responds_occ` verified on insert; caller holds main-thread access.
+                        return responds_occ && unsafe { read_ns_window_occluded_unchecked(&cur_win) };
+                    }
+                }
+            }
+
+            // SAFETY: caller holds main-thread access (or uses thread-safe test doubles).
+            let (resolved, next_cache) = unsafe { resolve_hosting_window_for_cache(&self.layer) };
+            let prev = std::mem::replace(&mut *self.window_cache.lock(), next_cache);
+            drop(prev);
+            let Some((window, responds_occ)) = resolved else { return false };
+            // SAFETY: `responds_occ` was just verified by `resolve_hosting_window_for_cache`.
+            responds_occ && unsafe { read_ns_window_occluded_unchecked(&window) }
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn is_occluded(&self) -> bool { false }
+}
+
+/// The `NSWindow` (macOS) or `UIWindow` (iOS) hosting `layer`: the first ancestor layer whose
+/// delegate answers `window` is the backing view, and its window is returned. Other delegates are
+/// skipped.
+///
+/// Caller must ensure AppKit / UIKit main-thread access when walking a layer hosted by a real
+/// `NSView` or `UIView` (production callers go through [`hosting_window_on_main`]).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(in crate::metal) fn hosting_window(layer: &CALayer) -> Option<Retained<NSObject>> {
+    use objc2::Message;
+    let mut current = Some(layer.retain());
+    while let Some(layer) = current {
+        if let Some(delegate) = layer.delegate()
+            && delegate.respondsToSelector(sel!(window))
+        {
+            // SAFETY: a layer's delegate that answers `window` is its backing NSView / UIView,
+            // returning a nullable `NSWindow*` / `UIWindow*`; callers accessing real views gate
+            // on `MainThreadMarker`.
+            return unsafe { msg_send![&*delegate, window] };
+        }
+        current = layer.superlayer();
+    }
+    None
+}
+
+/// Returns `MainThreadMarker` on the main thread, or logs once via `warn_once` and returns `None`
+/// when called off the main thread.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn require_main_thread(
+    warn_once: &std::sync::Once,
+    method: &str,
+    effect: &str,
+) -> Option<objc2::MainThreadMarker> {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        return Some(mtm);
+    }
+    warn_once.call_once(|| {
+        eprintln!(
+            "rune: MetalSurface::{method}() was called off the main thread ({:?}); {effect}.",
+            std::thread::current().id(),
+        );
+    });
+    None
+}
+
+/// Main-thread-witnessed wrapper around [`hosting_window`] so AppKit / UIKit callers prove
+/// `MainThreadMarker` before messaging a view delegate.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn hosting_window_on_main(
+    layer: &CALayer,
+    _mtm: objc2::MainThreadMarker,
+) -> Option<Retained<NSObject>> {
+    hosting_window(layer)
+}
+
+/// Reads EDR headroom selectors from a macOS `NSScreen` (or test double). Caller must ensure
+/// AppKit main-thread access when passing a real `NSScreen`.
+#[cfg(target_os = "macos")]
+pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgpu::DisplayHdrInfo> {
+    use objc2_core_foundation::CGFloat;
+    if !screen.respondsToSelector(sel!(maximumExtendedDynamicRangeColorComponentValue)) {
+        return None;
+    }
+    // SAFETY: `screen` was verified to respond to `maximumExtendedDynamicRangeColorComponentValue`
+    // (macOS 10.11+, returning `CGFloat`), and callers accessing real AppKit screens gate on
+    // `MainThreadMarker`.
+    let current: CGFloat =
+        unsafe { msg_send![screen, maximumExtendedDynamicRangeColorComponentValue] };
+
+    // `maximumPotential...` and `maximumReference...` are macOS 10.15+.
+    let (potential, reference) = if objc2::available!(macos = 10.15) {
+        let potential = screen
+            .respondsToSelector(sel!(maximumPotentialExtendedDynamicRangeColorComponentValue))
+            .then(|| {
+                // SAFETY: macOS 10.15+ and selector verified above; returns `CGFloat`.
+                let v: CGFloat = unsafe {
+                    msg_send![screen, maximumPotentialExtendedDynamicRangeColorComponentValue]
+                };
+                f64::from(v)
+            });
+        let reference = screen
+            .respondsToSelector(sel!(maximumReferenceExtendedDynamicRangeColorComponentValue))
+            .then(|| {
+                // SAFETY: macOS 10.15+ and selector verified above; returns `CGFloat`.
+                let v: CGFloat = unsafe {
+                    msg_send![screen, maximumReferenceExtendedDynamicRangeColorComponentValue]
+                };
+                f64::from(v)
+            });
+        (potential, reference)
+    } else {
+        (None, None)
+    };
+
+    Some(crate::surface_hdr::display_hdr_info_from_headroom(
+        f64::from(current),
+        potential,
+        reference,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
+    // `NSWindow` and `NSScreen` are main-thread-only; off-thread access is UB.
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+    let mtm = require_main_thread(
+        &WARN_ONCE,
+        "display_hdr_info",
+        "returning empty DisplayHdrInfo",
+    )?;
+    let screen: Retained<NSObject> = autoreleasepool(|_| {
+        let window = hosting_window_on_main(layer, mtm)?;
+        if !window.respondsToSelector(sel!(screen)) {
+            return None;
+        }
+        // SAFETY: main-thread gated above and `window` responds to `screen` (`-[NSWindow screen]`,
+        // nullable `NSScreen*`).
+        unsafe { msg_send![&*window, screen] }
+    })?;
+    read_ns_screen_hdr_info(&screen)
+}
+
+#[cfg(target_os = "ios")]
+pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
+    use objc2_core_foundation::CGFloat;
+    // `UIView`, `UIWindow`, `UIWindowScene`, and `UIScreen` are main-thread-only.
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+    let mtm = require_main_thread(
+        &WARN_ONCE,
+        "display_hdr_info",
+        "returning empty DisplayHdrInfo",
+    )?;
+    // `UIScreen.currentEDRHeadroom` and `potentialEDRHeadroom` were introduced in iOS 16.0.
+    if !objc2::available!(ios = 16.0) {
+        return None;
+    }
+    let screen: Retained<NSObject> = autoreleasepool(|_| {
+        let window = hosting_window_on_main(layer, mtm)?;
+        if window.respondsToSelector(sel!(windowScene)) {
+            // SAFETY: main-thread gated above; `window` responds to `windowScene`.
+            let scene: Option<Retained<NSObject>> = unsafe { msg_send![&*window, windowScene] };
+            if let Some(scene) = scene
+                && scene.respondsToSelector(sel!(screen))
+            {
+                // SAFETY: main-thread gated above; `scene` responds to `screen`.
+                let scene_screen: Option<Retained<NSObject>> =
+                    unsafe { msg_send![&*scene, screen] };
+                if scene_screen.is_some() {
+                    return scene_screen;
+                }
+            }
+        }
+        if !window.respondsToSelector(sel!(screen)) {
+            return None;
+        }
+        // SAFETY: main-thread gated above; `window` responds to `screen`.
+        unsafe { msg_send![&*window, screen] }
+    })?;
+    if !screen.respondsToSelector(sel!(currentEDRHeadroom)) {
+        return None;
+    }
+    // SAFETY: main-thread gated, iOS 16.0+, and selector verified above; returns `CGFloat`.
+    let current: CGFloat = unsafe { msg_send![&*screen, currentEDRHeadroom] };
+    let potential = screen.respondsToSelector(sel!(potentialEDRHeadroom)).then(|| {
+        // SAFETY: main-thread gated, iOS 16.0+, and selector verified above; returns `CGFloat`.
+        let v: CGFloat = unsafe { msg_send![&*screen, potentialEDRHeadroom] };
+        f64::from(v)
+    });
+    Some(crate::surface_hdr::display_hdr_info_from_headroom(
+        f64::from(current),
+        potential,
+        None,
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub(super) fn display_hdr_info_for_layer(_: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
+    None
+}
+
+/// `NSWindowOcclusionStateVisible` (`1 << 1`) in AppKit's `NSWindowOcclusionState` bitmask.
+#[cfg(target_os = "macos")]
+pub(super) const NS_WINDOW_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
+
+/// Returns `true` when an `NSWindowOcclusionState` bitmask lacks the `Visible` bit (`1 << 1`).
+#[cfg(target_os = "macos")]
+pub(in crate::metal) const fn is_occlusion_state_occluded(state: usize) -> bool {
+    state & NS_WINDOW_OCCLUSION_STATE_VISIBLE == 0
+}
+
+#[cfg(target_os = "macos")]
+fn same_obj<T: objc2::Message>(a: &Retained<T>, b: &Retained<T>) -> bool {
+    std::ptr::eq(Retained::as_ptr(a), Retained::as_ptr(b))
+}
+
+/// Resolves `layer`'s hosting `NSWindow` and `occlusionState` capability, returning a
+/// [`CachedWindow`] only for shallow depth-0 (detached `layer`) or depth-1 (`layer.superlayer()`,
+/// with no delegate on `layer`) hosts.
+///
+/// # Safety
+/// Caller must hold main-thread access when `layer` is hosted by a real `NSView`/`NSWindow`.
+#[cfg(target_os = "macos")]
+unsafe fn resolve_hosting_window_for_cache(
+    layer: &CALayer,
+) -> (Option<(Retained<NSObject>, bool)>, Option<CachedWindow>) {
+    let own_delegate = layer.delegate();
+    if let Some(delegate) = &own_delegate && delegate.respondsToSelector(sel!(window)) {
+        // SAFETY: `delegate` answers `window` and caller holds main-thread access.
+        let window: Option<Retained<NSObject>> = unsafe { msg_send![&**delegate, window] };
+        let Some(window) = window else { return (None, None) };
+        let responds_occlusion = window.respondsToSelector(sel!(occlusionState));
+        let cached = layer.superlayer().is_none().then(|| CachedWindow {
+            superlayer: None, delegate: Weak::from_retained(delegate), window: Weak::from_retained(&window), responds_occlusion,
+        });
+        return (Some((window, responds_occlusion)), cached);
+    }
+    let Some(superlayer) = layer.superlayer() else { return (None, None) };
+    if let Some(delegate) = superlayer.delegate() && delegate.respondsToSelector(sel!(window)) {
+        // SAFETY: `delegate` answers `window` and caller holds main-thread access.
+        let window: Option<Retained<NSObject>> = unsafe { msg_send![&*delegate, window] };
+        let Some(window) = window else { return (None, None) };
+        let responds_occlusion = window.respondsToSelector(sel!(occlusionState));
+        let cached = own_delegate.is_none().then(|| CachedWindow {
+            superlayer: Some(Weak::from_retained(&superlayer)), delegate: Weak::from_retained(&delegate),
+            window: Weak::from_retained(&window), responds_occlusion,
+        });
+        return (Some((window, responds_occlusion)), cached);
+    }
+    let Some(parent) = superlayer.superlayer() else { return (None, None) };
+    let Some(window) = hosting_window(&parent) else { return (None, None) };
+    let responds_occlusion = window.respondsToSelector(sel!(occlusionState));
+    (Some((window, responds_occlusion)), None)
+}
+
+/// Reads `-[NSWindow occlusionState]` from a macOS `NSWindow` (or test double) already known
+/// to answer `occlusionState`.
+///
+/// # Safety
+///
+/// Caller must have verified `window.respondsToSelector(sel!(occlusionState))` and must hold
+/// `MainThreadMarker` when `window` is a real AppKit `NSWindow`.
+#[cfg(target_os = "macos")]
+unsafe fn read_ns_window_occluded_unchecked(window: &NSObject) -> bool {
+    // SAFETY: caller verified `window` responds to `occlusionState` (an `NSWindow` property
+    // returning `NSWindowOcclusionState`, `NSUInteger` / `usize`) and holds main-thread access.
+    let state: usize = unsafe { msg_send![window, occlusionState] };
+    is_occlusion_state_occluded(state)
+}
+
+/// Reads `-[NSWindow occlusionState]` from a macOS `NSWindow` (or test double). Returns `false`
+/// (non-occluded) when the object does not answer `occlusionState`.
+///
+/// Caller must ensure AppKit main-thread access when passing a real `NSWindow`.
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::metal) fn read_ns_window_occluded(window: &NSObject) -> bool {
+    if !window.respondsToSelector(sel!(occlusionState)) {
+        return false;
+    }
+    // SAFETY: `window` was verified to respond to `occlusionState` above, and callers accessing
+    // real AppKit windows gate on `MainThreadMarker`.
+    unsafe { read_ns_window_occluded_unchecked(window) }
+}
+
+/// Shared main-thread witness for AppKit occlusion checks so off-thread calls log once.
+#[cfg(target_os = "macos")]
+fn occlusion_main_thread() -> Option<objc2::MainThreadMarker> {
+    // `NSView` and `NSWindow` are main-thread-only; off-thread access is UB.
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+    require_main_thread(
+        &WARN_ONCE,
+        "get_current_texture",
+        "skipping AppKit occlusion check",
+    )
+}
+
+/// Whether the window hosting `layer` is fully covered or hidden, where `nextDrawable` would
+/// wait out its timeout for a vsync that never comes.
+///
+/// AppKit's `-[NSView window]` and `-[NSWindow occlusionState]` are main-thread-only; calling
+/// off the main thread skips AppKit and returns `false` (non-occluded) after logging once.
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::metal) fn occluded(layer: &CALayer) -> bool {
+    let Some(mtm) = occlusion_main_thread() else {
+        return false;
+    };
+    autoreleasepool(|_| {
+        let Some(window) = hosting_window_on_main(layer, mtm) else {
+            return false;
+        };
+        read_ns_window_occluded(&window)
+    })
+}
