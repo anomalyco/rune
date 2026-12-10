@@ -76,6 +76,8 @@ mod backdrop_tests;
 #[cfg(test)]
 mod draw_tests;
 #[cfg(test)]
+mod draw_triangle_pinned_tests;
+#[cfg(test)]
 mod external_gpu_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_p3_tests;
@@ -261,12 +263,17 @@ pub(crate) fn loop_pixel_check_failed() -> bool {
     pixel_check::failed()
 }
 
-/// The kinds the frame pass has a pipeline of its own for (`regen_dxbc` compiles each).
+/// The original three kinds the frame pass has a pipeline of its own for (retained at length 3 for
+/// API stability; `regen_dxbc` uses [`DXBC_PINNED_KINDS`]).
 #[doc(hidden)]
 pub const PINNED_KINDS: [u32; 3] = variant::PINNED;
 
+/// All primitive kinds with precompiled DX12 pinned fragment shaders (`regen_dxbc` compiles each).
+#[doc(hidden)]
+pub const DXBC_PINNED_KINDS: &[u32] = &variant::DXBC_PINNED_KINDS;
+
 /// BLAKE3 of the WGSL the frame pass's pipeline pinned to `kind` compiles from (`variant::pinned_wgsl`, `\r\n` read as
-/// `\n`): what `regen_dxbc` records beside each pinned fragment and `dxbc::uber_pinned` checks before using one.
+/// `\n`): what `regen_dxbc` records beside each pinned fragment and `dxbc::uber_pinned_slot` checks before using one.
 #[doc(hidden)]
 pub fn pinned_wgsl_blake3(kind: u32) -> Option<String> {
     variant::pinned_wgsl(kind).map(|wgsl| blake3::hash(wgsl.replace("\r\n", "\n").as_bytes()).to_hex().to_string())

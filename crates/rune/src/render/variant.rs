@@ -19,8 +19,13 @@ use crate::machine::Effects;
 const _: () = {
     assert!(shader_consts::PINNED_KIND < 0.0);
     assert!(!shader_consts::OUTLINE_SUBPIXEL);
-    // Keep `crates/rune/build.rs`'s `PINNED_KINDS` table locked to `Kind` discriminants.
-    assert!(Kind::Rect.as_u8() == 0 && Kind::Shadow.as_u8() == 1 && Kind::Glyph.as_u8() == 2);
+    // Keep `crates/rune/build.rs`'s `DXBC_PINNED_KINDS` table locked to `Kind` discriminants.
+    assert!(
+        Kind::Rect.as_u8() == 0
+            && Kind::Shadow.as_u8() == 1
+            && Kind::Glyph.as_u8() == 2
+            && Kind::Triangle.as_u8() == 6
+    );
 };
 
 /// Windfoil's WGSL: shader.wgsl with outline.wgsl's glyph branch, joined when Rune builds
@@ -57,13 +62,14 @@ fn fs(i: Out) -> DualOut {
 }
 "#;
 
-/// The kinds with precompiled DX12 fragments (`KIND_RECT`, `KIND_SHADOW`, `KIND_GLYPH`):
-/// what most of a frame's fragments draw.
+/// The original three kinds with precompiled DX12 fragments (`KIND_RECT`, `KIND_SHADOW`,
+/// `KIND_GLYPH`): retained at length 3 for public `PINNED_KINDS` API stability.
 pub(crate) const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::Glyph.as_u32()];
 
 /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
-/// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite).
-pub(super) const PINNED_SLOTS: usize = 7;
+/// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite),
+/// 7=Triangle (Windfoil DX12).
+pub(super) const PINNED_SLOTS: usize = 8;
 pub(super) const PINNED_SLOT_RECT: usize = 0;
 pub(super) const PINNED_SLOT_SHADOW: usize = 1;
 pub(super) const PINNED_SLOT_GLYPH: usize = 2;
@@ -71,6 +77,54 @@ pub(super) const PINNED_SLOT_IMAGE: usize = 3;
 pub(super) const PINNED_SLOT_IMAGE_FAST: usize = 4;
 pub(super) const PINNED_SLOT_GLYPH_ATLAS: usize = 5;
 pub(super) const PINNED_SLOT_LAYER: usize = 6;
+pub(super) const PINNED_SLOT_TRIANGLE: usize = 7;
+
+/// DX12 precompiled pinned fragment entry pairing its runtime pipeline slot with its shader
+/// `Kind` discriminant. Keyed explicitly by slot rather than raw kind-as-index (`Kind::Triangle`
+/// is 6, whereas slot 6 is `PINNED_SLOT_LAYER` and slot 5 is `PINNED_SLOT_GLYPH_ATLAS`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DxbcPinnedSpec {
+    pub slot: usize,
+    pub kind: u32,
+}
+
+/// Internal DX12 pinned fragment table in `uber.fs-k*.dxbc` / `dxbc_pinned_hash.rs` order.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) const DXBC_PINNED: [DxbcPinnedSpec; 4] = [
+    DxbcPinnedSpec { slot: PINNED_SLOT_RECT, kind: Kind::Rect.as_u32() },
+    DxbcPinnedSpec { slot: PINNED_SLOT_SHADOW, kind: Kind::Shadow.as_u32() },
+    DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH, kind: Kind::Glyph.as_u32() },
+    DxbcPinnedSpec { slot: PINNED_SLOT_TRIANGLE, kind: Kind::Triangle.as_u32() },
+];
+
+/// Primitive kinds compiled by `examples/regen_dxbc.rs`, in `DXBC_PINNED` order.
+pub(crate) const DXBC_PINNED_KINDS: [u32; 4] = [
+    DXBC_PINNED[0].kind,
+    DXBC_PINNED[1].kind,
+    DXBC_PINNED[2].kind,
+    DXBC_PINNED[3].kind,
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < DXBC_PINNED.len() {
+        let slot = DXBC_PINNED[i].slot;
+        assert!(slot < PINNED_SLOTS);
+        assert!(slot != PINNED_SLOT_IMAGE);
+        assert!(slot != PINNED_SLOT_IMAGE_FAST);
+        assert!(slot != PINNED_SLOT_GLYPH_ATLAS);
+        assert!(slot != PINNED_SLOT_LAYER);
+        let mut j = i + 1;
+        while j < DXBC_PINNED.len() {
+            assert!(DXBC_PINNED[j].slot != slot);
+            assert!(DXBC_PINNED[j].kind != DXBC_PINNED[i].kind);
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(PINNED_SLOT_TRIANGLE != Kind::Triangle.as_u32() as usize);
+};
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
 #[cfg(any(target_os = "android", target_os = "linux", test))]
