@@ -99,15 +99,42 @@ impl Renderer<'_> {
     }
 
     fn hash_link_url(&self, url: &str, h: &mut PairHasher) {
-        if let Some(look) = &self.link_look {
-            match look(url) {
-                None => 0u8.hash(h),
-                Some((sp, lp)) => { 1u8.hash(h); hash_span(&sp, h); std::fmt::write(&mut HashFmt(h), format_args!("{lp:?}")).ok(); }
+        let pill_matched = if self.link_keys.link_pill.is_none()
+            && let Some((pill, _)) = &self.link_pill
+        {
+            match pill(url) {
+                None => {
+                    0u8.hash(h);
+                    false
+                }
+                Some((ps, px)) => {
+                    1u8.hash(h);
+                    std::fmt::write(&mut HashFmt(h), format_args!("{ps:?}")).ok();
+                    match px {
+                        None => 0u8.hash(h),
+                        Some(px) => {
+                            1u8.hash(h);
+                            std::fmt::write(&mut HashFmt(h), format_args!("{px:?}")).ok();
+                        }
+                    }
+                    true
+                }
             }
+        } else {
+            false
+        };
+        if !pill_matched {
+            if let Some(look) = &self.link_look {
+                match look(url) {
+                    None => 0u8.hash(h),
+                    Some((sp, lp)) => { 1u8.hash(h); hash_span(&sp, h); std::fmt::write(&mut HashFmt(h), format_args!("{lp:?}")).ok(); }
+                }
+            }
+            if let Some(ring) = &self.link_ring { ring(url).map(|(c, w)| (c, w.to_bits())).hash(h); }
         }
-        if let Some(ring) = &self.link_ring { ring(url).map(|(c, w)| (c, w.to_bits())).hash(h); }
         if self.link_keys.link_help.is_none() && let Some((help, _)) = &self.link_help { help(url).hash(h); }
-        if self.link_keys.link_favicon.is_none()
+        if !pill_matched
+            && self.link_keys.link_favicon.is_none()
             && self.s.link_icon.is_some()
             && let Some(host) = link_icon::link_host(url)
             && host != "github.com"
@@ -343,6 +370,18 @@ impl Renderer<'_> {
     }
 
     fn hash_link_look_width(&self, url: &str, h: &mut PairHasher) {
+        if self.link_keys.link_pill.is_none()
+            && let Some((pill, _)) = &self.link_pill
+        {
+            match pill(url) {
+                None => 0u8.hash(h),
+                Some((ps, px)) => {
+                    (1u8, px.is_some()).hash(h);
+                    std::fmt::write(&mut HashFmt(h), format_args!("{ps:?}")).ok();
+                    return;
+                }
+            }
+        }
         if let Some(look) = &self.link_look {
             look(url).map(|(sp, _)| (sp.weight.map(f32::to_bits), sp.size.map(f32::to_bits), sp.mono, sp.italic)).hash(h);
         }
@@ -353,7 +392,15 @@ impl Renderer<'_> {
         fkey: &(u32, u32, u32, u32, String), inline_code_key: (u32, u32, u32, u32, bool, Family), epoch: u64,
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
-        (n, fkey, inline_code_key, epoch, cells.len().min(n)).hash(&mut h);
+        (
+            n,
+            fkey,
+            inline_code_key,
+            epoch,
+            cells.len().min(n),
+            self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+        )
+            .hash(&mut h);
         if self.inline_text.is_some() {
             let flow = self.flow.get();
             (self.base_hash(), is_head, cell_color, flow.lists, flow.quoted).hash(&mut h);

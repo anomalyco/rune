@@ -560,8 +560,9 @@ impl Renderer<'_> {
                 a => a,
             };
             let shortcuts = self.shortcut_hits(&resolved);
+            let link_pills = self.resolve_link_pills(&resolved);
             let mut highlights = self.text_highlights_ranked(&inl.text, maps.get(j));
-            let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font);
+            let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
             let kind = if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
             let images = maps.get(j).map_or(&[][..], |m| &*m.1);
             let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
@@ -576,6 +577,7 @@ impl Renderer<'_> {
             if self.wrap_anywhere {
                 cell_text = cell_text.wrap_anywhere();
             }
+            let cell_text = links::apply_link_pills(cell_text, &link_pills);
             let content = self.with_shortcuts(
                 self.with_emoji(self.with_math(cell_text, inl, font, color), inl, font),
                 &shortcuts,
@@ -614,7 +616,7 @@ impl Renderer<'_> {
             if live_cols {
                 cell = cell.animate_layout().animated_changes().frame_motion(col_spring);
             }
-            let cell = cell.child(self.select_inline_resolved(content, &resolved, highlights.into_iter().map(|(th, _)| th).collect()));
+            let cell = cell.child(self.select_inline_resolved(content, &resolved, &link_pills, highlights.into_iter().map(|(th, _)| th).collect()));
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;

@@ -263,6 +263,7 @@ pub struct Markdown {
     code_wrap_key: Option<u64>,
     quote_frame: Option<QuoteWire>,
     link_favicon: Option<link_icon::FaviconWire>,
+    link_pill: Option<links::LinkPillWire>,
     emoji: Option<emoji::EmojiWire>,
     images: Option<image::ImageWire>,
     on_image: Option<image::ImagePress>,
@@ -309,7 +310,7 @@ impl Markdown {
             diagram_frame: None,
             #[cfg(feature = "mermaid")]
             diagram_frame_key: None,
-            code_frame: None, code_frame_key: None, diff_frame: None, code_wrap: None, code_wrap_key: None, quote_frame: None, link_favicon: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: None, justify: false, reveal_lines: None }
+            code_frame: None, code_frame_key: None, diff_frame: None, code_wrap: None, code_wrap_key: None, quote_frame: None, link_favicon: None, link_pill: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: None, justify: false, reveal_lines: None }
     }
     /// Highlight UTF-8 byte ranges of the Markdown source string (see [`find`]).
     ///
@@ -583,7 +584,7 @@ impl Markdown {
             && self.link_targets.is_none() && self.code_link.is_none() && self.input_transform.is_none()
             && self.text_links.is_none() && self.inline_text.is_none() && self.on_task.is_none() && !(self.selectable && self.copy_source)
             && self.highlighter.is_builtin() && self.code_frame.is_none() && self.diff_frame.is_none()
-            && self.code_wrap.is_none() && self.quote_frame.is_none() && self.link_favicon.is_none()
+            && self.code_wrap.is_none() && self.quote_frame.is_none() && self.link_favicon.is_none() && self.link_pill.is_none()
             && self.emoji.is_none() && self.images.is_none() && self.on_image.is_none()
             && self.trailing_last_line.is_none()
             && !(cfg!(feature = "mermaid") && src_ref.contains("mermaid"))

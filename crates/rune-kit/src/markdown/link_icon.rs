@@ -66,9 +66,17 @@ impl Markdown {
 
 impl Renderer<'_> {
     /// `e`, the text of `inl`, with an icon before each of its links to a web page.
-    pub(super) fn link_icons(&self, mut e: El, inl: &Inline) -> El {
+    pub(super) fn link_icons(
+        &self,
+        mut e: El,
+        inl: &Inline,
+        link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
+    ) -> El {
         let Some([size, gap]) = self.s.link_icon else { return e };
         for (a, b, url) in &inl.links {
+            if links::is_link_pill(link_pills, *a, *b) {
+                continue;
+            }
             let Some(host) = link_host(url) else { continue };
             if inl.text.get(*a..*b).is_none_or(|t| t.trim().is_empty()) {
                 continue;

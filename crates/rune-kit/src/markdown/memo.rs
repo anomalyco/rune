@@ -350,7 +350,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         #[cfg(feature = "mermaid")]
         diagram_frame_key: _,
         code_frame: _, code_frame_key: _, diff_frame: _, code_wrap: _, code_wrap_key: _,
-        quote_frame: _, link_favicon: _, emoji: _, images: _, on_image: _, missing_image,
+        quote_frame: _, link_favicon: _, link_pill: _, emoji: _, images: _, on_image: _, missing_image,
         trailing_last_line: _, justify, reveal_lines,
     } = *cfg;
     let mut h = PairHasher::new();
