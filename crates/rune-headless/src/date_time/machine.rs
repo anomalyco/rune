@@ -20,7 +20,7 @@ pub(crate) fn next_field_id() -> u64 {
 
 /// Builds the deterministic element key for a field `prefix` and segment `suffix`.
 pub fn seg_key(prefix: &str, suffix: &str) -> String {
-    format!("{prefix}-{suffix}")
+    [prefix, "-", suffix].concat()
 }
 
 /// Editable segments of a [`TimeField`](super::TimeField).

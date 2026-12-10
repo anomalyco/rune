@@ -146,13 +146,22 @@ impl Hunk {
 
     /// The header line as a patch writes it, `@@ -1,4 +1,5 @@ section`.
     pub fn header(&self) -> String {
-        let range = |start: u32, count: u32| match count {
-            1 => format!("{start}"),
-            _ => format!("{start},{count}"),
+        use std::fmt::Write as _;
+        // One buffer instead of three `format!` strings: `@@ -` + two ranges (each at most
+        // `u32::MAX,u32::MAX`, 21 bytes) + ` +` + ` @@` fit in 51 bytes before ` section`.
+        let range = |h: &mut String, start: u32, count: u32| {
+            if count == 1 {
+                write!(h, "{start}").ok();
+            } else {
+                write!(h, "{start},{count}").ok();
+            }
         };
-        let old = range(self.old_start, self.old_count);
-        let new = range(self.new_start, self.new_count);
-        let mut h = format!("@@ -{old} +{new} @@");
+        let mut h = String::with_capacity(51 + 1 + self.section.len());
+        h.push_str("@@ -");
+        range(&mut h, self.old_start, self.old_count);
+        h.push_str(" +");
+        range(&mut h, self.new_start, self.new_count);
+        h.push_str(" @@");
         if !self.section.is_empty() {
             h.push(' ');
             h.push_str(&self.section);

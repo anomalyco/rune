@@ -106,20 +106,27 @@ pub fn select_mode(
 fn fit_app_args(selected: SelectedMode, requested: DevMode, app_args: &[String]) -> Result<SelectedMode, CliError> {
     let SelectedMode::Hot { .. } = selected else { return Ok(selected) };
     let Some(arg) = hot::dx_unsplittable_arg(app_args) else { return Ok(selected) };
-    let why = format!(
+    let mut why = format!(
         "dx {} splits app arguments on whitespace, so {arg:?} can't reach the app as given",
         crate::REQUIRED_DX_VERSION
     );
     if requested == DevMode::Hot {
-        return Err(CliError::new(format!("{why}; run `rune dev --mode restart` to pass it intact")));
+        why.push_str("; run `rune dev --mode restart` to pass it intact");
+        return Err(CliError::new(why));
     }
-    Ok(SelectedMode::Restart { reason: Some(format!("{why}; running in watch-and-restart mode")) })
+    why.push_str("; running in watch-and-restart mode");
+    Ok(SelectedMode::Restart { reason: Some(why) })
+}
+
+#[cold]
+#[inline(never)]
+fn cwd_err(err: std::io::Error) -> CliError {
+    CliError::new(format!("cannot read current directory: {err}"))
 }
 
 /// Resolves project config and runs `rune dev`.
 pub fn run(args: &DevArgs) -> Result<(), CliError> {
-    let cwd = std::env::current_dir()
-        .map_err(|err| CliError::new(format!("cannot read current directory: {err}")))?;
+    let cwd = std::env::current_dir().map_err(cwd_err)?;
     let cfg: ResolvedDevConfig = resolve_dev_config(args, &cwd)?;
     let dx_status = if cfg.mode == DevMode::Restart {
         DxStatus::Missing

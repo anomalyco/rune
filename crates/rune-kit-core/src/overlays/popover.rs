@@ -207,7 +207,7 @@ pub fn fit_scroll(rows: El) -> El {
 }
 
 pub(crate) fn scroll_area_key(key: &str) -> String {
-    format!("{key}-scroll-area")
+    [key, "-scroll-area"].concat()
 }
 
 pub(crate) fn fit_scroll_bar(k: &Kit, key: &str, rows: El) -> El {

@@ -560,9 +560,9 @@ pub(super) fn is_ident_continue(b: u8) -> bool {
 pub(super) fn prop_access(name: &str) -> String {
     let b = name.as_bytes();
     if !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_continue(c)) {
-        format!(".{name}")
+        [".", name].concat()
     } else {
-        format!("[{}]", js_string_literal(name))
+        ["[", js_string_literal(name).as_str(), "]"].concat()
     }
 }
 

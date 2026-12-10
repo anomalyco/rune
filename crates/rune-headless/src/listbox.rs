@@ -22,7 +22,7 @@ enum ActiveTarget {
 }
 
 fn item_key(list_key: &str, item_id: &str) -> String {
-    format!("{list_key}-item-{item_id}")
+    [list_key, "-item-", item_id].concat()
 }
 
 /// State passed to a [`Listbox::render_item`] or [`Menu::render_item`] render callback.
@@ -493,7 +493,7 @@ impl Menu {
 
     fn new_inner(key: String) -> Self {
         Self {
-            listbox: Listbox::new_inner(format!("{key}-menu")).as_menu(),
+            listbox: Listbox::new_inner([key.as_str(), "-menu"].concat()).as_menu(),
             key,
             trigger: None,
             open: false,

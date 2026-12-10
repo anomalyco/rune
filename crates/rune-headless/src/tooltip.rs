@@ -26,12 +26,12 @@ pub const DEFAULT_HOVER_CARD_CLOSE_DELAY: f64 = 0.2;
 
 /// Standard tooltip surface sub-element key: `{key}-tooltip`.
 pub fn tooltip_key(key: &str) -> String {
-    format!("{key}-tooltip")
+    [key, "-tooltip"].concat()
 }
 
 /// Standard hover card surface sub-element key: `{key}-card`.
 pub fn hover_card_key(key: &str) -> String {
-    format!("{key}-card")
+    [key, "-card"].concat()
 }
 
 fn sanitize_delay(secs: f64) -> f64 {
