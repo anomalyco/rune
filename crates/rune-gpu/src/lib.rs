@@ -158,6 +158,26 @@ pub fn set_frame_slot_wake(
     }
 }
 
+/// Registers a ticketed wake callback whose active ticket is captured from `ticket` at arm time
+/// and passed directly to `wake` once the contended in-flight frame retires.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn set_frame_slot_wake_ticketed(
+    surface: &wgpu::Surface<'_>,
+    ticket: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
+) -> bool {
+    #[cfg(feature = "metal-backend")]
+    return metal::set_frame_slot_wake_ticketed(surface, ticket, wake);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        drop((ticket, wake));
+        false
+    }
+}
+
 /// Takes and clears the reason behind the most recent `Timeout` returned by a native Metal
 /// `surface.get_current_texture()` call, distinguishing per-surface GPU-slot backpressure
 /// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).

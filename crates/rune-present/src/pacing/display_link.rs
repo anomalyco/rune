@@ -385,7 +385,12 @@ fn permits_paced_with_reason(
     if now >= target {
         return Err(PacingSkip::Stale);
     }
-    if !last_target.is_none_or(|last| target >= last + min_gap) {
+    // For a paced tick whose work stayed within its refresh budget, space against its prior
+    // hardware target (`orig_target`) rather than a late `now`-shifted `last_target` so a delayed
+    // callback (e.g. +6 ms offset + 15 ms work at 60 Hz submitting at 21 ms) still admits the
+    // next 33.33 ms refresh instead of skipping against 21 + 12.5 ms.
+    let spacing_target = last_tick.map(|(_, orig_target)| orig_target).or(last_target);
+    if !spacing_target.is_none_or(|prev| target >= prev + min_gap) {
         return Err(PacingSkip::TargetGap);
     }
     let tick_advancing = last_tick.is_some_and(|(claimed_at, orig_target)| {
@@ -839,9 +844,9 @@ impl DisplayLinkCore {
     pub fn presented(&mut self, at: Instant) {
         let period = self.frame_period_at(at);
         // Only clear `last_tick` when the frame's own elapsed work reached `period`. A delayed
-        // callback that finishes within its refresh budget (e.g. +3 ms offset + 15 ms work at
-        // 60 Hz, or +2 ms offset + 7 ms work at 120 Hz) may slightly pass `orig_target` while
-        // still advancing cleanly onto the next distinct hardware refresh tick.
+        // callback that finishes within its refresh budget (e.g. +6 ms offset + 15 ms work at
+        // 60 Hz, or +4 ms offset + 7 ms work at 120 Hz) may pass `orig_target` while still
+        // advancing cleanly onto the next distinct hardware refresh tick using `orig_target`.
         if let Some((claimed_at, _)) = self.last_tick
             && at.saturating_duration_since(claimed_at) >= period
         {
@@ -849,7 +854,8 @@ impl DisplayLinkCore {
         }
         self.last_present = Some(at);
         // A frame submitted after its target cannot scan out before `at`; advance `last_target`
-        // so a stale tick cannot immediately stack a second drawable behind a late frame.
+        // for `rested()` and overrun/unpaced spacing so a stale tick cannot immediately stack a
+        // second drawable behind a late frame.
         if let Some(target) = &mut self.last_target
             && at > *target
         {

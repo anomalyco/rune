@@ -774,7 +774,7 @@ impl SurfaceInterface for MetalSurface {
                 // Non-transactional frame: yield immediately as `Timeout` instead of stalling the
                 // AppKit main thread, while retiring the oldest in-flight frame and waking off-thread.
                 self.last_timeout.store(TIMEOUT_SLOT_BUSY, Ordering::Release);
-                let wake = self.pace_wake.lock().clone();
+                let wake = self.pace_wake.lock().as_ref().map(PaceWake::arm);
                 self.wake_armed.store(true, Ordering::Release);
                 shared.arm_pace_wake(surface_id, target, wake);
                 return none(wgpu::SurfaceStatus::Timeout, Some(shared.clone()));
@@ -790,7 +790,7 @@ impl SurfaceInterface for MetalSurface {
                 && let Some(shared) = &shared
                 && let Some(target) = shared.oldest_in_flight_surface(surface_id)
             {
-                let wake = self.pace_wake.lock().clone();
+                let wake = self.pace_wake.lock().as_ref().map(PaceWake::arm);
                 self.wake_armed.store(true, Ordering::Release);
                 shared.arm_pace_wake(surface_id, target, wake);
             }

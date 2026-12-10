@@ -48,11 +48,53 @@ pub(in crate::window) struct PendingSlotRetry {
 /// surface generation can never touch or poison a newer generation's latch.
 struct GenLatch {
     /// Active retry ticket for this surface generation (`0` when detached, replaced, or dropped).
-    active_ticket: AtomicU64,
+    active_ticket: Arc<AtomicU64>,
     /// Largest ticket for which this latch already enqueued a `WakeEvent::FrameSlot`.
-    /// Monotonic CAS (`prev < ticket`) coalesces duplicate signals while ensuring a preempted
-    /// older completion can never block a newer ticket.
+    /// Monotonic CAS (`prev < armed_ticket`) coalesces duplicate signals while ensuring a
+    /// preempted older completion can never block a newer ticket.
     latched_ticket: AtomicU64,
+}
+
+/// Generation-scoped wake binding returned by [`MetalSlotWake::bind`].
+///
+/// Capturing the active ticket at arm time pins every off-thread completion to the ticket it
+/// armed on, so a completion leaving the waiter before a subsequent acquire advances the ticket
+/// can never read or consume a newer retry on the same surface.
+#[derive(Clone)]
+pub(in crate::window) struct SlotWakeBinding {
+    active_ticket: Arc<AtomicU64>,
+    wake: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+impl SlotWakeBinding {
+    /// Captures the live ticket at arm time (mirroring `MetalSurface`'s `PaceWake::arm`).
+    #[cfg(test)]
+    pub(in crate::window) fn arm(&self) -> ArmedSlotWake {
+        ArmedSlotWake {
+            ticket: self.active_ticket.load(Ordering::Acquire),
+            wake: Arc::clone(&self.wake),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn into_parts(self) -> (Arc<AtomicU64>, Arc<dyn Fn(u64) + Send + Sync>) {
+        (self.active_ticket, self.wake)
+    }
+}
+
+/// Arm-time snapshot of a [`SlotWakeBinding`] carrying the exact ticket it armed on.
+#[cfg(test)]
+#[derive(Clone)]
+pub(in crate::window) struct ArmedSlotWake {
+    ticket: u64,
+    wake: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+#[cfg(test)]
+impl ArmedSlotWake {
+    pub(in crate::window) fn fire(&self) {
+        (self.wake)(self.ticket);
+    }
 }
 
 /// Per-window controller for `MetalSurface::set_frame_slot_wake`.
@@ -103,8 +145,8 @@ impl MetalSlotWake {
 
     /// Allocates a fresh, never-reused surface generation and retry ticket, invalidates any prior
     /// surface generation's latch, clears stale pending retries, and returns a coalesced
-    /// off-thread wake callback bound strictly to the new generation.
-    pub(in crate::window) fn bind(&mut self) -> Arc<dyn Fn() + Send + Sync> {
+    /// off-thread wake binding whose ticket is captured at arm time.
+    pub(in crate::window) fn bind(&mut self) -> SlotWakeBinding {
         self.invalidate_current_latch();
         let generation = next_nonzero(&mut self.next_generation);
         let ticket = next_nonzero(&mut self.next_ticket);
@@ -113,36 +155,37 @@ impl MetalSlotWake {
         self.retry = None;
         self.active_retry = None;
 
+        let active_ticket = Arc::new(AtomicU64::new(ticket));
         let latch = Arc::new(GenLatch {
-            active_ticket: AtomicU64::new(ticket),
+            active_ticket: Arc::clone(&active_ticket),
             latched_ticket: AtomicU64::new(0),
         });
         self.current = Some(Arc::clone(&latch));
         let send = Arc::clone(&self.send);
-        Arc::new(move || {
-            let ticket = latch.active_ticket.load(Ordering::Acquire);
-            if ticket == 0 {
+        let wake: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |armed_ticket| {
+            if armed_ticket == 0 || latch.active_ticket.load(Ordering::Acquire) != armed_ticket {
                 return;
             }
             let mut prev = latch.latched_ticket.load(Ordering::Acquire);
             loop {
-                if prev >= ticket {
+                if prev >= armed_ticket {
                     return;
                 }
                 match latch.latched_ticket.compare_exchange_weak(
                     prev,
-                    ticket,
+                    armed_ticket,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
-                        send(ticket);
+                        send(armed_ticket);
                         return;
                     }
                     Err(observed) => prev = observed,
                 }
             }
-        })
+        });
+        SlotWakeBinding { active_ticket, wake }
     }
 
     /// Invalidates the active generation and clears all pending retry state without resetting the
@@ -160,8 +203,8 @@ impl MetalSlotWake {
     /// detached when `surface` is not backed by Rune's native Metal backend.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn attach_surface(&mut self, surface: &wgpu::Surface<'_>) {
-        let cb = self.bind();
-        if !crate::gpu::set_frame_slot_wake(surface, Some(cb)) {
+        let (ticket, wake) = self.bind().into_parts();
+        if !crate::gpu::set_frame_slot_wake_ticketed(surface, ticket, wake) {
             self.detach();
         }
     }

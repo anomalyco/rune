@@ -110,13 +110,54 @@ pub(super) struct FrameEntry {
     pub(super) value: u64,
 }
 
-/// Optional wake callback invoked off the main thread once a contended in-flight frame retires.
+/// Optional wake callback registered on a `MetalSurface` and snapshotted at arm time into an
+/// [`ArmedPaceWake`].
 #[derive(Clone)]
-pub(super) struct PaceWake(Arc<dyn Fn() + Send + Sync>);
+pub(super) enum PaceWake {
+    Plain(Arc<dyn Fn() + Send + Sync>),
+    /// Captures the live retry ticket at `arm_pace_wake` time so a completion leaving `PaceWaiter`
+    /// before a fallback acquire advances the ticket can only ever post the ticket it armed on.
+    Ticketed {
+        ticket: Arc<AtomicU64>,
+        wake: Arc<dyn Fn(u64) + Send + Sync>,
+    },
+}
+
+/// Arm-time snapshot of a [`PaceWake`] stored in `PaceWaitTarget` and fired off-thread.
+pub(super) enum ArmedPaceWake {
+    Plain(Arc<dyn Fn() + Send + Sync>),
+    Ticketed {
+        ticket: u64,
+        wake: Arc<dyn Fn(u64) + Send + Sync>,
+    },
+}
 
 impl PaceWake {
-    pub(super) fn new(f: Arc<dyn Fn() + Send + Sync>) -> Self { Self(f) }
-    fn run(&self) { (self.0)() }
+    pub(super) fn new(f: Arc<dyn Fn() + Send + Sync>) -> Self { Self::Plain(f) }
+
+    pub(super) fn ticketed(ticket: Arc<AtomicU64>, wake: Arc<dyn Fn(u64) + Send + Sync>) -> Self {
+        Self::Ticketed { ticket, wake }
+    }
+
+    /// Captures the active ticket (if ticketed) at the moment the waiter is armed.
+    pub(super) fn arm(&self) -> ArmedPaceWake {
+        match self {
+            Self::Plain(f) => ArmedPaceWake::Plain(Arc::clone(f)),
+            Self::Ticketed { ticket, wake } => ArmedPaceWake::Ticketed {
+                ticket: ticket.load(Ordering::Acquire),
+                wake: Arc::clone(wake),
+            },
+        }
+    }
+}
+
+impl ArmedPaceWake {
+    fn run(&self) {
+        match self {
+            Self::Plain(f) => f(),
+            Self::Ticketed { ticket, wake } => wake(*ticket),
+        }
+    }
 }
 
 impl std::fmt::Debug for PaceWake {
@@ -128,7 +169,7 @@ impl std::fmt::Debug for PaceWake {
 struct PaceWaitTarget {
     surface_id: u64,
     value: u64,
-    wake: Option<PaceWake>,
+    wake: Option<ArmedPaceWake>,
 }
 
 #[derive(Default)]
@@ -149,7 +190,7 @@ impl PaceWaiter {
         Self { inner: Mutex::new(PaceWaiterInner::default()), ready: Condvar::new() }
     }
 
-    fn arm(&self, surface_id: u64, value: u64, wake: Option<PaceWake>) {
+    fn arm(&self, surface_id: u64, value: u64, wake: Option<ArmedPaceWake>) {
         let mut inner = self.inner.lock();
         if inner.closed { return }
         if let Some(existing) = inner.waiters.iter_mut().find(|w| w.surface_id == surface_id) {
@@ -159,6 +200,24 @@ impl PaceWaiter {
             inner.waiters.push(PaceWaitTarget { surface_id, value, wake });
         }
         self.ready.notify_one();
+    }
+
+    /// Moves every waiter whose target satisfies `cleared` into `ready`; returns `false` if closed.
+    fn take_ready(&self, cleared: impl Fn(u64) -> bool, ready: &mut Vec<ArmedPaceWake>) -> bool {
+        ready.clear();
+        let mut inner = self.inner.lock();
+        if inner.closed { return false }
+        let mut i = 0;
+        while i < inner.waiters.len() {
+            if cleared(inner.waiters[i].value) {
+                if let Some(wake) = inner.waiters.swap_remove(i).wake {
+                    ready.push(wake);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        true
     }
 
     fn cancel(&self, surface_id: u64) {
@@ -175,7 +234,7 @@ impl PaceWaiter {
 }
 
 fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: Arc<PaceWaiter>) {
-    let mut ready: Vec<PaceWake> = Vec::new();
+    let mut ready: Vec<ArmedPaceWake> = Vec::new();
     loop {
         let target = {
             let mut inner = waiter.inner.lock();
@@ -216,20 +275,8 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
         if !cleared(target) {
             continue;
         }
-        ready.clear();
-        {
-            let mut inner = waiter.inner.lock();
-            if inner.closed { return }
-            let mut i = 0;
-            while i < inner.waiters.len() {
-                if cleared(inner.waiters[i].value) {
-                    if let Some(wake) = inner.waiters.swap_remove(i).wake {
-                        ready.push(wake);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+        if !waiter.take_ready(cleared, &mut ready) {
+            return;
         }
         for wake in ready.drain(..) {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake.run())).is_err() {
@@ -916,7 +963,7 @@ impl Shared {
 
     /// Arms off-thread retirement and optional wake notification when `surface_id`'s oldest
     /// in-flight submission (`target`) finishes on the GPU.
-    pub(super) fn arm_pace_wake(self: &Arc<Self>, surface_id: u64, target: u64, wake: Option<PaceWake>) {
+    pub(super) fn arm_pace_wake(self: &Arc<Self>, surface_id: u64, target: u64, wake: Option<ArmedPaceWake>) {
         let waiter = {
             let mut st = self.lock();
             if let Some(existing) = &st.pace_waiter {
@@ -996,5 +1043,46 @@ impl Drop for Shared {
         }
         self.wait_cbs_through(u64::MAX);
         self.retire_inner(true, true);
+    }
+}
+
+#[cfg(test)]
+mod pace_wake_tests {
+    use super::*;
+
+    #[test]
+    fn pace_waiter_captures_ticket_at_arm_time_across_fallback_acquire() {
+        let current_ticket = Arc::new(AtomicU64::new(1));
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let posted_cb = Arc::clone(&posted);
+        let pace_wake = PaceWake::ticketed(
+            Arc::clone(&current_ticket),
+            Arc::new(move |ticket| posted_cb.lock().push(ticket)),
+        );
+        let waiter = PaceWaiter::new();
+
+        // Arm A on ticket 1; completion A leaves the waiter before executing its callback.
+        waiter.arm(7, 10, Some(pace_wake.arm()));
+        let mut ready_a = Vec::new();
+        assert!(waiter.take_ready(|v| v <= 10, &mut ready_a));
+        assert_eq!(ready_a.len(), 1);
+
+        // Before A's callback runs, a fallback acquire advances the ticket to 2 and arms B.
+        current_ticket.store(2, Ordering::Release);
+        waiter.arm(7, 11, Some(pace_wake.arm()));
+
+        // A's delayed callback must only ever post ticket 1 (never B's ticket 2).
+        for wake in ready_a.drain(..) {
+            wake.run();
+        }
+        assert_eq!(*posted.lock(), vec![1]);
+
+        // B's own completion posts ticket 2 cleanly.
+        let mut ready_b = Vec::new();
+        assert!(waiter.take_ready(|v| v <= 11, &mut ready_b));
+        for wake in ready_b.drain(..) {
+            wake.run();
+        }
+        assert_eq!(*posted.lock(), vec![1, 2]);
     }
 }

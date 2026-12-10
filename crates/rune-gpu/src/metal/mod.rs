@@ -312,6 +312,22 @@ pub fn set_frame_slot_wake(
     true
 }
 
+/// Registers a ticketed wake callback whose active ticket is captured from `ticket` at arm time
+/// (`get_current_texture` backpressure) and passed directly to `wake` when the waiter fires.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+pub fn set_frame_slot_wake_ticketed(
+    surface: &wgpu::Surface<'_>,
+    ticket: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
+) -> bool {
+    let Some(metal) = surface.as_custom::<surface::MetalSurface>() else {
+        return false;
+    };
+    metal.set_pace_wake(Some(submit::PaceWake::ticketed(ticket, wake)));
+    true
+}
+
 /// Takes and clears the reason behind the most recent `Timeout` returned by `surface`'s
 /// `get_current_texture()`, returning `None` for non-native surfaces or non-timeout calls.
 pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {

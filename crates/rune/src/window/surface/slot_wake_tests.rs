@@ -25,13 +25,14 @@ fn metal_slot_wake_coalesces_completions_and_ignores_stale_after_replace_or_drop
     let t1 = wake.ticket();
     assert_ne!(t1, 0);
     let target1 = t0 + Duration::from_millis(16);
+    let armed1 = cb1.arm();
     wake.note_slot_busy(Some(target1), false);
     assert!(wake.is_waiting());
 
     // Multiple off-thread completion signals coalesce into a single WakeEvent::FrameSlot.
-    cb1();
-    cb1();
-    cb1();
+    armed1.fire();
+    armed1.fire();
+    armed1.fire();
     assert_eq!(*crate::sync::lock_unpoisoned(&sent), vec![t1], "completions must coalesce to one wake");
 
     // Main thread consumes the wake once and receives the exact generation/ticket-scoped retry.
@@ -46,7 +47,7 @@ fn metal_slot_wake_coalesces_completions_and_ignores_stale_after_replace_or_drop
     // `note_slot_busy` finishes on the main thread.
     let t2 = wake.ticket();
     assert!(t2 > t1);
-    cb1();
+    cb1.arm().fire();
     assert_eq!(*crate::sync::lock_unpoisoned(&sent), vec![t1, t2]);
     let target2 = t0 + Duration::from_millis(33);
     wake.note_slot_busy(Some(target2), true);
@@ -58,12 +59,14 @@ fn metal_slot_wake_coalesces_completions_and_ignores_stale_after_replace_or_drop
     // Fallback display-link tick succeeds first (`note_acquired`): queued wake becomes a no-op
     // and cannot steal a subsequent retry on the same surface generation.
     let t3 = wake.ticket();
+    let armed3 = cb1.arm();
     wake.note_slot_busy(Some(target2), false);
-    cb1();
+    armed3.fire();
     assert_eq!(*crate::sync::lock_unpoisoned(&sent), vec![t1, t2, t3]);
     wake.note_acquired();
     let t4 = wake.ticket();
     assert!(t4 > t3);
+    let armed4 = cb1.arm();
     wake.note_slot_busy(Some(target2), true);
     assert_eq!(
         wake.take_wake(t3),
@@ -71,22 +74,26 @@ fn metal_slot_wake_coalesces_completions_and_ignores_stale_after_replace_or_drop
         "stale wake from before note_acquired must not consume newer retry"
     );
     assert!(wake.is_waiting(), "newer retry must remain intact after stale wake");
-    cb1();
+    armed4.fire();
     assert_eq!(*crate::sync::lock_unpoisoned(&sent), vec![t1, t2, t3, t4]);
     assert_eq!(
         wake.take_wake(t4),
         Some(PendingSlotRetry { target: Some(target2), urgent: true, generation: 1, ticket: t4 })
     );
 
-    // Surface reconfigure / replace bumps generation: old callback `cb1` is completely ignored.
+    // Surface reconfigure / replace bumps generation: old callback `cb1` (both pre-armed and
+    // newly armed) is completely ignored.
+    let armed_before_replace = cb1.arm();
     let cb2 = wake.bind();
     assert_eq!(wake.generation(), 2);
     let t5 = wake.ticket();
     assert!(t5 > t4);
+    let armed5 = cb2.arm();
     wake.note_slot_busy(Some(target2), false);
-    cb1();
+    armed_before_replace.fire();
+    cb1.arm().fire();
     assert_eq!(crate::sync::lock_unpoisoned(&sent).len(), 4, "stale callback from replaced surface must be ignored");
-    cb2();
+    armed5.fire();
     assert_eq!(*crate::sync::lock_unpoisoned(&sent), vec![t1, t2, t3, t4, t5], "live generation callback fires once");
     assert_eq!(
         wake.take_wake(t5),
@@ -95,31 +102,79 @@ fn metal_slot_wake_coalesces_completions_and_ignores_stale_after_replace_or_drop
 
     // Hard stop (`clear_retry`) discards pending retry and invalidates its ticket.
     let t6 = wake.ticket();
+    let armed6 = cb2.arm();
     wake.note_slot_busy(Some(target2), false);
-    cb2();
+    armed6.fire();
     wake.clear_retry();
     assert!(!wake.is_waiting());
     assert_eq!(wake.take_wake(t6), None, "queued wake from before hard stop must be ignored");
 
     // Detach / drop invalidates generation so late off-thread completions never fire.
     let sent_before_detach = crate::sync::lock_unpoisoned(&sent).len();
+    let armed_before_detach = cb2.arm();
     wake.note_slot_busy(Some(target2), false);
     wake.detach();
     assert_eq!(wake.generation(), 0);
     assert_eq!(wake.ticket(), 0);
     assert!(!wake.is_waiting());
-    cb2();
+    armed_before_detach.fire();
+    cb2.arm().fire();
     assert_eq!(crate::sync::lock_unpoisoned(&sent).len(), sent_before_detach, "detached callback must not fire");
 
     let cb3 = wake.bind();
     assert_eq!(wake.generation(), 3, "rebind after detach must advance generation monotonically");
+    let armed_before_drop = cb3.arm();
     drop(wake);
-    cb3();
+    armed_before_drop.fire();
+    cb3.arm().fire();
     assert_eq!(
         crate::sync::lock_unpoisoned(&sent).len(),
         sent_before_detach,
         "dropped wake controller must ignore callbacks"
     );
+}
+
+#[test]
+fn completion_a_leaving_waiter_before_fallback_acquire_and_b_arm_cannot_consume_b() {
+    let t0 = crate::time::now();
+    let (mut wake, sent) = new_wake_with_queue();
+
+    // Same surface generation: arm retry A on ticket_a; completion A leaves PaceWaiter before
+    // executing its callback.
+    let binding = wake.bind();
+    let generation = wake.generation();
+    let ticket_a = wake.ticket();
+    let armed_a = binding.arm();
+    wake.note_slot_busy(Some(t0 + Duration::from_millis(16)), false);
+
+    // Before A's callback executes, a fallback acquire succeeds (advancing the ticket to
+    // ticket_b) and a subsequent contended acquire arms retry B on the same surface.
+    wake.note_acquired();
+    let ticket_b = wake.ticket();
+    assert!(ticket_b > ticket_a);
+    let target_b = t0 + Duration::from_millis(33);
+    let armed_b = binding.arm();
+    wake.note_slot_busy(Some(target_b), true);
+
+    // Now A's delayed callback executes: because its ticket was captured at arm time, it can
+    // never read ticket_b, enqueue a wake for B, or poison B's latch.
+    armed_a.fire();
+    assert!(
+        crate::sync::lock_unpoisoned(&sent).is_empty(),
+        "delayed completion A must never post B's ticket"
+    );
+    assert_eq!(wake.take_wake(ticket_a), None);
+    assert!(wake.is_waiting(), "retry B must remain armed after delayed completion A");
+    assert_eq!(wake.ticket(), ticket_b);
+
+    // B's own completion fires cleanly and consumes retry B once.
+    armed_b.fire();
+    assert_eq!(*crate::sync::lock_unpoisoned(&sent), vec![ticket_b]);
+    assert_eq!(
+        wake.take_wake(ticket_b),
+        Some(PendingSlotRetry { target: Some(target_b), urgent: true, generation, ticket: ticket_b })
+    );
+    assert!(!wake.is_waiting());
 }
 
 #[test]
@@ -132,8 +187,9 @@ fn enqueue_a_then_bind_and_arm_b_then_deliver_a_preserves_b_retry_and_latch() {
     let gen_a = wake.generation();
     let ticket_a = wake.ticket();
     let target_a = t0 + Duration::from_millis(16);
+    let armed_a = cb_a.arm();
     wake.note_slot_busy(Some(target_a), false);
-    cb_a();
+    armed_a.fire();
     assert_eq!(*crate::sync::lock_unpoisoned(&sent), vec![ticket_a]);
 
     // Before ticket_a is delivered on the main thread, generation B binds and arms retry B.
@@ -143,6 +199,7 @@ fn enqueue_a_then_bind_and_arm_b_then_deliver_a_preserves_b_retry_and_latch() {
     assert!(gen_b > gen_a);
     assert!(ticket_b > ticket_a);
     let target_b = t0 + Duration::from_millis(33);
+    let armed_b = cb_b.arm();
     wake.note_slot_busy(Some(target_b), true);
 
     // Delivering older generation-A wake MUST be a pure no-op: B's retry and latch stay intact.
@@ -152,10 +209,10 @@ fn enqueue_a_then_bind_and_arm_b_then_deliver_a_preserves_b_retry_and_latch() {
     assert_eq!(wake.ticket(), ticket_b);
 
     // Even if cb_b already signaled before stale wake A was delivered, A cannot poison B's latch.
-    cb_b();
+    armed_b.fire();
     assert_eq!(*crate::sync::lock_unpoisoned(&sent), vec![ticket_a, ticket_b]);
     assert_eq!(wake.take_wake(ticket_a), None);
-    cb_b();
+    armed_b.fire();
     assert_eq!(
         *crate::sync::lock_unpoisoned(&sent),
         vec![ticket_a, ticket_b],
@@ -179,6 +236,7 @@ fn detach_then_rebind_never_reuses_generation_or_ticket_and_ignores_old_callback
     let gen_a = wake.generation();
     let ticket_a = wake.ticket();
     assert_eq!(gen_a, 1);
+    let armed_a = cb_a.arm();
 
     // Detach clears live generation/ticket without resetting monotonic counters.
     wake.detach();
@@ -193,16 +251,18 @@ fn detach_then_rebind_never_reuses_generation_or_ticket_and_ignores_old_callback
     assert!(ticket_b > ticket_a, "ticket must never be reused after detach");
 
     let target_b = t0 + Duration::from_millis(16);
+    let armed_b = cb_b.arm();
     wake.note_slot_busy(Some(target_b), false);
 
     // Invoking A's callback after detach -> rebind must be ignored and must not send or poison B.
-    cb_a();
+    armed_a.fire();
+    cb_a.arm().fire();
     assert!(crate::sync::lock_unpoisoned(&sent).is_empty(), "pre-detach callback A must be ignored after rebind");
     assert_eq!(wake.take_wake(ticket_a), None, "pre-detach ticket A must be ignored after rebind");
     assert!(wake.is_waiting());
 
     // Live callback B still wakes and consumes B's retry once.
-    cb_b();
+    armed_b.fire();
     assert_eq!(*crate::sync::lock_unpoisoned(&sent), vec![ticket_b]);
     assert_eq!(
         wake.take_wake(ticket_b),
@@ -216,8 +276,9 @@ fn stale_macos_slot_wake_preserves_quiet_and_loop_frame_while_validated_clears_q
     let (mut wake, _sent) = new_wake_with_queue();
     let cb = wake.bind();
     let ticket = wake.ticket();
+    let armed = cb.arm();
     wake.note_slot_busy(Some(t0 + Duration::from_millis(16)), false);
-    cb();
+    armed.fire();
 
     let mut timer = TimerFrame::default();
     let mut loops = LoopFrame::default();

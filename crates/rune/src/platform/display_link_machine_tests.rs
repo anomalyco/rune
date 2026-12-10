@@ -995,17 +995,19 @@ fn delayed_callbacks_at_60hz_and_120hz_avoid_half_rate_cliff_while_rejecting_ove
     let p60 = Duration::from_nanos(1_000_000_000 / 60);
     let p120 = Duration::from_nanos(1_000_000_000 / 120);
 
-    // Delayed callbacks (+3 ms offset + 15 ms work at 60 Hz; +2 ms offset + 7 ms work at 120 Hz)
-    // slightly cross their 1-refresh hardware target (18 ms > 16.67 ms; 9 ms > 8.33 ms) while
-    // finishing within their refresh budget and must hold full 60/60 and 120/120 fps.
+    // Delayed callbacks (+3 ms / +6 ms offset + 15 ms work at 60 Hz; +2 ms / +4 ms offset + 7 ms
+    // work at 120 Hz) cross their 1-refresh hardware target (e.g. 21 ms > 16.67 ms at 60 Hz where
+    // 21 + 12.5 = 33.5 ms > 33.33 ms) while finishing within their refresh budget and must hold
+    // full 60/60 and 120/120 fps against the prior hardware target.
     for (label, period, offset, work, count) in [
         ("60 Hz (+3 ms offset, 15 ms work)", p60, Duration::from_millis(3), Duration::from_millis(15), 60u32),
+        ("60 Hz (+6 ms offset, 15 ms work)", p60, Duration::from_millis(6), Duration::from_millis(15), 60u32),
         ("120 Hz (+2 ms offset, 7 ms work)", p120, Duration::from_millis(2), Duration::from_millis(7), 120u32),
+        ("120 Hz (+4 ms offset, 7 ms work)", p120, Duration::from_millis(4), Duration::from_millis(7), 120u32),
     ] {
         let mut core = DisplayLinkCore::new(period);
         assert_eq!(core.start(), Effects::one(LinkEffect::StartLink));
         let mut draws = 0u32;
-        let mut waits = 0u32;
         for i in 0..count {
             let vsync = t0 + period * i;
             let now = vsync + offset;
@@ -1016,12 +1018,11 @@ fn delayed_callbacks_at_60hz_and_120hz_avoid_half_rate_cliff_while_rejecting_ove
                     draws += 1;
                 }
                 other => {
-                    waits += 1;
                     panic!("{label}: tick {i} must admit advancing refresh target, got {other:?}");
                 }
             }
         }
-        assert_eq!((draws, waits), (count, 0), "{label} must hold full refresh rate");
+        assert_eq!(draws, count, "{label} must hold full refresh rate");
     }
 
     // Same-target burst after delayed-callback submit still rejects as TargetGap, and a true
