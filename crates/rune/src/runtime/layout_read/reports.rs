@@ -79,6 +79,31 @@ impl VisibleInput {
         };
         Self { drawn, clip, root_drawn, inter_clip, flags }
     }
+
+    #[inline]
+    pub(in crate::runtime) const fn drawn(&self) -> Option<[u32; 4]> {
+        if self.flags & Self::FLAG_HAS_DRAWN != 0 { Some(self.drawn) } else { None }
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn clip(&self) -> [u32; 4] {
+        self.clip
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn opaque(&self) -> bool {
+        self.flags & Self::FLAG_OPAQUE != 0
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn root_drawn(&self) -> Option<[u32; 4]> {
+        if self.flags & Self::FLAG_HAS_ROOT_DRAWN != 0 { Some(self.root_drawn) } else { None }
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn inter_clip(&self) -> Option<[u32; 4]> {
+        if self.flags & Self::FLAG_HAS_INTER_CLIP != 0 { Some(self.inter_clip) } else { None }
+    }
 }
 
 #[derive(Default)]
