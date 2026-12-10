@@ -6,6 +6,35 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+type TouchedAt = rune::time::Instant;
+#[cfg(target_arch = "wasm32")]
+type TouchedAt = ();
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn now_wall() -> TouchedAt {
+    rune::time::now()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn now_wall() -> TouchedAt {}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn wall_stale(touched_at: TouchedAt, now_wall: TouchedAt) -> bool {
+    now_wall.saturating_duration_since(touched_at) >= STALE_WALL_AGE
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn wall_stale(_touched_at: TouchedAt, _now_wall: TouchedAt) -> bool {
+    false
+}
 
 struct Slot<V> {
     value: V,
@@ -19,6 +48,8 @@ struct Slot<V> {
     /// faster sibling advancing past `STALE_COMMITS` cannot evict an entry another live window
     /// still displays on its last commit.
     prev_live: u64,
+    /// Monotonic wall-clock instant when this slot was last inserted or hit (`()` on `wasm32`).
+    touched_at: TouchedAt,
 }
 
 /// Commits an entry may stay unused before periodic active eviction drops it during sustained
@@ -26,6 +57,13 @@ struct Slot<V> {
 /// memoized rows, paused streams, and recent tabs warm while reclaiming abandoned tabs twice as
 /// fast; sweeps also only run past half budget.
 const STALE_COMMITS: u64 = 1024;
+/// Wall-clock age after which a non-live entry is considered stale during `TrimUnused` sweeps.
+///
+/// Loop-only frames (spinners, blinking carets, sheen animations) draw without rebuilding views
+/// and never advance `commit_generation()`; a wall-clock TTL lets the periodic native
+/// `TrimUnused` sweep reclaim abandoned-tab caches even at zero commit delta.
+#[cfg(not(target_arch = "wasm32"))]
+const STALE_WALL_AGE: Duration = Duration::from_secs(15);
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;
 
@@ -120,10 +158,16 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         }
     }
 
+    /// Estimated heap bytes occupied by the `HashMap` bucket table (`capacity * (entry + ctrl byte)`).
+    #[inline]
+    pub(crate) fn table_bytes(&self) -> usize {
+        self.map.capacity().saturating_mul(size_of::<(K, Slot<V>)>() + 1)
+    }
+
     #[inline]
     fn sync_gauge(&mut self) {
         if let Some(g) = &mut self.gauge {
-            g.set(self.bytes);
+            g.set(self.bytes.saturating_add(self.table_bytes()));
         }
     }
 
@@ -139,6 +183,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             slot.prev_live = slot.commit;
         }
         slot.commit = now;
+        slot.touched_at = now_wall();
         Some(&slot.value)
     }
 
@@ -211,18 +256,29 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.finish_rest();
     }
 
-    /// Sweeps stale entries older than [`STALE_COMMITS`] and shrinks sparse capacity with
-    /// hysteresis while keeping warm entries cached.
+    /// Sweeps stale entries older than [`STALE_COMMITS`] (or [`STALE_WALL_AGE`] on native) and
+    /// shrinks sparse capacity with hysteresis while keeping warm entries cached.
     pub(crate) fn trim_unused(&mut self) {
         let now = self.current_commit();
         self.trim_unused_at(now);
     }
 
-    /// Sweeps stale entries older than [`STALE_COMMITS`] relative to `now` (this runtime's commit
-    /// generation for per-runtime slots) and shrinks sparse capacity with hysteresis.
+    /// Sweeps stale entries older than [`STALE_COMMITS`] (or [`STALE_WALL_AGE`] on native)
+    /// relative to `now` (this runtime's commit generation for per-runtime slots) and shrinks
+    /// sparse capacity with hysteresis.
     pub(crate) fn trim_unused_at(&mut self, now: u64) {
+        self.trim_unused_inner(now, now_wall());
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn trim_unused_at_wall(&mut self, now_wall: TouchedAt) {
+        let now = self.current_commit();
+        self.trim_unused_inner(now, now_wall);
+    }
+
+    fn trim_unused_inner(&mut self, now: u64, now_wall: TouchedAt) {
         if now > 0 {
-            self.sweep_stale(now);
+            self.sweep_stale(now, now_wall);
         }
         self.shrink_sparse();
         self.sync_gauge();
@@ -248,9 +304,10 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     /// one entry.
     pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) -> bool {
         let now = self.current_commit();
+        let wall = now_wall();
         let mut evicted = false;
         if now > 0 && self.bytes > self.limit / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
-            evicted |= self.sweep_stale(now);
+            evicted |= self.sweep_stale(now, wall);
         }
         self.clock += 1;
         let prev_live = if !self.per_runtime {
@@ -269,7 +326,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         } else {
             0
         };
-        let slot = Slot { value, bytes, used: self.clock, commit: now, prev_live };
+        let slot = Slot { value, bytes, used: self.clock, commit: now, prev_live, touched_at: wall };
         if let Some(old) = self.map.insert(key, slot) {
             self.bytes -= old.bytes;
         }
@@ -281,7 +338,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         evicted
     }
 
-    fn sweep_stale(&mut self, now: u64) -> bool {
+    fn sweep_stale(&mut self, now: u64, now_wall: TouchedAt) -> bool {
         self.last_sweep = now;
         if self.map.is_empty() {
             return false;
@@ -290,18 +347,18 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         let per_runtime = self.per_runtime;
         let bytes = &mut self.bytes;
         self.map.retain(|_, s| {
-            if s.commit == 0
-                || now.saturating_sub(s.commit) <= STALE_COMMITS
+            let keep = s.commit == 0
+                || s.commit == now
                 || (!per_runtime && (rune::is_live_commit(s.commit) || rune::is_live_commit(s.prev_live)))
-            {
-                true
-            } else {
+                || (now.saturating_sub(s.commit) <= STALE_COMMITS && !wall_stale(s.touched_at, now_wall));
+            if !keep {
                 *bytes -= s.bytes;
-                false
             }
+            keep
         });
         let removed = self.map.len() < before;
         if removed {
+            self.evict_exhausted_commit = 0;
             self.shrink_sparse();
         }
         removed
@@ -439,21 +496,27 @@ mod tests {
         };
         {
             let mut b = Budget::with_gauge(512, &TEST_G);
+            assert_eq!(b.gauge_bytes(), 0);
             b.insert("a", (), 120);
             b.insert("b", (), 80);
-            assert_eq!(b.gauge_bytes(), 200);
-            check_global(200);
+            assert!(b.table_bytes() > 0, "populated map must report bucket table capacity");
+            let expected = 200 + b.table_bytes();
+            assert_eq!(b.gauge_bytes(), expected);
+            check_global(expected as i64);
             assert!(b.remove("a"));
-            assert_eq!(b.gauge_bytes(), 80);
-            check_global(80);
+            let expected = 80 + b.table_bytes();
+            assert_eq!(b.gauge_bytes(), expected);
+            check_global(expected as i64);
             rt.invalidate();
             rt.frame(0.01);
             b.rest();
+            assert_eq!(b.table_bytes(), 0, "empty rest() must release bucket table capacity");
             assert_eq!(b.gauge_bytes(), 0);
             check_global(0);
             b.insert("c", (), 50);
-            assert_eq!(b.gauge_bytes(), 50);
-            check_global(50);
+            let expected = 50 + b.table_bytes();
+            assert_eq!(b.gauge_bytes(), expected);
+            check_global(expected as i64);
         }
         check_global(0);
     }
@@ -604,6 +667,92 @@ mod tests {
                 b.peek(&1u32).is_none(),
                 "entry must evict once Window A's old commit is no longer live"
             );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wall_clock_trim_unused_evicts_abandoned_at_zero_commit_delta_and_protects_live_siblings() {
+        std::thread::spawn(|| {
+            let mut rt_a = rune::Runtime::new(
+                (),
+                |_: &(), _: &mut rune::Cx<()>| rune::el(),
+                (10.0, 10.0),
+                rune::Env::default(),
+            );
+            let mut rt_b = rune::Runtime::new(
+                (),
+                |_: &(), _: &mut rune::Cx<()>| rune::el(),
+                (10.0, 10.0),
+                rune::Env::default(),
+            );
+            let mut shared = Budget::new(64 * 1024);
+
+            let before_insert = rune::time::now();
+            // Commit 1 on A: insert an entry that A will abandon.
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            shared.insert("abandoned", (), 128);
+
+            // Commit on B: B displays a static shared entry.
+            rt_b.invalidate();
+            rt_b.frame(0.01);
+            shared.insert("sibling_live", (), 128);
+
+            // Commit 2 on A: A touches its active entry and hits B's entry (populating prev_live).
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            shared.insert("current", (), 128);
+            assert!(shared.get("sibling_live").is_some());
+
+            // Commit 3 on A: A stops touching "sibling_live" and enters a long loop-only animation
+            // (zero further commits).
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            shared.insert("active_now", (), 128);
+            let after_insert = rune::time::now();
+
+            // Before 15 s: abandoned entries stay warm.
+            shared.trim_unused_at_wall(before_insert + Duration::from_secs(14));
+            assert!(shared.peek("abandoned").is_some());
+            assert!(shared.peek("current").is_some());
+            assert!(shared.peek("sibling_live").is_some());
+            assert!(shared.peek("active_now").is_some());
+
+            // At >= 15 s with zero additional commits: abandoned entries evict, while current
+            // commit ("active_now") and sibling's live commit ("sibling_live" via prev_live) stay.
+            shared.trim_unused_at_wall(after_insert + STALE_WALL_AGE);
+            assert!(shared.peek("abandoned").is_none(), "abandoned entry must evict at 15 s wall age");
+            assert!(shared.peek("current").is_none(), "superseded non-live entry must evict at 15 s");
+            assert!(shared.peek("active_now").is_some(), "current commit entry must never evict");
+            assert!(
+                shared.peek("sibling_live").is_some(),
+                "sibling window live commit must survive wall-clock trim_unused"
+            );
+
+            // Once B moves to a new commit without touching "sibling_live", wall-clock trim reclaims it.
+            rt_b.invalidate();
+            rt_b.frame(0.01);
+            shared.trim_unused_at_wall(after_insert + STALE_WALL_AGE + Duration::from_secs(5));
+            assert!(shared.peek("sibling_live").is_none(), "entry must evict once sibling's commit is no longer live");
+
+            // Per-runtime budget: previous-commit entry evicts at >= 15 s with zero further commits
+            // while current-commit entry survives.
+            static PER_RT_G: procwatch::Gauge = procwatch::Gauge::heap("test.kit.budget.per_rt");
+            let mut per_rt = Budget::per_runtime_with_gauge(64 * 1024, &PER_RT_G);
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            per_rt.insert("old_tab", (), 256);
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            per_rt.insert("live_tab", (), 256);
+            let t1 = rune::time::now();
+            per_rt.trim_unused_at_wall(t1 + STALE_WALL_AGE);
+            assert!(per_rt.peek("old_tab").is_none(), "per-runtime abandoned entry must evict at 15 s");
+            assert!(per_rt.peek("live_tab").is_some(), "per-runtime current entry must stay warm");
+            assert_eq!(per_rt.gauge_bytes(), 256 + per_rt.table_bytes());
         })
         .join()
         .unwrap();

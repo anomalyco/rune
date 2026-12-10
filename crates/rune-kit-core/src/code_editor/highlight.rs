@@ -36,7 +36,7 @@ struct SpanEntry {
     id: u64,
     lang: Option<Box<str>>,
     theme_hash: u64,
-    src: Box<str>,
+    src: Rc<str>,
     spans: Rc<[Span]>,
 }
 
@@ -92,44 +92,82 @@ pub(super) fn resolve_spans(
                     a < b && b <= code.len() && code.is_char_boundary(a) && code.is_char_boundary(b)
                 });
                 raw.sort_by_key(|s| s.start);
-                raw.into()
+                (Rc::from(code), raw.into(), false)
             });
         }
     };
     if highlighter.is_builtin() && lang.is_none_or(|l| l.trim().is_empty()) {
         return Rc::from([]);
     }
+    let code = crate::syntax::coloured_prefix(code);
+    if code.is_empty() {
+        return Rc::from([]);
+    }
     let theme_hash = hash_of(*theme);
     let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
     cached(hash_of((0u8, hl_id, lang, theme_hash, code)), hl_id, lang, theme_hash, code, || {
-        let highlights = match extra_key {
-            Some(ek) => highlighter.clone().key(ek).highlight(lang, code),
-            None => highlighter.highlight(lang, code),
+        let (src, highlights) = match extra_key {
+            Some(ek) => highlighter.clone().key(ek).highlight_with_src(lang, code),
+            None => highlighter.highlight_with_src(lang, code),
         };
-        theme.spans(&highlights, 0).into()
+        (src, theme.spans(&highlights, 0).into(), true)
     })
 }
 
 /// The spans cached under `key` for exactly this highlighter `id`, `lang`, `theme_hash` and
-/// `code`, or `compute`'s spans, cached for the next call.
+/// `code`, or `compute`'s `(src, spans, shared_src)`, cached for the next call.
+///
+/// When `shared_src` is `true`, `src` is an `Rc<str>` shared with `syntax::CACHE` (which already
+/// leases `src.len()` on `SYNTAX_GAUGE`), so `SPAN_CACHE` counts only its disjoint span bytes
+/// (`lang + spans + overhead`) and never double-counts or underflows on arbitrary eviction order.
 fn cached(
     key: u64,
     id: u64,
     lang: Option<&str>,
     theme_hash: u64,
     code: &str,
-    compute: impl FnOnce() -> Rc<[Span]>,
+    compute: impl FnOnce() -> (Rc<str>, Rc<[Span]>, bool),
 ) -> Rc<[Span]> {
     if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
         c.get(&key)
-            .filter(|e| e.id == id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src.as_ref() == code)
-            .map(|e| e.spans.clone())
+            .filter(|e| e.id == id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && &*e.src == code)
+            .map(|e| Rc::clone(&e.spans))
     }) {
         return hit;
     }
-    let spans = compute();
-    let bytes = code.len() + spans.len() * size_of::<Span>() + 96;
-    let entry = SpanEntry { id, lang: lang.map(Into::into), theme_hash, src: code.into(), spans: spans.clone() };
+    let (src, spans, shared_src) = compute();
+    let src_bytes = if shared_src { 0 } else { src.len() };
+    let bytes = src_bytes + lang.map_or(0, str::len) + spans.len() * size_of::<Span>() + 96;
+    let entry = SpanEntry { id, lang: lang.map(Into::into), theme_hash, src, spans: Rc::clone(&spans) };
     SPAN_CACHE.with_borrow_mut(|c| c.insert(key, entry, bytes));
     spans
+}
+
+#[cfg(test)]
+pub(super) fn rest_span_cache() {
+    with_span_cache(Budget::rest);
+}
+
+#[cfg(test)]
+pub(super) fn span_cache_bytes() -> usize {
+    SPAN_CACHE.with_borrow(Budget::bytes)
+}
+
+#[cfg(test)]
+pub(super) fn cached_syntax_src(
+    highlighter: &Highlighter,
+    extra_key: Option<u64>,
+    lang: Option<&str>,
+    theme: &SyntaxTheme,
+    code: &str,
+) -> Option<Rc<str>> {
+    let code = crate::syntax::coloured_prefix(code);
+    let theme_hash = hash_of(*theme);
+    let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
+    let key = hash_of((0u8, hl_id, lang, theme_hash, code));
+    SPAN_CACHE.with_borrow(|c| {
+        c.peek(&key)
+            .filter(|e| e.id == hl_id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && &*e.src == code)
+            .map(|e| Rc::clone(&e.src))
+    })
 }

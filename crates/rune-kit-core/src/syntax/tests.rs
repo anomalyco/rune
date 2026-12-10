@@ -763,8 +763,10 @@ fn shared_spans_caches_rc_distinguishes_theme_and_offset_evicts_and_rests_gauge(
     assert!(!Rc::ptr_eq(&s1, &s_off));
     assert_eq!(s_off[0].start, s1[0].start + 12);
     let (entries, bytes, gauge) = shared_span_cache_stats();
+    let table_bytes = SHARED_SPAN_CACHE.with_borrow(Budget::table_bytes);
     assert_eq!(entries, 3);
-    assert_eq!(gauge, bytes);
+    assert!(table_bytes > 0, "populated shared span cache must account for bucket table capacity");
+    assert_eq!(gauge, bytes + table_bytes);
     assert!(SYNTAX_GAUGE.get() >= gauge as i64);
 
     // Filling past SHARED_SPAN_CACHE_BYTES evicts older entries so retained bytes stay bounded.
@@ -775,8 +777,9 @@ fn shared_spans_caches_rc_distinguishes_theme_and_offset_evicts_and_rests_gauge(
         let _ = hl.shared_spans(Some("rust"), &block, &dark, 0);
     }
     let (entries_after, bytes_after, gauge_after) = shared_span_cache_stats();
+    let table_after = SHARED_SPAN_CACHE.with_borrow(Budget::table_bytes);
     assert!(entries_after > 0 && entries_after < 43, "expected LRU eviction under budget, got {entries_after} entries");
-    assert_eq!(gauge_after, bytes_after);
+    assert_eq!(gauge_after, bytes_after + table_after);
     assert!(
         bytes_after <= SHARED_SPAN_CACHE_BYTES,
         "shared span cache must evict under budget (got {bytes_after} B, budget {SHARED_SPAN_CACHE_BYTES} B)",
@@ -784,7 +787,9 @@ fn shared_spans_caches_rc_distinguishes_theme_and_offset_evicts_and_rests_gauge(
 
     // trim_unused preserves warm entries while rest_syntax_cache drops them and releases gauge bytes.
     trim_unused();
-    assert_eq!(shared_span_cache_stats().2, bytes_after);
+    let (_, bytes_trim, gauge_trim) = shared_span_cache_stats();
+    assert_eq!(bytes_trim, bytes_after);
+    assert_eq!(gauge_trim, bytes_trim + SHARED_SPAN_CACHE.with_borrow(Budget::table_bytes));
     rest_syntax_cache();
     assert_eq!(shared_span_cache_stats(), (0, 0, 0));
 }
@@ -839,4 +844,42 @@ fn lexers_trim_unused_evicts_idle_streams_after_two_ticks_and_rest_drops_uncondi
             assert_eq!(l.gauge.bytes(), 0);
         }
     });
+}
+
+#[test]
+fn shared_spans_reuses_cache_rc_str_without_double_counting_source_bytes() {
+    rest_syntax_cache();
+    let hl = Highlighter::new(|_, code| vec![(0..code.len().min(4), Paint::Kind(Syntax::Keyword))]);
+    let dark = SyntaxTheme::neutral(true);
+    let light = SyntaxTheme::neutral(false);
+    let src = "let x = 1;\n".repeat(1500);
+    assert!(src.len() > 16 * 1024);
+
+    let _ = hl.shared_spans(Some("rust"), &src, &dark, 0);
+    let _ = hl.shared_spans(Some("rust"), &src, &light, 0);
+    let _ = hl.shared_spans(Some("rust"), &src, &dark, 16);
+
+    let cache_src = cached_src(hl.id, Some("rust"), &src).expect("CACHE entry present");
+    let dark_src = shared_span_cached_src(hl.id, Some("rust"), &dark, 0, &src).expect("dark span entry present");
+    let light_src = shared_span_cached_src(hl.id, Some("rust"), &light, 0, &src).expect("light span entry present");
+    let off_src = shared_span_cached_src(hl.id, Some("rust"), &dark, 16, &src).expect("offset span entry present");
+    assert!(Rc::ptr_eq(&cache_src, &dark_src), "SHARED_SPAN_CACHE must share Rc<str> with CACHE");
+    assert!(Rc::ptr_eq(&cache_src, &light_src), "light theme entry must share Rc<str> with CACHE");
+    assert!(Rc::ptr_eq(&cache_src, &off_src), "offset entry must share Rc<str> with CACHE");
+
+    // SHARED_SPAN_CACHE omits the shared src.len() already leased by CACHE so multiple themed
+    // views never double-count the 16 KiB source text.
+    let span_payload = SHARED_SPAN_CACHE.with_borrow(Budget::bytes);
+    assert!(
+        span_payload < src.len(),
+        "SHARED_SPAN_CACHE payload ({span_payload} B) must not double-count shared src ({} B)",
+        src.len()
+    );
+
+    // Evicting CACHE before SHARED_SPAN_CACHE (and vice versa) never underflows gauges.
+    CACHE.with_borrow_mut(Budget::rest);
+    assert_eq!(CACHE.with_borrow(Budget::gauge_bytes), 0);
+    assert_eq!(SHARED_SPAN_CACHE.with_borrow(Budget::bytes), span_payload);
+    SHARED_SPAN_CACHE.with_borrow_mut(Budget::rest);
+    assert_eq!(SHARED_SPAN_CACHE.with_borrow(Budget::gauge_bytes), 0);
 }

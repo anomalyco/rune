@@ -11,6 +11,8 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 use super::super::{Dialect, InputTransform, ParsedDoc};
 #[cfg(test)]
@@ -27,8 +29,40 @@ pub(super) const MAX_VERIFIED_ENTRIES: usize = 16;
 
 /// Commits an entry may stay unused before active sweeping drops it during sustained drawing.
 const STALE_COMMITS: u64 = 1024;
+/// Wall-clock age after which a non-live entry is evicted (and a surviving quiet entry's buffer
+/// slack is trimmed) during `TrimUnused` sweeps even when loop-only frames keep
+/// `commit_generation()` stationary.
+#[cfg(not(target_arch = "wasm32"))]
+const STALE_WALL_AGE: Duration = Duration::from_secs(15);
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;
+
+#[cfg(not(target_arch = "wasm32"))]
+type TouchedAt = rune::time::Instant;
+#[cfg(target_arch = "wasm32")]
+type TouchedAt = ();
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn now_wall() -> TouchedAt {
+    rune::time::now()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn now_wall() -> TouchedAt {}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn wall_stale(touched_at: TouchedAt, now_wall: TouchedAt) -> bool {
+    now_wall.saturating_duration_since(touched_at) >= STALE_WALL_AGE
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn wall_stale(_touched_at: TouchedAt, _now_wall: TouchedAt) -> bool {
+    false
+}
 
 /// Map key inside [`VerifiedCache`]: `(source_id, dialect, transform_id)`.
 ///
@@ -99,6 +133,12 @@ pub(super) struct VerifiedSlot {
     pub(super) bytes: usize,
     used: u64,
     commit: u64,
+    /// Secondary live sibling commit preserved across cross-window hits so a faster sibling
+    /// advancing past `STALE_COMMITS` or `STALE_WALL_AGE` cannot evict an entry another live
+    /// window still displays on its last commit.
+    prev_live: u64,
+    /// Monotonic wall-clock instant when this slot was last inserted or hit (`()` on `wasm32`).
+    touched_at: TouchedAt,
 }
 
 impl VerifiedSlot {
@@ -160,7 +200,11 @@ impl VerifiedCache {
             let slot = self.map.get_mut(key)?;
             self.clock += 1;
             slot.used = self.clock;
+            if slot.commit != now && rune::is_live_commit(slot.commit) {
+                slot.prev_live = slot.commit;
+            }
             slot.commit = now;
+            slot.touched_at = now_wall();
             let mut grew = false;
             let snap = if need_copy_backing {
                 let backing = match &slot.entry.backing {
@@ -207,12 +251,27 @@ impl VerifiedCache {
     /// ceiling while keeping `MARKDOWN_GAUGE` exact.
     pub(super) fn insert(&mut self, key: VerifiedSlotKey, entry: VerifiedEntry) {
         let now = rune::commit_generation();
+        let wall = now_wall();
         if now > 0 && self.bytes > self.max_bytes / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
-            self.sweep_stale(now);
+            self.sweep_stale(now, wall);
         }
         let entry_bytes = bytes::verified_entry_heap_bytes(&entry);
         self.clock += 1;
-        let slot = VerifiedSlot { entry, bytes: entry_bytes, used: self.clock, commit: now };
+        let prev_live = self
+            .map
+            .get(&key)
+            .map(|old| {
+                if old.commit != now && rune::is_live_commit(old.commit) {
+                    old.commit
+                } else if rune::is_live_commit(old.prev_live) {
+                    old.prev_live
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+        let slot =
+            VerifiedSlot { entry, bytes: entry_bytes, used: self.clock, commit: now, prev_live, touched_at: wall };
         if let Some(old) = self.map.insert(key, slot) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
@@ -223,7 +282,7 @@ impl VerifiedCache {
         self.sync_gauge();
     }
 
-    fn sweep_stale(&mut self, now: u64) {
+    fn sweep_stale(&mut self, now: u64, now_wall: TouchedAt) {
         self.last_sweep = now;
         if self.map.is_empty() {
             return;
@@ -231,15 +290,15 @@ impl VerifiedCache {
         let before = self.map.len();
         let bytes = &mut self.bytes;
         self.map.retain(|_, s| {
-            if s.commit == 0
-                || now.saturating_sub(s.commit) <= STALE_COMMITS
+            let keep = s.commit == 0
+                || s.commit == now
                 || rune::is_live_commit(s.commit)
-            {
-                true
-            } else {
+                || rune::is_live_commit(s.prev_live)
+                || (now.saturating_sub(s.commit) <= STALE_COMMITS && !wall_stale(s.touched_at, now_wall));
+            if !keep {
                 *bytes = bytes.saturating_sub(s.bytes);
-                false
             }
+            keep
         });
         if self.map.len() < before {
             self.shrink_sparse();
@@ -295,15 +354,25 @@ impl VerifiedCache {
         }
     }
 
-    /// Sweeps stale entries older than `STALE_COMMITS`, trims excess buffer slack on quiet
-    /// entries, and shrinks sparse hash-table capacity with hysteresis.
+    /// Sweeps stale entries older than `STALE_COMMITS` (or `STALE_WALL_AGE` on native), trims
+    /// excess buffer slack on quiet entries, and shrinks sparse hash-table capacity with hysteresis.
     pub(super) fn trim_unused(&mut self) {
-        let now = rune::commit_generation();
+        self.trim_unused_inner(rune::commit_generation(), now_wall());
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn trim_unused_at(&mut self, now_wall: TouchedAt) {
+        self.trim_unused_inner(rune::commit_generation(), now_wall);
+    }
+
+    fn trim_unused_inner(&mut self, now: u64, now_wall: TouchedAt) {
         if now > 0 {
-            self.sweep_stale(now);
+            self.sweep_stale(now, now_wall);
             let mut total = 0usize;
             for s in self.map.values_mut() {
-                if s.commit > 0 && now.saturating_sub(s.commit) >= SWEEP_INTERVAL {
+                if s.commit > 0
+                    && (now.saturating_sub(s.commit) >= SWEEP_INTERVAL || wall_stale(s.touched_at, now_wall))
+                {
                     s.trim_slack();
                 }
                 total += s.bytes;
@@ -319,7 +388,7 @@ impl VerifiedCache {
     pub(super) fn rest(&mut self) {
         let now = rune::commit_generation();
         self.last_sweep = now;
-        self.map.retain(|_, s| rune::is_live_commit(s.commit));
+        self.map.retain(|_, s| rune::is_live_commit(s.commit) || rune::is_live_commit(s.prev_live));
         let mut total = 0usize;
         for s in self.map.values_mut() {
             s.trim_slack();

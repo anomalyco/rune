@@ -317,6 +317,12 @@ fn coloured_len(src: &str) -> usize {
     src.as_bytes()[..MAX_SOURCE].iter().rposition(|&b| b == b'\n').unwrap_or(0)
 }
 
+/// The slice of `src` that gets colour: all of it, or up to the last line end within [`MAX_SOURCE`].
+#[inline]
+pub(crate) fn coloured_prefix(src: &str) -> &str {
+    &src[..coloured_len(src)]
+}
+
 type HighlightFn = dyn Fn(Option<&str>, &str) -> Vec<Highlight>;
 
 /// Turns code into highlights: the built-in one ([`Highlighter::builtin`], the default), or an
@@ -355,24 +361,41 @@ impl Highlighter {
 
     /// The highlights of `code`'s first 128 KiB (cut at a line end), cached.
     pub fn highlight(&self, lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
-        let code = &code[..coloured_len(code)];
+        self.highlight_with_src(lang, code).1
+    }
+
+    /// Like [`Self::highlight`], also returning the shared [`Rc<str>`] for `code`'s coloured
+    /// prefix so downstream span caches (`SHARED_SPAN_CACHE`, `code_editor::SPAN_CACHE`) reuse
+    /// the exact allocation already owned by `CACHE` without duplicating source text.
+    pub(crate) fn highlight_with_src(&self, lang: Option<&str>, code: &str) -> (Rc<str>, Rc<[Highlight]>) {
+        let code = coloured_prefix(code);
         let key = hash_of((self.id, lang, code));
-        if let Some(out) = CACHE.with_borrow_mut(|c| {
+        if let Some(hit) = CACHE.with_borrow_mut(|c| {
             c.get(&key)
                 .filter(|e| e.id == self.id && e.lang.as_deref() == lang && &*e.src == code)
-                .map(|e| e.out.clone())
+                .map(|e| (Rc::clone(&e.src), Rc::clone(&e.out)))
         }) {
-            return out;
+            return hit;
         }
         let out: Rc<[Highlight]> = match &self.f {
             None => builtin_rc(lang, code),
             Some(f) => tidy(f(lang, code), code).into(),
         };
-        let bytes = code.len() + out.len() * size_of::<Highlight>() + 96;
+        let src: Rc<str> = Rc::from(code);
+        let bytes = src.len() + out.len() * size_of::<Highlight>() + 96;
         CACHE.with_borrow_mut(|c| {
-            c.insert(key, Entry { id: self.id, lang: lang.map(Into::into), src: code.into(), out: out.clone() }, bytes);
+            c.insert(
+                key,
+                Entry {
+                    id: self.id,
+                    lang: lang.map(Into::into),
+                    src: Rc::clone(&src),
+                    out: Rc::clone(&out),
+                },
+                bytes,
+            );
         });
-        out
+        (src, out)
     }
 
     /// Highlights a still-growing streaming code prefix (up to the first 128 KiB, cut at a line
@@ -385,7 +408,7 @@ impl Highlighter {
         if self.f.is_some() {
             return self.highlight(lang, code);
         }
-        let code = &code[..coloured_len(code)];
+        let code = coloured_prefix(code);
         if code.is_empty() {
             return Rc::from([]);
         }
@@ -403,7 +426,7 @@ impl Highlighter {
         theme: &SyntaxTheme,
         offset: usize,
     ) -> Rc<[rune::Span]> {
-        let code = &code[..coloured_len(code)];
+        let code = coloured_prefix(code);
         if code.is_empty() {
             return Rc::from([]);
         }
@@ -422,12 +445,12 @@ impl Highlighter {
         }) {
             return hit;
         }
-        let highlights = self.highlight(lang, code);
+        let (src, highlights) = self.highlight_with_src(lang, code);
         let spans: Rc<[rune::Span]> = theme.spans(&highlights, offset).into();
-        let bytes = code.len()
-            + lang.map_or(0, str::len)
-            + spans.len() * size_of::<rune::Span>()
-            + 96;
+        // `src` is an `Rc<str>` shared with `CACHE`, which already leases `src.len()` on
+        // `SYNTAX_GAUGE`; omit `src.len()` here so themed/offset views never double-count the
+        // source text or underflow on arbitrary eviction order.
+        let bytes = lang.map_or(0, str::len) + spans.len() * size_of::<rune::Span>() + 96;
         SHARED_SPAN_CACHE.with_borrow_mut(|c| {
             c.insert(
                 key,
@@ -436,7 +459,7 @@ impl Highlighter {
                     lang: lang.map(Into::into),
                     theme_hash,
                     offset,
-                    src: code.into(),
+                    src,
                     spans: Rc::clone(&spans),
                 },
                 bytes,
@@ -472,7 +495,7 @@ impl Highlighter {
         if self.f.is_some() {
             return self.certified_spans(lang, code, theme, offset);
         }
-        let code = &code[..coloured_len(code)];
+        let code = coloured_prefix(code);
         if code.is_empty() {
             return rune::text::CertifiedSpans::new();
         }
@@ -527,7 +550,7 @@ const CACHE_BYTES: usize = 2 << 20;
 struct Entry {
     id: u64,
     lang: Option<Box<str>>,
-    src: Box<str>,
+    src: Rc<str>,
     out: Rc<[Highlight]>,
 }
 
@@ -538,7 +561,7 @@ struct ThemedSpanEntry {
     lang: Option<Box<str>>,
     theme_hash: u64,
     offset: usize,
-    src: Box<str>,
+    src: Rc<str>,
     spans: Rc<[rune::Span]>,
 }
 
@@ -604,10 +627,45 @@ pub(crate) fn shared_span_cache_stats() -> (usize, usize, usize) {
 
 #[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
-    let code = &code[..coloured_len(code)];
+    let code = coloured_prefix(code);
     let key = hash_of((0u64, lang, code));
     CACHE.with_borrow(|c| {
         c.peek(&key).is_some_and(|e| e.id == 0 && e.lang.as_deref() == lang && &*e.src == code)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn cached_src(id: u64, lang: Option<&str>, code: &str) -> Option<Rc<str>> {
+    let code = coloured_prefix(code);
+    let key = hash_of((id, lang, code));
+    CACHE.with_borrow(|c| {
+        c.peek(&key)
+            .filter(|e| e.id == id && e.lang.as_deref() == lang && &*e.src == code)
+            .map(|e| Rc::clone(&e.src))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn shared_span_cached_src(
+    id: u64,
+    lang: Option<&str>,
+    theme: &SyntaxTheme,
+    offset: usize,
+    code: &str,
+) -> Option<Rc<str>> {
+    let code = coloured_prefix(code);
+    let theme_hash = hash_of(*theme);
+    let key = hash_of((id, lang, theme_hash, offset, code));
+    SHARED_SPAN_CACHE.with_borrow(|c| {
+        c.peek(&key)
+            .filter(|e| {
+                e.id == id
+                    && e.lang.as_deref() == lang
+                    && e.theme_hash == theme_hash
+                    && e.offset == offset
+                    && &*e.src == code
+            })
+            .map(|e| Rc::clone(&e.src))
     })
 }
 
