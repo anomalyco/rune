@@ -169,6 +169,23 @@ impl Layers {
             .then_some(self.top_scopes.as_slice())
     }
 
+    /// Parks any remaining interior `targets[i]` slot whose settled disposition is
+    /// [`Disposition::Inline`] or [`Disposition::Skip`] into `spare` (capped by `spare_cap`),
+    /// leaving `targets[i] = None` so active indices stay aligned and unused monolithic targets
+    /// enter the aged `spare` pool instead of staying pinned in `ActiveMonolithic`.
+    pub fn park_unused_targets(&mut self, spare_cap: u64) {
+        let len = self.targets.len().min(self.planner.dispositions.len());
+        for i in 0..len {
+            if matches!(
+                self.planner.dispositions[i],
+                Disposition::Inline | Disposition::Skip
+            ) && let Some(t) = self.targets[i].take()
+            {
+                self.park(t, spare_cap);
+            }
+        }
+    }
+
     /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
     /// alike, so a test can pin it against the peak dev held.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -420,6 +437,7 @@ impl Renderer {
                 self.max_texture_dim,
             );
             self.commit(device);
+            self.layers.park_unused_targets(spare_cap);
             self.update_layer_render_reuse(instances, &staging);
             self.paint_layers(device, &staging);
             self.upload_layer_masks(device, &staging);

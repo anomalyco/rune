@@ -1,5 +1,79 @@
 //! Non-generic growable GPU buffers and 2D texture readback staging buffers.
 
+/// Consecutive quiet trim ticks with sustained `>= 2×` power-of-two slack required before
+/// [`GrowBuffer::shrink_if_oversized`] shrinks a buffer below the immediate `4×` threshold.
+pub(crate) const COOLDOWN_SHRINK_TICKS: u8 = 4;
+const _: () = assert!(COOLDOWN_SHRINK_TICKS >= 2);
+
+/// Explicit cooldown state machine for `2×` power-of-two shrink on [`GrowBuffer`].
+///
+/// Immediate `>= 4×` shrink runs on the first trim tick. When slack sits in the `2×..4×` band,
+/// the buffer stays warm across brief dips and shrinks down to `needed.next_power_of_two().max(floor)`
+/// only after [`COOLDOWN_SHRINK_TICKS`] consecutive quiet trim ticks with no intervening demand
+/// above `cur_bytes / 2`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CooldownState {
+    /// Peak demand recently exceeded half the current buffer (or the buffer was just allocated).
+    #[default]
+    Active,
+    /// `streak` consecutive periodic trim ticks (`1..COOLDOWN_SHRINK_TICKS`) observed sustained
+    /// `>= 2×` power-of-two slack with no intervening demand above `cur_bytes / 2`.
+    Quiet { streak: u8 },
+}
+
+/// Events driving [`CooldownState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CooldownEvent {
+    /// A frame requested `demand_bytes` against a buffer of `cur_bytes`.
+    Demand { demand_bytes: u64, cur_bytes: u64 },
+    /// The underlying GPU buffer was allocated, grown, or shrunk.
+    Reallocated,
+    /// A periodic trim tick checked whether `cur_bytes` has sustained `>= 2×` power-of-two slack
+    /// (`eligible_2x == true`) against live usage and floor.
+    TrimTick { eligible_2x: bool },
+}
+
+/// Effect returned by [`CooldownState::step`] for the caller to execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CooldownEffect {
+    None,
+    /// Sustained `2×` slack reached [`COOLDOWN_SHRINK_TICKS`]; shrink the buffer now.
+    Shrink,
+}
+
+impl CooldownState {
+    /// Transitions `self` on `event` and returns whether the caller should shrink the buffer.
+    #[inline]
+    pub(crate) fn step(&mut self, event: CooldownEvent) -> CooldownEffect {
+        let (next, effect) = match (*self, event) {
+            (_, CooldownEvent::Reallocated) => (Self::Active, CooldownEffect::None),
+            (state, CooldownEvent::Demand { demand_bytes, cur_bytes }) => {
+                if demand_bytes > cur_bytes / 2 {
+                    (Self::Active, CooldownEffect::None)
+                } else {
+                    (state, CooldownEffect::None)
+                }
+            }
+            (_, CooldownEvent::TrimTick { eligible_2x: false }) => {
+                (Self::Active, CooldownEffect::None)
+            }
+            (Self::Active, CooldownEvent::TrimTick { eligible_2x: true }) => {
+                (Self::Quiet { streak: 1 }, CooldownEffect::None)
+            }
+            (Self::Quiet { streak }, CooldownEvent::TrimTick { eligible_2x: true }) => {
+                let next_streak = streak.saturating_add(1);
+                if next_streak >= COOLDOWN_SHRINK_TICKS {
+                    (Self::Active, CooldownEffect::Shrink)
+                } else {
+                    (Self::Quiet { streak: next_streak }, CooldownEffect::None)
+                }
+            }
+        };
+        *self = next;
+        effect
+    }
+}
+
 /// A GPU buffer holding fixed-stride items that grows to the next power of two when `ensure`
 /// sees a count past its current capacity.
 ///
@@ -12,6 +86,7 @@ pub struct GrowBuffer {
     stride: usize,
     min_bytes: u64,
     capacity: usize,
+    cooldown: CooldownState,
 }
 
 impl GrowBuffer {
@@ -25,46 +100,85 @@ impl GrowBuffer {
         min_bytes: u64,
     ) -> Self {
         let buffer = Self::alloc(device, label, usage, stride, initial_capacity, min_bytes);
-        Self { buffer, label, usage, stride, min_bytes, capacity: initial_capacity }
+        Self {
+            buffer,
+            label,
+            usage,
+            stride,
+            min_bytes,
+            capacity: initial_capacity,
+            cooldown: CooldownState::Active,
+        }
     }
 
     /// Ensures room for at least `count` items. Returns `true` if a new buffer was allocated
     /// (capacity grows to `count.next_power_of_two()`).
     #[inline]
     pub fn ensure(&mut self, device: &wgpu::Device, count: usize) -> bool {
-        if count <= self.capacity {
-            return false;
+        if count > self.capacity {
+            self.grow(device, count);
+            return true;
         }
-        self.grow(device, count);
-        true
+        if !matches!(self.cooldown, CooldownState::Active) {
+            let demand_bytes = (count as u64).saturating_mul(self.stride as u64);
+            self.cooldown.step(CooldownEvent::Demand {
+                demand_bytes,
+                cur_bytes: self.buffer.size(),
+            });
+        }
+        false
     }
 
     #[cold]
     fn grow(&mut self, device: &wgpu::Device, count: usize) {
         self.capacity = count.checked_next_power_of_two().unwrap_or(count);
         self.buffer = Self::alloc(device, self.label, self.usage, self.stride, self.capacity, self.min_bytes);
+        self.cooldown.step(CooldownEvent::Reallocated);
     }
 
     /// Recreates the buffer at a smaller power-of-two byte size when its current allocation is
-    /// strictly above `min_bytes` (and the buffer's own floor) and at least 4x
-    /// `used_bytes.max(min_bytes)`.
+    /// strictly above `min_bytes` (and the buffer's own floor) and either:
+    /// - at least `4×` `used_bytes.max(min_bytes)` (immediate shrink), or
+    /// - at least `2×` `used_bytes.max(min_bytes).next_power_of_two()` for
+    ///   [`COOLDOWN_SHRINK_TICKS`] consecutive quiet trim ticks without an intervening demand
+    ///   burst above `cur_bytes / 2`.
     ///
     /// Returns `true` when the underlying [`wgpu::Buffer`] was replaced; callers must invalidate
     /// any diff baseline or bind group referencing the old buffer. Call only between frames
     /// (in-flight GPU submissions retain their own reference to the replaced buffer).
     pub fn shrink_if_oversized(&mut self, device: &wgpu::Device, used_bytes: u64, min_bytes: u64) -> bool {
-        let Some(new_cap) = shrink_target_capacity(
+        let new_cap = match shrink_plan(
             self.buffer.size(),
             used_bytes,
             min_bytes,
             self.min_bytes,
             self.stride,
-        ) else {
-            return false;
+        ) {
+            ShrinkPlan::Immediate(cap) => cap,
+            ShrinkPlan::Cooldown(cap) => {
+                if self.cooldown.step(CooldownEvent::TrimTick { eligible_2x: true })
+                    == CooldownEffect::Shrink
+                {
+                    cap
+                } else {
+                    return false;
+                }
+            }
+            ShrinkPlan::None => {
+                self.cooldown.step(CooldownEvent::TrimTick { eligible_2x: false });
+                return false;
+            }
         };
         self.capacity = new_cap;
         self.buffer = Self::alloc(device, self.label, self.usage, self.stride, self.capacity, self.min_bytes);
+        self.cooldown.step(CooldownEvent::Reallocated);
         true
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn cooldown_state(&self) -> CooldownState {
+        self.cooldown
     }
 
     fn alloc(
@@ -104,26 +218,50 @@ impl GrowBuffer {
     }
 }
 
-fn shrink_target_capacity(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShrinkPlan {
+    /// At/below floor, invalid stride, or `< 2×` power-of-two slack.
+    None,
+    /// `cur_bytes >= 4 * needed`: shrink immediately to this item capacity.
+    Immediate(usize),
+    /// `cur_bytes >= 2 * needed.next_power_of_two()` (`< 4 * needed`): shrink to this item capacity
+    /// once [`CooldownState`] reaches [`COOLDOWN_SHRINK_TICKS`] consecutive quiet trim ticks.
+    Cooldown(usize),
+}
+
+fn shrink_plan(
     cur_bytes: u64,
     used_bytes: u64,
     min_bytes: u64,
     self_min_bytes: u64,
     stride: usize,
-) -> Option<usize> {
-    let stride_u64 = u64::try_from(stride).ok()?;
+) -> ShrinkPlan {
+    let Ok(stride_u64) = u64::try_from(stride) else {
+        return ShrinkPlan::None;
+    };
     if stride_u64 == 0 {
-        return None;
+        return ShrinkPlan::None;
     }
     let floor = min_bytes.max(self_min_bytes).max(stride_u64);
-    let needed = used_bytes.max(floor);
-    if cur_bytes <= floor || cur_bytes < needed.saturating_mul(4) {
-        return None;
+    if cur_bytes <= floor {
+        return ShrinkPlan::None;
     }
-    let target_bytes = needed.checked_next_power_of_two().unwrap_or(needed);
-    let new_cap = usize::try_from(target_bytes.div_ceil(stride_u64)).ok()?;
+    let needed = used_bytes.max(floor);
+    let target_bytes = needed.checked_next_power_of_two().unwrap_or(needed).max(floor);
+    let Ok(new_cap) = usize::try_from(target_bytes.div_ceil(stride_u64)) else {
+        return ShrinkPlan::None;
+    };
     let new_bytes = (new_cap as u64).saturating_mul(stride_u64).max(self_min_bytes);
-    (new_bytes < cur_bytes).then_some(new_cap)
+    if new_bytes >= cur_bytes {
+        return ShrinkPlan::None;
+    }
+    if cur_bytes >= needed.saturating_mul(4) {
+        ShrinkPlan::Immediate(new_cap)
+    } else if cur_bytes >= target_bytes.saturating_mul(2) {
+        ShrinkPlan::Cooldown(new_cap)
+    } else {
+        ShrinkPlan::None
+    }
 }
 
 /// Row stride in bytes for a texture copy of `width` pixels at `bytes_per_pixel` bytes each,
@@ -285,26 +423,129 @@ mod tests {
     }
 
     #[test]
-    fn shrink_target_capacity_enforces_4x_hysteresis_and_floor() {
+    fn shrink_plan_distinguishes_immediate_4x_cooldown_2x_and_floor() {
         let stride = 128usize;
         let min_bytes = 256 * stride as u64; // 32 KiB
-        // 2 MiB buffer holding 250 KiB (2000 items): >= 4x -> shrinks to 256 KiB (2048 items).
-        assert_eq!(shrink_target_capacity(2 << 20, 2000 * 128, min_bytes, 0, stride), Some(2048));
-        // 2 MiB buffer holding 600 KiB (< 4x): stays put.
-        assert_eq!(shrink_target_capacity(2 << 20, 600 << 10, min_bytes, 0, stride), None);
-        // Exact 4x boundary (256 KiB vs 64 KiB used) shrinks; 1 byte past stays put.
-        assert_eq!(shrink_target_capacity(256 << 10, 64 << 10, min_bytes, 0, stride), Some(512));
-        assert_eq!(shrink_target_capacity(256 << 10, (64 << 10) + 1, min_bytes, 0, stride), None);
+        // 2 MiB buffer holding 250 KiB (2000 items): >= 4x -> immediate shrink to 256 KiB (2048 items).
+        assert_eq!(shrink_plan(2 << 20, 2000 * 128, min_bytes, 0, stride), ShrinkPlan::Immediate(2048));
+        // 2 MiB buffer holding 600 KiB (2x..4x, pow2 target = 1 MiB): cooldown shrink to 8192 items.
+        assert_eq!(shrink_plan(2 << 20, 600 << 10, min_bytes, 0, stride), ShrinkPlan::Cooldown(8192));
+        // 1 MiB buffer holding 260 KiB or 500 KiB (2x..4x, pow2 target = 512 KiB): cooldown shrink.
+        assert_eq!(shrink_plan(1 << 20, 260 << 10, min_bytes, 0, stride), ShrinkPlan::Cooldown(4096));
+        assert_eq!(shrink_plan(1 << 20, 500 << 10, min_bytes, 0, stride), ShrinkPlan::Cooldown(4096));
+        // 1 MiB buffer past half (512 KiB + 1 B): pow2 target is 1 MiB -> no shrink.
+        assert_eq!(shrink_plan(1 << 20, (512 << 10) + 1, min_bytes, 0, stride), ShrinkPlan::None);
+        // Exact 4x boundary (256 KiB vs 64 KiB used) shrinks immediately; 1 byte past enters 2x cooldown.
+        assert_eq!(shrink_plan(256 << 10, 64 << 10, min_bytes, 0, stride), ShrinkPlan::Immediate(512));
+        assert_eq!(shrink_plan(256 << 10, (64 << 10) + 1, min_bytes, 0, stride), ShrinkPlan::Cooldown(1024));
         // Zero used bytes clamps to min_bytes floor (32 KiB -> 256 items) and stops once at floor.
-        assert_eq!(shrink_target_capacity(2 << 20, 0, min_bytes, 0, stride), Some(256));
-        assert_eq!(shrink_target_capacity(min_bytes, 0, min_bytes, 0, stride), None);
+        assert_eq!(shrink_plan(2 << 20, 0, min_bytes, 0, stride), ShrinkPlan::Immediate(256));
+        assert_eq!(shrink_plan(min_bytes, 0, min_bytes, 0, stride), ShrinkPlan::None);
         // Self min_bytes overrides a smaller caller floor; zero stride and overflow return None.
-        assert_eq!(shrink_target_capacity(128 << 10, 0, 1024, 64 << 10, stride), None);
-        assert_eq!(shrink_target_capacity(256 << 10, 0, 1024, 64 << 10, stride), Some(512));
-        assert_eq!(shrink_target_capacity(2 << 20, 0, min_bytes, 0, 0), None);
-        assert_eq!(shrink_target_capacity(2 << 20, u64::MAX, min_bytes, 0, stride), None);
+        assert_eq!(shrink_plan(128 << 10, 0, 1024, 64 << 10, stride), ShrinkPlan::Cooldown(512));
+        assert_eq!(shrink_plan(256 << 10, 0, 1024, 64 << 10, stride), ShrinkPlan::Immediate(512));
+        assert_eq!(shrink_plan(2 << 20, 0, min_bytes, 0, 0), ShrinkPlan::None);
+        assert_eq!(shrink_plan(2 << 20, u64::MAX, min_bytes, 0, stride), ShrinkPlan::None);
         // Non-power-of-two stride rounds item capacity up so all used bytes still fit.
-        let cap = shrink_target_capacity(98_304, 4_800, 4_096, 0, 48).expect("should shrink");
+        let ShrinkPlan::Immediate(cap) = shrink_plan(98_304, 4_800, 4_096, 0, 48) else {
+            panic!("expected immediate shrink for 48-byte stride");
+        };
         assert!(cap * 48 >= 4_800 && (cap * 48) < 98_304);
+    }
+
+    #[test]
+    fn cooldown_state_stays_warm_for_three_ticks_resets_on_burst_and_shrinks_on_fourth() {
+        assert_eq!(COOLDOWN_SHRINK_TICKS, 4);
+        let cur = 1u64 << 20;
+        let mut st = CooldownState::Active;
+
+        // 1..=3 quiet trim ticks stay warm without shrinking.
+        for expected in 1..COOLDOWN_SHRINK_TICKS {
+            assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: true }), CooldownEffect::None);
+            assert_eq!(st, CooldownState::Quiet { streak: expected });
+        }
+
+        // Demand at or below half (`cur / 2`) preserves the quiet streak.
+        assert_eq!(st.step(CooldownEvent::Demand { demand_bytes: cur / 2, cur_bytes: cur }), CooldownEffect::None);
+        assert_eq!(st, CooldownState::Quiet { streak: 3 });
+
+        // Demand burst above half (`cur / 2 + 1`) resets to Active.
+        assert_eq!(st.step(CooldownEvent::Demand { demand_bytes: cur / 2 + 1, cur_bytes: cur }), CooldownEffect::None);
+        assert_eq!(st, CooldownState::Active);
+
+        // An ineligible trim tick also resets to Active.
+        assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: true }), CooldownEffect::None);
+        assert_eq!(st, CooldownState::Quiet { streak: 1 });
+        assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: false }), CooldownEffect::None);
+        assert_eq!(st, CooldownState::Active);
+
+        // Reallocation resets to Active.
+        assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: true }), CooldownEffect::None);
+        assert_eq!(st.step(CooldownEvent::Reallocated), CooldownEffect::None);
+        assert_eq!(st, CooldownState::Active);
+
+        // 4 consecutive quiet trim ticks emit Shrink on tick 4 and return to Active.
+        for expected in 1..COOLDOWN_SHRINK_TICKS {
+            assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: true }), CooldownEffect::None);
+            assert_eq!(st, CooldownState::Quiet { streak: expected });
+        }
+        assert_eq!(st.step(CooldownEvent::TrimTick { eligible_2x: true }), CooldownEffect::Shrink);
+        assert_eq!(st, CooldownState::Active);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn grow_buffer_cooldown_shrinks_2x_slack_on_fourth_quiet_trim_and_resets_on_burst() {
+        let Some((device, _queue)) = crate::tests::gpu() else { return };
+        let stride = 128usize;
+        let min_bytes = 256 * stride as u64; // 32 KiB
+        let mut buf = GrowBuffer::new(
+            &device,
+            "cooldown shrink test",
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            stride,
+            256,
+            0,
+        );
+        // Grow to 1 MiB (8192 items).
+        assert!(buf.ensure(&device, 6_000));
+        assert_eq!(buf.capacity(), 8_192);
+        assert_eq!(buf.buffer().size(), 1 << 20);
+        assert_eq!(buf.cooldown_state(), CooldownState::Active);
+
+        // Steady usage at 300 KiB (2400 items, ~3.4x slack): ticks 1..=3 keep buffer warm.
+        let quiet_used = 2_400 * stride as u64;
+        for expected in 1..COOLDOWN_SHRINK_TICKS {
+            assert!(!buf.shrink_if_oversized(&device, quiet_used, min_bytes));
+            assert_eq!(buf.capacity(), 8_192);
+            assert_eq!(buf.cooldown_state(), CooldownState::Quiet { streak: expected });
+        }
+
+        // A transient burst above 512 KiB (`cur_bytes / 2`) without reallocation resets cooldown.
+        assert!(!buf.ensure(&device, 5_000));
+        assert_eq!(buf.cooldown_state(), CooldownState::Active);
+
+        // Quiet demand <= 512 KiB leaves the quiet streak intact across ticks 1..=3; tick 4 shrinks
+        // 1 MiB -> 512 KiB (4096 items) and returns to Active.
+        for expected in 1..COOLDOWN_SHRINK_TICKS {
+            assert!(!buf.shrink_if_oversized(&device, quiet_used, min_bytes));
+            assert_eq!(buf.cooldown_state(), CooldownState::Quiet { streak: expected });
+            assert!(!buf.ensure(&device, 2_400));
+            assert_eq!(buf.cooldown_state(), CooldownState::Quiet { streak: expected });
+        }
+        assert!(buf.shrink_if_oversized(&device, quiet_used, min_bytes));
+        assert_eq!(buf.capacity(), 4_096);
+        assert_eq!(buf.buffer().size(), 512 << 10);
+        assert_eq!(buf.cooldown_state(), CooldownState::Active);
+
+        // Repeated trim at 300 KiB does not thrash (512 KiB is tight).
+        assert!(!buf.shrink_if_oversized(&device, quiet_used, min_bytes));
+        assert_eq!(buf.capacity(), 4_096);
+
+        // Immediate >= 4x shrink (512 KiB down to 64 KiB used) still shrinks on the first tick.
+        assert!(buf.shrink_if_oversized(&device, 512 * stride as u64, min_bytes));
+        assert_eq!(buf.capacity(), 512);
+        assert_eq!(buf.buffer().size(), 64 << 10);
+        assert_eq!(buf.cooldown_state(), CooldownState::Active);
     }
 }

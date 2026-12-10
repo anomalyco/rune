@@ -115,10 +115,40 @@ pub const IS_APPLE_SILICON_TBDR: bool = cfg!(all(target_vendor = "apple", target
 /// Above this threshold (e.g., 5K Studio Displays where `5120 × 2696 × 4 B = 52.7 MiB`, or
 /// 4K/5K HDR targets), allocating a second full-viewport render target costs tens of megabytes
 /// of `phys_footprint` and adds a full-screen blit pass; staying `RetainedState::Cold` draws
-/// whole directly into the Apple-lossless-compressed `CAMetalLayer` drawable instead. Laptop
-/// displays (`<= 32 MiB`, e.g., `2560 × 1664 × 4 B = 16.3 MiB`, `2880 × 1864 × 4 B = 20.5 MiB`,
-/// `3024 × 1964 × 4 B = 22.7 MiB`) keep battery-saving partial damage intact.
+/// whole directly into the Apple-lossless-compressed `CAMetalLayer` drawable instead.
 pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 32 << 20;
+
+/// Logical byte size floor (`8 MiB`) above which Apple Silicon TBDR GPUs gate `"last frame"`
+/// allocation behind [`APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive small-area frames
+/// (`armed_pixels * 5 <= viewport_pixels`) and shorten `Behind` release to
+/// [`APPLE_TBDR_BEHIND_RELEASE_FRAMES`]. Small `<= 8 MiB` popups and overlays remain on the
+/// standard two-frame priming path.
+pub const APPLE_TBDR_GATE_MIN_BYTES: u64 = 8 << 20;
+const _: () = assert!(APPLE_TBDR_GATE_MIN_BYTES < APPLE_TBDR_RETAINED_MAX_BYTES);
+
+/// Consecutive small-area (`<= 20%` viewport) armed frames required on Apple Silicon TBDR
+/// viewports above [`APPLE_TBDR_GATE_MIN_BYTES`] before allocating `"last frame"`.
+pub const APPLE_TBDR_SMALL_AREA_FRAMES: u32 = 8;
+const _: () = assert!(APPLE_TBDR_SMALL_AREA_FRAMES >= 2);
+
+/// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps a `> 8 MiB`
+/// `"last frame"` texture warm on Apple Silicon TBDR before releasing it (`0.5 s` at 60 Hz).
+pub const APPLE_TBDR_BEHIND_RELEASE_FRAMES: u32 = 30;
+const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES >= 2);
+const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES <= BEHIND_RELEASE_FRAMES);
+
+/// Total clamped pixel area covered by up to [`super::MAX_RECTS`] armed `[x, y, w, h]`
+/// rectangles within a `size` viewport (conservative upper bound if rectangles overlap).
+#[inline]
+pub fn armed_rect_pixels(rects: &[[u32; 4]], size: (u32, u32)) -> u64 {
+    let mut total = 0u64;
+    for &[x, y, w, h] in rects.iter().take(super::MAX_RECTS) {
+        let cw = u64::from(w.min(size.0.saturating_sub(x)));
+        let ch = u64::from(h.min(size.1.saturating_sub(y)));
+        total = total.saturating_add(cw.saturating_mul(ch));
+    }
+    total
+}
 
 /// Target signature required for a retained full-window `"last frame"` damage texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +175,20 @@ impl RetainedSpec {
         Self::logical_bytes_for(size, format) > APPLE_TBDR_RETAINED_MAX_BYTES
     }
 
+    /// Whether a `size` / `format` target exceeds Apple Silicon TBDR's small-area gate floor (`> 8 MiB`).
+    #[inline]
+    pub fn exceeds_apple_tbdr_gate_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+        Self::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES
+    }
+
+    /// Whether `armed_pixels` covers at most 20% of a `size` viewport
+    /// (`armed_pixels * 5 <= viewport_pixels`) with at least one dirty pixel.
+    #[inline]
+    pub fn is_small_area_for(size: (u32, u32), armed_pixels: u64) -> bool {
+        let viewport = u64::from(size.0).saturating_mul(u64::from(size.1));
+        viewport > 0 && armed_pixels > 0 && armed_pixels.saturating_mul(5) <= viewport
+    }
+
     /// Logical texel size (`width * height * bpp`) of this target signature.
     #[inline]
     pub fn logical_bytes(self) -> u64 {
@@ -155,6 +199,19 @@ impl RetainedSpec {
     #[inline]
     pub fn exceeds_apple_tbdr_cap(self) -> bool {
         self.logical_bytes() > APPLE_TBDR_RETAINED_MAX_BYTES
+    }
+
+    /// Whether this target exceeds Apple Silicon TBDR's small-area gate floor (`> 8 MiB`).
+    #[inline]
+    pub fn exceeds_apple_tbdr_gate(self) -> bool {
+        self.logical_bytes() > APPLE_TBDR_GATE_MIN_BYTES
+    }
+
+    /// Whether `armed_pixels` covers at most 20% of this target's viewport
+    /// (`armed_pixels * 5 <= viewport_pixels`) with at least one dirty pixel.
+    #[inline]
+    pub fn is_small_area(self, armed_pixels: u64) -> bool {
+        Self::is_small_area_for(self.size, armed_pixels)
     }
 }
 
@@ -177,6 +234,14 @@ impl Retained {
     pub fn matches(&self, spec: RetainedSpec) -> bool {
         self.matches_geometry_and_format(spec) && (!spec.needs_blit || self.blit_bind.is_some())
     }
+
+    #[inline]
+    fn exceeds_apple_tbdr_gate(&self) -> bool {
+        RetainedSpec::exceeds_apple_tbdr_gate_for(
+            (self.texture.width(), self.texture.height()),
+            self.texture.format(),
+        )
+    }
 }
 
 /// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps the full-window
@@ -190,12 +255,33 @@ const _: () = assert!(BEHIND_RELEASE_FRAMES >= 2);
 pub const ACTIVE_TRIM_RELEASE_FRAMES: u32 = BEHIND_RELEASE_FRAMES;
 const _: () = assert!(ACTIVE_TRIM_RELEASE_FRAMES >= 2);
 
+/// Explicit small-area streak gate for Apple Silicon TBDR viewports exceeding
+/// [`APPLE_TBDR_GATE_MIN_BYTES`] (`> 8 MiB`, `<= 32 MiB`).
+///
+/// Tracks consecutive matching small-area (`armed_pixels * 5 <= viewport_pixels`) frames drawn
+/// whole directly to the presentation drawable without allocating `"last frame"`. Any
+/// whole-frame, failed, resized, or `> 20%` dirty draw resets the gate to [`RetainedState::Cold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TbdrDamageGate {
+    /// A small-area frame is currently armed for `spec` after `streak` prior consecutive matching
+    /// small-area frames (`streak < APPLE_TBDR_SMALL_AREA_FRAMES`); draws directly without
+    /// allocating `"last frame"`.
+    Armed { spec: RetainedSpec, streak: u32 },
+    /// `streak` consecutive matching small-area frames completed cleanly
+    /// (`1..=APPLE_TBDR_SMALL_AREA_FRAMES`); once `streak >= APPLE_TBDR_SMALL_AREA_FRAMES`, the
+    /// next matching small-area arm allocates `"last frame"`.
+    Settled { spec: RetainedSpec, streak: u32 },
+}
+
 /// Explicit retention state machine for `"last frame"`.
 #[derive(Default)]
 pub enum RetainedState {
     /// No retained texture allocated and no preceding eligible partial-damage frame.
     #[default]
     Cold,
+    /// Apple Silicon TBDR `> 8 MiB` small-area streak gate awaiting
+    /// [`APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive `<= 20%` dirty frames before allocating.
+    TbdrGate(TbdrDamageGate),
     /// First eligible partial-damage frame is armed for `spec` (not yet drawn); renders whole
     /// directly to the presentation drawable without allocating `"last frame"`.
     Priming(RetainedSpec),
@@ -204,9 +290,10 @@ pub enum RetainedState {
     Primed(RetainedSpec),
     /// `"last frame"` is allocated, but its pixels lag the last presented frame; the next armed
     /// draw catches it up whole and promotes to [`Self::Current`]. `frames` counts consecutive
-    /// whole/unarmed/failed draws since leaving `Current` (reaching [`BEHIND_RELEASE_FRAMES`]
-    /// drops the texture and returns to [`Self::Cold`]); `frames_since_partial` counts drawn
-    /// frames elapsed since allocation or the last `KeptDraw::Partial` draw.
+    /// whole/unarmed/failed draws since leaving `Current` (reaching [`BEHIND_RELEASE_FRAMES`], or
+    /// [`APPLE_TBDR_BEHIND_RELEASE_FRAMES`] for `> 8 MiB` Apple Silicon TBDR targets, drops the
+    /// texture and returns to [`Self::Cold`]); `frames_since_partial` counts drawn frames
+    /// elapsed since allocation or the last `KeptDraw::Partial` draw.
     Behind {
         retained: Retained,
         frames: u32,
@@ -225,8 +312,8 @@ pub enum RetainedState {
 /// Events driving [`RetainedState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedEvent {
-    /// A partial-damage frame is being armed for `spec`.
-    Arm(RetainedSpec),
+    /// A partial-damage frame is being armed for `spec` covering `armed_pixels` target pixels.
+    Arm { spec: RetainedSpec, armed_pixels: u64 },
     /// An armed draw is beginning GPU encoding (demotes `Current` to `Behind` until completion so
     /// a mid-draw panic leaves the next frame to catch up whole).
     BeginDraw,
@@ -267,7 +354,8 @@ impl RetainedState {
     }
 
     /// Like [`Self::step`], with an explicit `apple_tbdr` switch so unit tests can verify the
-    /// Apple Silicon TBDR `> 32 MiB` retained-damage bypass on every platform.
+    /// Apple Silicon TBDR `> 32 MiB` cap, `> 8 MiB` small-area gate, and 30-frame `Behind`
+    /// release on every platform.
     pub fn step_with_apple_tbdr(
         &mut self,
         event: RetainedEvent,
@@ -275,29 +363,36 @@ impl RetainedState {
     ) -> (RetainedEffect, Option<Retained>) {
         let prev = std::mem::take(self);
         if apple_tbdr
-            && let RetainedEvent::Arm(spec) = event
-            && spec.exceeds_apple_tbdr_cap()
+            && let RetainedEvent::Arm { spec, armed_pixels } = event
         {
-            let retired = match prev {
-                Self::Behind { retained: r, .. } | Self::Current { retained: r, .. } => Some(r),
-                Self::Cold | Self::Priming(_) | Self::Primed(_) => None,
-            };
-            *self = Self::Cold;
-            return (RetainedEffect::None, retired);
+            if spec.exceeds_apple_tbdr_cap() {
+                let retired = match prev {
+                    Self::Behind { retained: r, .. } | Self::Current { retained: r, .. } => Some(r),
+                    Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
+                };
+                *self = Self::Cold;
+                return (RetainedEffect::None, retired);
+            }
+            if spec.exceeds_apple_tbdr_gate() {
+                let (next, effect, retired) = step_apple_tbdr_gated_arm(prev, spec, armed_pixels);
+                *self = next;
+                return (effect, retired);
+            }
         }
         let (next, effect, retired) = match (prev, event) {
-            (Self::Cold | Self::Priming(_), RetainedEvent::Arm(spec)) => {
-                (Self::Priming(spec), RetainedEffect::PrimeDirect, None)
-            }
-            (Self::Primed(prev_spec), RetainedEvent::Arm(spec)) if prev_spec == spec => {
+            (
+                Self::Cold | Self::TbdrGate(_) | Self::Priming(_),
+                RetainedEvent::Arm { spec, .. },
+            ) => (Self::Priming(spec), RetainedEffect::PrimeDirect, None),
+            (Self::Primed(prev_spec), RetainedEvent::Arm { spec, .. }) if prev_spec == spec => {
                 (Self::Primed(prev_spec), RetainedEffect::Allocate, None)
             }
-            (Self::Primed(_), RetainedEvent::Arm(spec)) => {
+            (Self::Primed(_), RetainedEvent::Arm { spec, .. }) => {
                 (Self::Priming(spec), RetainedEffect::PrimeDirect, None)
             }
             (
                 Self::Behind { retained: r, frames, frames_since_partial },
-                RetainedEvent::Arm(spec),
+                RetainedEvent::Arm { spec, .. },
             ) if r.matches(spec) => (
                 Self::Behind { retained: r, frames, frames_since_partial },
                 RetainedEffect::Reuse,
@@ -305,7 +400,7 @@ impl RetainedState {
             ),
             (
                 Self::Current { retained: r, frames_since_partial },
-                RetainedEvent::Arm(spec),
+                RetainedEvent::Arm { spec, .. },
             ) if r.matches(spec) => (
                 Self::Current { retained: r, frames_since_partial },
                 RetainedEffect::Reuse,
@@ -313,7 +408,7 @@ impl RetainedState {
             ),
             (
                 Self::Behind { retained: r, .. } | Self::Current { retained: r, .. },
-                RetainedEvent::Arm(spec),
+                RetainedEvent::Arm { spec, .. },
             ) if r.matches_geometry_and_format(spec) => {
                 // Geometry and format match; only `needs_blit` upgraded to require
                 // `TEXTURE_BINDING`. Consecutive partial-damage demand is already proven.
@@ -321,7 +416,7 @@ impl RetainedState {
             }
             (
                 Self::Behind { retained: r, .. } | Self::Current { retained: r, .. },
-                RetainedEvent::Arm(spec),
+                RetainedEvent::Arm { spec, .. },
             ) => {
                 // Viewport size or format changed: retire the stale texture and wait for two
                 // consecutive matching partial frames at the new geometry before reallocating.
@@ -333,6 +428,17 @@ impl RetainedState {
                 None,
             ),
             (state, RetainedEvent::BeginDraw) => (state, RetainedEffect::None, None),
+            (
+                Self::TbdrGate(TbdrDamageGate::Armed { spec, streak }),
+                RetainedEvent::FinishDraw { .. },
+            ) => (
+                Self::TbdrGate(TbdrDamageGate::Settled {
+                    spec,
+                    streak: streak.saturating_add(1),
+                }),
+                RetainedEffect::None,
+                None,
+            ),
             (Self::Priming(spec), RetainedEvent::FinishDraw { .. }) => {
                 (Self::Primed(spec), RetainedEffect::None, None)
             }
@@ -349,7 +455,7 @@ impl RetainedState {
             }
             (state, RetainedEvent::FinishDraw { .. }) => (state, RetainedEffect::None, None),
             (
-                Self::Cold | Self::Priming(_) | Self::Primed(_),
+                Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_),
                 RetainedEvent::DrawFailedOrUnarmed,
             ) => (Self::Cold, RetainedEffect::None, None),
             (
@@ -371,8 +477,13 @@ impl RetainedState {
                 Self::Behind { retained: mut r, frames, frames_since_partial },
                 RetainedEvent::DrawFailedOrUnarmed,
             ) => {
+                let release_frames = if apple_tbdr && r.exceeds_apple_tbdr_gate() {
+                    APPLE_TBDR_BEHIND_RELEASE_FRAMES
+                } else {
+                    BEHIND_RELEASE_FRAMES
+                };
                 let next_frames = frames.saturating_add(1);
-                if next_frames >= BEHIND_RELEASE_FRAMES {
+                if next_frames >= release_frames {
                     (Self::Cold, RetainedEffect::None, Some(r))
                 } else {
                     r.hazards.clear();
@@ -392,7 +503,7 @@ impl RetainedState {
                 RetainedEvent::Release | RetainedEvent::IdleTrim,
             ) => (Self::Cold, RetainedEffect::None, Some(r)),
             (
-                Self::Cold | Self::Priming(_) | Self::Primed(_),
+                Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_),
                 RetainedEvent::Release | RetainedEvent::IdleTrim,
             ) => (Self::Cold, RetainedEffect::None, None),
             (
@@ -423,7 +534,11 @@ impl RetainedState {
     pub fn behind_frames(&self) -> Option<u32> {
         match self {
             Self::Behind { frames, .. } => Some(*frames),
-            Self::Cold | Self::Priming(_) | Self::Primed(_) | Self::Current { .. } => None,
+            Self::Cold
+            | Self::TbdrGate(_)
+            | Self::Priming(_)
+            | Self::Primed(_)
+            | Self::Current { .. } => None,
         }
     }
 
@@ -433,7 +548,7 @@ impl RetainedState {
         match self {
             Self::Behind { frames_since_partial, .. }
             | Self::Current { frames_since_partial, .. } => Some(*frames_since_partial),
-            Self::Cold | Self::Priming(_) | Self::Primed(_) => None,
+            Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
         }
     }
 
@@ -445,8 +560,12 @@ impl RetainedState {
     #[inline]
     pub fn priming_spec(&self) -> Option<RetainedSpec> {
         match self {
-            Self::Priming(spec) => Some(*spec),
-            Self::Cold | Self::Primed(_) | Self::Behind { .. } | Self::Current { .. } => None,
+            Self::Priming(spec) | Self::TbdrGate(TbdrDamageGate::Armed { spec, .. }) => Some(*spec),
+            Self::Cold
+            | Self::TbdrGate(TbdrDamageGate::Settled { .. })
+            | Self::Primed(_)
+            | Self::Behind { .. }
+            | Self::Current { .. } => None,
         }
     }
 
@@ -454,7 +573,11 @@ impl RetainedState {
     pub fn as_current(&self) -> Option<&Retained> {
         match self {
             Self::Current { retained: r, .. } => Some(r),
-            Self::Cold | Self::Priming(_) | Self::Primed(_) | Self::Behind { .. } => None,
+            Self::Cold
+            | Self::TbdrGate(_)
+            | Self::Priming(_)
+            | Self::Primed(_)
+            | Self::Behind { .. } => None,
         }
     }
 
@@ -462,7 +585,7 @@ impl RetainedState {
     pub fn as_allocated(&self) -> Option<&Retained> {
         match self {
             Self::Behind { retained: r, .. } | Self::Current { retained: r, .. } => Some(r),
-            Self::Cold | Self::Priming(_) | Self::Primed(_) => None,
+            Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
         }
     }
 
@@ -471,7 +594,7 @@ impl RetainedState {
         match self {
             Self::Behind { retained: r, .. } => Some((r, false)),
             Self::Current { retained: r, .. } => Some((r, true)),
-            Self::Cold | Self::Priming(_) | Self::Primed(_) => None,
+            Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
         }
     }
 
@@ -480,10 +603,110 @@ impl RetainedState {
     pub fn target_size(&self) -> Option<(u32, u32)> {
         match self {
             Self::Cold => None,
-            Self::Priming(spec) | Self::Primed(spec) => Some(spec.size),
+            Self::Priming(spec)
+            | Self::Primed(spec)
+            | Self::TbdrGate(
+                TbdrDamageGate::Armed { spec, .. } | TbdrDamageGate::Settled { spec, .. },
+            ) => Some(spec.size),
             Self::Behind { retained: r, .. } | Self::Current { retained: r, .. } => {
                 Some((r.texture.width(), r.texture.height()))
             }
         }
+    }
+}
+
+/// Handles `RetainedEvent::Arm` for Apple Silicon TBDR viewports exceeding
+/// [`APPLE_TBDR_GATE_MIN_BYTES`] (`> 8 MiB`, `<= 32 MiB`): requires
+/// [`APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive matching small-area (`<= 20%` viewport) frames
+/// before allocating `"last frame"`, and resets unallocated gating states to [`RetainedState::Cold`]
+/// on any `> 20%` dirty frame.
+fn step_apple_tbdr_gated_arm(
+    prev: RetainedState,
+    spec: RetainedSpec,
+    armed_pixels: u64,
+) -> (RetainedState, RetainedEffect, Option<Retained>) {
+    if !spec.is_small_area(armed_pixels) {
+        return match prev {
+            RetainedState::Behind { retained: r, frames, frames_since_partial }
+                if r.matches(spec) =>
+            {
+                (
+                    RetainedState::Behind { retained: r, frames, frames_since_partial },
+                    RetainedEffect::None,
+                    None,
+                )
+            }
+            RetainedState::Current { retained: r, frames_since_partial } if r.matches(spec) => (
+                RetainedState::Current { retained: r, frames_since_partial },
+                RetainedEffect::None,
+                None,
+            ),
+            RetainedState::Behind { retained: r, .. }
+            | RetainedState::Current { retained: r, .. } => {
+                (RetainedState::Cold, RetainedEffect::None, Some(r))
+            }
+            RetainedState::Cold
+            | RetainedState::TbdrGate(_)
+            | RetainedState::Priming(_)
+            | RetainedState::Primed(_) => (RetainedState::Cold, RetainedEffect::None, None),
+        };
+    }
+
+    match prev {
+        RetainedState::TbdrGate(TbdrDamageGate::Armed { spec: prev_spec, streak })
+            if prev_spec == spec =>
+        {
+            (
+                RetainedState::TbdrGate(TbdrDamageGate::Armed { spec, streak }),
+                RetainedEffect::PrimeDirect,
+                None,
+            )
+        }
+        RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: prev_spec, streak })
+            if prev_spec == spec && streak >= APPLE_TBDR_SMALL_AREA_FRAMES =>
+        {
+            (
+                RetainedState::TbdrGate(TbdrDamageGate::Settled { spec, streak }),
+                RetainedEffect::Allocate,
+                None,
+            )
+        }
+        RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: prev_spec, streak })
+            if prev_spec == spec =>
+        {
+            (
+                RetainedState::TbdrGate(TbdrDamageGate::Armed { spec, streak }),
+                RetainedEffect::PrimeDirect,
+                None,
+            )
+        }
+        RetainedState::Cold
+        | RetainedState::TbdrGate(_)
+        | RetainedState::Priming(_)
+        | RetainedState::Primed(_) => (
+            RetainedState::TbdrGate(TbdrDamageGate::Armed { spec, streak: 0 }),
+            RetainedEffect::PrimeDirect,
+            None,
+        ),
+        RetainedState::Behind { retained: r, frames, frames_since_partial } if r.matches(spec) => (
+            RetainedState::Behind { retained: r, frames, frames_since_partial },
+            RetainedEffect::Reuse,
+            None,
+        ),
+        RetainedState::Current { retained: r, frames_since_partial } if r.matches(spec) => (
+            RetainedState::Current { retained: r, frames_since_partial },
+            RetainedEffect::Reuse,
+            None,
+        ),
+        RetainedState::Behind { retained: r, .. } | RetainedState::Current { retained: r, .. }
+            if r.matches_geometry_and_format(spec) =>
+        {
+            (RetainedState::Primed(spec), RetainedEffect::Allocate, Some(r))
+        }
+        RetainedState::Behind { retained: r, .. } | RetainedState::Current { retained: r, .. } => (
+            RetainedState::TbdrGate(TbdrDamageGate::Armed { spec, streak: 0 }),
+            RetainedEffect::PrimeDirect,
+            Some(r),
+        ),
     }
 }

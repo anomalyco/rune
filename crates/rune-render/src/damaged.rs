@@ -22,7 +22,12 @@ pub mod trim;
 pub use cull::{Cull, CullScratch, Runs, cycle_cull, rect_to_u32, u32_rect_to_i32};
 pub use trim::DAMAGE_GAUGE;
 pub use hazards::{HazardScratch, RetainedHazards};
-pub use retained::{ACTIVE_TRIM_RELEASE_FRAMES, APPLE_TBDR_RETAINED_MAX_BYTES, Blit, Clear, IS_APPLE_SILICON_TBDR, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState};
+pub use retained::{
+    ACTIVE_TRIM_RELEASE_FRAMES, APPLE_TBDR_BEHIND_RELEASE_FRAMES, APPLE_TBDR_GATE_MIN_BYTES,
+    APPLE_TBDR_RETAINED_MAX_BYTES, APPLE_TBDR_SMALL_AREA_FRAMES, Blit, Clear,
+    IS_APPLE_SILICON_TBDR, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState,
+    TbdrDamageGate, armed_rect_pixels,
+};
 pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32};
 #[cfg(not(target_arch = "wasm32"))]
 pub use restore::restore_via_copy;
@@ -184,11 +189,13 @@ impl Renderer {
         let clear_transparent = clear == [0.0; 4];
         let needs_blit = !copy_dst;
         let spec = RetainedSpec { size, format, view_format: self.format, needs_blit };
-        let (effect, retired) = d.retained.step(RetainedEvent::Arm(spec));
+        let armed_pixels = armed_rect_pixels(rects, size);
+        let (effect, retired) = d.retained.step(RetainedEvent::Arm { spec, armed_pixels });
         if effect == RetainedEffect::None {
             d.armed.clear(); d.loop_armed = false; d.hazard_scratch.reset_armed();
             let old_runs = d.runs.take(); d.scratch.stash_runs(old_runs);
-            (d.layers_reached, d.use_copy, d.drawn) = (false, false, Some(Err("apple tbdr size")));
+            let reason = if spec.exceeds_apple_tbdr_cap() { "apple tbdr size" } else { "apple tbdr area" };
+            (d.layers_reached, d.use_copy, d.drawn) = (false, false, Some(Err(reason)));
             #[cfg(not(target_arch = "wasm32"))]
             d.present_baseline.begin_frame();
             d.sync_gauge();
@@ -273,7 +280,11 @@ impl Renderer {
         copy_dst: bool,
     ) {
         let target = DamageTarget { clear, size, format, copy_dst };
-        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || (IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format)) {
+        let tbdr_skip = IS_APPLE_SILICON_TBDR
+            && (RetainedSpec::exceeds_apple_tbdr_cap_for(size, format)
+                || (RetainedSpec::exceeds_apple_tbdr_gate_for(size, format)
+                    && !RetainedSpec::is_small_area_for(size, armed_rect_pixels(rects, size))));
+        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || tbdr_skip {
             self.arm_damage_target(device, queue, rects, target);
             return;
         }
@@ -291,6 +302,10 @@ impl Renderer {
         let armed_rects = if culled.is_some() { &draw[..rect_count] } else { rects };
         self.arm_damage_target(device, queue, armed_rects, target);
         let mut d = lock(&self.damage);
+        if d.armed.is_empty() {
+            if let Some((runs, _)) = culled { d.scratch.stash_runs(Some(runs)); d.sync_gauge(); }
+            return;
+        }
         if let Some((runs, layers)) = culled { (d.runs, d.layers_reached) = (Some(runs), layers); }
         d.record_armed_prefix(instances);
         d.sync_gauge();
@@ -323,6 +338,9 @@ impl Renderer {
         let (draw, runs, layers) = cull.borrow();
         self.arm_damage_target(device, queue, draw, target);
         let mut d = lock(&self.damage);
+        if d.armed.is_empty() {
+            return Err(d.drawn.and_then(Result::err).unwrap_or("apple tbdr area"));
+        }
         (d.runs, d.layers_reached, d.loop_armed) = (Some(std::sync::Arc::clone(runs)), *layers, true);
         Ok(out)
     }
@@ -378,17 +396,33 @@ impl Renderer {
         // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
         if rects.is_empty() { rects.push([0, 0, 1, 1]); }
         let rect_count = rects.len().min(MAX_RECTS);
-        self.check_i32_rects_in_place(compositor, &rects[..rect_count], size, Some(hazards::min_slot(&patched).unwrap_or(usize::MAX)))?;
-        let units = self.cached_by_paint((paint, size), |d| &mut d.loop_units, || units(instances, size).map(std::sync::Arc::new))?;
         let mut draw = [[0u32; 4]; MAX_RECTS];
         for (dst, r) in draw[..rect_count].iter_mut().zip(&rects) { *dst = rect_to_u32(r); }
+        if IS_APPLE_SILICON_TBDR
+            && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format)
+            && !RetainedSpec::is_small_area_for(size, armed_rect_pixels(&draw[..rect_count], size))
+        {
+            self.arm_damage_target(device, queue, &draw[..rect_count], target);
+            return Err("apple tbdr area");
+        }
+        self.check_i32_rects_in_place(compositor, &rects[..rect_count], size, Some(hazards::min_slot(&patched).unwrap_or(usize::MAX)))?;
+        let units = self.cached_by_paint((paint, size), |d| &mut d.loop_units, || units(instances, size).map(std::sync::Arc::new))?;
         let (runs, layers) = {
             let mut guard = lock(&self.damage);
             let d = &mut *guard;
             d.scratch.cull_into(&mut d.runs, instances, &units, &rects[..rect_count], &patched)
         };
         self.arm_damage_target(device, queue, &draw[..rect_count], target);
-        { let mut d = lock(&self.damage); (d.runs, d.layers_reached, d.loop_armed) = (Some(runs), layers, true); d.record_armed_prefix(instances); }
+        {
+            let mut d = lock(&self.damage);
+            if d.armed.is_empty() {
+                d.scratch.stash_runs(Some(runs));
+                d.sync_gauge();
+                return Err(d.drawn.and_then(Result::err).unwrap_or("apple tbdr area"));
+            }
+            (d.runs, d.layers_reached, d.loop_armed) = (Some(runs), layers, true);
+            d.record_armed_prefix(instances);
+        }
         if super::pixel_check::on() { self.pixel_check_arm(device, size, format); }
         Ok(rects)
     }
