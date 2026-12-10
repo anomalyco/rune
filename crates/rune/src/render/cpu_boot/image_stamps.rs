@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Image, Scene};
@@ -17,6 +16,13 @@ use crate::render::Instance;
 
 /// Maximum cached exact crop digests retained by one [`CpuPainter`](super::CpuPainter).
 pub(super) const MAX_CACHED_CROPS: usize = 512;
+/// Drawn frames an untouched crop digest stays warm before periodic soft trim drops it, matching
+/// `LayerCache::trim_unused`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
+const CROP_TRIM_GRACE_FRAMES: u64 = 4;
 
 /// Distinct hash tags for missing image pages and empty/degenerate texel crops so a page
 /// disappearing or emptying always changes downstream tile and layer-cache digests.
@@ -71,10 +77,10 @@ pub(super) struct CropKey {
     crop: TexelCrop,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct CachedDigest {
     digest: u64,
-    last_used: u64,
+    last_used: AtomicU64,
 }
 
 /// Snapshot of image-stamp hashing activity for deterministic tests.
@@ -117,6 +123,44 @@ impl ImageStamps {
         self.observed.clear();
         self.observed.shrink_to_fit();
         self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    /// Periodic soft trim during sustained activity: drops cached crop digests untouched for more
+    /// than [`CROP_TRIM_GRACE_FRAMES`] frames and shrinks backing storage when emptied or sparse.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn trim_unused(&mut self) {
+        let stamp = self.stamp;
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, v| stamp.wrapping_sub(*v.last_used.get_mut()) <= CROP_TRIM_GRACE_FRAMES);
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries.shrink_to_fit();
+        } else if self.entries.len() < before
+            && self.entries.capacity() > self.entries.len().saturating_mul(4).max(16)
+        {
+            self.entries.shrink_to_fit();
+        }
+    }
+
+    /// Releases cached crop digests on window rest: with `all = true` (hidden/minimized rest),
+    /// frees all observations and crop digests to zero capacity; with `all = false` (visible
+    /// rest), keeps `observed` so wake-up frames stay zero-rehash while dropping crop digests not
+    /// used by the last frame and shrinking excess table capacity.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn give_back(&mut self, all: bool) {
+        if all {
+            self.clear();
+            return;
+        }
+        let stamp = self.stamp;
+        self.entries.retain(|_, v| stamp.wrapping_sub(*v.last_used.get_mut()) <= 1);
         self.entries.shrink_to_fit();
     }
 
@@ -185,9 +229,10 @@ impl ImageStamps {
                 crop,
             };
             if let Some(entry) = self.entries.get_mut(&key) {
-                entry.last_used = self.stamp;
+                *entry.last_used.get_mut() = self.stamp;
+                let digest = entry.digest;
                 self.record_hit();
-                return mix(h, entry.digest);
+                return mix(h, digest);
             }
             let (digest, bytes) = hash_crop_bytes(page, crop);
             self.record_miss(bytes);
@@ -224,6 +269,7 @@ impl ImageStamps {
                 crop,
             };
             if let Some(entry) = self.entries.get(&key) {
+                entry.last_used.store(self.stamp, Ordering::Relaxed);
                 self.record_hit();
                 return mix(h, entry.digest);
             }
@@ -237,7 +283,9 @@ impl ImageStamps {
             let (digest, bytes) = hash_crop_bytes(page, crop);
             self.record_miss(bytes);
             let mut guard = misses.lock().unwrap_or_else(|e| e.into_inner());
-            guard.entry(key).or_insert(digest);
+            if guard.len() < MAX_CACHED_CROPS {
+                guard.entry(key).or_insert(digest);
+            }
             return mix(h, digest);
         }
         let (digest, bytes) = hash_crop_bytes(page, crop);
@@ -252,8 +300,8 @@ impl ImageStamps {
         }
     }
 
-    /// Hashes an image instance's pan/scale-invariant sampling dependencies (`params[0,2,3]`, `uv`,
-    /// `fill`) together with its cached texel crop digest for `LayerCache` validation.
+    /// Hashes an image instance's sampling dependencies (`params[0,2,3]`, `uv`, `fill`, `border`)
+    /// together with its cached texel crop digest for `LayerCache` validation.
     pub(super) fn hash_image_with_sampling(
         &mut self,
         scene: &Scene<'_>,
@@ -265,26 +313,28 @@ impl ImageStamps {
         h = mix(h, u64::from(i.uv[1].to_bits()) | (u64::from(i.uv[2].to_bits()) << 32));
         h = mix(h, u64::from(i.uv[3].to_bits()) | (u64::from(i.fill[0].to_bits()) << 32));
         h = mix(h, u64::from(i.fill[1].to_bits()) | (u64::from(i.fill[2].to_bits()) << 32));
-        h = mix(h, u64::from(i.fill[3].to_bits()));
+        h = mix(h, u64::from(i.fill[3].to_bits()) | (u64::from(i.border[0].to_bits()) << 32));
+        h = mix(h, u64::from(i.border[1].to_bits()) | (u64::from(i.border[2].to_bits()) << 32));
+        h = mix(h, u64::from(i.border[3].to_bits()));
         self.hash_image(scene, i, h)
     }
 
     fn insert(&mut self, key: CropKey, digest: u64) {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.digest = digest;
-            entry.last_used = self.stamp;
+            *entry.last_used.get_mut() = self.stamp;
             return;
         }
         if self.entries.len() >= MAX_CACHED_CROPS
             && let Some(oldest_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, v)| v.last_used)
+                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
                 .map(|(&k, _)| k)
         {
             self.entries.remove(&oldest_key);
         }
-        self.entries.insert(key, CachedDigest { digest, last_used: self.stamp });
+        self.entries.insert(key, CachedDigest { digest, last_used: AtomicU64::new(self.stamp) });
     }
 
     #[inline]

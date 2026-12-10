@@ -390,6 +390,7 @@ pub struct ImagePage {
     pub width: u32,
     pub height: u32,
     /// Optional CPU-side RGBA8 shadow buffer (empty in GPU-backed mode once uploaded).
+    /// Direct mutations outside `ImageAtlas` methods must call [`Self::bump_content_gen`].
     pub data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
@@ -459,7 +460,7 @@ impl ImagePage {
     /// Advances `content_gen` monotonically; if `u64` ever wraps to `0`, latches `page_id = 0` so
     /// CPU observers conservatively forget cached digests and rehash exact texels.
     #[inline]
-    pub(crate) fn bump_content_gen(&mut self) {
+    pub fn bump_content_gen(&mut self) {
         if self.content_gen == 0 {
             return;
         }
@@ -555,6 +556,7 @@ impl ImagePage {
 
     pub(crate) fn drop_cpu_data(&mut self) {
         self.data = Vec::new();
+        self.bump_content_gen();
     }
 
     pub(crate) fn mark_dirty_rows(&mut self, y0: u32, y1: u32) {

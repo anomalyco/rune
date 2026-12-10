@@ -1,7 +1,7 @@
 use bytemuck::Zeroable;
 
 use super::{Prev, key, movable, moved_by, plan};
-use crate::render::cpu_boot::{Scene, bin::Bins, raster::Spawn};
+use crate::render::cpu_boot::{Scene, bin::Bins, image_stamps::ImageStamps, raster::Spawn};
 use crate::pixels::ImageAtlas;
 use crate::render::{Instance, KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_RECT, KIND_SEGMENT, KIND_TRIANGLE, Kind};
 use crate::text::Atlas;
@@ -105,11 +105,11 @@ fn rect_and_atlas_glyph_scroll_votes_stay_unchanged() {
     }
     // Identical scene produces no scroll shift.
     let same_scene = Scene::new(&prev.instances, &atlas, &images, size, [0.0; 4]);
-    assert!(plan(&prev, &same_scene, &Bins::of(&same_scene), &Spawn(1)).is_none());
+    assert!(plan(&prev, &same_scene, &Bins::of(&same_scene), &ImageStamps::default(), &Spawn(1)).is_none());
     // Scrolled scene produces dy = -24 with clean moved tiles.
     let new_insts = build(-24.0);
     let new_scene = Scene::new(&new_insts, &atlas, &images, size, [0.0; 4]);
-    let shift = plan(&prev, &new_scene, &Bins::of(&new_scene), &Spawn(1)).expect("rect+atlas scroll shift");
+    let shift = plan(&prev, &new_scene, &Bins::of(&new_scene), &ImageStamps::default(), &Spawn(1)).expect("rect+atlas scroll shift");
     assert_eq!(shift.dy, -24);
     assert!(shift.clean.iter().any(|&c| c), "at least one moved tile should be clean");
 }
@@ -175,7 +175,7 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
 
     let new_insts = build(-24.0);
     let new_scene = Scene::new(&new_insts, &atlas, &images, size, [0.0; 4]);
-    let shift = plan(&prev, &new_scene, &Bins::of(&new_scene), &Spawn(1))
+    let shift = plan(&prev, &new_scene, &Bins::of(&new_scene), &ImageStamps::default(), &Spawn(1))
         .expect("outline glyphs must vote for vertical scroll shift");
     assert_eq!(shift.dy, -24);
     assert!(shift.clean.iter().any(|&c| c), "moved outline-glyph tiles should be marked clean");
@@ -187,7 +187,7 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
     }
     let stale_scene = Scene::new(&stale_insts, &atlas, &images, size, [0.0; 4]);
     assert!(
-        plan(&prev, &stale_scene, &Bins::of(&stale_scene), &Spawn(1)).is_none(),
+        plan(&prev, &stale_scene, &Bins::of(&stale_scene), &ImageStamps::default(), &Spawn(1)).is_none(),
         "outline glyphs with stale pen_y must not vote for a scroll shift"
     );
 }

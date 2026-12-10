@@ -258,16 +258,15 @@ fn sub_texel_and_degenerate_image_never_panics() {
     // Build an image atlas page with a distinct neighbour colour (red) around a blue 4x4 slot at
     // (4, 4) so any sub-texel clamp that reads `lo - 1` would visibly bleed red instead of blue.
     let mut images = ImageAtlas::default();
-    let probe = crate::pixels::Pixels::new();
-    probe.set(16, 16, [255, 0, 0, 255].repeat(16 * 16));
-    let placed = images.place(&probe, [16.0, 16.0]).expect("places image");
-    let page = &mut images.pages[placed.page];
+    let mut rgba = [255u8, 0, 0, 255].repeat(16 * 16);
     for y in 4..8 {
         for x in 4..8 {
-            let at = ((placed.rect[1] + y) * page.width + (placed.rect[0] + x)) as usize * 4;
-            page.data[at..at + 4].copy_from_slice(&[0, 64, 240, 255]);
+            let at = (y * 16 + x) * 4;
+            rgba[at..at + 4].copy_from_slice(&[0, 64, 240, 255]);
         }
     }
+    let probe = crate::pixels::Pixels::from_rgba(16, 16, rgba);
+    let placed = images.place(&probe, [16.0, 16.0]).expect("places image");
     let ox = (placed.rect[0] + 4) as f32;
     let oy = (placed.rect[1] + 4) as f32;
 

@@ -2,12 +2,15 @@
 //! caching in `CpuPainter` without clearing GPU `ImagePage::dirty` upload rects.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 use bytemuck::Zeroable;
 
-use super::image_stamps::{ImageStamps, MAX_CACHED_CROPS};
+use super::image_stamps::{CropKey, ImageStamps, MAX_CACHED_CROPS};
 use super::{CpuPainter, Image, Scene, Target};
-use crate::pixels::{ImageAtlas, Pixels};
+use crate::pixels::{Backing, ImageAtlas, Pixels};
+use crate::render::instance::shader_consts::{IMAGE_FLAG_NEAREST, IMAGE_WRAP_REPEAT};
 use crate::render::{Instance, KIND_IMAGE, KIND_RECT, LayerSpec, NO_CLIP, pack_u64_f32};
 use crate::text::Atlas;
 
@@ -411,4 +414,200 @@ fn parallel_damage_hashes_hits_stamps_with_zero_bytes_hashed_on_steady_frame() {
     assert_eq!(s2.bytes_hashed, 0, "parallel damage::hashes must hit cached crop digest lock-free");
     assert!(s2.cache_hits >= 1);
     assert_eq!(s2.cache_misses, 0);
+}
+
+#[test]
+fn hash_image_with_sampling_distinguishes_wrapped_border_origin_and_period() {
+    let atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+    let (w, h) = (64u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let mut painter = CpuPainter::new(1);
+
+    // 2x2 tile: column 0 = RGBA red, column 1 = RGBA blue.
+    let tile_rgba = vec![
+        255, 0, 0, 255, 0, 0, 255, 255,
+        255, 0, 0, 255, 0, 0, 255, 255,
+    ];
+    let px = Pixels::from_rgba(2, 2, tile_rgba);
+    let slot = images.place(&px, [2.0, 2.0]).expect("place 2x2 tile");
+
+    let mut base = image_inst(slot.page, [4.0, 4.0, 16.0, 16.0], slot.rect.map(|v| v as f32));
+    base.params[2] = IMAGE_FLAG_NEAREST as f32;
+    base.params[3] = IMAGE_WRAP_REPEAT as f32;
+    base.border = [4.0, 4.0, 8.0, 8.0];
+
+    let scene = Scene::new(&[], &atlas, &images, (w, h), clear);
+    let mut stamps = ImageStamps::default();
+    let h_base = stamps.hash_image_with_sampling(&scene, &base, 0);
+    for (label, border) in [
+        ("origin x", [0.0, 4.0, 8.0, 8.0]),
+        ("origin y", [4.0, 0.0, 8.0, 8.0]),
+        ("period w", [4.0, 4.0, 6.0, 8.0]),
+        ("period h", [4.0, 4.0, 8.0, 6.0]),
+    ] {
+        let mut variant = base;
+        variant.border = border;
+        assert_ne!(
+            stamps.hash_image_with_sampling(&scene, &variant, 0),
+            h_base,
+            "wrapped {label} change must produce a distinct sampling hash"
+        );
+    }
+
+    // LayerCache validation must invalidate when wrapped border origin or period changes.
+    let f1 = cache_scope(11, 200, [4.0, 4.0, 16.0, 16.0], &[base]);
+    painter
+        .paint(&Scene::new(&f1, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("wrapped frame 1");
+    assert_eq!(painter.layer_cache_stats().misses, 1);
+    assert_eq!(pixel_bgra(&buf, w, 6, 6), [0, 0, 255, 255]); // texel 0 -> BGRA red
+
+    let mut shifted_origin = base;
+    shifted_origin.border = [0.0, 4.0, 8.0, 8.0];
+    let f2 = cache_scope(11, 200, [4.0, 4.0, 16.0, 16.0], &[shifted_origin]);
+    painter
+        .paint(&Scene::new(&f2, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("wrapped frame 2");
+    assert_eq!(painter.layer_cache_stats().misses, 2, "wrapped border origin change must invalidate LayerCache");
+    assert_eq!(pixel_bgra(&buf, w, 6, 6), [255, 0, 0, 255]); // texel 1 -> BGRA blue
+
+    let mut changed_period = shifted_origin;
+    changed_period.border = [0.0, 4.0, 6.0, 8.0];
+    let f3 = cache_scope(11, 200, [4.0, 4.0, 16.0, 16.0], &[changed_period]);
+    painter
+        .paint(&Scene::new(&f3, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("wrapped frame 3");
+    assert_eq!(painter.layer_cache_stats().misses, 3, "wrapped border period change must invalidate LayerCache");
+    assert_eq!(pixel_bgra(&buf, w, 6, 6), [0, 0, 255, 255]); // texel 0 -> BGRA red
+}
+
+#[test]
+fn gpu_backed_read_page_rgba_bypasses_stamp_cache_and_detects_live_pixel_updates() {
+    let atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+    let (w, h) = (96u32, 48u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let mut painter = CpuPainter::new(1);
+
+    let px = Pixels::from_rgba(16, 16, [255u8, 0, 0, 255].repeat(16 * 16));
+    let slot = images.place(&px, [16.0, 16.0]).expect("place live image");
+    images.set_backing(Backing::Gpu);
+    assert!(images.pages[slot.page].data.is_empty());
+    assert!(images.pages[slot.page].is_active());
+    let gen_before = images.pages[slot.page].content_gen();
+
+    let uv = slot.rect.map(|v| v as f32);
+    let direct = image_inst(slot.page, [4.0, 4.0, 16.0, 16.0], uv);
+    let layered = image_inst(slot.page, [36.0, 4.0, 16.0, 16.0], uv);
+    let mut instances = vec![direct];
+    instances.extend(cache_scope(12, 300, [36.0, 4.0, 16.0, 16.0], &[layered]));
+
+    painter
+        .paint(&Scene::new(&instances, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("gpu-backed frame 1");
+    assert_eq!(pixel_bgra(&buf, w, 10, 10), [0, 0, 255, 255]); // BGRA red
+    assert_eq!(pixel_bgra(&buf, w, 42, 10), [0, 0, 255, 255]); // BGRA red
+    assert_eq!(painter.layer_cache_stats().misses, 1);
+    assert_eq!(painter.image_stamp_stats().cached_entries, 0, "read_page_rgba pages must not populate stamp cache");
+
+    // Mutate the live Pixels source directly without touching ImageAtlas (content_gen stays equal).
+    px.set(16, 16, [0u8, 0, 255, 255].repeat(16 * 16));
+    assert_eq!(images.pages[slot.page].content_gen(), gen_before);
+
+    let p2 = painter
+        .paint(&Scene::new(&instances, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("gpu-backed frame 2");
+    assert!(p2.dirty_tiles > 0, "live pixel mutation behind read_page_rgba must repaint");
+    assert_eq!(pixel_bgra(&buf, w, 10, 10), [255, 0, 0, 255]); // BGRA blue
+    assert_eq!(pixel_bgra(&buf, w, 42, 10), [255, 0, 0, 255]); // BGRA blue
+    assert_eq!(painter.layer_cache_stats().misses, 2, "live pixel mutation must invalidate LayerCache");
+    assert_eq!(painter.image_stamp_stats().cached_entries, 0);
+}
+
+#[test]
+fn parallel_miss_map_is_capped_and_soft_trim_and_give_back_drop_stale_crops() {
+    let atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+    let (w, h) = (128u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+
+    // 1. Per-frame parallel miss accumulation map never grows past MAX_CACHED_CROPS.
+    let burst_px = Pixels::from_rgba(64, 64, [90u8, 140, 210, 255].repeat(64 * 64));
+    let burst_slot = images.place(&burst_px, [64.0, 64.0]).expect("place burst image");
+    let burst_scene = Scene::new(&[], &atlas, &images, (w, h), clear);
+    let stamps = ImageStamps::default();
+    let misses: Mutex<HashMap<CropKey, u64>> = Mutex::new(HashMap::new());
+    for k in 0..(MAX_CACHED_CROPS + 64) {
+        let x = burst_slot.rect[0] as f32 + (k % 60) as f32;
+        let y = burst_slot.rect[1] as f32 + ((k / 60) % 60) as f32;
+        let cw = 1.0 + (k % 4) as f32;
+        let inst = image_inst(burst_slot.page, [0.0, 0.0, 16.0, 16.0], [x, y, cw, 1.0]);
+        assert_ne!(stamps.hash_image_shared(&burst_scene, &inst, 0, &misses), 0);
+    }
+    assert_eq!(
+        misses.lock().unwrap().len(),
+        MAX_CACHED_CROPS,
+        "per-frame miss map must be capped at MAX_CACHED_CROPS before absorb_misses"
+    );
+
+    // 2. trim_unused() keeps unshown crops during grace then evicts; give_back(false) trims immediately.
+    let px_a = Pixels::from_rgba(16, 16, [255u8, 0, 0, 255].repeat(16 * 16));
+    let px_b = Pixels::from_rgba(16, 16, [0u8, 255, 0, 255].repeat(16 * 16));
+    let slot_a = images.place(&px_a, [16.0, 16.0]).expect("place A");
+    let slot_b = images.place(&px_b, [16.0, 16.0]).expect("place B");
+    let img_a = image_inst(slot_a.page, [4.0, 4.0, 16.0, 16.0], slot_a.rect.map(|v| v as f32));
+    let img_b = image_inst(slot_b.page, [36.0, 4.0, 16.0, 16.0], slot_b.rect.map(|v| v as f32));
+
+    let mut painter = CpuPainter::new(1);
+    let mut resident = HashMap::new();
+    let both = [img_a, img_b];
+    painter
+        .paint(&Scene::new(&both, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("frame 1");
+    assert_eq!(painter.image_stamp_stats().cached_entries, 2);
+
+    // 3 frames touching only B (moving rect forces general path): A stays warm during grace.
+    for step in 0..3u32 {
+        let frame = [img_b, rect_inst([64.0 + step as f32, 4.0, 8.0, 8.0], [1.0; 4])];
+        painter
+            .paint(&Scene::new(&frame, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+            .expect("grace frame");
+        painter.trim_unused(&mut resident);
+        assert_eq!(painter.image_stamp_stats().cached_entries, 2, "step {step}: A stays within trim grace");
+    }
+    // 4th untouched frame: trim_unused() drops stale crop A while keeping active crop B.
+    let frame4 = [img_b, rect_inst([70.0, 4.0, 8.0, 8.0], [1.0; 4])];
+    painter
+        .paint(&Scene::new(&frame4, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("frame 5");
+    painter.trim_unused(&mut resident);
+    assert_eq!(painter.image_stamp_stats().cached_entries, 1, "trim_unused must evict stale crop A");
+
+    // Re-populate both, then paint only B and soft-rest via give_back(false).
+    painter
+        .paint(&Scene::new(&both, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("repopulate both");
+    assert_eq!(painter.image_stamp_stats().cached_entries, 2);
+    let only_b = [img_b];
+    painter
+        .paint(&Scene::new(&only_b, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("only B");
+    assert!(!painter.give_back(false, &mut resident));
+    assert_eq!(painter.image_stamp_stats().cached_entries, 1, "give_back(false) drops unshown crop immediately");
+
+    // Wake-up identical frame after give_back(false) still hits zero-rehash observed fast path.
+    painter.reset_image_stamp_stats();
+    let wake = painter
+        .paint(&Scene::new(&only_b, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("wake after soft rest");
+    assert_eq!(wake.dirty_tiles, 0);
+    assert_eq!(painter.image_stamp_stats().bytes_hashed, 0);
+
+    // Full rest via give_back(true) releases all retained crop digests.
+    assert!(!painter.give_back(true, &mut resident));
+    assert_eq!(painter.image_stamp_stats().cached_entries, 0);
 }

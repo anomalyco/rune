@@ -189,6 +189,7 @@ impl CpuPainter {
     )]
     pub(crate) fn trim_unused(&mut self, resident: &mut HashMap<u64, u64>) {
         self.layer_cache.trim_unused(resident);
+        self.image_stamps.trim_unused();
     }
 
     /// Releases cached layer bitmaps on window rest: always drops entries not used by the last
@@ -201,9 +202,7 @@ impl CpuPainter {
     )]
     pub(crate) fn give_back(&mut self, all: bool, resident: &mut HashMap<u64, u64>) -> bool {
         let dropped_active = self.layer_cache.give_back(all, resident);
-        if all {
-            self.image_stamps.clear();
-        }
+        self.image_stamps.give_back(all);
         if dropped_active {
             self.prev = None;
             self.image_stamps.clear_observed();
