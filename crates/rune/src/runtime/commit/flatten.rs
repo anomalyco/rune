@@ -33,6 +33,16 @@ fn resolve_path_and_id(
             return (old.path.clone(), old.id);
         }
     }
+    resolve_path_and_id_miss_cold(path_buf, memo_ctx, old_limit)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_path_and_id_miss_cold(
+    path_buf: &str,
+    memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
+    old_limit: usize,
+) -> (types::NodePath, NodeId) {
     if let Some((existing, &id)) = memo_ctx.path_ids.get_key_value(path_buf) {
         if memo_ctx.committing
             && let Some(&oi) = memo_ctx.old_node_index.get(&id)
@@ -50,6 +60,7 @@ fn resolve_path_and_id(
     (path, id)
 }
 
+#[inline(never)]
 fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'static str> {
     if input.is_some() {
         Some("it is an editable text field")
@@ -120,6 +131,51 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
     }
 }
 
+#[cold]
+#[inline(never)]
+fn clear_live_text_conflict_cold(t: &mut crate::cold::SharedBox<TextSpec>, reason: &'static str) {
+    #[cfg(debug_assertions)]
+    crate::tooling::perf_warn::live_text_ignored(t.cold.live_source, reason);
+    #[cfg(not(debug_assertions))]
+    let _ = reason;
+    t.cold.live = None;
+    t.cold.live_reflow = false;
+    #[cfg(debug_assertions)]
+    {
+        t.cold.live_source = None;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn scrub_redacted_text_cold(t: &mut TextSpec, no_input: bool) {
+    // Rich links carry URLs and can expose them through hover, copy and tree children.
+    let keep_revealed_deco = no_input && t.cold.secure_revealed;
+    t.selectable = false;
+    if let Some(cold) = t.cold.get_mut_if_some() {
+        cold.text_indent = 0.0;
+        if cold.rare.get().is_some() {
+            let (strikes, highlights) = if keep_revealed_deco {
+                let rare = &mut *cold.rare;
+                (std::mem::take(&mut rare.strikes), std::mem::take(&mut rare.highlights))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            cold.clear_content_ranges(true);
+            if let Some(rare) = cold.rare.get_mut_if_some() {
+                rare.strikes = strikes;
+                rare.highlights = highlights;
+                rare.trailing_last_line = None;
+                rare.hanging_indent = crate::text::HangingIndent::None;
+                rare.line_layouts.clear();
+                rare.advance_in = None;
+                rare.live = None;
+                rare.live_reflow = false;
+            }
+        }
+    }
+}
+
 fn prepare_text(
     text: &mut Option<crate::cold::SharedBox<TextSpec>>,
     input: Option<&InputSpec>,
@@ -143,16 +199,7 @@ fn prepare_text(
         && t.cold.live.is_some()
         && let Some(reason) = live_text_conflict(t, input)
     {
-        #[cfg(debug_assertions)]
-        crate::tooling::perf_warn::live_text_ignored(t.cold.live_source, reason);
-        #[cfg(not(debug_assertions))]
-        let _ = reason;
-        t.cold.live = None;
-        t.cold.live_reflow = false;
-        #[cfg(debug_assertions)]
-        {
-            t.cold.live_source = None;
-        }
+        clear_live_text_conflict_cold(t, reason);
     }
     if let Some(t) = text
         && t.cold.live_reflow
@@ -165,32 +212,7 @@ fn prepare_text(
         }
     }
     if let Some(t) = text && t.redacted {
-        // Rich links carry URLs and can expose them through hover, copy and tree children.
-        let t: &mut TextSpec = t;
-        let keep_revealed_deco = input.is_none() && t.cold.secure_revealed;
-        t.selectable = false;
-        if let Some(cold) = t.cold.get_mut_if_some() {
-            cold.text_indent = 0.0;
-            if cold.rare.get().is_some() {
-                let (strikes, highlights) = if keep_revealed_deco {
-                    let rare = &mut *cold.rare;
-                    (std::mem::take(&mut rare.strikes), std::mem::take(&mut rare.highlights))
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                cold.clear_content_ranges(true);
-                if let Some(rare) = cold.rare.get_mut_if_some() {
-                    rare.strikes = strikes;
-                    rare.highlights = highlights;
-                    rare.trailing_last_line = None;
-                    rare.hanging_indent = crate::text::HangingIndent::None;
-                    rare.line_layouts.clear();
-                    rare.advance_in = None;
-                    rare.live = None;
-                    rare.live_reflow = false;
-                }
-            }
-        }
+        scrub_redacted_text_cold(t, input.is_none());
     }
     if input.is_some_and(|i| i.edit.is_hidden_multiline()) && let Some(t) = text {
         // The fixed mask stays one line even in a field narrower than twelve bullets.

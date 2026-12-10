@@ -64,36 +64,6 @@ pub(super) struct NodePaint<'a> {
 }
 
 impl RuntimeCore {
-    /// Whether a `system_material` element's own box (ignoring outer box-shadow bleed) reaches
-    /// into its effective clip and viewport. Inside `El::cache()`, only clips inside the cache
-    /// cull here; `close_cached_layer` applies the cache's outer clip and viewport on both paint
-    /// and elision so cached materials reappear if the cache later translates back into view.
-    #[inline]
-    fn material_box_in_view(
-        &self,
-        r: [f32; 4],
-        clip: [f32; 4],
-        hit_clip: [f32; 4],
-        vp: [f32; 4],
-        turn_index: u32,
-        in_cache: bool,
-    ) -> bool {
-        if in_cache {
-            if let Some(&turn) = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)) {
-                helpers::box_reaches_clip(turn.bbox(r), turn.outer_clip, NO_CLIP)
-                    && helpers::box_reaches_clip(r, clip, NO_CLIP)
-            } else {
-                helpers::box_reaches_clip(r, clip, NO_CLIP)
-            }
-        } else if let Some(&turn) = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)) {
-            helpers::box_reaches_clip(turn.bbox(r), turn.outer_clip, vp)
-                && helpers::box_reaches_clip(r, hit_clip, NO_CLIP)
-        } else {
-            helpers::box_reaches_clip(r, hit_clip, vp)
-        }
-    }
-
-    #[inline(always)]
     pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>) {
         let NodePaint {
             i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
@@ -113,37 +83,12 @@ impl RuntimeCore {
         // Subtree blur runs once after rasterization, never on each primitive as well.
         let (blur, k_px, target_s) = (0.0, sc * s, s * scale_ratio);
         let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio { (scale_ratio, 1.0) } else if scale_ratio == 1.0 { (sc, sc) } else { (sc, sc / scale_ratio) };
-        let (native_material, wayland_candidate, material_draw) = match n.material {
-            // A dimmed-out element, or one whose own box lies wholly outside its clip/viewport
-            // (painted only because its box-shadow reaches into view), takes no native view and
-            // does not count as a cap fallback.
-            Some((material, params))
-                if effective_opacity * n.vis.paint_alpha > 0.001
-                    && self.material_box_in_view(r, clip, hit_clip, vp, turn_index, in_cache) =>
-            {
-                if in_cache || self.paint.materials.len() < self.paint.max_native_materials {
-                    let radius = crate::system_material::clamp_radius(radii, w, h);
-                    let continuous = n.vis_flags.continuous_corners();
-                    let material_opacity = effective_opacity * n.vis.paint_alpha;
-                    let draw = crate::system_material::MaterialDraw {
-                        id: n.id, material, rect: [r[0], r[1], w, h], radius, continuous,
-                        opacity: material_opacity, params,
-                    };
-                    self.paint.materials.push(draw);
-                    let hole_r = if continuous { -radius } else { radius };
-                    let native = self.paint.native_materials.then_some(hole_r);
-                    let wayland = (!self.paint.native_materials && self.paint.wayland_blur_materials)
-                        .then_some((radius, hole_r, material_opacity));
-                    (native, wayland, Some((draw, hole_r)))
-                } else {
-                    self.paint.material_fallbacks.push(n.id);
-                    (None, None, None)
-                }
-            }
-            _ => (None, None, None),
-        };
-        #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
-        let _ = material_draw;
+        let material_cand = n.material.is_some().then(|| {
+            cold::record_node_material_cold(
+                &mut self.paint, n, effective_opacity, (r, w, h, radii), (clip, hit_clip, vp), turn_index, in_cache,
+            )
+        });
+        let native_material = material_cand.as_ref().and_then(|m| m.native_hole);
         let stuck_k = self.stuck_shadow_alpha(i);
         let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
             Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
@@ -165,63 +110,20 @@ impl RuntimeCore {
         let grp_v = if group_fill.is_some() || group_border.is_some() {
             group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
         } else { 0.0 };
-        let resolve_fill = |rest| paint_tracks::replace_color(rest, (group_fill, grp_v), (if focus_flat { None } else { n.vis.hover_fill }, hov_v), (n.vis.press_fill, prs_v));
-        let mut wayland_blur_hole = None;
-        let mut windows_blur_hole = None;
-        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        let windows_candidate = (!self.paint.native_materials
-            && !self.paint.wayland_blur_materials
-            && self.paint.windows_acrylic_materials)
-            .then_some(material_draw)
-            .flatten();
-        #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
-        let windows_candidate: Option<(crate::system_material::MaterialDraw, f32)> = None;
-        let (resolved_fill, fill_replace_w) = if native_material.is_some() {
-            (Color::TRANSPARENT, 0.0)
-        } else if let Some((radius, hole_r, material_opacity)) = wayland_candidate {
-            let (resolved, w_rep) = resolve_fill(self.color(n.id, P_FILL, n.vis.fill));
-            if resolved.a * o < 1.0 {
-                // Translucent tint or missing fill: punch the outer-shadow interior hole and
-                // add to Wayland's blur region while opacity stays at or above the threshold.
-                wayland_blur_hole = Some(hole_r);
-                if material_opacity >= crate::system_material::WAYLAND_BLUR_MIN_OPACITY {
-                    self.paint.wayland_material_blurs.push(
-                        crate::system_material::WaylandMaterialBlur {
-                            rect: [r[0], r[1], w, h], radius, clip, opacity: material_opacity,
-                        },
-                    );
-                }
-            }
-            (resolved, w_rep)
-        } else if let Some((draw, hole_r)) = windows_candidate {
-            #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
-            let _ = draw;
-            let (resolved, w_rep) = resolve_fill(self.color(n.id, P_FILL, n.vis.fill));
-            if resolved.a * o < 1.0 {
-                // Wayland-aligned fill rules for Windows 11 Acrylic: opaque fills stay opaque and
-                // unblurred; translucent fills tint above Acrylic; empty fills paint transparent so
-                // the Acrylic brush supplies the theme-aware tint.
-                windows_blur_hole = Some(hole_r);
-                #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-                self.paint.windows_material_draws.push(draw);
-            }
-            (resolved, w_rep)
-        } else {
-            #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-            if let Some((draw, _)) = material_draw {
-                // Even before Windows Acrylic activates (Frame 1 or while effects are off), record
-                // non-opaque material elements so opaque-only windows stay Idle with zero DWM/WinRT
-                // calls while non-opaque materials can activate on Frame 1 or when effects return.
-                if resolve_fill(self.color(n.id, P_FILL, n.vis.fill)).0.a * o < 1.0 {
-                    self.paint.windows_material_draws.push(draw);
-                }
-            }
-            let rest_fill = match n.material {
-                Some(_) => self.color(n.id, P_FILL, crate::system_material::fallback_fill(n.vis.fill, self.env.system_dark)),
-                None => self.color(n.id, P_FILL, n.vis.fill),
+        let fill_tracks = (
+            (group_fill, grp_v),
+            (if focus_flat { None } else { n.vis.hover_fill }, hov_v),
+            (n.vis.press_fill, prs_v),
+        );
+        let ((resolved_fill, fill_replace_w), wayland_blur_hole, windows_blur_hole) =
+            if let Some(cand) = material_cand {
+                cold::resolve_material_fill_cold(
+                    &mut self.paint, &self.scene, self.env.system_dark, cand,
+                    (n.id, n.vis.fill), fill_tracks, o, ([r[0], r[1], w, h], clip),
+                )
+            } else {
+                (paint_tracks::replace_color(self.color(n.id, P_FILL, n.vis.fill), fill_tracks.0, fill_tracks.1, fill_tracks.2), None, None)
             };
-            resolve_fill(rest_fill)
-        };
         let has_shadows = !n.vis.shadows.is_empty() || (n.vis.shadow_outside && !stuck_shadows.1.is_empty());
         let casts = has_shadows && native_material.is_none() && wayland_blur_hole.is_none() && windows_blur_hole.is_none() && blur_hole.is_none() && (n.material.is_none() || n.vis.shadow_outside);
         let fill_a = if casts { resolved_fill.a } else { 0.0 };

@@ -140,42 +140,14 @@ impl paint_state::PaintState {
 }
 
 impl RuntimeCore {
-    // Phases of `build`'s single paint loop; keep them inlined into it.
-    #[inline(always)]
-    pub(super) fn clamp_to_scroll_viewport(&self, node_idx: usize, mut mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
-        let n = &self.tree.nodes[node_idx];
-        if !n.vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
+    #[inline]
+    pub(super) fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
+        if !self.tree.nodes[node_idx].vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
             return mask;
         }
-        let Some(v) = std::iter::successors(
-            n.parent().filter(|_| n.above.is_none()),
-            |&p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none()),
-        )
-        .find(|&p| self.tree.nodes[p].scroll.is_some()) else {
-            return mask;
-        };
-        let [dx, dy, dw, dh] = self.paint.unturned_drawn.get(v)
-            .filter(|_| self.paint.inh_scratch[v].turn != 0)
-            .map_or_else(|| self.paint.drawn[v], |&(b, _)| [b[0], b[1], b[2] - b[0], b[3] - b[1]]);
-        let vr = if snap_disabled || self.tree.nodes[v].vis_flags.no_pixel_snap() {
-            [dx * s, dy * s, (dx + dw) * s, (dy + dh) * s]
-        } else {
-            let snap_px = |pt: f32| grid(pt, s) * s;
-            [snap_px(dx), snap_px(dy), snap_px(dx + dw), snap_px(dy + dh)]
-        };
-        let axes = self.tree.nodes[v].scroll_axes;
-        if axes.x() {
-            mask[0] = mask[0].max(vr[0]);
-            mask[2] = mask[2].min(vr[2]);
-        }
-        if axes.y() {
-            mask[1] = mask[1].max(vr[1]);
-            mask[3] = mask[3].min(vr[3]);
-        }
-        mask
+        self.clamp_to_scroll_viewport_cold(node_idx, mask, snap_disabled, s)
     }
 
-    #[inline(always)]
     pub(super) fn prepare_dissolve(&mut self) {
         let n_nodes = self.tree.nodes.len();
         // One linear pass, including retained exits, Live opacity, presence and loops. Reuse
@@ -202,74 +174,9 @@ impl RuntimeCore {
         }
     }
 
-    #[inline(always)]
-    pub(super) fn reopen_raised_layers(
-        &mut self,
-        node_parent: Option<usize>,
-        stop_at: Option<usize>,
-        pinh: &mut Inh,
-        pcold: &mut InhCold,
-        layers: &mut Vec<(usize, usize, usize)>,
-        s: f32,
-    ) {
-        if self.paint.is_snapshot() { self.snapshot_reopen_raised_layers(node_parent, stop_at, pinh, pcold); return; }
-        // Out of its ancestors' layers: their opacity applies directly instead.
-        pinh.paint_opacity = pinh.opacity;
-        pinh.paint_clip = pinh.clip;
-        pcold.paint_fade = pcold.fade;
-        pcold.paint_fade_origin = pcold.fade_origin;
-        pinh.set_in_cache(false);
-        pinh.set_skip_paint(false);
-        // Rounded clips and turns consumed by an ancestor's layer must be reapplied
-        // outside that layer too. Reopen only the masks and turns, not opacity or blur.
-        pcold.rounded = None;
-        let surfaces_len = self.surfaces.len();
-        // Reuse `order_above` scratch (only live inside `update_layer_paint_order`, cleared at entry there, and shrunk in `PaintState::rest`).
-        let mut chain = std::mem::take(&mut self.paint.order_above);
-        chain.clear();
-        let mut parent = node_parent;
-        while let Some(p) = parent {
-            chain.push(p);
-            if stop_at == Some(p) { break; }
-            parent = self.tree.nodes[p].parent();
-        }
-        for &p in chain.iter().rev() {
-            let ancestor = &self.tree.nodes[p];
-            let k = self.paint.inh_scratch[p].turn;
-            if k != 0 && ancestor.parent().map_or(0, |pp| self.paint.inh_scratch[pp].turn) != k {
-                let t = self.paint.turn_scratch[k as usize - 1];
-                let start = self.instances.len();
-                let marker = Instance::begin_layer(t.rect, t.outer_clip, Default::default()).with_layer_transform(t.own);
-                self.instances.push(marker);
-                layers.push((p, start, surfaces_len));
-            }
-            if let Some(radius) = ancestor.vis.clip_radius {
-                let [x, y, w, h] = self.paint.unturned_drawn.get(p).filter(|_| k != 0)
-                    .map_or_else(|| self.paint.drawn[p].map(|v| v * s), |&(b, _)| [b[0] * s, b[1] * s, (b[2] - b[0]) * s, (b[3] - b[1]) * s]);
-                let mask = self.clamp_to_scroll_viewport(p, [x, y, x + w, y + h], pinh.snap_off() || ancestor.vis_flags.no_pixel_snap(), s);
-                let (mw, mh) = ((mask[2] - mask[0]).max(0.0), (mask[3] - mask[1]).max(0.0));
-                let radii = ancestor.vis.clip_corners.unwrap_or_else(|| {
-                    if ancestor.vis.radii() != [0.0; 4] {
-                        self.scene.presented(ancestor.id).map_or(ancestor.vis.radii(), |p| p.radius.0)
-                    } else { [radius; 4] }
-                }).map(|radius| {
-                    let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s).min(mw.min(mh) * 0.5);
-                    if ancestor.vis_flags.continuous_corners() { -radius } else { radius }
-                });
-                let start = self.instances.len();
-                let mut marker = Instance::begin_layer([mask[0], mask[1], mw, mh], mask, Default::default());
-                marker.round_clip_corners(radii);
-                self.instances.push(marker);
-                layers.push((p, start, surfaces_len));
-            }
-        }
-        chain.clear();
-        self.paint.order_above = chain;
-    }
-
     /// Closes every open paint layer (`to_parent: None`), or those outside node parent
     /// `Some(p)`'s ancestors.
-    #[inline(always)]
+    #[inline]
     pub(super) fn close_layers(
         &mut self,
         to_parent: Option<Option<usize>>,
@@ -277,37 +184,14 @@ impl RuntimeCore {
         active_cache: &mut Option<ActiveCache>,
         glyph_count: &mut usize,
     ) {
-        if self.paint.is_snapshot() { self.snapshot_close_layers(to_parent); return; }
-        if !self.paint.open_sfb_exempt.is_empty() { self.close_sfb_exempt_to_parent(to_parent); }
-        if self.retained_capture_exits(to_parent) {
-            let depth = self.retained_capture_layer_depth();
-            let mut inner_sink = LayerSink {
-                nodes: &self.tree.nodes, instances: &mut self.instances, surfaces: &mut self.surfaces,
-                marks: &mut self.marks, track_marks: self.track_marks, text: &mut self.text,
-                commit_gen: self.commit.commit_gen(), layers, active_cache, glyph_count,
-            };
-            while inner_sink.layers.len() > depth {
-                let Some((_, start, surface_start)) = inner_sink.layers.pop() else { break; };
-                self.paint.close_one_layer(&mut inner_sink, start, surface_start);
-            }
-            self.close_open_retained_capture();
+        if layers.is_empty()
+            && !self.paint.is_snapshot()
+            && self.paint.open_sfb_exempt.is_empty()
+            && !self.retained_capture_exits(to_parent)
+        {
+            return;
         }
-        let mut sink = LayerSink {
-            nodes: &self.tree.nodes,
-            instances: &mut self.instances,
-            surfaces: &mut self.surfaces,
-            marks: &mut self.marks,
-            track_marks: self.track_marks,
-            text: &mut self.text,
-            commit_gen: self.commit.commit_gen(),
-            layers,
-            active_cache,
-            glyph_count,
-        };
-        match to_parent {
-            None => self.paint.close_all_layers(&mut sink),
-            Some(node_parent) => self.paint.close_layers_to_parent(&mut sink, node_parent),
-        }
+        self.close_layers_slow(to_parent, layers, active_cache, glyph_count);
     }
 
     pub(super) fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {

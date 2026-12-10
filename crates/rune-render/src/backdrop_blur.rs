@@ -374,9 +374,21 @@ impl BackdropBlur {
 
     /// Grows the level uniform buffer when a frame holds more than `self.capacity` blur records,
     /// rebuilding the bind groups that reference it. Returns the usable slot capacity.
+    #[inline]
     fn ensure_capacity(&mut self, device: &wgpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
+        if count <= self.capacity {
+            return self.capacity;
+        }
+        self.grow_capacity_cold(device, count, backdrops)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_capacity_cold(&mut self, device: &wgpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
         let target = plan::target_capacity(self.capacity, count, device.limits().max_buffer_size);
-        if target <= self.capacity { return self.capacity; }
+        if target <= self.capacity {
+            return self.capacity;
+        }
         let stride = SLOTS as u64 * SLOT;
         self.uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("backdrop blur levels"),
@@ -389,16 +401,27 @@ impl BackdropBlur {
         // `ensure_pyramid` recreates it, and rebind every pooled backdrop against the new buffer.
         self.pyramid = None;
         self.first.clear();
-        for bd in backdrops { self.bind_backdrop(device, bd.format, &bd.view); }
+        for bd in backdrops {
+            self.bind_backdrop(device, bd.format, &bd.view);
+        }
         self.capacity
     }
 
     /// Makes the pyramid's level 0 fit `need` texels (in `STEP`s), shrinking back to `need` when
     /// `have` exceeds four times `need`'s area (matching `Renderer::backdrop_frame`).
+    #[inline]
     fn ensure_pyramid(&mut self, device: &wgpu::Device, need: [u32; 2], cap: [u32; 2]) {
         let have = self.pyramid.as_ref().map(|p| p.size);
         let size = plan::pyramid_target_size(have, need, cap);
-        if have == Some(size) { return; }
+        if have == Some(size) {
+            return;
+        }
+        self.rebuild_pyramid_cold(device, size);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_pyramid_cold(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         let mips = MIPS;
         let chain = |label| {
             let t = device.create_texture(&wgpu::TextureDescriptor {

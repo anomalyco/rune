@@ -299,27 +299,7 @@ pub(super) fn flight_cover(
 }
 
 impl RuntimeCore {
-    #[inline(always)]
-    fn exempt_sticky_fade(
-        &self,
-        i: usize,
-        viewport: Option<usize>,
-        slot: usize,
-        pinh: &Inh,
-        pcold_buf: &mut Option<InhCold>,
-    ) {
-        let Some(viewport) = viewport.filter(|&v| self.tree.nodes[v].scroll_edges.fade > 0.0) else { return };
-        let Some(parent) = self.tree.nodes[i].parent() else { return };
-        let (w0, o0) = self.sticky_fade(parent, viewport, slot, false);
-        let (w1, o1) = self.sticky_fade(parent, viewport, slot, true);
-        let pcold = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
-        pcold.fade[slot] = w0;
-        pcold.fade_origin[slot] = o0;
-        pcold.paint_fade[slot] = w1;
-        pcold.paint_fade_origin[slot] = o1;
-    }
-
-    #[inline(always)]
+    #[inline]
     pub(super) fn apply_sticky_inh(
         &mut self,
         i: usize,
@@ -329,62 +309,16 @@ impl RuntimeCore {
         pcold_buf: &mut Option<InhCold>,
         layers: &[(usize, usize, usize)],
     ) -> f32 {
-        // `El::stuck_fade`: how much of a stuck header's title shows.
-        let mut kids_fade = 1.0f32;
         let sticky_y = self.sticky_y_of(i);
         let sticky_x = self.sticky_x_of(i);
         if sticky_y.is_none() && sticky_x.is_none() {
-            return kids_fade;
+            return 1.0;
         }
-        let own_off = self.scene.get(self.tree.nodes[i].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-        let (top, left) = (p.rect.y - own_off.y + pinh.dy, p.rect.x - own_off.x + pinh.dx);
-        let h = if self.paint.row_h[i] >= 0.0 { self.paint.row_h[i] } else { p.rect.h };
-        let rect = [top, top + h, left, left + p.rect.w];
-        let mut stuck_xy = [0.0f32; 2];
-
-        if let Some(&(_, band_top)) = self.scroll.sticky_bands.iter().find(|b| Some(b.0) == node_parent) {
-            pinh.paint_clip[1] = band_top;
-        }
-        if let Some((edge, inset, tail)) = sticky_y {
-            let (frame, viewport) = self.sticky_frame_of(i, edge);
-            let dy = sticky::shift(edge, if tail { inset - h } else { inset }, rect, frame);
-            stuck_xy[1] = dy;
-            if edge == crate::el::StickyEdge::Top {
-                kids_fade = self.stuck_fade(i, top + dy, pinh.dy);
-            }
-            pinh.dy += dy;
-            pinh.scroll_rigid(1, dy);
-            // A header stuck vertically cancels the viewport scroll offset and pins to the
-            // viewport edge; drop any inherited content-reflow phase so it stays flush with it.
-            let clear_snap = dy != 0.0 && {
-                let c = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(pinh));
-                c.in_scroll || c.snap_phase != 0.0 || c.snap_phase_err != 0.0 || c.snap_phase_exact != 0.0
-            };
-            if clear_snap {
-                let pc = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
-                pc.clear_scroll_snap();
-            }
-            let slot = if edge == crate::el::StickyEdge::Top { 1 } else { 3 };
-            self.exempt_sticky_fade(i, viewport, slot, pinh, pcold_buf);
-            if !layers.is_empty() { self.note_nested_sticky_sfb_exempt(i, viewport, slot, layers); }
-        }
-        if let Some((edge, inset)) = sticky_x {
-            let (frame, viewport) = self.sticky_frame_of(i, edge);
-            let dx = sticky::shift(edge, inset, rect, frame);
-            stuck_xy[0] = dx;
-            pinh.dx += dx;
-            pinh.scroll_rigid(0, dx);
-            let slot = if edge == crate::el::StickyEdge::Left { 0 } else { 2 };
-            self.exempt_sticky_fade(i, viewport, slot, pinh, pcold_buf);
-            if !layers.is_empty() { self.note_nested_sticky_sfb_exempt(i, viewport, slot, layers); }
-        }
-        self.scroll.stuck[i] = stuck_xy;
-        kids_fade
+        self.apply_sticky_inh_active(i, node_parent, p, sticky_y, sticky_x, pinh, pcold_buf, layers)
     }
 }
 
 impl crate::runtime::tracks::MotionState {
-    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn settle_lifted(
         &self,
@@ -439,7 +373,6 @@ impl crate::runtime::tracks::MotionState {
         pcold.snap_parent = None;
     }
 
-    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn flight_inh(
         &mut self,
@@ -572,7 +505,7 @@ impl crate::runtime::tracks::MotionState {
         Some(FlightDest { held, dxy, anc_off, travel, root_dy })
     }
 
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn schedule_loop_wake(
         &mut self,
