@@ -1,0 +1,342 @@
+//! Focused-input inspection, IME queries, and keyboard/clipboard/URL action enqueuers on
+//! [`RuntimeCore`].
+use super::*;
+
+macro_rules! queue_key_actions {
+    ($($(#[$meta:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),*) => $action:expr;)*) => {$(
+        $(#[$meta])*
+        $vis fn $name(&mut self $(, $arg: $ty)*) {
+            self.frame.queue.push($action);
+        }
+    )*};
+}
+
+impl RuntimeCore {
+    /// Whether the focused field has an input method composition (preedit) open.
+    pub(in crate::runtime) fn composing(&mut self, app: &mut dyn AppDriver) -> bool {
+        let Some(access) = self.focused_input().map(|i| i.access.clone()) else {
+            return self.app_ime_composing(app);
+        };
+        match access {
+            Some(access) => access(app.states()).is_some_and(|e| e.preedit().is_some()),
+            None => self
+                .focused_input()
+                .is_some_and(|i| i.edit.preedit().is_some()),
+        }
+    }
+
+    pub(crate) fn node_index(&self, path: &str) -> Option<usize> {
+        self.tree.find_path(path, |i| {
+            !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+        })
+    }
+
+    pub(crate) fn node(&self, path: &str) -> Option<&Node> {
+        self.node_index(path).map(|i| &self.tree.nodes[i])
+    }
+
+    fn input_at(&self, path: &str) -> Option<&InputSpec> {
+        self.node(path)
+            .and_then(|n| n.input.as_deref())
+            .or_else(|| self.commit.virtual_inputs.get(path).map(Box::as_ref))
+    }
+
+    pub(in crate::runtime) fn focused_input(&self) -> Option<&InputSpec> {
+        self.input_at(self.kbd.focus.path()?)
+    }
+
+    /// Whether the currently focused element (if mounted) is marked disabled (`El::disabled`
+    /// or `El::aria_disabled`) on itself or any ancestor.
+    pub(in crate::runtime) fn focused_input_disabled(&self) -> bool {
+        self.focused_index().is_some_and(|i| self.node_disabled(i))
+    }
+
+    /// Whether node `i` or any of its ancestors marks it read-only (`El::read_only(true)`),
+    /// or its `InputSpec` carries `read_only`.
+    pub(crate) fn is_node_read_only(&self, i: usize) -> bool {
+        if self.tree.nodes[i]
+            .input
+            .as_ref()
+            .is_some_and(|inp| inp.read_only)
+        {
+            return true;
+        }
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
+            self.tree.nodes[k]
+                .a11y
+                .more
+                .as_ref()
+                .is_some_and(|m| m.read_only)
+        })
+    }
+
+    /// Whether the currently focused text input is read-only (`El::read_only(true)` on the field
+    /// or an ancestor, including a focused field scrolled out of a virtual list).
+    pub(crate) fn focused_input_read_only(&self) -> bool {
+        match self.focused_index() {
+            Some(i) => self.is_node_read_only(i),
+            None => self.focused_input().is_some_and(|inp| inp.read_only),
+        }
+    }
+
+    /// The focused text input when it is neither read-only nor disabled.
+    fn editable_focused_input(&self) -> Option<&InputSpec> {
+        if self.focused_input_read_only() || self.focused_input_disabled() {
+            return None;
+        }
+        self.focused_input()
+    }
+
+    /// Whether a text field that takes typing currently has focus (not a read-only or disabled one).
+    pub(in crate::runtime) fn text_focused(&self) -> bool {
+        self.editable_focused_input().is_some()
+    }
+
+    /// What [`Tx::focused`] reports: the focused link's id, else the focused element's key,
+    /// else its path's last segment (a field in a virtual row that scrolled out has no node).
+    pub(in crate::runtime) fn focused_key(&self) -> Option<String> {
+        self.focused_key_at(self.focused_index())
+    }
+
+    /// [`Self::focused_key`], given [`Self::focused_index`].
+    pub(in crate::runtime) fn focused_key_at(&self, focused: Option<usize>) -> Option<String> {
+        let path = self.kbd.focus.path()?;
+        if let Some(id) = focused.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])) {
+            return Some(id);
+        }
+        Some(
+            focused
+                .and_then(|i| self.tree.nodes[i].key.as_deref().map(str::to_owned))
+                .unwrap_or_else(|| {
+                    let last = path.rsplit('/').next().unwrap_or(path);
+                    element_path::decode_key_segment(last)
+                        .map_or_else(|| last.to_owned(), std::borrow::Cow::into_owned)
+                }),
+        )
+    }
+
+    /// The focused element's index. Unlike [`Runtime::node`], this finds it while it exits.
+    #[inline]
+    pub(crate) fn focused_index(&self) -> Option<usize> {
+        self.kbd.focused_index(&self.tree)
+    }
+
+    pub fn key(&mut self, ev: KeyEvent) {
+        self.queue_key(ev, false);
+    }
+
+    /// Opt into hardware media transport keys (`Key::Media`). Off by default.
+    #[inline]
+    pub(crate) fn set_media_keys(&mut self, enabled: bool) {
+        self.kbd.media_keys = enabled;
+    }
+
+    /// Whether this runtime accepts hardware media transport keys (`Key::Media`).
+    #[inline]
+    pub(crate) fn media_keys(&self) -> bool {
+        self.kbd.media_keys
+    }
+
+    /// [`Runtime::key`]; `stage` routes it to the open playground's stage, for `Play::press`.
+    pub(in crate::runtime) fn queue_key(&mut self, ev: KeyEvent, stage: bool) {
+        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
+            return;
+        }
+        self.dismiss_help();
+        // A key ends a middle-click autoscroll, and does nothing else.
+        if self.pointer.autoscroll_key() {
+            self.kbd.note_key_consumed(true);
+            return;
+        }
+        // Escape cancels a held drag first, or releases an active pointer lock, and goes no further.
+        if ev.key == crate::Key::Escape && (self.escape_drag() || self.release_pointer_lock()) {
+            self.kbd.note_key_consumed(true);
+            return;
+        }
+        self.frame.queue.push(Action::Key {
+            ev,
+            repeat: false,
+            stage,
+        });
+    }
+
+    /// Queue an auto-repeat of a held key, as the OS sends after the first press. Handlers see
+    /// `Tx::key_repeat` true for it.
+    pub fn repeat_key(&mut self, ev: KeyEvent) {
+        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
+            return;
+        }
+        self.frame.queue.push(Action::Key {
+            ev,
+            repeat: true,
+            stage: false,
+        });
+    }
+
+    /// The window went inactive mid-composition: what the composition shows becomes text, in
+    /// event order, as a browser keeps it, and the field keeps focus. The platform's input
+    /// method is told to drop its own copy (`ime_reset`), so it doesn't come back in the next
+    /// field.
+    pub fn finish_composition(&mut self) {
+        self.frame.queue.push(Action::FinishIme { reset_ime: true });
+        self.edit.ime_reset = true;
+    }
+
+    queue_key_actions! {
+        pub fn ime(ev: Ime) => Action::Ime(ev);
+        /// Commits any open composition at the input method's own request (for example Android's
+        /// `InputConnection.finishComposingText`) without requesting a platform IME restart.
+        #[cfg(any(target_os = "android", test))]
+        pub(crate) fn finish_composition_from_ime() => Action::FinishIme { reset_ime: false };
+        pub fn paste(text: String) => Action::Paste(crate::ClipboardContent::new(text), None);
+        /// [`Runtime::paste`] with several forms, as from another app's clipboard: its HTML is
+        /// sanitised as a real paste's is. For tests and scripts.
+        pub fn paste_content(content: crate::ClipboardContent) => Action::Paste(content.untrusted(), None);
+        pub(crate) fn paste_result(target: Option<String>, content: crate::ClipboardContent) => Action::Paste(content, Some(target));
+        pub(crate) fn read_result(id: u64, content: crate::ClipboardContent) => Action::ClipboardRead(id, content);
+        pub(crate) fn primary_read_result(id: u64, text: Option<String>) => Action::PrimarySelectionRead(id, text);
+        pub(crate) fn formats_result(id: u64, formats: Vec<String>) => Action::ClipboardFormats(id, formats);
+        pub(crate) fn format_read_result(id: u64, data: Option<Vec<u8>>) => Action::ClipboardFormatRead(id, data);
+        pub(crate) fn copy_image_result(id: u64, result: Result<(), crate::CopyImageError>) => Action::CopyImageDone(id, result);
+        /// Queues a `Tx::open_url_then` callback with what came of its open.
+        pub(crate) fn url_opened(f: crate::open_url::OpenedFn, result: Result<(), crate::open_url::OpenUrlError>) => Action::UrlOpened(f, result);
+    }
+
+    pub(in crate::runtime) fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {
+        self.tree
+            .nodes
+            .get(self.modal_tab_scope().unwrap_or_else(|| self.app_root()))?
+            .handlers
+            .on_paste
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accepts_paste(&self) -> bool {
+        self.paste_target().is_some() || self.app_paste_handler().is_some()
+    }
+
+    pub(crate) fn paste_target(&self) -> Option<String> {
+        self.editable_focused_input()
+            .filter(|i| i.access.is_some())
+            .and(self.kbd.focus.owned())
+    }
+
+    /// What the paste target hears: every form, images too, for a field with
+    /// `on_input_paste` or a root `on_paste_content` handler; text, HTML and RTF for a rich
+    /// [`TextEdit`](crate::TextEdit); only the clipboard's text for anything else (including a
+    /// plain field or a plain `on_paste`).
+    pub(crate) fn paste_forms(&self, target: Option<&str>) -> crate::clipboard::Forms {
+        use crate::clipboard::Forms;
+        match target {
+            Some(path) => match self.input_at(path) {
+                Some(input) if input.paste.is_some() => Forms::All,
+                Some(input) if input.edit.is_rich() && !input.edit.is_secure() => Forms::Rich,
+                _ => Forms::Text,
+            },
+            None if self.app_paste_handler().is_some_and(|p| p.rich) => Forms::All,
+            None => Forms::Text,
+        }
+    }
+
+    /// The focused field's text around its selection, for the platform's input method.
+    pub(crate) fn ime_text(&self) -> Option<crate::edit::ImeText> {
+        self.editable_focused_input()
+            .and_then(|i| i.edit.ime_text())
+    }
+
+    /// The focused field's bounded multi-line text window around its selection, keeping
+    /// `prev_start` steady while the selection stays comfortably inside `IME_WINDOW_BYTES`.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn ime_text_window(
+        &self,
+        prev_start: Option<usize>,
+    ) -> Option<crate::edit::ImeText> {
+        self.editable_focused_input().and_then(|i| {
+            i.edit
+                .ime_text_window(prev_start, crate::edit::IME_WINDOW_BYTES)
+        })
+    }
+
+    /// The focused field's open composition and its cursor range, for a script's tree.
+    pub(crate) fn focused_preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
+        self.focused_input()
+            .filter(|i| !i.edit.is_secure())
+            .and_then(|i| i.edit.preedit())
+    }
+
+    /// Whether the focused editor requires secure native keyboard input.
+    pub fn has_secure_focus(&self) -> bool {
+        self.focused_input().is_some_and(|i| i.edit.is_secure())
+    }
+
+    /// Whether the focused secure field currently contains non-empty text (without revealing it).
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn focused_secure_nonempty(&self) -> bool {
+        self.focused_input()
+            .is_some_and(|i| i.edit.is_secure() && !i.edit.text.is_empty())
+    }
+
+    /// Editing metadata of the currently focused editable text field (plain or secure), for
+    /// mobile hosts that configure a soft keyboard (`InputMode`, `single_line`, `secure`).
+    /// Returns `None` when no editable field is focused, or when the focused field is read-only,
+    /// disabled, authored-hidden, or exiting.
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "ios", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn focused_editable_input(&self) -> Option<(crate::InputMode, bool, bool)> {
+        let input = self
+            .editable_focused_input()
+            .filter(|i| i.access.is_some())?;
+        if self.focused_index().is_some_and(|i| !self.can_focus(i)) {
+            return None;
+        }
+        Some((input.input_mode, input.single_line, input.edit.is_secure()))
+    }
+
+    /// Routes committed soft-keyboard text into the focused secure field as `Key::Text`,
+    /// keeping `TextEdit::ime` closed to composition on passwords (matching `web_secure`).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn commit_secure_text(&mut self, text: String) -> bool {
+        if text.is_empty()
+            || !self
+                .editable_focused_input()
+                .is_some_and(|i| i.edit.is_secure())
+        {
+            return false;
+        }
+        self.key(crate::KeyEvent {
+            key: crate::Key::Text(text),
+            mods: crate::Mods::default(),
+        });
+        true
+    }
+
+    /// Returns and clears whether a finger tap focused or re-tapped an editable text field since
+    /// the last check, so mobile hosts can re-show a soft keyboard hidden by Back while the field
+    /// kept focus.
+    #[inline]
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "ios", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn take_field_tap(&mut self) -> bool {
+        std::mem::take(&mut self.edit.field_tap)
+    }
+
+    #[inline]
+    pub fn has_focus(&self) -> bool {
+        self.kbd.has_focus()
+    }
+
+    /// Returns and clears whether the most recently dispatched key press was consumed by Rune.
+    #[inline]
+    #[cfg_attr(
+        not(any(target_arch = "wasm32", target_os = "android", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn take_key_consumed(&mut self) -> bool {
+        self.kbd.take_key_consumed()
+    }
+}
