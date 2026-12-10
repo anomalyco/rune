@@ -228,7 +228,7 @@ const fn build_atom_table() -> [Option<Atom>; TABLE_LEN] {
         NAMES.len() < TABLE_LEN / 2,
         "increase TABLE_LEN for Atom LUT"
     );
-    let mut table = [None; TABLE_LEN];
+    let mut table: [Option<Atom>; TABLE_LEN] = [None; TABLE_LEN];
     let mut i = 0usize;
     while i < NAMES.len() {
         let (name, atom) = NAMES[i];
