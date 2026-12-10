@@ -8,6 +8,7 @@ use super::Painter;
 use super::segments::{centres, row_segments};
 use super::super::bin::{Solid, TILE_W, intersect};
 use super::super::shade::{self, Clip};
+use crate::render::instance::shader_consts;
 use crate::render::{Instance, corner_extent};
 
 /// Conservative ULP margin so float rounding in `p - center` never admits a boundary pixel of an
@@ -92,9 +93,26 @@ impl ShadowHole {
             return None;
         }
         let pad = ulp_pad(edges);
+        // Apple's continuous corner polynomial `g(u)` exceeds `1.0` near `u = ±1` by
+        // `sum(CONTINUOUS_POLY) - 1.0`, so `sd_continuous < 0.5` extends outside the nominal
+        // hole edges by up to `e * overshoot`. Pad all four exterior bounds by that margin so
+        // AA rows and columns near the tangent join always run the exact hole shader.
+        let continuous_margin = if i.radii[3] < 0.0 {
+            let m = (i.uv[2] * 0.5).min(i.uv[3] * 0.5);
+            let e = corner_extent(-(-i.radii[3]).min(m));
+            let [c0, c1, c2, c3] = shader_consts::CONTINUOUS_POLY;
+            let overshoot = (c0 + c1 + c2 + c3 - 1.0).max(0.0);
+            e * overshoot + e * 1e-4
+        } else {
+            0.0
+        };
+        let outer_pad = 0.5 + pad + continuous_margin;
+        if !outer_pad.is_finite() {
+            return None;
+        }
         Some(Self {
             interior: Solid { edges, radii: [i.radii[3]; 4], inset: 0.5 + pad },
-            outer: [hx0 - 0.5 - pad, hy0 - 0.5 - pad, hx1 + 0.5 + pad, hy1 + 0.5 + pad],
+            outer: [hx0 - outer_pad, hy0 - outer_pad, hx1 + outer_pad, hy1 + outer_pad],
         })
     }
 }
@@ -129,7 +147,7 @@ impl Painter<'_, '_> {
             // - `ha..hb`: strictly inside the hole beyond its AA ring (hole factor == 0, skip).
             // - outside `oa..ob`: strictly outside the hole's AA ring (hole factor == 1).
             let (ha, hb, oa, ob) = match &hole {
-                Some(h) if py > h.outer[1] && py < h.outer[3] => {
+                Some(h) if py >= h.outer[1] && py <= h.outer[3] => {
                     let (ha, hb) = centres(h.interior.span(py), r[0], r[2]);
                     let (oa, ob) = centres((h.outer[0], h.outer[2]), r[0], r[2]);
                     let (oa, ob) = if ob > oa {

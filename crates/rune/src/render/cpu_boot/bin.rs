@@ -713,11 +713,18 @@ impl Solid {
         if top < t || bottom < t { return EMPTY; }
         let m = ((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
         let reach = |r: f32| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) };
-        let upper = y < (y0 + y1) * 0.5;
-        let (rl, rr) = if upper { (reach(self.radii[0]), reach(self.radii[1])) } else { (reach(self.radii[3]), reach(self.radii[2])) };
+        let mid_y = y0 + (y1 - y0) * 0.5;
+        let mid_eps = y0.abs().max(y1.abs()) * (4.0 * f32::EPSILON);
+        let (rl, rr) = if y < mid_y - mid_eps {
+            (reach(self.radii[0]), reach(self.radii[1]))
+        } else if y > mid_y + mid_eps {
+            (reach(self.radii[3]), reach(self.radii[2]))
+        } else {
+            (reach(self.radii[0]).max(reach(self.radii[3])), reach(self.radii[1]).max(reach(self.radii[2])))
+        };
         let near = top.min(bottom);
-        let a = x0 + if near < rl { rl.max(t) } else { t };
-        let b = x1 - if near < rr { rr.max(t) } else { t };
+        let a = x0 + if rl > 0.0 && near <= rl + mid_eps { rl.max(t) } else { t };
+        let b = x1 - if rr > 0.0 && near <= rr + mid_eps { rr.max(t) } else { t };
         (a, b)
     }
 }

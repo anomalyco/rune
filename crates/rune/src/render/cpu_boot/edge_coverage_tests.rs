@@ -595,3 +595,52 @@ fn backdrop_blur_reads_prevent_edge_tile_culling() {
         "backdrop blur on bottom-right clipped edge tile must read pre-blur stripes, got BGRA={bgra:?}",
     );
 }
+
+#[test]
+fn asymmetric_continuous_corner_midline_pixel_equivalence() {
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    // 65x65 rect at (0, 0) in a 65x33 viewport with top-right continuous radius -32.5 and
+    // bottom-right 0: at pixel (64.5, 32.5) `y == mid_y`, where `sd_rounded` selects the upper
+    // continuous corner (~0.735 coverage), so `Solid::span` must NOT mark tile 3 opaque.
+    let size = (65, 33);
+    let bg = rect_inst([0.0, 0.0, 65.0, 65.0], [0.9, 0.15, 0.1, 0.6], [0.0; 4], NO_CLIP, [0; 4]);
+    let fg = rect_inst([0.0, 0.0, 65.0, 65.0], [0.1, 0.45, 0.9, 1.0], [0.0, -32.5, 0.0, 0.0], NO_CLIP, [0; 4]);
+    let scene = Scene::new(&[bg, fg], &atlas, &images, size, CLEAR).srgb_blend(true);
+    let bins = Bins::of(&scene);
+    assert!(
+        !bins.covered[3],
+        "asymmetric continuous top-right corner must NOT mark clipped bottom-right tile (64, 32) covered",
+    );
+    assert_matches_ref("65x65 asymmetric continuous top-right (-32.5, 0) in 65x33", &[bg, fg], size, CLEAR);
+
+    for (label, radii) in [
+        ("top-left -32.5", [-32.5, 0.0, 0.0, 0.0]),
+        ("bottom-right -32.5", [0.0, 0.0, -32.5, 0.0]),
+        ("bottom-left -32.5", [0.0, 0.0, 0.0, -32.5]),
+        ("mixed asymmetric continuous", [-32.5, -10.0, 0.0, -20.0]),
+    ] {
+        let inst = [
+            bg,
+            rect_inst([0.0, 0.0, 65.0, 65.0], [0.1, 0.45, 0.9, 1.0], radii, NO_CLIP, [0; 4]),
+        ];
+        assert_matches_ref(label, &inst, (65, 65), CLEAR);
+    }
+}
+
+#[test]
+fn continuous_corner_shadow_hole_exterior_bound_pixel_equivalence() {
+    // 300x300 cutout hole at (10.3, 20.01) with continuous radius -80: polynomial overshoot near
+    // `u = ±1` yields reference hole factor ~0.888 at (132.5, 19.5), outside `hy0 - 0.5`.
+    // The padded exterior bound must route row y=19 through the exact hole shader.
+    let size = (324, 340);
+    let inst = shadow_inst(
+        [0.0, 0.0, 324.0, 340.0],
+        [12.0, 12.0, 12.0, -80.0],
+        [0.8, 0.2, 0.1, 0.95],
+        10.0,
+        [10.3, 20.01, 300.0, 300.0],
+        NO_CLIP,
+        [0; 4],
+    );
+    assert_matches_ref("300x300 continuous -80 shadow hole at (10.3, 20.01)", &[inst], size, CLEAR);
+}
