@@ -348,6 +348,8 @@ fn paragraph_line_offset_and_visual_line_match_cumulative_counts() {
 fn packed_paragraph_flags_extra_isolates_and_pad_parity() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<Paragraph>(), 64);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(std::mem::size_of::<Paragraph>(), 56);
     assert!(std::mem::size_of::<Paragraph>() <= 64);
 
     // Exhaustive round-trip of all 8 packed `(flow, shaped, run)` bitflag combinations.
@@ -508,23 +510,40 @@ fn parley_engine_shaped_cluster_is_16_bytes_and_handles_combining_clusters() {
             &mut shaped,
         );
 
+        assert_eq!(shaped.runs().len(), 1, "mark_count={mark_count}: single Latin run");
         let clusters = shaped.shaped_clusters();
         assert!(!clusters.is_empty(), "mark_count={mark_count}: clusters non-empty");
         let mut cursor = 0u32;
-        for c in clusters {
+        for (idx, c) in clusters.iter().enumerate() {
             let r = c.chars_range();
             assert_eq!(r.start, cursor, "mark_count={mark_count}: contiguous start");
             assert_eq!(c.char_len(), r.end - r.start, "mark_count={mark_count}: char_len matches range");
             assert!(c.char_len() <= 511, "mark_count={mark_count}: cluster len <= 511, got {}", c.char_len());
+            // Continuation chunks split from a >511-char cluster carry zero glyphs and zero advance.
+            if idx > 0 && clusters[idx - 1].char_len() == 511 && !c.is_grapheme_start() {
+                assert_eq!(c.glyph_len(), 0, "mark_count={mark_count}: continuation chunk has 0 glyphs");
+                assert_eq!(c.advance, 0.0, "mark_count={mark_count}: continuation chunk has 0 advance");
+            }
             cursor = r.end;
         }
         assert_eq!(cursor as usize, total_chars, "mark_count={mark_count}: full coverage");
 
-        // Verify Atoms and Graphemes walk cleanly over split/wide clusters.
+        // Verify forward AND backward Atom/Grapheme traversal match exactly over wide/split clusters.
         let slice = shaped.run_slice(0);
-        let atom_end = slice.atoms_start().last().map_or(0, |a| a.char_range().end);
-        assert_eq!(atom_end as usize, total_chars, "mark_count={mark_count}: atoms cover text");
-        let grapheme_end = slice.graphemes_start().last().map_or(0, |g| g.char_range().end);
-        assert_eq!(grapheme_end as usize, total_chars, "mark_count={mark_count}: graphemes cover text");
+        let fwd_atoms: Vec<_> = slice.atoms_start().map(|a| a.char_range()).collect();
+        let mut rev_atoms: Vec<_> = slice.atoms_end().rev().map(|a| a.char_range()).collect();
+        rev_atoms.reverse();
+        assert_eq!(fwd_atoms.last().map_or(0, |r| r.end) as usize, total_chars, "mark_count={mark_count}: atoms cover text");
+        assert_eq!(fwd_atoms, rev_atoms, "mark_count={mark_count}: forward/backward atoms match");
+
+        let fwd_graphemes: Vec<_> = slice.graphemes_start().map(|g| g.char_range()).collect();
+        let mut rev_graphemes = Vec::new();
+        let mut g_cur = slice.graphemes_end();
+        while let Some(g) = g_cur.prev() {
+            rev_graphemes.push(g.char_range());
+        }
+        rev_graphemes.reverse();
+        assert_eq!(fwd_graphemes.last().map_or(0, |r| r.end) as usize, total_chars, "mark_count={mark_count}: graphemes cover text");
+        assert_eq!(fwd_graphemes, rev_graphemes, "mark_count={mark_count}: forward/backward graphemes match");
     }
 }

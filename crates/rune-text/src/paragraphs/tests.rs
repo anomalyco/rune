@@ -714,7 +714,9 @@ fn layout_text_and_fill_paragraphs_share_unified_cache_cost() {
     let expected_cost = |pl: &ParagraphLayout| {
         let shaped_bytes: usize = pl.paragraphs.iter().filter(|p| p.is_shaped()).map(|p| p.end_byte() - p.start_byte()).sum();
         let shaped_n = pl.paragraphs.iter().filter(|p| p.is_shaped()).count();
-        let units = shaped_bytes + shaped_n.saturating_sub(1) * 32 + pl.paragraphs.len() * size_of::<Paragraph>() / 64;
+        let extra_bytes: usize = pl.paragraphs.iter().map(Paragraph::extra_bytes).sum();
+        let meta_bytes = pl.paragraphs.len() * size_of::<Paragraph>() + extra_bytes;
+        let units = shaped_bytes + shaped_n.saturating_sub(1) * 32 + meta_bytes.div_ceil(64);
         Entry::new((), 0, units, 0).cost
     };
     let want_before_fill = expected_cost(pl1);

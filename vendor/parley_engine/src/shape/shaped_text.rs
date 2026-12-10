@@ -128,14 +128,7 @@ impl FontMetrics {
                 if memo.len() >= 64 {
                     memo.remove(0);
                 }
-                memo.push((
-                    id,
-                    index,
-                    font.synthesis,
-                    size,
-                    variations.to_vec(),
-                    metrics,
-                ));
+                memo.push((id, index, font.synthesis, size, variations.to_vec(), metrics));
             });
             return metrics;
         }

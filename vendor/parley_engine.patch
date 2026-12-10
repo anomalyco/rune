@@ -798,7 +798,7 @@ index 51856bb..02ac22d 100644
  
  /// Source range of a cluster in code units.
 diff --git a/src/shape/data.rs b/src/shape/data.rs
-index 6d760b7..97f5642 100644
+index 6d760b7..89a928a 100644
 --- a/src/shape/data.rs
 +++ b/src/shape/data.rs
 @@ -51,6 +51,9 @@ impl ShapedClusterFlags {
@@ -846,18 +846,18 @@ index 6d760b7..97f5642 100644
  
      /// Style index for this cluster.
      pub style_index: u16,
-@@ -171,14 +183,62 @@ pub struct ShapedCluster {
+@@ -171,14 +183,70 @@ pub struct ShapedCluster {
      pub advance: f32,
  }
  
 +const _: () = assert!(
-+    core::mem::size_of::<ShapedCluster>() == 16,
++    size_of::<ShapedCluster>() == 16,
 +    "ShapedCluster must stay packed at 16 bytes"
 +);
 +
  impl ShapedCluster {
 +    const CHAR_LEN_LOW_SHIFT: u32 = 24;
-+    /// Maximum representable cluster start character index (`(1 << 24) - 1`).
++    /// Maximum representable cluster character boundary (`(1 << 24) - 1`, 16,777,215).
 +    pub(crate) const CHAR_START_MASK: u32 = (1 << Self::CHAR_LEN_LOW_SHIFT) - 1;
 +    const CHAR_LEN_LOW_MASK: u32 = 0xFF;
 +    const CHAR_LEN_HIGH_BIT: u32 = 0x100;
@@ -867,8 +867,10 @@ index 6d760b7..97f5642 100644
 +
 +    /// Constructs a packed [`ShapedCluster`].
 +    ///
-+    /// If `char_start` exceeds [`Self::CHAR_START_MASK`] (`16_777_215`), the range saturates
-+    /// monotonically at `CHAR_START_MASK..CHAR_START_MASK` instead of wrapping to 0.
++    /// Represents character ranges up to `16_777_215` (`Self::CHAR_START_MASK`) in a single
++    /// shaped paragraph. Any range crossing or starting past `CHAR_START_MASK` saturates
++    /// monotonically with `chars_range().end <= CHAR_START_MASK` instead of wrapping 24-bit
++    /// offsets back to 0 or moving backward.
 +    #[inline(always)]
 +    pub(crate) const fn new(
 +        char_start: u32,
@@ -879,10 +881,16 @@ index 6d760b7..97f5642 100644
 +        advance: f32,
 +    ) -> Self {
 +        let (packed_start, packed_len) = if char_start <= Self::CHAR_START_MASK {
-+            let clamped_len = if char_len <= Self::MAX_CHAR_LEN_U32 {
-+                char_len
++            let remaining = Self::CHAR_START_MASK - char_start;
++            let max_len = if remaining < Self::MAX_CHAR_LEN_U32 {
++                remaining
 +            } else {
 +                Self::MAX_CHAR_LEN_U32
++            };
++            let clamped_len = if char_len <= max_len {
++                char_len
++            } else {
++                max_len
 +            };
 +            (char_start, clamped_len)
 +        } else {
@@ -910,7 +918,7 @@ index 6d760b7..97f5642 100644
      }
  
      /// The number of glyphs of this cluster.
-@@ -236,16 +296,24 @@ impl ShapedCluster {
+@@ -236,16 +304,24 @@ impl ShapedCluster {
      /// The number of characters in this cluster.
      #[inline(always)]
      pub fn char_len(self) -> u32 {
@@ -940,7 +948,7 @@ index 6d760b7..97f5642 100644
          }
          graphemes
      }
-@@ -390,4 +458,99 @@ mod tests {
+@@ -390,4 +466,133 @@ mod tests {
              }
          }
      }
@@ -948,7 +956,7 @@ index 6d760b7..97f5642 100644
 +    #[test]
 +    fn packed_shaped_cluster_size_and_round_trip() {
 +        assert_eq!(
-+            core::mem::size_of::<ShapedCluster>(),
++            size_of::<ShapedCluster>(),
 +            16,
 +            "ShapedCluster must be 16 bytes"
 +        );
@@ -962,7 +970,7 @@ index 6d760b7..97f5642 100644
 +            Whitespace::Newline,
 +            Whitespace::ControlWhitespace,
 +        ];
-+        for start in [0_u32, 1, 42, 65_535, ShapedCluster::CHAR_START_MASK] {
++        for start in [0_u32, 1, 42, 65_535, ShapedCluster::CHAR_START_MASK - 511] {
 +            for len in [0_u32, 1, 2, 127, 255, 256, 257, 510, 511] {
 +                for (i, &whitespace) in whitespaces.iter().enumerate() {
 +                    let soft_wrap = i % 2 == 1;
@@ -1018,8 +1026,42 @@ index 6d760b7..97f5642 100644
 +        );
 +        assert_eq!(clamped_len.char_len(), 511, "clamped char_len is 511");
 +
-+        // Starts above 24-bit CHAR_START_MASK saturate monotonically without wrapping to 0.
-+        let clamped_start = ShapedCluster::new(
++        // Ranges straddling or starting past 24-bit CHAR_START_MASK saturate monotonically
++        // with `chars_range().end <= CHAR_START_MASK` so endpoints never move backward.
++        let straddling = ShapedCluster::new(
++            ShapedCluster::CHAR_START_MASK - 10,
++            25,
++            0,
++            0,
++            ShapedClusterFlags::new(1),
++            1.0,
++        );
++        assert_eq!(
++            straddling.chars_range(),
++            (ShapedCluster::CHAR_START_MASK - 10)..ShapedCluster::CHAR_START_MASK,
++            "straddling cluster clamps end to CHAR_START_MASK"
++        );
++        assert_eq!(straddling.char_len(), 10, "straddling char_len is 10");
++
++        let at_mask = ShapedCluster::new(
++            ShapedCluster::CHAR_START_MASK,
++            5,
++            0,
++            0,
++            ShapedClusterFlags::new(0),
++            0.0,
++        );
++        assert_eq!(
++            at_mask.chars_range(),
++            ShapedCluster::CHAR_START_MASK..ShapedCluster::CHAR_START_MASK,
++            "cluster at CHAR_START_MASK saturates without extending past mask"
++        );
++        assert!(
++            straddling.chars_range().end <= at_mask.chars_range().end,
++            "straddling end must not exceed following saturated cluster end"
++        );
++
++        let past_mask = ShapedCluster::new(
 +            ShapedCluster::CHAR_START_MASK + 1,
 +            5,
 +            0,
@@ -1028,20 +1070,20 @@ index 6d760b7..97f5642 100644
 +            0.0,
 +        );
 +        assert_eq!(
-+            clamped_start.chars_range(),
++            past_mask.chars_range(),
 +            ShapedCluster::CHAR_START_MASK..ShapedCluster::CHAR_START_MASK,
 +            "overflowing char_start saturates monotonically"
 +        );
-+        assert_eq!(clamped_start.char_len(), 0, "saturated char_len is 0");
++        assert_eq!(past_mask.char_len(), 0, "saturated char_len is 0");
 +        assert_eq!(
-+            clamped_start.graphemes_overlapped(&[]),
++            past_mask.graphemes_overlapped(&[]),
 +            1,
 +            "empty saturated cluster does not panic in graphemes_overlapped"
 +        );
 +    }
  }
 diff --git a/src/shape/shaped_text.rs b/src/shape/shaped_text.rs
-index 63afadd..90c9a03 100644
+index 63afadd..3ac090c 100644
 --- a/src/shape/shaped_text.rs
 +++ b/src/shape/shaped_text.rs
 @@ -51,6 +51,31 @@ pub struct FontMetrics {
@@ -1076,7 +1118,7 @@ index 63afadd..90c9a03 100644
  impl FontMetrics {
      /// Metrics to use when no font is available at all.
      ///
-@@ -78,6 +103,67 @@ impl FontMetrics {
+@@ -78,6 +103,60 @@ impl FontMetrics {
          font: &FontInstance,
          font_size: f32,
          variations: &[parlance::FontVariation],
@@ -1105,14 +1147,7 @@ index 63afadd..90c9a03 100644
 +                if memo.len() >= 64 {
 +                    memo.remove(0);
 +                }
-+                memo.push((
-+                    id,
-+                    index,
-+                    font.synthesis,
-+                    size,
-+                    variations.to_vec(),
-+                    metrics,
-+                ));
++                memo.push((id, index, font.synthesis, size, variations.to_vec(), metrics));
 +            });
 +            return metrics;
 +        }
@@ -1144,7 +1179,7 @@ index 63afadd..90c9a03 100644
      ) -> Option<Self> {
          let font_ref =
              skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).ok()?;
-@@ -102,7 +188,7 @@ impl FontMetrics {
+@@ -102,7 +181,7 @@ impl FontMetrics {
          ))
      }
  
@@ -1153,7 +1188,7 @@ index 63afadd..90c9a03 100644
          // Default values from HarfBuzz: https://github.com/harfbuzz/harfbuzz/blob/12ee77ee00514c442bcd28f9aa9d56b708c37382/src/hb-ot-metrics.cc#L355-L372
          let fallback_decoration_size = font_size / 18.0;
  
-@@ -160,14 +246,14 @@ impl ShapedText {
+@@ -160,14 +239,14 @@ impl ShapedText {
          Self::default()
      }
  
@@ -1173,7 +1208,7 @@ index 63afadd..90c9a03 100644
      }
  
      /// Clear the result while retaining capacity.
-@@ -261,6 +347,41 @@ impl ShapedText {
+@@ -261,6 +340,41 @@ impl ShapedText {
          &self.normalized_coords
      }
  
@@ -1215,7 +1250,7 @@ index 63afadd..90c9a03 100644
      #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
      pub(crate) fn push_run(
          &mut self,
-@@ -271,8 +392,10 @@ impl ShapedText {
+@@ -271,8 +385,10 @@ impl ShapedText {
          char_info: &[CharInfo],
          char_style_indices: &[u16],
          font: &FontInstance,
@@ -1227,7 +1262,7 @@ index 63afadd..90c9a03 100644
      ) {
          debug_assert_eq!(
              range.char_range.len(),
-@@ -280,8 +403,6 @@ impl ShapedText {
+@@ -280,8 +396,6 @@ impl ShapedText {
              "The claimed character range and the text's covered byte range should agree"
          );
  
@@ -1236,7 +1271,7 @@ index 63afadd..90c9a03 100644
          let normalized_coords_range = {
              let start = self.normalized_coords.len();
              self.normalized_coords.extend(
-@@ -298,27 +419,16 @@ impl ShapedText {
+@@ -298,27 +412,16 @@ impl ShapedText {
              .position(|f| f == font)
              .unwrap_or_else(|| {
                  let index = self.fonts.len();
@@ -1267,7 +1302,7 @@ index 63afadd..90c9a03 100644
          let scale_factor = options.font_size / units_per_em;
          let shaped_clusters_start = self.shaped_clusters.len();
  
-@@ -384,6 +494,9 @@ impl ShapedText {
+@@ -384,6 +487,9 @@ impl ShapedText {
              .map(|cluster| cluster.advance)
              .sum();
  
@@ -1277,7 +1312,7 @@ index 63afadd..90c9a03 100644
          self.runs.push(ShapedRun {
              range,
              font_size: options.font_size,
-@@ -463,6 +576,11 @@ fn process_shaped_clusters<'a>(
+@@ -463,6 +569,11 @@ fn process_shaped_clusters<'a>(
      }
  
      /// Flush `cluster`, whose characters end at `char_end`, onto `shaped_clusters`.
@@ -1289,7 +1324,7 @@ index 63afadd..90c9a03 100644
      #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
      fn flush(
          cluster: &mut Cluster,
-@@ -470,26 +588,35 @@ fn process_shaped_clusters<'a>(
+@@ -470,26 +581,35 @@ fn process_shaped_clusters<'a>(
          characters: &[Character],
          shaped_clusters: &mut Vec<ShapedCluster>,
      ) {
@@ -1344,7 +1379,7 @@ index 63afadd..90c9a03 100644
                  .with_grapheme_start(first_character.grapheme_start)
                  // TODO: fill with actual shaping data (`parley` currently just ignores this)
                  .with_safe_to_break_before(false)
-@@ -497,10 +624,22 @@ fn process_shaped_clusters<'a>(
+@@ -497,10 +617,22 @@ fn process_shaped_clusters<'a>(
                  .with_first_char(
                      first_character.flags.is_soft_wrap_opportunity(),
                      first_character.whitespace,

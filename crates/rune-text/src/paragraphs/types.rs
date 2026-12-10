@@ -190,10 +190,18 @@ impl ParagraphLayout {
     }
 
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
-    /// per extra shaped paragraph plus the `Paragraph` vec.
+    /// per extra shaped paragraph plus the `Paragraph` vec and any boxed `ParagraphExtra` metadata.
     pub(super) fn cache_cost(&self) -> usize {
-        let (bytes, n) = self.paragraphs.iter().filter(|p| p.is_shaped()).fold((0usize, 0usize), |(b, n), p| (b + (p.end_byte() - p.start_byte()), n + 1));
-        bytes + n.saturating_sub(1) * 32 + self.paragraphs.len() * size_of::<Paragraph>() / 64
+        let (bytes, n, extra_bytes) = self.paragraphs.iter().fold((0usize, 0usize, 0usize), |(b, n, ex), p| {
+            let p_ex = p.extra_bytes();
+            if p.is_shaped() {
+                (b + (p.end_byte() - p.start_byte()), n + 1, ex + p_ex)
+            } else {
+                (b, n, ex + p_ex)
+            }
+        });
+        let meta_bytes = self.paragraphs.len() * size_of::<Paragraph>() + extra_bytes;
+        bytes + n.saturating_sub(1) * 32 + meta_bytes.div_ceil(64)
     }
 }
 
@@ -235,6 +243,8 @@ pub struct Paragraph {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Paragraph>() == 64);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<Paragraph>() == 56);
 const _: () = assert!(std::mem::size_of::<Paragraph>() <= 64);
 
 impl Paragraph {
@@ -302,6 +312,7 @@ impl Paragraph {
         self.flags & Self::FLAG_RUN != 0
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn set_run(&mut self, run: bool) {
         if run {
@@ -321,6 +332,14 @@ impl Paragraph {
     #[inline]
     pub(super) fn pad(&self) -> [f32; 2] {
         self.extra.as_deref().map_or([0.0, 0.0], |e| e.pad)
+    }
+
+    /// Heap bytes owned by this paragraph's boxed [`ParagraphExtra`] and its `isolates` slice.
+    #[inline]
+    pub(super) fn extra_bytes(&self) -> usize {
+        self.extra.as_deref().map_or(0, |e| {
+            size_of::<ParagraphExtra>() + e.isolates.len() * size_of::<(u32, u32)>()
+        })
     }
 }
 

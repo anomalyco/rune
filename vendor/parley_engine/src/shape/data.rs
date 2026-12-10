@@ -184,13 +184,13 @@ pub struct ShapedCluster {
 }
 
 const _: () = assert!(
-    core::mem::size_of::<ShapedCluster>() == 16,
+    size_of::<ShapedCluster>() == 16,
     "ShapedCluster must stay packed at 16 bytes"
 );
 
 impl ShapedCluster {
     const CHAR_LEN_LOW_SHIFT: u32 = 24;
-    /// Maximum representable cluster start character index (`(1 << 24) - 1`).
+    /// Maximum representable cluster character boundary (`(1 << 24) - 1`, 16,777,215).
     pub(crate) const CHAR_START_MASK: u32 = (1 << Self::CHAR_LEN_LOW_SHIFT) - 1;
     const CHAR_LEN_LOW_MASK: u32 = 0xFF;
     const CHAR_LEN_HIGH_BIT: u32 = 0x100;
@@ -200,8 +200,10 @@ impl ShapedCluster {
 
     /// Constructs a packed [`ShapedCluster`].
     ///
-    /// If `char_start` exceeds [`Self::CHAR_START_MASK`] (`16_777_215`), the range saturates
-    /// monotonically at `CHAR_START_MASK..CHAR_START_MASK` instead of wrapping to 0.
+    /// Represents character ranges up to `16_777_215` (`Self::CHAR_START_MASK`) in a single
+    /// shaped paragraph. Any range crossing or starting past `CHAR_START_MASK` saturates
+    /// monotonically with `chars_range().end <= CHAR_START_MASK` instead of wrapping 24-bit
+    /// offsets back to 0 or moving backward.
     #[inline(always)]
     pub(crate) const fn new(
         char_start: u32,
@@ -212,10 +214,16 @@ impl ShapedCluster {
         advance: f32,
     ) -> Self {
         let (packed_start, packed_len) = if char_start <= Self::CHAR_START_MASK {
-            let clamped_len = if char_len <= Self::MAX_CHAR_LEN_U32 {
-                char_len
+            let remaining = Self::CHAR_START_MASK - char_start;
+            let max_len = if remaining < Self::MAX_CHAR_LEN_U32 {
+                remaining
             } else {
                 Self::MAX_CHAR_LEN_U32
+            };
+            let clamped_len = if char_len <= max_len {
+                char_len
+            } else {
+                max_len
             };
             (char_start, clamped_len)
         } else {
@@ -462,7 +470,7 @@ mod tests {
     #[test]
     fn packed_shaped_cluster_size_and_round_trip() {
         assert_eq!(
-            core::mem::size_of::<ShapedCluster>(),
+            size_of::<ShapedCluster>(),
             16,
             "ShapedCluster must be 16 bytes"
         );
@@ -476,7 +484,7 @@ mod tests {
             Whitespace::Newline,
             Whitespace::ControlWhitespace,
         ];
-        for start in [0_u32, 1, 42, 65_535, ShapedCluster::CHAR_START_MASK] {
+        for start in [0_u32, 1, 42, 65_535, ShapedCluster::CHAR_START_MASK - 511] {
             for len in [0_u32, 1, 2, 127, 255, 256, 257, 510, 511] {
                 for (i, &whitespace) in whitespaces.iter().enumerate() {
                     let soft_wrap = i % 2 == 1;
@@ -532,8 +540,42 @@ mod tests {
         );
         assert_eq!(clamped_len.char_len(), 511, "clamped char_len is 511");
 
-        // Starts above 24-bit CHAR_START_MASK saturate monotonically without wrapping to 0.
-        let clamped_start = ShapedCluster::new(
+        // Ranges straddling or starting past 24-bit CHAR_START_MASK saturate monotonically
+        // with `chars_range().end <= CHAR_START_MASK` so endpoints never move backward.
+        let straddling = ShapedCluster::new(
+            ShapedCluster::CHAR_START_MASK - 10,
+            25,
+            0,
+            0,
+            ShapedClusterFlags::new(1),
+            1.0,
+        );
+        assert_eq!(
+            straddling.chars_range(),
+            (ShapedCluster::CHAR_START_MASK - 10)..ShapedCluster::CHAR_START_MASK,
+            "straddling cluster clamps end to CHAR_START_MASK"
+        );
+        assert_eq!(straddling.char_len(), 10, "straddling char_len is 10");
+
+        let at_mask = ShapedCluster::new(
+            ShapedCluster::CHAR_START_MASK,
+            5,
+            0,
+            0,
+            ShapedClusterFlags::new(0),
+            0.0,
+        );
+        assert_eq!(
+            at_mask.chars_range(),
+            ShapedCluster::CHAR_START_MASK..ShapedCluster::CHAR_START_MASK,
+            "cluster at CHAR_START_MASK saturates without extending past mask"
+        );
+        assert!(
+            straddling.chars_range().end <= at_mask.chars_range().end,
+            "straddling end must not exceed following saturated cluster end"
+        );
+
+        let past_mask = ShapedCluster::new(
             ShapedCluster::CHAR_START_MASK + 1,
             5,
             0,
@@ -542,13 +584,13 @@ mod tests {
             0.0,
         );
         assert_eq!(
-            clamped_start.chars_range(),
+            past_mask.chars_range(),
             ShapedCluster::CHAR_START_MASK..ShapedCluster::CHAR_START_MASK,
             "overflowing char_start saturates monotonically"
         );
-        assert_eq!(clamped_start.char_len(), 0, "saturated char_len is 0");
+        assert_eq!(past_mask.char_len(), 0, "saturated char_len is 0");
         assert_eq!(
-            clamped_start.graphemes_overlapped(&[]),
+            past_mask.graphemes_overlapped(&[]),
             1,
             "empty saturated cluster does not panic in graphemes_overlapped"
         );
