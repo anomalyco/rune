@@ -21,13 +21,13 @@ use crate::glob;
 use crate::guard::{self, GuardOutcome};
 use crate::watch::{FileCache, Snapshot, diff_snapshots, scan_sources};
 
-struct Csv<'a, T>(&'a [T]);
+struct Joined<'a, T>(&'a [T], &'static str);
 
-impl<T: fmt::Display> fmt::Display for Csv<'_, T> {
+impl<T: fmt::Display> fmt::Display for Joined<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, item) in self.0.iter().enumerate() {
             if i > 0 {
-                f.write_str(", ")?;
+                f.write_str(self.1)?;
             }
             fmt::Display::fmt(item, f)?;
         }
@@ -125,7 +125,7 @@ pub fn classify_change(
         names.extend(diff.removed);
         names.sort_unstable();
         return Some(ChangeDecision::Restart {
-            reason: format!("files added/removed: {}", Csv(names.as_slice())),
+            reason: format!("files added/removed: {}", Joined(names.as_slice(), ", ")),
         });
     }
 
@@ -141,7 +141,10 @@ pub fn classify_change(
     }
     if !non_patchable.is_empty() {
         return Some(ChangeDecision::Restart {
-            reason: format!("outside --patch globs: {}", Csv(non_patchable.as_slice())),
+            reason: format!(
+                "outside --patch globs: {}",
+                Joined(non_patchable.as_slice(), ", ")
+            ),
         });
     }
 
@@ -243,7 +246,7 @@ pub fn format_hot_banner(cfg: &ResolvedDevConfig, interactive: bool, is_tty: boo
         cfg.package,
         cfg.port,
         interactive_status,
-        Csv(cfg.patch.as_slice())
+        Joined(cfg.patch.as_slice(), ", ")
     )
 }
 
@@ -265,11 +268,12 @@ pub fn build_dx_args_with_tty(
     stdout_is_tty: bool,
 ) -> Vec<String> {
     let interactive = resolve_interactive(cfg.interactive, stdin_is_tty, stdout_is_tty);
-    let mut features = Vec::with_capacity(1 + cfg.features.len());
-    features.push("hot".to_string());
+    let mut features: Vec<&str> = Vec::with_capacity(1 + cfg.features.len());
+    features.push("hot");
     for f in &cfg.features {
-        if f != "hot" && !features.contains(f) {
-            features.push(f.clone());
+        let f = f.as_str();
+        if f != "hot" && !features.contains(&f) {
+            features.push(f);
         }
     }
 
@@ -321,7 +325,7 @@ pub fn build_dx_args_with_tty(
     // spaces as they are: quoting them would hand the app the quotes. One that can't survive
     // the split is refused before dx starts (`dx_unsplittable_arg`).
     if !cfg.app_args.is_empty() {
-        args.push(format!("--args={}", cfg.app_args.join(" ")));
+        args.push(format!("--args={}", Joined(&cfg.app_args, " ")));
     }
 
     args
@@ -531,7 +535,7 @@ where
                     // When dx's interactive TUI owns the alternate screen, dx displays the live
                     // hot-patch result itself; writing directly to stdout would corrupt the TUI.
                     if !interactive {
-                        println!("rune dev: patched {}", Csv(files.as_slice()));
+                        println!("rune dev: patched {}", Joined(files.as_slice(), ", "));
                     }
                 }
                 ChangeDecision::WaitForSyntax { file, error } => {
