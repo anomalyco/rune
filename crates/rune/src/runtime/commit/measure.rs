@@ -2,6 +2,7 @@ use super::*;
 use crate::el::ElFlags;
 
 pub(super) mod virtuals;
+pub(in crate::runtime) use virtuals::collect_virtual_inputs;
 pub(in crate::runtime) use virtuals::resize_proportion::ResizeProportions;
 
 /// Which measurement pass a commit is on. The first pass trusts the last commit's geometry; a
@@ -46,46 +47,18 @@ impl Pass {
     }
 }
 
-/// Collects a culled row's fields into `inputs` for the commit to apply.
-///
-/// `inert` must already say whether anything above the row takes focus away: an inert ancestor,
-/// the list's own `El::disabled`, or a disabled ancestor of the list. `populate_virtual_children`
-/// carries that down as it windows, so a field it collects is stored unfocused and the commit
-/// writes that back into its model. A remount re-collects only the row the keyboard focus is on,
-/// which a disabled list cannot have: disabling one is a view change that re-measures, which
-/// clears the request here, so the row a later remount builds reads `focused = false`.
-pub(in crate::runtime) fn collect_virtual_inputs(el: &El, parent: &str, index: usize, inert: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
-    collect_virtual_inputs_in(el, parent, index, inert, false, false, inputs);
-}
-
-fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, read_only: bool, local_only: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
-    // Most offscreen rows hold no focused field; find that out before building any paths.
-    if !crate::memo::has_focused_input(el) {
-        return;
-    }
-    // `El::disabled` gates focus like an inert subtree, so a field it holds is collected as
-    // unfocused, never as a request that would bypass the gate in `sync_requested_focus`.
-    let inert = inert || el.style.is_hidden() || el.flags.has(ElFlags::INERT) || el.cold.focus.disabled;
-    let read_only = read_only || el.cold.a11y.more.as_ref().is_some_and(|m| m.read_only);
-    let local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only);
-    let input = el.cold.input.as_ref().filter(|i| i.edit.focused && i.access.is_some());
-    // A memo's shared children are skipped whole when none is a focused field.
-    let skip = el.memo_children().filter(|m| !m.focused_input).map_or(0, |m| m.children.len());
-    if input.is_none() && el.children.is_empty() && skip == el.memo_children().map_or(0, |m| m.children.len()) {
-        return;
-    }
-    let path = node_path(parent, el.key.as_deref(), index);
-    if let Some(input) = input {
-        let mut input = input.clone();
-        // The model keeps its own flag; `set_focus_entry` writes the cleared one back with it.
-        if inert || el.cold.focus.opt_out { input.edit.focused = false; }
-        if read_only { input.read_only = true; }
-        input.local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only || input.local_only);
-        inputs.insert(path.clone(), input);
-    }
-    for (i, child) in el.all_children().enumerate().skip(skip) {
-        collect_virtual_inputs_in(child, &path, i, inert, read_only, local_only, inputs);
-    }
+#[derive(Clone, Copy)]
+pub(super) enum MeasureMode<'a> {
+    Full {
+        app: &'a dyn ViewDriver,
+        committing: bool,
+        hold_windows: bool,
+    },
+    Light {
+        app: &'a dyn ViewDriver,
+        content_sizing: crate::ContentSizing,
+        content_limits: crate::overlay::sizing::SizeLimits,
+    },
 }
 
 struct ViewMeasured {
@@ -98,28 +71,26 @@ struct ViewMeasured {
 
 impl RuntimeCore {
     pub(in crate::runtime) fn measure(&mut self, app: &dyn ViewDriver, tx: &Tx) -> Measured {
-        self.measure_pass(app, tx, true)
+        self.measure_from(app, tx, true, 0)
     }
 
     pub(in crate::runtime) fn measure_retry(&mut self, app: &dyn ViewDriver, tx: &Tx) -> Measured {
-        self.commit.note_view_commit();
-        let _blend = crate::theme::scope(self.paint.srgb_blend());
-        let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
-        let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
-        let selection = self.selection_by_path();
-        let (m, text) = self.measurement(app, true);
-        Measured { selection, ..m.finish_from(text, tx, 1) }
+        self.measure_from(app, tx, true, 1)
     }
 
     /// `committing` when the result is applied, so the last commit's text layouts can go.
     pub(in crate::runtime) fn measure_pass(&mut self, app: &dyn ViewDriver, tx: &Tx, committing: bool) -> Measured {
+        self.measure_from(app, tx, committing, 0)
+    }
+
+    fn measure_from(&mut self, app: &dyn ViewDriver, tx: &Tx, committing: bool, passes: usize) -> Measured {
         if committing { self.commit.note_view_commit(); }
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         let selection = self.selection_by_path();
         let (m, text) = self.measurement(app, committing);
-        Measured { selection, ..m.finish(text, tx) }
+        Measured { selection, ..m.finish_from(text, tx, passes) }
     }
 
     pub(in crate::runtime) fn measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, committing: bool) -> (Measurement<'a>, &'a mut TextSystem) {
@@ -136,61 +107,65 @@ impl RuntimeCore {
         } else {
             self.commit.apply_scratch.prev_summary.invalidate();
         }
-        let m = measurement!(self, {
-            app,
-            viewport: self.viewport,
-            window_size: self.cx_window_size(),
-            viewport_metrics: self.cx_viewport_metrics(),
-            content_sizing: self.host.content_sizing,
-            content_limits: (
-                self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
-                self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
+        self.build_measurement(MeasureMode::Full { app, committing, hold_windows })
+    }
+
+    pub(super) fn build_measurement<'a>(&'a mut self, mode: MeasureMode<'a>) -> (Measurement<'a>, &'a mut TextSystem) {
+        let window_size = self.cx_window_size();
+        let (
+            app, committing, hold_windows, full, content_sizing, content_limits,
+            viewport_metrics, caret, app_drag_pointer, layout_seen, a11y_active, state_unchanged,
+        ) = match mode {
+            MeasureMode::Full { app, committing, hold_windows } => (
+                app, committing, hold_windows, true, self.host.content_sizing,
+                (
+                    self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
+                    self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
+                ),
+                self.cx_viewport_metrics(),
+                self.edit.caret.clone(),
+                crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
+                self.commit.layout_seen.rects.clone(),
+                self.host.a11y().is_some(),
+                std::mem::take(&mut self.commit.state_unchanged),
             ),
-            caret: self.edit.caret.clone(),
-            caret_read: false,
-            window_size_read: false,
-            wm_state: self.host.wm_state,
-            wm_state_read: false,
-            primary_pointer: self.host.primary_pointer,
-            primary_pointer_read: false,
-            edr_headroom_read: false,
-            app_drag_pointer: crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
-            app_drag_read: 0,
-            layout_seen: self.commit.layout_seen.rects.clone(),
-            layout_reads: Vec::new(),
-            a11y_active: self.host.a11y().is_some(),
-            a11y_view: committing.then_some(&mut self.commit.reuse.a11y_view),
-            nodes: &mut self.tree.nodes,
-            committing,
-            spare_nodes: &mut self.tree.spare_nodes,
-            layout: &mut self.commit.layout,
-            node_index: &mut self.tree.node_index,
-            path_ids: &mut self.tree.path_ids,
-            memo: &mut self.commit.memo,
-            next_id: &mut self.tree.next_id,
-            scrolls: &mut self.scroll.scrolls,
+            MeasureMode::Light { app, content_sizing, content_limits } => (
+                app, true, false, false, content_sizing, content_limits,
+                cx::viewport::ViewportMetrics::from_window_size(window_size),
+                None, None, Default::default(), false, true,
+            ),
+        };
+        let mut m = measurement!(self, {
+            app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
+            caret, caret_read: false, window_size_read: false,
+            wm_state: self.host.wm_state, wm_state_read: false,
+            primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
+            edr_headroom_read: false, app_drag_pointer, app_drag_read: 0,
+            layout_seen, layout_reads: Vec::new(), a11y_active,
+            a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view),
+            nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
+            layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
+            path_ids: &mut self.tree.path_ids, memo: &mut self.commit.memo,
+            next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls,
             scroll_requests: &self.scroll.requests,
             resize_proportions: &mut self.commit.resize_proportions,
             touch_scroll: self.pointer.touch_scroll_mut(),
-            virtuals: &mut self.commit.virtuals,
-            recent_virtuals: &mut self.commit.recent_virtuals,
-            virtual_items: &mut self.commit.virtual_items,
-            retained: &mut self.commit.retained,
-            virtual_culled: &mut self.commit.virtual_culled,
-            virtual_inputs: &mut self.commit.virtual_inputs,
-            stats: &mut self.stats,
-            key_diagnostics: &mut self.commit.key_diagnostics,
-            portal_warnings: committing.then_some(&mut self.commit.portal_warnings),
-            focused: self.kbd.focus.path(),
-            state_unchanged: std::mem::take(&mut self.commit.state_unchanged),
-            pass: Pass::First,
-            hold_windows,
-            windowed: HashMap::default(),
-            kept_lists: Vec::new(),
+            virtuals: &mut self.commit.virtuals, recent_virtuals: &mut self.commit.recent_virtuals,
+            virtual_items: &mut self.commit.virtual_items, retained: &mut self.commit.retained,
+            virtual_culled: &mut self.commit.virtual_culled, virtual_inputs: &mut self.commit.virtual_inputs,
+            stats: &mut self.stats, key_diagnostics: &mut self.commit.key_diagnostics,
+            portal_warnings: (full && committing).then_some(&mut self.commit.portal_warnings),
+            focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows,
+            windowed: HashMap::default(), kept_lists: Vec::new(),
             released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
-            frozen_texts: Some(&self.edit.selectable.frozen_texts),
+            frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
         });
+        if !full {
+            (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages) = (None, None, None, None, None);
+            (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
+            (m.titlebar_inset, m.keyboard_inset, m.safe_area, m.defaults) = (0.0, 0.0, [0.0; 4], cx::ViewDefaults::default());
+        }
         (m, &mut self.text)
     }
 }
@@ -332,6 +307,64 @@ impl Measurement<'_> {
         self.retained.clear_staged();
     }
 
+    fn enter_memo(&self, cache: crate::memo::MemoCache, cx: &cx::CxCore) -> crate::memo::Guard {
+        crate::memo::enter(
+            cache, self.env, self.system_accent, self.system_reduced_motion,
+            self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen,
+            crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size,
+            self.viewport_metrics, cx.caret.clone(), cx.layout.clone(),
+        )
+    }
+
+    fn lend_built(&mut self, text: &mut TextSystem, tx: &Tx, force_all: bool, keep_windows: bool, make: impl FnOnce(&Self) -> (El, cx::CxCore)) -> (El, cx::CxCore) {
+        crate::text::lend(&mut *text, || {
+            let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
+            let (root, mut cx) = make(&*self);
+            let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
+            (root, cx)
+        })
+    }
+
+    fn build_root(&mut self, text: &mut TextSystem, cx: cx::CxCore, tx: &Tx, force_all: bool, keep_windows: bool) -> (El, cx::CxCore) {
+        self.lend_built(text, tx, force_all, keep_windows, |this| this.root_view(cx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_recoverable(
+        &mut self,
+        memo: crate::memo::Guard,
+        fallback_cache: crate::memo::MemoCache,
+        text: &mut TextSystem,
+        tx: &Tx,
+        force_all: bool,
+        keep_windows: bool,
+        fresh_cx: impl Fn(&Self) -> cx::CxCore,
+        run: impl FnOnce(&mut Self, &mut TextSystem) -> (El, cx::CxCore),
+    ) -> (El, cx::CxCore, crate::memo::Guard) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *self, &mut *text))) {
+            Ok((root, cx)) => {
+                self.panic.note_healthy_build(self.clock);
+                (root, cx, memo)
+            }
+            Err(payload) => {
+                drop(memo);
+                self.abandon_build_staging();
+                let report = self.panic.note_view_panic(panic_recovery::panic_message(&*payload), self.clock);
+                self.build_fallback_view(&report, text, tx, force_all, keep_windows, fallback_cache, fresh_cx)
+            }
+        }
+    }
+
+    fn recycle_pass(&mut self, taffy: LayoutEngine, mut nodes: Vec<Node>, pending: Vec<memo_reuse::PendingFlat>, mut reused: Vec<memo_reuse::ReusedSpan>) {
+        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+        nodes.clear();
+        *self.spare_nodes = nodes;
+        reused.clear();
+        self.memo.pending_scratch = pending;
+        self.memo.reused_scratch = reused;
+        *self.layout = taffy;
+    }
+
     /// Builds the app's custom panic fallback view (falling back to Rune's built-in recovery
     /// UI if none is set or if the custom fallback itself panics).
     #[allow(clippy::too_many_arguments)]
@@ -346,17 +379,13 @@ impl Measurement<'_> {
         fresh_cx: impl Fn(&Self) -> cx::CxCore,
     ) -> (El, cx::CxCore, crate::memo::Guard) {
         let fallback_emptied = emptied.emptied();
-        let cx = fresh_cx(self);
-        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
+        let mut cx = fresh_cx(self);
+        let mut memo = self.enter_memo(emptied, &cx);
         if self.app.has_panic_fallback() {
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::text::lend(&mut *text, || {
-                    let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                    let (root, cx) = self.app.panic_fallback(report, cx, self.viewport)
-                        .expect("has_panic_fallback guarantees Some");
-                    let (root, mut cx) = self.wrap_root_chrome(root, cx);
-                    let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
-                    (root, cx)
+                self.lend_built(&mut *text, tx, force_all, keep_windows, |this| {
+                    let (root, cx) = this.app.panic_fallback(report, cx, this.viewport).expect("has_panic_fallback guarantees Some");
+                    this.wrap_root_chrome(root, cx)
                 })
             }));
             if let Ok((root, cx)) = built {
@@ -364,21 +393,11 @@ impl Measurement<'_> {
             }
             drop(memo);
             self.abandon_build_staging();
-            let cx = fresh_cx(self);
-            let memo = crate::memo::enter(fallback_emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
-            let (root, cx) = crate::text::lend(&mut *text, || {
-                let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                let (root, mut cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
-                let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
-                (root, cx)
-            });
-            return (root, cx, memo);
+            cx = fresh_cx(self);
+            memo = self.enter_memo(fallback_emptied, &cx);
         }
-        let (root, cx) = crate::text::lend(&mut *text, || {
-            let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-            let (root, mut cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
-            let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
-            (root, cx)
+        let (root, cx) = self.lend_built(&mut *text, tx, force_all, keep_windows, |this| {
+            this.wrap_root_chrome(panic_recovery::default_fallback_view(report, this.env), cx)
         });
         (root, cx, memo)
     }
@@ -419,15 +438,9 @@ impl Measurement<'_> {
             self.abandon_build_staging();
             // Degenerate zero-height runs fall back to a full measurement instead of
             // an unbounded retry loop. Normal transcripts need one pass.
-            let mut vm = self.measure_view(text, tx, self.pass.forced());
+            let vm = self.measure_view(text, tx, self.pass.forced());
             if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom(), Some(tx)) { break vm; }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut vm.nodes, &vm.reused);
-            vm.nodes.clear();
-            *self.spare_nodes = vm.nodes;
-            vm.reused.clear();
-            self.memo.pending_scratch = vm.pending;
-            self.memo.reused_scratch = vm.reused;
-            *self.layout = vm.layout;
+            self.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
         };
         if self.committing {
             self.stats.layout_commit_kind = Some("rebuild");
@@ -479,46 +492,22 @@ impl Measurement<'_> {
                 let cache = std::mem::take(self.memo);
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, cache, fresh_cx)
             } else {
-                let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
+                let cache = std::mem::take(self.memo);
+                let memo = self.enter_memo(cache, &cx);
                 // The view and the rows it builds measure text with the window's own text system.
                 // Index-built rows run the app's closures in `build_tree`, so panics there recover
                 // the same way as panics in `view`.
                 #[cfg(not(feature = "hot"))]
                 let built = if recover {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
-                        let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                        let (root, mut cx) = self.root_view(cx);
-                        let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
-                        (root, cx)
-                    }))) {
-                        Ok((root, cx)) => {
-                            self.panic.note_healthy_build(self.clock);
-                            (root, cx, memo)
-                        }
-                        Err(payload) => {
-                            drop(memo);
-                            self.abandon_build_staging();
-                            let msg = panic_recovery::panic_message(&*payload);
-                            let report = self.panic.note_view_panic(msg, self.clock);
-                            self.build_fallback_view(&report, text, tx, force_all, keep_windows, emptied.unwrap(), fresh_cx)
-                        }
-                    }
+                    self.run_recoverable(memo, emptied.unwrap(), text, tx, force_all, keep_windows, fresh_cx, |this, text| {
+                        this.build_root(text, cx, tx, force_all, keep_windows)
+                    })
                 } else {
-                    let (root, cx) = crate::text::lend(&mut *text, || {
-                        let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                        let (root, mut cx) = self.root_view(cx);
-                        let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
-                        (root, cx)
-                    });
+                    let (root, cx) = self.build_root(text, cx, tx, force_all, keep_windows);
                     (root, cx, memo)
                 };
                 #[cfg(feature = "hot")]
-                let built = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
-                    let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                    let (root, mut cx) = self.root_view(cx);
-                    let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
-                    (root, cx)
-                }))) {
+                let built = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_root(&mut *text, cx, tx, force_all, keep_windows))) {
                     Ok((root, cx)) => {
                         if recover { self.panic.note_healthy_build(self.clock); }
                         (root, cx, memo)
@@ -532,30 +521,19 @@ impl Measurement<'_> {
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
                         let cx = fresh_cx(self);
-                        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
-                        if recover {
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
-                                let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                                let (root, mut cx) = crate::hot::original_only(|| self.root_view(cx));
-                                let root = crate::hot::original_only(|| self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks));
-                                (root, cx)
-                            }))) {
-                                Ok((root, cx)) => {
-                                    self.panic.note_healthy_build(self.clock);
-                                    (root, cx, memo)
-                                }
-                                Err(payload) => {
-                                    drop(memo);
-                                    self.abandon_build_staging();
-                                    let msg = panic_recovery::panic_message(&*payload);
-                                    let report = self.panic.note_view_panic(msg, self.clock);
-                                    self.build_fallback_view(&report, text, tx, force_all, keep_windows, fallback_emptied, fresh_cx)
-                                }
-                            }
-                        } else {
+                        let memo = self.enter_memo(emptied, &cx);
+                        let build_orig = |this: &mut Self, cx: cx::CxCore| {
                             let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                            let (root, mut cx) = crate::hot::original_only(|| self.root_view(cx));
-                            let root = crate::hot::original_only(|| self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks));
+                            let (root, mut cx) = crate::hot::original_only(|| this.root_view(cx));
+                            let root = crate::hot::original_only(|| this.build_tree(root, &mut cx, tx, force_all, keep_windows, marks));
+                            (root, cx)
+                        };
+                        if recover {
+                            self.run_recoverable(memo, fallback_emptied, text, tx, force_all, keep_windows, fresh_cx, |this, text| {
+                                crate::text::lend(&mut *text, || build_orig(this, cx))
+                            })
+                        } else {
+                            let (root, cx) = build_orig(self, cx);
                             (root, cx, memo)
                         }
                     }
@@ -637,14 +615,8 @@ impl Measurement<'_> {
                 // flattening (e.g. inherited flatten state, pixel aspect or Taffy reuse changed),
                 // so its virtual lists stayed empty. Restore moved nodes and expand once.
                 taffy.finish_flatten();
-                memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
-                nodes.clear();
-                *self.spare_nodes = nodes;
                 pending.clear();
-                reused.clear();
-                self.memo.pending_scratch = pending;
-                self.memo.reused_scratch = reused;
-                *self.layout = taffy;
+                self.recycle_pass(taffy, nodes, pending, reused);
                 self.abandon_build_staging();
                 keep_windows = false;
                 continue;
@@ -664,47 +636,6 @@ impl Measurement<'_> {
         }
     }
 }
-
-impl RuntimeCore {
-    /// Records which row of each virtual list holds focus, by key, so the row is still built
-    /// after it scrolls out. Walks the node tree, since a key may itself contain `/`.
-    pub(in crate::runtime) fn track_focused_rows(&mut self) {
-        if self.commit.virtual_items.is_empty() && self.commit.virtuals.is_empty() { return; }
-        let focused = self.kbd.focus.path().and_then(|f| self.tree.find_path(f, |_| true));
-        self.commit.virtual_items.track_focused(&self.tree.nodes, self.kbd.focus.path(), focused);
-        if self.commit.virtuals.is_empty() { return; }
-        for (path, v) in self.commit.virtuals.iter_mut() {
-            let Some(rest) = self.kbd.focus.path().and_then(|f| f.strip_prefix(path.as_str())).and_then(|r| r.strip_prefix('/')) else {
-                v.focused_row = None;
-                continue;
-            };
-            if let Some(mut i) = focused {
-                let mut limit = self.tree.nodes.len();
-                while limit > 0 {
-                    limit -= 1;
-                    let Some(p) = self.tree.nodes[i].parent() else { break };
-                    if self.tree.nodes[p].path == *path {
-                        v.focused_row = self.tree.nodes[i].key.as_deref().map(str::to_owned);
-                        break;
-                    }
-                    if let Some(oi) = portal::portal_owner_index(&self.tree, i) {
-                        i = oi;
-                        continue;
-                    }
-                    i = p;
-                }
-            } else {
-                let seg = rest.split('/').next().unwrap_or(rest);
-                let decoded = super::path::decode_key_segment(seg);
-                let matches = |k: &str| decoded.as_deref() == Some(k);
-                if !v.focused_row.as_deref().is_some_and(matches) {
-                    v.focused_row = v.keys.iter().find(|k| matches(k)).cloned();
-                }
-            }
-        }
-    }
-}
-
 
 /// A virtual list's window, picked before its element is expanded (`Measurement::window`).
 pub(in crate::runtime) struct Window {
