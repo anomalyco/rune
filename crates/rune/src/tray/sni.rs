@@ -1,6 +1,7 @@
 //! StatusNotifierItem (`org.kde.StatusNotifierItem`) with a `com.canonical.dbusmenu` menu, on
 //! its own session-bus connection and thread. The watcher is asked to show the item, again
 //! whenever a new watcher takes the name (a bar that starts later or restarts).
+//! `TraySpec::accept_file_drops` is unsupported on Linux StatusNotifierItem and ignored as a no-op.
 use super::{
     DBUSMENU_ROOT as ROOT, DbusMenu, DbusMenuValue, Handler, MAX_SUBMENU_DEPTH, TrayError,
     TrayEvent, TrayIcon, TrayItem, TraySpec,

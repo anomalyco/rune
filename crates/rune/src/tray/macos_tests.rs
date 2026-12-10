@@ -104,18 +104,7 @@ fn new_with_fake(
     let label = accessibility_label(&spec).to_owned();
     let image = make_image(&spec.icon, thickness, &label)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let model = Arc::new(Mutex::new(Model {
-        id: spec.id,
-        accessibility_label: label,
-        title: String::new(),
-        tooltip: spec.tooltip,
-        icon: spec.icon,
-        thickness,
-        menu: spec.menu,
-        menu_on_primary_click: spec.menu_on_primary_click,
-        rect: None,
-        highlighted: false,
-    }));
+    let model = Arc::new(Mutex::new(Model::from_spec(spec, thickness, label)));
     let target = alloc_button_target(mtm, id, model.clone(), Arc::new(on_event));
     let fake = Rc::new(FakeStatusItem::new());
     let host: Rc<dyn StatusItemHost> = fake.clone();
