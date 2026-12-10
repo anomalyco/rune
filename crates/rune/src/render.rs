@@ -131,6 +131,8 @@ pub(crate) use surface_setup::format_window_setup_error;
 pub(crate) use surface_setup::with_wine_hwnd_hint;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warm_machine::ShutdownOutcome;
+#[cfg(target_os = "linux")]
+pub(crate) use warm_machine::WarmOutcome;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::{live_surface_gpu, park_gpu, surface_gpu};
 pub use warmup::{prewarm_gpu_with, shutdown_gpu, warm_gpu, warm_gpu_cache, warm_gpu_with};

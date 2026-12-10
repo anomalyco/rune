@@ -34,6 +34,22 @@ pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
     choose_then_start(backend, choose_gpu_backend, prewarm::start);
 }
 
+/// Whether speculative macOS startup prewarm (`prewarm_gpu` / `prewarm::start`) should skip
+/// spawning a background GPU thread because the process will open on `CpuPainter` (`RUNE_CPU_FIRST=only`
+/// or no Metal device under `Policy::Automatic`). Never invokes `has_metal_device` when
+/// `RUNE_CPU_FIRST=only`, `RUNE_CPU_FIRST=off`, or `Policy::Pinned`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(in crate::render) fn should_skip_macos_prewarm(
+    cpu_first_env: Option<&str>,
+    policy: crate::gpu::fallback::Policy,
+    has_metal_device: impl FnOnce() -> bool,
+) -> bool {
+    crate::window::CpuFirst::Auto
+        .resolve(cpu_first_env)
+        .macos_opens_on_cpu_lazy(policy, false, has_metal_device)
+}
+
 /// `choose` before `start`: a thread started first would run on the old backend.
 pub(in crate::render) fn choose_then_start(
     backend: crate::GpuBackend,

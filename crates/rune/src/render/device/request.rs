@@ -1,15 +1,37 @@
 //! Adapter selection, device limits, and serialized wgpu device requests.
 use super::Gpu;
 #[cfg(not(target_arch = "wasm32"))]
-use super::{GPU_INIT, MAX_VIEWS, emit_device_fallbacks};
+use super::{DisplayDeviceError, GPU_INIT, MAX_VIEWS, emit_device_fallbacks};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::render::SurfaceSetupError;
 
 impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn try_picked(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
+        Self::try_picked_with_requirement(instance, surface, wanted, translucent, presented, false)
+            .map_err(DisplayDeviceError::into_message)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn try_picked_with_requirement(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        wanted: wgpu::Features,
+        translucent: bool,
+        presented: bool,
+        hardware_only: bool,
+    ) -> Result<Gpu, DisplayDeviceError> {
         let fallback = surface.is_none() && crate::gpu::backend::native_instance(&instance);
-        Self::try_picked_with_fallback(instance, surface, wanted, translucent, presented, fallback, Self::fallback_from_native_metal)
+        Self::try_picked_with_fallback_for(
+            instance,
+            surface,
+            wanted,
+            translucent,
+            presented,
+            hardware_only,
+            fallback,
+            Self::fallback_from_native_metal,
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -22,55 +44,121 @@ impl Gpu {
         can_switch_backend: bool,
         switch_backend: impl FnOnce(&str) -> wgpu::Instance,
     ) -> Result<Gpu, String> {
-        match Self::try_picked_once(instance, surface, wanted, translucent, presented) {
+        Self::try_picked_with_fallback_for(
+            instance,
+            surface,
+            wanted,
+            translucent,
+            presented,
+            false,
+            can_switch_backend,
+            switch_backend,
+        )
+        .map_err(DisplayDeviceError::into_message)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_picked_with_fallback_for(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        wanted: wgpu::Features,
+        translucent: bool,
+        presented: bool,
+        hardware_only: bool,
+        can_switch_backend: bool,
+        switch_backend: impl FnOnce(&str) -> wgpu::Instance,
+    ) -> Result<Gpu, DisplayDeviceError> {
+        match Self::try_picked_once(instance, surface, wanted, translucent, presented, hardware_only) {
             Ok(gpu) => Ok(gpu),
-            Err(error) if can_switch_backend => {
-                Self::try_picked_once(switch_backend(&error), None, wanted, translucent, presented)
+            Err(DisplayDeviceError::NoHardwareAdapter(msg)) => {
+                Err(DisplayDeviceError::NoHardwareAdapter(msg))
             }
-            Err(error) => Err(error),
+            Err(DisplayDeviceError::Failed(error)) if can_switch_backend => {
+                Self::try_picked_once(
+                    switch_backend(&error),
+                    None,
+                    wanted,
+                    translucent,
+                    presented,
+                    hardware_only,
+                )
+            }
+            Err(err) => Err(err),
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_picked_once(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
+    fn try_picked_once(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        wanted: wgpu::Features,
+        translucent: bool,
+        presented: bool,
+        hardware_only: bool,
+    ) -> Result<Gpu, DisplayDeviceError> {
         let mut pending = Vec::new();
-        let result = Self::try_picked_once_locked(instance, surface, wanted, translucent, presented, &mut pending);
+        let result = Self::try_picked_once_locked(
+            instance,
+            surface,
+            wanted,
+            translucent,
+            presented,
+            hardware_only,
+            &mut pending,
+        );
         emit_device_fallbacks(pending);
         result
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
     fn try_picked_once_locked(
         mut instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
         wanted: wgpu::Features,
         translucent: bool,
         presented: bool,
+        hardware_only: bool,
         pending: &mut Vec<(rune_core::diagnostic::DiagnosticCode, String)>,
-    ) -> Result<Gpu, String> {
+    ) -> Result<Gpu, DisplayDeviceError> {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
         // new device on that adapter is the removed one again.
         crate::native_surface::release_removed_device();
-        let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented) {
+        let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only) {
             Ok(pick) => pick,
-            Err(error) => {
+            Err(crate::gpu::pick::PickError::NoHardwareAdapter(msg)) => {
+                drop(_serial);
+                return Err(DisplayDeviceError::NoHardwareAdapter(msg));
+            }
+            Err(crate::gpu::pick::PickError::Unavailable(error)) => {
                 drop(_serial);
                 crate::gpu::pick::report_failure(&error);
-                return Err(error);
+                return Err(DisplayDeviceError::Failed(error));
             }
         };
         let policy = pick.policy();
+        let effective_hardware_only = hardware_only && policy == Policy::Automatic;
         let compositor = pick.compositor().map(str::to_owned);
-        crate::marks::mark("gpu.adapter");
-        if !crate::marks::noted("adapter") { crate::marks::note("adapter", Box::leak(pick.adapter.get_info().name.into_boxed_str())); }
         let adapter = match surface {
             Some(s) if translucent && !pick.from_env() => crate::render::translucency::prefer(&instance, s, &pick),
             _ => pick.adapter,
         };
-        let draws_surfaces = surface.is_some() || presented;
         let first_info = adapter.get_info();
+        if effective_hardware_only && crate::gpu::pick::is_software_info(&first_info) {
+            drop(_serial);
+            return Err(DisplayDeviceError::NoHardwareAdapter(format!(
+                "only software GPU adapter available ({})",
+                first_info.name
+            )));
+        }
+        crate::marks::mark("gpu.adapter");
+        if !crate::marks::noted("adapter") {
+            crate::marks::note("adapter", Box::leak(first_info.name.clone().into_boxed_str()));
+        }
+        let draws_surfaces = surface.is_some() || presented;
         let mut tried = vec![Self::candidate_info(0, &adapter, surface)];
         let mut state = State::first(policy);
         let mut event = match Self::device_on(&adapter, wanted) {
@@ -83,11 +171,18 @@ impl Gpu {
         };
         let mut adapters: Vec<wgpu::Adapter> = Vec::new();
         let mut candidates: Vec<Candidate> = Vec::new();
-        let (mut widened, mut tried_gl) = (false, false);
-        let enumerate = |inst: &wgpu::Instance, tried: &[Candidate]| {
+        let (mut widened, mut tried_gl, mut saw_software_fallback) = (false, false, false);
+        let enumerate = |inst: &wgpu::Instance, tried: &[Candidate], saw_sw: &mut bool| {
             let list = pollster::block_on(inst.enumerate_adapters(Self::default_backends()));
             let cands: Vec<_> = list.iter().enumerate().map(|(i, o)| Self::candidate_info(i, o, surface)).collect();
-            let ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
+            let mut ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
+            if effective_hardware_only {
+                let before = ordered.len();
+                ordered.retain(|&idx| !crate::gpu::pick::is_software_info(&list[idx].get_info()));
+                if ordered.len() < before {
+                    *saw_sw = true;
+                }
+            }
             (list, cands, ordered)
         };
         loop {
@@ -96,7 +191,7 @@ impl Gpu {
                 match effect {
                     Effect::EnumerateFallbacks => {
                         let ordered;
-                        (adapters, candidates, ordered) = enumerate(&instance, &tried);
+                        (adapters, candidates, ordered) = enumerate(&instance, &tried, &mut saw_software_fallback);
                         next_event = Some(Event::Candidates(ordered));
                     }
                     Effect::TryCandidate(index) => match Self::device_on(&adapters[index], wanted) {
@@ -133,12 +228,17 @@ impl Gpu {
                         };
                         if switched {
                             let ordered;
-                            (adapters, candidates, ordered) = enumerate(&instance, &tried);
+                            (adapters, candidates, ordered) = enumerate(&instance, &tried, &mut saw_software_fallback);
                             state = State::need_fallbacks(error);
                             next_event = Some(Event::Candidates(ordered));
                             continue;
                         }
-                        return Err(error);
+                        if effective_hardware_only && saw_software_fallback {
+                            return Err(DisplayDeviceError::NoHardwareAdapter(format!(
+                                "all hardware GPU adapters failed ({error}); software fallback deferred"
+                            )));
+                        }
+                        return Err(DisplayDeviceError::Failed(error));
                     }
                 }
             }
