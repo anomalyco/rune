@@ -288,9 +288,12 @@ fn decode_symphonia(
     use symphonia::core::probe::Hint;
 
     fn find_itunsmpb_tag(rev: &MetadataRevision) -> Option<ContainerTrim> {
+        const SUFFIX: &[u8] = b":itunsmpb";
         for tag in rev.tags() {
+            let key_bytes = tag.key.as_bytes();
             let matches_key = tag.key.eq_ignore_ascii_case("iTunSMPB")
-                || tag.key.to_ascii_lowercase().ends_with(":itunsmpb");
+                || (key_bytes.len() >= SUFFIX.len()
+                    && key_bytes[key_bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX));
             if matches_key
                 && let Value::String(ref s) = tag.value
                 && let Some(parsed) = parse_itunsmpb(s)

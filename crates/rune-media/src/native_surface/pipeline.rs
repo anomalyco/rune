@@ -138,7 +138,7 @@ struct Prepared {
     filter: ImageFilter,
     /// Bind groups this draw made for other textures/filters, newest last: a decoder cycles a
     /// few, so a new picture in one it drew before binds with no allocation.
-    binds: Vec<([wgpu::Texture; 2], ImageFilter, wgpu::BindGroup)>,
+    binds: std::collections::VecDeque<([wgpu::Texture; 2], ImageFilter, wgpu::BindGroup)>,
     /// Its place is punched out of the window's pixels, for the clip's own layer underneath.
     punch: bool,
     /// It was drawn inside an isolated layer, where a punch can't reach the window.

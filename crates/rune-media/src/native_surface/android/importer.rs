@@ -98,6 +98,7 @@ pub(crate) struct Importer {
     caps: ImportCapabilities,
     pending_copy: Option<wgpu::CommandEncoder>,
     pending_copy_sources: Vec<(wgpu::Texture, ash::vk::Image)>,
+    unique_copy_images: Vec<ash::vk::Image>,
     pending_blit_cbs: Vec<wgpu::CommandBuffer>,
     pending_batch: Vec<PendingFrame>,
     pending_wait_sems: Vec<ash::vk::Semaphore>,
@@ -149,6 +150,7 @@ impl Importer {
             caps,
             pending_copy: None,
             pending_copy_sources: Vec::new(),
+            unique_copy_images: Vec::new(),
             pending_blit_cbs: Vec::new(),
             pending_batch: Vec::new(),
             pending_wait_sems: Vec::new(),
@@ -218,10 +220,10 @@ impl Importer {
             return;
         }
 
-        let mut unique_copy_images: Vec<ash::vk::Image> = Vec::new();
+        self.unique_copy_images.clear();
         for &(_, img) in &self.pending_copy_sources {
-            if !unique_copy_images.contains(&img) {
-                unique_copy_images.push(img);
+            if !self.unique_copy_images.contains(&img) {
+                self.unique_copy_images.push(img);
             }
         }
         let mut cbs = Vec::with_capacity(blit_cbs.len() + 3);
@@ -232,7 +234,7 @@ impl Importer {
                 ReadTarget::TransferSrc,
                 self.external_queue_family,
                 self.queue_family_index,
-                &unique_copy_images,
+                &self.unique_copy_images,
             ) {
                 cbs.push(acq);
             }
@@ -243,7 +245,7 @@ impl Importer {
                 ReadTarget::TransferSrc,
                 self.external_queue_family,
                 self.queue_family_index,
-                &unique_copy_images,
+                &self.unique_copy_images,
             ) {
                 cbs.push(rel);
             }

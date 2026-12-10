@@ -8,6 +8,7 @@
 
 #![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Mutex;
@@ -52,10 +53,14 @@ use windows::Win32::System::LibraryLoader::{
 #[cfg(target_os = "windows")]
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR};
 
+fn is_valid_system_dll_name(name: &str) -> bool {
+    !name.is_empty() && !name.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'/' | b':' | 0))
+}
+
 /// Validates a bare Windows System32 DLL filename (non-empty, no path separators, drive prefixes,
 /// or embedded NULs) and returns its ASCII-lowercased cache key.
 pub(crate) fn system_dll_cache_key(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains(['\\', '/', ':', '\0']) {
+    if !is_valid_system_dll_name(name) {
         return None;
     }
     Some(name.to_ascii_lowercase())
@@ -82,14 +87,21 @@ impl SystemDllCache {
         load: impl FnOnce(&str) -> Option<usize>,
         free: impl FnOnce(usize),
     ) -> Option<usize> {
-        let key = system_dll_cache_key(name)?;
-        if let Some(&handle) = self.modules.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if !is_valid_system_dll_name(name) {
+            return None;
+        }
+        let key: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        if let Some(&handle) = self.modules.lock().unwrap_or_else(|e| e.into_inner()).get(key.as_ref()) {
             return Some(handle);
         }
         let loaded = load(name).filter(|&h| h != 0)?;
         let (winner, duplicate) = {
             let mut map = self.modules.lock().unwrap_or_else(|e| e.into_inner());
-            match map.entry(key) {
+            match map.entry(key.into_owned()) {
                 Entry::Vacant(slot) => {
                     slot.insert(loaded);
                     (loaded, None)
