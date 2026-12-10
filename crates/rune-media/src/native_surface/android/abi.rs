@@ -2,6 +2,7 @@
 //! Vulkan barrier/filter planning shared by `native_surface::android` and cross-platform tests.
 
 use crate::native_surface::{Format, Transfer};
+use std::sync::{Arc, Weak};
 
 /// Maximum width or height (in pixels) accepted for an imported `AHardwareBuffer`.
 pub(crate) const MAX_AHB_DIM: u32 = 16384;
@@ -102,6 +103,12 @@ pub struct ImportCapabilities {
 impl ImportCapabilities {
     /// True when the device can import `AHardwareBuffer` frames via Vulkan.
     pub const fn can_import(self) -> bool {
+        self.external_memory_ahb
+    }
+
+    /// True when the device can directly sample standard `SAMPLED_IMAGE` RGB `AHardwareBuffer`s
+    /// without an intermediate copy or blit.
+    pub const fn can_direct_sample(self) -> bool {
         self.external_memory_ahb
     }
 
@@ -290,6 +297,9 @@ pub(crate) enum ReadTarget {
     TransferSrc,
     /// `VkSamplerYcbcrConversion` fragment blit source (`VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`).
     ShaderRead,
+    /// Zero-copy direct-sampled AHB read by any shader stage (fragment, vertex, or compute)
+    /// inside Rune's main render pass or a custom compositor (`VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`).
+    DirectSample,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +364,11 @@ impl AhbBarrierSpec {
                 PipelineStage::FragmentShader,
                 AccessMask::ShaderRead,
             ),
+            ReadTarget::DirectSample => (
+                ImageLayout::ShaderReadOnlyOptimal,
+                PipelineStage::AllCommands,
+                AccessMask::ShaderRead,
+            ),
         };
         match (phase, external) {
             (TransferPhase::Acquire, ExternalQueueFamily::Foreign) => Self {
@@ -407,5 +422,187 @@ impl AhbBarrierSpec {
                 }),
             },
         }
+    }
+}
+
+/// Selected Vulkan import strategy for an `AHardwareBuffer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportMode {
+    /// Sample the imported `VkImage` directly in `SHADER_READ_ONLY_OPTIMAL`
+    /// (`wgpu::TextureUses::RESOURCE`) with zero intermediate copy or blit.
+    DirectSample {
+        wgpu_format: wgpu::TextureFormat,
+        opaque_alpha: bool,
+    },
+    /// Fallback for `TRANSFER_SRC`-only standard RGB formats lacking linear-filterable
+    /// `SAMPLED_IMAGE`: copy into a 3-slot pooled `wgpu::Texture`.
+    DirectCopy {
+        wgpu_format: wgpu::TextureFormat,
+        opaque_alpha: bool,
+    },
+    /// External (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`), YCbCr, or non-wgpu RGB
+    /// format: fullscreen Vulkan blit into a 3-slot pooled `BlitTarget`.
+    YcbcrBlit {
+        needs_ycbcr: bool,
+        opaque_alpha: bool,
+    },
+}
+
+/// Vulkan format properties queried from `vkGetAndroidHardwareBufferPropertiesANDROID` used to
+/// select an [`ImportMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VulkanAhbFormatInfo {
+    pub(crate) is_external: bool,
+    pub(crate) external_format: u64,
+    pub(crate) direct_wgpu_format: Option<wgpu::TextureFormat>,
+    pub(crate) is_ycbcr_format: bool,
+    pub(crate) has_sampled_image: bool,
+    pub(crate) has_sampled_filter_linear: bool,
+    pub(crate) has_transfer_src: bool,
+}
+
+/// Chooses the lowest-cost legal Vulkan import path for an `AHardwareBuffer`:
+/// 1. [`ImportMode::DirectSample`] when a standard `wgpu::TextureFormat` supports both
+///    `SAMPLED_IMAGE` and `SAMPLED_IMAGE_FILTER_LINEAR` (zero copy, zero blit; `R8G8B8X8_UNORM`
+///    forces alpha to `1.0` via `VkImageView` component swizzle).
+/// 2. [`ImportMode::DirectCopy`] when a standard format supports `TRANSFER_SRC` without
+///    linear-filterable `SAMPLED_IMAGE`.
+/// 3. [`ImportMode::YcbcrBlit`] for external/vendor YUV, YCbCr, or non-wgpu RGB formats.
+pub(crate) fn plan_import_mode(
+    validated: ValidatedAhbDesc,
+    vk: VulkanAhbFormatInfo,
+    caps: ImportCapabilities,
+) -> Result<ImportMode, String> {
+    if !vk.is_external
+        && let Some(wgpu_format) = vk.direct_wgpu_format
+    {
+        if vk.has_sampled_image && vk.has_sampled_filter_linear {
+            return Ok(ImportMode::DirectSample {
+                wgpu_format,
+                opaque_alpha: validated.opaque_alpha,
+            });
+        }
+        if vk.has_transfer_src {
+            return Ok(ImportMode::DirectCopy {
+                wgpu_format,
+                opaque_alpha: validated.opaque_alpha,
+            });
+        }
+    }
+    if !vk.has_sampled_image {
+        return Err("AHardwareBuffer format does not support Vulkan SAMPLED_IMAGE".into());
+    }
+    if vk.is_external && vk.external_format == 0 {
+        return Err("AHardwareBuffer reported VK_FORMAT_UNDEFINED with externalFormat == 0".into());
+    }
+    let needs_ycbcr = vk.is_external || vk.is_ycbcr_format;
+    if needs_ycbcr && !caps.sampler_ycbcr_conversion {
+        return Err(
+            "Vulkan samplerYcbcrConversion feature is required to import external/YCbCr AHardwareBuffer"
+                .into(),
+        );
+    }
+    Ok(ImportMode::YcbcrBlit {
+        needs_ycbcr,
+        opaque_alpha: validated.opaque_alpha || needs_ycbcr,
+    })
+}
+
+/// Allocation identity key for caching imported Vulkan `VkImage` / `VkDeviceMemory` handles across
+/// `ImageReader` / `AImageReader` buffer ring cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AhbCacheKey {
+    /// System-wide unique buffer ID from `AHardwareBuffer_getId` (API 31+), if available.
+    pub(crate) buffer_id: Option<u64>,
+    /// Raw `AHardwareBuffer*` pointer value (cannot ABA-alias while cached `VkDeviceMemory`
+    /// holds Vulkan's internal `AHardwareBuffer` reference).
+    pub(crate) raw_ptr: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) ahb_format: u32,
+    pub(crate) usage: u64,
+}
+
+/// Maximum cached AHB Vulkan imports kept per active surface (covers typical 3–6 buffer
+/// `ImageReader` / `AImageReader` / `SurfaceTexture` rings with headroom).
+pub(crate) const MAX_CACHED_AHBS: usize = 8;
+
+/// Outcome of probing an [`AhbSlotRing`] for an existing cached import.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CacheLookup<T> {
+    /// Found an idle cached entry matching key and predicate; promoted to MRU and leased.
+    Hit { value: T, lease: Arc<()> },
+    /// Found a matching allocation key that is still leased by an active/in-flight frame.
+    /// Caller must use an uncached one-shot import to avoid concurrent ownership/layout races.
+    InUse,
+    /// No matching entry exists; caller may import and cache via [`AhbSlotRing::insert`].
+    Miss,
+}
+
+struct SlotEntry<T> {
+    key: AhbCacheKey,
+    value: T,
+    in_use: Weak<()>,
+}
+
+/// Bounded per-surface LRU ring of cached AHB Vulkan imports keyed by [`AhbCacheKey`].
+///
+/// Each entry tracks active GPU/frame usage with a `Weak<()>` lease so an in-flight buffer is
+/// never concurrently reused or evicted from under an active submission.
+pub(crate) struct AhbSlotRing<T> {
+    entries: Vec<SlotEntry<T>>,
+}
+
+impl<T: Clone> AhbSlotRing<T> {
+    pub(crate) fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Looks up `key` matching `predicate`. Promotes an idle hit to MRU and returns a fresh lease.
+    /// If `key` exists with a mismatched `predicate` and is idle (for example, color override
+    /// changed), evicts the stale entry and returns [`CacheLookup::Miss`]; if `key` is still
+    /// leased, returns [`CacheLookup::InUse`].
+    pub(crate) fn lookup<P: Fn(&T) -> bool>(
+        &mut self,
+        key: AhbCacheKey,
+        predicate: P,
+    ) -> CacheLookup<T> {
+        let Some(idx) = self.entries.iter().position(|e| e.key == key) else {
+            return CacheLookup::Miss;
+        };
+        if self.entries[idx].in_use.strong_count() > 0 {
+            return CacheLookup::InUse;
+        }
+        let mut entry = self.entries.remove(idx);
+        if !predicate(&entry.value) {
+            return CacheLookup::Miss;
+        }
+        let lease = Arc::new(());
+        entry.in_use = Arc::downgrade(&lease);
+        let value = entry.value.clone();
+        self.entries.push(entry);
+        CacheLookup::Hit { value, lease }
+    }
+
+    /// Inserts `(key, value)` as MRU and returns its lease, evicting the oldest idle entry when
+    /// at [`MAX_CACHED_AHBS`]. Returns `None` without inserting if all slots are currently leased
+    /// (caller treats the import as one-shot without exceeding the bound).
+    pub(crate) fn insert(&mut self, key: AhbCacheKey, value: T) -> Option<Arc<()>> {
+        if self.entries.len() >= MAX_CACHED_AHBS {
+            let idle_idx = self.entries.iter().position(|e| e.in_use.strong_count() == 0)?;
+            self.entries.remove(idle_idx);
+        }
+        let lease = Arc::new(());
+        self.entries.push(SlotEntry { key, value, in_use: Arc::downgrade(&lease) });
+        Some(lease)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 }
