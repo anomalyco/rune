@@ -1,0 +1,84 @@
+//! A tab's press, drag and release handlers: select early, reorder and tear out.
+
+use std::rc::Rc;
+
+use rune::{Drag, Tx};
+
+use super::super::auto_scroll;
+use super::super::drag::{Lane, Release, TabDragState};
+use super::super::TabTearMove;
+
+pub(in super::super) struct DragTarget {
+    pub lane: Lane,
+    pub vertical: bool,
+    pub select_early: bool,
+    pub active: bool,
+    pub scroll: String,
+    pub auto: Rc<auto_scroll::View>,
+}
+
+pub(in super::super) fn drag_down(drag: &mut TabDragState, t: &DragTarget, d: &Drag, has_select: bool, tx: &mut Tx) -> bool {
+    drag.press(&t.lane, [d.x, d.y], auto_scroll::offset(&t.auto, t.vertical));
+    // The button going down switches to the tab, in this frame (`tab-nav.tsx`'s
+    // `onMouseDown`); a press on the selected tab changes nothing that shows.
+    if has_select && t.select_early {
+        if !t.active {
+            return true;
+        }
+        tx.live_only();
+    }
+    false
+}
+
+pub(in super::super) fn drag_move(
+    drag: &mut TabDragState,
+    t: &DragTarget,
+    d: &Drag,
+    id: &str,
+    can_reorder: bool,
+    want_tear_move: bool,
+    tx: &mut Tx,
+) -> Option<TabTearMove> {
+    drag.note_travel([d.dx, d.dy]);
+    // A strip that neither reorders nor lets a tab tear out (`TabStrip::tear_out`) only
+    // selects: its tabs stay put under a drag.
+    if !can_reorder && t.lane.tear.is_none() {
+        tx.live_only();
+        return None;
+    }
+    // Near an end the strip scrolls under the dragged tab, which keeps to the pointer.
+    if drag.reordering() {
+        auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
+    }
+    let scrolled = drag.scrolled_since(auto_scroll::offset(&t.auto, t.vertical));
+    let (dx, dy) = (d.dx, d.dy);
+    let (along, across) = if t.vertical { (dy + scrolled, dx) } else { (dx + scrolled, dy) };
+    let was_torn = drag.torn_out();
+    if drag.follow(&t.lane, along, across, [dx, dy]) {
+        // The tabs it passes spring aside; it follows the pointer exactly.
+        tx.animated();
+    }
+    let torn = drag.torn_out();
+    (want_tear_move && (torn || was_torn)).then(|| TabTearMove {
+        id: id.to_owned(),
+        index: t.lane.index,
+        torn,
+        grab: drag.grab(),
+        window_point: d.window_point(),
+        screen_point: d.screen_point(),
+    })
+}
+
+pub(in super::super) fn drag_up(drag: &mut TabDragState, d: &Drag, select_early: bool, tx: &mut Tx) -> Release {
+    drag.note_travel([d.dx, d.dy]);
+    let on_tab = (0.0..=d.w).contains(&d.x) && (0.0..=d.h).contains(&d.y);
+    // A press already selected the tab; its click needn't again.
+    let release = drag.release(d.cancelled(), on_tab, select_early && on_tab);
+    // A press that never moved a tab leaves the strip as it drew it.
+    if matches!(release, Release::Click) {
+        tx.live_only();
+    } else {
+        tx.animated();
+    }
+    release
+}
