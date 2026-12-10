@@ -147,6 +147,7 @@ impl<D> Default for SessionMachine<D> {
 }
 
 impl<D> SessionMachine<D> {
+    #[cfg(test)]
     pub(crate) fn state(&self) -> &SessionState<D> {
         &self.state
     }

@@ -73,14 +73,14 @@ fn verify_display_thread(
 thread_local! {
     /// One cached `xdg_wm_base` + `wl_compositor` popup controller per `wl_display` pointer on
     /// the UI thread, torn down in [`shutdown`] strictly before winit closes the display.
-    pub(super) static CONTROLLERS: RefCell<HashMap<usize, DisplaySlot>> =
+    static CONTROLLERS: RefCell<HashMap<usize, DisplaySlot>> =
         RefCell::new(HashMap::new());
     /// Wakers registered before a display's controller has been lazily created.
-    pub(super) static PENDING_WAKERS: RefCell<HashMap<(usize, u64), Rc<dyn Fn()>>> =
+    static PENDING_WAKERS: RefCell<HashMap<(usize, u64), Rc<dyn Fn()>>> =
         RefCell::new(HashMap::new());
 }
 
-pub(super) enum DisplaySlot {
+enum DisplaySlot {
     Unsupported,
     Live(Box<DisplayPopups>),
 }

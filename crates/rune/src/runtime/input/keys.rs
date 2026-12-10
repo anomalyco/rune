@@ -62,6 +62,7 @@ impl RuntimeCore {
 
     /// Queues follow-up platform selector commands (such as `("insertText:", "()", "moveBackward:")`)
     /// behind a preceding `Ime::Commit` so they execute in strict FIFO order.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn queue_edit_commands(&mut self, commands: crate::edit::KeyCommands) {
         if !commands.cmds.is_empty() {
             self.frame.queue.push(Action::EditCommands(commands));

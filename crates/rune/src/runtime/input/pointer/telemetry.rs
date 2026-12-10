@@ -97,7 +97,7 @@ impl RuntimeCore {
 
     /// Replaces the scoped telemetry slot directly, returning the prior value.
     #[inline]
-    #[cfg_attr(not(any(test, target_os = "windows", target_arch = "wasm32")), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32")), allow(dead_code))]
     pub(crate) fn replace_pointer_telemetry(
         &mut self,
         next: Option<PointerTelemetry>,
@@ -189,7 +189,7 @@ impl RuntimeCore {
 
     /// Routes a platform hover move (e.g. Android `onHoverEvent` for stylus or mouse) through
     /// hover observation while preserving pointer kind, ID, and metrics.
-    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn dispatch_platform_hover(
         &mut self,
         app: &dyn ViewDriver,

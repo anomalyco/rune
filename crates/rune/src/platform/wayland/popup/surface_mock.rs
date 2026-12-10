@@ -380,7 +380,7 @@ pub(super) fn spawn_compositor(
         .ok();
 
     let thread = std::thread::spawn(move || -> bool {
-        let mut emit = |op: WireOp| {
+        let emit = |op: WireOp| {
             tl_thread
                 .lock()
                 .unwrap()

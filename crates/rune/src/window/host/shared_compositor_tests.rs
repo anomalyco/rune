@@ -212,9 +212,9 @@ fn shared_window_compositor_renders_effect_slots_and_reports_frame_window_key() 
     solo_renderer.attach_gpu(&gpu);
     let solo_target = Offscreen::new(&gpu.device, 32, 32);
     let render_solo = |comp: &mut SlotRecorder, rt: &mut Runtime<()>, r: &mut Renderer| {
-        drop(rt.frame(0.0));
+        let _ = rt.frame(0.0);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        drop(crate::frame::compositor::render(
+        let _ = crate::frame::compositor::render(
             Some(comp),
             rt,
             CompositorFrame {
@@ -228,7 +228,7 @@ fn shared_window_compositor_renders_effect_slots_and_reports_frame_window_key() 
                 update_ms: 0.0,
                 ui: r,
             },
-        ));
+        );
         drop(r.submit(&gpu.queue, enc));
     };
     render_solo(&mut solo_comp, &mut solo_rt, &mut solo_renderer);
@@ -265,10 +265,10 @@ fn shared_window_compositor_renders_effect_slots_and_reports_frame_window_key() 
 
     let draw_win = |win: &mut TypedWindowApp<TermState>, r: &mut Renderer, t: &Offscreen| {
         win.with_driver(&mut |core, driver| {
-            drop(core.frame(driver, 0.0));
+            let _ = core.frame(driver, 0.0);
         });
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        drop(win.render_compositor(CompositorFrame {
+        let _ = win.render_compositor(CompositorFrame {
             device: &gpu.device,
             queue: &gpu.queue,
             encoder: &mut enc,
@@ -278,7 +278,7 @@ fn shared_window_compositor_renders_effect_slots_and_reports_frame_window_key() 
             dt: 0.0,
             update_ms: 0.0,
             ui: r,
-        }));
+        });
         drop(r.submit(&gpu.queue, enc));
     };
 

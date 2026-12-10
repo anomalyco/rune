@@ -63,9 +63,11 @@ pub(in crate::window) use loop_frame::{FrameDecision, LoopFrame, LoopGate, PoseG
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use pacing::{
-    HiddenPace, QuietOrigin, TIMEOUT_RETRY, TimerFrame, acquire, acquire_checked,
-    poll_timer_deadline_core, timer_deadline_core, timer_wants_frame_core,
+    HiddenPace, QuietOrigin, TimerFrame, acquire, acquire_checked, poll_timer_deadline_core,
+    timer_deadline_core, timer_wants_frame_core,
 };
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(crate) use pacing::TIMEOUT_RETRY;
 #[cfg(target_os = "macos")]
 pub(crate) use pacing::{TimeoutCause, acquire_with_cause};
 #[cfg(target_os = "macos")]

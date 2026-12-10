@@ -25,7 +25,9 @@ pub(crate) use display::{OpenAs, PlaceRequest};
 pub(crate) use display::macos_visible_frame_to_work_area;
 #[cfg(test)]
 pub(crate) use display::native_bounds_for;
-pub(crate) use erased::{flatten, has_opened, take_opened, validate};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(crate) use erased::flatten;
+pub(crate) use erased::{has_opened, take_opened, validate};
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(unused_imports))]
 pub(crate) use erased::flatten_with_overlays;
 pub(crate) use limits::WindowSizeLimits;

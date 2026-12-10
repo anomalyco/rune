@@ -233,7 +233,7 @@ impl RuntimeCore {
 
     /// Clears `resizes-content` baseline overrides when the host surface rotates or expands back
     /// before the DOM `resize` event arrives.
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn clear_web_resized_viewport(&mut self) {
         let u = self.host.viewport_state.set_unoccluded(None);
         let r = self.host.viewport_state.set_keyboard_resizes(false);

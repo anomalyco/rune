@@ -164,7 +164,7 @@ pub(crate) use surface::{wide_color_space_of, window_frame_latency_if_known};
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
-#[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) use surface::frame_cap;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use surface::present_mode;

@@ -220,7 +220,7 @@ impl MetalSlotWake {
     pub(in crate::window) fn detach_surface(&mut self, surface: Option<&wgpu::Surface<'_>>) {
         self.detach();
         if let Some(surface) = surface {
-            drop(crate::gpu::set_frame_slot_wake(surface, None));
+            let _ = crate::gpu::set_frame_slot_wake(surface, None);
         }
     }
 

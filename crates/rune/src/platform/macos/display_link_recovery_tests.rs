@@ -69,7 +69,6 @@ fn failed_start_detaches_marks_broken_reports_failed_pacing_and_retries_after_co
     let period = Duration::from_nanos(1_000_000_000 / 120);
     let mut core = DisplayLinkCore::new(period);
     let mut state = AttachmentState::Attached;
-    let mut last_failure = None;
 
     // Host arms an urgent frame and tries to start the link.
     core.admit_once();
@@ -96,7 +95,7 @@ fn failed_start_detaches_marks_broken_reports_failed_pacing_and_retries_after_co
     core.start_failed();
     assert!(core.take_urgent());
     core.reset_display_drain();
-    last_failure = Some((ERR, t0));
+    let last_failure = Some((ERR, t0));
     assert_eq!(core.state(), LinkState::Stopped);
     let reported = pacing_of(
         (!state.is_broken()).then_some(core.state()),

@@ -45,7 +45,7 @@ pub(crate) enum FileStep {
         allowed: crate::DragOperations,
         operation: Option<crate::DragOperation>,
     },
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     EnterFilesAndTextWith {
         paths: Vec<PathBuf>,
         at: (f32, f32),
@@ -69,7 +69,7 @@ pub(crate) enum FileStep {
         allowed: crate::DragOperations,
         operation: Option<crate::DragOperation>,
     },
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     DropFilesAndTextWith {
         paths: Vec<PathBuf>,
         text: String,

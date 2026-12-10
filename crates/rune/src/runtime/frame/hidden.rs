@@ -8,6 +8,7 @@ mod app_wake_tests;
 impl RuntimeCore {
     /// Poll an app wake before asking for pixels. Existing frame work still takes the ordinary
     /// path; motion may continue independently when this poll changes nothing.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn app_wake(&mut self, app: &mut dyn AppDriver) -> Option<bool> {
         if !self.rests_but_motion() { return None; }
         let stale = self.poll_alone(app);

@@ -135,6 +135,7 @@ pub(crate) struct KeyDiagnostics {
 impl KeyDiagnostics {
     /// Throwaway non-strict state for speculative non-committing passes (such as text warmup).
     #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn non_strict() -> Self {
         Self { warnings: None, duplicate_keys: Vec::new(), strict: Some(false) }
     }

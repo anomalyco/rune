@@ -10,8 +10,11 @@
 //! Normal release builds (without `rune/tooling` or `rune/hot`) never parse `--inspect-socket`
 //! from process argv and refuse explicit `App::args` requests.
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod protocol;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod query;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod recording;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod semantic;
@@ -45,8 +48,10 @@ pub(crate) const RUNE_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const RUNE_BUILD_REV: &str = env!("RUNE_BUILD_REV");
 /// Maximum byte length of a single newline-delimited JSON-RPC request line (1 MiB).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Maximum expanded script events accepted in a single `input` request.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_INPUT_EVENTS: usize = 4096;
 /// Maximum concurrent client connections accepted on the inspect socket / named pipe.
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
@@ -57,14 +62,19 @@ pub(crate) const MAX_PENDING_REQUESTS: usize = 256;
 /// Maximum UTF-16 code units allowed in a Win32 named pipe path (`\\.\pipe\<name>`).
 pub(crate) const MAX_WINDOWS_PIPE_UNITS: usize = 256;
 /// Maximum explicit `allowKeys` entries accepted in a single `tree.diff` or `capture.save` call.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_ALLOW_KEYS: usize = 256;
 /// Default timeout (seconds) for `wait`, `input`, `action`, and `clock` (`awaitFrame: true`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const DEFAULT_WAIT_TIMEOUT_S: f64 = 10.0;
 /// Maximum timeout (seconds) accepted by `wait`, `input`, `action`, and `clock`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_WAIT_TIMEOUT_S: f64 = 300.0;
 /// Maximum single virtual clock advance step (seconds).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_CLOCK_ADVANCE_S: f64 = 60.0;
 /// Maximum total time span (seconds) allowed in one paced `input` batch.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_PACED_INPUT_SPAN_S: f64 = 60.0;
 
 /// Error returned when `--inspect-socket` is requested without dev tooling enabled.
@@ -175,6 +185,7 @@ pub(crate) struct VirtualClock {
     pending_dt: f64,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl VirtualClock {
     /// Whether this window is currently driven by manual virtual clock steps instead of wall time.
     #[inline]

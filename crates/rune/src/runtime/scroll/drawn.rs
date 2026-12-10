@@ -188,6 +188,7 @@ pub(in crate::runtime) enum SnapEvent {
     /// moved by the same amount to keep the anchor stationary on screen.
     AnchorShift(f64),
     /// A scroll viewport is painting on a frame that needs fresh layout sampling.
+    #[cfg_attr(not(test), allow(dead_code))]
     Paint {
         commit_gen: u64,
         drawn: f32,

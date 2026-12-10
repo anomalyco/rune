@@ -216,7 +216,6 @@ fn deltas_tab(loaded: &LoadedViewer, deltas: &[ElementDelta], actions: &ViewerAc
 }
 
 fn selected_element_card(loaded: &LoadedViewer, id: u32, deltas: &[ElementDelta]) -> El {
-    let t = tok::theme(true);
     let analysis = &loaded.analysis;
     let name = analysis
         .element_name(id)

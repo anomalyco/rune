@@ -113,7 +113,7 @@ pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySel
 pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
-pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalEntry, PortalMeta, PortalSlot};
+pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
 pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElFlags, ElKey, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;

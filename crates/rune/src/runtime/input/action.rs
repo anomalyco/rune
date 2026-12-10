@@ -87,6 +87,7 @@ pub(in crate::runtime) enum Action {
     Ime(Ime),
     /// Follow-up platform selector commands (such as `("insertText:", "()", "moveBackward:")`
     /// in macOS `DefaultKeyBinding.dict`) queued after an `Ime::Commit` in the same `keyDown:`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     EditCommands(crate::edit::KeyCommands),
     /// An open composition becomes text. `reset_ime` tells the platform IME to drop its copy
     /// (true when the host ended composition; false when the IME itself called `finishComposingText`).

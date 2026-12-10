@@ -105,11 +105,6 @@ impl KeymapRuntime {
         self.keymap.as_deref().is_some_and(|k| !k.is_empty())
     }
 
-    #[inline]
-    pub(in crate::runtime) fn is_pending(&self) -> bool {
-        self.machine.is_pending()
-    }
-
     /// True when the keymap engine has any bindings, pending chord, or tree-mounted keymap data.
     /// When false, `RuntimeCore::transaction` skips boxing `TxCold`.
     #[inline]

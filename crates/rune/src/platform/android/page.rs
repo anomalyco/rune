@@ -90,7 +90,9 @@ pub(super) trait AndroidPage {
         env: StackEnv,
         wake: &Waker,
     );
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker);
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn pointer_leave(&mut self);
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;

@@ -27,7 +27,7 @@ unsafe extern "C" {
 
 /// The menu while it tracks, paired with its window number so cancellation clears any pending
 /// repost suppression for that window.
-pub(super) struct Tracking {
+pub(crate) struct Tracking {
     menu: Retained<NSMenu>,
     window_number: isize,
 }

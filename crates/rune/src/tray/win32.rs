@@ -512,7 +512,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     |old| {
                         // SAFETY: `old` was replaced out of `context.icon` and `Shell_NotifyIconW`
                         // has already finished using the new handle.
-                        unsafe { DestroyIcon(old) };
+                        DestroyIcon(old);
                     },
                 );
                 0
@@ -540,7 +540,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     || {
                         // SAFETY: `data` names this window's icon; deleting an unregistered icon
                         // fails harmlessly.
-                        unsafe { Shell_NotifyIconW(NIM_DELETE, &data(hwnd, 0)) };
+                        Shell_NotifyIconW(NIM_DELETE, &data(hwnd, 0));
                     },
                     || notify(hwnd, context, NIM_ADD),
                 );

@@ -130,7 +130,7 @@ impl InspectBridge {
         };
         let before_frame = host.presented_frame();
         if let Some(w) = &host.win {
-            drop(crate::window::chrome::request_inner_size(&w.window, (width, height)));
+            let _ = crate::window::chrome::request_inner_size(&w.window, (width, height));
             let scale = host.app.rt().window_scale();
             host.app.rt_mut().set_viewport((width, height), scale);
             w.request_redraw();

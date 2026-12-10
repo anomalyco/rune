@@ -156,6 +156,7 @@ impl Trace {
         Self::try_open_clock(path, size, fps, scale, "virtual")
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn open_clock(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32, clock: &str) -> Trace {
         Self::try_open_clock(path, size, fps, scale, clock).unwrap_or_else(|e| die(&e))
     }

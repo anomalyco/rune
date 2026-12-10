@@ -44,7 +44,9 @@ pub(crate) use format::{
     semantic_snapshot_to_json as semantic_snapshot_json,
 };
 pub use ingest::{freeze_from_runtime, prepare_from_runtime};
-pub(crate) use ingest::{prepare_runecap_core, snapshot_semantic_core};
+#[cfg(any(test, all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions))))]
+pub(crate) use ingest::prepare_runecap_core;
+pub(crate) use ingest::snapshot_semantic_core;
 pub(crate) use recorder::sanitize_delta_for_policy;
 pub use recorder::{CaptureIdTable, CaptureRecorder};
 pub use summary::{diff_semantic_snapshots, first_semantic_divergence};

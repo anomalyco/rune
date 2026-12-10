@@ -10,8 +10,10 @@
 //! `on_magnify` through [`touch_machine::step_touch`]; otherwise further fingers are ignored.
 use crate::machine::{Attempt, Effects, Seq};
 
+#[cfg(test)]
+use super::touch_machine::Finger;
 use super::touch_machine::{
-    Finger, Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
+    Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
 };
 mod raw;
 pub(in crate::runtime) use raw::RawTouchAction;

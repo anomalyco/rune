@@ -209,12 +209,12 @@ impl PageStack {
         let (env, wake) = (self.env.clone(), self.waker.clone());
         if let Some(top) = self.top_page_mut() { top.touch(id, phase, x, y, time_secs, telemetry, env, &wake); }
     }
-    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) {
         let (env, wake) = (self.env.clone(), self.waker.clone());
         if let Some(top) = self.top_page_mut() { top.pointer_hover(x, y, telemetry, env, &wake); }
     }
-    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn pointer_leave(&mut self) {
         if let Some(top) = self.top_page_mut() { top.pointer_leave(); }
     }

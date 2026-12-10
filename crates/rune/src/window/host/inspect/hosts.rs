@@ -254,7 +254,7 @@ impl Host {
             let nw = (cw + dw).clamp(1.0, 16_384.0);
             let nh = (ch + dh).clamp(1.0, 16_384.0);
             if let Some(w) = &self.win {
-                drop(crate::window::chrome::request_inner_size(&w.window, (nw, nh)));
+                let _ = crate::window::chrome::request_inner_size(&w.window, (nw, nh));
             }
             self.app.rt_mut().set_viewport((nw, nh), scale);
             return Ok(());

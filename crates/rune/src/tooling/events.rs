@@ -469,7 +469,7 @@ pub(crate) fn dispatch_inspect_window_batch<W: InspectWindowSet>(
 }
 
 /// Single-window `--inspect-socket` event batch dispatcher.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_inspect_events(
     rt: &mut crate::runtime::RuntimeCore,
@@ -622,7 +622,7 @@ pub(crate) fn script_point(
 
 /// The `--window-script` file's events, parsed as `--script` parses its own. An unreadable or
 /// unparsable file ends the process before any window opens.
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
 pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
     try_read_window_script(args).unwrap_or_else(|e| die(&e))
 }

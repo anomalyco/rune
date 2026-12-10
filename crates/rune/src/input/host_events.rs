@@ -207,7 +207,7 @@ pub(crate) enum WebActivate {
     IfFieldFocused,
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(test)]
 impl WebActivate {
     /// Resolves whether `sync_input` should call `activate()` for the post-frame runtime state.
     /// Never steals DOM focus while a pop-up menu is open.
@@ -468,7 +468,7 @@ pub(crate) fn keyboard_core_with_commands(
 
 /// Translates a non-synthetic winit `KeyboardInput` into runtime physical/logical key calls.
 /// Returns whether a redraw is needed.
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn keyboard(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,

@@ -561,7 +561,7 @@ mod imp {
             Ok(Self { state })
         }
 
-        pub(crate) fn set(&mut self, descriptions: &[Description], sink: Sink) -> Result<(), MenuError> {
+        pub(in crate::native_menu) fn set(&mut self, descriptions: &[Description], sink: Sink) -> Result<(), MenuError> {
             let (hwnd, destroyed) = {
                 let s = self.state.borrow();
                 (s.hwnd, s.destroyed)

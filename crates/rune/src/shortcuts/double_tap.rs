@@ -378,6 +378,7 @@ pub(super) struct DoubleTapBank {
 impl DoubleTapBank {
     pub(super) fn is_empty(&self) -> bool { self.entries.is_empty() }
 
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
     pub(super) fn contains(&self, id: ShortcutId) -> bool {
         self.entries.iter().any(|entry| entry.id == id)
     }
@@ -443,6 +444,7 @@ impl DoubleTapBank {
     }
 
     /// Feeds any non-modifier key-down so pending double-presses cancel cleanly.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
     pub(super) fn on_other_key_down(&mut self, emit: &mut impl FnMut(ShortcutId, ShortcutPhase)) {
         self.dispatch(Event::OtherKeyDown, emit);
     }

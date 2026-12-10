@@ -284,11 +284,6 @@ impl RowExtentIndex {
         self.len() > 1
     }
 
-    /// Removes all rows and releases heap allocations in `O(1)`.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn clear(&mut self) { self.root = Root::Empty; }
-
     /// Reverts all rows to inherit [`Self::default_extent`] in `O(1)`, keeping [`Self::len`] and
     /// releasing all tree heap allocations.
     #[inline]
@@ -735,12 +730,6 @@ impl RowExtentIndex {
         let start = self.first_ending_after(camera_origin);
         let end = self.first_starting_at_or_after(camera_origin + viewport_extent.max(0.0)).max(start);
         start..end
-    }
-
-    #[inline]
-    #[cfg(test)]
-    pub(crate) fn local_offset(&self, index: usize, camera_origin: f64) -> f32 {
-        (self.offset_of(index) - camera_origin) as f32
     }
 
     #[inline]

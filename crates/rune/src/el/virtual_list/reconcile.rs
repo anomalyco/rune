@@ -106,14 +106,6 @@ pub(crate) struct ReconcileStats {
     pub exact_visited: usize,
 }
 
-#[cfg(test)]
-impl ReconcileStats {
-    #[inline]
-    pub(crate) const fn total(self) -> usize {
-        self.priority_visited + self.offscreen_visited + self.exact_visited
-    }
-}
-
 /// Explicit state machine governing viewport-first lazy invalidation and bounded offscreen
 /// reconciliation. Zero heap bytes when [`Self::Clean`].
 #[derive(Debug, Default)]

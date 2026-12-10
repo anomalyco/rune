@@ -106,7 +106,7 @@ impl RuntimeCore {
     }
 
     /// Whether the active hovering external drag is a pure plain-text drag.
-    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn dragging_text(&self) -> bool {
         self.pointer.file_drag.over.as_ref().is_some_and(|o| matches!(o.payload, DragPayload::Text))
     }

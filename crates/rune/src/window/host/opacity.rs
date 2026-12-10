@@ -54,6 +54,7 @@ impl OpacitySeam for NativeOpacitySeam<'_> {
 #[inline] pub(super) fn motion_pending(rt: &crate::runtime::RuntimeCore, opacity: &crate::window::opacity::WindowOpacity) -> bool { rt.host.window_frame.is_some() || rt.host.window_opacity.is_some() || opacity.has_pending_live() }
 
 impl Host {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[inline] pub(in crate::window) fn opacity_moving(&self) -> bool { self.opacity.is_animating() }
     #[inline] pub(in crate::window) fn window_motion_moving(&self) -> bool { motion_moving(&self.frame_move, &self.opacity) }
     #[inline] pub(in crate::window) fn window_motion_pending(&self) -> bool { motion_pending(self.app.rt(), &self.opacity) }
