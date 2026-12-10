@@ -4,13 +4,13 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use windows_sys::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
@@ -78,8 +78,12 @@ impl SlotWndState {
 }
 
 thread_local! {
-    /// Thread-local map from `clip_hwnd`/`container_hwnd` (`hwnd as usize`) to weak slot state.
-    static SLOTS: RefCell<HashMap<usize, Weak<SlotWndState>>> = RefCell::new(HashMap::new());
+    /// Thread-local map from `clip_hwnd`/`container_hwnd` (`hwnd.addr()`) to weak slot state.
+    ///
+    /// HWND addresses are trusted OS handles, so Fx skips SipHash; the `const` initializer
+    /// drops the lazy-init check from every lookup.
+    static SLOTS: RefCell<FxHashMap<usize, Weak<SlotWndState>>> =
+        const { RefCell::new(FxHashMap::with_hasher(FxBuildHasher)) };
     /// Thread-local hidden `HWND_MESSAGE` parent holding detached/unmounted `clip_hwnd`s.
     static PARKING: RefCell<Weak<ParkingWindow>> = const { RefCell::new(Weak::new()) };
 }
@@ -89,7 +93,7 @@ pub(super) fn register_hwnd(hwnd: HWND, state: &Rc<SlotWndState>) {
         return;
     }
     SLOTS.with(|m| {
-        m.borrow_mut().insert(hwnd as usize, Rc::downgrade(state));
+        m.borrow_mut().insert(hwnd.addr(), Rc::downgrade(state));
     });
 }
 
@@ -98,7 +102,7 @@ pub(super) fn unregister_hwnd(hwnd: HWND) {
         return;
     }
     let _ = SLOTS.try_with(|m| {
-        m.borrow_mut().remove(&(hwnd as usize));
+        m.borrow_mut().remove(&hwnd.addr());
     });
 }
 
@@ -107,7 +111,7 @@ fn lookup_slot(hwnd: HWND) -> Option<Rc<SlotWndState>> {
         return None;
     }
     SLOTS
-        .try_with(|m| m.borrow().get(&(hwnd as usize)).and_then(Weak::upgrade))
+        .try_with(|m| m.borrow().get(&hwnd.addr()).and_then(Weak::upgrade))
         .ok()
         .flatten()
 }

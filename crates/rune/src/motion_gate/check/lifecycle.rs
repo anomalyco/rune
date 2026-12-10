@@ -2,7 +2,9 @@
 //! with the view (`load-motion`), motion that never settles, a row remounted under a new key,
 //! a key shown twice, a flight that lands out of sight, and frames asked for after the end.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{EXITING, Finding, INK, Recording, Snap, Track, area, on_window, rule, seen, short};
 
@@ -32,7 +34,7 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
                 }
             }
         }
-        let set: HashSet<usize> = hits.iter().map(|h| h.0).collect();
+        let set: FxHashSet<usize> = hits.iter().map(|h| h.0).collect();
         for (i, f) in hits {
             if !tr[i].parent.is_some_and(|p| set.contains(&p)) { out.push(f); }
         }
@@ -49,7 +51,7 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
             let moved = fs.windows(2).map(|w| (0..4).map(|a| (w[1].1.rect[a] - w[0].1.rect[a]).abs()).fold((w[1].1.op - w[0].1.op).abs(), f32::max)).fold(0.0, f32::max);
             if moved > rule("never-settles") && fs.iter().any(|f| seen(&f.1, size)) { still.push((i, moved)); }
         }
-        let set: HashSet<usize> = still.iter().map(|s| s.0).collect();
+        let set: FxHashSet<usize> = still.iter().map(|s| s.0).collect();
         for (i, moved) in still {
             if tr[i].parent.is_some_and(|p| set.contains(&p)) { continue; }
             out.push(Finding { kind: "never-settles", element: short(&tr[i].path), frame: n - tail, detail: format!("still moving {moved:.2} pt/frame in the last 0.5 s") });
@@ -92,7 +94,7 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
     // A flight draws unclipped and keeps its size, so one that lands out of view (below the
     // window, or under a clip) shows whole all the way there, then vanishes the frame it rests.
     let window = (1.5 * rec.hz) as usize;
-    let mut unseen: HashMap<usize, usize> = HashMap::new();
+    let mut unseen: FxHashMap<usize, usize> = FxHashMap::default();
     for (i, t) in tr.iter().enumerate() {
         let fs = &t.frames;
         let hit = (1..fs.len()).find(|&j| {

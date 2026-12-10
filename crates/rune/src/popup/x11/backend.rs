@@ -2,9 +2,11 @@
 //! `_NET_WM_WINDOW_TYPE_POPUP_MENU`, RandR/`_NET_WORKAREA` clamping, and shared Vulkan GPU
 //! surfaces.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 use crate::WindowHandle;
 use crate::popup::{
@@ -44,8 +46,8 @@ pub(crate) fn is_supported_for_window(window: &winit::window::Window) -> bool {
 pub(crate) struct X11PopupBackend {
     // Declared BEFORE `conn` so every popup's `X11PopupSurface` is torn down strictly before
     // `X11PopupConnection` closes its XCB socket.
-    pub(super) popups: HashMap<PopupId, X11PopupEntry>,
-    pub(super) window_to_id: HashMap<u32, PopupId>,
+    pub(super) popups: FxHashMap<PopupId, X11PopupEntry>,
+    pub(super) window_to_id: FxHashMap<u32, PopupId>,
     pub(super) creation_order: Vec<PopupId>,
     pub(super) grab: X11GrabState,
     pub(super) hovered: Option<PopupId>,
@@ -64,8 +66,8 @@ pub(crate) struct X11PopupBackend {
 impl X11PopupBackend {
     pub(crate) fn new(_host_id: u64) -> Self {
         Self {
-            popups: HashMap::new(),
-            window_to_id: HashMap::new(),
+            popups: FxHashMap::default(),
+            window_to_id: FxHashMap::default(),
             creation_order: Vec::new(),
             grab: X11GrabState::Ungrabbed,
             hovered: None,

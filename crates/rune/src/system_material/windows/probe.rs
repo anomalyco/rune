@@ -7,7 +7,7 @@
 //! `CreateHostBackdropBrush`, and partial Acrylic brush compilation failure) is unit-tested on
 //! every platform with zero handle leaks.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use super::MIN_HOST_BACKDROP_BUILD;
 use super::acrylic::{AcrylicBrushKey, AcrylicRecipe};
@@ -171,7 +171,7 @@ pub(crate) const MAX_ACRYLIC_CACHE_ENTRIES: usize = crate::system_material::MAX_
 /// If compiling any brush fails, every previously cached brush is closed immediately and
 /// failure is latched so subsequent frames take the WCAG flat-tint fallback with zero retries.
 pub(crate) struct AcrylicBrushCache<B> {
-    brushes: HashMap<AcrylicBrushKey, (B, u64)>,
+    brushes: FxHashMap<AcrylicBrushKey, (B, u64)>,
     clock: u64,
     max_entries: usize,
     failed: bool,
@@ -183,7 +183,7 @@ impl<B> AcrylicBrushCache<B> {
     }
 
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
-        Self { brushes: HashMap::new(), clock: 0, max_entries: max_entries.max(1), failed: false }
+        Self { brushes: FxHashMap::default(), clock: 0, max_entries: max_entries.max(1), failed: false }
     }
 
     #[cfg(test)]
