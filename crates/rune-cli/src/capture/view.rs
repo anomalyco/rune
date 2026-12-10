@@ -107,6 +107,12 @@ fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
     Ok(cwd.join(path))
 }
 
+#[cold]
+#[inline(never)]
+fn launch_plan_err(e: &dyn fmt::Display) -> CliError {
+    CliError::new(format!("failed to serialize launch plan: {e}"))
+}
+
 /// Executes `rune capture view`: validates the untrusted `.runecap` file first, resolves the
 /// standalone viewer binary or `cargo run -p rune --example runecap_viewer`, and launches it
 /// (or prints the validated launch plan when `--dry-run` is set).
@@ -137,12 +143,11 @@ pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
                 },
             });
             let mut writer = BufWriter::new(io::stdout().lock());
-            serde_json::to_writer_pretty(&mut writer, &out)
-                .map_err(|e| CliError::new(format!("failed to serialize launch plan: {e}")))?;
+            serde_json::to_writer_pretty(&mut writer, &out).map_err(|e| launch_plan_err(&e))?;
             writer
                 .write_all(b"\n")
                 .and_then(|()| writer.flush())
-                .map_err(|e| CliError::new(format!("failed to serialize launch plan: {e}")))?;
+                .map_err(|e| launch_plan_err(&e))?;
         } else {
             println!("{} {}", plan.program.display(), Joined(&plan.args, " "));
         }

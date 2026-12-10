@@ -80,7 +80,7 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
                     if name.is_empty() || find(&g, &name).is_some() {
                         continue;
                     }
-                    let order = get(&attrs(rest), "order").and_then(|o| o.parse::<f32>().ok()).filter(|o| o.is_finite());
+                    let order = get_str(&attrs(rest), "order").and_then(|o| o.parse::<f32>().ok()).filter(|o| o.is_finite());
                     g.branches.push(Branch { name, order });
                     heads.push(heads[cur]);
                     cur = g.branches.len() - 1;
@@ -105,7 +105,7 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
                 }
                 "cherry-pick" => {
                     let a = attrs(rest);
-                    let Some(src) = get(&a, "id").and_then(|id| g.commits.iter().position(|c| c.id.as_deref() == Some(id.as_str()))) else { continue };
+                    let Some(src) = get_str(&a, "id").and_then(|id| g.commits.iter().position(|c| c.id.as_deref() == Some(id))) else { continue };
                     if g.commits[src].branch == cur {
                         continue;
                     }
@@ -172,12 +172,17 @@ fn attrs(s: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The non-empty value of `key`, borrowed so lookups that only compare or parse it never copy.
+fn get_str<'a>(a: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    a.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty())
+}
+
 fn get(a: &[(String, String)], key: &str) -> Option<String> {
-    a.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).filter(|v| !v.is_empty())
+    get_str(a, key).map(str::to_owned)
 }
 
 fn kind(a: &[(String, String)]) -> Option<Kind> {
-    match get(a, "type")?.as_str() {
+    match get_str(a, "type")? {
         "REVERSE" => Some(Kind::Reverse),
         "HIGHLIGHT" => Some(Kind::Highlight),
         "NORMAL" => Some(Kind::Normal),

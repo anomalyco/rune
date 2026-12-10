@@ -11,6 +11,7 @@ mod parse;
 mod tests;
 pub(crate) mod unix_socket;
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -74,14 +75,16 @@ fn read_stream_bounded<R: Read>(reader: R, label: &str) -> Result<String, CliErr
 }
 
 fn load_json_source<R: Read>(source: &InspectJsonSource, stdin: R) -> Result<Value, CliError> {
-    let raw = match source {
-        InspectJsonSource::Inline(text) => text.clone(),
+    // Inline payloads are parsed in place; only file and stdin sources own a fresh buffer.
+    let raw: Cow<'_, str> = match source {
+        InspectJsonSource::Inline(text) => Cow::Borrowed(text),
         InspectJsonSource::File(path) => {
             let bytes = read_file_bounded(path, MAX_JSON_PAYLOAD_BYTES)?;
-            String::from_utf8(bytes)
-                .map_err(|_| CliError::usage(format!("{} is not valid UTF-8", path.display())))?
+            Cow::Owned(String::from_utf8(bytes).map_err(|_| {
+                CliError::usage(format!("{} is not valid UTF-8", path.display()))
+            })?)
         }
-        InspectJsonSource::Stdin => read_stream_bounded(stdin, "stdin")?,
+        InspectJsonSource::Stdin => Cow::Owned(read_stream_bounded(stdin, "stdin")?),
     };
     serde_json::from_str(&raw).map_err(|e| CliError::usage(format!("invalid JSON payload: {e}")))
 }
@@ -362,7 +365,13 @@ pub fn format_json_output(value: &Value, compact: bool) -> Result<String, CliErr
     } else {
         serde_json::to_string_pretty(value)
     }
-    .map_err(|e| CliError::new(format!("failed to serialize JSON reply: {e}")))
+    .map_err(serialize_reply_err)
+}
+
+#[cold]
+#[inline(never)]
+fn serialize_reply_err(e: serde_json::Error) -> CliError {
+    CliError::new(format!("failed to serialize JSON reply: {e}"))
 }
 
 fn write_json_output<W: Write>(
@@ -375,7 +384,7 @@ fn write_json_output<W: Write>(
     } else {
         serde_json::to_writer_pretty(&mut writer, value)
     };
-    res.map_err(|e| CliError::new(format!("failed to serialize JSON reply: {e}")))?;
+    res.map_err(serialize_reply_err)?;
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())

@@ -6,7 +6,9 @@
 //! stream against `expectedRevisions` (`EXIT_NO_ACTUAL_REVISIONS = 5`) unless `--validate-only` is
 //! explicitly requested.
 
+use std::fmt;
 use std::io::{self, BufWriter, Write};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -137,7 +139,9 @@ pub fn evaluate_plan(
     })
 }
 
-fn parse_actual_revisions_file(raw: &[u8], label: &str) -> Result<Vec<Value>, CliError> {
+/// `label` is only formatted on the error paths, so the success path never renders the path.
+fn parse_actual_revisions_file(raw: &[u8], label: &Path) -> Result<Vec<Value>, CliError> {
+    let label = label.display();
     let val: Value = serde_json::from_slice(raw)
         .map_err(|e| CliError::new(format!("{label}: invalid JSON: {e}")))?;
     match val {
@@ -160,11 +164,17 @@ fn parse_actual_revisions_file(raw: &[u8], label: &str) -> Result<Vec<Value>, Cl
 fn write_json_pretty_stdout(value: &Value) -> Result<(), CliError> {
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer_pretty(&mut writer, value).map_err(|e| CliError::new(e.to_string()))?;
+    serde_json::to_writer_pretty(&mut writer, value).map_err(|e| stdout_err(&e))?;
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())
-        .map_err(|e| CliError::new(e.to_string()))
+        .map_err(|e| stdout_err(&e))
+}
+
+#[cold]
+#[inline(never)]
+fn stdout_err(e: &dyn fmt::Display) -> CliError {
+    CliError::new(e.to_string())
 }
 
 /// Runs `rune replay`.
@@ -176,10 +186,7 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
     let actual_buf = match &opts.actual_revisions {
         Some(path) => {
             let bytes = read_file_bounded(path, MAX_DECODE_BYTES)?;
-            Some(parse_actual_revisions_file(
-                &bytes,
-                &path.display().to_string(),
-            )?)
+            Some(parse_actual_revisions_file(&bytes, path)?)
         }
         None => None,
     };
