@@ -193,53 +193,121 @@ pub fn eval_blur_separable(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImag
     if params.is_identity() {
         return src.clone();
     }
-    let (sigma, k) = params.kernel_params();
-    let inv_two_sigma_sq = 0.5 / (sigma * sigma);
-    let radius = k as i32;
     let w = src.width as usize;
     let h = src.height as usize;
+    let Some(total) = w
+        .checked_mul(h)
+        .filter(|&n| w > 0 && h > 0 && src.pixels.len() >= n)
+    else {
+        return src.clone();
+    };
+    let (sigma, k) = params.kernel_params();
+    let inv_two_sigma_sq = 0.5 / (sigma * sigma);
+    let r = k as usize;
+    let radius = k as i32;
+    let taps = 2 * r + 1;
+    let mut weights_buf = [0.0f32; (super::params::MAX_BLUR_RADIUS as usize) * 2 + 1];
+    let weights = &mut weights_buf[..taps];
+    let mut wsum = 0.0f32;
+    for (slot, i) in weights.iter_mut().zip(-radius..=radius) {
+        let fi = i as f32;
+        let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
+        *slot = weight;
+        wsum += weight;
+    }
+    let weights = &*weights;
+    let inv = 1.0 / wsum.max(1e-6);
 
-    // Horizontal pass.
-    let mut horiz = vec![[0.0f32; 4]; w * h];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut acc = [0.0f32; 4];
-            let mut wsum = 0.0f32;
-            for i in -radius..=radius {
-                let fi = i as f32;
-                let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
-                let sx = (x as i32 + i).clamp(0, w as i32 - 1) as usize;
-                let p = src.pixels[row + sx];
-                for c in 0..4 {
-                    acc[c] += p[c] * weight;
+    // Horizontal pass: accumulate taps `-radius..=radius` across contiguous row sub-slices.
+    let mut horiz = vec![[0.0f32; 4]; total];
+    for (src_row, dst_row) in src.pixels[..total]
+        .chunks_exact(w)
+        .zip(horiz.chunks_exact_mut(w))
+    {
+        let first = src_row[0];
+        let last = src_row[w - 1];
+        for (tap_idx, &weight) in weights.iter().enumerate() {
+            if tap_idx < r {
+                let neg = r - tap_idx;
+                let clamp_n = neg.min(w);
+                let pw = [
+                    first[0] * weight,
+                    first[1] * weight,
+                    first[2] * weight,
+                    first[3] * weight,
+                ];
+                for acc in &mut dst_row[..clamp_n] {
+                    acc[0] += pw[0];
+                    acc[1] += pw[1];
+                    acc[2] += pw[2];
+                    acc[3] += pw[3];
                 }
-                wsum += weight;
+                if neg < w {
+                    for (acc, &p) in dst_row[neg..].iter_mut().zip(&src_row[..w - neg]) {
+                        acc[0] += p[0] * weight;
+                        acc[1] += p[1] * weight;
+                        acc[2] += p[2] * weight;
+                        acc[3] += p[3] * weight;
+                    }
+                }
+            } else if tap_idx == r {
+                for (acc, &p) in dst_row.iter_mut().zip(src_row) {
+                    acc[0] += p[0] * weight;
+                    acc[1] += p[1] * weight;
+                    acc[2] += p[2] * weight;
+                    acc[3] += p[3] * weight;
+                }
+            } else {
+                let pos = tap_idx - r;
+                let interior = w.saturating_sub(pos);
+                if interior > 0 {
+                    for (acc, &p) in dst_row[..interior].iter_mut().zip(&src_row[pos..]) {
+                        acc[0] += p[0] * weight;
+                        acc[1] += p[1] * weight;
+                        acc[2] += p[2] * weight;
+                        acc[3] += p[3] * weight;
+                    }
+                }
+                let pw = [
+                    last[0] * weight,
+                    last[1] * weight,
+                    last[2] * weight,
+                    last[3] * weight,
+                ];
+                for acc in &mut dst_row[interior..] {
+                    acc[0] += pw[0];
+                    acc[1] += pw[1];
+                    acc[2] += pw[2];
+                    acc[3] += pw[3];
+                }
             }
-            let inv = 1.0 / wsum.max(1e-6);
-            horiz[row + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+        }
+        for acc in dst_row.iter_mut() {
+            acc[0] *= inv;
+            acc[1] *= inv;
+            acc[2] *= inv;
+            acc[3] *= inv;
         }
     }
 
-    // Vertical pass.
-    let mut out = vec![[0.0f32; 4]; w * h];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut acc = [0.0f32; 4];
-            let mut wsum = 0.0f32;
-            for i in -radius..=radius {
-                let fi = i as f32;
-                let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
-                let sy = (y as i32 + i).clamp(0, h as i32 - 1) as usize;
-                let p = horiz[sy * w + x];
-                for c in 0..4 {
-                    acc[c] += p[c] * weight;
-                }
-                wsum += weight;
+    // Vertical pass: stream whole horizontal rows sequentially into each output row.
+    let mut out = vec![[0.0f32; 4]; total];
+    for (y, out_row) in out.chunks_exact_mut(w).enumerate() {
+        for (tap_idx, &weight) in weights.iter().enumerate() {
+            let sy = (y + tap_idx).saturating_sub(r).min(h - 1);
+            let h_row = &horiz[sy * w..(sy + 1) * w];
+            for (acc, &p) in out_row.iter_mut().zip(h_row) {
+                acc[0] += p[0] * weight;
+                acc[1] += p[1] * weight;
+                acc[2] += p[2] * weight;
+                acc[3] += p[3] * weight;
             }
-            let inv = 1.0 / wsum.max(1e-6);
-            out[row + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+        }
+        for acc in out_row.iter_mut() {
+            acc[0] *= inv;
+            acc[1] *= inv;
+            acc[2] *= inv;
+            acc[3] *= inv;
         }
     }
 
@@ -347,12 +415,14 @@ pub fn evaluate_chain(
                 }
             }
             GradeStage::Grain(grain) => {
-                for y in 0..h {
-                    let row = (y * w) as usize;
-                    for x in 0..w {
-                        let px = &mut cur.pixels[row + x as usize];
-                        let rgb = eval_grain_pixel([px[0], px[1], px[2]], x, y, grain);
-                        *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                let (wu, hu) = (w as usize, h as usize);
+                if wu > 0 && hu > 0 {
+                    for (y, row) in cur.pixels.chunks_exact_mut(wu).take(hu).enumerate() {
+                        let y = y as u32;
+                        for (x, px) in row.iter_mut().enumerate() {
+                            let rgb = eval_grain_pixel([px[0], px[1], px[2]], x as u32, y, grain);
+                            *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                        }
                     }
                 }
             }
@@ -361,14 +431,21 @@ pub fn evaluate_chain(
             }
             GradeStage::Wipe(wipe) => {
                 let sec = secondary.ok_or(GradeError::MissingSecondaryInput)?;
-                for y in 0..h {
-                    let v = (y as f32 + 0.5) / h as f32;
-                    let row = (y * w) as usize;
-                    for x in 0..w {
-                        let u = (x as f32 + 0.5) / w as f32;
-                        let idx = row + x as usize;
-                        cur.pixels[idx] =
-                            eval_wipe_pixel(cur.pixels[idx], sec.pixels[idx], [u, v], wipe);
+                let (wu, hu) = (w as usize, h as usize);
+                if wu > 0 && hu > 0 {
+                    let (fw, fh) = (w as f32, h as f32);
+                    for (y, (cur_row, sec_row)) in cur
+                        .pixels
+                        .chunks_exact_mut(wu)
+                        .take(hu)
+                        .zip(sec.pixels.chunks_exact(wu))
+                        .enumerate()
+                    {
+                        let v = (y as f32 + 0.5) / fh;
+                        for (x, (px, &spx)) in cur_row.iter_mut().zip(sec_row).enumerate() {
+                            let u = (x as f32 + 0.5) / fw;
+                            *px = eval_wipe_pixel(*px, spx, [u, v], wipe);
+                        }
                     }
                 }
             }
@@ -440,4 +517,97 @@ fn mix4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_blur_naive_ref(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImageF32 {
+        let (sigma, k) = params.kernel_params();
+        let inv_two_sigma_sq = 0.5 / (sigma * sigma);
+        let radius = k as i32;
+        let (w, h) = (src.width as usize, src.height as usize);
+        let mut horiz = vec![[0.0f32; 4]; w * h];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = [0.0f32; 4];
+                let mut wsum = 0.0f32;
+                for i in -radius..=radius {
+                    let fi = i as f32;
+                    let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
+                    let sx = (x as i32 + i).clamp(0, w as i32 - 1) as usize;
+                    let p = src.pixels[row + sx];
+                    for c in 0..4 {
+                        acc[c] += p[c] * weight;
+                    }
+                    wsum += weight;
+                }
+                let inv = 1.0 / wsum.max(1e-6);
+                horiz[row + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+            }
+        }
+        let mut out = vec![[0.0f32; 4]; w * h];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = [0.0f32; 4];
+                let mut wsum = 0.0f32;
+                for i in -radius..=radius {
+                    let fi = i as f32;
+                    let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
+                    let sy = (y as i32 + i).clamp(0, h as i32 - 1) as usize;
+                    let p = horiz[sy * w + x];
+                    for c in 0..4 {
+                        acc[c] += p[c] * weight;
+                    }
+                    wsum += weight;
+                }
+                let inv = 1.0 / wsum.max(1e-6);
+                out[row + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+            }
+        }
+        RgbaImageF32 {
+            width: src.width,
+            height: src.height,
+            pixels: out,
+        }
+    }
+
+    #[test]
+    fn precomputed_blur_matches_naive_reference_within_ieee754_parity() {
+        for (w, h, sigma) in [
+            (1u32, 1u32, 2.0f32),
+            (2, 5, 4.0),
+            (7, 2, 3.5),
+            (17, 11, 6.25),
+        ] {
+            let pixels: Vec<[f32; 4]> = (0..(w * h) as usize)
+                .map(|i| {
+                    let f = i as f32;
+                    [
+                        (f * 0.37).sin() * 1.5,
+                        (f * 0.71).cos() * 0.8 + 0.4,
+                        ((i % 7) as f32) * 0.25 - 0.2,
+                        ((i % 5) as f32) * 0.2,
+                    ]
+                })
+                .collect();
+            let img = RgbaImageF32::new(w, h, pixels).unwrap();
+            let blur = PreviewBlur::new(sigma);
+            let actual = eval_blur_separable(&img, &blur);
+            let expected = eval_blur_naive_ref(&img, &blur);
+            assert_eq!(actual.pixels.len(), expected.pixels.len());
+            for (a, e) in actual.pixels.iter().zip(&expected.pixels) {
+                for c in 0..4 {
+                    assert_eq!(
+                        a[c].to_bits(),
+                        e[c].to_bits(),
+                        "mismatch at w={w} h={h} c={c}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -62,9 +62,8 @@ impl CullScratch {
     fn patch_cached_units(&mut self, instances: &[Instance], size: (u32, u32), has_layers: bool) -> bool {
         let (total, w, h) = (self.unit_blocks.len(), size.0 as i32, size.1 as i32);
         let (max_dirty, mut dirty, mut last_layer_unit) = (total.max(4) / 4, 0usize, None);
-        for b in 0..total {
-            let (start, end) = (b * UNIT_BLOCK, ((b + 1) * UNIT_BLOCK).min(instances.len()));
-            let (block, meta) = (&instances[start..end], self.unit_blocks[b]);
+        for (b, (block, slot)) in instances.chunks(UNIT_BLOCK).zip(self.unit_blocks.iter_mut()).enumerate() {
+            let (start, meta) = (b * UNIT_BLOCK, *slot);
             let digest = hash_block_geom(block, meta.has_layer);
             if digest == meta.digest { continue; }
             dirty += 1;
@@ -72,25 +71,24 @@ impl CullScratch {
                 return false;
             }
             if !has_layers {
-                for (k, inst) in block.iter().enumerate() { self.units[start + k].1 = single_unit_bounds(inst, w, h); }
+                for (u, inst) in self.units[start..start + block.len()].iter_mut().zip(block) { u.1 = single_unit_bounds(inst, w, h); }
             } else {
                 let u_idx = self.units.partition_point(|(r, _)| r.end <= start as u32);
-                let (ref range, ref mut bounds) = self.units[u_idx];
+                let range = self.units[u_idx].0.clone();
                 if range.end - range.start > 1 {
-                    debug_assert!(range.start <= start as u32 && (end as u32) <= range.end);
+                    debug_assert!(range.start <= start as u32 && ((start + block.len()) as u32) <= range.end);
                     if last_layer_unit != Some(u_idx) {
-                        *bounds = layer_scope_bounds(instances, range.start as usize, range.end as usize, w, h);
+                        self.units[u_idx].1 = layer_scope_bounds(instances, range.start as usize, range.end as usize, w, h);
                         last_layer_unit = Some(u_idx);
                     }
                 } else {
-                    for (k, inst) in block.iter().enumerate() {
-                        let u = &mut self.units[u_idx + k];
+                    for (k, (u, inst)) in self.units[u_idx..u_idx + block.len()].iter_mut().zip(block).enumerate() {
                         debug_assert_eq!(u.0, (start + k) as u32..(start + k + 1) as u32);
                         u.1 = single_unit_bounds(inst, w, h);
                     }
                 }
             }
-            self.unit_blocks[b].digest = digest;
+            slot.digest = digest;
         }
         #[cfg(any(test, feature = "test-hooks"))] { self.patched_blocks += dirty as u64; }
         true
@@ -105,16 +103,13 @@ impl CullScratch {
             self.unit_blocks.clear();
             return Err(e);
         }
-        let blocks = instances.len().div_ceil(UNIT_BLOCK);
-        self.unit_blocks.clear();
-        self.unit_blocks.reserve(blocks.saturating_sub(self.unit_blocks.capacity()));
         let mut has_layers = false;
-        for b in 0..blocks {
-            let block = &instances[b * UNIT_BLOCK..((b + 1) * UNIT_BLOCK).min(instances.len())];
+        self.unit_blocks.clear();
+        self.unit_blocks.extend(instances.chunks(UNIT_BLOCK).map(|block| {
             let has_layer = block.iter().any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)));
             has_layers |= has_layer;
-            self.unit_blocks.push(UnitBlock { digest: hash_block_geom(block, has_layer), has_layer });
-        }
+            UnitBlock { digest: hash_block_geom(block, has_layer), has_layer }
+        }));
         self.units_key = Some(UnitsCacheKey { size, len: instances.len(), has_layers });
         #[cfg(any(test, feature = "test-hooks"))] { self.full_rebuilds += 1; }
         Ok(())

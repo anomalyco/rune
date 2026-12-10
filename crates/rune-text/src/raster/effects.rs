@@ -219,6 +219,7 @@ fn rasterize_union(
 /// Separable 1D Gaussian blur of a `w × h` alpha mask by standard deviation `sigma` (device px),
 /// expanding the mask by `radius = ceil(3 * sigma)` on every side. Returns `(data, bw, bh, rad)`.
 pub(crate) fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<u8>, u32, u32, u32)> {
+    const MAX_RADIUS: usize = (MAX_SIGMA_PX as usize) * 3;
     let sigma = sigma.min(MAX_SIGMA_PX);
     if !sigma.is_finite() || sigma <= 0.0 || w == 0 || h == 0 {
         return None;
@@ -229,41 +230,49 @@ pub(crate) fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<
     if bw > MAX_EFFECT_DIM || bh > MAX_EFFECT_DIM || bw + 2 > ATLAS_SIZE || bh + 2 > ATLAS_SIZE {
         return None;
     }
+    let (wu, hu, bwu, bhu) = (w as usize, h as usize, bw as usize, bh as usize);
+    let src = src.get(..wu * hu)?;
     let r = rad as usize;
+    if r > MAX_RADIUS {
+        return None;
+    }
     let inv_two_s2 = -0.5 / (sigma * sigma);
-    let mut kernel = Vec::with_capacity(r + 1);
+    let mut kernel_buf = [0.0f32; MAX_RADIUS + 1];
+    let kernel = &mut kernel_buf[..=r];
     let mut sum = 1.0f32;
-    kernel.push(1.0f32);
-    for i in 1..=r {
-        let g = ((i * i) as f32 * inv_two_s2).exp();
-        kernel.push(g);
+    kernel[0] = 1.0f32;
+    for (i, slot) in kernel[1..].iter_mut().enumerate() {
+        let step = i + 1;
+        let g = ((step * step) as f32 * inv_two_s2).exp();
+        *slot = g;
         sum += 2.0 * g;
     }
     let inv_sum = 1.0 / sum;
-    for k in &mut kernel {
+    for k in kernel.iter_mut() {
         *k *= inv_sum;
     }
+    let k_slice = &*kernel;
+    let k_zero = k_slice[0];
 
-    let (wu, hu, bwu, bhu) = (w as usize, h as usize, bw as usize, bh as usize);
     // Horizontal pass: `src` (wu × hu) -> `tmp` (bwu × hu), offset by `r` in x.
     let mut tmp = vec![0.0f32; bwu * hu];
-    for y in 0..hu {
-        let srow = &src[y * wu..(y + 1) * wu];
-        let drow = &mut tmp[y * bwu..(y + 1) * bwu];
+    for (srow, drow) in src.chunks_exact(wu).zip(tmp.chunks_exact_mut(bwu)) {
         for (bx, dst) in drow.iter_mut().enumerate() {
             // `bx` corresponds to source x `sx = bx as isize - r as isize`.
             let sx = bx as isize - r as isize;
-            let mut acc = if sx >= 0 && (sx as usize) < wu {
-                srow[sx as usize] as f32 * kernel[0]
+            let mut acc = if sx >= 0
+                && let Some(&center) = srow.get(sx as usize)
+            {
+                center as f32 * k_zero
             } else {
                 0.0
             };
-            let lo = (sx - r as isize).max(0) as usize;
-            let hi = (sx + r as isize + 1).min(wu as isize).max(0) as usize;
+            let lo = (sx - r as isize).clamp(0, wu as isize) as usize;
+            let hi = (sx + r as isize + 1).clamp(lo as isize, wu as isize) as usize;
             for (x, &v) in srow[lo..hi].iter().enumerate() {
                 let d = (lo + x) as isize - sx;
                 if d != 0 {
-                    acc += v as f32 * kernel[d.unsigned_abs()];
+                    acc += v as f32 * k_slice[d.unsigned_abs().min(r)];
                 }
             }
             *dst = acc;
@@ -272,19 +281,19 @@ pub(crate) fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<
 
     // Vertical pass: `tmp` (bwu × hu) -> `dst` (bwu × bhu), offset by `r` in y.
     let mut dst = vec![0u8; bwu * bhu];
-    for by in 0..bhu {
+    let mut accum = vec![0.0f32; bwu];
+    for (by, out_row) in dst.chunks_exact_mut(bwu).enumerate() {
         let sy = by as isize - r as isize;
-        let lo = (sy - r as isize).max(0) as usize;
-        let hi = (sy + r as isize + 1).min(hu as isize).max(0) as usize;
-        let out_row = &mut dst[by * bwu..(by + 1) * bwu];
+        let lo = (sy - r as isize).clamp(0, hu as isize) as usize;
+        let hi = (sy + r as isize + 1).clamp(lo as isize, hu as isize) as usize;
         if lo >= hi {
             continue;
         }
-        // Accumulate into row buffer once per source row for cache-friendly sequential access.
-        let mut accum = vec![0.0f32; bwu];
-        for y in lo..hi {
-            let k = kernel[(y as isize - sy).unsigned_abs()];
-            let srow = &tmp[y * bwu..(y + 1) * bwu];
+        // Reuse one row accumulator across all output rows for sequential cache-friendly SIMD FMA.
+        accum.fill(0.0);
+        for (offset, srow) in tmp[lo * bwu..hi * bwu].chunks_exact(bwu).enumerate() {
+            let d = ((lo + offset) as isize - sy).unsigned_abs();
+            let k = k_slice[d.min(r)];
             for (a, &v) in accum.iter_mut().zip(srow) {
                 *a += v * k;
             }
@@ -512,3 +521,85 @@ impl TextSystem {
 #[cfg(test)]
 #[path = "effects_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod blur_parity_tests {
+    use super::*;
+
+    fn blur_alpha_ref(src: &[u8], w: u32, h: u32, sigma: f32) -> (Vec<u8>, u32, u32, u32) {
+        let sigma = sigma.min(MAX_SIGMA_PX);
+        let rad = (3.0 * sigma).ceil().max(1.0) as u32;
+        let (bw, bh) = (w + rad * 2, h + rad * 2);
+        let r = rad as usize;
+        let inv_two_s2 = -0.5 / (sigma * sigma);
+        let mut kernel = vec![1.0f32];
+        let mut sum = 1.0f32;
+        for i in 1..=r {
+            let g = ((i * i) as f32 * inv_two_s2).exp();
+            kernel.push(g);
+            sum += 2.0 * g;
+        }
+        let inv_sum = 1.0 / sum;
+        for k in &mut kernel {
+            *k *= inv_sum;
+        }
+        let (wu, hu, bwu, bhu) = (w as usize, h as usize, bw as usize, bh as usize);
+        let mut tmp = vec![0.0f32; bwu * hu];
+        for y in 0..hu {
+            let srow = &src[y * wu..(y + 1) * wu];
+            let drow = &mut tmp[y * bwu..(y + 1) * bwu];
+            for (bx, dst) in drow.iter_mut().enumerate() {
+                let sx = bx as isize - r as isize;
+                let mut acc = if sx >= 0 && (sx as usize) < wu {
+                    srow[sx as usize] as f32 * kernel[0]
+                } else {
+                    0.0
+                };
+                let lo = (sx - r as isize).max(0) as usize;
+                let hi = (sx + r as isize + 1).min(wu as isize).max(0) as usize;
+                for (x, &v) in srow[lo..hi].iter().enumerate() {
+                    let d = (lo + x) as isize - sx;
+                    if d != 0 {
+                        acc += v as f32 * kernel[d.unsigned_abs()];
+                    }
+                }
+                *dst = acc;
+            }
+        }
+        let mut dst = vec![0u8; bwu * bhu];
+        for by in 0..bhu {
+            let sy = by as isize - r as isize;
+            let lo = (sy - r as isize).max(0) as usize;
+            let hi = (sy + r as isize + 1).min(hu as isize).max(0) as usize;
+            let out_row = &mut dst[by * bwu..(by + 1) * bwu];
+            if lo >= hi {
+                continue;
+            }
+            let mut accum = vec![0.0f32; bwu];
+            for y in lo..hi {
+                let k = kernel[(y as isize - sy).unsigned_abs()];
+                let srow = &tmp[y * bwu..(y + 1) * bwu];
+                for (a, &v) in accum.iter_mut().zip(srow) {
+                    *a += v * k;
+                }
+            }
+            for (o, &v) in out_row.iter_mut().zip(&accum) {
+                *o = (v.clamp(0.0, 255.0) + 0.5) as u8;
+            }
+        }
+        (dst, bw, bh, rad)
+    }
+
+    #[test]
+    fn blur_alpha_hoisted_accum_matches_reference_bit_for_bit() {
+        for (w, h, sigma) in [(5u32, 3u32, 0.25f32), (7, 11, 1.75), (9, 4, 6.5)] {
+            let src: Vec<u8> = (0..(w * h) as usize)
+                .map(|i| ((i * 73 + 19) % 256) as u8)
+                .collect();
+            let got = blur_alpha(&src, w, h, sigma).expect("valid blur");
+            let expected = blur_alpha_ref(&src, w, h, sigma);
+            assert_eq!(got, expected);
+        }
+        assert!(blur_alpha(&[255u8; 3], 2, 2, 1.0).is_none());
+    }
+}
