@@ -12,12 +12,9 @@ use crate::{BatchBind, Renderer};
 
 impl Renderer {
     pub(super) fn ensure_pose_state(&mut self, device: &wgpu::Device) -> &mut PoseGpuState {
-        let bind_layout = &self.bind_layout;
-        let globals = &self.globals;
-        let outlines = self.uber.outlines();
-        let atlas = &self.atlas;
-        let stand_in = &self.stand_in;
-        let image_sampler = &self.image_sampler;
+        let (layout, globals, atlas) = (&self.bind_layout, &self.globals, &self.atlas);
+        let (outlines, stand_in, sampler) =
+            (self.uber.outlines(), &self.stand_in, &self.image_sampler);
         self.pose
             .get_or_insert_with(|| {
                 let projection_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -26,15 +23,9 @@ impl Renderer {
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
+                let target = Some(&projection_buf);
                 let base_bind = Self::bind_group(
-                    device,
-                    bind_layout,
-                    globals,
-                    outlines,
-                    atlas,
-                    stand_in,
-                    image_sampler,
-                    Some(&projection_buf),
+                    device, layout, globals, outlines, atlas, stand_in, sampler, target,
                 );
                 Box::new(PoseGpuState {
                     projection_buf,
@@ -69,63 +60,35 @@ impl Renderer {
         let mut glyph_binds = std::mem::take(&mut pose.glyph_binds);
         image_binds.clear();
         glyph_binds.clear();
+        let (layout, globals, sampler) = (&self.bind_layout, &self.globals, &self.image_sampler);
         let outlines = self.uber.outlines();
-        let base_bind = Self::bind_group(
-            device,
-            &self.bind_layout,
-            &self.globals,
-            outlines,
-            &self.atlas,
-            &self.stand_in,
-            &self.image_sampler,
-            Some(&proj_buf),
-        );
+        let bind = |atlas: &wgpu::Texture, image: &wgpu::Texture| {
+            let target = Some(&proj_buf);
+            Self::bind_group(
+                device, layout, globals, outlines, atlas, image, sampler, target,
+            )
+        };
+        let base_bind = bind(&self.atlas, &self.stand_in);
         let start = self
             .image_batches
-            .partition_point(|(batch, _)| batch.end <= retained_range.start);
-        for (_batch, bind_kind) in self.image_batches[start..]
-            .iter()
-            .take_while(|(batch, _)| batch.start < retained_range.end)
-        {
-            match *bind_kind {
-                BatchBind::Image(page) => {
-                    if let Some(Some((texture, _))) = self.images.get(page) {
-                        if image_binds.len() <= page {
-                            image_binds.resize_with(page + 1, || None);
-                        }
-                        if image_binds[page].is_none() {
-                            image_binds[page] = Some(Self::bind_group(
-                                device,
-                                &self.bind_layout,
-                                &self.globals,
-                                outlines,
-                                &self.atlas,
-                                texture,
-                                &self.image_sampler,
-                                Some(&proj_buf),
-                            ));
-                        }
-                    }
-                }
-                BatchBind::Glyph(page) => {
-                    if let Some((texture, _)) = self.atlas_pages.get(page) {
-                        if glyph_binds.len() <= page {
-                            glyph_binds.resize_with(page + 1, || None);
-                        }
-                        if glyph_binds[page].is_none() {
-                            glyph_binds[page] = Some(Self::bind_group(
-                                device,
-                                &self.bind_layout,
-                                &self.globals,
-                                outlines,
-                                texture,
-                                texture,
-                                &self.image_sampler,
-                                Some(&proj_buf),
-                            ));
-                        }
-                    }
-                }
+            .partition_point(|(b, _)| b.end <= retained_range.start);
+        let batches = self.image_batches[start..].iter();
+        for (_, kind) in batches.take_while(|(b, _)| b.start < retained_range.end) {
+            let (binds, page, atlas, image) = match *kind {
+                BatchBind::Image(page) => match self.images.get(page) {
+                    Some(Some((texture, _))) => (&mut image_binds, page, &self.atlas, texture),
+                    _ => continue,
+                },
+                BatchBind::Glyph(page) => match self.atlas_pages.get(page) {
+                    Some((texture, _)) => (&mut glyph_binds, page, texture, texture),
+                    None => continue,
+                },
+            };
+            if binds.len() <= page {
+                binds.resize_with(page + 1, || None);
+            }
+            if binds[page].is_none() {
+                binds[page] = Some(bind(atlas, image));
             }
         }
         if let Some(pose) = self.pose.as_deref_mut() {
