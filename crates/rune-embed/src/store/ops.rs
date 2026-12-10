@@ -360,10 +360,6 @@ impl TreeStore {
         }
     }
 
-    fn parent_of(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes.get(&id).and_then(|n| n.parent)
-    }
-
     fn is_ancestor(&self, ancestor: NodeId, cur: NodeId) -> bool {
         std::iter::successors(Some(cur), |&c| self.parent_of(c)).any(|c| c == ancestor)
     }
