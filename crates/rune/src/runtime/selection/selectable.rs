@@ -582,14 +582,15 @@ impl RuntimeCore {
         let spec = n.text()?;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         let (rect, x, y) = self.unturned_box_and_point(i, x, y);
+        let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
-            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
             let [sx, sy] = tf.to_source(x, y)?;
             return Some(pt.hit(sx, sy).0);
         }
         let flow = n.text_layout()?.view();
         let s = self.env.scale;
-        let [ox, oy] = links::origin(n, spec, flow, rect, s, z);
+        let [ox, oy] = links::origin(ins, spec, flow, rect, s, z);
         let px = s / z;
         let at = flow.hit((x - ox) * px, (y - oy) * px).index;
         Some(n.elided.map_or(at, |e| e.content(at)).min(spec.content.len()))

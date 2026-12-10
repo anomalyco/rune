@@ -129,7 +129,7 @@ pub(crate) fn modal_mask(view: SemanticView<'_>) -> Option<A11yModalMask> {
 /// Whether node `j` and its ancestors pass non-modal accessibility visibility checks.
 pub(in crate::a11y) fn in_tree_visible(view: SemanticView<'_>, j: usize) -> bool {
     let hidden = |n: &Node| {
-        n.is_moved_stub() || n.a11y.hidden || n.hidden || n.vis.opacity <= 0.01
+        n.is_moved_stub() || n.a11y.hidden || n.hidden() || n.vis.opacity <= 0.01
             || view.is_exiting(n.id) || !view.scene_contains(n.id)
     };
     let nodes = view.nodes();
@@ -172,7 +172,7 @@ pub(crate) fn warn_nameless(view: SemanticView<'_>) {
     let nodes = view.nodes();
     for (i, n) in nodes.iter().enumerate() {
         let field = n.input.is_some();
-        if n.path.is_empty() || n.a11y.hidden || n.hidden || n.inert || !(field || roles::warn_nameless(n.role())) || !view.can_focus(i) { continue; }
+        if n.path.is_empty() || n.a11y.hidden || n.hidden() || n.inert() || !(field || roles::warn_nameless(n.role())) || !view.can_focus(i) { continue; }
         if super::acc_author_name(n, |k| rels.keyed(view, i, k).map(|j| words(view, j))).is_some() { continue; }
         if !field && (n.text_spec().is_some_and(|t| !text::spoken_text(t).trim().is_empty()) || !content_name(view, i).is_empty()) { continue; }
         if help_name(view, i).is_some() { continue; }
@@ -191,7 +191,7 @@ pub(crate) fn keyed(view: SemanticView<'_>, i: usize, key: &str) -> Option<usize
     let nodes = view.nodes();
     let mut scope = nodes[i].parent();
     while let Some(s) = scope {
-        if let Some(j) = find_in_scope(nodes, s, |j| j != i && nodes[j].named(key) && !nodes[j].hidden && !view.subtree_exiting(j)) {
+        if let Some(j) = find_in_scope(nodes, s, |j| j != i && nodes[j].named(key) && !nodes[j].hidden() && !view.subtree_exiting(j)) {
             return Some(j);
         }
         scope = nodes[s].parent();

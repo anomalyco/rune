@@ -317,7 +317,7 @@ impl RuntimeCore {
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
         let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (n.target, x, y) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
-        let [mut ox, oy] = links::origin(n, spec, flow, rect, s, z);
+        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }

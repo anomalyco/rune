@@ -122,7 +122,7 @@ pub(super) fn virtual_list_blocker(
     let Some(list_node) = nodes.get(list_idx) else { return Some(RemountBlocker::ListNode) };
     if !(list_node.id == list_id
         && list_node.path == path
-        && !list_node.hidden
+        && !list_node.hidden()
         && list_node.virtual_list()
         && (list_node.growth.is_some() || !v.uses_growth_rows())
         && list_node.scroll.is_none())
@@ -139,7 +139,7 @@ pub(super) fn virtual_list_blocker(
     if !nodes.get(scroll_idx).is_some_and(|n| {
         n.id == scroll_id
             && n.path == v.scroll_path
-            && !n.hidden
+            && !n.hidden()
             && n.scroll.is_some()
             && if v.horizontal { n.scroll_axes.x() } else { n.scroll_axes.y() }
             && n.growth.is_none()
@@ -171,7 +171,7 @@ pub(super) fn virtual_items_blocker(
     let Some(&container_id) = path_ids.get(path) else { return Some(RemountBlocker::ListNode) };
     let Some(&container_idx) = node_index.get(&container_id) else { return Some(RemountBlocker::ListNode) };
     let Some(n) = nodes.get(container_idx) else { return Some(RemountBlocker::ListNode) };
-    if !(n.id == container_id && n.path == path && !n.hidden && n.virtual_items() && !n.virtual_list() && n.growth.is_none()) {
+    if !(n.id == container_id && n.path == path && !n.hidden() && n.virtual_items() && !n.virtual_list() && n.growth.is_none()) {
         return Some(RemountBlocker::ListNode);
     }
     if n.scroll.is_some() && n.scroll_axes.x() {

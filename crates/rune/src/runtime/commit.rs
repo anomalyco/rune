@@ -663,6 +663,7 @@ pub(super) struct Measurement<'a> {
     pub(super) layout: &'a mut LayoutEngine,
     pub(super) node_index: &'a mut NodeIndex,
     pub(super) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
+    pub(super) tables: &'a mut types::NodeTables,
     pub(super) memo: &'a mut crate::memo::MemoCache,
     pub(super) next_id: &'a mut u64,
     pub(super) scrolls: &'a mut HashMap<NodeId, ScrollState>,

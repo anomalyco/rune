@@ -41,7 +41,7 @@ impl RuntimeCore {
         if self.host.page.is_none() { return Vec::new(); }
         self.tree.nodes.iter()
             .filter(|n| n.scroll_axes == crate::el::ScrollAxes::X)
-            .filter_map(|n| self.scroll.scrolls.get(&n.id).map(|st| (n.path.to_string(), st.x.offset as f32, n.flow == crate::el::Flow::Rtl)))
+            .filter_map(|n| self.scroll.scrolls.get(&n.id).map(|st| (n.path.to_string(), st.x.offset as f32, n.flow() == crate::el::Flow::Rtl)))
             .collect()
     }
 

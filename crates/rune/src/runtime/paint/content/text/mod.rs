@@ -102,7 +102,8 @@ impl RuntimeCore {
                 return None;
             };
             let flow = laid.view();
-            let ins = n.inset.map(|v| v * zk * s);
+            let raw_ins = self.tree.tables.node_inset(n);
+            let ins = raw_ins.map(|v| v * zk * s);
             let zr = if cover.is_none() && n.input.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
                 [zr[0] + exact_off[0], zr[1] + exact_off[1], zr[2] + exact_off[0], zr[3] + exact_off[1]]
             } else {
@@ -115,7 +116,7 @@ impl RuntimeCore {
                 text_y(spec, y0, y1, text_height(spec, flow, s) * tk),
             ];
             let still_origin = still_r.map(|sr| {
-                let sins = n.inset.map(|v| v * raster * s);
+                let sins = raw_ins.map(|v| v * raster * s);
                 let (sx0, sx1) = (sr[0] + sins[0], sr[2] - sins[2]);
                 let (sy0, sy1) = (sr[1] + sins[1], sr[3] - sins[3]);
                 [

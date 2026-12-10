@@ -364,7 +364,7 @@ impl RuntimeCore {
             if self.tree.has_hover_scale || self.tree.has_group_scale { self.push_scale_flips(i, top, captured, alone, shared, flips); }
             if !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()) || self.subtree_exiting(i) { continue; }
             if let Some(f) = self.hover_flip(i, top, captured, alone, shared)
-                && (f.changed || n.hover_motion().is_some())
+                && (f.changed || n.hover_motion(&self.tree.tables).is_some())
             {
                 flips.push(f);
             }
@@ -555,7 +555,7 @@ impl RuntimeCore {
         // Keep an already-lit element on while pointer_hovers stays true; capture still gates new entries and shared/keyboard hover.
         let on = allowed && (inside || held) && !shadowed
             && (captured.is_none_or(|p| holds(&n.path, p)) || (prev > 0.0 && pointer_inside));
-        let anim = match n.hover_motion() {
+        let anim = match n.hover_motion(&self.tree.tables) {
             Some((enter, exit)) => if on { enter } else { exit },
             None if on => Anim::INSTANT,
             None => rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT).into(),

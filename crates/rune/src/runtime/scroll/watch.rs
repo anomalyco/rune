@@ -53,7 +53,7 @@ fn viewport_scroll_pos(
         };
         [near(p.rect.w, viewport[0]), near(p.rect.h, viewport[1])]
     });
-    let direction = match n.flow {
+    let direction = match n.flow() {
         crate::el::Flow::Ltr => crate::Direction::Ltr,
         crate::el::Flow::Rtl => crate::Direction::Rtl,
     };
@@ -89,7 +89,7 @@ impl RuntimeCore {
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
             let n = &self.tree.nodes[i];
-            if n.hidden {
+            if n.hidden() {
                 continue;
             }
             let obs = n.handlers.get().and_then(|h| h.on_scroll_offset.as_ref());

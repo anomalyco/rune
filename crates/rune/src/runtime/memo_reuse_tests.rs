@@ -34,8 +34,8 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
-        assert_eq!(a.inset, b.inset, "{step}: node[{idx}] inset ({})", a.path);
-        assert_eq!(a.inert, b.inert, "{step}: node[{idx}] inert ({})", a.path);
+        assert_eq!(memo_rt.tree.tables.node_inset(a), fresh_rt.tree.tables.node_inset(b), "{step}: node[{idx}] inset ({})", a.path);
+        assert_eq!(a.inert(), b.inert(), "{step}: node[{idx}] inert ({})", a.path);
         assert_eq!(a.scale_track(), b.scale_track(), "{step}: node[{idx}] scale_track ({})", a.path);
         assert_eq!(a.group_fade(), b.group_fade(), "{step}: node[{idx}] group_fade ({})", a.path);
         assert_eq!(a.elided, b.elided, "{step}: node[{idx}] elided ({})", a.path);

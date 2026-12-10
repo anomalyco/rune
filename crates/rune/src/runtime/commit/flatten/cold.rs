@@ -9,6 +9,10 @@ use crate::runtime::types::NodeRare;
 fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
     meta.custom_role.is_some()
         || meta.trace_namespace.is_some()
+        || meta.window_drag != crate::el::WindowDrag::None
+        || meta.ime_purpose != crate::ImePurpose::Normal
+        || meta.motion_overflow.is_some()
+        || meta.hover_within_overflow.is_some()
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
@@ -122,6 +126,11 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             help_anchor: None,
             data: Vec::new(),
             retained_layer: None,
+            window_drag: meta.window_drag,
+            ime_purpose: meta.ime_purpose,
+            motion_overflow: meta.motion_overflow,
+            hover_within_overflow: meta.hover_within_overflow,
+            inset_overflow: None,
             scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
@@ -219,6 +228,11 @@ macro_rules! node_cold_from {
                 help_anchor: take_field!($mode, $c.help_anchor),
                 data: take_field!($mode, $c.data),
                 retained_layer: take_field!($mode, $c.retained_layer),
+                window_drag: $m.window_drag,
+                ime_purpose: $m.ime_purpose,
+                motion_overflow: $m.motion_overflow,
+                hover_within_overflow: $m.hover_within_overflow,
+                inset_overflow: None,
                 scroll_chrome: $m.scroll_chrome,
                 #[cfg(debug_assertions)]
                 scroll_source: $c.scroll_source,

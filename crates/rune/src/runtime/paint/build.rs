@@ -49,7 +49,7 @@ impl RuntimeCore {
             self.close_layers_for_node(i, node_parent, &mut layers, &mut active_cache, &mut glyph_count);
             self.keep_open(i, glyph_count);
             let mut pinh = node_parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
-            if self.tree.nodes[i].hidden {
+            if self.tree.nodes[i].hidden() {
                 self.skip_hidden_paint_node(i, pinh);
                 continue;
             }
@@ -311,7 +311,7 @@ impl RuntimeCore {
                 raw_edges[3] = raw_edges[1] + self.paint.row_h[i];
             }
             if self.tree.has_sticky {
-                pose::update_sticky_frame(&mut self.scroll.sticky_frame, i, n, raw_edges);
+                pose::update_sticky_frame(&mut self.scroll.sticky_frame, i, n, self.tree.tables.node_inset(n), raw_edges);
             }
             let base_edges = raw_edges;
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
@@ -610,7 +610,7 @@ impl RuntimeCore {
                 }
             }
             let m = filter_margin + 2.0;
-            let vis_r = paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s);
+            let vis_r = paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s);
             let eff_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
             let mut visible = match node_turn {
                 None => {
@@ -684,7 +684,7 @@ impl RuntimeCore {
             let input_caret = n.input.as_ref().filter(|input| input.edit.focused && self.can_focus(i) && !self.node_disabled(i))
                 .filter(|_| !self.motion.flights().iter().any(|f| n.key.as_deref() == Some(&f.source_key)
                     && f.alphas(f.destination, now, self.reduced_motion).0 > 0.0))
-                .and_then(|_| input_caret(n, r, sc, s, gliding, &mut self.edit.input_scroll));
+                .and_then(|_| input_caret(n, self.tree.tables.node_inset(n), r, sc, s, gliding, &mut self.edit.input_scroll));
             if let Some((_, area)) = input_caret {
                 if n.input.as_ref().is_some_and(|input| !input.edit.is_secure()) && !self.is_node_read_only(i) {
                     self.ime_area = Some(area);
@@ -698,7 +698,7 @@ impl RuntimeCore {
             }
             let paint_visible = clip[2] > clip[0] && clip[3] > clip[1] && if in_cache {
                 let cr = direct_shape_turn.map_or_else(
-                    || paint_content::clip::expand_text_line_layout_x(n, r, sc, s),
+                    || paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), r, sc, s),
                     |(angle, pivot)| Turn::from_layer(crate::render::LayerTransform::Rotate { angle, pivot }, [r[0], r[1], w, h], NO_CLIP).bbox(r),
                 );
                 cr[2] >= clip[0] - filter_margin - 2.0

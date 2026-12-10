@@ -13,9 +13,9 @@ pub(in crate::runtime) struct LinkState {
 
 /// Where node `n`'s text starts inside its border box `rect` (points, x0 y0 x1 y1), its text
 /// drawn `k` times its size.
-pub(crate) fn origin(n: &Node, spec: &TextSpec, flow: TextFlow<'_>, rect: [f32; 4], s: f32, k: f32) -> [f32; 2] {
-    let x = text_x(spec, rect[0] + n.inset[0] * k, rect[2] - n.inset[2] * k, text_width(flow.full_width() * k) / s, flow.flow());
-    let y = text_y(spec, rect[1] + n.inset[1] * k, rect[3] - n.inset[3] * k, text_height(spec, flow, s) * k / s);
+pub(crate) fn origin(inset: [f32; 4], spec: &TextSpec, flow: TextFlow<'_>, rect: [f32; 4], s: f32, k: f32) -> [f32; 2] {
+    let x = text_x(spec, rect[0] + inset[0] * k, rect[2] - inset[2] * k, text_width(flow.full_width() * k) / s, flow.flow());
+    let y = text_y(spec, rect[1] + inset[1] * k, rect[3] - inset[3] * k, text_height(spec, flow, s) * k / s);
     [x, y]
 }
 
@@ -238,8 +238,9 @@ impl RuntimeCore {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
         let Some(spec) = &n.text() else { return Vec::new() };
+        let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
-            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
             let mut out = Vec::with_capacity(spans.size_hint().0);
             for (k, (start, end)) in spans.enumerate() {
                 pt.for_each_range_box(start as usize, end as usize, |r| out.push((k, tf.rect_x0y0x1y1(r))));
@@ -249,7 +250,7 @@ impl RuntimeCore {
         let Some(laid) = &n.text_layout() else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = origin(n, spec, flow, rect, s, z);
+        let [ox, oy] = origin(ins, spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let len = layout_len(n, spec);
         let mut out = Vec::with_capacity(spans.size_hint().0);
@@ -271,8 +272,9 @@ impl RuntimeCore {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
         let Some(spec) = &n.text() else { return Vec::new() };
+        let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
-            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
             let mut out = Vec::with_capacity(spans.size_hint().0);
             for (k, start, end) in spans {
                 pt.for_each_range_box(start as usize, end as usize, |r| out.push((k, tf.rect_x0y0x1y1(r))));
@@ -282,7 +284,7 @@ impl RuntimeCore {
         let Some(laid) = &n.text_layout() else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = origin(n, spec, flow, rect, s, z);
+        let [ox, oy] = origin(ins, spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let len = layout_len(n, spec);
         let mut out = Vec::with_capacity(spans.size_hint().0);
@@ -359,7 +361,7 @@ impl RuntimeCore {
         if !ux.is_finite() || !uy.is_finite() { return None; }
         if let Some(pt) = spec.positioned() {
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
             for (k, (start, end)) in spans.into_iter().enumerate() {
                 let mut matched = false;
                 pt.for_each_range_box(start as usize, end as usize, |r| {
@@ -376,7 +378,7 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let orig = origin(n, spec, flow, rect, s, z);
+        let orig = origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let hit = |k: usize, start: u32, end: u32| {
             let boxes = if include_pill_chips {

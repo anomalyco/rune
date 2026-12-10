@@ -27,7 +27,7 @@ pub(super) struct ListPlan {
     pub(super) quiet: Vec<bool>,
     pub(super) built_rows: Vec<(usize, usize, El)>,
     #[allow(clippy::type_complexity)]
-    pub(super) keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<Rc<(Anim, Anim)>>)>,
+    pub(super) keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<(Anim, Anim)>)>,
 }
 
 impl ListPlan {
@@ -72,8 +72,28 @@ impl Plan {
 
 impl Node {
     pub(in crate::runtime) fn take_moved(slot: &mut Self) -> Self {
+        debug_assert!(
+            !slot.has_table_overflow(),
+            "Node::take_moved must not replace a table-overflow slot with moved_stub"
+        );
         let stub = Self::moved_stub(slot);
         let mut n = std::mem::replace(slot, stub);
+        if n.is_secure() {
+            n.set_text_layout(None);
+            n.set_elided(None);
+            n.clear_tabular_layout();
+        } else if !n.text().is_some_and(|t| t.cold.live.is_some()) {
+            n.clear_tabular_layout();
+        }
+        n.clear_commit_marks();
+        n.clear_run_layout();
+        n
+    }
+
+    /// Clones a reusable slot carrying a rare table-overflow payload without replacing it with
+    /// `moved_stub`, preserving non-secure `text_layout`, `elided`, and `epoch` for `PaintKeep`.
+    pub(in crate::runtime) fn clone_moved(slot: &Self) -> Self {
+        let mut n = slot.clone();
         if n.is_secure() {
             n.set_text_layout(None);
             n.set_elided(None);
@@ -129,18 +149,23 @@ fn move_slice(
             copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             copy.target = [0.0; 4];
             copy.local = MRect::ZERO;
-            copy.inset = [0.0; 4];
+            copy.clear_inset();
             copy.clear_run_layout();
             copy
         } else {
-            let mut n = Node::take_moved(slot);
+            let mut n = if slot.has_table_overflow() {
+                has_input = true;
+                Node::clone_moved(slot)
+            } else {
+                Node::take_moved(slot)
+            };
             n.set_scale_track(false);
             n.set_group_fade(false);
             n.set_virtual_mount(virtual_mount);
             n.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             n.target = [0.0; 4];
             n.local = MRect::ZERO;
-            n.inset = [0.0; 4];
+            n.clear_inset();
             n
         };
         if let Some(b) = boundary.as_deref_mut() {
@@ -164,6 +189,7 @@ pub(super) struct EmitCtx<'a> {
     pub(super) empty_committed: &'a HashMap<u64, memo_reuse::FlattenedMemo>,
     pub(super) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(super) next_id: &'a mut u64,
+    pub(super) tables: &'a mut types::NodeTables,
     pub(super) foreground: Option<Color>,
     pub(super) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(super) scale: f32,
@@ -220,22 +246,23 @@ impl EmitCtx<'_> {
         self.old_to_new[old_idx] = new_idx as u32;
         let slot = &mut self.old_nodes[old_idx];
         let old_parent = slot.parent();
-        let mut n = Node::take_moved(slot);
+        let moved = !slot.has_table_overflow();
+        let mut n = if moved { Node::take_moved(slot) } else { Node::clone_moved(slot) };
         n.set_scale_track(false);
         n.set_group_fade(false);
         n.set_virtual_mount(virtual_mount);
         n.set_parent(old_parent.map(|p| self.old_to_new[p] as usize));
         n.target = [0.0; 4];
         n.local = MRect::ZERO;
-        n.inset = [0.0; 4];
-        let info = (new_idx, n.id, n.taffy, n.motion, n.in_row());
+        n.clear_inset();
+        let info = (new_idx, n.id, n.taffy, self.tables.node_motion(&n), n.in_row());
         self.nodes.push(n);
         self.reused.push(memo_reuse::ReusedSpan {
             new_start: new_idx,
             old_start: old_idx,
             len: 1,
             same_path: true,
-            moved: true,
+            moved,
         });
         info
     }
@@ -265,6 +292,7 @@ impl EmitCtx<'_> {
             reused: std::mem::take(&mut self.reused),
             path_ids: &mut *self.path_ids,
             next_id: &mut *self.next_id,
+            tables: &mut *self.tables,
             foreground: self.foreground,
             live_clock: None,
             lands: false,

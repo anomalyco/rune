@@ -73,7 +73,7 @@ fn inherited_hover_curves_leave_descendants_visuals_shared() {
     let rows: Vec<_> = rt.tree.nodes.iter().filter(|n| n.path.rsplit('/').next().is_some_and(|k| k.starts_with("row-"))).collect();
     assert_eq!(rows.len(), 4);
     for n in rows {
-        assert!(n.hover_motion().is_some(), "{} goes by its group's curves", n.path);
+        assert!(n.hover_motion(&rt.tree.tables).is_some(), "{} goes by its group's curves", n.path);
         assert!(n.vis.cold.is_empty(), "{} keeps no cold visuals of its own", n.path);
     }
 }

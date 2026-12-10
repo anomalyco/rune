@@ -18,7 +18,7 @@ impl Measurement<'_> {
         let park_env = self.committing.then(|| keeps::park_env(self));
         for (path, v) in self.virtuals.iter_mut() {
             let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list()) else { continue };
-            if nodes[ci].hidden { continue; }
+            if nodes[ci].hidden() { continue; }
             if v.is_grid() {
                 let cols = v.grid_cols;
                 let mut row_max: HashMap<usize, f32> = HashMap::default();
@@ -57,7 +57,7 @@ impl Measurement<'_> {
             }
             if let Some(env) = park_env { v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env); }
             let Some(si) = node_at(self.path_ids, self.node_index, nodes, &v.scroll_path, |_| true) else { continue };
-            if nodes[si].hidden { continue; }
+            if nodes[si].hidden() { continue; }
             let scroll = &nodes[si];
             let Some(scroll_spec) = scroll.scroll else { continue };
             let (vp_ext, c_pos, s_pos, c_ext) = if v.horizontal {
@@ -233,9 +233,9 @@ impl Measurement<'_> {
             self.viewport.1
         };
         let prev_scroll = has_scroll.then(|| self.committed_node(scroll_path)).flatten();
-        let prev_scroll_hidden = prev_scroll.is_some_and(|i| self.nodes[i].hidden);
+        let prev_scroll_hidden = prev_scroll.is_some_and(|i| self.nodes[i].hidden());
         let extent = match prev_scroll {
-            Some(i) if !self.nodes[i].hidden => {
+            Some(i) if !self.nodes[i].hidden() => {
                 let (old, root_old) = if horizontal {
                     (self.nodes[i].local.w, self.nodes[0].local.w)
                 } else {
@@ -289,7 +289,7 @@ impl Measurement<'_> {
             v.grid_fixed_cols = gs.cols;
             let avail_w = if !self.pass.trusts_estimates() && let Some(w) = v.grid_measured_width {
                 w
-            } else if !tx.relayout && let Some(li) = list && !self.nodes[li].hidden && self.nodes[li].local.w > 0.0 {
+            } else if !tx.relayout && let Some(li) = list && !self.nodes[li].hidden() && self.nodes[li].local.w > 0.0 {
                 self.nodes[li].local.w
             } else if el_bound_w.is_finite() {
                 el_bound_w

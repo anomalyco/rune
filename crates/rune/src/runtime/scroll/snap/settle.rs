@@ -220,7 +220,7 @@ impl RuntimeCore {
         match (sx, sy) {
             (true, true) => {
                 let pad = vspec.effective_padding(vn.scroll_edges.margin);
-                let (px, py) = (axis_snapport(vn.target, pad, vn.flow, true), axis_snapport(vn.target, pad, vn.flow, false));
+                let (px, py) = (axis_snapport(vn.target, pad, vn.flow(), true), axis_snapport(vn.target, pad, vn.flow(), false));
                 let cx = if st.x.offset.is_finite() { st.x.offset.clamp(0.0, st.x.max.max(0.0)) } else { 0.0 };
                 let cy = if st.offset.is_finite() { st.offset.clamp(0.0, st.max.max(0.0)) } else { 0.0 };
                 let mut joint: Option<(NodeId, f64)> = None;
@@ -228,8 +228,8 @@ impl RuntimeCore {
                     if cspec.align_x == ScrollSnapAlign::None || cspec.align_y == ScrollSnapAlign::None { return; }
                     let cn = &self.tree.nodes[j];
                     let v_origin = self.virtual_layout_origin_between(j, i);
-                    let ax = axis_snap_area_shifted(vn.target, cn.target, cspec.margin, vn.flow, true, v_origin);
-                    let ay = axis_snap_area_shifted(vn.target, cn.target, cspec.margin, vn.flow, false, v_origin);
+                    let ax = axis_snap_area_shifted(vn.target, cn.target, cspec.margin, vn.flow(), true, v_origin);
+                    let ay = axis_snap_area_shifted(vn.target, cn.target, cspec.margin, vn.flow(), false, v_origin);
                     if !cross_overlaps(px, cx, ax) || !cross_overlaps(py, cy, ay) { return; }
                     let (Some((ox, _)), Some((oy, _))) = (
                         snap_target_offset(px, ax, cspec.align_x, st.x.max, cx, true),

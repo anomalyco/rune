@@ -38,7 +38,7 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let left = n.target[0] + n.inset[0];
+    let left = n.target[0] + rt.core().tree.tables.node_inset(n)[0];
     if byte == 0 {
         return left + 0.5;
     }

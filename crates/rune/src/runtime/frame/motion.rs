@@ -282,7 +282,7 @@ impl RuntimeCore {
         let had_flights = !self.motion.flights().is_empty();
         let before_flights_len = self.instances.len();
         let flights_active = self.paint.draw_text_flights(
-            self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
+            self.motion.flights_mut(), &self.tree.nodes, &self.tree.tables, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
         );
         if had_flights || flights_active || self.instances.len() != before_flights_len {
@@ -342,6 +342,7 @@ impl RuntimeCore {
             let tracing = self.tracing();
             self.motion.capture_flights(
                 &self.tree.nodes,
+                &self.tree.tables,
                 &mut self.paint,
                 &mut self.text,
                 self.env.scale,

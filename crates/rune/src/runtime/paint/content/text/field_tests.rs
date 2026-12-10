@@ -336,7 +336,7 @@ fn render_align_pair(case: AlignPairCase, scale: f32) -> ((f32, f32), (f32, f32)
     let filled_bounds = glyph_x_bounds(&rt, "filled", scale);
     let rect = rt.presented("empty").expect("empty rect").0;
     let empty_idx = find_field_node(&rt, "empty");
-    let inset = rt.tree.nodes[empty_idx].inset;
+    let inset = rt.tree.tables.node_inset(&rt.tree.nodes[empty_idx]);
     let filled_idx = find_field_node(&rt, "filled");
     let flow = rt.tree.nodes[filled_idx]
         .text_layout()

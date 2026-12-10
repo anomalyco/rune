@@ -193,7 +193,7 @@ impl RuntimeCore {
                         *why |= CommitWhy::RETAINED;
                     }
                     let tracing = self.tracing();
-                    self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
+                    self.motion.capture_flights(&self.tree.nodes, &self.tree.tables, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
                     match self.commit.pending_settle() {
                         commit::PendingSettle::PinBottom => tx.settle(),
                         commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),

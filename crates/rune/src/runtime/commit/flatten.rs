@@ -312,18 +312,25 @@ fn take_foreground(
 }
 
 /// The `El::hover_motion_within` pair a node goes by: its own, else its anchor's, else its
-/// parent's.
+/// parent's, returned as a per-tree table index plus overflow payload.
 #[inline(always)]
 fn inherit_hover_within(
     vis: &Visual,
     above: Option<&crate::el::Anchor>,
     parent: Option<usize>,
     nodes: &[Node],
-) -> Option<Rc<(Anim, Anim)>> {
-    if vis.hover_within.is_none() && above.is_none() && parent.is_none_or(|p| nodes[p].hover_within.is_none()) {
-        return None;
+    tables: &mut types::NodeTables,
+) -> (u8, Option<Box<(Anim, Anim)>>) {
+    if vis.hover_within.is_none() && above.is_none() {
+        let Some(p) = parent else {
+            return (types::NodeTables::NO_HOVER_WITHIN, None);
+        };
+        let p_idx = nodes[p].hover_within_idx;
+        if p_idx != types::NodeTables::OVERFLOW {
+            return (p_idx, None);
+        }
     }
-    inherit_hover_within_slow(vis, above, parent, nodes)
+    inherit_hover_within_slow(vis, above, parent, nodes, tables)
 }
 
 #[inline(never)]
@@ -332,13 +339,15 @@ fn inherit_hover_within_slow(
     above: Option<&crate::el::Anchor>,
     parent: Option<usize>,
     nodes: &[Node],
-) -> Option<Rc<(Anim, Anim)>> {
-    vis.hover_within.clone().or_else(|| {
+    tables: &mut types::NodeTables,
+) -> (u8, Option<Box<(Anim, Anim)>>) {
+    let pair = vis.hover_within.as_deref().copied().or_else(|| {
         above
             .and_then(|a| nodes.iter().position(|n| n.key.as_deref() == Some(a.key.as_str())))
-            .and_then(|j| nodes[j].hover_within.clone())
-            .or_else(|| parent.and_then(|p| nodes[p].hover_within.clone()))
-    })
+            .and_then(|j| tables.node_hover_within(&nodes[j]))
+            .or_else(|| parent.and_then(|p| tables.node_hover_within(&nodes[p])))
+    });
+    tables.intern_hover_within(pair)
 }
 
 pub(in crate::runtime) fn flatten_with_buf(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
@@ -389,9 +398,9 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
             _ => None,
         };
         if built_pair.is_some() || list_id.is_some() {
-            let (inherited, hover_within) = memo_reuse::inherited_for(parent, t.nodes, motion, in_row, scale, t.memo_ctx.foreground);
+            let (inherited, hover_within) = memo_reuse::inherited_for(parent, t.nodes, t.memo_ctx.tables, motion, in_row, scale, t.memo_ctx.foreground);
             (
-                built_pair.map(|(id, expanded)| (id, expanded, inherited, hover_within.clone())),
+                built_pair.map(|(id, expanded)| (id, expanded, inherited, hover_within)),
                 list_id.map(|id| (id, inherited, hover_within)),
             )
         } else {
@@ -441,7 +450,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     });
     let parent_flow = match portal_meta {
         Some(m) if m.owner_directed() => m.owner_flow,
-        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow),
+        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow()),
     };
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
     let directed = flags.dir().is_some()
@@ -449,14 +458,14 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         || parent.is_some_and(|p| t.nodes[p].directed());
     let hidden = el_ref.style.is_hidden()
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_hidden)
-        || parent.is_some_and(|p| t.nodes[p].hidden);
+        || parent.is_some_and(|p| t.nodes[p].hidden());
     let inert = hidden
         || flags.has(ElFlags::INERT)
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_inert)
-        || parent.is_some_and(|p| t.nodes[p].inert);
+        || parent.is_some_and(|p| t.nodes[p].inert());
     let selection_off = crate::el::selection_off(
         el_ref.cold.selection_enabled,
-        portal_meta.is_some_and(crate::el::PortalMeta::owner_selection_off) || parent.is_some_and(|p| t.nodes[p].selection_off),
+        portal_meta.is_some_and(crate::el::PortalMeta::owner_selection_off) || parent.is_some_and(|p| t.nodes[p].selection_off()),
     );
     let in_secure = el_ref.cold.a11y.secure
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_in_secure)
@@ -518,7 +527,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
             grad.mirror_x();
         }
     }
-    let hover_within = inherit_hover_within(el.vis(&s), el.as_el().cold.above.as_ref(), parent, t.nodes);
+    let (hover_within_idx, hover_within_overflow) = inherit_hover_within(el.vis(&s), el.as_el().cold.above.as_ref(), parent, t.nodes, t.memo_ctx.tables);
     let pixel_aspect = el.vis(&s).pixels.as_ref()
         .filter(|_| {
             el.vis(&s).pixels_wrap.is_none() && {
@@ -645,10 +654,15 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         let st = style.as_ref();
         !matches!(st.position(), Position::Absolute | Position::Fixed) && st.display() != Display::None
     };
+    let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(motion);
     let cold = if E::cold_is_empty(&cold)
         && custom_role.is_none()
         && trace_namespace.is_none()
         && memo.is_none()
+        && window_drag == crate::el::WindowDrag::None
+        && ime_purpose == crate::ImePurpose::Normal
+        && motion_overflow.is_none()
+        && hover_within_overflow.is_none()
         && pixel_aspect.is_none()
         && aspect_fit.is_none()
         && input.is_none()
@@ -659,7 +673,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     {
         crate::cold::Cold::default()
     } else {
-        E::pack_cold(cold, ColdMeta { custom_role, trace_namespace, memo, mirror, mirror_shadows, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale, scroll_chrome })
+        E::pack_cold(cold, ColdMeta { custom_role, trace_namespace, memo, window_drag, ime_purpose, motion_overflow, hover_within_overflow, mirror, mirror_shadows, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale, scroll_chrome })
     };
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
@@ -675,10 +689,12 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     node_flags.set(types::NodeFlags::VIRTUAL_LIST, virtual_list);
     node_flags.set(types::NodeFlags::VIRTUAL_ITEMS, virtual_items);
     node_flags.set(types::NodeFlags::SELECTION_GROUP, flags.has(ElFlags::SELECTION_GROUP));
-    node_flags.set_window_drag(window_drag);
+    node_flags.set(types::NodeFlags::HIDDEN, hidden);
+    node_flags.set(types::NodeFlags::INERT, inert);
+    node_flags.set_flow(flow);
     node_flags.set(types::NodeFlags::IME_CURSOR, flags.has(ElFlags::IME_CURSOR));
     node_flags.set_ime_option_as_alt(option_as_alt);
-    node_flags.set_ime_purpose(ime_purpose);
+    node_flags.set(types::NodeFlags::SELECTION_OFF, selection_off);
     node_flags.set(types::NodeFlags::IN_FLOW, in_flow);
     node_flags.set(types::NodeFlags::REBUILT, true);
     node_flags.set(types::NodeFlags::REPAINTED, true);
@@ -687,11 +703,12 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     t.nodes.push(Node {
         id, path, key,
         text_node: text.map(|spec| Box::new(types::NodeText::new(spec))),
-        handlers, cold, vis, hover_within,
-        target: [0.0; 4], local: MRect::ZERO, inset: [0.0; 4],
-        motion, taffy: SlotId(0), epoch: crate::runtime::paint_keep::next_epoch(),
+        handlers, cold, vis,
+        target: [0.0; 4], local: MRect::ZERO,
+        taffy: SlotId(0), epoch: crate::runtime::paint_keep::next_epoch(),
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag,
-        vis_flags, hidden, inert, selection_off, flow,
+        vis_flags,
+        hover_within_idx, motion_idx, inset_idx: types::NodeTables::ZERO_INSET,
     });
     if let Some((live_placeholder, live_text_seen)) = frozen_live_state
         && (live_placeholder.is_some() || live_text_seen.is_some())

@@ -352,7 +352,7 @@ impl RuntimeCore {
     /// Whether node `i` is outside `El::inert` and was not blocked by any modal layer already
     /// active when the held key went down.
     fn allowed_at_press(&self, i: usize, press_modals: &[PressModal]) -> bool {
-        if self.tree.nodes.get(i).is_none_or(|n| n.inert) {
+        if self.tree.nodes.get(i).is_none_or(|n| n.inert()) {
             return false;
         }
         if self.modal_member(i) {
