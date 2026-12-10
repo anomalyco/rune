@@ -1,5 +1,7 @@
 //! Matching preferred languages to supported locales.
 
+use std::borrow::Cow;
+
 use icu_locale::{LanguageIdentifier, Locale, LocaleExpander, subtags::Language};
 
 struct ParsedTag {
@@ -25,7 +27,8 @@ struct ParsedTag {
 pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>, supported: &[&str]) -> Option<usize> {
     let expander = LocaleExpander::new_extended();
     let parse = |tag: &str| {
-        let raw = Locale::try_from_str(&tag.replace('_', "-")).ok()?.id;
+        let normalized = normalize_tag_sep(tag);
+        let raw = Locale::try_from_str(&normalized).ok()?.id;
         let mut max = raw.clone();
         expander.maximize(&mut max);
         Some(ParsedTag { raw, max })
@@ -49,6 +52,30 @@ pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>, supported: &[
                 .flatten()
         })
     })
+}
+
+fn normalize_tag_sep(tag: &str) -> Cow<'_, str> {
+    let bytes = tag.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'_') else {
+        return Cow::Borrowed(tag);
+    };
+    let mut out = String::with_capacity(tag.len());
+    out.push_str(&tag[..first]);
+    let mut i = first;
+    while i < bytes.len() {
+        if bytes[i] == b'_' {
+            out.push('-');
+            i += 1;
+        } else {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'_' {
+                i += 1;
+            }
+            out.push_str(&tag[start..i]);
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn is_norwegian(language: Language) -> bool {

@@ -542,12 +542,22 @@ pub struct SpanBoxRun {
 /// weight, italic, and monospace attributes of all overlapping spans.
 #[doc(hidden)]
 pub fn flatten_spans(spans: &[Span]) -> Vec<Span> {
-    if spans.len() <= 1
-        || spans
-            .windows(2)
-            .all(|w| w[0].start < w[0].end && w[0].end <= w[1].start)
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    if spans.len() == 1 {
+        return if spans[0].start < spans[0].end { vec![spans[0].clone()] } else { Vec::new() };
+    }
+    if spans
+        .windows(2)
+        .all(|w| w[0].start < w[0].end && w[0].end <= w[1].start)
     {
-        return spans.iter().filter(|s| s.start < s.end).cloned().collect();
+        let valid_len = if spans.last().is_some_and(|s| s.start < s.end) {
+            spans.len()
+        } else {
+            spans.len() - 1
+        };
+        return spans[..valid_len].to_vec();
     }
     let mut bounds = Vec::with_capacity(spans.len() * 2);
     let mut order: Vec<usize> = Vec::with_capacity(spans.len());

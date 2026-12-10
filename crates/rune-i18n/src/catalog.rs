@@ -222,19 +222,18 @@ pub(crate) fn blob<'m, 's>(
     let mut text = String::new();
     let mut spans = Vec::with_capacity(keys.len() * 8);
     for key in keys {
-        let own = message(key);
-        let isolated = if own.is_none() {
-            isolate(key).map(|m| format!("\u{2066}{m}\u{2069}"))
+        let (start, len) = if let Some(message) = message(key) {
+            let start = text.len() as u32;
+            text.push_str(message);
+            (start, message.len() as u32)
+        } else if let Some(fallback) = isolate(key) {
+            let start = text.len() as u32;
+            text.push('\u{2066}');
+            text.push_str(fallback);
+            text.push('\u{2069}');
+            (start, (text.len() - start as usize) as u32)
         } else {
-            None
-        };
-        let (start, len) = match own.or(isolated.as_deref()) {
-            Some(message) => {
-                let start = text.len() as u32;
-                text.push_str(message);
-                (start, message.len() as u32)
-            }
-            None => (u32::MAX, 0),
+            (u32::MAX, 0)
         };
         spans.extend_from_slice(&start.to_le_bytes());
         spans.extend_from_slice(&len.to_le_bytes());
@@ -310,8 +309,13 @@ fn ancestor_has_any_plural_form<'s>(
     base: &str,
     ancestor_message: &impl Fn(usize, &str) -> Option<&'s str>,
 ) -> bool {
+    let mut key = String::with_capacity(base.len() + 6);
+    key.push_str(base);
+    key.push('.');
+    let prefix_len = key.len();
     PluralCategory::ALL.iter().any(|c| {
-        let key = format!("{base}.{}", c.suffix());
+        key.truncate(prefix_len);
+        key.push_str(c.suffix());
         ancestor_message(anc, &key).is_some()
     })
 }
