@@ -633,6 +633,9 @@ mod rev_tests;
 #[path = "shape_live_tests.rs"]
 mod live_tests;
 #[cfg(test)]
+#[path = "shape_active_splice_tests.rs"]
+mod active_splice_tests;
+#[cfg(test)]
 #[path = "shape/diagram_tests.rs"]
 mod diagram_tests;
 #[cfg(test)]

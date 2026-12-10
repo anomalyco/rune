@@ -19,6 +19,7 @@ pub(in crate::runtime) struct IdlePaintStamp {
     node_count: usize,
     build_gen: u64,
     live_text_gen: u64,
+    live_layout_gen: u64,
     composition_gen: u64,
     touch_selection_rev: u64,
     scale_bits: u32,
@@ -33,6 +34,13 @@ pub(in crate::runtime) struct IdlePaintStamp {
     active_shape_hash: u64,
     caret_blink_stamp: u64,
     state_hash: u64,
+}
+
+impl IdlePaintStamp {
+    #[inline]
+    fn matches_ignoring_active_shapes(self, other: Self) -> bool {
+        Self { active_shape_hash: 0, ..self } == Self { active_shape_hash: 0, ..other }
+    }
 }
 
 impl RuntimeCore {
@@ -207,20 +215,7 @@ impl RuntimeCore {
             bh.write_u8(0);
         }
 
-        let mut active_shape_hash = 0u64;
-        if self.tree.has_versioned_shapes() {
-            let mut sh = rune_motion::Fx::default();
-            for &i in &self.tree.versioned_shape_nodes {
-                if let Some(n) = self.tree.nodes.get(i)
-                    && let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
-                    && sb.is_active()
-                {
-                    sh.write_u64(n.id.0);
-                    sh.write_u64(sb.current_rev());
-                }
-            }
-            active_shape_hash = sh.finish();
-        }
+        let active_shape_hash = self.active_shape_hash(false);
 
         IdlePaintStamp {
             commits: self.commit.commits,
@@ -228,6 +223,7 @@ impl RuntimeCore {
             node_count: self.tree.nodes.len(),
             build_gen: self.tree.build_gen,
             live_text_gen: self.frame.live_text_gen,
+            live_layout_gen: self.frame.live_layout_gen,
             composition_gen: self.edit.composition_gen,
             touch_selection_rev: self.edit.touch_selection_rev,
             scale_bits: self.env.scale.to_bits(),
@@ -243,6 +239,28 @@ impl RuntimeCore {
             caret_blink_stamp: bh.finish(),
             state_hash: h.finish(),
         }
+    }
+
+    fn active_shape_hash(&self, painted: bool) -> u64 {
+        if !self.tree.has_versioned_shapes() {
+            return 0;
+        }
+        let mut sh = rune_motion::Fx::default();
+        for &i in &self.tree.versioned_shape_nodes {
+            if let Some(n) = self.tree.nodes.get(i)
+                && let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
+                && sb.is_active()
+            {
+                sh.write_u64(n.id.0);
+                let rev = if painted {
+                    sb.last_painted_rev().unwrap_or(0)
+                } else {
+                    sb.current_rev()
+                };
+                sh.write_u64(rev);
+            }
+        }
+        sh.finish()
     }
 
     /// Attempts to skip [`RuntimeCore::build`] either during a quiet resting timer step
@@ -264,17 +282,53 @@ impl RuntimeCore {
             return false;
         }
         let all_images_current = self.images.all_shown_current();
+        let dirty_active_shape = self.has_dirty_active_shape();
         let idle_quiet = self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
             && self.paint.fast.frame_quiet
-            && !self.has_dirty_active_shape()
+            && !dirty_active_shape
             && all_images_current;
         let pixels_in_place = !all_images_current
             && self.paint.fast.frame_pixels_candidate
             && !self.has_dirty_shape_for_mode();
-        if !idle_quiet && !pixels_in_place {
+        let active_shape_only = dirty_active_shape
+            && all_images_current
+            && self.paint.fast.frame_active_shape_candidate
+            && !self.needs_commit()
+            && !self.commit.relayout
+            && !self.text.async_fallbacks_ready()
+            && !self.frame.live_size_springs
+            && self.frame.live_size_patches.is_empty()
+            && self.frame.live_text_reflows.is_empty()
+            && matches!(
+                self.paint.passive_shape_mode,
+                crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold
+            )
+            && (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
+                || !self.has_dirty_passive_shape());
+        if !idle_quiet && !pixels_in_place && !active_shape_only {
             return false;
         }
         let cur = self.compute_idle_paint_stamp();
+        if active_shape_only {
+            if !cur.matches_ignoring_active_shapes(prev) {
+                return false;
+            }
+            if !self.try_splice_active_shapes() {
+                return false;
+            }
+            if let Some(after) = self.text.mask_cache_frame(false) {
+                self.schedule_wakes([after]);
+            }
+            self.motion.set_anim_sources(0);
+            let mut next_stamp = cur;
+            next_stamp.active_shape_hash = self.active_shape_hash(true);
+            self.paint.fast.idle_stamp = Some(next_stamp);
+            #[cfg(test)]
+            {
+                self.paint.fast.active_shape_splices += 1;
+            }
+            return true;
+        }
         if cur != prev {
             return false;
         }
