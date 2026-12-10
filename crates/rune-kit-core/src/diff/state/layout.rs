@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
+use super::chunks::Chunk;
 use super::prepared::{ProvidedHighlights, row_line_in};
 use super::{DiffMode, DiffState, FileUi, Gap, Row};
 use crate::diff::{FileDiff, LineKind, LineRef, Side, SplitRow};
-use crate::syntax::Highlight;
 
 /// Row-key category stored inline in [`CompactDiffKey`].
 #[repr(u8)]
@@ -149,20 +149,6 @@ pub(super) struct BuiltLayout {
     pub(super) keys_rev: u64,
 }
 
-/// Highlights of 128 lines of one side, by line number.
-pub(super) struct Chunk {
-    /// Byte offset of each line in the chunk's text, and one past the last.
-    starts: Vec<usize>,
-    hl: Rc<[Highlight]>,
-}
-
-impl Chunk {
-    /// The bytes this chunk holds: its line offsets and its highlights.
-    pub(super) fn bytes(&self) -> usize {
-        size_of::<Chunk>() + self.starts.capacity() * size_of::<usize>() + self.hl.len() * size_of::<Highlight>()
-    }
-}
-
 pub(super) const CHUNK: u32 = 128;
 
 impl DiffState {
@@ -224,27 +210,18 @@ impl DiffState {
             let mut starts = Vec::with_capacity(CHUNK as usize + 1);
             let base = c * CHUNK + 1;
             for i in 0..CHUNK {
-                starts.push(text.len());
+                starts.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
                 if let Some(m) = base.checked_add(i) {
                     text.push_str(self.side_line(f, side, m).unwrap_or(""));
                 }
                 text.push('\n');
             }
-            starts.push(text.len());
-            let hl = self.highlighter.highlight(lang, &text);
-            let chunk = Rc::new(Chunk { starts, hl });
+            starts.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
+            let chunk = Rc::new(Chunk::build(starts.into_boxed_slice(), lang, &text, &self.highlighter));
             self.chunks.borrow_mut().insert(key, chunk.clone());
             chunk
         });
-        let k = ((n - 1) % CHUNK) as usize;
-        let (a, b) = (chunk.starts[k], chunk.starts[k + 1] - 1);
-        let first = chunk.hl.partition_point(|(r, _)| r.end <= a);
-        chunk.hl[first..]
-            .iter()
-            .take_while(|(r, _)| r.start < b)
-            .map(|(r, p)| (r.start.max(a).saturating_sub(a)..r.end.min(b).saturating_sub(a), *p))
-            .filter(|(r, _)| !r.is_empty())
-            .collect()
+        chunk.line_highlights(((n - 1) % CHUNK) as usize)
     }
 
     /// Resolved syntax highlights for `text` at `(file, at)` (delegates to the non-blocking

@@ -715,3 +715,229 @@ fn chunk_cache_trim_to_visible_and_rest_shrinks_backing_storage() {
     s.trim_chunks_to_visible();
     assert_eq!(s.chunks.borrow().len(), 32);
 }
+
+#[test]
+fn packed_chunk_run_layout_round_trip_exact_bytes_and_cache_budget() {
+    use crate::syntax::{Highlighter, Paint, Syntax};
+
+    assert_eq!(std::mem::size_of::<chunks::PackedChunkRun>(), 12);
+    assert_eq!(chunks::MAX_BYTES, 3 << 19, "default chunk cache byte budget is 1.5 MiB");
+
+    let custom_a = rune::Color { r: 0.91, g: 0.27, b: 0.43, a: 1.0 };
+    let custom_b = rune::Color { r: 0.12, g: 0.68, b: 0.85, a: 0.75 };
+    let all_kinds = [
+        Syntax::Keyword,
+        Syntax::String,
+        Syntax::Number,
+        Syntax::Comment,
+        Syntax::Type,
+        Syntax::Function,
+        Syntax::Property,
+        Syntax::Punctuation,
+        Syntax::Inserted,
+        Syntax::Deleted,
+        Syntax::Parameter,
+        Syntax::Heading,
+        Syntax::Link,
+        Syntax::Operator,
+        Syntax::Regex,
+        Syntax::Attribute,
+        Syntax::Variable,
+    ];
+    assert_eq!(all_kinds.len(), Syntax::COUNT);
+
+    // Line 1 covers all 17 Paint::Kind variants; line 2 exercises custom Paint::Color runs with a
+    // repeated colour to verify side-table deduplication and exact byte accounting.
+    let line1: String = (0..Syntax::COUNT).map(|i| (b'a' + i as u8) as char).collect();
+    let line1_len = line1.len();
+    let line2 = "alpha beta gamma";
+    let text = format!("{line1}\n{line2}\n");
+    let mut s = DiffState::new(vec![FileDiff::from_texts("custom.rs", &text, &text)]);
+    s.set_highlighter(Highlighter::new(move |_, src| {
+        let mut out = Vec::new();
+        for (i, &k) in all_kinds.iter().enumerate() {
+            if i < src.len() {
+                out.push((i..i + 1, Paint::Kind(k)));
+            }
+        }
+        let off = line1_len + 1;
+        if off + 16 <= src.len() {
+            out.push((off..off + 5, Paint::Color(custom_a)));
+            out.push((off + 6..off + 10, Paint::Color(custom_b)));
+            out.push((off + 11..off + 16, Paint::Color(custom_a)));
+        }
+        out
+    }));
+
+    let got1 = s.highlights(0, Side::New, 1);
+    let expected1: Vec<_> = all_kinds.iter().enumerate().map(|(i, &k)| (i..i + 1, Paint::Kind(k))).collect();
+    assert_eq!(got1, expected1, "every Syntax variant round-trips losslessly through PackedChunkRun");
+
+    let got2 = s.highlights(0, Side::New, 2);
+    assert_eq!(
+        got2,
+        vec![(0..5, Paint::Color(custom_a)), (6..10, Paint::Color(custom_b)), (11..16, Paint::Color(custom_a))],
+        "custom Paint::Color runs round-trip losslessly"
+    );
+
+    let chunk = s.chunks.borrow().get(&(0, Side::New, 0)).expect("custom chunk cached");
+    let (starts_len, runs_len, custom_len) = chunk.counts();
+    assert_eq!(starts_len, layout::CHUNK as usize + 1);
+    assert_eq!(runs_len, Syntax::COUNT + 3);
+    assert_eq!(custom_len, 2, "repeated custom colours deduplicate in the side table");
+    let expected_bytes = std::mem::size_of::<chunks::Chunk>() + starts_len * 4 + runs_len * 12 + custom_len * 16;
+    assert_eq!(chunk.bytes(), expected_bytes);
+    assert_eq!(s.chunks.borrow().bytes(), expected_bytes);
+
+    // Eviction under a tight byte budget drops oldest packed chunks and retains newest.
+    s.chunks = RefCell::new(ChunkCache::with_limits(512, expected_bytes * 2));
+    for c in 0..5 {
+        touch_chunk(&s, c);
+    }
+    let cache = s.chunks.borrow();
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.bytes(), expected_bytes * 2);
+    assert!(cache.contains(&(0, Side::New, 4)));
+    assert!(cache.contains(&(0, Side::New, 3)));
+    assert!(!cache.contains(&(0, Side::New, 0)));
+    assert!(!cache.contains(&(0, Side::New, 2)));
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn builtin_diff_chunk_bypasses_syntax_cache_and_matches_builtin_tokens() {
+    let line1_text = "pub fn add(a: usize, b: usize) -> usize {";
+    let line2_text = "    let sum = a + b; // sum";
+    let code = format!("{line1_text}\n{line2_text}\n    sum\n}}\n");
+    let s = DiffState::new(vec![FileDiff::from_texts("lib.rs", &code, &code)]);
+    let before = crate::syntax::cache_stats();
+
+    let line1 = s.highlights(0, Side::New, 1);
+    let line2 = s.highlights(0, Side::New, 2);
+    assert!(!line1.is_empty(), "builtin diff chunk must highlight Rust code");
+    assert!(!line2.is_empty(), "builtin diff chunk must highlight second line");
+    assert_eq!(crate::syntax::cache_stats(), before, "builtin 128-line diff chunks must not pollute syntax::CACHE");
+
+    // Token-for-token parity against `Highlighter::builtin()` over the same 128-line chunk text.
+    let mut chunk_text = String::new();
+    for i in 1..=layout::CHUNK {
+        chunk_text.push_str(s.side_line(0, Side::New, i).unwrap_or(""));
+        chunk_text.push('\n');
+    }
+    let reference = crate::syntax::Highlighter::builtin().highlight(Some("rust"), &chunk_text);
+    let slice_line = |start: usize, end: usize| -> Vec<_> {
+        reference
+            .iter()
+            .filter_map(|(r, p)| {
+                let a = r.start.max(start);
+                let b = r.end.min(end);
+                (a < b).then(|| (a - start..b - start, *p))
+            })
+            .collect()
+    };
+    assert_eq!(line1, slice_line(0, line1_text.len()));
+    let line2_start = line1_text.len() + 1;
+    assert_eq!(line2, slice_line(line2_start, line2_start + line2_text.len()));
+
+    // Builtin chunks allocate zero custom colour entries and report exact packed byte size.
+    let chunk = s.chunks.borrow().get(&(0, Side::New, 0)).expect("chunk 0 cached");
+    let (starts_len, runs_len, custom_len) = chunk.counts();
+    assert_eq!(starts_len, layout::CHUNK as usize + 1);
+    assert!(runs_len > 0);
+    assert_eq!(custom_len, 0, "builtin Paint::Kind chunks must not allocate custom_colors");
+    assert_eq!(chunk.bytes(), std::mem::size_of::<chunks::Chunk>() + starts_len * 4 + runs_len * 12);
+}
+
+#[test]
+fn packed_chunk_deduplicates_over_32_custom_colors_and_slices_multiline_tokens() {
+    use crate::syntax::{Highlighter, Paint, Syntax};
+
+    // 48 distinct custom colours repeated across lines 1 and 2 (past the 32-entry linear limit).
+    let palette: Vec<rune::Color> =
+        (0..48).map(|i| rune::Color { r: i as f32 / 48.0, g: 0.5, b: 0.25, a: 1.0 }).collect();
+    let palette_for_hl = palette.clone();
+    let line1 = "a".repeat(48);
+    let line2 = "b".repeat(48);
+    let text = format!("{line1}\n{line2}\n/* alpha\n\nbeta */\n");
+    let ml_start = line1.len() + 1 + line2.len() + 1;
+    let ml_end = ml_start + "/* alpha\n\nbeta */".len();
+
+    let mut s = DiffState::new(vec![FileDiff::from_texts("many.rs", &text, &text)]);
+    s.set_highlighter(Highlighter::new(move |_, src| {
+        let mut out = Vec::with_capacity(97);
+        for (i, &c) in palette_for_hl.iter().enumerate() {
+            if i < src.len() {
+                out.push((i..i + 1, Paint::Color(c)));
+            }
+        }
+        let off2 = 49;
+        for (i, &c) in palette_for_hl.iter().enumerate() {
+            if off2 + i < src.len() {
+                out.push((off2 + i..off2 + i + 1, Paint::Color(c)));
+            }
+        }
+        if ml_end <= src.len() {
+            out.push((ml_start..ml_end, Paint::Kind(Syntax::Comment)));
+        }
+        out
+    }));
+
+    let expected_colors: Vec<_> = palette.iter().enumerate().map(|(i, &c)| (i..i + 1, Paint::Color(c))).collect();
+    assert_eq!(s.highlights(0, Side::New, 1), expected_colors);
+    assert_eq!(s.highlights(0, Side::New, 2), expected_colors);
+    // Multi-line block-comment token spanning an empty middle line (lines 3, 4, 5).
+    assert_eq!(s.highlights(0, Side::New, 3), vec![(0..8, Paint::Kind(Syntax::Comment))]);
+    assert_eq!(s.highlights(0, Side::New, 4), Vec::new());
+    assert_eq!(s.highlights(0, Side::New, 5), vec![(0..7, Paint::Kind(Syntax::Comment))]);
+
+    let chunk = s.chunks.borrow().get(&(0, Side::New, 0)).expect("chunk 0 cached");
+    let (starts_len, runs_len, custom_len) = chunk.counts();
+    assert_eq!(starts_len, layout::CHUNK as usize + 1);
+    assert_eq!(runs_len, 97);
+    assert_eq!(custom_len, 48, "all 48 distinct colours must deduplicate cleanly past the 32-entry threshold");
+    assert_eq!(
+        chunk.bytes(),
+        std::mem::size_of::<chunks::Chunk>() + starts_len * 4 + runs_len * 12 + custom_len * 16,
+    );
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn builtin_diff_chunk_handles_multiline_block_comment_without_cache_pollution() {
+    use crate::syntax::{Highlighter, Paint, Syntax};
+
+    let code = "/* alpha\n\nbeta */\nlet x = 1;\n";
+    let s = DiffState::new(vec![FileDiff::from_texts("comment.rs", code, code)]);
+    let before = crate::syntax::cache_stats();
+
+    let l1 = s.highlights(0, Side::New, 1);
+    let l2 = s.highlights(0, Side::New, 2);
+    let l3 = s.highlights(0, Side::New, 3);
+    let l4 = s.highlights(0, Side::New, 4);
+    assert_eq!(crate::syntax::cache_stats(), before, "builtin multi-line diff chunks must not pollute syntax::CACHE");
+
+    assert!(!l1.is_empty() && l1.iter().all(|(_, p)| *p == Paint::Kind(Syntax::Comment)));
+    assert!(l2.is_empty(), "empty line inside multi-line block comment yields no spans");
+    assert!(!l3.is_empty() && l3.iter().all(|(_, p)| *p == Paint::Kind(Syntax::Comment)));
+    assert!(!l4.is_empty());
+
+    let mut chunk_text = String::new();
+    for i in 1..=layout::CHUNK {
+        chunk_text.push_str(s.side_line(0, Side::New, i).unwrap_or(""));
+        chunk_text.push('\n');
+    }
+    let reference = Highlighter::builtin().highlight(Some("rust"), &chunk_text);
+    let slice_line = |start: usize, end: usize| -> Vec<_> {
+        reference
+            .iter()
+            .filter_map(|(r, p)| {
+                let a = r.start.max(start);
+                let b = r.end.min(end);
+                (a < b).then(|| (a - start..b - start, *p))
+            })
+            .collect()
+    };
+    assert_eq!(l1, slice_line(0, 8));
+    assert_eq!(l3, slice_line(10, 17));
+    assert_eq!(l4, slice_line(18, 28));
+}

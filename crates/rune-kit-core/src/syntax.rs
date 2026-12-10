@@ -157,7 +157,7 @@ pub type Highlight = (Range<usize>, Paint);
 /// Bytes coloured per source; past this (cut at a line end) the code draws plain.
 const MAX_SOURCE: usize = 128 * 1024;
 /// Coloured ranges per source; past this the code draws plain.
-const MAX_TOKENS: usize = 32 * 1024;
+pub(crate) const MAX_TOKENS: usize = 32 * 1024;
 
 /// Whether the built-in highlighter colours `lang`, a fence's language name or alias
 /// (case-insensitive): `rust`/`rs`, `ts`/`typescript`, `c++`/`cpp`, `c#`/`cs`, `kotlin`/`kt`,
@@ -174,6 +174,20 @@ pub fn known(lang: &str) -> bool {
         let _ = lang;
         false
     }
+}
+
+/// Lexes `code`'s first 128 KiB (cut at a line end) through the thread-local one-shot lexer
+/// without inserting into [`CACHE`], `LEXERS.last`, or streaming sessions.
+#[cfg(feature = "syntax")]
+pub(crate) fn lex_builtin_uncached(lang: Option<&str>, code: &str) -> Vec<(Range<usize>, Token)> {
+    let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
+        return Vec::new();
+    };
+    let code = coloured_prefix(code);
+    if code.is_empty() {
+        return Vec::new();
+    }
+    stream::lex_uncached(lang, code)
 }
 
 /// Built-in highlights directly as `Rc<[Highlight]>` for an already-bounded `code` slice,

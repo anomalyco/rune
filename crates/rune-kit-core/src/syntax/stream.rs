@@ -703,3 +703,14 @@ impl Lexers {
         self.sync_gauge();
     }
 }
+
+/// Lexes `code` (already bounded to [`super::coloured_prefix`]) through the thread-local one-shot
+/// `LEXERS.whole` highlighter without inserting into `syntax::CACHE`, `LEXERS.last`, or
+/// `LEXERS.streams`.
+pub(crate) fn lex_uncached(lang: Lang, code: &str) -> Vec<(Range<usize>, Token)> {
+    LEXERS.with_borrow_mut(|l| {
+        let tokens = l.whole.highlight(lang, code);
+        l.sync_gauge();
+        tokens
+    })
+}
