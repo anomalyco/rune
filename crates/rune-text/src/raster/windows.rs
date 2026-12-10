@@ -53,18 +53,6 @@ impl Rasterizer {
 
     pub(crate) fn inks(&self) -> &[u8] { &self.inks }
 
-    #[inline]
-    pub(crate) fn direct_write_exceeds_soft_cap(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        return self
-            .direct_write
-            .as_ref()
-            .and_then(Option::as_ref)
-            .is_some_and(|dw| dw.face_count() > direct_write::SOFT_TRIM_MAX_FACES);
-        #[cfg(not(target_os = "windows"))]
-        false
-    }
-
     pub(crate) fn trim(&mut self, idle_rest: bool) {
         let cap = self.inks.len().saturating_mul(2).max(16);
         if self.inks.capacity() > cap {

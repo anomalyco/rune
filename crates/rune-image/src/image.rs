@@ -82,8 +82,13 @@ impl Image {
         let d = self.decoded()?.ok()?;
         d.intrinsic.or_else(|| d.mips.first().map(|m| [m.width as f32, m.height as f32]))
     }
-    /// CPU bytes this decoded image retains: its decoded mip pixel buffers plus any kept
-    /// animation frames.
+    /// CPU bytes this decoded image currently retains: its materialized mip pixel buffers plus
+    /// any kept animation frames.
+    ///
+    /// For images up to `1024 × 1024` pixels, sub-mips are built lazily on first downscaled
+    /// draw or `with_mip` access (opaque images retain mip 0 only until `level >= 1`;
+    /// translucent images retain mip 0 and straight-alpha mip 1 until `level >= 2`). Larger
+    /// images build their full mip pyramid eagerly off-thread.
     ///
     /// Returns `0` while the image is still pending or if decoding failed. Because
     /// [`crate::ImageCache`] deduplicates by content, two handles for the same bytes share one

@@ -29,17 +29,22 @@ fn cull_scratch_trim_unused_applies_2x_hysteresis_and_frees_spare() {
     assert_eq!(scratch.heap_bytes(), 0);
 
     // Spike capacity well past 2× live length for units, unit_blocks, runs, and spare.
+    // Cull with 2 rects first, then 1 rect so `cull_runs_into` recycles the excess inner run vec
+    // into `scratch.spare` via its real runtime path.
     let instances: Vec<Instance> = (0..1200)
         .map(|i| rect_inst((i % 20) as f32 * 10.0, (i / 20) as f32 * 10.0, 8.0, 8.0, 1.0))
         .collect();
     scratch.units.reserve(8192);
     scratch.unit_blocks.reserve(256);
-    scratch.spare.push(Vec::with_capacity(512));
     let mut fallback = None;
-    let (runs, _) = scratch
+    let (runs2, _) = scratch
+        .cull_instances(&mut fallback, &instances, (1000, 1000), &[[0, 0, 100, 100], [100, 0, 200, 100]])
+        .expect("balanced instances");
+    scratch.stash_runs(Some(runs2));
+    let (runs1, _) = scratch
         .cull_instances(&mut fallback, &instances, (1000, 1000), &[[0, 0, 200, 200]])
         .expect("balanced instances");
-    scratch.stash_runs(Some(runs));
+    scratch.stash_runs(Some(runs1));
     if let Some(arc) = scratch.runs.as_mut()
         && let Some(vec) = Arc::get_mut(arc)
     {
@@ -51,7 +56,7 @@ fn cull_scratch_trim_unused_applies_2x_hysteresis_and_frees_spare() {
     let spiked_bytes = scratch.heap_bytes();
     assert!(spiked_units_cap >= 8192);
     assert!(spiked_blocks_cap >= 256);
-    assert!(!scratch.spare.is_empty());
+    assert!(!scratch.spare.is_empty(), "2-rect -> 1-rect cull must recycle excess vec into spare");
 
     // First trim_unused shrinks >2× oversized buffers while preserving live units & blocks.
     scratch.trim_unused();
@@ -86,11 +91,24 @@ fn damage_state_gauge_tracks_scratch_and_hazards_and_releases_on_trim_and_drop()
     let mut d = DamageState::default();
     assert_eq!(d.gauge_bytes(), 0);
 
-    // RetainedHazards::heap_bytes accounts for prefix, blurs, and layers capacities.
+    // RetainedHazards accounts for prefix/blurs/layers and shrinks with 2× hysteresis.
     let mut hazards = RetainedHazards::default();
     assert_eq!(hazards.heap_bytes(), 0);
-    hazards.prefix.reserve(64);
-    assert!(hazards.heap_bytes() >= 64 * std::mem::size_of::<Instance>());
+    hazards.prefix.reserve(512);
+    hazards.prefix.push(rect_inst(0.0, 0.0, 10.0, 10.0, 1.0));
+    let spiked_hazards = hazards.heap_bytes();
+    assert!(spiked_hazards >= 512 * std::mem::size_of::<Instance>());
+    hazards.trim_unused();
+    assert!(hazards.heap_bytes() < spiked_hazards);
+    assert_eq!(hazards.prefix.len(), 1);
+
+    // Shared Arc<Runs> between `cycle` and `runs` is counted once (no double-count, no drop to 0).
+    let shared_runs = Arc::new(vec![Vec::with_capacity(64)]);
+    let shared_bytes = super::runs_heap_bytes(&shared_runs);
+    d.cycle = Some(((1, (100, 100)), Ok(Arc::new((vec![[0, 0, 10, 10]], Arc::clone(&shared_runs), false)))));
+    d.runs = Some(Arc::clone(&shared_runs));
+    let with_shared = d.heap_bytes();
+    assert!(with_shared >= shared_bytes && with_shared < shared_bytes * 2);
 
     // Grow CullScratch + armed buffers and sync gauge.
     d.scratch.units.reserve(4096);
@@ -100,7 +118,7 @@ fn damage_state_gauge_tracks_scratch_and_hazards_and_releases_on_trim_and_drop()
     d.sync_gauge();
 
     let spiked = d.heap_bytes();
-    assert!(spiked > 0);
+    assert!(spiked > with_shared);
     if procwatch::gauges_enabled() {
         assert_eq!(d.gauge_bytes(), spiked);
         assert!(DAMAGE_GAUGE.get() >= spiked as i64);
@@ -118,12 +136,13 @@ fn damage_state_gauge_tracks_scratch_and_hazards_and_releases_on_trim_and_drop()
         assert_eq!(d.gauge_bytes(), trimmed);
     }
 
-    // Dropping DamageState releases the lease cleanly.
-    let before_drop = DAMAGE_GAUGE.get();
-    let leased = d.gauge_bytes() as i64;
+    // clear_retained zeroes both heap_bytes and the lease; dropping stays non-negative.
+    drop(d.clear_retained());
+    assert_eq!(d.heap_bytes(), 0);
+    assert_eq!(d.gauge_bytes(), 0);
     drop(d);
     if procwatch::gauges_enabled() {
-        assert!(DAMAGE_GAUGE.get() <= before_drop - leased || DAMAGE_GAUGE.get() >= 0);
+        assert!(DAMAGE_GAUGE.get() >= 0);
     }
 }
 

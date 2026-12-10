@@ -150,25 +150,32 @@ pub(crate) struct Mip {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Mip>() == 24);
 
-/// Full-resolution linear-premultiplied mip 0 paired with lazily materialized sub-mips (`1..`).
+/// Full-resolution linear-premultiplied mip 0 paired with optional eager straight-alpha mip 1
+/// (for translucent images `<= 1024×1024`) and lazily materialized tail sub-mips in `sub`.
 ///
-/// Images drawn only at 1:1 / Retina / upscaled resolution (`level == 0`) never allocate or
-/// compute CPU sub-mips, saving ~25–33% CPU pixel RAM. First downscaled sample/upload or
-/// `with_mip(level >= 1)` builds the sub-mip pyramid once in a `OnceLock`, tracks its bytes in
-/// `rune.image.caches`, and borrows zero-copy thereafter.
+/// Opaque UI images `<= 1024×1024` drawn at 1:1 / Retina (`level == 0`) never allocate CPU
+/// sub-mips (~33% pixel RAM saved); translucent images `<= 1024×1024` precompute bit-exact
+/// straight-alpha mip 1 on the decode worker and defer mip 2+; huge images (`> 1024×1024`) build
+/// the full pyramid eagerly off-thread so painting never stalls.
 pub(crate) struct MipChain {
     mip0: Mip,
-    _mip0_lease: procwatch::Lease,
+    mip1: Option<Mip>,
+    _base_lease: procwatch::Lease,
     sub: OnceLock<(Box<[Mip]>, procwatch::Lease)>,
 }
 
 impl MipChain {
     pub(crate) fn from_mip0(mip0: Mip) -> Self {
         let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
-        Self { mip0, _mip0_lease: lease, sub: OnceLock::new() }
+        Self { mip0, mip1: None, _base_lease: lease, sub: OnceLock::new() }
     }
 
-    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn from_mip0_and_mip1(mip0: Mip, mip1: Mip) -> Self {
+        let base_bytes = mip0.pixels.len().saturating_add(mip1.pixels.len());
+        let lease = IMAGE_CACHES_GAUGE.track(base_bytes);
+        Self { mip0, mip1: Some(mip1), _base_lease: lease, sub: OnceLock::new() }
+    }
+
     pub(crate) fn from_eager(mut mips: Vec<Mip>) -> Self {
         let mip0 = mips.remove(0);
         let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
@@ -178,7 +185,7 @@ impl MipChain {
             let sub_lease = IMAGE_CACHES_GAUGE.track(sub_bytes);
             sub.set((mips.into_boxed_slice(), sub_lease)).ok();
         }
-        Self { mip0, _mip0_lease: lease, sub }
+        Self { mip0, mip1: None, _base_lease: lease, sub }
     }
 
     #[inline]
@@ -202,17 +209,22 @@ impl MipChain {
         self.sub.get().is_some()
     }
 
-    /// CPU pixel bytes currently allocated by this mip chain (mip 0 plus materialized sub-mips).
+    /// CPU pixel bytes currently allocated by this mip chain (eager levels plus materialized tail).
     #[inline]
     pub(crate) fn materialized_bytes(&self) -> usize {
+        let m1_bytes = self.mip1.as_ref().map_or(0, |m| m.pixels.len());
         let sub_bytes: usize = self
             .sub
             .get()
             .map_or(0, |(subs, _)| subs.iter().map(|m| m.pixels.len()).sum());
-        self.mip0.pixels.len().saturating_add(sub_bytes)
+        self.mip0
+            .pixels
+            .len()
+            .saturating_add(m1_bytes)
+            .saturating_add(sub_bytes)
     }
 
-    /// Borrows mip `level` zero-copy, lazily generating sub-mips on the first `level >= 1` access.
+    /// Borrows mip `level` zero-copy, lazily generating deferred sub-mips on first access.
     pub(crate) fn get(&self, level: usize) -> Option<&Mip> {
         if level == 0 {
             return Some(&self.mip0);
@@ -220,13 +232,20 @@ impl MipChain {
         if level >= self.len() {
             return None;
         }
+        if level == 1 && let Some(m1) = &self.mip1 {
+            return Some(m1);
+        }
+        let (base, tail_start) = match &self.mip1 {
+            Some(m1) => (m1, 2usize),
+            None => (&self.mip0, 1usize),
+        };
         let (subs, _) = self.sub.get_or_init(|| {
-            let subs = mips::build_sub_mips(&self.mip0);
+            let subs = mips::build_sub_mips(base);
             let sub_bytes: usize = subs.iter().map(|m| m.pixels.len()).sum();
             let lease = IMAGE_CACHES_GAUGE.track(sub_bytes);
             (subs, lease)
         });
-        subs.get(level - 1)
+        subs.get(level - tail_start)
     }
 
     #[cfg(test)]

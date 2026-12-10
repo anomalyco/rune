@@ -191,6 +191,7 @@ impl Renderer {
             (d.layers_reached, d.use_copy, d.drawn) = (false, false, Some(Err("apple tbdr size")));
             #[cfg(not(target_arch = "wasm32"))]
             d.present_baseline.begin_frame();
+            d.sync_gauge();
             drop(d); drop(retired);
             return;
         }
@@ -251,6 +252,7 @@ impl Renderer {
         d.drawn = Some(Err("drawn by the compositor"));
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.begin_frame();
+        d.sync_gauge();
         drop(d);
         drop(retired);
     }

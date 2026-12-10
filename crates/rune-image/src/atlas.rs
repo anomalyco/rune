@@ -69,31 +69,7 @@ pub enum Backing {
     Gpu,
 }
 
-/// Animation playback clock anchor and optional handle to trim a streamed decoder when evicted.
-struct AnimTrack {
-    start: f64,
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    stream: Option<(u64, std::sync::Weak<crate::animated::StreamMotion>)>,
-}
-
-impl AnimTrack {
-    fn new(start: f64, _motion: &crate::animated::Motion) -> Self {
-        Self {
-            start,
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            stream: _motion.stream_id().zip(_motion.stream_weak()),
-        }
-    }
-
-    fn trim(&self) {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if let Some((_, stream)) = &self.stream
-            && let Some(stream) = stream.upgrade()
-        {
-            stream.trim();
-        }
-    }
-}
+use upload::AnimTrack;
 
 /// Streaming buffers keep one slot. Static images keep a slot per sampled mip level.
 pub struct ImageAtlas {
@@ -264,13 +240,14 @@ impl ImageAtlas {
         let premultiplied = matches!(data, FrameData::Mips(_));
         let static_rgba = matches!(data, FrameData::Rgba(..) | FrameData::SharedRgba(..));
         let gamut = data.gamut();
-        let bytes: &[u8] = match &data {
+        enum MipSource<'a> {
+            Chain(&'a crate::MipChain),
+            Slice(&'a [crate::Mip]),
+            Raw(&'a [u8]),
+        }
+        let source: MipSource<'_> = match &data {
             FrameData::Mips(decoded) => {
                 animated = decoded.motion.is_some();
-                enum SelectedMips<'a> {
-                    Chain(&'a crate::MipChain),
-                    Slice(&'a [crate::Mip]),
-                }
                 let selected = match (&decoded.motion, &pixels.control, now) {
                     (Some(motion), Some(control), now) => {
                         let sample = now.map(|t| self.anim_clock.sample(t));
@@ -286,9 +263,9 @@ impl ImageAtlas {
                             .map(|s| s.frame);
                         let (i, change, streamed) = control.select_for_atlas(motion, eff_now, existing, &pixels.source, paused, Some(stamp));
                         (shown, next) = (i, change.zip(sample).map(|(at, s)| s.to_raw(at)));
-                        if let Some(arc) = streamed { SelectedMips::Slice(&stream_frame.insert(arc)[..]) }
-                        else if existing == Some(i) { SelectedMips::Chain(&decoded.mips) }
-                        else { SelectedMips::Chain(motion.eager_frame(&decoded.mips, i)) }
+                        if let Some(arc) = streamed { MipSource::Slice(&stream_frame.insert(arc)[..]) }
+                        else if existing == Some(i) { MipSource::Chain(&decoded.mips) }
+                        else { MipSource::Chain(motion.eager_frame(&decoded.mips, i)) }
                     }
                     (Some(motion), None, Some(now)) => {
                         let sample = self.anim_clock.sample(now);
@@ -300,37 +277,37 @@ impl ImageAtlas {
                                 .map(|s| s.frame);
                             let (i, streamed) = motion.select_paused(sample.eff - start, existing, &pixels.source);
                             (shown, next) = (i, None);
-                            if let Some(arc) = streamed { SelectedMips::Slice(&stream_frame.insert(arc)[..]) }
-                            else if existing == Some(i) { SelectedMips::Chain(&decoded.mips) }
-                            else { SelectedMips::Chain(motion.eager_frame(&decoded.mips, i)) }
+                            if let Some(arc) = streamed { MipSource::Slice(&stream_frame.insert(arc)[..]) }
+                            else if existing == Some(i) { MipSource::Chain(&decoded.mips) }
+                            else { MipSource::Chain(motion.eager_frame(&decoded.mips, i)) }
                         } else {
                             let (i, change, streamed) = motion.select(sample.eff - start);
                             (shown, next) = (i, change.map(|t| sample.to_raw(start + t)));
-                            if let Some(arc) = streamed { SelectedMips::Slice(&stream_frame.insert(arc)[..]) }
-                            else { SelectedMips::Chain(motion.eager_frame(&decoded.mips, i)) }
+                            if let Some(arc) = streamed { MipSource::Slice(&stream_frame.insert(arc)[..]) }
+                            else { MipSource::Chain(motion.eager_frame(&decoded.mips, i)) }
                         }
                     }
-                    _ => SelectedMips::Chain(&decoded.mips),
+                    _ => MipSource::Chain(&decoded.mips),
                 };
                 match selected {
-                    SelectedMips::Chain(chain) => {
+                    MipSource::Chain(chain) => {
                         let (lv, mw, mh) = chain.pick_level(drawn, filter, limit);
+                        if lv >= chain.len() { return None; }
                         level = lv;
                         (w, h) = (mw, mh);
-                        &chain.get(lv)?.pixels
                     }
-                    SelectedMips::Slice(mips) => {
+                    MipSource::Slice(mips) => {
                         let base = mips.first()?;
                         let (lv, _, _) = crate::mips::pick_mip_level_for_size(base.width, base.height, drawn, filter, limit);
                         level = lv.min(mips.len().saturating_sub(1));
-                        let mip = &mips[level];
-                        (w, h) = (mip.width, mip.height);
-                        &mip.pixels
+                        (w, h) = (mips[level].width, mips[level].height);
                     }
+                    MipSource::Raw(_) => unreachable!(),
                 }
+                selected
             }
-            FrameData::Rgba(rgba, _) => rgba,
-            FrameData::SharedRgba(rgba, _) => rgba,
+            FrameData::Rgba(rgba, _) => MipSource::Raw(rgba),
+            FrameData::SharedRgba(rgba, _) => MipSource::Raw(rgba),
             FrameData::Empty => return None,
         };
         if w > limit || h > limit { return None; }
@@ -392,12 +369,22 @@ impl ImageAtlas {
             let page = &mut self.pages[slot.page];
             let slot_rect = [slot.x, slot.y, slot.w, slot.h];
             if !page.data.is_empty() {
+                let bytes: &[u8] = match source {
+                    MipSource::Chain(chain) => &chain.get(level)?.pixels,
+                    MipSource::Slice(mips) => &mips[level].pixels,
+                    MipSource::Raw(rgba) => rgba,
+                };
                 if let Some(rects) = partial {
                     for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut on_copy_row); }
                 } else {
                     page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, &mut on_copy_row);
                 }
             } else if let Some(rects) = partial {
+                let bytes: &[u8] = match source {
+                    MipSource::Chain(chain) => &chain.get(level)?.pixels,
+                    MipSource::Slice(mips) => &mips[level].pixels,
+                    MipSource::Raw(rgba) => rgba,
+                };
                 for r in rects {
                     let [rx, ry, rw, rh] = r;
                     let patch = crate::pixels::extract_subrect(bytes, w, r);

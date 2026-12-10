@@ -601,19 +601,24 @@ fn lazy_sub_mips_save_ram_at_unit_scale_and_sync_image_caches_gauge() {
     assert_eq!(IMAGE_CACHES_GAUGE.kind(), procwatch::GaugeKind::Heap);
 
     let cache = ImageCache::new(Arc::new(|| {}));
-    let src = synthetic(128, 128);
-    let img = cache.rgba(128, 128, src.clone());
+
+    // 1. Opaque 128x128 image (<= 1024x1024): mip 0 only until downscaled draw (< 0.5x).
+    let mut opaque_src = synthetic(128, 128);
+    for px in opaque_src.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let img = cache.rgba(128, 128, opaque_src.clone());
     assert_eq!(img.wait(), Ok([128, 128]));
 
     let mip0_bytes = 128 * 128 * 4;
     let decoded = img.decoded().unwrap().unwrap();
-    assert!(!decoded.mips.has_sub_mips(), "decode must not eagerly allocate sub-mips");
+    assert!(!decoded.mips.has_sub_mips(), "opaque decode must not eagerly allocate sub-mips");
     assert_eq!(img.decoded_bytes(), mip0_bytes);
     assert_eq!(img.mip_count(), 8);
     assert_eq!(img.mip_level_for([128.0, 128.0]), Some(0));
     assert!(!decoded.mips.has_sub_mips(), "mip_count / mip_level_for must not allocate sub-mips");
 
-    // 1:1 and Retina draws through ImageAtlas keep sub-mips unallocated.
+    // 1:1 draw through ImageAtlas keeps sub-mips unallocated.
     let mut atlas = ImageAtlas::default();
     let placed_1x = atlas.place(img.pixels(), [128.0, 128.0]).unwrap();
     assert_eq!([placed_1x.rect[2], placed_1x.rect[3]], [128, 128]);
@@ -638,7 +643,8 @@ fn lazy_sub_mips_save_ram_at_unit_scale_and_sync_image_caches_gauge() {
         assert!(atlas.gauge_bytes() < atlas_bytes_cpu, "Backing::Gpu must release page.data from lease");
     }
 
-    // First downscaled draw (< 0.5×) lazily materializes sub-mips and matches MipSteps bit-exact.
+    // First downscaled draw (< 0.5x) in Cpu mode lazily materializes sub-mips matching MipSteps bit-exact.
+    atlas.set_backing(Backing::Cpu);
     let placed_half = atlas.place(img.pixels(), [64.0, 64.0]).unwrap();
     assert_eq!([placed_half.rect[2], placed_half.rect[3]], [64, 64]);
     assert!(decoded.mips.has_sub_mips(), "downscaled draw must materialize sub-mips");
@@ -646,20 +652,40 @@ fn lazy_sub_mips_save_ram_at_unit_scale_and_sync_image_caches_gauge() {
     assert!(full_bytes > mip0_bytes + mip0_bytes / 4, "sub-mips account for ~33% pixel RAM");
     assert_eq!(img.decoded_bytes(), full_bytes);
 
-    // Parity check against sliced MipSteps across every level.
-    let mut steps = mips::MipSteps::new(128, 128, &src).unwrap();
+    let mut steps = mips::MipSteps::new(128, 128, &opaque_src).unwrap();
     while !steps.step(usize::MAX) {}
     let eager = steps.finish();
     for lv in 0..decoded.mips.len() {
-        assert_eq!(decoded.mips[lv].width, eager.mips[lv].width);
-        assert_eq!(decoded.mips[lv].height, eager.mips[lv].height);
-        assert_eq!(decoded.mips[lv].pixels, eager.mips[lv].pixels, "lazy mip {lv} parity");
+        assert_eq!(decoded.mips[lv].pixels, eager.mips[lv].pixels, "opaque lazy mip {lv} parity");
     }
 
-    // Clearing atlas zeroes its lease; dropping image + cache stays non-negative and disjoint from Lottie.
+    // 2. Translucent 128x128 image: eager straight-alpha mip 1 + lazy mip 2+, bit-identical to MipSteps.
+    let trans_src = synthetic(128, 128);
+    let trans = cache.rgba(128, 128, trans_src.clone());
+    assert_eq!(trans.wait(), Ok([128, 128]));
+    let trans_dec = trans.decoded().unwrap().unwrap();
+    assert!(!trans_dec.mips.has_sub_mips(), "translucent decode defers mip 2+ lazily");
+    assert_eq!(trans.decoded_bytes(), 128 * 128 * 4 + 64 * 64 * 4);
+    let _ = atlas.place(trans.pixels(), [32.0, 32.0]).unwrap();
+    assert!(trans_dec.mips.has_sub_mips(), "level >= 2 draw materializes mip 2+");
+    assert_eq!(trans.decoded_bytes(), full_bytes);
+    let mut t_steps = mips::MipSteps::new(128, 128, &trans_src).unwrap();
+    while !t_steps.step(usize::MAX) {}
+    let t_eager = t_steps.finish();
+    for lv in 0..trans_dec.mips.len() {
+        assert_eq!(trans_dec.mips[lv].pixels, t_eager.mips[lv].pixels, "translucent mip {lv} bit-exact parity");
+    }
+
+    // 3. Huge image (> 1024x1024 px): built eagerly off-thread so paint thread never stalls.
+    let huge = mip_chain(1025, 1025, &vec![255u8; 1025 * 1025 * 4]).unwrap();
+    assert!(huge.mips.has_sub_mips(), ">1024x1024 images must materialize full pyramid eagerly");
+    drop(huge);
+
+    // Clearing atlas zeroes its lease; dropping images + cache keeps gauge non-negative.
     assert!(atlas.clear());
     assert_eq!(atlas.gauge_bytes(), 0);
     drop(atlas);
+    drop(trans);
     drop(img);
     drop(cache);
     if procwatch::gauges_enabled() {

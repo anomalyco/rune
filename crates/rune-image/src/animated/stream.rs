@@ -338,6 +338,7 @@ impl SlotState {
             Some(f) => SelectedFrame::Streamed { index: f.index, mips: Arc::clone(&f.mips) },
             None => SelectedFrame::First,
         };
+        self.sync_gauge();
         (selected, fx)
     }
 

@@ -680,6 +680,7 @@ impl Renderer {
         });
         curr_blurs.clear();
         d.hazard_scratch.blurs = curr_blurs;
+        d.sync_gauge();
         res
     }
 

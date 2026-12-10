@@ -328,19 +328,21 @@ mod first_frame_tests {
         let anim_gif = cache.load(gif.clone());
         assert_eq!(anim_gif.wait(), Ok([16, 8]));
         assert!(anim_gif.is_animated());
-        let gif_mip0 = 16 * 8 * 4;
-        assert_eq!(anim_gif.decoded_bytes(), gif_mip0 * 3);
+        // encode_test_gif has transparent pixels (alpha < 255), so mip 0 + straight-alpha mip 1
+        // are built eagerly (512 + 128 = 640 B/frame) while mip 2.. stay lazy until sampled.
+        let gif_initial = 16 * 8 * 4 + 8 * 4 * 4;
+        assert_eq!(anim_gif.decoded_bytes(), gif_initial * 3);
         let gif_mip_sum: usize = (0..anim_gif.mip_count())
             .map(|l| anim_gif.with_mip(l, |_, _, b| b.len()).unwrap())
             .sum();
-        assert_eq!(anim_gif.decoded_bytes(), gif_mip_sum + gif_mip0 * 2);
+        assert_eq!(anim_gif.decoded_bytes(), gif_mip_sum + gif_initial * 2);
 
         let still_gif = cache.load_with_limits(gif.clone(), first_only);
         assert_ne!(still_gif.id(), anim_gif.id());
         assert_eq!(still_gif.wait(), Ok([16, 8]));
         assert!(!still_gif.is_animated());
-        assert_eq!(still_gif.decoded_bytes(), gif_mip0);
-        assert_eq!(still_gif.with_mip(1, |w, h, _| (w, h)), Some((8, 4)));
+        assert_eq!(still_gif.decoded_bytes(), gif_initial);
+        assert_eq!(still_gif.with_mip(2, |w, h, _| (w, h)), Some((4, 2)));
         assert_eq!(still_gif.decoded_bytes(), gif_mip_sum);
         let (gw, gh, rgba) = still_gif.to_rgba().unwrap();
         assert_eq!((gw, gh), (16, 8));
@@ -358,7 +360,7 @@ mod first_frame_tests {
         assert!(keyed_anim.is_animated());
         assert_eq!(keyed_still.wait(), Ok([16, 8]));
         assert!(!keyed_still.is_animated());
-        assert_eq!(keyed_still.decoded_bytes(), gif_mip0);
+        assert_eq!(keyed_still.decoded_bytes(), gif_initial);
 
         // Precedence over stream_animations_over on unscaled and scaled loads.
         let streamed_unscaled = cache.load_with_limits(gif.clone(), ImageLimits::new().with_stream_animations_over(0));
@@ -368,7 +370,7 @@ mod first_frame_tests {
         assert!(streamed_unscaled.is_animated());
         assert_eq!(overridden_unscaled.wait(), Ok([16, 8]));
         assert!(!overridden_unscaled.is_animated());
-        assert_eq!(overridden_unscaled.decoded_bytes(), gif_mip0);
+        assert_eq!(overridden_unscaled.decoded_bytes(), gif_initial);
 
         let streamed_scaled = cache.load_scaled_with_limits(
             gif.clone(),

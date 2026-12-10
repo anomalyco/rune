@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use std::collections::HashMap;
 
-use super::{AnimTrack, Backing, Held, ImageAtlas, ImagePage};
+use super::{Backing, Held, ImageAtlas, ImagePage};
 use crate::animated::clock::AnimClock;
 use crate::pixels::FrameData;
 use crate::slots::Slot;
@@ -56,6 +56,32 @@ impl Held {
     pub fn refresh_generation(&mut self, id: u64, generation: u64) {
         if self.id == id && self.level == 0 {
             self.generation = generation;
+        }
+    }
+}
+
+/// Animation playback clock anchor and optional handle to trim a streamed decoder when evicted.
+pub(super) struct AnimTrack {
+    pub(super) start: f64,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(super) stream: Option<(u64, std::sync::Weak<crate::animated::StreamMotion>)>,
+}
+
+impl AnimTrack {
+    pub(super) fn new(start: f64, _motion: &crate::animated::Motion) -> Self {
+        Self {
+            start,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            stream: _motion.stream_id().zip(_motion.stream_weak()),
+        }
+    }
+
+    pub(super) fn trim(&self) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let Some((_, stream)) = &self.stream
+            && let Some(stream) = stream.upgrade()
+        {
+            stream.trim();
         }
     }
 }
@@ -415,6 +441,7 @@ impl ImageAtlas {
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
+            self.sync_gauge();
             return;
         }
         let (page_w, page_h) = (page.width, page.height);
@@ -438,6 +465,7 @@ impl ImageAtlas {
                     upload(0, y0, page_w, y1 - y0, &page.data[(y0 as usize * row_bytes)..(y1 as usize * row_bytes)]);
                 }
             }
+            self.sync_gauge();
             return;
         }
         let need_full = force_full || page.full_upload || (page.dirty.is_some() && page.pending.is_empty());

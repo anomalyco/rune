@@ -11,7 +11,7 @@ use super::retained::{Retained, RetainedEvent, RetainedState};
 use super::{DamageState, Instance, MAX_RECTS, Renderer, Slots, lock};
 
 /// Rust-heap breakdown gauge tracking partial-damage CPU scratch (`CullScratch`, `HazardScratch`,
-/// `RetainedHazards`, and armed rect/run buffers).
+/// `RetainedHazards`, cached `cycle` / `loop_units`, and armed rect/run buffers).
 pub static DAMAGE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.damage");
 
 #[inline]
@@ -95,6 +95,14 @@ impl RetainedHazards {
             .saturating_mul(std::mem::size_of::<Instance>());
         blurs.saturating_add(layers).saturating_add(prefix)
     }
+
+    /// Shrinks oversized retained hazard snapshot vectors with 2× hysteresis while preserving live
+    /// entries.
+    pub fn trim_unused(&mut self) {
+        shrink_vec_hysteresis(&mut self.blurs, 16);
+        shrink_vec_hysteresis(&mut self.layers, 16);
+        shrink_vec_hysteresis(&mut self.prefix, 64);
+    }
 }
 
 impl Default for DamageState {
@@ -130,7 +138,7 @@ impl Default for DamageState {
 
 impl DamageState {
     /// Retained CPU heap bytes across `CullScratch`, `HazardScratch`, `RetainedHazards`,
-    /// uniquely owned `runs`, and `armed` buffers.
+    /// `cycle`, `loop_units`, `runs` (deduplicated by `Arc` pointer), and `armed` buffers.
     #[inline]
     pub fn heap_bytes(&self) -> usize {
         let retained_hazards = self
@@ -141,17 +149,52 @@ impl DamageState {
             .armed
             .capacity()
             .saturating_mul(std::mem::size_of::<[u32; 4]>());
-        let active_runs = self
-            .runs
+        let scratch_runs_ptr = self.scratch.runs.as_ref().map(std::sync::Arc::as_ptr);
+        let cycle_runs_ptr = self
+            .cycle
             .as_ref()
-            .filter(|arc| std::sync::Arc::strong_count(arc) == 1)
-            .map_or(0, |arc| runs_heap_bytes(arc));
+            .and_then(|(_, res)| res.as_ref().ok())
+            .map(|cull| std::sync::Arc::as_ptr(&cull.1));
+        let cycle_bytes = self
+            .cycle
+            .as_ref()
+            .and_then(|(_, res)| res.as_ref().ok())
+            .map_or(0, |cull| {
+                let rects = cull.0.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>());
+                let runs = if Some(std::sync::Arc::as_ptr(&cull.1)) == scratch_runs_ptr {
+                    0
+                } else {
+                    runs_heap_bytes(&cull.1)
+                };
+                rects.saturating_add(runs)
+            });
+        let active_runs = self.runs.as_ref().map_or(0, |arc| {
+            let ptr = std::sync::Arc::as_ptr(arc);
+            if Some(ptr) == scratch_runs_ptr || Some(ptr) == cycle_runs_ptr {
+                0
+            } else {
+                runs_heap_bytes(arc)
+            }
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let loop_units_bytes = self
+            .loop_units
+            .as_ref()
+            .and_then(|(_, res)| res.as_ref().ok())
+            .map_or(0, |u| {
+                u.capacity()
+                    .saturating_mul(std::mem::size_of::<(std::ops::Range<u32>, [i32; 4])>())
+            });
+        #[cfg(target_arch = "wasm32")]
+        let loop_units_bytes = 0;
         self.scratch
             .heap_bytes()
             .saturating_add(self.hazard_scratch.heap_bytes())
             .saturating_add(retained_hazards)
             .saturating_add(armed)
+            .saturating_add(cycle_bytes)
             .saturating_add(active_runs)
+            .saturating_add(loop_units_bytes)
     }
 
     /// Syncs `rune.render.damage` with [`Self::heap_bytes`].
@@ -168,12 +211,15 @@ impl DamageState {
         self.gauge.bytes()
     }
 
-    /// Periodic soft trim (`Renderer::trim_unused`): shrinks `CullScratch`, `HazardScratch`, and
-    /// `armed` with 2× hysteresis while preserving live cached units and retained damage state,
-    /// then syncs `rune.render.damage`.
+    /// Periodic soft trim (`Renderer::trim_unused`): shrinks `CullScratch`, `HazardScratch`,
+    /// `RetainedHazards`, and `armed` with 2× hysteresis while preserving live cached units and
+    /// retained damage state, then syncs `rune.render.damage`.
     pub fn trim_unused(&mut self) {
         self.scratch.trim_unused();
         self.hazard_scratch.trim_unused();
+        if let Some((r, _)) = self.retained.as_allocated_mut() {
+            r.hazards.trim_unused();
+        }
         if self.armed.is_empty() && self.armed.capacity() > MAX_RECTS {
             self.armed.shrink_to(MAX_RECTS);
         }

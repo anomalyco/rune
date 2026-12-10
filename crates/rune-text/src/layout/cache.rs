@@ -47,12 +47,21 @@ impl<T> Default for Cache<T> {
 }
 
 impl<T> Cache<T> {
-    /// Bucket + control-byte overhead of `self.map` (hashbrown table slack).
+    /// Hashbrown physical bucket + control-byte + group-padding overhead of `self.map`.
     #[inline]
     pub(crate) fn map_bytes(&self) -> usize {
-        self.map
-            .capacity()
+        let cap = self.map.capacity();
+        if cap == 0 {
+            return 0;
+        }
+        let buckets = if cap < 8 {
+            (cap + 1).next_power_of_two()
+        } else {
+            cap.saturating_mul(8).saturating_div(7).next_power_of_two()
+        };
+        buckets
             .saturating_mul(std::mem::size_of::<(u64, Entry<T>)>() + 1)
+            .saturating_add(16)
     }
 
     /// Total Rust-heap bytes accounted to `rune.text.layouts`: entry payloads plus `map` buckets.
@@ -638,7 +647,7 @@ impl TextSystem {
         self.trim_masks(idle_rest);
         self.paths.trim();
         crate::outline::trim_thread_scratch(idle_rest);
-        self.windows.trim(idle_rest || self.windows.direct_write_exceeds_soft_cap());
+        self.windows.trim(idle_rest);
         self.apple.trim();
         if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
             self.evict_unused_color_glyphs(true);
