@@ -637,3 +637,37 @@ fn trim_unused_drops_shader_modules_keeps_pipelines_and_rebuilds_lazily() {
     let _ = bb1;
     drop(bb2);
 }
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+#[test]
+fn vulkan_disk_cache_releases_on_rest_and_reopens_lazily() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let cache = for_device(&gpu.device).expect("live device cache");
+    if cache.disk_cache_handle_open().is_none() {
+        assert!(super::wgpu_pipeline_cache(&gpu.device).is_none());
+        return;
+    }
+
+    let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r.wait_pinned();
+    let mut resident = std::collections::HashMap::new();
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while cache.disk_cache_handle_open() == Some(true) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(false),
+        "give_back must release the Vulkan PipelineCache handle once flushed"
+    );
+
+    // Lazy query reopens the handle from disk on demand.
+    assert!(super::wgpu_pipeline_cache(&gpu.device).is_some());
+    assert_eq!(cache.disk_cache_handle_open(), Some(true));
+
+    // Clean trim_unused releases it again immediately.
+    r.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(cache.disk_cache_handle_open(), Some(false));
+}

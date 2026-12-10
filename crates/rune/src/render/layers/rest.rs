@@ -664,7 +664,8 @@ impl Renderer {
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
     /// (keeping compiled `RenderPipeline`s and layouts warm; uncached pipelines rebuild lazily).
-    /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache` via the attached GPU.
+    /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache`; on Linux/Android
+    /// Vulkan, releases (or flushes then releases) the persistent `wgpu::PipelineCache` handle.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_shader_modules(&mut self) {
         self.shader = None;

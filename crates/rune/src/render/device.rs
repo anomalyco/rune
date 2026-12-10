@@ -5,10 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod policy;
 pub use policy::{
     prewarm_gpu, prewarm_gpu_on, set_gpu_experimental_features, set_gpu_limits,
-    set_gpu_memory_policy, set_gpu_power_preference,
+    set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use policy::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+pub(crate) use policy::pipeline_cache_enabled;
+#[cfg(test)]
+pub(in crate::render) use policy::apply_pipeline_cache;
 pub(crate) use policy::{choose_gpu_backend, discard_prewarm};
 #[cfg(test)]
 pub(super) use policy::{

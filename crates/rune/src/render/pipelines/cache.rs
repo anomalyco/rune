@@ -28,6 +28,10 @@ use std::{
     rc::{Rc, Weak},
 };
 
+mod disk;
+
+pub(crate) use disk::{flush_pipeline_cache_async, note_pipeline_compiled, wgpu_pipeline_cache};
+
 use super::super::{Blend, dxbc, element_shader::MAX_SHADER_PIPELINES, layer_blur, variant};
 
 /// Upper bound on format-keyed pipeline entries retained per built-in pipeline family on a single
@@ -650,10 +654,11 @@ impl DevicePipelineCache {
         drop((displaced, shader));
     }
 
-    /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts.
+    /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts,
+    /// and on Linux/Android Vulkan releases (or flushes then releases) the persistent `wgpu::PipelineCache`.
     /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn drop_shader_modules(&self) {
+    pub(crate) fn drop_shader_modules(self: &Arc<Self>) {
         let mut dropped = Vec::new();
         self.write(|s| {
             let push = |out: &mut Vec<wgpu::ShaderModule>, sh: dxbc::Shaders| { out.push(sh.vertex); out.push(sh.fragment); };
@@ -667,6 +672,8 @@ impl DevicePipelineCache {
             if let Some(m) = s.csd_corners_shader.take() { dropped.push(m); }
         });
         drop(dropped);
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        self.release_disk_cache();
     }
 
     fn read<R>(&self, f: impl FnOnce(&Store) -> R) -> Option<R> {
@@ -811,66 +818,6 @@ pub(crate) fn for_device(device: &wgpu::Device) -> Option<CacheHandle> {
             .and_then(|(_, weak)| weak.upgrade())
             .filter(|cache| !cache.is_evicted())
     })
-}
-
-/// Returns the device's Vulkan `wgpu::PipelineCache` handle on Android and Linux desktop (or
-/// `None` elsewhere or when `PIPELINE_CACHE` is unavailable).
-pub(crate) fn wgpu_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    {
-        for_device(device)?.read(|s| s.disk_cache.as_ref().map(|dc| dc.pipeline_cache())).flatten()
-    }
-    #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    {
-        let _ = device;
-        None
-    }
-}
-
-/// Marks that a new render pipeline was created against `device`'s Vulkan `PipelineCache`.
-pub(crate) fn note_pipeline_compiled(device: &wgpu::Device) {
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    if let Some(cache) = for_device(device) {
-        cache.read(|s| {
-            if let Some(dc) = &s.disk_cache {
-                dc.mark_dirty();
-            }
-        });
-    }
-    #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    let _ = device;
-}
-
-/// Schedules a single-flight asynchronous save of `device`'s Vulkan `PipelineCache` when new
-/// pipelines have been compiled since the last save.
-pub(crate) fn flush_pipeline_cache_async(device: &wgpu::Device) {
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    if let Some(cache) = for_device(device)
-        && let Some((key, coordinator)) = cache
-            .read(|s| {
-                s.disk_cache
-                    .as_ref()
-                    .filter(|dc| dc.has_pending())
-                    .map(|dc| dc.save_handle())
-            })
-            .flatten()
-    {
-        let weak = CacheHandle::downgrade(&cache);
-        drop(cache);
-        super::vulkan_cache::DeviceDiskCache::flush_async(key, coordinator, move || {
-            let strong = weak.upgrade()?;
-            if strong.is_evicted() {
-                return None;
-            }
-            let pc = strong
-                .read(|store| store.disk_cache.as_ref().map(|d| d.pipeline_cache()))
-                .flatten()?;
-            drop(strong);
-            pc.get_data()
-        });
-    }
-    #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    let _ = device;
 }
 
 /// Test-only: whether `device` currently has an active entry in the global registry.

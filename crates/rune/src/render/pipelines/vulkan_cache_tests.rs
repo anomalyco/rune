@@ -517,3 +517,238 @@ fn save_coordinator_shutdown_joins_worker_and_blocks_followup_flushes() {
     assert!(!coord.has_pending(), "shutdown coordinator must not report pending flushes");
     assert!(coord.try_begin_spawn().is_none(), "shutdown coordinator must reject new flushes");
 }
+
+#[test]
+fn parse_env_override_classifies_force_on_force_off_and_default() {
+    use super::{EnvOverride, parse_env_override};
+
+    for raw in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+        assert_eq!(parse_env_override(raw), EnvOverride::Default, "input={raw:?}");
+    }
+    for raw in ["1", " 1 ", "true", "TRUE", "on", "On", "yes", "YES"] {
+        assert_eq!(parse_env_override(Some(raw)), EnvOverride::ForceOn, "input={raw:?}");
+    }
+    for raw in ["0", " 0 ", "false", "FALSE", "off", "Off", "no", "NO"] {
+        assert_eq!(parse_env_override(Some(raw)), EnvOverride::ForceOff, "input={raw:?}");
+    }
+}
+
+#[test]
+fn proprietary_nvidia_detection_distinguishes_nvidia_from_nvk_mesa_and_other_vendors() {
+    use super::{NVIDIA_VENDOR_ID, is_proprietary_nvidia, nvidia_disk_cache_disabled};
+
+    assert!(is_proprietary_nvidia(NVIDIA_VENDOR_ID, "NVIDIA", "570.124.04"));
+    assert!(is_proprietary_nvidia(NVIDIA_VENDOR_ID, "", "555.58.02"));
+    assert!(!is_proprietary_nvidia(NVIDIA_VENDOR_ID, "NVK", "Mesa 25.0.1"));
+    assert!(!is_proprietary_nvidia(NVIDIA_VENDOR_ID, "nvk", "25.0.1"));
+    assert!(!is_proprietary_nvidia(NVIDIA_VENDOR_ID, "zink", "Mesa 24.3.0"));
+    assert!(!is_proprietary_nvidia(0x1002, "radv", "Mesa 25.0.1"));
+    assert!(!is_proprietary_nvidia(0x8086, "Intel open-source Mesa driver", "Mesa 25.0.1"));
+    assert!(!is_proprietary_nvidia(0x10005, "llvmpipe", "Mesa 25.0.1 (LLVM 19.1.0)"));
+
+    assert!(nvidia_disk_cache_disabled(Some("0")));
+    assert!(nvidia_disk_cache_disabled(Some(" 0 ")));
+    assert!(nvidia_disk_cache_disabled(Some("false")));
+    assert!(nvidia_disk_cache_disabled(Some("FALSE")));
+    assert!(!nvidia_disk_cache_disabled(None));
+    assert!(!nvidia_disk_cache_disabled(Some("")));
+    assert!(!nvidia_disk_cache_disabled(Some("1")));
+    assert!(!nvidia_disk_cache_disabled(Some("true")));
+}
+
+#[test]
+fn should_open_disk_cache_skips_linux_proprietary_nvidia_and_honors_overrides_and_api_opt_out() {
+    use super::{EnvOverride, NVIDIA_VENDOR_ID, should_open_disk_cache};
+
+    // Linux desktop proprietary NVIDIA skips by default unless __GL_SHADER_DISK_CACHE=0 or ForceOn.
+    assert!(!should_open_disk_cache(
+        EnvOverride::Default, true, true, NVIDIA_VENDOR_ID, "NVIDIA", "570.124.04", None
+    ));
+    assert!(!should_open_disk_cache(
+        EnvOverride::Default, true, true, NVIDIA_VENDOR_ID, "NVIDIA", "570.124.04", Some("1")
+    ));
+    assert!(should_open_disk_cache(
+        EnvOverride::Default, true, true, NVIDIA_VENDOR_ID, "NVIDIA", "570.124.04", Some("0")
+    ));
+    assert!(should_open_disk_cache(
+        EnvOverride::ForceOn, true, true, NVIDIA_VENDOR_ID, "NVIDIA", "570.124.04", None
+    ));
+
+    // Linux NVK/Mesa, AMD, Intel, llvmpipe, and Android (even Tegra 0x10DE) stay enabled by default.
+    assert!(should_open_disk_cache(
+        EnvOverride::Default, true, true, NVIDIA_VENDOR_ID, "NVK", "Mesa 25.0.1", None
+    ));
+    assert!(should_open_disk_cache(
+        EnvOverride::Default, true, true, 0x1002, "radv", "Mesa 25.0.1", None
+    ));
+    assert!(should_open_disk_cache(
+        EnvOverride::Default, true, true, 0x8086, "Intel open-source Mesa driver", "Mesa 25.0.1", None
+    ));
+    assert!(should_open_disk_cache(
+        EnvOverride::Default, true, true, 0x10005, "llvmpipe", "Mesa 25.0.1", None
+    ));
+    assert!(should_open_disk_cache(
+        EnvOverride::Default, true, false, NVIDIA_VENDOR_ID, "NVIDIA", "570.124.04", None
+    ));
+
+    // API opt-out (`pipeline_cache(false)`) skips everywhere unless ForceOn overrides it.
+    assert!(!should_open_disk_cache(
+        EnvOverride::Default, false, true, 0x1002, "radv", "Mesa 25.0.1", None
+    ));
+    assert!(!should_open_disk_cache(
+        EnvOverride::Default, false, false, 0x5143, "Qualcomm", "Adreno", None
+    ));
+    assert!(should_open_disk_cache(
+        EnvOverride::ForceOn, false, true, 0x1002, "radv", "Mesa 25.0.1", None
+    ));
+    assert!(should_open_disk_cache(
+        EnvOverride::ForceOn, false, true, NVIDIA_VENDOR_ID, "NVIDIA", "570.124.04", None
+    ));
+
+    // ForceOff disables everywhere regardless of API setting or adapter.
+    assert!(!should_open_disk_cache(
+        EnvOverride::ForceOff, true, true, 0x1002, "radv", "Mesa 25.0.1", None
+    ));
+    assert!(!should_open_disk_cache(
+        EnvOverride::ForceOff, true, false, 0x5143, "Qualcomm", "Adreno", None
+    ));
+}
+
+#[test]
+fn cache_handle_state_transitions_cover_acquire_release_reopen_race_and_save_drained() {
+    use super::{CacheHandleEffect, CacheHandleEvent, CacheHandleState, step_cache_handle};
+
+    let mut state = CacheHandleState::Open(1u32);
+    assert_eq!(
+        step_cache_handle(&mut state, CacheHandleEvent::Acquire),
+        CacheHandleEffect::Use { handle: 1, discard: None }
+    );
+    assert_eq!(state, CacheHandleState::Open(1));
+
+    // Cannot release while dirty/saving -> stays Open and requests deferred release.
+    assert_eq!(
+        step_cache_handle(&mut state, CacheHandleEvent::Release { can_release_now: false }),
+        CacheHandleEffect::DeferReleaseUntilSaved
+    );
+    assert_eq!(state, CacheHandleState::Open(1));
+
+    // Clean release transitions Open -> Released and returns handle to drop outside mutex.
+    assert_eq!(
+        step_cache_handle(&mut state, CacheHandleEvent::Release { can_release_now: true }),
+        CacheHandleEffect::DropOutsideLock(1)
+    );
+    assert_eq!(state, CacheHandleState::Released);
+
+    // Repeated Release / SaveDrained on Released are no-ops.
+    assert_eq!(
+        step_cache_handle(&mut state, CacheHandleEvent::Release { can_release_now: true }),
+        CacheHandleEffect::Noop
+    );
+    assert_eq!(step_cache_handle(&mut state, CacheHandleEvent::SaveDrained), CacheHandleEffect::Noop);
+
+    // Acquire while Released instructs caller to reopen outside locks.
+    assert_eq!(step_cache_handle(&mut state, CacheHandleEvent::Acquire), CacheHandleEffect::Reopen);
+    assert_eq!(state, CacheHandleState::Released);
+
+    // First InstallReopened wins and transitions Released -> Open.
+    assert_eq!(
+        step_cache_handle(&mut state, CacheHandleEvent::InstallReopened(2)),
+        CacheHandleEffect::Use { handle: 2, discard: None }
+    );
+    assert_eq!(state, CacheHandleState::Open(2));
+
+    // Concurrent InstallReopened keeps existing handle and returns redundant one to drop outside lock.
+    assert_eq!(
+        step_cache_handle(&mut state, CacheHandleEvent::InstallReopened(3)),
+        CacheHandleEffect::Use { handle: 2, discard: Some(3) }
+    );
+    assert_eq!(state, CacheHandleState::Open(2));
+
+    // SaveDrained transitions Open -> Released.
+    assert_eq!(
+        step_cache_handle(&mut state, CacheHandleEvent::SaveDrained),
+        CacheHandleEffect::DropOutsideLock(2)
+    );
+    assert_eq!(state, CacheHandleState::Released);
+}
+
+#[test]
+fn save_coordinator_deferred_release_handles_clean_dirty_inflight_activity_and_fast_worker() {
+    use super::{BeginSpawn, FinishStep, ReleaseDecision};
+
+    let coord = SaveCoordinator::new(None);
+    assert_eq!(coord.request_release(), ReleaseDecision::ReleaseNow);
+    assert!(matches!(coord.try_begin_spawn_for(true), BeginSpawn::AlreadyCleanRelease(_)));
+
+    // Dirty idle -> FlushThenRelease -> Spawn -> FinishStep::Done emits matching ticket.
+    coord.mark_dirty();
+    assert_eq!(coord.request_release(), ReleaseDecision::FlushThenRelease);
+    let BeginSpawn::Spawn(g1) = coord.try_begin_spawn_for(true) else {
+        panic!("expected Spawn for dirty coordinator");
+    };
+    let h_noop = std::thread::spawn(|| {});
+    coord.finish_spawn(Some(h_noop));
+    let FinishStep::Done { release_ticket: Some(ticket) } = coord.finish_step_with_release(g1, None) else {
+        panic!("expected Done with release ticket");
+    };
+    assert!(coord.can_release_for_ticket(ticket));
+
+    // Any Acquire invalidates the ticket so an in-flight on_release cannot drop an active handle.
+    coord.note_acquire();
+    assert!(!coord.can_release_for_ticket(ticket));
+
+    // Reopening after the on-disk file was removed clears last_hash so the next save rewrites it.
+    let h_saved = *blake3::hash(b"saved").as_bytes();
+    let coord_reopen = SaveCoordinator::new(Some(h_saved));
+    assert!(!coord_reopen.should_write(&h_saved));
+    coord_reopen.note_reopened(None);
+    assert!(coord_reopen.should_write(&h_saved));
+
+    // Deferred release armed while save is in flight is cancelled if mark_dirty/note_acquire runs.
+    coord.mark_dirty();
+    let BeginSpawn::Spawn(g2) = coord.try_begin_spawn_for(false) else { panic!("expected Spawn") };
+    let h_noop2 = std::thread::spawn(|| {});
+    coord.finish_spawn(Some(h_noop2));
+    assert_eq!(coord.request_release(), ReleaseDecision::DeferredToInFlightSave);
+    coord.note_acquire();
+    assert_eq!(coord.finish_step_with_release(g2, None), FinishStep::Done { release_ticket: None });
+
+    // Worker finishing BEFORE finish_spawn(Some(h)) must not leave phase stuck in Running.
+    coord.mark_dirty();
+    let BeginSpawn::Spawn(g3) = coord.try_begin_spawn_for(true) else { panic!("expected Spawn") };
+    let FinishStep::Done { release_ticket: Some(t3) } = coord.finish_step_with_release(g3, None) else {
+        panic!("expected fast worker to emit ticket before finish_spawn");
+    };
+    assert!(coord.can_release_for_ticket(t3));
+    let h_fast = std::thread::spawn(|| {});
+    coord.finish_spawn(Some(h_fast));
+    assert_eq!(coord.request_release(), ReleaseDecision::ReleaseNow);
+    coord.shutdown_and_join();
+    assert_eq!(coord.request_release(), ReleaseDecision::ShuttingDown);
+}
+
+#[test]
+fn pipeline_cache_policy_chooses_before_invalidating_and_skips_when_unchanged() {
+    assert!(crate::render::device::pipeline_cache_enabled());
+    let log = std::cell::RefCell::new(Vec::new());
+    crate::render::device::apply_pipeline_cache(
+        false,
+        |enabled| {
+            log.borrow_mut().push(format!("choose {enabled}"));
+            true
+        },
+        || log.borrow_mut().push("invalidate".into()),
+    );
+    assert_eq!(*log.borrow(), ["choose false", "invalidate"]);
+
+    log.borrow_mut().clear();
+    crate::render::device::apply_pipeline_cache(
+        false,
+        |enabled| {
+            log.borrow_mut().push(format!("choose {enabled}"));
+            false
+        },
+        || log.borrow_mut().push("invalidate".into()),
+    );
+    assert_eq!(*log.borrow(), ["choose false"]);
+}
