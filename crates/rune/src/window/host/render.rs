@@ -342,7 +342,8 @@ pub(super) fn prepare_window_render(
         if let Some(present) = armed {
             (Some(present), None)
         } else {
-            let planned = l.damage.plan_with_images(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects());
+            let skip_prefix = renderer.damage_skip_prefix(rt.upload_prefix_proof(looped.is_some()), &rt.instances);
+            let planned = l.damage.plan_with_images(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects(), skip_prefix);
             match planned.plan {
                 damage::Plan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
                 damage::Plan::Part { draw, present } => {

@@ -111,42 +111,143 @@ impl Renderer {
     /// Splits the instances into runs that bind the same atlas pages, and notes their effects
     /// and whether they hold a layer.
     pub fn batch(&mut self, instances: &[Instance]) {
-        self.image_batches.clear();
-        self.kinds.clear();
-        self.kinds.extend(instances.iter().map(RunKind::of));
-        let (mut start, mut bind) = (0, BatchBind::Image(0));
-        let mut has_layers = false;
-        self.effects.clear();
-        for (i, instance) in instances.iter().enumerate() {
-            let Some(kind) = instance.kind() else { continue };
-            let next_bind = match kind {
-                Kind::Rect | Kind::Shadow | Kind::Inset | Kind::Gradient | Kind::Segment
-                | Kind::Triangle | Kind::LayerEnd | Kind::Dashed | Kind::Radial => continue,
-                Kind::Layer => { has_layers = true; continue; }
-                Kind::Effect | Kind::BackdropBlur => { self.effects.push((i as u32, *instance)); continue; }
-                Kind::Image => Some(BatchBind::Image(instance.params[0] as usize)),
-                Kind::Glyph => {
-                    let g = instance.params[2] as usize;
-                    if g == 0 {
-                        match bind {
-                            BatchBind::Image(_) => None,
-                            BatchBind::Glyph(_) => Some(BatchBind::Image(0)),
-                        }
-                    } else {
-                        Some(BatchBind::Glyph(g - 1))
-                    }
-                }
-            };
-            if let Some(next) = next_bind && next != bind {
-                if start < i as u32 { self.image_batches.push((start..i as u32, bind)); }
-                start = i as u32;
-                bind = next;
-            }
-        }
-        if start < instances.len() as u32 { self.image_batches.push((start..instances.len() as u32, bind)); }
-        self.uploads.has_layers = has_layers;
+        batch_tables(
+            &mut self.kinds,
+            &mut self.image_batches,
+            &mut self.effects,
+            &mut self.uploads.first_layer,
+            instances,
+        );
+        self.uploads.has_layers = self.uploads.first_layer.is_some();
         self.uploads.batched = true;
         #[cfg(any(test, feature = "test-hooks"))] { self.uploads.batch_runs += 1; }
     }
 
+    /// Incrementally rebatches `instances[first_changed..]` while preserving `kinds`, `effects`,
+    /// `image_batches`, and `has_layers` over the unchanged prefix `[0..first_changed)` when the
+    /// prior batch tables are valid for `prev_len`. Falls back to [`Self::batch`] otherwise.
+    pub fn batch_from(&mut self, first_changed: usize, prev_len: usize, instances: &[Instance]) {
+        batch_tables_from(
+            &mut self.kinds,
+            &mut self.image_batches,
+            &mut self.effects,
+            &mut self.uploads.first_layer,
+            first_changed,
+            prev_len,
+            instances,
+        );
+        self.uploads.has_layers = self.uploads.first_layer.is_some();
+        self.uploads.batched = true;
+        #[cfg(any(test, feature = "test-hooks"))] { self.uploads.batch_runs += 1; }
+    }
+
+}
+
+/// Populates `kinds`, `image_batches`, `effects`, and `first_layer` for all of `instances`.
+pub(crate) fn batch_tables(
+    kinds: &mut Vec<RunKind>,
+    image_batches: &mut Vec<(std::ops::Range<u32>, BatchBind)>,
+    effects: &mut Vec<(u32, Instance)>,
+    first_layer: &mut Option<u32>,
+    instances: &[Instance],
+) {
+    image_batches.clear();
+    kinds.clear();
+    effects.clear();
+    *first_layer = None;
+    batch_tables_tail(kinds, image_batches, effects, first_layer, 0, instances, 0, BatchBind::Image(0));
+}
+
+/// Incrementally updates `kinds`, `image_batches`, `effects`, and `first_layer` from
+/// `first_changed..instances.len()`, reusing the unchanged prefix `[0..first_changed)` when prior
+/// tables are valid for `prev_len`. Returns `true` when the incremental path ran and `false` on
+/// full fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn batch_tables_from(
+    kinds: &mut Vec<RunKind>,
+    image_batches: &mut Vec<(std::ops::Range<u32>, BatchBind)>,
+    effects: &mut Vec<(u32, Instance)>,
+    first_layer: &mut Option<u32>,
+    first_changed: usize,
+    prev_len: usize,
+    instances: &[Instance],
+) -> bool {
+    if first_changed == 0
+        || first_changed > prev_len
+        || first_changed > instances.len()
+        || kinds.len() != prev_len
+        || image_batches.last().is_none_or(|(r, _)| r.end as usize != prev_len)
+    {
+        batch_tables(kinds, image_batches, effects, first_layer, instances);
+        return false;
+    }
+    let fc_u32 = first_changed as u32;
+    let keep_batches = image_batches.partition_point(|(r, _)| r.start < fc_u32);
+    if keep_batches == 0 {
+        batch_tables(kinds, image_batches, effects, first_layer, instances);
+        return false;
+    }
+    let (start, bind) = {
+        let (r, b) = &image_batches[keep_batches - 1];
+        (r.start, *b)
+    };
+    image_batches.truncate(keep_batches - 1);
+    kinds.truncate(first_changed);
+    let keep_effects = effects.partition_point(|&(at, _)| (at as usize) < first_changed);
+    effects.truncate(keep_effects);
+    *first_layer = first_layer.filter(|&at| (at as usize) < first_changed);
+    batch_tables_tail(kinds, image_batches, effects, first_layer, first_changed, instances, start, bind);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch_tables_tail(
+    kinds: &mut Vec<RunKind>,
+    image_batches: &mut Vec<(std::ops::Range<u32>, BatchBind)>,
+    effects: &mut Vec<(u32, Instance)>,
+    first_layer: &mut Option<u32>,
+    from: usize,
+    instances: &[Instance],
+    mut start: u32,
+    mut bind: BatchBind,
+) {
+    kinds.extend(instances[from..].iter().map(RunKind::of));
+    for (offset, instance) in instances[from..].iter().enumerate() {
+        let i = from + offset;
+        let Some(kind) = instance.kind() else { continue };
+        let next_bind = match kind {
+            Kind::Rect | Kind::Shadow | Kind::Inset | Kind::Gradient | Kind::Segment
+            | Kind::Triangle | Kind::LayerEnd | Kind::Dashed | Kind::Radial => continue,
+            Kind::Layer => {
+                if first_layer.is_none() {
+                    *first_layer = Some(i as u32);
+                }
+                continue;
+            }
+            Kind::Effect | Kind::BackdropBlur => {
+                effects.push((i as u32, *instance));
+                continue;
+            }
+            Kind::Image => Some(BatchBind::Image(instance.params[0] as usize)),
+            Kind::Glyph => {
+                let g = instance.params[2] as usize;
+                if g == 0 {
+                    match bind {
+                        BatchBind::Image(_) => None,
+                        BatchBind::Glyph(_) => Some(BatchBind::Image(0)),
+                    }
+                } else {
+                    Some(BatchBind::Glyph(g - 1))
+                }
+            }
+        };
+        if let Some(next) = next_bind && next != bind {
+            if start < i as u32 { image_batches.push((start..i as u32, bind)); }
+            start = i as u32;
+            bind = next;
+        }
+    }
+    if start < instances.len() as u32 {
+        image_batches.push((start..instances.len() as u32, bind));
+    }
 }

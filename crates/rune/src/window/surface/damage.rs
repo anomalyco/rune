@@ -22,13 +22,14 @@ use crate::render::{Instance, Kind};
 mod diff;
 mod images;
 mod occlude;
+mod trim;
 
 use diff::{
     Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude, checked_bounds,
     clip_bounds, cluster_many, intersect_rect, join,
 };
 #[cfg(test)]
-use diff::{changed, changed_general, middle_union};
+use diff::{changed, changed_general, changed_with_prefix, middle_union};
 
 /// Above this share of the window, a frame draws all of it.
 const MOST: f32 = 0.6;
@@ -187,6 +188,7 @@ impl Damage {
     /// `in_place` when nothing but its instances draws there. `prev` is the previously uploaded
     /// UI frame (`Renderer::last_instances`).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn plan(
         &mut self,
         prev: Option<&[Instance]>,
@@ -201,9 +203,29 @@ impl Damage {
         self.plan_with(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames())
     }
 
+    /// Like [`Self::plan`], skipping prefix comparisons across a renderer-certified `[0..skip_prefix)`.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(any(test, target_arch = "wasm32", target_vendor = "apple", target_os = "android", desktop_embed)), allow(dead_code))]
+    pub(crate) fn plan_with_prefix(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        skip_prefix: usize,
+    ) -> Plan {
+        self.plan_with_images_and_whole_prefix(
+            prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames(), &[], skip_prefix,
+        ).plan
+    }
+
     /// Like [`Self::plan`], also incorporating in-place `DirtyAtlasRect` updates so same-slot
     /// `Pixels` updates damage only the affected `KIND_IMAGE` rects (or sub-rects) instead of
-    /// redrawing the whole window.
+    /// redrawing the whole window, and skipping a renderer-certified `[0..skip_prefix)`.
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn plan_with_images(
@@ -217,11 +239,15 @@ impl Damage {
         fade_stops: [f32; 2],
         in_place: bool,
         dirty_images: &[DirtyAtlasRect],
+        skip_prefix: usize,
     ) -> ImagePlan {
-        self.plan_with_images_and_whole(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames(), dirty_images)
+        self.plan_with_images_and_whole_prefix(
+            prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames(), dirty_images, skip_prefix,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn plan_with(
         &mut self,
         prev: Option<&[Instance]>,
@@ -238,6 +264,7 @@ impl Damage {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn plan_with_images_and_whole(
         &mut self,
         prev: Option<&[Instance]>,
@@ -250,6 +277,26 @@ impl Damage {
         in_place: bool,
         whole_frames: bool,
         dirty_images: &[DirtyAtlasRect],
+    ) -> ImagePlan {
+        self.plan_with_images_and_whole_prefix(
+            prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, dirty_images, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_with_images_and_whole_prefix(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        whole_frames: bool,
+        dirty_images: &[DirtyAtlasRect],
+        skip_prefix: usize,
     ) -> ImagePlan {
         if size.0 == 0 || size.1 == 0 {
             self.shape = None;
@@ -280,7 +327,7 @@ impl Damage {
             (_, _, _, _, _, false, _) => (Area::All, "glyph atlas fill"),
             (_, _, _, _, _, _, None) => (Area::All, "no previous frame"),
             (_, _, _, _, _, _, Some(last)) => {
-                let (now, why, mut seen) = classify_changed(last, instances, size, atlas, prev_rasterized, &mut self.scratch);
+                let (now, why, mut seen) = classify_changed_from(last, instances, size, atlas, prev_rasterized, &mut self.scratch, skip_prefix);
                 let (now, why) = match now {
                     Area::Rects(existing) if !dirty_images.is_empty() => {
                         match images::collect_image_damage(instances, dirty_images, size, &mut self.scratch.clip_stack) {
@@ -354,6 +401,7 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
     has_visible_glyph
 }
 
+#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
 fn classify_changed(
     last: &[Instance],
     instances: &[Instance],
@@ -362,8 +410,20 @@ fn classify_changed(
     prev_rasterized: u64,
     scratch: &mut Scratch,
 ) -> (Area, &'static str, Option<[u32; 4]>) {
+    classify_changed_from(last, instances, size, atlas, prev_rasterized, scratch, 0)
+}
+
+fn classify_changed_from(
+    last: &[Instance],
+    instances: &[Instance],
+    size: (u32, u32),
+    atlas: GlyphAtlas,
+    prev_rasterized: u64,
+    scratch: &mut Scratch,
+    skip_prefix: usize,
+) -> (Area, &'static str, Option<[u32; 4]>) {
     let inplace_atlas_overwrite = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
-    let (now, raw_unchanged) = changed_with_occlude(last, instances, size, scratch, !inplace_atlas_overwrite);
+    let (now, raw_unchanged) = changed_with_occlude(last, instances, size, scratch, !inplace_atlas_overwrite, skip_prefix);
     let seen = match &now { Area::Rects(r) => r.iter().copied().reduce(join), Area::All | Area::Many => None };
     let (out, why) = match now {
         Area::Rects(r) if r.is_empty() && raw_unchanged && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {

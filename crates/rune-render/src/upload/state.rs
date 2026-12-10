@@ -28,6 +28,8 @@ pub struct Uploads {
     pub batched: bool,
     /// Whether the current instances hold a layer.
     pub has_layers: bool,
+    /// Smallest index of a `Kind::Layer` instance in the batched list, for incremental `batch_from`.
+    pub first_layer: Option<u32>,
     /// The viewport last written to globals (`width << 32 | height`, `u64::MAX` before any).
     pub viewport: AtomicU64,
     /// Gamma-space blend, byte-source, and packed scroll-fade stops last written to globals.
@@ -92,6 +94,7 @@ impl Default for Uploads {
             unsubmitted_flush: AtomicBool::new(false),
             batched: false,
             has_layers: false,
+            first_layer: None,
             viewport: AtomicU64::new(u64::MAX),
             srgb: None,
             lost: (0, 0),
@@ -130,6 +133,7 @@ impl Uploads {
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         self.shadow_stamp = None;
         self.batched = false;
+        self.first_layer = None;
         self.occlusion.invalidate();
         if had {
             self.sync_gauge();
