@@ -39,7 +39,7 @@ pub(crate) enum WorkerCmd {
 pub(crate) trait FrameCursor {
     type RawFrame;
     fn next_raw(&mut self) -> Result<Option<Self::RawFrame>, ImageError>;
-    fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<Vec<Mip>>, ImageError>;
+    fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError>;
     /// Decoded bytes the codec holds between frames, counted against `MAX_DECODER_BYTES`.
     fn retained_bytes(&self) -> usize;
 }
@@ -66,9 +66,9 @@ impl FrameCursor for RealCursor {
         }
     }
 
-    fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<Vec<Mip>>, ImageError> {
+    fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError> {
         let mips = decode_frame_mips(raw.into_buffer(), stream.transform.as_ref(), stream.max_px, stream.limits)?;
-        Ok(Arc::new(mips))
+        Ok(Arc::from(mips))
     }
 
     fn retained_bytes(&self) -> usize {

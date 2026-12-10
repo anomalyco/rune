@@ -510,7 +510,7 @@ impl ImageAtlas {
                     }
                     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                     crate::animated::ReconstructedFrame::StreamFallback { actual_frame, mips } => {
-                        let slice = mips.as_deref().map_or(decoded.mips.as_slice(), Vec::as_slice);
+                        let slice = mips.as_deref().unwrap_or(&decoded.mips);
                         if let Some(bytes) = check_mip(slice, level, slot.w, slot.h, need) {
                             f(bytes);
                         }

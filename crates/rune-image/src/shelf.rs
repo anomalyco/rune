@@ -222,7 +222,7 @@ pub(crate) enum PendingData {
     /// Snapshotted streamed animation frame so advancing or trimming the stream before upload
     /// cannot invalidate the queued GPU write.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    StreamFrame(std::sync::Arc<Vec<crate::Mip>>),
+    StreamFrame(std::sync::Arc<[crate::Mip]>),
 }
 
 impl PendingData {
