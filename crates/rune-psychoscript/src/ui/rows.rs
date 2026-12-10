@@ -112,11 +112,11 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         let mut scroll_to_index: Option<Option<i64>> = None;
         let mut err: Option<String> = None;
 
-        ctx.obj_for_each(props_obj, |name, val| {
+        ctx.obj_for_each_ui_prop(props_obj, |atom, name, val| {
             if err.is_some() {
                 return;
             }
-            match props::atom(name) {
+            match atom {
                 Some(Atom::RowVersions) if ctx.is_array(val) => row_versions_val = Some(val),
                 Some(Atom::RowVersions) if val.is_nullish() => {}
                 Some(Atom::Version) => match version_hash(ctx, val) {

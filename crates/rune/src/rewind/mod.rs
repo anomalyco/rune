@@ -70,12 +70,15 @@ impl std::fmt::Debug for Rewind {
 }
 
 impl Rewind {
-    /// Keeps the last 60 seconds, within 24 MB.
+    /// Default byte budget for a live recording (`8 MiB`).
+    pub const DEFAULT_MAX_BYTES: usize = 8 << 20;
+
+    /// Keeps the last 60 seconds, within 8 MiB.
     pub fn new() -> Self {
-        Rewind { tape: Arc::new(Mutex::new(tape::Tape::new(60.0, 24 << 20))) }
+        Rewind { tape: Arc::new(Mutex::new(tape::Tape::new(60.0, Self::DEFAULT_MAX_BYTES))) }
     }
 
-    /// Keeps the last 60 seconds within 24 MB, suppressing dynamic keys, paths, and secure
+    /// Keeps the last 60 seconds within 8 MiB, suppressing dynamic keys, paths, and secure
     /// element names at ingestion time (only compile-time `El::trace_name` labels are stored).
     pub fn new_privacy_safe() -> Self {
         Self::new().privacy_safe(true)

@@ -78,6 +78,36 @@ impl ObjEntries {
     }
 }
 
+/// Key of one own property captured by [`UiPropEntries`]: either a pre-decoded built-in
+/// [`Atom`](crate::ui::atoms::Atom) (zero name copy) or a byte slice in `UiPropEntries::names`.
+#[derive(Clone, Copy)]
+pub(crate) enum UiPropKey {
+    Atom(crate::ui::atoms::Atom),
+    Name(usize, usize),
+}
+
+/// Own property snapshot specialized for `@rune/ui` prop decoding: standard prop names resolve to
+/// [`Atom`](crate::ui::atoms::Atom) during the VM walk without copying into `names`, while unknown
+/// or custom host prop names buffer in `names` for exact string parity.
+pub(crate) struct UiPropEntries {
+    pub(crate) names: String,
+    pub(crate) entries: Vec<(UiPropKey, Val)>,
+}
+
+impl UiPropEntries {
+    pub(crate) fn new() -> Self {
+        UiPropEntries {
+            names: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.names.clear();
+        self.entries.clear();
+    }
+}
+
 const INLINE_VALS: usize = 16;
 
 struct ValBuf<'a> {
@@ -241,6 +271,7 @@ pub(crate) trait RawHost {
     fn obj_get(&mut self, o: Val, name: &str) -> Option<Val>;
     fn obj_set(&mut self, o: Val, name: &str, v: Val);
     fn fill_obj_entries(&mut self, o: Val, out: &mut ObjEntries);
+    fn fill_ui_prop_entries(&mut self, o: Val, out: &mut UiPropEntries);
     fn obj_is_frozen(&self, o: Val) -> bool;
     fn obj_freeze(&mut self, o: Val) -> bool;
     fn obj_id(&self, o: Val) -> Option<u64>;
@@ -421,6 +452,41 @@ impl RawHost for RawCtx<'_, '_> {
         }
         for (start, end, iv) in raw_overflow {
             out.entries.push((start, end, self.intern(iv)));
+        }
+    }
+
+    fn fill_ui_prop_entries(&mut self, o: Val, out: &mut UiPropEntries) {
+        out.clear();
+        let io = self.to_inner(o);
+        let mut raw_inline = [(UiPropKey::Name(0, 0), psychoscript::Val::undefined()); INLINE_VALS];
+        let mut raw_len = 0usize;
+        let mut raw_overflow: Vec<(UiPropKey, psychoscript::Val<'_>)> = Vec::new();
+        self.inner
+            .for_each_own(io, |name, val| {
+                let key = match crate::ui::atoms::atom(name) {
+                    Some(atom) => UiPropKey::Atom(atom),
+                    None => {
+                        let start = out.names.len();
+                        out.names.push_str(name);
+                        let end = out.names.len();
+                        UiPropKey::Name(start, end)
+                    }
+                };
+                if raw_len < INLINE_VALS {
+                    raw_inline[raw_len] = (key, val);
+                } else {
+                    raw_overflow.push((key, val));
+                }
+                raw_len += 1;
+                Ok(())
+            })
+            .ok();
+        out.entries.reserve(raw_len);
+        for &(key, iv) in &raw_inline[..raw_len.min(INLINE_VALS)] {
+            out.entries.push((key, self.intern(iv)));
+        }
+        for (key, iv) in raw_overflow {
+            out.entries.push((key, self.intern(iv)));
         }
     }
 

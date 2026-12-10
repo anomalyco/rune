@@ -306,14 +306,15 @@ fn build(
                 (None, Some(s), Some(r))
             }
         };
+        let layered = layers.props.is_some() || is_rich;
         let template = layers
             .style
             .filter(|&s| ctx.obj_is_frozen(s))
             .and_then(|s| ctx.obj_id(s).map(|id| (id, kind)));
         let reused = template.and_then(|key| {
             env.templates
-                .borrow()
-                .get(key, env, layers.props.is_some() || is_rich)
+                .borrow_mut()
+                .get(key, env, layered, is_text, attach)
         });
 
         let (slot, pending) = match reused {
@@ -344,8 +345,13 @@ fn build(
                 }
                 let decoded =
                     decode_props(ctx, layers.style, env, is_text, &mut p, arena.get_mut(slot));
-                let colors = env.recording.take();
-                let mut press = decoded?;
+                let mut press = match decoded {
+                    Ok(press) => press,
+                    Err(err) => {
+                        env.recording.take();
+                        return Err(err);
+                    }
+                };
                 let has_cb = p
                     .on_hover
                     .as_ref()
@@ -353,37 +359,61 @@ fn build(
                     .or(p.on_drag.as_ref())
                     .or(p.on_link.as_ref())
                     .or(p.on_scroll.as_ref());
-                if let (Some(key), Some(style_val), Some(colors), None, None, false) = (
-                    template,
-                    layers.style,
-                    colors,
-                    &press,
-                    has_cb,
-                    p.uncacheable,
-                ) {
-                    let mut under = arena.get_mut(slot).clone();
-                    if is_text {
-                        under.set_content(String::new());
+                let can_cache = press.is_none() && has_cb.is_none() && !p.uncacheable;
+                if can_cache && let (Some(key), Some(style_val)) = (template, layers.style) {
+                    if layered {
+                        if let Some(colors) = env.recording.take() {
+                            let mut under = arena.get_mut(slot).clone();
+                            if is_text {
+                                under.set_content("");
+                            }
+                            env.templates.borrow_mut().put_under(
+                                ctx,
+                                style_val,
+                                key,
+                                env,
+                                under,
+                                p.clone(),
+                                colors,
+                                is_text,
+                                attach,
+                            );
+                        }
+                        if let Some(own) = decode_props(
+                            ctx,
+                            layers.props,
+                            env,
+                            is_text,
+                            &mut p,
+                            arena.get_mut(slot),
+                        )? {
+                            press = Some(own);
+                        }
+                        (slot, Some((p, press)))
+                    } else {
+                        // Unlayered hit: finish once onto the live element and cache only `Whole`,
+                        // avoiding eager `under` + `Props` clones and a second `finish` pass.
+                        p.finish(arena.get_mut(slot), env, is_text, None, attach);
+                        if let Some(colors) = env.recording.take() {
+                            let mut whole = arena.get_mut(slot).clone();
+                            if is_text {
+                                whole.set_content("");
+                            }
+                            env.templates
+                                .borrow_mut()
+                                .put_whole(ctx, style_val, key, env, whole, colors);
+                        }
+                        (slot, None)
                     }
-                    let mut finished = under.clone();
-                    p.clone().finish(&mut finished, env, is_text, None, attach);
-                    env.templates.borrow_mut().put(
-                        ctx,
-                        style_val,
-                        key,
-                        env,
-                        finished,
-                        under,
-                        p.clone(),
-                        colors,
-                    );
+                } else {
+                    env.recording.take();
+                    if let Some(own) =
+                        decode_props(ctx, layers.props, env, is_text, &mut p, arena.get_mut(slot))?
+                    {
+                        press = Some(own);
+                    }
+                    (slot, Some((p, press)))
                 }
-                if let Some(own) =
-                    decode_props(ctx, layers.props, env, is_text, &mut p, arena.get_mut(slot))?
-                {
-                    press = Some(own);
-                }
-                (slot, Some((p, press)))
             }
         };
 
@@ -435,11 +465,11 @@ fn decode_props(
     let mut scroll_val: Option<Val> = None;
     let mut err: Option<String> = None;
 
-    ctx.obj_for_each(obj, |name, val| {
+    ctx.obj_for_each_ui_prop(obj, |atom, name, val| {
         if err.is_some() {
             return;
         }
-        match props::atom(name) {
+        match atom {
             Some(Atom::OnPress) => {
                 if ctx.is_fn(val) {
                     press_val = Some(val);
