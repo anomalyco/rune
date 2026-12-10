@@ -7,11 +7,11 @@
 //! `±limits.max_coord`, and total segments (including implicit repeats) above
 //! `limits.max_path_commands`.
 
-use super::{SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
+use super::{SanitizeResult, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 
 const MAX_ARC_ROT_DEG: f64 = 36_000.0;
 
-pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> Result<String, SvgDiagnostic> {
+pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> SanitizeResult<String> {
     if d.len() > limits.max_path_bytes {
         return Err(limit_err(format!(
             "SVG path data exceeds {} byte limit",
@@ -205,7 +205,7 @@ impl PathParser<'_> {
         }
     }
 
-    fn read_flag(&mut self) -> Result<u8, SvgDiagnostic> {
+    fn read_flag(&mut self) -> SanitizeResult<u8> {
         self.skip_sep(true);
         match self.bytes.get(self.pos) {
             Some(&b @ (b'0' | b'1')) => {
@@ -216,7 +216,7 @@ impl PathParser<'_> {
         }
     }
 
-    fn read_number(&mut self, allow_comma: bool) -> Result<f64, SvgDiagnostic> {
+    fn read_number(&mut self, allow_comma: bool) -> SanitizeResult<f64> {
         self.skip_sep(allow_comma);
         let start = self.pos;
         if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
@@ -264,7 +264,7 @@ impl PathParser<'_> {
         Ok(v)
     }
 
-    fn check_coord(&self, v: f64) -> Result<(), SvgDiagnostic> {
+    fn check_coord(&self, v: f64) -> SanitizeResult<()> {
         if !v.is_finite() || !(v as f32).is_finite() || v.abs() > self.max_c {
             return Err(limit_err(format!(
                 "SVG path coordinate exceeds ±{} limit",
@@ -274,25 +274,19 @@ impl PathParser<'_> {
         Ok(())
     }
 
-    fn read_coord(&mut self, allow_comma: bool) -> Result<f64, SvgDiagnostic> {
+    fn read_coord(&mut self, allow_comma: bool) -> SanitizeResult<f64> {
         let v = self.read_number(allow_comma)?;
         self.check_coord(v)?;
         Ok(v)
     }
 
-    fn read_pair(&mut self, allow_comma: bool) -> Result<(f64, f64), SvgDiagnostic> {
+    fn read_pair(&mut self, allow_comma: bool) -> SanitizeResult<(f64, f64)> {
         let x = self.read_coord(allow_comma)?;
         let y = self.read_coord(true)?;
         Ok((x, y))
     }
 
-    fn step_point(
-        &self,
-        cur: (f64, f64),
-        x: f64,
-        y: f64,
-        rel: bool,
-    ) -> Result<(f64, f64), SvgDiagnostic> {
+    fn step_point(&self, cur: (f64, f64), x: f64, y: f64, rel: bool) -> SanitizeResult<(f64, f64)> {
         let (nx, ny) = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
         self.check_coord(nx)?;
         self.check_coord(ny)?;
@@ -325,10 +319,14 @@ fn is_command(b: u8) -> bool {
     )
 }
 
-fn invalid_err(msg: impl Into<String>) -> SvgDiagnostic {
-    SvgDiagnostic::on_attr(SvgDiagnosticKind::InvalidValue, "path", "d", msg)
+#[cold]
+#[inline(never)]
+fn invalid_err(msg: impl Into<String>) -> Box<SvgDiagnostic> {
+    SvgDiagnostic::err_attr(SvgDiagnosticKind::InvalidValue, "path", "d", msg)
 }
 
-fn limit_err(msg: impl Into<String>) -> SvgDiagnostic {
-    SvgDiagnostic::on_attr(SvgDiagnosticKind::LimitExceeded, "path", "d", msg)
+#[cold]
+#[inline(never)]
+fn limit_err(msg: impl Into<String>) -> Box<SvgDiagnostic> {
+    SvgDiagnostic::err_attr(SvgDiagnosticKind::LimitExceeded, "path", "d", msg)
 }

@@ -388,9 +388,29 @@ pub(super) struct RedirectOutcome {
 }
 
 pub(super) enum StepError {
-    Transport(FetchError),
-    Fatal(RemoteError),
+    Transport(Box<FetchError>),
+    Fatal(Box<RemoteError>),
 }
+
+impl StepError {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn transport(err: FetchError) -> Self {
+        Self::Transport(Box::new(err))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn fatal(err: RemoteError) -> Self {
+        Self::Fatal(Box::new(err))
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<StepError>() == 16);
+    assert!(std::mem::size_of::<Result<(), StepError>>() == 16);
+};
 
 pub(super) fn fetch_following_redirects(
     fetcher: &dyn RangeFetcher,
@@ -429,18 +449,18 @@ pub(super) fn fetch_following_redirects(
             timeout: config.request_timeout,
             max_body_bytes,
         };
-        let resp = fetcher.fetch(&req).map_err(StepError::Transport)?;
+        let resp = fetcher.fetch(&req).map_err(StepError::transport)?;
 
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             let location = resp.header("location").ok_or_else(|| {
-                StepError::Fatal(RemoteError::RedirectRejected(format!(
+                StepError::fatal(RemoteError::RedirectRejected(format!(
                     "HTTP {} redirect missing Location header",
                     resp.status
                 )))
             })?;
             let step = guard
                 .step(location, &config.url_policy)
-                .map_err(StepError::Fatal)?;
+                .map_err(StepError::fatal)?;
             if matches!(resp.status, 301 | 308) {
                 saw_permanent = true;
             }

@@ -42,9 +42,23 @@ enum BundleCmd {
 #[derive(Debug)]
 enum EncoderError {
     /// Already reported in `Device::create_render_bundle_encoder`; do not report again in `finish`.
-    Reported(String),
+    Reported(Box<String>),
     /// First recording error; reported once in `RenderBundleEncoder::finish`.
-    Pending(String),
+    Pending(Box<String>),
+}
+
+impl EncoderError {
+    #[cold]
+    #[inline(never)]
+    fn reported(msg: String) -> Self {
+        Self::Reported(Box::new(msg))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pending(msg: String) -> Self {
+        Self::Pending(Box::new(msg))
+    }
 }
 
 #[derive(Debug)]
@@ -86,17 +100,30 @@ pub(crate) struct MetalRenderBundle {
 impl RenderBundleInterface for MetalRenderBundle {}
 
 /// Outcome of validating bound pipeline and index-buffer state before a draw call.
-pub(super) enum DrawCheck { Ready, Skip, Error(String) }
+pub(super) enum DrawCheck { Ready, Skip, Error(Box<String>) }
+
+#[cold]
+#[inline(never)]
+fn draw_check_missing(call_name: &str, what: &str) -> DrawCheck {
+    DrawCheck::Error(Box::new(format!("{call_name}: no {what} bound")))
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<EncoderError>() == 16);
+    assert!(std::mem::size_of::<Option<EncoderError>>() == 16);
+    assert!(std::mem::size_of::<DrawCheck>() == 16);
+};
 
 /// Validates pipeline (and, when `indexed`, index-buffer) binding state before a draw call.
 pub(super) fn check_draw_state(
     call_name: &str, indexed: bool, has_pipeline: bool, pipeline_invalid: bool, has_index: bool, index_invalid: bool,
 ) -> DrawCheck {
     if pipeline_invalid { return DrawCheck::Skip }
-    if !has_pipeline { return DrawCheck::Error(format!("{call_name}: no render pipeline bound")) }
+    if !has_pipeline { return draw_check_missing(call_name, "render pipeline") }
     if indexed {
         if index_invalid { return DrawCheck::Skip }
-        if !has_index { return DrawCheck::Error(format!("{call_name}: no index buffer bound")) }
+        if !has_index { return draw_check_missing(call_name, "index buffer") }
     }
     DrawCheck::Ready
 }
@@ -136,7 +163,7 @@ impl MetalRenderBundleEncoder {
             Err(msg) => {
                 let full = format!("{name}: {msg}");
                 shared.report(wgpu::ErrorFilter::Validation, full.clone());
-                (PassContext::default(), Some(EncoderError::Reported(full)))
+                (PassContext::default(), Some(EncoderError::reported(full)))
             }
         };
         Self {
@@ -147,7 +174,7 @@ impl MetalRenderBundleEncoder {
     }
 
     fn fail(&mut self, msg: impl Into<String>) {
-        if self.error.is_none() { self.error = Some(EncoderError::Pending(msg.into())); }
+        if self.error.is_none() { self.error = Some(EncoderError::pending(msg.into())); }
     }
 
     fn resolve_metal<'a, T: 'static>(&mut self, item: Option<&'a T>, device_id: impl FnOnce(&T) -> usize, call: &str, kind: &str) -> Option<&'a T> {
@@ -162,7 +189,7 @@ impl MetalRenderBundleEncoder {
         match check_draw_state(call_name, indexed, self.pipeline.is_some(), self.pipeline_oom, self.index_bound, self.index_oom) {
             DrawCheck::Ready => true,
             DrawCheck::Skip => false,
-            DrawCheck::Error(msg) => { self.fail(msg); false }
+            DrawCheck::Error(msg) => { self.fail(*msg); false }
         }
     }
 
@@ -379,7 +406,7 @@ impl RenderBundleEncoderInterface for MetalRenderBundleEncoder {
                 self.shared.report(wgpu::ErrorFilter::Validation, full.clone());
                 BundleState::Invalid(full)
             }
-            Some(EncoderError::Reported(msg)) => BundleState::Invalid(msg),
+            Some(EncoderError::Reported(msg)) => BundleState::Invalid(*msg),
             None => BundleState::Valid(RecordedBundle {
                 context: self.context,
                 commands: self.commands.into_boxed_slice(),

@@ -24,7 +24,7 @@ use super::derive::{self, Use};
 use super::format::{try_pixel_format, try_vertex_format};
 use super::layout::{LayoutRaw, PipelineLayout};
 use super::resource::{Live, compare};
-use super::shader::{CompileError, Stage, compile};
+use super::shader::{CompileError, CompileErrorKind, Stage, compile};
 use super::{Obj, Shared, send_sync};
 
 /// Metal's buffer slots per stage; vertex buffers count down from the last.
@@ -66,11 +66,11 @@ pub(super) fn resolve_or_derive_layout<'a>(shared: &Shared, layout: Option<&wgpu
         Some(layout) => match layout.as_custom::<PipelineLayout>() {
             Some(pl) if pl.raw.invalid => Ok(None),
             Some(pl) => Ok(Some(pl.raw.clone())),
-            None => Err(CompileError::Validation("pipeline layout does not belong to Rune's Metal backend".into())),
+            None => Err(CompileError::validation("pipeline layout does not belong to Rune's Metal backend")),
         },
         None => {
             let uses: Vec<_> = uses.into_iter().collect();
-            derive::layout(&uses, shared.device_features, shared.binding_array_limits, shared.ray_query_limits).map(Some).map_err(CompileError::Validation)
+            derive::layout(&uses, shared.device_features, shared.binding_array_limits, shared.ray_query_limits).map(Some).map_err(CompileError::validation)
         }
     }
 }
@@ -93,17 +93,17 @@ pub(super) fn make_state_with_builtin_retry<T>(
         Err(err) if used_builtin => {
             shared.disable_builtin();
             recompile()?;
-            attempt().map_err(|retry_err| CompileError::Internal(format!("{retry_err} (after builtin metallib failed: {err})")))
+            attempt().map_err(|retry_err| CompileError::internal(format!("{retry_err} (after builtin metallib failed: {err})")))
         }
-        Err(err) => Err(CompileError::Internal(err)),
+        Err(err) => Err(CompileError::internal(err)),
     }
 }
 
 /// Routes a pipeline creation error to the active error scope or uncaptured handler.
 pub(super) fn report_pipeline_error(shared: &Shared, label: &str, error: CompileError) {
-    let (is_validation, text) = match error {
-        CompileError::Validation(msg) => (true, msg),
-        CompileError::Internal(msg) => (false, msg),
+    let (is_validation, text) = match error.into_kind() {
+        CompileErrorKind::Validation(msg) => (true, msg),
+        CompileErrorKind::Internal(msg) => (false, msg),
     };
     let msg = format!("{label}: {text}");
     if is_validation || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
@@ -113,9 +113,9 @@ pub(super) fn report_pipeline_error(shared: &Shared, label: &str, error: Compile
 
 fn attachment_format(format: wgpu::TextureFormat, kind: &str) -> Result<MTLPixelFormat, CompileError> {
     if format.is_compressed() {
-        return Err(CompileError::Validation(format!("compressed texture format {format:?} cannot be used as a {kind} attachment")));
+        return Err(CompileError::validation(format!("compressed texture format {format:?} cannot be used as a {kind} attachment")));
     }
-    try_pixel_format(format).ok_or_else(|| CompileError::Validation(super::unsupported_message(format_args!("texture format {format:?}"))))
+    try_pixel_format(format).ok_or_else(|| CompileError::validation(super::unsupported_message(format_args!("texture format {format:?}"))))
 }
 
 fn blend_factor(factor: wgpu::BlendFactor) -> MTLBlendFactor {
@@ -296,7 +296,7 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
             let used_builtin = compile_stages(&mut sized)?;
             if let Some(fragment) = &desc.fragment {
                 if fragment.targets.len() > max_targets {
-                    return Err(CompileError::Validation(super::unsupported_message(format_args!("more than {max_targets} color targets"))));
+                    return Err(CompileError::validation(super::unsupported_message(format_args!("more than {max_targets} color targets"))));
                 }
                 for (i, target) in fragment.targets.iter().enumerate() {
                     // SAFETY: `i < fragment.targets.len() <= max_targets <= 8`, within Metal's color attachment array.
@@ -325,12 +325,12 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
                     if ds.format.has_stencil_aspect() { d.setStencilAttachmentPixelFormat(fmt); }
                     let ds_desc = depth_stencil_descriptor(ds);
                     let ds_state = shared.device.newDepthStencilStateWithDescriptor(&ds_desc)
-                        .ok_or_else(|| CompileError::Internal("Metal refused depth stencil state".to_owned()))?;
+                        .ok_or_else(|| CompileError::internal("Metal refused depth stencil state"))?;
                     Some((ds_state, ds.bias))
                 }
                 None => None,
             };
-            let vdesc = vertex_descriptor(desc.vertex.buffers).map_err(CompileError::Validation)?;
+            let vdesc = vertex_descriptor(desc.vertex.buffers).map_err(CompileError::validation)?;
             d.setVertexDescriptor(vdesc.as_deref());
             // SAFETY: the class matches the primitive type every draw with this pipeline uses.
             unsafe { d.setInputPrimitiveTopology(class) };
