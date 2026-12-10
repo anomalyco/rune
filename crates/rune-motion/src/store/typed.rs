@@ -34,6 +34,39 @@ impl AnimationStore {
         })
     }
 
+    /// True when `id` is live, dormant, holds no completion token, and every lane's target and
+    /// presented value match `base` bit-for-bit with zero velocity and no extra/pending layers.
+    pub(crate) fn is_track_at_rest_on_bits(&self, id: TrackId, base: &[f32]) -> bool {
+        if !self.contains(id) {
+            return false;
+        }
+        let t = id.index as usize;
+        if self.t_slot[t] != NONE || self.t_meta[t].token != 0 || self.t_n[t] as usize != base.len() {
+            return false;
+        }
+        let l0 = self.t_lane0[t] as usize;
+        base.iter().enumerate().all(|(i, &x)| {
+            let l = l0 + i;
+            self.l_target[l].to_bits() == x.to_bits()
+                && self.l_value[l].to_bits() == x.to_bits()
+                && self.l_vel[l] == 0.0
+                && self.l_pending[l] == NONE
+                && self.l_more[l] == NONE
+                && self.l_layer[l].kind == Kind::Rest
+        })
+    }
+
+    /// Removes a live track directly by its generational [`TrackId`].
+    pub(crate) fn remove_track_id(&mut self, id: TrackId) {
+        if !self.contains(id) {
+            return;
+        }
+        let t = id.index;
+        let node = self.t_meta[t as usize].node;
+        self.unlink_node(node, t);
+        self.free_track(t as usize);
+    }
+
     /// Animates a property to `target`. Retargets from the exact current position and velocity.
     /// The first time a property is seen it is *set* instead: nothing animates on first mount.
     /// An unchanged target is a no-op (the running trajectory is kept).
@@ -179,6 +212,20 @@ impl AnimationStore {
     /// True when `set` touched at least one track that the next `tick` has not yet drained.
     #[inline]
     pub fn has_pending_sets(&self) -> bool { !self.set_touched.is_empty() }
+
+    /// True when `set_touched` still holds at least one live track (ignoring tracks of nodes that
+    /// were unmounted before the next `tick`).
+    #[inline]
+    pub(crate) fn has_live_pending_sets(&self) -> bool {
+        self.set_touched.iter().any(|&id| self.contains(id))
+    }
+
+    /// Emits an immediate `MotionEvent::Completed { finished: true }` for a no-op animation that
+    /// already rests at its target without allocating a track.
+    #[inline]
+    pub(crate) fn push_completed(&mut self, node: NodeId, prop: PropId, token: u64) {
+        self.events.push(MotionEvent::Completed { token, node, prop, finished: true });
+    }
 
     /// The exact value at the current `now()` (may be between ticks).
     pub fn sample<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {

@@ -1,7 +1,14 @@
-//! Rest-time and loop-safe compaction of dormant scene node slots, interned transitions, and
-//! scratch buffers, plus heap byte estimation.
+//! Rest-time and loop-safe compaction of dormant scene node slots, interned transitions,
+//! presence slabs, cold tracks, animation-store tracks/lanes, and scratch buffers, plus heap
+//! byte estimation.
 
-use super::{Anim, FxMap, Handover, NONE, Node, NodeId, Path, Presented, Rest, Scene, TrackId};
+use super::storage::{HOT_PROPS, PresentedExtra, cold_track_key, split_cold_track_key};
+use super::{
+    Anim, Animatable, Color, FxMap, Handover, NONE, Node, NodeId, Path, Presented, PropId, Rect,
+    Rest, Scene, TrackId, lanes, prop,
+};
+
+const IDLE_OUT_CAP: usize = 256;
 
 fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
@@ -23,22 +30,82 @@ fn shrink_map<K: Eq + core::hash::Hash, V>(m: &mut FxMap<K, V>, floor: usize) {
     }
 }
 
+/// Base lane values matching [`Scene::base`] for built-in properties that can be retired once
+/// settled on a resting `Present` node without an active travel path. Returns `None` for
+/// properties without a node-stored base (`SCROLL`, `TRAVEL`) or when `Rect`/`Color` lane
+/// round-trip would differ by any bit from `n.frame`/`n.fill`.
+fn base_lanes(n: &Node, p: PropId) -> Option<([f32; 4], usize)> {
+    match p {
+        x if x == prop::OPACITY.id => Some(([n.opacity, 0.0, 0.0, 0.0], 1)),
+        x if x == prop::FRAME.id => {
+            let e = n.frame.edges();
+            let roundtrip = Rect::read_lanes(&e);
+            if roundtrip.x.to_bits() == n.frame.x.to_bits()
+                && roundtrip.y.to_bits() == n.frame.y.to_bits()
+                && roundtrip.w.to_bits() == n.frame.w.to_bits()
+                && roundtrip.h.to_bits() == n.frame.h.to_bits()
+            {
+                Some((e, 4))
+            } else {
+                None
+            }
+        }
+        x if x == prop::OFFSET.id => Some(([0.0; 4], 2)),
+        x if x == prop::SCALE.id => Some(([1.0, 0.0, 0.0, 0.0], 1)),
+        x if x == prop::ROTATION.id => Some(([0.0; 4], 1)),
+        x if x == prop::BLUR.id => Some(([0.0; 4], 1)),
+        x if x == prop::RADIUS.id => Some((n.radius.0, 4)),
+        x if x == prop::FILL.id => {
+            let l = lanes(&n.fill);
+            let fill_lanes = [l[0], l[1], l[2], l[3]];
+            let roundtrip = Color::read_lanes(&fill_lanes);
+            if roundtrip.r.to_bits() == n.fill.r.to_bits()
+                && roundtrip.g.to_bits() == n.fill.g.to_bits()
+                && roundtrip.b.to_bits() == n.fill.b.to_bits()
+                && roundtrip.a.to_bits() == n.fill.a.to_bits()
+            {
+                Some((fill_lanes, 4))
+            } else {
+                None
+            }
+        }
+        x if x == prop::MASK.id => Some(([0.0; 4], 4)),
+        x if x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => Some(([1.0, 0.0, 0.0, 0.0], 1)),
+        _ => None,
+    }
+}
+
 impl Scene {
-    /// Compacts dead node slots, interned transitions, animation tracks, and scratch buffers to
-    /// match live nodes.
+    /// Compacts dead node slots, interned transitions, presence slabs, settled at-base built-in
+    /// tracks, animation-store lanes/tracks, and scratch buffers to match live nodes.
     ///
     /// Safe while animations are running (for example during a continuous streaming sheen loop):
-    /// transient output/scratch buffers and dead `Scene::nodes` slots compact without invalidating
-    /// active `TrackId` handles or bumping [`Scene::mutation_gen`]. Store track/lane compaction
-    /// runs once idle (`!store.is_animating_any()`). Idempotent: a second call allocates and moves
-    /// nothing.
+    /// dead `Scene::nodes` slots, `PresenceSlab`, and sparse `AnimationStore` lane/extra/pending
+    /// slabs compact without invalidating external `TrackId` handles or bumping
+    /// [`Scene::mutation_gen`]. Full `AnimationStore` track-slot compaction runs once idle.
+    /// Unread entries in [`Self::changed`] and [`Self::paint_changed`] are always preserved; when
+    /// idle and empty, their capacity shrinks down to at most 256 entries. Idempotent: a second
+    /// call allocates and moves nothing.
     pub fn shrink_to_live(&mut self) {
         let live = self.index.len();
         let node_floor = (live.saturating_mul(2)).max(64);
 
-        // 1. Always safe even during active loops: trim overshot transient and side buffers.
-        shrink_vec(&mut self.out, live.max(16));
-        shrink_vec(&mut self.paint_changed, live.max(16));
+        // 1. Always safe even during active loops: trim overshot transient and side buffers
+        //    without ever erasing unread `out`/`paint_changed` entries.
+        if !self.store.is_animating_any() {
+            let idle_out_cap = live.clamp(16, IDLE_OUT_CAP);
+            let out_target = self.out.len().max(idle_out_cap);
+            if self.out.capacity() > out_target {
+                self.out.shrink_to(out_target);
+            }
+            let paint_target = self.paint_changed.len().max(idle_out_cap);
+            if self.paint_changed.capacity() > paint_target {
+                self.paint_changed.shrink_to(paint_target);
+            }
+        } else {
+            shrink_vec(&mut self.out, live.max(16));
+            shrink_vec(&mut self.paint_changed, live.max(16));
+        }
         shrink_vec(&mut self.late, 16);
         shrink_vec(&mut self.exiting, 16);
         self.exited.shrink();
@@ -46,15 +113,13 @@ impl Scene {
         shrink_vec(&mut self.travelling, 16);
         shrink_vec(&mut self.intents, 16);
         shrink_vec(&mut self.handovers, 16);
-        shrink_map(&mut self.paths, 16);
         shrink_map(&mut self.transition_motion, 16);
         shrink_map(&mut self.transition_opacity_motion, 16);
-        shrink_map(&mut self.presence_opacity_tracks, 16);
 
         // 2. Compact dead `Scene::nodes` / `rests` slots when sparse. `AnimationStore` holds
         //    `NodeId`s and track indices (never scene slot indices), so active animations stay
-        //    intact while slot links, `order`, `dirty_slots`, `to_remove`, `travelling`, and
-        //    `paths` remap.
+        //    intact while slot links, `order`, `dirty_slots`, `to_remove`, `travelling`, `paths`,
+        //    `cold_tracks`, and `presented_extras` remap.
         let nodes_sparse = self.nodes.capacity() > node_floor
             || self.rests.capacity() > node_floor
             || self.free.capacity() > 64
@@ -144,24 +209,75 @@ impl Scene {
                 }
                 self.paths = new_paths;
             }
+            if !self.cold_tracks.is_empty() {
+                let mut new_cold = FxMap::with_capacity_and_hasher(self.cold_tracks.len(), Default::default());
+                for (old_key, tid) in self.cold_tracks.drain() {
+                    let (old_slot, prop_id) = split_cold_track_key(old_key);
+                    let mapped = map_slot(old_slot);
+                    if mapped != NONE {
+                        new_cold.insert(cold_track_key(mapped, prop_id), tid);
+                    }
+                }
+                self.cold_tracks = new_cold;
+            }
+            if !self.presented_extras.is_empty() {
+                let mut new_extras =
+                    FxMap::with_capacity_and_hasher(self.presented_extras.len(), Default::default());
+                for (old_slot, extra) in self.presented_extras.drain() {
+                    let mapped = map_slot(old_slot);
+                    if mapped != NONE {
+                        new_extras.insert(mapped, extra);
+                    }
+                }
+                self.presented_extras = new_extras;
+            }
+        }
+        shrink_map(&mut self.paths, 16);
+        shrink_map(&mut self.presented_extras, 16);
+
+        // 3. Compact interned transitions and dense active presence slab.
+        self.transitions.compact(&mut self.nodes);
+        self.presences.compact(&mut self.nodes);
+
+        // 4. Retire settled built-in tracks that have returned to each resting `Present` node's
+        //    base value (when no live `set_touched` updates are pending) so the store compaction
+        //    pass immediately below can reclaim their lane/track storage.
+        if !self.store.has_live_pending_sets() {
+            self.retire_settled_base_tracks();
         }
 
-        self.transitions.compact(&mut self.nodes);
-
-        // 3. Compact animation-store tracks/lanes when idle; otherwise only trim transient buffers.
-        if self.store.is_animating_any() {
-            self.store.shrink_transient();
-        } else if let Some(track_remap) = self.store.compact_with_remap() {
+        // 5. Compact animation-store lanes/extra/pending while active (preserving external
+        //    `TrackId`s), or full track+lane arrays once idle; otherwise trim transient buffers.
+        if let Some(track_remap) = self.store.compact_with_remap() {
             for node in &mut self.nodes {
-                for slot in &mut node.tracks {
+                if !node.alive {
+                    continue;
+                }
+                for (h, slot) in node.hot_tracks.iter_mut().enumerate() {
                     if let Some(id) = slot {
                         if let Some(&new_idx) = track_remap.get(id.index_usize()) && new_idx != NONE {
                             id.set_index(new_idx);
                         } else {
                             *slot = None;
+                            node.track_mask &= !(1u16 << HOT_PROPS[h].0);
                         }
                     }
                 }
+            }
+            if !self.cold_tracks.is_empty() {
+                let nodes = &mut self.nodes;
+                self.cold_tracks.retain(|&key, id| {
+                    if let Some(&new_idx) = track_remap.get(id.index_usize()) && new_idx != NONE {
+                        id.set_index(new_idx);
+                        true
+                    } else {
+                        let (slot, prop_id) = split_cold_track_key(key);
+                        if let Some(node) = nodes.get_mut(slot as usize) {
+                            node.track_mask &= !(1u16 << prop_id.0);
+                        }
+                        false
+                    }
+                });
             }
             if !self.presence_opacity_tracks.is_empty() {
                 self.presence_opacity_tracks.retain(|_, id| {
@@ -173,11 +289,49 @@ impl Scene {
                     }
                 });
             }
+        } else {
+            self.store.shrink_transient();
+        }
+        shrink_map(&mut self.cold_tracks, 16);
+        shrink_map(&mut self.presence_opacity_tracks, 16);
+    }
+
+    fn retire_settled_base_tracks(&mut self) {
+        for i in 0..self.nodes.len() {
+            if !self.nodes[i].alive || self.nodes[i].has_path || !self.presence_resting(i) {
+                continue;
+            }
+            let mut mask = self.nodes[i].track_mask;
+            while mask != 0 {
+                let k = mask.trailing_zeros() as u16;
+                mask &= mask - 1;
+                let prop_id = PropId(k);
+                let Some(tid) = self.node_track(i, prop_id) else {
+                    self.nodes[i].track_mask &= !(1u16 << k);
+                    continue;
+                };
+                let Some((base, len)) = base_lanes(&self.nodes[i], prop_id) else {
+                    continue;
+                };
+                if self.store.is_track_at_rest_on_bits(tid, &base[..len]) {
+                    self.store.remove_track_id(tid);
+                    self.clear_node_track(i, prop_id);
+                }
+            }
+            if !self.presence_opacity_tracks.is_empty()
+                && self.node_track(i, prop::PRESENCE.id).is_none()
+                && let Some(tid) = self.presence_opacity_track(i)
+                && self.store.is_track_at_rest_on_bits(tid, &[1.0])
+            {
+                self.store.remove_track_id(tid);
+                let node_key = self.nodes[i].id.0;
+                self.presence_opacity_tracks.remove(&node_key);
+            }
         }
     }
 
-    /// Estimates heap bytes retained by this scene's node, rest, order, output, transition, and
-    /// animation-store tables.
+    /// Estimates heap bytes retained by this scene's node, rest, order, output, transition,
+    /// presence-slab, cold-track, presented-extra, and animation-store tables.
     pub fn estimated_bytes(&self) -> usize {
         [
             self.store.estimated_bytes(),
@@ -197,6 +351,9 @@ impl Scene {
             self.travelling.capacity().saturating_mul(size_of::<u32>()),
             self.paths.capacity().saturating_mul(size_of::<(u32, Path)>() + 1),
             self.transitions.estimated_bytes(),
+            self.presences.estimated_bytes(),
+            self.cold_tracks.capacity().saturating_mul(size_of::<(u64, TrackId)>() + 1),
+            self.presented_extras.capacity().saturating_mul(size_of::<(u32, PresentedExtra)>() + 1),
             self.intents.capacity().saturating_mul(size_of::<(NodeId, u32, f32)>()),
             self.handovers.capacity().saturating_mul(size_of::<Handover>()),
             self.transition_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
@@ -211,3 +368,7 @@ impl Scene {
 #[cfg(test)]
 #[path = "compact_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "compact_edge_tests.rs"]
+mod edge_tests;
