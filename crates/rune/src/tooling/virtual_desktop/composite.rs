@@ -421,16 +421,24 @@ fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::B
 /// The backdrop scaled to cover `size` pixels, centred and cropped, as opaque sRGB RGBA.
 #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
 pub(super) fn fit_backdrop(path: &Path, _size: (u32, u32)) -> Result<Vec<u8>, String> {
-    Err(format!("{}: desktop backdrop images require native or the `png` feature", path.display()))
+    Err(backdrop_error(path, &"desktop backdrop images require native or the `png` feature"))
+}
+
+/// `"<path>: <detail>"` for a backdrop that can't be used, outlined off `fit_backdrop`'s
+/// success path.
+#[cold]
+#[inline(never)]
+fn backdrop_error(path: &Path, detail: &dyn std::fmt::Display) -> String {
+    format!("{}: {detail}", path.display())
 }
 
 /// The backdrop scaled to cover `size` pixels, centred and cropped, as opaque sRGB RGBA.
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub(super) fn fit_backdrop(path: &Path, (w, h): (u32, u32)) -> Result<Vec<u8>, String> {
-    let fail = |e: ::image::ImageError| format!("{}: {e}", path.display());
+    let fail = |e: ::image::ImageError| backdrop_error(path, &e);
     let (iw, ih) = ::image::image_dimensions(path).map_err(fail)?;
     if iw.max(ih) > MAX_BACKDROP {
-        return Err(format!("{}: {iw}x{ih} pixels; a backdrop is at most {MAX_BACKDROP} pixels a side", path.display()));
+        return Err(backdrop_error(path, &format_args!("{iw}x{ih} pixels; a backdrop is at most {MAX_BACKDROP} pixels a side")));
     }
     let image = ::image::open(path).map_err(fail)?.into_rgba8();
     let (iw, ih) = image.dimensions();

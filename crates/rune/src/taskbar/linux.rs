@@ -202,7 +202,7 @@ pub(crate) fn resolve_desktop_id(
 /// never doubling `.desktop`.
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 pub(crate) fn launcher_app_uri(desktop_id: &str) -> Option<String> {
-    normalize_desktop_id(desktop_id).map(|stem| format!("application://{stem}.desktop"))
+    normalize_desktop_id(desktop_id).map(|stem| ["application://", stem.as_str(), ".desktop"].concat())
 }
 
 /// Deterministic 64-bit FNV-1a digest for mapping arbitrary desktop IDs to safe D-Bus names and
@@ -395,7 +395,7 @@ impl WindowAggregator {
         if dirty.is_empty() {
             return Vec::new();
         }
-        let mut updates = Vec::new();
+        let mut updates = Vec::with_capacity(dirty.len());
         for desktop_id in dirty {
             let mut combined = LauncherEntryState::EMPTY;
             for record in self.windows.values() {

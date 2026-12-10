@@ -8,6 +8,15 @@ use crate::{Chord, KeyPlatform};
 use super::KeymapError;
 use super::bindings::{tokenize_space_strokes, types_character};
 
+/// The panic for an invalid keymap literal, outlined so `KeySequence::new` and
+/// `KeyBindings::new` stay small; `#[track_caller]` reports the literal's call site.
+#[cold]
+#[inline(never)]
+#[track_caller]
+pub(super) fn invalid_literal(e: &KeymapError) -> ! {
+    panic!("{e}")
+}
+
 /// A non-empty ordered sequence of one or more [`Chord`] strokes separated by whitespace (e.g.
 /// `"mod+k mod+s"`, `"ctrl + k ctrl + s"`, or `"g c c"`).
 ///
@@ -32,7 +41,10 @@ impl KeySequence {
     /// user-supplied input.
     #[track_caller]
     pub fn new(spec: &str) -> Self {
-        Self::parse(spec).unwrap_or_else(|e| panic!("{e}"))
+        match Self::parse(spec) {
+            Ok(seq) => seq,
+            Err(e) => invalid_literal(&e),
+        }
     }
 
     /// Parses strictly whitespace-separated [`Chord`] strokes into a [`KeySequence`], keeping
