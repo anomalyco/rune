@@ -254,7 +254,9 @@ mod live {
             let dot_cycles = crate::platform::macos::dot_cycle::DotCycleLayers::new(materials.present_flag());
             let slot_wake = {
                 let handle = self.native_handle.clone();
-                crate::window::surface::MetalSlotWake::new(Arc::new(move || handle.send(WakeEvent::FrameSlot)))
+                crate::window::surface::MetalSlotWake::new(Arc::new(move |ticket| {
+                    handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
+                }))
             };
             let native = Native {
                 // CPU windows pace animations with timer backoff rather than CVDisplayLink.

@@ -150,7 +150,7 @@ impl AnyHost for OverlayHost {
         }
         self.core.meter.waited();
         #[cfg(target_os = "windows")]
-        if matches!(event, WakeEvent::FrameSlot(_)) {
+        if matches!(event, WakeEvent::FrameSlot(_, _)) {
             // The frame that waited for room in the swap chain draws when signalled, or re-checks
             // swap-chain and GPU liveness on the next `about_to_wait` turn after a timeout. It
             // waited from a turn `frame::turn` said had a frame to draw, and that turn left

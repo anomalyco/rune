@@ -144,6 +144,7 @@ pub fn native(queue: &wgpu::Queue) -> bool {
 ///
 /// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
 pub fn set_frame_slot_wake(
     surface: &wgpu::Surface<'_>,
     wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -152,7 +153,7 @@ pub fn set_frame_slot_wake(
     return metal::set_frame_slot_wake(surface, wake);
     #[cfg(not(feature = "metal-backend"))]
     {
-        let _ = (surface, wake);
+        drop(wake);
         false
     }
 }
@@ -161,12 +162,12 @@ pub fn set_frame_slot_wake(
 /// `surface.get_current_texture()` call, distinguishing per-surface GPU-slot backpressure
 /// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
 pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
     #[cfg(feature = "metal-backend")]
     return metal::take_frame_timeout_reason(surface);
     #[cfg(not(feature = "metal-backend"))]
     {
-        let _ = surface;
         None
     }
 }

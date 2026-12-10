@@ -988,3 +988,69 @@ fn active_precise_trackpad_scroll_avoids_coasting_cutoff_and_returns_to_idle_res
         assert_eq!(core.state(), LinkState::Stopped);
     }
 }
+
+#[test]
+fn delayed_callbacks_at_60hz_and_120hz_avoid_half_rate_cliff_while_rejecting_overrun_bursts() {
+    let t0 = crate::time::now();
+    let p60 = Duration::from_nanos(1_000_000_000 / 60);
+    let p120 = Duration::from_nanos(1_000_000_000 / 120);
+
+    // Delayed callbacks (+3 ms offset + 15 ms work at 60 Hz; +2 ms offset + 7 ms work at 120 Hz)
+    // slightly cross their 1-refresh hardware target (18 ms > 16.67 ms; 9 ms > 8.33 ms) while
+    // finishing within their refresh budget and must hold full 60/60 and 120/120 fps.
+    for (label, period, offset, work, count) in [
+        ("60 Hz (+3 ms offset, 15 ms work)", p60, Duration::from_millis(3), Duration::from_millis(15), 60u32),
+        ("120 Hz (+2 ms offset, 7 ms work)", p120, Duration::from_millis(2), Duration::from_millis(7), 120u32),
+    ] {
+        let mut core = DisplayLinkCore::new(period);
+        assert_eq!(core.start(), Effects::one(LinkEffect::StartLink));
+        let mut draws = 0u32;
+        let mut waits = 0u32;
+        for i in 0..count {
+            let vsync = t0 + period * i;
+            let now = vsync + offset;
+            let target = vsync + period;
+            match core.claim_with_skip(Some(target), false, now) {
+                (Opportunity::Tick(admitted), None) if admitted == target => {
+                    core.presented(now + work);
+                    draws += 1;
+                }
+                other => {
+                    waits += 1;
+                    panic!("{label}: tick {i} must admit advancing refresh target, got {other:?}");
+                }
+            }
+        }
+        assert_eq!((draws, waits), (count, 0), "{label} must hold full refresh rate");
+    }
+
+    // Same-target burst after delayed-callback submit still rejects as TargetGap, and a true
+    // >= period overrun clears `last_tick` so an immediate <= 2 ms burst still rejects as SubmitGap.
+    let mut core = DisplayLinkCore::new(p60);
+    assert_eq!(core.start(), Effects::one(LinkEffect::StartLink));
+    let t1 = t0 + p60;
+    assert_eq!(
+        core.claim_with_skip(Some(t1), false, t0 + Duration::from_millis(3)),
+        (Opportunity::Tick(t1), None)
+    );
+    core.presented(t0 + Duration::from_millis(18));
+    assert_eq!(
+        core.claim_with_skip(Some(t0 + Duration::from_millis(25)), false, t0 + Duration::from_millis(19)),
+        (Opportunity::Wait, Some(PacingSkip::TargetGap)),
+        "insufficiently advancing target after late submit must skip as TargetGap"
+    );
+
+    let mut overrun = DisplayLinkCore::new(p60);
+    assert_eq!(overrun.start(), Effects::one(LinkEffect::StartLink));
+    assert_eq!(
+        overrun.claim_with_skip(Some(t1), false, t0 + Duration::from_millis(3)),
+        (Opportunity::Tick(t1), None)
+    );
+    // 17 ms of work (>= 16.67 ms period) submits at 20 ms -> clears `last_tick`.
+    overrun.presented(t0 + Duration::from_millis(20));
+    assert_eq!(
+        overrun.claim_with_skip(Some(t0 + p60 * 2), false, t0 + Duration::from_millis(21)),
+        (Opportunity::Wait, Some(PacingSkip::SubmitGap)),
+        "burst 1 ms after a >= period overrun must still skip as SubmitGap"
+    );
+}

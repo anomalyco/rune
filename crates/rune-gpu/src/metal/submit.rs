@@ -175,6 +175,7 @@ impl PaceWaiter {
 }
 
 fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: Arc<PaceWaiter>) {
+    let mut ready: Vec<PaceWake> = Vec::new();
     loop {
         let target = {
             let mut inner = waiter.inner.lock();
@@ -215,10 +216,10 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
         if !cleared(target) {
             continue;
         }
-        let wakes: Vec<PaceWake> = {
+        ready.clear();
+        {
             let mut inner = waiter.inner.lock();
             if inner.closed { return }
-            let mut ready = Vec::new();
             let mut i = 0;
             while i < inner.waiters.len() {
                 if cleared(inner.waiters[i].value) {
@@ -229,9 +230,8 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
                     i += 1;
                 }
             }
-            ready
-        };
-        for wake in wakes {
+        }
+        for wake in ready.drain(..) {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake.run())).is_err() {
                 eprintln!("rune-gpu: Metal pace wake callback panicked");
             }

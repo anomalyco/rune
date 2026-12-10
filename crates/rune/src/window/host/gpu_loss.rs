@@ -223,7 +223,7 @@ impl Host {
             w.damage.reset();
             w.surface_ok = false;
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); }
+            { w.native.prime.stop(); w.reset_launch_display(); w.native.slot_wake.detach_surface(w.surface.as_ref()); }
             #[cfg(target_os = "windows")]
             {
                 #[cfg(feature = "windows-system-material")]

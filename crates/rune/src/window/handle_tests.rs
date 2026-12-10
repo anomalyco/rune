@@ -859,7 +859,7 @@ fn flash_wake_preserves_timer_quiet_and_loop_frame_untouched() {
     assert!(loops.only_loops());
 
     timer.asked_quiet(now);
-    note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+    note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
     assert!(!timer.take_quiet());
     assert!(loops.only_loops());
 

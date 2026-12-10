@@ -63,7 +63,7 @@ pub(in crate::window) use loop_frame::{LoopFrame, LoopGate};
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use pacing::{
-    HiddenPace, TimerFrame, acquire, acquire_checked, poll_timer_deadline_core,
+    HiddenPace, TIMEOUT_RETRY, TimerFrame, acquire, acquire_checked, poll_timer_deadline_core,
     timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(target_os = "macos")]
@@ -75,7 +75,7 @@ pub(crate) use pacing::{Missed, TIMER_FRAME};
 pub(crate) use pacing::{motion_wake_wall_core, poll_wake_wall_core};
 #[cfg(test)]
 pub(crate) use pacing::{
-    HIDDEN_REFRESH, OCCLUDED_MAX, OCCLUDED_RETRY, TIMEOUT_RETRY, TIMER_FRAME_STALL, timer_deadline,
+    HIDDEN_REFRESH, OCCLUDED_MAX, OCCLUDED_RETRY, TIMER_FRAME_STALL, timer_deadline,
     timer_wants_frame, wall_wake_deadline,
 };
 pub(crate) use presented::Presented;

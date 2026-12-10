@@ -26,7 +26,7 @@ use crate::window::surface::{
 };
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    RedrawEvent, TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
+    RedrawEvent, TIMER_FRAME, TIMEOUT_RETRY, TimeoutCause, acquire_with_cause, configure,
     frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]
@@ -168,24 +168,20 @@ impl Host {
     }
 
     /// Handles expected native Metal GPU-slot backpressure (`TimeoutCause::SlotBusy`) without
-    /// counting it as a generic missed-frame timeout: arms the generation-scoped slot-wake retry
-    /// and leaves the active display link (or a fallback `TIMEOUT_RETRY` when unpaced) running so
-    /// the frame draws as soon as the in-flight GPU slot retires.
+    /// counting it as a generic missed-frame timeout or stepping `Backoff` into `StopPacing`:
+    /// leaves any active or coasting display link running, arms only a fallback `TIMEOUT_RETRY`
+    /// deadline (`BackoffEvent::At`) when unpaced, and records the generation-scoped slot-wake
+    /// retry so the frame draws as soon as the in-flight GPU slot retires.
     #[cfg(target_os = "macos")]
     pub(super) fn handle_macos_slot_pressure(&mut self, target: Option<Instant>, urgent: bool, stepped: bool) {
         if self.poll_device_for_terminal_loss() { return; }
         let Some(l) = self.win.as_mut() else { return };
         l.timer_frame.drawn();
         l.presented = None;
-        let now = crate::time::now();
-        let paced = l.paced();
-        for effect in l.backoff.step(BackoffEvent::Missed { missed: Missed::Timeout, paced, now }) {
-            match effect {
-                BackoffEffect::StopPacing => l.stop_pacing(),
-            }
+        if !l.paced() {
+            let now = crate::time::now();
+            drop(l.backoff.step(BackoffEvent::At(now + TIMEOUT_RETRY)));
         }
-        // Arm after any unpaced `StopPacing` effect so the completion wake still fires before the
-        // fallback `TIMEOUT_RETRY` deadline when no display link is running.
         l.native.slot_wake.note_slot_busy(target, urgent);
         if stepped {
             self.clipboard.flush_core(self.app.rt_mut());

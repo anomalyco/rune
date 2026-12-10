@@ -454,7 +454,9 @@ impl Host {
         #[cfg(target_os = "macos")]
         let slot_wake = {
             let handle = self.native_handle.clone();
-            let mut wake = crate::window::surface::MetalSlotWake::new(Arc::new(move || handle.send(WakeEvent::FrameSlot)));
+            let mut wake = crate::window::surface::MetalSlotWake::new(Arc::new(move |ticket| {
+                handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
+            }));
             wake.attach_surface(&surface);
             wake
         };

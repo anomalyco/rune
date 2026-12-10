@@ -43,9 +43,10 @@ pub(crate) enum WakeEvent {
     Frame(usize, crate::window::frame::FrameRequest),
     Opacity(usize, crate::window::opacity::OpacityRequest),
     BindOpacity(usize, Box<crate::live::Bound>),
-    /// Windows: the window's or an overlay's swap chain can take the frame it waits for (`slot`).
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    FrameSlot(usize),
+    /// Windows/macOS: the window's or an overlay's swap chain / Metal frame slot can take the
+    /// frame it waits for (`slot`, monotonic retry `ticket` on macOS or `0` on Windows).
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    FrameSlot(usize, u64),
     /// The app was reopened (macOS: its Dock icon clicked; Windows: launched again while it
     /// runs, see `single_instance`); for `Windows`, not one host.
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]

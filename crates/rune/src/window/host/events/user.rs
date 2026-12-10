@@ -16,9 +16,18 @@ pub(in crate::window) fn note_wake_pacing(
         timer_frame.no_longer_quiet();
     }
     // App wakes decide after draining/polling whether they changed anything.
-    if !matches!(event, WakeEvent::App(_) | WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_) | WakeEvent::Flash(_, _)) {
+    if !matches!(event, WakeEvent::App(_) | WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_, _) | WakeEvent::Flash(_, _)) {
         loop_frame.touched();
     }
+}
+
+/// Marks a validated macOS `FrameSlot` retry non-quiet before redraw while keeping `LoopFrame`
+/// untouched. Stale macOS `FrameSlot` wakes return before touching pacing flags.
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::window) fn note_validated_macos_slot_wake(
+    timer_frame: &mut crate::window::surface::TimerFrame,
+) {
+    timer_frame.no_longer_quiet();
 }
 
 impl Host {
@@ -62,6 +71,31 @@ impl Host {
                 },
                 crate::window::host::gpu_loss::LatchedWakeAction::Drop => {}
             }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let WakeEvent::FrameSlot(_, ticket) = event {
+            // An off-thread Metal completion wake fired once a contended in-flight frame retired
+            // its drawable. Validate the monotonic ticket BEFORE touching `timer_frame` or
+            // `loop_frame` so stale wakes are pure no-ops.
+            let Some(retry) = self.win.as_mut().and_then(|w| w.native.slot_wake.take_wake(ticket)) else {
+                return;
+            };
+            if self.life.finished() || event_loop.exiting() || !self.life.uncovered() {
+                return;
+            }
+            if let Some(w) = self.win.as_mut() {
+                note_validated_macos_slot_wake(&mut w.timer_frame);
+                if !w.paced() && w.backoff.deadline().is_some() {
+                    w.backoff_step(crate::window::surface::BackoffEvent::Lapsed);
+                }
+                w.native.slot_wake.stage_active_retry(retry);
+            }
+            self.redraw();
+            if let Some(w) = self.win.as_mut() {
+                w.native.slot_wake.clear_active_retry();
+            }
+            self.shell(event_loop);
             return;
         }
         if let Some(w) = &mut self.win {
@@ -148,7 +182,7 @@ impl Host {
             }
             WakeEvent::A11y(_) => self.a11y_receive(event_loop),
             #[cfg(target_os = "windows")]
-            WakeEvent::FrameSlot(_) => {
+            WakeEvent::FrameSlot(_, _) => {
                 // The frame that waited for room in the swap chain draws when signalled, or
                 // re-checks swap-chain and GPU liveness after a timeout (keeping backpressure
                 // while still full). When a wait times out while user input is still queued (such
@@ -170,31 +204,8 @@ impl Host {
                     w.request_redraw();
                 }
             }
-            #[cfg(target_os = "macos")]
-            WakeEvent::FrameSlot(_) => {
-                // An off-thread Metal completion wake fired once a contended in-flight frame
-                // retired its drawable. Retry only when the surface generation still matches and
-                // no fallback display-link tick already satisfied the contended slot.
-                let Some(retry) = self.win.as_mut().and_then(|w| w.native.slot_wake.take_wake()) else {
-                    return;
-                };
-                if self.life.finished() || event_loop.exiting() || !self.life.uncovered() {
-                    return;
-                }
-                if let Some(w) = self.win.as_mut() {
-                    if !w.paced() && w.backoff.deadline().is_some() {
-                        w.backoff_step(BackoffEvent::Lapsed);
-                    }
-                    w.native.slot_wake.stage_active_retry(retry);
-                }
-                self.redraw();
-                if let Some(w) = self.win.as_mut() {
-                    w.native.slot_wake.clear_active_retry();
-                }
-                self.shell(event_loop);
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            WakeEvent::FrameSlot(_) => {}
+            #[cfg(not(target_os = "windows"))]
+            WakeEvent::FrameSlot(_, _) => {}
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             WakeEvent::GpuReady(_) => {
                 self.gpu_ready();

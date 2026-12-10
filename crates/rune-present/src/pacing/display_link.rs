@@ -362,7 +362,7 @@ pub fn tick_is_fresh_for_scroll(
 fn permits_paced_with_reason(
     last: Option<Instant>,
     last_target: Option<Instant>,
-    last_tick_at: Option<Instant>,
+    last_tick: Option<(Instant, Instant)>,
     target: Instant,
     now: Instant,
     period: Duration,
@@ -370,12 +370,11 @@ fn permits_paced_with_reason(
 ) -> Result<(), PacingSkip> {
     // Reject back-to-back burst submissions right after a very late present or idle restart
     // without halving 60 Hz to a 30 Hz cliff (or 120 Hz to 60 Hz) when a paced frame finishes
-    // within its refresh budget (e.g. 15 ms at 60 Hz leaving 1.67 ms before the next tick).
-    // CoreVideo's `output.hostTime` is ~1.4-2 refreshes ahead of `now`, so an on-time tick for
-    // the next refresh arrives while `last_target` is still in the future. `min_gap` on `target`
-    // enforces the refresh-rate cadence (including ambient/thermal caps), while `min_present_gap`
-    // (capped at 2 ms, scaling down as `period / 4` above 125 Hz) guards against duplicate or
-    // burst fires immediately after an unpaced/urgent/overrun present.
+    // within its refresh budget (e.g. 15 ms at 60 Hz leaving 1.67 ms before the next tick, even
+    // when a delayed display-link callback caused `presented(at)` to slightly pass `orig_target`).
+    // `min_gap` on `target` enforces the refresh-rate cadence (including ambient/thermal caps),
+    // while `min_present_gap` (capped at 2 ms, scaling down as `period / 4` above 125 Hz) guards
+    // against duplicate or burst fires immediately after an unpaced/urgent/overrun present.
     const MAX_MIN_PRESENT_GAP: Duration = Duration::from_millis(2);
     let min_present_gap = (period / 4).min(MAX_MIN_PRESENT_GAP);
     let min_gap = if period == hw_period {
@@ -389,8 +388,9 @@ fn permits_paced_with_reason(
     if !last_target.is_none_or(|last| target >= last + min_gap) {
         return Err(PacingSkip::TargetGap);
     }
-    let tick_advancing = last_tick_at
-        .is_some_and(|claimed_at| now.saturating_duration_since(claimed_at) >= min_gap);
+    let tick_advancing = last_tick.is_some_and(|(claimed_at, orig_target)| {
+        target >= orig_target + min_gap && now.saturating_duration_since(claimed_at) >= min_gap
+    });
     if !last.is_none_or(|last| {
         now.saturating_duration_since(last) > min_present_gap || (tick_advancing && now > last)
     }) {
@@ -451,9 +451,10 @@ pub struct DisplayLinkCore {
     state: LinkState,
     last_present: Option<Instant>,
     last_target: Option<Instant>,
-    /// `(claimed_at, orig_target)` of the most recent paced `Opportunity::Tick` claim that has
-    /// not overrun its refresh budget; cleared on `Now`, `UrgentNow`, overrun `presented`, and
-    /// hard `stop`, and preserved across `Coasting`.
+    /// Prior paced `Opportunity::Tick` identity `(claimed_at, orig_target)` tracked separately
+    /// from late-submit `last_present` / bumped `last_target`; cleared on `Now`, `UrgentNow`,
+    /// drain skip, hard `stop`, or a frame whose own work (`at - claimed_at`) reached `period`,
+    /// and preserved across slight target overruns from delayed callback delivery and `Coasting`.
     last_tick: Option<(Instant, Instant)>,
     /// Active precise trackpad scroll window (`PixelDelta` direct/momentum deltas).
     precise_scroll_until: Option<Instant>,
@@ -723,12 +724,11 @@ impl DisplayLinkCore {
     ) -> (Opportunity, Option<PacingSkip>) {
         let period = self.frame_period_at(now);
         let urgent = self.take_urgent();
-        let last_tick_at = self.last_tick.map(|(claimed_at, _)| claimed_at);
         let (candidate, rejected_reason) = match tick {
             Some(target) => match permits_paced_with_reason(
                 self.last_present,
                 self.last_target,
-                last_tick_at,
+                self.last_tick,
                 target,
                 now,
                 period,
@@ -838,8 +838,12 @@ impl DisplayLinkCore {
 
     pub fn presented(&mut self, at: Instant) {
         let period = self.frame_period_at(at);
-        if let Some((claimed_at, orig_target)) = self.last_tick
-            && (at > orig_target || at.saturating_duration_since(claimed_at) >= period)
+        // Only clear `last_tick` when the frame's own elapsed work reached `period`. A delayed
+        // callback that finishes within its refresh budget (e.g. +3 ms offset + 15 ms work at
+        // 60 Hz, or +2 ms offset + 7 ms work at 120 Hz) may slightly pass `orig_target` while
+        // still advancing cleanly onto the next distinct hardware refresh tick.
+        if let Some((claimed_at, _)) = self.last_tick
+            && at.saturating_duration_since(claimed_at) >= period
         {
             self.last_tick = None;
         }
