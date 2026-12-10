@@ -128,12 +128,21 @@ impl<T: Send + 'static> Inbox<T> {
 
     /// Every window has started: stop keeping deliveries, and remove the handler if none listens.
     pub(crate) fn settle(&self, glue: &dyn Glue) {
-        let mut state = self.state.lock().unwrap();
-        state.funnel = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-            Funnel::Listening { listeners } if !listeners.is_empty() => Funnel::Listening { listeners },
-            Funnel::Launch { .. } | Funnel::Listening { .. } => { glue.remove(); Funnel::Closed },
-            Funnel::Unprepared { .. } | Funnel::Closed => Funnel::Closed,
+        let (remove, dropped) = {
+            let mut state = self.state.lock().unwrap();
+            match std::mem::replace(&mut state.funnel, Funnel::Closed) {
+                Funnel::Listening { listeners } if !listeners.is_empty() => {
+                    state.funnel = Funnel::Listening { listeners };
+                    (false, None)
+                }
+                old @ (Funnel::Launch { .. } | Funnel::Listening { .. }) => (true, Some(old)),
+                old @ (Funnel::Unprepared { .. } | Funnel::Closed) => (false, Some(old)),
+            }
         };
+        if remove {
+            glue.remove();
+        }
+        drop(dropped);
     }
 
     /// A delivery arrived: to the first listener, kept before one exists, else dropped.
@@ -241,11 +250,17 @@ pub(crate) struct Listening<T: Send + 'static = String> {
 
 impl<T: Send + 'static> Drop for Listening<T> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.inbox.state.lock()
-            && let Funnel::Listening { listeners } = &mut state.funnel
-        {
-            listeners.retain(|(id, _)| *id != self.id);
-        }
+        let removed = {
+            let Ok(mut state) = self.inbox.state.lock() else { return };
+            if let Funnel::Listening { listeners } = &mut state.funnel
+                && let Some(pos) = listeners.iter().position(|(id, _)| *id == self.id)
+            {
+                Some(listeners.remove(pos))
+            } else {
+                None
+            }
+        };
+        drop(removed);
     }
 }
 

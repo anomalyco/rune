@@ -419,24 +419,34 @@ impl<S> Hub<S> {
     fn push(&self, item: MenuItem<S>) {
         let mut new_actions = Vec::new();
         let description = item.split(&mut new_actions);
-        let mut state = crate::sync::lock_unpoisoned(&self.core.state);
-        let mut actions = crate::sync::lock_unpoisoned(&self.actions);
-        if actions.0 != state.clear_gen {
-            actions.1.clear();
-            actions.0 = state.clear_gen;
-        }
-        state.descriptions.push(description);
-        actions.1.extend(new_actions);
-        state.revision.next();
+        let dropped_actions = {
+            let mut state = crate::sync::lock_unpoisoned(&self.core.state);
+            let mut actions = crate::sync::lock_unpoisoned(&self.actions);
+            let cleared = if actions.0 != state.clear_gen {
+                actions.0 = state.clear_gen;
+                std::mem::take(&mut actions.1)
+            } else {
+                Vec::new()
+            };
+            state.descriptions.push(description);
+            actions.1.extend(new_actions);
+            state.revision.next();
+            cleared
+        };
+        drop(dropped_actions);
     }
 
     fn set(&self, descriptions: Vec<Description>, new_actions: Vec<MenuAction<S>>) -> Result<(), MenuError> {
-        let mut state = crate::sync::lock_unpoisoned(&self.core.state);
-        state.check_set(&descriptions)?;
-        let mut actions = crate::sync::lock_unpoisoned(&self.actions);
-        state.descriptions = descriptions;
-        *actions = (state.clear_gen, new_actions);
-        state.revision.next();
+        let (old_descriptions, old_actions) = {
+            let mut state = crate::sync::lock_unpoisoned(&self.core.state);
+            state.check_set(&descriptions)?;
+            let mut actions = crate::sync::lock_unpoisoned(&self.actions);
+            let old_descriptions = std::mem::replace(&mut state.descriptions, descriptions);
+            let old_actions = std::mem::replace(&mut *actions, (state.clear_gen, new_actions)).1;
+            state.revision.next();
+            (old_descriptions, old_actions)
+        };
+        drop((old_descriptions, old_actions));
         Ok(())
     }
 
@@ -450,7 +460,7 @@ impl<S> Hub<S> {
 }
 
 fn validate(descriptions: &[Description]) -> Result<(), MenuError> {
-    let mut ids = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::with_capacity(descriptions.len());
     let mut has_about = false;
     validate_entries(descriptions, false, &mut ids, &mut has_about)
 }
@@ -522,8 +532,9 @@ impl<S: 'static> AppHandle<S> {
     /// inside a headless run). Named top-level menus also take the app's current labels
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
-        let mut actions = Vec::new();
-        let descriptions: Vec<_> = items.into_iter().map(|i| i.split(&mut actions)).collect();
+        let items = items.into_iter();
+        let mut actions = Vec::with_capacity(items.size_hint().0);
+        let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
         self.shared.menus.set(descriptions, actions)?;
         self.shared.core.wake();
         Ok(())

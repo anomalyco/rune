@@ -4,6 +4,7 @@
 //! and in tests on every host so logic runs deterministically without WinRT or registry mutation.
 
 use std::collections::VecDeque;
+use std::fmt::{self, Write as _};
 use std::marker::PhantomData;
 
 use super::{DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Permission};
@@ -157,23 +158,38 @@ pub(crate) const fn is_xml_1_0_char(c: char) -> bool {
     )
 }
 
+/// Zero-allocation `Display` adapter that XML-escapes text for Windows Toast elements and
+/// attributes while stripping XML 1.0 illegal characters and DEL/C1 controls.
+pub(crate) struct XmlEscaped<'a>(pub(crate) &'a str);
+
+impl fmt::Display for XmlEscaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self
+            .0
+            .chars()
+            .filter(|&c| is_xml_1_0_char(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r')))
+        {
+            match c {
+                '&' => f.write_str("&amp;")?,
+                '<' => f.write_str("&lt;")?,
+                '>' => f.write_str("&gt;")?,
+                '"' => f.write_str("&quot;")?,
+                '\'' => f.write_str("&apos;")?,
+                c => f.write_char(c)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Escapes text for Windows Toast XML elements and attributes, stripping XML 1.0 illegal
 /// characters (`U+FFFE`, `U+FFFF`, and illegal C0 controls) as well as DEL / C1 control characters
 /// (`U+007F..=U+009F`), while preserving `\t`, `\n`, and `\r`.
+#[cfg(test)]
 pub(crate) fn escape_xml(s: &str) -> String {
-    s.chars()
-        .filter(|&c| is_xml_1_0_char(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r')))
-        .fold(String::with_capacity(s.len()), |mut out, c| {
-            match c {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '"' => out.push_str("&quot;"),
-                '\'' => out.push_str("&apos;"),
-                c => out.push(c),
-            }
-            out
-        })
+    let mut out = String::with_capacity(s.len());
+    write!(out, "{}", XmlEscaped(s)).ok();
+    out
 }
 
 /// Clamps a requested Windows click-handler retention limit into `1..=MAX_CLICK_RETENTION`.

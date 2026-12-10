@@ -66,7 +66,20 @@ pub(crate) struct KeyDown { pub chars: String, pub cmd: bool, pub shift: bool, p
 impl Standard {
     /// Whether `key` is this item's own equivalent, so it can reach Rune as it is.
     pub(crate) fn matches(&self, key: &KeyDown) -> bool {
-        key.chars.to_lowercase() == self.key.to_string() && key.cmd && key.shift == self.shift && !key.alt && !key.ctrl
+        if !(key.cmd && key.shift == self.shift && !key.alt && !key.ctrl) {
+            return false;
+        }
+        if key.chars.is_ascii() && self.key.is_ascii() {
+            return key.chars.len() == 1
+                && key.chars.as_bytes()[0].to_ascii_lowercase() == self.key as u8;
+        }
+        let mut chars = key.chars.chars();
+        let Some(ch) = chars.next() else { return false };
+        if chars.next().is_some() {
+            return false;
+        }
+        let mut lower = ch.to_lowercase();
+        lower.next() == Some(self.key) && lower.next().is_none()
     }
 }
 

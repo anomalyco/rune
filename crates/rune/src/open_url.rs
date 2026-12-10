@@ -244,12 +244,20 @@ fn check_link(url: &str, relative: bool) -> Result<String, OpenUrlError> {
         return Ok(url.to_owned());
     }
     let (scheme, rest) = url.split_once(':').ok_or(OpenUrlError::Invalid)?;
-    let scheme = scheme.to_ascii_lowercase();
     if scheme.is_empty() || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
         return Err(OpenUrlError::Invalid);
     }
-    match scheme.as_str() {
+    let canon_scheme = if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        "mailto"
+    } else {
+        return Err(OpenUrlError::UnsupportedScheme(scheme.to_ascii_lowercase()));
+    };
+    match canon_scheme {
         "http" | "https" => {
             let after = rest.strip_prefix("//").ok_or(OpenUrlError::Invalid)?;
             let tail_start = after.find(['/', '?', '#']).unwrap_or(after.len());
@@ -263,9 +271,13 @@ fn check_link(url: &str, relative: bool) -> Result<String, OpenUrlError> {
                 return Err(OpenUrlError::Invalid);
             }
         }
-        _ => return Err(OpenUrlError::UnsupportedScheme(scheme)),
+        _ => unreachable!(),
     }
-    Ok(format!("{scheme}:{rest}"))
+    let mut out = String::with_capacity(canon_scheme.len() + 1 + rest.len());
+    out.push_str(canon_scheme);
+    out.push(':');
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn bad_percent(bytes: &[u8]) -> bool {
@@ -325,29 +337,27 @@ fn valid_authority(authority: &str) -> bool {
 pub(crate) fn redact_url_for_log(url: &str) -> String {
     let url = url.trim();
     if let Some((scheme, rest)) = url.split_once(':') {
-        let scheme_lower = scheme.to_ascii_lowercase();
-        match scheme_lower.as_str() {
-            "http" | "https" => {
-                if let Some(after) = rest.strip_prefix("//") {
-                    let tail_start = after.find(['/', '?', '#']).unwrap_or(after.len());
-                    let (authority, tail) = after.split_at(tail_start);
-                    let (has_userinfo, host_port) = match authority.rsplit_once('@') {
-                        Some((_, hp)) => (true, hp),
-                        None => (false, authority),
-                    };
-                    if !host_port.is_empty()
-                        && !host_port.chars().any(|c| c.is_whitespace() || c.is_control())
-                    {
-                        let has_sensitive_tail = !tail.is_empty() && tail != "/";
-                        if has_userinfo || has_sensitive_tail {
-                            return format!("{scheme_lower}://{host_port}/<redacted>");
-                        }
-                        return format!("{scheme_lower}://{host_port}{tail}");
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            let scheme_lower = if scheme.len() == 4 { "http" } else { "https" };
+            if let Some(after) = rest.strip_prefix("//") {
+                let tail_start = after.find(['/', '?', '#']).unwrap_or(after.len());
+                let (authority, tail) = after.split_at(tail_start);
+                let (has_userinfo, host_port) = match authority.rsplit_once('@') {
+                    Some((_, hp)) => (true, hp),
+                    None => (false, authority),
+                };
+                if !host_port.is_empty()
+                    && !host_port.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    let has_sensitive_tail = !tail.is_empty() && tail != "/";
+                    if has_userinfo || has_sensitive_tail {
+                        return format!("{scheme_lower}://{host_port}/<redacted>");
                     }
+                    return format!("{scheme_lower}://{host_port}{tail}");
                 }
             }
-            "mailto" => return "mailto:<redacted>".to_owned(),
-            _ => {}
+        } else if scheme.eq_ignore_ascii_case("mailto") {
+            return "mailto:<redacted>".to_owned();
         }
     }
     "<redacted>".to_owned()
