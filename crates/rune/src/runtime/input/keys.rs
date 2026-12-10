@@ -139,6 +139,7 @@ impl RuntimeCore {
         if !composing && !app.playground_typing() && let Some(outcome) = self.route_keymap_key(app, ev, repeat, one, layer_scope) {
             return outcome;
         }
+        let allow_fallback = !composing && !app.playground_typing();
         self.route_key_after_keymap_with_commands(
             app,
             ev,
@@ -148,7 +149,7 @@ impl RuntimeCore {
             layer_scope,
             shown,
             app_first,
-            !composing && !app.playground_typing(),
+            allow_fallback,
         )
     }
 
