@@ -18,7 +18,7 @@ mod stream;
 
 use self::endpoint::{
     ACTIVE_WAIT_MS, EndpointRecovery, FaultAction, ReopenDecision, STOPPED_WAIT_MS, StreamEpoch,
-    StreamFault, should_fade_out_on_stop,
+    StreamFault, should_fade_out_on_stop, should_start_detached,
 };
 #[cfg(test)]
 use self::stream::is_rebind_hresult;
@@ -31,7 +31,8 @@ use super::super::playout::{Drift, Feed, Playout};
 use super::machine::Anchor;
 use super::mf::Sound;
 use crate::audio::wasapi::{
-    AUDCLNT_E_DEVICE_INVALIDATED, ComGuard, OwnedEvent, RenderBufferGuard, write_wasapi_f32_buffer,
+    AUDCLNT_E_DEVICE_INVALIDATED, ComGuard, OwnedEvent, RenderBufferGuard, WasapiErrorKind,
+    write_wasapi_f32_buffer,
 };
 use crate::lock::lock;
 use rune_core::time::Instant;
@@ -202,21 +203,25 @@ impl Output {
                 }
             };
             {
-                match DeviceMonitor::new(thread_wake.clone()).and_then(|monitor| {
-                    monitor.open_stream(sound).map(|s| (monitor, s)).map_err(|e| e.message)
-                }) {
-                    Ok((monitor, s)) if ready.send(Ok(())).is_ok() => {
-                        run_worker(
-                            monitor,
-                            Some(s),
-                            &thread_feed,
-                            stream,
-                            &thread_clock,
-                            sound,
-                            &thread_wake,
-                        );
+                match DeviceMonitor::new(thread_wake.clone()) {
+                    Ok(monitor) => {
+                        monitor.set_disconnected(true);
+                        let initial = match monitor.open_stream(sound) {
+                            Ok(s) => Ok(Ok(s)),
+                            Err(err) if should_start_detached(err.kind) => Ok(Err(err.kind)),
+                            Err(err) => Err(err.message),
+                        };
+                        match initial {
+                            Ok(init) if ready.send(Ok(())).is_ok() => run_worker(
+                                monitor, init, &thread_feed, stream, &thread_clock, sound,
+                                &thread_wake,
+                            ),
+                            Ok(_) => {}
+                            Err(e) => {
+                                ready.send(Err(e)).ok();
+                            }
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         ready.send(Err(e)).ok();
                     }
@@ -378,8 +383,10 @@ impl WorkerState<'_> {
         {
             let ramp = fade_if_healthy
                 && should_fade_out_on_stop(old.broken, false, self.recovery.is_degraded());
-            let _interrupted = old.fade_out_and_stop(ramp, false, Some(self.wake));
+            let cancel = self.monitor.default_changed_flag();
+            let _interrupted = old.fade_out_and_stop(ramp, false, self.wake, cancel);
         }
+        let _ = self.monitor.take_endpoint_available();
         self.monitor.set_disconnected(true);
         self.reset_render_state(true);
         self.epoch.on_endpoint_drop(now_pos);
@@ -388,7 +395,9 @@ impl WorkerState<'_> {
     fn handle_fault(&mut self, fault: StreamFault, now: Instant, now_pos: Option<f64>) {
         match self.recovery.on_stream_fault(fault, now) {
             FaultAction::WaitCancelable { wait_ms } => {
-                wait_control(self.wake, wait_ms);
+                if wait_ms > 0 {
+                    wait_control(self.wake, wait_ms);
+                }
             }
             FaultAction::InvalidateAndBackoff => {
                 if let Some(s) = self.device.as_mut() {
@@ -420,14 +429,15 @@ impl WorkerState<'_> {
                 self.monitor.default_changed(),
                 self.recovery.is_degraded(),
             );
-            let _interrupted = s.fade_out_and_stop(ramp, false, None);
+            let cancel = self.monitor.default_changed_flag();
+            let _interrupted = s.fade_out_and_stop(ramp, false, self.wake, cancel);
         }
     }
 }
 
 fn run_worker(
     monitor: DeviceMonitor,
-    device: Option<Stream>,
+    initial: Result<Stream, WasapiErrorKind>,
     feed: &Mutex<Feed>,
     stream_id: u64,
     clock: &Clock,
@@ -436,8 +446,18 @@ fn run_worker(
 ) {
     let channels = usize::from(sound.channels);
     let rate = f64::from(sound.rate);
+    let (device, recovery) = match initial {
+        Ok(stream) => {
+            monitor.set_disconnected(false);
+            let _ = monitor.take_endpoint_available();
+            (Some(stream), EndpointRecovery::new(true))
+        }
+        Err(kind) => {
+            monitor.set_disconnected(true);
+            (None, EndpointRecovery::from_initial_open_failure(rune_core::time::now(), kind))
+        }
+    };
     let has_stream = device.is_some();
-    monitor.set_disconnected(!has_stream);
     let mut seen_flush = lock(feed).flush_gen;
     let mut state = WorkerState {
         monitor,
@@ -454,7 +474,7 @@ fn run_worker(
         drift: Drift::default(),
         playout: Playout::new(channels, rate),
         scratch: Vec::new(),
-        recovery: EndpointRecovery::new(has_stream),
+        recovery,
         epoch: StreamEpoch::new(has_stream),
     };
 
@@ -482,7 +502,8 @@ fn run_worker(
             if let Some(s) = state.device.as_mut()
                 && state.started
             {
-                let _interrupted = s.fade_out_and_stop(!s.broken, true, Some(state.wake));
+                let cancel = state.monitor.default_changed_flag();
+                let _interrupted = s.fade_out_and_stop(!s.broken, true, state.wake, cancel);
                 went_broken = s.broken;
             }
             state.epoch.on_flush();
@@ -494,13 +515,14 @@ fn run_worker(
         }
 
         let default_changed = state.monitor.take_default_changed();
-        let endpoint_notified = state.monitor.take_endpoint_available() || default_changed;
         if default_changed && state.device.is_some() {
             let current_id = state.device.as_ref().and_then(|s| s.device_id.as_deref());
             if state.monitor.default_endpoint_differs(current_id) {
                 let now_pos = state.clock_pos(now);
                 state.detach_stream(true, now_pos);
                 state.recovery.on_device_switch_requested(now);
+            } else {
+                let _ = state.monitor.take_endpoint_available();
             }
         }
 
@@ -511,7 +533,8 @@ fn run_worker(
             if let Some(s) = state.device.as_mut()
                 && state.started
             {
-                interrupted = s.fade_out_and_stop(!s.broken, true, Some(state.wake));
+                let cancel = state.monitor.default_changed_flag();
+                interrupted = s.fade_out_and_stop(!s.broken, true, state.wake, cancel);
                 went_broken = s.broken;
                 state.reset_render_state(false);
             } else {
@@ -528,6 +551,7 @@ fn run_worker(
         };
 
         if state.device.is_none() {
+            let endpoint_notified = state.monitor.take_endpoint_available() || default_changed;
             let now_pos = anchor.position(now);
             match state.recovery.poll_reopen(now, endpoint_notified) {
                 ReopenDecision::Attempt => match state.monitor.open_stream(sound) {
@@ -604,11 +628,13 @@ fn run_worker(
         };
         let free = frames.saturating_sub(padding);
         if free == 0 {
-            if waited_timeout {
-                continue;
-            }
             let now = rune_core::time::now();
-            state.handle_fault(StreamFault::ZeroFree, now, Some(anchor.position(now)));
+            let fault = if waited_timeout {
+                StreamFault::StalledWaitTimeout
+            } else {
+                StreamFault::ZeroFree
+            };
+            state.handle_fault(fault, now, Some(anchor.position(now)));
             continue;
         }
         let Ok(layout) = format.f32_buffer_layout(free as usize) else {

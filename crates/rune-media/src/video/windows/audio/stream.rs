@@ -134,8 +134,12 @@ struct DefaultDeviceNotifier {
 
 impl IMMNotificationClient_Impl for DefaultDeviceNotifier_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, state: DEVICE_STATE) -> windows::core::Result<()> {
-        if state == DEVICE_STATE_ACTIVE && self.disconnected.load(Ordering::Acquire) {
-            self.endpoint_available.store(true, Ordering::Release);
+        if state == DEVICE_STATE_ACTIVE {
+            if self.disconnected.load(Ordering::Acquire) {
+                self.endpoint_available.store(true, Ordering::Release);
+                signal_event(&self.wake);
+            }
+        } else if !self.disconnected.load(Ordering::Acquire) {
             signal_event(&self.wake);
         }
         Ok(())
@@ -150,6 +154,9 @@ impl IMMNotificationClient_Impl for DefaultDeviceNotifier_Impl {
     }
 
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        if !self.disconnected.load(Ordering::Acquire) {
+            signal_event(&self.wake);
+        }
         Ok(())
     }
 
@@ -214,6 +221,10 @@ impl DeviceMonitor {
 
     pub(super) fn default_changed(&self) -> bool {
         self.default_changed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn default_changed_flag(&self) -> &AtomicBool {
+        &self.default_changed
     }
 
     pub(super) fn take_default_changed(&self) -> bool {
@@ -374,17 +385,23 @@ impl Stream {
     /// `Stop()` + `Reset()`, eliminating hardware pause/stop/seek/mute clicks without affecting
     /// other streams in the process.
     ///
-    /// When `cancel_wake` is supplied, inter-step waits are cancelable on the worker wake event so
-    /// shutdown or control edits never block waiting on fade-out; returns `true` if interrupted.
+    /// Inter-step waits are cancelable on `cancel_wake` and abort immediately when `cancel_flag`
+    /// is set so shutdown or control edits never block waiting on a disappearing device; returns
+    /// `true` if interrupted.
     pub(super) fn fade_out_and_stop(
         &mut self,
         ramp_volume: bool,
         restore_volume: bool,
-        cancel_wake: Option<&OwnedEvent>,
+        cancel_wake: &OwnedEvent,
+        cancel_flag: &AtomicBool,
     ) -> bool {
         let mut interrupted = false;
         if ramp_volume && let Some((vol, levels)) = self.volume.as_mut() {
             for step in 1..=FADE_OUT_STEPS {
+                if cancel_flag.load(Ordering::Acquire) {
+                    interrupted = true;
+                    break;
+                }
                 let level = if step == FADE_OUT_STEPS {
                     0.0
                 } else {
@@ -400,16 +417,18 @@ impl Stream {
                     }
                     break;
                 }
+                if cancel_flag.load(Ordering::Acquire) {
+                    interrupted = true;
+                    break;
+                }
                 let delay = if step < FADE_OUT_STEPS { FADE_OUT_STEP } else { FADE_OUT_SETTLE };
-                if let Some(wake) = cancel_wake {
-                    let delay_ms = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
-                    // SAFETY: `wake.0` is a live Win32 event handle owned by `OwnedEvent`.
-                    if unsafe { WaitForSingleObject(wake.0, delay_ms) } == WAIT_OBJECT_0 {
-                        interrupted = true;
-                        break;
-                    }
-                } else {
-                    std::thread::sleep(delay);
+                let delay_ms = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+                // SAFETY: `cancel_wake.0` is a live Win32 event handle owned by `OwnedEvent`.
+                if unsafe { WaitForSingleObject(cancel_wake.0, delay_ms) } == WAIT_OBJECT_0
+                    || cancel_flag.load(Ordering::Acquire)
+                {
+                    interrupted = true;
+                    break;
                 }
             }
         }

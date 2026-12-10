@@ -29,6 +29,9 @@ pub(super) const MIN_NOTIFY_REBIND_INTERVAL: Duration = Duration::from_millis(50
 /// Consecutive `free == 0` observations (without a committed write) before escalating a wedged
 /// stream to endpoint invalidation and bounded backoff.
 pub(super) const MAX_CONSECUTIVE_ZERO_FREE: u32 = 4;
+/// Consecutive active wait timeouts on a full buffer (`free == 0` after `ACTIVE_WAIT_MS`) without
+/// a committed write before escalating a stalled stream to endpoint invalidation and backoff.
+pub(super) const MAX_CONSECUTIVE_STALLED_TIMEOUTS: u32 = 8;
 /// Consecutive non-invalidation render faults (without a committed write) before escalating to
 /// endpoint invalidation and bounded backoff.
 pub(super) const MAX_CONSECUTIVE_TRANSIENT_ERRORS: u32 = 3;
@@ -43,6 +46,8 @@ pub(super) enum StreamFault {
     ZeroBufferCapacity,
     /// Endpoint reported zero writable frames (`padding >= frames`) when expected to accept audio.
     ZeroFree,
+    /// Active render wait timed out (`ACTIVE_WAIT_MS`) while the buffer remained full (`free == 0`).
+    StalledWaitTimeout,
     /// `IAudioRenderClient::GetBuffer` returned a null pointer for a non-zero frame request.
     NullRenderBuffer,
     /// Checked buffer layout or raw copy into the WASAPI buffer rejected the write window.
@@ -52,7 +57,8 @@ pub(super) enum StreamFault {
 /// Action the video audio worker must take after a [`StreamFault`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FaultAction {
-    /// Keep the stream alive and wait cancelably on the wake event for at most `wait_ms`.
+    /// Keep the stream alive and wait cancelably on the wake event for at most `wait_ms` (`0`
+    /// skips an extra control wait when the caller already waited on the audio event).
     WaitCancelable { wait_ms: u32 },
     /// Stop and release the stream immediately (without fade-out sleep), advance the stream epoch,
     /// and enter bounded cancelable backoff.
@@ -84,6 +90,8 @@ pub(super) struct EndpointRecovery {
     immediate_switch: bool,
     /// Consecutive `free == 0` checks since the last committed write.
     consecutive_zero_free: u32,
+    /// Consecutive active wait timeouts on a full buffer (`free == 0`) since the last write.
+    consecutive_stalled_timeouts: u32,
     /// Consecutive non-invalidation faults since the last committed write.
     consecutive_transient: u32,
     /// Most recent invalidation or open failure classification while degraded.
@@ -98,9 +106,19 @@ impl EndpointRecovery {
             last_failure_at: None,
             immediate_switch: !has_stream,
             consecutive_zero_free: 0,
+            consecutive_stalled_timeouts: 0,
             consecutive_transient: 0,
             last_failure_kind: None,
         }
+    }
+
+    /// Creates recovery state for a worker whose initial `open_stream` failed with a recoverable
+    /// endpoint availability error, entering bounded backoff immediately without a redundant
+    /// back-to-back reopen attempt.
+    pub(super) fn from_initial_open_failure(now: Instant, kind: WasapiErrorKind) -> Self {
+        let mut recovery = Self::new(false);
+        let _wait_ms = recovery.on_open_failed(now, kind);
+        recovery
     }
 
     /// Returns `true` when the endpoint is currently recovering from a fault or experiencing
@@ -108,6 +126,7 @@ impl EndpointRecovery {
     pub(super) fn is_degraded(&self) -> bool {
         self.backoff_attempts > 0
             || self.consecutive_zero_free > 0
+            || self.consecutive_stalled_timeouts > 0
             || self.consecutive_transient > 0
             || self.last_failure_kind.is_some()
     }
@@ -115,6 +134,7 @@ impl EndpointRecovery {
     /// Clears per-write transient fault counters after a buffer write commits cleanly.
     pub(super) fn on_write_committed(&mut self) {
         self.consecutive_zero_free = 0;
+        self.consecutive_stalled_timeouts = 0;
         self.consecutive_transient = 0;
     }
 
@@ -126,6 +146,7 @@ impl EndpointRecovery {
         self.last_failure_at = None;
         self.immediate_switch = false;
         self.consecutive_zero_free = 0;
+        self.consecutive_stalled_timeouts = 0;
         self.consecutive_transient = 0;
         self.last_failure_kind = None;
     }
@@ -134,6 +155,7 @@ impl EndpointRecovery {
     /// active stream.
     pub(super) fn on_device_switch_requested(&mut self, now: Instant) {
         self.consecutive_zero_free = 0;
+        self.consecutive_stalled_timeouts = 0;
         self.consecutive_transient = 0;
         self.immediate_switch = true;
         self.next_attempt_at = Some(now);
@@ -145,6 +167,7 @@ impl EndpointRecovery {
         self.immediate_switch = false;
         self.next_attempt_at = None;
         self.consecutive_zero_free = 0;
+        self.consecutive_stalled_timeouts = 0;
         self.consecutive_transient = 0;
     }
 
@@ -171,6 +194,16 @@ impl EndpointRecovery {
                     FaultAction::InvalidateAndBackoff
                 } else {
                     FaultAction::WaitCancelable { wait_ms: TRANSIENT_WAIT_MS }
+                }
+            }
+            StreamFault::StalledWaitTimeout => {
+                self.consecutive_stalled_timeouts =
+                    self.consecutive_stalled_timeouts.saturating_add(1);
+                if self.consecutive_stalled_timeouts >= MAX_CONSECUTIVE_STALLED_TIMEOUTS {
+                    self.schedule_backoff(now, WasapiErrorKind::DeviceInvalidated);
+                    FaultAction::InvalidateAndBackoff
+                } else {
+                    FaultAction::WaitCancelable { wait_ms: 0 }
                 }
             }
             StreamFault::NullRenderBuffer | StreamFault::BufferWriteRejected => {
@@ -234,6 +267,7 @@ impl EndpointRecovery {
         self.next_attempt_at = Some(now + delay);
         self.immediate_switch = false;
         self.consecutive_zero_free = 0;
+        self.consecutive_stalled_timeouts = 0;
         self.consecutive_transient = 0;
         self.last_failure_kind = Some(kind);
         delay
@@ -373,6 +407,13 @@ impl StreamEpoch {
     pub(super) fn is_endpoint_active(&self) -> bool {
         self.endpoint_active
     }
+}
+
+/// Returns `true` when an initial `open_stream` failure reflects a missing or temporarily
+/// unavailable audio endpoint so the worker should start in detached backoff recovery instead of
+/// failing `Output::open`.
+pub(super) const fn should_start_detached(kind: WasapiErrorKind) -> bool {
+    kind.requires_rebind()
 }
 
 /// Returns `true` only when a stopping stream is healthy enough to run a brief per-stream volume
@@ -680,6 +721,93 @@ mod tests {
         feed.push_pcm(0.0, sample_ramp(500, 0), 1, 1_000.0, 0.0);
         assert_eq!(epoch.discard_disconnected_samples(&mut feed, 0.20, 1, 1_000.0), 0);
         assert_eq!(epoch.clock_watermark(), Some(0.20));
+    }
+
+    #[test]
+    fn initial_missing_endpoint_starts_detached_in_backoff_and_attaches_cleanly_on_arrival() {
+        assert!(should_start_detached(WasapiErrorKind::EndpointNotFound));
+        assert!(should_start_detached(WasapiErrorKind::ServiceNotRunning));
+        assert!(should_start_detached(WasapiErrorKind::DeviceInvalidated));
+        assert!(should_start_detached(WasapiErrorKind::EndpointCreateFailed));
+        assert!(!should_start_detached(WasapiErrorKind::Other));
+
+        let base = rune_core::time::now();
+        let mut recovery =
+            EndpointRecovery::from_initial_open_failure(base, WasapiErrorKind::EndpointNotFound);
+        let mut epoch = StreamEpoch::new(false);
+        let mut feed = Feed::new();
+        for i in 0..40 {
+            feed.push_pcm(i as f64 * 0.05, sample_ramp(50, i * 50), 1, 1_000.0, 0.0);
+        }
+
+        // Detached startup enters bounded backoff immediately without a redundant reopen spin,
+        // and leaves video running on its own monotonic clock.
+        assert!(recovery.is_degraded());
+        assert_eq!(recovery.backoff_attempts(), 1);
+        assert_eq!(recovery.last_failure_kind(), Some(WasapiErrorKind::EndpointNotFound));
+        assert_eq!(recovery.next_attempt_at(), Some(base + INITIAL_REBIND_BACKOFF));
+        assert_eq!(recovery.poll_reopen(base, false), ReopenDecision::Wait { wait_ms: 100 });
+        assert!(!epoch.is_endpoint_active());
+        assert!(!epoch.allows_clock_nudge(epoch.id()));
+
+        // Expired samples prune smoothly as video advances while no endpoint exists.
+        let discarded = epoch.discard_disconnected_samples(&mut feed, 1.50, 1, 1_000.0);
+        assert!(discarded > 0);
+        assert_eq!(epoch.clock_watermark(), Some(1.50));
+
+        // When an audio endpoint later appears, notification wakes rebind and healthy start resets
+        // backoff and restores clock ownership.
+        let arrival = base + MIN_NOTIFY_REBIND_INTERVAL;
+        assert_eq!(recovery.poll_reopen(arrival, true), ReopenDecision::Attempt);
+        recovery.on_stream_opened();
+        epoch.on_endpoint_attached(1.50);
+        recovery.on_stream_healthy();
+        assert!(!recovery.is_degraded());
+        assert_eq!(recovery.backoff_attempts(), 0);
+        assert_eq!(recovery.last_failure_kind(), None);
+        assert!(epoch.is_endpoint_active());
+        assert!(epoch.allows_clock_nudge(epoch.id()));
+    }
+
+    #[test]
+    fn stalled_full_buffer_wait_timeouts_escalate_to_invalidation_and_reset_on_write() {
+        let base = rune_core::time::now();
+        let mut recovery = EndpointRecovery::new(true);
+
+        // Brief wait timeouts on a full buffer clear completely once a write commits.
+        for attempt in 1..MAX_CONSECUTIVE_STALLED_TIMEOUTS {
+            let t = base + Duration::from_millis(u64::from(attempt) * u64::from(ACTIVE_WAIT_MS));
+            assert_eq!(
+                recovery.on_stream_fault(StreamFault::StalledWaitTimeout, t),
+                FaultAction::WaitCancelable { wait_ms: 0 }
+            );
+            assert!(recovery.is_degraded());
+        }
+        recovery.on_write_committed();
+        assert!(!recovery.is_degraded());
+
+        // Persistent wait timeouts on an unprogressing full buffer escalate to invalidation and
+        // bounded backoff instead of looping indefinitely.
+        let stall_start = base + Duration::from_secs(1);
+        for attempt in 1..MAX_CONSECUTIVE_STALLED_TIMEOUTS {
+            let t =
+                stall_start + Duration::from_millis(u64::from(attempt) * u64::from(ACTIVE_WAIT_MS));
+            assert_eq!(
+                recovery.on_stream_fault(StreamFault::StalledWaitTimeout, t),
+                FaultAction::WaitCancelable { wait_ms: 0 }
+            );
+        }
+        let t_escalate = stall_start
+            + Duration::from_millis(
+                u64::from(MAX_CONSECUTIVE_STALLED_TIMEOUTS) * u64::from(ACTIVE_WAIT_MS),
+            );
+        assert_eq!(
+            recovery.on_stream_fault(StreamFault::StalledWaitTimeout, t_escalate),
+            FaultAction::InvalidateAndBackoff
+        );
+        assert_eq!(recovery.backoff_attempts(), 1);
+        assert_eq!(recovery.last_failure_kind(), Some(WasapiErrorKind::DeviceInvalidated));
+        assert_eq!(recovery.next_attempt_at(), Some(t_escalate + INITIAL_REBIND_BACKOFF));
     }
 
     #[test]
