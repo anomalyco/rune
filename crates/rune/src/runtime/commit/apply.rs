@@ -527,7 +527,7 @@ impl RuntimeCore {
                 _ => None,
             };
             let sequence_playing = sequence_rest.is_some()
-                && !self.reduced_motion
+                && !nodes[i].looping.as_deref().is_some_and(|l| l.held(self.reduced_motion))
                 && self.motion.loop_active(id, self.scene.store().node_time(id));
             if (nodes[i].looping.is_none() || (sequence_rest.is_some() && !sequence_playing)) && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Offset)
                 && (shift != [0.0; 2] || reorder_jump != 0.0 || (was_present && self.scene.store().has(id, prop::OFFSET)))
@@ -767,7 +767,7 @@ impl RuntimeCore {
         let modal_cb = self.sync_modals(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);
-        self.motion.sync_loops(&self.tree.nodes, &self.scene, self.t, self.clock, self.time_scale, time_scaled, any_loop, tx.commit.lands() || self.reduced_motion);
+        self.motion.sync_loops(&self.tree.nodes, &self.scene, self.t, self.clock, self.time_scale, time_scaled, any_loop, tx.commit.lands(), self.reduced_motion);
         taffy.compact_if_sparse(|me, slot| self.tree.nodes[me as usize].taffy = slot);
         self.commit.layout = taffy;
         self.commit.reuse.built(self.env.scale, self.cx_window_size(), self.paint.srgb_blend(), above_fit_styles);

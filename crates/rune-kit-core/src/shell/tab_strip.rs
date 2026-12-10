@@ -756,6 +756,11 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         [rc] on_group_tear_move(f: impl Fn(&mut S, TabGroupTearMove, &mut Tx) + 'static) => handlers.group_tear_move;
     }
 
+    /// Whether the default busy indicator keeps sweeping while the window reduces motion
+    /// ([`crate::Spinner::essential`]); off by default. It puts the default indicator back, so
+    /// a custom [`Self::busy_indicator`] goes after it and decides for itself.
+    pub fn busy_essential(mut self, on: bool) -> Self { self.core.busy = layout::default_busy(on); self }
+
     /// The strip. A torn-out tab stays inside the strip's clip; [`Self::build_layered`] lifts it out.
     pub fn build(self, k: &Kit) -> El { self.core.assemble(k, None, &self.handlers) }
 

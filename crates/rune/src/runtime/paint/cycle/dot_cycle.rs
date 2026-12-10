@@ -162,11 +162,12 @@ pub(in crate::runtime::paint) struct DotCyclePaint<'a> {
     pub(in crate::runtime::paint) cover: Option<(f32, [f32; 2])>,
 }
 
-/// Samples one dot's opacity factor in `0.0..=1.0` at `clock` (or its frozen pose under reduced motion).
+/// Samples one dot's opacity factor in `0.0..=1.0` at `clock`, or its frozen pose when `held`
+/// ([`crate::DotCycle::held`]: reduced motion, and the cycle isn't essential).
 #[inline]
-pub(in crate::runtime::paint) fn sample_dot_opacity(dot: &crate::DotCycleDot, clock: f64, reduced_motion: bool) -> f32 {
+pub(in crate::runtime::paint) fn sample_dot_opacity(dot: &crate::DotCycleDot, clock: f64, held: bool) -> f32 {
     match dot.cycle {
-        Some(c) if !reduced_motion => c.sample(clock).clamp(0.0, 1.0),
+        Some(c) if !held => c.sample(clock).clamp(0.0, 1.0),
         Some(c) => c.still.clamp(0.0, 1.0),
         None => dot.still.clamp(0.0, 1.0),
     }
@@ -183,8 +184,9 @@ pub(in crate::runtime::paint) fn resample_dot_slice(
     clock: f64,
     reduced_motion: bool,
 ) {
+    let held = spec.held(reduced_motion);
     for (inst, dot) in slice.iter_mut().zip(spec.dots.iter()) {
-        let v = sample_dot_opacity(dot, clock, reduced_motion);
+        let v = sample_dot_opacity(dot, clock, held);
         let dot_o = scale * v;
         let base = blend::flat_base(color, srgb, color.a * dot_o < 1.0);
         inst.fill = base.map(|c| c * dot_o);
@@ -236,10 +238,11 @@ fn emit_gpu_dots(
     let (ux, uy) = (rect_px[2] / spec.view, rect_px[3] / spec.view);
     let ur = ux.min(uy);
     let start = out.len();
+    let held = spec.held(reduced_motion);
     for dot in spec.dots {
         let (dw, dh) = (dot.size * ux, dot.size * uy);
         if !(dw > 0.0 && dh > 0.0) { continue; }
-        let dot_o = opacity_scale * sample_dot_opacity(dot, clock, reduced_motion);
+        let dot_o = opacity_scale * sample_dot_opacity(dot, clock, held);
         let fill = blend::flat_base(ink, srgb, ink.a * dot_o < 1.0).map(|c| c * dot_o);
         if fill[3] <= 0.0005 { continue; }
         let dx = if mirror_x { (spec.view - dot.x - dot.size) * ux } else { dot.x * ux };
@@ -319,7 +322,7 @@ impl CyclePaint {
 
 impl RuntimeCore {
     fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f32>>) {
-        if !wakes || self.reduced_motion || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
+        if !wakes || spec.held(self.reduced_motion) || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
         self.paint.fast.had_painted_loop = true;
         if let Some(dt) = spec.frame_interval() {
             let dt32 = dt as f32;
@@ -342,7 +345,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[p.i];
         let (node_id, continuous, mirror_x) = (n.id, n.vis_flags.continuous_corners(), n.flow == crate::el::Flow::Rtl);
         let node_time_scale = self.scene.store().node_time_scale(node_id);
-        let wakes = !self.reduced_motion && p.loop_vis && p.base_opacity >= 1.0 / 255.0 && spec.has_animated_dots();
+        let wakes = !spec.held(self.reduced_motion) && p.loop_vis && p.base_opacity >= 1.0 / 255.0 && spec.has_animated_dots();
         let visible_edges = intersect(p.r, intersect(p.content_clip, p.vp));
         let vis_non_empty = visible_edges[2] > visible_edges[0] && visible_edges[3] > visible_edges[1];
         let no_filter = p.pcold.brightness == 1.0 && n.vis.brightness == 1.0
@@ -351,7 +354,7 @@ impl RuntimeCore {
             && n.vis.resolve_color_matrix(p.pcold.color_matrix).is_none();
 
         let in_cached_subtree = p.in_cache || self.paint.cache_inside_scratch.get(p.i).copied().unwrap_or(false);
-        let ca_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !self.reduced_motion
+        let ca_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !spec.held(self.reduced_motion)
             && self.frame.live.visible() && self.time_scale > 0.0 && node_time_scale > 0.0 && self.paint.srgb_blend
             && !self.paint.is_capturing_retained() && !self.paint.has_manual_retained_layers() && self.motion.flying.is_empty() && self.motion.flights().is_empty()
             && !self.subtree_exiting(p.i) && self.modal_member(p.i)

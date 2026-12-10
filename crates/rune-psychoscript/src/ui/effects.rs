@@ -133,8 +133,19 @@ thread_local! {
 
 /// `loop: "spin:<s>" | "slide:<s>:<dx>:<dy>" | "blink:<s>:<low>"`: a turn every `s` seconds; a
 /// sweep to `(dx, dy)` fractions of the node's own size; or opacity dipping to `low` and back.
+/// A trailing `:essential` keeps the loop running under reduced motion (`LoopSpec::essential`),
+/// for an indicator of ongoing work.
 pub(crate) fn parse_loop(s: &str) -> Result<LoopSpec, String> {
-    let mut parts = s.split(':');
+    let (body, essential) = match s.rsplit_once(':') {
+        Some((body, last)) if last.trim() == "essential" => (body, true),
+        _ => (s, false),
+    };
+    parse_loop_body(s, body).map(|spec| spec.essential(essential))
+}
+
+/// [`parse_loop`] without its `:essential` modifier: `body` of the whole prop `s`, which errors quote.
+fn parse_loop_body(s: &str, body: &str) -> Result<LoopSpec, String> {
+    let mut parts = body.split(':');
     let kind = parts.next().unwrap_or_default();
     let nums: Vec<f64> = parts
         .map(|p| {
@@ -169,7 +180,7 @@ pub(crate) fn parse_loop(s: &str) -> Result<LoopSpec, String> {
             Ok(LoopSpec::opacity(period(&nums)?, 0.0, low as f32, 1.0))
         }
         _ => Err(format!(
-            "loop must be \"spin:<s>\", \"slide:<s>:<dx>:<dy>\" or \"blink:<s>:<low>\", got {s:?}"
+            "loop must be \"spin:<s>\", \"slide:<s>:<dx>:<dy>\" or \"blink:<s>:<low>\", each optionally ending \":essential\", got {s:?}"
         )),
     }
 }

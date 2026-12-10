@@ -134,8 +134,17 @@ fn scaled_overflow(o: TabOverflow, k: &Kit) -> TabOverflow {
     }
 }
 
-fn busy_ring(k: &Kit) -> El {
-    Spinner::new().size(k.text_size(14.0)).color(if k.dark { k.c.icon_base } else { k.c.icon_muted }).build(k)
+fn busy_spinner(k: &Kit, essential: bool) -> El {
+    Spinner::new().size(k.text_size(14.0)).color(if k.dark { k.c.icon_base } else { k.c.icon_muted }).essential(essential).build(k)
+}
+
+fn busy_ring(k: &Kit) -> El { busy_spinner(k, false) }
+
+fn busy_ring_essential(k: &Kit) -> El { busy_spinner(k, true) }
+
+/// The default busy indicator, sweeping under reduced motion too when `essential`.
+pub(super) fn default_busy(essential: bool) -> fn(&Kit) -> El {
+    if essential { busy_ring_essential } else { busy_ring }
 }
 
 pub(super) struct TabStripCore<'a> {

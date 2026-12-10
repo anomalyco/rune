@@ -380,7 +380,7 @@ impl RuntimeCore {
                 self.instances.push(ring);
             } else {
                 if let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind)
-                    && !self.reduced_motion && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
+                    && !self.motion.loop_held(n.id, self.reduced_motion) && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                     && !isolate && !in_cache && !skip_paint && loop_vis && base_opacity > 0.0
                     && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle()
                     && pinh.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0

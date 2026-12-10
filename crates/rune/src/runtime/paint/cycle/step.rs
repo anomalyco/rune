@@ -15,6 +15,9 @@ use super::*;
 const MAX_LOOP_DUE_SLACK: f64 = 0.005;
 
 impl CyclePaint {
+    /// Paint drew node `node`'s loop, one a loop-only step has to draw too. Paint leaves out a
+    /// loop reduced motion holds still (`LoopTrack::held_still`): it records no slot and its
+    /// pose doesn't change, so a step beside it draws the same picture.
     #[inline]
     pub(in crate::runtime::paint) fn note_drawn_loop(&mut self, node: usize) {
         self.drawn_loops.push(node);
@@ -164,7 +167,7 @@ impl RuntimeCore {
             || !keep.icons.is_empty() || keep.generation != self.commit.commits
             || (keep.slots.is_empty() && keep.dot_cycles.is_empty())
             || keep.slots.len() != keep.drawn_loops.len() || keep.dot_cycles.len() != keep.dot_cycle_count
-            || self.reduced_motion || self.time_scale <= 0.0
+            || self.time_scale <= 0.0
             || !self.live_visible() || !self.rests_except_loop() || self.tracing()
             || self.scene.store().running()
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
@@ -259,7 +262,9 @@ impl RuntimeCore {
             else if drawn_loops > 0 && loops != drawn_loops { self.loop_refusal() }
             else if has_dot_cycles && keep.dot_cycles.len() != keep.dot_cycle_count { "a dot cycle it can't step" }
             else if keep.mixed { "other motion or a commit" }
-            else if (self.wall_start.is_none() && !virtual_check) || self.reduced_motion || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
+            // Reduced motion leaves only essential loops and dot cycles with slots; animated icons
+            // it plays (explicit playback) keep ordinary frames.
+            else if (self.wall_start.is_none() && !virtual_check) || (self.reduced_motion && has_icons) || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
             else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
@@ -361,6 +366,7 @@ impl RuntimeCore {
                 continue;
             }
             let n = &self.tree.nodes[i];
+            if self.motion.loop_held(n.id, self.reduced_motion) { return "a held loop still cooling"; }
             match n.looping.as_ref().map(|l| l.kind) {
                 Some(rune_motion::LoopKind::OpacityCycle(_)) => {
                     let inh = self.paint.inh_scratch.get(i).copied().unwrap_or_default();

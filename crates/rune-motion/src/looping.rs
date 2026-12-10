@@ -32,33 +32,65 @@ pub struct LoopSpec {
     pub period: f64,
     pub delay: f64,
     pub kind: LoopKind,
+    /// Keeps the loop running under reduced motion ([`Self::essential`]); `false` from every
+    /// constructor.
+    pub essential: bool,
 }
 
 impl LoopSpec {
     pub fn sequence(frames: Sequence) -> Self {
-        Self { period: frames.duration(), delay: frames.delay, kind: LoopKind::Sequence(frames) }
+        Self { period: frames.duration(), delay: frames.delay, kind: LoopKind::Sequence(frames), essential: false }
     }
     /// A box-shadow keyframe sequence ([`ShadowSequence`]) driving offset, blur, spread and alpha.
     pub fn shadow(frames: ShadowSequence) -> Self {
-        Self { period: frames.duration(), delay: frames.delay, kind: LoopKind::Shadow(frames) }
+        Self { period: frames.duration(), delay: frames.delay, kind: LoopKind::Shadow(frames), essential: false }
     }
     pub fn cycle(cycle: Cycle) -> Self {
-        Self { period: f64::from(cycle.period), delay: 0.0, kind: LoopKind::OpacityCycle(cycle) }
+        Self { period: f64::from(cycle.period), delay: 0.0, kind: LoopKind::OpacityCycle(cycle), essential: false }
     }
     pub const fn opacity(period: f64, delay: f64, low: f32, high: f32) -> Self {
-        Self { period, delay, kind: LoopKind::Opacity { low, high } }
+        Self { period, delay, kind: LoopKind::Opacity { low, high }, essential: false }
     }
     /// Smoothly pulse scale between `low` and `high` over `period` seconds (eased triangle wave).
-    /// Under Reduce Motion it holds `low`; removing it cools smoothly toward `1.0`.
+    /// Under Reduce Motion it holds `low` (unless [`Self::essential`]); removing it cools smoothly
+    /// toward `1.0`.
     pub const fn scale(period: f64, delay: f64, low: f32, high: f32) -> Self {
-        Self { period, delay, kind: LoopKind::Scale { low, high } }
+        Self { period, delay, kind: LoopKind::Scale { low, high }, essential: false }
     }
     pub const fn rotation(period: f64) -> Self {
-        Self { period, delay: 0.0, kind: LoopKind::Rotation }
+        Self { period, delay: 0.0, kind: LoopKind::Rotation, essential: false }
     }
-    /// Reduced motion holds the sweep's midpoint; removal cools it back to no offset.
+    /// Reduced motion holds the sweep's midpoint (unless [`Self::essential`]); removal cools it
+    /// back to no offset.
     pub const fn slide(period: f64, from: [f32; 2], to: [f32; 2]) -> Self {
-        Self { period, delay: 0.0, kind: LoopKind::Slide { from, to } }
+        Self { period, delay: 0.0, kind: LoopKind::Slide { from, to }, essential: false }
+    }
+    /// Keeps this loop running, at its own rate, while the window reduces motion. For indicators
+    /// of ongoing work (a spinner, a loader ring, a "working" shimmer), which read as stalled when
+    /// they hold still; every other loop keeps the default `false` and holds its calm pose.
+    ///
+    /// Set it the same on both halves of a counter-sliding pair (a clipped window sliding one way
+    /// over an only child sliding back). A pair with one essential half is a caller's mistake:
+    /// nothing panics, but that half keeps moving alone, so the two stop cancelling, and the pair
+    /// is drawn by ordinary frames. A finite track restarts when the flag changes, as it
+    /// does for any change to its spec, so keep the flag fixed for an element.
+    ///
+    /// ```
+    /// use rune_motion::{LoopSpec, LoopTrack};
+    ///
+    /// let spin = LoopSpec::rotation(1.0).essential(true);
+    /// assert!(!spin.held(true));
+    /// assert!(LoopSpec::rotation(1.0).held(true));
+    /// assert!(LoopTrack::new(spin, 0.0).sample(0.25, true) > 0.0);
+    /// ```
+    pub const fn essential(mut self, on: bool) -> Self {
+        self.essential = on;
+        self
+    }
+    /// Whether reduced motion holds this loop at its calm pose: `reduced_motion` is on and the
+    /// loop isn't [`Self::essential`]. The one test every sampler and scheduler uses.
+    pub const fn held(&self, reduced_motion: bool) -> bool {
+        reduced_motion && !self.essential
     }
     /// The curve a slide sweeps along each period, ease-in-out by default; `Easing::LINEAR`
     /// sweeps at a constant speed (a shimmer). Only slides take a curve; other kinds keep theirs.
@@ -197,7 +229,8 @@ impl LoopTrack {
     /// `animation-iteration-count` with `animation-fill-mode: forwards`.
     ///
     /// `times == 0` rests immediately at `to` with no active frames. Under Reduce Motion a finite
-    /// slide lands at `to` instead of holding its midpoint. Non-slide loop kinds ignore `times`.
+    /// slide lands at `to` instead of holding its midpoint (an [`LoopSpec::essential`] one plays
+    /// out). Non-slide loop kinds ignore `times`.
     ///
     /// ```
     /// use rune_motion::{Easing, LoopSpec, LoopTrack};
@@ -219,6 +252,33 @@ impl LoopTrack {
     /// The spec this track was created or last retimed with.
     pub const fn spec(&self) -> LoopSpec {
         self.spec
+    }
+    /// [`LoopSpec::held`] for this track's spec: reduced motion holds it at its calm pose. A
+    /// track outlives the element's loop while it cools, so ask the track, not the element.
+    pub const fn held(&self, reduced_motion: bool) -> bool {
+        self.spec.held(reduced_motion)
+    }
+    /// Whether the track is [`Self::held`] and its held pose no longer changes with time: its
+    /// kind ignores the cooling envelope (an opacity cycle, a rotation, an opacity pulse), or the
+    /// envelope has settled. A held scale, slide, sequence or shadow that is still cooling keeps
+    /// moving toward rest, so it still needs frames.
+    ///
+    /// ```
+    /// use rune_motion::{LoopSpec, LoopTrack};
+    ///
+    /// let mut pulse = LoopTrack::new(LoopSpec::scale(1.0, 0.0, 0.9, 1.1), 0.0);
+    /// assert!(pulse.held_still(0.0, true));
+    /// assert!(!pulse.held_still(0.0, false));
+    /// pulse.enabled(false, 0.0);
+    /// assert!(!pulse.held_still(0.05, true));
+    /// assert!(pulse.held_still(5.0, true));
+    /// ```
+    pub fn held_still(&self, now: f64, reduced_motion: bool) -> bool {
+        self.held(reduced_motion)
+            && (matches!(
+                self.spec.kind,
+                LoopKind::OpacityCycle(_) | LoopKind::Rotation | LoopKind::RotationPaced { .. } | LoopKind::Opacity { .. }
+            ) || self.amplitude.is_settled(now))
     }
     /// The finite repetition count for a slide track, or `None` when the loop repeats forever.
     ///
@@ -323,7 +383,8 @@ impl LoopTrack {
     pub fn advance(&mut self, dt: f64) {
         if !self.is_finite() && let Phase::Playing { since } = &mut self.phase { *since -= dt; }
     }
-    /// Explicit settle/reduced motion lands finite tracks; periodic loops keep their phase.
+    /// Lands a finite track at its end pose (an explicit settle, or reduced motion holding it);
+    /// periodic loops keep their phase.
     pub fn finish(&mut self) {
         if self.is_finite() { self.phase = Phase::Done; }
     }
@@ -419,11 +480,14 @@ impl LoopTrack {
             _ => None,
         }
     }
-    /// Opacity multiplier or clockwise radians. Reduced motion uses the calm first pose.
+    /// Opacity multiplier or clockwise radians. Reduced motion uses the calm first pose, unless the
+    /// loop is [`LoopSpec::essential`]: every sampler here takes the window's flag and holds only
+    /// a track that is [`Self::held`].
     pub fn sample(&self, now: f64, reduced: bool) -> f32 {
         self.sample_at(now, now, reduced)
     }
     pub fn sample_at(&self, now: f64, wall: f64, reduced: bool) -> f32 {
+        let reduced = self.held(reduced);
         let phase = if reduced { 0.0 } else { self.phase(now) as f32 };
         match self.spec.kind {
             LoopKind::Sequence(_) => self.pose(now, reduced).unwrap().opacity,
@@ -439,8 +503,10 @@ impl LoopTrack {
         }
     }
     /// Scale multiplier for a `Scale`, `ScalePaced` or `Sequence` loop; `None` for other kinds.
-    /// Reduced motion holds the calm first pose; removing a periodic loop cools toward `1.0`.
+    /// Reduced motion holds the calm first pose of a held track; removing a periodic loop cools
+    /// toward `1.0`.
     pub fn scale(&self, now: f64, reduced: bool) -> Option<f32> {
+        let reduced = self.held(reduced);
         match self.spec.kind {
             LoopKind::Scale { low, high } | LoopKind::ScalePaced { low, high, .. } => {
                 let phase = if reduced { 0.0 } else { self.phase(now) as f32 };
@@ -457,6 +523,7 @@ impl LoopTrack {
     /// `None` for other kinds or a [`ShadowSequence::release`] track that isn't playing.
     pub fn shadow_pose(&self, now: f64, reduced: bool) -> Option<(ShadowBeat, f32)> {
         let LoopKind::Shadow(frames) = self.spec.kind else { return None };
+        let reduced = self.held(reduced);
         match frames.mode {
             SequenceMode::Repeating => {
                 let at = if reduced { 0.0 } else { self.phase(now) * frames.duration() };
@@ -478,6 +545,7 @@ impl LoopTrack {
             | LoopKind::SlidePaced { from, to, easing, .. } => (from, to, easing),
             _ => return None,
         };
+        let reduced = self.held(reduced);
         let t = if reduced {
             if self.times.is_some() { easing.eval(1.0) } else { 0.5 }
         } else {
@@ -497,6 +565,7 @@ impl LoopTrack {
     }
     pub fn pose(&self, now: f64, reduced: bool) -> Option<Beat> {
         let LoopKind::Sequence(frames) = self.spec.kind else { return None };
+        let reduced = self.held(reduced);
         match frames.mode {
             SequenceMode::Repeating => {
                 let at = if reduced { 0.0 } else { self.phase(now) * frames.duration() };

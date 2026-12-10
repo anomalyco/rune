@@ -14,7 +14,8 @@ pub struct DotCycleDot {
     pub size: f32,
     /// Corner radius in `view` units.
     pub radius: f32,
-    /// Resting opacity when `cycle` is `None` or reduced motion is active.
+    /// Resting opacity when `cycle` is `None`, or reduced motion holds the cycle
+    /// ([`DotCycle::essential`] keeps it running).
     pub still: f32,
     /// Repeating wall-clock opacity curve, or `None` for a steady dot.
     pub cycle: Option<Cycle>,
@@ -41,7 +42,7 @@ pub struct DotCycleDot {
 /// }];
 /// let spinner = el()
 ///     .size(16.0, 16.0)
-///     .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: DOTS });
+///     .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: DOTS, essential: false });
 /// # let _ = spinner;
 /// ```
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +56,9 @@ pub struct DotCycle {
     pub fps: f32,
     /// Dots in paint order.
     pub dots: &'static [DotCycleDot],
+    /// Keeps the dots cycling under reduced motion ([`Self::essential`]); `false` holds each
+    /// dot at its `still` opacity.
+    pub essential: bool,
 }
 
 impl PartialEq for DotCycle {
@@ -63,11 +67,37 @@ impl PartialEq for DotCycle {
         self.view == other.view
             && self.color == other.color
             && self.fps == other.fps
+            && self.essential == other.essential
             && (std::ptr::eq(self.dots, other.dots) || self.dots == other.dots)
     }
 }
 
 impl DotCycle {
+    /// Keeps the dots cycling, at their own rate, while the window reduces motion. For an
+    /// indicator of ongoing work (a spinner), which reads as stalled when it holds still; the
+    /// default `false` holds each dot at its `still` opacity.
+    ///
+    /// ```
+    /// use rune::{Color, DotCycle};
+    ///
+    /// let spec = DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: &[], essential: false };
+    /// assert!(spec.essential(true).essential);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub const fn essential(mut self, on: bool) -> Self {
+        self.essential = on;
+        self
+    }
+
+    /// Whether reduced motion holds the dots at their `still` opacities: `reduced_motion` is on
+    /// and the cycle isn't [`Self::essential`]. The one test paint, wakes, loop-only steps and
+    /// the native offload use.
+    #[inline]
+    pub(crate) const fn held(&self, reduced_motion: bool) -> bool {
+        reduced_motion && !self.essential
+    }
+
     /// Whether any dot carries an animated opacity [`Cycle`].
     #[inline]
     pub(crate) fn has_animated_dots(&self) -> bool {

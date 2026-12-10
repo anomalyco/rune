@@ -14,19 +14,28 @@ mod radar;
 /// on a 3-unit pitch in a 16-unit box, whose lit head sweeps clockwise around each square ring
 /// every 1.8 s, leaving a fading trail, with the centre dot steady at 0.64. Unlit dots rest at
 /// 0.2. Every spinner shares the wall clock's phase, so all of them on screen sweep together, and
-/// under reduced motion each dot holds the pose a fifth of the way into its loop, as Desktop's
-/// do. Paced at 30 fps by default (`Spinner::fps` overrides it, including `Cycle::DISPLAY_RATE`
-/// for full display-rate sampling). 18 points by default, at the kit's text scale; Desktop's
-/// `ActivityRing` is 14 and its session progress indicator 16, both in `icon_muted`.
+/// under reduced motion each dot holds the pose a fifth of the way into its loop, unless the
+/// spinner is [`Spinner::essential`]. Paced at 30 fps by default (`Spinner::fps` overrides it,
+/// including `Cycle::DISPLAY_RATE` for full display-rate sampling). 18 points by default, at the
+/// kit's text scale; Desktop's `ActivityRing` is 14 and its session progress indicator 16, both
+/// in `icon_muted`.
 pub struct Spinner {
     size: Option<f32>,
     color: Option<Color>,
     fps: f32,
+    essential: bool,
 }
 
 impl Spinner {
     pub fn new() -> Spinner {
-        Spinner { size: None, color: None, fps: radar::DEFAULT_FPS }
+        Spinner { size: None, color: None, fps: radar::DEFAULT_FPS, essential: false }
+    }
+    /// Keeps the sweep running, at its own rate, while the window reduces motion
+    /// ([`rune::DotCycle::essential`]). For a spinner that says work is going on, which reads as
+    /// stalled when it holds still. Off by default: reduced motion holds the dots.
+    pub fn essential(mut self, on: bool) -> Self {
+        self.essential = on;
+        self
     }
     pub fn size(mut self, s: f32) -> Self {
         self.size = Some(s);
@@ -56,7 +65,7 @@ impl Spinner {
             .label(rune::labels::label(rune::Label::Loading))
             .size(size, size)
             .pixel_snap(false)
-            .dot_cycle(DotCycle { view: radar::VIEW, color: ink, fps: self.fps, dots: radar::dots() })
+            .dot_cycle(DotCycle { view: radar::VIEW, color: ink, fps: self.fps, dots: radar::dots(), essential: self.essential })
     }
 }
 
@@ -83,14 +92,15 @@ const LOADER_DEFAULT_PERIOD: f64 = 0.9;
 /// The v2 loader, for loading that isn't AI activity (`Loader`): a 2-unit ring at 0.2 with a
 /// third of it, round-capped from 12 o'clock, turning once every 900 ms at 30 fps by default
 /// (`Loader::fps` overrides it, including `Cycle::DISPLAY_RATE` for full display-rate sampling);
-/// it stops at 12 o'clock under reduced motion. 16 points by default, at the kit's text scale, in
-/// `icon_muted`.
+/// it stops at 12 o'clock under reduced motion, unless the loader is [`Loader::essential`]. 16
+/// points by default, at the kit's text scale, in `icon_muted`.
 pub struct Loader {
     size: Option<f32>,
     color: Option<Color>,
     period: f64,
     fps: f32,
     paused: bool,
+    essential: bool,
 }
 
 impl Loader {
@@ -101,7 +111,15 @@ impl Loader {
             period: LOADER_DEFAULT_PERIOD,
             fps: rune_motion::AnimRate::DEFAULT_ICON_FPS,
             paused: false,
+            essential: false,
         }
+    }
+    /// Keeps the arc turning, at its own rate, while the window reduces motion
+    /// ([`rune_motion::LoopSpec::essential`]). For a loader that says work is going on, which
+    /// reads as stalled when it holds still. Off by default: reduced motion stops the arc.
+    pub fn essential(mut self, on: bool) -> Self {
+        self.essential = on;
+        self
     }
     pub fn size(mut self, s: f32) -> Self {
         self.size = Some(s);
@@ -139,7 +157,7 @@ impl Loader {
     }
     pub fn build(self, k: &Kit) -> El {
         let ink = self.color.unwrap_or(k.c.icon_muted);
-        let spec = rune_motion::LoopSpec::rotation(self.period).fps(self.fps);
+        let spec = rune_motion::LoopSpec::rotation(self.period).fps(self.fps).essential(self.essential);
         let size = self.size.unwrap_or_else(|| k.text_size(16.0));
         let mut arc = icon(&ARC, size).absolute(0.0, 0.0).color(ink).looping(spec);
         if self.paused {
@@ -181,12 +199,20 @@ pub struct Progress {
     value: Option<f32>,
     show_value: bool,
     value_text: Option<String>,
+    essential: bool,
 }
 
 impl Progress {
     /// `value` in 0..=1; `None` is indeterminate.
     pub fn new(value: Option<f32>) -> Progress {
-        Progress { label: None, value, show_value: false, value_text: None }
+        Progress { label: None, value, show_value: false, value_text: None, essential: false }
+    }
+    /// Keeps an indeterminate bar's segment sweeping while the window reduces motion
+    /// ([`rune_motion::LoopSpec::essential`]); a bar with a value has nothing to keep. Off by
+    /// default: reduced motion holds the segment mid-track.
+    pub fn essential(mut self, on: bool) -> Self {
+        self.essential = on;
+        self
     }
     pub fn label(mut self, l: impl Into<String>) -> Self {
         self.label = Some(l.into());
@@ -251,7 +277,7 @@ impl Progress {
         track = track.child(match self.value {
             Some(v) => fill.w_frac(v.clamp(0.0, 1.0)),
             // A quarter-width segment crosses the whole track, then wraps from the left.
-            None => fill.w_frac(0.25).looping(rune_motion::LoopSpec::slide(1.4, [-1.0, 0.0], [4.0, 0.0])),
+            None => fill.w_frac(0.25).looping(rune_motion::LoopSpec::slide(1.4, [-1.0, 0.0], [4.0, 0.0]).essential(self.essential)),
         });
         root.child(track.key("track").a11y_hidden())
     }

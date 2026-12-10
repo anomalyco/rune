@@ -70,6 +70,21 @@ impl MotionState {
         self.loops.get(&id).is_some_and(|l| l.active(node_time))
     }
 
+    /// Whether reduced motion holds node `id`'s loop at its calm pose (`LoopTrack::held`). Read
+    /// from the track, not the node: a node that dropped its loop keeps a cooling track with the
+    /// spec it had. A node without a track is held whenever motion is reduced.
+    #[inline]
+    pub(in crate::runtime) fn loop_held(&self, id: NodeId, reduced_motion: bool) -> bool {
+        reduced_motion && self.loops.get(&id).is_none_or(|l| l.held(true))
+    }
+
+    /// Whether node `id`'s loop is playing and reduced motion doesn't hold it: it changes what
+    /// paint draws from frame to frame.
+    #[inline]
+    pub(in crate::runtime) fn loop_runs(&self, id: NodeId, node_time: f64, reduced_motion: bool) -> bool {
+        self.loops.get(&id).is_some_and(|l| !l.held(reduced_motion) && l.active(node_time))
+    }
+
     #[inline]
     pub(in crate::runtime) fn loop_offset(
         &self,
@@ -115,6 +130,9 @@ impl MotionState {
     }
 
     /// Reconciles loop tracks after a commit, catching running loops up on the app clock first.
+    /// `lands` (an explicit `tx.commit.lands()`) finishes every finite track; `reduced_motion`
+    /// finishes only the finite tracks it holds, so an essential one plays out. Periodic loops
+    /// keep their phase either way (`LoopTrack::finish`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn sync_loops(
         &mut self,
@@ -125,7 +143,8 @@ impl MotionState {
         time_scale: f32,
         time_scaled: bool,
         any_loop: bool,
-        land_loops: bool,
+        lands: bool,
+        reduced_motion: bool,
     ) {
         self.catch_loops_up(scene, t, clock, time_scale);
         if any_loop || !self.loops.is_empty() {
@@ -151,7 +170,7 @@ impl MotionState {
                             Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
                             None => rune_motion::LoopTrack::new(spec, start),
                         });
-                    if land_loops {
+                    if lands || track.held(reduced_motion) {
                         track.finish();
                     }
                 } else if let Some(l) = self.loops.get_mut(&n.id) {

@@ -14,6 +14,7 @@ mod draw_on;
 mod edit;
 mod edit_opt;
 mod enter_in_instant;
+mod essential_loops;
 mod event_markers;
 mod find_key;
 mod fold_glide;

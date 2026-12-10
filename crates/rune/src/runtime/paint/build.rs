@@ -164,6 +164,9 @@ impl RuntimeCore {
             let has_loop = track.is_some();
             let lnow = if has_loop { self.scene.store().node_time(n.id) } else { self.t };
             let loop_value = track.map(|l| l.sample_at(lnow, self.clock, self.reduced_motion));
+            // Reduced motion holds a loop that isn't essential (`LoopTrack::held`), and a held
+            // loop whose pose no longer changes is one a loop-only step needn't draw.
+            let (loop_held, loop_still) = track.map_or((false, false), |l| (l.held(self.reduced_motion), l.held_still(lnow, self.reduced_motion)));
             if fades(n.looping.as_deref().copied()) && let Some(v) = loop_value {
                 own *= v;
                 hit_own *= v;
@@ -185,7 +188,7 @@ impl RuntimeCore {
             // A fading node with children, or a shape whose pieces overlap, takes its opacity
             // once as a layer rather than each primitive taking it over the ones beneath. So
             // does a layer opacity over two paints of the node's own (a label on its fill).
-            let cycle_iso = paint_keep::cycle::cycle_isolates(n, self.reduced_motion, loop_value);
+            let cycle_iso = paint_keep::cycle::cycle_isolates(n, loop_held, loop_value);
             let mut isolate = effective_opacity > 0.001 && (p.blur > 0.0 || dissolve
                 || additive_parent || (paint_own > 0.001 && (paint_own < 1.0 || cycle_iso)
                     && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
@@ -222,7 +225,7 @@ impl RuntimeCore {
             } else if tracked_scale != 1.0 || has_live_scale || self.paint.static_scales.contains_key(&n.id) {
                 pose::step_static_scale(&mut self.paint.static_scales, &mut self.paint.scale_frame, n.id, tracked_scale, self.t, self.settled, has_live_scale)
             } else { false };
-            let own_loop_scaling = loop_scale.is_some() && track.is_some_and(|l| !self.reduced_motion && l.active(lnow));
+            let own_loop_scaling = loop_scale.is_some() && !loop_held && track.is_some_and(|l| l.active(lnow));
             let own_scale_anim = state_scale_anim || p_scale_anim || own_loop_scaling;
             let presence_anim = store.is_animating(n.id, prop::PRESENCE);
             let presence_scales = presence_anim && self.scene.presence_scales(n.id);
@@ -622,7 +625,7 @@ impl RuntimeCore {
             };
             // A loop at its brightest under one 8-bit step can't be seen: let it sleep.
             let loop_vis = pose::loop_visible(&self.tree.nodes, &self.scene, i, counter_slide_parent, r, loop_clip, loop_pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn.is_some());
-            if self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && !self.reduced_motion && loop_vis {
+            if self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && !loop_held && loop_vis {
                 self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
             }
 
@@ -690,7 +693,7 @@ impl RuntimeCore {
             };
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && paint_visible;
             let loop_drawn = has_loop && (((visible || loop_vis) && (base_opacity >= 1.0 / 255.0 || painted)) || in_cache || self.paint.keep.cycles.open_slide_owns(i));
-            if loop_drawn { self.paint.keep.cycles.note_drawn_loop(i); }
+            if loop_drawn && !loop_still { self.paint.keep.cycles.note_drawn_loop(i); }
             if painted && (n.looping.is_some() || loop_value.is_some()) { self.paint.fast.had_painted_loop = true; }
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.

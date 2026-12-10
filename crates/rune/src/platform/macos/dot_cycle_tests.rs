@@ -57,7 +57,7 @@ fn sample_draw(id: u64, rect: [f32; 4], clip: [f32; 4], color: Color) -> HostDot
         opacity: 1.0,
         continuous: false,
         mirror_x: false,
-        spec: DotCycle { view: 16.0, color, fps: 30.0, dots: SAMPLE_DOTS },
+        spec: DotCycle { view: 16.0, color, fps: 30.0, dots: SAMPLE_DOTS, essential: false },
     }
 }
 

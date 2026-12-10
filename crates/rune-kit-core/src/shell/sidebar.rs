@@ -351,7 +351,7 @@ impl SidebarSection {
 
 /// What a [`SidebarRow`]'s status slot shows.
 pub enum RowStatus {
-    /// Working: a small spinner.
+    /// Working: a small spinner ([`SidebarRow::busy_essential`] keeps it sweeping under reduced motion).
     Busy,
     /// Waiting on the user: a dot in the warning colour.
     Attention,
@@ -386,6 +386,7 @@ pub struct SidebarRow {
     badge: Option<String>,
     trailing: Option<El>,
     status: Option<RowStatus>,
+    busy_essential: bool,
     close: Option<Apply>,
     selected: bool,
     depth: u8,
@@ -410,6 +411,7 @@ impl SidebarRow {
             badge: None,
             trailing: None,
             status: None,
+            busy_essential: false,
             close: None,
             selected: false,
             depth: 0,
@@ -492,6 +494,9 @@ impl SidebarRow {
         self.status = Some(s);
         self
     }
+    /// Whether a [`RowStatus::Busy`] spinner keeps sweeping while the window reduces motion
+    /// ([`Spinner::essential`]); off by default.
+    pub fn busy_essential(mut self, on: bool) -> Self { self.busy_essential = on; self }
     /// A close button in the status slot, in place of the status while the pointer is on the
     /// row. It swaps at once, with no fade.
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
@@ -721,7 +726,7 @@ impl SidebarRow {
         if self.status.is_some() || self.close.is_some() {
             let dot = |color| el().size(7.0, 7.0).radius(3.5).fill(color);
             let status = self.status.map(|s| match s {
-                RowStatus::Busy => Spinner::new().size(k.text_size(12.0)).color(c.icon_muted).build(k),
+                RowStatus::Busy => Spinner::new().size(k.text_size(12.0)).color(c.icon_muted).essential(self.busy_essential).build(k),
                 RowStatus::Attention => dot(c.warning.icon),
                 RowStatus::Unread => dot(c.bg_accent),
                 RowStatus::Other(e) => e,

@@ -566,14 +566,16 @@ impl El {
         /// motion-lint pairs names by class too: use `("gpui", "pill")` to match a native Metal trace.
         /// The labels share the element's lazily allocated storage with its other rare fields.
         [cold(trace_namespace)] trace_namespace(class: &'static str, host: &'static str) => Some((class, host));
-        /// A renderer-owned periodic or finite presentation track, on the shared clock.
+        /// A renderer-owned periodic or finite presentation track, on the shared clock. Reduced
+        /// motion holds it at its calm pose unless the spec is
+        /// [`LoopSpec::essential`](rune_motion::LoopSpec::essential).
         [cold(looping)] looping(spec: rune_motion::LoopSpec) => Some(Box::new(spec));
         /// Play a slide loop ([`LoopSpec::slide`](rune_motion::LoopSpec::slide)) `times` periods and
         /// then rest at its end pose (`to`) instead of repeating forever, matching CSS
         /// `animation-iteration-count` with `animation-fill-mode: forwards`.
         ///
         /// Under Reduce Motion, a finite slide lands immediately at its end pose rather than holding
-        /// its midpoint; `0` rests immediately at `to` with no active frames. Use a new element
+        /// its midpoint (an essential one plays out); `0` rests immediately at `to` with no active frames. Use a new element
         /// [`key`](Self::key) to replay it. Only slide loops take a count; other loop kinds ignore it
         /// (matching [`LoopSpec::easing`](rune_motion::LoopSpec::easing)). May be called before or
         /// after [`Self::looping`].

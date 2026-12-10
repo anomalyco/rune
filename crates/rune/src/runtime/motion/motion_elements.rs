@@ -145,7 +145,7 @@ impl RuntimeCore {
             }
             let loop_phase = self.motion.loops.get(&node.id).map_or(f32::NAN, |l| {
                 flags |= MotionElement::LOOP;
-                if self.reduced_motion && !l.is_finite() { 0.0 }
+                if l.held(self.reduced_motion) && !l.is_finite() { 0.0 }
                 else { l.phase(self.scene.store().node_time(node.id)) as f32 }
             });
             let inh = self.paint.inh_scratch.get(i);

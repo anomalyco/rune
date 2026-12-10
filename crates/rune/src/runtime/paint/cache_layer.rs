@@ -252,8 +252,8 @@ impl RuntimeCore {
                                 && !self.host.system_reduced_transparency
                                 && (desc || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id)))
                     })
-                    || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
-                    || (!self.reduced_motion && !n.hidden && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(crate::DotCycle::has_animated_dots)))
+                    || self.motion.loop_runs(n.id, store.node_time(n.id), self.reduced_motion)
+                    || (!n.hidden && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(|d| !d.held(self.reduced_motion) && d.has_animated_dots())))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
                         && {
