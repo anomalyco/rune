@@ -331,42 +331,49 @@ impl RuntimeCore {
             .map_or_else(|| (self.tree.nodes[i].target[1] + self.tree.nodes[i].target[3]) * 0.5, |p| p[1]);
         let target_y = cur_y + if down { page_h } else { -page_h };
 
-        let covering: Vec<usize> = texts
+        let nodes = &self.tree.nodes;
+        let cmp_x = |&a: &usize, &b: &usize| {
+            let (ra, rb) = (nodes[a].target, nodes[b].target);
+            horiz_dist(ra[0], ra[2], goal_x).total_cmp(&horiz_dist(rb[0], rb[2], goal_x))
+        };
+        let chosen = if let Some(hit) = texts
             .iter()
             .copied()
             .filter(|&j| {
-                let r = self.tree.nodes[j].target;
+                let r = nodes[j].target;
                 target_y >= r[1] && target_y <= r[3]
             })
-            .collect();
-        let nearest_x = |iter: Vec<usize>, fallback: usize| {
-            iter.into_iter()
-                .min_by(|&a, &b| {
-                    let (ra, rb) = (self.tree.nodes[a].target, self.tree.nodes[b].target);
-                    horiz_dist(ra[0], ra[2], goal_x).total_cmp(&horiz_dist(rb[0], rb[2], goal_x))
-                })
-                .unwrap_or(fallback)
-        };
-        let chosen = if !covering.is_empty() {
-            nearest_x(covering, i)
+            .min_by(cmp_x)
+        {
+            hit
         } else if down {
-            let below: Vec<usize> = texts.iter().copied().filter(|&j| self.tree.nodes[j].target[1] > target_y).collect();
-            if let Some(&first_below) = below.first() {
-                let top = self.tree.nodes[first_below].target[1];
-                let band: Vec<usize> = below.into_iter().filter(|&j| self.tree.nodes[j].target[1] < top + 2.0).collect();
-                nearest_x(band, first_below)
+            if let Some(first_below) = texts.iter().copied().find(|&j| nodes[j].target[1] > target_y) {
+                let top = nodes[first_below].target[1];
+                texts
+                    .iter()
+                    .copied()
+                    .filter(|&j| {
+                        let y = nodes[j].target[1];
+                        y > target_y && y < top + 2.0
+                    })
+                    .min_by(cmp_x)
+                    .unwrap_or(first_below)
             } else {
                 last_text
             }
+        } else if let Some(last_above) = texts.iter().rev().copied().find(|&j| nodes[j].target[3] < target_y) {
+            let bottom = nodes[last_above].target[3];
+            texts
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    let y = nodes[j].target[3];
+                    y < target_y && y > bottom - 2.0
+                })
+                .min_by(cmp_x)
+                .unwrap_or(last_above)
         } else {
-            let above: Vec<usize> = texts.iter().copied().filter(|&j| self.tree.nodes[j].target[3] < target_y).collect();
-            if let Some(&last_above) = above.last() {
-                let bottom = self.tree.nodes[last_above].target[3];
-                let band: Vec<usize> = above.into_iter().filter(|&j| self.tree.nodes[j].target[3] > bottom - 2.0).collect();
-                nearest_x(band, last_above)
-            } else {
-                texts[0]
-            }
+            texts[0]
         };
 
         let r = self.tree.nodes[chosen].target;

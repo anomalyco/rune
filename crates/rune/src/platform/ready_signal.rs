@@ -92,11 +92,19 @@ impl Signal {
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             builder.create(dir)?;
-            let name = format!("{}.{}", self.bundle_id.replace(['/', '\\'], "_"), self.pid);
+            let safe_id = if self.bundle_id.contains(['/', '\\']) {
+                std::borrow::Cow::Owned(self.bundle_id.replace(['/', '\\'], "_"))
+            } else {
+                std::borrow::Cow::Borrowed(self.bundle_id.as_str())
+            };
+            let name = format!("{safe_id}.{}", self.pid);
             let path = dir.join(&name);
             let temp = dir.join(format!(".{name}.tmp"));
             let mut file = std::fs::File::create(&temp)?;
-            file.write_all(format!("{}\n", self.json()).as_bytes())?;
+            let mut json = self.json();
+            json.push('\n');
+            file.write_all(json.as_bytes())?;
+            file.flush()?;
             drop(file);
             std::fs::rename(&temp, &path).inspect_err(|_| { std::fs::remove_file(&temp).ok(); })?;
             Ok(path)

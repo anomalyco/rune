@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
@@ -113,18 +113,18 @@ struct SecurityScopedProvider {
 impl FileHandleProvider for SecurityScopedProvider {
     fn reader(&self) -> io::Result<Box<dyn Read + Send>> {
         let file = std::fs::File::open(self.guard.path())?;
-        Ok(Box::new(ScopedFile {
+        Ok(Box::new(BufReader::new(ScopedFile {
             file,
             _guard: Arc::clone(&self.guard),
-        }))
+        })))
     }
 
     fn writer(&self) -> io::Result<Box<dyn Write + Send>> {
         let file = std::fs::File::create(self.guard.path())?;
-        Ok(Box::new(ScopedFile {
+        Ok(Box::new(BufWriter::new(ScopedFile {
             file,
             _guard: Arc::clone(&self.guard),
-        }))
+        })))
     }
 
     fn size(&self) -> Option<u64> {
