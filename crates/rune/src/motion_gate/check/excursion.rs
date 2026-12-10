@@ -1,16 +1,73 @@
 //! `excursion`: screen-space vertical bounce over a sliding 2 s window.
 //!
-//! Total variation minus net displacement (`TV(y) - |y_end - y_start|`) catches any out-and-back
-//! motion even across arbitrary rest gaps and `"event"` inputs (such as a row expanding 30 pt,
-//! holding 0.5 s, and collapsing 30 pt), while a monotonic glide scores 0. Only user inputs
-//! (not named `event…`) reset the window.
+//! Total variation minus net displacement (`TV(cy) - |cy_end - cy_start|`) over each element's
+//! vertical midpoint (`rect[1] + rect[3] * 0.5`) catches any out-and-back motion even across
+//! arbitrary rest gaps and `"event"` inputs (such as a row expanding 30 pt, holding 0.5 s, and
+//! collapsing 30 pt), while a monotonic glide and centered rotation (whose axis-aligned bounding
+//! box expands and contracts symmetrically about its center) score 0. Only user inputs (not named
+//! `event…`) reset the window.
 
 use std::collections::HashSet;
 
-use super::{Finding, LIVE, Recording, Track, VIRTUAL, rule, seen, short, user_input_between};
+use super::{Finding, LIVE, Recording, Snap, Track, VIRTUAL, rule, seen, short, user_input_between};
 
 /// Window length in seconds over which total variation minus net displacement is measured.
 const WINDOW_S: f64 = 2.0;
+
+/// Vertical midpoint of `s.rect`, invariant under centered rotation and centered scaling
+/// (whose axis-aligned bounding box expands and contracts symmetrically about its center).
+#[inline]
+fn center_y(s: &Snap) -> f32 {
+    s.rect[1] + s.rect[3] * 0.5
+}
+
+/// True when `seg`'s bounding-box reversal is the symmetric AABB expansion/contraction of
+/// centered rotation: constant scale, monotonic center `(cx, cy)` against scroll, and both
+/// `w` and `h` bowing outward within the rotated diagonal without dipping below their ends.
+pub(super) fn centered_rotation_aabb(seg: &[(usize, Snap)]) -> bool {
+    let (Some((_, first)), Some((_, last))) = (seg.first(), seg.last()) else {
+        return false;
+    };
+    let (w0, h0) = (first.rect[2], first.rect[3]);
+    let (w1, h1) = (last.rect[2], last.rect[3]);
+    if w0 <= 0.0 || h0 <= 0.0 || w1 <= 0.0 || h1 <= 0.0 {
+        return false;
+    }
+    let diag = w0.hypot(h0).min(w1.hypot(h1));
+    let (mut s_min, mut s_max) = (first.scale, first.scale);
+    let (mut w_min, mut w_max) = (w0, w0);
+    let (mut h_min, mut h_max) = (h0, h0);
+    let cx = |s: &Snap| s.rect[0] + s.scrolled[0] + s.rect[2] * 0.5;
+    let cy = |s: &Snap| center_y(s) + s.scrolled[1];
+    let (mut prev_cx, mut prev_cy) = (cx(first), cy(first));
+    let (mut tv_cx, mut tv_cy) = (0.0f32, 0.0f32);
+    for (_, s) in &seg[1..] {
+        s_min = s_min.min(s.scale);
+        s_max = s_max.max(s.scale);
+        w_min = w_min.min(s.rect[2]);
+        w_max = w_max.max(s.rect[2]);
+        h_min = h_min.min(s.rect[3]);
+        h_max = h_max.max(s.rect[3]);
+        let (nx, ny) = (cx(s), cy(s));
+        tv_cx += (nx - prev_cx).abs();
+        tv_cy += (ny - prev_cy).abs();
+        (prev_cx, prev_cy) = (nx, ny);
+    }
+    if s_max - s_min > 0.01 {
+        return false;
+    }
+    let exc_cx = (tv_cx - (cx(last) - cx(first)).abs()).max(0.0);
+    let exc_cy = (tv_cy - (cy(last) - cy(first)).abs()).max(0.0);
+    if exc_cx > 0.5 || exc_cy > 0.5 {
+        return false;
+    }
+    w_min >= w0.min(w1) - 0.25
+        && h_min >= h0.min(h1) - 0.25
+        && w_max > w0.max(w1) + 0.5
+        && h_max > h0.max(h1) + 0.5
+        && w_max <= diag + 0.5
+        && h_max <= diag + 0.5
+}
 
 /// Maximum screen-space vertical excursion `(excursion_pt, start_frame, end_frame)` of track `t`
 /// over any sliding `2.0 s` window with visible endpoints (`op >= faint`) and no user input.
@@ -56,9 +113,10 @@ pub(crate) fn max_track_excursion(rec: &Recording, t: &Track) -> Option<(f32, us
             for idx in 1..len {
                 let s0 = &fs[seg_start + idx - 1].1;
                 let s1 = &fs[seg_start + idx].1;
-                tv_scr[idx] = tv_scr[idx - 1] + (s1.rect[1] - s0.rect[1]).abs();
-                let o0 = s0.rect[1] + s0.scrolled[1];
-                let o1 = s1.rect[1] + s1.scrolled[1];
+                let (y0, y1) = (center_y(s0), center_y(s1));
+                tv_scr[idx] = tv_scr[idx - 1] + (y1 - y0).abs();
+                let o0 = y0 + s0.scrolled[1];
+                let o1 = y1 + s1.scrolled[1];
                 tv_own[idx] = tv_own[idx - 1] + (o1 - o0).abs();
                 tv_sc[idx] = tv_sc[idx - 1] + (s1.scrolled[1] - s0.scrolled[1]).abs();
             }
@@ -74,8 +132,9 @@ pub(crate) fn max_track_excursion(rec: &Recording, t: &Track) -> Option<(f32, us
                 if a < b && kb > rec.start && visible(seg_start + a) {
                     let sa = &fs[seg_start + a].1;
                     let sb = &fs[seg_start + b].1;
-                    let exc_scr = ((tv_scr[b] - tv_scr[a]) - (sb.rect[1] - sa.rect[1]).abs()).max(0.0);
-                    let exc_own = ((tv_own[b] - tv_own[a]) - ((sb.rect[1] + sb.scrolled[1]) - (sa.rect[1] + sa.scrolled[1])).abs()).max(0.0);
+                    let (ya, yb) = (center_y(sa), center_y(sb));
+                    let exc_scr = ((tv_scr[b] - tv_scr[a]) - (yb - ya).abs()).max(0.0);
+                    let exc_own = ((tv_own[b] - tv_own[a]) - ((yb + sb.scrolled[1]) - (ya + sa.scrolled[1])).abs()).max(0.0);
                     let exc_sc = ((tv_sc[b] - tv_sc[a]) - (sb.scrolled[1] - sa.scrolled[1]).abs()).max(0.0);
                     let exc = if exc_own > 0.05 || exc_sc > 0.05 { exc_scr } else { 0.0 };
                     if best.is_none_or(|cur| exc > cur.0) {

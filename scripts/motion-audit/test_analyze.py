@@ -309,6 +309,27 @@ def main():
     plain_remount = before_ho + hold({**still, "root/card": (*src_r, 1.0)}, 30)
     plain_k = kinds(plain_remount)
     assert "pop-out" in plain_k and "pop-in" in plain_k, f"plain remount without handover: {plain_k}"
+
+    # centered icon rotation: rotating a 12x12 chevron 0 -> 90 deg expands its AABB to
+    # 12*sqrt(2) at 45 deg and shrinks it back while its center stays fixed; must not flag
+    # reversal/overshoot/jiggle/dog-leg, while real vertical bounce during rotation still flags.
+    def rotated_chevron(cy_fn, size=12.0, n=36):
+        out = []
+        for i in range(n):
+            t = i / (n - 1)
+            p = t * t * (3 - 2 * t)
+            ang = p * (math.pi / 2)
+            s = size * (abs(math.cos(ang)) + abs(math.sin(ang)))
+            cx, cy = 106.0, cy_fn(p)
+            out.append({**still, "root/chevron": (cx - s * 0.5, cy - s * 0.5, s, s, 1.0)})
+        return hold(out[0], 10) + out + hold(out[-1], 10)
+
+    pure_rot = kinds(rotated_chevron(lambda p: 106.0))
+    assert not {"reversal", "overshoot", "jiggle", "dog-leg"} & set(pure_rot), f"pure centered rotation: {pure_rot}"
+    glide_rot = kinds(rotated_chevron(lambda p: 106.0 - 30.0 * p))
+    assert not {"reversal", "overshoot", "jiggle", "dog-leg"} & set(glide_rot), f"rotating monotonic glide: {glide_rot}"
+    bounce_rot = kinds(rotated_chevron(lambda p: 106.0 - 6.0 * math.sin(p * math.pi)))
+    assert "reversal" in bounce_rot, f"real vertical bounce during rotation must still flag: {bounce_rot}"
     print("ok")
 
 
