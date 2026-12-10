@@ -548,8 +548,13 @@ impl LottieCache {
     }
 
     /// Like [`Self::file`], selecting `animation_id` within a `.lottie` archive.
+    #[inline]
     pub fn file_animation(&self, path: impl AsRef<Path>, animation_id: Option<&str>) -> Lottie {
-        let path = path.as_ref().to_path_buf();
+        self.file_animation_inner(path.as_ref(), animation_id)
+    }
+
+    fn file_animation_inner(&self, path: &Path, animation_id: Option<&str>) -> Lottie {
+        let path = path.to_path_buf();
         let source = Arc::<str>::from(path.to_string_lossy());
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-lottie-file\0");

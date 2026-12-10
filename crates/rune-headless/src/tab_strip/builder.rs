@@ -130,9 +130,14 @@ pub struct TabStrip {
 
 impl TabStrip {
     /// Creates a horizontal headless tab strip keyed `key`.
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             label: "Tabs".into(),
             orientation: Orientation::Horizontal,
             activation: TabActivation::Automatic,
