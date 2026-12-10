@@ -277,7 +277,7 @@ impl RuntimeCore {
         }
 
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
-        scratch.snapshot(&self.tree.nodes[..present_len]);
+        scratch.snapshot(&self.tree.nodes[..present_len], self.commit.commit_gen());
 
         let mut prev_above_fit = std::mem::take(&mut self.commit.reuse.above_fit_styles);
         // Restore authored unclamped styles on fitted anchored overlays *before* patching
@@ -356,7 +356,7 @@ impl RuntimeCore {
         let mut text_epoch = self.text.text_epoch();
         {
             let present = &all_nodes[..present_len];
-            let use_indices = scratch.can_use_indices(present);
+            let use_indices = scratch.can_use_indices(present, self.commit.commit_gen());
             indices::reset_aspect_fit_nodes(
                 &mut taffy,
                 present,
@@ -380,7 +380,7 @@ impl RuntimeCore {
 
         for attempt in 0..2 {
             let nodes = &mut all_nodes[..present_len];
-            let use_indices = scratch.can_use_indices(nodes);
+            let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
             let mut trailing_sizes = if !use_indices || scratch.has_trailing {
                 inline::measure_trailing_children(&mut taffy, nodes, &mut self.text, scale)
             } else {
@@ -450,7 +450,7 @@ impl RuntimeCore {
 
             let nodes = &mut all_nodes[..present_len];
             let cur_epoch = self.text.text_epoch();
-            let use_indices = scratch.can_use_indices(nodes);
+            let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
             indices::relayout_text_nodes(
                 &mut taffy,
                 &mut self.text,
@@ -460,6 +460,10 @@ impl RuntimeCore {
                 cur_epoch,
                 scale,
             );
+            #[cfg(test)]
+            if attempt == 0 && std::mem::take(&mut scratch.bump_epoch_once_in_relayout) {
+                self.text.invalidate_measurements();
+            }
 
             if self.text.text_epoch() == text_epoch || attempt == 1 {
                 break;
@@ -476,6 +480,10 @@ impl RuntimeCore {
                         std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
+            }
+            #[cfg(test)]
+            {
+                scratch.retry_merge_runs += 1;
             }
             indices::reset_aspect_fit_and_mark_text_dirty(
                 &mut taffy,

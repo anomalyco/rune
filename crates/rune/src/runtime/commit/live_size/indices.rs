@@ -3,10 +3,35 @@
 //!
 //! Index lists are cleared and rebuilt from `nodes[..present_len]` during the existing geometry
 //! snapshot pass on every pass (never cached across commits), fall back to full-tree scans on any
-//! membership length mismatch, preserve exact ascending tree order where both `aspect_fit` and
+//! membership mismatch, preserve exact ascending tree order where both `aspect_fit` and
 //! text apply, and shrink to bounded floors during `FrameState::rest()` (`trim_unused` / `rest`).
 
 use super::super::*;
+
+/// Fast O(1) membership stamp recorded when [`LiveSizeScratch`] snapshots a slice so
+/// [`LiveSizeScratch::can_use_indices`] rejects length changes, cross-commit slices, subtree
+/// shifts, and same-length replacements whose boundary node IDs differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndexStamp {
+    commit_gen: u64,
+    subroot: usize,
+    nodes_len: usize,
+    first_id: Option<NodeId>,
+    last_id: Option<NodeId>,
+}
+
+impl IndexStamp {
+    #[inline]
+    fn for_slice(nodes: &[Node], subroot: usize, commit_gen: u64) -> Self {
+        Self {
+            commit_gen,
+            subroot,
+            nodes_len: nodes.len(),
+            first_id: nodes.first().map(|n| n.id),
+            last_id: nodes.last().map(|n| n.id),
+        }
+    }
+}
 
 /// Bounded reusable scratch buffers for in-place `live_size` and `live_text_reflow` passes.
 #[derive(Default)]
@@ -15,9 +40,13 @@ pub(in crate::runtime) struct LiveSizeScratch {
     pub(in crate::runtime) text_nodes: Vec<usize>,
     pub(in crate::runtime) aspect_fit_nodes: Vec<usize>,
     pub(in crate::runtime) has_trailing: bool,
-    pub(in crate::runtime) indexed: bool,
+    stamp: Option<IndexStamp>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_scan: bool,
+    #[cfg(test)]
+    pub(in crate::runtime) bump_epoch_once_in_relayout: bool,
+    #[cfg(test)]
+    pub(in crate::runtime) retry_merge_runs: usize,
 }
 
 impl LiveSizeScratch {
@@ -28,7 +57,7 @@ impl LiveSizeScratch {
         self.text_nodes.clear();
         self.aspect_fit_nodes.clear();
         self.has_trailing = false;
-        self.indexed = false;
+        self.stamp = None;
     }
 
     #[inline]
@@ -44,8 +73,9 @@ impl LiveSizeScratch {
     }
 
     /// Snapshots `(local, inset)` for `nodes` and simultaneously collects present text and
-    /// `aspect_fit` node indices in ascending tree order.
-    pub(super) fn snapshot(&mut self, nodes: &[Node]) {
+    /// `aspect_fit` node indices in ascending tree order, stamped with `(commit_gen, nodes.len())`
+    /// and boundary node IDs.
+    pub(super) fn snapshot(&mut self, nodes: &[Node], commit_gen: u64) {
         self.clear();
         self.prev.reserve(nodes.len());
         let collect = self.collect_indices();
@@ -63,12 +93,12 @@ impl LiveSizeScratch {
                 }
             }
         }
-        self.indexed = collect;
+        self.stamp = collect.then(|| IndexStamp::for_slice(nodes, 0, commit_gen));
     }
 
     /// Snapshots `(local, inset)` for a contiguous subtree slice `nodes[subroot..sub_end]` and
     /// collects present text indices (as full-tree indices `subroot + offset`) in ascending order.
-    pub(super) fn snapshot_subtree(&mut self, slice: &[Node], subroot: usize) {
+    pub(super) fn snapshot_subtree(&mut self, slice: &[Node], subroot: usize, commit_gen: u64) {
         self.clear();
         self.prev.reserve(slice.len());
         let collect = self.collect_indices();
@@ -81,24 +111,41 @@ impl LiveSizeScratch {
                 }
             }
         }
-        self.indexed = collect;
+        self.stamp = collect.then(|| IndexStamp::for_slice(slice, subroot, commit_gen));
     }
 
-    /// Whether the collected index lists match `nodes`, falling back to full-tree scans on any
-    /// membership length mismatch (or when `force_full_scan` is enabled in tests).
+    /// Whether the collected index lists match `nodes` for `commit_gen`, falling back to
+    /// full-tree scans on any length, commit-generation, or boundary-membership mismatch (or when
+    /// `force_full_scan` is enabled in tests).
     #[inline]
-    pub(super) fn can_use_indices(&self, nodes: &[Node]) -> bool {
+    pub(super) fn can_use_indices(&self, nodes: &[Node], commit_gen: u64) -> bool {
         self.collect_indices()
-            && self.indexed
+            && self.stamp == Some(IndexStamp::for_slice(nodes, 0, commit_gen))
             && self.prev.len() == nodes.len()
             && self.text_nodes.last().is_none_or(|&i| i < nodes.len())
             && self.aspect_fit_nodes.last().is_none_or(|&i| i < nodes.len())
     }
 
+    /// Whether the collected subtree index list matches `slice` at `(subroot, commit_gen)`.
+    #[inline]
+    pub(super) fn can_use_subtree_indices(
+        &self,
+        slice: &[Node],
+        subroot: usize,
+        commit_gen: u64,
+    ) -> bool {
+        let sub_end = subroot.saturating_add(slice.len());
+        self.collect_indices()
+            && self.stamp == Some(IndexStamp::for_slice(slice, subroot, commit_gen))
+            && self.prev.len() == slice.len()
+            && self.text_nodes.first().is_none_or(|&i| i >= subroot)
+            && self.text_nodes.last().is_none_or(|&i| i < sub_end)
+    }
+
     /// Clears and shrinks scratch buffers to bounded floors during rest and periodic trim.
     pub(in crate::runtime) fn rest(&mut self) {
         self.has_trailing = false;
-        self.indexed = false;
+        self.stamp = None;
         crate::runtime::rest::shrink_clear(&mut self.prev, 64);
         crate::runtime::rest::shrink_clear(&mut self.text_nodes, 64);
         crate::runtime::rest::shrink_clear(&mut self.aspect_fit_nodes, 16);
@@ -284,3 +331,7 @@ pub(super) fn reset_aspect_fit_and_mark_text_dirty(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "indices_tests.rs"]
+mod tests;

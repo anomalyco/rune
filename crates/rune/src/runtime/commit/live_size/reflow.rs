@@ -532,7 +532,7 @@ impl RuntimeCore {
         reflows: &[LiveTextReflow],
     ) -> Option<super::LiveSizeResult> {
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
-        scratch.snapshot_subtree(&self.tree.nodes[subroot..sub_end], subroot);
+        scratch.snapshot_subtree(&self.tree.nodes[subroot..sub_end], subroot, self.commit.commit_gen());
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
         let mut all_nodes = std::mem::take(&mut self.tree.nodes);
         let scale = self.env.scale;
@@ -556,7 +556,8 @@ impl RuntimeCore {
             }
             mark_dirty_up_to(&mut taffy, &all_nodes[..present_len], idx, subroot);
         }
-        let use_indices = scratch.indexed && scratch.prev.len() == (sub_end - subroot);
+        let use_indices =
+            scratch.can_use_subtree_indices(&all_nodes[subroot..sub_end], subroot, self.commit.commit_gen());
         if use_indices {
             for &i in &scratch.text_nodes {
                 let n = &all_nodes[i];
