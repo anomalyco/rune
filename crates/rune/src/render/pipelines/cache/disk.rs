@@ -99,7 +99,7 @@ pub(crate) fn wgpu_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::Pipelin
         let mut fresh = Some(fresh);
         let installed = cache.write(|s| {
             let dc = s.disk_cache.as_mut()?;
-            Some(dc.install_reopened(fresh.take().expect("fresh taken once"), loaded_hash))
+            Some(dc.install_reopened(fresh.take()?, loaded_hash))
         });
         match installed {
             Some(Some((pc, discard))) => {

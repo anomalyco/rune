@@ -653,8 +653,8 @@ fn vulkan_disk_cache_releases_on_rest_and_reopens_lazily() {
     let mut resident = std::collections::HashMap::new();
     r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while cache.disk_cache_handle_open() == Some(true) && std::time::Instant::now() < deadline {
+    let deadline = crate::time::now() + std::time::Duration::from_secs(2);
+    while cache.disk_cache_handle_open() == Some(true) && crate::time::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(
