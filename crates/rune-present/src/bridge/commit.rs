@@ -90,14 +90,14 @@ impl PresentBridge {
     ) -> Option<Arc<PresentedFrame>> {
         let scale = sanitize_scale(dpi_scale);
         let captures = core::mem::take(&mut self.frame_captures);
-        let want_threaded = captures.iter().any(|c| match c {
-            CapturedLayer::Eligible { spec, .. } => spec.prefer_threaded,
-            CapturedLayer::Fallback { .. } => false,
-        });
-        let has_eligible = captures
-            .iter()
-            .any(|c| matches!(c, CapturedLayer::Eligible { .. }));
-        if has_eligible {
+        let (mut eligible_count, mut want_threaded) = (0usize, false);
+        for cap in &captures {
+            if let CapturedLayer::Eligible { spec, .. } = cap {
+                eligible_count += 1;
+                want_threaded |= spec.prefer_threaded;
+            }
+        }
+        if eligible_count > 0 {
             self.ensure_executor_mode(want_threaded);
         }
 
@@ -111,8 +111,10 @@ impl PresentBridge {
             self.prev_contents.insert(old.layer_id, old);
         }
 
-        let mut eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)> = Vec::new();
-        let mut fallbacks: Vec<FallbackEntry> = Vec::new();
+        let mut eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)> =
+            Vec::with_capacity(eligible_count);
+        let mut fallbacks: Vec<FallbackEntry> =
+            Vec::with_capacity(captures.len().saturating_sub(eligible_count));
         let mut next_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose> =
             FxHashMap::default();
         for cap in captures {
@@ -198,8 +200,8 @@ impl PresentBridge {
         if let Some(scroll) = spec.scroll {
             desc = desc.with_scroll(scroll);
         }
-        for &fence in &spec.resource_fences {
-            desc = desc.with_resource_fence(fence);
+        if !spec.resource_fences.is_empty() {
+            desc.resource_fences = spec.resource_fences.clone();
         }
         desc
     }
@@ -214,7 +216,8 @@ impl PresentBridge {
     ) -> Option<Arc<PresentedFrame>> {
         self.scene_gen = self.scene_gen.next();
         let mut descs = Vec::with_capacity(eligible.len());
-        let mut next_committed = FxHashMap::default();
+        let mut next_committed =
+            FxHashMap::with_capacity_and_hasher(eligible.len(), Default::default());
         let mut pending_impulses: Vec<(RetainedLayerId, Vec2)> = Vec::new();
 
         for (spec, content) in eligible {
@@ -249,29 +252,22 @@ impl PresentBridge {
                     pinned_for_composition: spec.pinned_for_composition,
                     scroll: spec.scroll,
                     last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
-                    resource_fences: spec.resource_fences,
-                    hit_regions,
+                    resource_fences: spec.resource_fences.into_boxed_slice(),
+                    hit_regions: hit_regions.into_boxed_slice(),
                 },
             );
             self.contents.push(content);
         }
 
-        let removed_ids: Vec<RetainedLayerId> = self
-            .committed
-            .keys()
-            .copied()
-            .filter(|id| !next_committed.contains_key(id))
-            .collect();
-        for id in removed_ids {
-            if let Some(old) = self.committed.get(&id) {
-                let targets: Vec<TargetId> = old.hit_regions.iter().map(|r| r.target).collect();
-                for tid in targets {
-                    self.bump_target_generation(tid);
+        let old_committed = core::mem::replace(&mut self.committed, next_committed);
+        for (id, old) in old_committed {
+            if !self.committed.contains_key(&id) {
+                for r in old.hit_regions.iter() {
+                    self.bump_target_generation(r.target);
                 }
+                let _ = self.layer_generation_for(id, true);
             }
-            let _ = self.layer_generation_for(id, true);
         }
-        self.committed = next_committed;
 
         for (id, _, reason, _, _) in fallbacks {
             push_feedback_bounded(
@@ -338,7 +334,7 @@ impl PresentBridge {
         let mut handled_removed: Vec<RetainedLayerId> = Vec::new();
         for (id, traits, reason, _, duplicate_id) in fallbacks {
             if !duplicate_id && let Some(old) = self.committed.remove(&id) {
-                for r in &old.hit_regions {
+                for r in old.hit_regions.iter() {
                     self.bump_target_generation(r.target);
                 }
                 let generation = self.layer_generation_for(id, true);
@@ -368,7 +364,7 @@ impl PresentBridge {
             .collect();
         for id in gone {
             if let Some(old) = self.committed.remove(&id) {
-                for r in &old.hit_regions {
+                for r in old.hit_regions.iter() {
                     self.bump_target_generation(r.target);
                 }
             }
@@ -417,8 +413,8 @@ impl PresentBridge {
                         pinned_for_composition: spec.pinned_for_composition,
                         scroll: spec.scroll,
                         last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
-                        resource_fences: spec.resource_fences,
-                        hit_regions,
+                        resource_fences: spec.resource_fences.into_boxed_slice(),
+                        hit_regions: hit_regions.into_boxed_slice(),
                     },
                 );
                 ops_added = true;
@@ -449,15 +445,15 @@ impl PresentBridge {
                     meta.content_key = content.key;
                     ops_added = true;
                 }
-                if meta.resource_fences != spec.resource_fences {
+                if &*meta.resource_fences != spec.resource_fences.as_slice() {
                     patch = patch.with_structural(StructuralOp::UpdateResourceFences {
                         id: spec.id,
                         fences: spec.resource_fences.clone(),
                     });
-                    meta.resource_fences = spec.resource_fences;
+                    meta.resource_fences = spec.resource_fences.into_boxed_slice();
                     ops_added = true;
                 }
-                if meta.hit_regions != hit_regions {
+                if &*meta.hit_regions != hit_regions.as_slice() {
                     let generation = self.layer_generation_for(spec.id, true);
                     patch = patch.with_structural(StructuralOp::ReplaceHitRegions {
                         id: spec.id,
@@ -465,7 +461,7 @@ impl PresentBridge {
                         hit_regions: hit_regions.clone(),
                     });
                     meta.generation = generation;
-                    meta.hit_regions = hit_regions;
+                    meta.hit_regions = hit_regions.into_boxed_slice();
                     ops_added = true;
                 }
                 if meta.translation.x.to_bits() != spec.translation.x.to_bits()
@@ -570,12 +566,12 @@ impl PresentBridge {
                 .with_opacity(meta.opacity)
                 .with_force_isolated(meta.force_isolated)
                 .with_pinned_for_composition(meta.pinned_for_composition)
-                .with_hit_regions(meta.hit_regions.clone());
+                .with_hit_regions(meta.hit_regions.to_vec());
                 if let Some(sc) = meta.scroll {
                     desc = desc.with_scroll(sc);
                 }
-                for &f in &meta.resource_fences {
-                    desc = desc.with_resource_fence(f);
+                if !meta.resource_fences.is_empty() {
+                    desc.resource_fences = meta.resource_fences.to_vec();
                 }
                 descs.push(desc);
             }

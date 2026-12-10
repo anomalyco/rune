@@ -82,7 +82,7 @@ enum CaptureState {
     ArmedTrigger,
     Frozen {
         frozen_at: Instant,
-        gauges: Vec<(&'static str, u64)>,
+        gauges: Box<[(&'static str, u64)]>,
     },
 }
 
@@ -173,7 +173,7 @@ impl WindowMonitor {
         });
         let frozen_bytes = match &self.capture {
             CaptureState::Frozen { gauges, .. } => gauges
-                .capacity()
+                .len()
                 .saturating_mul(std::mem::size_of::<(&'static str, u64)>()),
             _ => 0,
         };
@@ -379,7 +379,7 @@ impl WindowMonitor {
                     }
                     self.capture = CaptureState::Frozen {
                         frozen_at: at,
-                        gauges: gauge_breakdown(),
+                        gauges: gauge_breakdown().into_boxed_slice(),
                     };
                 }
             }
@@ -410,7 +410,7 @@ impl WindowMonitor {
                 self.activity.reset();
                 if let CaptureState::Frozen { frozen_at, gauges } = &mut self.capture {
                     *frozen_at = at;
-                    *gauges = gauge_breakdown();
+                    *gauges = gauge_breakdown().into_boxed_slice();
                     self.fast_paths = None;
                 } else if let Some(obs) = &mut self.fast_paths {
                     obs.reset_live();
@@ -662,7 +662,7 @@ impl WindowMonitor {
             }
             self.capture = CaptureState::Frozen {
                 frozen_at: at,
-                gauges: gauge_breakdown(),
+                gauges: gauge_breakdown().into_boxed_slice(),
             };
             self.sync_gate();
         }

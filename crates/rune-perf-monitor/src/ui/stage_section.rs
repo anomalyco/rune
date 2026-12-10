@@ -443,15 +443,25 @@ fn render_host_spans(
     max_rows: usize,
     theme: &PerfTheme,
 ) -> El {
-    let mut ranked: Vec<&PerfSpanEntry<'_>> = spans.iter().collect();
-    ranked.sort_by_key(|sp| std::cmp::Reverse(sp.duration_us));
+    let mut ranked: Vec<(usize, &PerfSpanEntry<'_>)> = spans.iter().enumerate().collect();
+    if max_rows == 0 {
+        ranked.clear();
+    } else {
+        if ranked.len() > max_rows {
+            ranked.select_nth_unstable_by_key(max_rows - 1, |&(idx, sp)| {
+                (std::cmp::Reverse(sp.duration_us), idx)
+            });
+            ranked.truncate(max_rows);
+        }
+        ranked.sort_unstable_by_key(|&(idx, sp)| (std::cmp::Reverse(sp.duration_us), idx));
+    }
     let mut box_col = col()
         .key(format!("{key_prefix}-hspans"))
         .w_full()
         .gap(1.5)
         .shrink_by(0.0)
         .child(h_rule(&format!("{key_prefix}-hsr"), theme));
-    for (idx, sp) in ranked.into_iter().take(max_rows).enumerate() {
+    for (idx, (_, sp)) in ranked.into_iter().enumerate() {
         let label = match sp.stage {
             Some(st) => format!("{st}/{}", sp.name),
             None => sp.name.to_owned(),

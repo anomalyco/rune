@@ -40,7 +40,7 @@ pub(crate) struct PresenterEngine {
     ring_deltas: Option<Vec<RingDelta>>,
     /// Separate GPU in-flight fence tracker decoupled from `history` so idle hit-test frames
     /// never pin removed textures indefinitely.
-    in_flight_gpu_fences: VecDeque<(FrameId, Vec<ResourceFence>)>,
+    in_flight_gpu_fences: VecDeque<(FrameId, Box<[ResourceFence]>)>,
     fences: FenceTracker,
     next_frame_id: u64,
     next_target_present_s: Option<f64>,
@@ -709,7 +709,7 @@ impl PresenterEngine {
             self.fences.pin_many(&outcome.frame.resource_fences);
         }
         self.in_flight_gpu_fences
-            .push_back((frame_id, outcome.frame.resource_fences.clone()));
+            .push_back((frame_id, outcome.frame.resource_fences.as_slice().into()));
         let max_gpu = self.config.safe_max_in_flight_gpu_frames();
         while self.in_flight_gpu_fences.len() > max_gpu {
             if let Some((_, old_fences)) = self.in_flight_gpu_fences.pop_front() {
