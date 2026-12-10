@@ -66,15 +66,15 @@ fn url(path: &std::path::Path) -> Option<Retained<NSURL>> {
     Some(NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?)))
 }
 
-/// Reads `path` directly behind `[MAGIC | key]` in a single pre-reserved buffer, avoiding a
-/// second multi-megabyte allocation and copy from `.concat()`.
+/// Reads `path` directly behind `[MAGIC | key]` in a single pre-reserved buffer (including 1
+/// spare byte for `read_to_end`'s final EOF probe), avoiding a second allocation or `.concat()`.
 fn read_prefixed(path: &std::path::Path, key: &[u8; 32]) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
     let header = MAGIC.len() + key.len();
     let mut out = Vec::new();
-    out.try_reserve_exact(header.checked_add(len)?).ok()?;
+    out.try_reserve_exact(header.checked_add(len)?.checked_add(1)?).ok()?;
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(key);
     file.read_to_end(&mut out).ok()?;
@@ -167,26 +167,35 @@ impl PipelineCache {
 
 impl PipelineCacheInterface for PipelineCache {
     fn get_data(&self) -> Option<Vec<u8>> {
+        enum Snap {
+            Cached(Vec<u8>),
+            Serialized(u64),
+        }
+
         let archive = self.archive.as_ref()?;
         if let Some(cached) = self.data.lock().bytes.as_ref() {
             return Some(cached.clone());
         }
         let path = temp();
-        let snap_epoch = objc2::rc::autoreleasepool(|_| -> Option<u64> {
+        let snap = objc2::rc::autoreleasepool(|_| -> Option<Snap> {
             let u = url(&path)?;
             let _archive_guard = self.archive_lock.lock();
             let state = self.data.lock();
-            if state.bytes.is_some() {
-                return None;
+            if let Some(cached) = state.bytes.as_ref() {
+                return Some(Snap::Cached(cached.clone()));
             }
             let epoch = state.epoch;
             drop(state);
             archive.serializeToURL_error(&u).ok()?;
-            Some(epoch)
+            Some(Snap::Serialized(epoch))
         });
-        let Some(snap_epoch) = snap_epoch else {
-            std::fs::remove_file(&path).ok();
-            return self.data.lock().bytes.clone();
+        let snap_epoch = match snap {
+            Some(Snap::Cached(bytes)) => return Some(bytes),
+            Some(Snap::Serialized(epoch)) => epoch,
+            None => {
+                std::fs::remove_file(&path).ok();
+                return None;
+            }
         };
         let built = read_prefixed(&path, &self.key);
         std::fs::remove_file(&path).ok();

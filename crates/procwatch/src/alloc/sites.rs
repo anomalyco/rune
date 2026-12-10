@@ -390,7 +390,6 @@ fn collect_live_sites(sampler: &Sampler) -> Vec<Site> {
     let mut cap = sampler.used_sites.load(Relaxed).saturating_add(64).min(SITES);
     let mut lines = Vec::with_capacity(cap);
     loop {
-        lines.clear();
         let needed = {
             let _guard = sampler.lock();
             // SAFETY: `_guard` holds `sampler.lock`, and `ready` guarantees `sites` points to `SITES` initialized slots when non-null.
@@ -409,7 +408,8 @@ fn collect_live_sites(sampler: &Sampler) -> Vec<Site> {
         };
         if needed <= lines.len() || cap >= SITES { return lines; }
         cap = needed.saturating_add(64).min(SITES);
-        lines.reserve_exact(cap - lines.capacity());
+        lines.clear();
+        lines.reserve_exact(cap);
     }
 }
 

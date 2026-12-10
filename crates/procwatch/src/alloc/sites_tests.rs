@@ -220,7 +220,11 @@ fn sampler_guard_releases_spinlock_on_unwind_and_recovers() {
     S.freed(OUTER);
     assert!(collect_live_sites(&S).is_empty(), "freed site with 0 live_bytes is omitted");
     assert_eq!(align_of::<AlignedFilter>(), 64);
-    assert!(std::mem::offset_of!(Sampler, filter) >= 64);
+    let filter_off = std::mem::offset_of!(Sampler, filter);
+    let lock_off = std::mem::offset_of!(Sampler, lock);
+    assert_eq!(filter_off % 64, 0);
+    assert_ne!(lock_off / 64, filter_off / 64);
+    assert!(lock_off >= filter_off + size_of::<AlignedFilter>() || lock_off + 64 <= filter_off);
 }
 
 #[test]
