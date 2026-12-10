@@ -420,7 +420,8 @@ impl FontConfig {
             .filter(|(_, fam)| fam.langs.iter().any(|tag| tag_matches_cjk(tag, bucket)))
             .map(|(i, fam)| (fam.variant, i))
             .collect();
-        matches.sort_by_key(|&(variant, i)| (variant, i));
+        // Family index `i` is unique, so the key is total: unstable is exact.
+        matches.sort_unstable_by_key(|&(variant, i)| (variant, i));
         for (_, idx) in matches {
             push_sans_fallback_fonts(&self.families[idx], out);
         }
@@ -457,7 +458,8 @@ impl FontConfig {
                 ranked.push((tier, fam.variant, i));
             }
         }
-        ranked.sort_by_key(|&(tier, variant, i)| (tier, variant, i));
+        // Family index `i` is unique, so the key is total: unstable is exact.
+        ranked.sort_unstable_by_key(|&(tier, variant, i)| (tier, variant, i));
         let has_primary = ranked.iter().any(|&(tier, _, _)| tier <= 1);
         for (tier, _, idx) in ranked {
             if has_primary && tier > 1 {

@@ -261,7 +261,8 @@ impl PositionedText {
             }
         }
 
-        y_order.sort_by(|a, b| {
+        // `line_idx` is unique, so the last tie-break makes the order total: unstable is exact.
+        y_order.sort_unstable_by(|a, b| {
             a.y0.total_cmp(&b.y0)
                 .then_with(|| lines[a.line_idx as usize].x0.total_cmp(&lines[b.line_idx as usize].x0))
                 .then_with(|| a.line_idx.cmp(&b.line_idx))

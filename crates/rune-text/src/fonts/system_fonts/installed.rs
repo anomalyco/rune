@@ -2,7 +2,8 @@
 //! through the platform's own font registry (CoreText, DirectWrite, fontconfig) without walking
 //! font directories.
 
-use std::collections::HashMap;
+// Lowercase family names come from the platform font registry: trusted keys, Fx hashing.
+use rune_core::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::OnceLock;
 
@@ -338,7 +339,7 @@ struct DefaultFaceCache {
 impl DefaultFaceCache {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: HashMap::default(),
             order: std::collections::VecDeque::new(),
             bytes: 0,
             max_entries,
@@ -495,7 +496,8 @@ pub(super) fn apple_weight_trait_to_css(trait_weight: f64) -> u16 {
 /// Filters hidden/blank names, merges case-insensitive duplicates, clamps and deduplicates
 /// weights, and sorts case-insensitively by name (with lexicographic tie-breaking).
 pub(super) fn finalize(raw: Vec<RawFamily>) -> Vec<InstalledFamily> {
-    let mut by_lower: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    let mut by_lower: HashMap<String, usize> =
+        HashMap::with_capacity_and_hasher(raw.len(), Default::default());
     let mut entries: Vec<(String, InstalledFamily)> = Vec::with_capacity(raw.len());
 
     for mut item in raw {
@@ -525,7 +527,11 @@ pub(super) fn finalize(raw: Vec<RawFamily>) -> Vec<InstalledFamily> {
         }
     }
 
-    entries.sort_by(|(a_low, a), (b_low, b)| a_low.cmp(b_low).then_with(|| a.name.cmp(&b.name)));
+    // Case-insensitive duplicates merge above, so every lowercase key is unique and the order is
+    // total: unstable is exact.
+    entries.sort_unstable_by(|(a_low, a), (b_low, b)| {
+        a_low.cmp(b_low).then_with(|| a.name.cmp(&b.name))
+    });
     entries.into_iter().map(|(_, family)| family).collect()
 }
 
