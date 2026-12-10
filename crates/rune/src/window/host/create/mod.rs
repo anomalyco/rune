@@ -511,7 +511,13 @@ impl Host {
                 nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
                 nv
             };
-            Native { cloak, frame, mode, a11y_start, last_maximized, video_layers, native_views, ..Default::default() }
+            let slot = {
+                let handle = self.native_handle.clone();
+                crate::window::win32::slot::Slot::with_wake(Arc::new(move |ticket| {
+                    handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
+                }))
+            };
+            Native { cloak, frame, slot, mode, a11y_start, last_maximized, video_layers, native_views, ..Default::default() }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let native = Native {

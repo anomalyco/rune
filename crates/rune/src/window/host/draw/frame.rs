@@ -72,19 +72,16 @@ impl FrameHost for WindowFrame<'_> {
             );
         }
         // The swap chain still holds a frame the compositor hasn't shown: this one draws when it
-        // has room, built from the input that came by then (`slot`).
+        // has room, built from the input that came by then (`slot`). When `settle_window_frame`
+        // already claimed room (`SlotState::Ready`), `take_surface` consumes it without re-polling
+        // `WaitForSingleObject`.
         #[cfg(target_os = "windows")]
         if !hidden
             && let Some(l) = self.host.win.as_mut()
             && let Some(surface) = l.surface.as_ref()
+            && l.native.slot.take_surface(surface) == slot::Take::Later
         {
-            let handle = self.host.native_handle.clone();
-            if l.native.slot.take_surface(surface, move || {
-                handle.send(|slot| WakeEvent::FrameSlot(slot, 0))
-            }) == slot::Take::Later
-            {
-                return Gate::Skip;
-            }
+            return Gate::Skip;
         }
         let Some(l) = self.host.win.as_mut() else {
             return Gate::Skip;

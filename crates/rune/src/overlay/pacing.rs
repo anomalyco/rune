@@ -114,11 +114,14 @@ impl OverlayCore {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub(in crate::overlay) fn set_slot_wake_ticketed(&mut self, wake: SlotWake) {
+        self.slot_wake = Some(wake);
+    }
+
     pub(in crate::overlay) fn connect(&mut self, app: &mut dyn OverlayApp, wake: Waker, _frame_wake: Waker, _slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>) {
         #[cfg(target_os = "macos")]
         { self.frame_wake = Some(_frame_wake); }
-        #[cfg(target_os = "windows")]
-        { self.slot_wake = Some(_slot_wake); }
         // All live sources (including Pixels) must share this registration: a second
         // set_live_waker call replaces the wake lane and resets its subscriptions.
         {
