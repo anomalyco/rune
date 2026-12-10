@@ -474,8 +474,9 @@ extern "C" fn ti_tokenizer(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     }
     unsafe {
         with_bridge(this, |b| {
-            if let Some(existing) = b.tokenizer.borrow().as_ref() {
-                return Retained::autorelease_return(Retained::clone(existing));
+            let existing = b.tokenizer.borrow().as_ref().map(Retained::clone);
+            if let Some(existing) = existing {
+                return Retained::autorelease_return(existing);
             }
             let Some(cls) = AnyClass::get(c"UITextInputStringTokenizer") else {
                 return ptr::null_mut();
@@ -486,7 +487,8 @@ extern "C" fn ti_tokenizer(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
                 return ptr::null_mut();
             };
             let out = Retained::autorelease_return(Retained::clone(&tok));
-            *b.tokenizer.borrow_mut() = Some(tok);
+            let previous = b.tokenizer.borrow_mut().replace(tok);
+            drop(previous);
             out
         })
         .unwrap_or(ptr::null_mut())

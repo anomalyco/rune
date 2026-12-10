@@ -262,7 +262,7 @@ impl Shared {
             }
             std::mem::take(&mut *stores)
         };
-        let mut keep = Vec::new();
+        let mut keep = Vec::with_capacity(batch.len());
         for weak in batch {
             if let Some(store) = weak.upgrade()
                 && store.trim_idle_spares(now, force_idle)

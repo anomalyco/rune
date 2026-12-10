@@ -51,7 +51,8 @@ define_class!(
 
 impl Delegate {
     fn answer(&self, title: Option<String>) {
-        if let Some(reply) = self.ivars().borrow_mut().take() {
+        let reply = self.ivars().borrow_mut().take();
+        if let Some(reply) = reply {
             reply.send(Ok(title));
         }
         let answered: *const Delegate = self;
@@ -127,7 +128,8 @@ fn unwatch_if_idle() {
     if !idle {
         return;
     }
-    if let Some(token) = MONITOR.with(|m| m.borrow_mut().take()) {
+    let token = MONITOR.with(|m| m.borrow_mut().take());
+    if let Some(token) = token {
         // SAFETY: the token came from `addLocalMonitorForEventsMatchingMask:handler:`.
         unsafe { NSEvent::removeMonitor(&token) };
     }
@@ -147,7 +149,8 @@ pub(crate) fn forget(sharing: &super::Sharing) {
         return;
     }
     for s in &gone {
-        drop(s.delegate.ivars().borrow_mut().take());
+        let old = s.delegate.ivars().borrow_mut().take();
+        drop(old);
     }
     crate::platform::macos::run_later("share picker", move || {
         for Showing { picker, .. } in gone {
