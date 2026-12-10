@@ -422,7 +422,7 @@ impl GpuLossLatch {
                 .hooks
                 .iter()
                 .position(|(entry_id, _)| *entry_id == id.0)
-                .map(|idx| wakes.hooks.remove(idx))
+                .map(|idx| wakes.hooks.swap_remove(idx))
         };
         removed.is_some()
     }

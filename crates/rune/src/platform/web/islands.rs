@@ -609,7 +609,7 @@ impl IslandManager {
     /// `[data-rune-a11y]` mirror without affecting sibling islands.
     pub(super) fn unmount_island(&mut self, id: u64) {
         if let Some(pos) = self.slots.iter().position(|s| s.id == id) {
-            let slot = self.slots.remove(pos);
+            let slot = self.slots.swap_remove(pos);
             self.registry.borrow_mut().unregister(slot.id);
             slot.close();
         }
