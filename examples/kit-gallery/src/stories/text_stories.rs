@@ -78,10 +78,17 @@ pub(crate) fn text_max_lines_elide(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
 }
 
 pub(crate) fn focus_caret_sample() -> String {
-    (1..=30)
-        .map(|i| format!("Line {i:02}: multi-line entry with caret parked at the end."))
-        .collect::<Vec<_>>()
-        .join("\n")
+    use std::fmt::Write as _;
+    const LINE: &str = "Line 00: multi-line entry with caret parked at the end.";
+    // One exact-size buffer instead of 30 line Strings, a Vec of them, and a join.
+    let mut out = String::with_capacity(30 * (LINE.len() + 1) - 1);
+    for i in 1..=30 {
+        if i > 1 {
+            out.push('\n');
+        }
+        write!(out, "Line {i:02}: multi-line entry with caret parked at the end.").ok();
+    }
+    out
 }
 
 pub(crate) const NOWRAP_CODE: &str = concat!(

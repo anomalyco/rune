@@ -428,7 +428,13 @@ pub(crate) fn markdown_mermaid_hover(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
 /// A wide build plan: four subgraphs whose ranks interleave, fourteen classDef-tinted nodes, and
 /// edges that fan out of one node into another subgraph.
 fn plan_markdown() -> String {
-    format!("```mermaid\n{}```\n", include_str!("../../../../../crates/rune-mermaid/fixtures/plan.mmd"))
+    // Joined at compile time: one copy of a static string, no runtime formatting.
+    concat!(
+        "```mermaid\n",
+        include_str!("../../../../../crates/rune-mermaid/fixtures/plan.mmd"),
+        "```\n"
+    )
+    .to_owned()
 }
 
 /// The plan in a reply-wide column that fits any diagram whole, as a chat app shows it.

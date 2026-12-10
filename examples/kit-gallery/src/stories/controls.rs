@@ -150,7 +150,7 @@ pub(super) fn button_all_states(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
     for (name, v) in variants {
         let mut r = row().gap(8.0).flex_wrap();
         for (state, st) in STATES {
-            r = r.child(Button::new(cap_first(state)).variant(v).state(st).build(k).key(format!("{name}-{state}")));
+            r = r.child(Button::new(cap_first(state)).variant(v).state(st).build(k).key([name, "-", state].concat()));
         }
         c = c.child(col().gap(8.0).child(caption(k, &title_case(name))).child(r));
     }
@@ -188,7 +188,7 @@ pub(super) fn icon_button_all_states(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
     for (name, v) in variants {
         let mut r = row().gap(8.0).flex_wrap();
         for (state, st) in STATES {
-            r = r.child(IconButton::new(&ic::PLUS).label("Add").variant(v).state(st).build(k).key(format!("{name}-{state}")));
+            r = r.child(IconButton::new(&ic::PLUS).label("Add").variant(v).state(st).build(k).key([name, "-", state].concat()));
         }
         c = c.child(col().gap(8.0).child(caption(k, &title_case(name))).child(r));
     }

@@ -178,7 +178,8 @@ impl TreeStore {
             }
         }
         if let Some(p) = self.nodes.get_mut(&parent) {
-            p.children = children.to_vec();
+            // Reuses the node's existing child buffer instead of allocating a fresh one.
+            children.clone_into(&mut p.children);
         }
         self.adjust_input_ancestors(Some(parent), new_inputs);
         self.bump_ancestors(parent);

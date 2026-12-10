@@ -306,7 +306,11 @@ impl ScenePatch {
     /// Structural operations remain in their exact authored order. Returns the number of newly
     /// folded property updates.
     pub fn coalesce_in_place(&mut self) -> u64 {
-        let mut batch = PatchBatch::default();
+        // Coalescing never adds ops, so the input count bounds the output.
+        let mut batch = PatchBatch {
+            ops: Vec::with_capacity(self.ops.len()),
+            ..PatchBatch::default()
+        };
         for op in self.ops.drain(..) {
             match op {
                 PatchOp::Structural(s) => batch.push_structural(s),
