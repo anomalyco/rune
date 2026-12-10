@@ -780,3 +780,75 @@ fn plain_display_borrows_zero_copy_and_active_line_tracks_concealed_and_preedit_
     assert_eq!(p_no_num.active_h, p_num.active_h);
     assert_eq!(gutter::gutter_width_for_lines(3, style), p_num.gutter_width);
 }
+
+#[test]
+fn code_editor_span_cache_shares_rc_str_with_syntax_cache_and_caches_over_max_source_prefix() {
+    std::thread::spawn(|| {
+        crate::syntax::rest_syntax_cache();
+        highlight::rest_span_cache();
+        let hl = crate::syntax::Highlighter::new(|_, code| vec![(0..code.len().min(3), Paint::Kind(Syntax::Keyword))]);
+        let source = highlight::HighlightSource::Syntax(hl.clone());
+        let theme = crate::syntax::SyntaxTheme::neutral(true);
+        let src = "let value = 42;\n".repeat(1200);
+        assert!(src.len() > 16 * 1024);
+
+        let s1 = highlight::resolve_spans(Some(&source), None, Some("rust"), &theme, &src);
+        let s2 = highlight::resolve_spans(Some(&source), None, Some("rust"), &theme, &src);
+        assert!(Rc::ptr_eq(&s1, &s2), "repeated resolve_spans must hit SPAN_CACHE");
+
+        let syntax_src = crate::syntax::cached_src(hl.id(), Some("rust"), &src).expect("syntax::CACHE entry present");
+        let editor_src =
+            highlight::cached_syntax_src(&hl, None, Some("rust"), &theme, &src).expect("SPAN_CACHE entry present");
+        assert!(
+            Rc::ptr_eq(&syntax_src, &editor_src),
+            "code_editor::SPAN_CACHE must share SharedSource with syntax::CACHE"
+        );
+        assert_eq!(syntax_src.leased_bytes(), src.len());
+
+        // SPAN_CACHE charges src.len() against its 1 MiB eviction cap while leaving SYNTAX_GAUGE
+        // source accounting to SharedSource's single Lease.
+        let (entries, budget_bytes, gauge_payload, _) = highlight::span_cache_stats();
+        assert_eq!(entries, 1);
+        assert!(budget_bytes >= src.len(), "SPAN_CACHE eviction budget must bound shared src.len()");
+        assert!(gauge_payload < src.len(), "SPAN_CACHE Budget lease must not double-count SharedSource");
+
+        // Evicting syntax::CACHE first keeps SharedSource and its SYNTAX_GAUGE lease alive until
+        // SPAN_CACHE also evicts it.
+        let weak_src = Rc::downgrade(&syntax_src);
+        drop((syntax_src, editor_src));
+        crate::syntax::rest_syntax_cache();
+        let pinned = weak_src.upgrade().expect("SharedSource stays leased while SPAN_CACHE holds it");
+        assert_eq!(pinned.leased_bytes(), src.len());
+        drop(pinned);
+        highlight::rest_span_cache();
+        assert_eq!(highlight::span_cache_stats(), (0, 0, 0, 0));
+        assert!(weak_src.upgrade().is_none(), "SharedSource lease must drop once SPAN_CACHE also rests");
+
+        // Builtin highlighter skips caching unknown/plain languages in SPAN_CACHE.
+        for lang in [None, Some("plain"), Some("unknown-lang")] {
+            assert!(highlight::resolve_spans(None, None, lang, &theme, &src).is_empty());
+        }
+        assert_eq!(highlight::span_cache_stats().0, 0);
+
+        // Custom HighlightSource::Spans bounds src.len() in SPAN_CACHE and clears cleanly on rest.
+        let custom_spans = highlight::HighlightSource::custom_spans(|code| vec![Span::new(0, code.len().min(3))]);
+        let _ = highlight::resolve_spans(Some(&custom_spans), None, None, &theme, &src);
+        assert!(highlight::span_cache_stats().1 >= src.len());
+        highlight::rest_span_cache();
+        assert_eq!(highlight::span_cache_stats(), (0, 0, 0, 0));
+
+        // Buffers exceeding MAX_SOURCE (128 KiB) still hit SPAN_CACHE and share the coloured prefix.
+        let huge = "let long_line = 1234567890;\n".repeat(5_500);
+        assert!(huge.len() > 128 * 1024);
+        let h1 = highlight::resolve_spans(Some(&source), None, Some("rust"), &theme, &huge);
+        let h2 = highlight::resolve_spans(Some(&source), None, Some("rust"), &theme, &huge);
+        assert!(Rc::ptr_eq(&h1, &h2), "over-128 KiB buffer must hit SPAN_CACHE on its coloured prefix");
+        let huge_syntax_src =
+            crate::syntax::cached_src(hl.id(), Some("rust"), &huge).expect("huge syntax::CACHE entry");
+        let huge_editor_src =
+            highlight::cached_syntax_src(&hl, None, Some("rust"), &theme, &huge).expect("huge SPAN_CACHE entry");
+        assert!(Rc::ptr_eq(&huge_syntax_src, &huge_editor_src));
+    })
+    .join()
+    .unwrap();
+}

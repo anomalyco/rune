@@ -9,7 +9,7 @@ use std::rc::Rc;
 use rune::Span;
 
 use crate::budget::Budget;
-use crate::syntax::{Highlighter, SyntaxTheme, hash_of};
+use crate::syntax::{Highlighter, SharedSource, SyntaxTheme, hash_of};
 
 /// Maximum bytes retained in the resolved-span cache beyond the last two commits.
 const SPAN_CACHE_BYTES: usize = 1 << 20;
@@ -36,7 +36,7 @@ struct SpanEntry {
     id: u64,
     lang: Option<Box<str>>,
     theme_hash: u64,
-    src: Box<str>,
+    src: Rc<SharedSource>,
     spans: Rc<[Span]>,
 }
 
@@ -92,44 +92,84 @@ pub(super) fn resolve_spans(
                     a < b && b <= code.len() && code.is_char_boundary(a) && code.is_char_boundary(b)
                 });
                 raw.sort_by_key(|s| s.start);
-                raw.into()
+                (SharedSource::new(code), raw.into())
             });
         }
     };
-    if highlighter.is_builtin() && lang.is_none_or(|l| l.trim().is_empty()) {
+    if highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+        return Rc::from([]);
+    }
+    let code = crate::syntax::coloured_prefix(code);
+    if code.is_empty() {
         return Rc::from([]);
     }
     let theme_hash = hash_of(*theme);
     let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
     cached(hash_of((0u8, hl_id, lang, theme_hash, code)), hl_id, lang, theme_hash, code, || {
-        let highlights = match extra_key {
-            Some(ek) => highlighter.clone().key(ek).highlight(lang, code),
-            None => highlighter.highlight(lang, code),
+        let (src, highlights) = match extra_key {
+            Some(ek) => highlighter.clone().key(ek).highlight_with_src(lang, code),
+            None => highlighter.highlight_with_src(lang, code),
         };
-        theme.spans(&highlights, 0).into()
+        (src, theme.spans(&highlights, 0).into())
     })
 }
 
 /// The spans cached under `key` for exactly this highlighter `id`, `lang`, `theme_hash` and
-/// `code`, or `compute`'s spans, cached for the next call.
+/// `code`, or `compute`'s `(src, spans)`, cached for the next call.
+///
+/// Charges `src.len()` against `SPAN_CACHE`'s 1 MiB eviction cap while reporting only disjoint
+/// span bytes on `SPAN_CACHE`'s `Budget` lease; `SharedSource` leases `src.len()` directly on
+/// `SYNTAX_GAUGE` once for the lifetime of the shared `Rc`.
 fn cached(
     key: u64,
     id: u64,
     lang: Option<&str>,
     theme_hash: u64,
     code: &str,
-    compute: impl FnOnce() -> Rc<[Span]>,
+    compute: impl FnOnce() -> (Rc<SharedSource>, Rc<[Span]>),
 ) -> Rc<[Span]> {
     if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
         c.get(&key)
-            .filter(|e| e.id == id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src.as_ref() == code)
-            .map(|e| e.spans.clone())
+            .filter(|e| e.id == id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src.as_str() == code)
+            .map(|e| Rc::clone(&e.spans))
     }) {
         return hit;
     }
-    let spans = compute();
-    let bytes = code.len() + spans.len() * size_of::<Span>() + 96;
-    let entry = SpanEntry { id, lang: lang.map(Into::into), theme_hash, src: code.into(), spans: spans.clone() };
-    SPAN_CACHE.with_borrow_mut(|c| c.insert(key, entry, bytes));
+    let (src, spans) = compute();
+    let disjoint_bytes = lang.map_or(0, str::len) + spans.len() * size_of::<Span>() + 96;
+    let budget_bytes = src.len() + disjoint_bytes;
+    let entry = SpanEntry { id, lang: lang.map(Into::into), theme_hash, src, spans: Rc::clone(&spans) };
+    SPAN_CACHE.with_borrow_mut(|c| c.insert_with_weights(key, entry, budget_bytes, disjoint_bytes));
     spans
+}
+
+#[cfg(test)]
+pub(super) fn rest_span_cache() {
+    with_span_cache(Budget::rest);
+}
+
+#[cfg(test)]
+pub(super) fn span_cache_stats() -> (usize, usize, usize, usize) {
+    SPAN_CACHE.with_borrow(|c| (c.keys().count(), c.bytes(), c.gauge_payload_bytes(), c.gauge_bytes()))
+}
+
+#[cfg(test)]
+pub(super) fn cached_syntax_src(
+    highlighter: &Highlighter,
+    extra_key: Option<u64>,
+    lang: Option<&str>,
+    theme: &SyntaxTheme,
+    code: &str,
+) -> Option<Rc<SharedSource>> {
+    let code = crate::syntax::coloured_prefix(code);
+    let theme_hash = hash_of(*theme);
+    let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
+    let key = hash_of((0u8, hl_id, lang, theme_hash, code));
+    SPAN_CACHE.with_borrow(|c| {
+        c.peek(&key)
+            .filter(|e| {
+                e.id == hl_id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src.as_str() == code
+            })
+            .map(|e| Rc::clone(&e.src))
+    })
 }

@@ -817,3 +817,95 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     assert!(cache.bytes() < bytes_before_trim, "quiet entry bytes must drop on trim_unused()");
     assert_eq!(cache.bytes(), cache.gauge_bytes());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn verified_cache_wall_clock_trim_evicts_abandoned_trims_quiet_slack_and_protects_live_siblings() {
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use super::super::source::{CopySourceOwner, CopySourceSnap, EpochBacking};
+
+    std::thread::spawn(|| {
+        let mut rt_a = Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), Env::default());
+        let mut rt_b = Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), Env::default());
+        let dialect = Dialect::default();
+        let make_entry = |src: &str, reserve: usize| -> (VerifiedEntry, Option<CopySourceSnap>) {
+            let mut parsed =
+                super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+            let (backing, snap) = if reserve > 0 {
+                Rc::get_mut(&mut parsed.doc.0).unwrap().reserve(reserve);
+                Rc::get_mut(&mut parsed.meta).unwrap().reserve(reserve);
+                let b = EpochBacking::from_str(src);
+                b.borrow_mut().buf.reserve(reserve * 8);
+                let s = CopySourceSnap::new(&b, src.len());
+                (Some(b), Some(s))
+            } else {
+                (None, None)
+            };
+            (VerifiedEntry { epoch: 1, len: src.len(), parsed, backing }, snap)
+        };
+
+        let mut cache = VerifiedCache::new(MAX_VERIFIED_ENTRIES, 4 << 20);
+        let before_insert = rune::time::now();
+
+        // Commit 1 on A: abandoned stream.
+        rt_a.invalidate();
+        rt_a.frame(0.01);
+        let abandoned_sk = VerifiedSlotKey { source_id: 3001, dialect, transform_id: None };
+        cache.insert(abandoned_sk, make_entry("# Abandoned\n\nOld tab.", 0).0);
+
+        // Commit on B: sibling window's static stream.
+        rt_b.invalidate();
+        rt_b.frame(0.01);
+        let sibling_sk = VerifiedSlotKey { source_id: 3002, dialect, transform_id: None };
+        let sibling_src = "# Sibling\n\nPinned by window B.";
+        cache.insert(sibling_sk, make_entry(sibling_src, 0).0);
+
+        // Commit 2 on A: A touches sibling (setting prev_live) then moves to a new active stream
+        // with spare Vec + EpochBacking capacity and enters a loop-only animation (0 further commits).
+        rt_a.invalidate();
+        rt_a.frame(0.01);
+        assert!(cache.touch_hit(&sibling_sk, sibling_src, false).is_some());
+        rt_a.invalidate();
+        rt_a.frame(0.01);
+        let active_sk = VerifiedSlotKey { source_id: 3003, dialect, transform_id: None };
+        let active_src = "# Active\n\nStill visible during spinner animation.";
+        let (active_entry, active_snap) = make_entry(active_src, 512);
+        let active_blocks_cap = active_entry.parsed.doc.0.capacity();
+        let active_backing_cap = active_entry.backing.as_ref().unwrap().borrow().buf.capacity();
+        cache.insert(active_sk, active_entry);
+        let after_insert = rune::time::now();
+
+        // Before 15 s: abandoned stays warm and active keeps its spare streaming slack.
+        cache.trim_unused_at(before_insert + Duration::from_secs(14));
+        assert!(cache.peek(&abandoned_sk).is_some());
+        assert!(cache.peek(&sibling_sk).is_some());
+        assert_eq!(cache.peek(&active_sk).unwrap().parsed.doc.0.capacity(), active_blocks_cap);
+        assert_eq!(cache.bytes(), cache.gauge_bytes());
+
+        // At >= 15 s with zero commit delta: abandoned evicts, sibling survives via prev_live,
+        // and active survives while trimming its spare Vec/EpochBacking slack cleanly.
+        cache.trim_unused_at(after_insert + crate::budget::STALE_WALL_AGE);
+        assert!(cache.peek(&abandoned_sk).is_none(), "abandoned stream must evict at 15 s wall age");
+        assert!(cache.peek(&sibling_sk).is_some(), "sibling live commit must survive wall-clock trim");
+        let active = cache.peek(&active_sk).expect("current commit stream must survive wall-clock trim");
+        assert!(active.parsed.doc.0.capacity() < active_blocks_cap, "quiet active blocks Vec must trim at 15 s");
+        assert!(
+            active.backing.as_ref().unwrap().borrow().buf.capacity() < active_backing_cap,
+            "quiet active EpochBacking must trim at 15 s"
+        );
+        assert_eq!(cache.bytes(), cache.gauge_bytes());
+        assert_eq!(CopySourceOwner::Epoch(active_snap.unwrap()).with_str(ToOwned::to_owned), active_src);
+
+        // Once B advances to a new commit without touching sibling_sk, wall-clock trim reclaims it.
+        rt_b.invalidate();
+        rt_b.frame(0.01);
+        cache.trim_unused_at(after_insert + crate::budget::STALE_WALL_AGE + Duration::from_secs(5));
+        assert!(cache.peek(&sibling_sk).is_none(), "sibling stream must evict once window B moves on");
+        assert!(cache.peek(&active_sk).is_some(), "window A's live stream stays cached");
+        assert_eq!(cache.bytes(), cache.gauge_bytes());
+    })
+    .join()
+    .unwrap();
+}

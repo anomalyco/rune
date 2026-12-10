@@ -763,9 +763,13 @@ fn shared_spans_caches_rc_distinguishes_theme_and_offset_evicts_and_rests_gauge(
     assert!(!Rc::ptr_eq(&s1, &s_off));
     assert_eq!(s_off[0].start, s1[0].start + 12);
     let (entries, bytes, gauge) = shared_span_cache_stats();
+    let (gauge_payload, table_bytes) =
+        SHARED_SPAN_CACHE.with_borrow(|c| (c.gauge_payload_bytes(), c.table_bytes()));
     assert_eq!(entries, 3);
-    assert_eq!(gauge, bytes);
-    assert!(SYNTAX_GAUGE.get() >= gauge as i64);
+    assert!(bytes > gauge_payload, "budget bytes must include shared src.len() to bound eviction");
+    assert!(table_bytes > 0, "populated shared span cache must account for bucket table capacity");
+    assert_eq!(gauge, gauge_payload + table_bytes);
+    assert!(SYNTAX_GAUGE.get() >= (gauge + src.len()) as i64);
 
     // Filling past SHARED_SPAN_CACHE_BYTES evicts older entries so retained bytes stay bounded.
     for i in 0..40 {
@@ -775,8 +779,10 @@ fn shared_spans_caches_rc_distinguishes_theme_and_offset_evicts_and_rests_gauge(
         let _ = hl.shared_spans(Some("rust"), &block, &dark, 0);
     }
     let (entries_after, bytes_after, gauge_after) = shared_span_cache_stats();
+    let (payload_after, table_after) =
+        SHARED_SPAN_CACHE.with_borrow(|c| (c.gauge_payload_bytes(), c.table_bytes()));
     assert!(entries_after > 0 && entries_after < 43, "expected LRU eviction under budget, got {entries_after} entries");
-    assert_eq!(gauge_after, bytes_after);
+    assert_eq!(gauge_after, payload_after + table_after);
     assert!(
         bytes_after <= SHARED_SPAN_CACHE_BYTES,
         "shared span cache must evict under budget (got {bytes_after} B, budget {SHARED_SPAN_CACHE_BYTES} B)",
@@ -784,7 +790,11 @@ fn shared_spans_caches_rc_distinguishes_theme_and_offset_evicts_and_rests_gauge(
 
     // trim_unused preserves warm entries while rest_syntax_cache drops them and releases gauge bytes.
     trim_unused();
-    assert_eq!(shared_span_cache_stats().2, bytes_after);
+    let (_, bytes_trim, gauge_trim) = shared_span_cache_stats();
+    let (payload_trim, table_trim) =
+        SHARED_SPAN_CACHE.with_borrow(|c| (c.gauge_payload_bytes(), c.table_bytes()));
+    assert_eq!(bytes_trim, bytes_after);
+    assert_eq!(gauge_trim, payload_trim + table_trim);
     rest_syntax_cache();
     assert_eq!(shared_span_cache_stats(), (0, 0, 0));
 }
@@ -839,4 +849,69 @@ fn lexers_trim_unused_evicts_idle_streams_after_two_ticks_and_rest_drops_uncondi
             assert_eq!(l.gauge.bytes(), 0);
         }
     });
+}
+
+#[test]
+fn shared_spans_reuses_cache_rc_str_without_double_counting_source_bytes() {
+    std::thread::spawn(|| {
+        rest_syntax_cache();
+        let hl = Highlighter::new(|_, code| vec![(0..code.len().min(4), Paint::Kind(Syntax::Keyword))]);
+        let dark = SyntaxTheme::neutral(true);
+        let light = SyntaxTheme::neutral(false);
+        let src = "let x = 1;\n".repeat(1500);
+        assert!(src.len() > 16 * 1024);
+
+        let _ = hl.shared_spans(Some("rust"), &src, &dark, 0);
+        let _ = hl.shared_spans(Some("rust"), &src, &light, 0);
+        let _ = hl.shared_spans(Some("rust"), &src, &dark, 16);
+
+        let cache_src = cached_src(hl.id, Some("rust"), &src).expect("CACHE entry present");
+        let dark_src = shared_span_cached_src(hl.id, Some("rust"), &dark, 0, &src).expect("dark span entry present");
+        let light_src = shared_span_cached_src(hl.id, Some("rust"), &light, 0, &src).expect("light span entry present");
+        let off_src = shared_span_cached_src(hl.id, Some("rust"), &dark, 16, &src).expect("offset span entry present");
+        assert!(Rc::ptr_eq(&cache_src, &dark_src), "SHARED_SPAN_CACHE must share SharedSource with CACHE");
+        assert!(Rc::ptr_eq(&cache_src, &light_src), "light theme entry must share SharedSource with CACHE");
+        assert!(Rc::ptr_eq(&cache_src, &off_src), "offset entry must share SharedSource with CACHE");
+        assert_eq!(cache_src.leased_bytes(), src.len(), "SharedSource leases src.len() once on SYNTAX_GAUGE");
+
+        // SHARED_SPAN_CACHE charges src.len() against its 1 MiB eviction cap while excluding it
+        // from its Budget lease (already leased once by SharedSource).
+        let (span_budget, span_gauge_payload, span_gauge) =
+            SHARED_SPAN_CACHE.with_borrow(|c| (c.bytes(), c.gauge_payload_bytes(), c.gauge_bytes()));
+        assert!(span_budget >= 3 * src.len(), "eviction budget must bound shared src.len() per entry");
+        assert!(span_gauge_payload < src.len(), "Budget lease must not double-count SharedSource");
+
+        let weak_src = Rc::downgrade(&cache_src);
+        drop((cache_src, dark_src, light_src, off_src));
+
+        // Evicting CACHE first keeps SharedSource and its SYNTAX_GAUGE lease alive while
+        // SHARED_SPAN_CACHE still retains the Rc, then releases it once SHARED_SPAN_CACHE rests.
+        CACHE.with_borrow_mut(Budget::rest);
+        assert_eq!(CACHE.with_borrow(Budget::gauge_bytes), 0);
+        let pinned = weak_src.upgrade().expect("SharedSource stays alive while SHARED_SPAN_CACHE holds it");
+        assert_eq!(pinned.leased_bytes(), src.len());
+        if procwatch::gauges_enabled() {
+            assert!(SYNTAX_GAUGE.get() >= (src.len() + span_gauge) as i64);
+        }
+        drop(pinned);
+        SHARED_SPAN_CACHE.with_borrow_mut(Budget::rest);
+        assert_eq!(SHARED_SPAN_CACHE.with_borrow(Budget::gauge_bytes), 0);
+        assert!(weak_src.upgrade().is_none(), "SharedSource lease must drop once all caches evict it");
+
+        // Reverse eviction order: resting SHARED_SPAN_CACHE first keeps SharedSource alive in CACHE.
+        let _ = hl.shared_spans(Some("rust"), &src, &dark, 0);
+        let weak_rev = Rc::downgrade(&cached_src(hl.id, Some("rust"), &src).unwrap());
+        SHARED_SPAN_CACHE.with_borrow_mut(Budget::rest);
+        assert!(weak_rev.upgrade().is_some_and(|s| s.leased_bytes() == src.len()));
+        CACHE.with_borrow_mut(Budget::rest);
+        assert!(weak_rev.upgrade().is_none());
+
+        // Builtin highlighter skips caching unknown/plain languages in SHARED_SPAN_CACHE.
+        for lang in [None, Some("plain"), Some("not-a-language")] {
+            assert!(Highlighter::builtin().shared_spans(lang, &src, &dark, 0).is_empty());
+        }
+        assert_eq!(SHARED_SPAN_CACHE.with_borrow(|c| c.keys().count()), 0);
+    })
+    .join()
+    .unwrap();
 }
