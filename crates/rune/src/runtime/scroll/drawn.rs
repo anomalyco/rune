@@ -641,7 +641,7 @@ impl SnapPhase {
                 let mut had_commit = false;
                 if let Some(prev) = anchor.as_ref() {
                     let mut prev_drawn = if scale_changed {
-                        f64::from(grid_f64(prev.exact - pending_shift, scale)) + pending_shift
+                        grid_f64(prev.exact - pending_shift, scale) + pending_shift
                     } else {
                         prev.drawn
                     };

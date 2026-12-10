@@ -582,7 +582,7 @@ impl VirtualList {
         let cols = self.grid_cols.max(1);
         for r in first_row..rows {
             let row_start = pad + self.prefix(r);
-            if !(row_start < limit) { break; }
+            if row_start.partial_cmp(&limit) != Some(std::cmp::Ordering::Less) { break; }
             let lo = r * cols;
             let hi = (lo + cols).min(self.keys.len());
             if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
@@ -600,7 +600,7 @@ impl VirtualList {
         let limit = offset + f64::from(self.viewport);
         let cols = self.grid_cols.max(1);
         for r in first_row..rows {
-            if !(pad + self.prefix(r) < limit) { break; }
+            if (pad + self.prefix(r)).partial_cmp(&limit) != Some(std::cmp::Ordering::Less) { break; }
             let lo = r * cols;
             let hi = (lo + cols).min(self.keys.len());
             if (lo..hi).any(|i| keep(&self.keys[i])) {
@@ -638,12 +638,12 @@ impl VirtualList {
     /// keys shown last commit), unpinned lists mount at most [`INDEXED_BUDGET`] of new rows per
     /// side beyond the viewport while pinned lists mount their full end window; see
     /// [`Self::select_with`] for freshly mounted/restored pinned overscan deferral.
-    pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<String>>) {
+    #[cfg(test)] pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<String>>) {
         self.select_with(offset, pinned, budget.map_or(SelectBudget::None, SelectBudget::Scroll), true);
     }
 
     /// Keeps the items mounted now (clamped to the list), sets the anchor for `offset` as
-    /// [`select`](Self::select) does, and re-derives the space before and after them.
+    /// [`select_with`](Self::select_with) does, and re-derives the space before and after them.
     pub fn hold(&mut self, offset: f64, pinned: bool) {
         let max = self.max_offset();
         let offset = if pinned { max } else { offset.min(max) };
@@ -745,7 +745,7 @@ impl VirtualList {
     /// count: after a jump the mounted window may lie wholly above or below it, and the rows
     /// between the two are wanted by neither. A pinned list wants the overscan at its end,
     /// extended by [`Self::pinned_window_start`] up to [`Self::pinned_rows`] rows within its
-    /// pixel ceiling, as [`select`](Self::select) mounts them.
+    /// pixel ceiling, as [`select_with`](Self::select_with) mounts them.
     pub(crate) fn unfilled(&self, offset: f64, pinned: bool) -> usize {
         if self.keys.is_empty() { return 0; }
         let cur = self.mounted_row_range();

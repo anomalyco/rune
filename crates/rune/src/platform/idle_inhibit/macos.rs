@@ -2,9 +2,9 @@
 //! `IOPMAssertionRelease`.
 //!
 //! Each active hold owns its own `IOPMAssertionID` typed by [`KeepAwakeScope`]:
-//! - [`KeepAwakeScope::System`]: `kIOPMAssertionTypePreventUserIdleSystemSleep`
+//! - [`KeepAwakeScope::System`] — `kIOPMAssertionTypePreventUserIdleSystemSleep`
 //!   (`"PreventUserIdleSystemSleep"`), allowing the display to dim, turn off, and lock normally.
-//! - [`KeepAwakeScope::Display`]: `kIOPMAssertionTypePreventUserIdleDisplaySleep`
+//! - [`KeepAwakeScope::Display`] — `kIOPMAssertionTypePreventUserIdleDisplaySleep`
 //!   (`"PreventUserIdleDisplaySleep"`), preventing both display and system idle sleep.
 //!
 //! macOS's `powerd` refcounts assertions independently by type across the process and releases

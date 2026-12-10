@@ -352,9 +352,7 @@ impl RuntimeCore {
             }
         }
         for _ in 0..=pending::MAX_SEEK_HOPS + 1 {
-            let Some(cur) = self.edit.selectable.pending_move.target().cloned() else {
-                return None;
-            };
+            let cur = self.edit.selectable.pending_move.target().cloned()?;
             let host_valid = self
                 .live(&cur.host_path)
                 .is_some_and(|h| self.is_caret_row_stops_host(&self.tree.nodes[h]) && self.can_focus(h) && !self.node_disabled(h));

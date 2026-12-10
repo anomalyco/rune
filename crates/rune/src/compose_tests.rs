@@ -853,7 +853,7 @@ fn compositor_sees_playground_stage_appearance_override() {
                 ui: renderer,
             },
         ));
-        drop(renderer.submit(&gpu.queue, encoder));
+        let _ = renderer.submit(&gpu.queue, encoder);
     };
 
     let click_theme = |rt: &mut Runtime<()>| {

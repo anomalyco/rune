@@ -81,17 +81,13 @@ impl LaunchDrawables {
 
     /// After a frame on screen: the frame latency to configure, once, when launch ends.
     pub(crate) fn settle(&mut self, idle: bool, now: Instant) -> Option<u32> {
-        match self.step(LaunchDrawablesEvent::Settle { idle, now }) {
-            Some(LaunchDrawablesEffect::Configure(latency)) => Some(latency),
-            None => None,
-        }
+        self.step(LaunchDrawablesEvent::Settle { idle, now })
+            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
     }
 
     /// Reconciles the target steady latency after a display change.
     pub(crate) fn sync_target(&mut self, target: u32, current: u32) -> Option<u32> {
-        match self.step(LaunchDrawablesEvent::DisplayTarget { target, current }) {
-            Some(LaunchDrawablesEffect::Configure(latency)) => Some(latency),
-            None => None,
-        }
+        self.step(LaunchDrawablesEvent::DisplayTarget { target, current })
+            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
     }
 }

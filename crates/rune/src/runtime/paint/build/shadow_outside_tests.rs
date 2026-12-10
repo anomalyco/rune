@@ -76,7 +76,7 @@ fn sd_continuous(px: f32, py: f32, rect: [f32; 4], r: f32) -> f32 {
     }
     let u = vy.atan2(vx) * (4.0 / std::f32::consts::PI) - 1.0;
     let u2 = u * u;
-    let g = 1.14602295 + u2 * (-0.37573161 + u2 * (0.30796609 - 0.07724354 * u2));
+    let g = 1.1460229 + u2 * (-0.37573161 + u2 * (0.30796609 - 0.07724354 * u2));
     (vx * vx + vy * vy).sqrt() - e * g
 }
 

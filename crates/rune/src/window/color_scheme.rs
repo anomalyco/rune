@@ -252,7 +252,7 @@ pub(crate) fn resolve_window_dark(
     match theme_arg {
         Some("light") => false,
         Some("dark") => true,
-        _ => os_dark.unwrap_or_else(|| window_theme.map_or(true, |t| t == winit::window::Theme::Dark)),
+        _ => os_dark.unwrap_or_else(|| window_theme.is_none_or(|t| t == winit::window::Theme::Dark)),
     }
 }
 

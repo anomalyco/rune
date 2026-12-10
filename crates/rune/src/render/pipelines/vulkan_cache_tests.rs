@@ -156,10 +156,10 @@ fn decode_rejects_version_mismatches_corrupt_truncated_trailing_and_mismatched_h
 
     assert_eq!(decode_cache(&[], &key), Err(CacheRejectReason::TooSmall));
     assert_eq!(decode_cache(&valid[..HEADER_LEN - 1], &key), Err(CacheRejectReason::TooSmall));
-    assert_eq!(decode_cache(&vec![0u8; HEADER_LEN], &key), Err(CacheRejectReason::BadMagic));
+    assert_eq!(decode_cache(&[0u8; HEADER_LEN], &key), Err(CacheRejectReason::BadMagic));
 
     // Older and newer envelope version suffixes must be rejected before touching the driver.
-    for ver in [b'0', b'2', b'9'] {
+    for ver in *b"029" {
         let mut bad_ver = valid.clone();
         bad_ver[7] = ver;
         assert_eq!(decode_cache(&bad_ver, &key), Err(CacheRejectReason::BadMagic));

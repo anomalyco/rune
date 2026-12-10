@@ -68,7 +68,7 @@ impl Measurement<'_> {
             }
             let sticky = !v.horizontal && scroll_spec.stick_bottom;
             let kept = self.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
-            let held = !v.horizontal && sticky && (pin_bottom || (!kept && self.scrolls.get(&scroll.id).map_or(true, |s| s.pinned())));
+            let held = !v.horizontal && sticky && (pin_bottom || (!kept && self.scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
             let owned = self.scroll_requests.owns(&v.scroll_path);
             retry |= resize_proportion::finish_measured(
                 self.resize_proportions, self.scrolls, self.touch_scroll, self.pass.forced(), v,
@@ -239,7 +239,7 @@ impl Measurement<'_> {
         let pinned = if horizontal {
             false
         } else {
-            sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.map_or(true, |s| s.pinned())))
+            sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.is_none_or(|s| s.pinned())))
         };
         let has_old_scroll = old_scroll.is_some();
         let mut offset = if horizontal {

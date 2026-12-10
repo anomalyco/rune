@@ -18,7 +18,6 @@ pub(in crate::a11y) fn own_content_print(n: &Node) -> u64 {
         hash_str(l)
     } else {
         n.text()
-            .as_deref()
             .filter(|_| n.input.is_none())
             .map_or(0, |t| hash_str(&text::spoken_text(t)))
     }

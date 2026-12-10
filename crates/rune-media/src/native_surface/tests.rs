@@ -1,6 +1,5 @@
 use super::*;
 
-pub(super) use super::NO_CLIP;
 pub(super) const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 static GPU_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());

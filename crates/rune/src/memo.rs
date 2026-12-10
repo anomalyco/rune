@@ -996,11 +996,10 @@ impl PairHasher {
         let (sa, sb) = &*DIGEST_SEEDS;
         Self { a: sa.build_hasher(), b: sb.build_hasher() }
     }
-    #[inline]
-    pub fn finish128(&self) -> (u64, u64) {
-        (self.a.finish(), self.b.finish())
-    }
+    #[inline] pub fn finish128(&self) -> (u64, u64) { (self.a.finish(), self.b.finish()) }
 }
+
+impl Default for PairHasher { #[inline] fn default() -> Self { Self::new() } }
 
 impl Hasher for PairHasher {
     #[inline]

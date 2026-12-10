@@ -15,8 +15,8 @@
 //!   grab stack, cascade dismissal in strict topmost-first order (`xdg_wm_base` requirement), and
 //!   return keyboard focus to the parent window only when appropriate.
 //! - **Rune-owned Wayland GPU surface & teardown order:** On Linux/BSD Wayland, `PopupHost`
-//!   attaches an owned `wgpu::Surface` (sharing the parent window's live `Gpu`, with `wp_viewport`
-//!   + `wp_fractional_scale_v1` for fractional scales) strictly before `xdg_popup.grab` and the
+//!   attaches an owned `wgpu::Surface` (sharing the parent window's live `Gpu`, with `wp_viewport` +
+//!   `wp_fractional_scale_v1` for fractional scales) strictly before `xdg_popup.grab` and the
 //!   initial empty commit, renders retained `El` subtrees on `xdg_surface.configure` and content
 //!   updates, never exposes a raw `Copy` `RawWindowHandle`, and strictly drops (or abandons on
 //!   dead display) the `wgpu::Surface` before `xdg_popup.destroy` -> `xdg_surface.destroy` ->

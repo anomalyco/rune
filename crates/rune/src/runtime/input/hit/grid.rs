@@ -708,7 +708,7 @@ impl RuntimeCore {
                 });
             }
             (false, true) => {
-                self.for_each_drop_hit_rev_at(x, y, |id, r| push(id, r));
+                self.for_each_drop_hit_rev_at(x, y, push);
             }
             (true, true) => {
                 if self.paint.has_active_retained_layers() { self.collect_hits_both_with_presented(x, y, resolve, out); return; }

@@ -115,11 +115,11 @@ fn near_rect_ulp_accepts_rounding_and_rejects_real_shifts() {
     // Jump scroll from a large pre-shift coordinate carries its ULP magnitude via ref_r without
     // hiding a real layout shift.
     let old = [0.0, 1358.4017_f32, 400.0, 1403.2017_f32];
-    let shifted = [0.0, 58.401733_f32, 400.0, 103.201733_f32];
-    let fresh = [0.0, 58.401855_f32, 400.0, 103.201855_f32];
+    let shifted = [0.0, 58.401733_f32, 400.0, 103.20174_f32];
+    let fresh = [0.0, 58.401855_f32, 400.0, 103.20186_f32];
     assert!(near_rect(fresh, shifted, old, false));
-    assert!(!near_rect([0.0, 58.411733, 400.0, 103.201733], shifted, old, false));
-    assert!(!near_rect([0.0, 58.401733 + 1.0 / 64.0, 400.0, 103.201733], shifted, old, false));
+    assert!(!near_rect([0.0, 58.41173, 400.0, 103.20174], shifted, old, false));
+    assert!(!near_rect([0.0, 58.401733 + 1.0 / 64.0, 400.0, 103.20174], shifted, old, false));
 
     // Non-finite ref_r cannot inflate tolerance; f32::MAX does not overflow ULP computation.
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

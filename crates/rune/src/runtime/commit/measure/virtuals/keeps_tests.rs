@@ -21,7 +21,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
     }
 }
 
-fn find_virtual_ending<'a, S: 'static>(rt: &'a Runtime<S>, suffix: &str) -> String {
+fn find_virtual_ending<S: 'static>(rt: &Runtime<S>, suffix: &str) -> String {
     rt.commit
         .virtuals
         .keys()

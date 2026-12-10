@@ -100,11 +100,7 @@ impl AlphaSurface {
                 } else {
                     // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when
                     // it's stale or refused, the WGSL compiles here.
-                    #[cfg(target_os = "windows")]
-                    let precompiled = super::dxbc::surface_alpha(device, WGSL, make);
-                    #[cfg(not(target_os = "windows"))]
-                    let precompiled: Option<(super::dxbc::Shaders, wgpu::RenderPipeline)> = None;
-                    precompiled.unwrap_or_else(|| {
+                    let compile = || {
                         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                             label: Some("straight alpha"),
                             source: wgpu::ShaderSource::Wgsl(WGSL.into()),
@@ -112,7 +108,15 @@ impl AlphaSurface {
                         let shaders = super::dxbc::Shaders::one(module);
                         let pipeline = make(&shaders);
                         (shaders, pipeline)
-                    })
+                    };
+                    #[cfg(target_os = "windows")]
+                    {
+                        super::dxbc::surface_alpha(device, WGSL, &make).unwrap_or_else(compile)
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        compile()
+                    }
                 };
                 if let Some(c) = &cache {
                     if base.shaders.is_none() {

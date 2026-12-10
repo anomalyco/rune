@@ -328,7 +328,7 @@ impl HdrEncodePass {
 
 const HLG_A: f32 = 0.178_832_77;
 const HLG_B: f32 = 0.284_668_92;
-const HLG_C: f32 = 0.559_910_73;
+const HLG_C: f32 = 0.559_910_7;
 
 /// CPU reference ARIB STD-B67 / ITU-R BT.2100 Table 5 HLG OETF: scene-referred linear light
 /// `[0, 1]` → non-linear HLG signal `[0, 1]`.

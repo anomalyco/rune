@@ -648,7 +648,7 @@ impl RuntimeCore {
 
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
         // Apply highest preorder index first so earlier `abs_start..abs_end` indices remain valid.
-        patches.sort_unstable_by(|a, b| b.node_idx.cmp(&a.node_idx));
+        patches.sort_unstable_by_key(|p| std::cmp::Reverse(p.node_idx));
         let mut any_active = false;
         for p in &patches {
             any_active |= p.active;

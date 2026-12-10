@@ -433,7 +433,7 @@ fn precheck_nested(
     let kept_req = m.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
     let held = !v.horizontal
         && scroll_spec.stick_bottom
-        && (tx.commit.pins_bottom() || (!kept_req && old_scroll.map_or(true, |s| s.pinned())));
+        && (tx.commit.pins_bottom() || (!kept_req && old_scroll.is_none_or(|s| s.pinned())));
     let raw_offset = if v.horizontal {
         old_scroll.map_or(0.0, |s| s.x.offset)
     } else {

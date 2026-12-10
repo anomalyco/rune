@@ -241,7 +241,7 @@ impl super::Renderer {
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
     ) {
-        drop(self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), |_| {}));
+        let _ = self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), |_| {});
     }
 
     /// Like [`Self::render_runtime_to_offscreen`], invoking `before_submit` with the recorded

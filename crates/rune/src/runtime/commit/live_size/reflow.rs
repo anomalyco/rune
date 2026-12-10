@@ -576,7 +576,7 @@ impl RuntimeCore {
             .iter()
             .any(|n| n.text().is_some_and(|t| t.cold.trailing_last_line.is_some()));
         let trailing_sizes = if has_trailing {
-            inline::measure_trailing_children(&mut taffy, &mut all_nodes[..present_len], &mut self.text, scale)
+            inline::measure_trailing_children(&mut taffy, &all_nodes[..present_len], &mut self.text, scale)
         } else {
             Vec::new()
         };

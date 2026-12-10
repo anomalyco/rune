@@ -82,7 +82,7 @@ fn pool_prunes_stale_idle_textures_after_max_idle_frames() {
     let mut pool: SlotPool<()> = SlotPool::new(1024 * 1024);
     pool.set_max_idle_frames(3);
 
-    drop(pool.acquire(32, 32, fmt, || ()).expect("acquire"));
+    let _ = pool.acquire(32, 32, fmt, || ()).expect("acquire");
     assert_eq!(pool.stats().total_textures, 1);
 
     for _ in 0..3 {

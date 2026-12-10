@@ -1,5 +1,5 @@
 use super::trim::{ContainerTrim, apply_container_trim, parse_itunsmpb, parse_mp4_raw_trim};
-use super::{AudioClip, AudioClipError, AudioTrim};
+use super::{AudioClip, AudioClipError};
 use std::path::Path;
 
 fn fixture(name: &str) -> Vec<u8> {

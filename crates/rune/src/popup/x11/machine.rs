@@ -595,7 +595,7 @@ pub(crate) fn decode_x11_button(detail: u8, mods: Mods) -> Option<X11ButtonActio
         1 => Some(X11ButtonAction::Pointer(PointerButton::Primary)),
         2 => Some(X11ButtonAction::Pointer(PointerButton::Middle)),
         3 => Some(X11ButtonAction::Pointer(PointerButton::Secondary)),
-        4 | 5 | 6 | 7 => {
+        4..=7 => {
             let (raw_x, raw_y) = match detail {
                 4 => (0.0_f32, 1.0_f32),
                 5 => (0.0, -1.0),

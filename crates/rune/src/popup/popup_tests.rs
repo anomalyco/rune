@@ -90,7 +90,7 @@ struct MockBackend {
 }
 
 impl MockBackend {
-    fn new() -> (Box<dyn PopupBackend>, Rc<RefCell<MockShared>>) {
+    fn create() -> (Box<dyn PopupBackend>, Rc<RefCell<MockShared>>) {
         let shared = Rc::new(RefCell::new(MockShared {
             supported: true,
             ..Default::default()
@@ -297,7 +297,7 @@ fn sample_placement() -> PopupPlacement {
 }
 
 fn host_with_mock() -> (PopupHost, Rc<RefCell<MockShared>>) {
-    let (backend, shared) = MockBackend::new();
+    let (backend, shared) = MockBackend::create();
     (PopupHost::with_mock_backend(backend), shared)
 }
 

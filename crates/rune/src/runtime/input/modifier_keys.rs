@@ -325,9 +325,9 @@ impl RuntimeCore {
         if self.kbd.modifier_keys() {
             one.key_repeat = false;
             let app_first = self.kbd.focus.path().is_none();
-            if app_first && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
-                took = true;
-            } else if self.run_input_key(app, ev, one) {
+            if (app_first && app.has_on_key() && Tx::took(app.on_key(ev, one), one))
+                || self.run_input_key(app, ev, one)
+            {
                 took = true;
             } else if !app_first && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
                 log_event!(self, "key {:?}", ev.key);

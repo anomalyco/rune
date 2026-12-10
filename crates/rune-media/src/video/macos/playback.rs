@@ -324,10 +324,8 @@ pub(in crate::video) fn resolve_frame_time(
         };
     }
     let mut best = 0.0_f64;
-    for candidate in [raw, cur, floor.filter(|t| t.is_finite())] {
-        if let Some(t) = candidate {
-            best = best.max(t);
-        }
+    for t in [raw, cur, floor.filter(|t| t.is_finite())].into_iter().flatten() {
+        best = best.max(t);
     }
     best
 }

@@ -579,18 +579,15 @@ fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> 
     }
     let max_bytes = match params.get("maxBytes") {
         None | Some(Value::Null) => DEFAULT_CAPTURE_MAX_BYTES,
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| (MIN_CAPTURE_MAX_BYTES..=MAX_DECODE_BYTES).contains(&n))
-                .ok_or_else(|| {
-                    format!(
-                        "capture.save \"maxBytes\" must be an integer in {MIN_CAPTURE_MAX_BYTES}..={MAX_DECODE_BYTES}"
-                    )
-                })?;
-            n
-        }
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| (MIN_CAPTURE_MAX_BYTES..=MAX_DECODE_BYTES).contains(&n))
+            .ok_or_else(|| {
+                format!(
+                    "capture.save \"maxBytes\" must be an integer in {MIN_CAPTURE_MAX_BYTES}..={MAX_DECODE_BYTES}"
+                )
+            })?,
     };
     let allow_keys = parse_optional_allow_keys(&params)?;
     let build_id = match params.get("buildId") {

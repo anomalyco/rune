@@ -141,7 +141,6 @@ mod resting_app_wake_tests {
     };
     use crate::runtime::RuntimeCore;
     use crate::time::Instant;
-    use crate::window::DriverBridge;
     use crate::window::WakeEvent;
     use crate::window::host::app::{TypedWindowApp, WindowApp};
     use crate::window::host::draw::{

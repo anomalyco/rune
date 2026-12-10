@@ -390,7 +390,7 @@ impl RuntimeCore {
     ) -> Result<ScaledPaint, String> {
         let (srgb_blend, fade_stops) = (self.paint.srgb_blend(), self.fade_stops());
         let mode = IsolatedScaleMode::Scaled { target_scale: scale, ratio };
-        let mut guard = ScaledGuard::enter(self, order);
+        let guard = ScaledGuard::enter(self, order);
         let walk_res = guard.core.run_isolated_paint_walk(order, mode, scope);
         let mut instances = std::mem::take(&mut guard.core.instances);
         let marks = std::mem::take(&mut guard.core.marks);

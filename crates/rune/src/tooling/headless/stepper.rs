@@ -679,7 +679,7 @@ impl<S: 'static> HeadlessStepper<S> {
         let submit_start = crate::time::now();
         {
             let _submit = StageGuard::enter(FrameStage::Submit);
-            drop(self.renderer.submit(&self.gpu.queue, encoder));
+            let _ = self.renderer.submit(&self.gpu.queue, encoder);
         }
         let submit_ms = sanitize_ms(submit_start.elapsed().as_secs_f64() * 1000.0);
         let encode_ms = sanitize_ms(upload_ms + encode_start.elapsed().as_secs_f64() * 1000.0);

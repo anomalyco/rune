@@ -354,8 +354,8 @@ fn prefers_contrast_more_alone_sets_increased_contrast_and_reruns_view() {
 #[test]
 fn fullscreen_event_updates_cx_and_short_circuits_unchanged_values() {
     #[derive(Default)]
-    struct FsState(Arc<std::cell::RefCell<Vec<bool>>>);
-    let seen = Arc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+    struct FsState(std::rc::Rc<std::cell::RefCell<Vec<bool>>>);
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
     let seen_init = seen.clone();
     let spec = AppSpec::new(
         "web-fullscreen",

@@ -614,7 +614,7 @@ impl Keymap {
             })
             .map(|(idx, b)| (precedence_of(b, idx, root_to_leaf), b))
             .collect();
-        active.sort_by(|a, b| b.0.cmp(&a.0));
+        active.sort_by_key(|b| Reverse(b.0));
         let mut best: Option<(LabelPrecedence, &KeySequence)> = None;
         for (prec, binding) in &active {
             if binding.action.as_deref() != Some(action) {
@@ -699,8 +699,8 @@ impl Keymap {
                 longer.push((prec, binding));
             }
         }
-        exact.sort_by(|a, b| b.0.cmp(&a.0));
-        longer.sort_by(|a, b| b.0.cmp(&a.0));
+        exact.sort_by_key(|b| Reverse(b.0));
+        longer.sort_by_key(|b| Reverse(b.0));
 
         // A longer sequence stays active only if no higher-precedence explicit unbind suppresses it.
         let mut prefix_chord: Option<Chord> = None;

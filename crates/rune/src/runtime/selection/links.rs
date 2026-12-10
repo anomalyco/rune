@@ -542,7 +542,7 @@ impl RuntimeCore {
             let i = self.tree.index_of_path(path)?;
             self.tree.nodes[i].text().is_some_and(|t| !t.cold.links.is_empty()).then_some(self.tree.nodes[i].id)
         };
-        let hovered = self.pointer.pos.and_then(|_| self.pointer.hovered.as_deref()).and_then(link_id);
+        let hovered = self.pointer.pos.and(self.pointer.hovered.as_deref()).and_then(link_id);
         let focused = self.edit.link_focus()
             .filter(|_| self.kbd.focus.keyboard())
             .and_then(|_| self.kbd.focus.path())

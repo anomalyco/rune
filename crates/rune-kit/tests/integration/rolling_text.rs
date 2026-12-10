@@ -167,7 +167,7 @@ fn a_shrinking_number_fades_its_leading_digit_in_place() {
 #[test]
 fn a_burst_retargets_from_where_the_wheel_is_with_its_velocity() {
     let mut rt = runtime("1");
-    let ones = |rt: &Runtime<S>| columns(rt, "n").into_iter().filter(|c| !c.exiting).next_back().unwrap();
+    let ones = |rt: &Runtime<S>| columns(rt, "n").into_iter().rfind(|c| !c.exiting).unwrap();
     let start = roll(&rt, &ones(&rt));
     let mut ys = Vec::new();
     for (i, v) in ["2", "3", "4", "5", "14", "8"].iter().enumerate() {
@@ -201,7 +201,7 @@ fn reduced_motion_lands_wheels_at_once() {
 #[test]
 fn a_trailing_label_grows_to_the_left_and_its_unit_holds_still() {
     let mut rt = with("9s", false, true);
-    let s_x = |rt: &Runtime<S>| columns(rt, "n").into_iter().filter(|c| !c.exiting).next_back().unwrap().rect[0];
+    let s_x = |rt: &Runtime<S>| columns(rt, "n").into_iter().rfind(|c| !c.exiting).unwrap().rect[0];
     let x0 = s_x(&rt);
     retext(&mut rt, "10s");
     let mut drift = 0.0f32;
