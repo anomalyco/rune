@@ -13,7 +13,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Normalises `app_id` into a `<app-id>.desktop` filename without doubling `.desktop`.
 pub(super) fn desktop_filename(app_id: &str) -> String {
     let stem = app_id.strip_suffix(".desktop").unwrap_or(app_id);
-    format!("{stem}.desktop")
+    [stem, ".desktop"].concat()
 }
 
 /// Resolves the XDG autostart directory from environment variables per the XDG Base Directory
@@ -203,9 +203,10 @@ pub(super) fn enable_in_dir(
 ) -> Result<LoginItemStatus, LoginItemError> {
     std::fs::create_dir_all(dir)
         .map_err(|e| LoginItemError::Failed(format!("create autostart directory: {e}")))?;
-    let target = dir.join(desktop_filename(app_id));
+    let file = desktop_filename(app_id);
+    let target = dir.join(&file);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{}.{}.{seq}.tmp", desktop_filename(app_id), std::process::id()));
+    let tmp = dir.join(format!(".{file}.{}.{seq}.tmp", std::process::id()));
     let contents = format_desktop_entry(display_name, exe, args);
     if let Err(e) = std::fs::write(&tmp, contents.as_bytes()) {
         std::fs::remove_file(&tmp).ok();

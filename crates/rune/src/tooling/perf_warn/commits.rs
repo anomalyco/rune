@@ -100,7 +100,7 @@ impl CommitMeter {
     /// A view's layout read of `key`, made at `at`, moved, so the view runs again.
     #[cfg(debug_assertions)]
     pub(crate) fn read(&mut self, key: &str, at: Option<&'static std::panic::Location<'static>>) {
-        self.meter.sources.push(Source { site: format!("read {key}"), cause: Cause::Read, subject: Some(key.to_owned()), at });
+        self.meter.sources.push(Source { site: ["read ", key].concat(), cause: Cause::Read, subject: Some(key.to_owned()), at });
     }
 
     /// The frame's commits are done. `scrolling`: a hand, momentum or a glide moves a viewport;
@@ -113,7 +113,7 @@ impl CommitMeter {
         match instant.filter(|_| committed) {
             Some(key) => {
                 m.instant += 1;
-                if m.instant == INSTANT_FRAMES { super::warn_once(format!("instant scroll {key}"), || instant_message(key)); }
+                if m.instant == INSTANT_FRAMES { super::warn_once(["instant scroll ", key].concat(), || instant_message(key)); }
             }
             None => m.instant = 0,
         }
@@ -124,7 +124,7 @@ impl CommitMeter {
         }
         m.frames += 1;
         if !committed { return; }
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: Vec<&str> = Vec::with_capacity(sources.len());
         for s in &sources {
             if seen.contains(&s.site.as_str()) { continue; }
             seen.push(&s.site);
@@ -141,7 +141,7 @@ impl CommitMeter {
             };
             if count >= COMMITS && count * SHARE >= m.frames {
                 let frames = m.frames;
-                super::warn_once(format!("scroll commit {}", s.site), || message(s, count, frames));
+                super::warn_once(["scroll commit ", s.site.as_str()].concat(), || message(s, count, frames));
             }
         }
     }
@@ -172,7 +172,7 @@ fn message(s: &Source, count: u32, frames: u32) -> String {
                     (None, key) => format!("the view's layout read of {key:?}{at}"),
                 },
             };
-            (format!("{read} moved and"),
+            (read + " moved and",
              if window.is_some() { "read `Cx::layout_size` or `Cx::layout` (unscrolled) unless the view needs where the \
                  element is in the window, and then only through `window_layout_with` and what it computes" }
              else { "read only what the view needs (`Cx::layout_size`, `Cx::layout_with`), or follow it with \

@@ -47,7 +47,10 @@ pub fn make_layer_blur(device: &wgpu::Device) {
 /// `crates/rune-gpu/src/metal/builtin_table.rs` (`SOURCES`).
 #[doc(hidden)]
 pub fn builtin_wgsl_hash(wgsl: &str) -> String {
-    blake3::hash(wgsl.replace("\r\n", "\n").as_bytes()).to_hex()[..32].to_string()
+    // Borrow LF-only sources (the common case) instead of copying them through `replace`.
+    let lf: std::borrow::Cow<'_, str> =
+        if wgsl.contains("\r\n") { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
+    blake3::hash(lf.as_bytes()).to_hex()[..32].to_owned()
 }
 
 /// How many pipelines Rune's Metal backend compiled at runtime because its precompiled library

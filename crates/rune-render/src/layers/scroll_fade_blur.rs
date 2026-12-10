@@ -553,12 +553,12 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
 
 /// Complete WGSL source for Pass 1 (1D fade-axis blur).
 pub fn pass1_source() -> String {
-    format!("{BLUR_PASS_BODY_WGSL}\n{PROGRESSIVE_GAUSSIAN_WGSL}")
+    [BLUR_PASS_BODY_WGSL, "\n", PROGRESSIVE_GAUSSIAN_WGSL].concat()
 }
 
 /// Complete WGSL source for Pass 2 (`clip.wgsl` + cross-axis blur + fade composite).
 pub fn composite_source() -> String {
-    format!("{}\n{COMPOSITE_BODY_WGSL}\n{PROGRESSIVE_GAUSSIAN_WGSL}", super::super::uber_wgsl::CLIP)
+    [super::super::uber_wgsl::CLIP, "\n", COMPOSITE_BODY_WGSL, "\n", PROGRESSIVE_GAUSSIAN_WGSL].concat()
 }
 
 /// Lazily compiled pipelines for Pass 1 (fade-axis blur into `layer_format`) and Pass 2
