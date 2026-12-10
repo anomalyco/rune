@@ -298,7 +298,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                 keyboard_focus_held,
                 origin,
                 ..
-            } = state.clone()
+            } = *state
             else {
                 return Effects::none();
             };
@@ -571,7 +571,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
             live_children,
         } => begin_dismiss(state, reason, live_children, None),
 
-        PopupEvent::CompositorPopupDone { live_children } => match state.clone() {
+        PopupEvent::CompositorPopupDone { live_children } => match *state {
             PopupState::PendingConfigure {
                 grab_attached: true,
                 trigger_serial,

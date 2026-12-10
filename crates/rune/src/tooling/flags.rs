@@ -494,40 +494,31 @@ pub(super) fn help_text() -> String {
     let mut regular = String::from("usage: <app> [window]\n");
     let mut experimental = String::from("\nExperimental flags (subject to change):\n");
     for spec in flags_for(true) {
-        let Some(line) = help_line(spec) else { continue };
-        if spec.experimental {
-            experimental.push_str(&line);
-        } else {
-            regular.push_str(&line);
-        }
+        let out = if spec.experimental { &mut experimental } else { &mut regular };
+        push_help_line(out, spec);
     }
     regular.push_str(&experimental);
     regular.push_str("\n  other arguments are passed to the app (rune::tooling::extra_args)\n");
     regular
 }
 
-/// One flag's help line, `  --name [VALUE]  description`, in the first column that fits; `None`
-/// for a flag gated behind a Cargo feature.
-fn help_line(spec: &FlagSpec) -> Option<String> {
+/// Appends one flag's help line, `  --name [VALUE]  description`, in the first column that fits;
+/// nothing for a flag gated behind a Cargo feature. Writes straight into `out`: no per-line
+/// `String`, usage buffer or `" ".repeat(pad)` allocation (`{:pad$}` pads in place).
+fn push_help_line(out: &mut String, spec: &FlagSpec) {
+    use std::fmt::Write as _;
     if spec.feature.is_some() {
-        return None;
+        return;
     }
-    let mut usage = spec.name.to_owned();
-    match spec.value {
-        FlagValue::None => {}
-        FlagValue::Required(value) => {
-            usage.push(' ');
-            usage.push_str(value);
-        }
-        FlagValue::Optional(value) => {
-            usage.push_str(" [");
-            usage.push_str(value);
-            usage.push(']');
-        }
-    }
+    let (open, value, close) = match spec.value {
+        FlagValue::None => ("", "", ""),
+        FlagValue::Required(value) => (" ", value, ""),
+        FlagValue::Optional(value) => (" [", value, "]"),
+    };
     const COLUMN: usize = 22;
-    let pad = COLUMN.saturating_sub(usage.len()).max(1);
-    Some(format!("  {usage}{}{}\n", " ".repeat(pad), spec.description))
+    let usage_len = spec.name.len() + open.len() + value.len() + close.len();
+    let pad = COLUMN.saturating_sub(usage_len).max(1);
+    writeln!(out, "  {}{open}{value}{close}{:pad$}{}", spec.name, "", spec.description).ok();
 }
 
 /// Static metadata for every command-line flag Rune's tooling parser accepts in this build.

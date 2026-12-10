@@ -103,14 +103,11 @@ pub(super) fn rgba_to_top_down_bgrx_on_white(rgba: &[u8]) -> Vec<u8> {
 
 /// Encodes `text` as a NUL-terminated UTF-16 buffer, stripping interior NULs.
 pub(super) fn encode_wide(text: &str) -> Vec<u16> {
-    let mut wide: Vec<u16> = text
-        .chars()
-        .filter(|&c| c != '\0')
-        .flat_map(|c| {
-            let mut buf = [0u16; 2];
-            c.encode_utf16(&mut buf).to_vec()
-        })
-        .collect();
+    // A NUL char is the lone unit 0 and no surrogate is 0, so filtering units strips exactly the
+    // interior NULs. UTF-16 never needs more units than UTF-8 has bytes: one exact-bound buffer,
+    // no per-char `Vec`.
+    let mut wide = Vec::with_capacity(text.len() + 1);
+    wide.extend(text.encode_utf16().filter(|&u| u != 0));
     wide.push(0);
     wide
 }

@@ -219,7 +219,7 @@ impl RuntimeCore {
     pub(crate) fn paste_target(&self) -> Option<String> {
         self.editable_focused_input()
             .filter(|i| i.access.is_some())
-            .and(self.kbd.focus.owned())
+            .and_then(|_| self.kbd.focus.owned())
     }
 
     /// What the paste target hears: every form, images too, for a field with
