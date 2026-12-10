@@ -39,8 +39,9 @@ pub fn max_side() -> u32 {
 #[doc(hidden)]
 pub const IMAGE_PAGE_START_ROWS: u32 = 64;
 /// Unshown frames a live (`strong_count > 0`) slot on shelf page 0 stays resident before
-/// [`ImageAtlas::end_frame`] evicts it (~3.6 s at 165 Hz), stopping offscreen/closed-tab icons
-/// from fragmenting page 0 indefinitely while keeping brief flickers warm.
+/// [`ImageAtlas::end_frame`] evicts it (scales with frame rate: ~3.6 s at 165 Hz, ~10 s at
+/// 60 Hz), stopping offscreen/closed-tab icons from fragmenting page 0 indefinitely while keeping
+/// brief flickers warm.
 pub(crate) const PAGE0_UNSHOWN_GRACE_FRAMES: u64 = 600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,7 +610,7 @@ impl ImageAtlas {
         for (i, page) in self.pages.iter_mut().enumerate() {
             if page.live_slots == 0 && !held(i) {
                 page.empty();
-            } else if !held(i) && !(page.data.is_empty() && has_dropped_owner(i)) {
+            } else if !held(i) && !(page.data.is_empty() && (has_dropped_owner(i) || page.has_pending_patch())) {
                 page.shrink_if_oversized();
             }
         }

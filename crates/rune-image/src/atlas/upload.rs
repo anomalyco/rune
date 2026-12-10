@@ -334,9 +334,10 @@ impl ImageAtlas {
     }
 
     /// Flags high-`y` live slots on sparse shelf pages (`height >= IMAGE_PAGE_START_ROWS * 2`,
-    /// live slot area `< 25%` of `used_rows * width`) with `relocate = true` only when the slot
-    /// actually fits in a lower band below `target_packed_rows`, so the next frame packs them down
-    /// without re-flagging unmovable slots every trim cycle.
+    /// live slot area `< 25%` of `used_rows * width`) whose bottom exceeds `target_packed_rows`
+    /// with `relocate = true` only when the slot actually fits in a lower band below
+    /// `(height / 2).min(slot.y)`, so the next frame packs them down without stranding slots when
+    /// band 0 is full or re-flagging unmovable slots every trim cycle.
     pub(super) fn flag_sparse_high_slots(&mut self, deferred: &[bool]) {
         const MIN_SPARSE_HEIGHT: u32 = super::IMAGE_PAGE_START_ROWS * 2;
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
@@ -391,7 +392,9 @@ impl ImageAtlas {
                 && slot.y > 0
                 && slot.y.saturating_add(slot.h) > cut
                 && slot.live.strong_count() > 0
-                && pages[slot.page].shelves.can_fit_below(slot.w, slot.h, cut.min(slot.y))
+                && pages[slot.page]
+                    .shelves
+                    .can_fit_below(slot.w, slot.h, (pages[slot.page].height / 2).min(slot.y))
             {
                 slot.relocate = true;
             }

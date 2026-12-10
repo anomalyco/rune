@@ -12,16 +12,13 @@ use rune_core::machine::Effects;
 
 use crate::pixels::{IMAGE_ATLAS_SIZE, IMAGE_PAGE_START_ROWS};
 
-/// Consecutive sparse active trims required before shrinking a `2×` oversized shelf page
-/// (`used_rows <= height / 2`, `< 4×`).
-const SPARSE_TRIMS_BEFORE_2X_SHRINK: u8 = 2;
-
 /// Explicit hysteresis state machine governing active shelf-page shrinking during `trim_unused`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ShelfShrinkState {
     #[default]
     Active,
-    Sparse { streak: u8 },
+    /// Observed one sparse `>= 2×` oversized active trim; a second consecutive sparse trim shrinks.
+    SparseOnce,
 }
 
 /// Input event for [`ShelfShrinkState::step`].
@@ -29,7 +26,9 @@ pub(crate) enum ShelfShrinkState {
 pub(crate) enum ShelfShrinkEvent {
     /// Active trim tick observing the page's current `(used_rows, height)` and rounded `target_h`.
     Trim { used_rows: u32, height: u32, target_h: u32 },
-    /// Shelf height grew, crossed above half-height, or reset (`empty`, direct shrink, or page reset).
+    /// An allocation pushed `used_rows` above `height / 2` (or grew the page's height).
+    Dense,
+    /// The page was emptied, reset, or shrunk directly (`rest` / `shrink_to_fit_rows`).
     Reset,
 }
 
@@ -41,36 +40,38 @@ pub(crate) enum ShelfShrinkEffect {
 
 impl ShelfShrinkState {
     pub(crate) fn step(&mut self, event: ShelfShrinkEvent) -> Effects<ShelfShrinkEffect> {
-        match event {
-            ShelfShrinkEvent::Reset => {
+        match (*self, event) {
+            (_, ShelfShrinkEvent::Dense | ShelfShrinkEvent::Reset) => {
                 *self = Self::Active;
                 Effects::none()
             }
-            ShelfShrinkEvent::Trim { used_rows, height, target_h } => {
-                if used_rows == 0 || height <= IMAGE_PAGE_START_ROWS || target_h >= height {
-                    *self = Self::Active;
-                    return Effects::none();
-                }
-                if height >= target_h.saturating_mul(4) {
-                    *self = Self::Active;
-                    return Effects::one(ShelfShrinkEffect::ShrinkToFit);
-                }
-                if used_rows <= height / 2 {
-                    let next_streak = match *self {
-                        Self::Active => 1,
-                        Self::Sparse { streak } => streak.saturating_add(1),
-                    };
-                    if next_streak >= SPARSE_TRIMS_BEFORE_2X_SHRINK {
-                        *self = Self::Active;
-                        Effects::one(ShelfShrinkEffect::ShrinkToFit)
-                    } else {
-                        *self = Self::Sparse { streak: next_streak };
-                        Effects::none()
-                    }
-                } else {
-                    *self = Self::Active;
-                    Effects::none()
-                }
+            (_, ShelfShrinkEvent::Trim { used_rows, height, target_h })
+                if used_rows == 0 || height <= IMAGE_PAGE_START_ROWS || target_h >= height =>
+            {
+                *self = Self::Active;
+                Effects::none()
+            }
+            (_, ShelfShrinkEvent::Trim { height, target_h, .. })
+                if height >= target_h.saturating_mul(4) =>
+            {
+                *self = Self::Active;
+                Effects::one(ShelfShrinkEffect::ShrinkToFit)
+            }
+            (Self::Active, ShelfShrinkEvent::Trim { used_rows, height, .. })
+                if used_rows <= height / 2 =>
+            {
+                *self = Self::SparseOnce;
+                Effects::none()
+            }
+            (Self::SparseOnce, ShelfShrinkEvent::Trim { used_rows, height, .. })
+                if used_rows <= height / 2 =>
+            {
+                *self = Self::Active;
+                Effects::one(ShelfShrinkEffect::ShrinkToFit)
+            }
+            (_, ShelfShrinkEvent::Trim { .. }) => {
+                *self = Self::Active;
+                Effects::none()
             }
         }
     }
@@ -581,6 +582,12 @@ impl ImagePage {
         }
     }
 
+    /// Whether this page holds a queued incremental sub-rectangle patch (`update_rects`) that
+    /// depends on the existing GPU texture contents until drained.
+    pub(crate) fn has_pending_patch(&self) -> bool {
+        self.pending.iter().any(|p| p.data.is_patch())
+    }
+
     pub(crate) fn reset_shelves(&mut self) {
         self.shelves.reset();
         self.pending.clear();
@@ -666,9 +673,9 @@ impl ImagePage {
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
-            let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+            let _ = self.shrink_state.step(ShelfShrinkEvent::Dense);
         } else if self.shelves.used_rows() > self.height / 2 {
-            let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+            let _ = self.shrink_state.step(ShelfShrinkEvent::Dense);
         }
         Some(at)
     }
