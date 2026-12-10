@@ -39,6 +39,13 @@ impl PreviewManifest {
     }
 }
 
+/// Formats the serialize failure out of line: only a failed write pays for the message.
+#[cold]
+#[inline(never)]
+fn serialize_err(e: &dyn Display) -> String {
+    format!("failed to serialize preview manifest: {e}")
+}
+
 struct PrettyJson {
     buf: Vec<u8>,
     depth: usize,
@@ -49,11 +56,10 @@ struct PrettyJson {
 impl PrettyJson {
     fn finish(mut self) -> Result<String, String> {
         if let Some(e) = self.err {
-            return Err(format!("failed to serialize preview manifest: {e}"));
+            return Err(serialize_err(&e));
         }
         self.buf.push(b'\n');
-        String::from_utf8(self.buf)
-            .map_err(|e| format!("failed to serialize preview manifest: {e}"))
+        String::from_utf8(self.buf).map_err(|e| serialize_err(&e))
     }
 
     fn newline_indent(&mut self) {

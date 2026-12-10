@@ -2,6 +2,13 @@
 
 use crate::runtime::RuntimeCore;
 
+/// Formats a rejected flag value out of line: only a bad command line pays for it.
+#[cold]
+#[inline(never)]
+fn flag_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Accessibility preference overrides supplied via `--prefer` or a `{"prefer": {...}}` script
 /// event. `None` leaves the runtime's current value (default `false`, or an active `RUNE_*`
 /// capture preset) untouched.
@@ -81,7 +88,7 @@ pub(crate) fn mark_time(v: &str) -> Option<String> {
 }
 
 pub(crate) fn try_num(s: &str) -> Result<f64, String> {
-    s.trim().parse().map_err(|_| format!("not a number: {s}"))
+    s.trim().parse().map_err(|_| flag_err(format_args!("not a number: {s}")))
 }
 
 pub(super) fn positive(s: &str) -> Option<f32> {
@@ -94,11 +101,11 @@ pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
     for raw in v.split(',') {
         let part = raw.trim();
         if part.is_empty() {
-            return Err(format!("--tree-at needs comma-separated times or mark:NAME[+-S]: {v}"));
+            return Err(flag_err(format_args!("--tree-at needs comma-separated times or mark:NAME[+-S]: {v}")));
         }
         if let Some(mark) = mark_time(part) {
             if mark.is_empty() {
-                return Err(format!("--tree-at mark needs a name: {v}"));
+                return Err(flag_err(format_args!("--tree-at mark needs a name: {v}")));
             }
             out.push(TreeTime::Mark(mark));
         } else {
@@ -106,7 +113,7 @@ pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
                 .parse::<f64>()
                 .ok()
                 .filter(|t| t.is_finite() && *t >= 0.0)
-                .ok_or_else(|| format!("--tree-at times must be non-negative seconds or mark:NAME[+-S]: {v}"))?;
+                .ok_or_else(|| flag_err(format_args!("--tree-at times must be non-negative seconds or mark:NAME[+-S]: {v}")))?;
             out.push(TreeTime::Seconds(t));
         }
     }
@@ -115,7 +122,7 @@ pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
 
 fn parse_dimensions(flag: &str, v: &str) -> Result<(f32, f32), String> {
     v.split_once('x').and_then(|(w, h)| Some((positive(w)?, positive(h)?)))
-        .ok_or_else(|| format!("{flag} is WxH, both above 0: {v}"))
+        .ok_or_else(|| flag_err(format_args!("{flag} is WxH, both above 0: {v}")))
 }
 
 /// `--size WxH`, in points.
@@ -129,7 +136,7 @@ pub(crate) fn parse_stage(v: &str) -> Result<(f32, f32), String> {
 }
 
 pub(crate) fn parse_scale(v: &str) -> Result<f32, String> {
-    positive(v).ok_or_else(|| format!("--scale is a number above 0: {v}"))
+    positive(v).ok_or_else(|| flag_err(format_args!("--scale is a number above 0: {v}")))
 }
 
 /// `--prefer reduce-motion,reduce-transparency,increase-contrast` (any non-empty comma-separated subset).
@@ -140,12 +147,12 @@ pub(crate) fn parse_prefer(v: &str) -> Result<PreferPrefs, String> {
             "reduce-motion" => out.reduce_motion = Some(true),
             "reduce-transparency" => out.reduce_transparency = Some(true),
             "increase-contrast" => out.increase_contrast = Some(true),
-            "" => return Err(format!(
+            "" => return Err(flag_err(format_args!(
                 "--prefer needs comma-separated preferences (reduce-motion, reduce-transparency, increase-contrast): {v:?}"
-            )),
-            other => return Err(format!(
+            ))),
+            other => return Err(flag_err(format_args!(
                 "unknown --prefer value {other:?}; expected reduce-motion, reduce-transparency, or increase-contrast"
-            )),
+            ))),
         }
     }
     Ok(out)
@@ -157,7 +164,7 @@ pub(crate) fn parse_text_scale(v: &str) -> Result<f32, String> {
         .parse::<f32>()
         .ok()
         .and_then(crate::platform::text_scale::sanitize)
-        .ok_or_else(|| format!("--text-scale must be a finite number above 0: {v}"))
+        .ok_or_else(|| flag_err(format_args!("--text-scale must be a finite number above 0: {v}")))
 }
 
 pub(crate) fn parse_scroll_bars(v: &str) -> Result<crate::ScrollBars, String> {
@@ -165,7 +172,7 @@ pub(crate) fn parse_scroll_bars(v: &str) -> Result<crate::ScrollBars, String> {
         "always" => Ok(crate::ScrollBars::Always),
         "when-scrolling" => Ok(crate::ScrollBars::WhenScrolling),
         "automatic" | "auto" => Ok(crate::ScrollBars::Automatic),
-        _ => Err(format!("--scroll-bars is when-scrolling, always or automatic: {v}")),
+        _ => Err(flag_err(format_args!("--scroll-bars is when-scrolling, always or automatic: {v}"))),
     }
 }
 
@@ -184,8 +191,8 @@ pub(crate) fn parse_font_smoothing(v: &str) -> Result<crate::FontSmoothing, Stri
         .iter()
         .find_map(|&(name, mode)| s.eq_ignore_ascii_case(name).then_some(mode))
         .ok_or_else(|| {
-            format!(
+            flag_err(format_args!(
                 "--font-smoothing is on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write or clear-type: {v}"
-            )
+            ))
         })
 }
