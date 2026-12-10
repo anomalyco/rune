@@ -352,7 +352,7 @@ pub fn append_sampled_layer_instances(
     let s = sanitize_scale(dpi_scale);
     let (dx_px, dy_px) = sample_translation_px(sample, content, s);
     let start = out.len();
-    let src_marks = content.marks.as_deref();
+    let src_marks = content.marks.as_deref().map(Vec::as_slice);
 
     match sample.compositing {
         CompositingMode::Direct => {

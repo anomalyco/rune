@@ -572,6 +572,7 @@ impl PresentBridge {
         if self.prev_contents.capacity() > 16 {
             self.prev_contents.shrink_to(0);
         }
+        self.capture_pool.clear();
         shrink_vec_to_zero(&mut self.frame_captures, 16);
         shrink_vec_to_zero(&mut self.drained_z_slots, 16);
         self.chrome_paint_spans.clear();
@@ -620,6 +621,7 @@ impl PresentBridge {
         self.chrome_paint_spans.clear();
         self.contents.clear();
         self.prev_contents.clear();
+        self.capture_pool.clear();
         self.base_instances = Vec::new();
         self.base_marks = None;
         self.base_overlay_hits = Vec::new();
@@ -707,7 +709,7 @@ impl PresentBridge {
             + self.pending_present.capacity() * size_of::<PendingHostFrame>()
             + self.layer_gens.capacity() * size_of::<(RetainedLayerId, TargetGeneration)>()
             + self.target_gens.capacity() * size_of::<(TargetId, TargetGeneration)>();
-        contents + prev + base + aux
+        contents + prev + base + aux + self.capture_pool.approx_heap_bytes()
     }
 
     pub(super) fn update_gauge(&mut self) {
