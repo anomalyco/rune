@@ -31,7 +31,7 @@ impl RuntimeCore {
         (!self.reduced_motion && self.paint.animated_icons_shown())
             || self.paint.shader_clocks_active()
             || self.edit.caret_blink.is_pulsing()
-            || self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id)))
+            || (!self.reduced_motion && self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id))))
     }
 
     /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
@@ -313,6 +313,9 @@ impl RuntimeCore {
             self.check_resting_raster();
         }
         if let Some(at) = waits { self.wake_for_motion(at); }
+        if !animating && let Some(at) = self.slack_hold_wake_at() {
+            self.wake_for_motion(at);
+        }
         if reveals && self.reveal_fps() > 0.0 {
             if animating {
                 sources |= AnimSource::REVEAL;

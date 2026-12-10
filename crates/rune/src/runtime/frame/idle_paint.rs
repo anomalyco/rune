@@ -57,13 +57,16 @@ impl RuntimeCore {
         // keeping the armed wake intact across skipped quiet frames.
         let loop_wake_ok = match self.motion.loop_wake() {
             None => true,
-            Some((due, _)) => {
+            Some((due, at)) => {
                 self.clock < due
-                    && self
+                    && (self
                         .edit
                         .caret_blink
                         .due()
                         .is_some_and(|(_, blink_due)| (due - blink_due).abs() < 1e-6)
+                        || self
+                            .slack_hold_wake_at()
+                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
             }
         };
         self.tree.built

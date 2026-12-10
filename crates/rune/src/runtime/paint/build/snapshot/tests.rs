@@ -788,3 +788,102 @@ fn snapshot_isolates_mono_span_features_and_preserves_mono_element_features() {
     let mono = runs("mono").into_iter().next().expect("mono element run");
     assert_eq!((mono.style.family, mono.style.features), (crate::tok::Family::Mono, "'cv05' 1"));
 }
+
+#[test]
+fn reveal_fades_multi_paragraph_pill_and_bare_images_in_live_and_snapshot() {
+    use crate::render::KIND_IMAGE;
+
+    #[derive(Clone)]
+    struct Streamed {
+        extended: bool,
+        badge: Pixels,
+    }
+    fn view(s: &Streamed, _: &mut Cx<Streamed>) -> El {
+        let src = if s.extended {
+            "first paragraph\nsecond @logo bareimg"
+        } else {
+            "first paragraph"
+        };
+        let mut t = text(src).key("msg").w(360.0).wrap().by_line().reveal(0.40);
+        if let Some(i) = src.find("@logo") {
+            t = t.pill_with_image(i..i + 5, PillStyle::new().bg(Color::WHITE), s.badge.clone());
+        }
+        if let Some(i) = src.find("bareimg") {
+            t = t.inline_icon(i, InlineIcon::image(s.badge.clone()).size(14.0));
+        }
+        col().size(360.0, 120.0).child(t)
+    }
+
+    let init = Streamed {
+        extended: false,
+        badge: Pixels::from_rgba(4, 4, vec![255; 64]),
+    };
+    let mut rt_snap = Runtime::new(init.clone(), view, (360.0, 120.0), Env::new(true, 1.0));
+    let mut rt_gpu = Runtime::new(init, view, (360.0, 120.0), Env::new(true, 1.0));
+    rt_snap.frame_snapshot(0.0);
+    rt_gpu.frame(0.0);
+
+    rt_snap.update(|s, _| s.extended = true);
+    rt_gpu.update(|s, _| s.extended = true);
+
+    // At dt=0.0 before their staggered start times, unstarted inline images have o == 0.0 and
+    // emit zero KIND_IMAGE instances or snapshot Image commands.
+    let pre = rt_snap.frame_snapshot(0.0);
+    rt_gpu.frame(0.0);
+    assert!(
+        !pre.snapshot.commands.iter().any(|c| matches!(c, PaintCommand::Image { .. })),
+        "unrevealed inline images must emit no snapshot Image command at o == 0"
+    );
+    assert!(
+        !rt_gpu.instances.iter().any(|inst| (inst.params[1] - KIND_IMAGE).abs() < 0.5),
+        "unrevealed inline images must emit no GPU KIND_IMAGE instance at o == 0"
+    );
+
+    // Step 40 ms into the 400 ms reveal: both paragraph-2 images (pill leading image + bare inline image)
+    // must fade with their words rather than flashing at full opacity 1.0.
+    let mid = rt_snap.frame_snapshot(0.04);
+    assert!(rt_gpu.frame(0.04));
+    assert_balanced(&mid.snapshot);
+
+    let mut snap_img_alphas = Vec::new();
+    let mut active_group: Option<f32> = None;
+    for cmd in &mid.snapshot.commands {
+        match cmd {
+            PaintCommand::PushOpacityGroup(a) => active_group = Some(*a),
+            PaintCommand::Pop => active_group = None,
+            PaintCommand::Image { .. } => snap_img_alphas.push(active_group.unwrap_or(1.0)),
+            _ => {}
+        }
+    }
+    assert!(
+        !snap_img_alphas.is_empty() && snap_img_alphas.iter().all(|&a| a < 0.85),
+        "pill and bare images in snapshot must fade with reveal, got {snap_img_alphas:?}"
+    );
+
+    let gpu_img_alphas: Vec<f32> = rt_gpu
+        .instances
+        .iter()
+        .filter(|inst| (inst.params[1] - KIND_IMAGE).abs() < 0.5)
+        .map(|inst| inst.fill[3])
+        .collect();
+    assert_eq!(gpu_img_alphas.len(), 2, "expected 2 inline KIND_IMAGE instances");
+    assert!(
+        gpu_img_alphas.iter().all(|&a| a < 0.85),
+        "live GPU pill and bare image instances must fade with reveal, got {gpu_img_alphas:?}"
+    );
+
+    // After settling, both images reach full opacity 1.0 with no PushOpacityGroup needed.
+    let settled = rt_snap.frame_snapshot(0.60);
+    assert!(!rt_gpu.frame(0.60));
+    assert_balanced(&settled.snapshot);
+    let settled_gpu: Vec<f32> = rt_gpu
+        .instances
+        .iter()
+        .filter(|inst| (inst.params[1] - KIND_IMAGE).abs() < 0.5)
+        .map(|inst| inst.fill[3])
+        .collect();
+    assert!(
+        settled_gpu.iter().all(|&a| (a - 1.0).abs() < 1e-4),
+        "settled pill and bare image instances reach full alpha: {settled_gpu:?}"
+    );
+}

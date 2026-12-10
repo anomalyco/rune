@@ -200,3 +200,394 @@ fn content_growth_past_fixed_margin_while_stationary_reports_true() {
     }
     assert_eq!(&rt.state.reports[before..], &[true]);
 }
+
+#[test]
+fn slack_held_arms_deadline_wake_with_zero_idle_frames_and_virtual_instant_preserves_it() {
+    #[derive(Default)]
+    struct DockState {
+        rows: usize,
+        dock: f32,
+    }
+    fn dock_view(s: &DockState, _: &mut Cx<DockState>) -> El {
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth({
+                let mut g = crate::el::GrowthSpec::default();
+                g.spring = crate::Spring::new(0.08, 0.0);
+                g.edge.mask_max = 0.0;
+                g.edge.floor = 0.0;
+                g
+            })
+            .virtual_rows(
+                s.rows,
+                48.0,
+                |_: &DockState, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |_: &DockState, i| el().w_full().h(if i >= 30 { 12.0 } else { 48.0 }),
+            );
+        col()
+            .size(320.0, 400.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(stack),
+            )
+            .child(el().key("dock").w_full().h(s.dock))
+    }
+
+    let mut rt = crate::runtime::Runtime::new(
+        DockState { rows: 30, dock: 120.0 },
+        dock_view,
+        (320.0, 400.0),
+        crate::runtime::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    for _ in 0..8 {
+        if !rt.animating {
+            break;
+        }
+        rt.frame(1.0 / 120.0);
+    }
+
+    // Shrink the dock by 84 pt on a fast 25 ms tween while a small 12 pt row grows in (~20 ms):
+    // once both the dock resize and row growth land, ~72 pt of freed room sits in `SlackPhase::Held`
+    // waiting out `SLACK_WAIT` (120 ms) with zero active scene/growth tracks.
+    rt.update(|s, tx| {
+        s.dock = 36.0;
+        s.rows = 31;
+        tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
+    });
+    let scroll_idx = rt.core().scroll_viewport("scroll").unwrap();
+    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let mut animating_at_hold = true;
+    for _ in 0..48 {
+        animating_at_hold = rt.frame(1.0 / 120.0);
+        if !animating_at_hold {
+            break;
+        }
+    }
+    let held_h = rt.scroll.scrolls[&scroll_id].slack.height();
+    assert!(
+        held_h > 20.0 && matches!(rt.scroll.scrolls[&scroll_id].slack.phase, SlackPhase::Held { .. }),
+        "expected >20 pt Held slack, got {:?}",
+        rt.scroll.scrolls[&scroll_id].slack
+    );
+    assert!(
+        !animating_at_hold && !rt.animating,
+        "SlackPhase::Held must not keep continuous 120 Hz frames alive"
+    );
+    let wake = rt.wake_deadline().expect("SlackPhase::Held must arm a deadline wake");
+    assert!(
+        wake > rt.clock + 0.02 && wake <= rt.clock + SLACK_WAIT + 1e-4,
+        "wake deadline {wake} should lie within (clock, clock + SLACK_WAIT] (clock={})",
+        rt.clock
+    );
+    assert!(
+        rt.paint.fast.idle_stamp.is_some(),
+        "SlackPhase::Held wake must remain idle_paint_eligible"
+    );
+    assert!(!rt.frame(0.01));
+
+    // Internal virtual-scroll `Commit::Instant` pass preserves active `Slack` instead of landing it.
+    {
+        let (core, mut app) = rt.split_mut();
+        core.commit_virtual_scroll(
+            &mut app,
+            &crate::el::Tx { commit: crate::el::Commit::Instant, ..crate::el::Tx::default() },
+        );
+    }
+    assert!(
+        (rt.scroll.scrolls[&scroll_id].slack.height() - held_h).abs() < 0.5,
+        "internal virtual-scroll instant commit must preserve active Slack ({held_h} -> {})",
+        rt.scroll.scrolls[&scroll_id].slack.height()
+    );
+
+    // Waking at exact `wake - rt.clock` (no extra +1/120 margin) exits `SlackPhase::Held` into
+    // `SlackPhase::Closing` (`animating == true`) and glides shut.
+    let wait_rem = wake - rt.clock;
+    assert!(rt.frame(wait_rem), "exact wake_deadline() must exit Held into Closing");
+    assert!(matches!(rt.scroll.scrolls[&scroll_id].slack.phase, SlackPhase::Closing));
+    let mut guard = 0;
+    while (rt.animating || rt.wake_deadline().is_some()) && guard < 240 {
+        rt.frame(1.0 / 120.0);
+        guard += 1;
+    }
+    assert!(
+        rt.scroll.scrolls[&scroll_id].slack.height().abs() < 0.05,
+        "slack closed smoothly to zero: {}",
+        rt.scroll.scrolls[&scroll_id].slack.height()
+    );
+
+    // Exact IEEE-754 deadline across 120 Hz timestamps including `grew_at = 8.0 / 120.0`
+    // (`(8/120 + 0.12) - 8/120 < 0.12`), under both `PassiveShapeMode::Live` and `Hold` (`QuietTimer`).
+    for passive_mode in [crate::el::PassiveShapeMode::Live, crate::el::PassiveShapeMode::Hold] {
+        let mut saw_ulp_shortage = false;
+        for tick in [1_u32, 5, 7, 8, 9, 10, 12, 16, 20, 24] {
+            let mut sub_rt = crate::runtime::Runtime::new(
+                DockState { rows: 30, dock: 120.0 },
+                dock_view,
+                (320.0, 400.0),
+                crate::runtime::Env::new(true, 1.0),
+            );
+            sub_rt.core_mut().paint.passive_shape_mode = passive_mode;
+            sub_rt.frame(0.0);
+            sub_rt.frame(1.0 / 120.0);
+            let sid = sub_rt.tree.nodes[sub_rt.core().scroll_viewport("scroll").unwrap()].id;
+            sub_rt.update(|s, tx| {
+                s.dock = 36.0;
+                s.rows = 31;
+                tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
+            });
+            for _ in 0..48 {
+                if !sub_rt.frame(1.0 / 120.0) {
+                    break;
+                }
+            }
+            assert!(
+                sub_rt.scroll.scrolls[&sid].slack.height() > 20.0,
+                "tick={tick}: expected active Held slack, got {:?}",
+                sub_rt.scroll.scrolls[&sid].slack
+            );
+            let target_grew_at = f64::from(tick) / 120.0;
+            sub_rt.core_mut().motion.clear_loop_wake();
+            sub_rt.core_mut().paint.fast.idle_stamp = None;
+            sub_rt.core_mut().t = target_grew_at;
+            sub_rt.core_mut().clock = target_grew_at;
+            sub_rt.core_mut().scene.set_time(target_grew_at);
+            if let Some(st) = sub_rt.core_mut().scroll.scrolls.get_mut(&sid) {
+                st.slack.phase = SlackPhase::Held { grew_at: target_grew_at };
+            }
+            // First `frame(0.0)` runs `build()` at exact `clock == t == target_grew_at`, arming `loop_wake`
+            // and caching `idle_stamp`; second `frame(0.0)` exercises `try_skip_idle_paint` under `Hold`.
+            assert!(!sub_rt.frame(0.0));
+            assert!(!sub_rt.frame(0.0));
+            assert_eq!(
+                sub_rt.scroll.scrolls[&sid].slack.phase,
+                SlackPhase::Held { grew_at: target_grew_at },
+                "tick={tick} mode={passive_mode:?}: expected Held at grew_at={target_grew_at}"
+            );
+            let due = sub_rt.wake_deadline().expect("Held must arm wake_deadline");
+            let rem = due - sub_rt.clock;
+            saw_ulp_shortage |= rem < SLACK_WAIT;
+            assert!(
+                due > sub_rt.clock,
+                "tick={tick} mode={passive_mode:?}: due {due} must be > clock {}",
+                sub_rt.clock
+            );
+            assert!(
+                sub_rt.frame(rem),
+                "tick={tick} mode={passive_mode:?}: exact due-clock wake must exit Held without stranding"
+            );
+            assert!(
+                matches!(sub_rt.scroll.scrolls[&sid].slack.phase, SlackPhase::Closing),
+                "tick={tick} mode={passive_mode:?}: expected Closing at exact due"
+            );
+        }
+        assert!(saw_ulp_shortage, "matrix must exercise IEEE-754 (grew_at + SLACK_WAIT) - grew_at < SLACK_WAIT");
+    }
+
+    // Hidden scroll containers and zero-dt unstepped Held entries must never spin `wake == rt.clock`.
+    #[derive(Default)]
+    struct HideDock {
+        rows: usize,
+        dock: f32,
+        hide: bool,
+    }
+    fn hide_view(s: &HideDock, _: &mut Cx<HideDock>) -> El {
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth({
+                let mut g = crate::el::GrowthSpec::default();
+                g.spring = crate::Spring::new(0.08, 0.0);
+                g.edge.mask_max = 0.0;
+                g.edge.floor = 0.0;
+                g
+            })
+            .virtual_rows(
+                s.rows,
+                48.0,
+                |_: &HideDock, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |_: &HideDock, i| el().w_full().h(if i >= 30 { 12.0 } else { 48.0 }),
+            );
+        col()
+            .size(320.0, 400.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .hidden(s.hide)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(stack),
+            )
+            .child(el().key("dock").w_full().h(s.dock))
+    }
+    let mut hrt = crate::runtime::Runtime::new(
+        HideDock { rows: 30, dock: 120.0, hide: false },
+        hide_view,
+        (320.0, 400.0),
+        crate::runtime::Env::new(true, 1.0),
+    );
+    hrt.frame(0.0);
+    hrt.frame(1.0 / 120.0);
+    hrt.update(|s, tx| {
+        s.dock = 36.0;
+        s.rows = 31;
+        tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
+    });
+    for _ in 0..48 {
+        if !hrt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    assert!(hrt.wake_deadline().is_some());
+    hrt.update(|s, _| s.hide = true);
+    hrt.frame(0.25);
+    assert_eq!(hrt.wake_deadline(), None, "hidden scroll container with Held slack must not arm or spin wakes");
+
+    // Explicit user `tx.instant()` still lands `Slack` immediately.
+    rt.update(|s, tx| {
+        s.dock = 120.0;
+        tx.settle();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        s.dock = 36.0;
+        s.rows = 32;
+        tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
+    });
+    for _ in 0..8 {
+        rt.frame(1.0 / 120.0);
+    }
+    assert!(rt.scroll.scrolls[&scroll_id].slack.height() > 20.0);
+    rt.update(|_, tx| {
+        tx.instant();
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.scroll.scrolls[&scroll_id].slack.height(),
+        0.0,
+        "explicit user tx.instant() must land Slack"
+    );
+}
+
+#[test]
+fn explicit_scroll_to_and_scroll_into_view_away_from_max_drop_pinned_slack() {
+    #[derive(Default)]
+    struct JumpDock {
+        rows: usize,
+        dock: f32,
+    }
+    fn jump_view(s: &JumpDock, _: &mut Cx<JumpDock>) -> El {
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth({
+                let mut g = crate::el::GrowthSpec::default();
+                g.spring = crate::Spring::new(0.08, 0.0);
+                g.edge.mask_max = 0.0;
+                g.edge.floor = 0.0;
+                g
+            })
+            .virtual_rows(
+                s.rows,
+                48.0,
+                |_: &JumpDock, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |_: &JumpDock, i| el().w_full().h(if i >= 30 { 12.0 } else { 48.0 }),
+            );
+        col()
+            .size(320.0, 400.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(stack),
+            )
+            .child(el().key("dock").w_full().h(s.dock))
+    }
+
+    let arm_held_slack = || {
+        let mut rt = crate::runtime::Runtime::new(
+            JumpDock { rows: 30, dock: 120.0 },
+            jump_view,
+            (320.0, 400.0),
+            crate::runtime::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 120.0);
+        rt.update(|s, tx| {
+            s.dock = 36.0;
+            s.rows = 31;
+            tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
+        });
+        for _ in 0..48 {
+            if !rt.frame(1.0 / 120.0) {
+                break;
+            }
+        }
+        let sid = rt.tree.nodes[rt.core().scroll_viewport("scroll").unwrap()].id;
+        assert!(
+            rt.scroll.scrolls[&sid].slack.height() > 20.0,
+            "expected active positive slack, got {:?}",
+            rt.scroll.scrolls[&sid].slack
+        );
+        (rt, sid)
+    };
+
+    // 1. Explicit instant `scroll_to_y("scroll", 0.0)` lands on exact y = 0.0 (not 0.0 + slack).
+    let (mut rt_jump, sid_jump) = arm_held_slack();
+    rt_jump.update_if(|_, tx| {
+        tx.scroll_to_y("scroll", 0.0);
+        false
+    });
+    rt_jump.frame(1.0 / 120.0);
+    rt_jump.frame(1.0 / 120.0);
+    assert_eq!(rt_jump.scroll.scrolls[&sid_jump].slack.height(), 0.0);
+    assert!(
+        rt_jump.scroll.scrolls[&sid_jump].offset.abs() < 1e-6,
+        "scroll_to_y(0.0) must land on exact 0.0, got {}",
+        rt_jump.scroll.scrolls[&sid_jump].offset
+    );
+
+    // 2. Explicit `scroll_into_view("r0")` lands on exact y = 0.0 (not 0.0 + slack).
+    let (mut rt_rev, sid_rev) = arm_held_slack();
+    rt_rev.update_if(|_, tx| {
+        tx.scroll_into_view("r0");
+        false
+    });
+    rt_rev.frame(1.0 / 120.0);
+    rt_rev.frame(1.0 / 120.0);
+    assert_eq!(rt_rev.scroll.scrolls[&sid_rev].slack.height(), 0.0);
+    assert!(
+        rt_rev.scroll.scrolls[&sid_rev].offset.abs() < 1e-6,
+        "scroll_into_view(r0) must land on exact 0.0, got {}",
+        rt_rev.scroll.scrolls[&sid_rev].offset
+    );
+
+    // 3. Explicit animated `scroll_to_y_animated` glides cleanly to exact destination y = 96.0.
+    let (mut rt_glide, sid_glide) = arm_held_slack();
+    rt_glide.update_if(|_, tx| {
+        tx.scroll_to_with("scroll", 0.0, 96.0, crate::tok::motion::GLIDE);
+        false
+    });
+    for _ in 0..180 {
+        if !rt_glide.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    assert_eq!(rt_glide.scroll.scrolls[&sid_glide].slack.height(), 0.0);
+    assert!(
+        (rt_glide.scroll.scrolls[&sid_glide].offset - 96.0).abs() < 0.05,
+        "animated scroll_to_y_with(96.0) must land on 96.0, got {}",
+        rt_glide.scroll.scrolls[&sid_glide].offset
+    );
+}

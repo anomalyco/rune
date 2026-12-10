@@ -151,7 +151,7 @@ impl MotionState {
                         .entry(n.id)
                         .and_modify(|l| {
                             l.retime_with_times(spec, times, t);
-                            l.enabled(true, t);
+                            l.set_enabled(true, t, land_loops);
                         })
                         .or_insert_with(|| match times {
                             Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
@@ -161,7 +161,7 @@ impl MotionState {
                         track.finish();
                     }
                 } else if let Some(l) = self.loops.get_mut(&n.id) {
-                    l.enabled(false, t);
+                    l.set_enabled(false, t, land_loops);
                 }
             }
         }

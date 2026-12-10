@@ -130,7 +130,7 @@ pub(crate) struct PaintState {
     pub(super) deco_scratch: Vec<PaintedDeco>,
     pub(super) piece_spans_scratch: Vec<crate::text::Span>,
     pub(super) pill_icons_scratch: Vec<crate::text::PillIcon>,
-    pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2])>,
+    pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2], u32)>,
     pub(super) bare_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
     pub(super) bare_all_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
     pub(super) pages_scratch: Vec<(u16, u32)>,

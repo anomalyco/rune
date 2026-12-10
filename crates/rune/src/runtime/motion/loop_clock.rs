@@ -53,6 +53,11 @@ impl tracks::MotionState {
         t + self.loop_clock.lead * f64::from(scene.store().node_time_scale(id))
     }
 
+    #[inline]
+    pub(in crate::runtime) fn loop_lead(&self) -> f64 {
+        self.loop_clock.lead
+    }
+
     /// The frame's step: commits after it start their loops where they are.
     #[inline]
     pub(in crate::runtime) fn loops_stepped(&mut self) {

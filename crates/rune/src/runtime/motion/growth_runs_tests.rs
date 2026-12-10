@@ -252,3 +252,284 @@ fn last_streaming_row_lands_with_superseded_false_and_no_velocity_spike() {
         "last-row end-of-stream must not spike velocity ({v_at_end} -> {max_land_v})"
     );
 }
+
+#[test]
+fn growth_run_handles_unmounted_head_vanished_row_and_shutting_velocity_handoff() {
+    use crate::growth::{FoldGlide, GrowTrack, substeps};
+    use rune_motion::NodeId;
+
+    let id = |n: u64| NodeId(n);
+    let fold_kind = Some((FoldGlide { spring: Spring::new(0.26, 0.0), feather: Some(10.0) }, f32::INFINITY));
+
+    // 1. Unmounted `first` row in a waiting `GrowthRun` must not deadlock on an unrelated paced row.
+    let (paced_id, r0, r1) = (id(10), id(20), id(21));
+    let mut grows = HashMap::default();
+    let mut paced = GrowTrack::settled(10.0);
+    paced.set_kind(true, false, None);
+    paced.retarget(80.0);
+    paced.set_kind(false, false, None);
+    grows.insert(paced_id, paced);
+    for r in [r0, r1] {
+        let mut g = GrowTrack::settled(0.0);
+        g.set_kind(false, false, fold_kind);
+        g.retarget(30.0);
+        grows.insert(r, g);
+    }
+    let mut stack = Stack::default();
+    stack.order = vec![r1, paced_id]; // `r0` (`first`) is absent; `paced_id` is below `r1`
+    stack.runs.push(GrowthRun::link(&[r0, r1], &grows).unwrap());
+    let (_, grown) = tracks::MotionState::step_growth_runs(
+        &mut stack,
+        &mut grows,
+        substeps(1.0 / 60.0),
+        GrowthSpec::default(),
+    );
+    assert!(grown > 0.0, "unmounted head row must not deadlock GrowthRun at h == 0");
+
+    // 2. Opening `GrowthRun` breaks when a middle row vanishes from `grows` and `order`.
+    let (a0, a1, a2) = (id(30), id(31), id(32));
+    let mut open_grows = HashMap::default();
+    for r in [a0, a1, a2] {
+        let mut g = GrowTrack::settled(0.0);
+        g.set_kind(false, false, fold_kind);
+        g.retarget(30.0);
+        open_grows.insert(r, g);
+    }
+    let mut open_run = GrowthRun::link(&[a0, a1, a2], &open_grows).unwrap();
+    open_run.step(substeps(0.08), GrowthSpec::default().spring, &GrowthSpec::default().edge, &mut open_grows);
+    open_grows.remove(&a1);
+    assert!(
+        !open_run.commit(&[a0, a2], &mut open_grows),
+        "opening GrowthRun with vanished middle row must break"
+    );
+
+    // 3. Shutting `GrowthRun` broken mid-collapse hands off negative velocity only to mid-flight rows
+    //    (`0 < h < extent` and `h != target`), never to rows sitting at `h == extent == target`.
+    let (s0, s1) = (id(40), id(41));
+    let mut shut_grows = HashMap::default();
+    for r in [s0, s1] {
+        let mut g = GrowTrack::settled(30.0);
+        g.set_kind(false, false, fold_kind);
+        g.retarget(0.0);
+        shut_grows.insert(r, g);
+    }
+    let mut shut_run = GrowthRun::link(&[s0, s1], &shut_grows).unwrap();
+    shut_run.step(substeps(0.05), GrowthSpec::default().spring, &GrowthSpec::default().edge, &mut shut_grows);
+    shut_grows.get_mut(&s0).unwrap().retarget(30.0);
+    let s1_h = shut_grows[&s1].h;
+    assert!(s1_h > 0.5 && s1_h < 29.5, "expected s1 mid-collapse, got {s1_h}");
+    assert!(!shut_run.commit(&[s0, s1], &mut shut_grows));
+    assert!(
+        shut_grows[&s1].v < -1.0,
+        "mid-collapse shutting row must inherit negative run velocity, got {}",
+        shut_grows[&s1].v
+    );
+    assert_eq!(
+        shut_grows[&s0].v,
+        0.0,
+        "row already at its reopened target=extent must not receive negative shutting velocity"
+    );
+}
+
+#[test]
+fn streaming_withheld_line_uses_soft_feather_while_moving_and_clears_at_0hz_rest() {
+    use crate::text;
+
+    struct StreamRow {
+        body: String,
+    }
+    fn view(s: &StreamRow, _: &mut Cx<StreamRow>) -> El {
+        col()
+            .w(240.0)
+            .growth(GrowthSpec::default())
+            .child(
+                col()
+                    .key("msg")
+                    .w_full()
+                    .streaming(true)
+                    .child(text(&s.body).key("t").w_full().wrap().reveal(2.5)),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        StreamRow { body: "first line of streaming text".into() },
+        view,
+        (240.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let msg_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("msg")).unwrap();
+    let msg_id = rt.tree.nodes[msg_idx].id;
+
+    let next_dt = |rt: &Runtime<StreamRow>| -> f64 {
+        if rt.animating {
+            1.0 / 120.0
+        } else if let Some(due) = rt.wake_deadline() {
+            (due - rt.clock).max(1.0 / 120.0)
+        } else {
+            1.0 / 120.0
+        }
+    };
+
+    // 1. Climb onto a fresh short trailing line (`"\nhi"`) and catch up to a true 0-Hz streaming
+    // pause (`!rt.animating && rt.wake_deadline().is_none()`): `stream_height_lag` still withholds
+    // >5 pt, and once both growth and reveal settle, `row_mask` must return to `0.0`.
+    rt.update(|s, _| s.body.push_str(" wraps onto line two\nhi"));
+    let mut frames = 0;
+    while frames < 360 && (frames == 0 || rt.animating || rt.wake_deadline().is_some()) {
+        let dt = next_dt(&rt);
+        rt.frame(dt);
+        frames += 1;
+        let idx = rt.tree.node_index[&msg_id];
+        let withheld = rt.tree.nodes[idx].local.h - rt.motion.grows[&msg_id].target;
+        assert!(withheld > 1.0, "expected stream_height_lag withheld > 1 pt, got {withheld}");
+    }
+    assert!(
+        !rt.animating && rt.wake_deadline().is_none(),
+        "streaming row settled to 0 Hz with no pending wake during pause"
+    );
+    let settled_idx = rt.tree.node_index[&msg_id];
+    let settled_withheld = rt.tree.nodes[settled_idx].local.h - rt.motion.grows[&msg_id].target;
+    assert!(settled_withheld > 5.0, "partial trailing line still withholds {settled_withheld} pt");
+    assert_eq!(
+        rt.paint.row_mask[settled_idx],
+        GrowthSpec::default().edge.floor,
+        "resting 0-Hz streaming pause must return row_mask to spec.edge.floor (0.0), not stay stuck"
+    );
+    let h_caught_up = rt.motion.grows[&msg_id].h;
+    assert!(
+        rt.paint.edge_top.get(&msg_id).copied().unwrap_or(0.0) >= h_caught_up - 0.5,
+        "caught-up streaming row must preserve edge_top at {h_caught_up}, got {:?}",
+        rt.paint.edge_top.get(&msg_id)
+    );
+
+    // 2. Append a few words on that same withheld trailing line: `GrowTrack` finishes its ~4 pt
+    // climb quickly (`g.mask == 0.0`) while `.reveal(2.5)` continues fading on its reveal wake
+    // cadence (`reveal_k > 0`), keeping the softened withheld feather active without moving
+    // `edge_top` upward, then returning cleanly to `0.0` at 0-Hz rest.
+    rt.update(|s, _| s.body.push_str(" three words"));
+    let mut peak_mask = 0.0_f32;
+    let mut saw_withheld_only_feather = false;
+    let mut guard = 0;
+    while guard < 360 && (guard == 0 || rt.animating || rt.wake_deadline().is_some()) {
+        let dt = next_dt(&rt);
+        rt.frame(dt);
+        guard += 1;
+        let idx = rt.tree.node_index[&msg_id];
+        let g = &rt.motion.grows[&msg_id];
+        let withheld = rt.tree.nodes[idx].local.h - g.target;
+        assert!(withheld > 1.0, "expected trailing line to stay partially withheld, got {withheld}");
+        let mask = rt.paint.row_mask[idx];
+        peak_mask = peak_mask.max(mask);
+        if !g.moving() && g.mask <= 0.01 && rt.motion.has_fading_reveals(&rt.scene) && mask > 1.0 {
+            saw_withheld_only_feather = true;
+        }
+        assert!(
+            g.h - mask >= h_caught_up - 0.5,
+            "feather top {} retreated above previously caught-up height {h_caught_up}",
+            g.h - mask
+        );
+    }
+    assert!(
+        !rt.animating && rt.wake_deadline().is_none(),
+        "streaming row settled back to 0 Hz after second burst"
+    );
+    assert!(
+        peak_mask > GrowthSpec::default().edge.floor + 1.0,
+        "expected softened streaming/withheld feather > floor, got {peak_mask}"
+    );
+    assert!(
+        saw_withheld_only_feather,
+        "expected withheld_floor feather boost while word reveal is still fading after GrowTrack settles"
+    );
+    let end_idx = rt.tree.node_index[&msg_id];
+    assert_eq!(
+        rt.paint.row_mask[end_idx],
+        GrowthSpec::default().edge.floor,
+        "after settling to 0 Hz again, resting row_mask returns cleanly to 0.0"
+    );
+}
+
+#[test]
+fn runtime_zero_hz_pause_decays_streaming_grow_track_identically_to_stepped_frames() {
+    #[derive(Clone)]
+    struct StreamBox {
+        h: f32,
+    }
+    fn view(s: &StreamBox, _: &mut Cx<StreamBox>) -> El {
+        col()
+            .w(240.0)
+            .growth(GrowthSpec::default())
+            .child(el().key("row").w_full().h(s.h).streaming(true))
+    }
+
+    let pump_stream = |rt: &mut Runtime<StreamBox>| -> rune_motion::NodeId {
+        rt.frame(0.0);
+        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
+        for step_idx in 0..72 {
+            if step_idx % 6 == 0 {
+                rt.update(|s, _| s.h += 18.0);
+            }
+            rt.frame(1.0 / 120.0);
+        }
+        let mut guard = 0;
+        while rt.animating && guard < 240 {
+            rt.frame(1.0 / 120.0);
+            guard += 1;
+        }
+        assert!(!rt.animating, "row must catch up and sleep at 0 Hz");
+        id
+    };
+
+    let mut stepped = Runtime::new(StreamBox { h: 24.0 }, view, (240.0, 600.0), Env::new(true, 1.0));
+    let mut sleeping = Runtime::new(StreamBox { h: 24.0 }, view, (240.0, 600.0), Env::new(true, 1.0));
+    let mut direct = Runtime::new(StreamBox { h: 24.0 }, view, (240.0, 600.0), Env::new(true, 1.0));
+    let id_step = pump_stream(&mut stepped);
+    let id_sleep = pump_stream(&mut sleeping);
+    let id_direct = pump_stream(&mut direct);
+
+    let pre_pause_rate = sleeping.motion.grows[&id_sleep].arrival_rates().1;
+    assert!(pre_pause_rate > 30.0, "expected active arrival rate before pause, got {pre_pause_rate}");
+
+    // 1. Stepped reference: 72 idle frames at 120 Hz (0.60 s), then new chunk + 1 frame.
+    for _ in 0..72 {
+        assert!(!stepped.frame(1.0 / 120.0));
+    }
+    let decayed_before_chunk = stepped.motion.grows[&id_step].arrival_rates().1;
+    assert!(
+        decayed_before_chunk < pre_pause_rate * 0.45,
+        "stepped rest must decay arrival rate ({pre_pause_rate} -> {decayed_before_chunk})"
+    );
+    stepped.update(|s, _| s.h += 20.0);
+    stepped.frame(1.0 / 120.0);
+
+    // 2. 0-Hz window sleep via FrameClock (`advance_by`): zero intermediate frames across 0.60 s!
+    sleeping.update(|s, _| s.h += 20.0);
+    crate::frame::clock::advance_by(&mut sleeping, 72.0 / 120.0 + 1.0 / 120.0);
+
+    let g_step = &stepped.motion.grows[&id_step];
+    let g_sleep = &sleeping.motion.grows[&id_sleep];
+    let (raw_step, rate_step) = g_step.arrival_rates();
+    let (raw_sleep, rate_sleep) = g_sleep.arrival_rates();
+    assert!(
+        (rate_sleep - rate_step).abs() < 1e-3 && (raw_sleep - raw_step).abs() < 1e-3,
+        "0-Hz sleep must decay rate identically to 120 Hz frames: sleep=({raw_sleep}, {rate_sleep}) vs stepped=({raw_step}, {rate_step})",
+    );
+    assert!(
+        (g_sleep.h - g_step.h).abs() < 1e-3 && (g_sleep.v - g_step.v).abs() < 1e-2,
+        "post-pause climb trajectory must match stepped frames: sleep=({}, {}) vs stepped=({}, {})",
+        g_sleep.h,
+        g_sleep.v,
+        g_step.h,
+        g_step.v,
+    );
+
+    // 3. Direct headless `rt.frame(0.60)` with pending update after 0-Hz pause also decays rate.
+    direct.update(|s, _| s.h += 20.0);
+    direct.frame(0.60);
+    let rate_direct = direct.motion.grows[&id_direct].arrival_rates().1;
+    assert!(
+        rate_direct < pre_pause_rate * 0.65,
+        "direct rt.frame(0.60) after 0-Hz pause must decay stale rate ({pre_pause_rate} -> {rate_direct})",
+    );
+}

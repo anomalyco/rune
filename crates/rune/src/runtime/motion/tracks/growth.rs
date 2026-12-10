@@ -40,6 +40,8 @@ impl RuntimeCore {
         // Frame time, stepped in whole substeps and the rest (`growth::substeps`).
         let steps = crate::growth::substeps(dt);
         let now = self.t;
+        let time_scaled = self.motion.time_scaled();
+        let win_scale = f64::from(self.time_scale.max(0.0));
         let mut moving = false;
         let mut placed = false;
         let (mut restored, mut gave) = (Vec::new(), Vec::new());
@@ -98,6 +100,21 @@ impl RuntimeCore {
                 let carrying = k + 2 == n_rows;
                 let superseded = !g.streaming && has_waiting_successor;
                 g.set_superseded(superseded);
+                if !in_run
+                    && !hold_behind_paced
+                    && !g.moving()
+                    && g.paced()
+                    && let Some(prev) = g.rested_at
+                {
+                    let node_k = if time_scaled {
+                        self.scene.store().node_time_scale(*id).max(0.0)
+                    } else {
+                        1.0
+                    };
+                    let k = win_scale * f64::from(node_k);
+                    let unstepped = ((self.clock - prev).max(0.0) * k - f64::from(dt * node_k)).max(0.0) as f32;
+                    g.advance_rest(unstepped);
+                }
                 let mut left = dt.min(1.0);
                 for step in steps.filter(|_| !in_run && !hold_behind_paced) {
                     if !stack.pending_heights.is_empty() {
@@ -132,6 +149,7 @@ impl RuntimeCore {
                     gave.push((*id, (h0 - g.h) * share));
                 }
                 let now_moving = g.moving();
+                g.rested_at = (!now_moving && g.paced()).then_some(self.clock);
                 if !now_moving {
                     g.give = None;
                 }

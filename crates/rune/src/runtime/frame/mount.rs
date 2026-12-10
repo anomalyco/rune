@@ -122,8 +122,11 @@ impl RuntimeCore {
                 tx.commit.merge(commit_mode)
             };
             self.settled |= commit.lands();
+            let preserve_scroll_slack = tx.preserve_scroll_slack
+                || (commit == Commit::Instant && !tx.commit.lands() && tx.commit != Commit::Instant && commit_mode != Commit::Instant);
             let mut follow_tx = Tx {
                 commit,
+                preserve_scroll_slack,
                 unprompted: tx.unprompted && !asked_motion,
                 asked_motion,
                 motion,

@@ -151,7 +151,10 @@ impl RuntimeCore {
                 anchors.push((jumps.len() - 1, r.key, r.y.unwrap_or(0.0), r.anchor));
                 let id = self.tree.nodes[i].id;
                 self.cancel_glide_reveal_for(id);
-                if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.halt(); }
+                if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                    st.drop_slack_away_from_end(to.min(st.max));
+                    st.halt();
+                }
                 continue;
             }
             let Some(i) = self.scroll_viewport_on(&r.key, r.x.is_some(), r.y.is_some()) else { continue };
@@ -189,9 +192,13 @@ impl RuntimeCore {
                 }
             }
             if let Some(to) = snap_y {
-                st.fold_slack();
-                if let Some(spring) = glide && (to.min(st.max) - st.offset).abs() > 0.5 {
-                    let end = to.min(st.max);
+                let end = to.min(st.max);
+                if end < st.max - 1e-6 {
+                    st.drop_slack_away_from_end(end);
+                } else {
+                    st.fold_slack();
+                }
+                if let Some(spring) = glide && (end - st.offset).abs() > 0.5 {
                     if r.pre_jump {
                         let reach = scroll_bottom::GLIDE_REACH * view_h;
                         let before = st.offset;
@@ -625,7 +632,9 @@ impl requests::ScrollTables {
                 st.x.offset = to.min(st.x.max);
             } else {
                 st.slack.cancel_negative();
-                st.offset = to.min(st.max);
+                let end = to.min(st.max);
+                st.drop_slack_away_from_end(end);
+                st.offset = end;
                 // The jump halted the old motion when queued. Don't cancel a later
                 // request in the same transaction to glide from the new offset.
                 if st.glide().is_none() { st.land(stick); }

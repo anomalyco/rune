@@ -498,7 +498,7 @@ pub(in crate::runtime) fn unchanged_node_resting(
         && memo_reuse::same_visual(&n.vis, &o.vis)
         && text_color(n) == text_color(o)
         && n.text().is_none_or(|t| {
-            t.reveal < 0.0 || motion.reveal_caught_up(n.id, t.display_str(n.input.as_deref()).len())
+            t.reveal < 0.0 || motion.reveal_caught_up_content(n.id, t.display_str(n.input.as_deref()))
         })
         && scene.is_resting_at(n.id, scene_rect)
         && (motion.stacks.is_empty()
