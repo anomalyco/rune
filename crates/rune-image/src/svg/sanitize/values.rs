@@ -2,7 +2,15 @@
 //! Presentation, style, paint, path, transform, and numeric value validators for
 //! [`super::sanitize_svg`].
 
-use super::{PRESENTATION_ATTRS, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
+use super::{PRESENTATION_ATTRS, SanitizeResult, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
+
+fn bad_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
+    SvgDiagnostic::err_attr(SvgDiagnosticKind::InvalidValue, tag, attr, msg)
+}
+
+fn limit_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
+    SvgDiagnostic::err_attr(SvgDiagnosticKind::LimitExceeded, tag, attr, msg)
+}
 
 const MAX_STYLE_DECLARATIONS: usize = 32;
 /// Upper bound on combined linear scale (column and row norms) across chained and nested transforms.
@@ -20,7 +28,7 @@ fn mul_affine(p: [f64; 6], c: [f64; 6]) -> [f64; 6] {
     ]
 }
 
-fn check_ctm(tag: &str, m: [f64; 6], limits: &SvgLimits) -> Result<(), SvgDiagnostic> {
+fn check_ctm(tag: &str, m: [f64; 6], limits: &SvgLimits) -> SanitizeResult<()> {
     let max_tx = f64::from(limits.max_coord) * 4.0;
     let finite = m.iter().all(|v| v.is_finite());
     let scale_ok = m[0].hypot(m[1]) <= MAX_COMBINED_SCALE
@@ -28,8 +36,7 @@ fn check_ctm(tag: &str, m: [f64; 6], limits: &SvgLimits) -> Result<(), SvgDiagno
         && m[0].hypot(m[2]) <= MAX_COMBINED_SCALE
         && m[1].hypot(m[3]) <= MAX_COMBINED_SCALE;
     if !finite || !scale_ok || m[4].abs() > max_tx || m[5].abs() > max_tx {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::LimitExceeded,
+        return Err(limit_attr(
             tag,
             "transform",
             format!("combined transform exceeds safe scale/translation bounds on <{tag}>"),
@@ -101,7 +108,7 @@ pub(super) fn validate_presentation(
     name: &str,
     val: &str,
     limits: &SvgLimits,
-) -> Result<Pres, SvgDiagnostic> {
+) -> SanitizeResult<Pres> {
     let Some(&canon) = PRESENTATION_ATTRS.iter().find(|&&k| k == name) else {
         return Ok(Pres::Unknown);
     };
@@ -112,8 +119,7 @@ pub(super) fn validate_presentation(
         "stroke-linecap" => match val.trim() {
             "butt" | "round" | "square" => val.trim().to_owned(),
             _ => {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                return Err(bad_attr(
                     tag,
                     canon,
                     format!("invalid stroke-linecap {val:?} on <{tag}>"),
@@ -123,8 +129,7 @@ pub(super) fn validate_presentation(
         "stroke-linejoin" => match val.trim() {
             "miter" | "round" | "bevel" => val.trim().to_owned(),
             _ => {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                return Err(bad_attr(
                     tag,
                     canon,
                     format!("invalid stroke-linejoin {val:?} on <{tag}>"),
@@ -136,8 +141,7 @@ pub(super) fn validate_presentation(
         "fill-rule" | "clip-rule" => match val.trim() {
             "nonzero" | "evenodd" => val.trim().to_owned(),
             _ => {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                return Err(bad_attr(
                     tag,
                     canon,
                     format!("invalid {canon} {val:?} on <{tag}>"),
@@ -149,8 +153,7 @@ pub(super) fn validate_presentation(
         "shape-rendering" => match val.trim() {
             "auto" | "optimizeSpeed" | "crispEdges" | "geometricPrecision" => val.trim().to_owned(),
             _ => {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                return Err(bad_attr(
                     tag,
                     canon,
                     format!("invalid shape-rendering {val:?} on <{tag}>"),
@@ -160,8 +163,7 @@ pub(super) fn validate_presentation(
         "vector-effect" => match val.trim() {
             "none" | "non-scaling-stroke" => val.trim().to_owned(),
             _ => {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                return Err(bad_attr(
                     tag,
                     canon,
                     format!("invalid vector-effect {val:?} on <{tag}>"),
@@ -171,8 +173,7 @@ pub(super) fn validate_presentation(
         "visibility" => match val.trim() {
             "visible" | "hidden" | "collapse" => val.trim().to_owned(),
             _ => {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                return Err(bad_attr(
                     tag,
                     canon,
                     format!("invalid visibility {val:?} on <{tag}>"),
@@ -183,8 +184,7 @@ pub(super) fn validate_presentation(
             "none" => "none".to_owned(),
             "inline" | "block" | "initial" => return Ok(Pres::Drop),
             _ => {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                return Err(bad_attr(
                     tag,
                     canon,
                     format!("invalid display {val:?} on <{tag}>"),
@@ -201,9 +201,9 @@ pub(super) fn validate_safe_style(
     style: &str,
     out: &mut Vec<(&'static str, String)>,
     limits: &SvgLimits,
-) -> Result<(), SvgDiagnostic> {
+) -> SanitizeResult<()> {
     if style.contains('\\') || style.contains("/*") {
-        return Err(SvgDiagnostic::on_attr(
+        return Err(SvgDiagnostic::err_attr(
             SvgDiagnosticKind::DisallowedCssProperty,
             tag,
             "style",
@@ -218,16 +218,14 @@ pub(super) fn validate_safe_style(
         }
         count += 1;
         if count > MAX_STYLE_DECLARATIONS {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::LimitExceeded,
+            return Err(limit_attr(
                 tag,
                 "style",
                 format!("style exceeds {MAX_STYLE_DECLARATIONS} declarations on <{tag}>"),
             ));
         }
         let Some((prop, val)) = decl.split_once(':') else {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::InvalidValue,
+            return Err(bad_attr(
                 tag,
                 "style",
                 format!("malformed style declaration {decl:?} on <{tag}>"),
@@ -248,7 +246,7 @@ pub(super) fn validate_safe_style(
             Pres::Emit(k, v) => set_attr(out, k, v),
             Pres::Drop => out.retain(|(existing, _)| *existing != prop),
             Pres::Unknown => {
-                return Err(SvgDiagnostic::on_attr(
+                return Err(SvgDiagnostic::err_attr(
                     SvgDiagnosticKind::DisallowedCssProperty,
                     tag,
                     prop,
@@ -271,7 +269,7 @@ fn is_safe_css_var(val: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn validate_paint(tag: &str, attr: &str, raw: &str) -> Result<String, SvgDiagnostic> {
+fn validate_paint(tag: &str, attr: &str, raw: &str) -> SanitizeResult<String> {
     let t = raw.trim();
     match t {
         "none" | "currentColor" | "inherit" => Ok(t.to_owned()),
@@ -283,8 +281,7 @@ fn validate_paint(tag: &str, attr: &str, raw: &str) -> Result<String, SvgDiagnos
             if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 Ok(t.to_owned())
             } else {
-                Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                Err(bad_attr(
                     tag,
                     attr,
                     format!("invalid hex color {t:?} in {attr} on <{tag}>"),
@@ -297,8 +294,7 @@ fn validate_paint(tag: &str, attr: &str, raw: &str) -> Result<String, SvgDiagnos
         _ if t.starts_with("rgba(") && t.ends_with(')') => {
             parse_rgb_hex(tag, attr, &t[5..t.len() - 1], true)
         }
-        _ => Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        _ => Err(bad_attr(
             tag,
             attr,
             format!("disallowed paint value {t:?} in {attr} on <{tag}>"),
@@ -306,26 +302,19 @@ fn validate_paint(tag: &str, attr: &str, raw: &str) -> Result<String, SvgDiagnos
     }
 }
 
-fn parse_rgb_hex(
-    tag: &str,
-    attr: &str,
-    args: &str,
-    with_alpha: bool,
-) -> Result<String, SvgDiagnostic> {
+fn parse_rgb_hex(tag: &str, attr: &str, args: &str, with_alpha: bool) -> SanitizeResult<String> {
     let nums = parse_numbers(tag, attr, args, 4)?;
     let want = if with_alpha { 4 } else { 3 };
     if nums.len() != want {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        return Err(bad_attr(
             tag,
             attr,
             format!("invalid rgb/rgba color in {attr} on <{tag}>"),
         ));
     }
-    let ch = |v: f32| -> Result<u8, SvgDiagnostic> {
+    let ch = |v: f32| -> SanitizeResult<u8> {
         if !(0.0..=255.0).contains(&v) {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::InvalidValue,
+            return Err(bad_attr(
                 tag,
                 attr,
                 format!("rgb channel {v} out of [0, 255] in {attr} on <{tag}>"),
@@ -336,8 +325,7 @@ fn parse_rgb_hex(
     let (r, g, b) = (ch(nums[0])?, ch(nums[1])?, ch(nums[2])?);
     if with_alpha {
         if !(0.0..=1.0).contains(&nums[3]) {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::InvalidValue,
+            return Err(bad_attr(
                 tag,
                 attr,
                 format!("rgba alpha out of [0, 1] in {attr} on <{tag}>"),
@@ -354,7 +342,7 @@ pub(super) fn validate_dasharray(
     tag: &str,
     raw: &str,
     limits: &SvgLimits,
-) -> Result<String, SvgDiagnostic> {
+) -> SanitizeResult<String> {
     let t = raw.trim();
     if t == "none" {
         return Ok("none".to_owned());
@@ -366,8 +354,7 @@ pub(super) fn validate_dasharray(
         .filter(|s| !s.is_empty())
     {
         if vals.len() >= limits.max_dash_entries {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::LimitExceeded,
+            return Err(limit_attr(
                 tag,
                 "stroke-dasharray",
                 format!(
@@ -381,8 +368,7 @@ pub(super) fn validate_dasharray(
         vals.push(fmt_num(v));
     }
     if vals.is_empty() || sum < limits.min_dash_sum {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        return Err(bad_attr(
             tag,
             "stroke-dasharray",
             format!("stroke-dasharray {raw:?} invalid or too fine on <{tag}>"),
@@ -391,7 +377,7 @@ pub(super) fn validate_dasharray(
     Ok(vals.join(" "))
 }
 
-fn validate_paint_order(tag: &str, raw: &str) -> Result<String, SvgDiagnostic> {
+fn validate_paint_order(tag: &str, raw: &str) -> SanitizeResult<String> {
     let t = raw.trim();
     if t == "normal" {
         return Ok("normal".to_owned());
@@ -399,8 +385,7 @@ fn validate_paint_order(tag: &str, raw: &str) -> Result<String, SvgDiagnostic> {
     let mut kept: Vec<&str> = Vec::new();
     for tok in t.split_ascii_whitespace() {
         if !matches!(tok, "fill" | "stroke" | "markers") || kept.contains(&tok) {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::InvalidValue,
+            return Err(bad_attr(
                 tag,
                 "paint-order",
                 format!("invalid paint-order {raw:?} on <{tag}>"),
@@ -409,8 +394,7 @@ fn validate_paint_order(tag: &str, raw: &str) -> Result<String, SvgDiagnostic> {
         kept.push(tok);
     }
     if kept.is_empty() {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        return Err(bad_attr(
             tag,
             "paint-order",
             format!("empty paint-order on <{tag}>"),
@@ -419,11 +403,10 @@ fn validate_paint_order(tag: &str, raw: &str) -> Result<String, SvgDiagnostic> {
     Ok(kept.join(" "))
 }
 
-pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> Result<(), SvgDiagnostic> {
+pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> SanitizeResult<()> {
     let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
     if parts.is_empty() || parts.len() > 2 {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        return Err(bad_attr(
             "svg",
             "preserveAspectRatio",
             format!("invalid preserveAspectRatio {raw:?} on <svg>"),
@@ -433,8 +416,7 @@ pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> Result<(), SvgDiagnos
         return if parts.len() == 1 {
             Ok(())
         } else {
-            Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::InvalidValue,
+            Err(bad_attr(
                 "svg",
                 "preserveAspectRatio",
                 format!("invalid preserveAspectRatio {raw:?} on <svg>"),
@@ -457,8 +439,7 @@ pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> Result<(), SvgDiagnos
     if align_ok && meet_ok {
         Ok(())
     } else {
-        Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        Err(bad_attr(
             "svg",
             "preserveAspectRatio",
             format!("invalid preserveAspectRatio {raw:?} on <svg>"),
@@ -470,13 +451,12 @@ pub(super) fn parse_root_dim(
     attr: &str,
     raw: &str,
     limits: &SvgLimits,
-) -> Result<Option<f32>, SvgDiagnostic> {
+) -> SanitizeResult<Option<f32>> {
     let t = raw.trim();
     if let Some(pct) = t.strip_suffix('%') {
         let p = parse_finite("svg", attr, pct)?;
         if !(0.0..=1000.0).contains(&p) || p == 0.0 {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::LimitExceeded,
+            return Err(limit_attr(
                 "svg",
                 attr,
                 format!("{attr} percentage {raw:?} out of bounds on <svg>"),
@@ -487,14 +467,9 @@ pub(super) fn parse_root_dim(
     parse_length("svg", attr, t, limits.min_view_dim, limits.max_view_dim).map(Some)
 }
 
-pub(super) fn validate_points(
-    tag: &str,
-    raw: &str,
-    limits: &SvgLimits,
-) -> Result<String, SvgDiagnostic> {
+pub(super) fn validate_points(tag: &str, raw: &str, limits: &SvgLimits) -> SanitizeResult<String> {
     if raw.len() > limits.max_path_bytes {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::LimitExceeded,
+        return Err(limit_attr(
             tag,
             "points",
             format!("<{tag}> points exceed {} byte limit", limits.max_path_bytes),
@@ -502,8 +477,7 @@ pub(super) fn validate_points(
     }
     let nums = parse_numbers(tag, "points", raw, limits.max_points_numbers)?;
     if nums.len() < 4 || !nums.len().is_multiple_of(2) {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        return Err(bad_attr(
             tag,
             "points",
             format!("invalid points list on <{tag}>"),
@@ -513,8 +487,7 @@ pub(super) fn validate_points(
         .iter()
         .any(|n| !(-limits.max_coord..=limits.max_coord).contains(n))
     {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::LimitExceeded,
+        return Err(limit_attr(
             tag,
             "points",
             format!("points coordinate out of bounds on <{tag}>"),
@@ -528,30 +501,27 @@ pub(super) fn validate_transform(
     raw: &str,
     parent_ctm: [f64; 6],
     limits: &SvgLimits,
-) -> Result<(String, [f64; 6]), SvgDiagnostic> {
+) -> SanitizeResult<(String, [f64; 6])> {
     let mut ctm = parent_ctm;
     let mut ops = Vec::new();
     let mut rest = raw.trim();
     while !rest.is_empty() {
         if ops.len() >= limits.max_transform_ops {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::LimitExceeded,
+            return Err(limit_attr(
                 tag,
                 "transform",
                 format!("too many transform operations on <{tag}>"),
             ));
         }
         let Some((name, after)) = rest.split_once('(') else {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::InvalidValue,
+            return Err(bad_attr(
                 tag,
                 "transform",
                 format!("malformed transform {raw:?} on <{tag}>"),
             ));
         };
         let Some((args, tail)) = after.split_once(')') else {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::InvalidValue,
+            return Err(bad_attr(
                 tag,
                 "transform",
                 format!("unclosed transform {raw:?} on <{tag}>"),
@@ -592,8 +562,7 @@ pub(super) fn validate_transform(
                 nums.len() == 1 && (-limits.max_skew_deg..=limits.max_skew_deg).contains(&nums[0])
             }
             _ => {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                return Err(bad_attr(
                     tag,
                     "transform",
                     format!("disallowed transform function {op:?} on <{tag}>"),
@@ -601,8 +570,7 @@ pub(super) fn validate_transform(
             }
         };
         if !valid_arity {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::InvalidValue,
+            return Err(bad_attr(
                 tag,
                 "transform",
                 format!("invalid transform {op:?} arguments on <{tag}>"),
@@ -621,7 +589,7 @@ pub(super) fn parse_numbers(
     attr: &str,
     s: &str,
     max: usize,
-) -> Result<Vec<f32>, SvgDiagnostic> {
+) -> SanitizeResult<Vec<f32>> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     let bytes = s.as_bytes();
@@ -633,8 +601,7 @@ pub(super) fn parse_numbers(
             && let Some(st) = start.take()
         {
             if out.len() >= max {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::LimitExceeded,
+                return Err(limit_attr(
                     tag,
                     attr,
                     format!("too many numeric arguments in {attr} on <{tag}>"),
@@ -649,8 +616,7 @@ pub(super) fn parse_numbers(
     }
     if let Some(st) = start {
         if out.len() >= max {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::LimitExceeded,
+            return Err(limit_attr(
                 tag,
                 attr,
                 format!("too many numeric arguments in {attr} on <{tag}>"),
@@ -661,18 +627,16 @@ pub(super) fn parse_numbers(
     Ok(out)
 }
 
-pub(super) fn parse_finite(tag: &str, attr: &str, s: &str) -> Result<f32, SvgDiagnostic> {
+pub(super) fn parse_finite(tag: &str, attr: &str, s: &str) -> SanitizeResult<f32> {
     let v = s.trim().parse::<f32>().map_err(|_| {
-        SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        bad_attr(
             tag,
             attr,
             format!("invalid number {s:?} in {attr} on <{tag}>"),
         )
     })?;
     if !v.is_finite() {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        return Err(bad_attr(
             tag,
             attr,
             format!("non-finite number {s:?} in {attr} on <{tag}>"),
@@ -686,11 +650,10 @@ pub(super) fn parse_coord(
     attr: &str,
     s: &str,
     limits: &SvgLimits,
-) -> Result<f32, SvgDiagnostic> {
+) -> SanitizeResult<f32> {
     let v = parse_finite(tag, attr, s.trim().trim_end_matches("px"))?;
     if !(-limits.max_coord..=limits.max_coord).contains(&v) {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::LimitExceeded,
+        return Err(limit_attr(
             tag,
             attr,
             format!("{attr} coordinate {s:?} out of bounds on <{tag}>"),
@@ -704,11 +667,10 @@ pub(super) fn parse_nonneg(
     attr: &str,
     s: &str,
     limits: &SvgLimits,
-) -> Result<f32, SvgDiagnostic> {
+) -> SanitizeResult<f32> {
     let v = parse_coord(tag, attr, s, limits)?;
     if v < 0.0 {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        return Err(bad_attr(
             tag,
             attr,
             format!("negative {attr} {s:?} on <{tag}>"),
@@ -723,11 +685,10 @@ pub(super) fn parse_length(
     s: &str,
     min: f32,
     max: f32,
-) -> Result<f32, SvgDiagnostic> {
+) -> SanitizeResult<f32> {
     let v = parse_finite(tag, attr, s.trim().trim_end_matches("px"))?;
     if !(min..=max).contains(&v) {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::LimitExceeded,
+        return Err(limit_attr(
             tag,
             attr,
             format!("dimension {s:?} out of [{min}, {max}] in {attr} on <{tag}>"),
@@ -736,7 +697,7 @@ pub(super) fn parse_length(
     Ok(v)
 }
 
-fn parse_opacity(tag: &str, attr: &str, s: &str) -> Result<f32, SvgDiagnostic> {
+fn parse_opacity(tag: &str, attr: &str, s: &str) -> SanitizeResult<f32> {
     let t = s.trim();
     let v = if let Some(p) = t.strip_suffix('%') {
         parse_finite(tag, attr, p)? / 100.0
@@ -746,7 +707,7 @@ fn parse_opacity(tag: &str, attr: &str, s: &str) -> Result<f32, SvgDiagnostic> {
     Ok(v.clamp(0.0, 1.0))
 }
 
-pub(super) fn parse_clock(tag: &str, attr: &str, s: &str) -> Result<f32, SvgDiagnostic> {
+pub(super) fn parse_clock(tag: &str, attr: &str, s: &str) -> SanitizeResult<f32> {
     let t = s.trim();
     if let Some(ms) = t.strip_suffix("ms") {
         Ok(parse_finite(tag, attr, ms)? / 1000.0)

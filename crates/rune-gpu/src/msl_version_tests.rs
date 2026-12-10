@@ -111,14 +111,14 @@ fn compile_with_fallback_downgrades_on_std_rejection_and_build_request_failure()
     let result = compile_with_fallback((3, 2), |lang| {
         tried.push(lang);
         match lang {
-            (3, 2) => Err(AttemptError::Compile {
-                raw: "error: invalid value 'metal3.2' in '-std=metal3.2'".into(),
-                formatted: "vs: Metal: error: invalid value 'metal3.2' in '-std=metal3.2'".into(),
-            }),
-            (3, 1) => Err(AttemptError::Compile {
-                raw: "Compiler failed to build request".into(),
-                formatted: "vs: Metal: Compiler failed to build request".into(),
-            }),
+            (3, 2) => Err(AttemptError::compile(
+                "error: invalid value 'metal3.2' in '-std=metal3.2'",
+                "vs: Metal: error: invalid value 'metal3.2' in '-std=metal3.2'",
+            )),
+            (3, 1) => Err(AttemptError::compile(
+                "Compiler failed to build request",
+                "vs: Metal: Compiler failed to build request",
+            )),
             (3, 0) => Ok("ok-3.0"),
             _ => unreachable!(),
         }
@@ -132,10 +132,10 @@ fn compile_with_fallback_stops_immediately_on_non_version_error() {
     let mut tried = Vec::new();
     let result = compile_with_fallback((3, 2), |lang| {
         tried.push(lang);
-        Err::<(), _>(AttemptError::Compile {
-            raw: "program_source:4:1: error: expected ';'".into(),
-            formatted: "vs: Metal: program_source:4:1: error: expected ';'".into(),
-        })
+        Err::<(), _>(AttemptError::compile(
+            "program_source:4:1: error: expected ';'",
+            "vs: Metal: program_source:4:1: error: expected ';'",
+        ))
     });
     assert_eq!(result, Err("vs: Metal: program_source:4:1: error: expected ';'".into()));
     assert_eq!(tried, vec![(3, 2)]);
@@ -146,7 +146,7 @@ fn compile_with_fallback_preserves_translate_error_or_initial_rejection() {
     let mut tried = Vec::new();
     let initial = compile_with_fallback((3, 2), |lang| {
         tried.push(lang);
-        Err::<(), _>(AttemptError::Translate("vs: MSL: Unsupported".into()))
+        Err::<(), _>(AttemptError::translate("vs: MSL: Unsupported"))
     });
     assert_eq!(initial, Err("vs: MSL: Unsupported".into()));
     assert_eq!(tried, vec![(3, 2)]);
@@ -155,15 +155,15 @@ fn compile_with_fallback_preserves_translate_error_or_initial_rejection() {
     let after_rejection = compile_with_fallback::<()>((3, 1), |lang| {
         tried_after.push(lang);
         match lang {
-            (3, 1) => Err(AttemptError::Compile {
-                raw: "error: invalid value 'metal3.1' in '-std=metal3.1'".into(),
-                formatted: "vs: Metal: invalid 3.1".into(),
-            }),
-            (3, 0) => Err(AttemptError::Compile {
-                raw: "Compiler failed to build request".into(),
-                formatted: "vs: Metal: failed 3.0".into(),
-            }),
-            (2, 4) => Err(AttemptError::Translate("vs: MSL: needs 3.0".into())),
+            (3, 1) => Err(AttemptError::compile(
+                "error: invalid value 'metal3.1' in '-std=metal3.1'",
+                "vs: Metal: invalid 3.1",
+            )),
+            (3, 0) => Err(AttemptError::compile(
+                "Compiler failed to build request",
+                "vs: Metal: failed 3.0",
+            )),
+            (2, 4) => Err(AttemptError::translate("vs: MSL: needs 3.0")),
             _ => unreachable!(),
         }
     });
@@ -174,14 +174,14 @@ fn compile_with_fallback_preserves_translate_error_or_initial_rejection() {
 #[test]
 fn compile_with_fallback_reports_non_version_error_after_downgrade() {
     let result = compile_with_fallback::<()>((3, 2), |lang| match lang {
-        (3, 2) => Err(AttemptError::Compile {
-            raw: "error: invalid value 'metal3.2' in '-std=metal3.2'".into(),
-            formatted: "vs: Metal: rejected 3.2".into(),
-        }),
-        (3, 1) => Err(AttemptError::Compile {
-            raw: "use of undeclared identifier 'x'".into(),
-            formatted: "vs: Metal: use of undeclared identifier 'x'".into(),
-        }),
+        (3, 2) => Err(AttemptError::compile(
+            "error: invalid value 'metal3.2' in '-std=metal3.2'",
+            "vs: Metal: rejected 3.2",
+        )),
+        (3, 1) => Err(AttemptError::compile(
+            "use of undeclared identifier 'x'",
+            "vs: Metal: use of undeclared identifier 'x'",
+        )),
         _ => unreachable!(),
     });
     assert_eq!(
@@ -193,10 +193,10 @@ fn compile_with_fallback_reports_non_version_error_after_downgrade() {
 #[test]
 fn compile_with_fallback_annotates_exhausted_ladder() {
     let result = compile_with_fallback((3, 1), |lang| {
-        Err::<(), _>(AttemptError::Compile {
-            raw: "Compiler failed to build request".into(),
-            formatted: format!("vs: Metal: rejected {}.{}", lang.0, lang.1),
-        })
+        Err::<(), _>(AttemptError::compile(
+            "Compiler failed to build request",
+            format!("vs: Metal: rejected {}.{}", lang.0, lang.1),
+        ))
     });
     assert_eq!(
         result,
@@ -204,10 +204,10 @@ fn compile_with_fallback_annotates_exhausted_ladder() {
     );
 
     let floor = compile_with_fallback((2, 3), |_| {
-        Err::<(), _>(AttemptError::Compile {
-            raw: "Compiler failed to build request".into(),
-            formatted: "vs: Metal: rejected 2.3".into(),
-        })
+        Err::<(), _>(AttemptError::compile(
+            "Compiler failed to build request",
+            "vs: Metal: rejected 2.3",
+        ))
     });
     assert_eq!(floor, Err("vs: Metal: rejected 2.3".into()));
 }

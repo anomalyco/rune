@@ -49,10 +49,36 @@ pub(crate) struct Ir {
 
 /// Failure kind returned by `compile` so binding-array capability/layout mismatches route to
 /// `ErrorFilter::Validation` while preserving `ErrorFilter::Internal` for compiler failures.
-pub(super) enum CompileError {
+pub(super) struct CompileError(Box<CompileErrorKind>);
+
+pub(super) enum CompileErrorKind {
     Validation(String),
     Internal(String),
 }
+
+impl CompileError {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn validation(msg: impl Into<String>) -> Self {
+        Self(Box::new(CompileErrorKind::Validation(msg.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn internal(msg: impl Into<String>) -> Self {
+        Self(Box::new(CompileErrorKind::Internal(msg.into())))
+    }
+
+    pub(super) fn into_kind(self) -> CompileErrorKind {
+        *self.0
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<CompileError>() == 8);
+    assert!(std::mem::size_of::<Result<(), CompileError>>() == 8);
+};
 
 /// An entry point compiled for one pipeline, and the `(binding, array_index)` storage entries
 /// whose byte sizes it reads from the sizes buffer, in the order it reads them.
@@ -194,7 +220,7 @@ pub(super) fn compile(
 ) -> Result<Compiled, CompileError> {
     let resources = &layout.stages[stage_index];
     let Some(shader) = stage.module.as_custom::<ShaderModule>() else {
-        return Err(CompileError::Validation("shader module does not belong to Rune's Metal backend".into()));
+        return Err(CompileError::validation("shader module does not belong to Rune's Metal backend"));
     };
     match shader {
         ShaderModule::Naga(ir) => {
@@ -206,12 +232,12 @@ pub(super) fn compile(
                 }
                 builtin::capture(ir, &point, resources, points, &key);
             }
-            let (module, info) = ir.try_parsed().map_err(CompileError::Internal)?;
-            let name = resolve_entry_point_name(module, &point).map_err(CompileError::Internal)?;
+            let (module, info) = ir.try_parsed().map_err(CompileError::internal)?;
+            let name = resolve_entry_point_name(module, &point).map_err(CompileError::internal)?;
             let constants: naga::back::PipelineConstants =
                 point.constants.iter().map(|&(k, v)| (k.to_string(), v)).collect();
             let (module, info) = process_overrides(module, info, Some((point.kind, &name)), &constants)
-                .map_err(|e| CompileError::Internal(format!("{name}: overrides: {e:?}")))?;
+                .map_err(|e| CompileError::internal(format!("{name}: overrides: {e:?}")))?;
             if let Some(ep_index) = module.entry_points.iter().position(|e| e.stage == point.kind && e.name == name) {
                 super::arg_buffer::validate_stage_binding_arrays(
                     &module,
@@ -222,7 +248,7 @@ pub(super) fn compile(
                     layout,
                     shared.device_features,
                 )
-                .map_err(CompileError::Validation)?;
+                .map_err(CompileError::validation)?;
                 super::ray_query::validate_stage_ray_query(
                     &module,
                     &info,
@@ -232,7 +258,7 @@ pub(super) fn compile(
                     layout,
                     shared.device_features,
                 )
-                .map_err(CompileError::Validation)?;
+                .map_err(CompileError::validation)?;
             }
             let start = shared.msl_lang();
             let ((library, msl), used) = crate::msl_version::compile_with_fallback(start, |lang| {
@@ -247,7 +273,7 @@ pub(super) fn compile(
                     points,
                     lang,
                 )
-                .map_err(crate::msl_version::AttemptError::Translate)?;
+                .map_err(crate::msl_version::AttemptError::translate)?;
                 let compile = MTLCompileOptions::new();
                 compile.setLanguageVersion(super::device::metal_language_version(lang));
                 compile.setPreserveInvariance(true);
@@ -256,15 +282,15 @@ pub(super) fn compile(
                     .map_err(|e| {
                         let raw = e.localizedDescription().to_string();
                         let formatted = format!("{}: Metal: {raw}", msl.function);
-                        crate::msl_version::AttemptError::Compile { raw, formatted }
+                        crate::msl_version::AttemptError::compile(raw, formatted)
                     })?;
                 Ok((library, msl))
             })
-            .map_err(CompileError::Internal)?;
+            .map_err(CompileError::internal)?;
             if used < start {
                 shared.lower_msl_lang(used);
             }
-            let function = function(&library, &msl.function).map_err(CompileError::Internal)?;
+            let function = function(&library, &msl.function).map_err(CompileError::internal)?;
             Ok(Compiled {
                 function,
                 sized: msl.sized,
@@ -274,18 +300,18 @@ pub(super) fn compile(
             })
         }
         ShaderModule::Library { library, entries } => {
-            let library = library.as_ref().map_err(|e| CompileError::Internal(format!("metallib: {e}")))?;
+            let library = library.as_ref().map_err(|e| CompileError::internal(format!("metallib: {e}")))?;
             if resources.sizes_buffer.is_some() {
-                return Err(CompileError::Internal("a precompiled library can't read storage buffers' sizes".into()));
+                return Err(CompileError::internal("a precompiled library can't read storage buffers' sizes"));
             }
             let (name, workgroup) = match stage.entry {
-                Some(name) => entries.iter().find(|(n, _)| n == name).ok_or_else(|| CompileError::Internal(format!("no entry point {name}")))?,
+                Some(name) => entries.iter().find(|(n, _)| n == name).ok_or_else(|| CompileError::internal(format!("no entry point {name}")))?,
                 None => match entries.as_slice() {
                     [entry] => entry,
-                    _ => return Err(CompileError::Internal(format!("no single {:?} entry point", stage.kind))),
+                    _ => return Err(CompileError::internal(format!("no single {:?} entry point", stage.kind))),
                 },
             };
-            let function = function(library, name).map_err(CompileError::Internal)?;
+            let function = function(library, name).map_err(CompileError::internal)?;
             Ok(Compiled { function, sized: Vec::new(), workgroup: *workgroup, workgroup_memory: Vec::new(), from_builtin: false })
         }
     }
