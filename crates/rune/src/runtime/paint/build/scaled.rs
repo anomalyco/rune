@@ -454,3 +454,7 @@ impl<S: 'static> Runtime<S> {
 #[cfg(test)]
 #[path = "scaled_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "scaled_screen_scale_tests.rs"]
+mod screen_scale_tests;

@@ -259,3 +259,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "subtree_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "subtree_color_filter_tests.rs"]
+mod color_filter_tests;

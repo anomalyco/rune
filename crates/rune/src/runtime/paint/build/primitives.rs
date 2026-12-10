@@ -111,10 +111,8 @@ impl RuntimeCore {
         let o = o * n.vis.paint_alpha;
         let srgb = self.paint.srgb_blend;
         // Subtree blur runs once after rasterization, never on each primitive as well.
-        let blur = 0.0;
-        let (k_px, target_s) = (sc * s, s * scale_ratio);
-        let non_scaling_strokes = n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio;
-        let (stroke_sc, stroke_user_sc) = if non_scaling_strokes { (scale_ratio, 1.0) } else if scale_ratio == 1.0 { (sc, sc) } else { (sc, sc / scale_ratio) };
+        let (blur, k_px, target_s) = (0.0, sc * s, s * scale_ratio);
+        let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio { (scale_ratio, 1.0) } else if scale_ratio == 1.0 { (sc, sc) } else { (sc, sc / scale_ratio) };
         let (native_material, wayland_candidate, material_draw) = match n.material {
             // A dimmed-out element, or one whose own box lies wholly outside its clip/viewport
             // (painted only because its box-shadow reaches into view), takes no native view and
