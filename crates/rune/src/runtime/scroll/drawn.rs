@@ -107,7 +107,19 @@ pub(crate) enum SnapPhase {
         pending_shift: f64,
         /// Last paint snapshot for detecting synchronous reflow on a new commit.
         anchor: Option<SnapAnchor>,
+        /// Debug self-check snapshot (`PartialEq`-transparent so debug and release equality match).
+        #[cfg(debug_assertions)]
+        last_returned: DebugPhaseLog,
     },
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DebugPhaseLog(Option<(u64, f64, f64, f32, bool, bool, f32)>);
+
+#[cfg(debug_assertions)]
+impl PartialEq for DebugPhaseLog {
+    fn eq(&self, _: &Self) -> bool { true }
 }
 
 /// Top and bottom target edges (in points, relative to the viewport top) of a scroll
@@ -158,6 +170,7 @@ pub(in crate::runtime) struct SnapSample {
     tail_h_settled: bool,
     tail_row_dy: f64,
     virtual_before: f32,
+    controls_scroll: bool,
 }
 
 /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
@@ -239,15 +252,19 @@ fn match_pinned_reflow(
     tail_row_dy: f64,
     cur_rows: &[RowSample],
     transient: bool,
+    tracks_row_dy: bool,
     ctx: ReflowContext,
     matched: &mut Vec<Option<(usize, bool)>>,
     prev_map: &mut HashMap<NodeId, usize>,
 ) -> (PinnedReflow, f64) {
     let eval = |prev_e: TailEdges, cur_e: TailEdges, row_dy: f64| {
-        let (drawn, exact) = if transient { (ctx.drawn - row_dy, ctx.exact - row_dy) } else { (ctx.drawn, ctx.exact) };
+        // Only compensate `row_dy` while scroll is actually tracking this stack's presented end
+        // (`tracks_row_dy`: overflowing with `drawn > 0`, zero slack, and this stack driving max).
+        let use_dy = transient && tracks_row_dy;
+        let (drawn, exact) = if use_dy { (ctx.drawn - row_dy, ctx.exact - row_dy) } else { (ctx.drawn, ctx.exact) };
         let r = pinned_reflow_absorbed(prev_e, cur_e, ctx.prev_drawn, drawn, ctx.prev_exact, exact, ctx.scale);
         if !matches!(r, PinnedReflow::None) || row_decisive(prev_e, cur_e, ctx.prev_exact, exact, ctx.scale) {
-            Some((r, if transient { row_dy } else { 0.0 }))
+            Some((r, if use_dy { row_dy } else { 0.0 }))
         } else {
             None
         }
@@ -530,8 +547,13 @@ impl SnapPhase {
             SnapEvent::Still { drawn, exact } => {
                 self.note_still(drawn, exact);
                 match self {
-                    SnapPhase::Active { phase_px, quant_px, shift_int, .. } => {
-                        pair_phase_triple(*phase_px, *quant_px, *shift_int)
+                    SnapPhase::Active { phase_px, quant_px, shift_int, #[cfg(debug_assertions)] last_returned, .. } => {
+                        let out = pair_phase_triple(*phase_px, *quant_px, *shift_int);
+                        #[cfg(debug_assertions)]
+                        if let Some((_, d, e, _, _, _, p)) = &mut last_returned.0 {
+                            (*d, *e, *p) = (drawn, if exact.is_finite() { exact } else { drawn }, out.0);
+                        }
+                        out
                     }
                     SnapPhase::Unseen => (0.0, 0.0, 0),
                 }
@@ -540,7 +562,7 @@ impl SnapPhase {
                 let (mut matched, mut prev_map) = (Vec::new(), HashMap::default());
                 self.step_paint(
                     commit_gen, f64::from(drawn), exact, pinned, tail, tail_settled,
-                    tail_settled, 0.0, virtual_before, &[], &mut matched, &mut prev_map, scale,
+                    tail_settled, 0.0, virtual_before, drawn > 0.0 && exact > 0.0, &[], &mut matched, &mut prev_map, scale,
                 )
             }
         }
@@ -565,6 +587,7 @@ impl SnapPhase {
         tail_h_settled: bool,
         tail_row_dy: f64,
         virtual_before: f32,
+        tracks_row_dy: bool,
         cur_rows: &[RowSample],
         matched: &mut Vec<Option<(usize, bool)>>,
         prev_map: &mut HashMap<NodeId, usize>,
@@ -599,10 +622,12 @@ impl SnapPhase {
                 let anchor = if tail_settled { build_settled(Vec::new()) } else { build_empty_unsettled() };
                 *self = SnapPhase::Active {
                     scale, phase_px: 0.0, quant_px: 0.0, shift_int: 0, pending_shift: 0.0, anchor,
+                    #[cfg(debug_assertions)]
+                    last_returned: DebugPhaseLog(Some((commit_gen, drawn64, exact64, scale, pinned, tail_settled, 0.0))),
                 };
                 (0.0, 0.0, 0)
             }
-            SnapPhase::Active { scale: old_scale, mut phase_px, mut quant_px, mut shift_int, pending_shift, mut anchor } => {
+            SnapPhase::Active { scale: old_scale, mut phase_px, mut quant_px, mut shift_int, pending_shift, mut anchor, #[cfg(debug_assertions)] last_returned } => {
                 let scale_changed = old_scale != scale;
                 if scale_changed {
                     // DPI or `Cx::zoom` change re-rasterizes the whole viewport; drop old phase
@@ -652,16 +677,26 @@ impl SnapPhase {
                             prev_drawn, drawn: drawn64, prev_exact: prev.exact, exact: exact64, scale: s64,
                         };
                         let (r, _) = match_pinned_reflow(
-                            prev.tail, &prev.rows, prev.rows_shift, tail, true, 0.0, cur_rows, false, ctx, matched, prev_map,
+                            prev.tail, &prev.rows, prev.rows_shift, tail, true, 0.0, cur_rows, false, false, ctx, matched, prev_map,
                         );
                         apply_reflow(r, drawn64, exact64, s64, &mut phase_px, &mut quant_px, &mut shift_int);
+                    }
+                    let out = pair_phase_triple(phase_px, quant_px, shift_int);
+                    #[cfg(debug_assertions)]
+                    if let Some((pcg, pd, pe, ps, pp, true, po)) = last_returned.0
+                        && pending_shift == 0.0 && pcg == commit_gen && pd == drawn64 && pe == exact64 && ps == scale && pp == pinned
+                    {
+                        let diff = ((out.0 - po) + 0.5).rem_euclid(1.0) - 0.5;
+                        debug_assert!(diff.abs() <= 1.0 / 64.0 + 1e-6, "SnapPhase drifted while settled: {po} -> {}", out.0);
                     }
                     let reuse = anchor.map(|a| a.rows).unwrap_or_default();
                     *self = SnapPhase::Active {
                         scale, phase_px, quant_px, shift_int, pending_shift: 0.0,
                         anchor: build_settled(reuse),
+                        #[cfg(debug_assertions)]
+                        last_returned: DebugPhaseLog(Some((commit_gen, drawn64, exact64, scale, pinned, true, out.0))),
                     };
-                    pair_phase_triple(phase_px, quant_px, shift_int)
+                    out
                 } else if pinned
                     && let (Some(prev), Some(prev_drawn)) = (anchor.as_mut(), prev_drawn_opt)
                     && prev.has_baseline
@@ -670,15 +705,24 @@ impl SnapPhase {
                     // Keep the last settled baseline while pinned growth animates, returning a
                     // transient phase compensated by the surviving row's rigid `row_dy`.
                     let (mut lp, mut lq, mut li) = (phase_px, quant_px, shift_int);
+                    let mut used_dy = 0.0f64;
                     if !cur_rows.is_empty() || tail_h_settled {
                         let ctx = ReflowContext {
                             prev_drawn, drawn: drawn64, prev_exact: prev.exact, exact: exact64, scale: s64,
                         };
                         let (r, row_dy) = match_pinned_reflow(
                             prev.tail, &prev.rows, prev.rows_shift, tail, tail_h_settled, tail_row_dy,
-                            cur_rows, true, ctx, matched, prev_map,
+                            cur_rows, true, tracks_row_dy, ctx, matched, prev_map,
                         );
+                        used_dy = row_dy;
                         apply_reflow(r, drawn64 - row_dy, exact64 - row_dy, s64, &mut lp, &mut lq, &mut li);
+                    }
+                    let out = pair_phase_triple(lp, lq, li);
+                    #[cfg(debug_assertions)]
+                    if let Some((pcg, pd, pe, ps, pp, false, po)) = last_returned.0
+                        && used_dy == 0.0 && pending_shift == 0.0 && pcg == commit_gen && pd == drawn64 && pe == exact64 && ps == scale && pp == pinned
+                    {
+                        debug_assert_eq!(out.0, po, "SnapPhase spun while scroll and layout were stationary: {po} -> {}", out.0);
                     }
                     prev.commit_gen = commit_gen;
                     prev.drawn = prev_drawn;
@@ -686,14 +730,19 @@ impl SnapPhase {
                     prev.virtual_before = virtual_before;
                     *self = SnapPhase::Active {
                         scale, phase_px, quant_px, shift_int, pending_shift: 0.0, anchor,
+                        #[cfg(debug_assertions)]
+                        last_returned: DebugPhaseLog(Some((commit_gen, drawn64, exact64, scale, pinned, false, out.0))),
                     };
-                    pair_phase_triple(lp, lq, li)
+                    out
                 } else {
+                    let out = pair_phase_triple(phase_px, quant_px, shift_int);
                     *self = SnapPhase::Active {
                         scale, phase_px, quant_px, shift_int, pending_shift: 0.0,
                         anchor: build_empty_unsettled(),
+                        #[cfg(debug_assertions)]
+                        last_returned: DebugPhaseLog(Some((commit_gen, drawn64, exact64, scale, pinned, false, out.0))),
                     };
-                    pair_phase_triple(phase_px, quant_px, shift_int)
+                    out
                 }
             }
         }
@@ -717,10 +766,11 @@ impl RuntimeCore {
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return (0.0, 0.0, 0) };
         (st.held, st.drawn) = (held, hold);
         let sc = &mut self.scroll.snap_scratch;
+        let tracks_row_dy = drawn > 0.0 && exact > 0.0 && st.offset > 0.0 && st.slack.height() == 0.0;
         match sample {
             Some(s) => st.snap_phase.step_paint(
                 commit_gen, drawn, exact, pinned, s.tail, s.tail_settled, s.tail_h_settled,
-                s.tail_row_dy, s.virtual_before, &sc.rows, &mut sc.matched, &mut sc.prev_map, scale,
+                s.tail_row_dy, s.virtual_before, tracks_row_dy && s.controls_scroll, &sc.rows, &mut sc.matched, &mut sc.prev_map, scale,
             ),
             None => st.snap_phase.step_triple(SnapEvent::Still { drawn, exact }),
         }
@@ -804,7 +854,17 @@ impl RuntimeCore {
         };
         let (tail, tail_settled, tail_h_settled, tail_row_dy) =
             last.map_or((None, true, true, 0.0), |r| (Some(r.edges), r.settled, r.h_settled, r.row_dy));
-        SnapSample { tail, tail_settled, tail_h_settled, tail_row_dy, virtual_before }
+        // True when `container`'s direct-child branch is the tallest scroll child controlling overflow.
+        let branch = std::iter::successors(Some(container), |&c| self.tree.nodes[c].parent().filter(|&p| p != i)).last();
+        let child_end = |c: usize| {
+            let n = &self.tree.nodes[c];
+            f64::from(n.target[1] - top) + self.stack_extent(c).unwrap_or(f64::from(n.target[3] - n.target[1]))
+        };
+        let controls_scroll = branch.is_none_or(|b| {
+            let be = child_end(b);
+            self.scroll_children(i).all(|c| c == b || child_end(c) <= be + 0.5)
+        });
+        SnapSample { tail, tail_settled, tail_h_settled, tail_row_dy, virtual_before, controls_scroll }
     }
 }
 
@@ -823,6 +883,10 @@ mod snap_phase_matrix_tests;
 #[cfg(test)]
 #[path = "virtual_window_origin_tests.rs"]
 mod virtual_window_origin_tests;
+
+#[cfg(test)]
+#[path = "pixel_stability_tests.rs"]
+mod pixel_stability_tests;
 
 #[cfg(test)]
 mod tests {

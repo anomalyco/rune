@@ -121,6 +121,7 @@ impl RuntimeCore {
         }
         self.marks.clear();
         self.paint.icon_aprons.clear();
+        if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
         self.surfaces.clear();
         self.paint.clear_materials();
         self.paint.clear_web_images();

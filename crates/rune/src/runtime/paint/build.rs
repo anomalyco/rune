@@ -420,10 +420,10 @@ impl RuntimeCore {
                     self_contained = true;
                 }
             }
+            let no_off_snap = n.vis.cold.get().is_some_and(|c| c.no_offset_snap)
+                && can_snap && !is_flight && unscaled && pcold.snap_layer == 0 && (pinh.scale - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
             let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree.nodes, &self.motion, self.reduced_motion, i);
-            if !self_contained
-                && can_snap
-                && !is_flight
+            if !self_contained && !no_off_snap && can_snap && !is_flight
                 && unscaled
                 && pcold.snap_layer == 0
                 && (pinh.scale - 1.0).abs() <= 1e-5
@@ -728,7 +728,7 @@ impl RuntimeCore {
             if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }
             self.paint.node_animated_icon = false;
             self.paint.node_image = paint_keep::NodeImage::None;
-            let un_snapped_offset = n.vis.offset != [0.0; 2] && !own_offset_snapped;
+            let un_snapped_offset = n.vis.offset != [0.0; 2] && !own_offset_snapped && !no_off_snap;
             let shape_origin = if off_d_rest == [0.0; 2] {
                 [rect_pt[0], rect_pt[1]]
             } else {

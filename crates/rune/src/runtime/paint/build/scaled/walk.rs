@@ -486,7 +486,7 @@ impl RuntimeCore {
                     gliding: false,
                     pos_gliding: false,
                     unscaled,
-                    un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2],
+                    un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2] && !(unscaled && self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.no_offset_snap)),
                     turn_index,
                     direct_shape_turn: None,
                     caret,

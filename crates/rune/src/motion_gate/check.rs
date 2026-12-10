@@ -19,6 +19,7 @@ mod commits;
 mod evidence;
 pub(super) mod excursion;
 mod handovers;
+mod jitter;
 mod kicks;
 mod lifecycle;
 pub(super) mod loops;
@@ -63,6 +64,7 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "reversal", threshold: 1.0, means: "a travelling edge heads this many pt the wrong way and turns back, with no input mid-flight (one monotonic path)" },
     Rule { kind: "overshoot", threshold: 1.0, means: "passes where it comes to rest by this many pt (bounce 0)" },
     Rule { kind: "jiggle", threshold: 1.0, means: "an edge reverses twice or more within one motion, over at least this many pt" },
+    Rule { kind: "pixel-jitter", threshold: 0.25, means: "a stationary element's painted box or glyph quads shifted by at least this many device px while its unsnapped exact rect held still" },
     Rule { kind: "text-swap", threshold: 0.5, means: "a text element's words change in one frame at or above this opacity, with no roll or crossfade (streaming text excepted)" },
     Rule { kind: "fade-snap", threshold: 0.5, means: "a mounted element's opacity steps by at least this in one frame: it blinks on or off instead of fading" },
     Rule { kind: "flicker", threshold: 0.3, means: "opacity dips by at least this much and comes back within 0.3 s, or an element vanishes and comes back at its place" },
@@ -764,6 +766,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     overlap::check(rec, &mut out);
     series::transient_dwell(rec, &loops, &parents, &mut out);
     kicks::kicks(rec, &loops, &mut out);
+    jitter::check(rec, &loops, &mut out);
     // A load swaps the page in on its frame: what mounts, unmounts or moves then is the swap.
     out.retain(|f| !(["pop-in", "pop-out", "jump", "step-snap", "offset-jump", "appear-then-jump", "fade-snap"].contains(&f.kind)
         && rec.loads.iter().any(|&l| f.frame >= l && f.frame <= l + 2)));

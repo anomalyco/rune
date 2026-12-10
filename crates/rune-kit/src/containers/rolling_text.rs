@@ -250,6 +250,7 @@ impl Look {
             let mut r = el().key(k.clone()).absolute(0.0, 0.0).w_full().h(self.h).frame_motion(Anim::INSTANT)
                 .offset(0.0, -((w.target - w.base) as f32) * self.h + dy)
                 .offset_motion(roll)
+                .pixel_snap_offset(false)
                 .transition(Transition::identity());
             for p in lo..=hi {
                 r = r.child(

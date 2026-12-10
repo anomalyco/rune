@@ -52,6 +52,7 @@ pub(crate) struct PaintCarry<'a> {
     offset_snap_now: Vec<Option<[f32; 2]>>,
     unturned_drawn: Vec<([f32; 4], [f32; 4])>,
     self_origin_delta: Vec<([f32; 2], [f32; 2])>,
+    pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
 }
 
 impl Deref for PaintCarry<'_> {
@@ -115,6 +116,7 @@ impl Drop for PaintCarry<'_> {
         paint.offset_snap_now = std::mem::take(&mut self.offset_snap_now);
         paint.unturned_drawn = std::mem::take(&mut self.unturned_drawn);
         paint.self_origin_delta = std::mem::take(&mut self.self_origin_delta);
+        paint.pixel_probes = std::mem::take(&mut self.pixel_probes);
     }
 }
 
@@ -163,6 +165,7 @@ impl RuntimeCore {
             offset_snap_now: std::mem::take(&mut self.paint.offset_snap_now),
             unturned_drawn: std::mem::take(&mut self.paint.unturned_drawn),
             self_origin_delta: std::mem::take(&mut self.paint.self_origin_delta),
+            pixel_probes: std::mem::take(&mut self.paint.pixel_probes),
             core: self,
         }
     }
