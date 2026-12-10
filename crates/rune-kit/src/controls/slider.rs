@@ -87,13 +87,14 @@ impl SliderChrome {
     }
 
     pub(super) fn wrap_labeled(self, key: &str, knob_d: f32, control: El, k: &Kit) -> El {
+        let disabled = self.is_disabled();
         match (self.label, self.hide_label) {
             (Some(l), false) => {
                 let mut field = col()
                     .key(format!("{key}-field"))
                     .gap(4.0)
                     .items_start()
-                    .child(slider_label(l, self.is_disabled(), k))
+                    .child(slider_label(l, disabled, k))
                     .child(control);
                 if self.fill {
                     field = field.w_full().min_w(knob_d).shrink();
@@ -147,6 +148,13 @@ macro_rules! slider_common_setters {
 
         /// Fills the parent's width instead of using [`Self::width`] (taking precedence regardless
         /// of call order), shrinking inside a horizontal row beside a label.
+        ///
+        /// ```
+        /// # use rune_kit::{Kit, Slider};
+        /// # let k = &Kit::neutral(true);
+        /// let el = Slider::new("volume", 0.5).label("Volume").fill().build(k);
+        /// # let _ = el;
+        /// ```
         pub fn fill(mut self) -> Self {
             self.chrome.fill = true;
             self

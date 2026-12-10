@@ -481,7 +481,7 @@ impl RangeSlider {
                     );
                 }));
                 if let Some(change) = change.as_ref() {
-                    let set_live = |lo: &Cell<f32>, hi: &Cell<f32>, v: f32| match handle {
+                    let set_live = move |lo: &Cell<f32>, hi: &Cell<f32>, v: f32| match handle {
                         RangeHandle::Low => lo.set(v),
                         RangeHandle::High => hi.set(v),
                     };
