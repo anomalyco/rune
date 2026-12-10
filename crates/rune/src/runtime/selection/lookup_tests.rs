@@ -1,0 +1,317 @@
+use super::*;
+use crate::{Color, Env, Runtime, Span, TextEdit, TextStyle, col, el, text, text_input};
+
+fn element_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key:?}"))
+        .rect
+}
+
+/// Scans across the horizontal midline of `rect` collecting distinct non-empty lookup words in
+/// left-to-right order.
+fn scan_words_in_rect<S: 'static>(rt: &Runtime<S>, rect: [f32; 4]) -> Vec<LookupWord> {
+    let mut found: Vec<LookupWord> = Vec::new();
+    let y = rect[1] + rect[3] * 0.5;
+    let steps = (rect[2].ceil() as usize).max(1) * 2;
+    for step in 0..=steps {
+        let x = rect[0] + (step as f32) * 0.5;
+        if let Some(hit) = rt.core().word_at_point(x, y)
+            && found.last().is_none_or(|prev| prev.word != hit.word)
+        {
+            found.push(hit);
+        }
+    }
+    found
+}
+
+#[test]
+fn word_at_point_extracts_words_baseline_and_font_size_from_visible_text() {
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| {
+            col()
+                .size(320.0, 120.0)
+                .padding(10.0)
+                .child(
+                    text("hello wonderful world")
+                        .key("msg")
+                        .font(TextStyle::new(16.0, 400.0))
+                        .selectable(true),
+                )
+                .child(
+                    text("plain static label")
+                        .key("label")
+                        .font(TextStyle::new(14.0, 400.0))
+                        .spans([Span::new(6, 12).size(22.0)]),
+                )
+        },
+        (320.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    let msg_rect = element_rect(&rt, "msg");
+    let msg_words = scan_words_in_rect(&rt, msg_rect);
+    let names: Vec<&str> = msg_words.iter().map(|w| w.word.as_str()).collect();
+    assert_eq!(names, vec!["hello", "wonderful", "world"]);
+    for hit in &msg_words {
+        assert!((hit.font_size - 16.0).abs() < 0.01, "font_size={}", hit.font_size);
+        assert!(
+            hit.baseline_origin[0] >= msg_rect[0] - 1.0
+                && hit.baseline_origin[0] <= msg_rect[0] + msg_rect[2] + 1.0,
+            "baseline_x={} outside {:?}",
+            hit.baseline_origin[0],
+            msg_rect,
+        );
+        assert!(
+            hit.baseline_origin[1] > msg_rect[1] && hit.baseline_origin[1] <= msg_rect[1] + msg_rect[3] + 1.0,
+            "baseline_y={} outside {:?}",
+            hit.baseline_origin[1],
+            msg_rect,
+        );
+    }
+    assert!(
+        msg_words[0].baseline_origin[0] < msg_words[1].baseline_origin[0]
+            && msg_words[1].baseline_origin[0] < msg_words[2].baseline_origin[0],
+        "words should advance monotonically left to right: {msg_words:?}",
+    );
+
+    // Non-selectable visible text also supports Look Up and reports inline span font sizes.
+    let label_rect = element_rect(&rt, "label");
+    let label_words = scan_words_in_rect(&rt, label_rect);
+    let label_names: Vec<&str> = label_words.iter().map(|w| w.word.as_str()).collect();
+    assert_eq!(label_names, vec!["plain", "static", "label"]);
+    assert!((label_words[0].font_size - 14.0).abs() < 0.01);
+    assert!((label_words[1].font_size - 22.0).abs() < 0.01);
+    assert!((label_words[2].font_size - 14.0).abs() < 0.01);
+}
+
+#[test]
+fn word_at_point_handles_multibyte_utf8_and_skips_punctuation_and_spaces() {
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| {
+            col()
+                .size(400.0, 100.0)
+                .padding(8.0)
+                .child(
+                    text("café,   naïve — Привет!")
+                        .key("utf8")
+                        .font(TextStyle::new(15.0, 400.0))
+                        .selectable(true),
+                )
+        },
+        (400.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let rect = element_rect(&rt, "utf8");
+    let words = scan_words_in_rect(&rt, rect);
+    let names: Vec<&str> = words.iter().map(|w| w.word.as_str()).collect();
+    assert_eq!(names, vec!["café", "naïve", "Привет"]);
+
+    // Verify gaps (spaces / punctuation) between words return None.
+    let mid_y = rect[1] + rect[3] * 0.5;
+    let gap_x = (words[0].baseline_origin[0] + words[1].baseline_origin[0]) * 0.5;
+    let gap_hits_space_or_punct = (0..12).any(|dx| {
+        rt.core()
+            .word_at_point(gap_x - 6.0 + dx as f32, mid_y)
+            .is_none()
+    });
+    assert!(gap_hits_space_or_punct, "whitespace/punctuation gap should produce None");
+    assert!(!is_lookup_word(""));
+    assert!(!is_lookup_word("   "));
+    assert!(!is_lookup_word(".,!—"));
+    assert!(is_lookup_word("café"));
+}
+
+#[test]
+fn word_at_point_extracts_from_non_secure_text_input_and_ignores_empty_placeholder() {
+    struct State {
+        filled: TextEdit,
+        empty: TextEdit,
+    }
+    let state = State {
+        filled: TextEdit::new("alpha beta"),
+        empty: TextEdit::new(""),
+    };
+    let mut rt = Runtime::new(
+        state,
+        |s: &State, _| {
+            let style = TextStyle::new(15.0, 400.0);
+            col()
+                .size(320.0, 120.0)
+                .padding(8.0)
+                .child(text_input(&s.filled, style).key("filled").w_full().single_line())
+                .child(
+                    text_input(&s.empty, style)
+                        .key("empty")
+                        .w_full()
+                        .single_line()
+                        .placeholder("placeholder words", Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }),
+                )
+        },
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let filled_rect = element_rect(&rt, "filled");
+    let words = scan_words_in_rect(&rt, filled_rect);
+    let names: Vec<&str> = words.iter().map(|w| w.word.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "beta"]);
+    assert!((words[0].font_size - 15.0).abs() < 0.01);
+
+    // Tapping empty space far to the right inside the wide input must not match the last word.
+    let far_right_x = filled_rect[0] + filled_rect[2] - 4.0;
+    let mid_y = filled_rect[1] + filled_rect[3] * 0.5;
+    assert_eq!(rt.core().word_at_point(far_right_x, mid_y), None);
+
+    // Empty input with placeholder text must return None.
+    let empty_rect = element_rect(&rt, "empty");
+    assert!(scan_words_in_rect(&rt, empty_rect).is_empty());
+}
+
+#[test]
+fn word_at_point_never_leaks_secure_or_redacted_text_or_inputs() {
+    struct Secrets {
+        masked: TextEdit,
+        revealed: TextEdit,
+    }
+    let secrets = Secrets {
+        masked: TextEdit::new("hunter2 secret").secure(),
+        revealed: TextEdit::new("visible secret").secure(),
+    };
+    let mut rt = Runtime::new(
+        secrets,
+        |s: &Secrets, _| {
+            let style = TextStyle::new(15.0, 400.0);
+            col()
+                .size(320.0, 220.0)
+                .padding(8.0)
+                .child(text_input(&s.masked, style).key("masked_input").w_full().single_line())
+                .child(
+                    text_input(&s.revealed, style)
+                        .key("revealed_input")
+                        .w_full()
+                        .single_line()
+                        .secure()
+                        .revealed(true),
+                )
+                .child(text("topsecret token").key("redacted_leaf").font(style).secure())
+                .child(
+                    text("revealed token")
+                        .key("revealed_leaf")
+                        .font(style)
+                        .secure()
+                        .revealed(true),
+                )
+                .child(
+                    col()
+                        .key("secure_box")
+                        .secure()
+                        .child(text("inherited secret").key("secure_child").font(style)),
+                )
+        },
+        (320.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    for key in [
+        "masked_input",
+        "revealed_input",
+        "redacted_leaf",
+        "revealed_leaf",
+        "secure_child",
+    ] {
+        let rect = element_rect(&rt, key);
+        assert!(
+            scan_words_in_rect(&rt, rect).is_empty(),
+            "secure/redacted element {key:?} must never expose words to macOS Look Up",
+        );
+    }
+}
+
+#[test]
+fn word_at_point_handles_out_of_bounds_non_finite_hidden_inert_and_occluded_text() {
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| {
+            let style = TextStyle::new(15.0, 400.0);
+            col()
+                .size(300.0, 160.0)
+                .child(text("hidden word").key("hidden").font(style).hidden(true))
+                .child(text("transparent word").key("zero_op").font(style).opacity(0.0))
+                .child(col().inert().child(text("inert word").key("inert_text").font(style)))
+                .child(
+                    el()
+                        .size(200.0, 30.0)
+                        .child(text("covered word").key("covered").font(style).selectable(true))
+                        .child(
+                            el()
+                                .key("cover")
+                                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                .fill(Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 }),
+                        ),
+                )
+        },
+        (300.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Out-of-bounds and non-finite coordinates return None.
+    assert_eq!(rt.core().word_at_point(-5.0, 10.0), None);
+    assert_eq!(rt.core().word_at_point(10.0, -5.0), None);
+    assert_eq!(rt.core().word_at_point(350.0, 10.0), None);
+    assert_eq!(rt.core().word_at_point(10.0, 200.0), None);
+    assert_eq!(rt.core().word_at_point(f32::NAN, 10.0), None);
+    assert_eq!(rt.core().word_at_point(10.0, f32::INFINITY), None);
+
+    // Every point across the viewport must return None because every text is hidden,
+    // zero-opacity, inert, or opaquely covered.
+    for y_step in 0..32 {
+        let y = y_step as f32 * 5.0 + 2.0;
+        for x_step in 0..60 {
+            let x = x_step as f32 * 5.0 + 2.0;
+            assert_eq!(
+                rt.core().word_at_point(x, y),
+                None,
+                "unexpected lookup hit at ({x}, {y}) over hidden/inert/occluded texts",
+            );
+        }
+    }
+}
+
+#[test]
+fn vendored_winit_and_patch_preserve_macos_quick_look_support() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let view = std::fs::read_to_string(root.join("vendor/winit/src/platform_impl/macos/view.rs"))
+        .expect("read vendor/winit macos/view.rs");
+    let macos_mod = std::fs::read_to_string(root.join("vendor/winit/src/platform_impl/macos/mod.rs"))
+        .expect("read vendor/winit macos/mod.rs");
+    let macos = std::fs::read_to_string(root.join("vendor/winit/src/platform/macos.rs"))
+        .expect("read vendor/winit platform/macos.rs");
+    let patch = std::fs::read_to_string(root.join("vendor/winit.patch"))
+        .expect("read vendor/winit.patch");
+
+    assert!(view.contains("#[method(quickLookWithEvent:)]"));
+    assert!(view.contains("static QUICK_LOOK"));
+    assert!(view.contains("pub(crate) fn take_quick_look(window_id: super::WindowId) -> Option<(f64, f64)>"));
+    assert!(macos_mod.contains("take_quick_look"));
+    assert!(macos.contains("pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)>"));
+    for needle in [
+        "#[method(quickLookWithEvent:)]",
+        "static QUICK_LOOK",
+        "pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)>",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves macOS Look Up",
+        );
+    }
+}

@@ -158,6 +158,10 @@ impl Host {
         }
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }) { self.sync_origin(); }
         if self.drops_promoted_touch(&event) { return; }
+        #[cfg(target_os = "macos")]
+        if matches!(event, WindowEvent::CursorMoved { .. }) {
+            self.drain_macos_quick_look();
+        }
         if self.dispatch_window_event_hook(event_loop, &event) { return; }
         if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. }) {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -317,6 +321,70 @@ impl Host {
                 self.sync_subpixel_order();
                 self.note_edr_screen_change();
             }
+        }
+    }
+
+    /// Presents native macOS Look Up for the visible, non-redacted word at logical top-down
+    /// window point `(wx, wy)`, if any.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn show_macos_lookup_at(&mut self, wx: f64, wy: f64) {
+        if !self.life.shown() || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        let Some(scale) = self.win.as_ref().map(|w| w.window.scale_factor()) else { return };
+        if !(scale.is_finite() && scale > 0.0) {
+            return;
+        }
+        let Some((vx, vy)) = self.app.map_physical_point(wx * scale, wy * scale) else {
+            return;
+        };
+        let Some(found) = self.app.rt().word_at_point(vx, vy) else {
+            return;
+        };
+        let zoom = f64::from(self.app.rt().zoom());
+        let baseline_pt = [
+            f64::from(found.baseline_origin[0]) * zoom,
+            f64::from(found.baseline_origin[1]) * zoom,
+        ];
+        let font_size = found.font_size * (zoom as f32);
+        if let Some(l) = self.win.as_ref() {
+            crate::platform::macos::lookup::show_definition(
+                &l.window,
+                &found.word,
+                baseline_pt,
+                font_size,
+            );
+        }
+    }
+
+    /// Drains any pending `WinitView::quickLookWithEvent:` request for this window.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn drain_macos_quick_look(&mut self) {
+        let Some(id) = self.win.as_ref().map(|w| w.window.id()) else { return };
+        if let Some((wx, wy)) = winit::platform::macos::take_quick_look(id) {
+            self.show_macos_lookup_at(wx, wy);
+        }
+    }
+
+    /// Drains any pending unhandled `Ctrl+Cmd+D` Look Up request for this window, querying the
+    /// live pointer position inside its content view (falling back to the runtime's last pointer).
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn drain_macos_keyboard_lookup(&mut self) {
+        let Some(id) = self.win.as_ref().map(|w| w.window.id()) else { return };
+        if !crate::platform::macos::lookup::take_keyboard_lookup(id) {
+            return;
+        }
+        let pt = self
+            .win
+            .as_ref()
+            .and_then(|l| crate::platform::macos::lookup::pointer_in_window(&l.window))
+            .or_else(|| {
+                let rt = self.app.rt();
+                let zoom = f64::from(rt.zoom());
+                rt.pointer().map(|(x, y)| (f64::from(x) * zoom, f64::from(y) * zoom))
+            });
+        if let Some((wx, wy)) = pt {
+            self.show_macos_lookup_at(wx, wy);
         }
     }
 }

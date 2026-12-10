@@ -23,6 +23,7 @@ mod hold;
 pub(crate) mod help;
 pub(crate) mod launch;
 pub(crate) mod launch_policy;
+pub(crate) mod lookup;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;

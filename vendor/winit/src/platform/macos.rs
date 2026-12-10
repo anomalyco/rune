@@ -604,3 +604,10 @@ pub fn take_key_commands(window_id: crate::window::WindowId) -> Vec<String> {
 pub fn current_event_is_first_mouse() -> bool {
     crate::platform_impl::current_event_is_first_mouse()
 }
+
+/// Rune: logical top-down view point `(x, y)` from a pending macOS `WinitView::quickLookWithEvent:`
+/// (three-finger tap, force click, or `Ctrl+Cmd+D`) for `window_id`, consumed once. Returns `None`
+/// off the main thread or when no Look Up event is pending for `window_id`.
+pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)> {
+    crate::platform_impl::take_quick_look(window_id.0)
+}

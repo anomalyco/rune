@@ -71,7 +71,7 @@ index 7b406f0..a0eb287 100644
  
  /// The state of the particular modifiers key.
 diff --git a/src/platform/macos.rs b/src/platform/macos.rs
-index 30623b0..89beb73 100644
+index 30623b0..89e32d7 100644
 --- a/src/platform/macos.rs
 +++ b/src/platform/macos.rs
 @@ -170,6 +170,11 @@ pub trait WindowExtMacOS {
@@ -130,7 +130,7 @@ index 30623b0..89beb73 100644
      #[inline]
      fn with_activation_policy(&mut self, activation_policy: ActivationPolicy) -> &mut Self {
          self.platform_specific.activation_policy = Some(activation_policy);
-@@ -529,3 +554,53 @@ pub enum OptionAsAlt {
+@@ -529,3 +554,60 @@ pub enum OptionAsAlt {
      #[default]
      None,
  }
@@ -183,6 +183,13 @@ index 30623b0..89beb73 100644
 +/// Returns `false` off the main thread or for any other event.
 +pub fn current_event_is_first_mouse() -> bool {
 +    crate::platform_impl::current_event_is_first_mouse()
++}
++
++/// Rune: logical top-down view point `(x, y)` from a pending macOS `WinitView::quickLookWithEvent:`
++/// (three-finger tap, force click, or `Ctrl+Cmd+D`) for `window_id`, consumed once. Returns `None`
++/// off the main thread or when no Look Up event is pending for `window_id`.
++pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)> {
++    crate::platform_impl::take_quick_look(window_id.0)
 +}
 diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
 index 9c1a8e4..c7627f0 100644
@@ -5260,7 +5267,7 @@ index 0000000..28cfaf2
 +    text[..byte.min(text.len())].encode_utf16().count()
 +}
 diff --git a/src/platform_impl/macos/mod.rs b/src/platform_impl/macos/mod.rs
-index 1b427a8..1f987ad 100644
+index 1b427a8..3b92334 100644
 --- a/src/platform_impl/macos/mod.rs
 +++ b/src/platform_impl/macos/mod.rs
 @@ -8,9 +8,12 @@ mod event;
@@ -5281,7 +5288,7 @@ index 1b427a8..1f987ad 100644
      PlatformSpecificEventLoopAttributes,
  };
  pub(crate) use self::monitor::{MonitorHandle, VideoModeHandle};
-+pub(crate) use self::view::current_event_is_first_mouse;
++pub(crate) use self::view::{current_event_is_first_mouse, take_quick_look};
  pub(crate) use self::window::WindowId;
  pub(crate) use self::window_delegate::PlatformSpecificWindowAttributes;
  use crate::event::DeviceId as RootDeviceId;
@@ -5411,7 +5418,7 @@ index 0000000..dcb6330
 +    }
 +}
 diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
-index c7ca5bc..29c99a0 100644
+index c7ca5bc..cab2b3f 100644
 --- a/src/platform_impl/macos/view.rs
 +++ b/src/platform_impl/macos/view.rs
 @@ -7,8 +7,9 @@ use objc2::rc::{Retained, WeakId};
@@ -5932,7 +5939,7 @@ index c7ca5bc..29c99a0 100644
          #[method(pressureChangeWithEvent:)]
          fn pressure_change_with_event(&self, event: &NSEvent) {
              trace_scope!("pressureChangeWithEvent:");
-@@ -776,13 +874,48 @@ declare_class!(
+@@ -776,13 +874,103 @@ declare_class!(
          }
  
          #[method(acceptsFirstMouse:)]
@@ -5943,6 +5950,45 @@ index c7ca5bc..29c99a0 100644
 +            let accepts = self.ivars().accepts_first_mouse;
 +            FIRST_MOUSE.set(if accepts { event.and_then(first_mouse_key) } else { None });
 +            accepts
++        }
++
++        #[method(quickLookWithEvent:)]
++        fn quick_look_with_event(&self, event: &NSEvent) {
++            trace_scope!("quickLookWithEvent:");
++
++            // Rune: three-finger tap, force click, and AppKit-routed `Ctrl+Cmd+D` invoke
++            // `quickLookWithEvent:` on `WinitView`. Record the top-down logical view point and
++            // emit `CursorMoved` so the host presents `showDefinitionForAttributedString:atPoint:`
++            // synchronously while this `NSEvent` is current.
++            // SAFETY: `event` is a live `NSEvent` on the main thread; for key-triggered Look Up,
++            // `locationInWindow` can be `(0, 0)`, so query the hosting `NSWindow`'s live pointer.
++            let window_point: NSPoint = if unsafe { event.r#type() } == NSEventType::KeyDown {
++                NSView::window(self)
++                    .map(|w| unsafe { objc2::msg_send![&*w, mouseLocationOutsideOfEventStream] })
++                    .unwrap_or_else(|| unsafe { event.locationInWindow() })
++            } else {
++                unsafe { event.locationInWindow() }
++            };
++            let view_point = self.convertPoint_fromView(window_point, None);
++            let frame = self.frame();
++            if !view_point.x.is_finite()
++                || !view_point.y.is_finite()
++                || view_point.x.is_sign_negative()
++                || view_point.y.is_sign_negative()
++                || view_point.x > frame.size.width
++                || view_point.y > frame.size.height
++            {
++                return;
++            }
++
++            let id = self.window().id();
++            QUICK_LOOK.set(Some((id, view_point.x as f64, view_point.y as f64)));
++            let logical = LogicalPosition::new(view_point.x as f64, view_point.y as f64);
++            self.update_modifiers(event, false);
++            self.queue_event(WindowEvent::CursorMoved {
++                device_id: DEVICE_ID,
++                position: logical.to_physical(self.scale_factor()),
++            });
          }
      }
  );
@@ -5952,6 +5998,9 @@ index c7ca5bc..29c99a0 100644
 +    /// accepted, so `winit::platform::macos::current_event_is_first_mouse` can distinguish a click
 +    /// that brought an inactive window forward from an ordinary click after Cmd+Tab.
 +    static FIRST_MOUSE: Cell<Option<(NSEventType, isize, u64)>> = const { Cell::new(None) };
++    /// Rune: pending macOS `quickLookWithEvent:` request `(window_id, x_pt, y_pt)` in `WinitView`
++    /// top-down logical points, consumed once by `winit::platform::macos::take_quick_look`.
++    static QUICK_LOOK: Cell<Option<(super::WindowId, f64, f64)>> = const { Cell::new(None) };
 +}
 +
 +fn first_mouse_key(event: &NSEvent) -> Option<(NSEventType, isize, u64)> {
@@ -5980,10 +6029,23 @@ index c7ca5bc..29c99a0 100644
 +    FIRST_MOUSE.get() == Some(key)
 +}
 +
++pub(crate) fn take_quick_look(window_id: super::WindowId) -> Option<(f64, f64)> {
++    if MainThreadMarker::new().is_none() {
++        return None;
++    }
++    match QUICK_LOOK.get() {
++        Some((id, x, y)) if id == window_id => {
++            QUICK_LOOK.set(None);
++            Some((x, y))
++        },
++        _ => None,
++    }
++}
++
  impl WinitView {
      pub(super) fn new(
          app_delegate: &ApplicationDelegate,
-@@ -799,11 +932,12 @@ impl WinitView {
+@@ -799,11 +987,12 @@ impl WinitView {
              modifiers: Default::default(),
              phys_modifiers: Default::default(),
              tracking_rect: Default::default(),
@@ -5998,7 +6060,7 @@ index c7ca5bc..29c99a0 100644
              accepts_first_mouse,
              _ns_window: WeakId::new(&window.retain()),
              option_as_alt: Cell::new(option_as_alt),
-@@ -821,7 +955,10 @@ impl WinitView {
+@@ -821,7 +1010,10 @@ impl WinitView {
              )
          }
  
@@ -6010,7 +6072,7 @@ index c7ca5bc..29c99a0 100644
  
          this
      }
-@@ -843,14 +980,53 @@ impl WinitView {
+@@ -843,14 +1035,53 @@ impl WinitView {
          self.window().backingScaleFactor() as f64
      }
  
@@ -6067,7 +6129,7 @@ index c7ca5bc..29c99a0 100644
              .map(|input_source| input_source.to_string())
              .unwrap_or_default()
      }
-@@ -882,24 +1058,49 @@ impl WinitView {
+@@ -882,24 +1113,49 @@ impl WinitView {
              return;
          }
          self.ivars().ime_allowed.set(ime_allowed);
@@ -6122,7 +6184,7 @@ index c7ca5bc..29c99a0 100644
      }
  
      /// Reset modifiers and emit a synthetic ModifiersChanged event if deemed necessary.
-@@ -1046,6 +1247,49 @@ impl WinitView {
+@@ -1046,6 +1302,49 @@ impl WinitView {
          self.queue_event(WindowEvent::ModifiersChanged(self.ivars().modifiers.get()));
      }
  
@@ -6172,7 +6234,7 @@ index c7ca5bc..29c99a0 100644
      fn mouse_click(&self, event: &NSEvent, button_state: ElementState) {
          let button = mouse_button(event);
  
-@@ -1140,3 +1384,216 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
+@@ -1140,3 +1439,216 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
          event.copy()
      }
  }

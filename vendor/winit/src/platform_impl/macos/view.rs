@@ -880,6 +880,45 @@ declare_class!(
             FIRST_MOUSE.set(if accepts { event.and_then(first_mouse_key) } else { None });
             accepts
         }
+
+        #[method(quickLookWithEvent:)]
+        fn quick_look_with_event(&self, event: &NSEvent) {
+            trace_scope!("quickLookWithEvent:");
+
+            // Rune: three-finger tap, force click, and AppKit-routed `Ctrl+Cmd+D` invoke
+            // `quickLookWithEvent:` on `WinitView`. Record the top-down logical view point and
+            // emit `CursorMoved` so the host presents `showDefinitionForAttributedString:atPoint:`
+            // synchronously while this `NSEvent` is current.
+            // SAFETY: `event` is a live `NSEvent` on the main thread; for key-triggered Look Up,
+            // `locationInWindow` can be `(0, 0)`, so query the hosting `NSWindow`'s live pointer.
+            let window_point: NSPoint = if unsafe { event.r#type() } == NSEventType::KeyDown {
+                NSView::window(self)
+                    .map(|w| unsafe { objc2::msg_send![&*w, mouseLocationOutsideOfEventStream] })
+                    .unwrap_or_else(|| unsafe { event.locationInWindow() })
+            } else {
+                unsafe { event.locationInWindow() }
+            };
+            let view_point = self.convertPoint_fromView(window_point, None);
+            let frame = self.frame();
+            if !view_point.x.is_finite()
+                || !view_point.y.is_finite()
+                || view_point.x.is_sign_negative()
+                || view_point.y.is_sign_negative()
+                || view_point.x > frame.size.width
+                || view_point.y > frame.size.height
+            {
+                return;
+            }
+
+            let id = self.window().id();
+            QUICK_LOOK.set(Some((id, view_point.x as f64, view_point.y as f64)));
+            let logical = LogicalPosition::new(view_point.x as f64, view_point.y as f64);
+            self.update_modifiers(event, false);
+            self.queue_event(WindowEvent::CursorMoved {
+                device_id: DEVICE_ID,
+                position: logical.to_physical(self.scale_factor()),
+            });
+        }
     }
 );
 
@@ -888,6 +927,9 @@ thread_local! {
     /// accepted, so `winit::platform::macos::current_event_is_first_mouse` can distinguish a click
     /// that brought an inactive window forward from an ordinary click after Cmd+Tab.
     static FIRST_MOUSE: Cell<Option<(NSEventType, isize, u64)>> = const { Cell::new(None) };
+    /// Rune: pending macOS `quickLookWithEvent:` request `(window_id, x_pt, y_pt)` in `WinitView`
+    /// top-down logical points, consumed once by `winit::platform::macos::take_quick_look`.
+    static QUICK_LOOK: Cell<Option<(super::WindowId, f64, f64)>> = const { Cell::new(None) };
 }
 
 fn first_mouse_key(event: &NSEvent) -> Option<(NSEventType, isize, u64)> {
@@ -914,6 +956,19 @@ pub(crate) fn current_event_is_first_mouse() -> bool {
         return false;
     };
     FIRST_MOUSE.get() == Some(key)
+}
+
+pub(crate) fn take_quick_look(window_id: super::WindowId) -> Option<(f64, f64)> {
+    if MainThreadMarker::new().is_none() {
+        return None;
+    }
+    match QUICK_LOOK.get() {
+        Some((id, x, y)) if id == window_id => {
+            QUICK_LOOK.set(None);
+            Some((x, y))
+        },
+        _ => None,
+    }
 }
 
 impl WinitView {
