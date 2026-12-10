@@ -12,16 +12,24 @@
 //! On Android and on Wayland compositors without data-control (such as GNOME), the host (`rune`)
 //! registers narrow JNI / `wl_data_device` callbacks so seat and bridge ownership remain host-side.
 use std::hash::{BuildHasher, RandomState};
+#[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use std::sync::mpsc;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::OnceLock;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::time::Duration;
-use rune_core::{Waker, machine::Seq, time::Instant};
+use rune_core::{machine::Seq, time::Instant};
+#[cfg(any(test, not(target_arch = "wasm32")))]
 use zeroize::Zeroizing;
+
+mod backend;
+mod process;
+mod request;
 
 #[cfg(any(target_os = "android", test))]
 #[doc(hidden)]
@@ -95,222 +103,21 @@ pub use web_file::{MAX_WEB_FILES, WebFile};
 pub use write::ClipboardWrite;
 use offer::LostNotice;
 use secret::{Alarm, Hold, HoldEffect, HoldEvent, Slot, step_hold};
+use backend::Backend;
+pub use request::{CopyReply, Forms, Notify, Purpose, Reply, Request, Route};
+#[cfg(not(target_arch = "wasm32"))]
+pub use process::revision;
+#[cfg(target_os = "windows")]
+pub use process::clear_secret_now;
+#[cfg(not(target_arch = "wasm32"))]
+pub use process::shutdown;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub use process::native_worker_started;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { rune_core::sync::lock_unpoisoned(m) }
 
 
 
-#[doc(hidden)]
-#[derive(Clone)]
-pub enum Route {
-    #[cfg(not(target_arch = "wasm32"))]
-    System(mpsc::Sender<Request>),
-    Memory(MemoryClipboard),
-}
-impl Route {
-    fn send(&self, request: Request) {
-        match self {
-            #[cfg(not(target_arch = "wasm32"))]
-            Route::System(worker) => { worker.send(request).ok(); }
-            Route::Memory(m) => m.handle(request),
-        }
-    }
-}
-
-/// Why the clipboard is read.
-#[derive(Clone, Debug, PartialEq)]
-#[doc(hidden)]
-pub enum Purpose {
-    /// Primary-selection or untagged paste, for this focused field or (`None`) the app, and the
-    /// forms that target takes.
-    Paste(Option<String>, Forms),
-    /// Ordered interactive paste (`Cmd/Ctrl+V`, `EditAction::Paste`, `Tx::request_paste`) with a
-    /// monotonic request id. Always answers (`Reply::Content` or `Reply::PasteEmpty`) so the
-    /// runtime can release buffered keystrokes immediately on an empty or failed clipboard read.
-    PasteQueued { id: u64, forms: Forms },
-    /// `Tx::read_clipboard`'s callback with this id. It always hears back, empty or not.
-    Read(u64),
-}
-
-/// The forms a paste target takes, so a read fetches no more than it needs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[doc(hidden)]
-pub enum Forms {
-    /// A plain field or a plain `on_paste`.
-    Text,
-    /// A rich [`TextEdit`](rune_edit::TextEdit) with no hook: text, HTML and RTF.
-    Rich,
-    /// A hook (`on_input_paste`, `on_paste_content`): every form, images too.
-    All,
-}
-#[doc(hidden)]
-pub enum Reply {
-    Content { purpose: Purpose, content: ClipboardContent },
-    PasteEmpty { id: u64 },
-    PrimaryText { id: u64, text: Option<String> },
-    CopyImage { id: u64, result: Result<(), CopyImageError> },
-    Formats { id: u64, formats: Vec<String> },
-    FormatData { id: u64, data: Option<Vec<u8>> },
-}
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct CopyReply { pub id: u64, pub sender: mpsc::Sender<Reply>, pub wake: Waker }
-impl CopyReply {
-    pub fn send(self, result: Result<(), CopyImageError>) {
-        if self.sender.send(Reply::CopyImage { id: self.id, result }).is_ok() { (self.wake)(); }
-    }
-}
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct Notify { pub changed: Arc<AtomicBool>, pub wake: Waker }
-impl Notify {
-    fn send(&self) { self.changed.store(true, Ordering::SeqCst); (self.wake)(); }
-}
-#[allow(clippy::large_enum_variant, reason = "one request at a time, made and consumed on the clipboard thread")]
-#[doc(hidden)]
-pub enum Request {
-    #[cfg(not(target_arch = "wasm32"))]
-    Shutdown,
-    #[cfg(not(target_arch = "wasm32"))]
-    Wake,
-    /// A focused Wayland write ran directly on winit's connection; drop any worker hold/lost notice.
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    SupersedeWrite,
-    Write(ClipboardWrite, Option<Notify>),
-    #[cfg(not(target_arch = "wasm32"))]
-    WriteDirect { offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>> },
-    /// Clear this secret, or whichever secret is held, if the clipboard still holds it.
-    Clear(Option<Arc<Slot>>),
-    #[cfg(not(target_arch = "wasm32"))]
-    Read { purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(not(target_arch = "wasm32"))]
-    Formats { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(not(target_arch = "wasm32"))]
-    FormatsDirect { reply: mpsc::Sender<Vec<String>> },
-    #[cfg(not(target_arch = "wasm32"))]
-    ReadFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(not(target_arch = "wasm32"))]
-    ReadFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
-    #[cfg(any(target_os = "linux", test))]
-    ReadPrimary { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(any(target_os = "linux", test))]
-    ReadPrimaryDirect { reply: mpsc::Sender<Option<String>> },
-    #[cfg(any(target_os = "linux", test))]
-    ReadPrimaryFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
-    #[cfg(any(target_os = "linux", test))]
-    ReadPrimaryFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
-}
-impl Purpose {
-    pub fn forms(&self) -> Forms {
-        match self {
-            Purpose::Paste(_, forms) | Purpose::PasteQueued { forms, .. } => *forms,
-            Purpose::Read(_) => Forms::All,
-        }
-    }
-    /// Reads what this purpose needs from `cb` and what to send back: an untagged paste skips an
-    /// empty clipboard; a queued paste answers with `Reply::PasteEmpty`.
-    fn answer<B: Backend>(self, cb: &mut B) -> Option<Reply> {
-        let content = match self.forms() {
-            Forms::Text => cb.text().map(ClipboardContent::from),
-            forms => cb.content(forms == Forms::All),
-        };
-        self.reply(content)
-    }
-    pub fn reply(self, content: Option<ClipboardContent>) -> Option<Reply> {
-        let content = match self {
-            Purpose::Paste(..) => content?,
-            Purpose::PasteQueued { id, .. } => match content {
-                Some(content) => content,
-                None => return Some(Reply::PasteEmpty { id }),
-            },
-            Purpose::Read(_) => content.unwrap_or_default(),
-        };
-        Some(Reply::Content { purpose: self, content: content.untrusted() })
-    }
-}
-
-/// The OS clipboard's current change counter, when the platform exposes one without reading
-/// the clipboard's contents.
-///
-/// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`), iOS
-/// (`UIPasteboard.generalPasteboard.changeCount`, metadata-only without triggering the iOS 16+
-/// paste banner), Windows (`GetClipboardSequenceNumber`), Android (from
-/// `OnPrimaryClipChangedListener` once a `RuneView` has initialized), and Linux/BSD while a
-/// clipboard watcher ([`on_changed`], `App::on_clipboard_change`,
-/// or `WindowSpec::on_clipboard_change`) is active
-/// (focused-only on Wayland compositors without `ext_data_control_v1` / `zwlr_data_control_v1`,
-/// such as GNOME). Returns `None` on Linux/BSD when no watcher is active, and on web.
-///
-/// Reading the counter never opens or reads the clipboard's contents and starts no background
-/// work. Compare two readings for inequality (`!=`) rather than ordering, as the Windows
-/// sequence number is a 32-bit counter that can wrap.
-///
-/// ```
-/// if let Some(rev) = rune_transfer::clipboard::revision() {
-///     // Compare against the last seen revision before requesting a read.
-///     let _ = rev;
-/// }
-/// ```
-pub fn revision() -> Option<u64> {
-    #[cfg(not(target_arch = "wasm32"))]
-    { native::revision() }
-    #[cfg(target_arch = "wasm32")]
-    { None }
-}
-
-/// Wipes the secret Rune copied last, if the clipboard still holds it, from outside any handler
-/// (the session locking, `platform::win32::session_lock`). Nothing was copied yet: nothing to do.
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub fn clear_secret_now() {
-    native::clear_secret_now();
-}
-
-/// Called by the shared event-loop exit path, including overlay-only applications.
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub fn shutdown() {
-    native::shutdown();
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-#[doc(hidden)]
-pub fn native_worker_started() -> bool {
-    native::worker_started()
-}
-
-trait Backend {
-    fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String>;
-    fn write_offer(&mut self, offer: &ClipboardOffer, _secret: bool) -> Result<(), String> {
-        self.write(&ClipboardWrite::new(offer.to_content()))
-    }
-    fn text(&mut self) -> Option<Zeroizing<String>>;
-    /// Every form a paste can use, unsanitised, and the image and files only when asked (`all`):
-    /// decoding an image can take a while.
-    fn content(&mut self, _all: bool) -> Option<ClipboardContent> { self.text().map(ClipboardContent::from) }
-    fn available_formats(&mut self) -> Vec<String> {
-        self.content(true).map(|c| ClipboardOffer::from_content(&c).format_names()).unwrap_or_default()
-    }
-    fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-        self.content(true).and_then(|c| ClipboardOffer::from_content(&c).resolve(mime))
-    }
-    fn primary_text(&mut self) -> Option<String> { None }
-    fn read_primary_format(&mut self, _mime: &str) -> Option<Vec<u8>> { None }
-    fn revision(&self) -> Option<u64>;
-    fn clear(&mut self) -> Result<(), String>;
-    /// True when `revision()` alone proves whether the clipboard still holds our last write
-    /// without reading its contents back (iOS 16+, where background reads trigger the paste banner).
-    fn revision_only_unchanged(&self) -> bool { false }
-    /// True when the backend fires `ClipboardOffer::on_lost` directly from OS ownership-loss
-    /// events (Wayland `cancelled`, X11 `SelectionClear`).
-    fn handles_own_lost_notice(&self) -> bool { false }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn holds_selection(&self) -> bool { false }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn set_ownership_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
-    #[cfg(not(target_arch = "wasm32"))]
-    fn is_alive(&self) -> bool { true }
-}
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
 #[cfg(not(target_arch = "wasm32"))]
