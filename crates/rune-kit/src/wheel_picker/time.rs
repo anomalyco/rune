@@ -1,14 +1,14 @@
 //! Multi-column clock [`TimeWheel`] composite built on [`WheelPicker`], [`TimeValue`], and
 //! [`HourCycle`].
 
-use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{Color, El, StateAccess, Tx, row, text};
+use rune::{El, StateAccess, Tx, row, text};
 
+use super::handlers::{HorizontalKeyFn, wire_adjacent_column_focus};
 use super::{
-    DEFAULT_ITEM_HEIGHT, DEFAULT_VISIBLE_COUNT, WheelIndicatorStyle, WheelOption, WheelPicker,
-    WheelPickerState, WheelRole, sanitize_item_height, sanitize_visible_count, tabular,
+    WheelChrome, WheelOption, WheelPicker, WheelPickerState, tabular, wheel_callback_setters, wheel_chrome_setters,
+    wheel_composite_setters,
 };
 use crate::{HourCycle, Kit, State, TimeValue, nonblank};
 
@@ -75,13 +75,22 @@ fn clamp_time(t: TimeValue, min: Option<TimeValue>, max: Option<TimeValue>) -> T
     out
 }
 
-fn resolve_time_bounds(
-    min: Option<TimeValue>,
-    max: Option<TimeValue>,
-) -> (Option<TimeValue>, Option<TimeValue>) {
+fn resolve_time_bounds(min: Option<TimeValue>, max: Option<TimeValue>) -> (Option<TimeValue>, Option<TimeValue>) {
     match (min, max) {
         (Some(lo), Some(hi)) if lo > hi => (Some(hi), Some(lo)),
         other => other,
+    }
+}
+
+fn span_out_of_range(
+    first: Option<TimeValue>,
+    last: Option<TimeValue>,
+    min_t: Option<TimeValue>,
+    max_t: Option<TimeValue>,
+) -> bool {
+    match (first, last) {
+        (Some(f), Some(l)) => min_t.is_some_and(|lo| l < lo) || max_t.is_some_and(|hi| f > hi),
+        _ => true,
     }
 }
 
@@ -122,13 +131,7 @@ impl TimeWheelState {
     }
 
     /// Updates `time` programmatically and aligns every wheel column for `cycle` and `minute_step`.
-    pub fn set_value(
-        &mut self,
-        time: TimeValue,
-        cycle: HourCycle,
-        minute_step: u8,
-        animated: bool,
-    ) -> TimeValue {
+    pub fn set_value(&mut self, time: TimeValue, cycle: HourCycle, minute_step: u8, animated: bool) -> TimeValue {
         let step = normalize_minute_step(minute_step);
         self.value = time;
         let (h_idx, h_len) = match cycle {
@@ -287,22 +290,12 @@ pub struct TimeWheel<'a> {
     loop_hours: bool,
     loop_minutes: bool,
     show_separator: bool,
-    item_height: f32,
-    visible_count: usize,
     gap: f32,
-    haptics: bool,
-    tilt: bool,
-    fade: bool,
-    fade_surface: Option<Color>,
-    indicator: WheelIndicatorStyle,
-    momentum_poll: bool,
-    reduced_motion: bool,
-    role: WheelRole,
+    chrome: WheelChrome,
     label: String,
     hour_label: String,
     minute_label: String,
     period_label: String,
-    visual_state: State,
     lens: Option<TimeLens>,
     on_change: Option<TimeCallback>,
 }
@@ -324,33 +317,15 @@ impl<'a> TimeWheel<'a> {
             loop_hours: true,
             loop_minutes: true,
             show_separator: true,
-            item_height: DEFAULT_ITEM_HEIGHT,
-            visible_count: DEFAULT_VISIBLE_COUNT,
             gap: 6.0,
-            haptics: true,
-            tilt: false,
-            fade: true,
-            fade_surface: None,
-            indicator: WheelIndicatorStyle::default(),
-            momentum_poll: false,
-            reduced_motion: false,
-            role: WheelRole::SpinButton,
+            chrome: WheelChrome::default(),
             label: "Time".to_owned(),
             hour_label: "Hour".to_owned(),
             minute_label: "Minute".to_owned(),
             period_label: "Period".to_owned(),
-            visual_state: State::Rest,
             lens: None,
             on_change: None,
         }
-    }
-
-    /// Sets the key prefix (`"{key}-hour"`, `"{key}-minute"`, `"{key}-period"`).
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        if let Some(k) = nonblank(key) {
-            self.key = k;
-        }
-        self
     }
 
     /// Sets 24-hour (`H24`, default) or 12-hour AM/PM (`H12`) mode.
@@ -389,111 +364,111 @@ impl<'a> TimeWheel<'a> {
         self
     }
 
-    pub fn min(mut self, min: TimeValue) -> Self { self.min = Some(min); self }
-    pub fn max(mut self, max: TimeValue) -> Self { self.max = Some(max); self }
-    pub fn range(mut self, range: RangeInclusive<TimeValue>) -> Self {
-        self.min = Some(*range.start());
-        self.max = Some(*range.end());
+    pub fn loop_hours(mut self, looping: bool) -> Self {
+        self.loop_hours = looping;
         self
     }
-    pub fn loop_hours(mut self, looping: bool) -> Self { self.loop_hours = looping; self }
-    pub fn loop_minutes(mut self, looping: bool) -> Self { self.loop_minutes = looping; self }
+
+    pub fn loop_minutes(mut self, looping: bool) -> Self {
+        self.loop_minutes = looping;
+        self
+    }
+
     /// Shows or hides the centered `:` separator between hours and minutes (default `true`).
-    pub fn show_separator(mut self, show: bool) -> Self { self.show_separator = show; self }
-    pub fn item_height(mut self, height: f32) -> Self { self.item_height = sanitize_item_height(height); self }
-    pub fn visible_count(mut self, count: usize) -> Self { self.visible_count = sanitize_visible_count(count); self }
-    pub fn gap(mut self, gap: f32) -> Self { if gap.is_finite() { self.gap = gap.max(0.0); } self }
-    pub fn haptics(mut self, enabled: bool) -> Self { self.haptics = enabled; self }
-    pub fn tilt(mut self, enabled: bool) -> Self { self.tilt = enabled; self }
-    pub fn fade(mut self, enabled: bool) -> Self { self.fade = enabled; self }
-    pub fn fade_surface(mut self, surface: Color) -> Self { self.fade_surface = Some(surface); self.fade = true; self }
-    pub fn indicator(mut self, style: WheelIndicatorStyle) -> Self { self.indicator = style; self }
-    pub fn momentum_poll(mut self, enabled: bool) -> Self { self.momentum_poll = enabled; self }
-    pub fn reduced_motion(mut self, reduced: bool) -> Self { self.reduced_motion = reduced; self }
-    pub fn role(mut self, role: WheelRole) -> Self { self.role = role; self }
-
-    /// Accessible name for the outer `role="group"` container (default `"Time"`).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        if let Some(l) = nonblank(label) {
-            self.label = l;
-        }
+    pub fn show_separator(mut self, show: bool) -> Self {
+        self.show_separator = show;
         self
     }
 
-    pub fn hour_label(mut self, label: impl Into<String>) -> Self {
-        if let Some(l) = nonblank(label) {
-            self.hour_label = l;
-        }
-        self
-    }
-
-    pub fn minute_label(mut self, label: impl Into<String>) -> Self {
-        if let Some(l) = nonblank(label) {
-            self.minute_label = l;
-        }
-        self
-    }
-
-    pub fn period_label(mut self, label: impl Into<String>) -> Self {
-        if let Some(l) = nonblank(label) {
-            self.period_label = l;
-        }
-        self
-    }
-
-    crate::controls::state_setters!(
-        visual_state;
+    wheel_chrome_setters!(
+        chrome;
         /// Forces a visual state for galleries and stories.
         ;
         /// Disables all time wheel columns.
     );
 
-    /// Binds this time wheel to its app-owned [`TimeWheelState`].
-    pub fn on_edit<S: 'static>(
-        mut self,
-        f: impl for<'s> Fn(&'s mut S) -> &'s mut TimeWheelState + 'static,
-    ) -> Self {
-        self.lens = Some(Rc::new(move |s: StateAccess<'_>| s.cast::<S>().map(&f)));
-        self
-    }
+    wheel_composite_setters!(
+        value: TimeValue;
+        min_doc:
+            /// Sets the inclusive minimum selectable time.
+        ;
+        max_doc:
+            /// Sets the inclusive maximum selectable time.
+        ;
+        range_doc:
+            /// Sets both inclusive minimum and maximum selectable times.
+        ;
+        nonblank: [
+            /// Sets the key prefix (`"{key}-hour"`, `"{key}-minute"`, `"{key}-period"`).
+            key,
+            /// Accessible name for the outer `role="group"` container (default `"Time"`).
+            label,
+            hour_label,
+            minute_label,
+            period_label,
+        ]
+    );
 
-    /// Called when the validated [`TimeValue`] changes.
-    pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, TimeValue) + 'static) -> Self {
-        self.on_change_tx(move |s: &mut S, t, _| f(s, t))
-    }
+    wheel_callback_setters!(
+        state: TimeWheelState,
+        value: TimeValue;
+        edit_doc:
+            /// Binds this time wheel to its app-owned [`TimeWheelState`].
+        ;
+        change_doc:
+            /// Called when the validated [`TimeValue`] changes.
+        ;
+    );
 
-    /// [`Self::on_change`] with access to [`Tx`].
-    pub fn on_change_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, TimeValue, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_change = Some(Rc::new(move |s: StateAccess<'_>, t: TimeValue, tx: &mut Tx| {
-            if let Some(app) = s.cast::<S>() {
-                f(app, t, tx);
+    #[allow(clippy::too_many_arguments)]
+    fn build_column<T: Clone + PartialEq + 'static>(
+        &self,
+        k: &Kit,
+        col_state: &WheelPickerState,
+        items: &[WheelOption<T>],
+        key: String,
+        value: T,
+        label: String,
+        looping: bool,
+        tabular_nums: bool,
+        horiz: HorizontalKeyFn,
+        cycle: HourCycle,
+        step: u8,
+        min_t: Option<TimeValue>,
+        max_t: Option<TimeValue>,
+        project: impl for<'s> Fn(&'s mut TimeWheelState) -> &'s mut WheelPickerState + 'static,
+        apply_state: impl Fn(&mut TimeWheelState, T) -> TimeValue + 'static,
+        fallback: impl Fn(T) -> TimeValue + 'static,
+    ) -> El {
+        let mut w = self
+            .chrome
+            .apply_to_picker(WheelPicker::new(col_state, items))
+            .key(key)
+            .value(Some(value))
+            .label(label)
+            .looping(looping)
+            .tabular_nums(tabular_nums)
+            .on_horizontal_key(horiz);
+        if let Some(lens) = &self.lens {
+            let l = Rc::clone(lens);
+            w = w.on_edit_erased(Rc::new(move |s| l(s).map(&project)));
+        }
+        let (lens_cb, on_ch) = (self.lens.clone(), self.on_change.clone());
+        w = w.on_change_erased(Rc::new(move |mut s, v: T, tx| {
+            let next = if let Some(l) = &lens_cb
+                && let Some(st) = l(s.reborrow())
+            {
+                let raw = apply_state(st, v);
+                let clamped = clamp_time(raw, min_t, max_t);
+                if clamped != raw { st.set_value(clamped, cycle, step, false) } else { clamped }
+            } else {
+                clamp_time(fallback(v), min_t, max_t)
+            };
+            if let Some(cb) = &on_ch {
+                cb(s, next, tx);
             }
         }));
-        self
-    }
-
-    fn style_column<'b, T: Clone + PartialEq + 'static>(
-        &self,
-        mut w: WheelPicker<'b, T>,
-    ) -> WheelPicker<'b, T> {
-        w = w
-            .item_height(self.item_height)
-            .visible_count(self.visible_count)
-            .haptics(self.haptics)
-            .tilt(self.tilt)
-            .fade(self.fade)
-            .indicator(self.indicator)
-            .momentum_poll(self.momentum_poll)
-            .reduced_motion(self.reduced_motion)
-            .role(self.role)
-            .state(self.visual_state);
-        if let Some(surf) = self.fade_surface {
-            w = w.fade_surface(surf);
-        }
-        w
+        w.build(k)
     }
 
     /// Builds the time wheel element.
@@ -506,37 +481,24 @@ impl<'a> TimeWheel<'a> {
         let (cur_h12, cur_pm) = cur.hour12();
         let (_, cur_m_snapped) = snap_minute_step(cur.minute(), step);
 
-        let hour_key = format!("{}-hour", self.key);
-        let min_key = format!("{}-minute", self.key);
-        let period_key = format!("{}-period", self.key);
+        let col_keys: Vec<String> = if cycle == HourCycle::H12 {
+            vec![format!("{}-hour", self.key), format!("{}-minute", self.key), format!("{}-period", self.key)]
+        } else {
+            vec![format!("{}-hour", self.key), format!("{}-minute", self.key)]
+        };
 
         let hours: Vec<WheelOption<u8>> = match cycle {
             HourCycle::H24 => (0u8..24)
                 .map(|h| {
-                    let first = TimeValue::new(h, 0, 0);
-                    let last = TimeValue::new(h, 59, 59);
-                    let disabled = match (first, last) {
-                        (Some(f), Some(l)) => {
-                            min_t.is_some_and(|lo| l < lo) || max_t.is_some_and(|hi| f > hi)
-                        }
-                        _ => true,
-                    };
+                    let disabled = span_out_of_range(TimeValue::new(h, 0, 0), TimeValue::new(h, 59, 59), min_t, max_t);
                     WheelOption::new(h, format!("{h:02}")).disabled(disabled)
                 })
                 .collect(),
             HourCycle::H12 => (1u8..=12)
                 .map(|h12| {
-                    let h24 = TimeValue::MIDNIGHT
-                        .with_hour12(h12, cur_pm)
-                        .map_or(0, TimeValue::hour);
-                    let first = TimeValue::new(h24, 0, 0);
-                    let last = TimeValue::new(h24, 59, 59);
-                    let disabled = match (first, last) {
-                        (Some(f), Some(l)) => {
-                            min_t.is_some_and(|lo| l < lo) || max_t.is_some_and(|hi| f > hi)
-                        }
-                        _ => true,
-                    };
+                    let h24 = TimeValue::MIDNIGHT.with_hour12(h12, cur_pm).map_or(0, TimeValue::hour);
+                    let disabled =
+                        span_out_of_range(TimeValue::new(h24, 0, 0), TimeValue::new(h24, 59, 59), min_t, max_t);
                     WheelOption::new(h12, format!("{h12:02}")).disabled(disabled)
                 })
                 .collect(),
@@ -546,191 +508,102 @@ impl<'a> TimeWheel<'a> {
             .into_iter()
             .map(|opt| {
                 let m = opt.value;
-                let first = TimeValue::new(cur.hour(), m, 0);
-                let last = TimeValue::new(cur.hour(), m, 59);
-                let disabled = match (first, last) {
-                    (Some(f), Some(l)) => {
-                        min_t.is_some_and(|lo| l < lo) || max_t.is_some_and(|hi| f > hi)
-                    }
-                    _ => true,
-                };
+                let disabled = span_out_of_range(
+                    TimeValue::new(cur.hour(), m, 0),
+                    TimeValue::new(cur.hour(), m, 59),
+                    min_t,
+                    max_t,
+                );
                 opt.disabled(disabled)
             })
             .collect();
 
-        // Hour column.
-        let mk_for_h = min_key.clone();
-        let mut h_wheel = self
-            .style_column(WheelPicker::new(&self.state.hour, &hours))
-            .key(hour_key.clone())
-            .value(Some(match cycle {
+        let h_el = self.build_column(
+            k,
+            &self.state.hour,
+            &hours,
+            col_keys[0].clone(),
+            match cycle {
                 HourCycle::H24 => cur.hour(),
                 HourCycle::H12 => cur_h12,
-            }))
-            .label(self.hour_label.clone())
-            .looping(self.loop_hours)
-            .tabular_nums(true)
-            .on_horizontal_key(Rc::new(move |dir, tx| {
-                if dir > 0 {
-                    tx.focus(mk_for_h.clone(), true);
-                    true
-                } else {
-                    false
-                }
-            }));
-        if let Some(lens) = &self.lens {
-            let l = Rc::clone(lens);
-            h_wheel = h_wheel.on_edit_erased(Rc::new(move |s| l(s).map(|st| &mut st.hour)));
-        }
-        {
-            let (lens_cb, on_ch) = (self.lens.clone(), self.on_change.clone());
-            h_wheel = h_wheel.on_change_erased(Rc::new(move |mut s, h: u8, tx| {
-                let next = if let Some(l) = &lens_cb
-                    && let Some(st) = l(s.reborrow())
-                {
-                    let raw = match cycle {
-                        HourCycle::H24 => st.set_hour_24(h),
-                        HourCycle::H12 => st.set_hour_12(h),
-                    };
-                    let clamped = clamp_time(raw, min_t, max_t);
-                    if clamped != raw {
-                        st.set_value(clamped, cycle, step, false)
-                    } else {
-                        clamped
-                    }
-                } else {
-                    let raw = match cycle {
-                        HourCycle::H24 => cur.with_hour(h).unwrap_or(cur),
-                        HourCycle::H12 => cur.with_hour12(h, cur_pm).unwrap_or(cur),
-                    };
-                    clamp_time(raw, min_t, max_t)
-                };
-                if let Some(cb) = &on_ch {
-                    cb(s, next, tx);
-                }
-            }));
-        }
+            },
+            self.hour_label.clone(),
+            self.loop_hours,
+            true,
+            wire_adjacent_column_focus(&col_keys, 0),
+            cycle,
+            step,
+            min_t,
+            max_t,
+            |st| &mut st.hour,
+            move |st, h| match cycle {
+                HourCycle::H24 => st.set_hour_24(h),
+                HourCycle::H12 => st.set_hour_12(h),
+            },
+            move |h| match cycle {
+                HourCycle::H24 => cur.with_hour(h).unwrap_or(cur),
+                HourCycle::H12 => cur.with_hour12(h, cur_pm).unwrap_or(cur),
+            },
+        );
 
-        // Minute column.
-        let hk_for_m = hour_key;
-        let pk_for_m = (cycle == HourCycle::H12).then(|| period_key.clone());
-        let mut m_wheel = self
-            .style_column(WheelPicker::new(&self.state.minute, &minutes))
-            .key(min_key.clone())
-            .value(Some(cur_m_snapped))
-            .label(self.minute_label.clone())
-            .looping(self.loop_minutes)
-            .tabular_nums(true)
-            .on_horizontal_key(Rc::new(move |dir, tx| {
-                if dir < 0 {
-                    tx.focus(hk_for_m.clone(), true);
-                    true
-                } else if dir > 0
-                    && let Some(pk) = &pk_for_m
-                {
-                    tx.focus(pk.clone(), true);
-                    true
-                } else {
-                    false
-                }
-            }));
-        if let Some(lens) = &self.lens {
-            let l = Rc::clone(lens);
-            m_wheel = m_wheel.on_edit_erased(Rc::new(move |s| l(s).map(|st| &mut st.minute)));
-        }
-        {
-            let (lens_cb, on_ch) = (self.lens.clone(), self.on_change.clone());
-            m_wheel = m_wheel.on_change_erased(Rc::new(move |mut s, m: u8, tx| {
-                let next = if let Some(l) = &lens_cb
-                    && let Some(st) = l(s.reborrow())
-                {
-                    let raw = st.set_minute_with_rollover(m, step, rollover, cycle);
-                    let clamped = clamp_time(raw, min_t, max_t);
-                    if clamped != raw {
-                        st.set_value(clamped, cycle, step, false)
-                    } else {
-                        clamped
-                    }
-                } else {
-                    clamp_time(cur.with_minute(m).unwrap_or(cur), min_t, max_t)
-                };
-                if let Some(cb) = &on_ch {
-                    cb(s, next, tx);
-                }
-            }));
-        }
+        let m_el = self.build_column(
+            k,
+            &self.state.minute,
+            &minutes,
+            col_keys[1].clone(),
+            cur_m_snapped,
+            self.minute_label.clone(),
+            self.loop_minutes,
+            true,
+            wire_adjacent_column_focus(&col_keys, 1),
+            cycle,
+            step,
+            min_t,
+            max_t,
+            |st| &mut st.minute,
+            move |st, m| st.set_minute_with_rollover(m, step, rollover, cycle),
+            move |m| cur.with_minute(m).unwrap_or(cur),
+        );
 
-        let mut container = row()
-            .key(self.key.clone())
-            .role("group")
-            .label(self.label.clone())
-            .gap(self.gap)
-            .items_center()
-            .child(h_wheel.build(k));
-
-        if self.show_separator {
-            let sep_color = if self.visual_state == State::Disabled {
-                k.c.text_faint
-            } else {
-                k.c.text_muted
-            };
-            container = container.child(
-                text(":")
-                    .font(tabular(k.ty.body_medium))
-                    .color(sep_color)
-                    .unselectable()
-                    .a11y_hidden(),
-            );
-        }
-
-        container = container.child(m_wheel.build(k));
-
-        if cycle == HourCycle::H12 {
+        let p_el = (cycle == HourCycle::H12).then(|| {
             let am_disabled = min_t.is_some_and(|lo| TimeValue::NOON <= lo);
             let pm_disabled = max_t.is_some_and(|hi| hi < TimeValue::NOON);
             let periods = [
                 WheelOption::new(false, self.am_label.clone()).disabled(am_disabled),
                 WheelOption::new(true, self.pm_label.clone()).disabled(pm_disabled),
             ];
-            let mk_for_p = min_key;
-            let mut p_wheel = self
-                .style_column(WheelPicker::new(&self.state.period, &periods))
-                .key(period_key)
-                .value(Some(cur_pm))
-                .label(self.period_label.clone())
-                .looping(false)
-                .on_horizontal_key(Rc::new(move |dir, tx| {
-                    if dir < 0 {
-                        tx.focus(mk_for_p.clone(), true);
-                        true
-                    } else {
-                        false
-                    }
-                }));
-            if let Some(lens) = &self.lens {
-                let l = Rc::clone(lens);
-                p_wheel = p_wheel.on_edit_erased(Rc::new(move |s| l(s).map(|st| &mut st.period)));
-            }
-            let (lens_cb, on_ch) = (self.lens, self.on_change);
-            p_wheel = p_wheel.on_change_erased(Rc::new(move |mut s, pm: bool, tx| {
-                let next = if let Some(l) = &lens_cb
-                    && let Some(st) = l(s.reborrow())
-                {
-                    let raw = st.set_pm(pm);
-                    let clamped = clamp_time(raw, min_t, max_t);
-                    if clamped != raw {
-                        st.set_value(clamped, cycle, step, false)
-                    } else {
-                        clamped
-                    }
-                } else {
-                    clamp_time(cur.with_pm(pm), min_t, max_t)
-                };
-                if let Some(cb) = &on_ch {
-                    cb(s, next, tx);
-                }
-            }));
-            container = container.child(p_wheel.build(k));
+            self.build_column(
+                k,
+                &self.state.period,
+                &periods,
+                col_keys[2].clone(),
+                cur_pm,
+                self.period_label.clone(),
+                false,
+                false,
+                wire_adjacent_column_focus(&col_keys, 2),
+                cycle,
+                step,
+                min_t,
+                max_t,
+                |st| &mut st.period,
+                TimeWheelState::set_pm,
+                move |pm| cur.with_pm(pm),
+            )
+        });
+
+        let mut container =
+            row().key(self.key).role("group").label(self.label).gap(self.gap).items_center().child(h_el);
+
+        if self.show_separator {
+            let sep_color = if self.chrome.visual_state == State::Disabled { k.c.text_faint } else { k.c.text_muted };
+            container = container
+                .child(text(":").font(tabular(k.ty.body_medium)).color(sep_color).unselectable().a11y_hidden());
+        }
+
+        container = container.child(m_el);
+        if let Some(p) = p_el {
+            container = container.child(p);
         }
 
         container

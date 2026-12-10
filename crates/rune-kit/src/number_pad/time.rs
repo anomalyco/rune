@@ -8,6 +8,14 @@ use super::entry::{PadEntryOutcome, PadKey};
 
 const SECONDS_PER_DAY: u32 = 86_400;
 
+fn disabled_digits_mask(mut is_disabled: impl FnMut(u8) -> bool) -> [bool; 10] {
+    std::array::from_fn(|d| is_disabled(d as u8))
+}
+
+fn in_bounds<T: PartialOrd>(val: T, min: Option<T>, max: Option<T>) -> Option<T> {
+    if min.is_some_and(|lo| val < lo) || max.is_some_and(|hi| val > hi) { None } else { Some(val) }
+}
+
 /// Fixed-slot 4-digit (`HH:MM`) or 6-digit (`HH:MM:SS`) buffer for keypad time entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimePadBuffer {
@@ -28,14 +36,7 @@ impl Default for TimePadBuffer {
 impl TimePadBuffer {
     /// Creates an empty time keypad buffer (`HH:MM`, seconds hidden).
     pub fn new(cycle: HourCycle) -> Self {
-        Self {
-            cycle,
-            show_seconds: false,
-            pm: false,
-            digits: Vec::with_capacity(6),
-            min: None,
-            max: None,
-        }
+        Self { cycle, show_seconds: false, pm: false, digits: Vec::with_capacity(6), min: None, max: None }
     }
 
     /// Creates a time keypad buffer pre-filled with `time` (`None` for empty).
@@ -141,10 +142,7 @@ impl TimePadBuffer {
     /// Returns the segment receiving the next digit, or `None` when full.
     pub fn active_segment(&self) -> Option<TimeSegment> {
         let idx = self.digits.len();
-        if idx >= self.capacity() {
-            return None;
-        }
-        Some(match idx {
+        (idx < self.capacity()).then(|| match idx {
             0..=1 => TimeSegment::Hour,
             2..=3 => TimeSegment::Minute,
             _ => TimeSegment::Second,
@@ -160,13 +158,11 @@ impl TimePadBuffer {
             HourCycle::H24 => t.hour(),
             HourCycle::H12 => t.hour12().0,
         };
-        self.digits.push(h / 10);
-        self.digits.push(h % 10);
-        self.digits.push(t.minute() / 10);
-        self.digits.push(t.minute() % 10);
+        for part in [h, t.minute()] {
+            self.digits.extend([part / 10, part % 10]);
+        }
         if self.show_seconds {
-            self.digits.push(t.second() / 10);
-            self.digits.push(t.second() % 10);
+            self.digits.extend([t.second() / 10, t.second() % 10]);
         }
     }
 
@@ -183,11 +179,7 @@ impl TimePadBuffer {
         };
         let minute = self.digits[2] * 10 + self.digits[3];
         let second = if self.show_seconds { self.digits[4] * 10 + self.digits[5] } else { 0 };
-        let t = TimeValue::new(hour, minute, second)?;
-        if self.min.is_some_and(|lo| t < lo) || self.max.is_some_and(|hi| t > hi) {
-            return None;
-        }
-        Some(t)
+        in_bounds(TimeValue::new(hour, minute, second)?, self.min, self.max)
     }
 
     /// Steps a complete time value by `delta_minutes`, wrapping across midnight when unbounded or
@@ -218,23 +210,12 @@ impl TimePadBuffer {
         let n = self.digits.len();
         trial[..n].copy_from_slice(&self.digits);
         trial[n] = digit;
-        !time_prefix_feasible(
-            self.cycle,
-            self.show_seconds,
-            self.pm,
-            &trial[..=n],
-            self.min,
-            self.max,
-        )
+        !time_prefix_feasible(self.cycle, self.show_seconds, self.pm, &trial[..=n], self.min, self.max)
     }
 
     /// Returns a 10-element mask (`mask[d] == true` means digit `d` should be disabled).
     pub fn disabled_digits(&self) -> [bool; 10] {
-        let mut mask = [false; 10];
-        for (d, slot) in mask.iter_mut().enumerate() {
-            *slot = self.disabled_digit(d as u8);
-        }
-        mask
+        disabled_digits_mask(|d| self.disabled_digit(d))
     }
 
     /// Pushes one digit if valid at the current position.
@@ -253,11 +234,7 @@ impl TimePadBuffer {
 
     /// Removes the last entered digit, stepping backwards across segments automatically.
     pub fn pop_digit(&mut self) -> PadEntryOutcome<TimeValue> {
-        if self.digits.pop().is_some() {
-            PadEntryOutcome::Changed(None)
-        } else {
-            PadEntryOutcome::Noop
-        }
+        if self.digits.pop().is_some() { PadEntryOutcome::Changed(None) } else { PadEntryOutcome::Noop }
     }
 
     /// Clears all entered digits.
@@ -288,19 +265,11 @@ impl TimePadBuffer {
 
     /// Formats the buffer using `placeholder` for unfilled slots.
     pub fn formatted_with(&self, placeholder: char) -> String {
-        let ch = |i: usize| -> char {
-            self.digits.get(i).map_or(placeholder, |&d| (b'0' + d) as char)
-        };
+        let ch = |i: usize| -> char { self.digits.get(i).map_or(placeholder, |&d| (b'0' + d) as char) };
         let mut out = String::with_capacity(11);
-        out.push(ch(0));
-        out.push(ch(1));
-        out.push(':');
-        out.push(ch(2));
-        out.push(ch(3));
+        out.extend([ch(0), ch(1), ':', ch(2), ch(3)]);
         if self.show_seconds {
-            out.push(':');
-            out.push(ch(4));
-            out.push(ch(5));
+            out.extend([':', ch(4), ch(5)]);
         }
         if self.cycle == HourCycle::H12 {
             out.push_str(if self.pm { " PM" } else { " AM" });
@@ -331,12 +300,7 @@ impl Default for DateTimePadBuffer {
 impl DateTimePadBuffer {
     /// Creates an empty combined date-time keypad buffer.
     pub fn new(order: DateOrder, cycle: HourCycle) -> Self {
-        Self {
-            date: DatePadBuffer::new(order),
-            time: TimePadBuffer::new(cycle),
-            min: None,
-            max: None,
-        }
+        Self { date: DatePadBuffer::new(order), time: TimePadBuffer::new(cycle), min: None, max: None }
     }
 
     /// Enables or disables seconds (`14` digits instead of `12`).
@@ -416,22 +380,13 @@ impl DateTimePadBuffer {
 
     /// Returns the validated [`DateTimeValue`] once complete and within `[min, max]`.
     pub fn value(&self) -> Option<DateTimeValue> {
-        let d = self.date.value()?;
-        let t = self.time.value()?;
-        let dt = DateTimeValue::new(d, t);
-        if self.min.is_some_and(|lo| dt < lo) || self.max.is_some_and(|hi| dt > hi) {
-            return None;
-        }
-        Some(dt)
+        in_bounds(DateTimeValue::new(self.date.value()?, self.time.value()?), self.min, self.max)
     }
 
     /// Returns `true` when `digit` (`0..=9`) is disallowed at the current slot.
     pub fn disabled_digit(&self, digit: u8) -> bool {
         if !self.date.is_complete() {
-            if self.min.zip(self.max).is_some_and(|(lo, hi)| lo > hi) {
-                return true;
-            }
-            self.date.disabled_digit(digit)
+            self.min.zip(self.max).is_some_and(|(lo, hi)| lo > hi) || self.date.disabled_digit(digit)
         } else {
             self.time.disabled_digit(digit)
         }
@@ -439,38 +394,32 @@ impl DateTimePadBuffer {
 
     /// Returns a 10-element mask (`mask[d] == true` means digit `d` should be disabled).
     pub fn disabled_digits(&self) -> [bool; 10] {
-        let mut mask = [false; 10];
-        for (d, slot) in mask.iter_mut().enumerate() {
-            *slot = self.disabled_digit(d as u8);
-        }
-        mask
+        disabled_digits_mask(|d| self.disabled_digit(d))
     }
 
     /// Applies one [`PadKey`], routing digits into date then time and stepping Backspace back from
     /// time into date.
     pub fn apply(&mut self, key: PadKey) -> PadEntryOutcome<DateTimeValue> {
         match key {
+            PadKey::Digit(d) if !self.date.is_complete() => {
+                if self.disabled_digit(d) {
+                    return PadEntryOutcome::Rejected;
+                }
+                let outcome = self.date.push_digit(d);
+                self.sync_bounds();
+                match outcome {
+                    PadEntryOutcome::Rejected => PadEntryOutcome::Rejected,
+                    _ => PadEntryOutcome::Changed(self.value()),
+                }
+            }
             PadKey::Digit(d) => {
-                if !self.date.is_complete() {
-                    if self.disabled_digit(d) {
-                        return PadEntryOutcome::Rejected;
+                self.sync_bounds();
+                match self.time.push_digit(d) {
+                    PadEntryOutcome::Rejected => PadEntryOutcome::Rejected,
+                    PadEntryOutcome::Completed(_) => {
+                        self.value().map_or(PadEntryOutcome::Changed(None), PadEntryOutcome::Completed)
                     }
-                    let outcome = self.date.push_digit(d);
-                    self.sync_bounds();
-                    match outcome {
-                        PadEntryOutcome::Rejected => PadEntryOutcome::Rejected,
-                        _ => PadEntryOutcome::Changed(self.value()),
-                    }
-                } else {
-                    self.sync_bounds();
-                    match self.time.push_digit(d) {
-                        PadEntryOutcome::Rejected => PadEntryOutcome::Rejected,
-                        PadEntryOutcome::Completed(_) => match self.value() {
-                            Some(dt) => PadEntryOutcome::Completed(dt),
-                            None => PadEntryOutcome::Changed(None),
-                        },
-                        _ => PadEntryOutcome::Changed(self.value()),
-                    }
+                    _ => PadEntryOutcome::Changed(self.value()),
                 }
             }
             PadKey::Backspace => {
@@ -539,7 +488,7 @@ fn two_digit_bounds(pat: [Option<u8>; 2], max_val: u8) -> Option<(u8, u8)> {
         }
         [Some(tens), Some(ones)] => {
             let v = tens.saturating_mul(10).saturating_add(ones);
-            if v > max_val { None } else { Some((v, v)) }
+            (v <= max_val).then_some((v, v))
         }
     }
 }
@@ -559,11 +508,9 @@ fn time_prefix_feasible(
     }
     let get = |i: usize| digits.get(i).copied();
     let h_pat = [get(0), get(1)];
-    let m_pat = [get(2), get(3)];
-    let s_pat = [get(4), get(5)];
-    let Some((m_lo, m_hi)) = two_digit_bounds(m_pat, 59) else { return false };
+    let Some((m_lo, m_hi)) = two_digit_bounds([get(2), get(3)], 59) else { return false };
     let (s_lo, s_hi) = if show_seconds {
-        let Some(bounds) = two_digit_bounds(s_pat, 59) else { return false };
+        let Some(bounds) = two_digit_bounds([get(4), get(5)], 59) else { return false };
         bounds
     } else {
         (0, 0)
@@ -585,8 +532,8 @@ fn time_prefix_feasible(
 
     match cycle {
         HourCycle::H24 => (0..=23u8).any(|h| matches_two_digit(h, h_pat) && check_hour(h)),
-        HourCycle::H12 => (1..=12u8).any(|h12| {
-            matches_two_digit(h12, h_pat) && h12_to_h24(h12, pm).is_some_and(check_hour)
-        }),
+        HourCycle::H12 => {
+            (1..=12u8).any(|h12| matches_two_digit(h12, h_pat) && h12_to_h24(h12, pm).is_some_and(check_hour))
+        }
     }
 }
