@@ -146,6 +146,19 @@ fn linux_timeval_conversion_handles_carries_and_bounds() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn memory_usage_reads_macos_memory_without_allocs_fds_or_cpu() {
+    let allocs_before = alloc::thread_allocations();
+    let u = memory_usage();
+    assert_eq!(alloc::thread_allocations(), allocs_before);
+    let footprint = u.footprint.unwrap();
+    assert!(footprint > 0 && peak_keeps_up(footprint, u.footprint_peak.unwrap()), "{u:?}");
+    assert!(u.resident.unwrap() > 0, "{u:?}");
+    assert_eq!(u.fds, None);
+    assert_eq!(u.cpu_time, None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn usage_reads_memory_and_files_without_threads() {
     let u = usage();
     let footprint = u.footprint.unwrap();
@@ -162,6 +175,27 @@ fn usage_reads_memory_and_files_without_threads() {
     let opened: Vec<_> = (0..8).map(|_| std::fs::File::open("Cargo.toml").unwrap()).collect();
     assert!(usage().fds.unwrap() >= u.fds.unwrap() + 4);
     drop(opened);
+}
+
+#[cfg(windows)]
+#[test]
+fn memory_usage_reads_windows_memory_without_allocs_or_cpu() {
+    let allocs_before = alloc::thread_allocations();
+    let u = memory_usage();
+    assert_eq!(alloc::thread_allocations(), allocs_before);
+    let resident = u.resident.unwrap();
+    let peak = u.resident_peak.unwrap();
+    let private = u.private_commit.unwrap();
+    assert!(resident > 0, "{u:?}");
+    assert!(peak >= resident, "{u:?}");
+    assert!(private > 0, "{u:?}");
+    if let Some(pws) = u.anonymous_resident {
+        assert!(pws > 0 && pws <= resident, "{u:?}");
+    }
+    assert_eq!(u.footprint, None);
+    assert_eq!(u.footprint_peak, None);
+    assert_eq!(u.fds, None);
+    assert_eq!(u.cpu_time, None);
 }
 
 #[cfg(windows)]
@@ -401,6 +435,24 @@ fn windows_cpu_time_conversion_and_failure_isolation() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn memory_usage_reads_linux_proc_status_without_cpu() {
+    let allocs_before = alloc::thread_allocations();
+    let u = memory_usage();
+    assert_eq!(alloc::thread_allocations(), allocs_before);
+    let resident = u.resident.unwrap();
+    let peak = u.resident_peak.unwrap();
+    assert!(resident > 0, "{u:?}");
+    assert!(peak >= resident, "{u:?}");
+    assert!(u.anonymous_resident.is_some(), "{u:?}");
+    assert_eq!(u.footprint, None);
+    assert_eq!(u.footprint_peak, None);
+    assert_eq!(u.private_commit, None);
+    assert_eq!(u.fds, None);
+    assert_eq!(u.cpu_time, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn usage_reads_linux_proc_status_counters() {
     let u = usage();
     let resident = u.resident.unwrap();
@@ -447,6 +499,7 @@ fn linux_failed_getrusage_never_reads_output() {
 #[test]
 fn usage_is_unknown_on_unsupported_platforms() {
     assert_eq!(usage(), Usage::default());
+    assert_eq!(memory_usage(), Usage::default());
 }
 
 #[test]

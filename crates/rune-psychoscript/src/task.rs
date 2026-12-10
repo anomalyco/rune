@@ -94,8 +94,16 @@ impl Sched {
     }
 
     pub(crate) fn set_clock(&mut self, clock: f64) {
+        self.set_clock_at(clock, rune::time::now());
+    }
+
+    pub(crate) fn set_clock_at(&mut self, clock: f64, read_at: Instant) {
         self.clock = clock;
-        self.read_at = rune::time::now();
+        self.read_at = read_at;
+    }
+
+    pub(crate) fn now_at(&self, at: Instant) -> f64 {
+        self.clock + at.saturating_duration_since(self.read_at).as_secs_f64()
     }
 
     fn now(&self) -> f64 {
@@ -447,8 +455,7 @@ pub(crate) fn build_host_bridge(
 pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
     let vm_id = session.vm_id();
     let Some((done, due)) = session.with_user_data_mut::<Sched, _>(|s| {
-        s.clock = now;
-        s.read_at = rune::time::now();
+        s.set_clock(now);
         let completions = s.shared.take_completions_for(vm_id);
         let mut done = Vec::with_capacity(completions.len());
         for item in completions {

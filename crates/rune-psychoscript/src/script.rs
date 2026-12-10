@@ -54,6 +54,7 @@ pub(crate) struct Inner {
     pub(crate) reduced_motion: Cell<bool>,
     pub(crate) force_reduced_motion: Cell<bool>,
     pub(crate) clock: Cell<f64>,
+    pub(crate) clock_dirty: Cell<bool>,
     pub(crate) deadline: Cell<f64>,
     pub(crate) metrics: Cell<Metrics>,
     pub(crate) log: RefCell<VecDeque<LogLine>>,
@@ -397,6 +398,7 @@ impl Script {
         let vm = self.inner.vm()?;
         let out = {
             let mut session = vm.session.try_borrow_mut().ok()?;
+            self.inner.sync_sched_clock(&mut session, None);
             f(&mut session)
         };
         self.inner.note_schedule(&vm);
@@ -408,6 +410,7 @@ impl Script {
         let vm = self.inner.vm()?;
         let out = {
             let mut session = vm.session.try_borrow_mut().ok()?;
+            self.inner.sync_sched_clock(&mut session, None);
             session.with_ctx(f).ok()
         };
         self.inner.note_schedule(&vm);
@@ -447,6 +450,7 @@ impl Inner {
             reduced_motion: Cell::new(false),
             force_reduced_motion: Cell::new(false),
             clock: Cell::new(0.0),
+            clock_dirty: Cell::new(false),
             deadline: Cell::new(f64::INFINITY),
             metrics: Cell::new(Metrics::default()),
             log: RefCell::new(VecDeque::new()),
@@ -539,6 +543,16 @@ impl Inner {
         Some(self.run_timed(vm, &mut session, f))
     }
 
+    fn sync_sched_clock(&self, session: &mut Session, at: Option<rune::time::Instant>) {
+        if self.clock_dirty.replace(false) {
+            let (clock, at) = (self.clock.get(), at.unwrap_or_else(rune::time::now));
+            session.with_user_data_mut::<Sched, _>(|s| {
+                let synced = clock.max(s.now_at(at));
+                s.set_clock_at(synced, at);
+            });
+        }
+    }
+
     fn run_timed<R>(
         &self,
         vm: &Vm,
@@ -547,6 +561,7 @@ impl Inner {
     ) -> R {
         session.collect_pins();
         let start = rune::time::now();
+        self.sync_sched_clock(session, Some(start));
         let out = f(vm, session);
         let mut m = self.metrics.get();
         m.vm_calls += 1;
@@ -574,12 +589,12 @@ impl Inner {
     }
 
     pub(crate) fn settle(&self, vm: &Vm, tx: Option<&mut Tx>, bump: bool) {
+        let mut session = vm.session.borrow_mut();
         if bump {
             self.bump();
+            task::collect_unhandled_rejections(&mut session);
+            session.gc_step();
         }
-        let mut session = vm.session.borrow_mut();
-        task::collect_unhandled_rejections(&mut session);
-        session.gc_step();
         let sched = session.with_user_data_mut::<Sched, _>(|s| {
             let errors = std::mem::take(&mut s.errors);
             let deadline = s.next_deadline();
@@ -694,6 +709,7 @@ impl Inner {
 
     fn poll(&self, now: f64, tx: &mut Tx) -> bool {
         self.clock.set(now);
+        self.clock_dirty.set(true);
         #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
         let reloaded = crate::watch::apply(self);
         #[cfg(not(all(feature = "watch", not(target_arch = "wasm32"))))]
@@ -713,20 +729,12 @@ impl Inner {
         let pending_scroll = self.scroll.borrow_mut().take_pending();
         let task_due = arrived || now >= self.deadline.get();
         if !task_due && pending_scroll.is_empty() {
-            if let Some(vm) = self.vm() {
-                vm.session
-                    .borrow()
-                    .with_user_data_mut::<Sched, _>(|s| s.set_clock(now));
-            }
             return reloaded;
         }
         let Some(vm) = self.vm() else { return reloaded };
         let scrolled = if pending_scroll.is_empty() {
             false
         } else {
-            vm.session
-                .borrow()
-                .with_user_data_mut::<Sched, _>(|s| s.set_clock(now));
             self.deliver_scroll(&vm, pending_scroll, tx)
         };
         let resumed = if task_due {
@@ -772,7 +780,6 @@ impl Inner {
             ),
         );
     }
-
 }
 
 #[cfg(test)]

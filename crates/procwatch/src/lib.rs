@@ -7,6 +7,8 @@
 //! - [`usage`]: just the footprint, its peak, resident size, total CPU time and open files,
 //!   without walking threads or touching the heap counters: cheap enough for a recorder to sample
 //!   every second.
+//! - [`memory_usage`]: memory counters only, skipping open file descriptor enumeration and CPU
+//!   time syscalls (zero heap allocations).
 //! - [`alloc::Counting`]: an optional counting global allocator for dev builds and tests.
 //! - [`Gauge`]: named byte counts for memory the allocator never sees (pixel buffers,
 //!   IOSurfaces, GPU textures). With both, [`Snapshot::unaccounted`] is the footprint nothing
@@ -34,6 +36,7 @@ pub use gauge::external_gauges;
 pub use gauge::gauges;
 pub use gauge::gauges_enabled;
 pub use usage::Usage;
+pub use usage::memory_usage;
 pub use usage::usage;
 #[cfg(not(target_arch = "wasm32"))]
 pub use watcher::Watcher;
@@ -220,6 +223,17 @@ pub fn snapshot_of(_pid: i32) -> Option<Snapshot> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn macos_memory_usage() -> Usage {
+    let mut out = Usage::default();
+    if let Some(u) = rusage(std::process::id() as i32) {
+        out.footprint = Some(u.ri_phys_footprint);
+        out.footprint_peak = Some(u.ri_lifetime_max_phys_footprint);
+        out.resident = Some(u.ri_resident_size);
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn macos_usage() -> Usage {
     let pid = std::process::id() as i32;
     let mut out = Usage { fds: open_fds(pid), ..Usage::default() };
@@ -267,11 +281,18 @@ fn open_fds(pid: i32) -> Option<u32> {
     }
 }
 
-/// Returns `(numer, denom)` from `mach_timebase_info`, or `None` if the call fails or either
+/// Returns `(numer, denom)` from `mach_timebase_info` (caching non-zero ratios process-wide
+/// in an atomic without pinning transient failures), or `None` if the call fails or either
 /// component is zero.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn mach_timebase() -> Option<(u32, u32)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TIMEBASE: AtomicU64 = AtomicU64::new(0);
+    let cached = TIMEBASE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return Some(((cached >> 32) as u32, cached as u32));
+    }
     #[repr(C)]
     struct Timebase {
         numer: u32,
@@ -285,6 +306,8 @@ fn mach_timebase() -> Option<(u32, u32)> {
     if unsafe { mach_timebase_info(&mut base) } != 0 || base.numer == 0 || base.denom == 0 {
         return None;
     }
+    let packed = (u64::from(base.numer) << 32) | u64::from(base.denom);
+    TIMEBASE.store(packed, Ordering::Relaxed);
     Some((base.numer, base.denom))
 }
 

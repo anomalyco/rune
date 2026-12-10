@@ -141,13 +141,31 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// Calls `K32GetProcessMemoryInfo` for the current process.
+///
+/// # Safety
+/// `ptr` must point to a writable `ProcessMemoryCountersEx` or `ProcessMemoryCountersEx2`
+/// buffer of at least `cb` bytes whose leading `cb` field equals `cb`.
+unsafe fn k32_memory_info(ptr: *mut c_void, cb: u32) -> i32 {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that must not be closed, and the
+    // caller upholds the writable buffer and `cb` precondition for `ptr`.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), ptr, cb) }
+}
+
+pub(crate) fn memory_usage() -> Usage {
+    read_with(|ptr, cb| {
+        // SAFETY: `read_with` always passes a zero-initialized `ProcessMemoryCountersEx2` or
+        // `ProcessMemoryCountersEx` buffer whose initialized `cb` equals the `cb` argument.
+        unsafe { k32_memory_info(ptr, cb) }
+    })
+}
+
 pub(crate) fn usage() -> Usage {
     read_usage_with(
         |ptr, cb| {
-            // SAFETY: `GetCurrentProcess` returns a pseudo-handle that must not be closed.
-            // `read_with` always passes a writable `ProcessMemoryCountersEx2` or
-            // `ProcessMemoryCountersEx` buffer whose initialized `cb` equals the `cb` argument.
-            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), ptr, cb) }
+            // SAFETY: `read_with` always passes a zero-initialized `ProcessMemoryCountersEx2`
+            // or `ProcessMemoryCountersEx` buffer whose initialized `cb` equals `cb`.
+            unsafe { k32_memory_info(ptr, cb) }
         },
         |creation, exit, kernel, user| {
             // SAFETY: `GetCurrentProcess` returns a pseudo-handle that must not be closed.
