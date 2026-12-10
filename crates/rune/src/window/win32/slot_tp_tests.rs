@@ -5,8 +5,12 @@ mod win32 {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::{CreateSemaphoreW, PTP_WAIT, ReleaseSemaphore};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateSemaphoreW, GetCurrentProcess, PTP_WAIT, ReleaseSemaphore,
+    };
 
     use super::super::{
         CameBack, Slot, SlotState, SlotWake, Take, relative_filetime, timeout_budget,
@@ -23,6 +27,26 @@ mod win32 {
             Self(handle)
         }
 
+        fn duplicate(&self) -> Self {
+            let mut copy: HANDLE = std::ptr::null_mut();
+            // SAFETY: duplicates a live semaphore handle into this process, modelling DXGI's
+            // `GetFrameLatencyWaitableObject` returning a new handle to the same kernel semaphore
+            // after `ResizeBuffers`.
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    self.0,
+                    GetCurrentProcess(),
+                    &mut copy,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            assert_ne!(ok, 0);
+            Self(copy)
+        }
+
         fn release(&self, count: i32) {
             // SAFETY: releases `count` units on the live semaphore.
             let ok = unsafe { ReleaseSemaphore(self.0, count, std::ptr::null_mut()) };
@@ -32,7 +56,7 @@ mod win32 {
 
     impl Drop for Semaphore {
         fn drop(&mut self) {
-            // SAFETY: closes the semaphore handle created in `Semaphore::new`.
+            // SAFETY: closes the semaphore handle created in `Semaphore::new` or `duplicate`.
             unsafe {
                 CloseHandle(self.0);
             }
@@ -92,7 +116,7 @@ mod win32 {
 
         // The next presented frame sees the semaphore at count 0 and arms `Waiting(ticket)`.
         slot.presented();
-        assert_eq!(slot.arm_after_present(Some(sem.0)), Take::Later);
+        assert_eq!(slot.arm_after_present_with_timeout(Some(sem.0), u32::MAX), Take::Later);
         assert!(matches!(slot.state(), SlotState::Waiting { ticket, timeouts: 0, probes: 0 } if ticket >= 1));
         slot.reset();
     }
@@ -102,13 +126,15 @@ mod win32 {
         let (wake, rx) = ticket_wake();
         let mut slot = Slot::with_wake(wake);
         let sem = Semaphore::new(0, 64);
+        let resized = sem.duplicate();
 
-        // Cycle 1: `Free -> Owed -> Waiting(t1) -> Ready -> Free`.
+        // Cycle 1: `Free -> Owed -> Waiting(t1) -> Ready -> Free` using infinite timeout so CI
+        // scheduling jitter cannot turn a signal test into a timeout.
         slot.presented();
-        assert_eq!(slot.arm_after_present(Some(sem.0)), Take::Later);
+        assert_eq!(slot.arm_after_present_with_timeout(Some(sem.0), u32::MAX), Take::Later);
         let t1 = slot.active_ticket().expect("cycle 1 ticket");
         let tp1 = slot.tp_wait_raw().expect("cycle 1 PTP_WAIT");
-        assert_eq!(slot.tp_handle_identity(), Some(sem.0.addr()));
+        assert!(slot.tp_matches_handle(sem.0));
         assert_eq!(slot.state(), SlotState::Waiting { ticket: t1, timeouts: 0, probes: 0 });
 
         sem.release(1);
@@ -121,11 +147,11 @@ mod win32 {
         // Cycle 2 on the same swap-chain handle reuses the exact same `PTP_WAIT` and duplicated
         // handle while advancing the monotonic ticket.
         slot.presented();
-        assert_eq!(slot.arm_after_present(Some(sem.0)), Take::Later);
+        assert_eq!(slot.arm_after_present_with_timeout(Some(sem.0), u32::MAX), Take::Later);
         let t2 = slot.active_ticket().expect("cycle 2 ticket");
         assert!(t2 > t1, "tickets must advance monotonically ({t1} -> {t2})");
         assert_eq!(slot.tp_wait_raw(), Some(tp1), "same swap-chain handle must reuse PTP_WAIT");
-        assert_eq!(slot.tp_handle_identity(), Some(sem.0.addr()));
+        assert!(slot.tp_matches_handle(sem.0));
 
         sem.release(1);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("cycle 2 wake"), t2);
@@ -133,6 +159,20 @@ mod win32 {
         assert_eq!(slot.state(), SlotState::Ready);
         assert_eq!(slot.take_persistent(Some(sem.0)), Take::Draw);
         assert_eq!(slot.state(), SlotState::Free);
+
+        // Cycle 3 after `ResizeBuffers` (new numeric HANDLE pointing to the same kernel semaphore)
+        // still matches via `CompareObjectHandles` and reuses the same `PTP_WAIT`.
+        slot.presented();
+        slot.reconfigured(true);
+        assert_eq!(slot.arm_after_present_with_timeout(Some(resized.0), u32::MAX), Take::Later);
+        let t3 = slot.active_ticket().expect("cycle 3 ticket");
+        assert!(t3 > t2);
+        assert_eq!(slot.tp_wait_raw(), Some(tp1), "ResizeBuffers handle to same kernel semaphore must reuse PTP_WAIT");
+        assert!(slot.tp_matches_handle(resized.0));
+
+        sem.release(1);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("cycle 3 wake"), t3);
+        assert_eq!(slot.came_back(t3), CameBack::Ready);
         slot.reset();
     }
 
@@ -144,7 +184,7 @@ mod win32 {
 
         // Complete cycle 1 so we have a genuine earlier ticket `t1`.
         slot.presented();
-        assert_eq!(slot.take_persistent_with_timeout(Some(sem.0), 5_000), Take::Later);
+        assert_eq!(slot.take_persistent_with_timeout(Some(sem.0), u32::MAX), Take::Later);
         let t1 = slot.active_ticket().expect("cycle 1 ticket");
         sem.release(1);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("cycle 1 wake"), t1);
@@ -154,7 +194,7 @@ mod win32 {
         // Arm cycle 2 (`t2`) and deliver stale (`0`, `t1`), future (`t2 + 10`), and premature (`t2`)
         // tickets while the wait is still pending: all must be O(1) `Stale` no-ops.
         slot.presented();
-        assert_eq!(slot.take_persistent_with_timeout(Some(sem.0), 5_000), Take::Later);
+        assert_eq!(slot.take_persistent_with_timeout(Some(sem.0), u32::MAX), Take::Later);
         let t2 = slot.active_ticket().expect("cycle 2 ticket");
         assert!(t2 > t1);
         assert_eq!(slot.came_back(0), CameBack::Stale);
@@ -172,29 +212,30 @@ mod win32 {
     }
 
     #[test]
-    fn slot_reset_and_handle_identity_change_invalidate_cached_tp_wait_and_tickets() {
+    fn slot_reset_and_closed_handle_replacement_detect_new_kernel_object() {
         let (wake, rx) = ticket_wake();
         let mut slot = Slot::with_wake(wake);
         let sem_a = Semaphore::new(0, 64);
-        let sem_b = Semaphore::new(0, 64);
 
         // Arm on `sem_a`, then `reset()`: drops `ReusableTpWait`, returns to `Free`, and rejects
         // the pre-reset ticket even after a new wait is armed.
         slot.presented();
-        assert_eq!(slot.take_persistent_with_timeout(Some(sem_a.0), 5_000), Take::Later);
+        assert_eq!(slot.take_persistent_with_timeout(Some(sem_a.0), u32::MAX), Take::Later);
         let t_before_reset = slot.active_ticket().expect("pre-reset ticket");
-        assert_eq!(slot.tp_handle_identity(), Some(sem_a.0.addr()));
+        assert!(slot.tp_matches_handle(sem_a.0));
 
         slot.reset();
         assert_eq!(slot.state(), SlotState::Free);
         assert!(slot.tp_wait_raw().is_none());
-        assert!(slot.tp_handle_identity().is_none());
+        assert!(!slot.tp_matches_handle(sem_a.0));
         assert_eq!(slot.came_back(t_before_reset), CameBack::Stale);
 
-        // Re-arm on `sem_a`, complete it, then switch to `sem_b` (different raw handle identity):
-        // the cached `ReusableTpWait` must be replaced to track `sem_b`.
+        // Re-arm on `sem_a`, complete it, close `sem_a`, and immediately create a fresh semaphore
+        // `sem_b` (which Win32 frequently allocates at the recycled numeric HANDLE value).
+        // `CompareObjectHandles` compares the underlying kernel objects, so `Slot` must detect
+        // the new semaphore and wake when `sem_b` signals rather than waiting on the closed one.
         slot.presented();
-        assert_eq!(slot.take_persistent_with_timeout(Some(sem_a.0), 5_000), Take::Later);
+        assert_eq!(slot.take_persistent_with_timeout(Some(sem_a.0), u32::MAX), Take::Later);
         let t_a = slot.active_ticket().expect("post-reset ticket");
         assert!(t_a > t_before_reset);
         assert_eq!(slot.came_back(t_before_reset), CameBack::Stale);
@@ -203,11 +244,15 @@ mod win32 {
         assert_eq!(slot.came_back(t_a), CameBack::Ready);
         assert_eq!(slot.take_persistent(Some(sem_a.0)), Take::Draw);
 
+        drop(sem_a);
+        let sem_b = Semaphore::new(0, 64);
+        assert!(!slot.tp_matches_handle(sem_b.0), "CompareObjectHandles must distinguish a new kernel semaphore even if the numeric HANDLE was recycled");
+
         slot.presented();
-        assert_eq!(slot.take_persistent_with_timeout(Some(sem_b.0), 5_000), Take::Later);
+        assert_eq!(slot.take_persistent_with_timeout(Some(sem_b.0), u32::MAX), Take::Later);
         let t_b = slot.active_ticket().expect("sem_b ticket");
         assert!(t_b > t_a);
-        assert_eq!(slot.tp_handle_identity(), Some(sem_b.0.addr()));
+        assert!(slot.tp_matches_handle(sem_b.0));
         sem_b.release(1);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("sem_b wake"), t_b);
         assert_eq!(slot.came_back(t_b), CameBack::Ready);
@@ -262,7 +307,7 @@ mod win32 {
         // Calling `presented()` directly while `Waiting` safely disarms the in-flight wait and
         // resets to `Owed { timeouts: 0, probes: 0 }`.
         slot.presented();
-        assert_eq!(slot.take_persistent_with_timeout(Some(sem.0), 5_000), Take::Later);
+        assert_eq!(slot.take_persistent_with_timeout(Some(sem.0), u32::MAX), Take::Later);
         slot.presented();
         assert_eq!(slot.state(), SlotState::Owed { timeouts: 0, probes: 0 });
         slot.reset();

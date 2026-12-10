@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{
@@ -163,7 +163,7 @@ pub(crate) struct Slot {
     next_ticket: u64,
     /// Persistent wake sink configured once per window or overlay (zero per-frame allocation).
     wake: Option<SlotWake>,
-    /// Reusable thread-pool wait bound to one duplicated swap-chain handle (`raw_source`).
+    /// Reusable thread-pool wait bound to one duplicated swap-chain kernel object.
     tp: Option<ReusableTpWait>,
 }
 
@@ -248,6 +248,14 @@ impl CameBack {
 }
 
 #[cfg(target_os = "windows")]
+#[inline]
+fn next_ticket(counter: &mut u64) -> u64 {
+    let ticket = *counter;
+    *counter = if ticket >= MAX_TICKET { 1 } else { ticket + 1 };
+    ticket
+}
+
+#[cfg(target_os = "windows")]
 fn surface_waitable(surface: &wgpu::Surface) -> Option<HANDLE> {
     // SAFETY: the object is the live swap chain's; `Slot` waits on its own duplicated copy.
     unsafe {
@@ -272,9 +280,7 @@ impl Slot {
     }
 
     fn alloc_ticket(&mut self) -> u64 {
-        let ticket = self.next_ticket;
-        self.next_ticket = if ticket >= MAX_TICKET { 1 } else { ticket + 1 };
-        ticket
+        next_ticket(&mut self.next_ticket)
     }
 
     /// Takes room on `surface`'s swap chain inside `gate()`, consuming any pre-acquired `Ready`
@@ -297,6 +303,15 @@ impl Slot {
     #[cfg(test)]
     pub(crate) fn arm_after_present(&mut self, waitable: Option<HANDLE>) -> Take {
         self.poll_or_arm(waitable, WAIT_MS, None, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_after_present_with_timeout(
+        &mut self,
+        waitable: Option<HANDLE>,
+        timeout_ms: u32,
+    ) -> Take {
+        self.poll_or_arm(waitable, timeout_ms, None, true)
     }
 
     #[cfg(test)]
@@ -374,8 +389,7 @@ impl Slot {
                     self.state = SlotState::Free;
                     return Take::Draw;
                 };
-                let raw_source = object.addr();
-                if self.tp.as_ref().is_some_and(|tp| tp.raw_source != raw_source) {
+                if self.tp.as_ref().is_some_and(|tp| !tp.matches_object(object)) {
                     self.tp = None;
                 }
                 // SAFETY: the swap chain's live object; a zero timeout only polls it (and takes
@@ -404,7 +418,7 @@ impl Slot {
                             }
                             (None, _) => true,
                         };
-                        if need_new_tp {
+                        let tp = if need_new_tp {
                             self.tp = None;
                             let Some(wake) = wake_override.or_else(|| self.wake.clone()) else {
                                 self.state = SlotState::Free;
@@ -414,17 +428,14 @@ impl Slot {
                                 self.state = SlotState::Free;
                                 return Take::Draw;
                             };
-                            self.tp = Some(tp);
-                        }
-                        let ticket = self.alloc_ticket();
-                        if let Some(tp) = self.tp.as_mut() {
-                            tp.arm(ticket, timeout_ms);
-                            self.state = SlotState::Waiting { ticket, timeouts, probes };
-                            Take::Later
+                            self.tp.insert(tp)
                         } else {
-                            self.state = SlotState::Free;
-                            Take::Draw
-                        }
+                            self.tp.as_mut().expect("ReusableTpWait exists when reused")
+                        };
+                        let ticket = next_ticket(&mut self.next_ticket);
+                        tp.arm(ticket, timeout_ms);
+                        self.state = SlotState::Waiting { ticket, timeouts, probes };
+                        Take::Later
                     }
                     // `WAIT_FAILED` or `WAIT_ABANDONED`: handle is no longer valid; let acquire
                     // inspect the surface rather than looping on a dead waitable object.
@@ -537,8 +548,8 @@ impl Slot {
     }
 
     #[cfg(test)]
-    pub(crate) fn tp_handle_identity(&self) -> Option<usize> {
-        self.tp.as_ref().map(|tp| tp.raw_source)
+    pub(crate) fn tp_matches_handle(&self, handle: HANDLE) -> bool {
+        self.tp.as_ref().is_some_and(|tp| tp.matches_object(handle))
     }
 
     #[cfg(test)]
@@ -586,7 +597,6 @@ impl TpContext {
 struct ReusableTpWait {
     tp: PTP_WAIT,
     dup: HANDLE,
-    raw_source: usize,
     context: *mut TpContext,
 }
 
@@ -625,7 +635,14 @@ impl ReusableTpWait {
             }
             return None;
         }
-        Some(Self { tp, dup, raw_source: object.addr(), context })
+        Some(Self { tp, dup, context })
+    }
+
+    fn matches_object(&self, object: HANDLE) -> bool {
+        // SAFETY: `self.dup` is a live duplicated handle owned by `self` and `object` is the
+        // swap chain's live waitable handle. `CompareObjectHandles` (Windows 10+) returns
+        // non-zero iff both handles refer to the same underlying kernel object.
+        unsafe { CompareObjectHandles(self.dup, object) != 0 }
     }
 
     fn context(&self) -> &TpContext {

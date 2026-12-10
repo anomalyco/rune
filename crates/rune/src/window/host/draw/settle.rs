@@ -329,14 +329,19 @@ impl WindowFrame<'_> {
             }
             #[cfg(target_os = "windows")]
             {
-                // Poll or arm the DXGI waitable handle right after `presented()` before asking for
-                // another `RedrawRequested`: if the swap chain is full (`Take::Later`), the
-                // reusable thread-pool wait posts `WakeEvent::FrameSlot` at VBlank, skipping the
-                // wasted pre-VBlank `RedrawRequested -> Host::paint() -> Gate::Skip` turn and
-                // coalescing all input arriving during the VBlank wait into the VBlank draw. If
-                // room is already open (`Take::Draw`), `Slot` enters `Ready` so `gate()` consumes
-                // it cleanly without re-calling `WaitForSingleObject`.
-                let should_redraw = if let Some(surface) = l.surface.as_ref() {
+                // Poll or arm the DXGI waitable handle right after `presented()` only when the
+                // window is uncovered, not minimized, and not currently deferred by `FrameCap`
+                // (`ambient_fps` / `unfocused_fps`). Covered, minimized, or cap-deferred windows
+                // fall back to `l.request_redraw()` so 1 FPS unfocused animations and covered
+                // windows sleep until their cap or reveal instead of waking at VBlank. Otherwise,
+                // `Take::Later` arms the reusable thread-pool wait for VBlank (skipping the wasted
+                // pre-VBlank `RedrawRequested -> Host::paint() -> Gate::Skip` turn while coalescing
+                // input), and `Take::Draw` enters `SlotState::Ready` so `gate()` consumes it
+                // cleanly without re-calling `WaitForSingleObject`.
+                let can_pre_arm = self.host.life.uncovered()
+                    && !l.minimized()
+                    && !l.frame_cap_would_defer(submitted);
+                let should_redraw = if can_pre_arm && let Some(surface) = l.surface.as_ref() {
                     l.native.slot.arm_after_present_surface(surface) == slot::Take::Draw
                 } else {
                     true
