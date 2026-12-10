@@ -78,7 +78,8 @@ pub(crate) fn escape_dic_word(word: &str) -> Cow<'_, str> {
     if !word.contains(['/', '\\']) {
         return Cow::Borrowed(word);
     }
-    let mut escaped = String::with_capacity(word.len() + 2);
+    // Exact size: one extra `\` byte per `/` or `\`, so a word with three never regrows.
+    let mut escaped = String::with_capacity(word.len() + word.bytes().filter(|&b| b == b'/' || b == b'\\').count());
     for ch in word.chars() {
         if ch == '/' || ch == '\\' {
             escaped.push('\\');

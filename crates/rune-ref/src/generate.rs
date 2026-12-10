@@ -7,7 +7,8 @@ pub fn scene(records: &[[u8; 32]]) -> Scene {
         width: 64,
         height: 64,
         clear: [0.025, 0.04, 0.06, 1.0],
-        primitives: Vec::new(),
+        // One primitive per record, at most 32: sized once rather than regrown while decoding.
+        primitives: Vec::with_capacity(records.len().min(32)),
         atlas: Atlas {
             width: 32,
             height: 32,

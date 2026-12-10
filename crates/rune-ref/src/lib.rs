@@ -267,13 +267,7 @@ impl Frame {
                     let sub_scissor = if p.clip == NO_CLIP {
                         scissor
                     } else {
-                        let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
-                        [
-                            edge(libm::floorf(p.clip[0]), ox, tw).max(scissor[0]),
-                            edge(libm::floorf(p.clip[1]), oy, th).max(scissor[1]),
-                            edge(libm::ceilf(p.clip[2]), ox, tw).min(scissor[2]),
-                            edge(libm::ceilf(p.clip[3]), oy, th).min(scissor[3]),
-                        ]
+                        pixel_box(p.clip, [ox, oy], (tw, th), scissor)
                     };
                     if sub_scissor[2] > sub_scissor[0] && sub_scissor[3] > sub_scissor[1] {
                         Self::render_range(
@@ -317,32 +311,20 @@ impl Frame {
                         } else {
                             p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, libm::sinf(a), libm::cosf(a), [px, py]))
                         };
-                        let (x0, y0, x1, y1) = match (perspective, affine, turn) {
+                        let [x0, y0, x1, y1] = match (perspective, affine, turn) {
                             (Some(h), _, _) => {
                                 let quad = layer::perspective_bounds(
                                     [lx as f32 - 1.0, ly as f32 - 1.0, rx as f32 + 1.0, ry as f32 + 1.0],
                                     h,
                                 );
-                                let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
-                                (
-                                    edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
-                                    edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
-                                    edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
-                                    edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
-                                )
+                                pixel_box(quad, [ox, oy], (tw, th), scissor)
                             }
                             (None, Some(m), _) => {
                                 let quad = layer::affine_bounds(
                                     [lx as f32 - 1.0, ly as f32 - 1.0, rx as f32 + 1.0, ry as f32 + 1.0],
                                     m,
                                 );
-                                let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
-                                (
-                                    edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
-                                    edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
-                                    edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
-                                    edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
-                                )
+                                pixel_box(quad, [ox, oy], (tw, th), scissor)
                             }
                             (None, None, Some((angle, _, _, pivot))) => {
                                 let quad = layer::turned_bounds(
@@ -350,20 +332,14 @@ impl Frame {
                                     angle,
                                     pivot,
                                 );
-                                let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
-                                (
-                                    edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
-                                    edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
-                                    edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
-                                    edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
-                                )
+                                pixel_box(quad, [ox, oy], (tw, th), scissor)
                             }
-                            (None, None, None) => (
+                            (None, None, None) => [
                                 ((lx - ox).max(0) as u32).max(scissor[0]),
                                 ((ly - oy).max(0) as u32).max(scissor[1]),
                                 ((rx - ox).max(0) as u32).min(scissor[2]),
                                 ((ry - oy).max(0) as u32).min(scissor[3]),
-                            ),
+                            ],
                         };
                         let alpha = p.fill[3].clamp(0.0, 1.0);
                         for y in y0..y1 {
@@ -487,7 +463,8 @@ impl Frame {
     }
 
     pub fn hash(&self) -> String {
-        blake3::hash(&self.rgba).to_hex().to_string()
+        // The hex digest is already text: copy it out directly, not through `Display`.
+        blake3::hash(&self.rgba).to_hex().as_str().to_owned()
     }
 
     pub fn blame<'a>(&self, scene: &'a Scene, x: u32, y: u32) -> Option<&'a Primitive> {
@@ -497,6 +474,20 @@ impl Frame {
         let index = self.owners.as_ref()?[(y * self.width + x) as usize]?;
         scene.primitives.get(index)
     }
+}
+
+/// Device-pixel bounds `[x0, y0, x1, y1]` of `quad` in a target at `origin` of `size`, floored
+/// and ceiled outward, clamped to the target and then to `scissor`. One helper for the layer
+/// clip and every transformed layer's bounds, rather than a copy of the closure per arm.
+#[inline]
+fn pixel_box(quad: [f32; 4], [ox, oy]: [i32; 2], (tw, th): (u32, u32), scissor: [u32; 4]) -> [u32; 4] {
+    let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
+    [
+        edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
+        edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
+        edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
+        edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
+    ]
 }
 
 struct Target<'a> {

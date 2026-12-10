@@ -608,7 +608,11 @@ impl std::fmt::Display for DisplayMb {
 }
 
 pub fn mb(bytes: u64) -> String {
-    DisplayMb(bytes).to_string()
+    // Every reading fits (`u64::MAX` is "17179869184 GB", 14 bytes): one allocation, where
+    // `to_string` grows from empty.
+    let mut out = String::with_capacity(16);
+    write!(out, "{}", DisplayMb(bytes)).ok();
+    out
 }
 
 /// Answers every request on `addr` (keep it loopback) with a fresh [`snapshot`] as JSON.

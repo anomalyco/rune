@@ -366,8 +366,12 @@ pub(crate) fn search_dirs_from(var: impl Fn(&str) -> Option<OsString>) -> Vec<Pa
         }
     }
 
-    for sys in SYSTEM_DIRS {
-        push_unique(PathBuf::from(sys));
+    // Probe each fixed system directory by borrow: one already listed (from `DICPATH`, say)
+    // never allocates a `PathBuf` only to drop it.
+    for sys in SYSTEM_DIRS.iter().map(Path::new) {
+        if !dirs.iter().any(|d| d == sys) {
+            dirs.push(sys.to_path_buf());
+        }
     }
 
     dirs

@@ -109,6 +109,20 @@ fn hex(bytes: &[u8; 32]) -> String {
     s
 }
 
+/// `read {path}: {error}`: out of line, since a checkout with every guest source formats none.
+#[cold]
+#[inline(never)]
+fn read_failed(path: &Path, error: &std::io::Error) -> ! {
+    panic!("read {}: {error}", path.display())
+}
+
+/// `missing KaTeX font {file}`: out of line, as the font crate ships every name in `FONT_NAMES`.
+#[cold]
+#[inline(never)]
+fn missing_font(file: &str) -> ! {
+    panic!("missing KaTeX font {file}")
+}
+
 fn hash_guest_sources(guest_dir: &Path) -> String {
     let mut buf = Vec::new();
     for rel in [
@@ -118,7 +132,7 @@ fn hash_guest_sources(guest_dir: &Path) -> String {
         "src/lib.rs",
     ] {
         let p = guest_dir.join(rel);
-        let raw = std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+        let raw = std::fs::read(&p).unwrap_or_else(|e| read_failed(&p, &e));
         buf.reserve(rel.len() + raw.len() + 2);
         buf.extend_from_slice(rel.as_bytes());
         buf.push(0);
@@ -178,10 +192,14 @@ fn build_fonts_pack_deflate() -> Vec<u8> {
     pack.extend_from_slice(b"KF01");
     pack.extend_from_slice(&(FONT_NAMES.len() as u32).to_le_bytes());
     let mut raw_total = 0usize;
+    // One file-name buffer, refilled per font, rather than a fresh `format!` for each of 20.
+    let mut file = String::with_capacity("KaTeX_.ttf".len() + 24);
     for name in FONT_NAMES {
-        let file = format!("KaTeX_{name}.ttf");
-        let data = ratex_katex_fonts::ttf_bytes(&file)
-            .unwrap_or_else(|| panic!("missing KaTeX font {file}"));
+        file.clear();
+        file.push_str("KaTeX_");
+        file.push_str(name);
+        file.push_str(".ttf");
+        let data = ratex_katex_fonts::ttf_bytes(&file).unwrap_or_else(|| missing_font(&file));
         let data = data.as_ref();
         raw_total += data.len();
         pack.push(name.len() as u8);
@@ -239,8 +257,14 @@ fn main() {
             cur_fonts, fonts_deflate,
             "katex-fonts.pack.deflate differs from fresh build"
         );
+        // Normalize CRLF only when the checkout has any: an LF file compares as read.
+        let cur_hash = if cur_hash.contains('\r') {
+            std::borrow::Cow::Owned(cur_hash.replace("\r\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(cur_hash.as_str())
+        };
         assert_eq!(
-            cur_hash.replace("\r\n", "\n"),
+            cur_hash,
             hash_rs,
             "wasm_hash.rs differs from fresh build"
         );
