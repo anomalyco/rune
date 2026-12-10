@@ -29,25 +29,27 @@ pub use trim::AtlasCpuResidency;
 /// Looked up for every glyph of every frame, so hashed with Fx rather than SipHash.
 pub(super) type GlyphMap<V> = HashMap<GlyphKey, V, std::hash::BuildHasherDefault<rune_motion::Fx>>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// 32-byte packed glyph atlas key (`4 × u64` FxHash): `font`, `coords`, `size|dilation`,
+/// and `meta` (`glyph:24 | index:16 | subpx:6 | subpy:2 | apple:8 | skew:6 | bold:1 | color:1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct GlyphKey {
     pub(super) font: u64,
-    pub(super) index: u32,
-    pub(super) glyph: u32,
-    pub(super) size: u32,
     pub(super) coords: u64,
-    /// The x phase in sixtieths of a pixel (`coretext_match::PHASES`).
-    pub(super) subpx: u8,
-    /// How far down the mask is drawn, in quarters of a pixel (`glyph_emit::GLIDE_PHASES`).
-    pub(super) subpy: u8,
-    /// The dilation radius in device px, as f32 bits.
+    pub(super) size: u32,
     pub(super) dilation: u32,
-    /// The CoreGraphics pipeline's stages (`macos::smoothing::Smoothing::key`).
-    pub(super) apple: u8,
-    /// Synthetic oblique, in degrees (0 for none).
-    pub(super) skew: u8,
-    /// Synthetic bold (`synthetic_bold`).
-    pub(super) bold: bool,
+    meta: u64,
+}
+const _: () = assert!(size_of::<GlyphKey>() == 32);
+impl std::hash::Hash for GlyphKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Hash rotated `meta` first so `subpx`/`subpy`/`apple`/`skew`/`bold`/`color` mix through
+        // 3 subsequent `Fx` rounds into the low bucket bits as well as top SwissTable tag bits.
+        state.write_u64(self.meta.rotate_left(32));
+        state.write_u64(self.font);
+        state.write_u64(self.coords);
+        state.write_u64(u64::from(self.size) | (u64::from(self.dilation) << 32));
+    }
 }
 
 /// Key for a monochrome icon mask in the glyph atlas (static pointer or monotonic dynamic id).

@@ -475,8 +475,9 @@ impl TextSystem {
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): drops
     /// stale entries outside the last commit unless a mounted node still holds a strong `Rc`
     /// reference to them, shrinks sparse cache tables and scratch buffers, resets peak Parley
-    /// layout scratch, evicts orphaned, stale cache-only, and cold offscreen glyph runs (within
-    /// the active soft byte cap), and trims this thread's fallback measurer.
+    /// layout scratch, sweeps unreferenced `BlobCache` mappings (`strong_count == 1`), evicts
+    /// orphaned, stale cache-only, and cold offscreen glyph runs (within the active soft byte cap),
+    /// and trims this thread's fallback measurer.
     #[doc(hidden)]
     pub fn trim_unused(&mut self) {
         self.trim_caches(true, true);
@@ -551,17 +552,17 @@ impl TextSystem {
         shrink_vec(&mut self.coords_scratch, 32);
         let idle_rest = !keep_held;
         self.atlas.trim_unused();
-        self.trim_masks(idle_rest);
-        self.paths.trim();
-        crate::outline::trim_thread_scratch(idle_rest);
-        self.windows.trim(idle_rest);
-        self.apple.trim();
         if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
             self.evict_unused_color_glyphs(true);
         }
         shrink_map(&mut self.color_glyphs, 16);
         shrink_vec(&mut self.color_pixels, 16);
         shrink_vec(&mut self.color_used, 16);
+        self.trim_masks(idle_rest);
+        self.paths.trim();
+        crate::outline::trim_thread_scratch(idle_rest);
+        self.windows.trim(idle_rest);
+        self.apple.trim();
         self.family_stacks.clear();
         self.color_icons.trim();
         self.animated_icons.trim(keep_held);
@@ -586,9 +587,11 @@ impl TextSystem {
             self.feature_cache.clear();
             self.color_faces.clear();
             if !self.isolated {
-                crate::fonts::system_fonts::blobs::trim_idle();
                 crate::fonts::system_fonts::rest_platform();
             }
+        }
+        if !self.isolated {
+            crate::fonts::system_fonts::blobs::trim_idle();
         }
         self.sync_fonts_gauge();
         if trim_measurer {

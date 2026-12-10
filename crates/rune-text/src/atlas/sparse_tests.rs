@@ -9,19 +9,7 @@ use crate::atlas::fill::{
 use crate::atlas::{ATLAS_CPU_START_ROWS, GlyphKey};
 
 fn key(glyph: u32) -> GlyphKey {
-    GlyphKey {
-        font: 1,
-        index: 0,
-        glyph,
-        size: 16f32.to_bits(),
-        coords: 0,
-        subpx: 0,
-        subpy: 0,
-        dilation: 0,
-        apple: 0,
-        skew: 0,
-        bold: false,
-    }
+    GlyphKey::new(1, 0, glyph, 16f32.to_bits(), 0, 0, 0, 0, 0, 0, false)
 }
 
 fn dummy_fill(record: u32) -> Fill {

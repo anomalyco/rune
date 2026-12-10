@@ -951,3 +951,37 @@ fn soft_trim_retires_direct_write_faces_above_soft_cap() {
     assert!(!quads.is_empty());
     assert!(text.windows.direct_write_cached_counts().0 > 0);
 }
+
+#[test]
+fn active_trim_unused_preserves_color_slots_and_sweeps_blob_cache_while_rest_evicts_unshown() {
+    let mut text = TextSystem::default();
+    let stale_px = rune_image::pixels::Pixels::new();
+    stale_px.set(1, 1, vec![1, 2, 3, 255]);
+    let shown_px = rune_image::pixels::Pixels::new();
+    shown_px.set(4, 4, vec![9; 64]);
+    text.color_pixels = vec![stale_px, shown_px];
+    text.color_used = vec![false, true];
+    let stale = crate::atlas::GlyphKey::new(1, 0, 1, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    let shown = crate::atlas::GlyphKey::new(1, 0, 2, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    text.color_glyphs.insert(stale, crate::atlas::ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 1024, h: 512 });
+    text.color_glyphs.insert(shown, crate::atlas::ColorGlyph { index: 2, used: false, left: 0, top: 0, w: 4, h: 4 });
+    text.color_bytes = 1024 * 512 * 4 + 64;
+
+    // Active trim_unused() runs blobs::trim_idle() safely while never renumbering live colour slots.
+    let epoch0 = text.color_epoch;
+    text.trim_unused();
+    assert_eq!(text.color_pixels.len(), 2);
+    assert_eq!(text.color_epoch, epoch0);
+
+    // Idle rest() evicts the unshown burst while preserving the shown slot without epoch churn on repeat.
+    text.rest();
+    assert!(!text.color_glyphs.contains_key(&stale));
+    assert_eq!(text.color_glyphs[&shown].index, 1);
+    assert_eq!(text.color_pixels.len(), 1);
+    assert_eq!(text.color_bytes, 64);
+    assert_eq!(text.color_epoch, epoch0.wrapping_add(1));
+
+    text.rest();
+    assert_eq!(text.color_pixels.len(), 1);
+    assert_eq!(text.color_epoch, epoch0.wrapping_add(1));
+}
