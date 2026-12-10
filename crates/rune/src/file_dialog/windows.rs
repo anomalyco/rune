@@ -264,6 +264,8 @@ impl Drop for ComApartment {
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
+#[cold]
+#[inline(never)]
 fn com_error(err: windows::core::Error) -> FileDialogError {
     FileDialogError(err.to_string())
 }

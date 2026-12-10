@@ -119,15 +119,7 @@ impl UrlPolicy {
     {
         self.allowed_hosts = hosts
             .into_iter()
-            .map(|h| {
-                let h: String = h.into();
-                // Borrowed at full length means nothing was trimmed or folded: keep `h` as is.
-                let folded = match normalize_host_for_match(&h) {
-                    Cow::Borrowed(n) if n.len() == h.len() => None,
-                    n => Some(n.into_owned()),
-                };
-                folded.unwrap_or(h)
-            })
+            .map(|h| fold_allowed_host(h.into()))
             .filter(|h| !h.is_empty())
             .collect();
         self
@@ -621,6 +613,17 @@ fn normalize_host_for_match(host: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(host)
     }
+}
+
+/// `host` normalized for matching (`normalize_host_for_match`), reusing its buffer when
+/// nothing was trimmed or folded.
+fn fold_allowed_host(host: String) -> String {
+    // Borrowed at full length means nothing was trimmed or folded: keep `host` as is.
+    let folded = match normalize_host_for_match(&host) {
+        Cow::Borrowed(n) if n.len() == host.len() => None,
+        n => Some(n.into_owned()),
+    };
+    folded.unwrap_or(host)
 }
 
 fn parse_literal_ip(host: &str) -> Result<Option<IpAddr>, RemoteError> {
