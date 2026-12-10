@@ -548,12 +548,14 @@ impl Running {
                 self.app.paste_event(&self.clipboard, content, image);
             }
             Some(kind @ ("secure" | "secure_replace" | "autofill")) => {
+                // A `Copy` tag, so `kind`'s borrow of `event` ends before the text is taken.
+                let op = match kind { "secure" => 0u8, "secure_replace" => 1, _ => 2 };
                 if let serde_json::Value::String(text) = event["text"].take() {
                     let key = event["key"].as_str().unwrap_or_default();
                     let secure = event["secure"].as_bool() == Some(true);
-                    match kind {
-                        "secure" => self.app.rt_mut().web_secure(key, text),
-                        "secure_replace" => self.app.web_secure_replace(key, text),
+                    match op {
+                        0 => self.app.rt_mut().web_secure(key, text),
+                        1 => self.app.web_secure_replace(key, text),
                         _ => self.app.web_autofill(key, text, secure),
                     }
                 }
