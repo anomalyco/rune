@@ -1,0 +1,392 @@
+use super::*;
+
+fn ramp_pcm(len: usize, start: usize) -> Vec<f32> {
+    (start..start + len).map(|i| i as f32).collect()
+}
+
+fn dc_pcm(frames: usize, channels: usize, level: f32) -> Vec<f32> {
+    vec![level; frames * channels]
+}
+
+fn max_channel_step(samples: &[f32], channels: usize, prev_frame: &[f32]) -> f32 {
+    let frames = samples.len() / channels;
+    let mut prev = prev_frame.to_vec();
+    let mut max_step = 0.0_f32;
+    for f in 0..frames {
+        let base = f * channels;
+        for c in 0..channels {
+            let cur = samples[base + c];
+            let step = (cur - prev[c]).abs();
+            if step > max_step {
+                max_step = step;
+            }
+            prev[c] = cur;
+        }
+    }
+    max_step
+}
+
+#[test]
+fn pause_and_resume_preserves_exact_unheard_samples_with_zero_skip() {
+    // 1000 Hz mono with 100 ms device buffer (100 frames) ahead of heard time.
+    let rate = 1_000.0;
+    let channels = 1;
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(channels, rate);
+
+    // Decode 1.5 s of unique sample indices in 50 ms chunks (simulating Media Foundation packets).
+    for i in 0..30 {
+        let pts = i as f64 * 0.05;
+        feed.push_pcm(pts, ramp_pcm(50, i * 50), channels, rate, 0.0);
+    }
+
+    // Initial prefill writes 0.000..0.100 (100 ms buffered in WASAPI while heard_pos = 0.000).
+    let mut out = vec![0.0; 100];
+    assert_eq!(feed.fill(&mut playout, &mut out, channels, rate, 0.0, 0.0), None);
+    assert!((feed.cursor.unwrap() - 0.1).abs() < 1e-9);
+
+    // Steady playback advances to heard_pos = 0.400 while WASAPI stays 80 ms ahead (cursor = 0.480).
+    for step in 0..38 {
+        let mut block = vec![0.0; 10];
+        let want = 0.100 + step as f64 * 0.010;
+        let heard = (want - 0.080).max(0.0);
+        assert!(feed.fill(&mut playout, &mut block, channels, rate, want, heard).is_some());
+    }
+    assert!((feed.cursor.unwrap() - 0.480).abs() < 1e-9);
+
+    // User pauses while hearing 0.400 (and the displayed video frame may even sit slightly earlier
+    // at 0.380). WASAPI Stop+Reset drops the unheard 0.400..0.480 in the OS ring, clearing cursor.
+    feed.cursor = None;
+    playout.reset_for_start();
+
+    // Resume at 0.380 (100 ms prefill): every sample from 380..480 must still be retained!
+    let mut resumed = vec![0.0; 100];
+    assert_eq!(feed.fill(&mut playout, &mut resumed, channels, rate, 0.380, 0.380), None);
+    assert!((feed.cursor.unwrap() - 0.480).abs() < 1e-9);
+
+    // Past the 8-frame de-click fade-in, samples must match exact original indices (zero 60-80 ms
+    // silence gap and zero skipped samples!).
+    let ramp = ramp_frames(rate);
+    assert!(resumed[0] > 0.0 && resumed[0] < 380.0, "first resumed sample should fade in from 0");
+    for i in ramp..100 {
+        let expected = (380 + i) as f32;
+        assert!(
+            (resumed[i] - expected).abs() < 1e-4,
+            "sample {i}: got {}, expected {expected}",
+            resumed[i]
+        );
+    }
+
+    // A second immediate pause/resume at 0.410 also replays exact retained samples cleanly.
+    feed.cursor = None;
+    playout.reset_for_start();
+    let mut resumed2 = vec![0.0; 50];
+    feed.fill(&mut playout, &mut resumed2, channels, rate, 0.410, 0.410);
+    for i in ramp..50 {
+        let expected = (410 + i) as f32;
+        assert!(
+            (resumed2[i] - expected).abs() < 1e-4,
+            "second resume sample {i}: got {}, expected {expected}",
+            resumed2[i]
+        );
+    }
+}
+
+#[test]
+fn declick_ramp_on_start_resume_and_set_gain_bounds_sample_steps() {
+    let rate = 48_000.0;
+    let channels = 2;
+    let ramp_len = ramp_frames(rate);
+    assert_eq!(ramp_len, 384, "8 ms at 48 kHz should be 384 frames");
+
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(channels, rate);
+    // Full-scale DC (+1.0 L, -1.0 R) makes any un-ramped discontinuity jump by 1.0 immediately.
+    let mut dc = Vec::with_capacity(48_000 * channels);
+    for _ in 0..48_000 {
+        dc.push(1.0);
+        dc.push(-1.0);
+    }
+    feed.push_pcm(0.0, dc, channels, rate, 0.0);
+
+    // 1. Start from silence -> gain 1.0: max per-sample step is bounded by raised-cosine slope.
+    let mut block1 = vec![0.0; 1_024 * channels];
+    feed.fill(&mut playout, &mut block1, channels, rate, 0.0, 0.0);
+    let max_step_start = max_channel_step(&block1, channels, &[0.0, 0.0]);
+    assert!(
+        max_step_start < 0.01,
+        "start fade-in must have bounded step (< 0.01), got {max_step_start}"
+    );
+    assert!(block1[0].abs() < 0.001, "frame 0 must start near silence: {}", block1[0]);
+    assert!((block1[ramp_len * channels] - 1.0).abs() < 1e-6);
+    assert!((block1[ramp_len * channels + 1] - (-1.0)).abs() < 1e-6);
+
+    // 2. Mid-playback set_gain(1.0 -> 0.25): smooth transition with bounded step (no zipper/click).
+    let prev = [block1[1_023 * channels], block1[1_023 * channels + 1]];
+    feed.set_gain(0.25);
+    let mut block2 = vec![0.0; 1_024 * channels];
+    let t1 = 1_024.0 / rate;
+    feed.fill(&mut playout, &mut block2, channels, rate, t1, t1);
+    let max_step_gain_down = max_channel_step(&block2, channels, &prev);
+    assert!(
+        max_step_gain_down < 0.01,
+        "set_gain down must have bounded step (< 0.01), got {max_step_gain_down}"
+    );
+    assert!((block2[ramp_len * channels] - 0.25).abs() < 1e-6);
+
+    // 3. Mid-ramp target reversal (0.25 -> 1.0 interrupted after 100 frames -> 0.0): no step jump!
+    let prev2 = [block2[1_023 * channels], block2[1_023 * channels + 1]];
+    feed.set_gain(1.0);
+    let mut partial = vec![0.0; 100 * channels];
+    let t2 = 2_048.0 / rate;
+    feed.fill(&mut playout, &mut partial, channels, rate, t2, t2);
+    let step_mid_a = max_channel_step(&partial, channels, &prev2);
+    let prev3 = [partial[99 * channels], partial[99 * channels + 1]];
+
+    feed.set_gain(0.0);
+    let mut to_zero = vec![0.0; 1_024 * channels];
+    let t3 = 2_148.0 / rate;
+    feed.fill(&mut playout, &mut to_zero, channels, rate, t3, t3);
+    let step_mid_b = max_channel_step(&to_zero, channels, &prev3);
+    assert!(step_mid_a < 0.01 && step_mid_b < 0.01, "mid-ramp reversal clicked: {step_mid_a} / {step_mid_b}");
+    assert_eq!(to_zero[1_023 * channels], 0.0);
+    assert_eq!(to_zero[1_023 * channels + 1], 0.0);
+
+    // 4. Pause & resume back to gain 0.8: resets to 0 and fades in smoothly again.
+    feed.cursor = None;
+    playout.reset_for_start();
+    feed.set_gain(0.8);
+    let mut resumed = vec![0.0; 1_024 * channels];
+    feed.fill(&mut playout, &mut resumed, channels, rate, t2, t2);
+    let step_resume = max_channel_step(&resumed, channels, &[0.0, 0.0]);
+    assert!(step_resume < 0.01, "resume fade-in clicked: {step_resume}");
+    assert!((resumed[ramp_len * channels] - 0.8).abs() < 1e-6);
+}
+
+#[test]
+fn underrun_and_discontinuity_jump_fade_smoothly_without_cliffs() {
+    let rate = 48_000.0;
+    let channels = 1;
+    let ramp_len = ramp_frames(rate);
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(channels, rate);
+
+    // Push 1024 frames of +1.0 DC at t=0, then a chunk of -1.0 DC at t=1.0.
+    feed.push_pcm(0.0, dc_pcm(1_024, channels, 1.0), channels, rate, 0.0);
+    feed.push_pcm(1.0, dc_pcm(1_024, channels, -1.0), channels, rate, 0.0);
+
+    // Render first 1024 frames (reaches steady +1.0).
+    let mut b1 = vec![0.0; 1_024];
+    feed.fill(&mut playout, &mut b1, channels, rate, 0.0, 0.0);
+    assert!((b1[1_023] - 1.0).abs() < 1e-6);
+
+    // Mid-stream jump past SLOP from +1.0 to -1.0 at t=1.0: crossfade prevents a 2.0 step cliff!
+    let mut b2 = vec![0.0; 1_024];
+    assert_eq!(feed.fill(&mut playout, &mut b2, channels, rate, 1.0, 1.0), None);
+    let step_jump = max_channel_step(&b2, channels, &[b1[1_023]]);
+    assert!(step_jump < 0.02, "discontinuity crossfade clicked: {step_jump}");
+    assert!((b2[ramp_len] - (-1.0)).abs() < 1e-6);
+
+    // Run off the end of buffered audio (underrun): fades smoothly from -1.0 to 0.0!
+    let mut tail = vec![0.0; 1_024];
+    let t_end = 1.0 + 1_024.0 / rate;
+    feed.fill(&mut playout, &mut tail, channels, rate, t_end, t_end);
+    let step_underrun = max_channel_step(&tail, channels, &[b2[1_023]]);
+    assert!(step_underrun < 0.01, "underrun fade-out clicked: {step_underrun}");
+    assert_eq!(tail[ramp_len], 0.0, "silence after fade-out must be exact zero");
+}
+
+#[test]
+fn seek_flush_discards_stale_audio_and_bumps_flush_generation() {
+    let rate = 1_000.0;
+    let channels = 1;
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(channels, rate);
+
+    feed.push_pcm(0.0, dc_pcm(1_000, channels, 0.9), channels, rate, 0.0);
+    let mut before = vec![0.0; 100];
+    feed.fill(&mut playout, &mut before, channels, rate, 0.0, 0.0);
+    assert_eq!(feed.flush_gen, 0);
+
+    // Seek flushes the queue and resets cursor & playout so pre-seek audio can never replay.
+    feed.flush();
+    playout.reset_for_start();
+    assert_eq!(feed.flush_gen, 1);
+    assert_eq!(feed.samples, 0);
+    assert!(feed.chunks.is_empty());
+    assert_eq!(feed.cursor, None);
+
+    // Filling before post-seek audio arrives outputs exact silence (zero pre-seek bleed).
+    let mut gap = vec![99.0; 32];
+    feed.fill(&mut playout, &mut gap, channels, rate, 10.0, 10.0);
+    assert!(gap.iter().all(|&s| s == 0.0), "pre-seek audio leaked after flush");
+
+    // Post-seek audio arrives at 10.0 and fades in cleanly from 0.0.
+    feed.push_pcm(10.0, dc_pcm(200, channels, -0.5), channels, rate, 10.0);
+    feed.cursor = None;
+    let mut after = vec![0.0; 64];
+    feed.fill(&mut playout, &mut after, channels, rate, 10.0, 10.0);
+    assert!(after[0].abs() < 0.05, "post-seek frame 0 should fade in smoothly: {}", after[0]);
+    let ramp = ramp_frames(rate);
+    assert!((after[ramp] - (-0.5)).abs() < 1e-6);
+}
+
+#[test]
+fn device_change_reopen_preserves_unplayed_samples_and_fades_in_smoothly() {
+    let rate = 1_000.0;
+    let channels = 1;
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(channels, rate);
+    let mut drift = Drift::default();
+
+    for i in 0..20 {
+        feed.push_pcm(i as f64 * 0.1, ramp_pcm(100, i * 100), channels, rate, 0.0);
+    }
+
+    // Old device buffered 0.500..0.600 while heard_pos was 0.500.
+    let mut old_buf = vec![0.0; 100];
+    assert_eq!(feed.fill(&mut playout, &mut old_buf, channels, rate, 0.500, 0.500), None);
+    assert_eq!(drift.observe(Some(0.002), Some(Duration::from_millis(100))), None);
+
+    // Mid-clip default-device switch invalidates old device (which loses its 100 ms OS buffer).
+    // Worker resets cursor, drift, and playout, then opens the new device at heard_pos = 0.520.
+    feed.cursor = None;
+    drift.reset();
+    playout.reset_for_start();
+
+    let mut new_buf = vec![0.0; 100];
+    assert_eq!(feed.fill(&mut playout, &mut new_buf, channels, rate, 0.520, 0.520), None);
+    assert_eq!(drift.avg, 0.0);
+    assert!(new_buf[0] > 0.0 && new_buf[0] < 520.0, "new device must fade in smoothly");
+    let ramp = ramp_frames(rate);
+    for i in ramp..100 {
+        let expected = (520 + i) as f32;
+        assert!(
+            (new_buf[i] - expected).abs() < 1e-4,
+            "new device sample {i}: got {}, expected {expected}",
+            new_buf[i]
+        );
+    }
+}
+
+#[test]
+fn retention_prunes_old_chunks_and_ahead_samples_ignores_retained_tail() {
+    let rate = 1_000.0;
+    let channels = 1;
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(channels, rate);
+
+    // Push 2.0 s of audio in 100 ms chunks.
+    for i in 0..20 {
+        feed.push_pcm(i as f64 * 0.1, dc_pcm(100, channels, 0.5), channels, rate, 0.0);
+    }
+    assert!(feed.is_full(channels, rate));
+
+    // Advance playback to heard_pos = 1.000, want = 1.100 (100 ms buffer ahead of heard).
+    let mut out = vec![0.0; 100];
+    feed.fill(&mut playout, &mut out, channels, rate, 1.100, 1.000);
+
+    // Chunks ending <= 1.000 - RETAIN_TAIL (0.700) must be evicted so memory stays bounded.
+    let first_pts = feed.chunks.front().expect("retained chunks remain").pts;
+    assert!(
+        first_pts >= 0.600 - 1e-9 && first_pts <= 0.700 + 1e-9,
+        "expected retained tail starting near 0.600..=0.700, got {first_pts}"
+    );
+    // Ahead of cursor (1.200..2.000 = 800 samples < AHEAD * 1000) is NOT full even though
+    // total stored samples (including retained tail 0.700..1.200) is 1300!
+    assert_eq!(feed.ahead_samples(channels, rate), 800);
+    assert!(feed.samples > 1_000);
+    assert!(!feed.is_full(channels, rate));
+}
+
+#[test]
+fn sanitize_gain_clamps_and_rejects_non_finite_values() {
+    assert_eq!(sanitize_gain(0.5), 0.5);
+    assert_eq!(sanitize_gain(-2.0), 0.0);
+    assert_eq!(sanitize_gain(3.0), 1.0);
+    assert_eq!(sanitize_gain(f32::NAN), 0.0);
+    assert_eq!(sanitize_gain(f32::INFINITY), 0.0);
+    assert_eq!(sanitize_gain(f32::NEG_INFINITY), 0.0);
+}
+
+#[test]
+fn heard_wait_uses_audio_clock_with_qpc_extrapolation_and_falls_back_when_invalid() {
+    let latency = Duration::from_millis(10);
+    let rate = 48_000.0;
+    let padding = 3_840; // 80 ms -> buffered = 90 ms (with bias = 0).
+    let written = 48_000; // 1.000 s written since Start().
+
+    let stopped = heard_wait(latency, padding, rate, 0.015, written, None, None);
+    assert!((stopped - 0.105).abs() < 1e-9, "{stopped}");
+
+    let qpc_freq = 10_000_000i64;
+    let qpc_100ns = 100_000_000u64;
+    let qpc_now = 100_020_000i64;
+    let reading = Some((905, 1_000, qpc_100ns));
+    let wait = heard_wait(latency, padding, rate, 0.0, written, reading, Some((qpc_now, qpc_freq)));
+    assert!((wait - 0.093).abs() < 1e-9, "{wait}");
+
+    let qpc_freq_3m = 3_000_000i64;
+    let qpc_now_3m = 30_006_000i64;
+    let wait_3m =
+        heard_wait(latency, padding, rate, 0.0, written, reading, Some((qpc_now_3m, qpc_freq_3m)));
+    assert!((wait_3m - 0.093).abs() < 1e-9, "{wait_3m}");
+
+    let neg = heard_wait(
+        latency,
+        padding,
+        rate,
+        0.0,
+        written,
+        Some((999, 1_000, qpc_100ns)),
+        Some((qpc_now + 5_000_000, qpc_freq)),
+    );
+    assert!((neg - 0.090).abs() < 1e-9, "{neg}");
+
+    let stuck = heard_wait(
+        latency,
+        padding,
+        rate,
+        0.0,
+        written,
+        Some((0, 1_000, qpc_100ns)),
+        Some((qpc_now, qpc_freq)),
+    );
+    assert!((stuck - 0.090).abs() < 1e-9, "{stuck}");
+
+    let clamped = heard_wait(latency, 0, rate, -0.5, 0, None, None);
+    assert_eq!(clamped, 0.0);
+}
+
+#[test]
+fn drift_smooths_before_nudging_and_learns_start_bias_during_settle_only() {
+    let mut drift = Drift::default();
+    for _ in 0..50 {
+        assert_eq!(drift.observe(Some(0.002), Some(Duration::from_millis(200))), None);
+    }
+    assert_eq!(drift.observe(None, Some(Duration::from_millis(200))), None);
+    assert_eq!(drift.avg, 0.0);
+
+    let mut nudged = None;
+    for _ in 0..20 {
+        if let Some(n) = drift.observe(Some(-0.010), Some(Duration::from_millis(300))) {
+            nudged = Some(n);
+            break;
+        }
+    }
+    let n = nudged.expect("expected drift to cross NUDGE");
+    assert!(n < -NUDGE && n > -0.010, "{n}");
+    assert!((drift.bias - (-n)).abs() < 1e-9, "bias should absorb -nudge: {}", drift.bias);
+    assert_eq!(drift.avg, 0.0);
+
+    let settled_bias = drift.bias;
+    let mut later = None;
+    for _ in 0..20 {
+        if let Some(n) = drift.observe(Some(0.010), Some(Duration::from_secs(2))) {
+            later = Some(n);
+            break;
+        }
+    }
+    assert!(later.is_some_and(|n| n > NUDGE));
+    assert_eq!(drift.bias, settled_bias);
+}

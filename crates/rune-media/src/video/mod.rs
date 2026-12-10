@@ -54,6 +54,9 @@ use macos as backend;
 pub(crate) mod nv12;
 #[cfg(any(target_os = "windows", test))]
 mod pcm;
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod playout;
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod phases;
 mod player;
