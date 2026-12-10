@@ -8,7 +8,7 @@ use crate::runtime::motion::props::{P_MOTION_BLUR, P_MOTION_BLUR_AFFINE, P_SCALE
 use crate::runtime::types::Node;
 
 impl RuntimeCore {
-    #[inline(always)]
+    #[inline]
     pub(super) fn resolve_node_motion_blur(
         &self,
         n: &Node,
@@ -35,6 +35,27 @@ impl RuntimeCore {
         if cfg.is_none() && !has_live_xy && !has_live_affine {
             return None;
         }
+        self.compute_node_motion_blur_cold(
+            n,
+            cfg,
+            (has_live_xy, has_live_affine),
+            layer_instance,
+            box_rect,
+            eff_scale,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_node_motion_blur_cold(
+        &self,
+        n: &Node,
+        cfg: Option<crate::el::motion::MotionBlur>,
+        (has_live_xy, has_live_affine): (bool, bool),
+        layer_instance: u32,
+        box_rect: [f32; 4],
+        eff_scale: f32,
+    ) -> Option<crate::render::LayerMotionBlurDraw> {
         let spec = cfg.unwrap_or(crate::el::motion::MotionBlur::NONE);
         let exposure = spec.exposure();
         let max_radius_px = spec.max_radius() * eff_scale;

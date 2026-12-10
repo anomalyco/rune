@@ -1,6 +1,7 @@
 //! Frame paint pass: `Scene` presented poses, clips, layers and text → GPU `Instance`s.
 use super::*;
 
+mod cold;
 pub(in crate::runtime) mod drag_preview;
 mod finish;
 mod hit_geom;
@@ -103,21 +104,7 @@ impl RuntimeCore {
                     pcold_buf = Some(pc);
                 } else {
                     // Never draw an anchored overlay at (0, 0) when its anchor cannot be resolved.
-                    let path = &self.tree.nodes[i].path;
-                    if self.paint.note_unresolved_anchor(path, &a.key) {
-                        eprintln!("rune: anchored overlay {path:?} could not resolve anchor {:?}; suppressed (never drawn at origin)", a.key);
-                    }
-                    pinh.set_anchor_hidden(true);
-                    pinh.opacity = 0.0;
-                    pinh.paint_opacity = 0.0;
-                    pinh.hit_opacity = 0.0;
-                    if let Some(pc) = pcold_buf {
-                        pinh.cold = self.paint.store_inh_cold(parent_cold, pc);
-                    }
-                    self.paint.inh_scratch[i] = pinh;
-                    self.paint.drawn[i] = [0.0; 4];
-                    self.paint.seen[i] = false;
-                    self.keep_painted(i, false, None);
+                    self.suppress_unresolved_anchor_cold(i, parent_cold, pinh, pcold_buf);
                     continue;
                 }
             }
@@ -402,24 +389,16 @@ impl RuntimeCore {
                 && (pinh.scale - 1.0).abs() <= 1e-5
                 && pcold.anchor == pcold.anchor_to
                 && n.vis.cold.get().and_then(|c| c.paint_contain) == Some(crate::el::PaintContain::SelfOrigin)
+                && cold::apply_self_origin_contain_cold(
+                    &self.scene, n.id, s, animating, steps, rest, raw_edges, press_off_by,
+                    &mut pinh, &mut pcold, &mut self_origin_state,
+                )
             {
-                let own_rest = rest.or_else(|| (animating && !steps).then(|| self.scene.rest(n.id)).flatten());
-                let press_by = if steps { [0.0; 2] } else { press_off_by };
-                let (ox, oy) = match own_rest {
-                    Some(rt) => (rt.x + pinh.dx - press_by[0], rt.y + pinh.dy - press_by[1]),
-                    None => (raw_edges[0] - press_by[0], raw_edges[1] - press_by[1]),
-                };
-                if ox.is_finite() && oy.is_finite() {
-                    let rest_o = [grid(ox, s), grid(oy, s)];
-                    let live_o = [grid(raw_edges[0], s), grid(raw_edges[1], s)];
-                    pcold.contain_self(&mut pinh.rigid, rest_o);
-                    self_origin_state = (rest_o, [live_o[0] - rest_o[0], live_o[1] - rest_o[1]]);
-                    off_d_rest = [0.0; 2];
-                    off_d_now = [0.0; 2];
-                    parent_off_shift = [0.0; 2];
-                    own_offset_snapped = true;
-                    self_contained = true;
-                }
+                off_d_rest = [0.0; 2];
+                off_d_now = [0.0; 2];
+                parent_off_shift = [0.0; 2];
+                own_offset_snapped = true;
+                self_contained = true;
             }
             let no_off_snap = n.vis.cold.get().is_some_and(|c| c.no_offset_snap)
                 && can_snap && !is_flight && unscaled && pcold.snap_layer == 0 && (pinh.scale - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
