@@ -122,33 +122,51 @@ pub(super) fn chars_match_ci(a: char, b: char) -> bool {
     }
 }
 
+fn underline_range(label: &str, access_key: char) -> Option<Range<usize>> {
+    for (idx, ch) in label.char_indices() {
+        if chars_match_ci(ch, access_key) {
+            return Some(idx..idx + ch.len_utf8());
+        }
+    }
+    None
+}
+
+fn append_access_key_suffix(out: &mut String, access_key: char) -> Range<usize> {
+    out.reserve(4);
+    out.push('(');
+    let start = out.len();
+    if access_key.is_ascii() {
+        out.push(access_key.to_ascii_uppercase());
+    } else {
+        for up in access_key.to_uppercase() {
+            out.push(up);
+        }
+    }
+    let end = out.len();
+    out.push(')');
+    start..end
+}
+
 /// Resolves the drawn label text and UTF-8 byte range to underline for `access_key`.
 ///
 /// Matches the first occurrence of `access_key` inside `label` case-insensitively without altering
 /// literal `&` characters. When `access_key` does not appear in `label` (such as CJK titles like
 /// `"ファイル"` with `'f'`), appends `"(F)"` and underlines the appended uppercase letter.
+#[cfg(test)]
 pub(super) fn underline_label(label: &str, access_key: char) -> (String, Range<usize>) {
-    for (idx, ch) in label.char_indices() {
-        if chars_match_ci(ch, access_key) {
-            return (label.to_owned(), idx..idx + ch.len_utf8());
-        }
+    if let Some(range) = underline_range(label, access_key) {
+        return (label.to_owned(), range);
     }
     let mut out = String::with_capacity(label.len() + 4);
     out.push_str(label);
-    out.push('(');
-    let start = out.len();
-    for up in access_key.to_uppercase() {
-        out.push(up);
-    }
-    let end = out.len();
-    out.push(')');
-    (out, start..end)
+    let range = append_access_key_suffix(&mut out, access_key);
+    (out, range)
 }
 
 /// Builds a menu or menubar label text element, underlining `access_key` only while `show_cues` is
 /// `true`. Keeps literal `&` characters untouched.
 pub(super) fn access_key_text(
-    label: String,
+    mut label: String,
     access_key: Option<char>,
     show_cues: bool,
     font: TextStyle,
@@ -156,8 +174,9 @@ pub(super) fn access_key_text(
     truncate: bool,
 ) -> El {
     let mut e = if show_cues && let Some(key) = access_key {
-        let (shown, range) = underline_label(&label, key);
-        text(shown)
+        let range = underline_range(&label, key)
+            .unwrap_or_else(|| append_access_key_suffix(&mut label, key));
+        text(label)
             .key("label")
             .font(font)
             .color(ink)
@@ -232,19 +251,26 @@ pub(super) fn wire_menu_mnemonics(
         let Some(ch) = single_char_key(ev, None) else {
             return false;
         };
-        let matches: Vec<usize> = targets
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| chars_match_ci(t.key, ch).then_some(i))
-            .collect();
-        if matches.is_empty() {
-            return false;
+        let mut first: Option<usize> = None;
+        let mut has_multiple = false;
+        for (i, t) in targets.iter().enumerate() {
+            if chars_match_ci(t.key, ch) {
+                if first.is_none() {
+                    first = Some(i);
+                } else {
+                    has_multiple = true;
+                    break;
+                }
+            }
         }
-        if matches.len() == 1 {
+        let Some(first_idx) = first else {
+            return false;
+        };
+        if !has_multiple {
             if tx.key_repeat() {
                 return true;
             }
-            let target = &targets[matches[0]];
+            let target = &targets[first_idx];
             match (&target.action, s) {
                 (MnemonicAction::Select { calls, closers, keep_cues }, Some(state)) => {
                     close_submenus(closers, state);
@@ -268,14 +294,21 @@ pub(super) fn wire_menu_mnemonics(
             return true;
         }
         let focused = tx.focused();
-        let current = focused.and_then(|k| {
-            matches.iter().position(|&idx| targets[idx].row_key == k)
-        });
-        let next_pos = match current {
-            Some(pos) => (pos + 1) % matches.len(),
-            None => 0,
-        };
-        tx.focus(targets[matches[next_pos]].row_key.clone(), true);
+        let mut seen_current = false;
+        let mut next_idx = first_idx;
+        for (i, t) in targets.iter().enumerate() {
+            if !chars_match_ci(t.key, ch) {
+                continue;
+            }
+            if seen_current {
+                next_idx = i;
+                break;
+            }
+            if focused == Some(t.row_key.as_str()) {
+                seen_current = true;
+            }
+        }
+        tx.focus(targets[next_idx].row_key.clone(), true);
         true
     });
     match bind {
@@ -296,26 +329,23 @@ pub(super) fn find_matching_slot(
     current_slot_idx: Option<usize>,
     ch: char,
 ) -> Option<&EnabledSlot> {
-    let matches: Vec<usize> = slots
-        .iter()
-        .enumerate()
-        .filter_map(|(i, slot)| {
-            slot.access_key.filter(|&k| chars_match_ci(k, ch)).map(|_| i)
-        })
-        .collect();
-    if matches.is_empty() {
-        return None;
+    let mut first: Option<&EnabledSlot> = None;
+    let mut seen_current = false;
+    for slot in slots {
+        if !slot.access_key.is_some_and(|k| chars_match_ci(k, ch)) {
+            continue;
+        }
+        if seen_current {
+            return Some(slot);
+        }
+        if first.is_none() {
+            first = Some(slot);
+        }
+        if current_slot_idx == Some(slot.slot_idx) {
+            seen_current = true;
+        }
     }
-    if matches.len() == 1 {
-        return Some(&slots[matches[0]]);
-    }
-    let cur = current_slot_idx
-        .and_then(|idx| matches.iter().position(|&i| slots[i].slot_idx == idx));
-    let next = match cur {
-        Some(pos) => (pos + 1) % matches.len(),
-        None => 0,
-    };
-    Some(&slots[matches[next]])
+    first
 }
 
 /// Handles lone Alt release, plain `F10`, and `Alt+<char>` activation chords for [`super::Menubar`].

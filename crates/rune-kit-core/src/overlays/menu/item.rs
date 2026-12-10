@@ -312,9 +312,10 @@ impl MenuItem {
         u8::from(self.checked.is_some()) + u8::from(self.sub.is_some())
     }
 
-    pub(super) fn build(self, k: &Kit, style: MenuStyle, fallback_key: String, row_hover: Option<RowHover>, tree: &Closers, layer: &mut Vec<El>) -> El {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build(self, k: &Kit, style: MenuStyle, menu_key: &str, index: usize, row_hover: Option<RowHover>, tree: &Closers, layer: &mut Vec<El>) -> El {
         let MenuStyle { standard, look, trailing_slots, show_cues } = style;
-        let key = self.key.unwrap_or(fallback_key);
+        let key = self.key.unwrap_or_else(|| format!("{menu_key}-item{index}"));
         let a11y_name = self.a11y_label.unwrap_or_else(|| self.label.clone());
         let c = &k.c;
         let row_m = k.popup_row_metrics();
@@ -344,18 +345,6 @@ impl MenuItem {
                 c.icon_base
             }));
         }
-        let label = access_key_text(self.label, self.access_key, show_cues, font, ink, true);
-        content = match &self.description {
-            Some(d) => {
-                let (font, ink) = if standard { (k.ty.text_xsmall, c.text_weak) } else { (k.ty.small, c.text_faint) };
-                content.child(
-                    col().key("text").shrink().min_w(0.0).gap(2.0).child(label).child(
-                        text(d.clone()).key("description").font(font).color(ink).truncate(),
-                    ),
-                )
-            }
-            None => content.child(label),
-        };
         let base = row()
             .radius(if standard { k.radius.sm } else { row_m.radius })
             .gap(8.0)
@@ -378,9 +367,22 @@ impl MenuItem {
         if let Some((_, open)) = &self.sub {
             h_item = h_item.expanded(*open);
         }
+        let has_description = self.description.is_some();
+        let label = access_key_text(self.label, self.access_key, show_cues, font, ink, true);
+        content = match self.description {
+            Some(d) => {
+                let (font, ink) = if standard { (k.ty.text_xsmall, c.text_weak) } else { (k.ty.small, c.text_faint) };
+                content.child(
+                    col().key("text").shrink().min_w(0.0).gap(2.0).child(label).child(
+                        text(d).key("description").font(font).color(ink).truncate(),
+                    ),
+                )
+            }
+            None => content.child(label),
+        };
         // A popup opens on its checked item (NSPopUpButton).
         let mut e = h_item.build_menu_item(key.clone(), self.checked == Some(true));
-        e = match (standard, self.description.is_some()) {
+        e = match (standard, has_description) {
             (true, _) => e.px(8.0).py(4.0),
             (false, false) => e.h(row_m.height).pl(12.0).pr(6.0),
             (false, true) => e.min_h(row_m.height).py(6.0).pl(12.0).pr(6.0),
@@ -433,7 +435,7 @@ impl MenuItem {
             e = (t.key)(
                 e,
                 Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
-                    if !plain(ev) || !(ev.key == submenu_arrows(tx).0 || ev.key == Key::Enter || ev.key == Key::Text(" ".into())) {
+                    if !plain(ev) || !(ev.key == submenu_arrows(tx).0 || ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ")) {
                         return false;
                     }
                     if let Some((index, closers)) = &siblings {

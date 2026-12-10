@@ -418,27 +418,24 @@ impl Menubar {
                 enabled_cursor += 1;
                 Some(info)
             };
-            let anchor_key = trigger_key(&slot.menu.key);
-            let menu_key = format!("{}-menu", slot.menu.key);
-            let a11y_name = slot.a11y_label.clone().unwrap_or_else(|| slot.label.clone());
+            let anchor_key = slot_info.as_ref().map_or_else(|| trigger_key(&slot.menu.key), |i| i.anchor_key.clone());
+            let menu_key = slot_info.as_ref().map(|i| i.menu_key.clone());
+            let a11y_name = slot.a11y_label.take().unwrap_or_else(|| slot.label.clone());
+            let help = slot.help.take();
             let custom_trigger = slot.trigger.take().or_else(|| slot.menu.trigger.take());
             let trigger = match custom_trigger {
                 Some(mut custom) => {
-                    if let Some(help) = &slot.help {
-                        custom = custom.help(help.clone());
-                    }
+                    if let Some(help) = help { custom = custom.help(help); }
                     custom
                 }
                 None => {
-                    let mut btn = Button::new(slot.label.clone()).variant(ButtonVariant::Ghost)
+                    let cue_lbl = (show_cues && slot.access_key.is_some()).then(|| slot.label.clone());
+                    let mut btn = Button::new(slot.label).variant(ButtonVariant::Ghost)
                         .control_size(self.control_size).expanded(is_open).disabled(slot.disabled);
-                    if show_cues && let Some(ak) = slot.access_key {
-                        let lbl = slot.label.clone();
+                    if let (Some(lbl), Some(ak)) = (cue_lbl, slot.access_key) {
                         btn = btn.label_with(move |f, ink| access_key_text(lbl, Some(ak), true, f, ink, false));
                     }
-                    if let Some(help) = &slot.help {
-                        btn = btn.help(help.clone());
-                    }
+                    if let Some(help) = help { btn = btn.help(help); }
                     btn.build(k).key(format!("{}-button", slot.menu.key))
                 }
             };
@@ -447,8 +444,8 @@ impl Menubar {
                 .has_popup(HasPopup::Menu)
                 .disabled(slot.disabled)
                 .visual(trigger);
-            if !slot.disabled {
-                h_trigger = h_trigger.controls(menu_key.clone());
+            if let Some(menu_key) = menu_key {
+                h_trigger = h_trigger.controls(menu_key);
             }
             let mut trigger = h_trigger.build_menu_item_unkeyed(false);
 
@@ -482,7 +479,6 @@ impl Menubar {
             let gutter = menu.gutter;
             let mut subs = Vec::new();
             let surface = shield_surface(menu.surface(k, &active_closers, &mut subs));
-            let subs: Vec<El> = subs.into_iter().map(shield_surface).collect();
             let layer_key = format!("{}-layer", self.key);
 
             if let Some(bind) = &self.change
@@ -512,7 +508,7 @@ impl Menubar {
                 .h_full()
                 .focus_return(anchor_key.clone())
                 .child(anchored(k, surface, &anchor_key, placement, gutter))
-                .children(subs);
+                .children(subs.into_iter().map(shield_surface));
 
             if let Some(bind) = &self.change {
                 popup_group = wire_popup_layer(

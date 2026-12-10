@@ -545,34 +545,28 @@ impl Menu {
         });
         let mut list = col().key("rows").items_stretch().padding(pad);
         // Rows hear a resting pointer only when some row here has a submenu the menu controls:
-        // that row opens on it, and every other row closes the open one.
-        let toggles: Vec<(usize, SubToggle, bool)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| match e {
-                MenuEntry::Item(item) => {
-                    let open = item.sub.as_ref()?.1;
-                    item.sub_toggle.clone().map(|t| (i, t, open))
+        // that row opens on it, and every other row closes the open one. Also reserve a trailing
+        // 16 pt accessory column on every row whenever any item in this menu has a check indicator
+        // or submenu chevron, so shortcuts end on one vertical edge across rows.
+        let mut bind: Option<Bind<HoverFn>> = None;
+        let mut open_closers_vec: Vec<(usize, SetOpen)> = Vec::new();
+        let mut trailing_slots = 0u8;
+        for (i, e) in self.entries.iter().enumerate() {
+            if let MenuEntry::Item(item) = e {
+                trailing_slots = trailing_slots.max(item.trailing_slots());
+                if let Some((_, open)) = &item.sub
+                    && let Some(t) = &item.sub_toggle
+                {
+                    if bind.is_none() {
+                        bind = Some(t.hover.clone());
+                    }
+                    if *open {
+                        open_closers_vec.push((i, t.set.clone()));
+                    }
                 }
-                _ => None,
-            })
-            .collect();
-        let bind = toggles.first().map(|(_, t, _)| t.hover.clone());
-        let open_closers: Rc<[(usize, SetOpen)]> =
-            toggles.iter().filter(|(_, _, open)| *open).map(|(i, t, _)| (*i, t.set.clone())).collect();
-        // Reserve a trailing 16 pt accessory column on every row whenever any item in this
-        // menu has a check indicator or submenu chevron, so shortcuts end on one vertical edge
-        // across plain, checkable and submenu rows (two columns if any single item has both).
-        let trailing_slots = self
-            .entries
-            .iter()
-            .filter_map(|e| match e {
-                MenuEntry::Item(item) => Some(item.trailing_slots()),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
+            }
+        }
+        let open_closers: Rc<[(usize, SetOpen)]> = open_closers_vec.into();
         let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
         let mut mnemonics = Vec::new();
         let mut mnemonic_bind: Option<Bind<KeyFn>> = None;
@@ -586,7 +580,7 @@ impl Menu {
                         mnemonics.push(target);
                     }
                     let hover = bind.clone().map(|bind| RowHover { bind, index: i, close: open_closers.clone() });
-                    item.build(k, MenuStyle { standard, look, trailing_slots, show_cues }, format!("{}-item{i}", self.key), hover, tree, layer)
+                    item.build(k, MenuStyle { standard, look, trailing_slots, show_cues }, &self.key, i, hover, tree, layer)
                 }
                 MenuEntry::Separator => {
                     let color = if standard { c.border_weak } else { c.border_muted };

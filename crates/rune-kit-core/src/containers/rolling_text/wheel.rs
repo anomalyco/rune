@@ -37,9 +37,17 @@ pub(crate) fn roll_target(position: i64, index: i64, trend: i32) -> i64 {
     target
 }
 
+const FACE_STRS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
 /// The face a wheel shows at `position`.
+#[cfg(test)]
 pub(crate) fn face(position: i64) -> char {
     char::from(b'0' + position.rem_euclid(10) as u8)
+}
+
+/// The static single-digit face string a wheel shows at `position`.
+pub(crate) fn face_str(position: i64) -> &'static str {
+    FACE_STRS[position.rem_euclid(10) as usize]
 }
 
 /// The order new glyphs cascade in.
@@ -59,18 +67,34 @@ pub enum Cascade {
 
 /// rolling-number's `entryRanks`: 0 for tokens that stay, then 1, 2, ... in cascade order.
 pub(crate) fn entry_ranks(retained: &[bool], cascade: Cascade) -> Vec<usize> {
-    if cascade != Cascade::Outward {
-        let mut order: Vec<usize> = (0..retained.len()).filter(|&i| !retained[i]).collect();
-        if cascade == Cascade::End {
-            order.reverse();
+    match cascade {
+        Cascade::None => return retained.iter().map(|&kept| usize::from(!kept)).collect(),
+        Cascade::Start => {
+            let mut next = 0usize;
+            return retained
+                .iter()
+                .map(|&kept| {
+                    if kept {
+                        0
+                    } else {
+                        next += 1;
+                        next
+                    }
+                })
+                .collect();
         }
-        let mut ranks: Vec<usize> = retained.iter().map(|&kept| usize::from(!kept)).collect();
-        if cascade != Cascade::None {
-            for (rank, i) in order.into_iter().enumerate() {
-                ranks[i] = rank + 1;
+        Cascade::End => {
+            let mut ranks = vec![0; retained.len()];
+            let mut next = 0usize;
+            for (i, &kept) in retained.iter().enumerate().rev() {
+                if !kept {
+                    next += 1;
+                    ranks[i] = next;
+                }
             }
+            return ranks;
         }
-        return ranks;
+        Cascade::Outward => {}
     }
     let mut ranks: Vec<usize> = (0..retained.len()).map(|i| if retained[i] { 0 } else { i + 1 }).collect();
     if !retained.contains(&true) {
@@ -125,17 +149,15 @@ pub(crate) const HOLD: f32 = 0.14;
 /// rolling-number's `entrance` as an easing for a presence offset that starts one line below:
 /// 14 % of the duration holding while horizontal room opens, then a critically damped rise,
 /// `h·(1 + 10p)·e^(−10p)`, sampled at the same 49 points.
-pub(crate) static ENTRANCE: LazyLock<Vec<[f32; 2]>> = LazyLock::new(|| {
-    (0..=48)
-        .map(|i| {
-            let x = i as f32 / 48.0;
-            if i == 48 {
-                return [1.0, 1.0];
-            }
-            let p = ((x - HOLD) / (1.0 - HOLD)).clamp(0.0, 1.0);
-            [x, 1.0 - (1.0 + 10.0 * p) * (-10.0 * p).exp()]
-        })
-        .collect()
+pub(crate) static ENTRANCE: LazyLock<[[f32; 2]; 49]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let x = i as f32 / 48.0;
+        if i == 48 {
+            return [1.0, 1.0];
+        }
+        let p = ((x - HOLD) / (1.0 - HOLD)).clamp(0.0, 1.0);
+        [x, 1.0 - (1.0 + 10.0 * p) * (-10.0 * p).exp()]
+    })
 });
 
 /// The share of a 0.035-line vertical smear rolling-number blends in at each of 49 points of a
@@ -181,7 +203,10 @@ pub(crate) fn blur_beats(rows: u64, duration: f32) -> (Option<&'static [Beat]>, 
                 let d = ms as f32 / 100.0;
                 let env = blur_envelope(rows as f32, d, 24.0);
                 let beats = |f: &dyn Fn(f32) -> f32| -> &'static [Beat] {
-                    Box::leak((0..49).map(|i| Beat::new(f64::from(d) * i as f64 / 48.0).opacity(f(env[i])).easing(Easing::LINEAR)).collect::<Vec<_>>().into_boxed_slice())
+                    Box::leak(Box::new(std::array::from_fn::<Beat, 49, _>(|i| {
+                        Beat::new(f64::from(d) * i as f64 / 48.0).opacity(f(env[i])).easing(Easing::LINEAR)
+                    })))
+                    .as_slice()
                 };
                 let b = if env.iter().all(|a| *a == 0.0) { (None, None) } else { (Some(beats(&|a| 1.0 - a)), Some(beats(&|a| a))) };
                 *vac.insert(b)

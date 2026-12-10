@@ -172,7 +172,7 @@ impl RollingText {
         let font = self.font.unwrap_or(k.ty.ui);
         let color = self.color.unwrap_or(k.c.text_base);
         if tokens::bidi(&self.text) {
-            return text(self.text.clone()).key(self.key).font(font).color(color);
+            return text(self.text).key(self.key).font(font).color(color);
         }
         let opts = Opts {
             duration: self.duration,
@@ -185,7 +185,7 @@ impl RollingText {
         let plan = memory::plan(&self.key, &self.text, font, opts);
         let look = Look { font, color, h: font.line_px(), d: self.duration, rise: if opts.flip { -1.0 } else { 1.0 }, run: Run::new(self.text.as_str()), spring: self.spring, reduced: self.reduced, blur: self.blur, trailing: self.trailing, edge: self.edge };
         // Digits and Latin read left to right even in a right-to-left window, so 12 never reads 21.
-        let mut e = row().key(self.key.clone()).dir(Direction::Ltr).role("text").label(self.text.clone()).h(look.h).motion(self.spring);
+        let mut e = row().key(self.key.clone()).dir(Direction::Ltr).role("text").label(self.text).h(look.h).motion(self.spring);
         e = look.lead(e);
         if plan.kiss {
             // A replaced symbol leaves growing a little as its replacement settles in.
@@ -254,7 +254,7 @@ impl Look {
                 .transition(Transition::identity());
             for p in lo..=hi {
                 r = r.child(
-                    text(wheel::face(p).to_string())
+                    text(wheel::face_str(p))
                         .key(format!("{k}.{p}"))
                         .font(self.font)
                         .color(self.color)
