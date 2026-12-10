@@ -31,6 +31,7 @@ impl ApplicationHandler<Wake> for Browser {
         self.document = app.document;
         self.embedded = app.embedded;
         self.transparent = app.transparent;
+        self.click_through_empty = web_math::click_through::resolve_click_through_empty(app.click_through_empty, self.document);
         self.gpu_loss_policy = app.gpu_loss_policy;
         let existing = match &app.canvas_id {
             Some(id) => {
@@ -85,6 +86,10 @@ impl ApplicationHandler<Wake> for Browser {
             }
         } else if self.embedded {
             platform::style_inline_canvas(&canvas, app.size.1, app.fit_height);
+        } else if self.click_through_empty {
+            // Full-viewport click-through overlay: sit fixed over the host page without locking
+            // document.body scrolling or overwriting document.title.
+            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none;pointer-events:none");
         } else {
             // No border/padding: winit's physical input and resize coordinates must match pixels.
             canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none");
