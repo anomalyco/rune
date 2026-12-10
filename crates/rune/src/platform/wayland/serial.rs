@@ -16,7 +16,7 @@
 //!   event-loop turn, so pointer motion and `wl_keyboard.keymap` fds never accumulate for
 //!   layer-shell-only apps that rarely read a serial.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::platform::wayland::drop::machine::SurfaceId;
 
@@ -68,7 +68,7 @@ struct SeatSerials {
 /// Pure per-display seat capability & serial state machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SerialState {
-    seats: HashMap<u32, SeatSerials>,
+    seats: FxHashMap<u32, SeatSerials>,
     next_order: u64,
 }
 

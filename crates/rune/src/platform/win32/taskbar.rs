@@ -12,10 +12,10 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use rustc_hash::FxHashMap;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED, TBPFLAG, TaskbarList};
@@ -39,7 +39,7 @@ struct Job {
 
 thread_local! {
     /// What each window shows, to skip a call that changes nothing and to send again to a new button.
-    static SHOWN: RefCell<HashMap<isize, Taskbar>> = RefCell::new(HashMap::new());
+    static SHOWN: RefCell<FxHashMap<isize, Taskbar>> = RefCell::new(FxHashMap::default());
 }
 
 fn worker() -> &'static std::sync::Mutex<Sender<Job>> {
@@ -82,7 +82,7 @@ fn run(from: Receiver<Job>) {
     let Some(list) = list() else { return };
     eprintln!("rune: taskbar: the shell's object in {} µs off the UI thread", started.elapsed().as_micros());
     const MAX_BATCH: usize = 64;
-    let mut icons = HashMap::new();
+    let mut icons = FxHashMap::default();
     let mut batch: Vec<Job> = Vec::new();
     while let Ok(first) = from.recv() {
         batch.clear();
@@ -141,7 +141,7 @@ fn list() -> Option<ITaskbarList3> {
     }
 }
 
-fn apply(list: &ITaskbarList3, icons: &mut HashMap<(u32, i32), isize>, hwnd: HWND, before: &Taskbar, state: &Taskbar) {
+fn apply(list: &ITaskbarList3, icons: &mut FxHashMap<(u32, i32), isize>, hwnd: HWND, before: &Taskbar, state: &Taskbar) {
     // SAFETY: shell calls about a window of this process (gone, they fail harmlessly).
     unsafe {
         if before.progress != state.progress {
@@ -191,7 +191,7 @@ unsafe extern "system" fn procedure(hwnd: windows_sys::Win32::Foundation::HWND, 
 }
 
 /// The overlay icon for `count` at the taskbar's small-icon size for `hwnd`'s scale.
-fn badge_icon(icons: &mut HashMap<(u32, i32), isize>, hwnd: HWND, count: u32) -> isize {
+fn badge_icon(icons: &mut FxHashMap<(u32, i32), isize>, hwnd: HWND, count: u32) -> isize {
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
     // SAFETY: reads the window's scale and a system metric.

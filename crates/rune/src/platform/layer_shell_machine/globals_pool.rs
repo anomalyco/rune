@@ -2,9 +2,10 @@
 //! globals, kept cross-platform so its lifecycle, dead-entry eviction, pointer-reuse safety, and
 //! peer-queue pending detection are tested on every host without a Wayland compositor.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+
+use rustc_hash::FxHashMap;
 
 /// Weakly caches one shared value per foreign display pointer (`usize`) so every layer surface
 /// and overlay on the same connection reuses one registry and one bound set of globals, and drops
@@ -14,7 +15,7 @@ use std::sync::{Arc, Mutex, Weak};
     allow(dead_code)
 )]
 pub(crate) struct DisplayPool<T> {
-    entries: Mutex<HashMap<usize, PoolSlot<T>>>,
+    entries: Mutex<FxHashMap<usize, PoolSlot<T>>>,
 }
 
 #[cfg_attr(
@@ -60,7 +61,7 @@ impl<T> PoolSlot<T> {
     allow(dead_code)
 )]
 struct InFlightGuard<'a, T> {
-    entries: &'a Mutex<HashMap<usize, PoolSlot<T>>>,
+    entries: &'a Mutex<FxHashMap<usize, PoolSlot<T>>>,
     key: usize,
     armed: bool,
 }
@@ -86,7 +87,7 @@ impl<T> Drop for InFlightGuard<'_, T> {
 )]
 impl<T> DisplayPool<T> {
     pub(crate) fn new() -> Self {
-        Self { entries: Mutex::new(HashMap::new()) }
+        Self { entries: Mutex::new(FxHashMap::default()) }
     }
 
     /// Returns the live shared entry for `key` if one exists and passes `is_alive`, otherwise
