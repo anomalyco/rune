@@ -231,6 +231,7 @@ impl RuntimeCore {
     }
 
     /// Whether a platform-phased trackpad scroll or its OS momentum phase is actively in flight.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn wheel_gesture_active(&self) -> bool {
         self.scroll.wheel_active_phased(self.now_clock())

@@ -119,11 +119,38 @@ fn moving_pointer_during_phased_trackpad_scroll_resyncs_hover_immediately() {
     assert!(!rt.pointer.hover_hold().held());
     assert!(rt.state.contains(&(10, true)), "moved pointer must hover row 10: {:?}", rt.state);
 
-    // After a non-momentum finger lift without pointer movement, hover resolves once after the
-    // 50 ms momentum bridge expires.
+    // Settle the released gesture, then advance to t = 2.0 s (where `(2.0_f64 + 0.05) - 2.0 < 0.05`
+    // by 1 ULP in IEEE-754 `f64`) and lift fingers without OS momentum: waking at the exact
+    // `wheel_phased_hover_hold_due` deadline must clear the deadline to `None` immediately (no
+    // 0-delay wake spin) and re-sync hover cleanly to row 13 under the stationary pointer.
     rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 112.0).phase(GesturePhase::Ended).precise(true));
-    rt.frame(1.0 / 60.0);
     rt.frame(0.06);
-    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 - rt.clock);
     assert!(!rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released());
+
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(100.0, 112.0).phase(GesturePhase::Began).precise(true));
+    rt.frame(0.0);
+    assert!(rt.pointer.hover_hold().held(), "stationary pointer holds hover on row 10 during new phased scroll");
+    assert!(!rt.state.contains(&(13, true)));
+
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 112.0).phase(GesturePhase::Ended).precise(true));
+    rt.frame(0.0);
+    let due = rt.core().scroll.wheel_phased_hover_hold_due(rt.clock).expect("50 ms momentum bridge armed");
+    assert!(rt.pointer.hover_hold().held());
+
+    // Wake at the exact `due` timestamp (not overshooting).
+    rt.frame(due - rt.clock);
+    assert_eq!(rt.clock, due);
+    assert_eq!(
+        rt.core().scroll.wheel_phased_hover_hold_due(due),
+        None,
+        "waking at exact `due` must clear phased_hover_hold_due without a 0-delay re-wake"
+    );
+    assert!(!rt.pointer.hover_hold().held(), "exact `due` wake releases hover hold cleanly");
+    rt.frame(0.0);
+    assert!(
+        rt.state.contains(&(10, false)) && rt.state.contains(&(13, true)),
+        "hover must re-sync cleanly to row 13 at exact deadline: {:?}",
+        rt.state
+    );
 }

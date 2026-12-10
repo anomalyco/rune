@@ -453,18 +453,34 @@ fn app_wheel_line_and_glide_apply_to_notches_while_touchpad_and_pinch_keep_defau
     assert!(!rt.frame(DT));
     assert_eq!(scroll_offset(&rt, "board"), (114.0, 60.0));
 
-    // 5. Ctrl + mouse wheel pinch still zooms by 1.2x (+0.2) per notch regardless of wheel_line.
+    // 5. Off macOS, Ctrl + mouse wheel pinch still zooms by 1.2x (+0.2) per notch regardless of
+    //    wheel_line; on macOS, Ctrl + LineDelta scrolls cleanly.
     let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
-    wheel_from_delta(
+    windows_wheel_from_delta_with_count(
         rt.core_mut(),
         MouseScrollDelta::LineDelta(0.0, 1.0),
         GesturePhase::Moved,
         2.0,
         ctrl,
+        3,
     );
     rt.frame(0.0);
     assert_eq!(rt.state.magnified.len(), 1);
     assert!((rt.state.magnified[0] - 0.2).abs() < 1e-4, "expected +0.2 pinch delta, got {:?}", rt.state.magnified);
+    #[cfg(target_os = "macos")]
+    {
+        let out = wheel_from_delta(
+            rt.core_mut(),
+            MouseScrollDelta::LineDelta(0.0, -1.0),
+            GesturePhase::Moved,
+            2.0,
+            ctrl,
+        );
+        assert!(!rt.frame(DT));
+        assert_eq!(out, WheelOutcome::Scrolled);
+        assert_eq!(rt.state.magnified.len(), 1, "macOS Ctrl+LineDelta must scroll, not pinch");
+        assert_eq!(scroll_offset(&rt, "board"), (174.0, 60.0));
+    }
 
     // 6. With default wheel_glide(true) + wheel_line(60.0), a whole notch eases and lands at 60 pt.
     let mut rt_glide = crate::App::new(crate::AppSpec::new("wheel-glide", (200.0, 200.0), || (), board_view))
@@ -712,13 +728,11 @@ fn wheel_from_delta_and_web_helpers_populate_metadata_with_zoom() {
 }
 
 #[test]
-fn macos_ctrl_precise_trackpad_scroll_is_not_hijacked_into_pinch_wheel() {
-    // Pure platform policy helper: on macOS only discrete wheel notches (`!precise`) pinch-zoom
-    // under Ctrl; pixel-precise trackpad scrolls stay scrolls (native pinch uses magnifyWithEvent:).
-    assert!(!ctrl_wheel_pinches(true, true));
-    assert!(ctrl_wheel_pinches(true, false));
-    assert!(ctrl_wheel_pinches(false, true));
-    assert!(ctrl_wheel_pinches(false, false));
+fn macos_ctrl_scroll_is_not_hijacked_into_pinch_wheel() {
+    // Pure platform policy helper: on macOS neither `PixelDelta` nor `LineDelta` pinches under
+    // `Ctrl` (native pinch arrives via `magnifyWithEvent:`); off macOS `Ctrl + wheel` pinches.
+    assert!(!ctrl_wheel_pinches(true));
+    assert!(ctrl_wheel_pinches(false));
 
     #[derive(Default)]
     struct S {
@@ -746,12 +760,15 @@ fn macos_ctrl_precise_trackpad_scroll_is_not_hijacked_into_pinch_wheel() {
     }
 
     let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 2.0));
+    rt.set_wheel_glide(false);
     rt.frame(0.0);
     rt.pointer_move(100.0, 100.0);
+    let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
     let ctrl_opt = crate::Mods { ctrl: true, alt: true, ..crate::Mods::default() };
 
-    // Simulating macOS `ctrl_wheel_pinches(true, true) == false` via `wheel_core`: scrolls!
-    let outcome = wheel_core(
+    // Simulating macOS `ctrl_wheel_pinches(true) == false` via `wheel_core`: both PixelDelta and
+    // LineDelta with `Ctrl` / `Ctrl+Opt` scroll cleanly without triggering `pinch_wheel`.
+    let out_px_core = wheel_core(
         rt.core_mut(),
         WheelInput {
             dx: 0.0,
@@ -764,16 +781,50 @@ fn macos_ctrl_precise_trackpad_scroll_is_not_hijacked_into_pinch_wheel() {
             cancelled: false,
             precise: true,
             notch: false,
-            pinch: ctrl_wheel_pinches(true, true),
+            pinch: ctrl_wheel_pinches(true),
+        },
+    );
+    let out_line_core = wheel_core(
+        rt.core_mut(),
+        WheelInput {
+            dx: 0.0,
+            dy: -30.0,
+            ticks: Some(-1.0),
+            unrouted_dy: None,
+            page: false,
+            mods: ctrl,
+            phase: GesturePhase::Ended,
+            cancelled: false,
+            precise: false,
+            notch: true,
+            pinch: ctrl_wheel_pinches(true),
         },
     );
     rt.frame(DT);
-    assert_eq!(outcome, WheelOutcome::Scrolled);
+    assert_eq!(out_px_core, WheelOutcome::Scrolled);
+    assert_eq!(out_line_core, WheelOutcome::Scrolled);
     assert_eq!(rt.state.magnified, 0);
-    assert!((rt.state.offset_y.get() - 40.0).abs() < 1e-3);
+    assert!((rt.state.offset_y.get() - 70.0).abs() < 1e-3);
 
-    // On macOS builds, `wheel_from_delta` with `PixelDelta` + `Ctrl+Opt` must also scroll, while
-    // `LineDelta` + `Ctrl` still pinches.
+    // Native macOS `magnifyWithEvent:` (`host_events::magnify`) delivers `PinchGesture` cleanly.
+    assert!(magnify(rt.core_mut(), 0.25, GesturePhase::Moved, false));
+    rt.frame(0.0);
+    assert_eq!(rt.state.magnified, 1);
+
+    // Off macOS (`pinch: true` / `windows_wheel_from_delta_with_count`), `Ctrl + LineDelta` pinches.
+    let out_win = windows_wheel_from_delta_with_count(
+        rt.core_mut(),
+        MouseScrollDelta::LineDelta(0.0, 1.0),
+        GesturePhase::Moved,
+        2.0,
+        ctrl,
+        3,
+    );
+    rt.frame(0.0);
+    assert_eq!(out_win, WheelOutcome::Pinched);
+    assert_eq!(rt.state.magnified, 2);
+
+    // On macOS builds, `wheel_from_delta` scrolls for BOTH `PixelDelta` and `LineDelta` with `Ctrl`/`Ctrl+Opt`.
     #[cfg(target_os = "macos")]
     {
         let out_px = wheel_from_delta(
@@ -784,19 +835,80 @@ fn macos_ctrl_precise_trackpad_scroll_is_not_hijacked_into_pinch_wheel() {
             ctrl_opt,
         );
         rt.frame(DT);
-        assert_eq!(out_px, WheelOutcome::Scrolled, "macOS Ctrl+precise trackpad must scroll, not pinch");
-        assert_eq!(rt.state.magnified, 0);
-        assert!((rt.state.offset_y.get() - 70.0).abs() < 1e-3);
+        assert_eq!(out_px, WheelOutcome::Scrolled, "macOS Ctrl+Opt+PixelDelta must scroll, not pinch");
+        assert_eq!(rt.state.magnified, 2);
+        assert!((rt.state.offset_y.get() - 100.0).abs() < 1e-3);
 
         let out_line = wheel_from_delta(
             rt.core_mut(),
-            MouseScrollDelta::LineDelta(0.0, 1.0),
+            MouseScrollDelta::LineDelta(0.0, -1.0),
             GesturePhase::Moved,
             2.0,
             ctrl_opt,
         );
         rt.frame(DT);
-        assert_eq!(out_line, WheelOutcome::Pinched, "macOS Ctrl+LineDelta mouse wheel still pinches");
-        assert_eq!(rt.state.magnified, 1);
+        assert_eq!(out_line, WheelOutcome::Scrolled, "macOS Ctrl+Opt+LineDelta mouse wheel must also scroll");
+        assert_eq!(rt.state.magnified, 2);
+        assert!((rt.state.offset_y.get() - 140.0).abs() < 1e-3);
     }
+}
+
+#[test]
+fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
+    #[derive(Default)]
+    struct S { pinches: Vec<crate::MagnifyEvent> }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().size(200.0, 200.0).hit()
+            .on_magnify(|s: &mut S, ev, _| { s.pinches.push(ev); true })
+    }
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(50.0, 50.0);
+    let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
+
+    // One forward notch zooms in by Chrome's 1.2x step (+0.2), independent of OS scroll lines.
+    assert_eq!(
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 40.0, ticks: Some(1.0), unrouted_dy: None, page: false, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true }),
+        WheelOutcome::Pinched,
+    );
+    // One backward notch zooms out by 1/1.2x (-1/6) so forward + backward round-trips cleanly.
+    assert_eq!(
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: -40.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true }),
+        WheelOutcome::Pinched,
+    );
+    // Pixel-precise Ctrl+wheel keeps dy / 200.0 when pinch routing is enabled (off macOS).
+    assert_eq!(
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 20.0, ticks: None, unrouted_dy: None, page: false, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: true, notch: false, pinch: true }),
+        WheelOutcome::Pinched,
+    );
+    // Horizontal line-delta wheel does not pinch.
+    assert_eq!(
+        wheel_core(rt.core_mut(), WheelInput { dx: 40.0, dy: 0.0, ticks: Some(0.0), unrouted_dy: None, page: false, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true }),
+        WheelOutcome::Scrolled,
+    );
+    // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
+    assert_eq!(
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 700.0, ticks: Some(1.0), unrouted_dy: None, page: true, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true }),
+        WheelOutcome::Pinched,
+    );
+    assert_eq!(
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 0.0, ticks: Some(1.0), unrouted_dy: None, page: false, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true }),
+        WheelOutcome::Pinched,
+    );
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.pinches.len(), 5);
+    let (fwd, back, px, page, zero_lines) = (
+        rt.state.pinches[0],
+        rt.state.pinches[1],
+        rt.state.pinches[2],
+        rt.state.pinches[3],
+        rt.state.pinches[4],
+    );
+    assert!(fwd.wheel && back.wheel && px.wheel && page.wheel && zero_lines.wheel);
+    assert!((fwd.delta - 0.2).abs() < 1e-5, "forward notch delta should be +0.2, got {}", fwd.delta);
+    assert!(((1.0 + fwd.delta) * (1.0 + back.delta) - 1.0).abs() < 1e-5, "forward + backward must round-trip: fwd={}, back={}", fwd.delta, back.delta);
+    assert!((px.delta - 0.1).abs() < 1e-5, "PixelDelta keeps dy / 200.0, got {}", px.delta);
+    assert!((page.delta - 0.2).abs() < 1e-5, "page-scroll dy does not inflate Ctrl+wheel zoom, got {}", page.delta);
+    assert!((zero_lines.delta - 0.2).abs() < 1e-5, "zero scroll lines still zooms by 1.2x per tick, got {}", zero_lines.delta);
 }

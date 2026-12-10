@@ -34,6 +34,7 @@ use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 use crate::window::WakeEvent;
 
 mod frame;
+mod quiet;
 
 /// The first frame's marks (`crate::marks`), for the first window to draw.
 static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -543,6 +544,17 @@ impl Host {
     /// set, when no display refresh rate is reported, or when the resolved latency is unchanged.
     pub(in crate::window) fn sync_display_frame_latency(&mut self) {
         if let Some(next) = self.stage_display_frame_latency() {
+            self.apply_frame_latency(next);
+        }
+    }
+
+    /// Releases any dynamic motion boost on `LaunchDrawables` when the window enters rest.
+    pub(super) fn rest_launch_drawables(&mut self) {
+        if self.frame_latency.is_none()
+            && let Some(next) = self.win.as_mut().and_then(|w| {
+                w.native.launch_drawables.rest(w.config.desired_maximum_frame_latency)
+            })
+        {
             self.apply_frame_latency(next);
         }
     }

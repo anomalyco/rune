@@ -105,6 +105,8 @@ pub(in crate::runtime) struct PaintFastState {
     /// Set when window-level animated image playback resumes (`true -> false`) so the host paints
     /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
     pub(in crate::runtime) image_resume_pending: bool,
+    /// Monotonic counter bumped whenever `loop_step` patches `RuntimeCore::instances` in place.
+    pub(in crate::runtime) loop_steps: u64,
     pub(in crate::runtime) idle_stamp: Option<crate::runtime::frame::idle_paint::IdlePaintStamp>,
     /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
     pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,

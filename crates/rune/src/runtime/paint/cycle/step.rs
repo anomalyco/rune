@@ -139,6 +139,18 @@ impl RuntimeCore {
         self.paint.keep.cycles.paint
     }
 
+    /// Stamp uniquely identifying the current contents of `self.instances` across full `build()`
+    /// passes, `El::shape_with_rev` in-place splices, retained-present recomposites, and `loop_step`.
+    #[inline]
+    pub(crate) fn instances_digest_key(&self) -> (u64, u64, u64, usize) {
+        (self.tree.build_gen, self.paint_count(), self.paint.fast.loop_steps, self.instances.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_loop_steps_for_test(&mut self) {
+        self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
+    }
+
     /// Whether a paced loop or animated icon wake armed at `due` is due at wall clock `wall`,
     /// allowing bounded sub-frame jitter so display-link / `ambient_fps` ticks matching the
     /// loop's cadence take the loop-only fast path instead of falling back to a full paint.
@@ -178,6 +190,9 @@ impl RuntimeCore {
         let _ = self.text.mask_cache_frame(false);
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
+        if !patched.is_empty() {
+            self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
+        }
         if let Some(bridge) = self.paint.present.as_deref_mut()
             && bridge.has_active_layers()
             && !bridge.sync_base_instances_from_composited(&self.instances, &patched)
@@ -329,6 +344,9 @@ impl RuntimeCore {
         self.rearm_loop_wake(icon_wake);
         patched.sort_unstable();
         patched.dedup();
+        if !patched.is_empty() {
+            self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
+        }
         if let Some(bridge) = self.paint.present.as_deref_mut()
             && bridge.has_active_layers()
             && !bridge.sync_base_instances_from_composited(&self.instances, &patched)

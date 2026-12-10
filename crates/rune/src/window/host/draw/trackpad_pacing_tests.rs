@@ -384,35 +384,19 @@ fn trackpad_fling_60hz_120hz_and_lpm_has_zero_duplicate_presents_and_zero_tick_d
         ("120Hz-LPM", p120, true),
     ] {
         for (tp_label, tp_interval, deltas) in [("tp60", tp60, 60u32), ("tp90", tp90, 90u32)] {
-            let mut bc_mov = 0u32;
             let mut bc_stale = 0u32;
             let mut bc_coast = 0u32;
-            let mut ba_mov = 0u32;
             let mut ba_dup = 0u32;
-            let mut ba_stale = 0u32;
-            let mut a_mov = 0u32;
-            let mut a_dup = 0u32;
-            let mut a_stale = 0u32;
-            let mut a_coast = 0u32;
-            let mut a_skips = 0u32;
             for phase_idx in 0..8u32 {
                 let phase_offset = hw_period * phase_idx / 8;
                 let before_coast = simulate_trackpad_fling(PacingPolicy::LegacyCoasting, hw_period, low_power, tp_interval, phase_offset, deltas);
-                bc_mov += before_coast.moving_presents;
                 bc_stale += before_coast.stale_tick_drops;
                 bc_coast += before_coast.coasting_drops_during_gesture;
 
                 let before_active = simulate_trackpad_fling(PacingPolicy::LegacyActive, hw_period, low_power, tp_interval, phase_offset, deltas);
-                ba_mov += before_active.moving_presents;
                 ba_dup += before_active.duplicate_zero_presents;
-                ba_stale += before_active.stale_tick_drops;
 
                 let s = simulate_trackpad_fling(PacingPolicy::Fixed, hw_period, low_power, tp_interval, phase_offset, deltas);
-                a_mov += s.moving_presents;
-                a_dup += s.duplicate_zero_presents;
-                a_stale += s.stale_tick_drops;
-                a_coast += s.coasting_drops_during_gesture;
-                a_skips += s.quiet_tick_skips;
                 assert_eq!(
                     s.duplicate_zero_presents, 0,
                     "{display_label}/{tp_label} phase {phase_idx}/8: expected 0 duplicate 0-movement presents, got {s:?}"
@@ -434,9 +418,6 @@ fn trackpad_fling_60hz_120hz_and_lpm_has_zero_duplicate_presents_and_zero_tick_d
             legacy_active_dup_total += ba_dup;
             legacy_coast_total += bc_coast;
             legacy_stale_total += bc_stale;
-            eprintln!(
-                "PACING_ROW {display_label}/{tp_label} (8 phases): LEGACY_COAST moving={bc_mov} stale={bc_stale} coast_drops={bc_coast} | LEGACY_ACTIVE moving={ba_mov} dup0={ba_dup} stale={ba_stale} | AFTER moving={a_mov} dup0={a_dup} stale={a_stale} coast_drops={a_coast} quiet_skips={a_skips}"
-            );
         }
     }
     assert!(legacy_active_dup_total > 0, "legacy active-link baseline must reproduce duplicate 0-movement presents");

@@ -159,6 +159,7 @@ impl ScrollTables {
         self.wheel_lock.phased()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn wheel_active_phased(&self, now: f64) -> bool {
         self.wheel_lock.active_phased(now)

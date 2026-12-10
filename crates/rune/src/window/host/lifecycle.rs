@@ -779,13 +779,7 @@ impl Host {
             w.presented = None;
         }
         #[cfg(target_os = "macos")]
-        if self.frame_latency.is_none()
-            && let Some(next) = self.win.as_mut().and_then(|w| {
-                w.native.launch_drawables.rest(w.config.desired_maximum_frame_latency)
-            })
-        {
-            self.apply_frame_latency(next);
-        }
+        self.rest_launch_drawables();
         let launcher = self.launcher();
         if super::app::give_back_app(&mut *self.app, all, launcher) {
             self.request_active_redraw();

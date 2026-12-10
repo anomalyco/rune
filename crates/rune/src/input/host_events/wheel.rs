@@ -288,10 +288,9 @@ pub(crate) fn wheel_from_delta_with_cancel(
                 all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
             )),
             // On macOS, native trackpad pinch arrives via `magnifyWithEvent:` (`PinchGesture`),
-            // not `Ctrl + scrollWheel:`. Only treat discrete mouse-wheel notches (`!precise`) as
-            // Ctrl+wheel pinch on macOS so holding Ctrl (e.g. a Ctrl+Opt hotkey) while two-finger
-            // trackpad scrolling still scrolls normally; off macOS both line and pixel deltas pinch.
-            pinch: ctrl_wheel_pinches(cfg!(target_os = "macos"), precise),
+            // never `Ctrl + scrollWheel:`. Keep both `PixelDelta` and `LineDelta` as normal scrolls
+            // when `Ctrl` (or `Ctrl+Opt`) is held on macOS; off macOS both line and pixel deltas pinch.
+            pinch: ctrl_wheel_pinches(cfg!(target_os = "macos")),
         },
     );
     wheel_core(rt, input)
@@ -299,11 +298,13 @@ pub(crate) fn wheel_from_delta_with_cancel(
 
 /// Whether `Ctrl + wheel` translates into `pinch_wheel` on this platform.
 ///
-/// On macOS, native trackpad pinch arrives via `magnifyWithEvent:` (`PinchGesture`), so precise
-/// trackpad scroll deltas (`precise == true`) stay normal scrolls even while `Ctrl` is held.
+/// On macOS, native trackpad pinch arrives via `magnifyWithEvent:` (`PinchGesture`), so both
+/// trackpad (`PixelDelta`) and mouse-wheel (`LineDelta`) scroll events stay normal scrolls even
+/// while `Ctrl` is held.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
-pub(crate) const fn ctrl_wheel_pinches(is_macos: bool, precise: bool) -> bool {
-    !is_macos || !precise
+pub(crate) const fn ctrl_wheel_pinches(is_macos: bool) -> bool {
+    !is_macos
 }
 
 #[cfg(test)]

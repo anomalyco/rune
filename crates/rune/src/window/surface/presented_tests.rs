@@ -562,3 +562,60 @@ fn presented_same_detects_single_draw_place_or_filter_change_on_shared_surface()
         s.second_unscaled = true;
     });
 }
+
+#[test]
+fn presented_hashes_built_frame_at_most_once_and_skips_moving_record_off_macos() {
+    assert!(Presented::should_record_settle(true, true, false), "idle frame records on all platforms");
+    assert!(!Presented::should_record_settle(true, false, false), "non-macOS moving frame invalidates in O(1)");
+    assert!(Presented::should_record_settle(true, false, true), "macOS moving frame records shown digest");
+    assert!(!Presented::should_record_settle(false, true, true), "unrested frame never records");
+
+    fn box_view(x: &f32, _: &mut Cx<f32>) -> El {
+        el().key("root").size(200.0, 100.0).child(
+            el().key("box").pl(*x).child(el().size(20.0, 20.0).fill(Color::WHITE)),
+        )
+    }
+
+    let cfg = config();
+    let mut rt = Runtime::new(0.0f32, box_view, (200.0, 100.0), Env::new(false, 2.0));
+    rt.frame.set_test_clock(ManualClock::new(1.0 / crate::frame::clock::RESUME_STEP));
+    let mut presented = None;
+
+    rt.frame.test_clock_mut().unwrap().step();
+    let animating = rt.frame(crate::frame::clock::RESUME_STEP);
+    assert!(Presented::settle(&mut presented, &rt, &cfg, animating, None, true, false));
+    assert!(!rt.core().instances.is_empty());
+    assert_eq!(presented.as_ref().unwrap().digest_computations.get(), 1, "initial settle hashed instances once");
+
+    // A built frame checked by `unchanged_tick_core` and then settled via `settle_core` hashes
+    // `rt.instances` at most ONCE across the entire frame.
+    rt.update(|x, tx| {
+        *x = 24.0;
+        tx.instant();
+    });
+    rt.frame.test_clock_mut().unwrap().step();
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    assert!(!presented.as_ref().unwrap().unchanged_tick_core(rt.core(), &cfg));
+    assert_eq!(presented.as_ref().unwrap().digest_computations.get(), 2, "unchanged_tick_core hashed new build once");
+
+    let idle = Presented::settle(&mut presented, &rt, &cfg, true, None, true, false);
+    assert!(!idle);
+    assert_eq!(
+        presented.as_ref().unwrap().digest_computations.get(),
+        2,
+        "settle_core must reuse the cached per-build digest without double-hashing"
+    );
+
+    // Repeating `unchanged_tick_core` when `idle_paint` skipped `build()` does 0 hashes.
+    assert!(presented.as_ref().unwrap().unchanged_tick_core(rt.core(), &cfg));
+    assert_eq!(presented.as_ref().unwrap().digest_computations.get(), 2);
+
+    // An in-place `loop_step` instance patch bumps `loop_steps` without advancing `build_gen`,
+    // invalidating the cached digest and detecting the pixel change in a single hash.
+    let build_before = rt.core().tree.build_gen;
+    rt.core_mut().instances[0].rect[0] += 1.0;
+    rt.core_mut().bump_loop_steps_for_test();
+    assert_eq!(rt.core().tree.build_gen, build_before);
+    assert!(!presented.as_ref().unwrap().unchanged_tick_core(rt.core(), &cfg));
+    assert_eq!(presented.as_ref().unwrap().digest_computations.get(), 3);
+}

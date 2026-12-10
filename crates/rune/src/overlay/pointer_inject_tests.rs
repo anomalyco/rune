@@ -289,7 +289,7 @@ fn run_parity_sequence(injected: bool, zoom: f32) -> (Vec<String>, f32, f32, boo
         send(PointerInput::down(pt.0, pt.1, btn));
         send(PointerInput::up(pt.0, pt.1, btn));
     }
-    // 6. Wheel lines, wheel points, Shift+wheel, Ctrl+wheel magnify.
+    // 6. Wheel lines, wheel points, Shift+wheel, Ctrl+wheel (scrolls on macOS, magnifies elsewhere).
     send(PointerInput::wheel_lines(pt.0, pt.1, 0.0, -1.0));
     send(PointerInput::wheel_points(pt.0, pt.1, 0.0, -24.0));
     send(PointerInput::Wheel {
@@ -300,7 +300,7 @@ fn run_parity_sequence(injected: bool, zoom: f32) -> (Vec<String>, f32, f32, boo
     });
     send(PointerInput::Wheel {
         x: pt.0, y: pt.1,
-        delta: WheelDelta::Lines { dx: 0.0, dy: 1.0 },
+        delta: WheelDelta::Lines { dx: 0.0, dy: -1.0 },
         mods: Mods { ctrl: true, cmd: !cfg!(target_os = "macos"), ..Default::default() },
         phase: GesturePhase::Moved,
     });
@@ -328,7 +328,14 @@ fn native_and_injected_pointer_streams_produce_identical_handler_traces() {
         assert!(injected.0.iter().any(|e| e == "btn:Middle"), "middle button fired");
         assert!(injected.0.iter().any(|e| e.contains("c=true")), "Cancel delivered cancelled drag");
         assert!(injected.1 > 0.0, "wheel scrolled the ScrollSpec container");
-        assert!(injected.2 != 0.0, "Ctrl+wheel triggered on_magnify");
+        let wheel_calls = injected.0.iter().filter(|e| e.starts_with("wheel:")).count();
+        if cfg!(target_os = "macos") {
+            assert_eq!(injected.2, 0.0, "macOS Ctrl+wheel scrolls rather than triggering on_magnify");
+            assert_eq!(wheel_calls, 3, "macOS Ctrl+WheelDelta::Lines routed through on_wheel/scroll");
+        } else {
+            assert!(injected.2 != 0.0, "Ctrl+wheel triggered on_magnify");
+            assert_eq!(wheel_calls, 2, "off-macOS Ctrl+WheelDelta::Lines routed to on_magnify");
+        }
     }
 }
 

@@ -124,6 +124,66 @@ pub(super) fn scroll_carries(s: &ScrollState, now: f64) -> bool {
     s.glide().is_some() || s.mode.wheel().is_some() || s.x.carried() || s.hold_at(now) || s.slack.moving()
 }
 
+impl RuntimeCore {
+    /// Whether `k`'s `prop::FRAME` spring moves `child` (or `k` itself, when `child` is `None`).
+    fn frame_carries(&self, k: usize, child: Option<usize>) -> bool {
+        let store = self.scene.store();
+        let n = &self.tree.nodes[k];
+        let id = n.id;
+        if !store.is_animating(id, prop::FRAME) { return false; }
+        let Some(c) = child else { return true };
+        let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
+            || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
+            || (crate::runtime::paint::build::pose::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
+            || n.vis.has_affine() || presented_rotate_y(&self.scene, n) != 0.0 || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
+        if scaled_or_turned { return true; }
+        let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };
+        let ride_y = self.scene.ride_vertical(self.tree.nodes[c].id);
+        let y_moves = if ride_y >= 1.0 {
+            store.is_lane_animating(id, prop::FRAME, 3)
+        } else if ride_y > 0.0 {
+            store.is_lane_animating(id, prop::FRAME, 1) || store.is_lane_animating(id, prop::FRAME, 3)
+        } else {
+            store.is_lane_animating(id, prop::FRAME, 1)
+        };
+        store.is_lane_animating(id, prop::FRAME, x_lane) || y_moves
+    }
+
+    /// Element `i` is carried by moving layout.
+    pub(super) fn layout_carries(&self, i: usize) -> bool {
+        let store = self.scene.store();
+        let mut at = Some(i);
+        let mut child = None;
+        while let Some(k) = at {
+            let id = self.tree.nodes[k].id;
+            if self.frame_carries(k, child) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::TRAVEL)
+                || (!self.motion.stacks.is_empty() && self.motion.stacks.get(&id).is_some_and(|s| s.moving))
+                || (!self.motion.grows.is_empty() && self.motion.grows.get(&id).is_some_and(|g| g.moving()))
+                || (!self.scroll.scrolls.is_empty()
+                    && self.scroll.scrolls.get(&id).is_some_and(|s| {
+                        scroll_carries(s, self.clock) || self.scroll.wheel_phased_carries(id, self.clock)
+                    }))
+            {
+                return true;
+            }
+            child = Some(k);
+            at = self.tree.nodes[k].parent();
+        }
+        false
+    }
+
+    /// Any layout moving at all: the running stacks, growths, glides, flights and spring tracks.
+    pub(in crate::runtime::input) fn layout_moving(&self) -> bool {
+        let layout = [prop::FRAME.id, prop::OFFSET.id, prop::TRAVEL.id];
+        !self.motion.flying.is_empty()
+            || self.motion.stacks.values().any(|s| s.moving)
+            || self.motion.grows.values().any(|g| g.moving())
+            || self.scroll.scrolls.values().any(|s| scroll_carries(s, self.clock))
+            || self.scroll.wheel_phased_carrying(self.clock)
+            || (self.scene.store().active_len() > 0 && self.scene.store().active().any(|(_, p)| layout.contains(&p)))
+    }
+}
+
 pub(super) fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id: NodeId, changed: &mut bool) -> bool {
     let (ps, po) = n.handlers.get().map_or((false, false), |h| (h.press_scale.is_some(), h.press_offset.is_some()));
     let (gm, hs, gs) = n.vis.cold.get().map_or((false, false, false), |c| {
