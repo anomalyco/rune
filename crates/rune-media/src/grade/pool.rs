@@ -175,12 +175,12 @@ impl<T> SlotPool<T> {
         self.in_use_bytes = 0;
 
         // Prune slots that have sat idle beyond `max_idle_frames`.
-        let gen = self.generation;
+        let cur_gen = self.generation;
         let max_idle = self.max_idle_frames;
         for slot in &mut self.slots {
             let expired = slot
                 .as_ref()
-                .is_some_and(|e| !e.in_use && gen.saturating_sub(e.last_used_gen) > max_idle);
+                .is_some_and(|e| !e.in_use && cur_gen.saturating_sub(e.last_used_gen) > max_idle);
             if expired
                 && let Some(evicted) = slot.take()
             {

@@ -92,7 +92,7 @@ fn parse_cube_rejects_oversized_input() {
 #[test]
 fn identity_lut_is_exact_for_trilinear_and_tetrahedral() {
     let lut = Lut3d::identity(17).expect("identity 17");
-    let probes = [
+    let probes: [[f32; 3]; 7] = [
         [0.0, 0.0, 0.0],
         [1.0, 1.0, 1.0],
         [0.123, 0.456, 0.789],
@@ -102,7 +102,8 @@ fn identity_lut_is_exact_for_trilinear_and_tetrahedral() {
         [-0.25, 1.5, 0.4],
     ];
     for rgb in probes {
-        let clamped = [rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0)];
+        let clamped =
+            [rgb[0].clamp(0.0_f32, 1.0), rgb[1].clamp(0.0_f32, 1.0), rgb[2].clamp(0.0_f32, 1.0)];
         let tri = lut.sample(rgb, LutInterpolation::Trilinear);
         let tet = lut.sample(rgb, LutInterpolation::Tetrahedral);
         for c in 0..3 {
@@ -192,4 +193,28 @@ fn f16_conversion_round_trips_normals_subnormals_and_extremes() {
     let lut = Lut3d::identity(2).expect("2x2x2");
     assert_eq!(lut.pack_rgba16f().len(), 8 * 8);
     assert_eq!(lut.pack_rgba8_unorm().len(), 8 * 4);
+}
+
+#[test]
+fn pack_rgba16f_clamps_out_of_f16_range_to_finite_max() {
+    let mut data = vec![[0.0_f32, 0.0, 0.0]; 8];
+    data[0] = [100_000.0, -100_000.0, 65_520.0];
+    data[1] = [-65_520.0, 65_504.0, -65_504.0];
+    let lut = Lut3d::from_rgb_data(2, [0.0; 3], [1.0; 3], data).expect("valid finite lut");
+    let packed = lut.pack_rgba16f();
+    let decode = |entry: usize, ch: usize| {
+        let off = entry * 8 + ch * 2;
+        f16_to_f32(u16::from_le_bytes([packed[off], packed[off + 1]]))
+    };
+    assert_eq!(decode(0, 0), 65_504.0);
+    assert_eq!(decode(0, 1), -65_504.0);
+    assert_eq!(decode(0, 2), 65_504.0);
+    assert_eq!(decode(1, 0), -65_504.0);
+    assert_eq!(decode(1, 1), 65_504.0);
+    assert_eq!(decode(1, 2), -65_504.0);
+    for entry in 0..8 {
+        for ch in 0..4 {
+            assert!(decode(entry, ch).is_finite(), "entry {entry} ch {ch} must be finite");
+        }
+    }
 }

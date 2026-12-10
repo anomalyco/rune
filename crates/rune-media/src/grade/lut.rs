@@ -11,6 +11,9 @@ pub const MAX_LUT_SIZE: u32 = 65;
 /// Maximum raw `.cube` text size accepted by [`Lut3d::parse_cube`] (32 MiB).
 pub const MAX_CUBE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Maximum finite IEEE-754 binary16 (`f16`) magnitude used to clamp GPU LUT texels.
+const MAX_F16_FINITE: f32 = 65_504.0;
+
 /// 3D LUT interpolation mode used on both CPU and GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LutInterpolation {
@@ -317,14 +320,17 @@ impl Lut3d {
 
     /// Packs the 3D LUT as tight `Rgba16Float` bytes (`size * size * size * 8` bytes, alpha `1.0`)
     /// ready for `Queue::write_texture` onto a `TextureDimension::D3` `Rgba16Float` texture.
+    /// Finite values outside IEEE-754 binary16 range are clamped to `±65504.0` so GPU sampling
+    /// never turns finite LUT entries into `±Inf`.
     #[must_use]
     pub fn pack_rgba16f(&self) -> Vec<u8> {
         let one = f32_to_f16(1.0).to_le_bytes();
         let mut bytes = Vec::with_capacity(self.data.len() * 8);
         for &[r, g, b] in &self.data {
-            bytes.extend_from_slice(&f32_to_f16(r).to_le_bytes());
-            bytes.extend_from_slice(&f32_to_f16(g).to_le_bytes());
-            bytes.extend_from_slice(&f32_to_f16(b).to_le_bytes());
+            for ch in [r, g, b] {
+                let clamped = ch.clamp(-MAX_F16_FINITE, MAX_F16_FINITE);
+                bytes.extend_from_slice(&f32_to_f16(clamped).to_le_bytes());
+            }
             bytes.extend_from_slice(&one);
         }
         bytes
