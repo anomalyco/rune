@@ -32,9 +32,15 @@
 //!   monitor's usable work area at per-monitor DPI (`GetDpiForWindow`), shares the parent window's
 //!   live `Gpu`, reveals via `SW_SHOWNOACTIVATE` only after the first frame presents, and drops
 //!   the DXGI swap chain and DirectComposition `Handover` strictly before `DestroyWindow`.
+//! - **Rune-owned X11 `override_redirect` GPU surface:** On Linux/BSD X11 sessions (when the `x11`
+//!   feature is enabled), `PopupHost` creates an `override_redirect` ARGB window tagged with
+//!   `_NET_WM_WINDOW_TYPE_POPUP_MENU` and `WM_TRANSIENT_FOR`, clamps/flips against the anchor
+//!   monitor's RandR + `_NET_WORKAREA` bounds, shares the parent window's live GPU, maps only after
+//!   the first frame presents, handles pointer/keyboard grabs, outside-click, `FocusOut`, and
+//!   Escape dismissal, and drops the `wgpu::Surface` strictly before `xcb_destroy_window`.
 //! - **Honest fallback contract:** Unsupported fractional scales (without `wp_viewporter`),
 //!   missing/lost GPU devices, surface-creation failures, and platforms without a native backend
-//!   (X11, iOS, Android, and web) return [`PopupOutcome::FallbackInWindow`] with a typed
+//!   (iOS, Android, and web) return [`PopupOutcome::FallbackInWindow`] with a typed
 //!   [`PopupFallbackReason`] so Rune never leaves an invisible unbuffered popup mapped or holding
 //!   a seat grab.
 //! - **Standalone builder API:** Configuration uses dedicated builder types ([`PopupSpec`],
@@ -43,10 +49,14 @@
 
 mod actions;
 mod host;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod mac_keyboard;
 mod machine;
 mod placement;
 mod retry;
 mod types;
+#[cfg(any(test, x11))]
+pub(crate) mod x11;
 
 pub use actions::{MAX_ACTIONS_PER_HOST, PopupAction, PopupActionSender, PopupContext};
 pub use host::PopupHost;
@@ -55,7 +65,7 @@ pub use host::PopupHost;
     all(unix, not(target_os = "ios"), not(target_os = "android"))
 ))]
 pub(crate) use host::PresentOutcome;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", x11))]
 pub(crate) use host::{BackendEvent, BackendOpenRequest, PopupBackend};
 pub use machine::{
     CommitOrigin, DismissPhase, PopupEffect, PopupEffects, PopupEvent, PopupState,

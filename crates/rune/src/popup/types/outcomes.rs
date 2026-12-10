@@ -12,7 +12,8 @@ use super::{PopupAnchorRect, PopupId, PopupParent, PopupSerial};
 pub enum PopupFallbackReason {
     /// This OS target does not yet have a native `PopupHost` backend (iOS, Android, or web).
     UnsupportedPlatform,
-    /// The current windowing backend on this OS does not implement `PopupHost` (for example X11).
+    /// The current windowing backend on this OS does not implement `PopupHost` (for example X11
+    /// when compiled with the `x11` feature disabled).
     UnsupportedBackend,
     /// The Wayland compositor did not advertise required globals (`wl_compositor` or `xdg_wm_base`).
     MissingCompositorProtocol,

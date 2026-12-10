@@ -11,7 +11,8 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
     NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType, NSWindow,
-    NSWindowDidChangeBackingPropertiesNotification, NSWindowWillCloseNotification,
+    NSWindowDidChangeBackingPropertiesNotification, NSWindowDidResignKeyNotification,
+    NSWindowWillCloseNotification,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 
@@ -19,14 +20,17 @@ use super::geometry::{
     AppKitRect, appkit_screen_point_to_local, appkit_window_point_to_local, macos_wheel_input,
 };
 use super::panel::ns_rect_to_appkit;
+use crate::popup::mac_keyboard::{MacKeyInput, MacModifierFlags, MacPopupKeyFocus};
 use crate::popup::{BackendEvent, PopupId, sanitize_scale_factor};
-use crate::{GesturePhase, Key, KeyEvent, KeyModifierState, Mods, PhysicalKeyCode, PointerButton};
+use crate::{GesturePhase, Mods, PointerButton};
 
 /// Maximum queued backend events per macOS `PopupHost` to keep memory strictly bounded.
 const MAX_PENDING_EVENTS: usize = 512;
 
-/// macOS virtual key code for the Escape key (`kVK_Escape`).
-const MAC_KEYCODE_ESCAPE: u16 = 53;
+/// AppKit `NSEventModifierFlagCapsLock` bit mask (`1 << 16`).
+const MAC_MOD_CAPS_LOCK_BIT: usize = 1 << 16;
+/// AppKit `NSEventModifierFlagNumericPad` bit mask (`1 << 21`).
+const MAC_MOD_NUMERIC_PAD_BIT: usize = 1 << 21;
 
 /// Live hit-test entry for an open native popup panel (ordered bottom-to-top in z-order).
 pub(super) struct PanelHitEntry {
@@ -34,6 +38,7 @@ pub(super) struct PanelHitEntry {
     pub window_number: isize,
     pub window: Weak<NSWindow>,
     pub passive: bool,
+    pub grabbed: bool,
     pub dismiss_on_escape: bool,
 }
 
@@ -50,6 +55,7 @@ impl PanelHitEntry {
 pub(super) struct MacPopupMailbox {
     events: VecDeque<BackendEvent>,
     panels: Vec<PanelHitEntry>,
+    key_focus: MacPopupKeyFocus,
     hovered: Option<PopupId>,
     captured: Option<(PopupId, PointerButton)>,
     next_serial: u32,
@@ -87,9 +93,26 @@ impl MacPopupMailbox {
         out
     }
 
+    fn push_focus_changes(&mut self, changes: Vec<(PopupId, bool)>) {
+        for (id, focused) in changes {
+            self.push(BackendEvent::KeyboardFocus { id, focused });
+        }
+    }
+
     pub(super) fn register_panel(&mut self, entry: PanelHitEntry) {
-        self.panels.retain(|p| p.id != entry.id);
+        let id = entry.id;
+        let passive = entry.passive;
+        let grabbed = entry.grabbed;
+        let dismiss_on_escape = entry.dismiss_on_escape;
+        self.panels.retain(|p| p.id != id);
         self.panels.push(entry);
+        let changes = self
+            .key_focus
+            .on_panel_shown(id, passive, grabbed, dismiss_on_escape);
+        if !changes.is_empty() {
+            self.push_focus_changes(changes);
+            self.wake();
+        }
     }
 
     pub(super) fn unregister_panel(&mut self, id: PopupId) {
@@ -99,6 +122,11 @@ impl MacPopupMailbox {
         }
         if self.captured.is_some_and(|(cid, _)| cid == id) {
             self.captured = None;
+        }
+        let changes = self.key_focus.on_panel_closed(id);
+        if !changes.is_empty() {
+            self.push_focus_changes(changes);
+            self.wake();
         }
     }
 
@@ -133,30 +161,27 @@ impl MacPopupMailbox {
         None
     }
 
-    fn topmost_escape_target(&self) -> Option<PopupId> {
-        self.panels
-            .iter()
-            .rev()
-            .find(|p| !p.passive && p.dismiss_on_escape)
-            .map(|p| p.id)
-    }
-
     fn clear_all(&mut self) {
         self.panels.clear();
+        self.key_focus.clear_all();
         self.hovered = None;
         self.captured = None;
     }
 }
 
-fn decode_mods(flags: NSEventModifierFlags) -> Mods {
-    let cmd = flags.contains(NSEventModifierFlags::Command);
-    Mods {
+fn decode_mac_flags(flags: NSEventModifierFlags) -> MacModifierFlags {
+    MacModifierFlags {
         shift: flags.contains(NSEventModifierFlags::Shift),
         ctrl: flags.contains(NSEventModifierFlags::Control),
-        alt: flags.contains(NSEventModifierFlags::Option),
-        cmd,
-        logo: cmd,
+        option: flags.contains(NSEventModifierFlags::Option),
+        command: flags.contains(NSEventModifierFlags::Command),
+        caps_lock: (flags.bits() & MAC_MOD_CAPS_LOCK_BIT) != 0,
+        num_lock: (flags.bits() & MAC_MOD_NUMERIC_PAD_BIT) != 0,
     }
+}
+
+fn decode_mods(flags: NSEventModifierFlags) -> Mods {
+    decode_mac_flags(flags).to_mods_and_state().0
 }
 
 fn decode_wheel_phase(event: &NSEvent) -> (GesturePhase, bool) {
@@ -284,6 +309,8 @@ fn handle_local_event(
                 if pressed {
                     mb.captured = Some((id, button));
                     mb.hovered = Some(id);
+                    let focus_changes = mb.key_focus.on_panel_pointer_down(id);
+                    mb.push_focus_changes(focus_changes);
                 } else if mb.captured == Some((id, button)) {
                     mb.captured = None;
                 }
@@ -326,8 +353,11 @@ fn handle_local_event(
                 wake = true;
                 consume = true;
             } else if pressed {
-                // Click landed outside every open popup panel: notify `PopupHost` without
-                // swallowing the event so the parent window keeps normal interaction.
+                // Click landed outside every open popup panel: release virtual popup keyboard
+                // focus and notify `PopupHost` without swallowing the event so the parent window
+                // keeps normal interaction.
+                let focus_changes = mb.key_focus.on_outside_pointer_press();
+                mb.push_focus_changes(focus_changes);
                 mb.push(BackendEvent::OutsidePointerPress);
                 wake = true;
             }
@@ -357,32 +387,54 @@ fn handle_local_event(
             }
         }
 
-        NSEventType::KeyDown => {
-            let mods = decode_mods(event.modifierFlags());
-            if event.keyCode() == MAC_KEYCODE_ESCAPE
-                && mods == Mods::default()
-                && let Some(target_id) = mb.topmost_escape_target()
-            {
-                let serial = mb.next_serial();
+        NSEventType::KeyDown | NSEventType::KeyUp => {
+            let pressed = kind == NSEventType::KeyDown;
+            let repeat = pressed && event.isARepeat();
+            let mac_mods = decode_mac_flags(event.modifierFlags());
+            let chars = event.characters().map(|s| s.to_string());
+            let unmod = event.charactersIgnoringModifiers().map(|s| s.to_string());
+            if let Some(routed) = mb.key_focus.route_key(MacKeyInput {
+                key_code: event.keyCode(),
+                mods: mac_mods,
+                characters: chars.as_deref(),
+                characters_ignoring_modifiers: unmod.as_deref(),
+                pressed,
+                repeat,
+            }) {
+                let serial = if pressed && !repeat {
+                    mb.next_serial()
+                } else {
+                    0
+                };
                 mb.push(BackendEvent::KeyboardKey {
-                    id: target_id,
+                    id: routed.target,
                     seat: 0,
                     serial,
-                    physical: Some(PhysicalKeyCode::Escape),
-                    logical: Some(KeyEvent {
-                        key: Key::Escape,
-                        mods: Mods::default(),
-                    }),
-                    text: None,
-                    consumed_mods: Mods::default(),
-                    logical_modifier: None,
-                    mods: Mods::default(),
-                    modifier_state: KeyModifierState::default(),
-                    pressed: true,
-                    repeat: event.isARepeat(),
+                    physical: routed.translated.physical,
+                    logical: routed.translated.logical,
+                    text: routed.translated.text,
+                    consumed_mods: routed.translated.consumed_mods,
+                    logical_modifier: routed.translated.logical_modifier,
+                    mods: routed.translated.mods,
+                    modifier_state: routed.translated.modifier_state,
+                    pressed,
+                    repeat,
                 });
                 wake = true;
-                consume = true;
+                consume = routed.consume_event;
+            }
+        }
+
+        NSEventType::FlagsChanged => {
+            let mac_mods = decode_mac_flags(event.modifierFlags());
+            if let Some((target_id, mods, modifier_state)) = mb.key_focus.route_modifiers(mac_mods)
+            {
+                mb.push(BackendEvent::KeyboardModifiers {
+                    id: target_id,
+                    mods,
+                    modifier_state,
+                });
+                wake = true;
             }
         }
 
@@ -415,7 +467,9 @@ impl MacPopupMonitors {
             | NSEventMask::RightMouseDragged
             | NSEventMask::OtherMouseDragged
             | NSEventMask::ScrollWheel
-            | NSEventMask::KeyDown;
+            | NSEventMask::KeyDown
+            | NSEventMask::KeyUp
+            | NSEventMask::FlagsChanged;
         let global_mask =
             NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
 
@@ -443,6 +497,8 @@ impl MacPopupMonitors {
                 || {
                     let mut mb = mailbox.borrow_mut();
                     if mb.has_live_panels() {
+                        let focus_changes = mb.key_focus.on_outside_pointer_press();
+                        mb.push_focus_changes(focus_changes);
                         mb.push(BackendEvent::OutsidePointerPress);
                         mb.wake();
                     }
@@ -488,7 +544,7 @@ impl ParentWindowObservers {
     ) -> Self {
         let center = NSNotificationCenter::defaultCenter();
         let object: &AnyObject = parent;
-        let mut observers = Vec::with_capacity(2);
+        let mut observers = Vec::with_capacity(3);
 
         // 1. Parent window closing -> dismiss all popups cleanly before `NSWindow` deallocates.
         {
@@ -518,7 +574,39 @@ impl ParentWindowObservers {
             observers.push(token);
         }
 
-        // 2. Parent backing scale change -> propagate exact Retina `backingScaleFactor` to open popups.
+        // 2. Parent window resigned key (another window or app took focus) -> release virtual
+        //    popup keyboard focus and notify `PopupHost` to dismiss popups opting into
+        //    `dismiss_on_parent_deactivate`. Note: `RunePopupPanel` never becomes key window, so
+        //    interacting with our own popups never triggers this notification.
+        {
+            let mb = mailbox.clone();
+            let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
+                drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || {
+                        let mut guard = mb.borrow_mut();
+                        if guard.has_live_panels() {
+                            let focus_changes = guard.key_focus.on_parent_deactivated();
+                            guard.push_focus_changes(focus_changes);
+                            guard.push(BackendEvent::ParentDeactivated);
+                            guard.wake();
+                        }
+                    },
+                )));
+            });
+            // SAFETY: `NSWindowDidResignKeyNotification` is an immutable AppKit constant,
+            // `object` is a live `NSWindow`, and the observer token is removed in `Drop`.
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWindowDidResignKeyNotification),
+                    Some(object),
+                    None,
+                    &block,
+                )
+            };
+            observers.push(token);
+        }
+
+        // 3. Parent backing scale change -> propagate exact Retina `backingScaleFactor` to open popups.
         {
             let weak_parent = Weak::from_retained(parent);
             let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {

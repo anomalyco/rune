@@ -34,6 +34,7 @@ struct MacPopupEntry {
     parent_window: Retained<NSWindow>,
     parent_popup: Option<PopupId>,
     resolved: ResolvedMacPopupFrame,
+    grab_attached: bool,
     dismiss_on_escape: bool,
 }
 
@@ -343,6 +344,7 @@ impl PopupBackend for MacPopupBackend {
             mb.wake();
         }
 
+        let grab_attached = req.grab.is_some();
         self.entries.insert(
             req.id,
             MacPopupEntry {
@@ -352,11 +354,12 @@ impl PopupBackend for MacPopupBackend {
                 parent_window,
                 parent_popup: req.parent_popup,
                 resolved,
+                grab_attached,
                 dismiss_on_escape: req.dismiss_on_escape,
             },
         );
         self.order.push(req.id);
-        Ok(req.grab.is_some())
+        Ok(grab_attached)
     }
 
     fn commit_configured(
@@ -415,6 +418,7 @@ impl PopupBackend for MacPopupBackend {
                 window_number: entry.panel.window_number(),
                 window: Weak::from_retained(&win_retained),
                 passive: entry.panel.is_passive(),
+                grabbed: entry.grab_attached,
                 dismiss_on_escape: entry.dismiss_on_escape,
             };
             self.mailbox.borrow_mut().register_panel(hit_entry);

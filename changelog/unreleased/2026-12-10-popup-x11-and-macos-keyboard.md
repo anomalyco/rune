@@ -1,0 +1,1 @@
+- Add native X11 `PopupHost` backend (`override_redirect`, `_NET_WM_WINDOW_TYPE_POPUP_MENU`, RandR/`_NET_WORKAREA` placement, Vulkan surface sharing, and outside-click/`FocusOut`/Escape dismissal) and complete macOS non-activating `NSPanel` popup keyboard routing (arrow navigation, Enter/Space activation, Escape dismissal, and typeahead/text-input focus).
