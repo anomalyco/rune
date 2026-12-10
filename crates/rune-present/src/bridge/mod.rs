@@ -26,9 +26,9 @@ use super::registry::TargetRegistry;
 #[cfg(not(target_arch = "wasm32"))]
 use super::threaded::{ThreadedPacing, ThreadedPresenter};
 use super::types::{
-    CompositingMode, DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits,
-    ResourceFence, RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration,
-    TargetGeneration, TargetId, sanitize_scale,
+    DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits, ResourceFence,
+    RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration, TargetGeneration, TargetId,
+    sanitize_scale,
 };
 use rune_core::time::Instant;
 

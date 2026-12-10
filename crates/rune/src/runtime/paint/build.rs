@@ -623,7 +623,7 @@ impl RuntimeCore {
             }
             let m = filter_margin + 2.0;
             let vis_r = paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s);
-            let eff_vp = self.retained_leaf_vp_px(vp);
+            let eff_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
             let mut visible = match node_turn {
                 None => {
                     let vis_clip = if pinh.in_cache() { intersect(pinh.clip, clip) } else { clip };
@@ -741,7 +741,7 @@ impl RuntimeCore {
                 self.paint.note_marquee(&self.tree.nodes, (self.tree.has_above, key_ix), &self.motion, &self.scene, self.instances.len(), s, self.viewport, &pinh, &pcold, i, mq_ok, [clip, fade, fade_origin]);
             }
             let (faded_slot, text_start) = if painted {
-                let leaf_vp = self.retained_leaf_vp_px(vp);
+                let leaf_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
                 self.paint_or_snapshot_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,
                     shape: (snaps, shape_origin, shape_size),

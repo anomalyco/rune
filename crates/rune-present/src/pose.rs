@@ -181,14 +181,18 @@ impl PaintedCoverage {
         }
         let vw = viewport.x.max(0.0);
         let vh = viewport.y.max(0.0);
-        let x_ok = if self.scrolls_x() {
+        let has_x_span = self.painted_interval.max_x > self.painted_interval.min_x;
+        let has_y_span = self.painted_interval.max_y > self.painted_interval.min_y;
+        let req_vw = self.scrolls_x() && (has_x_span || self.culled_any || !has_y_span);
+        let req_vh = self.scrolls_y() && (has_y_span || self.culled_any || !has_x_span);
+        let x_ok = if req_vw {
             offset.x >= self.painted_interval.min_x - COVERAGE_BOUND_EPS_PT
                 && offset.x + vw <= self.painted_interval.max_x + COVERAGE_BOUND_EPS_PT
         } else {
             offset.x >= self.painted_interval.min_x - COVERAGE_BOUND_EPS_PT
                 && offset.x <= self.painted_interval.max_x + COVERAGE_BOUND_EPS_PT
         };
-        let y_ok = if self.scrolls_y() {
+        let y_ok = if req_vh {
             offset.y >= self.painted_interval.min_y - COVERAGE_BOUND_EPS_PT
                 && offset.y + vh <= self.painted_interval.max_y + COVERAGE_BOUND_EPS_PT
         } else {

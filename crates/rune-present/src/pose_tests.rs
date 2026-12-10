@@ -592,6 +592,23 @@ fn too_short_painted_interval_never_collapses_into_false_viewport_coverage() {
     assert!(exact_y.covers_scroll_offset(Vec2::ZERO, Vec2::new(200.0, 160.0)));
     assert!(!exact_y.covers_scroll_offset(Vec2::new(0.0, 1.0), Vec2::new(200.0, 160.0)));
 
+    // 2D `scroll_axes` (`X | Y`) paired with `PopulatedRange::vertical(0, 480)` (X pinned at [0, 0])
+    // must admit vertical offsets in [0, 320] while still rejecting horizontal offsets != 0.
+    let two_axis_vertical_pop = PaintedCoverage::proven(
+        PopulatedRange::vertical(0.0, 480.0),
+        PresentRect::new(0.0, 0.0, 200.0, 480.0),
+        false,
+        0,
+        false,
+    )
+    .with_scroll_axes(true, true);
+    assert!(
+        two_axis_vertical_pop.covers_scroll_offset(Vec2::new(0.0, 120.0), Vec2::new(200.0, 160.0))
+    );
+    assert!(
+        !two_axis_vertical_pop.covers_scroll_offset(Vec2::new(4.0, 120.0), Vec2::new(200.0, 160.0))
+    );
+
     // Arming a bridge whose captured layer has an incomplete [0, 80] painted interval on a 160pt
     // viewport MUST fail at `plan_arm_single_layer` with `OutsidePaintedCoverage`!
     let epoch = rune_core::time::now();

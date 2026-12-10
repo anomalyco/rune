@@ -299,7 +299,7 @@ impl RuntimeCore {
             } else {
                 self.paint.node_image = paint_keep::NodeImage::Unkeepable;
                 if self.paint.is_capturing_retained() && rect[2] > 0.0 && rect[3] > 0.0 {
-                    self.note_unpainted_retained_capture_px(
+                    self.paint.note_unpainted_retained_capture_px(
                         [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
                         clip,
                     );

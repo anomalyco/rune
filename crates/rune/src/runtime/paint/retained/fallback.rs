@@ -58,13 +58,11 @@ impl RuntimeCore {
             {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
-            if j > root_idx && node.vis_flags.raise() {
+            if (j > root_idx && node.vis_flags.raise()) || (j == root_idx && node.vis_flags.cache())
+            {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
             }
-            if node.virtual_list()
-                || node.virtual_items()
-                || (j > root_idx && node.vis_flags.cache())
-            {
+            if node.virtual_list() || node.virtual_items() || node.vis_flags.cache() {
                 pose_blocked = true;
             }
             if node.ime_cursor() && app_ime {

@@ -241,11 +241,12 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
         para_drawn[1] + para_drawn[3],
     ];
     {
+        let root_node = rt.core().tree.nodes[0].id;
         let core = rt.core_mut();
         let bridge = core.ensure_present_bridge(false);
         bridge.open_capture = Some(crate::present::OpenRetainedCapture {
             node_index: 0,
-            root_node: core.tree.nodes[0].id,
+            root_node,
             spec: RetainedLayerSpec::new(RetainedLayerId(2)).with_scroll(ScrollConfig::vertical(
                 PopulatedRange::vertical(0.0, 600.0),
                 0.0,
@@ -647,6 +648,44 @@ fn descendant_virtual_list_strips_spacer_padding_and_blocks_pose_while_scroll_fa
         item,
         PresenterFeedback::LayerFallback(r)
             if r.layer == RetainedLayerId(9) && r.reason == FallbackReason::NonRectangularClip
+    )));
+
+    // 3. Scrollport root carrying `.cache()` falls back cleanly (`StickyOverlap`, matching
+    //    `in_cache`) without draining child instances out from under `close_cached_layer`.
+    fn cached_root_view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(10)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 400.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(WINDOW_BG).child(
+            col()
+                .key("cached-scroller")
+                .absolute(10.0, 10.0)
+                .size(200.0, 120.0)
+                .fill(VIEWPORT_BG)
+                .cache()
+                .scroll(ScrollSpec::default())
+                .child(el().size(180.0, 60.0).fill(BACKING_CARD))
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt_cache = Runtime::new((), cached_root_view, (260.0, 180.0), Env::new(true, 1.0));
+    let _ = rt_cache.frame(0.0);
+    assert!(
+        rt_cache
+            .present_layer_content(RetainedLayerId(10))
+            .is_none()
+    );
+    assert!(
+        !rt_cache.instances.is_empty(),
+        "cached root fallback must keep rendered instances intact"
+    );
+    let fb_cache = rt_cache.present_drain_feedback();
+    assert!(fb_cache.iter().any(|item| matches!(
+        item,
+        PresenterFeedback::LayerFallback(r)
+            if r.layer == RetainedLayerId(10) && r.reason == FallbackReason::StickyOverlap
     )));
 }
 

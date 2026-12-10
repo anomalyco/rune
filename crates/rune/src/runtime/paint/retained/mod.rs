@@ -312,6 +312,7 @@ impl RuntimeCore {
         // targets in the fixed non-posed prefix so scrolling content never slides the viewport box.
         let fixed_viewport_box = early_fallback.is_none()
             && !args.isolate
+            && !self.tree.nodes[i].vis_flags.cache()
             && self.tree.nodes[i].scroll.is_some()
             && spec.scroll.is_some()
             && identity_box_pose;

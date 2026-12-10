@@ -10,6 +10,7 @@ use rune_present::{
     POSE_MIN_CAPTURE_OVERSCAN_PT,
 };
 
+use super::super::state::PaintState;
 use crate::present::{
     ClipProvenance, OpenRetainedCapture, PaintedCoverage, PopulatedRange, PresentRect,
     slice_has_layers_or_effects,
@@ -17,6 +18,61 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 use crate::runtime::paint::content::{TextLeaf, clip::band_line_range};
 use crate::runtime::rect::intersect;
+
+impl PaintState {
+    /// Returns the active device-pixel viewport window for node visibility and leaf text/image
+    /// emission (`default_vp` outside retained capture). Once a scrollable capture exceeds
+    /// [`POSE_MAX_RETAINED_INSTANCES`], clamps further off-screen overscan culling back to
+    /// `outer_clip_px` so visible pixels finish cleanly without unbounded off-screen allocation.
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_leaf_vp_px(
+        &mut self,
+        default_vp: [f32; 4],
+        inst_len: usize,
+    ) -> [f32; 4] {
+        let Some(cap) = self
+            .present
+            .as_deref_mut()
+            .and_then(|p| p.open_capture.as_mut())
+        else {
+            return default_vp;
+        };
+        if !cap.children_active {
+            return default_vp;
+        }
+        if cap.spec.scroll.is_some()
+            && cap.early_fallback.is_none()
+            && inst_len.saturating_sub(cap.inst_start) > POSE_MAX_RETAINED_INSTANCES
+        {
+            cap.budget_exceeded = true;
+            return cap.outer_clip_px;
+        }
+        cap.cull_rect_px
+    }
+
+    /// Records an omitted/unpainted device-pixel region `rect_px` (intersected with the node's
+    /// authored inner `clip_px`) against the currently open scrollable retained capture.
+    #[inline]
+    pub(in crate::runtime::paint) fn note_unpainted_retained_capture_px(
+        &mut self,
+        rect_px: [f32; 4],
+        clip_px: [f32; 4],
+    ) {
+        let clipped = intersect(rect_px, clip_px);
+        if !(clipped[2] > clipped[0] && clipped[3] > clipped[1]) {
+            return;
+        }
+        if let Some(cap) = self
+            .present
+            .as_deref_mut()
+            .and_then(|p| p.open_capture.as_mut())
+            && cap.children_active
+            && cap.early_fallback.is_none()
+        {
+            cap.note_unpainted_px(clipped);
+        }
+    }
+}
 
 impl RuntimeCore {
     /// Computes the bounded content-local capture interval, device-pixel cull window, and active
@@ -39,11 +95,13 @@ impl RuntimeCore {
         };
         let pop_scrolls_x = sc.populated.max_x > sc.populated.min_x;
         let pop_scrolls_y = sc.populated.max_y > sc.populated.min_y;
-        let mut scrolls_x = scroll_axes.is_some_and(crate::el::ScrollAxes::x) || pop_scrolls_x;
-        let mut scrolls_y = scroll_axes.is_some_and(crate::el::ScrollAxes::y) || pop_scrolls_y;
-        if !scrolls_x && !scrolls_y {
-            scrolls_y = true;
-        }
+        let (scrolls_x, scrolls_y) = if pop_scrolls_x || pop_scrolls_y {
+            (pop_scrolls_x, pop_scrolls_y)
+        } else {
+            let sx = scroll_axes.is_some_and(crate::el::ScrollAxes::x);
+            let sy = scroll_axes.is_some_and(crate::el::ScrollAxes::y) || !sx;
+            (sx, sy)
+        };
         let axes_mask =
             (if scrolls_x { POSE_AXIS_X } else { 0 }) | (if scrolls_y { POSE_AXIS_Y } else { 0 });
 
@@ -106,37 +164,6 @@ impl RuntimeCore {
         (proven, [cull_x0, cull_y0, cull_x1, cull_y1], axes_mask)
     }
 
-    /// Returns the active device-pixel viewport window for node visibility and leaf text/image
-    /// emission (`default_vp` outside retained capture). Once a scrollable capture exceeds
-    /// [`POSE_MAX_RETAINED_INSTANCES`], clamps further off-screen overscan culling back to
-    /// `outer_clip_px` so visible pixels finish cleanly without unbounded off-screen allocation.
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_leaf_vp_px(
-        &mut self,
-        default_vp: [f32; 4],
-    ) -> [f32; 4] {
-        let inst_len = self.instances.len();
-        let Some(cap) = self
-            .paint
-            .present
-            .as_deref_mut()
-            .and_then(|p| p.open_capture.as_mut())
-        else {
-            return default_vp;
-        };
-        if !cap.children_active {
-            return default_vp;
-        }
-        if cap.spec.scroll.is_some()
-            && cap.early_fallback.is_none()
-            && inst_len.saturating_sub(cap.inst_start) > POSE_MAX_RETAINED_INSTANCES
-        {
-            cap.budget_exceeded = true;
-            return cap.outer_clip_px;
-        }
-        cap.cull_rect_px
-    }
-
     /// Activates child capture right after a fixed scroll viewport finishes painting its own
     /// stationary box (background, border, shadows) and registering its own stationary root
     /// wheel/hit targets into the non-posed prefix.
@@ -176,30 +203,6 @@ impl RuntimeCore {
         {
             inh.clip = NO_CLIP;
             inh.paint_clip = NO_CLIP;
-        }
-    }
-
-    /// Records an omitted/unpainted device-pixel region `rect_px` (intersected with the node's
-    /// authored inner `clip_px`) against the currently open scrollable retained capture.
-    #[inline]
-    pub(in crate::runtime::paint) fn note_unpainted_retained_capture_px(
-        &mut self,
-        rect_px: [f32; 4],
-        clip_px: [f32; 4],
-    ) {
-        let clipped = intersect(rect_px, clip_px);
-        if !(clipped[2] > clipped[0] && clipped[3] > clipped[1]) {
-            return;
-        }
-        if let Some(cap) = self
-            .paint
-            .present
-            .as_deref_mut()
-            .and_then(|p| p.open_capture.as_mut())
-            && cap.children_active
-            && cap.early_fallback.is_none()
-        {
-            cap.note_unpainted_px(clipped);
         }
     }
 
@@ -434,8 +437,8 @@ impl RuntimeCore {
         }
 
         let n_nodes = self.tree.nodes.len();
-        for j in (cap.node_index + 1)..n_nodes {
-            if !self.is_descendant_of(j, cap.node_index) {
+        for j in cap.node_index..n_nodes {
+            if j > cap.node_index && !self.is_descendant_of(j, cap.node_index) {
                 break;
             }
             let node = &self.tree.nodes[j];
@@ -496,7 +499,7 @@ impl RuntimeCore {
                 }
             }
 
-            if self.paint.seen.get(j).copied().unwrap_or(false) {
+            if j == cap.node_index || self.paint.seen.get(j).copied().unwrap_or(false) {
                 continue;
             }
             let Some(&d) = self.paint.drawn.get(j) else {
