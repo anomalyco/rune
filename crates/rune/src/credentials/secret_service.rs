@@ -395,7 +395,7 @@ mod dbus {
 
     impl<'a> Session<'a> {
         async fn open(conn: &'a Connection) -> Result<Session<'a>, CredentialError> {
-            let service = rpc(Proxy::new(conn, DEST, SERVICE_PATH, SERVICE)).await?;
+            let service = rpc(Box::pin(Proxy::new(conn, DEST, SERVICE_PATH, SERVICE))).await?;
             let (_, path): (OwnedValue, OwnedObjectPath) =
                 rpc(service.call("OpenSession", &("plain", Value::from("")))).await?;
             Ok(Session { conn, service, path })
@@ -406,7 +406,7 @@ mod dbus {
             path: &'b str,
             interface: &'static str,
         ) -> Result<Proxy<'b>, CredentialError> {
-            rpc(Proxy::new(self.conn, DEST, path, interface)).await
+            rpc(Box::pin(Proxy::new(self.conn, DEST, path, interface))).await
         }
 
         /// Shows the prompt at `path` unless it is `/`, and waits for the person's answer: the
@@ -428,12 +428,12 @@ mod dbus {
         }
 
         async fn close(self) {
-            if let Ok(session) = Proxy::new(
+            if let Ok(session) = Box::pin(Proxy::new(
                 self.conn,
                 DEST,
                 self.path,
                 "org.freedesktop.Secret.Session",
-            )
+            ))
             .await
             {
                 let _ = timeout(RPC, session.call::<_, _, ()>("Close", &())).await;
@@ -540,7 +540,7 @@ mod dbus {
         }
 
         async fn delete_item(&self, item: &str) -> Result<DeleteItemOutcome, CredentialError> {
-            let proxy = match rpc_existing(Proxy::new(self.conn, DEST, item, ITEM)).await? {
+            let proxy = match rpc_existing(Box::pin(Proxy::new(self.conn, DEST, item, ITEM))).await? {
                 Existing::Present(proxy) => proxy,
                 Existing::Missing => return Ok(DeleteItemOutcome::Missing),
                 Existing::MaybeMissing(err) => return Ok(DeleteItemOutcome::MaybeMissing(err)),
@@ -561,7 +561,7 @@ mod dbus {
     fn run<T>(work: impl AsyncFnOnce(&Session<'_>) -> Result<T, CredentialError>) -> Result<T, CredentialError> {
         async_io::block_on(async {
             // No session bus means no Secret Service to ask.
-            let conn = match timeout(RPC, Connection::session()).await {
+            let conn = match timeout(RPC, Box::pin(Connection::session())).await {
                 Some(Ok(conn)) => conn,
                 Some(Err(_)) => return Err(CredentialError::Unsupported),
                 None => return Err(CredentialError::Failed("the session bus didn't answer".into())),

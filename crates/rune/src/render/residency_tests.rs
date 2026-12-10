@@ -637,8 +637,8 @@ fn gpu_backed_atlas_and_outline_shadows_drop_cleanly_without_losing_gpu_usage() 
 #[test]
 fn frame_residency_publishing_is_off_by_default_until_enabled() {
     use super::residency::{
-        publish_frame_residency_if_enabled, remove_window_residency, residency_tracking_enabled,
-        set_residency_tracking, window_residency_snapshot,
+        ResidencyDetail, publish_frame_residency_if_enabled, remove_window_residency,
+        residency_tracking_enabled, set_residency_tracking, window_residency_snapshot,
     };
     use crate::{Env, Runtime, el, text};
 
@@ -675,7 +675,8 @@ fn frame_residency_publishing_is_off_by_default_until_enabled() {
             &renderer,
             wid,
             &rt.core().text.atlas,
-            &rt.core().images
+            &rt.core().images,
+            ResidencyDetail::LayerPools,
         )
         .is_none()
     );
@@ -688,10 +689,34 @@ fn frame_residency_publishing_is_off_by_default_until_enabled() {
         wid,
         &rt.core().text.atlas,
         &rt.core().images,
+        ResidencyDetail::Owners,
     )
     .expect("enabled tracking must publish snapshot");
+    assert_eq!(
+        published.layer_pools(),
+        None,
+        "owner-only publication carries no breakdown"
+    );
+    let published = published.residency();
     assert!(published.check_invariants());
     assert_eq!(window_residency_snapshot(wid), Some(published));
+
+    // A detailed frame publication: one walk, the ledger gets the same owners, pools reconcile.
+    let detailed = publish_frame_residency_if_enabled(
+        &renderer,
+        wid,
+        &rt.core().text.atlas,
+        &rt.core().images,
+        ResidencyDetail::LayerPools,
+    )
+    .expect("enabled tracking must publish snapshot");
+    assert_eq!(
+        detailed.residency(),
+        published,
+        "detail must not change the owner totals"
+    );
+    assert!(detailed.layer_pools().is_some() && detailed.reconciles());
+    assert_eq!(window_residency_snapshot(wid), Some(detailed.residency()));
 
     // Clean up global state.
     set_residency_tracking(false);

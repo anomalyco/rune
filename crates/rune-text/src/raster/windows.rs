@@ -86,4 +86,11 @@ impl Rasterizer {
     pub(crate) fn direct_write_loader_file_count(&self) -> u32 {
         self.direct_write.as_ref().and_then(Option::as_ref).map_or(0, |dw| dw.loader_file_count())
     }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn direct_write_insert_dummy_faces_for_test(&mut self, count: usize) {
+        if let Some(Some(dw)) = self.direct_write.as_mut() {
+            dw.insert_dummy_faces_for_test(count);
+        }
+    }
 }

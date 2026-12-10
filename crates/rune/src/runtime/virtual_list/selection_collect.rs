@@ -67,7 +67,7 @@ impl RuntimeCore {
         match v.selection.pins.source() {
             Some(Source::Rebuild(rows)) => {
                 let state = app.states_ref();
-                let mut row = rows.build_row_unrecorded(state, r).key(key.clone());
+                let mut row = rows.build_row_unrecorded(state, r).key(key.as_str());
                 if !crate::input::key_diagnostics::clean(&row) {
                     let _ = crate::input::key_diagnostics::repair_at(&mut row, &format!("{list_path}/{key}"));
                 }
@@ -92,7 +92,7 @@ impl RuntimeCore {
         if v.range.contains(&r) || r >= v.keys.len() {
             return;
         }
-        let row_key = v.keys[r].clone();
+        let row_key = v.keys[r].as_str().to_owned();
         let already = v.selection.pins.has_text_row(&row_key);
         let (mut texts, mut providers) = (Vec::new(), Vec::new());
         if !already {
@@ -226,6 +226,28 @@ impl RuntimeCore {
 
             let list_end = self.tree.subtree_end(list_node);
 
+            let mut built_texts = Vec::new();
+            let mut ignored = Vec::new();
+            let append_offscreen = |t: &OffscreenText,
+                                    r: usize,
+                                    first_in_row: &mut bool,
+                                    out: &mut CopyJoin,
+                                    texts: &mut Vec<SelectedText>|
+             -> bool {
+                if t.group_path.as_deref() != Some(g_path) { return false; }
+                let ord = (list_node * 2 + 1, r, t.order_in_row);
+                if ord < first_ord || ord > last_ord { return false; }
+                let len = t.spec.content_str().len();
+                let a = if ord == first_ord { first_byte.min(len) } else { 0 };
+                let b = if ord == last_ord { last_byte.min(len) } else { len };
+                if a >= b { return false; }
+                let piece = offscreen_piece(t, a..b, base_path);
+                let capped = out.push(&t.spec, a..b, piece.text(), !*first_in_row && t.tab_before, MAX_VIRTUAL_COPY_BYTES);
+                texts.push(piece);
+                *first_in_row = false;
+                capped
+            };
+
             for r in row_start..=row_end {
                 if v.is_mounted(r) {
                     let row_path = crate::runtime::flatten::node_path(&list_path, Some(&v.keys[r]), 0);
@@ -241,35 +263,28 @@ impl RuntimeCore {
                 } else {
                     prev_mounted = None;
                     let row_key = &v.keys[r];
-                    let mut built_texts = Vec::new();
-                    let row_texts: Vec<&OffscreenText> = if v.selection.pins.has_text_row(row_key) {
-                        v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key).collect()
+                    let mut first_in_row = true;
+                    if v.selection.pins.has_text_row(row_key) {
+                        for t in v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key) {
+                            if append_offscreen(t, r, &mut first_in_row, &mut out, &mut texts) {
+                                hit_cap = true;
+                                break;
+                            }
+                        }
                     } else {
                         if unbuilt_rows >= MAX_VIRTUAL_COPY_ROWS || out.text().len() >= MAX_VIRTUAL_COPY_BYTES {
                             hit_cap = true;
                             break;
                         }
                         unbuilt_rows += 1;
-                        let mut ignored = Vec::new();
+                        built_texts.clear();
+                        ignored.clear();
                         self.build_unmounted_row(app, &list_path, r, &mut built_texts, &mut ignored);
-                        built_texts.iter().collect()
-                    };
-                    let mut first_in_row = true;
-                    for t in row_texts {
-                        if t.group_path.as_deref() != Some(g_path) { continue; }
-                        let ord = (list_node * 2 + 1, r, t.order_in_row);
-                        if ord < first_ord || ord > last_ord { continue; }
-                        let len = t.spec.content_str().len();
-                        let a = if ord == first_ord { first_byte.min(len) } else { 0 };
-                        let b = if ord == last_ord { last_byte.min(len) } else { len };
-                        if a >= b { continue; }
-                        let piece = offscreen_piece(t, a..b, base_path);
-                        let capped = out.push(&t.spec, a..b, piece.text(), !first_in_row && t.tab_before, MAX_VIRTUAL_COPY_BYTES);
-                        texts.push(piece);
-                        first_in_row = false;
-                        if capped {
-                            hit_cap = true;
-                            break;
+                        for t in &built_texts {
+                            if append_offscreen(t, r, &mut first_in_row, &mut out, &mut texts) {
+                                hit_cap = true;
+                                break;
+                            }
                         }
                     }
                     if hit_cap { break; }

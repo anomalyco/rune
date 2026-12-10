@@ -2,6 +2,8 @@
 
 use std::cell::RefCell;
 
+use rustc_hash::FxHashMap;
+
 use super::cover::{hint_y, integrate_x, moved, y_lanes_on};
 use super::lanes::{F4, Lanes};
 use super::store::OutlineStore;
@@ -38,7 +40,7 @@ pub(crate) fn fill_mask(store: &OutlineStore, fill: &Fill, at: [u32; 2], w: u32,
 #[doc(hidden)]
 pub fn share_rows(fills: &[QueuedFill]) -> Vec<Vec<u32>> {
     let mut groups: Vec<Vec<u32>> = Vec::new();
-    let mut index: std::collections::HashMap<[u32; 7], usize> = std::collections::HashMap::with_capacity(fills.len());
+    let mut index: FxHashMap<[u32; 7], usize> = FxHashMap::with_capacity_and_hasher(fills.len(), Default::default());
     for (i, q) in fills.iter().enumerate() {
         let f = &q.fill;
         let key = [f.record, f.hint, f.scale.to_bits(), f.radius.to_bits(), f.coverage, q.rect[3], f.pen[1].to_bits()];
@@ -522,4 +524,65 @@ fn byte(acc: f32, hw: f32) -> u8 {
     // default rounding mode: `round_ties_even` without a call on CPUs before SSE4.1.
     const SHIFT: f32 = 8_388_608.0;
     (((acc.abs() / (4.0 * hw * hw)).min(1.0) * 255.0 + SHIFT) - SHIFT) as u8
+}
+
+fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
+    v.clear();
+    if v.capacity() > floor {
+        v.shrink_to(floor);
+    }
+}
+
+/// Clears and shrinks this thread's outline-fill scratch vectors (`0` on `idle_rest`, small working
+/// floors on periodic soft trim) so a large display glyph or icon cannot pin TLS heap indefinitely.
+pub(super) fn trim_scratch(idle_rest: bool) {
+    SCRATCH.try_with(|cell| {
+        let Ok(mut s) = cell.try_borrow_mut() else { return };
+        let f = |soft: usize| if idle_rest { 0 } else { soft };
+        shrink_clear(&mut s.pieces, f(64));
+        shrink_clear(&mut s.bands, f(64));
+        shrink_clear(&mut s.cands, f(128));
+        shrink_clear(&mut s.rows, f(128));
+        shrink_clear(&mut s.starts, f(64));
+        shrink_clear(&mut s.by_min, f(128));
+        shrink_clear(&mut s.tail, f(128));
+        shrink_clear(&mut s.ly, f(64));
+        shrink_clear(&mut s.slots, f(128));
+        shrink_clear(&mut s.started, f(32));
+        shrink_clear(&mut s.jobs, f(128));
+    }).ok();
+}
+
+#[cfg(test)]
+pub(super) fn inflate_scratch_for_test(cap: usize) {
+    SCRATCH.with_borrow_mut(|s| {
+        s.pieces.reserve(cap);
+        s.bands.reserve(cap);
+        s.cands.reserve(cap);
+        s.rows.reserve(cap);
+        s.starts.reserve(cap);
+        s.by_min.reserve(cap);
+        s.tail.reserve(cap);
+        s.ly.reserve(cap);
+        s.slots.reserve(cap);
+        s.started.reserve(cap);
+        s.jobs.reserve(cap);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn scratch_capacities_for_test() -> [usize; 11] {
+    SCRATCH.with_borrow(|s| [
+        s.pieces.capacity(),
+        s.bands.capacity(),
+        s.cands.capacity(),
+        s.rows.capacity(),
+        s.starts.capacity(),
+        s.by_min.capacity(),
+        s.tail.capacity(),
+        s.ly.capacity(),
+        s.slots.capacity(),
+        s.started.capacity(),
+        s.jobs.capacity(),
+    ])
 }

@@ -4,7 +4,6 @@
 #![allow(unsafe_code)]
 
 use std::any::Any;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -97,7 +96,8 @@ pub(in super::super) fn mark_built<'a>(
             return;
         }
         let mut deps = Vec::new();
-        let mut seen = HashSet::new();
+        // Trusted internal `Arc` addresses: Fx-hash instead of SipHash.
+        let mut seen = naga::FastHashSet::default();
         for inst in tlas.get().iter().flatten() {
             let Some(ib) = inst.blas_as_custom::<MetalBlas>() else {
                 shared.report(
@@ -326,7 +326,7 @@ fn prepare_tlas_entry(
     shared: &Shared,
     tlas: &wgpu::Tlas,
     device_id: usize,
-    building_blases: &HashSet<usize>,
+    building_blases: &naga::FastHashSet<usize>,
     scratch_cursor: &mut u64,
 ) -> Result<PreparedTlas, String> {
     let mt = tlas.as_custom::<MetalTlas>().ok_or_else(|| {
@@ -339,7 +339,7 @@ fn prepare_tlas_entry(
     let mut bytes = Vec::new();
     let mut blas_ids = Vec::new();
     let mut dependencies = Vec::new();
-    let mut seen_deps = HashSet::new();
+    let mut seen_deps = naga::FastHashSet::default();
     let mut count: u32 = 0;
 
     for inst in tlas.get().iter().flatten() {
@@ -421,7 +421,8 @@ pub(in super::super) fn encode_build<'a>(
         }
         let mut scratch_cursor = 0u64;
         let mut blas_plans = Vec::with_capacity(blas_list.len());
-        let mut building_blases = HashSet::with_capacity(blas_list.len());
+        let mut building_blases =
+            naga::FastHashSet::with_capacity_and_hasher(blas_list.len(), Default::default());
         for entry in &blas_list {
             match prepare_blas_entry(entry, device_id, &mut scratch_cursor) {
                 Ok(plan) => {

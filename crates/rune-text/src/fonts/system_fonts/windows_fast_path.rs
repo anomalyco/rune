@@ -25,7 +25,7 @@ use crate::TextSystem;
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::fallback;
 
-use super::async_load::{FallbackJob, PreloadedFont, WINDOWS_TEXT_SYMBOLS};
+use super::async_load::{CjkJob, FallbackJob, MissingCharsJob, PreloadedFont, WINDOWS_TEXT_SYMBOLS};
 use super::blobs;
 use super::coverage::FamilyCoverage;
 use super::load_preloaded;
@@ -485,7 +485,8 @@ impl TextSystem {
                 .symbol_families
                 .drain(..)
                 .partition(|f| WINDOWS_TEXT_SYMBOLS.contains(f));
-            text.sort_by_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
+            // Stable and keyed once per family, not once per comparison.
+            text.sort_by_cached_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
             self.symbol_families = text.into_iter().chain(rest).collect();
         }
         if !entries.is_empty() {
@@ -511,12 +512,12 @@ impl TextSystem {
         }
         if self.fallbacks.async_load.is_enabled() {
             step_msyh(&mut self.fallbacks.windows_fast.msyh, MsyhEvent::Enqueue(needed));
-            self.fallbacks.async_load.enqueue(FallbackJob::Cjk {
+            self.fallbacks.async_load.enqueue(FallbackJob::Cjk(Box::new(CjkJob {
                 chars: Vec::new(),
                 locale: None,
                 msyh_weights: needed,
                 windows_fonts_dir: Some(fonts_dir),
-            });
+            })));
             return;
         }
         let entries = load_msyh_entries_in(&fonts_dir, needed);
@@ -553,13 +554,13 @@ impl TextSystem {
                 &mut self.fallbacks.windows_fast.segoe,
                 SegoeEvent::Enqueue { styles: needed, with_text_symbols: false },
             );
-            self.fallbacks.async_load.enqueue(FallbackJob::MissingChars {
+            self.fallbacks.async_load.enqueue(FallbackJob::MissingChars(Box::new(MissingCharsJob {
                 chars: Vec::new(),
                 locale: None,
                 windows_text_symbols: false,
                 windows_segoe_styles: needed,
                 windows_fonts_dir: Some(fonts_dir),
-            });
+            })));
             return;
         }
         let entries = load_segoe_entries_in(&fonts_dir, needed);

@@ -10,12 +10,13 @@
 //! worker so warmed apps hit memory with zero UI-thread fontconfig or file I/O.
 
 use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Language, Script, SourceKind};
+use rustc_hash::FxHashMap;
 
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 
@@ -32,7 +33,7 @@ const MAX_SCRIPT_CACHE_ENTRIES: usize = 128;
 const MAX_PATH_CACHE_BYTES: usize = 256 * 1024;
 
 struct PathCache<K> {
-    map: HashMap<K, Vec<PathBuf>>,
+    map: FxHashMap<K, Vec<PathBuf>>,
     order: VecDeque<K>,
     bytes: usize,
     max_entries: usize,
@@ -42,7 +43,7 @@ struct PathCache<K> {
 impl<K: Eq + Hash + Clone> PathCache<K> {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: FxHashMap::default(),
             order: VecDeque::new(),
             bytes: 0,
             max_entries,

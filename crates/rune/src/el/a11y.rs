@@ -173,6 +173,30 @@ impl Range {
     }
 }
 
+/// Bit-packed boolean accessibility flags stored on [`A11yMore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct A11yMoreFlags(u8);
+
+impl A11yMoreFlags {
+    pub(crate) const INVALID: u8 = 1 << 0;
+    pub(crate) const MULTISELECTABLE: u8 = 1 << 1;
+    pub(crate) const REQUIRED: u8 = 1 << 2;
+
+    #[inline]
+    pub(crate) const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, bit: u8, on: bool) {
+        if on {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+}
+
 /// The rarer accessibility properties, boxed so an element without them stays small.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct A11yMore {
@@ -186,7 +210,8 @@ pub(crate) struct A11yMore {
     pub shortcut: Option<String>,
     /// `El::active_descendant`'s key.
     pub active: Option<String>,
-    pub invalid: bool,
+    /// Packed boolean flags (`invalid`, `multiselectable`, `required`).
+    pub flags: A11yMoreFlags,
     pub read_only: bool,
     /// `El::sorted`: ascending or descending.
     pub sorted: Option<bool>,
@@ -199,21 +224,17 @@ pub(crate) struct A11yMore {
     /// `El::busy`.
     pub busy: bool,
     /// Total rows in a `table`, `grid` or `treegrid` (`El::row_count`).
-    pub row_count: Option<usize>,
+    pub row_count: Option<u32>,
     /// Total columns in a `table`, `grid` or `treegrid` (`El::column_count`).
-    pub column_count: Option<usize>,
+    pub column_count: Option<u32>,
     /// 1-based row index of a `row`, `cell`, `gridcell`, `columnheader` or `rowheader` (`El::row_index`).
-    pub row_index: Option<usize>,
+    pub row_index: Option<u32>,
     /// 1-based column index of a `row`, `cell`, `gridcell`, `columnheader` or `rowheader` (`El::column_index`).
-    pub column_index: Option<usize>,
+    pub column_index: Option<u32>,
     /// Rows a merged `cell`, `gridcell`, `columnheader` or `rowheader` covers (`El::row_span`).
-    pub row_span: Option<usize>,
+    pub row_span: Option<std::num::NonZeroU32>,
     /// Columns a merged `cell`, `gridcell`, `columnheader` or `rowheader` covers (`El::column_span`).
-    pub column_span: Option<usize>,
-    /// Whether a `listbox`, `tree`, `grid` or `tablist` allows multiple selected items (`El::multiselectable`).
-    pub multiselectable: bool,
-    /// Whether user input or selection is required (`El::required`).
-    pub required: bool,
+    pub column_span: Option<std::num::NonZeroU32>,
     /// Kind of interactive popup triggered by this element (`El::has_popup`).
     pub has_popup: Option<HasPopup>,
     /// Layout axis of a composite widget, toolbar, scrollbar or separator (`El::orientation`).
@@ -233,6 +254,41 @@ pub(crate) struct A11yMore {
     /// Native AccessKit proxy hooks (`El::a11y_clip`, `a11y_scroll_y`, `a11y_selected`, …).
     pub proxy: A11yProxy,
 }
+
+impl A11yMore {
+    #[inline]
+    pub(crate) const fn invalid(&self) -> bool {
+        self.flags.has(A11yMoreFlags::INVALID)
+    }
+
+    #[inline]
+    pub(crate) fn set_invalid(&mut self, on: bool) {
+        self.flags.set(A11yMoreFlags::INVALID, on);
+    }
+
+    #[inline]
+    pub(crate) const fn multiselectable(&self) -> bool {
+        self.flags.has(A11yMoreFlags::MULTISELECTABLE)
+    }
+
+    #[inline]
+    pub(crate) fn set_multiselectable(&mut self, on: bool) {
+        self.flags.set(A11yMoreFlags::MULTISELECTABLE, on);
+    }
+
+    #[inline]
+    pub(crate) const fn required(&self) -> bool {
+        self.flags.has(A11yMoreFlags::REQUIRED)
+    }
+
+    #[inline]
+    pub(crate) fn set_required(&mut self, on: bool) {
+        self.flags.set(A11yMoreFlags::REQUIRED, on);
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<A11yMore>() <= 464);
 
 /// Accessibility state beyond role and label (`El::level`, `El::expanded`, `El::secure`, and
 /// this file's builders).
@@ -314,7 +370,7 @@ impl El {
         /// `aria-busy`): a turn while the reply streams, a tool call while it runs.
         [a11y_more_bool(busy)] busy(busy: bool);
         /// Whether the value entered here fails validation (ARIA `aria-invalid`).
-        [a11y_more(invalid)] invalid(invalid: bool) => invalid;
+        [el(e)] invalid(invalid: bool) => e.cold_mut().a11y.more().set_invalid(invalid);
         /// How a column header sorts its table: `Some(true)` ascending, `Some(false)` descending
         /// (ARIA `aria-sort`).
         [a11y_more(sorted)] sorted(ascending: Option<bool>) => ascending;
@@ -368,7 +424,9 @@ impl El {
         ///     .multiselectable(true)
         ///     .child(el().key("apple").role("option").child(text("Apple")));
         /// ```
-        [a11y_more_bool(multiselectable)] multiselectable(on: bool);
+        [el(e)] multiselectable(on: bool) => if on || e.cold.a11y.more.is_some() {
+            e.cold_mut().a11y.more().set_multiselectable(on);
+        };
         /// Whether user input or selection is required on this control before submitting (ARIA
         /// `aria-required`).
         ///
@@ -376,7 +434,9 @@ impl El {
         /// # use rune::{el, text};
         /// let picker = el().key("country").role("combobox").required(true).child(text("Country"));
         /// ```
-        [a11y_more_bool(required)] required(on: bool);
+        [el(e)] required(on: bool) => if on || e.cold.a11y.more.is_some() {
+            e.cold_mut().a11y.more().set_required(on);
+        };
         /// The kind of interactive popup this element triggers (ARIA `aria-haspopup`).
         ///
         /// ```

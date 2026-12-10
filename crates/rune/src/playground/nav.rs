@@ -1,6 +1,22 @@
 //! The open playground's keys.
 
+use std::fmt;
+
 use super::*;
+
+struct TriggerList<'a>(&'a [(char, &'static str)]);
+
+impl fmt::Display for TriggerList<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, (k, label)) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{k:?} ({label})")?;
+        }
+        Ok(())
+    }
+}
 
 impl LiveCore {
     /// What `ev` does in the open playground, with the keyboard in `region`. The stage's keys
@@ -121,8 +137,7 @@ impl LiveCore {
     pub(super) fn require_trigger(&self, key: char) -> Request {
         assert!(self.open, "the playground isn't open: call Runtime::open_playground first");
         self.trigger_request(key).unwrap_or_else(|| {
-            let keys: Vec<String> = self.triggers().iter().map(|(k, label)| format!("{k:?} ({label})")).collect();
-            panic!("{:?} has no trigger on {key:?}; it has: {}", self.path(self.selected), keys.join(", "));
+            panic!("{:?} has no trigger on {key:?}; it has: {}", self.path(self.selected), TriggerList(self.triggers()));
         })
     }
 }

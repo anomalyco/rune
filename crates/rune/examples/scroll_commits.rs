@@ -74,7 +74,7 @@ fn sample(video: bool) -> Vec<f64> {
         allocations += (procwatch::alloc::thread_allocations() - alloc0) as f64;
     }
     let mean = cpu.iter().sum::<f64>() / FRAMES as f64;
-    cpu.sort_by(f64::total_cmp);
+    cpu.sort_unstable_by(f64::total_cmp);
     vec![(rt.stats.commits - commits0) as f64, cpu[FRAMES / 2], mean, allocations / FRAMES as f64]
 }
 
@@ -95,7 +95,7 @@ fn main() {
         let scenario = if video == 1 { "video" } else { "layout" };
         for (m, name) in METRICS.iter().enumerate() {
             let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-            v.sort_by(f64::total_cmp);
+            v.sort_unstable_by(f64::total_cmp);
             let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
             println!("METRIC scenario={scenario} metric={name} median={:.4} p95={p95:.4} n={}", v[v.len() / 2], v.len());
         }

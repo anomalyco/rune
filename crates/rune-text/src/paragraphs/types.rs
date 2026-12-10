@@ -142,6 +142,12 @@ impl ParagraphLayout {
         self.lazy.as_deref().filter(|_| self.align == Alignment::Start).map(|l| &*l.ascii)
     }
 
+    /// 0-based visual line index where paragraph `index` begins within this document.
+    #[doc(hidden)]
+    pub fn paragraph_line_offset(&self, index: usize) -> usize {
+        self.paragraphs[..index.min(self.paragraphs.len())].iter().map(flow::para_visual_lines).sum()
+    }
+
     /// Paragraphs whose byte range or trailing newline intersects `a..b`.
     pub(crate) fn paragraph_window(&self, a: usize, b: usize) -> impl Iterator<Item = Piece<'_>> {
         let (from, disjoint) = (self.paragraphs.partition_point(|q| q.end < a), self.disjoint_spans);
@@ -287,6 +293,81 @@ impl<'a> Piece<'a> {
         Cow::Owned(spans_in(spans, self.start, self.end, self.isolates, self.disjoint_spans).collect())
     }
 
+    /// `spans` over its words on its shaped text, borrowing `spans` directly when this piece is
+    /// whole or `spans` is empty and reusing `scratch` otherwise.
+    #[inline]
+    pub fn spans_into<'s>(&self, spans: &'s [Span], scratch: &'s mut Vec<Span>) -> &'s [Span] {
+        if self.whole || spans.is_empty() {
+            return spans;
+        }
+        scratch.clear();
+        scratch.extend(spans_in(spans, self.start, self.end, self.isolates, self.disjoint_spans));
+        scratch.as_slice()
+    }
+
+    /// Visits `(shaped_start, shaped_end, color)` for each span overlapping this piece, matching
+    /// [`Self::spans`] order and range clipping without allocating. Returns the count visited.
+    #[inline]
+    pub fn for_each_span_color(
+        &self,
+        spans: &[Span],
+        mut f: impl FnMut(u32, u32, Option<Color>),
+    ) -> usize {
+        if self.whole || spans.is_empty() {
+            for sp in spans {
+                f(sp.start, sp.end, sp.color);
+            }
+            return spans.len();
+        }
+        let window = span_window(spans, self.start, self.end, self.disjoint_spans);
+        let (a, b, isolates) = (self.start, self.end, self.isolates);
+        let mut count = 0usize;
+        for s in window {
+            if (s.start as usize) < b && a < s.end as usize {
+                let start = shaped(isolates, (s.start as usize).max(a) - a) as u32;
+                let end = shaped(isolates, (s.end as usize).min(b) - a) as u32;
+                f(start, end, s.color);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Hashes this piece's clipped span ranges and mapped colors into `h` without allocating,
+    /// matching the length-prefixed sequence produced by hashing [`Self::spans`].
+    #[inline]
+    pub fn hash_span_colors<H: Hasher, C: Hash>(
+        &self,
+        spans: &[Span],
+        h: &mut H,
+        mut map_range: impl FnMut(u32, u32) -> (u32, u32),
+        mut map_color: impl FnMut(Color) -> C,
+    ) {
+        if self.whole || spans.is_empty() {
+            spans.len().hash(h);
+            for sp in spans {
+                let (start, end) = map_range(sp.start, sp.end);
+                (start, end, sp.color.map(&mut map_color)).hash(h);
+            }
+            return;
+        }
+        let window = span_window(spans, self.start, self.end, self.disjoint_spans);
+        let (a, b, isolates) = (self.start, self.end, self.isolates);
+        let count = window.iter().filter(|s| (s.start as usize) < b && a < s.end as usize).count();
+        count.hash(h);
+        if count == 0 {
+            return;
+        }
+        for s in window {
+            if (s.start as usize) < b && a < s.end as usize {
+                let start = shaped(isolates, (s.start as usize).max(a) - a) as u32;
+                let end = shaped(isolates, (s.end as usize).min(b) - a) as u32;
+                let (start, end) = map_range(start, end);
+                (start, end, s.color.map(&mut map_color)).hash(h);
+            }
+        }
+    }
+
     /// `pills` inside it, on its shaped text.
     pub fn pills<'s>(&self, pills: &'s [PillChip]) -> Cow<'s, [PillChip]> {
         if self.whole || pills.is_empty() { return Cow::Borrowed(pills); }
@@ -361,15 +442,20 @@ fn content(isolates: &[(u32, u32)], at: usize) -> usize {
     at - shift
 }
 
-/// `spans` meeting content bytes `a..b`, cut to them and moved onto the shaped text.
-pub(super) fn spans_in<'s>(spans: &'s [Span], a: usize, b: usize, isolates: &'s [(u32, u32)], disjoint: bool) -> impl Iterator<Item = Span> + 's {
-    let window = if disjoint && spans.len() > 8 {
+#[inline]
+fn span_window(spans: &[Span], a: usize, b: usize, disjoint: bool) -> &[Span] {
+    if disjoint && spans.len() > 8 {
         let lo = spans.partition_point(|s| (s.end as usize) <= a);
         let hi = lo + spans[lo..].partition_point(|s| (s.start as usize) < b);
         &spans[lo..hi]
     } else {
         spans
-    };
+    }
+}
+
+/// `spans` meeting content bytes `a..b`, cut to them and moved onto the shaped text.
+pub(super) fn spans_in<'s>(spans: &'s [Span], a: usize, b: usize, isolates: &'s [(u32, u32)], disjoint: bool) -> impl Iterator<Item = Span> + 's {
+    let window = span_window(spans, a, b, disjoint);
     window.iter().filter(move |s| (s.start as usize) < b && a < s.end as usize).map(move |s| Span {
         start: shaped(isolates, (s.start as usize).max(a) - a) as u32,
         end: shaped(isolates, (s.end as usize).min(b) - a) as u32,

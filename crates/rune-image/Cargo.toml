@@ -6,7 +6,12 @@ license.workspace = true
 description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL codecs, and OS app icon rasterization for Rune."
 
 [features]
-default = ["png", "svg"]
+default = ["pdf-preview", "png", "svg"]
+# macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
+# (`CGPDFDocument` / `CGBitmapContext`), linking no extra Rust crates and requiring no main thread.
+# Off (for example with `default-features = false`) or on non-macOS targets, `PdfPreview` stays
+# available and returns `PdfPreviewError::Unsupported`.
+pdf-preview = []
 # Web (`wasm32`): decode PNG, APNG and ICNS bytes and convert embedded ICC profiles in Rust
 # (`image/png`, `moxcms`). Off (for example with `default-features = false`), `wasm32` hands
 # PNG and ICNS bytes to the browser's `createImageBitmap` decoder (which applies ICC colour
@@ -30,6 +35,7 @@ jxl = ["dep:jxl-oxide"]
 
 [dependencies]
 blake3 = { workspace = true }
+procwatch = { workspace = true }
 resvg = { workspace = true, optional = true }
 rune-core = { workspace = true }
 

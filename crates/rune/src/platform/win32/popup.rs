@@ -22,16 +22,17 @@ mod window;
 #[path = "popup/win32_tests.rs"]
 mod win32_tests;
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::WindowHandle;
 use crate::machine::Effects;
 use crate::platform::win32::{dark_mode, hwnd as window_hwnd};
 use crate::popup::{
-    BackendEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend, PopupFallbackReason, PopupId,
+    BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend,
+    PopupFallbackReason, PopupId,
     PopupInputKind, PopupPlacement, PresentOutcome, sanitize_scale_factor,
 };
 use crate::runtime::RuntimeCore;
@@ -63,7 +64,7 @@ struct Win32PopupEntry {
 
 /// Native Win32 [`PopupBackend`] owned by [`crate::popup::PopupHost`] on Windows.
 pub(crate) struct Win32PopupBackend {
-    popups: HashMap<PopupId, Win32PopupEntry>,
+    popups: FxHashMap<PopupId, Win32PopupEntry>,
     creation_order: Vec<PopupId>,
     focused_grab_popup: Option<PopupId>,
     next_configure_serial: u32,
@@ -76,7 +77,7 @@ pub(crate) struct Win32PopupBackend {
 impl Win32PopupBackend {
     pub(crate) fn new() -> Self {
         Self {
-            popups: HashMap::new(),
+            popups: FxHashMap::default(),
             creation_order: Vec::new(),
             focused_grab_popup: None,
             next_configure_serial: 1,
@@ -694,7 +695,7 @@ impl PopupBackend for Win32PopupBackend {
                     modifier_state,
                     pressed,
                     repeat,
-                } => BackendEvent::KeyboardKey {
+                } => BackendEvent::KeyboardKey(Box::new(BackendKeyEvent {
                     id,
                     seat,
                     serial,
@@ -707,7 +708,7 @@ impl PopupBackend for Win32PopupBackend {
                     modifier_state,
                     pressed,
                     repeat,
-                },
+                })),
                 Win32Event::OutsidePointerPress => BackendEvent::OutsidePointerPress,
                 Win32Event::ParentMoved => BackendEvent::ParentMoved,
                 Win32Event::ParentMinimized => {

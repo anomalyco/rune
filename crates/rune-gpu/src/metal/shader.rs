@@ -7,7 +7,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_ulong, c_void};
 use std::future::ready;
 use std::pin::Pin;
 use std::ptr::NonNull;
@@ -117,11 +117,58 @@ pub(super) struct Msl {
     pub(super) workgroup_memory: Vec<u32>,
 }
 
+#[allow(dead_code)]
+#[repr(C)]
+struct BlockClass([*mut c_void; 32]);
+
 #[link(name = "System")]
 unsafe extern "C" {
-    fn dispatch_data_create(buffer: NonNull<c_void>, size: usize, queue: *mut c_void, destructor: *mut c_void) -> *mut AnyObject;
+    static _NSConcreteGlobalBlock: BlockClass;
+    fn dispatch_data_create(buffer: NonNull<c_void>, size: usize, queue: *mut c_void, destructor: *const c_void) -> *mut AnyObject;
     fn dispatch_release(object: *mut AnyObject);
 }
+
+#[allow(dead_code)]
+#[repr(C)]
+struct StaticBlockDescriptor {
+    reserved: c_ulong,
+    size: c_ulong,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct StaticNoopBlock {
+    isa: *const c_void,
+    flags: c_int,
+    reserved: c_int,
+    invoke: extern "C" fn(*mut c_void),
+    descriptor: *const StaticBlockDescriptor,
+}
+
+// SAFETY: Immutable global Objective-C block (`BLOCK_IS_GLOBAL`) with no captures;
+// `_Block_copy` / `_Block_release` are no-ops and `invoke` does nothing.
+unsafe impl Sync for StaticNoopBlock {}
+
+extern "C" fn noop_dispatch_destructor(_block: *mut c_void) {}
+
+static NOOP_BLOCK_DESCRIPTOR: StaticBlockDescriptor = StaticBlockDescriptor {
+    reserved: 0,
+    size: std::mem::size_of::<StaticNoopBlock>() as c_ulong,
+};
+
+/// `BLOCK_IS_GLOBAL` (`1 << 28`) per the Apple Block ABI Specification.
+const BLOCK_IS_GLOBAL: c_int = 1 << 28;
+
+/// Static no-op `dispatch_block_t` destructor for zero-copy `dispatch_data_create` over `'static`
+/// bytes without relying on private libdispatch symbols.
+static NOOP_DISPATCH_DESTRUCTOR: StaticNoopBlock = StaticNoopBlock {
+    // Address of libSystem's `_NSConcreteGlobalBlock` symbol (global block ISA per Apple's Block ABI).
+    isa: (&raw const _NSConcreteGlobalBlock).cast(),
+    flags: BLOCK_IS_GLOBAL,
+    reserved: 0,
+    invoke: noop_dispatch_destructor,
+    descriptor: &NOOP_BLOCK_DESCRIPTOR,
+};
 
 impl Ir {
     /// Parses and validates `source` now, unless it is a built-in shader, which parses only if a
@@ -317,20 +364,42 @@ pub(super) fn compile(
     }
 }
 
-/// The library a `.metallib`'s bytes hold, or why Metal refused it.
-pub(super) fn library(shared: &Shared, bytes: &[u8]) -> Result<Obj<dyn MTLLibrary>, String> {
+/// Loads a `.metallib` from `bytes` via `dispatch_data_create` with `destructor` (`null()`
+/// copies `bytes`; a global no-op block references `'static` bytes in place).
+///
+/// # Safety
+/// When `destructor` is non-null, `bytes` must remain valid for the entire lifetime of the
+/// returned `MTLLibrary`, and `destructor` must point to a valid Objective-C `dispatch_block_t`.
+unsafe fn library_with_destructor(
+    shared: &Shared,
+    bytes: &[u8],
+    destructor: *const c_void,
+) -> Result<Obj<dyn MTLLibrary>, String> {
     // A slice's pointer is never null, even when it is empty, so emptiness is checked by length.
     if bytes.is_empty() { return Err("an empty metallib".into()) }
-    // SAFETY: `bytes` is valid for its nonzero length; dispatch copies it (the default
-    // destructor), and the data object is released after Metal has read it.
+    // SAFETY: caller upholds `bytes` and `destructor` lifetime invariants; `dispatch_release`
+    // drops our ref after Metal finishes reading `data`.
     unsafe {
-        let data = dispatch_data_create(NonNull::from(bytes).cast(), bytes.len(), std::ptr::null_mut(), std::ptr::null_mut());
+        let data = dispatch_data_create(NonNull::from(bytes).cast(), bytes.len(), std::ptr::null_mut(), destructor);
         assert!(!data.is_null(), "dispatch data for a metallib");
         let library: Result<Retained<ProtocolObject<dyn MTLLibrary>>, Retained<NSError>> =
             msg_send![&*shared.device, newLibraryWithData: data, error: _];
         dispatch_release(data);
         library.map_err(|e| e.localizedDescription().to_string())
     }
+}
+
+/// The library a `.metallib`'s bytes hold, or why Metal refused it.
+pub(super) fn library(shared: &Shared, bytes: &[u8]) -> Result<Obj<dyn MTLLibrary>, String> {
+    // SAFETY: `DISPATCH_DATA_DESTRUCTOR_DEFAULT` (`null`) makes libdispatch copy `bytes`.
+    unsafe { library_with_destructor(shared, bytes, std::ptr::null()) }
+}
+
+/// The library a `'static` `.metallib` holds, referencing `bytes` in place without copying.
+pub(super) fn library_static(shared: &Shared, bytes: &'static [u8]) -> Result<Obj<dyn MTLLibrary>, String> {
+    // SAFETY: `bytes` is `'static` and `NOOP_DISPATCH_DESTRUCTOR` is an immutable global
+    // Objective-C `dispatch_block_t` (`BLOCK_IS_GLOBAL`) that leaves `bytes` unfreed.
+    unsafe { library_with_destructor(shared, bytes, (&raw const NOOP_DISPATCH_DESTRUCTOR).cast()) }
 }
 
 pub(super) fn function(library: &ProtocolObject<dyn MTLLibrary>, name: &str) -> Result<Obj<dyn MTLFunction>, String> {

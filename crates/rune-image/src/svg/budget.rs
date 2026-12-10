@@ -258,12 +258,19 @@ impl<'a> CssRuleIndex<'a> {
             }
         };
         if let Some(id) = node.attribute("id") && let Some(l) = self.by_id.get(id) { visit(l); }
-        if let Some(cls_attr) = node.attribute("class") {
-            let mut seen: Vec<&str> = Vec::new();
-            for tok in cls_attr.split_ascii_whitespace() {
-                if !seen.contains(&tok) {
-                    seen.push(tok);
-                    if let Some(l) = self.by_class.get(tok) { visit(l); }
+        if !self.by_class.is_empty() && let Some(cls_attr) = node.attribute("class") {
+            let mut iter = cls_attr.split_ascii_whitespace();
+            if let Some(first) = iter.next() {
+                if let Some(l) = self.by_class.get(first) { visit(l); }
+                if let Some(second) = iter.next() {
+                    let mut seen: Vec<&str> = Vec::with_capacity(4);
+                    seen.push(first);
+                    for tok in std::iter::once(second).chain(iter) {
+                        if !seen.contains(&tok) {
+                            seen.push(tok);
+                            if let Some(l) = self.by_class.get(tok) { visit(l); }
+                        }
+                    }
                 }
             }
         }
@@ -279,9 +286,10 @@ fn build_links_id_map<'a>(doc: &'a Document<'a>) -> HashMap<&'a str, NodeId> {
     let mut stack: Vec<(NodeId, bool)> = vec![(doc.root().id(), false)];
     while let Some((id, in_text)) = stack.pop() {
         let Some(node) = doc.get_node(id) else { continue };
-        let children: Vec<NodeId> = node.children().filter(|n| n.is_element()).map(|n| n.id()).collect();
         if node.is_root() {
-            stack.extend(children.into_iter().rev().map(|c| (c, false)));
+            let base = stack.len();
+            stack.extend(node.children().filter(|n| n.is_element()).map(|c| (c.id(), false)));
+            stack[base..].reverse();
             continue;
         }
         if !is_svg_ns(node) { continue; }
@@ -298,7 +306,9 @@ fn build_links_id_map<'a>(doc: &'a Document<'a>) -> HashMap<&'a str, NodeId> {
         }
         if tag != "use" && tag != "tref" {
             let child_in_text = in_text || tag == "text";
-            stack.extend(children.into_iter().rev().map(|c| (c, child_in_text)));
+            let base = stack.len();
+            stack.extend(node.children().filter(|n| n.is_element()).map(|c| (c.id(), child_in_text)));
+            stack[base..].reverse();
         }
     }
     map
@@ -331,14 +341,17 @@ fn resolve_template_chains(
     links_map: &HashMap<&str, NodeId>,
 ) -> Result<HashMap<NodeId, NodeId>, ImageError> {
     let mut content_map = HashMap::new();
+    let mut seen = HashSet::new();
     for node in doc.descendants().filter(|&n| is_svg_ns(n)) {
         let tag = node.tag_name().name();
         if !matches!(tag, "pattern" | "filter" | "linearGradient" | "radialGradient") { continue; }
+        let Some(mut href_id) = svg2_href_id(node) else { continue };
         let is_grad = matches!(tag, "linearGradient" | "radialGradient");
-        let (mut cur, mut steps, mut resolved) = (node, 0usize, None);
-        let mut seen = HashSet::from([cur.id()]);
+        let (mut steps, mut resolved) = (0usize, None);
+        seen.clear();
+        seen.insert(node.id());
         let needs_content = !is_grad && !node.children().any(is_svg_ns);
-        while let Some(href_id) = svg2_href_id(cur) {
+        loop {
             steps += 1;
             if steps > MAX_SVG_HREF_CHAIN {
                 return Err(ImageError(format!(
@@ -354,7 +367,8 @@ fn resolve_template_chains(
             if needs_content && resolved.is_none() && next_node.children().any(is_svg_ns) {
                 resolved = Some(next_id);
             }
-            cur = next_node;
+            let Some(next_href) = svg2_href_id(next_node) else { break };
+            href_id = next_href;
         }
         if let Some(target) = resolved {
             content_map.insert(node.id(), target);
@@ -576,7 +590,8 @@ pub(super) fn check_xml_budget(
 
     enum Step { Enter(NodeId), Exit(NodeId, Box<NodePlan>) }
     let (mut memo, mut visiting) = (HashMap::<NodeId, NodeCost>::new(), HashSet::<NodeId>::new());
-    let (mut stack, mut scratch_refs) = (vec![Step::Enter(doc.root().id())], Vec::<PropRef>::new());
+    let (mut stack, mut scratch_refs, mut scratch_to_visit) =
+        (vec![Step::Enter(doc.root().id())], Vec::<PropRef>::new(), Vec::<NodeId>::new());
 
     while let Some(step) = stack.pop() {
         match step {
@@ -676,9 +691,11 @@ pub(super) fn check_xml_budget(
                     }
                 }
 
-                let mut to_visit = Vec::new();
+                scratch_to_visit.clear();
                 let mut push_t = |t: NodeId| {
-                    if !memo.contains_key(&t) && !to_visit.contains(&t) { to_visit.push(t); }
+                    if !memo.contains_key(&t) && !scratch_to_visit.contains(&t) {
+                        scratch_to_visit.push(t);
+                    }
                 };
                 if let Some(t) = plan.use_target {
                     push_t(t);
@@ -690,7 +707,7 @@ pub(super) fn check_xml_budget(
                 for &(_, t) in &plan.res_edges { push_t(t); }
 
                 stack.push(Step::Exit(id, Box::new(plan)));
-                stack.extend(to_visit.into_iter().map(Step::Enter));
+                stack.extend(scratch_to_visit.drain(..).map(Step::Enter));
             }
             Step::Exit(id, plan) => {
                 visiting.remove(&id);

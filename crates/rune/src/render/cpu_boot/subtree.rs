@@ -54,6 +54,7 @@ pub(crate) fn paint_prepared_subtree_pixels(
         .srgb_blend(capture.srgb_blend)
         .native_surfaces(capture.has_surfaces)
         .fade_stops(capture.fade_stops)
+        .backdrop_filters(&capture.backdrop_filters)
         .font_smoothing(capture.font_smoothing);
 
     if let Some(why) = scene.needs_gpu() {

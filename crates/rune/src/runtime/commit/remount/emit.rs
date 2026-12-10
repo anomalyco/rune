@@ -60,6 +60,14 @@ impl Plan {
             Plan::Items(p) => p.old_idx,
         }
     }
+
+    #[inline]
+    pub(super) fn path(&self) -> &str {
+        match self {
+            Plan::List(p) => p.path.as_str(),
+            Plan::Items(p) => p.path.as_str(),
+        }
+    }
 }
 
 impl Node {
@@ -357,7 +365,7 @@ impl EmitCtx<'_> {
                                 row_slots.push(kid_slot);
                                 any_row_dirty |= kid_dirty;
                             } else {
-                                let &(rs, re) = &plan.mounted_rows[&keys[row_i]];
+                                let &(rs, re) = &plan.mounted_rows[keys[row_i].as_str()];
                                 let row_taffy = self.old_nodes[rs].taffy;
                                 if self.has_plan_in(rs..re) {
                                     any_row_dirty |= self.emit_range(rs..re, Some(plan.quiet[pos]));

@@ -327,7 +327,7 @@ fn resolve_table_row(
 
 fn transform_table(t: &Table, map: &BlockMap, pre: &Rc<PreBlock>, key: (u64, u64), wire: &TextLinksWire) -> BlockOut {
     let (head_maps, row_maps) =
-        if let BlockMap::Table { head, rows } = map { (head.as_slice(), rows.as_slice()) } else { (&[][..], &[][..]) };
+        if let BlockMap::Table(tm) = map { (tm.head.as_slice(), tm.rows.as_slice()) } else { (&[][..], &[][..]) };
     let pre_table = pre.table.as_deref();
     let head_res = transform_row(&t.head, head_maps, pre_table.map(|pt| &pt.head), wire);
     let row_res: Vec<Option<RowRes>> = t

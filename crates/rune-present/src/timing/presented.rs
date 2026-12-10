@@ -213,19 +213,24 @@ struct Tracker {
 /// management.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 #[derive(Default)]
-pub struct FramePresentReports(Option<Tracker>);
+pub struct FramePresentReports(Option<Box<Tracker>>);
+
+#[cfg(all(target_pointer_width = "64", any(test, not(target_arch = "wasm32"))))]
+const _: () = assert!(core::mem::size_of::<FramePresentReports>() == 8);
 
 #[cfg(any(test, not(target_arch = "wasm32")))]
 impl FramePresentReports {
     pub fn new(hook: Option<OnFramePresented>, window: Option<&str>) -> Self {
-        Self(hook.map(|hook| Tracker {
-            hook,
-            window: window.map(Rc::from),
-            source: None,
-            pending: VecDeque::new(),
-            scratch: Vec::new(),
-            ready: Vec::new(),
-            watch: WatchState::Idle,
+        Self(hook.map(|hook| {
+            Box::new(Tracker {
+                hook,
+                window: window.map(Rc::from),
+                source: None,
+                pending: VecDeque::new(),
+                scratch: Vec::new(),
+                ready: Vec::new(),
+                watch: WatchState::Idle,
+            })
         }))
     }
 

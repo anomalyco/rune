@@ -8,7 +8,7 @@ fn assert_places_matches_rename_duplicates(input: &[&str]) {
     let mut expected: Vec<String> = input.iter().map(|s| (*s).to_owned()).collect();
     let expected_renamed = rename_duplicates(expected.iter_mut());
 
-    let mut actual: Vec<String> = input.iter().map(|s| (*s).to_owned()).collect();
+    let mut actual: Vec<RowKey> = input.iter().map(|s| RowKey::from(*s)).collect();
     let (places, actual_renamed) = Places::from_keys_deduping(&mut actual);
 
     assert_eq!(actual, expected, "renamed keys differ for {input:?}");
@@ -40,7 +40,7 @@ fn places_from_keys_deduping_handles_hash_collisions_and_duplicate_collided_keys
     let mut expected: Vec<String> = input.iter().map(|s| (*s).to_owned()).collect();
     let expected_renamed = rename_duplicates(expected.iter_mut());
 
-    let mut actual: Vec<String> = input.iter().map(|s| (*s).to_owned()).collect();
+    let mut actual: Vec<RowKey> = input.iter().map(|s| RowKey::from(*s)).collect();
     // Force every key (including generated #dupN names) onto the same hash bucket.
     let (places, actual_renamed) = Places::from_keys_deduping_with(&mut actual, |_| 0xDEAD_BEEF);
 
@@ -55,12 +55,12 @@ fn places_from_keys_deduping_handles_hash_collisions_and_duplicate_collided_keys
 
 #[test]
 fn unique_places_and_set_keys_avoid_duplicate_set_allocations() {
-    let mut keys: Vec<String> = (0..10_000).map(|i| format!("row-{i}")).collect();
+    let mut keys: Vec<RowKey> = (0..10_000).map(|i| RowKey::from(format!("row-{i}"))).collect();
     let before = crate::tooling::test_alloc::allocs();
     let (places, renamed) = Places::from_keys_deduping(&mut keys);
     let places_allocs = crate::tooling::test_alloc::allocs() - before;
     assert!(renamed.is_empty());
-    // Single HashMap allocation for by_hash: no Vec<&mut String>, no HashSet<&str>, no collided map.
+    // Single HashMap allocation for by_hash: no Vec<&mut RowKey>, no HashSet<&str>, no collided map.
     assert_eq!(places_allocs, 1, "unique Places::from_keys_deduping must make 1 allocation");
     assert_eq!(places.get(&keys, "row-0"), Some(0));
     assert_eq!(places.get(&keys, "row-9999"), Some(9_999));
@@ -68,11 +68,12 @@ fn unique_places_and_set_keys_avoid_duplicate_set_allocations() {
     // Empty -> N initial load: by_hash + born + measured = 3 allocations (uniform RowExtentIndex allocates zero).
     let mut v = VirtualList { viewport: 600.0, ..Default::default() };
     v.set_estimate(24.0);
-    let init_keys: Vec<String> = (0..10_000).map(|i| format!("a-{i}")).collect();
+    let init_keys: Vec<RowKey> = (0..10_000).map(|i| RowKey::from(format!("a-{i}"))).collect();
     let before = crate::tooling::test_alloc::allocs();
-    let anchor = v.set_keys(init_keys, 1, Some(0.0));
+    let (anchor, renamed) = v.set_keys_deduping(init_keys, 1, Some(0.0), false);
     let init_allocs = crate::tooling::test_alloc::allocs() - before;
     assert_eq!(anchor, None);
+    assert!(renamed.is_empty());
     assert_eq!(init_allocs, 3, "initial load must allocate only by_hash, born and measured (uniform RowExtentIndex is inline)");
     assert!(v.replaced_view());
 
@@ -86,7 +87,7 @@ fn unique_places_and_set_keys_avoid_duplicate_set_allocations() {
     assert!(!empty.replaced_view());
 
     // Disjoint rekey (column-count change): 3 allocations (no duplicate set, uniform RowExtentIndex is inline).
-    let next_keys: Vec<String> = (0..10_000).map(|i| format!("b-{i}")).collect();
+    let next_keys: Vec<RowKey> = (0..10_000).map(|i| RowKey::from(format!("b-{i}"))).collect();
     let before = crate::tooling::test_alloc::allocs();
     let (anchor, renamed) = v.set_keys_deduping(next_keys, 2, Some(0.0), true);
     let rekey_allocs = crate::tooling::test_alloc::allocs() - before;
@@ -100,7 +101,7 @@ fn unique_places_and_set_keys_avoid_duplicate_set_allocations() {
 fn set_keys_deduping_preserves_heights_birth_anchor_and_reorder_semantics() {
     let mut v = VirtualList { viewport: 100.0, ..Default::default() };
     v.set_estimate(20.0);
-    let (anchor, renamed) = v.set_keys_deduping((0..50).map(|i| format!("r{i}")).collect(), 1, Some(0.0), false);
+    let (anchor, renamed) = v.set_keys_deduping((0..50).map(|i| RowKey::from(format!("r{i}"))).collect(), 1, Some(0.0), false);
     assert_eq!(anchor, None);
     assert!(renamed.is_empty());
     v.set_height("r10", 42.0);
@@ -108,7 +109,7 @@ fn set_keys_deduping_preserves_heights_birth_anchor_and_reorder_semantics() {
     v.frame_begins();
 
     // Identical keys leave keys_fresh false.
-    let (anchor, renamed) = v.set_keys_deduping((0..50).map(|i| format!("r{i}")).collect(), 2, Some(200.0), false);
+    let (anchor, renamed) = v.set_keys_deduping((0..50).map(|i| RowKey::from(format!("r{i}"))).collect(), 2, Some(200.0), false);
     assert_eq!(anchor, Some(("r10".into(), 200.0)));
     assert!(renamed.is_empty());
     assert!(!v.replaced_view());
@@ -116,8 +117,8 @@ fn set_keys_deduping_preserves_heights_birth_anchor_and_reorder_semantics() {
     assert!(v.mounts_quietly(10, 2), "surviving row keeps birth commit 1");
 
     // Prepending 3 rows preserves measured heights and anchors to the first visible surviving row.
-    let mut prepended = vec!["p0".into(), "p1".into(), "p2".into()];
-    prepended.extend((0..50).map(|i| format!("r{i}")));
+    let mut prepended: Vec<RowKey> = vec!["p0".into(), "p1".into(), "p2".into()];
+    prepended.extend((0..50).map(|i| RowKey::from(format!("r{i}"))));
     let (anchor, _) = v.set_keys_deduping(prepended, 3, Some(200.0), true);
     assert_eq!(anchor, Some(("r10".into(), 200.0)));
     assert!(!v.replaced_view(), "visible row survived so view was not replaced");
@@ -257,15 +258,15 @@ fn runtime_virtual_rows_rekey_preserves_anchor_and_measured_heights_on_version_b
 fn mounts_quietly_gates_existing_unmounted_rows_on_replaced_view() {
     let mut v = VirtualList { viewport: 400.0, ..Default::default() };
     v.set_estimate(60.0);
-    v.set_keys_deduping((0..60).map(|i| format!("r{i}")).collect(), 1, None, false);
+    v.set_keys_deduping((0..60).map(|i| RowKey::from(format!("r{i}"))).collect(), 1, None, false);
     v.select(0.0, true, None);
     assert_eq!(v.range, 28..60);
-    v.shown = v.range.clone().map(|i| v.keys[i].clone()).collect();
+    v.shown = v.range.clone().map(|i| v.keys[i].as_str().to_owned()).collect();
     v.frame_begins();
 
     // Shrinking a pinned list shifts older existing rows (r18..r27) out of pad_top into the
     // mounted window without replacing the view: they must mount quietly at full height.
-    v.set_keys_deduping((0..50).map(|i| format!("r{i}")).collect(), 2, None, false);
+    v.set_keys_deduping((0..50).map(|i| RowKey::from(format!("r{i}"))).collect(), 2, None, false);
     assert!(!v.replaced_view(), "shrinking kept rows in the list");
     v.select(0.0, true, None);
     assert_eq!(v.range, 18..50);
@@ -274,7 +275,7 @@ fn mounts_quietly_gates_existing_unmounted_rows_on_replaced_view() {
 
     // Replacing every visible row (a filter from a scrolled viewport) still lets newly revealed
     // existing rows fade in.
-    v.shown = v.range.clone().map(|i| v.keys[i].clone()).collect();
+    v.shown = v.range.clone().map(|i| v.keys[i].as_str().to_owned()).collect();
     v.frame_begins();
     v.set_keys_deduping(vec!["r0".into(), "r1".into()], 3, Some(2600.0), false);
     assert!(v.replaced_view(), "filtering out all visible rows replaces the view");
@@ -283,7 +284,7 @@ fn mounts_quietly_gates_existing_unmounted_rows_on_replaced_view() {
     assert!(v.entering.contains("r0"));
 
     // Newly born rows still enter animated when the view is not replaced.
-    v.shown = v.range.clone().map(|i| v.keys[i].clone()).collect();
+    v.shown = v.range.clone().map(|i| v.keys[i].as_str().to_owned()).collect();
     v.entering.clear();
     v.frame_begins();
     v.set_keys_deduping(vec!["r0".into(), "r1".into(), "r_new".into()], 4, None, false);

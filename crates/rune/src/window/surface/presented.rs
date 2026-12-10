@@ -124,6 +124,7 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
         && rt.element_shaders().is_empty()
         && rt.layer_masks().is_empty()
         && rt.layer_motion_blurs().is_empty()
+        && rt.backdrop_filters().is_empty()
         && rt.images.pages.iter().all(|p| p.dirty.is_none())
         && rt.images.all_shown_current()
 }
@@ -153,6 +154,7 @@ pub(crate) struct Presented {
     element_shaders: Vec<crate::render::ElementShaderDraw>,
     layer_masks: Vec<crate::render::LayerMaskDraw>,
     layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
+    backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     clear: [f32; 4],
     fade_stops: [u32; 2],
     size: (u32, u32),
@@ -267,6 +269,7 @@ impl Presented {
             p.element_shaders.clear();
             p.layer_masks.clear();
             p.layer_motion_blurs.clear();
+            p.backdrop_filters.clear();
         }
     }
 
@@ -428,6 +431,7 @@ impl Presented {
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
+            backdrop_filters: Vec::new(),
             clear,
             fade_stops,
             size,
@@ -455,6 +459,7 @@ impl Presented {
         p.element_shaders.clear();
         p.layer_masks.clear();
         p.layer_motion_blurs.clear();
+        p.backdrop_filters.clear();
         if composed {
             p.instances_len = 0;
             p.instances_digest = [0; 2];
@@ -469,6 +474,7 @@ impl Presented {
             p.element_shaders.extend_from_slice(rt.element_shaders());
             p.layer_masks.extend_from_slice(rt.layer_masks());
             p.layer_motion_blurs.extend_from_slice(rt.layer_motion_blurs());
+            p.backdrop_filters.extend_from_slice(rt.backdrop_filters());
         }
         p.clear = clear;
         p.fade_stops = fade_stops;
@@ -639,6 +645,7 @@ impl Presented {
             && self.element_shaders.iter().zip(rt.element_shaders()).all(|(shown, draw)| same_element_shader(shown, draw))
             && self.layer_masks.as_slice() == rt.layer_masks()
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
+            && self.backdrop_filters.as_slice() == rt.backdrop_filters()
             && self.atlas_rasterized == atlas.rasterized()
             && self.atlas_resets == atlas.resets()
             && self.outlines_gen == atlas.outlines.generation()

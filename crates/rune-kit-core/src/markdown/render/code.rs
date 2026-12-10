@@ -65,7 +65,8 @@ fn code_caches_slot() -> Rc<RefCell<CodeMetricCaches>> {
 fn ascii_metrics_cached(font: TextStyle, epoch: u64) -> AsciiMetrics {
     let key = hash_of((font, epoch));
     let slot = code_caches_slot();
-    if let Some(m) = slot.borrow().ascii.get(&key).copied() {
+    let cached = slot.borrow().ascii.get(&key).copied();
+    if let Some(m) = cached {
         return m;
     }
     let m = rune::text::ascii_metrics(font);
@@ -220,7 +221,8 @@ pub(in crate::markdown) fn code_overflows_at(
     });
     let key = OverflowKey { digest, len: code.len(), font: hash_of(font), avail: avail.to_bits(), epoch };
     let caches = code_caches_slot();
-    if let Some(hit) = caches.borrow().overflow.get(&key) {
+    let cached = caches.borrow().overflow.get(&key);
+    if let Some(hit) = cached {
         return hit;
     }
     let ascii = ascii_metrics_cached(font, epoch);

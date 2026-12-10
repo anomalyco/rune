@@ -214,7 +214,7 @@ impl TextEdit {
             }
         }
 
-        let mut merged = Vec::new();
+        let mut merged = Vec::with_capacity(self.marks.len());
         for (kind_idx, mut list) in by_kind.into_iter().enumerate() {
             if list.is_empty() {
                 continue;
@@ -238,8 +238,8 @@ impl TextEdit {
                 let mut bounds: Vec<(usize, usize)> = list.iter().map(|m| (m.start, m.end)).collect();
                 bounds.sort_unstable();
                 if bounds.windows(2).any(|w| w[1].0 < w[0].1) {
-                    let mut resolved: Vec<MarkRange> = Vec::new();
-                    let mut scratch: Vec<MarkRange> = Vec::new();
+                    let mut resolved: Vec<MarkRange> = Vec::with_capacity(list.len());
+                    let mut scratch: Vec<MarkRange> = Vec::with_capacity(list.len());
                     for entry in list {
                         scratch.clear();
                         scratch.reserve(resolved.len() + 1);
@@ -261,7 +261,9 @@ impl TextEdit {
                     list = resolved;
                 }
             }
-            list.sort_by_key(|m| (m.start, m.end));
+            // Post-overlap Link/Color ranges are disjoint and boolean marks carry identical values,
+            // so `(start, end)` is a deterministic total order.
+            list.sort_unstable_by_key(|m| (m.start, m.end));
             let mut iter = list.into_iter();
             if let Some(mut cur) = iter.next() {
                 for m in iter {
@@ -276,7 +278,7 @@ impl TextEdit {
             }
         }
 
-        merged.sort_by_key(|m| (m.start, m.end, m.mark.kind_order()));
+        merged.sort_unstable_by_key(|m| (m.start, m.end, m.mark.kind_order()));
         self.marks.replace_if_changed(merged);
     }
 
@@ -358,28 +360,37 @@ impl TextEdit {
             if matches!(blk, Block::Code | Block::Rule) {
                 return Vec::new();
             }
-            let mut out = if let Some(p) = self.typing.at((self.anchor, self.focus)) {
-                p.to_vec()
-            } else {
-                self.inherited_marks_at(a)
-            };
-            if blk.is_heading() && self.allows_mark(&Mark::Bold) && !out.contains(&Mark::Bold) {
-                out.insert(0, Mark::Bold);
+            let heading_bold = blk.is_heading() && self.allows_mark(&Mark::Bold);
+            if let Some(p) = self.typing.at((self.anchor, self.focus)) {
+                if heading_bold && !p.contains(&Mark::Bold) {
+                    let mut out = Vec::with_capacity(p.len() + 1);
+                    out.push(Mark::Bold);
+                    out.extend_from_slice(p);
+                    return out;
+                }
+                return p.to_vec();
+            }
+            let mut out = self.inherited_marks_at(a);
+            if heading_bold && !out.contains(&Mark::Bold) {
+                out.push(Mark::Bold);
+                out.rotate_right(1);
             }
             return out;
         }
-        let mut out = Vec::new();
+        let has_heading_bold = self.allows_mark(&Mark::Bold)
+            && self.blocks.any(Block::is_heading)
+            && self.range_has_mark(a, b, &Mark::Bold);
+        if self.marks.is_empty() && !has_heading_bold {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(4);
+        if has_heading_bold {
+            out.push(Mark::Bold);
+        }
         for m in &self.marks {
             if m.start <= a && b <= m.end && !out.iter().any(|existing: &Mark| existing == &m.mark) {
                 out.push(m.mark.clone());
             }
-        }
-        if self.allows_mark(&Mark::Bold)
-            && !out.contains(&Mark::Bold)
-            && self.blocks.any(Block::is_heading)
-            && self.range_has_mark(a, b, &Mark::Bold)
-        {
-            out.insert(0, Mark::Bold);
         }
         out
     }

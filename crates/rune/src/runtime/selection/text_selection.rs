@@ -96,10 +96,13 @@ impl SelectedText {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VirtualDocumentEndpoint {
     pub(crate) row_index: usize,
-    pub(crate) row_key: String,
-    pub(crate) child_path: String,
+    pub(crate) row_key: Box<str>,
+    pub(crate) child_path: Box<str>,
     pub(crate) byte_offset: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VirtualDocumentEndpoint>() <= 48);
 
 impl VirtualDocumentEndpoint {
     /// Constructs a logical virtual-list endpoint. Use `child_path: ""` when the row root itself
@@ -112,8 +115,8 @@ impl VirtualDocumentEndpoint {
     ) -> Self {
         Self {
             row_index,
-            row_key: row_key.into(),
-            child_path: child_path.into(),
+            row_key: row_key.into().into_boxed_str(),
+            child_path: child_path.into().into_boxed_str(),
             byte_offset,
         }
     }
@@ -139,8 +142,11 @@ pub struct VirtualDocumentCopyRange {
     pub(crate) start: VirtualDocumentEndpoint,
     pub(crate) end: VirtualDocumentEndpoint,
     pub(crate) backward: bool,
-    pub(crate) list_path: String,
+    pub(crate) list_path: Box<str>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VirtualDocumentCopyRange>() <= 128);
 
 impl VirtualDocumentCopyRange {
     /// The backing-document revision passed to
@@ -178,17 +184,20 @@ impl VirtualDocumentCopyRange {
 pub(crate) struct LazyVirtualSelection {
     pub(crate) range: VirtualDocumentCopyRange,
     provider: Option<crate::el::VirtualDocumentCopy>,
-    endpoints: Vec<SelectedText>,
+    endpoints: Box<[SelectedText]>,
     has_middle: bool,
     materialized: OnceCell<Option<Rc<TextSelection>>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LazyVirtualSelection>() <= 192);
 
 impl LazyVirtualSelection {
     pub(crate) fn range_only(range: VirtualDocumentCopyRange) -> Self {
         Self {
             range,
             provider: None,
-            endpoints: Vec::new(),
+            endpoints: Box::default(),
             has_middle: false,
             materialized: OnceCell::new(),
         }
@@ -203,7 +212,7 @@ impl LazyVirtualSelection {
         Self {
             range,
             provider: Some(provider),
-            endpoints,
+            endpoints: endpoints.into_boxed_slice(),
             has_middle,
             materialized: OnceCell::new(),
         }
@@ -221,7 +230,7 @@ impl LazyVirtualSelection {
         let provider = self.provider.as_ref()?;
         let text = (provider.call)(&self.range)?;
         Some(TextSelection {
-            texts: self.endpoints.clone(),
+            texts: self.endpoints.to_vec(),
             text,
             backward: self.range.backward,
             truncated: false,
@@ -246,7 +255,7 @@ impl LazyVirtualSelection {
                     }
                 };
                 Some(Rc::new(TextSelection {
-                    texts: self.endpoints.clone(),
+                    texts: self.endpoints.to_vec(),
                     text,
                     backward: self.range.backward,
                     truncated,
@@ -256,7 +265,7 @@ impl LazyVirtualSelection {
     }
 
     fn fallback_text(&self) -> String {
-        match self.endpoints.as_slice() {
+        match &*self.endpoints {
             [] => String::new(),
             [only] => only.text.clone(),
             [first, last, ..] => match (first.text.is_empty(), last.text.is_empty()) {
@@ -475,7 +484,7 @@ impl crate::runtime::RuntimeCore {
         if watchers.is_empty() && self.edit.sel_heard.by_path.is_empty() {
             return Vec::new();
         }
-        let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter(|r| r.1 < r.2).map(|r| r.0).collect();
+        let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter_map(|r| (r.1 < r.2).then_some(r.0)).collect();
         if self.has_nonempty_selection()
             && let Some(lp) = self.host_selection_list_path()
             && let Some(ln) = self.selection_live(lp)

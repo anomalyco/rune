@@ -44,13 +44,16 @@ pub(super) fn order_layers(
     }
     align_clusters(&mut layers, node_chains, parents);
     let mut best = layers.clone();
-    let mut best_x = crossings(&layers, nodes);
+    // One set of scratch buffers for every crossing count and sweep below.
+    let mut pos = vec![0usize; nodes.len()];
+    let (mut edges, mut bit) = (Vec::new(), Vec::new());
+    let mut best_x = crossings_with(&layers, nodes, &mut pos, &mut edges, &mut bit);
     for it in 0..16 {
         if best_x == 0 {
             break;
         }
         let down = it % 2 == 0;
-        let mut pos = positions(&layers, nodes.len());
+        fill_positions(&layers, &mut pos);
         for step in 0..ranks.saturating_sub(1) {
             let r = if down { step + 1 } else { ranks - 2 - step };
             let layer = &layers[r];
@@ -68,10 +71,12 @@ pub(super) fn order_layers(
             }
         }
         align_clusters(&mut layers, node_chains, parents);
-        let x = crossings(&layers, nodes);
+        let x = crossings_with(&layers, nodes, &mut pos, &mut edges, &mut bit);
         if x < best_x {
             best_x = x;
-            best = layers.clone();
+            for (dst, src) in best.iter_mut().zip(&layers) {
+                dst.clone_from(src);
+            }
         }
     }
     let mut layers = best;
@@ -88,9 +93,14 @@ fn hold_order(layers: &mut [Vec<usize>], m: &Memo, n: usize, chains: &[&[usize]]
     let along = |v: usize| m.along.get(v).copied().flatten().filter(|_| v < n);
     for layer in layers {
         let slots: Vec<usize> = (0..layer.len()).filter(|&i| along(layer[i]).is_some()).collect();
-        let mut kept: Vec<usize> = slots.iter().map(|&i| layer[i]).collect();
-        kept.sort_by(|&a, &b| along(a).unwrap_or(0.0).total_cmp(&along(b).unwrap_or(0.0)));
-        for (&i, v) in slots.iter().zip(kept) {
+        let mut kept: Vec<(usize, usize)> = slots.iter().enumerate().map(|(ord, &i)| (ord, layer[i])).collect();
+        kept.sort_unstable_by(|a, b| {
+            along(a.1)
+                .unwrap_or(0.0)
+                .total_cmp(&along(b.1).unwrap_or(0.0))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (&i, (_, v)) in slots.iter().zip(kept) {
             layer[i] = v;
         }
         let keys: Vec<f32> = (0..layer.len()).map(|i| i as f32).collect();
@@ -98,14 +108,19 @@ fn hold_order(layers: &mut [Vec<usize>], m: &Memo, n: usize, chains: &[&[usize]]
     }
 }
 
-/// Each node's index within its layer.
-pub(super) fn positions(layers: &[Vec<usize>], len: usize) -> Vec<usize> {
-    let mut pos = vec![0; len];
+fn fill_positions(layers: &[Vec<usize>], pos: &mut [usize]) {
+    pos.fill(0);
     for layer in layers {
         for (i, &v) in layer.iter().enumerate() {
             pos[v] = i;
         }
     }
+}
+
+/// Each node's index within its layer.
+pub(super) fn positions(layers: &[Vec<usize>], len: usize) -> Vec<usize> {
+    let mut pos = vec![0; len];
+    fill_positions(layers, &mut pos);
     pos
 }
 
@@ -134,24 +149,26 @@ fn grouped(layer: &[usize], keys: &[f32], chains: &[&[usize]], rank: Option<&[f3
                 groups.push((None, vec![it]));
             }
         }
-        let mut keyed: Vec<(f32, Option<usize>, Items)> = groups
+        let mut keyed: Vec<(f32, usize, Option<usize>, Items)> = groups
             .into_iter()
-            .map(|(c, members)| {
+            .enumerate()
+            .map(|(ord, (c, members))| {
                 let key = members.iter().map(|m| m.1).sum::<f32>() / members.len() as f32;
                 let members = if c.is_some() { go(members, depth + 1, chains, rank) } else { members };
-                (key, c, members)
+                (key, ord, c, members)
             })
             .collect();
-        keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         if let Some(rank) = rank {
-            let slots: Vec<usize> = (0..keyed.len()).filter(|&i| keyed[i].1.is_some()).collect();
-            let mut held: Vec<(usize, Items)> = slots.iter().map(|&i| (keyed[i].1.unwrap_or(0), std::mem::take(&mut keyed[i].2))).collect();
-            held.sort_by(|a, b| rank[a.0].total_cmp(&rank[b.0]));
-            for (&i, (c, members)) in slots.iter().zip(held) {
-                (keyed[i].1, keyed[i].2) = (Some(c), members);
+            let slots: Vec<usize> = (0..keyed.len()).filter(|&i| keyed[i].2.is_some()).collect();
+            let mut held: Vec<(usize, usize, Items)> =
+                slots.iter().enumerate().map(|(ord, &i)| (ord, keyed[i].2.unwrap_or(0), std::mem::take(&mut keyed[i].3))).collect();
+            held.sort_unstable_by(|a, b| rank[a.1].total_cmp(&rank[b.1]).then_with(|| a.0.cmp(&b.0)));
+            for (&i, (_, c, members)) in slots.iter().zip(held) {
+                (keyed[i].2, keyed[i].3) = (Some(c), members);
             }
         }
-        keyed.into_iter().flat_map(|(_, _, m)| m).collect()
+        keyed.into_iter().flat_map(|(_, _, _, m)| m).collect()
     }
     let items = layer.iter().copied().zip(keys.iter().copied()).collect();
     go(items, 0, chains, rank).into_iter().map(|(v, _)| v).collect()
@@ -217,10 +234,22 @@ fn align_clusters(layers: &mut [Vec<usize>], chains: &[&[usize]], parents: &[Opt
 }
 
 pub(super) fn crossings(layers: &[Vec<usize>], nodes: &[LNode]) -> usize {
-    let pos = positions(layers, nodes.len());
+    let mut pos = vec![0usize; nodes.len()];
+    crossings_with(layers, nodes, &mut pos, &mut Vec::new(), &mut Vec::new())
+}
+
+/// [`crossings`] into caller scratch: `pos` (one slot per node, refilled with each node's
+/// place in `layers`), `edges` and `bit`, so the sweeps' repeated counts reuse three buffers
+/// instead of allocating them on every call.
+fn crossings_with(
+    layers: &[Vec<usize>],
+    nodes: &[LNode],
+    pos: &mut [usize],
+    edges: &mut Vec<(usize, usize)>,
+    bit: &mut Vec<usize>,
+) -> usize {
+    fill_positions(layers, pos);
     let mut total = 0;
-    let mut edges: Vec<(usize, usize)> = Vec::new();
-    let mut bit: Vec<usize> = Vec::new();
     for layer in layers {
         edges.clear();
         for &v in layer {

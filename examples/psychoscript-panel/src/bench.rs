@@ -32,7 +32,7 @@ impl Stat {
         if samples.is_empty() {
             return Stat::default();
         }
-        samples.sort_by(f64::total_cmp);
+        samples.sort_unstable_by(f64::total_cmp);
         let n = samples.len();
         let at = |q: f64| samples[((n - 1) as f64 * q).round() as usize];
         Stat {

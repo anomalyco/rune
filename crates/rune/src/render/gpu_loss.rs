@@ -58,7 +58,7 @@ impl Drop for RecoverWake {
                 .hooks
                 .iter()
                 .position(|(id, _)| *id == self.id)
-                .map(|idx| wakes.hooks.remove(idx))
+                .map(|idx| wakes.hooks.swap_remove(idx))
         };
         drop(removed);
     }

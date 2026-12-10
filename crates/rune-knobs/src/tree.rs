@@ -59,9 +59,16 @@ pub(crate) struct Sub {
     pub g: usize,
     pub open: bool,
     pub seen: bool,
-    pub knobs: Vec<usize>,
+    pub knobs: Box<[usize]>,
     pub full: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Node>() <= 24);
+    assert!(std::mem::size_of::<Head>() <= 24);
+    assert!(std::mem::size_of::<Sub>() <= 32);
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Section {
@@ -145,7 +152,7 @@ pub(crate) fn plan(k: &Knobs, groups: &[Group], seen: BTreeSet<usize>) -> Plan {
     if !words.is_empty() {
         let subs = (0..groups.len())
             .filter_map(|g| {
-                let knobs: Vec<usize> = (0..groups[g].knobs.len()).filter(|&i| matches(&groups[g], i, &words)).collect();
+                let knobs: Box<[usize]> = (0..groups[g].knobs.len()).filter(|&i| matches(&groups[g], i, &words)).collect();
                 (!knobs.is_empty()).then(|| Sub { g, open: true, seen: seen.contains(&g), knobs, full: true })
             })
             .collect();
@@ -178,9 +185,15 @@ pub(crate) fn plan(k: &Knobs, groups: &[Group], seen: BTreeSet<usize>) -> Plan {
             }
         }
         Layout::Tabs => {
-            plan.tabs = pages(groups).into_iter().map(|p| (p, of(p).iter().any(|g| seen.contains(g)))).collect();
+            plan.tabs = pages(groups)
+                .into_iter()
+                .map(|p| (p, groups.iter().enumerate().any(|(g, grp)| grp.page() == p && seen.contains(&g))))
+                .collect();
             let picked = k.tab.as_deref().and_then(|t| plan.tabs.iter().find(|(p, _)| *p == t));
-            let tab = picked.or(plan.tabs.iter().find(|(_, on)| *on)).or(plan.tabs.first()).map(|(p, _)| *p);
+            let tab = picked
+                .or_else(|| plan.tabs.iter().find(|(_, on)| *on))
+                .or_else(|| plan.tabs.first())
+                .map(|(p, _)| *p);
             plan.tab = tab;
             if let Some(t) = tab {
                 plan.sections.push(Section { head: Head::Bare, open: true, seen: true, subs: of(t).into_iter().map(|g| sub(g, false, true)).collect() });
@@ -193,7 +206,19 @@ pub(crate) fn plan(k: &Knobs, groups: &[Group], seen: BTreeSet<usize>) -> Plan {
 
 /// The rows the keyboard walks, top to bottom.
 pub(crate) fn rows(plan: &Plan) -> Vec<Node> {
-    let mut out = Vec::new();
+    let cap: usize = plan
+        .sections
+        .iter()
+        .map(|s| {
+            usize::from(matches!(s.head, Head::Page(_)))
+                + if s.open {
+                    s.subs.iter().map(|sub| 1 + if sub.open { sub.knobs.len() } else { 0 }).sum::<usize>()
+                } else {
+                    0
+                }
+        })
+        .sum();
+    let mut out = Vec::with_capacity(cap);
     for s in &plan.sections {
         if let Head::Page(p) = s.head {
             out.push(Node::Page(p));

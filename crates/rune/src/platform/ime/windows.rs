@@ -14,9 +14,10 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 
+use rustc_hash::FxHashMap;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -59,7 +60,7 @@ struct Window {
 }
 
 thread_local! {
-    static WINDOWS: RefCell<HashMap<usize, Window>> = RefCell::new(HashMap::new());
+    static WINDOWS: RefCell<FxHashMap<usize, Window>> = RefCell::new(FxHashMap::default());
 }
 
 fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
@@ -71,12 +72,15 @@ fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
 /// time.
 pub(crate) fn sync(window: &winit::window::Window, text: Option<ImeText>) {
     let Some((hwnd, k)) = key(window) else { return };
-    WINDOWS.with_borrow_mut(|all| {
-        if !all.contains_key(&k) {
+    WINDOWS.with_borrow_mut(|all| match all.entry(k) {
+        Entry::Occupied(mut entry) => entry.get_mut().text = text,
+        Entry::Vacant(slot) => {
             // SAFETY: this thread's live window; the subclass removes its entry when the window goes.
-            if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 { return; }
+            if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 {
+                return;
+            }
+            slot.insert(Window::default()).text = text;
         }
-        all.entry(k).or_default().text = text;
     });
 }
 
@@ -84,15 +88,17 @@ pub(crate) fn sync(window: &winit::window::Window, text: Option<ImeText>) {
 /// `IMR_QUERYCHARPOSITION`, or clears it when IME is disabled.
 pub(crate) fn sync_cursor_area(window: &winit::window::Window, area: Option<([f32; 4], f64)>) {
     let Some((hwnd, k)) = key(window) else { return };
-    WINDOWS.with_borrow_mut(|all| {
-        if area.is_some() && !all.contains_key(&k) {
+    WINDOWS.with_borrow_mut(|all| match all.entry(k) {
+        Entry::Occupied(mut entry) => entry.get_mut().cursor_area = area,
+        Entry::Vacant(slot) => {
+            if area.is_none() {
+                return;
+            }
             // SAFETY: this thread's live window; the subclass removes its entry when the window goes.
-            if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 { return; }
-        }
-        if let Some(w) = all.get_mut(&k) {
-            w.cursor_area = area;
-        } else if area.is_some() {
-            all.entry(k).or_default().cursor_area = area;
+            if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 {
+                return;
+            }
+            slot.insert(Window::default()).cursor_area = area;
         }
     });
 }

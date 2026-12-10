@@ -2,14 +2,42 @@
 
 use super::super::plan::Disposition;
 use super::super::*;
+use crate::residency::{LayerSurfaceClass as C, LayerTally, OwnerResidency};
 
 impl Renderer {
     /// Populates `LayerSurfaces` and `BlurSurfaces` residency across monolithic targets, tiled
     /// `El::cache` layers, retained pools, and spares without double-counting blur scratches.
+    /// Leaves out the retained damage texture; [`Self::collect_layer_surface_residency`] adds it.
     pub fn collect_layer_and_blur_residency(
         &self,
-        layers_out: &mut crate::residency::OwnerResidency,
-        blur_out: &mut crate::residency::OwnerResidency,
+        layers_out: &mut OwnerResidency,
+        blur_out: &mut OwnerResidency,
+    ) {
+        self.collect_layer_pool_residency(&mut LayerTally::new(layers_out, None), blur_out);
+    }
+
+    /// Populates every `LayerSurfaces` allocation (layer pools and the retained damage texture)
+    /// through `tally`, which also records each allocation's class when a capture asks for one.
+    pub fn collect_layer_surface_residency(
+        &self,
+        tally: &mut LayerTally<'_>,
+        blur_out: &mut OwnerResidency,
+    ) {
+        self.collect_layer_pool_residency(tally, blur_out);
+        if let Some((dmg_bytes, current)) = self.retained_damage_residency() {
+            let used = if current { dmg_bytes } else { 0 };
+            if current && cfg!(target_arch = "wasm32") {
+                tally.add_pinned(C::RetainedDamage, dmg_bytes, used, 1);
+            } else {
+                tally.add_evictable(C::RetainedDamage, dmg_bytes, used, 1);
+            }
+        }
+    }
+
+    fn collect_layer_pool_residency(
+        &self,
+        tally: &mut LayerTally<'_>,
+        blur_out: &mut OwnerResidency,
     ) {
         let base_bytes = |t: &Target| crate::residency::texture_logical_bytes(&t.texture);
         let mut active_count = 0u64;
@@ -18,35 +46,67 @@ impl Renderer {
             let Some(t) = slot else { continue };
             active_count += 1;
             let b = base_bytes(t);
-            layers_out.add_pinned(b, b, 1);
-            let cached = matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Cached { .. }));
+            tally.add_pinned(C::ActiveMonolithic, b, b, 1);
+            let cached = matches!(
+                self.layers.planner.dispositions.get(index),
+                Some(Disposition::Cached { .. })
+            );
             if let Some(s) = &t.shader {
-                if cached { layers_out.add_evictable(s.bytes(), 0, 1); } else { layers_out.add_pinned(s.bytes(), s.bytes(), 1); }
+                if cached {
+                    tally.add_evictable(C::ShaderScratch, s.bytes(), 0, 1);
+                } else {
+                    tally.add_pinned(C::ShaderScratch, s.bytes(), s.bytes(), 1);
+                }
             }
             if let Some(bl) = &t.blur {
-                if cached { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); } else { blur_out.add_pinned(bl.bytes(), bl.bytes(), bl.allocations()); }
+                if cached {
+                    blur_out.add_evictable(bl.bytes(), 0, bl.allocations());
+                } else {
+                    blur_out.add_pinned(bl.bytes(), bl.bytes(), bl.allocations());
+                }
             }
         }
-        for t in self.layers.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|tile| &tile.target)) {
+        for t in self
+            .layers
+            .tiled
+            .active
+            .iter()
+            .flat_map(|al| al.tiles.iter().map(|tile| &tile.target))
+        {
             active_count += 1;
             let b = base_bytes(t);
-            layers_out.add_pinned(b, b, 1);
-            if let Some(s) = &t.shader { layers_out.add_evictable(s.bytes(), 0, 1); }
-            if let Some(bl) = &t.blur { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); }
+            tally.add_pinned(C::ActiveTiled, b, b, 1);
+            if let Some(s) = &t.shader {
+                tally.add_evictable(C::ShaderScratch, s.bytes(), 0, 1);
+            }
+            if let Some(bl) = &t.blur {
+                blur_out.add_evictable(bl.bytes(), 0, bl.allocations());
+            }
         }
-        let mut add_evictable = |t: &Target, used_base: bool| {
+        let mut add_evictable = |class: C, t: &Target, used_base: bool| {
             let b = base_bytes(t);
-            layers_out.add_evictable(b, if used_base { b } else { 0 }, 1);
-            if let Some(s) = &t.shader { layers_out.add_evictable(s.bytes(), 0, 1); }
-            if let Some(bl) = &t.blur { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); }
+            tally.add_evictable(class, b, if used_base { b } else { 0 }, 1);
+            if let Some(s) = &t.shader {
+                tally.add_evictable(C::ShaderScratch, s.bytes(), 0, 1);
+            }
+            if let Some(bl) = &t.blur {
+                blur_out.add_evictable(bl.bytes(), 0, bl.allocations());
+            }
         };
-        for t in self.layers.retained.iter().chain(self.layers.tiled.retained.iter().map(|rt| &rt.target)) {
+        for t in &self.layers.retained {
             retained_count += 1;
-            add_evictable(t, true);
+            add_evictable(C::RetainedMonolithic, t, true);
         }
-        for t in &self.layers.spare { add_evictable(t, false); }
+        for rt in &self.layers.tiled.retained {
+            retained_count += 1;
+            add_evictable(C::RetainedTiled, &rt.target, true);
+        }
+        for t in &self.layers.spare {
+            add_evictable(C::Spare, t, false);
+        }
+        let sfb = &self.layers.scroll_fade_blur;
         active_count = active_count.saturating_add(
-            self.layers.scroll_fade_blur.collect_residency(layers_out, blur_out),
+            tally.attribute(C::ScrollFadeBlur, |l| sfb.collect_residency(l, blur_out)),
         );
         let (proj_bytes, quad_bytes) = self.layers.slabs.buffer_bytes();
         let slab_bytes = proj_bytes.saturating_add(quad_bytes);
@@ -56,24 +116,19 @@ impl Renderer {
             let proj_used = used_slots
                 .saturating_mul(self.layers.slabs.proj_stride())
                 .min(proj_bytes);
-            let quad_used = used_slots
-                .saturating_mul(slab::QUAD_STRIDE)
-                .min(quad_bytes);
+            let quad_used = used_slots.saturating_mul(slab::QUAD_STRIDE).min(quad_bytes);
             let slab_used = proj_used.saturating_add(quad_used);
             if active_count > 0 {
-                layers_out.add_pinned(slab_bytes, slab_used, slab_allocs);
+                tally.add_pinned(C::SharedSlabs, slab_bytes, slab_used, slab_allocs);
             } else {
-                layers_out.add_evictable(slab_bytes, slab_used, slab_allocs);
+                tally.add_evictable(C::SharedSlabs, slab_bytes, slab_used, slab_allocs);
             }
         }
     }
 
     /// Populates per-kind GPU texture and buffer bytes across live, retained, and spare layer
     /// targets, shader/blur scratches, shared projection/quad slabs, and layer pipeline uniforms.
-    pub fn collect_layer_gpu_resources(
-        &self,
-        out: &mut crate::residency::GpuResourceUsage,
-    ) {
+    pub fn collect_layer_gpu_resources(&self, out: &mut crate::residency::GpuResourceUsage) {
         use crate::residency::{GpuResourceKind as K, texture_logical_bytes};
         let mut add_target = |kind: K, t: &Target| {
             out.kind_mut(kind).add(texture_logical_bytes(&t.texture), 1);
@@ -82,7 +137,8 @@ impl Renderer {
                 out.kind_mut(K::UniformBuffers).add(s.uniform_bytes(), 1);
             }
             if let Some(bl) = &t.blur {
-                out.kind_mut(K::LayerBlurScratch).add(bl.bytes(), bl.allocations());
+                out.kind_mut(K::LayerBlurScratch)
+                    .add(bl.bytes(), bl.allocations());
                 out.kind_mut(K::UniformBuffers)
                     .add(bl.uniform_bytes(), bl.uniform_allocations());
             }

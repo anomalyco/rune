@@ -8,13 +8,14 @@
 /// Empty by default: every effect compiles on the frame that first draws it. Name only the
 /// effects the app draws, since each one named costs background compilation at every launch:
 ///
-/// ```no_run
-/// use rune::{App, AppSpec, PrewarmEffects, el};
+/// ```
+/// use rune_render::PrewarmEffects;
 ///
 /// // A frosted toolbar that fades in: backdrop blur and an isolated layer, nothing else.
-/// App::new(AppSpec::new("Frosted", (640.0, 480.0), || (), |_, _| el()))
-///     .prewarm_effects(PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION)
-///     .run();
+/// // Pass this to `App::prewarm_effects` or `WindowSpec::prewarm_effects`.
+/// let effects = PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION;
+/// assert_ne!(effects, PrewarmEffects::NONE);
+/// assert_eq!(PrewarmEffects::from(true), PrewarmEffects::ALL);
 /// ```
 ///
 /// `true` converts to [`PrewarmEffects::ALL`] and `false` to [`PrewarmEffects::NONE`].

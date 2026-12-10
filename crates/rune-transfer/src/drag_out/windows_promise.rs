@@ -140,8 +140,9 @@ struct PromiseDataObject {
 
 impl PromiseDataObject {
     fn ensure_staging_dir(&self) -> std::io::Result<PathBuf> {
-        if let Some(dir) = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return Ok(dir.clone());
+        let existing = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(dir) = existing {
+            return Ok(dir);
         }
         let fresh = create_staging_dir()?;
         let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
@@ -152,6 +153,7 @@ impl PromiseDataObject {
             return Ok(winner);
         }
         *guard = Some(fresh.clone());
+        drop(guard);
         Ok(fresh)
     }
 

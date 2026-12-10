@@ -221,7 +221,8 @@ impl ClipKind {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) fn from_env() -> Self {
-        Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_CLIP").as_deref())
+        static VALUE: std::sync::OnceLock<Self> = std::sync::OnceLock::new();
+        *VALUE.get_or_init(|| Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_CLIP").as_deref()))
     }
 }
 
@@ -250,7 +251,8 @@ impl TintMode {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) fn from_env() -> Self {
-        Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_TINT").as_deref())
+        static VALUE: std::sync::OnceLock<Self> = std::sync::OnceLock::new();
+        *VALUE.get_or_init(|| Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_TINT").as_deref()))
     }
 }
 
@@ -264,7 +266,8 @@ pub(crate) fn parse_bool_env(value: Option<&str>) -> bool {
 /// interfere with `DWMWA_USE_HOSTBACKDROPBRUSH`.
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
 pub(crate) fn overlay_no_layered() -> bool {
-    parse_bool_env(rune_core::env::var("RUNE_WIN_OVERLAY_NO_LAYERED").as_deref())
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| parse_bool_env(rune_core::env::var("RUNE_WIN_OVERLAY_NO_LAYERED").as_deref()))
 }
 
 /// Per-visual geometry and appearance applied to one pooled `SpriteVisual` in physical pixels.
@@ -517,24 +520,16 @@ impl Controller {
         }
     }
 
-    pub(crate) fn mode(&self) -> Mode {
-        self.mode
-    }
+    pub(crate) fn mode(&self) -> Mode { self.mode }
 
     /// Whether elements should omit their fallback fill and cut shadow holes for native visuals.
-    pub(crate) fn native(&self) -> bool {
-        matches!(self.state, State::Active { .. })
-    }
+    pub(crate) fn native(&self) -> bool { matches!(self.state, State::Active { .. }) }
 
     #[cfg(test)]
-    pub(crate) fn state(&self) -> State {
-        self.state
-    }
+    pub(crate) fn state(&self) -> State { self.state }
 
     #[cfg(test)]
-    pub(crate) fn host_availability(&self) -> Option<&probe::HostAvailability> {
-        self.host_availability.as_ref()
-    }
+    pub(crate) fn host_availability(&self) -> Option<&probe::HostAvailability> { self.host_availability.as_ref() }
 
     /// Called after layout/paint (before render) to activate or tear down native backdrop visuals.
     ///

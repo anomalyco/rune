@@ -743,3 +743,7 @@ impl RuntimeCore {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "reflow_rebuild_tests.rs"]
+mod reflow_rebuild_tests;

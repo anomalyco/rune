@@ -225,36 +225,60 @@ impl Sources {
 
     /// Reads every `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), and `.json` file under `dir`, recursively.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
     pub fn from_dir(dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        Self::from_dir_inner(dir.as_ref())
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn from_dir_inner(dir: &std::path::Path) -> std::io::Result<Self> {
         fn walk(
-            root: &std::path::Path,
             dir: &std::path::Path,
+            prefix: &mut String,
             out: &mut Sources,
         ) -> std::io::Result<()> {
+            let base_len = prefix.len();
             for entry in std::fs::read_dir(dir)? {
-                let path = entry?.path();
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                if path.is_dir() {
-                    walk(root, &path, out)?;
-                } else if (is_script_path(name) || name.ends_with(".json"))
-                    && let Ok(rel) = path.strip_prefix(root)
-                {
-                    let rel: Vec<_> = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect();
-                    out.insert(rel.join("/"), std::fs::read_to_string(&path)?);
+                let entry = entry?;
+                let path = entry.path();
+                let is_dir = match entry.file_type() {
+                    Ok(ft) if ft.is_dir() => true,
+                    Ok(ft) if ft.is_symlink() => path.is_dir(),
+                    Ok(_) => false,
+                    Err(_) => path.is_dir(),
+                };
+                if is_dir {
+                    if let Some(file_name) = path.file_name() {
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(&file_name.to_string_lossy());
+                    }
+                    let res = walk(&path, prefix, out);
+                    prefix.truncate(base_len);
+                    res?;
+                } else {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    if is_script_path(name) || name.ends_with(".json") {
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(name);
+                        let source = std::fs::read_to_string(&path)?;
+                        out.insert(prefix.as_str(), source);
+                        prefix.truncate(base_len);
+                    }
                 }
             }
             Ok(())
         }
-        let dir = dir.as_ref();
         let mut out = Sources::new();
         out.folder = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-        walk(dir, dir, &mut out)?;
+        let mut prefix = String::new();
+        walk(dir, &mut prefix, &mut out)?;
         Ok(out)
     }
 

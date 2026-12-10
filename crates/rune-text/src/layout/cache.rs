@@ -47,9 +47,32 @@ impl<T> Default for Cache<T> {
 }
 
 impl<T> Cache<T> {
+    /// Hashbrown physical bucket + control-byte + group-padding overhead of `self.map`.
+    #[inline]
+    pub(crate) fn map_bytes(&self) -> usize {
+        let cap = self.map.capacity();
+        if cap == 0 {
+            return 0;
+        }
+        let buckets = if cap < 8 {
+            (cap + 1).next_power_of_two()
+        } else {
+            cap.saturating_mul(8).saturating_div(7).next_power_of_two()
+        };
+        buckets
+            .saturating_mul(std::mem::size_of::<(u64, Entry<T>)>() + 1)
+            .saturating_add(16)
+    }
+
+    /// Total Rust-heap bytes accounted to `rune.text.layouts`: entry payloads plus `map` buckets.
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        (self.bytes.min(usize::MAX as u64) as usize).saturating_add(self.map_bytes())
+    }
+
     #[inline]
     fn sync_gauge(&mut self) {
-        self.gauge.set(self.bytes.min(usize::MAX as u64) as usize);
+        self.gauge.set(self.heap_bytes());
     }
 
     #[inline]
@@ -118,6 +141,7 @@ impl<T> Cache<T> {
     #[inline]
     pub(crate) fn shrink_to(&mut self, min_capacity: usize) {
         self.map.shrink_to(min_capacity);
+        self.sync_gauge();
     }
 
     #[inline]
@@ -622,6 +646,7 @@ impl TextSystem {
         self.atlas.trim_unused();
         self.trim_masks(idle_rest);
         self.paths.trim();
+        crate::outline::trim_thread_scratch(idle_rest);
         self.windows.trim(idle_rest);
         self.apple.trim();
         if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
@@ -651,6 +676,7 @@ impl TextSystem {
             self.glyph_cache.trim_with(false, |ptr| cache_only.contains(&ptr));
         }
         if idle_rest {
+            self.feature_cache.clear();
             self.color_faces.clear();
             if !self.isolated {
                 crate::fonts::system_fonts::blobs::trim_idle();

@@ -136,7 +136,7 @@ impl RuntimeCore {
         self.paint.scale_frame = None;
         self.paint.videos_active = false;
         self.paint.shader_clocks_active = false;
-        self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.open_sfb_exempt.clear();
+        self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.backdrop_filters.clear(); self.paint.open_sfb_exempt.clear();
         self.paint.has_compositor_markers = false;
         self.paint.animated_icons = false;
         self.paint.animated_icons_shown = false;
@@ -163,6 +163,7 @@ impl RuntimeCore {
         self.paint.unturned_drawn.clear();
         self.paint.self_origin_delta.clear();
         self.paint.offset_snap_now.clear();
+        self.pointer.flight_rests_mut().clear();
         self.paint.inh_scratch.resize(n_nodes, Inh::default());
         self.paint.drawn.clear();
         self.paint.drawn.resize(n_nodes, [0.0; 4]);
@@ -333,7 +334,7 @@ impl RuntimeCore {
             }
             let n = &self.tree.nodes[i];
             let mut dy = pinh.dy;
-            let snap_off = snap_disabled || turn_index != 0;
+            let snap_off = snap_disabled || (turn_index != 0 && !node_turn.is_some_and(|t| t.axis_aligned_scale));
             let mut next_rigid = pinh.rigid;
             let mut next_cold = *pcold;
             if let Some(crate::el::PaintContain::Origin(o)) = n.vis.cold.get().and_then(|c| c.paint_contain) {
@@ -549,7 +550,8 @@ impl RuntimeCore {
         self.record_scroll_slots([0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale]);
         self.prune_versioned_shape_slots();
         self.finish_versioned_shape_frame();
-        if self.paint.tracks_native_materials()
+        if !self.paint.is_snapshot()
+            && self.paint.tracks_native_materials()
             && !self.paint.material_fallbacks.is_empty()
             && !self.paint.material_fallback_warned
         {

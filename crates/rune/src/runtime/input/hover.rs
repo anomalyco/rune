@@ -2,6 +2,7 @@
 //! delays, and the hover and press tracks hover styles and press scales animate.
 use super::*;
 
+mod carry;
 mod hold;
 pub(in crate::runtime) use hold::HoverHold;
 use hold::{Flip, FlipKind, Within, retain_active_track, track_active_id};
@@ -14,6 +15,9 @@ pub(in crate::runtime) fn holds(outer: &str, inner: &str) -> bool {
 impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn active_tracks_empty(&self) -> bool { self.hover_hold.active_tracks.is_empty() }
+
+    #[inline]
+    pub(in crate::runtime) fn flight_rests_mut(&mut self) -> &mut Vec<(NodeId, [f32; 4])> { &mut self.hover_hold.flight_rests }
 
     /// Hover may wait on moving layout: the pointer is in the window, holds no press, and
     /// hasn't moved since the motion started.
@@ -506,7 +510,6 @@ impl RuntimeCore {
         self.pointer.release_hover_hold(|| moving);
     }
 
-
     /// While moving layout holds hover, the hovered element, as the cursor and tooltips see it.
     pub(crate) fn held_hover(&self) -> Option<Option<usize>> {
         (self.pointer.hover_hold.held() && !self.pointer.captured())
@@ -645,6 +648,7 @@ impl RuntimeCore {
     /// Retargets the hover, press and press-scale tracks. `held` is the hold `refresh_hover`
     /// just decided; without it (a commit's pass) this decides it.
     pub(in crate::runtime) fn update_interaction(&mut self, held: Option<bool>) -> bool {
+        self.pointer.hover_hold.carried.clear();
         let from_build = held.is_some();
         let was_held = self.pointer.hover_hold.held();
         let flips_ready = std::mem::replace(&mut self.pointer.hover_hold.flips_ready, false);

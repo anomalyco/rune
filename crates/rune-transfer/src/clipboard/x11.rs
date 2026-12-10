@@ -1,7 +1,10 @@
 //! X11 multi-MIME clipboard protocol helpers (`TARGETS`, `SAVE_TARGETS`, `INCR`,
 //! `SelectionClear`) and live `x11rb` clipboard owner/reader under `#[cfg(x11)]`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::mime::{self, TEXT_ALIASES};
 use super::offer::{MIME_PASSWORD_HINT, SelectionKind, normalize_offered_types};
@@ -12,10 +15,10 @@ pub(crate) const MAX_DYNAMIC_ATOMS: usize = 512;
 /// Bounded bidirectional X11 atom cache whose pinned core protocol atoms are never evicted.
 #[derive(Debug, Default)]
 pub(crate) struct AtomCache {
-    core_atoms: HashSet<u32>,
-    name_to_atom: HashMap<String, u32>,
-    atom_to_name: HashMap<u32, String>,
-    dynamic: VecDeque<(String, u32)>,
+    core_atoms: FxHashSet<u32>,
+    name_to_atom: HashMap<Arc<str>, u32>,
+    atom_to_name: FxHashMap<u32, Arc<str>>,
+    dynamic: VecDeque<(Arc<str>, u32)>,
 }
 
 impl AtomCache {
@@ -23,9 +26,10 @@ impl AtomCache {
         let mut cache = Self::default();
         for (name, atom) in core {
             if atom != 0 {
+                let shared: Arc<str> = Arc::from(name);
                 cache.core_atoms.insert(atom);
-                cache.name_to_atom.insert(name.to_owned(), atom);
-                cache.atom_to_name.insert(atom, name.to_owned());
+                cache.name_to_atom.insert(Arc::clone(&shared), atom);
+                cache.atom_to_name.insert(atom, shared);
             }
         }
         cache
@@ -38,22 +42,22 @@ impl AtomCache {
 
     #[inline]
     pub(crate) fn get_name(&self, atom: u32) -> Option<&str> {
-        self.atom_to_name.get(&atom).map(String::as_str)
+        self.atom_to_name.get(&atom).map(AsRef::as_ref)
     }
 
     pub(crate) fn insert(&mut self, name: String, atom: u32) {
         if atom == 0 || self.core_atoms.contains(&atom) {
             return;
         }
-        if self.atom_to_name.get(&atom).is_some_and(|n| n == &name)
-            && self.name_to_atom.get(&name) == Some(&atom)
+        if self.atom_to_name.get(&atom).is_some_and(|n| n.as_ref() == name.as_str())
+            && self.name_to_atom.get(name.as_str()) == Some(&atom)
         {
             return;
         }
-        if self.name_to_atom.get(&name).is_some_and(|a| self.core_atoms.contains(a)) {
+        if self.name_to_atom.get(name.as_str()).is_some_and(|a| self.core_atoms.contains(a)) {
             return;
         }
-        if let Some(prev_atom) = self.name_to_atom.remove(&name) {
+        if let Some(prev_atom) = self.name_to_atom.remove(name.as_str()) {
             self.atom_to_name.remove(&prev_atom);
             self.dynamic.retain(|(_, a)| *a != prev_atom);
         }
@@ -67,9 +71,10 @@ impl AtomCache {
                 self.atom_to_name.remove(&ev_atom);
             }
         }
-        self.name_to_atom.insert(name.clone(), atom);
-        self.atom_to_name.insert(atom, name.clone());
-        self.dynamic.push_back((name, atom));
+        let shared: Arc<str> = Arc::from(name);
+        self.name_to_atom.insert(Arc::clone(&shared), atom);
+        self.atom_to_name.insert(atom, Arc::clone(&shared));
+        self.dynamic.push_back((shared, atom));
     }
 
     #[cfg(test)]
@@ -123,13 +128,11 @@ pub(crate) fn x11_offered_target_names(offer_mimes: &[&str], secret: bool) -> Ve
 /// Includes every data format (custom MIMEs, `text/uri-list`, `text/html`, `image/png`, text
 /// aliases) and excludes selection metadata targets and password-manager hints.
 pub(crate) fn x11_save_targets_names(offer_mimes: &[&str]) -> Vec<String> {
-    x11_offered_target_names(offer_mimes, false)
-        .into_iter()
-        .filter(|name| {
-            name != MIME_PASSWORD_HINT
-                && !X11_METADATA_ATOMS.iter().any(|&meta| meta == name)
-        })
-        .collect()
+    let mut names = x11_offered_target_names(offer_mimes, false);
+    names.retain(|name| {
+        name != MIME_PASSWORD_HINT && !X11_METADATA_ATOMS.iter().any(|&meta| meta == name)
+    });
+    names
 }
 
 /// Resolves an incoming X11 `SelectionRequest` target name to the matching MIME in `offer_mimes`.

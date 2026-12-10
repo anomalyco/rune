@@ -325,7 +325,8 @@ fn arc_to(out: &mut Vec<El>, from: V, rx: f32, ry: f32, angle: f32, large: bool,
     let mut start = theta1;
     for _ in 0..segments {
         let end = start + width;
-        let (sin_end, cos_end) = (snap_to_zero(end.sin()), snap_to_zero(end.cos()));
+        let (sin_end, cos_end) = end.sin_cos();
+        let (sin_end, cos_end) = (snap_to_zero(sin_end), snap_to_zero(cos_end));
         let end_pt = V::new(cos_end, sin_end) + center;
         let ctrl = V::new(end_pt.x + t * sin_end, end_pt.y - t * cos_end);
         let (mut c, mut e) = (from_unit(ctrl), from_unit(end_pt));
@@ -345,7 +346,8 @@ fn arc_to(out: &mut Vec<El>, from: V, rx: f32, ry: f32, angle: f32, large: bool,
 /// `SkMatrix::setRotate`'s sine and cosine, each snapped to zero within 1/4096.
 fn rotation(deg: f32) -> (f32, f32) {
     let rad = deg * (std::f32::consts::PI / 180.0);
-    (snap_to_zero(rad.sin()), snap_to_zero(rad.cos()))
+    let (sin, cos) = rad.sin_cos();
+    (snap_to_zero(sin), snap_to_zero(cos))
 }
 
 fn snap_to_zero(x: f32) -> f32 {

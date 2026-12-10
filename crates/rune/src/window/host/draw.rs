@@ -16,8 +16,6 @@ use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::DriverBridge;
-#[cfg(target_os = "windows")]
-use crate::window::WakeEvent;
 use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
 use crate::window::state::{Cover, RestEvent, rest};

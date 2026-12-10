@@ -1,7 +1,7 @@
 //! Pre-rasterization [`PaintCommand::Text`] emission for provider-measured
 //! [`crate::text::CustomTextLayout`] leaves and placeholders in [`Runtime::frame_snapshot`].
 
-use super::clamp_utf8_range;
+use super::{RunDeco, clamp_utf8_range};
 use super::super::*;
 
 #[inline]
@@ -23,6 +23,7 @@ pub(super) fn emit_custom_runs(
     tk: f32,
     inv_s: f32,
     clip: [f32; 4],
+    element_index: Option<usize>,
     key: &Option<Arc<str>>,
     display: &Arc<str>,
     base_style: crate::TextStyle,
@@ -32,6 +33,8 @@ pub(super) fn emit_custom_runs(
     redacted: bool,
     placeholder: bool,
     color_at_byte: &dyn Fn(usize, Option<Color>) -> Option<Color>,
+    deco_at_byte: &dyn Fn(usize, bool) -> RunDeco,
+    link_at_byte: &dyn Fn(usize) -> Option<Arc<str>>,
 ) {
     if clip[2] <= clip[0] || clip[3] <= clip[1] {
         return;
@@ -42,7 +45,7 @@ pub(super) fn emit_custom_runs(
     } else {
         &custom.measured.lines
     };
-    for line in lines {
+    for (line_index, line) in lines.iter().enumerate() {
         let top_pt = finite_or_zero(line.top);
         let height_pt = non_neg_finite(line.height);
         let line_top = origin_px[1] + top_pt * cs_tk;
@@ -73,17 +76,26 @@ pub(super) fn emit_custom_runs(
             else {
                 continue;
             };
+            let deco = deco_at_byte(line_bytes.start, false);
+            let link_url = link_at_byte(line_bytes.start);
             rec.push(PaintCommand::Text(PaintTextRun {
+                element_index,
                 key: key.clone(),
+                line_index,
                 display: display.clone(),
                 bytes: line_bytes.clone(),
                 baseline_origin: [line_x0_px * inv_s, baseline_y],
                 style: base_style,
                 resolved_family: base_family.clone(),
                 color: cl_color,
+                underline: deco.underline,
+                strikethrough: deco.strikethrough,
+                overline: deco.overline,
+                link_url,
                 rtl: false,
                 redacted,
                 placeholder,
+                marker: false,
                 clusters: vec![PaintCluster {
                     bytes: line_bytes,
                     x: 0.0,
@@ -106,19 +118,25 @@ pub(super) fn emit_custom_runs(
             continue;
         }
 
-        let mut cur_color: Option<Color> = None;
+        let mut cur_style: Option<(Color, RunDeco)> = None;
+        let mut cur_link: Option<Arc<str>> = None;
         let mut cur_x_px: f32 = 0.0;
         let mut cur_start: usize = usize::MAX;
         let mut cur_end: usize = 0;
         let mut clusters: Vec<PaintCluster> = Vec::new();
 
         let flush = |rec: &mut SnapshotRecorder,
-                     cur_color: &mut Option<Color>,
+                     cur_style: &mut Option<(Color, RunDeco)>,
+                     cur_link: &mut Option<Arc<str>>,
                      cur_x_px: f32,
                      cur_start: &mut usize,
                      cur_end: &mut usize,
                      clusters: &mut Vec<PaintCluster>| {
-            let Some(c) = cur_color.take() else { return };
+            let Some((c, deco)) = cur_style.take() else {
+                *cur_link = None;
+                return;
+            };
+            let link_url = cur_link.take();
             if clusters.is_empty() {
                 return;
             }
@@ -128,16 +146,23 @@ pub(super) fn emit_custom_runs(
                 0..0
             };
             rec.push(PaintCommand::Text(PaintTextRun {
+                element_index,
                 key: key.clone(),
+                line_index,
                 display: display.clone(),
                 bytes,
                 baseline_origin: [cur_x_px * inv_s, baseline_y],
                 style: base_style,
                 resolved_family: base_family.clone(),
                 color: c,
+                underline: deco.underline,
+                strikethrough: deco.strikethrough,
+                overline: deco.overline,
+                link_url,
                 rtl: false,
                 redacted,
                 placeholder,
+                marker: false,
                 clusters: std::mem::take(clusters),
             }));
             *cur_start = usize::MAX;
@@ -158,14 +183,17 @@ pub(super) fn emit_custom_runs(
             let resolved = color_at_byte(disp_r.start, Some(base_color))
                 .map(|c| scale_color_alpha(c, o));
             let Some(cl_color) = resolved else {
-                flush(rec, &mut cur_color, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
                 continue;
             };
-            if cur_color.is_some_and(|prev| prev != cl_color) {
-                flush(rec, &mut cur_color, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+            let cl_deco = deco_at_byte(disp_r.start, false);
+            let cl_link = link_at_byte(disp_r.start);
+            if cur_style.is_some_and(|prev| prev != (cl_color, cl_deco) || cur_link != cl_link) {
+                flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
             }
-            if cur_color.is_none() {
-                cur_color = Some(cl_color);
+            if cur_style.is_none() {
+                cur_style = Some((cl_color, cl_deco));
+                cur_link = cl_link;
                 cur_x_px = cl_x_px;
             }
             let rel_x_pt = (cl_x_px - cur_x_px) * inv_s;
@@ -177,6 +205,6 @@ pub(super) fn emit_custom_runs(
                 advance: cl_adv_px * inv_s,
             });
         }
-        flush(rec, &mut cur_color, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+        flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
     }
 }

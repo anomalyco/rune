@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use super::{DragMeta, FileEvent, RuntimeCore, clear_tx_drag, set_tx_drag};
+use super::{DragMeta, DropContent, FileDrop, FileEvent, RuntimeCore, clear_tx_drag, set_tx_drag};
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::el::{DropFeedback, DropInfo, FileDragId};
 use crate::runtime::{Action, AppDriver};
@@ -116,14 +116,14 @@ impl RuntimeCore {
             let aim = o.aimed.flatten()?;
             o.tx_op_override.map(|op| (aim.0, op))
         });
-        self.frame.queue.push(Action::Files(FileEvent::DropHandles {
+        self.frame.queue.push(Action::Files(FileEvent::Drop(Box::new(FileDrop {
             id,
-            handles: handles.into(),
+            content: DropContent::Handles(handles.into()),
             at,
             meta: DragMeta { mods, allowed, selected: operation },
             operation,
             prev_override,
-        }));
+        }))));
     }
 
     /// Whether the most recent file drop was claimed by a Rune drop target (and clears the flag).

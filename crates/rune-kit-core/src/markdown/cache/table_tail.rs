@@ -173,7 +173,7 @@ pub(super) fn detect_table_tail(
     if has_ref_def || edited {
         return TableTail::None;
     }
-    let (Some(Block::Table(t)), Some(BlockMap::Table { head: head_maps, rows: row_maps })) =
+    let (Some(Block::Table(t)), Some(BlockMap::Table(table_map))) =
         (blocks.last(), maps.last())
     else {
         return TableTail::None;
@@ -182,8 +182,8 @@ pub(super) fn detect_table_tail(
     if cols == 0
         || cols > MAX_TABLE_COLUMNS
         || t.head.len() != cols
-        || head_maps.len() != cols
-        || t.rows.len() != row_maps.len()
+        || table_map.head.len() != cols
+        || t.rows.len() != table_map.rows.len()
     {
         return TableTail::None;
     }
@@ -265,13 +265,13 @@ pub(super) fn plan_table_tail(
     if open.settled_rows.saturating_mul(cols) >= MAX_TABLE_TAIL_CELLS {
         return None;
     }
-    let (Some(Block::Table(t)), Some(BlockMap::Table { rows: map_rows, .. })) = (base.doc.0.last(), base.doc.4.last())
+    let (Some(Block::Table(t)), Some(BlockMap::Table(tm))) = (base.doc.0.last(), base.doc.4.last())
     else {
         return None;
     };
     if t.align.len() != cols
         || t.head.len() != cols
-        || t.rows.len() != map_rows.len()
+        || t.rows.len() != tm.rows.len()
         || open.settled_rows > t.rows.len()
         || base.doc.3.last() != Some(&open.table_start)
     {
@@ -338,11 +338,11 @@ fn remap_block_map(root: &mut BlockMap, prefix_len: usize, tail_start: usize) ->
                     stack.push(child);
                 }
             }
-            BlockMap::Table { head, rows } => {
-                for m in head {
+            BlockMap::Table(tm) => {
+                for m in &mut tm.head {
                     remap_span_map(m, prefix_len, tail_start)?;
                 }
-                for row in rows {
+                for row in &mut tm.rows {
                     for m in row {
                         remap_span_map(m, prefix_len, tail_start)?;
                     }
@@ -412,11 +412,12 @@ pub(super) fn extend_table_tail_owned(
 
     let mut m_blocks_iter = m_blocks.into_iter();
     let mut m_maps_iter = m_maps.into_iter();
-    let (Some(Block::Table(mini_table)), Some(BlockMap::Table { rows: mut mini_row_maps, .. })) =
+    let (Some(Block::Table(mini_table)), Some(BlockMap::Table(mut mini_table_map))) =
         (m_blocks_iter.next(), m_maps_iter.next())
     else {
         return None;
     };
+    let mini_row_maps = &mut mini_table_map.rows;
     if mini_table.align.len() != align_len
         || mini_table.rows.len() != mini_row_maps.len()
         || base.doc.0.last().is_none_or(|b| !matches!(b, Block::Table(bt) if bt.align == mini_table.align))
@@ -424,7 +425,7 @@ pub(super) fn extend_table_tail_owned(
         return None;
     }
 
-    for row in &mut mini_row_maps {
+    for row in mini_row_maps.iter_mut() {
         for map in row {
             remap_span_map(map, prefix_len, open.tail_start)?;
         }
@@ -534,11 +535,12 @@ pub(super) fn extend_table_tail_owned(
     let (mut blocks, blocks_cloned) = rc_into_vec(blocks_rc);
     let (mut maps, maps_cloned) = rc_into_vec(maps_rc);
     let (old_rows_cap, old_map_rows_cap, dropped_row_bytes, new_rows_cap, new_map_rows_cap, added_row_bytes) = {
-        let (Some(Block::Table(t)), Some(BlockMap::Table { rows: map_rows, .. })) =
+        let (Some(Block::Table(t)), Some(BlockMap::Table(tm))) =
             (blocks.get_mut(last_idx), maps.get_mut(last_idx))
         else {
             return None;
         };
+        let map_rows = &mut tm.rows;
         let old_rc = t.rows.capacity();
         let old_mrc = map_rows.capacity();
         let dropped = if blocks_cloned || maps_cloned {
@@ -551,7 +553,7 @@ pub(super) fn extend_table_tail_owned(
         t.rows.extend(mini_table.rows);
         t.open = mini_table.open;
         map_rows.truncate(open.settled_rows);
-        map_rows.extend(mini_row_maps);
+        map_rows.extend(mini_table_map.rows);
         let added = if blocks_cloned || maps_cloned {
             0
         } else {
@@ -566,12 +568,12 @@ pub(super) fn extend_table_tail_owned(
     let prev_pb = meta.pop()?;
     let prev_bytes = prev_pb.heap_bytes();
     let updated_table_pb = {
-        let (Some(Block::Table(t)), Some(BlockMap::Table { rows: map_rows, .. })) =
+        let (Some(Block::Table(t)), Some(BlockMap::Table(tm))) =
             (blocks.get(last_idx), maps.get(last_idx))
         else {
             return None;
         };
-        memo::extend_table_meta(prev_pb, t, map_rows, open.settled_rows, shrink_closed_table)?
+        memo::extend_table_meta(prev_pb, t, &tm.rows, open.settled_rows, shrink_closed_table)?
     };
     meta_bytes = meta_bytes.saturating_sub(prev_bytes) + updated_table_pb.heap_bytes();
     meta.push(updated_table_pb);

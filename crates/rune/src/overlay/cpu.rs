@@ -303,6 +303,7 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
             .lcd(false)
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
+            .backdrop_filters(rt.backdrop_filters())
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(false)
             .font_smoothing(rt.font_smoothing());

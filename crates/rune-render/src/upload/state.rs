@@ -81,9 +81,11 @@ pub struct Uploads {
     pub batch_runs: u64,
 }
 
+/// Rust-heap breakdown gauge tracking GPU upload baseline, staging scratch, and occlusion buffers.
+pub(crate) static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
+
 impl Default for Uploads {
     fn default() -> Uploads {
-        static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
         Uploads {
             staging: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -179,13 +181,14 @@ impl Uploads {
             .clone()
     }
 
-    /// Syncs `rune.render.uploads` for `baseline`, `lists`, and `promoted` retained capacities.
+    /// Syncs `rune.render.uploads` for `baseline`, `lists`, `promoted`, and `occlusion`
+    /// retained capacities.
     #[inline]
     pub fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             let scratch = (self.lists.capacity() + self.promoted.capacity())
                 * std::mem::size_of::<Instance>();
-            self.gauge.set(self.baseline.heap_bytes() + scratch);
+            self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
 
@@ -207,6 +210,7 @@ impl Uploads {
             self.lists = Vec::new();
         }
         self.promoted = Vec::new();
+        self.occlusion.trim_unused();
         self.sync_gauge();
     }
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).

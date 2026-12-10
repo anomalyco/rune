@@ -17,6 +17,9 @@ pub(crate) struct Extract {
     pub a11y_ranges: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Extract>() == 4);
+
 impl Extract {
     /// Copying: the authored text without its uncopied bytes.
     pub(crate) const COPY: Extract = Extract { authored: true, drop_uncopied: true, labels: false, a11y_ranges: false };
@@ -74,26 +77,30 @@ fn wipe_text_helps(helps: &mut Vec<crate::el::TextHelp>) {
 /// touching exclusions (`label.is_empty()`) while keeping touching non-empty labels distinct.
 pub(crate) fn sort_dedup_a11y_replacements(list: &mut Vec<(u32, u32, String)>) {
     list.sort_by_key(|&(s, e, _)| (s, e));
-    let mut out: Vec<(u32, u32, String)> = Vec::with_capacity(list.len());
-    for (s, e, label) in list.drain(..) {
+    let mut write = 0usize;
+    for read in 0..list.len() {
+        let (s, e) = (list[read].0, list[read].1);
         if s >= e {
             continue;
         }
-        if let Some(prev) = out.last_mut() {
-            let start = s.max(prev.1);
+        if write > 0 {
+            let prev_end = list[write - 1].1;
+            let start = s.max(prev_end);
             if start >= e {
                 continue;
             }
-            if start == prev.1 && prev.2.is_empty() && label.is_empty() {
-                prev.1 = e;
+            if start == prev_end && list[write - 1].2.is_empty() && list[read].2.is_empty() {
+                list[write - 1].1 = e;
                 continue;
             }
-            out.push((start, e, label));
-        } else {
-            out.push((s, e, label));
+            list[read].0 = start;
         }
+        if write != read {
+            list.swap(write, read);
+        }
+        write += 1;
     }
-    *list = out;
+    list.truncate(write);
 }
 
 /// Emits the sub-ranges of `a..b` outside sorted disjoint `reps` into `cuts`.

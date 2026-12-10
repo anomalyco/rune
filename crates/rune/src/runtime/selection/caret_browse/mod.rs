@@ -420,11 +420,12 @@ impl RuntimeCore {
             return false;
         }
         let Some(host) = self.caret_browsing_focused_host() else { return false };
-        if !one.key_repeat && matches!(ev.key, crate::Key::Command('a' | 'c')) && self.selection_key(app, ev, one) {
+        let key_platform = self.kbd.key_platform;
+        if !one.key_repeat && matches!(ev.edit_command_on(key_platform), Some('a' | 'c')) && self.selection_key(app, ev, one) {
             one.live_only();
             return true;
         }
-        let Some((mov, shift)) = crate::edit::classify_caret_key(ev, cfg!(any(target_os = "macos", target_os = "ios")), false) else {
+        let Some((mov, shift)) = crate::edit::classify_caret_key_on(ev, key_platform, false) else {
             return false;
         };
         self.move_selection_in_host(app, host, mov, shift, pending::Scope::FocusedCaretHost, one)
@@ -439,7 +440,7 @@ impl RuntimeCore {
         if self.focused_input().is_some() {
             return false;
         }
-        let Some((mov, true)) = crate::edit::classify_caret_key(ev, cfg!(any(target_os = "macos", target_os = "ios")), false) else {
+        let Some((mov, true)) = crate::edit::classify_caret_key_on(ev, self.kbd.key_platform, false) else {
             return false;
         };
         if !self.has_nonempty_selection() && !self.edit.selectable.phase.keyboard_extended() {

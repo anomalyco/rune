@@ -685,16 +685,27 @@ pub(crate) fn with_scene<S: 'static>(spec: &AppSpec<S>, mut s: S, scene: Option<
     s
 }
 
+struct SceneList<'a, S>(&'a [(&'static str, fn(&mut S))]);
+
+impl<S> std::fmt::Display for SceneList<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (name, _)) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(name)?;
+        }
+        Ok(())
+    }
+}
+
 /// Resolves `name` in `spec.scenes`, returning the scene callback or the CLI error message.
 pub(crate) fn resolve_scene<S: 'static>(spec: &AppSpec<S>, name: &str) -> Result<fn(&mut S), String> {
     spec.scenes
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, f)| *f)
-        .ok_or_else(|| {
-            let names: Vec<_> = spec.scenes.iter().map(|(n, _)| *n).collect();
-            format!("no scene {name:?}; scenes: {}", names.join(", "))
-        })
+        .ok_or_else(|| format!("no scene {name:?}; scenes: {}", SceneList(spec.scenes)))
 }
 
 /// Applies the named scene to `s`, returning an error when `scene` is not in `spec.scenes`.

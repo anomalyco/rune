@@ -82,7 +82,7 @@ use draw::RunKind;
 use pass::{ActivePass, Backdrop};
 
 pub use Renderer as RendererCore;
-pub use backdrop_blur::MAX_BACKDROP_BLURS;
+pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, MAX_BACKDROP_BLURS};
 pub use damaged::KeptDraw;
 pub use damaged::MAX_RECTS;
 #[cfg(not(target_arch = "wasm32"))]

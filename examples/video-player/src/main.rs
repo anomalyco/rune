@@ -69,9 +69,11 @@ fn state() -> Viewer {
     let (source, preferred_output) = parse_args(rune::extra_args());
     let source_str = source
         .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/rune/tests/fixtures/rgbw.mp4").into());
-    let ext = source_str.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    let is_audio = source_str
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| AUDIO.iter().any(|&a| ext.eq_ignore_ascii_case(a)));
     let source: MediaSource = source_str.into();
-    let clip = if AUDIO.contains(&ext.as_str()) {
+    let clip = if is_audio {
         Player::audio(source.clone())
     } else {
         let clip = Player::new(source.clone());

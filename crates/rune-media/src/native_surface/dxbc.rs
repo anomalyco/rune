@@ -54,7 +54,14 @@ pub(super) fn pipeline(device: &wgpu::Device, make: impl FnOnce(&wgpu::ShaderMod
 fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FRESH.get_or_init(|| {
-        let now = blake3::hash(super::pipeline::WGSL.replace("\r\n", "\n").as_bytes()).to_hex();
+        let mut hasher = blake3::Hasher::new();
+        for (i, part) in super::pipeline::WGSL.split("\r\n").enumerate() {
+            if i > 0 {
+                hasher.update(b"\n");
+            }
+            hasher.update(part.as_bytes());
+        }
+        let now = hasher.finalize().to_hex();
         let fresh = !VERTEX.is_empty() && !FRAGMENT.is_empty() && now.as_str() == VIDEO_DXBC_WGSL_BLAKE3;
         if !fresh {
             eprintln!("rune: the precompiled DX12 video shader was built from other WGSL (blake3 {VIDEO_DXBC_WGSL_BLAKE3}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");

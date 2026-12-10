@@ -2,7 +2,7 @@
 //! A press, a drag, a release and the ways a selection is made at once or cleared are events, and
 //! [`step`] moves between the three; what resolving the selection's texts asks for afterwards
 //! (pinning its virtual rows, sealing the texts between its ends) comes back as effects.
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::machine::Effects;
 
@@ -22,7 +22,7 @@ pub(in crate::runtime) struct TextSel {
     /// Hashes of mounted rows strictly between the selection's anchor and focus in a virtual
     /// list. It sits beside the phase so a new selection clears it in place and keeps its
     /// buckets; with nothing selected it's empty.
-    pub(in crate::runtime) mounted_between: HashMap<String, u64>,
+    pub(in crate::runtime) mounted_between: FxHashMap<String, u64>,
     /// The list scrolling while the held pointer stays at its edge.
     pub(in crate::runtime) edge: super::edge_scroll::EdgeScroll,
     /// Sticky horizontal column (unscrolled layout points) kept across Up/Down/PageUp/PageDown
@@ -40,7 +40,7 @@ pub(in crate::runtime) struct TextSel {
     pub(in crate::runtime) host_scroll_delta: [f32; 2],
     /// Canonical tree paths of `El::selection_group` nodes whose Rune highlight and selectable
     /// `touch_selection_snapshot` are hidden while an embedding host draws native selection UI.
-    pub(in crate::runtime) hidden_ui_groups: HashSet<String>,
+    pub(in crate::runtime) hidden_ui_groups: FxHashSet<String>,
     /// Active frozen read-only text snapshots (`El::freeze_while_selected`), keyed by path.
     pub(in crate::runtime) frozen_texts: super::freeze::FrozenMap,
     /// Set only when releasing a frozen snapshot that had deferred app commit changes, so the
@@ -67,7 +67,7 @@ impl Default for TextSel {
             presses: Default::default(),
             shift: false,
             pick: Default::default(),
-            mounted_between: HashMap::default(),
+            mounted_between: FxHashMap::default(),
             edge: Default::default(),
             goal_x: None,
             affinity: parley::Affinity::Downstream,
@@ -75,8 +75,8 @@ impl Default for TextSel {
             revision: 0,
             edge_scroll_rev: 0,
             host_scroll_delta: [0.0, 0.0],
-            hidden_ui_groups: HashSet::default(),
-            frozen_texts: HashMap::default(),
+            hidden_ui_groups: FxHashSet::default(),
+            frozen_texts: FxHashMap::default(),
             unfroze_dirty: false,
         }
     }
@@ -103,31 +103,34 @@ pub(in crate::runtime) enum Phase {
     #[default]
     Empty,
     /// A selection no press is making.
-    Placed(Selection),
+    Placed(Box<Selection>),
     /// A selection last stepped by keyboard `Shift`+navigation, kept extendable even while
     /// transiently crossing `anchor == focus` until cleared or replaced.
-    Keyboard(Selection),
+    Keyboard(Box<Selection>),
     /// A primary press armed a drag anchored at `selection.origin` without placing a selection or
     /// moving any caret unless the pointer drags (following `arm`). `prior` keeps a collapsed caret
     /// to restore on a bare click when `arm` preserves it.
-    Armed { selection: Selection, prior: Option<Box<Selection>>, arm: Arm },
+    Armed { selection: Box<Selection>, prior: Option<Box<Selection>>, arm: Arm },
     /// The held press is extending this selection by `unit`, keeping whole the unit it began on
     /// (`Selection::origin`).
-    Dragging { selection: Selection, unit: Unit },
+    Dragging { selection: Box<Selection>, unit: Unit },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Phase>() <= 32);
 
 impl Phase {
     pub(in crate::runtime) fn selection(&self) -> Option<&Selection> {
         match self {
             Phase::Empty | Phase::Armed { .. } => None,
-            Phase::Placed(s) | Phase::Keyboard(s) | Phase::Dragging { selection: s, .. } => Some(s),
+            Phase::Placed(s) | Phase::Keyboard(s) | Phase::Dragging { selection: s, .. } => Some(s.as_ref()),
         }
     }
 
     pub(in crate::runtime) fn selection_mut(&mut self) -> Option<&mut Selection> {
         match self {
             Phase::Empty | Phase::Armed { .. } => None,
-            Phase::Placed(s) | Phase::Keyboard(s) | Phase::Dragging { selection: s, .. } => Some(s),
+            Phase::Placed(s) | Phase::Keyboard(s) | Phase::Dragging { selection: s, .. } => Some(s.as_mut()),
         }
     }
 
@@ -148,8 +151,8 @@ impl Phase {
     /// `Some(arm)` while armed).
     pub(in crate::runtime) fn drag_selection(&self) -> Option<(&Selection, Unit, Option<Arm>)> {
         match self {
-            Phase::Dragging { selection, unit } => Some((selection, *unit, None)),
-            Phase::Armed { selection, arm, .. } => Some((selection, Unit::Char, Some(*arm))),
+            Phase::Dragging { selection, unit } => Some((selection.as_ref(), *unit, None)),
+            Phase::Armed { selection, arm, .. } => Some((selection.as_ref(), Unit::Char, Some(*arm))),
             Phase::Empty | Phase::Placed(_) | Phase::Keyboard(_) => None,
         }
     }
@@ -248,7 +251,7 @@ pub(in crate::runtime) enum Effect {
 pub(in crate::runtime) fn step(phase: &mut Phase, event: Event<'_>) -> Effects<Effect> {
     match event {
         Event::Press { path, content, unit, origin } => {
-            *phase = Phase::Dragging { selection: Selection::new(path, content, origin, origin), unit };
+            *phase = Phase::Dragging { selection: Box::new(Selection::new(path, content, origin, origin)), unit };
             Effects::one(Effect::Seal)
         }
         Event::Arm { path, content, at, arm } => {
@@ -257,11 +260,11 @@ pub(in crate::runtime) fn step(phase: &mut Phase, event: Event<'_>) -> Effects<E
                 (_, Phase::Placed(prev) | Phase::Keyboard(prev))
                     if prev.anchor == prev.focus && prev.far.is_none() =>
                 {
-                    Some(Box::new(prev))
+                    Some(prev)
                 }
                 _ => None,
             };
-            *phase = Phase::Armed { selection: Selection::new(path, content, (at, at), (at, at)), prior, arm };
+            *phase = Phase::Armed { selection: Box::new(Selection::new(path, content, (at, at), (at, at))), prior, arm };
             Effects::one(Effect::SyncPins)
         }
         Event::Extend { focus, far } => {
@@ -311,7 +314,7 @@ pub(in crate::runtime) fn step(phase: &mut Phase, event: Event<'_>) -> Effects<E
                     Effects::none()
                 }
                 Phase::Armed { prior, .. } => {
-                    *phase = prior.map_or(Phase::Empty, |p| Phase::Placed(*p));
+                    *phase = prior.map_or(Phase::Empty, Phase::Placed);
                     Effects::one(Effect::SyncPins)
                 }
                 other => {
@@ -332,7 +335,7 @@ pub(in crate::runtime) fn step(phase: &mut Phase, event: Event<'_>) -> Effects<E
             Effects::one(Effect::Seal)
         }
         Event::Select(selection) => {
-            *phase = Phase::Placed(selection);
+            *phase = Phase::Placed(Box::new(selection));
             Effects::one(Effect::Seal)
         }
         Event::Clear => {

@@ -55,9 +55,14 @@ pub(super) trait SceneOps {
 static REPLAY_ONLY: &[(char, &str)] = &[('r', "Replay")];
 
 fn order_triggers(mut keys: Vec<(char, &'static str)>) -> Vec<(char, &'static str)> {
-    let replay = keys.iter().position(|(k, _)| *k == 'r').map_or(('r', "Replay"), |i| keys.remove(i));
-    keys.insert(0, replay);
-    keys
+    if let Some(i) = keys.iter().position(|(k, _)| *k == 'r') {
+        keys[..=i].rotate_right(1);
+        return keys;
+    }
+    let mut out = Vec::with_capacity(keys.len() + 1);
+    out.push(('r', "Replay"));
+    out.extend(keys);
+    out
 }
 
 /// Non-generic playground UI state, story metadata, navigation, chrome and own-state stages.

@@ -157,6 +157,25 @@ pub(in crate::runtime) fn replace_color(
     (c, w)
 }
 
+/// Resolves painted corner radii (in pixels or scaled points) through optional declarative
+/// group-hover and own-hover radius overrides. Direct `hover` wins over `group`; both switch
+/// discretely without animation, falling back to `rest` when neither hover predicate is active.
+#[inline]
+pub(in crate::runtime) fn resolve_radius(
+    rest: [f32; 4],
+    (group, grp_v): (Option<f32>, f32),
+    (hover, hov_v): (Option<f32>, f32),
+    scale: f32,
+) -> [f32; 4] {
+    if let Some(h) = hover && hov_v > 0.0 {
+        [h * scale; 4]
+    } else if let Some(g) = group && grp_v > 0.0 {
+        [g * scale; 4]
+    } else {
+        rest
+    }
+}
+
 /// Which of a node's colours a live value owns. A commit leaves those tracks to the latch.
 #[derive(Clone, Copy, Default)]
 pub(in crate::runtime) struct LiveColors {

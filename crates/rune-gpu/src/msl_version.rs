@@ -14,6 +14,8 @@
 //! (the same baseline Rune's precompiled wgpu uber shader uses) so the caller can cache the lower
 //! version once per device.
 
+use std::fmt::Write;
+
 /// Highest initial MSL version requested on devices that do not support `MTLGPUFamily::Metal3`.
 pub(crate) const METAL2_MAX_MSL: (u8, u8) = (3, 1);
 
@@ -156,16 +158,20 @@ const _: () = {
 };
 
 /// Annotates `first` with any lower MSL versions that were also rejected.
-pub(crate) fn format_fallback_error(first: String, tried_lower: &[(u8, u8)]) -> String {
+pub(crate) fn format_fallback_error(mut first: String, tried_lower: &[(u8, u8)]) -> String {
     if tried_lower.is_empty() {
         return first;
     }
-    let list = tried_lower
-        .iter()
-        .map(|(major, minor)| format!("{major}.{minor}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{first} (also rejected MSL {list})")
+    first.reserve(" (also rejected MSL )".len() + tried_lower.len() * 6);
+    first.push_str(" (also rejected MSL ");
+    for (i, &(major, minor)) in tried_lower.iter().enumerate() {
+        if i > 0 {
+            first.push_str(", ");
+        }
+        write!(first, "{major}.{minor}").ok();
+    }
+    first.push(')');
+    first
 }
 
 /// Runs `try_version` starting at `start`, stepping down through [`fallback_sequence`] only when

@@ -40,6 +40,13 @@ pub(super) struct Turn {
     /// This layer's own local transform (re-used when reopening an ancestor layer for lifted nodes).
     pub(super) own: LayerTransform,
     pub(super) outer_clip: [f32; 4],
+    /// Composed uniform scale hoisted onto GPU affine layers from transient `Transition::scale`
+    /// (`1.0` for all non-presence-scale turns) so `ElementInfo::scale` / `MotionElement::scale`
+    /// stay exact while descendants paint at resting `1.0`.
+    pub(super) presence_scale: f32,
+    /// True iff every transform in this chain is an upright axis-aligned GPU presence scale
+    /// (no rotation, skew, non-uniform scale, or perspective), preserving descendant pixel snapping.
+    pub(super) axis_aligned_scale: bool,
 }
 
 /// Resolves a node's own layer transform from its presented `rotate` (radians clockwise),
@@ -234,6 +241,134 @@ fn resolve_perspective_turn(
     Some(LayerTransform::Perspective(hom))
 }
 
+#[inline]
+fn node_blocks_gpu_presence_scale(m: &Node) -> bool {
+    m.native_view.is_some()
+        || m.vis.surface.is_some()
+        || m.material.is_some()
+        || m.vis.backdrop_blur != 0.0
+        || m.vis.effect.is_some()
+        || m.vis.cold.get().is_some_and(|c| {
+            c.shader.is_some() || c.screen_units.resolve(crate::el::ScreenScale::NONE).any()
+        })
+}
+
+#[inline]
+fn is_descendant_of(nodes: &[Node], mut idx: usize, root: usize) -> bool {
+    while let Some(p) = nodes[idx].parent() {
+        if p == root {
+            return true;
+        }
+        if p < root || p >= idx {
+            return false;
+        }
+        idx = p;
+    }
+    false
+}
+
+/// True if `root` or any descendant (live in `0..present_len` or retained exiting in
+/// `nodes[present_len..]`) uses screen-unit sizing (`screen_text` / `non_scaling_strokes`), an
+/// OS-hosted view/material (`NativeView`, `SystemMaterial`), a `NativeSurface`, or a
+/// backdrop/shader effect that cannot be hoisted unchanged into a GPU-scaled offscreen layer.
+fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: usize) -> bool {
+    let live_end = present_len.min(nodes.len());
+    if node_blocks_gpu_presence_scale(&nodes[root]) {
+        return true;
+    }
+    if root < live_end {
+        let mut j = root + 1;
+        while j < live_end && nodes[j].parent().is_some_and(|p| p >= root) {
+            if node_blocks_gpu_presence_scale(&nodes[j]) {
+                return true;
+            }
+            j += 1;
+        }
+    }
+    if live_end == nodes.len() {
+        return false;
+    }
+    let tail_start = live_end.max(root + 1);
+    for (offset, m) in nodes[tail_start..].iter().enumerate() {
+        if node_blocks_gpu_presence_scale(m) && is_descendant_of(nodes, tail_start + offset, root) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the transient presence uniform scale to hoist onto a GPU `LayerTransform::Affine`
+/// composite when a multi-node isolating GPU subtree is animating `Transition::scale` without
+/// other transforms/filters. Inner instances then stay invariant at resting `1.0` (keeping crisp
+/// atlas text without `Emit::Outline`) so `LayerRenderSig` reuses the encoded offscreen texture.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gpu_presence_scale(
+    nodes: &[Node],
+    present_len: usize,
+    i: usize,
+    p: &rune_motion::Presented,
+    pinh: &Inh,
+    pcold: &InhCold,
+    is_cpu: bool,
+    is_snapshot: bool,
+    isolate: bool,
+    has_children: bool,
+    presence_scales: bool,
+    other_scale_active: bool,
+    dissolve: bool,
+    additive_parent: bool,
+    is_flight: bool,
+    own_rotate_y: f32,
+) -> Option<f32> {
+    let n = &nodes[i];
+    let k = p.transform.scale.x;
+    if is_cpu
+        || is_snapshot
+        || !isolate
+        || !has_children
+        || !presence_scales
+        || other_scale_active
+        || !k.is_finite()
+        || k <= 0.0
+        || (k - 1.0).abs() <= 1e-5
+        || p.blur != 0.0
+        || dissolve
+        || additive_parent
+        || n.vis_flags.cache()
+        || is_flight
+        || pinh.in_cache()
+        || pinh.skip_paint()
+        || !p.mask.is_none()
+        || p.transform.rotate != 0.0
+        || own_rotate_y != 0.0
+        || n.vis.has_layer_affine()
+        || !n.vis.cutouts.is_empty()
+        || !n.vis.blend_mode().is_normal()
+        || n.vis.cold.get().is_some_and(|c| c.mask.is_some() || c.motion_blur.is_some())
+        || n.vis.resolve_screen_units(pcold.screen_units).any()
+        || subtree_blocks_gpu_presence_scale(nodes, present_len, i)
+    {
+        return None;
+    }
+    Some(k)
+}
+
+/// Builds a pure uniform-scale `LayerTransform::Affine` about device-pixel `pivot`.
+#[inline]
+pub(super) fn resolve_presence_scale_turn(scale: f32, pivot: [f32; 2]) -> Option<LayerTransform> {
+    if !scale.is_finite() || scale <= 0.0 || (scale - 1.0).abs() <= 1e-5 {
+        return None;
+    }
+    let k = f64::from(scale);
+    let px = f64::from(pivot[0]);
+    let py = f64::from(pivot[1]);
+    let tx = (px - k * px) as f32;
+    let ty = (py - k * py) as f32;
+    let mat = [scale, 0.0, 0.0, scale, tx, ty];
+    mat.iter().all(|v| v.is_finite()).then_some(LayerTransform::Affine(mat))
+}
+
 /// The composed turn for a node under `Inh::turn` index `inherited` with optional `own` layer
 /// transform: pushed onto `turns` when it transforms itself. Off the paint loop's common path.
 #[cold]
@@ -242,13 +377,30 @@ pub(super) fn compose_turn(
     turns: &mut Vec<Turn>,
     inherited: u32,
     own: Option<LayerTransform>,
+    bounds: ([f32; 4], [f32; 4]),
+) -> (Option<Turn>, u32) {
+    compose_turn_scaled(turns, inherited, own, bounds, 1.0)
+}
+
+/// Like [`compose_turn`], recording an optional hoisted uniform GPU `presence_scale`.
+#[cold]
+#[inline(never)]
+pub(super) fn compose_turn_scaled(
+    turns: &mut Vec<Turn>,
+    inherited: u32,
+    own: Option<LayerTransform>,
     (rect, outer_clip): ([f32; 4], [f32; 4]),
+    presence_scale: f32,
 ) -> (Option<Turn>, u32) {
     let above = inherited.checked_sub(1).map(|k| turns[k as usize]);
     match own {
         None => (above, inherited),
         Some(lt) => {
-            let own = Turn::from_layer(lt, rect, outer_clip);
+            let own = if (presence_scale - 1.0).abs() > 1e-5 {
+                Turn::from_presence_scale(lt, rect, outer_clip, presence_scale)
+            } else {
+                Turn::from_layer(lt, rect, outer_clip)
+            };
             let t = above.map_or(own, |t| t.after(own));
             turns.push(t);
             (Some(t), turns.len() as u32)
@@ -257,9 +409,9 @@ pub(super) fn compose_turn(
 }
 
 /// Open the layer a turned, affine, or perspective-transformed node draws into, upright, at `rect`
-/// (x, y, w, h in device pixels). The layer takes the clips from above, so the node's own clips
-/// start fresh inside it; a rectangular cut through the inherited rounded mask gets an outer scope
-/// of its own.
+/// (x, y, w, h in device pixels), returning the opened layer marker's index in `instances`.
+/// The layer takes the clips from above, so the node's own clips start fresh inside it; a
+/// rectangular cut through the inherited rounded mask gets an outer scope of its own.
 #[cold]
 #[inline(never)]
 #[allow(clippy::type_complexity)]
@@ -270,7 +422,7 @@ pub(super) fn open_turned_layer(
     rect: [f32; 4],
     own: LayerTransform,
     (clip, fade, fade_origin, rounded): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4], &mut Option<([f32; 4], [f32; 4])>),
-) {
+) -> usize {
     if let Some((mask, _)) = *rounded && intersect(*clip, mask) != mask {
         let mut marker = Instance::begin_layer(rect, *clip, Default::default());
         marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
@@ -282,9 +434,11 @@ pub(super) fn open_turned_layer(
     let mut marker = Instance::begin_layer(rect, *clip, Default::default()).with_layer_transform(own);
     marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
     if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
-    layers.push((i, instances.len(), surfaces));
+    let idx = instances.len();
+    layers.push((i, idx, surfaces));
     instances.push(marker);
     (*clip, *fade, *fade_origin, *rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
+    idx
 }
 
 pub(super) fn screen_clip_of(parent: Option<usize>, inh: &[Inh], turns: &[Turn]) -> [f32; 4] {
@@ -302,10 +456,36 @@ pub(super) fn screen_clip_of(parent: Option<usize>, inh: &[Inh], turns: &[Turn])
     }
 }
 
+impl RuntimeCore {
+    /// Effective uniform scale reported by `ElementInfo::scale` and `MotionElement::scale`,
+    /// folding any hoisted GPU presence-scale affine turn back onto `Inh::scale`.
+    #[inline]
+    pub(in crate::runtime) fn effective_element_scale(&self, i: usize, fallback: f32) -> f32 {
+        self.paint.inh_scratch.get(i).map_or(fallback, |h| {
+            let turn_scale = h
+                .turn
+                .checked_sub(1)
+                .and_then(|k| self.paint.turn_scratch.get(k as usize))
+                .map_or(1.0, |t| t.presence_scale);
+            h.scale * turn_scale
+        })
+    }
+}
+
 impl Turn {
     /// Constructs a `Turn` from a single [`LayerTransform`].
     pub(super) fn from_layer(own: LayerTransform, rect: [f32; 4], outer_clip: [f32; 4]) -> Turn {
-        Turn { hom: own.to_homography(), rect, own, outer_clip }
+        Turn { hom: own.to_homography(), rect, own, outer_clip, presence_scale: 1.0, axis_aligned_scale: false }
+    }
+
+    /// Constructs a `Turn` for a hoisted upright GPU presence-scale affine layer.
+    pub(super) fn from_presence_scale(
+        own: LayerTransform,
+        rect: [f32; 4],
+        outer_clip: [f32; 4],
+        presence_scale: f32,
+    ) -> Turn {
+        Turn { hom: own.to_homography(), rect, own, outer_clip, presence_scale, axis_aligned_scale: true }
     }
 
     /// Returns the row-major 2×3 affine `[a, b, c, d, tx, ty]` when this transform has no
@@ -330,6 +510,8 @@ impl Turn {
         Turn {
             hom,
             outer_clip: intersect(oc, ic),
+            presence_scale: self.presence_scale * inner.presence_scale,
+            axis_aligned_scale: self.axis_aligned_scale && inner.axis_aligned_scale,
             ..inner
         }
     }
@@ -398,3 +580,7 @@ mod affine_tests;
 #[cfg(test)]
 #[path = "paint/build/perspective_tests.rs"]
 mod perspective_tests;
+
+#[cfg(test)]
+#[path = "paint/build/presence_scale_tests.rs"]
+mod presence_scale_tests;

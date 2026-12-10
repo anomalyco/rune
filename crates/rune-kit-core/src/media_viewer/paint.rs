@@ -234,7 +234,8 @@ fn sample_screen_circle(center: [f32; 2], radius: f32, segments: usize) -> Vec<[
     let mut pts = Vec::with_capacity(count);
     for i in 0..count {
         let theta = (i as f32 / count as f32) * std::f32::consts::TAU;
-        pts.push([center[0] + radius * theta.cos(), center[1] + radius * theta.sin()]);
+        let (sin, cos) = theta.sin_cos();
+        pts.push([center[0] + radius * cos, center[1] + radius * sin]);
     }
     pts
 }

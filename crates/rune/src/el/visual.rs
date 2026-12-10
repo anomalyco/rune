@@ -216,6 +216,8 @@ pub struct VisualCold {
     pub(crate) shader: Option<Rc<crate::el::ElementShader>>,
     /// Backdrop blur standard deviation in points (`El::backdrop_blur`); 0 is off.
     pub(crate) backdrop_blur: f32,
+    /// Optional 5×4 sRGB vibrancy colour matrix applied to the blurred backdrop sample.
+    pub(crate) backdrop_color_matrix: Option<Box<crate::color_matrix::ColorMatrix>>,
     /// The hover track's enter and exit curves (default: snappy spring both ways).
     pub hover_motion: Option<Rc<(Anim, Anim)>>,
     /// True when `hover_motion` came from a theme/token default (`El::token_hover_motion`), so
@@ -267,6 +269,8 @@ pub struct VisualCold {
     pub(crate) child_exit_opacity_motion: Option<Box<Anim>>,
     /// `El::enter_delay`: seconds a new element holds its insertion effect before entering.
     pub(crate) enter_delay: f32,
+    /// `El::exit_delay`: seconds a removed element holds at rest before its exit starts.
+    pub(crate) exit_delay: f32,
     /// `El::motion_intent`: authored motion traits inherited by this subtree.
     pub(crate) motion_intent: crate::el::motion::MotionIntent,
     /// `El::motion(Spring::NONE)` written on this element itself, not inherited or from a
@@ -302,6 +306,11 @@ pub struct VisualCold {
     pub(crate) hover_scale: Option<f32>,
     /// `El::group_scale`: target scale multiplier while the nearest ancestor hover group is lit.
     pub(crate) group_scale: Option<f32>,
+    /// `El::hover_radius`: replacement uniform corner radius (in points) while hovered.
+    pub(crate) hover_radius: Option<f32>,
+    /// `El::group_radius`: replacement uniform corner radius (in points) while the nearest ancestor
+    /// hover group is lit.
+    pub(crate) group_radius: Option<f32>,
     /// `El::brightness_motion`: curve override for `El::brightness` changes.
     pub(crate) brightness_motion: Option<Box<Anim>>,
     /// Cold 5×4 sRGB colour-matrix filter for this element and its subtree (`El::color_matrix`,
@@ -398,6 +407,7 @@ impl Empty for VisualCold {
         effect: None,
         shader: None,
         backdrop_blur: 0.0,
+        backdrop_color_matrix: None,
         hover_motion: None,
         hover_motion_default: false,
         hover_within: None,
@@ -422,6 +432,7 @@ impl Empty for VisualCold {
         child_exit_motion: None,
         child_exit_opacity_motion: None,
         enter_delay: 0.0,
+        exit_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,
         clip_to_content: false,
@@ -439,6 +450,8 @@ impl Empty for VisualCold {
         press_brightness: None,
         hover_scale: None,
         group_scale: None,
+        hover_radius: None,
+        group_radius: None,
         brightness_motion: None,
         color_matrix: None,
         blend_mode: crate::blend_mode::BlendMode::Normal,
@@ -692,12 +705,18 @@ impl VisualFlags {
 }
 
 impl Visual {
-    /// Whether hover on this element paints a fill, border or brightness state of its own
-    /// (`El::hover`, `El::hover_fill`, `El::hover_border`, or `El::hover_brightness`).
+    /// Whether hover on this element paints a fill, border, corner radius or brightness state of
+    /// its own (`El::hover`, `El::hover_fill`, `El::hover_border`, `El::hover_radius`, or
+    /// `El::hover_brightness`).
     #[inline]
     pub(crate) fn tracks_hover_paint(&self) -> bool {
         self.hover().a > 0.0
-            || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some() || c.hover_brightness.is_some())
+            || self.cold.get().is_some_and(|c| {
+                c.hover_fill.is_some()
+                    || c.hover_border.is_some()
+                    || c.hover_radius.is_some()
+                    || c.hover_brightness.is_some()
+            })
     }
 
     /// Whether hover or an ancestor hover group scales this element (`El::hover_scale` or

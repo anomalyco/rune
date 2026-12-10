@@ -1,8 +1,7 @@
 //! Shared Wayland popup wire state types, `PopupProxies` strict-teardown container, and
 //! `xdg_positioner` enum translation helpers.
 
-use std::collections::{HashMap, HashSet};
-
+use rustc_hash::{FxHashMap, FxHashSet};
 use wayland_backend::client::Backend;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_callback::WlCallback;
@@ -145,25 +144,33 @@ pub(crate) enum WirePopupEvent {
         mods: Mods,
         modifier_state: KeyModifierState,
     },
-    KeyboardKey {
-        id: PopupId,
-        seat: u32,
-        serial: u32,
-        physical: Option<PhysicalKeyCode>,
-        logical: Option<KeyEvent>,
-        text: Option<String>,
-        consumed_mods: Mods,
-        logical_modifier: Option<Modifier>,
-        mods: Mods,
-        modifier_state: KeyModifierState,
-        pressed: bool,
-        repeat: bool,
-    },
+    KeyboardKey(Box<WireKeyEvent>),
     SeatRemoved {
         seat: u32,
     },
     DisplayLost,
 }
+
+/// Boxed payload for [`WirePopupEvent::KeyboardKey`] so high-rate pointer and frame events in
+/// the Wayland popup mailbox stay `<= 56 B`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WireKeyEvent {
+    pub id: PopupId,
+    pub seat: u32,
+    pub serial: u32,
+    pub physical: Option<PhysicalKeyCode>,
+    pub logical: Option<KeyEvent>,
+    pub text: Option<String>,
+    pub consumed_mods: Mods,
+    pub logical_modifier: Option<Modifier>,
+    pub mods: Mods,
+    pub modifier_state: KeyModifierState,
+    pub pressed: bool,
+    pub repeat: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<WirePopupEvent>() <= 56);
 
 impl WirePopupEvent {
     /// Explicit mailbox eviction tier when a host queue reaches [`MAX_PENDING_EVENTS_PER_HOST`].
@@ -185,21 +192,17 @@ impl WirePopupEvent {
             Self::PointerEnter { .. }
             | Self::PointerButton { pressed: true, .. }
             | Self::KeyboardFocus { focused: true, .. } => EvictionTier::EnterOrPress,
-            Self::KeyboardKey {
-                pressed: true,
-                repeat,
-                logical,
-                ..
-            } => {
-                let is_escape = !repeat
-                    && matches!(
-                        logical,
-                        Some(KeyEvent {
-                            key: Key::Escape,
-                            ..
-                        })
-                    );
-                if is_escape {
+            Self::KeyboardKey(key) => {
+                if !key.pressed
+                    || (!key.repeat
+                        && matches!(
+                            key.logical,
+                            Some(KeyEvent {
+                                key: Key::Escape,
+                                ..
+                            })
+                        ))
+                {
                     EvictionTier::Critical
                 } else {
                     EvictionTier::EnterOrPress
@@ -212,7 +215,6 @@ impl WirePopupEvent {
             | Self::PointerButton { pressed: false, .. }
             | Self::OutsidePointerPress
             | Self::KeyboardFocus { focused: false, .. }
-            | Self::KeyboardKey { pressed: false, .. }
             | Self::SeatRemoved { .. }
             | Self::DisplayLost => EvictionTier::Critical,
         }
@@ -528,12 +530,12 @@ pub(super) fn collect_unwind_extras(
     key: WirePopupKey,
     creation_order: &[WirePopupKey],
     grab_stack: &[WirePopupKey],
-    staged: &HashMap<WirePopupKey, StagedConfigure>,
+    staged: &FxHashMap<WirePopupKey, StagedConfigure>,
 ) -> Vec<WirePopupKey> {
     if creation_order.len() <= 1 {
         return Vec::new();
     }
-    let mut to_unwind = HashSet::new();
+    let mut to_unwind = FxHashSet::default();
     to_unwind.insert(key);
     if let Some(pos) = grab_stack.iter().position(|k| *k == key) {
         for &upper in &grab_stack[(pos + 1)..] {
@@ -563,7 +565,7 @@ pub(super) fn collect_unwind_extras(
 
 pub(super) fn resolve_seat_grab(
     grab_stack: &[WirePopupKey],
-    seats: &HashMap<u32, SeatEntry>,
+    seats: &FxHashMap<u32, SeatEntry>,
     key: WirePopupKey,
     parent_popup: Option<PopupId>,
     grab: Option<WireGrabRequest>,
@@ -606,7 +608,7 @@ pub(super) fn request_frame_callback(
     qh: &QueueHandle<QueueState>,
     backend: &Backend,
     frame_state: &mut frame_callback::State,
-    frame_callbacks: &mut HashMap<WirePopupKey, (u64, WlCallback)>,
+    frame_callbacks: &mut FxHashMap<WirePopupKey, (u64, WlCallback)>,
 ) -> Option<u64> {
     let mut requested = None;
     for effect in frame_callback::step(frame_state, frame_callback::Event::Request) {
@@ -627,7 +629,7 @@ pub(super) fn cancel_frame_callback(
     display_dead: bool,
     backend: &Backend,
     frame_state: &mut frame_callback::State,
-    frame_callbacks: &mut HashMap<WirePopupKey, (u64, WlCallback)>,
+    frame_callbacks: &mut FxHashMap<WirePopupKey, (u64, WlCallback)>,
 ) {
     let _ = frame_callback::step(frame_state, frame_callback::Event::Reset);
     if frame_callbacks
@@ -647,7 +649,7 @@ pub(super) fn cancel_frame_callback(
 /// against their parent popup's zero-origin configured geometry, never the root toplevel's CSD.
 pub(super) fn reposition_parent_geometry(
     key: WirePopupKey,
-    staged: &HashMap<WirePopupKey, StagedConfigure>,
+    staged: &FxHashMap<WirePopupKey, StagedConfigure>,
     root_window_geometry: Option<ParentGeometry>,
 ) -> Option<ParentGeometry> {
     match staged.get(&key).and_then(|s| s.parent_popup) {

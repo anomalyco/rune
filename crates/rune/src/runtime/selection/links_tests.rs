@@ -496,7 +496,7 @@ fn reference_link_decos(
                         ring,
                         corners: None,
                         pattern: None,
-                        byte,
+                        byte, line_index: line as u32,
                     });
                 }
             }
@@ -517,7 +517,7 @@ fn reference_link_decos(
                         ring: None,
                         corners: None,
                         pattern: None,
-                        byte,
+                        byte, line_index: line as u32,
                     });
                 }
             }
@@ -531,7 +531,7 @@ fn deco_snapshot(out: &[PaintedDeco]) -> Vec<([f32; 4], Color, f32, Option<(Colo
 }
 
 fn clone_decos(out: &[PaintedDeco]) -> Vec<PaintedDeco> {
-    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, corners: d.corners, pattern: d.pattern, byte: d.byte }).collect()
+    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, corners: d.corners, pattern: d.pattern, byte: d.byte, line_index: d.line_index }).collect()
 }
 
 #[test]

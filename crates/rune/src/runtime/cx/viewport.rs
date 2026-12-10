@@ -48,18 +48,39 @@ impl ViewportMetrics {
 /// Host-supplied viewport overrides in logical window points (before [`Cx::zoom`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct HostViewportState {
-    /// Explicit visible unoccluded rectangle `[x, y, width, height]` in window points, set via
-    /// [`Runtime::set_visible_viewport`](crate::Runtime::set_visible_viewport).
-    pub(crate) visible: Option<[f32; 4]>,
-    /// Stable pre-keyboard layout viewport `(width, height)` in window points when the host
-    /// shrank the layout surface for a software keyboard (`resizes-content`), or set via
-    /// [`Runtime::set_unoccluded_viewport_size`](crate::Runtime::set_unoccluded_viewport_size).
-    pub(crate) unoccluded: Option<(f32, f32)>,
-    /// Whether the host currently shrank the root layout surface for the software keyboard.
-    pub(crate) keyboard_resizes: bool,
+    /// Explicit visible unoccluded rectangle `[x, y, width, height]` in window points when
+    /// `FLAG_HAS_VISIBLE` is set (canonical `[0.0; 4]` when absent).
+    visible: [f32; 4],
+    /// Stable pre-keyboard layout viewport `(width, height)` in window points when
+    /// `FLAG_HAS_UNOCCLUDED` is set (canonical `(0.0, 0.0)` when absent).
+    unoccluded: (f32, f32),
+    /// Packed presence and `keyboard_resizes` bits.
+    flags: u8,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<HostViewportState>() <= 28);
+
 impl HostViewportState {
+    const FLAG_HAS_VISIBLE: u8 = 1 << 0;
+    const FLAG_HAS_UNOCCLUDED: u8 = 1 << 1;
+    const FLAG_KEYBOARD_RESIZES: u8 = 1 << 2;
+
+    #[inline]
+    fn visible(&self) -> Option<[f32; 4]> {
+        (self.flags & Self::FLAG_HAS_VISIBLE != 0).then_some(self.visible)
+    }
+
+    #[inline]
+    fn unoccluded(&self) -> Option<(f32, f32)> {
+        (self.flags & Self::FLAG_HAS_UNOCCLUDED != 0).then_some(self.unoccluded)
+    }
+
+    #[inline]
+    fn keyboard_resizes(&self) -> bool {
+        self.flags & Self::FLAG_KEYBOARD_RESIZES != 0
+    }
+
     /// Resolves current [`ViewportMetrics`] in view points (divided by `zoom`).
     ///
     /// Precedence for `visible`:
@@ -77,7 +98,7 @@ impl HostViewportState {
     ) -> ViewportMetrics {
         let k = if zoom.is_finite() && zoom > 1e-3 { zoom } else { 1.0 };
         let (win_w, win_h) = sanitize_size(window_size);
-        let visible = if let Some([rx, ry, rw, rh]) = self.visible {
+        let visible = if let Some([rx, ry, rw, rh]) = self.visible() {
             let x = (clean_dim(rx) / k).min(win_w);
             let y = (clean_dim(ry) / k).min(win_h);
             let w = (clean_dim(rw) / k).min((win_w - x).max(0.0));
@@ -96,40 +117,62 @@ impl HostViewportState {
         } else {
             [0.0, 0.0, win_w, win_h]
         };
-        let unoccluded = match self.unoccluded {
+        let unoccluded = match self.unoccluded() {
             Some((uw, uh)) => (clean_dim(uw) / k, clean_dim(uh) / k),
             None => (win_w, win_h),
         };
         ViewportMetrics {
             visible,
             unoccluded,
-            keyboard_resizes: self.keyboard_resizes,
+            keyboard_resizes: self.keyboard_resizes(),
         }
     }
 
     pub(crate) fn set_visible(&mut self, rect: Option<[f32; 4]>) -> bool {
         let next = rect.map(sanitize_rect);
-        if self.visible == next {
+        if self.visible() == next {
             return false;
         }
-        self.visible = next;
+        match next {
+            Some(v) => {
+                self.visible = v;
+                self.flags |= Self::FLAG_HAS_VISIBLE;
+            }
+            None => {
+                self.visible = [0.0; 4];
+                self.flags &= !Self::FLAG_HAS_VISIBLE;
+            }
+        }
         true
     }
 
     pub(crate) fn set_unoccluded(&mut self, size: Option<(f32, f32)>) -> bool {
         let next = size.map(sanitize_size);
-        if self.unoccluded == next {
+        if self.unoccluded() == next {
             return false;
         }
-        self.unoccluded = next;
+        match next {
+            Some(v) => {
+                self.unoccluded = v;
+                self.flags |= Self::FLAG_HAS_UNOCCLUDED;
+            }
+            None => {
+                self.unoccluded = (0.0, 0.0);
+                self.flags &= !Self::FLAG_HAS_UNOCCLUDED;
+            }
+        }
         true
     }
 
     pub(crate) fn set_keyboard_resizes(&mut self, resizes: bool) -> bool {
-        if self.keyboard_resizes == resizes {
+        if self.keyboard_resizes() == resizes {
             return false;
         }
-        self.keyboard_resizes = resizes;
+        if resizes {
+            self.flags |= Self::FLAG_KEYBOARD_RESIZES;
+        } else {
+            self.flags &= !Self::FLAG_KEYBOARD_RESIZES;
+        }
         true
     }
 }

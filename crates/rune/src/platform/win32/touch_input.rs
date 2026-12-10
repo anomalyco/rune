@@ -177,9 +177,11 @@ fn wm_setting_change_area(lparam: LPARAM) -> Option<String> {
     if lparam == 0 {
         return None;
     }
-    let ptr = lparam as *const u16;
+    let ptr = std::ptr::with_exposed_provenance::<u16>(lparam as usize);
     // SAFETY: on `WM_SETTINGCHANGE`, a non-zero `lParam` points to a NUL-terminated UTF-16
-    // setting-area string owned by the caller for the duration of the message.
+    // setting-area string owned by the caller for the duration of the message. The scan reads one
+    // `u16` at a time through the raw pointer and stops at the NUL or after 128 units, whichever
+    // comes first, so it never reads past either.
     let len = unsafe { (0..128usize).take_while(|&i| *ptr.add(i) != 0).count() };
     // SAFETY: `ptr` is valid for `len` `u16` elements (all non-NUL, bounded above).
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };

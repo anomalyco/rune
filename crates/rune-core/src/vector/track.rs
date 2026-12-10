@@ -385,9 +385,13 @@ impl<T> Track<T> {
     /// Appends a keyframe at `time` seconds reached from the preceding keyframe with `easing`.
     ///
     /// If `self` is [`Self::constant`], the constant value is anchored at `t = 0.0`.
+    #[inline]
     pub fn to(self, time: f32, value: T, easing: impl Into<TrackEasing>) -> Self {
+        self.to_inner(time, value, easing.into())
+    }
+
+    fn to_inner(self, time: f32, value: T, easing: TrackEasing) -> Self {
         let time = norm_time(time);
-        let easing = easing.into();
         match self.inner {
             TrackInner::Constant(prev) => Self {
                 inner: TrackInner::Keyframes {

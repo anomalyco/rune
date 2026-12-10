@@ -172,8 +172,12 @@ pub(crate) fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
         return Err("--inspect-socket pipe path must not contain control characters".into());
     }
     let normalized = raw.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix(r"\\.\pipe\").map(|_| &normalized[9..]) else {
+    // ASCII case-insensitive prefix check without lower-casing a copy of the whole path.
+    let Some(rest) = normalized
+        .get(..9)
+        .filter(|prefix| prefix.eq_ignore_ascii_case(r"\\.\pipe\"))
+        .map(|_| &normalized[9..])
+    else {
         return Err(format!(
             "--inspect-socket on Windows requires a local named pipe path starting with \\\\.\\pipe\\ (got {raw:?})"
         ));

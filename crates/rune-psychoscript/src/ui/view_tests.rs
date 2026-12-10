@@ -643,3 +643,65 @@ module.exports = {
         logged.borrow()
     );
 }
+
+#[test]
+fn ui_each_single_vec_preserves_order_and_memoization() {
+    let src = r#"
+const ui = require("@rune/ui");
+let builds = 0;
+let items = [];
+for (let i = 0; i < 32; i += 1) {
+    items.push({ id: "k" + i, ver: 1, label: "item-" + i });
+}
+module.exports = {
+    render() {
+        return ui.col({ key: "list", w: 200, h: 400 }, ui.each(items, "id", "ver", (item) => {
+            builds += 1;
+            return ui.box({ w: 200, h: 12 }, [
+                ui.box({ key: "probe-" + item.id, w: 200, h: 12 }, [ui.text(item.label)]),
+            ]);
+        }));
+    },
+    bumpOne(idx) {
+        items[idx].ver += 1;
+        items[idx].label = "updated-" + idx;
+    },
+    builds() {
+        return builds;
+    },
+};
+"#;
+    let script = Script::new("each_single_vec", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 400.0),
+        RuneEnv::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(eval_state(&rt.state, "builds").as_i64(), Some(32));
+    let check_order = |rt: &Runtime<Script>| {
+        let mut prev_y = f32::NEG_INFINITY;
+        for i in 0..32 {
+            let (_, y) = rt
+                .find(&format!("probe-k{i}"))
+                .unwrap_or_else(|| panic!("missing probe-k{i}"));
+            assert!(
+                y > prev_y,
+                "ui.each items must lay out in vertical order: probe-k{i} y={y} <= {prev_y}"
+            );
+            prev_y = y;
+        }
+    };
+    check_order(&rt);
+
+    // Bumping one item's version rebuilds only that item while reusing the other 31 memos.
+    rt.state
+        .call("bumpOne", [Data::from(7_i64)])
+        .expect("bumpOne");
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(eval_state(&rt.state, "builds").as_i64(), Some(33));
+    check_order(&rt);
+}

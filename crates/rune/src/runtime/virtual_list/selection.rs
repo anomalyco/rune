@@ -210,10 +210,12 @@ impl RuntimeCore {
             && !self.commit.virtuals.get(list_path).is_some_and(|v| v.selection.scope.inert)
     }
 
+    #[track_caller]
     pub(crate) fn offscreen_text(&self, vi: usize, ti: usize) -> &OffscreenText {
         &self.commit.virtuals.iter().nth(vi).unwrap().1.selection.pins.texts()[ti]
     }
 
+    #[track_caller]
     pub(crate) fn end_path(&self, end: EndRef) -> &str {
         match end {
             EndRef::Mounted(i) => &self.tree.nodes[i].path,
@@ -221,6 +223,7 @@ impl RuntimeCore {
         }
     }
 
+    #[track_caller]
     pub(crate) fn end_content(&self, end: EndRef) -> &str {
         match end {
             EndRef::Mounted(i) => self.content_of(i),
@@ -228,6 +231,7 @@ impl RuntimeCore {
         }
     }
 
+    #[track_caller]
     pub(crate) fn end_group_path(&self, end: EndRef) -> Option<&str> {
         match end {
             EndRef::Mounted(i) => self.group_of(i).map(|g| self.tree.nodes[g].path.as_str()),
@@ -516,7 +520,7 @@ impl RuntimeCore {
             let start = r0.saturating_add(1).max(range.start);
             let end = r1.min(range.end);
             let keys: Vec<String> = (start..end)
-                .filter_map(|r| v.keys.get(r).cloned())
+                .filter_map(|r| v.keys.get(r).map(|k| k.as_str().to_owned()))
                 .collect();
             for key in keys {
                 if let Some(hash) = self.mounted_row_hash(&list_path, &key, &g_path) {
@@ -543,7 +547,7 @@ impl RuntimeCore {
             let start = r0.saturating_add(1).max(range.start);
             let end = r1.min(range.end);
             let keys: Vec<String> = (start..end)
-                .filter_map(|r| v.keys.get(r).cloned())
+                .filter_map(|r| v.keys.get(r).map(|k| k.as_str().to_owned()))
                 .collect();
             for key in keys {
                 if let Some(hash) = self.mounted_row_hash(&list_path, &key, &g_path) {

@@ -1,5 +1,6 @@
 //! Headless `--inspect-socket` input injection and staged `snap` readback enqueueing.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,6 +23,22 @@ use super::super::windows::{HostedWindow, WindowPool, fire_in_pool};
 #[cfg(test)]
 #[path = "input_tests.rs"]
 mod tests;
+
+struct OpenWindowKeys<'a>(&'a [HostedWindow]);
+
+impl fmt::Display for OpenWindowKeys<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut any = false;
+        for w in self.0.iter().filter(|w| !w.finished()) {
+            if any {
+                f.write_str(", ")?;
+            }
+            any = true;
+            f.write_str(&w.key)?;
+        }
+        Ok(())
+    }
+}
 
 /// Outcome of dispatching an `--inspect-socket` `input` batch against a headless [`WindowPool`].
 pub(super) struct HeadlessInputOutcome {
@@ -173,15 +190,9 @@ fn dispatch_headless_input_inner(
                     .iter()
                     .rposition(|w| !w.finished() && w.key == *target)
                 else {
-                    let available: Vec<&str> = pool
-                        .windows
-                        .iter()
-                        .filter(|w| !w.finished())
-                        .map(|w| w.key.as_str())
-                        .collect();
                     return Err(format!(
                         "event {idx}: window {target:?} not found (open: {})",
-                        available.join(", ")
+                        OpenWindowKeys(&pool.windows)
                     ));
                 };
                 if next_idx != cur_idx {

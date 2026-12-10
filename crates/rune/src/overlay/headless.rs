@@ -607,8 +607,16 @@ impl HeadlessOverlay {
     /// Prints this overlay's scene list (`--list-scenes`, optionally `--json`).
     pub(crate) fn print_scenes(host: &OverlayHost, as_json: bool) {
         let names = host.app.scene_names();
-        if as_json { println!("{}", serde_json::json!(names)); }
-        else { for name in names { println!("{name}"); } }
+        if as_json {
+            // Straight to stdout, with no `serde_json::Value` array built first.
+            let mut out = std::io::stdout().lock();
+            serde_json::to_writer(&mut out, &names).ok();
+            std::io::Write::write_all(&mut out, b"\n").ok();
+        } else {
+            for name in names {
+                println!("{name}");
+            }
+        }
     }
 }
 
@@ -702,6 +710,7 @@ pub(crate) fn draw_ui_faded(
         renderer.set_layer_masks(&[]);
         renderer.set_layer_motion_blurs(&[]);
         renderer.set_layer_scroll_fade_blurs(&[]);
+        renderer.set_backdrop_filters(&[]);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &[], size);
         renderer.draw(encoder, target, clear);
         return;
@@ -738,6 +747,12 @@ pub(crate) fn draw_ui_faded(
     } else {
         let shifted: Vec<_> = rt.layer_scroll_fade_blurs().iter().cloned().map(|mut m| { m.shift_instances_from(0, 1); m }).collect();
         renderer.set_layer_scroll_fade_blurs(&shifted);
+    }
+    if rt.backdrop_filters().is_empty() {
+        renderer.set_backdrop_filters(&[]);
+    } else {
+        let shifted: Vec<_> = rt.backdrop_filters().iter().copied().map(|mut f| { f.instance = f.instance.saturating_add(1); f }).collect();
+        renderer.set_backdrop_filters(&shifted);
     }
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &wrapped, size);
     renderer.draw(encoder, target, clear);

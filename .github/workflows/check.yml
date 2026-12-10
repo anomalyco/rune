@@ -1,7 +1,7 @@
 name: check
 
 # Fast Linux and Windows MSVC compile checks for core crates (rune and rune-kit) on pull requests
-# and pushes to dev.
+# and pushes to dev, plus the Win32 lParam pointer convention guard.
 on:
   push:
     branches: [dev]
@@ -70,3 +70,15 @@ jobs:
           cargo check -p rune-kit --no-default-features --tests
       - name: Check rune-perf-monitor ui feature
         run: cargo check -p rune-perf-monitor --features ui --all-targets
+
+  # A lexical coding-convention check (seconds, no Rust toolchain), not a proof of alias safety:
+  # no raw-pointer cast of, or reference through, an lParam in the production files of
+  # crates/rune/src/platform/win32/ and crates/rune/src/window/win32/. Each run first checks the
+  # rule against built-in detections and permitted forms. The script's header says what it
+  # enforces, what it can't see, and how test-only files are handled.
+  win32-lparam-casts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: node scripts/check-win32-lparam-casts.mjs

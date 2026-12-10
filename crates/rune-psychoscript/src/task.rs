@@ -286,6 +286,10 @@ impl Sched {
         !self.defers.is_empty()
     }
 
+    pub(crate) fn has_live_defers(&self) -> bool {
+        !self.pending_defers.is_empty()
+    }
+
     pub(crate) fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
     }

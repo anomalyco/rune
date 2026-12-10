@@ -120,10 +120,10 @@ impl RuntimeCore {
         let secure = self.mirror_in_secure_subtree(i);
         let mut aria = MirrorAria::default();
         if let Some(m) = n.a11y.more.as_deref() {
-            aria.multiselectable = m.multiselectable;
-            aria.required = m.required;
-            aria.read_only = m.read_only;
-            aria.invalid = m.invalid;
+            aria.set_multiselectable(m.multiselectable());
+            aria.set_required(m.required());
+            aria.set_read_only(m.read_only);
+            aria.set_invalid(m.invalid());
             aria.role_description = self.a11y_role_description(i).map(str::to_owned);
             aria.current = m.current.map(crate::Current::as_aria);
             // Password inputs are exposed strictly as secure textboxes, never as comboboxes with
@@ -155,8 +155,10 @@ impl RuntimeCore {
             if !tokens.is_empty() { aria.controls = Some(tokens.join(" ")); }
         }
         if let Some(inp) = n.input.as_deref() {
-            aria.multiline = !inp.single_line && !secure;
-            aria.read_only |= inp.access.is_none() || self.is_node_read_only(i);
+            aria.set_multiline(!inp.single_line && !secure);
+            if inp.access.is_none() || self.is_node_read_only(i) {
+                aria.set_read_only(true);
+            }
             if !inp.placeholder.is_empty() { aria.placeholder = Some(inp.placeholder.clone()); }
         }
         aria

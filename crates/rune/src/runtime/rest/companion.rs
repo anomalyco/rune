@@ -2,6 +2,8 @@
 
 use std::cell::RefCell;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use super::super::commit_generation;
 
 type SlotCallback = std::rc::Rc<dyn Fn(&dyn std::any::Any, u64)>;
@@ -14,16 +16,16 @@ struct CompanionSlot {
 
 #[derive(Default)]
 struct CompanionInner {
-    slots: std::collections::HashMap<std::any::TypeId, CompanionSlot>,
+    slots: FxHashMap<std::any::TypeId, CompanionSlot>,
     commit_gen: std::cell::Cell<u64>,
 }
 
 #[derive(Default)]
 struct ThreadRuntimes {
     /// Live runtime IDs on this thread that have committed since their last `rest()`.
-    active: std::collections::HashSet<u64>,
+    active: FxHashSet<u64>,
     /// Most recent global `commit_generation()` recorded by each live committed runtime.
-    last_commit: std::collections::HashMap<u64, u64>,
+    last_commit: FxHashMap<u64, u64>,
 }
 
 thread_local! {
@@ -72,6 +74,7 @@ pub(in crate::runtime) struct CompanionStore {
     gpu_resources: std::cell::Cell<Option<crate::render::GpuResourceUsage>>,
     gpu_resources_hosted: std::cell::Cell<bool>,
     release_damage_copy: std::cell::Cell<bool>,
+    commits_at_last_trim: std::cell::Cell<u64>,
     gpu_resource_reads: RefCell<Vec<crate::el::GpuResourcesRead>>,
 }
 
@@ -84,6 +87,7 @@ impl CompanionStore {
             gpu_resources: std::cell::Cell::new(None),
             gpu_resources_hosted: std::cell::Cell::new(false),
             release_damage_copy: std::cell::Cell::new(false),
+            commits_at_last_trim: std::cell::Cell::new(0),
             gpu_resource_reads: RefCell::new(Vec::new()),
         }
     }
@@ -194,6 +198,21 @@ impl CompanionStore {
         }
     }
 
+    /// Records `commits` at a periodic `trim_unused()` pass and returns `true` when zero commits
+    /// occurred since the previous trim/rest pass (allowing `TreeState::spare_nodes` to be freed
+    /// during sustained animation/loop frames).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(in crate::runtime) fn record_trim_commits(&self, commits: u64) -> bool {
+        self.commits_at_last_trim.replace(commits) == commits
+    }
+
+    /// Syncs the last-trimmed commit watermark on full `rest()` / `release_hidden()`.
+    #[inline]
+    pub(in crate::runtime) fn note_rest_commits(&self, commits: u64) {
+        self.commits_at_last_trim.set(commits);
+    }
+
     pub(in crate::runtime) fn rest(&mut self, runtime_commit_gen: u64) {
         self.run_callbacks(runtime_commit_gen, |s| s.rest.as_ref());
     }
@@ -280,7 +299,8 @@ pub fn runtime_slot_with_trim<T: 'static>(
 ) -> std::rc::Rc<RefCell<T>> {
     let store = current_companion();
     let tid = std::any::TypeId::of::<T>();
-    if let Some(existing) = store.borrow().slots.get(&tid).map(|s| std::rc::Rc::clone(&s.value))
+    let existing = store.borrow().slots.get(&tid).map(|s| std::rc::Rc::clone(&s.value));
+    if let Some(existing) = existing
         && let Ok(typed) = existing.downcast::<RefCell<T>>()
     {
         return typed;

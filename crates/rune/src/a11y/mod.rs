@@ -536,9 +536,13 @@ impl AccessibilityLink {
             return None;
         }
         let motion = rt.a11y_motion_active();
-        let urgent = motion && *throttle != throttle::State::Rest && rt.a11y_urgent();
+        let streaming = rt.a11y_streaming_active();
+        let urgent = (motion || streaming) && *throttle != throttle::State::Rest && rt.a11y_urgent();
         let mut sync = false;
-        for throttle::Effect::SyncNow in throttle::step(throttle, throttle::Event::Turn { now, motion, urgent }) {
+        for throttle::Effect::SyncNow in throttle::step(
+            throttle,
+            throttle::Event::Turn { now, motion, streaming, urgent },
+        ) {
             sync = true;
         }
         if !sync {

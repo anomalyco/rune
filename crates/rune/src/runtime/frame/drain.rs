@@ -129,7 +129,7 @@ impl RuntimeCore {
             if tx.cold().is_some_and(|cold| cold.paste > 0) {
                 self.latch_paste_requests(tx);
             }
-            if self.edit.paste_queue.should_buffer(&queued.action) {
+            if self.edit.paste_queue.should_buffer(&queued.action, self.kbd.key_platform) {
                 if let Some(flushed) = self.edit.paste_queue.buffer_or_overflow(queued) {
                     for item in flushed.into_iter().rev() {
                         pending_actions.push_front(item);

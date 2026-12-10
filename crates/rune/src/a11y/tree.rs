@@ -16,7 +16,7 @@ use super::key_index::{Relations, ResolvedRels};
 use super::node;
 use super::semantic::SemanticRevision;
 use super::text;
-use crate::runtime::HashMap;
+use crate::runtime::{AnimSource, CommitWhy, HashMap};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 mod cache;
@@ -417,9 +417,36 @@ pub(crate) fn view_changed(view: SemanticView<'_>) -> bool {
 #[inline]
 pub(crate) fn active(view: SemanticView<'_>) -> bool { view.a11y().is_some() }
 
+/// Commit causes eligible for streaming accessibility pacing when no input or layout reset ran.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const STREAMING_COMMIT_WHY: u16 =
+    CommitWhy::POLL | CommitWhy::RETAINED | CommitWhy::VIRTUAL | CommitWhy::DIRTY;
+
+/// Animation sources identifying active streaming text growth or word reveal.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const STREAMING_ANIM_SOURCES: u16 = AnimSource::GROWTH | AnimSource::REVEAL;
+
+/// Whether streaming text growth or reveal animation is currently active.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn streaming_active(view: SemanticView<'_>) -> bool {
+    view.anim_sources() & STREAMING_ANIM_SOURCES != 0
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+fn is_streaming_commit(view: SemanticView<'_>) -> bool {
+    let why = view.a11y_commit_why();
+    streaming_active(view)
+        && why != 0
+        && (why & CommitWhy::INPUT) == 0
+        && (why & !STREAMING_COMMIT_WHY) == 0
+}
+
 /// `O(1)` check for changes that must flush immediately to desktop AccessKit even while
-/// scroll or drag motion is active: activation, held announcement, commit, live-text change,
-/// focus or link-focus move, caret-browse selection change, or `Tx::announce`.
+/// scroll, drag, or streaming text-growth motion is active: activation, held announcement,
+/// non-streaming commit (or any input commit), live-text change, focus or link-focus move,
+/// modal toggle, caret-browse selection change, or `Tx::announce`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
     let Some(tree) = view.a11y() else { return false };
@@ -434,12 +461,16 @@ pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
         return true;
     };
     let ann = view.announcement();
-    last.commits != view.commits()
-        || last.live_texts != view.live_text_gen()
+    if last.live_texts != view.live_text_gen()
         || last.announced != ann.said()
         || ann.has_queued()
         || last.focus != stamp::focus_hash(view)
+        || last.modal != view.modal_signature()
         || last.caret_sel != stamp::caret_sel_hash(view)
+    {
+        return true;
+    }
+    last.commits != view.commits() && !is_streaming_commit(view)
 }
 
 /// Whether live region `id` is temporarily muted after returning unchanged from behind a modal.
@@ -684,6 +715,7 @@ pub(super) fn update_with_revision(
         tree.sub_stack = sub_stack;
         (TreeUpdate { nodes: out, tree: full.then(tree_info), tree_id: TreeId::ROOT, focus }, revision)
     };
+    host.clear_a11y_commit_why();
     if !focus_only && !scrolled_only && let Some(tree) = host.a11y_mut() { tree.sync_gauge(); }
     #[cfg(test)]
     check_sent(host.view());

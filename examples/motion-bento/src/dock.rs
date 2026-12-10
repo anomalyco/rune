@@ -156,16 +156,24 @@ fn transfers(s: &State, k: &Kit) -> (El, El) {
     (aside, rows)
 }
 
-fn thousands(n: u32) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
+fn thousands(mut n: u32) -> String {
+    let mut buf = [0u8; 13];
+    let mut pos = buf.len();
+    let mut digits = 0usize;
+    loop {
+        if digits > 0 && digits.is_multiple_of(3) {
+            pos -= 1;
+            buf[pos] = b',';
         }
-        out.push(ch);
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        digits += 1;
+        if n == 0 {
+            break;
+        }
     }
-    out
+    std::str::from_utf8(&buf[pos..]).unwrap().to_owned()
 }
 
 fn visitors(s: &State, k: &Kit, h: f32) -> (El, El) {
@@ -174,7 +182,7 @@ fn visitors(s: &State, k: &Kit, h: f32) -> (El, El) {
         .on_press(|s: &mut State| s.act(Action::Visitors))
         .child(RollingText::new("visitors", thousands(s.m.visitors)).value(s.m.visitors as f64).font(nums(40.0, 660.0)).color(c(color::TEXT)).build(k));
     let chart_h = h - 52.0 - 18.0 - 14.0;
-    let newest = s.m.visits.last().map(|v| v.id);
+    let newest = s.m.visits.back().map(|v| v.id);
     let mut chart = row().w_full().h(chart_h).items_end().gap(4.0).motion(spring(s.springs.layout));
     for v in &s.m.visits {
         let fresh = Some(v.id) == newest;

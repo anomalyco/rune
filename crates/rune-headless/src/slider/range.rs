@@ -310,9 +310,14 @@ pub struct RangeSlider {
 
 impl RangeSlider {
     /// Creates a headless range slider keyed `key` with current `(low, high)` values.
+    #[inline]
     pub fn new(key: impl Into<String>, low: f32, high: f32) -> RangeSlider {
+        Self::new_inner(key.into(), low, high)
+    }
+
+    fn new_inner(key: String, low: f32, high: f32) -> RangeSlider {
         RangeSlider {
-            key: key.into(),
+            key,
             low,
             high,
             range: 0.0..=1.0,

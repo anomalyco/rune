@@ -1,6 +1,7 @@
 //! Revision, peer, and shallow-fetch resolution for `rune pins sync`.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -139,12 +140,16 @@ pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
             peer_manifest.display()
         ))),
         (Some(rev), None) => Ok(rev),
-        (Some(first), Some(second)) => {
-            let listed: Vec<String> = [first, second].into_iter().chain(revs).collect();
+        (Some(mut listed), Some(second)) => {
+            listed.push_str(", ");
+            listed.push_str(&second);
+            for rev in revs {
+                listed.push_str(", ");
+                listed.push_str(&rev);
+            }
             Err(CliError::new(format!(
-                "{} pins more than one Rune rev ({}); make the peer agree first",
+                "{} pins more than one Rune rev ({listed}); make the peer agree first",
                 peer_manifest.display(),
-                listed.join(", ")
             )))
         }
     }
@@ -243,15 +248,34 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, CliError> {
         .map_err(|err| CliError::new(format!("failed to run git: {err}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = stderr.lines().rev().take(3).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        let mut tail = [""; 3];
+        let mut count = 0usize;
+        for line in stderr.lines().rev().take(3) {
+            tail[count] = line;
+            count += 1;
+        }
+        tail[..count].reverse();
         return Err(CliError::new(format!(
             "git {} failed: {}",
-            args.join(" "),
-            tail.join("\n")
+            Joined(args, " "),
+            Joined(&tail[..count], "\n")
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+struct Joined<'a, 'b>(&'a [&'b str], &'static str);
+
+impl fmt::Display for Joined<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, part) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(self.1)?;
+            }
+            f.write_str(part)?;
+        }
+        Ok(())
+    }
 }
 
 /// A fresh temporary folder for one fetch, removed on drop.

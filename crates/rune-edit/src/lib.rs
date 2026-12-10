@@ -42,8 +42,8 @@ mod typing;
 pub use budget::{BudgetScope, InputBudget, LengthUnit};
 #[doc(hidden)]
 pub use caret_motion::{
-    Arrow as CaretArrow, CaretMove, Landing as CaretLanding, classify_caret_key, collapse_edge,
-    home_end_is_doc, next_word_in, prev_word_in, space_ahead, visual_in,
+    Arrow as CaretArrow, CaretMove, Landing as CaretLanding, classify_caret_key, classify_caret_key_on, collapse_edge,
+    home_end_is_doc, next_word_in, next_word_in_on, prev_word_in, space_ahead, visual_in,
 };
 #[doc(hidden)]
 pub use commands::{EditCmd, KeyCommands};
@@ -76,7 +76,7 @@ use direction_keys::FieldDir;
 use display_map::PlainMapCache;
 use history::{EditKind, EditedTag, Group};
 use multi_caret::SecondaryCaret;
-use replace::{count_newlines, is_line_break};
+use replace::{count_newlines, flat_offset, flat_runs, flatten_line};
 use secure::{EditRevision, LineMode};
 use typing::Typing;
 

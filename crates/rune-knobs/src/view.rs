@@ -239,11 +239,18 @@ fn with_head_items<S: 'static>(
         k.undo();
     }))
     .child(tool(st, "knobs-copy", &icons::COPY, "Copy values", true, lens, move |k, tx| {
-        let all: Vec<Group> = match k.current(groups) {
-            Some(g) => vec![g],
-            None => groups.to_vec(),
-        };
-        tx.copy(all.iter().map(|g| k.code(g)).collect::<Vec<_>>().join("\n"));
+        if let Some(g) = k.current(groups) {
+            tx.copy(k.code(&g));
+            return;
+        }
+        let mut out = String::new();
+        for (i, g) in groups.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&k.code(g));
+        }
+        tx.copy(out);
     }))
 }
 

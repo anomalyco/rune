@@ -378,10 +378,13 @@ fn last_inline<'a>(b: &'a mut Block, m: &'a mut BlockMap) -> Option<(&'a mut Inl
         (Block::Para(i) | Block::Heading(_, i), BlockMap::Inline(m)) => Some((i, m)),
         (Block::List { items, .. }, BlockMap::List(maps)) => last_inline(items.last_mut()?.last_mut()?, maps.last_mut()?.last_mut()?),
         (Block::Quote(inner), BlockMap::Quote(maps)) => last_inline(inner.last_mut()?, maps.last_mut()?),
-        (Block::Table(t), BlockMap::Table { head, rows }) => match (t.rows.last_mut(), rows.last_mut()) {
-            (Some(r), Some(m)) => Some((r.last_mut()?, m.last_mut()?)),
-            _ => Some((t.head.last_mut()?, head.last_mut()?)),
-        },
+        (Block::Table(t), BlockMap::Table(tm)) => {
+            let tm = &mut **tm;
+            match (t.rows.last_mut(), tm.rows.last_mut()) {
+                (Some(r), Some(m)) => Some((r.last_mut()?, m.last_mut()?)),
+                _ => Some((t.head.last_mut()?, tm.head.last_mut()?)),
+            }
+        }
         _ => None,
     }
 }
@@ -393,7 +396,7 @@ fn shows(map: &BlockMap, r: &Range<usize>) -> bool {
         BlockMap::Inline(m) | BlockMap::Code(m) | BlockMap::Diff { map: m, .. } | BlockMap::DeepTail { map: m, .. } => hit(m),
         BlockMap::List(items) => items.iter().flatten().any(|b| shows(b, r)),
         BlockMap::Quote(inner) => inner.iter().any(|b| shows(b, r)),
-        BlockMap::Table { head, rows } => head.iter().chain(rows.iter().flatten()).any(hit),
+        BlockMap::Table(tm) => tm.head.iter().chain(tm.rows.iter().flatten()).any(hit),
         BlockMap::None => false,
     }
 }

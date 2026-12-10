@@ -2,11 +2,11 @@
 //! `wp_viewporter` / `wp_fractional_scale_manager_v1`, display-wide topmost `grab_stack`, lazy
 //! `wl_seat` input observation, popup open/teardown lifecycle, and `DisplayQueueWatch`).
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -36,7 +36,7 @@ use crate::window::display_queue::{DisplayQueueWatch, watch_display_queue};
 pub(super) struct DisplayPopups {
     /// Declared FIRST so even if `Drop` panics mid-loop, every popup's `gpu_surface` (the first
     /// field of `PopupProxies`) drops strictly before `state`, `queue`, `globals`, and `conn`.
-    pub(super) popups: HashMap<WirePopupKey, PopupProxies>,
+    pub(super) popups: FxHashMap<WirePopupKey, PopupProxies>,
     creation_order: Vec<WirePopupKey>,
     /// Single display-wide stack of grabbing popups (bottom-to-top) shared across all hosts on
     /// this `wl_display` to uphold Wayland's topmost-popup invariant. Always a subsequence of
@@ -131,7 +131,7 @@ impl DisplayPopups {
             state,
             compositor,
             wm_base,
-            popups: HashMap::new(),
+            popups: FxHashMap::default(),
             creation_order: Vec::new(),
             grab_stack: Vec::new(),
             watch: None,

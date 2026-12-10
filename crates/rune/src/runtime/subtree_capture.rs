@@ -154,7 +154,7 @@ impl RuntimeCore {
         let Some(pos) = self.host.subtree_captures.callbacks.iter().position(|(cid, _)| *cid == id) else {
             return false;
         };
-        let (_, cb) = self.host.subtree_captures.callbacks.remove(pos);
+        let (_, cb) = self.host.subtree_captures.callbacks.swap_remove(pos);
         cb(app.states(), result, one);
         true
     }

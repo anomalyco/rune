@@ -26,6 +26,8 @@ pub(crate) struct KeymapSnapshot {
     pub pending: Option<KeySequence>,
     /// Active keymap, when registered.
     pub keymap: Option<Rc<Keymap>>,
+    /// Active runtime key platform override, used when the keymap has no explicit `.platform(...)`.
+    pub key_platform: Option<crate::KeyPlatform>,
 }
 
 impl KeymapSnapshot {
@@ -36,11 +38,12 @@ impl KeymapSnapshot {
 
     pub(crate) fn shortcut_label(&self, action_id: &str) -> Option<String> {
         let keymap = self.keymap.as_deref()?;
+        let fallback = self.key_platform.unwrap_or_else(crate::KeyPlatform::current);
         if self.chain.is_empty() {
-            keymap.shortcut_label_in(action_id, &self.context, &[])
+            keymap.shortcut_label_in_on(action_id, &self.context, &[], fallback)
         } else {
             let refs: Vec<&KeyContext> = self.chain.iter().collect();
-            keymap.shortcut_label_in(action_id, &self.context, &refs)
+            keymap.shortcut_label_in_on(action_id, &self.context, &refs, fallback)
         }
     }
 
@@ -51,6 +54,7 @@ impl KeymapSnapshot {
             && self.chain == other.chain
             && self.available_actions == other.available_actions
             && self.keymap == other.keymap
+            && self.key_platform == other.key_platform
     }
 }
 

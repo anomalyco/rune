@@ -1,8 +1,6 @@
 //! Normalized `[0.0, 1.0]` frame-ghosting visibility rules and aspect-corrected vector eraser
 //! geometry.
 
-use std::cmp::Ordering;
-
 use super::types::{
     AnnotationId, AnnotationKind, AnnotationStroke, AspectRatio, EraseMode, GhostConfig, GhostKind,
     GhostVisibility, MediaSlot, NormPoint,
@@ -90,7 +88,7 @@ pub fn visible_annotations_for_frame<'a>(
         })
         .collect();
 
-    visible.sort_by(|(_, a), (_, b)| {
+    visible.sort_unstable_by(|(ann_a, a), (ann_b, b)| {
         let rank = |k: GhostKind| -> (u8, i64) {
             match k {
                 GhostKind::Before { distance } => (0, -i64::from(distance)),
@@ -99,7 +97,9 @@ pub fn visible_annotations_for_frame<'a>(
                 GhostKind::Active => (3, 0),
             }
         };
-        rank(a.kind).cmp(&rank(b.kind)).then(Ordering::Equal)
+        rank(a.kind)
+            .cmp(&rank(b.kind))
+            .then_with(|| std::ptr::from_ref(*ann_a).addr().cmp(&std::ptr::from_ref(*ann_b).addr()))
     });
 
     visible
@@ -201,6 +201,9 @@ pub fn erase_annotations_along_segment(
     mode: EraseMode,
     next_id: &mut u64,
 ) -> bool {
+    if !annotations.iter().any(|s| s.frame == frame && slot_matches(s.slot, target_slot)) {
+        return false;
+    }
     let eff_radius = if radius.is_finite() { radius.max(0.001) } else { 0.025 };
     let mut changed = false;
     let mut updated = Vec::with_capacity(annotations.len());
@@ -271,11 +274,7 @@ pub fn erase_annotations_along_segment(
                 }
             }
             AnnotationKind::Ellipse { center, radius: [rx, ry] } => {
-                let samples = sample_ellipse_norm(*center, [*rx, *ry], 24);
-                let hit = samples.windows(2).any(|w| {
-                    segment_to_segment_distance_aspect(w[0], w[1], a, b, aspect) <= hit_threshold
-                });
-                if hit {
+                if ellipse_hits_segment(*center, [*rx, *ry], 24, a, b, hit_threshold, aspect) {
                     changed = true;
                 } else {
                     updated.push(stroke);
@@ -352,6 +351,31 @@ fn split_freehand_points(
     runs
 }
 
+fn ellipse_hits_segment(
+    center: NormPoint,
+    radius: [f32; 2],
+    segments: usize,
+    a: [f32; 2],
+    b: [f32; 2],
+    threshold: f32,
+    aspect: AspectRatio,
+) -> bool {
+    let count = segments.max(8);
+    let rx = radius[0].abs();
+    let ry = radius[1].abs();
+    let mut prev = [center.x + rx, center.y];
+    for i in 1..=count {
+        let theta = (i as f32 / count as f32) * std::f32::consts::TAU;
+        let (sin, cos) = theta.sin_cos();
+        let curr = [center.x + rx * cos, center.y + ry * sin];
+        if segment_to_segment_distance_aspect(prev, curr, a, b, aspect) <= threshold {
+            return true;
+        }
+        prev = curr;
+    }
+    false
+}
+
 /// Samples a closed normalized ellipse polyline (with final closing point matching index 0).
 pub(crate) fn sample_ellipse_norm(center: NormPoint, radius: [f32; 2], segments: usize) -> Vec<[f32; 2]> {
     let count = segments.max(8);
@@ -360,7 +384,8 @@ pub(crate) fn sample_ellipse_norm(center: NormPoint, radius: [f32; 2], segments:
     let mut pts = Vec::with_capacity(count + 1);
     for i in 0..=count {
         let theta = (i as f32 / count as f32) * std::f32::consts::TAU;
-        pts.push([center.x + rx * theta.cos(), center.y + ry * theta.sin()]);
+        let (sin, cos) = theta.sin_cos();
+        pts.push([center.x + rx * cos, center.y + ry * sin]);
     }
     pts
 }

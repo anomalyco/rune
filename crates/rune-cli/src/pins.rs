@@ -466,7 +466,7 @@ fn check_lock(
             problems.push(format!(
                 "Cargo.lock: {name} {} resolves from crates.io, not its [patch.crates-io] entry; \
                  check that entry's git URL and rev, then run `rune pins sync`",
-                leaked.join(", ")
+                Csv(leaked.as_slice())
             ));
         }
     }
@@ -482,7 +482,7 @@ fn check_lock(
         );
         for (commit, names) in &mut commits {
             names.sort_unstable();
-            problems.push(format!("  {commit}: {}", names.join(", ")));
+            problems.push(format!("  {commit}: {}", Csv(names.as_slice())));
         }
     }
 
@@ -501,18 +501,43 @@ fn check_lock(
             problems.push(
                 "Cargo.lock: no wasm-bindgen package to compare with --wasm-bindgen-cli".to_string(),
             );
-        } else {
-            let locked: Vec<String> = wasm_versions.into_iter().collect();
-            if locked != [expected_cli] {
-                problems.push(format!(
-                    "wasm-bindgen: Cargo.lock has {}, the CLI pin is {expected_cli}; make them match",
-                    locked.join(", ")
-                ));
-            }
+        } else if wasm_versions.len() != 1 || !wasm_versions.contains(expected_cli) {
+            problems.push(format!(
+                "wasm-bindgen: Cargo.lock has {}, the CLI pin is {expected_cli}; make them match",
+                CsvSet(&wasm_versions)
+            ));
         }
     }
 
     Ok(problems)
+}
+
+struct Csv<'a, T>(&'a [T]);
+
+impl<T: fmt::Display> fmt::Display for Csv<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, item) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            fmt::Display::fmt(item, f)?;
+        }
+        Ok(())
+    }
+}
+
+struct CsvSet<'a>(&'a BTreeSet<String>);
+
+impl fmt::Display for CsvSet<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, item) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(item)?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn collect_dep_entries(doc: &DocumentMut) -> Vec<DepEntry> {

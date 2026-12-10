@@ -1,6 +1,7 @@
 //! Linux login-item backend: XDG autostart (`$XDG_CONFIG_HOME/autostart/<app-id>.desktop`) for
 //! standard desktop sessions, and `org.freedesktop.portal.Background` inside Flatpak sandboxes.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -98,21 +99,26 @@ fn is_exec_reserved(ch: char) -> bool {
 ///    and `\` inside double quotes.
 /// 3. Applies general Desktop Entry string-value escaping (`\` -> `\\`, etc.).
 pub(super) fn format_exec_arg(arg: &str) -> String {
-    let pct_escaped = arg.replace('%', "%%");
-    let exec_token = if pct_escaped.is_empty() || pct_escaped.chars().any(is_exec_reserved) {
-        let mut quoted = String::with_capacity(pct_escaped.len() + 2);
-        quoted.push('"');
-        for ch in pct_escaped.chars() {
-            if matches!(ch, '"' | '`' | '$' | '\\') {
-                quoted.push('\\');
-            }
-            quoted.push(ch);
-        }
-        quoted.push('"');
-        quoted
+    let pct_escaped: Cow<'_, str> = if arg.as_bytes().contains(&b'%') {
+        Cow::Owned(arg.replace('%', "%%"))
     } else {
-        pct_escaped
+        Cow::Borrowed(arg)
     };
+    let exec_token: Cow<'_, str> =
+        if pct_escaped.is_empty() || pct_escaped.chars().any(is_exec_reserved) {
+            let mut quoted = String::with_capacity(pct_escaped.len() + 2);
+            quoted.push('"');
+            for ch in pct_escaped.chars() {
+                if matches!(ch, '"' | '`' | '$' | '\\') {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+            quoted.push('"');
+            Cow::Owned(quoted)
+        } else {
+            pct_escaped
+        };
     escape_desktop_string(&exec_token)
 }
 

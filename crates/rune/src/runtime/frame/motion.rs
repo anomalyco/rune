@@ -106,6 +106,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn step_motion(&mut self, app: &mut dyn AppDriver, dt: f64, instant_scroll: bool) -> bool {
+        self.land_carried_interaction();
         self.motion.loops_stepped();
         let manual = app.playground_mut().map_or(0.0, crate::runtime::driver::PlaygroundDriver::take_step);
         let step = if manual > 0.0 { manual } else { dt * self.time_scale as f64 };
@@ -125,7 +126,7 @@ impl RuntimeCore {
         let out = self.scene.frame();
         let (out_animating, exited) = (out.animating, !out.exited.is_empty());
         let mut animating = out_animating;
-        // Tracks that only wait for a delayed start (`El::enter_delay`, a delayed `Anim`)
+        // Tracks that only wait for a delayed start (`El::enter_delay`, `El::exit_delay`, a delayed `Anim`)
         // draw nothing new until it: sleep, and wake for it after the build.
         let mut waits = if animating { self.scene.store().waiting_until() } else { None };
         if waits.is_some() { animating = false; }
@@ -170,8 +171,9 @@ impl RuntimeCore {
         }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         let growth_anim = self.step_growth(step as f32);
-        let scroll_anim = self.step_scroll(step as f32);
+        let mut scroll_anim = self.step_scroll(step as f32);
         self.settle_stick_bottom_stops(app);
+        scroll_anim |= self.step_glide_reveal(app);
         let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
         animating |= source(scroll_anim || snap_anim, AnimSource::SCROLL);

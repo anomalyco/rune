@@ -1,0 +1,274 @@
+//! Compact 24-byte small-string-optimized row key for [`super::VirtualList`].
+
+#![forbid(unsafe_code)]
+
+use std::borrow::{Borrow, Cow};
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+
+/// Maximum UTF-8 byte length stored inline inside [`RowKey`] without heap allocation.
+pub(crate) const INLINE_CAP: usize = 22;
+
+#[derive(Clone)]
+enum RowKeyRepr {
+    Inline { len: u8, bytes: [u8; INLINE_CAP] },
+    Spilled(Box<str>),
+}
+
+/// Compact row-key string for [`super::VirtualList`].
+///
+/// Stores UTF-8 strings up to [`INLINE_CAP`] (22) bytes inline inside a 24-byte value with zero
+/// heap allocations, spilling cleanly to a tightly sized `Box<str>` only when `len > INLINE_CAP`.
+#[derive(Clone)]
+pub(crate) struct RowKey(RowKeyRepr);
+
+const _: () = assert!(size_of::<RowKey>() <= 24);
+
+impl RowKey {
+    /// Creates a [`RowKey`] from `s`, storing it inline when `s.len() <= INLINE_CAP`.
+    #[inline]
+    pub(crate) fn new(s: &str) -> Self {
+        let len = s.len();
+        if len <= INLINE_CAP {
+            let mut bytes = [0u8; INLINE_CAP];
+            bytes[..len].copy_from_slice(s.as_bytes());
+            Self(RowKeyRepr::Inline { len: len as u8, bytes })
+        } else {
+            Self(RowKeyRepr::Spilled(Box::from(s)))
+        }
+    }
+
+    /// Creates a [`RowKey`] from an owned `String`, inlining short keys and shrinking long keys
+    /// into a tightly sized `Box<str>`.
+    #[inline]
+    pub(crate) fn from_string(s: String) -> Self {
+        if s.len() <= INLINE_CAP {
+            Self::new(&s)
+        } else {
+            Self(RowKeyRepr::Spilled(s.into_boxed_str()))
+        }
+    }
+
+    /// Creates a [`RowKey`] from a [`Cow<'_, str>`], avoiding allocation for borrowed keys up to
+    /// [`INLINE_CAP`] bytes.
+    #[inline]
+    pub(crate) fn from_cow(s: Cow<'_, str>) -> Self {
+        match s {
+            Cow::Borrowed(b) => Self::new(b),
+            Cow::Owned(o) => Self::from_string(o),
+        }
+    }
+
+    /// Borrows this key as a `&str`.
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match &self.0 {
+            RowKeyRepr::Inline { len, bytes } => {
+                match std::str::from_utf8(&bytes[..usize::from(*len).min(INLINE_CAP)]) {
+                    Ok(s) => s,
+                    Err(_) => unreachable!("RowKey::Inline always stores valid UTF-8"),
+                }
+            }
+            RowKeyRepr::Spilled(s) => s,
+        }
+    }
+
+    /// Heap bytes owned outside the inline 24-byte slot (`0` when inline, `len()` when spilled).
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            RowKeyRepr::Inline { .. } => 0,
+            RowKeyRepr::Spilled(s) => s.len(),
+        }
+    }
+
+    /// Returns `true` when this key is stored inline with zero heap allocation.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_inline(&self) -> bool {
+        matches!(self.0, RowKeyRepr::Inline { .. })
+    }
+
+    /// Converts this key into an owned `String`, reusing the heap buffer when spilled.
+    #[inline]
+    pub(crate) fn into_string(self) -> String {
+        match self.0 {
+            RowKeyRepr::Inline { len, bytes } => {
+                match std::str::from_utf8(&bytes[..usize::from(len).min(INLINE_CAP)]) {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => unreachable!("RowKey::Inline always stores valid UTF-8"),
+                }
+            }
+            RowKeyRepr::Spilled(s) => s.into_string(),
+        }
+    }
+}
+
+impl Default for RowKey {
+    #[inline]
+    fn default() -> Self {
+        Self(RowKeyRepr::Inline { len: 0, bytes: [0u8; INLINE_CAP] })
+    }
+}
+
+impl Deref for RowKey {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for RowKey {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for RowKey {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for RowKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for RowKey {}
+
+impl PartialOrd for RowKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RowKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for RowKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialEq<str> for RowKey {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for RowKey {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for RowKey {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<Cow<'_, str>> for RowKey {
+    #[inline]
+    fn eq(&self, other: &Cow<'_, str>) -> bool {
+        self.as_str() == other.as_ref()
+    }
+}
+
+impl PartialEq<RowKey> for str {
+    #[inline]
+    fn eq(&self, other: &RowKey) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<RowKey> for &str {
+    #[inline]
+    fn eq(&self, other: &RowKey) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<RowKey> for String {
+    #[inline]
+    fn eq(&self, other: &RowKey) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<RowKey> for Cow<'_, str> {
+    #[inline]
+    fn eq(&self, other: &RowKey) -> bool {
+        self.as_ref() == other.as_str()
+    }
+}
+
+impl From<&str> for RowKey {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::new(s)
+    }
+}
+
+impl From<String> for RowKey {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self::from_string(s)
+    }
+}
+
+impl From<Box<str>> for RowKey {
+    #[inline]
+    fn from(s: Box<str>) -> Self {
+        if s.len() <= INLINE_CAP {
+            Self::new(&s)
+        } else {
+            Self(RowKeyRepr::Spilled(s))
+        }
+    }
+}
+
+impl From<Cow<'_, str>> for RowKey {
+    #[inline]
+    fn from(s: Cow<'_, str>) -> Self {
+        Self::from_cow(s)
+    }
+}
+
+impl From<RowKey> for String {
+    #[inline]
+    fn from(k: RowKey) -> Self {
+        k.into_string()
+    }
+}
+
+impl fmt::Debug for RowKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for RowKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}

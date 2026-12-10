@@ -150,14 +150,14 @@ impl AnyHost for OverlayHost {
         }
         self.core.meter.waited();
         #[cfg(target_os = "windows")]
-        if matches!(event, WakeEvent::FrameSlot(_, _)) {
+        if let WakeEvent::FrameSlot(_, ticket) = event
+            && let Some(live) = self.core.surface.live_mut()
+        {
             // The frame that waited for room in the swap chain draws when signalled, or re-checks
             // swap-chain and GPU liveness on the next `about_to_wait` turn after a timeout. It
             // waited from a turn `frame::turn` said had a frame to draw, and that turn left
             // `dirty` and `idle` as they were, so the gate still does.
-            if let Some(live) = self.core.surface.live_mut() {
-                let _ = live.slot.came_back();
-            }
+            let _ = live.slot.came_back(ticket);
         }
         #[cfg(target_os = "macos")]
         if matches!(event, WakeEvent::DisplayTick(_)) {
@@ -758,18 +758,14 @@ impl AnyHost for OverlayHost {
 }
 
 impl PendingOverlay for OverlayHost {
-    fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate) {
-        self.core.app_woken = Some(gate);
-    }
+    fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate) { self.core.app_woken = Some(gate); }
+    #[cfg(target_os = "windows")]
+    fn set_slot_wake_ticketed(&mut self, wake: SlotWake) { self.core.set_slot_wake_ticketed(wake); }
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>) {
         self.core.connect(&mut *self.app, wake, frame_wake, slot_wake, gpu);
     }
-    fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing) {
-        OverlayHost::inherit_font_smoothing(self, mode);
-    }
-    fn inherit_wheel_glide(&mut self, on: bool) {
-        OverlayHost::inherit_wheel_glide(self, on);
-    }
+    fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing) { OverlayHost::inherit_font_smoothing(self, mode); }
+    fn inherit_wheel_glide(&mut self, on: bool) { OverlayHost::inherit_wheel_glide(self, on); }
     fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve) {
         OverlayHost::inherit_wheel_curve(self, curve);
     }

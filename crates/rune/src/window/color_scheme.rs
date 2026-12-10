@@ -193,9 +193,40 @@ pub(crate) fn parse_macos_interface_style(style: Option<&str>) -> bool {
     style.is_some_and(|s| s.trim().eq_ignore_ascii_case("dark"))
 }
 
-/// Lock-free cache for macOS's OS dark-mode preference (`AppleInterfaceStyle`), updated by
-/// `AppleInterfaceThemeChangedNotification`, focus, overlay reveal, and `ThemeChanged` so
-/// 120 Hz redraws do a single atomic load without querying `NSUserDefaults`.
+/// Resolves macOS's OS dark-mode preference from:
+/// - `live_app_dark`: `Some(dark)` from `NSApplication.effectiveAppearance` when no app-wide
+///   `NSApplication.appearance` override is active (`NSApp.appearance == nil`), or `None` when an
+///   app-wide override masks `NSApp.effectiveAppearance` (or off the main thread).
+/// - `defaults_style`: `NSUserDefaults` `AppleInterfaceStyle` (`Some("Dark")`, etc.).
+/// - `switches_automatically`: `NSUserDefaults` `AppleInterfaceStyleSwitchesAutomatically`.
+/// - `cached_dark`: previously sampled OS dark state, if any.
+///
+/// Under System Settings -> Appearance -> Auto (`switches_automatically == true`),
+/// `AppleInterfaceStyle` can stay stale while `NSApp.effectiveAppearance` tracks the live OS
+/// appearance (unaffected by per-window `NSWindow.appearance` overrides). When `live_app_dark`
+/// is unavailable under Auto, preserving an already-cached live reading avoids regressing to the
+/// stale defaults key.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_macos_system_dark(
+    live_app_dark: Option<bool>,
+    defaults_style: Option<&str>,
+    switches_automatically: bool,
+    cached_dark: Option<bool>,
+) -> bool {
+    if let Some(dark) = live_app_dark {
+        return dark;
+    }
+    if switches_automatically
+        && let Some(cached) = cached_dark
+    {
+        return cached;
+    }
+    parse_macos_interface_style(defaults_style)
+}
+
+/// Lock-free cache for macOS's OS dark-mode preference, updated by `NSApp.effectiveAppearance`
+/// KVO, `AppleInterfaceThemeChangedNotification`, focus, overlay reveal, and `ThemeChanged` so
+/// 120 Hz redraws do a single atomic load without querying AppKit or `NSUserDefaults`.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) struct MacSystemDarkCache(AtomicU8);
 
@@ -219,6 +250,11 @@ impl MacSystemDarkCache {
             Self::DARK => Some(true),
             _ => None,
         }
+    }
+
+    /// Returns the cached OS dark state if initialized, without sampling.
+    pub(crate) fn get(&self) -> Option<bool> {
+        Self::decode(self.0.load(Ordering::Acquire))
     }
 
     /// Returns the cached OS dark state, initializing it from `read` on first query.
@@ -257,9 +293,10 @@ pub(crate) fn resolve_window_dark(
 }
 
 /// Resolves `system_dark` when winit emits `WindowEvent::ThemeChanged(event_theme)`.
-/// When the platform provides an authoritative `os_dark` reading (macOS `AppleInterfaceStyle`
-/// or Windows `AppsUseLightTheme`), it takes precedence over `event_theme` so app/window
-/// `ColorScheme` overrides never overwrite `Cx::system_dark()`.
+/// When the platform provides an authoritative `os_dark` reading (macOS live
+/// `NSApp.effectiveAppearance` / `AppleInterfaceStyle` or Windows `AppsUseLightTheme`), it
+/// takes precedence over `event_theme` so app/window `ColorScheme` overrides never overwrite
+/// `Cx::system_dark()`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn resolve_theme_changed_dark(
     os_dark: Option<bool>,
@@ -274,3 +311,6 @@ pub(crate) const fn resolve_theme_changed_dark(
 #[cfg(test)]
 #[path = "color_scheme_tests.rs"]
 mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "color_scheme_macos_auto_tests.rs"]
+mod macos_auto_tests;

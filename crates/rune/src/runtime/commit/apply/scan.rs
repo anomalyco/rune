@@ -558,18 +558,25 @@ pub(super) fn retire_virtual_culled(
     scene: &mut Scene,
     grows: &mut HashMap<NodeId, GrowTrack>,
     culled_scratch: &mut Vec<bool>,
+    mut landed: Option<&mut crate::runtime::motion::landed::Landed>,
 ) {
     culled_scratch.clear();
     culled_scratch.resize(old_nodes.len(), false);
     for (i, n) in old_nodes.iter().enumerate() {
         if virtual_culled.contains(n.path.as_str()) || n.parent().is_some_and(|p| culled_scratch[p]) {
             culled_scratch[i] = true;
+            if let Some(l) = landed.as_mut() {
+                l.note_gone(n.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+            }
             scene.unmount(n.id);
             grows.remove(&n.id);
         }
     }
     for path in virtual_culled {
         if let Some(id) = path_ids.get(path.as_str()) {
+            if let Some(l) = landed.as_mut() {
+                l.note_gone(path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+            }
             scene.unmount(*id);
             grows.remove(id);
         }

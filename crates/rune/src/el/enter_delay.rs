@@ -1,4 +1,4 @@
-//! `El::enter_delay`: a new element holds its whole entrance, then plays it.
+//! `El::enter_delay` and `El::exit_delay`: hold an element's whole entrance or exit, then play it.
 use crate::el::El;
 
 impl El {
@@ -36,6 +36,41 @@ impl El {
     pub fn enter_delay(mut self, seconds: f32) -> Self {
         let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
         self.vis.cold_mut().enter_delay = seconds;
+        self
+    }
+
+    /// Hold this element's exit `seconds` after the view drops it, then play all of it on its
+    /// [`transition`](Self::transition)'s exit spring. Until then it stays whole at rest (offset,
+    /// scale, blur, opacity and reveal at identity) where it was drawn, then leaves as if removed
+    /// when the delay ended. Stagger a list with [`Stagger`](crate::Stagger):
+    ///
+    /// ```
+    /// # use rune::{El, Stagger, Transition, col, el};
+    /// # let items = ["Welcome", "Pick a theme", "Sign in"];
+    /// let stagger = Stagger::new(0.05);
+    /// let rows = items.iter().enumerate().map(|(i, item)| {
+    ///     el().key(*item).h(44.0)
+    ///         .transition(Transition::offset(0.0, 12.0).combined(Transition::opacity()))
+    ///         .exit_delay(stagger.delay(i, items.len()))
+    /// });
+    /// let list: El = col().children(rows);
+    /// ```
+    ///
+    /// The delay runs on the element's clock, so [`El::time_scale`] and the window's time scale
+    /// stretch it with the exit. Under Reduce Motion it is kept: the exit turns into the short
+    /// fade, at the same time. It leaves layout and stops taking hits at once, as any exiting
+    /// element does; under [`Transition::hold_layout`](crate::Transition::hold_layout) a delayed
+    /// exit pops so its slot does not collapse under a row still shown whole. Coming back by key
+    /// while it waits cancels the exit cleanly. An exit nobody would see ignores the delay: a
+    /// [`Tx::instant`](crate::Tx::instant) or [`Tx::settle`](crate::Tx::settle) commit
+    /// (`Runtime::settle_all` also ends one still waiting), an element out of sight, a parent
+    /// leaving too, or an element removed mid-entrance.
+    pub fn exit_delay(mut self, seconds: f32) -> Self {
+        let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+        if seconds == 0.0 && self.vis.cold.is_empty() {
+            return self;
+        }
+        self.vis.cold_mut().exit_delay = seconds;
         self
     }
 }

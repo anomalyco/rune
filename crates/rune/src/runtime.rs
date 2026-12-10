@@ -83,7 +83,7 @@ pub use input::arena as gesture_arena;
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::field_menu::EditAction;
-pub(crate) use input::paste::PasteRequest;
+pub use input::paste::PasteRequest;
 mod interaction;
 mod key_index;
 pub(crate) mod layout_read;
@@ -99,7 +99,7 @@ pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
-pub use paint::{FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
+pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 mod paint_probe;
 pub(crate) mod panic_recovery;
 mod pick;
@@ -267,7 +267,7 @@ pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
-use turn::{Turn, compose_turn, is_rotate_y_culled, open_turned_layer, presented_rotate_y, resolve_own_turn, screen_clip_of};
+use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, is_rotate_y_culled, open_turned_layer, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
 pub(crate) use types::{AnimSource, Node};
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;

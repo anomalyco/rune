@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use rune::{Anim, Blend, Color, Curve, Easing, Spring, SystemContrast, Velocity};
 
-use crate::Kit;
 #[cfg(doc)]
 use super::ScrollBar;
+use crate::Kit;
 
 /// The strip along the right edge that takes presses: wider than the thumb, for an easier aim,
 /// and wide enough for the thumb under the pointer (wider still for a wider styled thumb).
@@ -32,7 +32,8 @@ pub(super) const LEAVE: Anim = Anim::new(Curve::Spring(Spring::new(0.28, 0.0)));
 pub(super) const REVEAL_HIT_DELAY: f32 = 0.14;
 /// CSS `transition: opacity 200ms ease`: a new fade starts from where the last one stopped, at
 /// rest, as a CSS transition does, and lands exactly on its end value.
-pub(super) const CSS_FADE: Anim = Anim { blend: Blend::Merge, velocity: Velocity::Zero, ..Anim::new(Curve::tween(0.2, Easing::EASE)) };
+pub(super) const CSS_FADE: Anim =
+    Anim { blend: Blend::Merge, velocity: Velocity::Zero, ..Anim::new(Curve::tween(0.2, Easing::EASE)) };
 /// The thumb widening and changing colour under the pointer, and gliding to a new length when the content's changes.
 pub(super) const WIDEN: Spring = Spring::new(0.12, 0.0);
 /// How long a held track press waits before paging again, then how often it pages.
@@ -204,26 +205,14 @@ pub(super) const SCROLL_VIEW_TRACK: Track = Track {
     edge: 4.0,
     inset: 8.0,
     min_thumb: 32.0,
-    border: 0.0,
-    arrow: 0.0,
-    centered: false,
-    thumb_radius: None,
-    shift_jumps: false,
     show: ShowMode::Overlay,
-    gutter: false,
-    x: false,
     thumb_only: true,
     area_reveals: true,
-    targeted: false,
-    scroll_only: false,
-    top: 0.0,
-    end: 0.0,
     hold: Duration::from_millis(800),
     enter: CSS_FADE,
     leave: CSS_FADE,
     tint: Spring::new(0.15, 0.0),
-    pixels: 0.0,
-    row_pitch: 0.0,
+    ..KIT_TRACK
 };
 
 /// `@opencode/ui`'s `scrollbar.css`, which every plain `overflow: auto` container gets: an 8
@@ -237,25 +226,14 @@ pub(super) const NATIVE_TRACK: Track = Track {
     inset: 4.0,
     min_thumb: 32.0,
     border: 2.0,
-    arrow: 0.0,
-    centered: false,
-    thumb_radius: None,
-    shift_jumps: false,
     show: ShowMode::Overlay,
     gutter: true,
-    x: false,
-    thumb_only: false,
     area_reveals: true,
-    targeted: false,
-    scroll_only: false,
-    top: 0.0,
-    end: 0.0,
     hold: Duration::ZERO,
     enter: Anim::INSTANT,
     leave: Anim::INSTANT,
     tint: Spring::NONE,
-    pixels: 0.0,
-    row_pitch: 0.0,
+    ..KIT_TRACK
 };
 
 /// `@opencode/ui`'s MenuScroll (`menu-scroll.tsx`, `menu-scroll.css`), a menu's or dialog list's
@@ -280,26 +258,14 @@ pub(super) const WINDOWS_TRACK: Track = Track {
     edge: 0.0,
     inset: 0.0,
     min_thumb: WINDOWS_MIN_THUMB,
-    border: 0.0,
     arrow: WINDOWS_ARROW,
     centered: true,
     thumb_radius: Some(WINDOWS_RADIUS),
     shift_jumps: true,
     show: ShowMode::Always,
-    gutter: false,
-    x: false,
-    thumb_only: false,
-    area_reveals: false,
-    targeted: false,
-    scroll_only: false,
-    top: 0.0,
-    end: 0.0,
-    hold: HOLD,
     enter: Anim::INSTANT,
     leave: Anim::INSTANT,
-    tint: WIDEN,
-    pixels: 0.0,
-    row_pitch: 0.0,
+    ..KIT_TRACK
 };
 
 impl Track {
@@ -315,39 +281,36 @@ impl Track {
 }
 
 impl ScrollBarStyle {
-    /// The kit's thumb: `border_base` and 6 points wide at rest, `border_strong` and 10 points
-    /// under the pointer.
-    pub fn from_kit(k: &Kit) -> Self {
+    const fn with_track(thumb: Color, thumb_hover: Color, width: f32, hover_width: f32, track: Track) -> Self {
         Self {
-            thumb: k.c.border_base,
-            thumb_hover: k.c.border_strong,
+            thumb,
+            thumb_hover,
             thumb_press: None,
             track_fill: None,
             track_hover: None,
             track_border: None,
             arrows: None,
-            width: THUMB,
-            hover_width: THUMB_HOVER,
-            track: KIT_TRACK,
+            width,
+            hover_width,
+            track,
         }
+    }
+
+    const fn pill(thumb: Color, thumb_hover: Color, track: Track) -> Self {
+        Self::with_track(thumb, thumb_hover, 4.0, 4.0, track)
+    }
+
+    /// The kit's thumb: `border_base` and 6 points wide at rest, `border_strong` and 10 points
+    /// under the pointer.
+    pub fn from_kit(k: &Kit) -> Self {
+        Self::with_track(k.c.border_base, k.c.border_strong, THUMB, THUMB_HOVER, KIT_TRACK)
     }
 
     /// `@opencode/ui`'s ScrollView thumb: always an overlay, hidden at rest and shown while the
     /// pointer is over the area or it scrolls; a 4 point `border_muted` pill that turns
     /// `border_strong` under the pointer or while dragged.
     pub fn scroll_view(k: &Kit) -> Self {
-        Self {
-            thumb: k.c.border_muted,
-            thumb_hover: k.c.border_strong,
-            thumb_press: None,
-            track_fill: None,
-            track_hover: None,
-            track_border: None,
-            arrows: None,
-            width: 4.0,
-            hover_width: 4.0,
-            track: SCROLL_VIEW_TRACK,
-        }
+        Self::pill(k.c.border_muted, k.c.border_strong, SCROLL_VIEW_TRACK)
     }
 
     /// `@opencode/ui`'s `scrollbar.css`, the scroll bar of every plain `overflow: auto` box
@@ -358,18 +321,7 @@ impl ScrollBarStyle {
     /// is over the thumb or drags it. It shows and hides at once. Pass `border_muted` and
     /// `border_strong`.
     pub fn native(thumb: Color, thumb_hover: Color) -> Self {
-        Self {
-            thumb,
-            thumb_hover,
-            thumb_press: None,
-            track_fill: None,
-            track_hover: None,
-            track_border: None,
-            arrows: None,
-            width: 4.0,
-            hover_width: 4.0,
-            track: NATIVE_TRACK,
-        }
+        Self::pill(thumb, thumb_hover, NATIVE_TRACK)
     }
 
     /// `@opencode/ui`'s MenuScroll thumb, for menus, popovers and dialog lists such as the
@@ -377,18 +329,7 @@ impl ScrollBarStyle {
     /// scrolls (and 800 ms after) or the thumb is held or under the pointer, and `thumb_hover`
     /// under the pointer or held. Pass `border_muted` and `border_strong`.
     pub fn menu_scroll(thumb: Color, thumb_hover: Color) -> Self {
-        Self {
-            thumb,
-            thumb_hover,
-            thumb_press: None,
-            track_fill: None,
-            track_hover: None,
-            track_border: None,
-            arrows: None,
-            width: 4.0,
-            hover_width: 4.0,
-            track: MENU_SCROLL_TRACK,
-        }
+        Self::pill(thumb, thumb_hover, MENU_SCROLL_TRACK)
     }
 
     /// Floating overlay pill for wide Markdown tables: a 4 point `thumb` pill on an 8 point strip
@@ -398,24 +339,11 @@ impl ScrollBarStyle {
     /// outside the thumb.
     #[cfg(feature = "markdown")]
     pub(crate) fn table_overlay(thumb: Color, thumb_hover: Color) -> Self {
-        Self {
+        Self::pill(
             thumb,
             thumb_hover,
-            thumb_press: None,
-            track_fill: None,
-            track_hover: None,
-            track_border: None,
-            arrows: None,
-            width: 4.0,
-            hover_width: 4.0,
-            track: Track {
-                strip: 8.0,
-                edge: 2.0,
-                inset: 4.0,
-                min_thumb: 24.0,
-                ..SCROLL_VIEW_TRACK
-            },
-        }
+            Track { strip: 8.0, edge: 2.0, inset: 4.0, min_thumb: 24.0, ..SCROLL_VIEW_TRACK },
+        )
     }
 
     /// Windows 11's scroll bar (`SysListView32`): an always-shown 17 point strip with a 17 point
@@ -439,12 +367,7 @@ impl ScrollBarStyle {
     /// ```
     pub fn windows(k: &Kit) -> Self {
         let base = Self {
-            thumb: k.c.icon_muted,
-            thumb_hover: k.c.icon_base,
-            thumb_press: None,
             track_fill: Some(k.c.layer_02),
-            track_hover: None,
-            track_border: None,
             arrows: Some(ArrowColors {
                 ink: k.c.icon_muted,
                 ink_hover: k.c.icon_base,
@@ -452,9 +375,7 @@ impl ScrollBarStyle {
                 hover: k.c.hover,
                 press: k.c.pressed,
             }),
-            width: WINDOWS_THUMB,
-            hover_width: WINDOWS_THUMB,
-            track: WINDOWS_TRACK,
+            ..Self::with_track(k.c.icon_muted, k.c.icon_base, WINDOWS_THUMB, WINDOWS_THUMB, WINDOWS_TRACK)
         };
         match k.forced {
             Some(highlight) => base.system_contrast(Some(SystemContrast {
@@ -599,46 +520,38 @@ impl ScrollBarStyle {
         self
     }
 
-    /// Rest glyph ink colour for end arrow buttons. No-op on styles without end arrows.
-    pub fn arrow_ink(mut self, c: Color) -> Self {
+    fn map_arrows(mut self, f: impl FnOnce(&mut ArrowColors)) -> Self {
         if let Some(a) = &mut self.arrows {
-            a.ink = c;
+            f(a);
         }
         self
+    }
+
+    /// Rest glyph ink colour for end arrow buttons. No-op on styles without end arrows.
+    pub fn arrow_ink(self, c: Color) -> Self {
+        self.map_arrows(|a| a.ink = c)
     }
 
     /// Hovered glyph ink colour for end arrow buttons (also used while pressed unless
     /// [`Self::arrow_ink_press`] is set). No-op on styles without end arrows.
-    pub fn arrow_ink_hover(mut self, c: Color) -> Self {
-        if let Some(a) = &mut self.arrows {
-            a.ink_hover = c;
-        }
-        self
+    pub fn arrow_ink_hover(self, c: Color) -> Self {
+        self.map_arrows(|a| a.ink_hover = c)
     }
 
     /// Pressed glyph ink colour for end arrow buttons. Unset by default, falling back to
     /// [`Self::arrow_ink_hover`]. No-op on styles without end arrows.
-    pub fn arrow_ink_press(mut self, c: Color) -> Self {
-        if let Some(a) = &mut self.arrows {
-            a.ink_press = Some(c);
-        }
-        self
+    pub fn arrow_ink_press(self, c: Color) -> Self {
+        self.map_arrows(|a| a.ink_press = Some(c))
     }
 
     /// Background fill for an end arrow button while hovered. No-op on styles without end arrows.
-    pub fn arrow_hover(mut self, c: Color) -> Self {
-        if let Some(a) = &mut self.arrows {
-            a.hover = c;
-        }
-        self
+    pub fn arrow_hover(self, c: Color) -> Self {
+        self.map_arrows(|a| a.hover = c)
     }
 
     /// Background fill for an end arrow button while pressed. No-op on styles without end arrows.
-    pub fn arrow_press(mut self, c: Color) -> Self {
-        if let Some(a) = &mut self.arrows {
-            a.press = c;
-        }
-        self
+    pub fn arrow_press(self, c: Color) -> Self {
+        self.map_arrows(|a| a.press = c)
     }
 
     /// Adapts track, border, thumb, and end arrow colours to a Windows Contrast / CSS

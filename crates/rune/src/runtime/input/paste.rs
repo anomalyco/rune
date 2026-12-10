@@ -27,11 +27,19 @@ pub(crate) const MAX_BUFFERED_ACTIONS: usize = 64;
 /// wedges typing (unresolved timed-out reads stay tracked for late replies until cancelled).
 pub(crate) const PASTE_WAIT_TIMEOUT_SECS: f64 = 0.5;
 
-/// One outbound clipboard read request for an interactive paste.
+/// One outbound clipboard read request queued for an interactive paste (`Cmd/Ctrl+V`,
+/// `Shift+Insert` off macOS, platform edit-menu paste, or [`crate::Tx::request_paste`]).
+///
+/// Custom and headless hosts drain queued requests with [`crate::Runtime::take_paste_requests`]
+/// and resolve each one with [`crate::Runtime::complete_paste`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PasteRequest {
-    pub(crate) id: u64,
-    pub(crate) target: Option<String>,
+#[non_exhaustive]
+pub struct PasteRequest {
+    /// Monotonic identifier passed back to [`crate::Runtime::complete_paste`].
+    pub id: u64,
+    /// Focused text-input path when a field owns the paste, or `None` for a root `on_paste`
+    /// handler.
+    pub target: Option<String>,
 }
 
 struct PendingPaste {
@@ -62,11 +70,11 @@ pub(crate) struct PasteQueue {
     buffered_count: usize,
 }
 
-fn is_paste_key_action(action: &Action) -> bool {
+fn is_paste_key_action(action: &Action, platform: crate::KeyPlatform) -> bool {
     match action {
-        Action::Key { ev, .. } => ev.edit_command() == Some('v'),
+        Action::Key { ev, .. } => ev.edit_command_on(platform) == Some('v'),
         Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _) => {
-            fb.key().is_some_and(|k| k.edit_command() == Some('v'))
+            fb.key().is_some_and(|k| k.edit_command_on(platform) == Some('v'))
         }
         _ => false,
     }
@@ -170,6 +178,13 @@ impl PasteQueue {
         self.expired.push_back(ExpiredPaste { id, target });
     }
 
+    /// Whether any interactive paste request is still waiting for a clipboard reply behind the
+    /// keystroke ordering barrier.
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Earliest logical-clock timeout deadline among in-flight pastes, if any.
     #[inline]
     pub(crate) fn pending_deadline(&self) -> Option<f64> {
@@ -190,12 +205,12 @@ impl PasteQueue {
     /// off macOS), key releases, and modifier transitions pass through so rapid repeated pastes
     /// enqueue immediately without a round-trip stall. Once any keystroke or IME action is
     /// buffered, all subsequent keyboard/IME actions (except `FocusLost`) wait behind it.
-    pub(in crate::runtime) fn should_buffer(&self, action: &Action) -> bool {
+    pub(in crate::runtime) fn should_buffer(&self, action: &Action, platform: crate::KeyPlatform) -> bool {
         if self.pending.is_empty() {
             return false;
         }
         if self.buffered_count == 0 {
-            if is_paste_key_action(action) || is_modifier_key_action(action) {
+            if is_paste_key_action(action, platform) || is_modifier_key_action(action) {
                 return false;
             }
             matches!(
@@ -355,6 +370,32 @@ impl RuntimeCore {
     /// behind them (called on focus change, window blur/hide, and close).
     pub(crate) fn cancel_pending_pastes(&mut self) {
         let _ = self.edit.paste_queue.cancel_all();
+    }
+
+    /// Takes and clears outbound interactive paste requests queued since the last call, in FIFO
+    /// order.
+    #[inline]
+    pub(crate) fn take_paste_requests(&mut self) -> Vec<PasteRequest> {
+        self.edit.paste_queue.take_outbound()
+    }
+
+    /// Whether any interactive paste request is still waiting for a clipboard reply behind the
+    /// keystroke ordering barrier.
+    #[inline]
+    pub(crate) fn has_pending_paste(&self) -> bool {
+        self.edit.paste_queue.has_pending()
+    }
+
+    /// Completes an outbound paste request drained from [`Self::take_paste_requests`], sanitising
+    /// any HTML as untrusted external clipboard data (matching [`crate::Runtime::paste_content`]),
+    /// delivering `content` (when `Some`), and flushing any buffered keyboard/IME input in FIFO
+    /// order ahead of later queued actions.
+    pub(crate) fn complete_paste(
+        &mut self,
+        id: u64,
+        content: Option<crate::ClipboardContent>,
+    ) -> bool {
+        self.paste_result_queued(id, content.map(crate::ClipboardContent::untrusted))
     }
 
     /// Resolves a queued interactive paste read (`Purpose::PasteQueued`) by id. Delivers any

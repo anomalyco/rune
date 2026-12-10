@@ -40,10 +40,14 @@ pub struct Toast {
 }
 
 impl Toast {
+    #[inline]
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Toast {
+        Toast::new_inner(key.into(), title.into())
+    }
+    fn new_inner(key: String, title: String) -> Toast {
         Toast {
-            key: key.into(),
-            title: title.into(),
+            key,
+            title,
             description: None,
             wrap_title: false,
             icon: None,

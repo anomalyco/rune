@@ -34,8 +34,10 @@ pub fn pop_scope_answer(scopes: crate::host::WebScopes, wake: &WakeSlot) -> Answ
     let to = answer.clone();
     let wake = wake.clone();
     scopes.pop(move |error| {
-        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-        if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let prev = to.lock().unwrap_or_else(|e| e.into_inner()).replace(error);
+        drop(prev);
+        let wake = wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(wake) = wake {
             wake();
         }
     });

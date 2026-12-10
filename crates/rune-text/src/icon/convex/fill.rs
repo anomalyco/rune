@@ -50,7 +50,7 @@ impl Segment {
 pub(in super::super) fn fill(path: &[El], ctm: Transform, dir: i32) -> Option<EdgeMesh> {
     let dir = if ctm.xx * ctm.yy - ctm.yx * ctm.xy < 0.0 { -dir } else { dir };
     let map = |p: V| super::map(ctm, p);
-    let mut segs: Vec<Segment> = Vec::new();
+    let mut segs: Vec<Segment> = Vec::with_capacity(path.len());
     let mut degenerate = Degenerate::default();
     let (mut start, mut cur) = (None, None);
     let line = |segs: &mut Vec<Segment>, p: V| segs.push(Segment { pts: [p, V::default()], ..Segment::default() });
@@ -235,11 +235,13 @@ fn compute_vectors(segs: &mut [Segment], dir: i32) -> Option<V> {
 }
 
 fn create_vertices(segs: &[Segment], fan: V) -> EdgeMesh {
-    let mut verts: Vec<EdgeVert> = Vec::new();
-    let mut idx: Vec<usize> = Vec::new();
+    let n = segs.len();
+    let quads = segs.iter().filter(|s| s.quad).count();
+    let fan_idx = if n >= 3 { 3 } else { 0 };
+    let mut verts: Vec<EdgeVert> = Vec::with_capacity(n * 9 + quads);
+    let mut idx: Vec<usize> = Vec::with_capacity(n * (12 + fan_idx) + quads * 3);
     let vert = |p: V, uv: [f32; 2], d: [f32; 2]| EdgeVert { pos: [p.x, p.y], edge: [uv[0], uv[1], d[0], d[1]] };
     let neg = [-1.0, -1.0];
-    let n = segs.len();
     for a in 0..n {
         let (sa, sb) = (segs[a], segs[(a + 1) % n]);
         let v = verts.len();

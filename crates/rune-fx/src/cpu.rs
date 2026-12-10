@@ -25,8 +25,8 @@ fn hcell(cx: i32, cy: i32, seed: u32) -> f32 {
 }
 #[inline]
 fn grad(cx: i32, cy: i32, seed: u32) -> (f32, f32) {
-    let a = hcell(cx, cy, seed) * TAU;
-    (a.cos(), a.sin())
+    let (s, c) = (hcell(cx, cy, seed) * TAU).sin_cos();
+    (c, s)
 }
 #[inline]
 fn fade(f: f32) -> f32 {
@@ -74,9 +74,15 @@ fn disp(x0: f32, t0: f32, per0: i32, seed: u32, oct: u32) -> f32 {
 }
 
 fn push_samples(data: &mut Vec<[f32; 4]>, v: &[f32]) {
-    for c in v.chunks(4) {
+    data.reserve(v.len().div_ceil(4));
+    let mut chunks = v.chunks_exact(4);
+    for c in &mut chunks {
+        data.push([c[0], c[1], c[2], c[3]]);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
         let mut q = [0.0; 4];
-        q[..c.len()].copy_from_slice(c);
+        q[..rem.len()].copy_from_slice(rem);
         data.push(q);
     }
 }
@@ -91,15 +97,33 @@ fn blur3(v: &[f32], radius: f32, wrap: bool) -> Vec<f32> {
     }
     let mut a = v.to_vec();
     let mut b = vec![0.0f32; v.len()];
-    let at = |a: &[f32], i: i64| -> f32 {
-        if wrap { a[i.rem_euclid(n) as usize] } else { a[i.clamp(0, n - 1) as usize] }
+    let idx = |i: i64| -> usize {
+        if wrap {
+            i.rem_euclid(n) as usize
+        } else {
+            i.clamp(0, n - 1) as usize
+        }
     };
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let last = v.len() - 1;
     for _ in 0..3 {
-        let mut acc: f32 = (-r..=r).map(|k| at(&a, k)).sum();
-        let inv = 1.0 / (2 * r + 1) as f32;
-        for i in 0..n {
-            b[i as usize] = acc * inv;
-            acc += at(&a, i + r + 1) - at(&a, i - r);
+        let mut acc: f32 = (-r..=r).map(|k| a[idx(k)]).sum();
+        // The window's entering (`hi`, sample `i + r + 1`) and leaving (`lo`, sample `i - r`)
+        // indices step by one per output, wrapping or clamping at the ends: the same samples
+        // the per-sample `rem_euclid`/`clamp` picked, without an `i64` division per step.
+        let (mut lo, mut hi) = (idx(-r), idx(r + 1));
+        let mut logical_lo = -r;
+        for out in b.iter_mut() {
+            *out = acc * inv;
+            acc += a[hi] - a[lo];
+            if wrap {
+                hi = if hi == last { 0 } else { hi + 1 };
+                lo = if lo == last { 0 } else { lo + 1 };
+            } else {
+                hi = (hi + 1).min(last);
+                logical_lo += 1;
+                lo = logical_lo.max(0) as usize;
+            }
         }
         std::mem::swap(&mut a, &mut b);
     }
@@ -195,12 +219,19 @@ fn ghost_env(g: f32) -> f32 {
 /// halves each segment and pushes the new midpoint sideways by `amp(level)` x gaussian. Levels
 /// below `memory` follow the channel seed (shared by re-strikes), finer ones the strike's own.
 fn mpd(mut pts: Vec<f32>, periodic: bool, levels: u32, amp: impl Fn(u32) -> f32, channel: u32, strike: u32, memory: u32) -> Vec<f32> {
+    let final_cap = if periodic {
+        pts.len().checked_shl(levels).unwrap_or(pts.len())
+    } else {
+        pts.len().saturating_sub(1).checked_shl(levels).map_or(pts.len(), |n| n + 1)
+    };
+    pts.reserve(final_cap.saturating_sub(pts.len()));
+    let mut next = Vec::with_capacity(final_cap);
     for lv in 0..levels {
         let m = pts.len();
         let seg = if periodic { m } else { m - 1 };
         let sd = hu(if lv < memory { channel } else { strike }, lv * 7919 + 1);
         let a = amp(lv);
-        let mut next = Vec::with_capacity(seg * 2 + 1);
+        next.clear();
         for i in 0..seg {
             let (p0, p1) = (pts[i], pts[(i + 1) % m]);
             next.push(p0);
@@ -209,7 +240,7 @@ fn mpd(mut pts: Vec<f32>, periodic: bool, levels: u32, amp: impl Fn(u32) -> f32,
         if !periodic {
             next.push(pts[m - 1]);
         }
-        pts = next;
+        std::mem::swap(&mut pts, &mut next);
     }
     pts
 }
@@ -576,7 +607,7 @@ pub(crate) fn sparkles(p: &SparkleParams, rect: Rect, t: f32, seed: u32, reduced
         let a = age / life;
         // Around the shape: a point on its outline, pushed out into the margin.
         let th = TAU * u01(hk + 2);
-        let (dx, dy) = (th.cos(), th.sin());
+        let (dy, dx) = th.sin_cos();
         let edge = 1.0 / (dx.abs() / hw.max(1.0)).max(dy.abs() / hh.max(1.0));
         let mut out = p.margin * (0.15 + 0.85 * u01(hk + 3));
         if p.burst.is_some() && !reduced {
@@ -597,8 +628,9 @@ pub(crate) fn sparkles(p: &SparkleParams, rect: Rect, t: f32, seed: u32, reduced
         }
         let spin = if reduced { 0.0 } else { (u01(hk + 7) - 0.5) * 1.2 * age };
         let ang = (u01(hk + 8) - 0.5) * 0.35 + spin;
+        let (sa, ca) = ang.sin_cos();
         data.push([pos[0], pos[1], size * sc, env]);
-        data.push([ang.cos(), ang.sin(), 0.0, 0.0]);
+        data.push([ca, sa, 0.0, 0.0]);
         count += 1;
     }
     (first, count as f32)
@@ -671,7 +703,8 @@ pub(crate) fn metaballs(p: &MetaballParams, rect: Rect, t: f32, seed: u32, data:
     for k in 0..n {
         let h = hu(seed, k + 1);
         let a = (k as f32 + u01(h) * 0.6) / n as f32 * TAU;
-        let base = [0.5 + 0.24 * a.cos(), 0.5 + 0.24 * a.sin()];
+        let (sa, ca) = a.sin_cos();
+        let base = [0.5 + 0.24 * ca, 0.5 + 0.24 * sa];
         let x = tt + k as f32 * 7.3;
         let wx = gnoise(x, 1.5, 0, h) * 0.5;
         let wy = gnoise(x, 4.5, 0, h.wrapping_add(5)) * 0.5;
@@ -687,12 +720,12 @@ pub(crate) const BLUE_N: usize = 32;
 /// void-and-cluster: Gaussian energy on a torus, relax an initial pattern, then rank every pixel
 /// by removing tightest clusters and filling largest voids.
 pub(crate) fn blue_noise() -> &'static [[f32; 4]] {
-    static TILE: std::sync::OnceLock<Vec<[f32; 4]>> = std::sync::OnceLock::new();
+    static TILE: std::sync::OnceLock<Box<[[f32; 4]]>> = std::sync::OnceLock::new();
     TILE.get_or_init(|| {
         const N: usize = BLUE_N;
         const M: usize = N * N;
         let sigma = 1.5f32;
-        let mut kern = vec![0.0f32; M];
+        let mut kern = [0.0f32; M];
         for y in 0..N {
             for x in 0..N {
                 let dx = x.min(N - x) as f32;
@@ -700,9 +733,9 @@ pub(crate) fn blue_noise() -> &'static [[f32; 4]] {
                 kern[y * N + x] = (-(dx * dx + dy * dy) / (2.0 * sigma * sigma)).exp();
             }
         }
-        let mut on = vec![false; M];
-        let mut energy = vec![0.0f32; M];
-        let splat = |energy: &mut [f32], i: usize, sign: f32| {
+        let mut on = [false; M];
+        let mut energy = [0.0f32; M];
+        let splat = |energy: &mut [f32; M], i: usize, sign: f32| {
             let (ix, iy) = (i % N, i / N);
             for y in 0..N {
                 for x in 0..N {
@@ -711,8 +744,8 @@ pub(crate) fn blue_noise() -> &'static [[f32; 4]] {
                 }
             }
         };
-        let tightest = |on: &[bool], energy: &[f32]| (0..M).filter(|&i| on[i]).max_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap();
-        let voidest = |on: &[bool], energy: &[f32]| (0..M).filter(|&i| !on[i]).min_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap();
+        let tightest = |on: &[bool; M], energy: &[f32; M]| (0..M).filter(|&i| on[i]).max_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap();
+        let voidest = |on: &[bool; M], energy: &[f32; M]| (0..M).filter(|&i| !on[i]).min_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap();
         // Initial pattern: about a tenth of the pixels, from the shared hash.
         let mut ones = 0;
         for (i, o) in on.iter_mut().enumerate() {
@@ -737,13 +770,13 @@ pub(crate) fn blue_noise() -> &'static [[f32; 4]] {
                 break;
             }
         }
-        let mut rank = vec![0usize; M];
-        let (proto_on, proto_e) = (on.clone(), energy.clone());
+        let mut rank = [0u16; M];
+        let (proto_on, proto_e) = (on, energy);
         for r in (0..ones).rev() {
             let c = tightest(&on, &energy);
             on[c] = false;
             splat(&mut energy, c, -1.0);
-            rank[c] = r;
+            rank[c] = r as u16;
         }
         on = proto_on;
         energy = proto_e;
@@ -751,9 +784,10 @@ pub(crate) fn blue_noise() -> &'static [[f32; 4]] {
             let v = voidest(&on, &energy);
             on[v] = true;
             splat(&mut energy, v, 1.0);
-            rank[v] = r;
+            rank[v] = r as u16;
         }
-        let v: Vec<f32> = rank.iter().map(|&r| (r as f32 + 0.5) / M as f32).collect();
-        v.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+        let inv_m = 1.0 / M as f32;
+        let norm = |r: u16| (f32::from(r) + 0.5) * inv_m;
+        rank.chunks_exact(4).map(|c| [norm(c[0]), norm(c[1]), norm(c[2]), norm(c[3])]).collect()
     })
 }

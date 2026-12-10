@@ -234,5 +234,25 @@ impl skrifa::outline::OutlinePen for Pen {
     fn close(&mut self) { self.0.push(zeno::Command::Close); }
 }
 
+/// Shrinks this thread's outline-fill scratch buffers and, on `idle_rest`, clears cached
+/// thread-local hinting instances and [`crate::measure::ink`] entries.
+pub(crate) fn trim_thread_scratch(idle_rest: bool) {
+    fill::trim_scratch(idle_rest);
+    if idle_rest {
+        HINTERS.try_with(|cell| {
+            if let Ok(mut kept) = cell.try_borrow_mut() {
+                kept.clear();
+                kept.shrink_to(0);
+            }
+        }).ok();
+        crate::measure::ink::clear_cache();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn hinters_len_for_test() -> usize {
+    HINTERS.with_borrow(Vec::len)
+}
+
 #[cfg(test)]
 mod hinter_tests;

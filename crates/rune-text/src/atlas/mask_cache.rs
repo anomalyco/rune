@@ -376,6 +376,21 @@ impl Masks {
         }
     }
 
+    /// Retires icon-cache keys whose atlas slots have already been evicted.
+    pub(crate) fn retain_icons<S: std::hash::BuildHasher>(
+        &mut self,
+        live: &std::collections::HashMap<super::IconKey, Option<AtlasGlyph>, S>,
+    ) {
+        if self.icons.is_empty() {
+            return;
+        }
+        self.icons.retain(|k, _| live.contains_key(k));
+        let cap = self.icons.len().saturating_mul(2).max(16);
+        if self.icons.capacity() > cap {
+            self.icons.shrink_to(cap);
+        }
+    }
+
     /// Retires font blobs whose masks, colour glyphs, and outline records are no longer live.
     pub(crate) fn retain_fonts(&mut self, live: &FxHashSet<u64>) {
         if self.fonts.is_empty() {
@@ -457,10 +472,12 @@ impl TextSystem {
         self.masks.fonts.get(&font_id).map(|(blob, _)| blob)
     }
 
-    /// Trims boot-time mask snapshots and retires unreferenced font blobs from `masks.fonts`
-    /// while preserving every font referenced by live atlas masks, colour glyphs, or outline records.
+    /// Trims boot-time mask snapshots, retires evicted icon keys from `masks.icons`, and retires
+    /// unreferenced font blobs from `masks.fonts` while preserving every font referenced by live
+    /// atlas masks, colour glyphs, or outline records.
     pub(crate) fn trim_masks(&mut self, idle_rest: bool) {
         self.masks.trim(idle_rest);
+        self.masks.retain_icons(&self.atlas.icons);
         if self.masks.fonts.is_empty() {
             return;
         }

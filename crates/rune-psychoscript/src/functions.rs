@@ -1,7 +1,6 @@
 //! Running pinned JS functions ([`JsFn`]) held by the host: rendering surfaces, spawning tasks,
 //! and evaluating synchronous queries under the same watchdog, metrics, and error handling.
 
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ use crate::ui::nodes::take_node_or_fragment_opt;
 use crate::ui::props;
 use crate::ui::rows::Spec;
 use crate::ui::view::{mix_salt, mix_version, prefixed_id};
-use crate::ui::{Callback, Env, Event, attach, with_frame};
+use crate::ui::{Callback, Event, attach, with_frame};
 use crate::vm::{Vm, export_fn_in_ctx};
 use crate::{Data, ErrorKind, Script, ScriptError};
 
@@ -449,8 +448,9 @@ impl Inner {
     }
 
     fn check_render_fn_ready(&self, f: &JsFn) -> Result<Rc<Vm>, ScriptError> {
-        if let Some(err) = self.failed.borrow().as_ref() {
-            return Err(err.clone());
+        let failed = self.failed.borrow().clone();
+        if let Some(err) = failed {
+            return Err(err);
         }
         let Some(vm) = self.vm() else {
             return Err(ScriptError::new(
@@ -549,11 +549,11 @@ impl Inner {
         is_row: bool,
         call: impl FnOnce(&mut HostCtx<'_>, Val) -> Result<Val, ScriptError>,
     ) -> Result<Option<El>, ScriptError> {
-        let env = self.env(vm, surface, dark, reduced_motion, event_tag);
         let Some(view_handle) = vm.view else {
             return Err(ui_disabled());
         };
-        let built = with_frame(attach::<S>(), env.clone(), || {
+        let env = self.env(vm, surface, dark, reduced_motion, event_tag);
+        let built = with_frame(attach::<S>(), Rc::clone(&env), || {
             self.timed(vm, |vm, session| -> Result<Option<El>, ScriptError> {
                 session
                     .with_ctx(|ctx| -> Result<Option<El>, ScriptError> {
@@ -572,6 +572,14 @@ impl Inner {
                     .map_err(ScriptError::from)?
             })
         });
+        let memo_failed = env.memo_failed.get();
+        if Rc::strong_count(&env) == 1
+            && Rc::weak_count(&env) == 0
+            && let Ok(mut slot) = vm.env_cache.try_borrow_mut()
+            && slot.is_none()
+        {
+            *slot = Some(env);
+        }
         let mut m = self.metrics.get();
         if is_row {
             m.rows += 1;
@@ -580,7 +588,7 @@ impl Inner {
         }
         self.metrics.set(m);
         self.note_schedule(vm);
-        if env.memo_failed.get() {
+        if memo_failed {
             self.bump_salt();
         }
         built.inspect_err(|err| {
@@ -649,7 +657,7 @@ impl Inner {
             return (start..end).map(|idx| idx.to_string()).collect();
         };
         let f_handle = cb.func;
-        self.timed(&vm, |_, session| {
+        let out = self.timed(&vm, |_, session| {
             session
                 .with_ctx(|ctx| {
                     let func = ctx.get_fn(f_handle);
@@ -667,47 +675,14 @@ impl Inner {
                     out
                 })
                 .unwrap_or_else(|_| (start..end).map(|idx| idx.to_string()).collect())
-        })
-    }
-
-    pub(crate) fn env(
-        &self,
-        vm: &Vm,
-        surface: Rc<str>,
-        dark: bool,
-        reduced_motion: bool,
-        event_tag: Option<u64>,
-    ) -> Rc<Env> {
-        Rc::new(Env {
-            script: self.weak.clone(),
-            vm: vm.id,
-            render: crate::ui::next_render(),
-            salt: self.salt.get(),
-            version: self.version.get(),
-            dark,
-            reduced_motion,
-            event_tag,
-            strict_props: self.options.strict_props,
-            memo_failed: Cell::new(false),
-            palette: self.palette.borrow().clone(),
-            shadows: self.shadows.borrow().clone(),
-            text: self.options.text,
-            weights: self.options.weights,
-            prefix: self.prefix.clone(),
-            surface,
-            list_seq: Cell::new(0),
-            each_seq: Cell::new(0),
-            nodes: self.nodes.clone(),
-            warned: self.warned.clone(),
-            colors: vm.colors.clone(),
-            text_color: Cell::new(None),
-            templates: vm.templates.clone(),
-            recording: RefCell::new(None),
-        })
+        });
+        self.note_schedule(&vm);
+        out
     }
 
     pub(crate) fn render<S: 'static>(&self, name: &str, dark: bool, reduced_motion: bool) -> El {
-        if let Some(err) = self.failed.borrow().as_ref() {
+        let failed = self.failed.borrow().clone();
+        if let Some(err) = failed {
             return self.error_el::<S>(&err.message, dark);
         }
         let Some(vm) = self.vm() else {

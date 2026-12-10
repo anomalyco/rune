@@ -1,7 +1,8 @@
 //! Motion-lint JSONL trace writer and headless element-tree JSON snapshots.
 
-use std::collections::{HashMap, HashSet};
 use std::io::Write;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::time::Instant;
 
@@ -11,13 +12,13 @@ pub(crate) struct Trace {
     out: Out,
     header: Option<Value>,
     next_id: u32,
-    ids: HashMap<String, u32>,
-    described: HashMap<u32, (String, &'static str, &'static str)>,
-    states: HashMap<u32, ([i64; 6], u32, [i64; 4])>,
+    ids: FxHashMap<String, u32>,
+    described: FxHashMap<u32, (String, &'static str, &'static str)>,
+    states: FxHashMap<u32, ([i64; 6], u32, [i64; 4])>,
     /// Each element's `ElementInfo::scrolled` last written, in hundredths of a point (none: 0).
-    scrolled: HashMap<u32, [i64; 2]>,
-    effects: HashMap<u32, [String; 2]>,
-    goals: HashMap<u32, [i64; 7]>,
+    scrolled: FxHashMap<u32, [i64; 2]>,
+    effects: FxHashMap<u32, [String; 2]>,
+    goals: FxHashMap<u32, [i64; 7]>,
     channels: rune_motion::TraceChannels,
     path: PathBuf,
     /// Trace every element, not only keyed and named ones (`--trace-all`).
@@ -179,8 +180,8 @@ impl Trace {
             "hz": fps, "scale": scale, "platform": "rune", "units": "pt", "clock": clock,
         });
         if clock == "wall" { header["timestamp"] = "cpu-submit".into(); }
-        Ok(Trace { out, header: Some(header), next_id: 1, ids: HashMap::new(), described: HashMap::new(), states: HashMap::new(), scrolled: HashMap::new(), effects: HashMap::new(),
-            goals: HashMap::new(), channels: Default::default(), path: path.clone(), all: false, presents: None, surface: None, hz: r2_f64(fps) })
+        Ok(Trace { out, header: Some(header), next_id: 1, ids: FxHashMap::default(), described: FxHashMap::default(), states: FxHashMap::default(), scrolled: FxHashMap::default(),
+            effects: FxHashMap::default(), goals: FxHashMap::default(), channels: Default::default(), path: path.clone(), all: false, presents: None, surface: None, hz: r2_f64(fps) })
     }
 
     pub(crate) fn crop(&mut self, rect: Option<[u32; 4]>, scale: f32) {
@@ -256,12 +257,13 @@ impl Trace {
         let mut metas = Vec::new();
         let mut changed = Vec::new();
         let mut scrolled = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         // A virtual list's invisible estimated extent changes when rows are measured or the
         // window rebases. Record the actual row surfaces, not that bookkeeping rectangle.
         let all = self.all;
         let traced = |e: &crate::runtime::ElementInfo| (all || e.key.is_some() || e.trace_name.is_some()) && !e.virtual_extent;
         let blank = rt.blank_leaves();
+        let cut_intents = rt.trace_cut_intents();
         for e in els.iter().filter(|e| traced(e)) {
             let id = self.id(&e.path);
             let name = e.trace_name.unwrap_or(&e.path);
@@ -280,15 +282,26 @@ impl Trace {
                 self.channels.sample(name, "position", value);
                 self.channels.owner(name, id, unit);
             }
-            if let Some(old) = self.effects.insert(id, effects.clone()) {
-                for name in old.iter().filter(|n| !effects.contains(n)) { self.channels.remove(name); }
+            // Replace in place without cloning both names: an unchanged pair (every frame of an
+            // element whose name holds) drops the new one.
+            match self.effects.get_mut(&id) {
+                Some(old) if *old != effects => {
+                    for name in old.iter().filter(|n| !effects.contains(n)) {
+                        self.channels.remove(name);
+                    }
+                    *old = effects;
+                }
+                Some(_) => {}
+                None => {
+                    self.effects.insert(id, effects);
+                }
             }
             let [x, y, w, h] = e.rect;
             // A settle commit is a deliberate cut (everything lands at once); a growth row reveals
             // its content by growing; reveals fade words in.
             use rune_motion::{Intent as I, flags as F};
             let clipped = e.rect.iter().zip(e.visible.iter()).any(|(a, b)| (a - b).abs() > 0.5);
-            let mut intent = e.live_intent;
+            let mut intent = e.live_intent | cut_intents.get(e.path.as_str()).copied().unwrap_or(0);
             if settled {
                 intent |= I::POSITION | I::SIZE | I::TRANSITION | I::REVEAL;
             }
@@ -343,7 +356,15 @@ impl Trace {
             }
         }
         let gone: Vec<u32> = self.states.keys().copied().filter(|id| !seen.contains(id)).collect();
-        // A settle unmounts what it replaces at once: a cut (transition | opacity) at its last place.
+        // A settle, instant_changes, MotionIntent::CUT, or unseen removal unmounts at once: a cut at its last place.
+        let mut cut_gone: FxHashMap<u32, u32> = FxHashMap::default();
+        if !gone.is_empty() && !settled {
+            for (path, &bits) in rt.trace_gone_cuts() {
+                if let Some(&id) = self.ids.get(path.as_str()) {
+                    *cut_gone.entry(id).or_default() |= bits;
+                }
+            }
+        }
         let mut cuts = Vec::new();
         for id in &gone {
             self.described.remove(id);
@@ -351,11 +372,16 @@ impl Trace {
             if let Some(names) = self.effects.remove(id) {
                 for name in names { self.channels.remove(&name); }
             }
+            let cut_bits = if settled {
+                Some(rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY)
+            } else {
+                cut_gone.get(id).copied()
+            };
             if let Some((q, ..)) = self.states.remove(id)
-                && settled
+                && let Some(bits) = cut_bits
             {
                 let [x, y, w, h] = [q[0], q[1], q[2], q[3]].map(|v| v as f64 / 100.0);
-                cuts.push(json!([id, x, y, w, h, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY, 0]));
+                cuts.push(json!([id, x, y, w, h, bits, 0]));
             }
         }
         let mut handovers = Vec::new();
@@ -586,6 +612,9 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             }
             if e.item_selected {
                 v["itemSelected"] = true.into();
+            }
+            if e.disabled {
+                v["disabled"] = true.into();
             }
             if e.busy {
                 v["busy"] = true.into();

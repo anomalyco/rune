@@ -29,7 +29,7 @@ const MAX_WRAP_WIDTHS: usize = 64;
 const WRAP_ROWS_BUDGET: usize = 512 * 1024;
 
 struct WrapRowsEntry {
-    src: String,
+    src: Box<str>,
     style: TextStyle,
     width_q: u32,
     wrap_anywhere: bool,
@@ -382,7 +382,7 @@ pub(super) fn visual_rows_per_logical_line(
                 && e.line_count == line_count
                 && e.line_starts_hash == line_starts_hash
                 && e.style == style
-                && e.src == display_text
+                && e.src.as_ref() == display_text
         })
         .map(|e| e.rows.clone())
     {
@@ -438,7 +438,7 @@ pub(super) fn visual_rows_per_logical_line(
         caches.borrow_mut().wrap_rows.insert(
             key,
             WrapRowsEntry {
-                src: display_text.to_owned(),
+                src: display_text.into(),
                 style,
                 width_q,
                 wrap_anywhere,

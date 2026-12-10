@@ -295,7 +295,7 @@ impl RuntimeCore {
             }
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
             let mut rect_pt = if let Some(dest) = flight_dest {
-                pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest)
+                pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, None)
             } else if (sc - 1.0).abs() > 1e-5 || anchor != anchor_to {
                 [
                     anchor_to[0] + (raw_edges[0] - anchor[0]) * sc,
@@ -362,16 +362,17 @@ impl RuntimeCore {
                 vp = [x0, y0, x0 + w_px as f32, y0 + h_px as f32];
             }
 
+            let mut turned_layer_idx = None;
             if let Some(lt) = own_turn {
                 if !node_turn.is_some_and(Turn::is_singular) {
-                    open_turned_layer(
+                    turned_layer_idx = Some(open_turned_layer(
                         &mut self.instances,
                         &mut layers,
                         (i, self.surfaces.len()),
                         [r[0], r[1], w, h],
                         lt,
                         (&mut clip, &mut fade, &mut fade_origin, &mut rounded),
-                    );
+                    ));
                 } else {
                     (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
                 }
@@ -437,7 +438,7 @@ impl RuntimeCore {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None,
                 m, base_own: 1.0, base_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark, visible, dissolve,
-                additive_parent, is_flight, allow_cache: false, own_turn,
+                additive_parent, is_flight, allow_cache: false, own_turn, turned_layer_idx,
                 node_turn: node_turn.as_ref(),
                 next, scale_motion, vp, paint_state_hash: 0, glyph_count,
                 clip: &mut clip,

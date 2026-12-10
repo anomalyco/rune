@@ -146,18 +146,15 @@ impl Log {
 
     pub(crate) fn push(&mut self, row: Row) {
         if self.out.is_some() {
-            use std::io::Write;
-            let p = &row.phases;
-            let mut line = serde_json::json!({
-                "k": self.rows.len(), "ms": row.update_ms + row.encode_ms, "cpu_ms": row.cpu_ms, "events": row.events, "update_ms": row.update_ms, "encode_ms": row.encode_ms,
-                "view_cpu": p[PHASES], "commit_cpu": p[PHASES + 1], "layout_cpu": p[PHASES + 2], "text_cpu": p[PHASES + 3],
-                "paint_cpu": p[PHASES + 4], "apply_cpu": p[PHASES + 5], "allocations": row.allocations,
-                "commits": row.commits, "shaped": row.shaped, "animating": row.animating,
-            });
-            if row.commits > 0 { line["why"] = crate::runtime::CommitWhy::names(row.why).into(); }
-            let wrote = self.out.as_mut().is_some_and(|out| writeln!(out, "{line}").is_ok());
+            let k = self.rows.len();
+            let wrote = self
+                .out
+                .as_mut()
+                .is_some_and(|out| write_row(out, k, &row).is_ok());
             if !wrote {
-                eprintln!("rune-frame-profile: the frame log stopped taking writes; keeping the summary only");
+                eprintln!(
+                    "rune-frame-profile: the frame log stopped taking writes; keeping the summary only"
+                );
                 self.out = None;
             }
         }
@@ -209,6 +206,41 @@ impl Log {
             }
         }
     }
+}
+
+/// Streams one frame's JSON line without a per-frame `serde_json::Value` tree. Keys stay in the
+/// sorted order `serde_json::json!` printed them in, numbers go through `serde_json` (a non-finite
+/// one is `null`), and `why` follows only frames that committed.
+#[cfg(feature = "frame-profile")]
+fn write_row(out: &mut dyn std::io::Write, k: usize, row: &Row) -> std::io::Result<()> {
+    fn num(out: &mut dyn std::io::Write, key: &str, value: Option<f64>) -> std::io::Result<()> {
+        write!(out, ",\"{key}\":")?;
+        serde_json::to_writer(out, &value).map_err(std::io::Error::from)
+    }
+    let p = &row.phases;
+    write!(
+        out,
+        "{{\"allocations\":{},\"animating\":{}",
+        row.allocations, row.animating
+    )?;
+    num(out, "apply_cpu", Some(p[PHASES + 5]))?;
+    num(out, "commit_cpu", Some(p[PHASES + 1]))?;
+    write!(out, ",\"commits\":{}", row.commits)?;
+    num(out, "cpu_ms", row.cpu_ms)?;
+    num(out, "encode_ms", Some(row.encode_ms))?;
+    write!(out, ",\"events\":{},\"k\":{k}", row.events)?;
+    num(out, "layout_cpu", Some(p[PHASES + 2]))?;
+    num(out, "ms", Some(row.update_ms + row.encode_ms))?;
+    num(out, "paint_cpu", Some(p[PHASES + 4]))?;
+    write!(out, ",\"shaped\":{}", row.shaped)?;
+    num(out, "text_cpu", Some(p[PHASES + 3]))?;
+    num(out, "update_ms", Some(row.update_ms))?;
+    num(out, "view_cpu", Some(p[PHASES]))?;
+    if row.commits > 0 {
+        out.write_all(b",\"why\":")?;
+        serde_json::to_writer(&mut *out, &crate::runtime::CommitWhy::names(row.why))?;
+    }
+    out.write_all(b"}\n")
 }
 
 /// Wall then CPU milliseconds per phase (view, commit, layout, text, paint, apply) on this thread

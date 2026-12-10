@@ -357,12 +357,15 @@ impl SharedCore {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn push_overlay(&self, builder: crate::overlay::OverlayBuilder) -> bool {
-        let rejected = match &mut *self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            OverlayQueue::Open(pending) => {
-                pending.push(builder);
-                None
+        let rejected = {
+            let mut overlays = crate::sync::lock_unpoisoned(&self.overlays);
+            match &mut *overlays {
+                OverlayQueue::Open(pending) => {
+                    pending.push(builder);
+                    None
+                }
+                OverlayQueue::Closed => Some(builder),
             }
-            OverlayQueue::Closed => Some(builder),
         };
         if let Some(builder) = rejected {
             drop(builder);
@@ -375,7 +378,8 @@ impl SharedCore {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_overlays(&self) -> bool {
-        match &*self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        let overlays = crate::sync::lock_unpoisoned(&self.overlays);
+        match &*overlays {
             OverlayQueue::Open(pending) => !pending.is_empty(),
             OverlayQueue::Closed => false,
         }
@@ -383,7 +387,8 @@ impl SharedCore {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn take_overlays(&self) -> Vec<crate::overlay::OverlayBuilder> {
-        match &mut *self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        let mut overlays = crate::sync::lock_unpoisoned(&self.overlays);
+        match &mut *overlays {
             OverlayQueue::Open(pending) => std::mem::take(pending),
             OverlayQueue::Closed => Vec::new(),
         }
@@ -394,7 +399,7 @@ impl SharedCore {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn close_overlays(&self) {
         let dropped = std::mem::replace(
-            &mut *self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut *crate::sync::lock_unpoisoned(&self.overlays),
             OverlayQueue::Closed,
         );
         drop(dropped);
@@ -664,12 +669,15 @@ impl<S: 'static> Shared<S> {
         spec: crate::SharedWindowSpec<S>,
         handle: crate::WindowHandle,
     ) -> bool {
-        let accepted = match &mut *self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            SharedWindowQueue::Open(pending) => {
-                pending.push((spec, handle));
-                true
+        let accepted = {
+            let mut shared_windows = crate::sync::lock_unpoisoned(&self.shared_windows);
+            match &mut *shared_windows {
+                SharedWindowQueue::Open(pending) => {
+                    pending.push((spec, handle));
+                    true
+                }
+                SharedWindowQueue::Closed => false,
             }
-            SharedWindowQueue::Closed => false,
         };
         if accepted {
             self.core.wake();
@@ -679,7 +687,8 @@ impl<S: 'static> Shared<S> {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_shared_windows(&self) -> bool {
-        match &*self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        let shared_windows = crate::sync::lock_unpoisoned(&self.shared_windows);
+        match &*shared_windows {
             SharedWindowQueue::Open(pending) => !pending.is_empty(),
             SharedWindowQueue::Closed => false,
         }
@@ -687,7 +696,8 @@ impl<S: 'static> Shared<S> {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_shared_windows(&self) -> Vec<(crate::SharedWindowSpec<S>, crate::WindowHandle)> {
-        match &mut *self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        let mut shared_windows = crate::sync::lock_unpoisoned(&self.shared_windows);
+        match &mut *shared_windows {
             SharedWindowQueue::Open(pending) => std::mem::take(pending),
             SharedWindowQueue::Closed => Vec::new(),
         }

@@ -190,7 +190,13 @@ impl Renderer<'_> {
             )
                 .hash(&mut kh);
             let key = kh.finish128();
-            if let Some(hit) = caches.borrow_mut().widths.get(&key).cloned().filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
+            let hit = caches
+                .borrow_mut()
+                .widths
+                .get(&key)
+                .cloned()
+                .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n);
+            if let Some(hit) = hit {
                 return hit;
             }
             (key, head_rkey, body_rkeys)
@@ -200,9 +206,17 @@ impl Renderer<'_> {
         // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
         // the cached widths of every unchanged row.
         let measure_row = |cells: &[Inline], maps: &[SpanMap], rkey: (u64, u64), font: TextStyle, kind: InlineBlockKind, color: Color| -> Rc<RowWidths> {
-            if can_cache
-                && let Some(hit) = caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n)
-            {
+            let hit = if can_cache {
+                caches
+                    .borrow_mut()
+                    .row_widths
+                    .get(&rkey)
+                    .cloned()
+                    .filter(|h| h.natural.len() == n && h.fit.len() == n)
+            } else {
+                None
+            };
+            if let Some(hit) = hit {
                 return hit;
             }
             let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);

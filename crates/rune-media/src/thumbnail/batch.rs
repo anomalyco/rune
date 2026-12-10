@@ -12,7 +12,8 @@ use super::sizing::ThumbnailSizeSpec;
 use crate::clock::RationalTime;
 use crate::lock::lock;
 use crate::video::WakerSlot;
-use std::collections::HashMap;
+// Target timestamps are internal, trusted keys: Fx hashing.
+use rune_core::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -141,14 +142,20 @@ impl BatchState {
         applied
     }
 
-    fn fail_slots(&self, slot_indices: &[usize], error: &ThumbnailStripError) {
+    fn fail_slots_with(
+        &self,
+        slot_indices: impl IntoIterator<Item = usize>,
+        mut make_error: impl FnMut() -> ThumbnailStripError,
+    ) {
         let mut events = Vec::new();
+        let mut cached_error: Option<ThumbnailStripError> = None;
         {
             let mut slots = lock(&self.slots);
-            for &idx in slot_indices {
+            for idx in slot_indices {
                 if let Some(slot) = slots.get_mut(idx)
                     && !slot.is_settled()
                 {
+                    let error = cached_error.get_or_insert_with(&mut make_error);
                     let was_preview = slot.is_preview();
                     *slot = ThumbnailSlotState::Failed(error.clone());
                     if was_preview {
@@ -181,8 +188,7 @@ impl BatchState {
     }
 
     fn fail_all_unsettled(&self, error: &ThumbnailStripError) {
-        let indices: Vec<usize> = (0..self.timestamps.len()).collect();
-        self.fail_slots(&indices, error);
+        self.fail_slots_with(0..self.timestamps.len(), || error.clone());
         self.finish_done();
     }
 
@@ -323,15 +329,18 @@ impl BatchState {
         };
 
         let mut was_cancelled = false;
+        let mut target_slots: HashMap<RationalTime, Vec<usize>> = HashMap::default();
+        let mut all_gop_slots: Vec<usize> = Vec::new();
         for batch_idx in batch_order {
             if self.cancel.is_cancelled() {
                 was_cancelled = true;
                 break;
             }
             let gop_batch = &plan.batches[batch_idx];
-            let mut target_slots: HashMap<RationalTime, Vec<usize>> =
-                HashMap::with_capacity(gop_batch.targets.len());
-            let mut all_gop_slots = Vec::with_capacity(gop_batch.slot_count());
+            target_slots.clear();
+            target_slots.reserve(gop_batch.targets.len());
+            all_gop_slots.clear();
+            all_gop_slots.reserve(gop_batch.slot_count());
 
             for target in &gop_batch.targets {
                 let mut orig_slots = Vec::with_capacity(target.slots.len());
@@ -375,12 +384,11 @@ impl BatchState {
                         was_cancelled = true;
                         break;
                     }
-                    self.fail_slots(
-                        &all_gop_slots,
-                        &ThumbnailStripError::DecodeFailed(
+                    self.fail_slots_with(all_gop_slots.iter().copied(), || {
+                        ThumbnailStripError::DecodeFailed(
                             "decoder did not produce frame for requested timestamp".to_string(),
-                        ),
-                    );
+                        )
+                    });
                 }
                 Err(ThumbnailStripError::Cancelled) => {
                     was_cancelled = true;
@@ -391,7 +399,7 @@ impl BatchState {
                         was_cancelled = true;
                         break;
                     }
-                    self.fail_slots(&all_gop_slots, &err);
+                    self.fail_slots_with(all_gop_slots.iter().copied(), || err.clone());
                 }
             }
         }

@@ -76,6 +76,11 @@ impl super::Win {
         self.native.frame_cap.get().enabled()
     }
 
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn frame_cap_would_defer(&self, now: Instant) -> bool {
+        self.native.frame_cap.get().next_allowed_at(now).is_some()
+    }
+
     pub(in crate::window) fn frame_cap_deadline(&self, now: Instant) -> Option<Instant> {
         self.native.frame_cap.get().deadline(now)
     }

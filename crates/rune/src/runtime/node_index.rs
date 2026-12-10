@@ -71,5 +71,8 @@ impl NodeIndex {
 
 impl std::ops::Index<&NodeId> for NodeIndex {
     type Output = usize;
-    fn index(&self, id: &NodeId) -> &usize { self.get(id).expect("node not indexed") }
+    #[track_caller]
+    fn index(&self, id: &NodeId) -> &usize {
+        self.get(id).expect("node not indexed")
+    }
 }

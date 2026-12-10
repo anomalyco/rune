@@ -9,7 +9,8 @@
 
 #![allow(unsafe_code)]
 
-use std::{cell::RefCell, collections::{HashMap, HashSet}, ffi::{c_char, c_void}, sync::{Mutex, OnceLock, atomic::{AtomicUsize, Ordering}}};
+use std::{cell::RefCell, ffi::{c_char, c_void}, sync::{Mutex, OnceLock, atomic::{AtomicUsize, Ordering}}};
+use rustc_hash::{FxHashMap, FxHashSet};
 use objc2::{msg_send, sel, runtime::{AnyClass, AnyObject, Bool, Sel}};
 use objc2_app_kit::{NSPanel, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
@@ -31,11 +32,12 @@ struct DlInfo { fname: *const c_char, fbase: *mut c_void, sname: *const c_char, 
 #[derive(Clone, Copy)]
 struct Source { view: usize, panel: usize, ordinary: bool }
 
+// Keyed by trusted internal ObjC object addresses, looked up on every forwarded AppKit call: Fx-hashed.
 thread_local! {
-    static WINDOWS: RefCell<HashMap<usize, Source>> = RefCell::default();
-    static VIEWS: RefCell<HashMap<usize, Rc<crate::platform::macos::PointerState>>> = RefCell::default();
+    static WINDOWS: RefCell<FxHashMap<usize, Source>> = RefCell::default();
+    static VIEWS: RefCell<FxHashMap<usize, Rc<crate::platform::macos::PointerState>>> = RefCell::default();
     /// Panels `reattach` has returned a view to, until their owner notices.
-    static LOST: RefCell<HashSet<usize>> = RefCell::default();
+    static LOST: RefCell<FxHashSet<usize>> = RefCell::default();
 }
 static REATTACHED: AtomicUsize = AtomicUsize::new(0);
 /// (class, its superclass) for every class Rune added methods to.

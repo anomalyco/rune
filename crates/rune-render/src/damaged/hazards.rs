@@ -275,6 +275,17 @@ impl HazardScratch {
         self.state = ArmedPrefixState::None;
     }
 
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.blurs.capacity().saturating_mul(std::mem::size_of::<BlurHazard>())
+            .saturating_add(self.pending_prefix.capacity().saturating_mul(std::mem::size_of::<Instance>()))
+    }
+
+    pub fn trim_unused(&mut self) {
+        super::trim::shrink_vec_hysteresis(&mut self.blurs, 16);
+        super::trim::shrink_vec_hysteresis(&mut self.pending_prefix, 64);
+    }
+
     fn copy_blur_prefix(&mut self, instances: &[Instance]) {
         self.pending_prefix.clear();
         if let Some(last) = instances.iter().rposition(|i| i.kind() == Some(Kind::BackdropBlur)) {
@@ -318,6 +329,7 @@ impl DamageState {
             self.hazard_scratch.copy_blur_prefix(instances);
             self.hazard_scratch.state = ArmedPrefixState::Seed { count };
         }
+        self.sync_gauge();
     }
 }
 
@@ -668,6 +680,7 @@ impl Renderer {
         });
         curr_blurs.clear();
         d.hazard_scratch.blurs = curr_blurs;
+        d.sync_gauge();
         res
     }
 
@@ -765,6 +778,7 @@ impl Renderer {
         scratch.blurs.clear();
         scratch.reset_armed();
         d.hazard_scratch = scratch;
+        d.sync_gauge();
         res
     }
 }

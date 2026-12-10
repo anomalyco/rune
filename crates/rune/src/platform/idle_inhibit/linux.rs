@@ -168,8 +168,8 @@ mod imp {
 
     async fn ensure_session_conn(session_conn: &mut Option<Connection>) -> Option<&Connection> {
         if session_conn.is_none() {
-            let conn = portal::timeout(RPC_TIMEOUT, Connection::session()).await?.ok()?;
-            portal::register_app_id(&conn).await;
+            let conn = portal::timeout(RPC_TIMEOUT, Box::pin(Connection::session())).await?.ok()?;
+            Box::pin(portal::register_app_id(&conn)).await;
             *session_conn = Some(conn);
         }
         session_conn.as_ref()
@@ -182,12 +182,12 @@ mod imp {
     ) -> Option<OwnedFd> {
         let what = logind_inhibit_what(KeepAwakeScope::System)?;
         if sys_conn.is_none() {
-            *sys_conn = portal::timeout(RPC_TIMEOUT, Connection::system()).await?.ok();
+            *sys_conn = portal::timeout(RPC_TIMEOUT, Box::pin(Connection::system())).await?.ok();
         }
         let conn = sys_conn.clone()?;
         let proxy = match portal::timeout(
             RPC_TIMEOUT,
-            Proxy::new(&conn, LOGIN1_DEST, LOGIN1_PATH, LOGIN1_MANAGER_IFACE),
+            Box::pin(Proxy::new(&conn, LOGIN1_DEST, LOGIN1_PATH, LOGIN1_MANAGER_IFACE)),
         )
         .await
         {
@@ -219,7 +219,7 @@ mod imp {
         let conn = ensure_session_conn(session_conn).await?.clone();
         let proxy = match portal::timeout(
             RPC_TIMEOUT,
-            Proxy::new(&conn, portal::DEST, portal::PATH, PORTAL_INHIBIT_IFACE),
+            Box::pin(Proxy::new(&conn, portal::DEST, portal::PATH, PORTAL_INHIBIT_IFACE)),
         )
         .await
         {
@@ -253,7 +253,7 @@ mod imp {
         let Some(conn) = session_conn.as_ref() else { return };
         if let Some(Ok(req)) = portal::timeout(
             RPC_TIMEOUT,
-            Proxy::new(conn, portal::DEST, handle, PORTAL_REQUEST_IFACE),
+            Box::pin(Proxy::new(conn, portal::DEST, handle, PORTAL_REQUEST_IFACE)),
         )
         .await
         {
@@ -272,7 +272,7 @@ mod imp {
         for path in [SCREENSAVER_PRIMARY_PATH, SCREENSAVER_FALLBACK_PATH] {
             if let Some(Ok(proxy)) = portal::timeout(
                 RPC_TIMEOUT,
-                Proxy::new(&conn, SCREENSAVER_DEST, path, SCREENSAVER_IFACE),
+                Box::pin(Proxy::new(&conn, SCREENSAVER_DEST, path, SCREENSAVER_IFACE)),
             )
             .await
                 && let Some(Ok(cookie)) = portal::timeout(
@@ -295,7 +295,7 @@ mod imp {
         let Some(conn) = session_conn.as_ref() else { return };
         if let Some(Ok(proxy)) = portal::timeout(
             RPC_TIMEOUT,
-            Proxy::new(conn, SCREENSAVER_DEST, path, SCREENSAVER_IFACE),
+            Box::pin(Proxy::new(conn, SCREENSAVER_DEST, path, SCREENSAVER_IFACE)),
         )
         .await
         {
@@ -321,12 +321,12 @@ mod imp {
                     if active.is_some() {
                         continue;
                     }
-                    if let Some(fd) = acquire_logind(&mut sys_conn, &app, &reason).await {
+                    if let Some(fd) = Box::pin(acquire_logind(&mut sys_conn, &app, &reason)).await {
                         active = Some(ActiveSystemHold::Logind(fd));
                         continue;
                     }
                     if let Some(handle) =
-                        acquire_portal(&mut session_conn, KeepAwakeScope::System, &reason).await
+                        Box::pin(acquire_portal(&mut session_conn, KeepAwakeScope::System, &reason)).await
                     {
                         active = Some(ActiveSystemHold::Portal(handle));
                         continue;
@@ -343,7 +343,7 @@ mod imp {
                         match hold {
                             ActiveSystemHold::Logind(fd) => drop(fd),
                             ActiveSystemHold::Portal(handle) => {
-                                release_portal(&session_conn, handle).await;
+                                Box::pin(release_portal(&session_conn, handle)).await;
                             }
                         }
                     }
@@ -367,13 +367,13 @@ mod imp {
                         continue;
                     }
                     if let Some((cookie, path)) =
-                        acquire_screensaver(&mut session_conn, &app, &reason).await
+                        Box::pin(acquire_screensaver(&mut session_conn, &app, &reason)).await
                     {
                         active = Some(ActiveDisplayHold::ScreenSaver { cookie, path });
                         continue;
                     }
                     if let Some(handle) =
-                        acquire_portal(&mut session_conn, KeepAwakeScope::Display, &reason).await
+                        Box::pin(acquire_portal(&mut session_conn, KeepAwakeScope::Display, &reason)).await
                     {
                         active = Some(ActiveDisplayHold::Portal(handle));
                         continue;
@@ -389,10 +389,10 @@ mod imp {
                     if let Some(hold) = active.take() {
                         match hold {
                             ActiveDisplayHold::ScreenSaver { cookie, path } => {
-                                release_screensaver(&session_conn, cookie, path).await;
+                                Box::pin(release_screensaver(&session_conn, cookie, path)).await;
                             }
                             ActiveDisplayHold::Portal(handle) => {
-                                release_portal(&session_conn, handle).await;
+                                Box::pin(release_portal(&session_conn, handle)).await;
                             }
                         }
                     }

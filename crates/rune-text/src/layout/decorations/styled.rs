@@ -61,6 +61,7 @@ fn emit_styled_box(
     scale: f32,
     origin_y: f32,
     byte: u32,
+    line_idx: u32,
     out: &mut Vec<PaintedDeco>,
 ) {
     let style = deco.decoration_style();
@@ -127,11 +128,11 @@ fn emit_styled_box(
     };
 
     if let Some(pat) = pattern {
-        out.push(PaintedDeco::with_pattern(Deco { rect: [x0, y, w, quad_h], color, radius: 0.0 }, pat, byte));
+        out.push(PaintedDeco::with_pattern(Deco { rect: [x0, y, w, quad_h], color, radius: 0.0 }, pat, byte).with_line(line_idx));
     } else {
-        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte));
+        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx));
         if style == DecorationStyle::Double {
-            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte));
+            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx));
         }
     }
 }
@@ -212,7 +213,7 @@ impl TextSystem {
                     strike_size: 0.0,
                 });
                 let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
-                emit_styled_box(deco, rm, origin[0] + bb.x0 as f32, w, color, scale, origin[1], byte, out);
+                emit_styled_box(deco, rm, origin[0] + bb.x0 as f32, w, color, scale, origin[1], byte, line_idx as u32, out);
             }
         }
     }

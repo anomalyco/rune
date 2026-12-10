@@ -41,7 +41,7 @@ pub struct StripTarget {
     pass2_uniform: wgpu::Buffer,
     pub pass2_bind: wgpu::BindGroup,
     pub composite: wgpu::BindGroup,
-    composite_parent: Option<u64>,
+    composite_parent: Option<(u64, u32)>,
     composite_slab_gen: u64,
     pub quad: wgpu::Buffer,
     pass1_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
@@ -284,24 +284,19 @@ impl Renderer {
         device: &wgpu::Device,
         plus_lighter: bool,
     ) {
-        let mut modes: Vec<BlendMode> = Vec::new();
-        let mut has_sfb = false;
+        const _: () = assert!(BlendMode::COUNT <= 16);
+        let mut mode_bits = 0u16;
         for l in &self.layers.plan {
             if l.planned != Planned::Hidden && l.scroll_fade_blur.is_some() {
-                has_sfb = true;
-                if !modes.contains(&l.blend_mode) {
-                    modes.push(l.blend_mode);
-                }
+                mode_bits |= 1u16 << l.blend_mode.as_u8();
             }
         }
-        if !has_sfb {
+        if mode_bits == 0 {
             return;
         }
-        if !modes.contains(&BlendMode::Normal) {
-            modes.push(BlendMode::Normal);
-        }
-        if plus_lighter && !modes.contains(&BlendMode::PlusLighter) {
-            modes.push(BlendMode::PlusLighter);
+        mode_bits |= 1u16 << BlendMode::Normal.as_u8();
+        if plus_lighter {
+            mode_bits |= 1u16 << BlendMode::PlusLighter.as_u8();
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
@@ -311,7 +306,10 @@ impl Renderer {
             .pipelines
             .get_or_insert_with(|| ScrollFadeBlurPipelines::new(device, &self.bind_layout));
         cache.ensure_pass1(device, layer_fmt);
-        for &mode in &modes {
+        for mode in BlendMode::ALL {
+            if (mode_bits & (1u16 << mode.as_u8())) == 0 {
+                continue;
+            }
             cache.ensure_pass2(device, main_fmt, mode);
             cache.ensure_pass2(device, layer_fmt, mode);
             for fmt in self.layers.explicit_formats.iter().copied().chain(self.extra.iter().map(|&(f, _)| f)) {
@@ -678,15 +676,14 @@ impl Renderer {
                     .as_ref()
                     .map(|t| (t.identity, t.slab_slot.index()))
             });
-            let parent_identity = parent_info.map(|(id, _)| id);
             let outlines = self.uber.outlines();
             let layers = &mut self.layers;
             let slabs = &layers.slabs;
             let targets = &layers.targets;
             let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
             for st in layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
-                if st.composite_parent != parent_identity
-                    || (parent_identity.is_some() && st.composite_slab_gen != slab_gen)
+                if st.composite_parent != parent_info
+                    || (parent_info.is_some() && st.composite_slab_gen != slab_gen)
                 {
                     st.composite = slab::bind_group(
                         device,
@@ -698,7 +695,7 @@ impl Renderer {
                         &self.image_sampler,
                         parent_proj,
                     );
-                    st.composite_parent = parent_identity;
+                    st.composite_parent = parent_info;
                     st.composite_slab_gen = slab_gen;
                 }
                 if st.child_composites_slab_gen != slab_gen {

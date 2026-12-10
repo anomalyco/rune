@@ -1,7 +1,7 @@
 //! A decoded image's pixels read back as straight RGBA, for a copy to the clipboard or a save.
 use std::borrow::Cow;
 use super::{ColorGamut, Decoded, Image};
-use super::mips::{downsample_rgba_to, select_mip_level, straight_rgba_for_gamut, straight_rgba_native};
+use super::mips::{downsample_rgba_to, straight_rgba_for_gamut, straight_rgba_native};
 
 /// Straight-alpha 8-bit RGBA pixels of one decoded frame in its native [`ColorGamut`].
 ///
@@ -126,7 +126,7 @@ impl Image {
     /// ```
     pub fn mip_level_for(&self, drawn: [f32; 2]) -> Option<usize> {
         let decoded = self.decoded()?.ok()?;
-        select_mip_level(&decoded.mips, drawn)
+        decoded.mips.select_level(drawn)
     }
 
     /// Borrows retained mip `level` zero-copy as `(width, height, bytes)` (`width * height * 4`

@@ -25,7 +25,11 @@ pub enum LottieStatus<'a> {
 pub(crate) struct LoadedLottie {
     pub(crate) animation: Arc<LottieAnimation>,
     pub(crate) images: Vec<(String, Image)>,
+    /// Total LRU eviction budget bytes: parsed animation plus preflighted decoded raster bytes.
     pub(crate) estimated_bytes: usize,
+    /// Parsed `LottieAnimation` bytes alone (excluding `ImageCache`-owned raster bytes tracked
+    /// under `rune.image.caches`), keeping `rune.image.lottie` strictly disjoint.
+    pub(crate) anim_bytes: usize,
 }
 
 pub(crate) struct State {

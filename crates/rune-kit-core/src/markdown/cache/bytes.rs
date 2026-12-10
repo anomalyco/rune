@@ -116,7 +116,7 @@ pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
         BlockMap::Inline(s) | BlockMap::Code(s) | BlockMap::Diff { map: s, .. } | BlockMap::DeepTail { map: s, .. } => {
             return s.heap_bytes();
         }
-        BlockMap::Table { head, rows } => return table_map_heap_bytes(head, head.capacity(), rows, rows.capacity()),
+        BlockMap::Table(t) => return std::mem::size_of_val(&**t) + table_map_heap_bytes(&t.head, t.head.capacity(), &t.rows, t.rows.capacity()),
         BlockMap::None => return 0,
         BlockMap::Quote(_) | BlockMap::List(_) => {}
     }
@@ -139,8 +139,9 @@ pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
                     stack.extend(item.iter());
                 }
             }
-            BlockMap::Table { head, rows } => {
-                total += table_map_heap_bytes(head, head.capacity(), rows, rows.capacity())
+            BlockMap::Table(t) => {
+                total += std::mem::size_of_val(&**t)
+                    + table_map_heap_bytes(&t.head, t.head.capacity(), &t.rows, t.rows.capacity())
             }
             BlockMap::None => {}
         }

@@ -259,48 +259,82 @@ fn caret_for_column(
             .iter()
             .map(|&ch| char_display_width(ch))
             .sum::<usize>();
+    caret_line(cells)
+}
+
+/// `cells` spaces followed by a `^`.
+fn caret_line(cells: usize) -> String {
     let mut out = String::with_capacity(cells + 1);
-    for _ in 0..cells {
-        out.push(' ');
-    }
+    out.extend(std::iter::repeat_n(' ', cells));
     out.push('^');
     out
 }
 
+/// The char window `(start, end, has_left, has_right)` of a `len`-char line around `focus`,
+/// leaving room for a `…` on each cut side.
+fn window_bounds(len: usize, focus: usize) -> (usize, usize, bool, bool) {
+    let focus = focus.min(len);
+    let max_start = len.saturating_sub(MAX_CODE_CHARS);
+    let win_start = focus.saturating_sub(MAX_CODE_CHARS / 2).min(max_start);
+    let has_left = win_start > 0;
+    let body_cap = MAX_CODE_CHARS - usize::from(has_left);
+    let mut win_end = (win_start + body_cap).min(len);
+    let has_right = win_end < len;
+    if has_right && win_end > win_start {
+        win_end -= 1;
+    }
+    (win_start, win_end, has_left, has_right)
+}
+
 fn window_line(raw_line: &str, col_1based: Option<usize>) -> (String, Option<String>) {
     let expanded = expand_tabs(raw_line);
-    let chars: Vec<char> = expanded.chars().collect();
     let focus_char = col_1based.map(|c| utf16_col_to_expanded_char(raw_line, c));
+    if expanded.is_ascii() {
+        return window_ascii_line(expanded, focus_char);
+    }
+    let chars: Vec<char> = expanded.chars().collect();
 
     if chars.len() <= MAX_CODE_CHARS {
         let caret = focus_char.map(|f| caret_for_column(&chars, 0, f, 0));
         return (expanded, caret);
     }
 
-    let focus = focus_char.unwrap_or(0).min(chars.len());
-    let max_start = chars.len().saturating_sub(MAX_CODE_CHARS);
-    let win_start = focus.saturating_sub(MAX_CODE_CHARS / 2).min(max_start);
-    let has_left = win_start > 0;
-    let body_cap = MAX_CODE_CHARS - usize::from(has_left);
-    let mut win_end = (win_start + body_cap).min(chars.len());
-    let has_right = win_end < chars.len();
-    if has_right && win_end > win_start {
-        win_end -= 1;
-    }
-
+    let (win_start, win_end, has_left, has_right) =
+        window_bounds(chars.len(), focus_char.unwrap_or(0));
     let mut out = String::with_capacity(MAX_CODE_CHARS + 4);
     if has_left {
         out.push('…');
     }
-    for &ch in &chars[win_start..win_end] {
-        out.push(ch);
-    }
+    out.extend(&chars[win_start..win_end]);
     if has_right {
         out.push('…');
     }
 
     let caret = focus_char
         .map(|f| caret_for_column(&chars, win_start, f.min(win_end), usize::from(has_left)));
+    (out, caret)
+}
+
+/// [`window_line`] for an ASCII line: every char is one byte and one cell (`char_display_width`
+/// is 1 below U+0300), so the window slices bytes directly with no `Vec<char>`.
+fn window_ascii_line(expanded: String, focus_char: Option<usize>) -> (String, Option<String>) {
+    let len = expanded.len();
+    if len <= MAX_CODE_CHARS {
+        return (expanded, focus_char.map(|f| caret_line(f.min(len))));
+    }
+    let (win_start, win_end, has_left, has_right) = window_bounds(len, focus_char.unwrap_or(0));
+    let mut out = String::with_capacity(MAX_CODE_CHARS + 4);
+    if has_left {
+        out.push('…');
+    }
+    out.push_str(&expanded[win_start..win_end]);
+    if has_right {
+        out.push('…');
+    }
+    let caret = focus_char.map(|f| {
+        let end = f.min(win_end);
+        caret_line(usize::from(has_left) + end - win_start.min(end))
+    });
     (out, caret)
 }
 
@@ -447,7 +481,7 @@ pub(crate) fn error_card(
 /// Fallback element when a `virtualList` `renderRow` call fails.
 pub(crate) fn row_error(message: &str) -> El {
     let danger = rune::color::hex("#e5484d").unwrap_or(Color::WHITE);
-    text(message.lines().next().unwrap_or("row failed").to_owned())
+    text(message.lines().next().unwrap_or("row failed"))
         .font(TextStyle::new(11.0, 400.0).mono())
         .color(danger)
         .truncate()

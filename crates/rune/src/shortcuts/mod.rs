@@ -259,16 +259,31 @@ pub(super) fn x11_numlock_mask(
 }
 
 #[cfg(target_os = "linux")]
+struct CachedLinuxEnv {
+    session_type: Option<Box<str>>,
+    wayland_display: Option<Box<str>>,
+    display: Option<Box<str>>,
+}
+
+#[cfg(target_os = "linux")]
+fn cached_linux_env() -> &'static CachedLinuxEnv {
+    static ENV: std::sync::OnceLock<CachedLinuxEnv> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| CachedLinuxEnv {
+        session_type: crate::env::var("XDG_SESSION_TYPE").map(String::into_boxed_str),
+        wayland_display: crate::env::var("WAYLAND_DISPLAY").map(String::into_boxed_str),
+        display: crate::env::var("DISPLAY").map(String::into_boxed_str),
+    })
+}
+
+#[cfg(target_os = "linux")]
 #[cfg_attr(not(any(x11, feature = "dbus")), allow(unused_variables))]
 fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
-    let session_type = crate::env::var("XDG_SESSION_TYPE");
-    let wayland_display = crate::env::var("WAYLAND_DISPLAY");
-    let display = crate::env::var("DISPLAY");
+    let cached = cached_linux_env();
     let env = LinuxEnv {
         wayland,
-        session_type: session_type.as_deref(),
-        wayland_display: wayland_display.as_deref(),
-        display: display.as_deref(),
+        session_type: cached.session_type.as_deref(),
+        wayland_display: cached.wayland_display.as_deref(),
+        display: cached.display.as_deref(),
         dbus: cfg!(feature = "dbus"),
     };
     open_linux_backend(

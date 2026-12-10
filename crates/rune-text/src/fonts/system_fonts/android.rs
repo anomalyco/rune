@@ -34,35 +34,35 @@ pub(super) enum FamilyVariant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct XmlFont {
     pub(super) path: PathBuf,
-    pub(super) file_name: String,
-    pub(super) base_stem: String,
+    pub(super) file_name: Box<str>,
+    pub(super) base_stem: Box<str>,
     pub(super) weight: u16,
     pub(super) italic: bool,
     pub(super) index: u32,
-    pub(super) fallback_for: Option<String>,
-    pub(super) wght_axis_values: Vec<u16>,
+    pub(super) fallback_for: Option<Box<str>>,
+    pub(super) wght_axis_values: Box<[u16]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct XmlFamily {
-    pub(super) name: Option<String>,
-    pub(super) langs: Vec<LangTag>,
+    pub(super) name: Option<Box<str>>,
+    pub(super) langs: Box<[LangTag]>,
     pub(super) variant: FamilyVariant,
-    pub(super) fonts: Vec<XmlFont>,
+    pub(super) fonts: Box<[XmlFont]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct XmlAlias {
-    pub(super) name: String,
-    pub(super) to: String,
+    pub(super) name: Box<str>,
+    pub(super) to: Box<str>,
     pub(super) weight: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LangTag {
-    pub(super) lang: String,
-    pub(super) script: Option<String>,
-    pub(super) region: Option<String>,
+    pub(super) lang: Box<str>,
+    pub(super) script: Option<Box<str>>,
+    pub(super) region: Option<Box<str>>,
 }
 
 impl LangTag {
@@ -72,17 +72,17 @@ impl LangTag {
             return None;
         }
         let mut parts = trimmed.split(['-', '_']).filter(|p| !p.is_empty());
-        let lang = parts.next()?.to_ascii_lowercase();
+        let lang = parts.next()?.to_ascii_lowercase().into_boxed_str();
         let mut script = None;
         let mut region = None;
         for part in parts {
             if script.is_none() && part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
-                script = Some(part.to_ascii_lowercase());
+                script = Some(part.to_ascii_lowercase().into_boxed_str());
             } else if region.is_none()
                 && ((part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
                     || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())))
             {
-                region = Some(part.to_ascii_lowercase());
+                region = Some(part.to_ascii_lowercase().into_boxed_str());
             }
         }
         Some(Self { lang, script, region })
@@ -202,7 +202,7 @@ impl FontConfig {
             let fam = &self.families[idx];
             if let Some(target_w) = weight_filter {
                 let mut matched_weight = false;
-                for font in &fam.fonts {
+                for font in &*fam.fonts {
                     if font.weight == target_w || font.wght_axis_values.contains(&target_w) {
                         push_unique(out, &font.path);
                         matched_weight = true;
@@ -213,7 +213,7 @@ impl FontConfig {
                     continue;
                 }
             }
-            for font in &fam.fonts {
+            for font in &*fam.fonts {
                 push_unique(out, &font.path);
                 added = true;
             }
@@ -248,7 +248,7 @@ impl FontConfig {
                 let has_norm = name.bytes().any(|b| b.is_ascii_alphanumeric());
                 let mut matched = false;
                 for fam in &self.families {
-                    for font in &fam.fonts {
+                    for font in &*fam.fonts {
                         if font.file_name.eq_ignore_ascii_case(name)
                             || (has_norm && eq_normalized_query(&font.base_stem, name))
                         {
@@ -293,7 +293,7 @@ impl FontConfig {
         }
         if out.is_empty() {
             for fam in &self.families {
-                for font in &fam.fonts {
+                for font in &*fam.fonts {
                     if font.base_stem.contains("emoji") {
                         push_unique(&mut out, &font.path);
                     }
@@ -380,14 +380,14 @@ impl FontConfig {
 
     fn push_han_fallbacks(&self, locale: Option<&LangTag>, out: &mut Vec<PathBuf>) {
         let order: &[CjkBucket] = match locale {
-            Some(l) if l.lang == "ja" || l.script.as_deref() == Some("jpan") => {
+            Some(l) if &*l.lang == "ja" || l.script.as_deref() == Some("jpan") => {
                 &[CjkBucket::Jpan, CjkBucket::Hans, CjkBucket::Hant, CjkBucket::Kore]
             }
-            Some(l) if l.lang == "ko" || l.script.as_deref() == Some("kore") => {
+            Some(l) if &*l.lang == "ko" || l.script.as_deref() == Some("kore") => {
                 &[CjkBucket::Kore, CjkBucket::Hans, CjkBucket::Hant, CjkBucket::Jpan]
             }
             Some(l)
-                if l.lang == "zh"
+                if &*l.lang == "zh"
                     && matches!(l.region.as_deref(), Some("hk" | "mo")) =>
             {
                 &[
@@ -399,7 +399,7 @@ impl FontConfig {
                 ]
             }
             Some(l)
-                if l.lang == "zh"
+                if &*l.lang == "zh"
                     && (l.script.as_deref() == Some("hant")
                         || l.region.as_deref() == Some("tw")) =>
             {
@@ -420,7 +420,8 @@ impl FontConfig {
             .filter(|(_, fam)| fam.langs.iter().any(|tag| tag_matches_cjk(tag, bucket)))
             .map(|(i, fam)| (fam.variant, i))
             .collect();
-        matches.sort_by_key(|&(variant, i)| (variant, i));
+        // Family index `i` is unique, so the key is total: unstable is exact.
+        matches.sort_unstable_by_key(|&(variant, i)| (variant, i));
         for (_, idx) in matches {
             push_sans_fallback_fonts(&self.families[idx], out);
         }
@@ -429,7 +430,7 @@ impl FontConfig {
     fn push_script_fallbacks(&self, script: &[u8; 4], locale: Option<&LangTag>, out: &mut Vec<PathBuf>) {
         let script_bytes = script.map(|b| b.to_ascii_lowercase());
         let script_lower = std::str::from_utf8(&script_bytes).unwrap_or_default();
-        let locale_lang = locale.map(|l| l.lang.as_str()).filter(|l| *l != "und");
+        let locale_lang = locale.map(|l| &*l.lang).filter(|l| *l != "und");
 
         let mut ranked: Vec<(u8, FamilyVariant, usize)> = Vec::new();
         for (i, fam) in self.families.iter().enumerate() {
@@ -437,16 +438,16 @@ impl FontConfig {
                 continue;
             }
             let mut best_tier: Option<u8> = None;
-            for tag in &fam.langs {
+            for tag in &*fam.langs {
                 let tag_script = tag.effective_script();
                 if tag_script != Some(script_lower) {
                     continue;
                 }
                 let tier = if let Some(loc_lang) = locale_lang
-                    && tag.lang == loc_lang
+                    && &*tag.lang == loc_lang
                 {
                     0u8
-                } else if tag.lang == "und" || is_generic_lang_for_script(&tag.lang, script_lower) {
+                } else if &*tag.lang == "und" || is_generic_lang_for_script(&tag.lang, script_lower) {
                     1u8
                 } else {
                     2u8
@@ -457,7 +458,8 @@ impl FontConfig {
                 ranked.push((tier, fam.variant, i));
             }
         }
-        ranked.sort_by_key(|&(tier, variant, i)| (tier, variant, i));
+        // Family index `i` is unique, so the key is total: unstable is exact.
+        ranked.sort_unstable_by_key(|&(tier, variant, i)| (tier, variant, i));
         let has_primary = ranked.iter().any(|&(tier, _, _)| tier <= 1);
         for (tier, _, idx) in ranked {
             if has_primary && tier > 1 {
@@ -477,7 +479,7 @@ impl FontConfig {
         if out.len() == before {
             for fam in &self.families {
                 for font in sans_fallback_fonts(fam) {
-                    if stems.iter().any(|s| font.base_stem == *s) {
+                    if stems.iter().any(|s| &*font.base_stem == *s) {
                         push_unique(out, &font.path);
                     }
                 }
@@ -500,7 +502,7 @@ impl FontConfig {
             };
             let xml_mono = xml_name.eq_ignore_ascii_case("monospace")
                 || xml_name.eq_ignore_ascii_case("serif-monospace");
-            for font in &fam.fonts {
+            for font in &*fam.fonts {
                 if !seen_faces.insert((font.path.clone(), font.index)) {
                     continue;
                 }
@@ -554,24 +556,24 @@ fn tag_matches_cjk(tag: &LangTag, bucket: CjkBucket) -> bool {
     match bucket {
         CjkBucket::Hans => {
             tag.script.as_deref() == Some("hans")
-                || (tag.lang == "zh"
+                || (&*tag.lang == "zh"
                     && tag.script.is_none()
                     && matches!(tag.region.as_deref(), None | Some("cn" | "sg")))
         }
         CjkBucket::Hant => {
             tag.script.as_deref() == Some("hant")
-                || (tag.lang == "zh"
+                || (&*tag.lang == "zh"
                     && tag.script.is_none()
                     && matches!(tag.region.as_deref(), Some("tw" | "hk" | "mo")))
         }
         CjkBucket::HantHk => {
-            tag.lang == "zh" && matches!(tag.region.as_deref(), Some("hk" | "mo"))
+            &*tag.lang == "zh" && matches!(tag.region.as_deref(), Some("hk" | "mo"))
         }
         CjkBucket::Jpan => {
-            tag.lang == "ja" || matches!(tag.script.as_deref(), Some("jpan" | "hira" | "kana"))
+            &*tag.lang == "ja" || matches!(tag.script.as_deref(), Some("jpan" | "hira" | "kana"))
         }
         CjkBucket::Kore => {
-            tag.lang == "ko" || matches!(tag.script.as_deref(), Some("kore" | "hang"))
+            &*tag.lang == "ko" || matches!(tag.script.as_deref(), Some("kore" | "hang"))
         }
     }
 }
@@ -663,7 +665,7 @@ fn normalize_query(name: &str) -> String {
     out
 }
 
-fn normalize_base_stem(file_name: &str) -> String {
+fn normalize_base_stem(file_name: &str) -> Box<str> {
     let stem = file_name
         .rsplit_once('.')
         .map_or(file_name, |(base, _)| base);
@@ -671,7 +673,7 @@ fn normalize_base_stem(file_name: &str) -> String {
         .split(['-', '['])
         .next()
         .unwrap_or(stem);
-    normalize_query(base)
+    normalize_query(base).into_boxed_str()
 }
 
 fn parse_weight(raw: &str) -> Option<u16> {

@@ -18,7 +18,7 @@ pub(super) struct MaterialCandidate {
 /// `close_cached_layer` applies the cache's outer clip and viewport on both paint and elision so
 /// cached materials reappear if the cache later translates back into view.
 #[inline]
-fn material_box_in_view(
+pub(super) fn material_box_in_view(
     paint: &paint_state::PaintState,
     r: [f32; 4],
     clip: [f32; 4],

@@ -274,17 +274,36 @@ impl RetainedRegistry {
         }
     }
 
+    /// Whether a currently mounted region sits directly on `path`.
+    #[inline]
+    pub(crate) fn has_at(&self, path: &str) -> bool {
+        self.path_to_id.contains_key(path)
+    }
+
     /// Whether any currently mounted region sits at or under `prefix` (`O(1)` when empty).
     #[inline]
     pub(crate) fn has_under(&self, prefix: &str) -> bool {
         if self.path_to_id.is_empty() {
             return false;
         }
-        self.path_to_id.keys().any(|p| {
+        self.paths_under(prefix).next().is_some()
+    }
+
+    /// Iterates the paths of all currently mounted regions sitting at or under `prefix`.
+    #[inline]
+    pub(crate) fn paths_under<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.path_to_id.keys().map(String::as_str).filter(move |&p| {
             p == prefix
                 || p.strip_prefix(prefix)
                     .is_some_and(|rest| rest.starts_with('/'))
         })
+    }
+
+    /// Refreshes cached global node flags after a `CommitKind::Remount` that adds or removes
+    /// virtual rows while keeping mounted retained regions intact.
+    #[inline]
+    pub(crate) fn refresh_global_node_flags(&mut self, present_nodes: &[Node]) {
+        self.cache_global_node_flags(present_nodes);
     }
 
     fn cache_global_node_flags(&mut self, present_nodes: &[Node]) {

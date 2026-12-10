@@ -120,7 +120,7 @@ pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, Scrol
 pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BoolHandler, ButtonHandler,
+    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BackdropBlur, BoolHandler, ButtonHandler,
     CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle, DotCycleDot, Drag,
     DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
     DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler, DropFilesHandler,
@@ -180,8 +180,8 @@ pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
 pub use image::{
     AnimationControl, ColorGamut, FrameRgba, Image, ImageCache, ImageError, ImageFilter, ImageId,
     ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
-    LottieUrlPolicy, PixelsWrap, RgbaError, SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind,
-    SvgLimits, admit_icon_svg, sanitize_svg,
+    LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RgbaError, SanitizedSvg,
+    SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
@@ -210,8 +210,8 @@ pub use login_item::{
     LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
 };
 pub use memo::{
-    RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey, RetainedRegion,
-    RetainedStats, memo, region, region_with,
+    IntoMemoKey, RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey,
+    RetainedRegion, RetainedStats, memo, region, region_with,
 };
 pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
@@ -348,13 +348,13 @@ pub use runtime::gesture_arena::{
     PinchRotateRecognizer, RecognizerOutput, TapRecognizer,
 };
 pub use runtime::{
-    ClickError, Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind,
+    CaretKind, ClickError, Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind,
     DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, DuplicateKey,
     EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor, HighlightLayout,
     HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, LayoutSeed, MatchedHandover,
     MotionElement, Occluder, PaintCluster, PaintCommand, PaintTextRun, PanicPhase, PanicReport,
-    Pick, Picked, Pose, Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock, SelectedText,
-    SelectionChange, SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob,
+    PasteRequest, Pick, Picked, Pose, Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock,
+    SelectedText, SelectionChange, SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob,
     SelectionCopyProgress, SelectionCopyResult, SelectionCopyStep, SnapshotFrame, TextLine,
     TextMark, TextSelection, TitlebarAction, TouchHandleAnchor, TouchPhase, TouchSelectionHandle,
     TouchSelectionKind, TouchSelectionSnapshot, UnsupportedPaint, VirtualDocumentCopyRange,

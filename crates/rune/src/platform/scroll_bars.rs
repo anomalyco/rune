@@ -471,8 +471,13 @@ mod mac {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn attach_windows_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
+    win::attach_ui_settings(settings);
+}
+
+#[cfg(target_os = "windows")]
 mod win {
-    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::sync::{Arc, Mutex, Weak};
     use winit::window::Window;
 
     use super::{
@@ -481,11 +486,6 @@ mod win {
 
     static CACHED: WindowsCache = WindowsCache::new();
     static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
-    static WATCH_STARTED: OnceLock<()> = OnceLock::new();
-    /// Keeps the WinRT `UISettings` instance alive for the lifetime of the process so its
-    /// `AutoHideScrollBarsChanged` subscription stays registered and live rereads reuse it
-    /// without re-activating WinRT.
-    static UI_SETTINGS: OnceLock<windows::UI::ViewManagement::UISettings> = OnceLock::new();
 
     fn read_registry() -> Option<u32> {
         windows_registry::CURRENT_USER
@@ -495,7 +495,8 @@ mod win {
     }
 
     fn read_live() -> SystemScrollBars {
-        let auto_hide = UI_SETTINGS.get().and_then(|s| s.AutoHideScrollBars().ok());
+        let auto_hide = crate::platform::win32::winrt::shared_ui_settings_if_ready()
+            .and_then(|s| s.AutoHideScrollBars().ok());
         let dynamic = if auto_hide.is_none() { read_registry() } else { None };
         resolve_windows_scroll_bars(auto_hide, dynamic)
     }
@@ -528,18 +529,12 @@ mod win {
     /// Reads `Windows.UI.ViewManagement.UISettings::AutoHideScrollBars` directly.
     #[cfg(test)]
     pub(super) fn read_ui_settings() -> Option<bool> {
-        let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
+        let settings = crate::platform::win32::winrt::shared_ui_settings()?;
         settings.AutoHideScrollBars().ok()
     }
 
     pub(super) fn watch() {
-        // Subscribe off the UI thread so cold launch never waits on WinRT activation.
-        WATCH_STARTED.get_or_init(|| {
-            std::thread::Builder::new()
-                .name("rune-scroll-bars".into())
-                .spawn(subscribe_ui_settings)
-                .ok();
-        });
+        crate::platform::win32::winrt::ensure_ui_settings_watch();
     }
 
     pub(super) fn follow(window: &Arc<Window>) {
@@ -553,11 +548,10 @@ mod win {
         watch();
     }
 
-    fn subscribe_ui_settings() {
+    pub(super) fn attach_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
         use windows::Foundation::TypedEventHandler;
         use windows::UI::ViewManagement::{UISettings, UISettingsAutoHideScrollBarsChangedEventArgs};
 
-        let Ok(settings) = crate::platform::win32::winrt::new_ui_settings() else { return };
         // `AutoHideScrollBars` requires `IUISettings5` (Windows 10 1809 / build 17763+); on older
         // builds `cast::<IUISettings5>` returns `E_NOINTERFACE` and we stay on the registry +
         // `WM_SETTINGCHANGE` path.
@@ -577,10 +571,7 @@ mod win {
                     Ok(())
                 },
             );
-        // Best-effort subscription: even if WinRT event registration declines, keeping `settings`
-        // lets focus and `WM_SETTINGCHANGE` rereads query `AutoHideScrollBars` directly.
         settings.AutoHideScrollBarsChanged(&handler).ok();
-        UI_SETTINGS.set(settings).ok();
     }
 }
 

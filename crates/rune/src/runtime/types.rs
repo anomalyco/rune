@@ -45,7 +45,7 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct Node {
     pub id: NodeId,
     pub path: NodePath,
-    pub key: Option<Box<str>>,
+    pub key: Option<Rc<str>>,
     /// Boxed text spec, shaped layout and text epoch (allocated only on text nodes).
     pub(super) text_node: Option<Box<NodeText>>,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,

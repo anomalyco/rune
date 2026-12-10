@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -156,9 +157,9 @@ fn report() {
     let epoch_ms = |at: Instant| wall.checked_add(at.saturating_duration_since(main_at)).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
     let micros = |at: Instant| (age + at.saturating_duration_since(main_at)).as_micros();
     let marks = rune::marks::marks();
-    let mut out = String::new();
+    let mut out = String::with_capacity(marks.len() * 48 + 256);
     for (name, at) in &marks {
-        out.push_str(&format!("launch-mark {name} {} at={}\n", micros(*at), epoch_ms(*at)));
+        writeln!(out, "launch-mark {name} {} at={}", micros(*at), epoch_ms(*at)).ok();
     }
     let list = |items: Vec<String>| items.join(",");
     let json = format!(
@@ -169,7 +170,7 @@ fn report() {
         list(rune::marks::metrics().iter().map(|(name, total)| format!("\"{name}\":{total}")).collect()),
         list(rune::marks::notes().iter().map(|(key, value)| format!("\"{key}\":\"{value}\"")).collect()),
     );
-    out.push_str(&format!("launch-floor {json}\n"));
+    writeln!(out, "launch-floor {json}").ok();
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(out.as_bytes()).ok();
     stdout.flush().ok();
@@ -183,11 +184,16 @@ fn report() {
 /// A seed as text: the viewport, scale and zoom on the first line, then a line per key with
 /// its rect (`-` for a key with no element). Rust prints a float so that it parses back exactly.
 fn encode(seed: &rune::LayoutSeed) -> String {
-    let mut out = format!("{} {} {} {}\n", seed.viewport[0], seed.viewport[1], seed.scale, seed.zoom);
+    let mut out = String::with_capacity(48 + seed.rects.len() * 40);
+    writeln!(out, "{} {} {} {}", seed.viewport[0], seed.viewport[1], seed.scale, seed.zoom).ok();
     for (key, rect) in &seed.rects {
         match rect {
-            Some([x, y, w, h]) => out.push_str(&format!("{x} {y} {w} {h}\t{key}\n")),
-            None => out.push_str(&format!("-\t{key}\n")),
+            Some([x, y, w, h]) => {
+                writeln!(out, "{x} {y} {w} {h}\t{key}").ok();
+            }
+            None => {
+                writeln!(out, "-\t{key}").ok();
+            }
         }
     }
     out

@@ -53,6 +53,18 @@ fn clear_pending_display_ticks() {
     PENDING_DISPLAY_TICKS.with(|q| q.borrow_mut().clear());
 }
 
+/// Startup spans for the launch's first `WakeEvent::GpuReady` wakes, in order
+/// (`startup.gpu.ready.<n>`); later ones aren't timed.
+#[cfg(not(target_arch = "wasm32"))]
+const GPU_READY_WAKES: &[(&str, &str)] = &[
+    ("startup.gpu.ready.1.begin", "startup.gpu.ready.1.end"),
+    ("startup.gpu.ready.2.begin", "startup.gpu.ready.2.end"),
+    ("startup.gpu.ready.3.begin", "startup.gpu.ready.3.end"),
+    ("startup.gpu.ready.4.begin", "startup.gpu.ready.4.end"),
+    ("startup.gpu.ready.5.begin", "startup.gpu.ready.5.end"),
+    ("startup.gpu.ready.6.begin", "startup.gpu.ready.6.end"),
+];
+
 #[cfg(not(target_arch = "wasm32"))]
 impl ApplicationHandler<WakeEvent> for Windows {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
@@ -267,7 +279,20 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 return;
             }
             if let Some(Some(host)) = this.hosts.get_mut(slot) {
+                // Startup spans: each of the first wakes the GPU thread sends (made, a quiet frame,
+                // the hand-over frame done), timed on the UI thread. The `gpu.window.*` marks that
+                // fall inside one say what it did (attached, deferred, handed, failed).
+                let gpu_wake = if matches!(event, WakeEvent::GpuReady(_)) {
+                    crate::marks::span_start()
+                } else {
+                    None
+                };
                 host.user_event(event_loop, event);
+                if gpu_wake.is_some()
+                    && let Some(names) = crate::marks::next_span(GPU_READY_WAKES)
+                {
+                    crate::marks::span_end(gpu_wake, names);
+                }
             }
             this.cleanup(event_loop);
         });

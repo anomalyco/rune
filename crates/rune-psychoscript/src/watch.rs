@@ -89,8 +89,13 @@ impl Script {
     /// Reloads from `dir` whenever a `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), or `.json`
     /// file changes, debouncing bursts by 40 ms (capped at 500 ms) so multi-file saves trigger
     /// a single reload.
+    #[inline]
     pub fn watch(&self, dir: impl AsRef<Path>) -> notify::Result<()> {
-        let dir: PathBuf = dir.as_ref().to_owned();
+        self.watch_inner(dir.as_ref())
+    }
+
+    fn watch_inner(&self, dir: &Path) -> notify::Result<()> {
+        let dir: PathBuf = dir.to_owned();
         let ready: Ready = Arc::default();
         let shared = self.inner().shared.clone();
         let slot = ready.clone();

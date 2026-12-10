@@ -30,13 +30,13 @@ fn parse_new_methods_and_safety_guards() {
         panic!("expected find");
     };
     match req.method {
-        Method::Find { window, query } => {
-            assert_eq!(window, None);
-            assert_eq!(query.role.as_deref(), Some("Button"));
-            assert_eq!(query.text.as_deref(), Some("Save"));
-            assert_eq!(query.within.as_deref(), Some("toolbar"));
-            assert_eq!(query.nth, Some(0));
-            assert_eq!(query.limit, 5);
+        Method::Find(m) => {
+            assert_eq!(m.window, None);
+            assert_eq!(m.query.role.as_deref(), Some("Button"));
+            assert_eq!(m.query.text.as_deref(), Some("Save"));
+            assert_eq!(m.query.within.as_deref(), Some("toolbar"));
+            assert_eq!(m.query.nth, Some(0));
+            assert_eq!(m.query.limit, 5);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -59,10 +59,10 @@ fn parse_new_methods_and_safety_guards() {
         panic!("expected window.resize");
     };
     match req.method {
-        Method::WindowResize { window, width, height, await_frame, .. } => {
-            assert_eq!(window.as_deref(), Some("main"));
-            assert_eq!((width, height), (1024.0, 768.0));
-            assert!(!await_frame);
+        Method::WindowResize(m) => {
+            assert_eq!(m.window.as_deref(), Some("main"));
+            assert_eq!((m.width, m.height), (1024.0, 768.0));
+            assert!(!m.await_frame);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -84,11 +84,11 @@ fn parse_new_methods_and_safety_guards() {
         panic!("expected window.appearance");
     };
     match req.method {
-        Method::WindowAppearance { patch, await_frame, .. } => {
-            assert_eq!(patch.scheme, Some(WindowAppearanceScheme::Dark));
-            assert_eq!(patch.prefer.reduce_motion, Some(true));
-            assert_eq!(patch.text_scale, Some(1.25));
-            assert!(await_frame);
+        Method::WindowAppearance(m) => {
+            assert_eq!(m.patch.scheme, Some(WindowAppearanceScheme::Dark));
+            assert_eq!(m.patch.prefer.reduce_motion, Some(true));
+            assert_eq!(m.patch.text_scale, Some(1.25));
+            assert!(m.await_frame);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -139,9 +139,9 @@ fn parse_paced_input_and_span_limits() {
         panic!("expected paced input");
     };
     match req.method {
-        Method::Input { paced, events, .. } => {
-            assert!(paced);
-            assert_eq!(events.len(), 2);
+        Method::Input(m) => {
+            assert!(m.paced);
+            assert_eq!(m.events.len(), 2);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -196,11 +196,11 @@ fn recording_path_validation_rejects_traversal_and_enforces_caps() {
         panic!("expected record.start");
     };
     match req.method {
-        Method::RecordStart { config, .. } => {
-            assert_eq!(config.fps, DEFAULT_RECORD_FPS);
-            assert_eq!(config.max_duration_s, DEFAULT_RECORD_MAX_DURATION_S);
-            assert_eq!(config.max_bytes, DEFAULT_RECORD_MAX_BYTES);
-            assert_eq!(config.format, RecordFormat::Mp4);
+        Method::RecordStart(m) => {
+            assert_eq!(m.config.fps, DEFAULT_RECORD_FPS);
+            assert_eq!(m.config.max_duration_s, DEFAULT_RECORD_MAX_DURATION_S);
+            assert_eq!(m.config.max_bytes, DEFAULT_RECORD_MAX_BYTES);
+            assert_eq!(m.config.format, RecordFormat::Mp4);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -272,8 +272,8 @@ fn find_query_scoping_ambiguity_and_secure_redaction() {
     ) else {
         panic!("expected find");
     };
-    let Method::Find { query, .. } = req.method else { panic!("expected Find") };
-    let res = eval_find(rt.core(), &query, "main", 3);
+    let Method::Find(m) = req.method else { panic!("expected Find") };
+    let res = eval_find(rt.core(), &m.query, "main", 3);
     assert_eq!(res["total"], 2);
     assert_eq!(res["matched"], false);
     assert_eq!(res["ambiguous"], true);
@@ -285,8 +285,8 @@ fn find_query_scoping_ambiguity_and_secure_redaction() {
     ) else {
         panic!("expected find by testId");
     };
-    let Method::Find { query: q2, .. } = req2.method else { panic!("expected Find") };
-    let res2 = eval_find(rt.core(), &q2, "main", 3);
+    let Method::Find(m2) = req2.method else { panic!("expected Find") };
+    let res2 = eval_find(rt.core(), &m2.query, "main", 3);
     assert_eq!(res2["matched"], true);
     assert_eq!(res2["ambiguous"], false);
     assert_eq!(res2["match"]["key"], "save-btn");
@@ -297,8 +297,8 @@ fn find_query_scoping_ambiguity_and_secure_redaction() {
     ) else {
         panic!("expected secret text find");
     };
-    let Method::Find { query: q3, .. } = req3.method else { panic!("expected Find") };
-    let res3 = eval_find(rt.core(), &q3, "main", 3);
+    let Method::Find(m3) = req3.method else { panic!("expected Find") };
+    let res3 = eval_find(rt.core(), &m3.query, "main", 3);
     assert_eq!(res3["total"], 0);
     assert_eq!(res3["matched"], false);
 
@@ -307,8 +307,8 @@ fn find_query_scoping_ambiguity_and_secure_redaction() {
     ) else {
         panic!("expected key find");
     };
-    let Method::Find { query: q4, .. } = req4.method else { panic!("expected Find") };
-    let res4 = eval_find(rt.core(), &q4, "main", 3);
+    let Method::Find(m4) = req4.method else { panic!("expected Find") };
+    let res4 = eval_find(rt.core(), &m4.query, "main", 3);
     assert_eq!(res4["matched"], true);
     assert_eq!(res4["match"]["secure"], true);
     assert!(res4["match"].get("label").is_none());

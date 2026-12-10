@@ -52,10 +52,10 @@ impl HeadlessWake {
         let inner = self.0.clone();
         Arc::new(move || {
             let (lock, cvar) = &*inner;
-            if let Ok(mut notified) = lock.lock() {
-                *notified = true;
-                cvar.notify_one();
-            }
+            let Ok(mut notified) = lock.lock() else { return };
+            *notified = true;
+            drop(notified);
+            cvar.notify_one();
         })
     }
 

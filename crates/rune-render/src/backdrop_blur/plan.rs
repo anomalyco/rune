@@ -516,7 +516,7 @@ pub fn plan_batches(
             .collect();
     }
     // Preserve ascending `at` order within each distinct target pass.
-    let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+    let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::with_capacity(inputs.len().min(4));
     for (idx, inp) in inputs.iter().enumerate() {
         if let Some((_, list)) = by_target.iter_mut().find(|(t, _)| *t == inp.target) {
             list.push(idx);
@@ -531,23 +531,32 @@ pub fn plan_batches(
         frame_need[0] = frame_need[0].max(inp.plan.size[0]);
         frame_need[1] = frame_need[1].max(inp.plan.size[1]);
     }
-    let mut out = Vec::new();
-    let mut cand_plans: Vec<Plan> = Vec::new();
-    for (_, list) in by_target {
+    let mut out = Vec::with_capacity(inputs.len());
+    let mut cand_plans: Vec<Plan> = Vec::with_capacity(inputs.len());
+    // One gap scratch reused across every target pass instead of a fresh `Vec` per pass.
+    let mut gaps: Vec<GapSummary> = Vec::new();
+    for (_, mut list) in by_target {
         if list.len() == 1 {
             let idx = list[0];
             let p = inputs[idx].plan;
+            // Move the pass's one-member list into the group rather than allocating `vec![idx]`.
             out.push(BatchGroup {
-                members: vec![idx],
+                members: list,
                 tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
                 total_size: p.size,
             });
             continue;
         }
-        let gaps: Vec<GapSummary> = list
-            .windows(2)
-            .map(|w| summarize_gap(inputs[w[0]].at, inputs[w[1]].at, instances, surfaces, &layer_at))
-            .collect();
+        gaps.clear();
+        gaps.extend(list.windows(2).map(|w| {
+            summarize_gap(
+                inputs[w[0]].at,
+                inputs[w[1]].at,
+                instances,
+                surfaces,
+                &layer_at,
+            )
+        }));
         let mut batch_start = 0usize;
         let first_plan = inputs[list[0]].plan;
         let mut cur_pack = PackedBatch {
@@ -592,8 +601,12 @@ pub fn plan_batches(
         }
         frame_need[0] = frame_need[0].max(cur_pack.total_size[0]);
         frame_need[1] = frame_need[1].max(cur_pack.total_size[1]);
+        // The final batch takes the pass's own list (its head shifted out in place), not a copy.
+        let tail = list.len() - batch_start;
+        list.copy_within(batch_start.., 0);
+        list.truncate(tail);
         out.push(BatchGroup {
-            members: list[batch_start..].to_vec(),
+            members: list,
             tiles: cur_pack.tiles,
             total_size: cur_pack.total_size,
         });

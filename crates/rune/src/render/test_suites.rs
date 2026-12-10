@@ -14,6 +14,8 @@ mod backdrop_blur_suite {
     use crate::render::*;
     use rune_render::backdrop_blur::*;
     use rune_render::pass;
+    #[path = "backdrop_blur_filter_tests.rs"]
+    mod filter_tests;
     #[path = "backdrop_blur_tests.rs"]
     mod tests;
 }
@@ -297,6 +299,8 @@ mod residency_suite {
     use rune_render::residency::*;
     #[path = "residency/gpu_resources_tests.rs"]
     mod gpu_resources_tests;
+    #[path = "residency/layer_pools_tests.rs"]
+    mod layer_pools_tests;
 }
 
 #[path = "."]

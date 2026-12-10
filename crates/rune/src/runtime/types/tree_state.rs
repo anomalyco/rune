@@ -278,6 +278,7 @@ fn visual_cold_retained_bytes(vc: &crate::el::VisualCold) -> usize {
         .saturating_add(opt_box_bytes(&vc.child_exit_motion))
         .saturating_add(opt_box_bytes(&vc.child_exit_opacity_motion))
         .saturating_add(opt_box_bytes(&vc.brightness_motion))
+        .saturating_add(opt_box_bytes(&vc.backdrop_color_matrix))
         .saturating_add(opt_box_bytes(&vc.color_matrix))
         .saturating_add(opt_box_bytes(&vc.affine))
         .saturating_add(opt_box_bytes(&vc.mask))
@@ -395,8 +396,15 @@ impl TreeState {
             if !n.path.is_empty() && n.path.strong_count() == 1 {
                 path_bytes = path_bytes.saturating_add(rc_hdr).saturating_add(n.path.len());
             }
-            if let Some(k) = n.key.as_deref() {
-                key_bytes = key_bytes.saturating_add(k.len());
+            if let Some(k) = n.key.as_ref()
+                && count_memo_shared(
+                    Rc::strong_count(k),
+                    std::ptr::from_ref(k.as_ref()).cast::<u8>().addr(),
+                    memo_active,
+                    &mut seen,
+                )
+            {
+                key_bytes = key_bytes.saturating_add(rc_hdr).saturating_add(k.len());
             }
             if let Some(tn) = n.text_node.as_deref() {
                 text_box_bytes = text_box_bytes.saturating_add(size_of::<NodeText>());

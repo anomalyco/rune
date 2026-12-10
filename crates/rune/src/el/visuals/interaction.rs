@@ -79,6 +79,23 @@ impl El {
         self
     }
 
+    /// Replacement uniform corner radius (in points) while hovered. Paint-only with zero view
+    /// commits, layout changes, hit-box changes, or explicit descendant clipping changes;
+    /// switches discretely without animation. Negative or non-finite values clamp to `0.0`,
+    /// and `0.0` is a real override (squaring a rounded box on hover). Overrides
+    /// [`Self::group_radius`] when both apply.
+    ///
+    /// ```
+    /// use rune::{Color, el};
+    /// let row = el().fill(Color::WHITE).radius(0.0).hover_radius(8.0);
+    /// # drop(row);
+    /// ```
+    pub fn hover_radius(mut self, points: f32) -> Self {
+        let r = if points.is_finite() && points > 0.0 { points } else { 0.0 };
+        self.vis.cold_mut().hover_radius = Some(r);
+        self
+    }
+
     /// Target [`Self::brightness`] multiplier while hovered, matching CSS
     /// `:hover { filter: brightness(factor) }` (e.g. `1.1`). Animates on the hover track
     /// ([`Self::hover_motion`]); negative values clamp to `0.0`, non-finite values remove it.
@@ -243,6 +260,24 @@ impl El {
         self
     }
 
+    /// Replacement uniform corner radius (in points) while the nearest ancestor hover group is
+    /// hovered (or keyboard focus lights it, including via [`Self::group_focus_within`]).
+    /// Paint-only with zero view commits, layout changes, hit-box changes, or explicit
+    /// descendant clipping changes; switches discretely without animation. Negative or
+    /// non-finite values clamp to `0.0`, and `0.0` is a real override. Overridden by
+    /// [`Self::hover_radius`] while this element itself is hovered.
+    ///
+    /// ```
+    /// use rune::{Color, el, row};
+    /// let g = row().hover_group().child(el().fill(Color::WHITE).radius(0.0).group_radius(8.0));
+    /// # drop(g);
+    /// ```
+    pub fn group_radius(mut self, points: f32) -> Self {
+        let r = if points.is_finite() && points > 0.0 { points } else { 0.0 };
+        self.vis.cold_mut().group_radius = Some(r);
+        self
+    }
+
     /// Grow (or shrink) to `scale` about the centre (or [`Self::origin`]) while the nearest
     /// ancestor [`Self::hover_group`] (or hover owner) is lit, or while keyboard focus is visible
     /// on or inside this element or its [`Self::group_focus_within`] ancestor. Curves follow
@@ -268,7 +303,7 @@ impl El {
     }
 
     /// This element's [`Self::group_opacity`], [`Self::group_color`], [`Self::group_fill`],
-    /// [`Self::group_border`], and [`Self::group_scale`] also show while
+    /// [`Self::group_border`], [`Self::group_radius`], and [`Self::group_scale`] also show while
     /// keyboard focus is on or inside its ancestor keyed `key` (as given to [`Self::key`]), as
     /// CSS `group-focus-visible/<name>` does: a glyph inside a button that shows while the
     /// button has focus, whatever lights the hover group around them. The nearest ancestor

@@ -95,7 +95,8 @@ pub fn run() {
             else if s.readonly.focused { "readonly" }
             else if s.invalid.focused { "invalid" }
             else { "" };
-        report(&s.name.text, &s.reason.text, s.secret.text.chars().count(), active);
+        let secret_len = if s.secret.text.is_ascii() { s.secret.text.len() } else { s.secret.text.chars().count() };
+        report(&s.name.text, &s.reason.text, secret_len, active);
         false
     });
     App::new(spec).run();

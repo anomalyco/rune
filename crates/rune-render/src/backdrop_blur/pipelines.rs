@@ -16,7 +16,7 @@ const ERASE_BLEND: wgpu::BlendState = wgpu::BlendState {
 };
 
 /// Adds premultiplied `col * cov` onto a destination already scaled by `1 - cov`.
-const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
+pub(super) const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::One,

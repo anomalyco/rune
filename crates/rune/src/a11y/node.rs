@@ -134,10 +134,10 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.has_image_menu(i),
         n.a11y.live, n.a11y.explicit_group).hash(&mut h);
     if let Some(m) = n.a11y.more.as_deref() {
-        (&m.description, &m.value, &m.set, &m.shortcut, m.invalid, m.read_only, m.sorted, m.busy,
+        (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.read_only, m.sorted, m.busy,
             m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
         (m.row_span, m.column_span).hash(&mut h);
-        (&m.role_description, m.multiselectable, m.required, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
+        (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
         [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j))).hash(&mut h);
         (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
             m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.delegated_a11y).hash(&mut h);
@@ -370,14 +370,14 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     }
     if let Some(rd) = role_description(view, i) { node.set_role_description(rd); }
     if let Some(m) = more {
-        if m.invalid { node.set_invalid(accesskit::Invalid::True); }
+        if m.invalid() { node.set_invalid(accesskit::Invalid::True); }
         if m.read_only { node.set_read_only(); }
         if let Some(asc) = m.sorted {
             node.set_sort_direction(if asc { accesskit::SortDirection::Ascending } else { accesskit::SortDirection::Descending });
         }
         if m.busy { node.set_busy(); }
-        if m.multiselectable { node.set_multiselectable(); }
-        if m.required { node.set_required(); }
+        if m.multiselectable() { node.set_multiselectable(); }
+        if m.required() { node.set_required(); }
         set_ak_enum!(node, m.has_popup, set_has_popup, HasPopup => AkPopup { Menu, Listbox, Tree, Grid, Dialog });
         set_ak_enum!(node, m.orientation, set_orientation, Orientation => AkOrient { Horizontal, Vertical });
         set_ak_enum!(node, m.auto_complete, set_auto_complete, AutoComplete => AkAuto { Inline, List, Both });
@@ -394,12 +394,12 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
         }
         if let Some(keys) = m.shortcut.as_deref() { node.set_keyboard_shortcut(keys); }
         if let Some((pos, _)) = m.set { node.set_position_in_set(pos.saturating_sub(1)); }
-        if let Some(rows) = m.row_count { node.set_row_count(rows); }
-        if let Some(cols) = m.column_count { node.set_column_count(cols); }
-        if let Some(r) = m.row_index { node.set_row_index(r.saturating_sub(1)); }
-        if let Some(c) = m.column_index { node.set_column_index(c.saturating_sub(1)); }
-        if let Some(r) = m.row_span { node.set_row_span(r); }
-        if let Some(c) = m.column_span { node.set_column_span(c); }
+        if let Some(rows) = m.row_count { node.set_row_count(rows as usize); }
+        if let Some(cols) = m.column_count { node.set_column_count(cols as usize); }
+        if let Some(r) = m.row_index { node.set_row_index((r as usize).saturating_sub(1)); }
+        if let Some(c) = m.column_index { node.set_column_index((c as usize).saturating_sub(1)); }
+        if let Some(r) = m.row_span { node.set_row_span(r.get() as usize); }
+        if let Some(c) = m.column_span { node.set_column_span(c.get() as usize); }
     }
     let mut owns = Vec::new();
     if let Some(j) = more.and_then(|m| m.owns.as_deref()).and_then(|k| rels.related_target(view, i, k)) {

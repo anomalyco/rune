@@ -24,6 +24,7 @@ fn elements_and_nodes_stay_small() {
         assert_eq!(node, 192, "Node must stay packed at 192 bytes (3 cache lines)");
         assert!(std::mem::size_of::<super::types::NodeCold>() <= 160, "NodeCold must stay compact (<= 160 bytes)");
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
+        assert!(std::mem::size_of::<super::paint::keep::PaintRec>() <= 64, "PaintRec must stay packed to <= 64 bytes");
     }
     assert!(el <= 192 && node <= 192, "El is {el} bytes and Node {node}");
 }

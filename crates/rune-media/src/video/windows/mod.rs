@@ -191,7 +191,16 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     native.due = due;
     let cost = now.elapsed().as_nanos();
     if decoder::logging_frames() {
-        let new = native.shown.filter(|s| shown != Some(*s)).map_or(String::new(), |s| format!(" picture {s:.4}"));
+        struct OptPicture(Option<f64>);
+        impl std::fmt::Display for OptPicture {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self.0 {
+                    Some(s) => write!(f, " picture {s:.4}"),
+                    None => Ok(()),
+                }
+            }
+        }
+        let new = OptPicture(native.shown.filter(|s| shown != Some(*s)));
         let at = |t: Instant| t.saturating_duration_since(now).as_micros();
         decoder::log!("pull {cost} ns, target +{} us{new}, due +{:?} us", at(target), due.map(at));
     }

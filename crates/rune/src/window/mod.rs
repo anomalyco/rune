@@ -114,7 +114,7 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
 pub use backdrop::WindowBackdrop;
 pub use color_scheme::ColorScheme;
 #[cfg(target_os = "macos")]
-pub(crate) use color_scheme::{MacSystemDarkCache, parse_macos_interface_style};
+pub(crate) use color_scheme::{MacSystemDarkCache, resolve_macos_system_dark};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use color_scheme::{
     ThemePlatform, resolve_theme_changed_dark, resolve_window_dark, sync_window_theme,

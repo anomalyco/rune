@@ -199,10 +199,13 @@ impl PositionedText {
     /// assert_eq!(pt.char_count(), 2);
     /// assert_eq!(pt.bounds(), [0.0, 0.0, 16.0, 12.0]);
     /// ```
+    #[inline]
     pub fn new(text: impl Into<String>, rects: impl Into<Vec<[f32; 4]>>) -> Self {
+        Self::new_inner(text.into(), rects.into())
+    }
+
+    fn new_inner(text: String, mut rects: Vec<[f32; 4]>) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let text: String = text.into();
-        let mut rects: Vec<[f32; 4]> = rects.into();
         let text_slice = &text[..text.floor_char_boundary(text.len().min(u32::MAX as usize))];
 
         let mut char_bytes = Vec::with_capacity(text_slice.len().saturating_add(1));
@@ -258,7 +261,8 @@ impl PositionedText {
             }
         }
 
-        y_order.sort_by(|a, b| {
+        // `line_idx` is unique, so the last tie-break makes the order total: unstable is exact.
+        y_order.sort_unstable_by(|a, b| {
             a.y0.total_cmp(&b.y0)
                 .then_with(|| lines[a.line_idx as usize].x0.total_cmp(&lines[b.line_idx as usize].x0))
                 .then_with(|| a.line_idx.cmp(&b.line_idx))

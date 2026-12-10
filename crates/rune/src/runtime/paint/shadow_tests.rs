@@ -1,5 +1,5 @@
 use crate::render::{Instance, KIND_INSET, KIND_SHADOW};
-use crate::{Color, Cx, El, Env, Live, Runtime, Shadow, el};
+use crate::{Color, Cx, Direction, El, Env, Live, Runtime, ScrollSpec, Shadow, Spring, col, el, memo, row};
 
 fn shadows_of(instances: &[Instance], kind: f32) -> Vec<&Instance> {
     instances.iter().filter(|i| i.params[1] == kind).collect()
@@ -325,4 +325,278 @@ fn unscaled_shadow_blur_is_bit_exact_across_non_dyadic_display_scales() {
         assert_eq!(out_sh[0].params[2].to_bits(), ((18.0 * scale * 0.5).max(0.5)).to_bits());
         assert_eq!(in_sh[0].params[2].to_bits(), ((12.0 * scale * 0.5).max(0.5)).to_bits());
     }
+}
+
+#[test]
+fn rtl_mirrors_outer_and_inset_shadow_x_while_preserving_zero_and_other_fields() {
+    const OUTER_POS: Shadow = Shadow { x: 4.0, y: 3.0, blur: 8.0, spread: 2.0, color: Color::BLACK, inset: false };
+    const OUTER_NEG: Shadow = Shadow { x: -3.0, y: 1.0, blur: 6.0, spread: 0.0, color: Color::BLACK, inset: false };
+    const OUTER_ZERO: Shadow = Shadow { x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: Color::BLACK, inset: false };
+    const INSET_POS: Shadow = Shadow { x: 5.0, y: 2.0, blur: 6.0, spread: 1.0, color: Color::BLACK, inset: true };
+    const INSET_ZERO: Shadow = Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK, inset: true };
+
+    let run = |dir: Direction, unmirrored_child: bool, unmirrored_self: bool, use_memo: bool| {
+        let mut rt = Runtime::new(
+            (dir, unmirrored_child, unmirrored_self, use_memo),
+            |&(dir, unm_child, unm_self, use_memo), _: &mut Cx<(Direction, bool, bool, bool)>| {
+                let build_card = || {
+                    let mut card = el()
+                        .key("card")
+                        .absolute(40.0, 40.0)
+                        .size(80.0, 40.0)
+                        .fill(Color::WHITE.alpha(0.5))
+                        .box_shadow(OUTER_POS)
+                        .box_shadow(OUTER_NEG)
+                        .box_shadow(OUTER_ZERO)
+                        .box_shadow(INSET_POS)
+                        .box_shadow(INSET_ZERO);
+                    if unm_child {
+                        card = card.unmirrored();
+                    }
+                    if unm_self {
+                        card = card.dir(dir).unmirrored();
+                    }
+                    card
+                };
+                let inner = if use_memo {
+                    memo("card-memo", 1u32, || el().size(200.0, 120.0).child(build_card()))
+                } else {
+                    el().size(200.0, 120.0).child(build_card())
+                };
+                if unm_self {
+                    el().size(200.0, 120.0).child(inner)
+                } else {
+                    el().size(200.0, 120.0).dir(dir).child(inner)
+                }
+            },
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let card_x = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap().rect[0];
+        let pose = rt.presented_pose("card").unwrap().shadows().to_vec();
+        let out_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_SHADOW).into_iter().copied().collect();
+        let in_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_INSET).into_iter().copied().collect();
+        (card_x, pose, out_sh, in_sh)
+    };
+
+    // Direction::Ltr keeps every shadow untouched.
+    let (ltr_x, ltr_pose, ltr_out, ltr_in) = run(Direction::Ltr, false, false, false);
+    assert_eq!(ltr_pose, vec![OUTER_POS, OUTER_NEG, OUTER_ZERO, INSET_POS, INSET_ZERO]);
+    assert_eq!(ltr_out.len(), 3);
+    assert_eq!(ltr_in.len(), 2);
+    assert_eq!(ltr_out[0].rect[0], ltr_x + 4.0 - 2.0);
+    assert_eq!(ltr_out[1].rect[0], ltr_x - 3.0);
+    assert_eq!(ltr_out[2].rect[0], ltr_x);
+    assert_eq!(ltr_in[0].uv, [5.0, 2.0, 0.0, 0.0]);
+    assert_eq!(ltr_in[1].uv, [0.0, 1.0, 0.0, 0.0]);
+
+    // Direction::Rtl (both owned and memo/borrowed flatten) negates non-zero x on outer and inset
+    // shadows while keeping 0.0 as +0.0 (not -0.0) and leaving y, blur, spread, color, inset intact.
+    for use_memo in [false, true] {
+        let (rtl_x, rtl_pose, rtl_out, rtl_in) = run(Direction::Rtl, false, false, use_memo);
+        assert_eq!(
+            rtl_pose,
+            vec![
+                Shadow { x: -4.0, ..OUTER_POS },
+                Shadow { x: 3.0, ..OUTER_NEG },
+                OUTER_ZERO,
+                Shadow { x: -5.0, ..INSET_POS },
+                INSET_ZERO,
+            ],
+            "use_memo={use_memo}"
+        );
+        assert_eq!(rtl_pose[2].x.to_bits(), 0.0f32.to_bits(), "outer 0.0 must stay +0.0");
+        assert_eq!(rtl_pose[4].x.to_bits(), 0.0f32.to_bits(), "inset 0.0 must stay +0.0");
+        assert_eq!(rtl_out.len(), 3);
+        assert_eq!(rtl_in.len(), 2);
+        assert_eq!(rtl_out[0].rect, [rtl_x - 4.0 - 2.0, 40.0 + 3.0 - 2.0, 84.0, 44.0]);
+        assert_eq!(rtl_out[0].params[2], 4.0);
+        assert_eq!(rtl_out[1].rect[0], rtl_x + 3.0);
+        assert_eq!(rtl_out[2].rect[0], rtl_x);
+        assert_eq!(rtl_in[0].uv, [-5.0, 2.0, 0.0, 0.0]);
+        assert_eq!(rtl_in[0].params[0], 1.0);
+        assert_eq!(rtl_in[0].params[2], 3.0);
+        assert_eq!(rtl_in[1].uv[0].to_bits(), 0.0f32.to_bits());
+    }
+
+    // El::unmirrored() in RTL skips Shadow.x negation for both child and self-directed elements.
+    for (unm_child, unm_self) in [(true, false), (false, true)] {
+        let (unm_x, unm_pose, unm_out, unm_in) = run(Direction::Rtl, unm_child, unm_self, false);
+        assert_eq!(unm_pose, vec![OUTER_POS, OUTER_NEG, OUTER_ZERO, INSET_POS, INSET_ZERO]);
+        assert_eq!(unm_out[0].rect[0], unm_x + 4.0 - 2.0);
+        assert_eq!(unm_out[1].rect[0], unm_x - 3.0);
+        assert_eq!(unm_in[0].uv, [5.0, 2.0, 0.0, 0.0]);
+    }
+}
+
+#[test]
+fn rtl_mirrors_sticky_left_stuck_shadow_inward_unless_unmirrored() {
+    const STUCK_OUTER: Shadow = Shadow { x: 4.0, y: 1.0, blur: 8.0, spread: 0.0, color: Color::BLACK, inset: false };
+    const STUCK_ZERO: Shadow = Shadow { x: 0.0, y: 2.0, blur: 6.0, spread: 0.0, color: Color::BLACK, inset: false };
+    const STUCK_INSET: Shadow = Shadow { x: 2.0, y: 3.0, blur: 4.0, spread: 1.0, color: Color::BLACK, inset: true };
+
+    let run = |dir: Direction, unmirrored: bool, use_memo: bool| {
+        let mut rt = Runtime::new(
+            (dir, unmirrored, use_memo),
+            |&(dir, unmirrored, use_memo), _: &mut Cx<(Direction, bool, bool)>| {
+                let build_band = || {
+                    let mut lead = el()
+                        .key("lead")
+                        .fill(Color::WHITE.alpha(0.5))
+                        .sticky_left(0.0)
+                        .stuck_shadow(STUCK_OUTER)
+                        .stuck_shadow(STUCK_ZERO)
+                        .stuck_shadow(STUCK_INSET);
+                    if unmirrored {
+                        lead = lead.absolute(0.0, 0.0).size(100.0, 40.0).unmirrored();
+                    } else {
+                        lead = lead.w(100.0).h(40.0);
+                    }
+                    row().key("band").w(900.0).h(120.0).child(lead).child(el().w(800.0).h(40.0))
+                };
+                let band = if use_memo { memo("band-memo", 1u32, build_band) } else { build_band() };
+                col().key("scroll").size(300.0, 120.0).dir(dir)
+                    .scroll(ScrollSpec { stick_bottom: false }).scroll_x()
+                    .child(band)
+            },
+            (300.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 120.0, 0.0));
+        rt.frame(0.0);
+        let lead = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("lead")).unwrap();
+        let pose = rt.presented_pose("lead").unwrap().shadows().to_vec();
+        let out_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_SHADOW).into_iter().copied().collect();
+        let in_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_INSET).into_iter().copied().collect();
+        (lead.rect, lead.stuck_xy, pose, out_sh, in_sh)
+    };
+
+    // LTR: sticky_left pins at physical left (x=0) and projects outer stuck_shadow rightward (+4).
+    let (ltr_rect, ltr_stuck, ltr_pose, ltr_out, ltr_in) = run(Direction::Ltr, false, false);
+    assert_eq!((ltr_rect[0], ltr_stuck), (0.0, [120.0, 0.0]));
+    assert_eq!(ltr_pose, vec![STUCK_OUTER, STUCK_ZERO, STUCK_INSET]);
+    assert_eq!(ltr_out.len(), 2);
+    assert_eq!(ltr_out[0].rect[0], 4.0);
+    assert_eq!(ltr_out[1].rect[0], 0.0);
+    assert_eq!(ltr_in[0].uv, [2.0, 3.0, 0.0, 0.0]);
+
+    // RTL (both owned and memo/borrowed flatten): sticky_left mirrors to physical right (x=200)
+    // and negates stuck_shadow.x (-4) so it projects inward over scrolled content (rect[0]=196)
+    // instead of off the right edge (204).
+    for use_memo in [false, true] {
+        let (rtl_rect, rtl_stuck, rtl_pose, rtl_out, rtl_in) = run(Direction::Rtl, false, use_memo);
+        assert_eq!((rtl_rect[0], rtl_stuck), (200.0, [-120.0, 0.0]), "use_memo={use_memo}");
+        assert_eq!(
+            rtl_pose,
+            vec![Shadow { x: -4.0, ..STUCK_OUTER }, STUCK_ZERO, Shadow { x: -2.0, ..STUCK_INSET }],
+            "use_memo={use_memo}",
+        );
+        assert_eq!(rtl_pose[1].x.to_bits(), 0.0f32.to_bits(), "stuck_shadow 0.0 stays +0.0");
+        assert_eq!(rtl_out.len(), 2);
+        assert_eq!(rtl_out[0].rect[0], 196.0);
+        assert_eq!(rtl_out[0].rect[1], 1.0);
+        assert_eq!(rtl_out[1].rect[0], 200.0);
+        assert_eq!(rtl_in[0].uv, [-2.0, 3.0, 0.0, 0.0]);
+    }
+
+    // RTL + unmirrored(): stays pinned at physical left (x=0) with un-negated stuck_shadow.x (+4).
+    let (unm_rect, unm_stuck, unm_pose, unm_out, unm_in) = run(Direction::Rtl, true, false);
+    assert_eq!((unm_rect[0], unm_stuck), (0.0, [480.0, 0.0]));
+    assert_eq!(unm_pose, vec![STUCK_OUTER, STUCK_ZERO, STUCK_INSET]);
+    assert_eq!(unm_out[0].rect[0], 4.0);
+    assert_eq!(unm_in[0].uv, [2.0, 3.0, 0.0, 0.0]);
+}
+
+#[test]
+fn rtl_ltr_toggle_updates_shadow_tracks_retreat_and_bleed_cleanly() {
+    struct ToggleState {
+        dir: Direction,
+        show_shadow: bool,
+    }
+    const SH: Shadow = Shadow {
+        x: 6.0,
+        y: 2.0,
+        blur: 8.0,
+        spread: 1.0,
+        color: Color { r: 0.1, g: 0.2, b: 0.3, a: 0.5 },
+        inset: false,
+    };
+    fn toggle_view(s: &ToggleState, _: &mut Cx<ToggleState>) -> El {
+        let mut card = el()
+            .key("card")
+            .absolute(40.0, 40.0)
+            .size(80.0, 40.0)
+            .fill(Color::WHITE.alpha(0.5))
+            .motion(Spring::new(0.25, 0.0));
+        if s.show_shadow {
+            card = card.box_shadow(SH);
+        }
+        el().size(200.0, 120.0).dir(s.dir).child(card)
+    }
+
+    let mut rt = Runtime::new(
+        ToggleState { dir: Direction::Ltr, show_shadow: true },
+        toggle_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let card_bleed = |rt: &Runtime<ToggleState>| {
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap();
+        rt.core().shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, 1.0)
+    };
+    let ltr_bleed = card_bleed(&rt);
+    assert_eq!(ltr_bleed, 21.0);
+    assert_eq!(rt.presented_pose("card").unwrap().shadows()[0].x, 6.0);
+
+    // Instant LTR -> RTL -> LTR flips immediately without allocating shadow tracks.
+    rt.update(|s, tx| { s.dir = Direction::Rtl; tx.instant(); });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.presented_pose("card").unwrap().shadows()[0].x, -6.0);
+    assert_eq!(card_bleed(&rt), ltr_bleed);
+
+    rt.update(|s, tx| { s.dir = Direction::Ltr; tx.instant(); });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.presented_pose("card").unwrap().shadows()[0].x, 6.0);
+
+    // Animated LTR -> RTL springs Shadow.x smoothly from +6.0 to -6.0 and settles cleanly.
+    rt.update(|s, tx| { s.dir = Direction::Rtl; tx.animated(); });
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let mid_x = rt.presented_pose("card").unwrap().shadows()[0].x;
+    assert!(mid_x > -6.0 && mid_x < 6.0, "expected mid-flight x in (-6, 6), got {mid_x}");
+    assert!(card_bleed(&rt) > 0.0);
+
+    let mut frames = 0usize;
+    while frames < 360 && rt.frame(1.0 / 120.0) {
+        frames += 1;
+    }
+    assert!(frames < 360, "LTR -> RTL shadow transition must settle");
+    assert_eq!(rt.presented_pose("card").unwrap().shadows()[0].x, -6.0);
+    assert_eq!(card_bleed(&rt), ltr_bleed);
+
+    // Removing the shadow while in RTL retreats at the mirrored RTL offset (-6.0) and prunes.
+    rt.update(|s, _| s.show_shadow = false);
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    let retreat_pose = rt.presented_pose("card").unwrap();
+    assert_eq!(retreat_pose.shadows().len(), 1);
+    assert_eq!(retreat_pose.shadows()[0].x, -6.0);
+    assert!(retreat_pose.shadows()[0].color.a > 0.0 && retreat_pose.shadows()[0].color.a < 0.5);
+    let rtl_card_x = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap().rect[0];
+    assert_eq!(rtl_card_x, 80.0);
+    let retreat_out = shadows_of(&rt.instances, KIND_SHADOW);
+    assert_eq!(retreat_out.len(), 1);
+    assert_eq!(retreat_out[0].rect[0], rtl_card_x - 6.0 - 1.0);
+
+    let mut fade_frames = 0usize;
+    while fade_frames < 360 && rt.frame(1.0 / 120.0) {
+        fade_frames += 1;
+    }
+    assert!(fade_frames < 360, "RTL retreating shadow fade must settle");
+    assert!(rt.motion.retreating_shadows.is_empty());
+    assert!(rt.presented_pose("card").unwrap().shadows().is_empty());
 }

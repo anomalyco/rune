@@ -21,12 +21,7 @@ fn plain(c: char) -> KeyEvent {
 }
 
 fn stroke(ev: &KeyEvent) -> StrokeRef<'_> {
-    StrokeRef {
-        ev,
-        key_base: None,
-        physical_key: None,
-        key_modifier_state: KeyModifierState::default(),
-    }
+    StrokeRef::from_event(ev)
 }
 
 fn buffered(ev: KeyEvent, chord: &str) -> BufferedKey {

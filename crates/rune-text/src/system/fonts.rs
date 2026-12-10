@@ -260,6 +260,7 @@ impl TextSystem {
             system_faces: Default::default(),
             family_aliases: Default::default(),
             family_stacks: Default::default(),
+            feature_cache: Default::default(),
             installed: Default::default(),
             installed_lists: Default::default(),
             #[cfg(test)]

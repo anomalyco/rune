@@ -3964,8 +3964,8 @@ dependencies = [
 
 [[package]]
 name = "psychoscript"
-version = "0.5.1"
-source = "git+https://github.com/anomalyco/psychoscript?rev=7d682a3275adadeb48cf32629fc6f0649ac9a8bc#7d682a3275adadeb48cf32629fc6f0649ac9a8bc"
+version = "0.6.0"
+source = "git+https://github.com/anomalyco/psychoscript?rev=76511dbb2ddd70d02ffb6856df05276b51d0d5fe#76511dbb2ddd70d02ffb6856df05276b51d0d5fe"
 dependencies = [
  "icu_locale_core",
  "idna_adapter",
@@ -4596,6 +4596,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "png",
+ "procwatch",
  "rav1d",
  "resvg",
  "rune-core",

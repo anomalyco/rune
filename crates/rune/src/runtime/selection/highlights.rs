@@ -202,7 +202,7 @@ impl RuntimeCore {
     /// Reports each text highlight as its own `"mark"` element after its text.
     pub(in crate::runtime) fn highlight_elements(&self, elements: &mut Vec<ElementInfo>) {
         if !self.tree.nodes.iter().any(|n| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
-        let text_elements: std::collections::HashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
+        let text_elements: rustc_hash::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         for i in 0..self.tree.nodes.len() {
             let n = &self.tree.nodes[i];
             let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty()) else { continue };
@@ -248,6 +248,8 @@ impl RuntimeCore {
                     target: [t[0], t[1], t[2] - t[0], t[3] - t[1]],
                     visible: [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)],
                     fill: h.bg,
+                    effective_fill: (h.bg.a > 0.0005).then_some(h.bg),
+                    disabled: false,
                     text_color: h.fg.or(text.text_color),
                     radius: 4.0,
                     focusable: false,

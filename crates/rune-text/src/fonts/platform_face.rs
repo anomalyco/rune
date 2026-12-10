@@ -112,11 +112,16 @@ pub(crate) fn with_family_scope<R>(scope: PlatformFamilyScope, f: impl FnOnce() 
 
 fn id_of(unit: Unit) -> u32 {
     UNITS.with_borrow_mut(|u| {
-        if let Some(&id) = u.ids.get(&unit) { return id; }
-        let id = u.units.len() as u32 + BLANK + 1;
-        u.units.push(unit.clone());
-        u.ids.insert(unit, id);
-        id
+        // One hash probe for a hit or a miss: the vacant entry inserts without hashing again.
+        let Units { ids, units } = u;
+        match ids.entry(unit) {
+            std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let id = units.len() as u32 + BLANK + 1;
+                units.push(slot.key().clone());
+                *slot.insert(id)
+            }
+        }
     })
 }
 

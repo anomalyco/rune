@@ -238,12 +238,7 @@ pub(super) fn reach(q: &Instance) -> [f32; 4] {
 
 /// Folds closed child `r`'s shift metadata into its parent `p`.
 pub(super) fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
-    let own_hit = rec.hits[1] > rec.hits[0]
-        || rec.wheel[1] > rec.wheel[0]
-        || rec.overlay[1] > rec.overlay[0]
-        || rec.help[1] > rec.help[0]
-        || rec.drop[1] > rec.drop[0];
-    if own_hit {
+    if (rec.range_mask & super::RANGE_HIT_ANY) != 0 {
         shift[r].flags |= HAS_HIT;
     }
     let child = shift[r];
@@ -355,18 +350,13 @@ pub(super) fn plan(
         }
     }
 
-    let vp = k.vp;
+    let vp = rt.paint.retained_capture_cull_px().unwrap_or(k.vp);
     let vis_clip = pinh.paint_clip;
     let mode = if (sr.flags & ANY_SEEN) == 0 {
         if (sr.flags & SHIFT_OFF) == 0
             || (fade_origin_changed && (sr.flags & INNER_CLIP) != 0)
             || r.inst[0] != r.inst[1]
-            || r.images[0] != r.images[1]
-            || r.hits[0] != r.hits[1]
-            || r.wheel[0] != r.wheel[1]
-            || r.overlay[0] != r.overlay[1]
-            || r.help[0] != r.help[1]
-            || r.drop[0] != r.drop[1]
+            || (r.range_mask & (super::RANGE_IMAGES | super::RANGE_HIT_ANY)) != 0
         {
             return None;
         }
@@ -561,34 +551,20 @@ pub(super) fn remap_kept_inh_cold_one(
 /// Copies a kept subtree's emitted instances, marks, hits, atlas pages, held images, and glyph
 /// count from the previous frame, applying `plan`'s translation when scroll-shifting.
 pub(super) fn copy_kept_visible(rt: &mut RuntimeCore, r: PaintRec, b: KeepBases, glyph_count: &mut usize, plan: Option<&ShiftPlan>) {
-    let k = &mut rt.paint.keep;
-    let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-    rt.instances.extend_from_slice(&k.instances[range(r.inst)]);
+    super::super::retained::keep::copy_prev_slices(rt, r, b[0], b[1], plan.map(|p| [p.ddx, p.ddy]));
     if let Some(plan) = plan { layers::shift_instances(&mut rt.instances[b[0]..], plan); }
-    if rt.track_marks {
-        rt.marks.resize(b[0], 0);
-        let copied = &k.marks[range(r.inst)];
-        if k.has_marks && !rt.paint.has_compositor_markers && copied.iter().any(|&m| m != 0) { rt.paint.has_compositor_markers = true; }
-        rt.marks.extend_from_slice(copied);
+    let k = &mut rt.paint.keep;
+    let r_pages = r.pages(&k.prev_rec_extras);
+    if r_pages[1] > r_pages[0] {
+        let pages = r_pages[0] as usize..r_pages[1] as usize;
+        k.pages.extend_from_slice(&k.prev_pages[pages.clone()]);
+        for &(page, texels) in &k.prev_pages[pages] { rt.text.touch_quad(page, texels); }
     }
-    if let Some(plan) = plan {
-        rt.hit.hits.extend(k.hits[range(r.hits)].iter().map(|&(id, rect)| (id, shift_hit(rect, plan))));
-        rt.hit.wheel_hits.extend(k.wheel[range(r.wheel)].iter().map(|&(id, rect)| (id, shift_hit(rect, plan))));
-        rt.hit.overlay_hits.extend(k.overlay[range(r.overlay)].iter().map(|&rect| shift_hit(rect, plan)));
-    } else {
-        rt.hit.hits.extend_from_slice(&k.hits[range(r.hits)]);
-        rt.hit.wheel_hits.extend_from_slice(&k.wheel[range(r.wheel)]);
-        rt.hit.overlay_hits.extend_from_slice(&k.overlay[range(r.overlay)]);
+    let r_imgs = r.images(&k.prev_rec_extras);
+    if r_imgs[1] > r_imgs[0] {
+        k.images.extend_from_slice(&k.prev_images[r_imgs[0] as usize..r_imgs[1] as usize]);
     }
-    let seq = |sq: usize| sq + b[1] - r.hits[0] as usize;
-    let sr = |rect: [f32; 4]| plan.map_or(rect, |p| shift_hit(rect, p));
-    rt.hit.help_hits.extend(k.help[range(r.help)].iter().map(|&(id, rect, sq, l)| (id, sr(rect), seq(sq), l)));
-    rt.hit.drop_hits.extend(k.drop[range(r.drop)].iter().map(|&(id, rect, sq)| (id, sr(rect), seq(sq))));
-    let pages = range(r.pages);
-    k.pages.extend_from_slice(&k.prev_pages[pages.clone()]);
-    for &(page, texels) in &k.prev_pages[pages] { rt.text.touch_quad(page, texels); }
-    k.images.extend_from_slice(&k.prev_images[range(r.images)]);
-    *glyph_count += (r.glyphs[1] - r.glyphs[0]) as usize;
+    *glyph_count += r.glyphs as usize;
 }
 
 /// Executes a scroll-translated subtree copy from `o..o+len` into `i..end`.
@@ -596,7 +572,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
     let s = rt.env.scale;
     let pow2 = is_pow2_scale(s);
     let len = end - i;
-    let (r, bases) = rt.begin_kept_copy(o, *glyph_count);
+    let (r, bases) = rt.begin_kept_copy(o);
     if plan.mode == ShiftMode::Visible {
         copy_kept_visible(rt, r, bases, glyph_count, Some(&plan));
     }
@@ -687,6 +663,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
 
     let root_up = rt.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32);
     let k = &mut rt.paint.keep;
+    let root_starts = r.extra_starts(&k.prev_rec_extras);
     for d in 0..len {
         let idx = i + d;
         let p = k.prev[o + d];
@@ -719,7 +696,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
             full
         };
         k.shift[idx] = ps;
-        k.recs[idx] = p.rebase(r, bases, o, i, if d == 0 { root_up } else { p.up }, new_inh);
+        k.recs[idx] = p.rebase(r.inst[0], root_starts, bases, &k.prev_rec_extras, &mut k.rec_extras, o, i, if d == 0 { root_up } else { p.up }, new_inh);
     }
     rt.finish_kept_copy(i, o, len, r.inst[0], bases[0], (plan.mode == ShiftMode::Visible).then_some([plan.ddx_px, plan.ddy_px]));
 }
@@ -739,14 +716,22 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
     let mut differ = Vec::new();
 
     if plan.mode == ShiftMode::Offscreen {
-        for (rg, name) in [(now.inst, "instances"), (now.hits, "hits"), (now.wheel, "wheel hits"), (now.overlay, "overlay hits"), (now.help, "help hits"), (now.drop, "drop hits")] {
+        for (rg, name) in [
+            (now.inst, "instances"),
+            (now.hits(&k.rec_extras), "hits"),
+            (now.wheel(&k.rec_extras), "wheel hits"),
+            (now.overlay(&k.rec_extras), "overlay hits"),
+            (now.help(&k.rec_extras), "help hits"),
+            (now.drop_hits(&k.rec_extras), "drop hits"),
+        ] {
             if rg[0] != rg[1] { differ.push(name); }
         }
     } else {
         // Each instance against its shifted twin, one at a time: a list of them would be a heap
         // allocation in every scroll frame of a debug build (`tests/alloc.rs`).
-        let was_slice = rt.resampled_was_instances_for_shift(o, k.end[r] as usize - r, was.inst[0], &k.instances[range(was.inst)]);
-        if !layers::instances_match_shifted(&rt.instances[range(now.inst)], was_slice.as_deref().unwrap_or(&k.instances[range(was.inst)]), &plan) { differ.push("instances"); }
+        let prev_inst = super::super::retained::keep::prev_paint_slices(&rt.paint, was).instances;
+        let was_slice = rt.resampled_was_instances_for_shift(o, k.end[r] as usize - r, was.inst[0], prev_inst);
+        if !layers::instances_match_shifted(&rt.instances[range(now.inst)], was_slice.as_deref().unwrap_or(prev_inst), &plan) { differ.push("instances"); }
         rt.check_kept_hits(now, was, &mut differ, |r1, r2| near_rect(r1, shift_hit(r2, &plan), r2, pow2));
     }
     let len = k.end[r] as usize - r;
@@ -791,7 +776,7 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
     if plan.mode == ShiftMode::Visible && (plan.clip_changed || (plan.flags & (INNER_CLIP | HAS_LAYER)) != 0) && layers::visible_inh_clips_differ(&rt.paint.inh_scratch[r..r + len], &k.inh[o..o + len], &k.prev[o..o + len], &k.prev_shift[o..o + len], o, &plan) { differ.push("inh clips"); }
     if plan.mode == ShiftMode::Visible && (plan.flags & INNER_ROUND) != 0 && layers::visible_rounded_differ(&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold, &k.inh[o..o + len], &k.inh_cold, plan.shift_x, plan.shift_y) { differ.push("rounded clips"); }
     if layers::shifted_inh_cold_differ(&rt.tree.nodes, r, (&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold), (&k.inh[o..o + len], &k.inh_cold), &plan, pow2) { differ.push("inh cold"); }
-    if plan.mode == ShiftMode::Visible && layers::overlay_hits_differ(&rt.hit.overlay_hits[range(now.overlay)], &k.overlay[range(was.overlay)], &plan, pow2) { differ.push("overlay hits"); }
+    if plan.mode == ShiftMode::Visible && layers::overlay_hits_differ(&rt.hit.overlay_hits[range(now.overlay(&k.rec_extras))], super::super::retained::keep::prev_paint_slices(&rt.paint, was).overlay, &plan, pow2) { differ.push("overlay hits"); }
     rt.check_kept_common_tails(r, now, was, &mut differ, true, plan.mode == ShiftMode::Visible);
 }
 

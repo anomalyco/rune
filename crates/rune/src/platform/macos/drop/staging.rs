@@ -38,7 +38,8 @@ impl Item {
     pub(super) fn hover_path(&self) -> PathBuf {
         match self {
             Item::File(path) => path.clone(),
-            Item::Promise(ext) => PathBuf::from(ext.map_or("File".into(), |e| format!("File.{e}"))),
+            Item::Promise(Some(ext)) => PathBuf::from(format!("File.{ext}")),
+            Item::Promise(None) => PathBuf::from("File"),
             Item::Image(_, ext) => PathBuf::from(format!("Image.{ext}")),
         }
     }

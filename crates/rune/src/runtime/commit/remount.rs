@@ -28,6 +28,7 @@ pub(in crate::runtime) enum RemountOutcome {
     Measured(Measured),
     Retry,
     Fallback,
+    FallbackBlocked(String, eligibility::RemountBlocker),
 }
 
 fn build_indexed_row(
@@ -262,7 +263,7 @@ impl Measurement<'_> {
                     outer.can_reuse_row(self.nodes, self.layout, &outer_keys[row_i], row_i)
                         && outer
                             .mounted_rows
-                            .get(&outer_keys[row_i])
+                            .get(outer_keys[row_i].as_str())
                             .is_some_and(|&(rs, re)| rs <= child_idx && child_idx < re)
                 })
             };
@@ -332,6 +333,64 @@ impl Measurement<'_> {
             }
         }
 
+        // Staying keyed rows/items keep their exact paths and moved subtrees (`Node::take_moved`),
+        // so mounted `RetainedRegion`s inside staying reused rows stay valid in `RetainedRegistry`
+        // even when rows enter or leave above them. Fall back to a full rebuild whenever any
+        // mounted `RetainedRegion` under a planned list or `virtual_items` container sits outside
+        // a staying reused row/item (so leaving regions disconnect cleanly). Entering rows with a
+        // `RetainedRegion` are caught below by `Measurement::may_have_retained_in` and `replayed.retained_seen`.
+        if !self.retained.path_to_id.is_empty() {
+            fn direct_child_path<'a>(p: &'a str, parent: &str) -> Option<&'a str> {
+                p.strip_prefix(parent)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .map(|rest| {
+                        let seg_len = rest.find('/').unwrap_or(rest.len());
+                        &p[..parent.len() + 1 + seg_len]
+                    })
+            }
+            for plan in &plans {
+                let plan_path = plan.path();
+                if !self.retained.has_under(plan_path) {
+                    continue;
+                }
+                let staying_paths: HashSet<&str> = match plan {
+                    Plan::List(plan) => {
+                        let keys = &self.virtuals[&plan.path].keys;
+                        plan.mounted_indices()
+                            .filter_map(|row_i| {
+                                let key = &keys[row_i];
+                                plan.can_reuse_row(self.nodes, self.layout, key, row_i)
+                                    .then(|| plan.mounted_rows.get(key.as_str()))
+                                    .flatten()
+                                    .map(|&(rs, _)| self.nodes[rs].path.as_str())
+                            })
+                            .collect()
+                    }
+                    Plan::Items(plan) => plan
+                        .next_mounted
+                        .iter()
+                        .filter_map(|key| {
+                            plan.mounted_items
+                                .get(key)
+                                .map(|&(is, _)| self.nodes[is].path.as_str())
+                        })
+                        .collect(),
+                };
+                let all_stay = self.retained.paths_under(plan_path).all(|p| {
+                    direct_child_path(p, plan_path)
+                        .is_some_and(|rp| staying_paths.contains(rp))
+                });
+                if !all_stay {
+                    let blocked_path = plan_path.to_owned();
+                    self.virtual_items.clear_staged();
+                    return RemountOutcome::FallbackBlocked(
+                        blocked_path,
+                        eligibility::RemountBlocker::ContainsRetained,
+                    );
+                }
+            }
+        }
+
         let mut kept_rows = HashSet::default();
         for plan in &plans {
             match plan {
@@ -386,6 +445,7 @@ impl Measurement<'_> {
         let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
         let state = self.app.states_ref();
         let mut nested_virtual = false;
+        let mut retained_blocker: Option<String> = None;
         let mut build_rows = || {
         for plan in &mut plans {
             match plan {
@@ -440,6 +500,10 @@ impl Measurement<'_> {
                             let p_before = crate::el::portal::portal_gen();
                             let t_before = crate::el::portal::overlay_target_gen();
                             let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_diagnostics);
+                            if Measurement::may_have_retained_in(&row) {
+                                retained_blocker = Some(plan.path.clone());
+                                break;
+                            }
                             if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
                                 || ((crate::el::portal::portal_gen() != p_before
                                     || crate::el::portal::overlay_target_gen() != t_before)
@@ -463,6 +527,10 @@ impl Measurement<'_> {
                             let p_before = crate::el::portal::portal_gen();
                             let t_before = crate::el::portal::overlay_target_gen();
                             let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
+                            if Measurement::may_have_retained_in(&item) {
+                                retained_blocker = Some(plan.path.clone());
+                                break;
+                            }
                             if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
                                 || ((crate::el::portal::portal_gen() != p_before
                                     || crate::el::portal::overlay_target_gen() != t_before)
@@ -476,7 +544,7 @@ impl Measurement<'_> {
                     }
                 }
             }
-            if nested_virtual {
+            if nested_virtual || retained_blocker.is_some() {
                 break;
             }
         }
@@ -491,7 +559,16 @@ impl Measurement<'_> {
         let (memo, replayed) = memo.finish();
         drop(view_time);
         *self.memo = memo;
-        if nested_virtual || replayed.retained_seen {
+        if let Some(path) = retained_blocker {
+            self.virtual_items.clear_staged();
+            return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
+        }
+        if replayed.retained_seen {
+            let path = plans.first().map(|p| p.path().to_owned()).unwrap_or_default();
+            self.virtual_items.clear_staged();
+            return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
+        }
+        if nested_virtual {
             self.virtual_items.clear_staged();
             return RemountOutcome::Fallback;
         }
@@ -705,7 +782,7 @@ impl<S: 'static> Runtime<S> {
         let (m, text) = core.measurement(&app, true);
         matches!(
             m.remount_virtuals(text, RemountBoundaryEnv::default()),
-            RemountOutcome::Fallback
+            RemountOutcome::Fallback | RemountOutcome::FallbackBlocked(..)
         )
     }
 }

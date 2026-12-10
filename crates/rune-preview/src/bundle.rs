@@ -4,6 +4,7 @@
 //! `blake3` integrity verification for story preview bundles.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use super::diff::{ViewportDiffInput, compute_viewport_diff, count_html_elements};
@@ -99,7 +100,27 @@ struct AssetPool {
     reused_bytes: u64,
 }
 
+fn with_ascii_lower<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(s);
+    }
+    if s.is_ascii() && s.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..s.len()]) {
+            return f(lower);
+        }
+    }
+    f(&s.to_ascii_lowercase())
+}
+
 impl AssetPool {
+    fn contains_lower_path(&self, path: &str) -> bool {
+        with_ascii_lower(path, |k| self.lower_paths.contains(k))
+    }
+
     fn new() -> Self {
         Self {
             by_digest_ext: BTreeMap::new(),
@@ -128,21 +149,22 @@ impl AssetPool {
         }
         let digest = content_hash(&bytes);
         let clean_ext = sanitize_ext(ext);
-        let key = (digest.clone(), clean_ext.clone());
+        let key = (digest, clean_ext);
         if let Some(existing) = self.by_digest_ext.get(&key) {
             self.reused_count = self.reused_count.saturating_add(1);
             self.reused_bytes = self.reused_bytes.saturating_add(len);
             return Ok(existing.clone());
         }
-        let mut path = hashed_asset_rel_path(&digest, slug, &clean_ext);
+        let mut path = hashed_asset_rel_path(&key.0, slug, &key.1);
         let mut suffix = 1u32;
-        while self.entries.contains_key(&path)
-            || self.lower_paths.contains(&path.to_ascii_lowercase())
-        {
-            path = hashed_asset_rel_path(&digest, &format!("{slug}-{suffix}"), &clean_ext);
+        let mut suffixed_slug = String::new();
+        while self.entries.contains_key(&path) || self.contains_lower_path(&path) {
+            suffixed_slug.clear();
+            write!(suffixed_slug, "{slug}-{suffix}").ok();
+            path = hashed_asset_rel_path(&key.0, &suffixed_slug, &key.1);
             suffix = suffix.saturating_add(1);
         }
-        self.record_asset(role, path.clone(), digest, len, media_type, bytes)?;
+        self.record_asset(role, path.clone(), key.0.clone(), len, media_type, bytes)?;
         self.by_digest_ext.insert(key, path.clone());
         Ok(path)
     }
@@ -163,8 +185,7 @@ impl AssetPool {
                 "asset {path:?} size {len} bytes exceeds limit {MAX_SINGLE_ASSET_BYTES}"
             ));
         }
-        if self.entries.contains_key(&path) || self.lower_paths.contains(&path.to_ascii_lowercase())
-        {
+        if self.entries.contains_key(&path) || self.contains_lower_path(&path) {
             return Err(format!(
                 "duplicate or case-colliding interactive asset path {path:?}"
             ));
@@ -516,7 +537,11 @@ fn insert_interactive_tree(
         }
         normalized_support.push((rel, file));
     }
-    normalized_support.sort_by(|a, b| a.0.cmp(&b.0));
+    normalized_support.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.name.cmp(&b.1.name))
+            .then_with(|| a.1.bytes.cmp(&b.1.bytes))
+    });
 
     let mut digest_items: Vec<(&str, &[u8])> = Vec::with_capacity(2 + normalized_support.len());
     digest_items.push((&entry_rel, &inter.entry_js.bytes));
@@ -524,7 +549,7 @@ fn insert_interactive_tree(
     for (rel, file) in &normalized_support {
         digest_items.push((rel.as_str(), &file.bytes));
     }
-    digest_items.sort_by(|a, b| a.0.cmp(b.0));
+    digest_items.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
 
     let mut hasher = blake3::Hasher::new();
     for (rel, bytes) in digest_items {

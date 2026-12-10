@@ -185,7 +185,299 @@ pub(super) fn near_rect(a: [f32; 4], b: [f32; 4], ref_r: [f32; 4], pow2: bool) -
     if pow2 { (0..4).all(|e| a[e].is_finite() && a[e] == b[e]) } else { (0..4).all(|e| near_coord(a[e], b[e], ref_r[e])) }
 }
 
+/// Shrinks `v` to `(v.len() * 3 / 2).max(floor)` when oversized, eliminating 4x double-hysteresis
+/// across ping-ponged twin buffers.
+#[inline]
+pub(in crate::runtime::paint) fn shrink_tight_vec<T>(v: &mut Vec<T>, floor: usize) {
+    let target = v.len().saturating_add(v.len() / 2).max(floor);
+    if v.capacity() > target {
+        v.shrink_to(target);
+    }
+}
+
+/// Clears `v` and shrinks its capacity to `floor` when oversized.
+#[inline]
+pub(in crate::runtime::paint) fn shrink_tight_clear<T>(v: &mut Vec<T>, floor: usize) {
+    v.clear();
+    if v.capacity() > floor {
+        v.shrink_to(floor);
+    }
+}
+
+/// Shrinks `m` to `(m.len() * 3 / 2).max(floor)` when oversized.
+#[inline]
+pub(super) fn shrink_tight_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    m: &mut std::collections::HashMap<K, V, S>,
+    floor: usize,
+) {
+    let target = m.len().saturating_add(m.len() / 2).max(floor);
+    if m.capacity() > target {
+        m.shrink_to(target);
+    }
+}
+
+impl super::PaintRec {
+    #[inline(always)]
+    pub(super) fn fits(self) -> bool {
+        (self.flags & super::REC_FLAG_FITS) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_fits(&mut self, fits: bool) {
+        if fits { self.flags |= super::REC_FLAG_FITS; } else { self.flags &= !super::REC_FLAG_FITS; }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn own_hit(self) -> bool {
+        (self.flags & super::REC_FLAG_OWN_HIT) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_own_hit(&mut self, own_hit: bool) {
+        if own_hit { self.flags |= super::REC_FLAG_OWN_HIT; } else { self.flags &= !super::REC_FLAG_OWN_HIT; }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn range(self, extras: &[[u32; 2]], bit: u8) -> [u32; 2] {
+        if (self.range_mask & bit) == 0 {
+            [0, 0]
+        } else {
+            let off = (self.range_mask & (bit - 1)).count_ones() as usize;
+            extras[self.extra_base as usize + off]
+        }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn range_mut<'a>(&self, extras: &'a mut [[u32; 2]], bit: u8) -> Option<&'a mut [u32; 2]> {
+        if (self.range_mask & bit) == 0 {
+            None
+        } else {
+            let off = (self.range_mask & (bit - 1)).count_ones() as usize;
+            extras.get_mut(self.extra_base as usize + off)
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn hits(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_HITS) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn wheel(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_WHEEL) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn overlay(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_OVERLAY) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn help(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_HELP) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn drop_hits(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_DROP) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn pages(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_PAGES) }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn images(self, extras: &[[u32; 2]]) -> [u32; 2] { self.range(extras, super::RANGE_IMAGES) }
+
+    /// Start offsets `[hits, wheel, overlay, help, drop, pages, images]` for rebasing descendants.
+    #[inline]
+    pub(super) fn extra_starts(self, extras: &[[u32; 2]]) -> [u32; 7] {
+        [
+            self.hits(extras)[0],
+            self.wheel(extras)[0],
+            self.overlay(extras)[0],
+            self.help(extras)[0],
+            self.drop_hits(extras)[0],
+            self.pages(extras)[0],
+            self.images(extras)[0],
+        ]
+    }
+
+    /// Packs non-empty secondary ranges into `extras`, always preserving `hits` whenever `help`
+    /// or `drop` is non-empty so hit-sequence rebasing has the exact `hits[0]` base.
+    #[inline]
+    pub(super) fn store_ranges(&mut self, extras: &mut Vec<[u32; 2]>, ranges: [[u32; 2]; 7]) {
+        const BITS: [u8; 7] = [
+            super::RANGE_HITS, super::RANGE_WHEEL, super::RANGE_OVERLAY,
+            super::RANGE_HELP, super::RANGE_DROP, super::RANGE_PAGES, super::RANGE_IMAGES,
+        ];
+        let mut mask = 0u8;
+        for (bit, r) in BITS.into_iter().zip(ranges) {
+            if r[1] > r[0] { mask |= bit; }
+        }
+        if (mask & (super::RANGE_HELP | super::RANGE_DROP)) != 0 {
+            mask |= super::RANGE_HITS;
+        }
+        if mask == 0 {
+            self.extra_base = super::NONE;
+            self.range_mask = 0;
+            return;
+        }
+        self.extra_base = extras.len() as u32;
+        self.range_mask = mask;
+        for (bit, r) in BITS.into_iter().zip(ranges) {
+            if (mask & bit) != 0 { extras.push(r); }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rebase(
+        self,
+        root_inst0: u32,
+        root_starts: [u32; 7],
+        b: super::KeepBases,
+        prev_extras: &[[u32; 2]],
+        cur_extras: &mut Vec<[u32; 2]>,
+        o: usize,
+        i: usize,
+        up: u32,
+        inh: u64,
+    ) -> Self {
+        let sh = |a: [u32; 2], from: u32, to: usize| a.map(|v| v - from + to as u32);
+        let extra_base = if self.range_mask == 0 {
+            super::NONE
+        } else {
+            let new_base = cur_extras.len() as u32;
+            let mut src = self.extra_base as usize;
+            let mut rem = self.range_mask;
+            while rem != 0 {
+                let idx = rem.trailing_zeros() as usize;
+                cur_extras.push(sh(prev_extras[src], root_starts[idx], b[idx + 1]));
+                src += 1;
+                rem &= rem - 1;
+            }
+            new_base
+        };
+        super::PaintRec {
+            up,
+            inh,
+            end: self.end - o as u32 + i as u32,
+            inst: sh(self.inst, root_inst0, b[0]),
+            extra_base,
+            capture_slot: if self.capture_slot == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT },
+            ..self
+        }
+    }
+
+    /// Subtracts retained-capture start offsets `[hits, wheel, overlay, help, drop]` from every
+    /// present hit-list range in `extras` (leaving `pages` and `images` untouched).
+    #[inline]
+    pub(in crate::runtime::paint) fn rebase_retained_hit_ranges(&self, extras: &mut [[u32; 2]], bases: [u32; 5]) {
+        let mut rem = self.range_mask & super::RANGE_HIT_ANY;
+        if rem == 0 { return; }
+        let mut slot = self.extra_base as usize;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            let b = bases[idx];
+            let r = &mut extras[slot];
+            r[0] = r[0].saturating_sub(b);
+            r[1] = r[1].saturating_sub(b);
+            slot += 1;
+            rem &= rem - 1;
+        }
+    }
+
+    /// Clamps closing ends of `[hits, wheel, overlay, help, drop]` to the capture start on a
+    /// closing retained capture root.
+    #[inline]
+    pub(in crate::runtime::paint) fn clamp_retained_hit_ends(&self, extras: &mut [[u32; 2]], ends: [u32; 5]) {
+        let mut rem = self.range_mask & super::RANGE_HIT_ANY;
+        if rem == 0 { return; }
+        let mut slot = self.extra_base as usize;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            let r = &mut extras[slot];
+            r[1] = r[1].min(ends[idx]);
+            slot += 1;
+            rem &= rem - 1;
+        }
+    }
+}
+
 impl super::PaintKeep {
+    /// Releases excess capacity in `PaintKeep`'s live record arrays (1.5x target, 64 floor) and
+    /// trims cleared previous-frame twins: on periodic active `trim_unused` (`idle_rest = false`),
+    /// cleared twins keep 1.5x of the current working set so steady scenes avoid 30s sawtooth
+    /// reallocations while post-spike scenes shrink immediately; on idle `rest` (`idle_rest = true`),
+    /// cleared twins drop to tight 64/0 floors.
+    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool) {
+        let twin_target = |len: usize, floor: usize| {
+            if idle_rest { floor } else { len.saturating_add(len / 2).max(floor) }
+        };
+        let node_floor = twin_target(live_nodes, 64);
+        let recs_floor = twin_target(self.recs.len().max(live_nodes), 64);
+        let extras_floor = twin_target(self.rec_extras.len(), 64);
+        let shift_floor = twin_target(self.shift.len().max(live_nodes), 64);
+        let pages_floor = twin_target(self.pages.len(), 64);
+        let images_floor = twin_target(self.images.len(), 64);
+        let dot_floor = twin_target(self.dot_cycles.len(), 16);
+        let inst_floor = twin_target(live_inst, 64);
+        shrink_tight_vec(&mut self.recs, 64);
+        shrink_tight_vec(&mut self.rec_extras, 64);
+        shrink_tight_vec(&mut self.shift, 64);
+        shrink_tight_vec(&mut self.pages, 64);
+        shrink_tight_vec(&mut self.images, 64);
+        shrink_tight_vec(&mut self.dot_cycles, 16);
+        shrink_tight_vec(&mut self.moved, 64);
+        shrink_tight_clear(&mut self.prev, recs_floor);
+        shrink_tight_clear(&mut self.prev_rec_extras, extras_floor);
+        shrink_tight_clear(&mut self.prev_shift, shift_floor);
+        shrink_tight_clear(&mut self.prev_pages, pages_floor);
+        shrink_tight_clear(&mut self.prev_images, images_floor);
+        shrink_tight_clear(&mut self.prev_dot_cycles, dot_floor);
+        shrink_tight_clear(&mut self.instances, inst_floor);
+        shrink_tight_clear(&mut self.marks, inst_floor);
+        for v in [&mut self.hits, &mut self.wheel] { shrink_tight_clear(v, node_floor); }
+        shrink_tight_clear(&mut self.overlay, 32);
+        shrink_tight_clear(&mut self.help, 32);
+        shrink_tight_clear(&mut self.drop, 32);
+        shrink_tight_clear(&mut self.drawn, node_floor);
+        shrink_tight_clear(&mut self.drawn_scale, node_floor);
+        shrink_tight_clear(&mut self.inh, node_floor);
+        shrink_tight_clear(&mut self.inh_cold, 32);
+        shrink_tight_clear(&mut self.sticky_frame, 32);
+        for v in [
+            &mut self.seen,
+            &mut self.moved_at,
+            &mut self.clean,
+            &mut self.fits,
+            &mut self.ranged,
+            &mut self.keep_at,
+            &mut self.lifted_excl,
+        ] {
+            shrink_tight_clear(v, node_floor);
+        }
+        for v in [&mut self.old, &mut self.end] { shrink_tight_clear(v, node_floor); }
+        shrink_tight_clear(&mut self.own_at, node_floor);
+        shrink_tight_clear(&mut self.open, 64);
+        shrink_tight_clear(&mut self.open_starts, 64);
+        self.fits_stamp = None;
+        self.base_cache = None;
+        self.by_id.clear();
+        shrink_tight_map(&mut self.by_id, if idle_rest { 0 } else { 64 });
+        self.retained.rest(idle_rest);
+        #[cfg(debug_assertions)]
+        {
+            shrink_tight_clear(&mut self.verify, node_floor);
+            shrink_tight_clear(&mut self.verify_shift, node_floor);
+        }
+        self.cycles.rest();
+    }
+
+    /// O(1) retained heap bytes of `PaintKeep`'s swap arenas, hit/geometry buffers, and scan tables.
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
+        #[cfg(debug_assertions)] let dbg = vb(&self.verify) + vb(&self.verify_shift);
+        #[cfg(not(debug_assertions))] let dbg = 0;
+        vb(&self.instances) + vb(&self.marks)
+            + vb(&self.recs) + vb(&self.prev) + vb(&self.rec_extras) + vb(&self.prev_rec_extras)
+            + vb(&self.shift) + vb(&self.prev_shift)
+            + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
+            + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen) + vb(&self.inh) + vb(&self.inh_cold) + vb(&self.sticky_frame)
+            + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images) + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
+            + vb(&self.moved) + vb(&self.moved_at) + self.prev_focus.as_ref().map_or(0, String::capacity)
+            + vb(&self.old) + vb(&self.end) + vb(&self.clean) + vb(&self.fits) + vb(&self.ranged) + vb(&self.own_at) + vb(&self.keep_at) + vb(&self.lifted_excl) + vb(&self.open) + vb(&self.open_starts)
+            + self.by_id.capacity().saturating_mul(std::mem::size_of::<(rune_motion::NodeId, u32)>() + 1)
+            + self.retained.retained_bytes()
+            + dbg
+    }
+
     /// Drops all retained paint-keep swap arenas, records, and scratch buffers when the window
     /// releases its GPU while hidden (`RuntimeCore::release_hidden`), preserving frame/cycle
     /// counters and debug/test verification flags.
@@ -219,4 +511,83 @@ impl super::PaintKeep {
             self.allow_check_mismatch = allow_check_mismatch;
         }
     }
+}
+
+pub(in crate::runtime::paint) fn rest_paint_state(
+    ps: &mut crate::runtime::paint::state::PaintState,
+    live_nodes: usize,
+    live_inst: usize,
+    idle_rest: bool,
+    tree: &crate::runtime::types::TreeState,
+) {
+    use crate::runtime::rest::{shrink_map, shrink_set};
+    shrink_tight_vec(&mut ps.inh_scratch, 64);
+    shrink_tight_vec(&mut ps.inh_cold, 32);
+    shrink_tight_vec(&mut ps.drawn, 64);
+    shrink_tight_vec(&mut ps.element_shaders, 16);
+    shrink_tight_vec(&mut ps.layer_masks, 16);
+    shrink_tight_vec(&mut ps.layer_motion_blurs, 16);
+    shrink_tight_vec(&mut ps.layer_scroll_fade_blurs, 16);
+    shrink_tight_vec(&mut ps.backdrop_filters, 16);
+    shrink_tight_vec(&mut ps.open_sfb_exempt, 8);
+    for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] { shrink_tight_vec(v, 64); }
+    ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
+    shrink_map(&mut ps.edge_top, 32);
+    shrink_tight_vec(&mut ps.seen, 64);
+    shrink_tight_vec(&mut ps.turn_scratch, 16);
+    shrink_tight_vec(&mut ps.unturned_drawn, 16);
+    shrink_tight_vec(&mut ps.self_origin_delta, 16);
+    shrink_tight_vec(&mut ps.offset_snap_now, 16);
+    shrink_tight_vec(&mut ps.row_lifts, 16);
+    shrink_tight_vec(&mut ps.layer_paint_order, 32);
+    shrink_tight_vec(&mut ps.lifted_anchors, 16);
+    shrink_tight_vec(&mut ps.dissolve_scratch, 32);
+    shrink_tight_clear(&mut ps.glyph_scratch, 64);
+    shrink_tight_clear(&mut ps.deco_scratch, 32);
+    shrink_tight_clear(&mut ps.piece_spans_scratch, 32);
+    shrink_tight_clear(&mut ps.pill_icons_scratch, 16);
+    shrink_tight_clear(&mut ps.pill_images_scratch, 16);
+    for v in [&mut ps.bare_scratch, &mut ps.bare_all_scratch] { shrink_tight_clear(v, 16); }
+    shrink_tight_clear(&mut ps.pages_scratch, 16);
+    shrink_tight_clear(&mut ps.quad_inst_scratch, 64);
+    shrink_tight_clear(&mut ps.extra_carets_scratch, 8);
+    for v in [&mut ps.order_first, &mut ps.order_next, &mut ps.order_base_rank] { shrink_tight_clear(v, 32); }
+    for v in [&mut ps.order_lifted, &mut ps.order_above] { shrink_tight_clear(v, 16); }
+    shrink_tight_clear(&mut ps.order_ranks, 32);
+    shrink_tight_clear(&mut ps.order_lifted_pos, 32);
+    shrink_tight_vec(&mut ps.layer_scratch, 32);
+    for v in [&mut ps.cache_live_scratch, &mut ps.cache_check_scratch, &mut ps.cache_inside_scratch] { shrink_tight_vec(v, 32); }
+    shrink_tight_vec(&mut ps.cache_paint_scratch, 32);
+    shrink_tight_vec(&mut ps.materials, 16);
+    shrink_tight_vec(&mut ps.web_images, 16);
+    shrink_tight_vec(&mut ps.native_views, 16);
+    shrink_tight_vec(&mut ps.ca_dot_candidates, 16);
+    shrink_tight_vec(&mut ps.host_dot_cycles, 16);
+    shrink_tight_vec(&mut ps.wayland_material_blurs, 16);
+    shrink_tight_vec(&mut ps.material_fallbacks, 16);
+    shrink_tight_vec(&mut ps.icon_aprons, 16);
+    shrink_tight_vec(&mut ps.pixel_probes, 16);
+    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+    shrink_tight_vec(&mut ps.windows_material_draws, 16);
+    if let Some(rank) = ps.paint_rank.as_mut() { shrink_tight_vec(rank, 64); }
+    shrink_map(&mut ps.node_caches, 16);
+    shrink_map(&mut ps.text_rows, 16);
+    shrink_map(&mut ps.static_scales, 16);
+    shrink_map(&mut ps.icon_anim_clocks, 16);
+    shrink_map(&mut ps.last_anchor_targets, 16);
+    ps.unresolved_anchor_warnings.retain(|(path, _)| {
+        tree.path_ids.get(path.as_str()).is_some_and(|id| tree.node_index.contains_key(id))
+    });
+    while ps.unresolved_anchor_warnings.len() > crate::runtime::paint::state::MAX_UNRESOLVED_ANCHOR_WARNINGS {
+        let Some(victim) = ps.unresolved_anchor_warnings.iter().next().cloned() else { break };
+        ps.unresolved_anchor_warnings.remove(&victim);
+    }
+    shrink_set(&mut ps.unresolved_anchor_warnings, 16);
+    ps.pixel_snap.rest(&tree.node_index);
+    ps.text_quads.rest(idle_rest, |id| {
+        tree.node_index.get(&id).is_some_and(|&i| !idle_rest || ps.seen.get(i).copied().unwrap_or(false))
+    });
+    ps.gradient_glyphs.rest();
+    ps.fast.rest(tree);
+    ps.keep.rest(live_nodes, live_inst, idle_rest);
 }

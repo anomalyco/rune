@@ -295,14 +295,10 @@ pub struct GlassRenderer {
     staging: Option<rune_staging::Staging>,
 }
 
-pub(crate) fn section(name: &str) -> String {
+pub(crate) fn section(name: &str) -> &'static str {
     let src = include_str!("shaders/glass.wgsl");
     let (main, pyr) = src.split_once("// ---- pyramid ----").unwrap_or((src, ""));
-    if name == "pyramid" {
-        pyr.to_string()
-    } else {
-        main.to_string()
-    }
+    if name == "pyramid" { pyr } else { main }
 }
 
 /// Dimensions of each level in the glass frost pyramid for a target of `(width, height)`.
@@ -350,7 +346,7 @@ impl GlassRenderer {
                 crate::bgl::sampler(6, f),
             ],
         );
-        let pipeline = |label: &str, src: String, vs: &str, fs: &str, layout: &wgpu::BindGroupLayout, fmt: wgpu::TextureFormat| {
+        let pipeline = |label: &str, src: &'static str, vs: &str, fs: &str, layout: &wgpu::BindGroupLayout, fmt: wgpu::TextureFormat| {
             let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

@@ -402,7 +402,7 @@ impl New {
         assert_eq!(c.stage.has_player(), self.fake.player, "the stage says what the native side holds");
         let (created, player_muted, player_rate, settle, shown) = match c.stage {
             Stage::Loading { created, muted, .. } => (Some(created), muted, 0.0, Settle::Still, None),
-            Stage::Ready { created, muted, rate, settle, shown, .. } => (Some(created), muted, rate, settle, shown),
+            Stage::Ready { created, muted, rate, settle, .. } => (Some(created), muted, rate, settle, c.stage.shown()),
             _ => (None, false, 0.0, Settle::Still, None),
         };
         View {

@@ -18,7 +18,7 @@ impl AnimationStore {
         let mut last = NONE;
         for id in ids.iter() {
             let t = id.index_usize();
-            let m = self.t_meta[t];
+            let Some(&m) = self.t_meta.get(t) else { continue };
             if id.index == last || !m.alive || m.generation != id.generation { continue; }
             last = id.index;
             self.rebase(t, secs * f64::from(self.clock_scale(self.t_clock[t])));

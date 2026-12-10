@@ -1,6 +1,7 @@
 //! Public and crate-internal method delegation on Rune's [`Renderer`] facade.
 
 mod damage_pose;
+mod residency;
 
 use super::*;
 
@@ -205,6 +206,11 @@ impl Renderer {
     #[inline]
     pub(crate) fn set_layer_scroll_fade_blurs(&mut self, blurs: &[LayerScrollFadeBlurDraw]) {
         self.core.set_layer_scroll_fade_blurs(blurs);
+    }
+
+    #[inline]
+    pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
+        self.core.set_backdrop_filters(filters);
     }
 
     #[inline]
@@ -495,8 +501,8 @@ impl Renderer {
         all: bool,
         resident: &mut std::collections::HashMap<u64, u64>,
         images: &ImageAtlas,
-    ) {
-        self.core.give_back(all, resident, images);
+    ) -> bool {
+        self.core.give_back(all, resident, images)
     }
 
     #[cfg(target_os = "windows")]

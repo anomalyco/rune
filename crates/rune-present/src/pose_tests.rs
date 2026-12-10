@@ -446,7 +446,7 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
         PopulatedRange::vertical(0.0, 600.0),
         0.0,
     ));
-    let insts: std::sync::Arc<[Instance]> = vec![rect_inst(0.0, 0.0, 200.0, 600.0, NO_CLIP)].into();
+    let insts: std::sync::Arc<Vec<Instance>> = vec![rect_inst(0.0, 0.0, 200.0, 600.0, NO_CLIP)].into();
     let content = RetainedLayerContent {
         key: LayerContentKey(1),
         layer_id: RetainedLayerId(9),
@@ -462,6 +462,7 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
         hit_slot: 0,
         wheel_slot: 0,
         help_slot: 0,
+        drop_slot: 0,
         overlay_slot: 0,
         overlay_occluders: Vec::new(),
         occluders_overflowed: false,
@@ -637,6 +638,7 @@ fn too_short_painted_interval_never_collapses_into_false_viewport_coverage() {
         hit_slot: 0,
         wheel_slot: 0,
         help_slot: 0,
+        drop_slot: 0,
         overlay_slot: 0,
         overlay_occluders: Vec::new(),
         occluders_overflowed: false,

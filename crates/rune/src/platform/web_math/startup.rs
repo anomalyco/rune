@@ -217,11 +217,20 @@ pub(crate) enum GpuStartupEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuStartupEffect {
-    ScheduleCheck { attempt: crate::machine::Attempt, delay: std::time::Duration },
+    ScheduleCheck { delay: std::time::Duration, attempt: crate::machine::Attempt },
     AskWebGpu,
     AskWebGl2,
     FailNoBackend,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<GpuStartup>() <= 2 * std::mem::size_of::<crate::time::Instant>() + 8);
+    assert!(std::mem::size_of::<GpuStartup>() <= 40);
+    assert!(std::mem::size_of::<GpuStartupEvent>() <= std::mem::size_of::<crate::time::Instant>() + 8);
+    assert!(std::mem::size_of::<GpuStartupEvent>() <= 24);
+    assert!(std::mem::size_of::<GpuStartupEffect>() <= 24);
+};
 
 fn quiet_remaining(
     first_at: crate::time::Instant,

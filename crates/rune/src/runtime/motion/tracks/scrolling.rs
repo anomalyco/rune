@@ -405,6 +405,7 @@ impl RuntimeCore {
                 && !held
                 && !shrinking
                 && !st.let_down
+                && self.scroll.requests.glide_reveal_viewport() != Some(id)
                 && st.glide().is_none()
                 && st.mode.wheel().is_none()
                 && st.offset >= st.max - 0.5

@@ -56,7 +56,7 @@ const MAX_SUGGESTIONS: usize = 5;
 
 /// A text's misspelled words, as byte ranges.
 #[doc(hidden)]
-pub type Ranges = Rc<Vec<(usize, usize)>>;
+pub type Ranges = Rc<[(usize, usize)]>;
 
 /// The dictionaries [`set_languages`] chose; empty follows the system languages.
 static CHOSEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -217,7 +217,7 @@ fn resolve_languages(available: &[String], chosen: &[String], preferred: &[Strin
 /// Filters loaded dictionaries to only those in `active`, so deselected web dictionaries stop
 /// being consulted without needing to unload them.
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))), allow(dead_code))]
-pub(crate) fn active_dicts<'a, T>(loaded: &'a [(String, T)], active: &[String]) -> Vec<&'a T> {
+pub(crate) fn active_dicts<'a, T>(loaded: &'a [(Box<str>, T)], active: &[String]) -> Vec<&'a T> {
     loaded
         .iter()
         .filter(|(tag, _)| active.iter().any(|wanted| tags_match(tag, wanted)))
@@ -270,7 +270,7 @@ pub(crate) fn has_checkable_word(text: &str) -> bool {
 #[doc(hidden)]
 pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> Ranges {
     if !has_checkable_word(text) {
-        return Rc::default();
+        return Rc::from([]);
     }
     let key = {
         use std::hash::{Hash, Hasher};
@@ -306,7 +306,7 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
             (platform::misspelled(text), true)
         };
         let whole = whole && ready;
-        let found = Rc::new(found);
+        let found: Ranges = Rc::from(found);
         // A text with words still on the checker thread is put together again when they're back.
         if whole {
             checked.insert(key, found.clone());

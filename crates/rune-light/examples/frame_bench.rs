@@ -42,12 +42,12 @@ fn main() {
         device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     };
     let median = |mut v: Vec<f64>| {
-        v.sort_by(f64::total_cmp);
+        v.sort_unstable_by(f64::total_cmp);
         v[v.len() / 2]
     };
 
     // A frame that outgrows the 256-prim buffer, on a fresh renderer each sample.
-    let mut grow = Vec::new();
+    let mut grow = Vec::with_capacity(30);
     for _ in 0..30 {
         let mut light = LightRenderer::new(&device, &queue, W, H, FORMAT);
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -99,7 +99,7 @@ fn main() {
             fx.on(shape).at(0.5)
         })
         .collect();
-    let mut f = Vec::new();
+    let mut f = Vec::with_capacity(320);
     for frame in 0..320 {
         let mut encoder = device.create_command_encoder(&Default::default());
         let t = rune::time::now();

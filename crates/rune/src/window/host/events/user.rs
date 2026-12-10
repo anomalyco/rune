@@ -182,7 +182,7 @@ impl Host {
             }
             WakeEvent::A11y(_) => self.a11y_receive(event_loop),
             #[cfg(target_os = "windows")]
-            WakeEvent::FrameSlot(_, _) => {
+            WakeEvent::FrameSlot(_, ticket) => {
                 // The frame that waited for room in the swap chain draws when signalled, or
                 // re-checks swap-chain and GPU liveness after a timeout (keeping backpressure
                 // while still full). When a wait times out while user input is still queued (such
@@ -190,7 +190,7 @@ impl Host {
                 // the input with a zero-draw step so app state, focus, and UI Automation update in
                 // this turn without queueing extra GPU frames.
                 let Some(outcome) = self.win.as_mut().map(|w| {
-                    let outcome = w.native.slot.came_back();
+                    let outcome = w.native.slot.came_back(ticket);
                     outcome.apply_quiet_timer(&mut w.timer_frame);
                     outcome
                 }) else {

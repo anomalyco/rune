@@ -8,6 +8,8 @@ pub mod backend;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod binding_array;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod builtin_lib;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod bundle_check;
 pub mod configure;
 #[cfg(any(target_os = "windows", test))]
@@ -34,6 +36,8 @@ pub mod mipmap;
 mod msl_version;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod naga_override_tests;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod pace_state;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
 pub mod power;

@@ -2,7 +2,8 @@
 //! chain enforcement, and HTTP header sanitization.
 
 use super::RemoteError;
-use std::fmt;
+use std::borrow::Cow;
+use std::fmt::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
@@ -118,7 +119,15 @@ impl UrlPolicy {
     {
         self.allowed_hosts = hosts
             .into_iter()
-            .map(|h| normalize_host_for_match(&h.into()))
+            .map(|h| {
+                let h: String = h.into();
+                // Borrowed at full length means nothing was trimmed or folded: keep `h` as is.
+                let folded = match normalize_host_for_match(&h) {
+                    Cow::Borrowed(n) if n.len() == h.len() => None,
+                    n => Some(n.into_owned()),
+                };
+                folded.unwrap_or(h)
+            })
             .filter(|h| !h.is_empty())
             .collect();
         self
@@ -153,7 +162,7 @@ impl UrlPolicy {
         }
 
         if !self.allowed_hosts.is_empty()
-            && !self.allowed_hosts.iter().any(|allowed| allowed == &normalized)
+            && !self.allowed_hosts.iter().any(|allowed| *allowed == *normalized)
         {
             return Err(RemoteError::BlockedHost(format!(
                 "host '{normalized}' is not in the configured allowlist"
@@ -528,14 +537,15 @@ fn parse_authority(authority: &str) -> Result<(String, Option<u16>), RemoteError
         return Ok((ip.to_string(), port));
     }
 
-    if authority.matches(':').count() > 1 {
-        return Err(RemoteError::InvalidUrl(
-            "unbracketed IPv6 literal or duplicate port separator".into(),
-        ));
-    }
-
     let (raw_host, port_part) = match authority.find(':') {
-        Some(idx) => (&authority[..idx], &authority[idx..]),
+        Some(idx) => {
+            if authority[idx + 1..].contains(':') {
+                return Err(RemoteError::InvalidUrl(
+                    "unbracketed IPv6 literal or duplicate port separator".into(),
+                ));
+            }
+            (&authority[..idx], &authority[idx..])
+        }
         None => (authority, ""),
     };
     if raw_host.is_empty() {
@@ -571,21 +581,46 @@ fn parse_optional_port(suffix: &str) -> Result<Option<u16>, RemoteError> {
     Ok(Some(port))
 }
 
-fn format_origin(scheme: UrlScheme, host: &str, port: Option<u16>) -> String {
-    let is_ipv6 = host.contains(':');
-    let host_fmt = if is_ipv6 { format!("[{host}]") } else { host.to_owned() };
-    match port {
-        Some(p) if p != scheme.default_port() => format!("{}://{host_fmt}:{p}", scheme.as_str()),
-        _ => format!("{}://{host_fmt}", scheme.as_str()),
+fn write_origin(out: &mut String, scheme: UrlScheme, host: &str, port: Option<u16>) {
+    out.push_str(scheme.as_str());
+    out.push_str("://");
+    if host.contains(':') {
+        out.push('[');
+        out.push_str(host);
+        out.push(']');
+    } else {
+        out.push_str(host);
+    }
+    if let Some(p) = port
+        && p != scheme.default_port()
+    {
+        write!(out, ":{p}").ok();
     }
 }
 
-fn format_canonical(scheme: UrlScheme, host: &str, port: Option<u16>, path_and_query: &str) -> String {
-    format!("{}{path_and_query}", format_origin(scheme, host, port))
+fn format_origin(scheme: UrlScheme, host: &str, port: Option<u16>) -> String {
+    let mut out = String::with_capacity(scheme.as_str().len() + 3 + host.len() + 8);
+    write_origin(&mut out, scheme, host, port);
+    out
 }
 
-fn normalize_host_for_match(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+fn format_canonical(scheme: UrlScheme, host: &str, port: Option<u16>, path_and_query: &str) -> String {
+    let mut out =
+        String::with_capacity(scheme.as_str().len() + 3 + host.len() + 8 + path_and_query.len());
+    write_origin(&mut out, scheme, host, port);
+    out.push_str(path_and_query);
+    out
+}
+
+/// `host` trimmed, without trailing dots, and lowercase ASCII; borrowed unless it has an ASCII
+/// uppercase letter to fold (non-ASCII bytes stay as they are, like `to_ascii_lowercase`).
+fn normalize_host_for_match(host: &str) -> Cow<'_, str> {
+    let host = host.trim().trim_end_matches('.');
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
 }
 
 fn parse_literal_ip(host: &str) -> Result<Option<IpAddr>, RemoteError> {
@@ -609,19 +644,24 @@ fn looks_like_obfuscated_ipv4(host: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
-        return false;
-    }
-    let all_numeric_like = parts.iter().all(|part| {
-        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        } else {
-            part.bytes().all(|b| b.is_ascii_digit())
+    let mut count = 0usize;
+    for part in host.split('.') {
+        count += 1;
+        if count > 4 || part.is_empty() {
+            return false;
         }
-    });
+        let numeric_like =
+            if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                part.bytes().all(|b| b.is_ascii_digit())
+            };
+        if !numeric_like {
+            return false;
+        }
+    }
     // Standard 4-part decimal without leading zeros would already have parsed via Ipv4Addr::from_str.
-    all_numeric_like
+    true
 }
 
 fn is_blocked_hostname(host: &str) -> bool {

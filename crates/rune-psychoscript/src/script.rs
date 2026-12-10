@@ -54,7 +54,7 @@ pub(crate) struct Inner {
     pub(crate) reduced_motion: Cell<bool>,
     pub(crate) force_reduced_motion: Cell<bool>,
     pub(crate) clock: Cell<f64>,
-    deadline: Cell<f64>,
+    pub(crate) deadline: Cell<f64>,
     pub(crate) metrics: Cell<Metrics>,
     pub(crate) log: RefCell<VecDeque<LogLine>>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
@@ -126,13 +126,15 @@ impl Script {
 
     /// Replaces the colour palette at runtime and invalidates cached memos.
     pub fn set_palette(&self, palette: Palette) {
-        *self.inner.palette.borrow_mut() = palette;
+        let prev = self.inner.palette.replace(palette);
+        drop(prev);
         self.inner.bump_salt();
     }
 
     /// Replaces the elevation shadows resolver at runtime and invalidates cached memos.
     pub fn set_shadows(&self, shadows: Option<Shadows>) {
-        *self.inner.shadows.borrow_mut() = shadows;
+        let prev = self.inner.shadows.replace(shadows);
+        drop(prev);
         self.inner.bump_salt();
     }
 
@@ -270,11 +272,7 @@ impl Script {
         self.inner.metrics.get()
     }
 
-    /// Shrinks host-side scratch tables, drops any idle prewarmed spare VM (unless a watched
-    /// reload is currently compiling or ready to apply), releases remaining cached `.psbc`
-    /// `CompiledModule` slots, and clears thread-local render/object pools without running a full
-    /// stop-the-world JS garbage collection cycle.
-    pub fn trim_idle(&self) {
+    fn trim_with_gc(&self, full_gc: bool) {
         self.inner.trim_host_buffers();
         if let Some(vm) = self.inner.vm.try_borrow().ok().and_then(|vm| vm.clone())
             && let Ok(mut session) = vm.session.try_borrow_mut()
@@ -288,26 +286,36 @@ impl Script {
             {
                 loader.trim();
             }
+            if full_gc {
+                session.collect_garbage();
+            } else {
+                session.trim_idle();
+            }
         }
         crate::ui::clear_arena_pool();
         crate::bridge::clear_obj_entries_pool();
+        psychoscript::trim_thread_caches();
+    }
+
+    /// Shrinks host-side scratch tables, drops any idle prewarmed spare VM (unless a watched
+    /// reload is currently compiling or ready to apply), releases remaining cached `.psbc`
+    /// `CompiledModule` slots, invokes [`psychoscript::LiveSession::trim_idle`] on the live VM
+    /// (which may run a JS mark-and-sweep cycle if allocations or unrooted handles occurred since
+    /// the last GC), clears thread-local render/object pools, and releases the calling thread's
+    /// PsychoScript compiler arena and JSON scratch via [`psychoscript::trim_thread_caches`].
+    pub fn trim_idle(&self) {
+        self.trim_with_gc(false);
     }
 
     /// Runs a full garbage collection cycle (`GcShrinkMode::Full` inside `psychoscript`), trims
-    /// host-side scratch tables, and releases any remaining cached `.psbc` `CompiledModule` slots
-    /// on the installed bundle (call from `App::on_rest`). Also disposes and drops any idle
-    /// prewarmed spare VM from [`Script::prewarm`] unless a watched reload is currently compiling
-    /// or ready to apply.
-    ///
-    /// Note: pinned `psychoscript` runs `GcShrinkMode::Idle` incrementally on `LiveSession::enter`
-    /// exit and does not expose a separate public `gc_idle` method on `LiveSession`.
+    /// host-side scratch tables, releases any remaining cached `.psbc` `CompiledModule` slots on
+    /// the installed bundle, clears thread-local render/object pools, and releases the calling
+    /// thread's PsychoScript compiler arena and JSON scratch via
+    /// [`psychoscript::trim_thread_caches`] (call from `App::on_rest`). Also disposes and drops
+    /// any idle prewarmed spare VM from [`Script::prewarm`] unless a watched reload is currently
+    /// compiling or ready to apply.
     pub fn collect_garbage(&self) {
-        self.trim_idle();
-        if let Some(vm) = self.inner.vm.try_borrow().ok().and_then(|vm| vm.clone())
-            && let Ok(mut session) = vm.session.try_borrow_mut()
-        {
-            session.collect_garbage();
-        }
+        self.trim_with_gc(true);
     }
 
     /// Live reachable heap bytes held by the VM.
@@ -387,15 +395,23 @@ impl Script {
     /// Runs `f` with the live PsychoScript [`Session`], or returns `None` if not running or re-entered.
     pub fn with_session<R>(&self, f: impl FnOnce(&mut Session) -> R) -> Option<R> {
         let vm = self.inner.vm()?;
-        let mut session = vm.session.try_borrow_mut().ok()?;
-        Some(f(&mut session))
+        let out = {
+            let mut session = vm.session.try_borrow_mut().ok()?;
+            f(&mut session)
+        };
+        self.inner.note_schedule(&vm);
+        Some(out)
     }
 
     /// Runs `f` with a borrowed [`HostCtx`] of the live VM, or returns `None` if not running or re-entered.
     pub fn with_ctx<R>(&self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Option<R> {
         let vm = self.inner.vm()?;
-        let mut session = vm.session.try_borrow_mut().ok()?;
-        session.with_ctx(f).ok()
+        let out = {
+            let mut session = vm.session.try_borrow_mut().ok()?;
+            session.with_ctx(f).ok()
+        };
+        self.inner.note_schedule(&vm);
+        out
     }
 
     #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
@@ -572,21 +588,24 @@ impl Inner {
                 deadline,
                 s.wait_for(deadline),
                 s.has_defers(),
+                s.has_live_defers(),
                 s.take_changed(),
             )
         });
         drop(session);
-        let Some((errors, deadline, wait, has_defers, changed)) = sched else {
+        let Some((errors, deadline, wait, has_defers, has_live_defers, changed)) = sched else {
             return;
         };
-        for e in errors {
-            self.log(LogLevel::Error, &e.message);
-        }
-        self.deadline.set(if has_defers {
+        // Publish the scheduler deadline before invoking `on_log` so any re-entrant call from
+        // `on_log` that schedules or cancels a timer is not overwritten on unwind/return.
+        self.deadline.set(if has_live_defers {
             self.clock.get()
         } else {
             deadline.unwrap_or(f64::INFINITY)
         });
+        for e in errors {
+            self.log(LogLevel::Error, &e.message);
+        }
         if has_defers {
             self.shared.mark();
             match tx {
@@ -603,24 +622,6 @@ impl Inner {
                 (None, Some(_)) if changed => self.shared.wake(),
                 _ => {}
             }
-        }
-    }
-
-    pub(crate) fn note_schedule(&self, vm: &Vm) {
-        let session = vm.session.borrow();
-        let Some((changed, deadline, defers)) = session.with_user_data_mut::<Sched, _>(|s| {
-            (s.take_changed(), s.next_deadline(), s.has_defers())
-        }) else {
-            return;
-        };
-        if changed || defers {
-            self.deadline.set(if defers {
-                self.clock.get()
-            } else {
-                deadline.unwrap_or(f64::INFINITY)
-            });
-            self.shared.mark();
-            self.shared.wake();
         }
     }
 
@@ -785,3 +786,7 @@ mod reduced_motion_tests;
 #[cfg(test)]
 #[path = "router_tests.rs"]
 mod router_tests;
+
+#[cfg(test)]
+#[path = "retained_tests.rs"]
+mod retained_tests;

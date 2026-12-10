@@ -367,8 +367,10 @@ pub fn find_first_bad_frame(payload: &RunecapPayload) -> Option<Value> {
         .filter(|&dt| dt.is_finite() && dt >= 0.0 && dt < IDLE_GAP_THRESHOLD_MS)
         .collect();
     if !active.is_empty() {
-        active.sort_by(f64::total_cmp);
-        let median = active[active.len() / 2];
+        // O(N) selection of the upper median: `total_cmp` is a total order, so the value at
+        // `len / 2` is the one a full sort would put there.
+        let mid = active.len() / 2;
+        let (_, &mut median, _) = active.select_nth_unstable_by(mid, f64::total_cmp);
         let threshold = (median * 2.5).max(25.0);
         if let Some(&(frame_idx, dt)) = payload
             .frame_intervals

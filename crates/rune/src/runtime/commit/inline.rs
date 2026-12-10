@@ -163,6 +163,18 @@ fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(us
     None
 }
 
+/// Collects every node index using `trailing_on_last_line` directly into the result buffer
+/// (zero-alloc when empty), avoiding a separate temporary parent-index `Vec`.
+fn collect_trailing_parents(nodes: &[Node]) -> Vec<(usize, [f32; 2])> {
+    let mut sizes = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
+            sizes.push((i, [0.0, 0.0]));
+        }
+    }
+    sizes
+}
+
 /// Measures every [`El::trailing_on_last_line`](crate::El::trailing_on_last_line) child once at
 /// its intrinsic size before the main Taffy pass so text leaves can decide fit and exact height on
 /// frame 1 without a second text shaping pass. Returns `(parent_idx, [w, h])` sorted ascending
@@ -173,20 +185,14 @@ pub(in crate::runtime) fn measure_trailing_children(
     text: &mut TextSystem,
     scale: f32,
 ) -> Vec<(usize, [f32; 2])> {
-    let mut parents = Vec::new();
-    for (i, n) in nodes.iter().enumerate() {
-        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
-            parents.push(i);
-        }
+    let mut sizes = collect_trailing_parents(nodes);
+    if sizes.is_empty() {
+        return sizes;
     }
-    if parents.is_empty() {
-        return Vec::new();
-    }
-    let mut sizes = vec![(0usize, [0.0f32; 2]); parents.len()];
     // Measure post-order so nested trailing children are solved first; filling from the back keeps
     // `&sizes[k + 1..]` strictly ascending by node index.
-    for k in (0..parents.len()).rev() {
-        let parent_idx = parents[k];
+    for k in (0..sizes.len()).rev() {
+        let parent_idx = sizes[k].0;
         let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
         let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
             let room = Size {
@@ -207,7 +213,7 @@ pub(in crate::runtime) fn measure_trailing_children(
         } else {
             [0.0, 0.0]
         };
-        sizes[k] = (parent_idx, sz);
+        sizes[k].1 = sz;
     }
     sizes
 }
@@ -240,18 +246,12 @@ fn measure_trailing_children_mut_inner(
     scale: f32,
     mut released: Option<&mut super::text_layout::ReleasedTextMap>,
 ) -> Vec<(usize, [f32; 2])> {
-    let mut parents = Vec::new();
-    for (i, n) in nodes.iter().enumerate() {
-        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
-            parents.push(i);
-        }
+    let mut sizes = collect_trailing_parents(nodes);
+    if sizes.is_empty() {
+        return sizes;
     }
-    if parents.is_empty() {
-        return Vec::new();
-    }
-    let mut sizes = vec![(0usize, [0.0f32; 2]); parents.len()];
-    for k in (0..parents.len()).rev() {
-        let parent_idx = parents[k];
+    for k in (0..sizes.len()).rev() {
+        let parent_idx = sizes[k].0;
         let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
         let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
             let room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
@@ -266,7 +266,7 @@ fn measure_trailing_children_mut_inner(
         } else {
             [0.0, 0.0]
         };
-        sizes[k] = (parent_idx, sz);
+        sizes[k].1 = sz;
     }
     sizes
 }

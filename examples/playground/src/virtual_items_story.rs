@@ -54,7 +54,7 @@ impl CanvasItems {
         let r0 = (top / CELL_H).floor().max(0.0) as usize;
         let r1 = ((bottom / CELL_H).ceil().max(0.0) as usize).min(GRID_ROWS);
 
-        let mut next = Vec::new();
+        let mut next = Vec::with_capacity(r1.saturating_sub(r0) * c1.saturating_sub(c0));
         for r in r0..r1 {
             for c in c0..c1 {
                 next.push(r * GRID_COLS + c);

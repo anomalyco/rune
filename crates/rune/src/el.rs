@@ -16,6 +16,7 @@ use crate::tok::TextStyle;
 mod a11y;
 mod anchor;
 mod backdrop;
+pub use backdrop::BackdropBlur;
 mod child_exit;
 pub(crate) mod data;
 mod direction;
@@ -78,7 +79,7 @@ pub(crate) use crate::clipboard::tx::{
 pub use crate::cursor::{Cursor, CursorImage};
 pub use crate::states::{StateAccess, StateRef};
 pub use direction::Direction;
-pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_side, mirror_visual, step as step_direction};
+pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
@@ -732,15 +733,15 @@ impl El {
     /// both call sites once per key.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
+    pub fn key(mut self, key: impl crate::memo::IntoMemoKey) -> Self {
         self.set_key(key);
         self
     }
     /// [`El::key`] in place.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
-    pub fn set_key(&mut self, key: impl Into<String>) -> &mut Self {
-        self.key.set(key.into());
+    pub fn set_key(&mut self, key: impl crate::memo::IntoMemoKey) -> &mut Self {
+        self.key.set_rc(key.into_rc_str());
         self
     }
     /// The explicit key set by [`El::key`] or [`El::set_key`], or `None` if none was set.

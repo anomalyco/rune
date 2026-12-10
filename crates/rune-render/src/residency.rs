@@ -9,19 +9,23 @@
 //! distinct from OS `Private WS`, `RssAnon`, `phys_footprint`, and Rust `heapLive`. Never sum
 //! `MemoryDomain::GpuLogical` into `heapLive` or subtract it from `procwatch::Snapshot::unaccounted()`.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use rune_image::pixels::ImageAtlas;
 use rune_text::Atlas;
+use rustc_hash::FxHashMap;
 
 pub mod gpu_resources;
+pub mod layer_pools;
 
 pub use gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
+pub use layer_pools::{
+    LayerSurfaceClass, LayerSurfacePools, LayerTally, ResidencyDetail, ResidencySample,
+};
 
-use super::{Renderer, pass, variant};
+use super::{Renderer, variant};
 
 /// Memory domain separating logical GPU device resources from Rust CPU heap buffers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -363,10 +367,13 @@ struct SharedEntry {
 }
 
 /// Multi-window CPU/GPU residency ledger with shared-handle deduplication and device-epoch safety.
+///
+/// Keys are trusted internal window ids and handle ids, so the maps use Fx hashing; every
+/// aggregate is an order-independent sum or max, so iteration order never changes a result.
 #[derive(Default)]
 pub struct ResidencyLedger {
-    windows: HashMap<u64, WindowResidency>,
-    shared: HashMap<SharedHandleKey, SharedEntry>,
+    windows: FxHashMap<u64, WindowResidency>,
+    shared: FxHashMap<SharedHandleKey, SharedEntry>,
 }
 
 impl ResidencyLedger {
@@ -397,12 +404,12 @@ impl ResidencyLedger {
 
     /// Detaches `window_id` from a shared handle, dropping the entry when no co-owner remains.
     pub fn release_shared(&mut self, window_id: u64, key: SharedHandleKey) {
-        let empty = self.shared.get_mut(&key).is_some_and(|e| {
-            e.windows.retain(|&id| id != window_id);
-            e.windows.is_empty()
-        });
-        if empty {
-            self.shared.remove(&key);
+        // One probe: detach through the occupied entry and remove it in place when it empties.
+        if let std::collections::hash_map::Entry::Occupied(mut slot) = self.shared.entry(key) {
+            slot.get_mut().windows.retain(|&id| id != window_id);
+            if slot.get().windows.is_empty() {
+                slot.remove();
+            }
         }
     }
 
@@ -480,7 +487,7 @@ impl ResidencyLedger {
     /// Formats a human-readable summary for `procwatch::alloc::sites` dumps.
     pub fn format_pool_report(&self) -> String {
         let agg = self.aggregate();
-        let mut out = String::new();
+        let mut out = String::with_capacity(512);
         let (g, c) = (agg.gpu_logical, agg.cpu_heap);
         writeln!(
             out,
@@ -542,13 +549,14 @@ pub fn publish_core_frame_residency_if_enabled(
     window_id: u64,
     atlas: &Atlas,
     images: &ImageAtlas,
-) -> Option<WindowResidency> {
+    detail: ResidencyDetail,
+) -> Option<ResidencySample> {
     if !residency_tracking_enabled() {
         return None;
     }
-    let snap = renderer.residency_snapshot(window_id, Some(atlas), Some(images));
-    publish_window_residency(snap);
-    Some(snap)
+    let sample = renderer.residency_sample(window_id, Some(atlas), Some(images), detail);
+    publish_window_residency(sample.residency());
+    Some(sample)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -590,14 +598,29 @@ pub fn runtime_cpu_residency(
 
 fn write_owner_line(out: &mut String, prefix: &str, o: ResourceOwner, r: OwnerResidency) {
     writeln!(
-        out, "{prefix}{} domain={} alloc={} used={} pinned={} evictable={} in_flight={} count={}",
-        o.as_str(), o.domain().as_str(), r.allocated_bytes, r.used_bytes, r.pinned_bytes,
-        r.evictable_bytes, r.in_flight_bytes, r.allocations,
-    ).ok();
+        out,
+        "{prefix}{} domain={} alloc={} used={} pinned={} evictable={} in_flight={} count={}",
+        o.as_str(),
+        o.domain().as_str(),
+        r.allocated_bytes,
+        r.used_bytes,
+        r.pinned_bytes,
+        r.evictable_bytes,
+        r.in_flight_bytes,
+        r.allocations,
+    )
+    .ok();
 }
 
 fn add_import(dst: &mut OwnerResidency, r: rune_media::native_surface::ImportResidency) {
-    dst.add_classified(r.allocated_bytes, r.used_bytes, r.pinned_bytes, r.evictable_bytes, r.in_flight_bytes, r.allocations);
+    dst.add_classified(
+        r.allocated_bytes,
+        r.used_bytes,
+        r.pinned_bytes,
+        r.evictable_bytes,
+        r.in_flight_bytes,
+        r.allocations,
+    );
 }
 
 impl Renderer {
@@ -613,12 +636,7 @@ impl Renderer {
         atlas: Option<&Atlas>,
         images: Option<&ImageAtlas>,
     ) -> WindowResidency {
-        let mut snap = WindowResidency::new(self.device_key().as_u64(), window_id);
-        self.fill_glyph_residency(&mut snap, atlas);
-        self.fill_image_residency(&mut snap, images);
-        self.fill_surface_and_blur_residency(&mut snap);
-        self.fill_io_and_buffer_residency(&mut snap);
-        snap
+        self.residency_snapshot_into(window_id, atlas, images, None)
     }
 
     fn fill_glyph_residency(&self, snap: &mut WindowResidency, atlas: Option<&Atlas>) {
@@ -689,48 +707,6 @@ impl Renderer {
         }
     }
 
-    fn fill_surface_and_blur_residency(&self, snap: &mut WindowResidency) {
-        let (mut layers, mut blur) = (OwnerResidency::default(), OwnerResidency::default());
-        self.collect_layer_and_blur_residency(&mut layers, &mut blur);
-
-        if let Some((dmg_bytes, current)) = self.retained_damage_residency() {
-            let used = if current { dmg_bytes } else { 0 };
-            if current && !cfg!(target_os = "macos") {
-                layers.add_pinned(dmg_bytes, used, 1);
-            } else {
-                layers.add_evictable(dmg_bytes, used, 1);
-            }
-        }
-        for bd in &self.backdrops {
-            let alloc = texture_logical_bytes(&bd.texture);
-            if self.backdrop_used && bd.retention == pass::BackdropRetention::Active {
-                blur.add_pinned(alloc, alloc, 1);
-            } else {
-                blur.add_evictable(alloc, 0, 1);
-            }
-        }
-        if let Some(bb) = &self.backdrop_blur {
-            let (pyr_bytes, pyr_allocs, persist, persist_used, persist_allocs) =
-                bb.residency_bytes();
-            if pyr_bytes > 0 {
-                if self.has_backdrop_blur() {
-                    blur.add_pinned(pyr_bytes, pyr_bytes, pyr_allocs);
-                } else {
-                    blur.add_evictable(pyr_bytes, 0, pyr_allocs);
-                }
-            }
-            if persist > 0 {
-                if bb.is_idle() {
-                    blur.add_evictable(persist, persist_used, persist_allocs);
-                } else {
-                    blur.add_pinned(persist, persist_used, persist_allocs);
-                }
-            }
-        }
-        *snap.owner_mut(ResourceOwner::LayerSurfaces) = layers;
-        *snap.owner_mut(ResourceOwner::BlurSurfaces) = blur;
-    }
-
     fn fill_io_and_buffer_residency(&self, snap: &mut WindowResidency) {
         let ns = snap.owner_mut(ResourceOwner::NativeSurfaceImports);
         if let Some(sr) = &self.surfaces {
@@ -770,9 +746,9 @@ impl Renderer {
     /// Formats a per-owner residency report line block for `procwatch::alloc::sites` dumps.
     #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
     pub fn format_residency_pools(&self) -> String {
-        let snap = self.residency();
+        let (snap, pools) = self.residency_snapshot_with_layer_pools(0, None, None);
         let g = snap.gpu_logical_totals();
-        let mut out = String::new();
+        let mut out = String::with_capacity(512);
         writeln!(
             out,
             "residency epoch={} gpu_logical_alloc={} gpu_logical_used={} gpu_logical_pinned={} gpu_logical_evictable={} gpu_logical_in_flight={}",
@@ -788,6 +764,7 @@ impl Renderer {
                 write_owner_line(&mut out, "residency-owner ", o, r);
             }
         }
+        pools.write_report(&mut out, "residency-layer-pool ");
         out
     }
 }

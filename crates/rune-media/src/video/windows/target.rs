@@ -27,11 +27,12 @@ impl Target {
             MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => Ok(Self::Remote(HSTRING::from(url.as_str()))),
             MediaSource::Url(url) => Err(format!("unsupported URL: {url}")),
             MediaSource::Stream(stream) => {
-                let ext = stream.ext().to_ascii_lowercase();
+                // Validate the borrowed extension first; lowercase it into an owned `String` once.
+                let ext = stream.ext();
                 if ext.is_empty() {
                     return Err("in-memory media has no container extension".into());
                 }
-                Ok(Self::Stream { stream: stream.clone(), ext })
+                Ok(Self::Stream { stream: stream.clone(), ext: ext.to_ascii_lowercase() })
             }
         }
     }
@@ -112,12 +113,22 @@ fn has_valid_local_colons(s: &str) -> bool {
 
 fn is_dos_device_name(segment: &str) -> bool {
     let stem = segment.split('.').next().unwrap_or(segment).trim_end_matches(' ');
+    let bytes = stem.as_bytes();
+    if bytes.len() <= 7 {
+        let mut upper = [0u8; 7];
+        let dst = &mut upper[..bytes.len()];
+        dst.copy_from_slice(bytes);
+        dst.make_ascii_uppercase();
+        if matches!(
+            &*dst,
+            b"CON" | b"PRN" | b"AUX" | b"NUL" | b"CONIN$" | b"CONOUT$" | b"CLOCK$"
+                | b"COM1" | b"COM2" | b"COM3" | b"COM4" | b"COM5" | b"COM6" | b"COM7" | b"COM8" | b"COM9"
+                | b"LPT1" | b"LPT2" | b"LPT3" | b"LPT4" | b"LPT5" | b"LPT6" | b"LPT7" | b"LPT8" | b"LPT9"
+        ) {
+            return true;
+        }
+    }
     matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    ) || matches!(
         stem,
         "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
             | "com¹" | "com²" | "com³" | "lpt¹" | "lpt²" | "lpt³"
@@ -130,16 +141,29 @@ fn is_dos_device_name(segment: &str) -> bool {
 /// `.ism`, `.isml`, `.f4m`, `.sdp`) are refused before touching Media Foundation.
 fn local_media_extension(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
-    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "mp4" | "m4v" | "mp4v" | "mov" | "webm" | "mkv" | "mk3d" | "avi" | "wmv"
-            | "mpg" | "mpeg" | "mp2v" | "m2t" | "m2ts" | "mts" | "ts" | "tts" | "vob" | "mod" | "tod"
-            | "3gp" | "3g2" | "3gp2" | "3gpp" | "uvu" | "ogv"
-            | "mp3" | "mpa" | "m4a" | "aac" | "adt" | "adts" | "ac3" | "ec3" | "amr"
-            | "wav" | "aif" | "aiff" | "flac" | "ogg" | "oga" | "opus" | "mka" | "weba" | "wma"
-    )
-    .then_some(ext)
+    let raw_ext = name.rsplit_once('.')?.1;
+    let bytes = raw_ext.as_bytes();
+    if bytes.is_empty() || bytes.len() > 4 {
+        return None;
+    }
+    let mut lower = [0u8; 4];
+    let dst = &mut lower[..bytes.len()];
+    dst.copy_from_slice(bytes);
+    dst.make_ascii_lowercase();
+    let known = matches!(
+        &*dst,
+        b"mp4" | b"m4v" | b"mp4v" | b"mov" | b"webm" | b"mkv" | b"mk3d" | b"avi" | b"wmv"
+            | b"mpg" | b"mpeg" | b"mp2v" | b"m2t" | b"m2ts" | b"mts" | b"ts" | b"tts" | b"vob" | b"mod" | b"tod"
+            | b"3gp" | b"3g2" | b"3gp2" | b"3gpp" | b"uvu" | b"ogv"
+            | b"mp3" | b"mpa" | b"m4a" | b"aac" | b"adt" | b"adts" | b"ac3" | b"ec3" | b"amr"
+            | b"wav" | b"aif" | b"aiff" | b"flac" | b"ogg" | b"oga" | b"opus" | b"mka" | b"weba" | b"wma"
+    );
+    // Every known extension is ASCII, so the lowercased stack bytes are the owned extension: one
+    // copy, with no second lowercase pass over `raw_ext`.
+    if !known {
+        return None;
+    }
+    std::str::from_utf8(dst).ok().map(str::to_owned)
 }
 
 /// Converts a local `file:///X:/...` or `file://localhost/X:/...` URL to a local Windows path,
@@ -164,7 +188,12 @@ fn parse_file_url(url: &str) -> Result<PathBuf, String> {
     if decoded.starts_with(['/', '\\']) {
         return Err(format!("remote file URL isn't supported: {url}"));
     }
-    Ok(PathBuf::from(decoded.replace('/', "\\")))
+    let path = if decoded.as_bytes().contains(&b'/') {
+        decoded.replace('/', "\\")
+    } else {
+        decoded
+    };
+    Ok(PathBuf::from(path))
 }
 
 fn percent_decode(input: &str) -> Option<String> {

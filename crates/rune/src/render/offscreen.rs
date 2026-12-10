@@ -140,6 +140,7 @@ impl super::Renderer {
         self.set_layer_masks(rt.layer_masks());
         self.set_layer_motion_blurs(rt.layer_motion_blurs());
         self.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+        self.set_backdrop_filters(rt.backdrop_filters());
         self.core.prepare_offscreen_instances(
             device,
             queue,

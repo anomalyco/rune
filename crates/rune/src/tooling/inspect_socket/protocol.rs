@@ -6,12 +6,15 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use super::query::{
-    AppearancePatch, FindQuery, parse_clock, parse_find, parse_quit, parse_record_start,
-    parse_record_stop, parse_wait, parse_window_appearance, parse_window_foreground,
-    parse_window_resize,
+pub(crate) use super::query::{
+    ClockMethod, FindMethod, RecordStartMethod, WaitMethod, WindowAppearanceMethod,
+    WindowResizeMethod,
 };
-use super::recording::{RecordConfig, validate_output_path};
+use super::query::{
+    parse_clock, parse_find, parse_quit, parse_record_start, parse_record_stop, parse_wait,
+    parse_window_appearance, parse_window_foreground, parse_window_resize,
+};
+use super::recording::validate_output_path;
 use super::{
     DEFAULT_WAIT_TIMEOUT_S, MAX_ALLOW_KEYS, MAX_INPUT_EVENTS, MAX_PACED_INPUT_SPAN_S,
     MAX_WAIT_TIMEOUT_S, PROTOCOL_MIN_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, RUNE_BUILD_REV,
@@ -207,98 +210,85 @@ fn runtime_contains_text(rt: &RuntimeCore, needle: &str) -> bool {
     })
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct TreeDiffMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) since_revision: Option<u64>,
+    pub(crate) allow_keys: Vec<String>,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct ActionMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) revision: u64,
+    pub(crate) target: ActionTarget,
+    pub(crate) action: SemanticAction,
+    pub(crate) custom_id: Option<String>,
+    pub(crate) await_frame: bool,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct CaptureSaveMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) path: PathBuf,
+    pub(crate) max_bytes: usize,
+    pub(crate) allow_keys: Vec<String>,
+    pub(crate) build_id: Option<String>,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct SnapMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) path: PathBuf,
+    pub(crate) rect: Option<[f32; 4]>,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct InputMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) events: Vec<Ev>,
+    pub(crate) await_frame: bool,
+    pub(crate) paced: bool,
+    pub(crate) timeout: Duration,
+}
+
 /// Parsed method and validated parameters.
 #[derive(Debug)]
 pub(crate) enum Method {
     Hello,
     Windows,
-    Tree {
-        window: Option<String>,
-    },
-    TreeDiff {
-        window: Option<String>,
-        since_revision: Option<u64>,
-        allow_keys: Vec<String>,
-    },
-    Action {
-        window: Option<String>,
-        revision: u64,
-        target: ActionTarget,
-        action: SemanticAction,
-        custom_id: Option<String>,
-        await_frame: bool,
-        timeout: Duration,
-    },
-    CaptureSave {
-        window: Option<String>,
-        path: PathBuf,
-        max_bytes: usize,
-        allow_keys: Vec<String>,
-        build_id: Option<String>,
-    },
-    Snap {
-        window: Option<String>,
-        path: PathBuf,
-        rect: Option<[f32; 4]>,
-    },
-    Find {
-        window: Option<String>,
-        query: FindQuery,
-    },
-    Input {
-        window: Option<String>,
-        events: Vec<Ev>,
-        await_frame: bool,
-        paced: bool,
-        timeout: Duration,
-    },
-    Wait {
-        window: Option<String>,
-        condition: WaitCondition,
-        timeout: Duration,
-    },
-    Clock {
-        window: Option<String>,
-        mode: Option<ClockMode>,
-        advance: Option<f64>,
-        await_frame: bool,
-        timeout: Duration,
-    },
-    WindowResize {
-        window: Option<String>,
-        width: f32,
-        height: f32,
-        await_frame: bool,
-        timeout: Duration,
-    },
-    WindowAppearance {
-        window: Option<String>,
-        patch: AppearancePatch,
-        await_frame: bool,
-        timeout: Duration,
-    },
-    WindowForeground {
-        window: Option<String>,
-        confirm: bool,
-    },
-    RecordStart {
-        window: Option<String>,
-        config: RecordConfig,
-    },
-    RecordStop {
-        window: Option<String>,
-    },
-    Quit {
-        confirm: bool,
-    },
+    Tree { window: Option<String> },
+    TreeDiff(Box<TreeDiffMethod>),
+    Action(Box<ActionMethod>),
+    CaptureSave(Box<CaptureSaveMethod>),
+    Snap(Box<SnapMethod>),
+    Find(Box<FindMethod>),
+    Input(Box<InputMethod>),
+    Wait(Box<WaitMethod>),
+    Clock(Box<ClockMethod>),
+    WindowResize(Box<WindowResizeMethod>),
+    WindowAppearance(Box<WindowAppearanceMethod>),
+    WindowForeground { window: Option<String>, confirm: bool },
+    RecordStart(Box<RecordStartMethod>),
+    RecordStop { window: Option<String> },
+    Quit { confirm: bool },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Method>() <= 32);
 
 impl Method {
     /// Whether this method is purely observational with no side effects when called as a
     /// notification (missing `"id"`), so notification floods can be dropped before waking the UI.
     #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub(crate) const fn is_wait_only(&self) -> bool {
-        matches!(self, Self::Wait { .. })
+        matches!(self, Self::Wait(_))
     }
 }
 
@@ -498,11 +488,11 @@ fn parse_tree_diff(mut params: Map<String, Value>) -> Result<Method, String> {
         ),
     };
     let allow_keys = parse_optional_allow_keys(&params)?;
-    Ok(Method::TreeDiff {
+    Ok(Method::TreeDiff(Box::new(TreeDiffMethod {
         window,
         since_revision,
         allow_keys,
-    })
+    })))
 }
 
 fn parse_action(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -558,7 +548,7 @@ fn parse_action(mut params: Map<String, Value>) -> Result<Method, String> {
     if action == SemanticAction::Custom && custom_id.is_none() {
         return Err("action \"custom\" requires a non-empty string \"customId\"".into());
     }
-    Ok(Method::Action {
+    Ok(Method::Action(Box::new(ActionMethod {
         window,
         revision,
         target,
@@ -566,7 +556,7 @@ fn parse_action(mut params: Map<String, Value>) -> Result<Method, String> {
         custom_id,
         await_frame,
         timeout,
-    })
+    })))
 }
 
 fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -595,13 +585,13 @@ fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> 
         Some(Value::String(s)) if !s.is_empty() && !s.contains('\0') => Some(s.clone()),
         Some(_) => return Err("capture.save \"buildId\" must be a non-empty string".into()),
     };
-    Ok(Method::CaptureSave {
+    Ok(Method::CaptureSave(Box::new(CaptureSaveMethod {
         window,
         path,
         max_bytes,
         allow_keys,
         build_id,
-    })
+    })))
 }
 
 fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -632,11 +622,11 @@ fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
             return Err("snap \"rect\" must be an array of 4 finite numbers [x, y, width, height]".into());
         }
     };
-    Ok(Method::Snap {
+    Ok(Method::Snap(Box::new(SnapMethod {
         window,
         path,
         rect,
-    })
+    })))
 }
 
 fn parse_input(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -673,13 +663,13 @@ fn parse_input(mut params: Map<String, Value>) -> Result<Method, String> {
             ));
         }
     }
-    Ok(Method::Input {
+    Ok(Method::Input(Box::new(InputMethod {
         window,
         events,
         await_frame,
         paced,
         timeout,
-    })
+    })))
 }
 
 

@@ -28,7 +28,7 @@ pub(in crate::runtime) enum RemountBlocker {
     VirtualItemsScrollX,
     /// `virtual_items` container contains a nested virtual list or `virtual_items` container.
     NestedVirtual,
-    /// Virtual list or `virtual_items` container holds a mounted `RetainedRegion`.
+    /// Virtual list or `virtual_items` container itself is a mounted `RetainedRegion`.
     ContainsRetained,
 }
 
@@ -46,8 +46,21 @@ impl RemountBlocker {
             Self::NestedVirtualItems => Some("it contains a nested `.virtual_items(..)` container"),
             Self::VirtualItemsScrollX => Some("the `.virtual_items(..)` container itself scrolls horizontally; put `.virtual_items(..)` on a child inside the scroll viewport so entering items can remount without rebuilding the view"),
             Self::NestedVirtual => Some("the `.virtual_items(..)` container holds a nested virtual list"),
-            Self::ContainsRetained => Some("it contains a mounted `RetainedRegion`; falling back to full rebuild so entering and leaving rows mount and unmount cleanly"),
+            Self::ContainsRetained => Some("it hosted, mounted, or unmounted a `RetainedRegion` during virtual scroll; falling back to full rebuild so retained regions stay synchronized"),
         }
+    }
+
+    /// Emits the debug fallback warning when a scroll-only virtual commit falls back to rebuild.
+    #[inline]
+    pub(in crate::runtime) fn warn_virtual_fallback(self, cause: u16, path: &str) {
+        #[cfg(debug_assertions)]
+        if cause == CommitWhy::VIRTUAL
+            && let Some(reason) = self.warning()
+        {
+            crate::tooling::perf_warn::virtual_remount_fallback(path, reason);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (cause, path);
     }
 }
 
@@ -98,7 +111,7 @@ pub(super) fn virtual_list_blocker(
     path: &str,
     v: &crate::el::virtual_list::VirtualList,
 ) -> Option<RemountBlocker> {
-    if retained.has_under(path) {
+    if retained.has_at(path) {
         return Some(RemountBlocker::ContainsRetained);
     }
     if !v.indexed || !v.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|s| s.count == v.keys.len()) {
@@ -152,7 +165,7 @@ pub(super) fn virtual_items_blocker(
     retained: &crate::memo::retained::RetainedRegistry,
     path: &str,
 ) -> Option<RemountBlocker> {
-    if retained.has_under(path) {
+    if retained.has_at(path) {
         return Some(RemountBlocker::ContainsRetained);
     }
     let Some(&container_id) = path_ids.get(path) else { return Some(RemountBlocker::ListNode) };

@@ -122,6 +122,9 @@ impl RuntimeCore {
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] {
         self.paint.layer_scroll_fade_blurs()
     }
+    pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
+        self.paint.backdrop_filters()
+    }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
@@ -268,6 +271,7 @@ impl RuntimeCore {
         let shaped0 = self.text.shaped;
         self.settled = false;
         self.motion.clear_landing_holds();
+        self.motion.landed.begin_frame();
         // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock
         // and animation time so the two compare one instant.
         let check_t = self.paint.take_cycle_check_t();
@@ -584,6 +588,8 @@ impl RuntimeCore {
         self.frame.queue.extend(changes);
         if self.needs_frame_interaction() {
             self.update_interaction(None);
+        } else {
+            self.land_carried_interaction();
         }
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }

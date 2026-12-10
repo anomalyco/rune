@@ -199,6 +199,10 @@ pub struct StrokeRef<'a> {
     pub key_base: Option<char>,
     pub physical_key: Option<PhysicalKeyCode>,
     pub key_modifier_state: KeyModifierState,
+    /// Optional [`KeyPlatform`] carried from [`Tx::key_platform`](crate::Tx::key_platform) via
+    /// [`Self::from_tx`]; used by [`Keymap::match_strokes`] when the keymap has no explicit
+    /// [`Keymap::platform`] override.
+    pub key_platform: Option<KeyPlatform>,
 }
 
 impl<'a> StrokeRef<'a> {
@@ -211,11 +215,12 @@ impl<'a> StrokeRef<'a> {
             key_base: None,
             physical_key: None,
             key_modifier_state: KeyModifierState::default(),
+            key_platform: None,
         }
     }
 
-    /// Creates a [`StrokeRef`] from `ev` and the active layout/modifier metadata on
-    /// [`Tx`](crate::Tx).
+    /// Creates a [`StrokeRef`] from `ev` and the active layout, modifier, and key-platform
+    /// metadata on [`Tx`](crate::Tx).
     #[inline]
     pub fn from_tx(ev: &'a KeyEvent, tx: &crate::Tx) -> Self {
         Self {
@@ -223,6 +228,7 @@ impl<'a> StrokeRef<'a> {
             key_base: tx.key_base(),
             physical_key: tx.physical_key(),
             key_modifier_state: tx.key_modifier_state(),
+            key_platform: Some(tx.key_platform()),
         }
     }
 
@@ -603,8 +609,18 @@ impl Keymap {
         resolved: &KeyContext,
         root_to_leaf: &[&KeyContext],
     ) -> Option<String> {
+        self.shortcut_label_in_on(action, resolved, root_to_leaf, KeyPlatform::current())
+    }
+
+    pub(crate) fn shortcut_label_in_on(
+        &self,
+        action: &str,
+        resolved: &KeyContext,
+        root_to_leaf: &[&KeyContext],
+        fallback_platform: KeyPlatform,
+    ) -> Option<String> {
         type LabelPrecedence = (i32, Option<usize>, bool, usize, usize, Reverse<u32>);
-        let platform = self.effective_platform();
+        let platform = self.platform.unwrap_or(fallback_platform);
         let mut active: Vec<(Precedence, &KeyBinding)> = self
             .bindings
             .iter()
@@ -682,7 +698,10 @@ impl Keymap {
         if n == 0 || self.bindings.is_empty() {
             return StrokeMatch::default();
         }
-        let platform = self.effective_platform();
+        let platform = self
+            .platform
+            .or_else(|| strokes.iter().rev().find_map(|s| s.key_platform))
+            .unwrap_or_else(KeyPlatform::current);
         let mut exact: Vec<(Precedence, Option<String>, Chord)> = Vec::new();
         let mut longer: Vec<(Precedence, &KeyBinding)> = Vec::new();
         for (idx, binding) in self.bindings.iter().enumerate() {

@@ -350,6 +350,7 @@ pub(in crate::window) fn paint_cpu_buffer(
         let scene = Scene::new(inst, atlas, imgs, opts.size, rt.clear_color())
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
+            .backdrop_filters(rt.backdrop_filters())
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(opts.has_comp)
             .font_smoothing(rt.font_smoothing());

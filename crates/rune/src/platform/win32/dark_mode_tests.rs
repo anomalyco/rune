@@ -318,3 +318,31 @@ fn real_uxtheme_system_theme_query_bypasses_forced_menu_mode() {
     assert_eq!(should_apps_use_dark_mode(), os_dark);
 }
 
+#[test]
+fn color_policy_lparam_reads_null_empty_matching_and_bounded_long_areas() {
+    fn refresh(units: &[u16]) -> bool {
+        let lparam = units.as_ptr().expose_provenance() as windows_sys::Win32::Foundation::LPARAM;
+        should_refresh_color_policy(lparam)
+    }
+    fn nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    assert!(
+        should_refresh_color_policy(0),
+        "NULL lParam is a generic settings broadcast"
+    );
+    assert!(!refresh(&[0]), "an empty area is not ImmersiveColorSet");
+    assert!(refresh(&nul("ImmersiveColorSet")));
+    assert!(refresh(&nul("immersivecolorset")));
+    assert!(!refresh(&nul("Environment")));
+    // 63 units: the longest area the scan passes on; it does not match.
+    assert!(!refresh(&nul(&"x".repeat(63))));
+    // 64 units or more: declined at the bound, even after a matching prefix.
+    assert!(!refresh(&nul(&format!(
+        "ImmersiveColorSet{}",
+        "x".repeat(60)
+    ))));
+    // Exactly 64 units and no NUL: the scan stops at the bound, inside the buffer.
+    assert!(!refresh(&[u16::from(b'x'); 64]));
+}

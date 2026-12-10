@@ -51,6 +51,16 @@ impl AnimationStore {
     pub(super) fn resample(&mut self, t: usize) {
         self.t_held[t] = false;
     }
+
+    /// Whether track `id` is waiting on a delayed start with no segment moving yet.
+    pub(crate) fn is_waiting_to_start(&self, id: TrackId) -> bool {
+        if !self.contains(id) {
+            return false;
+        }
+        let t = id.index as usize;
+        let now = self.time_of(t);
+        self.t_settle_at[t] <= now && self.t_next_due[t].is_finite()
+    }
 }
 
 impl AnimationStore {

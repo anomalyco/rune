@@ -22,14 +22,36 @@ use crate::pipe::unix::{
     DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
 };
 
+struct WriteOfferCmd {
+    offer: ClipboardOffer,
+    secret: bool,
+    reply: mpsc::Sender<Result<(), String>>,
+}
+
+struct ReadFormatCmd {
+    kind: SelectionKind,
+    mime: String,
+    max_bytes: usize,
+    reply: mpsc::Sender<Option<Vec<u8>>>,
+}
+
+struct ReadTargetCmd {
+    target: String,
+    max_bytes: usize,
+    reply: mpsc::Sender<Option<Vec<u8>>>,
+}
+
 enum Cmd {
-    WriteOffer { offer: ClipboardOffer, secret: bool, reply: mpsc::Sender<Result<(), String>> },
+    WriteOffer(Box<WriteOfferCmd>),
     AvailableFormats { reply: mpsc::Sender<Vec<String>> },
-    ReadFormat { kind: SelectionKind, mime: String, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>> },
-    ReadTarget { target: String, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>> },
+    ReadFormat(Box<ReadFormatCmd>),
+    ReadTarget(Box<ReadTargetCmd>),
     Clear { reply: mpsc::Sender<Result<(), String>> },
     Shutdown,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Cmd>() <= 24);
 
 fn run_loop(
     mut state: X11State,
@@ -47,7 +69,8 @@ fn run_loop(
         let mut should_exit = false;
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
-                Cmd::WriteOffer { offer, secret, reply } => {
+                Cmd::WriteOffer(cmd) => {
+                    let WriteOfferCmd { offer, secret, reply } = *cmd;
                     let res = state.write_offer(offer, secret);
                     ownership.set_active(state.has_active_work());
                     reply.send(res).ok();
@@ -55,10 +78,12 @@ fn run_loop(
                 Cmd::AvailableFormats { reply } => {
                     reply.send(state.available_formats_for(state.atoms.clipboard)).ok();
                 }
-                Cmd::ReadFormat { kind, mime, max_bytes, reply } => {
+                Cmd::ReadFormat(cmd) => {
+                    let ReadFormatCmd { kind, mime, max_bytes, reply } = *cmd;
                     reply.send(state.read_format_for(kind, &mime, max_bytes)).ok();
                 }
-                Cmd::ReadTarget { target, max_bytes, reply } => {
+                Cmd::ReadTarget(cmd) => {
+                    let ReadTargetCmd { target, max_bytes, reply } = *cmd;
                     reply.send(state.read_target_for(&target, max_bytes)).ok();
                 }
                 Cmd::Clear { reply } => {
@@ -151,7 +176,12 @@ impl X11Board {
 
     fn read_kind(&self, kind: SelectionKind, mime: &str) -> Option<Vec<u8>> {
         let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::ReadFormat { kind, mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }) {
+        if !self.send(Cmd::ReadFormat(Box::new(ReadFormatCmd {
+            kind,
+            mime: mime.to_owned(),
+            max_bytes: MAX_FORMAT_BYTES,
+            reply,
+        }))) {
             return None;
         }
         rx.recv_timeout(READ_TIMEOUT).ok().flatten()
@@ -159,7 +189,11 @@ impl X11Board {
 
     fn read_target(&self, target: &str, max_bytes: usize) -> Option<Vec<u8>> {
         let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::ReadTarget { target: target.to_owned(), max_bytes, reply }) {
+        if !self.send(Cmd::ReadTarget(Box::new(ReadTargetCmd {
+            target: target.to_owned(),
+            max_bytes,
+            reply,
+        }))) {
             return None;
         }
         rx.recv_timeout(READ_TIMEOUT).ok().flatten()
@@ -187,7 +221,7 @@ impl Backend for X11Board {
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
         let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::WriteOffer { offer: offer.clone(), secret, reply }) {
+        if !self.send(Cmd::WriteOffer(Box::new(WriteOfferCmd { offer: offer.clone(), secret, reply }))) {
             offer.fire_lost();
             return Err("X11 clipboard worker stopped".into());
         }

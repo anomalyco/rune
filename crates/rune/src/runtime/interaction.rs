@@ -1,6 +1,5 @@
 //! The runtime's side of interaction timing (`tooling::interaction`): naming the route and
 //! control each input action reached, and finishing a timed frame once its host submits it.
-use std::cmp::Reverse;
 use std::sync::Arc;
 
 use super::*;
@@ -49,7 +48,7 @@ impl types::TreeState {
             }
         }
         let mut top: Vec<usize> = (0..n).filter(|&i| count[i] > 0 && self.nodes[i].key.is_some() && (inner[i] as f64) < 0.9 * count[i] as f64).collect();
-        top.sort_by_key(|&i| Reverse(count[i]));
+        top.sort_unstable_by(|&a, &b| count[b].cmp(&count[a]).then_with(|| a.cmp(&b)));
         top.truncate(3);
         top.into_iter().map(|i| (label(&self.nodes[i].path), count[i])).collect()
     }
@@ -83,7 +82,7 @@ impl RuntimeCore {
             Action::LongPress(p, _) => ("on_long_press", 3, Some(p)),
             Action::LongPressDrag(p, _) => ("on_long_press_drag", 2, Some(p)),
             Action::EdgeDrag(p, _) => ("on_edge_drag", 2, Some(p)),
-            Action::Wheel { chain, .. } => ("on_wheel", 2, chain.as_deref().and_then(|c| c.first()).map(String::as_str)),
+            Action::Wheel(w) => ("on_wheel", 2, w.chain.as_deref().and_then(|c| c.first()).map(String::as_str)),
             Action::WheelRepost(_) => ("on_wheel", 2, None),
             Action::Gesture(chain, _) => ("gesture", 2, chain.first().map(String::as_str)),
             Action::Touch(ev) => ("on_touch", 2, ev.path()),

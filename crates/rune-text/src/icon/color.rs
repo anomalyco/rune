@@ -54,10 +54,21 @@ enum Paint {
 
 impl Paint {
     /// The `currentColor` substitute rasterizing gives the body: `#rrggbb`, or empty.
-    fn current(self) -> String {
+    fn current_str(self, buf: &mut [u8; 7]) -> &str {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         match self {
-            Paint::Own => String::new(),
-            Paint::Current([r, g, b]) | Paint::One([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Paint::Own => "",
+            Paint::Current([r, g, b]) | Paint::One([r, g, b]) => {
+                buf[0] = b'#';
+                buf[1] = HEX[(r >> 4) as usize];
+                buf[2] = HEX[(r & 0x0f) as usize];
+                buf[3] = HEX[(g >> 4) as usize];
+                buf[4] = HEX[(g & 0x0f) as usize];
+                buf[5] = HEX[(b >> 4) as usize];
+                buf[6] = HEX[(b & 0x0f) as usize];
+                // All 7 bytes are pure ASCII (`#` and lowercase hex digits).
+                std::str::from_utf8(buf).unwrap_or("")
+            }
         }
     }
 }
@@ -337,7 +348,8 @@ impl TextSystem {
             }
             std::collections::hash_map::Entry::Vacant(vac) => {
                 let one_c = matches!(paint, Paint::One(_)).then_some(color);
-                let pixels = rasterize(icon, px, &paint.current(), one_c, scale);
+                let mut current_buf = [0u8; 7];
+                let pixels = rasterize(icon, px, paint.current_str(&mut current_buf), one_c, scale);
                 self.color_icons.bytes += pixels.as_ref().map_or(0, bytes_of);
                 sync_gauge_parts(
                     &mut self.color_icons.gauge,

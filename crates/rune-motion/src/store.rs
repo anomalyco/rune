@@ -34,7 +34,7 @@ const NONE: u32 = u32::MAX;
 /// A generational handle to one track.
 ///
 /// `generation` starts at `1` and wraps `u32::MAX -> 1` via [`NonZeroU32`] so `Option<TrackId>`
-/// niche-packs into 8 bytes (cutting `[Option<TrackId>; 12]` on every scene node from 144 B to 96 B).
+/// niche-packs into 8 bytes (keeping the 4 inline hot tracks on every scene node at 32 B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TrackId {
     index: u32,
@@ -366,7 +366,7 @@ impl AnimationStore {
         self.events.begin();
         self.touched.clear();
         let meta = &self.t_meta;
-        let live = |id: &&TrackId| meta[id.index as usize].alive && meta[id.index as usize].generation == id.generation;
+        let live = |id: &&TrackId| meta.get(id.index as usize).is_some_and(|m| m.alive && m.generation == id.generation);
         self.touched.extend(self.set_touched.iter().filter(live));
         self.set_touched.clear();
         std::mem::swap(&mut self.starts, &mut self.ticked_starts);

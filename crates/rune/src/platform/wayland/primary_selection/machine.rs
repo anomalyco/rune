@@ -7,9 +7,11 @@
 //! `MAX_PENDING_OFFERS` eviction, writer cap, latest-wins read cancellation, and
 //! `needs_wake_on_read` idle invariants) is unit-tested on every host.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
+
+use rustc_hash::FxHashMap;
 
 use crate::clipboard::mime;
 use crate::machine::{Attempt, Seq};
@@ -235,7 +237,7 @@ struct ActiveRead {
 #[derive(Clone, Debug)]
 pub(crate) struct State {
     availability: Availability,
-    seats: HashMap<SeatId, SeatState>,
+    seats: FxHashMap<SeatId, SeatState>,
     next_selection_order: u64,
     next_source_id: SourceId,
     active_source: Option<OwnedSource>,
@@ -249,7 +251,7 @@ impl State {
     pub(crate) fn new(availability: Availability) -> Self {
         Self {
             availability,
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             next_selection_order: 0,
             next_source_id: 1,
             active_source: None,

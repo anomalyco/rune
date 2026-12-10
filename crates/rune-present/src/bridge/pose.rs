@@ -586,19 +586,22 @@ impl PresentBridge {
                 .and_then(ArmedScrollChrome::press_present_rect);
             let new_rect = ArmedScrollChrome::press_present_rect(eval);
             let occluders = &mut self.contents[0].overlay_occluders;
+            // `overlay_occluders` is only queried via order-independent containment
+            // (`RetainedLayerContent::is_occluded_at`), so O(1) `swap_remove` / `push`
+            // preserve exact hit-testing semantics without shifting up to 512 rects.
             if let Some(old_r) = old_rect
                 && let Some(pos) = occluders.iter().position(|&r| r == old_r)
             {
                 match new_rect {
                     Some(nr) => occluders[pos] = nr,
                     None => {
-                        occluders.remove(pos);
+                        occluders.swap_remove(pos);
                     }
                 }
             } else if let Some(nr) = new_rect
                 && !occluders.contains(&nr)
             {
-                occluders.insert(0, nr);
+                occluders.push(nr);
             }
         }
         self.last_applied_chrome = Some(next_key);

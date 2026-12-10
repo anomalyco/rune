@@ -347,7 +347,7 @@ fn classify_node_flags(
         if hs { bits |= F_HOVER_SCALE; }
         if gs { bits |= F_GROUP_SCALE; }
         vc_scale = hs || gs;
-        vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_brightness.is_some();
+        vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_radius.is_some() || vc.hover_brightness.is_some();
         vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some() || vc.press_brightness.is_some();
         if vc.pixels.is_some() { bits |= F_LIVE_PIXELS; }
         if vc.shape_builder.as_ref().is_some_and(|sb| sb.is_versioned()) {
@@ -554,6 +554,8 @@ impl RuntimeCore {
         self.motion.prune_detached(&self.scene, &self.tree.node_index, REVEALS_KEPT, tracing);
         if !self.scroll.scrolls.is_empty() {
             self.scroll.scrolls.retain(|id, _| self.scene.contains(*id));
+            let scrolls = &self.scroll.scrolls;
+            self.scroll.requests.prune_missing_viewport(|id| scrolls.contains_key(&id));
         }
         if !self.commit.virtuals.is_empty() {
             let mut detached = Vec::new();
@@ -609,6 +611,7 @@ impl RuntimeCore {
         // nodes would otherwise grow a fresh Vec, megabytes, on every frame a node exits.
         self.nodes_replaced();
         let mut old = std::mem::replace(&mut self.tree.nodes, std::mem::take(&mut self.tree.spare_nodes));
+        if self.tracing() { self.note_pruned_declared_cuts(&old); }
         self.tree.nodes.clear();
         self.tree.nodes.reserve(old.len());
         let mut remap = std::mem::take(&mut self.commit.apply_scratch.remap);

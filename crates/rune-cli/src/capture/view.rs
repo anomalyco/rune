@@ -5,6 +5,8 @@
 //! `rune-cli` itself free of GPU and windowing dependencies.
 
 use std::env;
+use std::fmt;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -162,11 +164,16 @@ pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
                     "currentDir": plan.current_dir.as_ref().map(|p| p.to_string_lossy()),
                 },
             });
-            let text = serde_json::to_string_pretty(&out)
+            let stdout = io::stdout();
+            let mut writer = BufWriter::new(stdout.lock());
+            serde_json::to_writer_pretty(&mut writer, &out)
                 .map_err(|e| CliError::new(format!("failed to serialize launch plan: {e}")))?;
-            println!("{text}");
+            writer
+                .write_all(b"\n")
+                .and_then(|()| writer.flush())
+                .map_err(|e| CliError::new(format!("failed to serialize launch plan: {e}")))?;
         } else {
-            println!("{} {}", plan.program.display(), plan.args.join(" "));
+            println!("{} {}", plan.program.display(), Joined(&plan.args, " "));
         }
         return Ok(());
     }
@@ -320,4 +327,18 @@ fn find_rune_workspace_manifest_from_exe(exe: Option<&Path>) -> Option<PathBuf> 
         }
     }
     None
+}
+
+struct Joined<'a, T>(&'a [T], &'static str);
+
+impl<T: fmt::Display> fmt::Display for Joined<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, item) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(self.1)?;
+            }
+            fmt::Display::fmt(item, f)?;
+        }
+        Ok(())
+    }
 }

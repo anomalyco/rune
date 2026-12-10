@@ -459,7 +459,8 @@ fn flashlight(p: &P) -> Vec<El> {
                     v.push(bx(kx, ry + 17.0, 18.0, 18.0).radius(9.0).fill(oklch(0.96, 0.0, 0.0)).mark(mk(p.sc, mat::SWITCH, 0)));
                 }
                 2 => {
-                    let w = 14.0 + value.chars().count() as f32 * 7.4;
+                    let chars = if value.is_ascii() { value.len() } else { value.chars().count() };
+                    let w = 14.0 + chars as f32 * 7.4;
                     v.push(bx(rx - w, ry + 13.0, w, 26.0).radius(8.0).fill(oklch(0.3, 0.006, 265.0)).border(1.0, p.hair).mark(mk(p.sc, mat::PILL, 0)));
                     v.push(label(rx - w + 8.0, ry + 18.0, value, 12.0, 500.0, p.txt));
                 }
@@ -670,7 +671,7 @@ fn fire(p: &P) -> Vec<El> {
 }
 
 fn motion(s: &Lab, p: &P) -> Vec<El> {
-    let mut v = Vec::new();
+    let mut v = Vec::with_capacity(11 * 14 + 2);
     // A faint dot grid so travel reads.
     for gy in 0..11 {
         for gx in 0..14 {

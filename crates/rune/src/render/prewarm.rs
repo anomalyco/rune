@@ -34,48 +34,74 @@ pub(super) struct Slot {
 
 impl Slot {
     pub(super) const fn new() -> Self {
-        Self { state: Mutex::new(State::Idle), active: Mutex::new(0), changed: Condvar::new() }
+        Self {
+            state: Mutex::new(State::Idle),
+            active: Mutex::new(0),
+            changed: Condvar::new(),
+        }
     }
 
     pub(super) fn start(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(*state, State::Idle) { return; }
+        if !matches!(*state, State::Idle) {
+            return;
+        }
         let is_global = std::ptr::eq(self, &GLOBAL);
         // This prewarm's turn: a handle a superseded thread makes later is ignored.
         let generation = if is_global { PREPARED.begin() } else { 0 };
         if is_global {
             *self.active.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         }
-        let thread = std::thread::Builder::new().name("rune-gpu-prewarm".into()).spawn(move || {
-            struct ActiveGuard(bool);
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    if self.0 {
-                        let mut active = GLOBAL.active.lock().unwrap_or_else(|e| e.into_inner());
-                        *active = active.saturating_sub(1);
-                        if *active == 0 {
-                            GLOBAL.changed.notify_all();
+        let thread = std::thread::Builder::new()
+            .name("rune-gpu-prewarm".into())
+            .spawn(move || {
+                struct ActiveGuard(bool);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            let mut active =
+                                GLOBAL.active.lock().unwrap_or_else(|e| e.into_inner());
+                            *active = active.saturating_sub(1);
+                            if *active == 0 {
+                                GLOBAL.changed.notify_all();
+                            }
                         }
                     }
                 }
-            }
-            let _guard = ActiveGuard(is_global);
-            objc2::rc::autoreleasepool(|_| {
-                super::gpu_events::starting();
-                let failed = || if is_global { PREPARED.failed(generation) };
-                let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()) else { failed(); return None };
-                #[cfg(test)]
-                let loads_before = super::metallib::thread_loads();
-                let Ok(mut renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else { failed(); return None };
-                renderer.device_key = gpu.device_key();
-                if is_global { PREPARED.made(generation, gpu.handle(gpu.device_key())); }
-                #[cfg(test)]
-                if super::metallib::metallib_enabled() {
-                    assert_eq!(super::metallib::thread_loads(), loads_before + 1, "prewarm_gpu loads the precompiled metallib");
-                }
-                Some(Prewarmed { renderer, gpu })
-            })
-        });
+                let _guard = ActiveGuard(is_global);
+                objc2::rc::autoreleasepool(|_| {
+                    super::gpu_events::starting();
+                    let failed = || {
+                        if is_global {
+                            PREPARED.failed(generation)
+                        }
+                    };
+                    let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty())
+                    else {
+                        failed();
+                        return None;
+                    };
+                    #[cfg(test)]
+                    let loads_before = super::metallib::thread_loads();
+                    let Ok(mut renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else {
+                        failed();
+                        return None;
+                    };
+                    renderer.device_key = gpu.device_key();
+                    if is_global {
+                        PREPARED.made(generation, gpu.handle(gpu.device_key()));
+                    }
+                    #[cfg(test)]
+                    if super::metallib::metallib_enabled() {
+                        assert_eq!(
+                            super::metallib::thread_loads(),
+                            loads_before + 1,
+                            "prewarm_gpu loads the precompiled metallib"
+                        );
+                    }
+                    Some(Prewarmed { renderer, gpu })
+                })
+            });
         *state = match thread {
             Ok(thread) => State::Running(thread),
             Err(_) => {
@@ -83,7 +109,9 @@ impl Slot {
                     PREPARED.failed(generation);
                     let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
                     *active = active.saturating_sub(1);
-                    if *active == 0 { self.changed.notify_all(); }
+                    if *active == 0 {
+                        self.changed.notify_all();
+                    }
                 }
                 State::Done
             }
@@ -91,15 +119,26 @@ impl Slot {
     }
 
     pub(super) fn take(&self) -> Option<(Gpu, Renderer)> {
-        let state = std::mem::replace(&mut *self.state.lock().unwrap_or_else(|e| e.into_inner()), State::Done);
-        let State::Running(thread) = state else { return None };
-        thread.join().ok().flatten().map(|Prewarmed { renderer, gpu }| (gpu, Renderer::from_warm(renderer)))
+        let state = std::mem::replace(
+            &mut *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            State::Done,
+        );
+        let State::Running(thread) = state else {
+            return None;
+        };
+        thread
+            .join()
+            .ok()
+            .flatten()
+            .map(|Prewarmed { renderer, gpu }| (gpu, Renderer::from_warm(renderer)))
     }
 
     /// Starts a new thread if one is working; that one drops its result when it finishes.
     pub(super) fn restart(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(*state, State::Running(_)) { return; }
+        if !matches!(*state, State::Running(_)) {
+            return;
+        }
         *state = State::Idle;
         drop(state);
         self.start();
@@ -107,7 +146,10 @@ impl Slot {
 
     /// The thread, if still working, drops its result when it finishes.
     pub(super) fn discard(&self) {
-        let state = std::mem::replace(&mut *self.state.lock().unwrap_or_else(|e| e.into_inner()), State::Done);
+        let state = std::mem::replace(
+            &mut *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            State::Done,
+        );
         drop(state);
     }
 
@@ -122,14 +164,20 @@ impl Slot {
             if now >= deadline {
                 return ShutdownOutcome::TimedOut { remaining: *active };
             }
-            active = self.changed.wait_timeout(active, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            active = self
+                .changed
+                .wait_timeout(active, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         ShutdownOutcome::Drained
     }
 
     pub(super) fn reopen(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*state, State::Done) && *self.active.lock().unwrap_or_else(|e| e.into_inner()) == 0 {
+        if matches!(*state, State::Done)
+            && *self.active.lock().unwrap_or_else(|e| e.into_inner()) == 0
+        {
             *state = State::Idle;
         }
     }
@@ -150,21 +198,36 @@ enum Handle {
 }
 
 impl Prepared {
-    pub(super) const fn new() -> Self { Prepared(Mutex::new((Handle::Unmade(Vec::new()), 0))) }
+    pub(super) const fn new() -> Self {
+        Prepared(Mutex::new((Handle::Unmade(Vec::new()), 0)))
+    }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, (Handle, u64)> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Handle, u64)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Runs `prepare` with the handle: now if a device was made, else once one is.
     pub(super) fn add(&self, prepare: Prepare) {
-        match &mut self.lock().0 {
-            Handle::Made(gpu) => run(prepare, gpu.clone()),
-            Handle::Unmade(waiting) => waiting.push(prepare),
+        let ready = {
+            let mut state = self.lock();
+            match &mut state.0 {
+                Handle::Made(gpu) => Some((prepare, gpu.clone())),
+                Handle::Unmade(waiting) => {
+                    waiting.push(prepare);
+                    None
+                }
+            }
+        };
+        if let Some((prepare, gpu)) = ready {
+            run(prepare, gpu);
         }
     }
 
     /// A prewarm starts: the last handle is forgotten (what waits keeps waiting) and this one's
     /// generation returned.
-    pub(super) fn begin(&self) -> u64 { self.forget(false) }
+    pub(super) fn begin(&self) -> u64 {
+        self.forget(false)
+    }
 
     /// The prewarm is discarded (`drop_waiting`: cancelled or shut down, so what waits is
     /// dropped without running): a handle its thread makes later is ignored.
@@ -186,18 +249,24 @@ impl Prepared {
     /// later. A superseded prewarm's handle is ignored.
     pub(super) fn made(&self, generation: u64, gpu: GpuHandle) {
         let mut state = self.lock();
-        if state.1 != generation { return }
+        if state.1 != generation {
+            return;
+        }
         let before = std::mem::replace(&mut state.0, Handle::Made(gpu.clone()));
         drop(state);
         if let Handle::Unmade(waiting) = before {
-            for prepare in waiting { run(prepare, gpu.clone()); }
+            for prepare in waiting {
+                run(prepare, gpu.clone());
+            }
         }
     }
 
     /// Prewarm `generation` made no device: what waits is dropped without running.
     pub(super) fn failed(&self, generation: u64) {
         let mut state = self.lock();
-        if state.1 != generation { return }
+        if state.1 != generation {
+            return;
+        }
         let dropped = match &mut state.0 {
             Handle::Unmade(waiting) => std::mem::take(waiting),
             Handle::Made(_) => Vec::new(),
@@ -208,7 +277,10 @@ impl Prepared {
 }
 
 fn run(prepare: Prepare, gpu: GpuHandle) {
-    std::thread::Builder::new().name("rune-gpu-prepare".into()).spawn(move || prepare(gpu)).ok();
+    std::thread::Builder::new()
+        .name("rune-gpu-prepare".into())
+        .spawn(move || prepare(gpu))
+        .ok();
 }
 
 static GLOBAL: Slot = Slot::new();
@@ -228,12 +300,24 @@ pub(super) fn live() -> Option<Arc<Gpu>> {
         .filter(|gpu| !gpu.is_lost())
 }
 
-pub(super) fn start() { GLOBAL.start(); }
-pub(super) fn take() -> Option<(Gpu, Renderer)> { GLOBAL.take() }
-pub(super) fn restart() { GLOBAL.restart(); }
+pub(super) fn start() {
+    GLOBAL.start();
+}
+pub(super) fn take() -> Option<(Gpu, Renderer)> {
+    GLOBAL.take()
+}
+pub(super) fn restart() {
+    GLOBAL.restart();
+}
 #[cfg_attr(test, allow(dead_code))]
-pub(super) fn discard() { GLOBAL.discard(); PREPARED.forget(false); }
-pub(super) fn cancel() { GLOBAL.discard(); PREPARED.forget(true); }
+pub(super) fn discard() {
+    GLOBAL.discard();
+    PREPARED.forget(false);
+}
+pub(super) fn cancel() {
+    GLOBAL.discard();
+    PREPARED.forget(true);
+}
 pub(super) fn shutdown(timeout: Duration) -> ShutdownOutcome {
     // Mark the slot Done before dropping waiting prepare callbacks so a concurrent take() or
     // start() cannot adopt a device whose prewarm_gpu_with callbacks were already discarded.
@@ -241,5 +325,9 @@ pub(super) fn shutdown(timeout: Duration) -> ShutdownOutcome {
     PREPARED.forget(true);
     GLOBAL.shutdown(timeout)
 }
-pub(super) fn reopen() { GLOBAL.reopen(); }
-pub(super) fn prepare(prepare: Prepare) { PREPARED.add(prepare); }
+pub(super) fn reopen() {
+    GLOBAL.reopen();
+}
+pub(super) fn prepare(prepare: Prepare) {
+    PREPARED.add(prepare);
+}

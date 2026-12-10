@@ -185,6 +185,11 @@ impl Retained {
 pub const BEHIND_RELEASE_FRAMES: u32 = 360;
 const _: () = assert!(BEHIND_RELEASE_FRAMES >= 2);
 
+/// Drawn frames without a `KeptDraw::Partial` draw before periodic active soft trim
+/// (`Renderer::trim_unused`) releases `RetainedState::Current`/`Behind` (`3 s` at 120 Hz).
+pub const ACTIVE_TRIM_RELEASE_FRAMES: u32 = BEHIND_RELEASE_FRAMES;
+const _: () = assert!(ACTIVE_TRIM_RELEASE_FRAMES >= 2);
+
 /// Explicit retention state machine for `"last frame"`.
 #[derive(Default)]
 pub enum RetainedState {
@@ -199,15 +204,22 @@ pub enum RetainedState {
     Primed(RetainedSpec),
     /// `"last frame"` is allocated, but its pixels lag the last presented frame; the next armed
     /// draw catches it up whole and promotes to [`Self::Current`]. `frames` counts consecutive
-    /// whole/unarmed/failed draws since leaving `Current`; reaching [`BEHIND_RELEASE_FRAMES`]
-    /// drops the texture and returns to [`Self::Cold`].
+    /// whole/unarmed/failed draws since leaving `Current` (reaching [`BEHIND_RELEASE_FRAMES`]
+    /// drops the texture and returns to [`Self::Cold`]); `frames_since_partial` counts drawn
+    /// frames elapsed since allocation or the last `KeptDraw::Partial` draw.
     Behind {
         retained: Retained,
         frames: u32,
+        frames_since_partial: u32,
     },
     /// `"last frame"` is allocated and matches the last presented frame, so the next armed draw
-    /// redraws only the dirty rectangles (`KeptDraw::Partial`).
-    Current(Retained),
+    /// redraws only the dirty rectangles (`KeptDraw::Partial`). `frames_since_partial` counts
+    /// drawn frames elapsed since allocation or the last `KeptDraw::Partial` draw; periodic
+    /// active trim (`RetainedEvent::ActiveTrim`) releases it at [`ACTIVE_TRIM_RELEASE_FRAMES`].
+    Current {
+        retained: Retained,
+        frames_since_partial: u32,
+    },
 }
 
 /// Events driving [`RetainedState`].
@@ -218,12 +230,20 @@ pub enum RetainedEvent {
     /// An armed draw is beginning GPU encoding (demotes `Current` to `Behind` until completion so
     /// a mid-draw panic leaves the next frame to catch up whole).
     BeginDraw,
-    /// An armed draw finished encoding cleanly.
-    FinishDraw,
+    /// An armed draw finished encoding cleanly (`partial`: `true` for `KeptDraw::Partial`,
+    /// `false` for whole catch-up or priming draws).
+    FinishDraw { partial: bool },
     /// The frame drew whole (unarmed), aborted on a hazard/clear/size mismatch, or recovered from
     /// a poisoned damage lock.
     DrawFailedOrUnarmed,
-    /// Explicit release of retained damage (`give_back`, `release_damage_retained`, `invalidate_damage`).
+    /// Visible idle rest (`Renderer::give_back(false)`): releases `Current`/`Behind` and resets
+    /// priming to `Cold` across all platforms without blocking on GPU work.
+    IdleTrim,
+    /// Periodic active soft trim (`Renderer::trim_unused`): releases `Current`/`Behind` once
+    /// `frames_since_partial >= ACTIVE_TRIM_RELEASE_FRAMES` drawn frames have elapsed without a
+    /// `KeptDraw::Partial` draw.
+    ActiveTrim,
+    /// Explicit release of retained damage (`give_back(true)`, `release_damage_retained`, `invalidate_damage`).
     Release,
 }
 
@@ -259,7 +279,7 @@ impl RetainedState {
             && spec.exceeds_apple_tbdr_cap()
         {
             let retired = match prev {
-                Self::Behind { retained: r, .. } | Self::Current(r) => Some(r),
+                Self::Behind { retained: r, .. } | Self::Current { retained: r, .. } => Some(r),
                 Self::Cold | Self::Priming(_) | Self::Primed(_) => None,
             };
             *self = Self::Cold;
@@ -275,71 +295,127 @@ impl RetainedState {
             (Self::Primed(_), RetainedEvent::Arm(spec)) => {
                 (Self::Priming(spec), RetainedEffect::PrimeDirect, None)
             }
-            (Self::Behind { retained: r, frames }, RetainedEvent::Arm(spec)) if r.matches(spec) => {
-                (Self::Behind { retained: r, frames }, RetainedEffect::Reuse, None)
-            }
-            (Self::Current(r), RetainedEvent::Arm(spec)) if r.matches(spec) => {
-                (Self::Current(r), RetainedEffect::Reuse, None)
-            }
-            (Self::Behind { retained: r, .. } | Self::Current(r), RetainedEvent::Arm(spec))
-                if r.matches_geometry_and_format(spec) =>
-            {
+            (
+                Self::Behind { retained: r, frames, frames_since_partial },
+                RetainedEvent::Arm(spec),
+            ) if r.matches(spec) => (
+                Self::Behind { retained: r, frames, frames_since_partial },
+                RetainedEffect::Reuse,
+                None,
+            ),
+            (
+                Self::Current { retained: r, frames_since_partial },
+                RetainedEvent::Arm(spec),
+            ) if r.matches(spec) => (
+                Self::Current { retained: r, frames_since_partial },
+                RetainedEffect::Reuse,
+                None,
+            ),
+            (
+                Self::Behind { retained: r, .. } | Self::Current { retained: r, .. },
+                RetainedEvent::Arm(spec),
+            ) if r.matches_geometry_and_format(spec) => {
                 // Geometry and format match; only `needs_blit` upgraded to require
                 // `TEXTURE_BINDING`. Consecutive partial-damage demand is already proven.
                 (Self::Primed(spec), RetainedEffect::Allocate, Some(r))
             }
-            (Self::Behind { retained: r, .. } | Self::Current(r), RetainedEvent::Arm(spec)) => {
+            (
+                Self::Behind { retained: r, .. } | Self::Current { retained: r, .. },
+                RetainedEvent::Arm(spec),
+            ) => {
                 // Viewport size or format changed: retire the stale texture and wait for two
                 // consecutive matching partial frames at the new geometry before reallocating.
                 (Self::Priming(spec), RetainedEffect::PrimeDirect, Some(r))
             }
-            (Self::Current(r), RetainedEvent::BeginDraw) => {
-                (Self::Behind { retained: r, frames: 0 }, RetainedEffect::None, None)
-            }
+            (Self::Current { retained: r, frames_since_partial }, RetainedEvent::BeginDraw) => (
+                Self::Behind { retained: r, frames: 0, frames_since_partial },
+                RetainedEffect::None,
+                None,
+            ),
             (state, RetainedEvent::BeginDraw) => (state, RetainedEffect::None, None),
-            (Self::Priming(spec), RetainedEvent::FinishDraw) => {
+            (Self::Priming(spec), RetainedEvent::FinishDraw { .. }) => {
                 (Self::Primed(spec), RetainedEffect::None, None)
             }
-            (Self::Behind { retained: r, .. }, RetainedEvent::FinishDraw) => {
-                (Self::Current(r), RetainedEffect::None, None)
+            (
+                Self::Behind { retained: r, frames_since_partial, .. },
+                RetainedEvent::FinishDraw { partial },
+            ) => {
+                let next_fsp = if partial { 0 } else { frames_since_partial.saturating_add(1) };
+                (
+                    Self::Current { retained: r, frames_since_partial: next_fsp },
+                    RetainedEffect::None,
+                    None,
+                )
             }
-            (state, RetainedEvent::FinishDraw) => (state, RetainedEffect::None, None),
+            (state, RetainedEvent::FinishDraw { .. }) => (state, RetainedEffect::None, None),
             (
                 Self::Cold | Self::Priming(_) | Self::Primed(_),
                 RetainedEvent::DrawFailedOrUnarmed,
             ) => (Self::Cold, RetainedEffect::None, None),
-            (Self::Current(mut r), RetainedEvent::DrawFailedOrUnarmed) => {
+            (
+                Self::Current { retained: mut r, frames_since_partial },
+                RetainedEvent::DrawFailedOrUnarmed,
+            ) => {
                 r.hazards.clear();
-                (Self::Behind { retained: r, frames: 1 }, RetainedEffect::None, None)
+                (
+                    Self::Behind {
+                        retained: r,
+                        frames: 1,
+                        frames_since_partial: frames_since_partial.saturating_add(1),
+                    },
+                    RetainedEffect::None,
+                    None,
+                )
             }
-            (Self::Behind { retained: mut r, frames }, RetainedEvent::DrawFailedOrUnarmed) => {
+            (
+                Self::Behind { retained: mut r, frames, frames_since_partial },
+                RetainedEvent::DrawFailedOrUnarmed,
+            ) => {
                 let next_frames = frames.saturating_add(1);
                 if next_frames >= BEHIND_RELEASE_FRAMES {
                     (Self::Cold, RetainedEffect::None, Some(r))
                 } else {
                     r.hazards.clear();
-                    (Self::Behind { retained: r, frames: next_frames }, RetainedEffect::None, None)
+                    (
+                        Self::Behind {
+                            retained: r,
+                            frames: next_frames,
+                            frames_since_partial: frames_since_partial.saturating_add(1),
+                        },
+                        RetainedEffect::None,
+                        None,
+                    )
                 }
             }
-            (Self::Behind { retained: r, .. } | Self::Current(r), RetainedEvent::Release) => {
+            (
+                Self::Behind { retained: r, .. } | Self::Current { retained: r, .. },
+                RetainedEvent::Release | RetainedEvent::IdleTrim,
+            ) => (Self::Cold, RetainedEffect::None, Some(r)),
+            (
+                Self::Cold | Self::Priming(_) | Self::Primed(_),
+                RetainedEvent::Release | RetainedEvent::IdleTrim,
+            ) => (Self::Cold, RetainedEffect::None, None),
+            (
+                Self::Current { retained: r, frames_since_partial }
+                | Self::Behind { retained: r, frames_since_partial, .. },
+                RetainedEvent::ActiveTrim,
+            ) if frames_since_partial >= ACTIVE_TRIM_RELEASE_FRAMES => {
                 (Self::Cold, RetainedEffect::None, Some(r))
             }
-            (Self::Cold | Self::Priming(_) | Self::Primed(_), RetainedEvent::Release) => {
-                (Self::Cold, RetainedEffect::None, None)
-            }
+            (state, RetainedEvent::ActiveTrim) => (state, RetainedEffect::None, None),
         };
         *self = next;
         (effect, retired)
     }
 
     pub fn install(&mut self, retained: Retained) {
-        *self = Self::Behind { retained, frames: 0 };
+        *self = Self::Behind { retained, frames: 0, frames_since_partial: 0 };
     }
 
     #[inline]
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn is_allocated(&self) -> bool {
-        matches!(self, Self::Behind { .. } | Self::Current(_))
+        matches!(self, Self::Behind { .. } | Self::Current { .. })
     }
 
     #[inline]
@@ -347,27 +423,37 @@ impl RetainedState {
     pub fn behind_frames(&self) -> Option<u32> {
         match self {
             Self::Behind { frames, .. } => Some(*frames),
-            Self::Cold | Self::Priming(_) | Self::Primed(_) | Self::Current(_) => None,
+            Self::Cold | Self::Priming(_) | Self::Primed(_) | Self::Current { .. } => None,
+        }
+    }
+
+    #[inline]
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    pub fn frames_since_partial(&self) -> Option<u32> {
+        match self {
+            Self::Behind { frames_since_partial, .. }
+            | Self::Current { frames_since_partial, .. } => Some(*frames_since_partial),
+            Self::Cold | Self::Priming(_) | Self::Primed(_) => None,
         }
     }
 
     #[inline]
     pub fn is_current(&self) -> bool {
-        matches!(self, Self::Current(_))
+        matches!(self, Self::Current { .. })
     }
 
     #[inline]
     pub fn priming_spec(&self) -> Option<RetainedSpec> {
         match self {
             Self::Priming(spec) => Some(*spec),
-            Self::Cold | Self::Primed(_) | Self::Behind { .. } | Self::Current(_) => None,
+            Self::Cold | Self::Primed(_) | Self::Behind { .. } | Self::Current { .. } => None,
         }
     }
 
     #[inline]
     pub fn as_current(&self) -> Option<&Retained> {
         match self {
-            Self::Current(r) => Some(r),
+            Self::Current { retained: r, .. } => Some(r),
             Self::Cold | Self::Priming(_) | Self::Primed(_) | Self::Behind { .. } => None,
         }
     }
@@ -375,7 +461,7 @@ impl RetainedState {
     #[inline]
     pub fn as_allocated(&self) -> Option<&Retained> {
         match self {
-            Self::Behind { retained: r, .. } | Self::Current(r) => Some(r),
+            Self::Behind { retained: r, .. } | Self::Current { retained: r, .. } => Some(r),
             Self::Cold | Self::Priming(_) | Self::Primed(_) => None,
         }
     }
@@ -384,7 +470,7 @@ impl RetainedState {
     pub fn as_allocated_mut(&mut self) -> Option<(&mut Retained, bool)> {
         match self {
             Self::Behind { retained: r, .. } => Some((r, false)),
-            Self::Current(r) => Some((r, true)),
+            Self::Current { retained: r, .. } => Some((r, true)),
             Self::Cold | Self::Priming(_) | Self::Primed(_) => None,
         }
     }
@@ -395,7 +481,7 @@ impl RetainedState {
         match self {
             Self::Cold => None,
             Self::Priming(spec) | Self::Primed(spec) => Some(spec.size),
-            Self::Behind { retained: r, .. } | Self::Current(r) => {
+            Self::Behind { retained: r, .. } | Self::Current { retained: r, .. } => {
                 Some((r.texture.width(), r.texture.height()))
             }
         }

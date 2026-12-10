@@ -56,7 +56,7 @@ use crate::runtime::Waker;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::time::Instant;
 #[cfg(target_os = "windows")]
-use crate::window::slot::{Slot, Take};
+use crate::window::slot::{Slot, SlotWake, Take};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::window::{AnyHost, WakeEvent};
 use crate::{DisplayTarget, OverlayInput, OverlayPlacement, OverlaySupport};
@@ -205,6 +205,8 @@ pub(crate) struct Placement {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) trait PendingOverlay: AnyHost {
     fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate);
+    #[cfg(target_os = "windows")]
+    fn set_slot_wake_ticketed(&mut self, wake: SlotWake);
     fn connect(
         &mut self,
         wake: Waker,
@@ -440,7 +442,7 @@ pub(in crate::overlay) struct OverlayCore {
     frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).
     #[cfg(target_os = "windows")]
-    slot_wake: Option<Waker>,
+    slot_wake: Option<SlotWake>,
     meter: crate::frame::surface_stats::SurfaceMeter,
     /// The display `refollow_pointer` last found the pointer on, away from the overlay's.
     refollow_away: Option<winit::monitor::MonitorHandle>,

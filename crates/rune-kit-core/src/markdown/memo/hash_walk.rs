@@ -57,13 +57,13 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
                     (4u8, inner.len()).hash(h);
                     for b in inner.iter().rev() { stack.push(Step::Map(b)); }
                 }
-                BlockMap::Table { head, rows } => {
+                BlockMap::Table(t) => {
                     5u8.hash(h);
-                    hash_span_maps(head, h);
-                    rows.len().hash(h);
-                    for row in rows { hash_span_maps(row, h); }
+                    hash_span_maps(&t.head, h);
+                    t.rows.len().hash(h);
+                    for row in &t.rows { hash_span_maps(row, h); }
                 }
-                BlockMap::DeepTail { lines, map } => { (6u8, *lines).hash(h); hash_span_map(map, h); }
+                BlockMap::DeepTail { lines, map } => { (6u8, *lines as usize).hash(h); hash_span_map(map, h); }
                 BlockMap::Diff { open, map } => { (7u8, *open).hash(h); hash_span_map(map, h); }
                 BlockMap::None => 0u8.hash(h),
             },
@@ -194,7 +194,7 @@ impl Renderer<'_> {
             match step {
                 Step::Len(n) => n.hash(h),
                 Step::Block(b, map) => match (b, map) {
-                    (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => (11u8, *lines, &inl.text).hash(h),
+                    (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => (11u8, *lines as usize, &inl.text).hash(h),
                     (Block::Para(inl), _) => { 1u8.hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
                     (Block::Heading(level, inl), _) => { (2u8, *level).hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
                     (Block::Code(code), _) => {

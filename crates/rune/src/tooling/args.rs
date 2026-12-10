@@ -632,9 +632,10 @@ pub(crate) fn apply_inspect_env(
     }
     if !args.inspect_background
         && args.inspect_socket.is_some()
-        && env_background
-            .and_then(|v| v.to_str())
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        && env_background.and_then(|v| v.to_str()).is_some_and(|v| {
+            let s = v.trim();
+            ["1", "true", "yes", "on"].iter().any(|tok| s.eq_ignore_ascii_case(tok))
+        })
     {
         args.inspect_background = true;
     }
@@ -767,20 +768,22 @@ pub(crate) fn parse_scroll_bars(v: &str) -> Result<crate::ScrollBars, String> {
 }
 
 pub(crate) fn parse_font_smoothing(v: &str) -> Result<crate::FontSmoothing, String> {
-    use crate::FontSmoothing;
-    match v.trim().to_ascii_lowercase().as_str() {
-        "on" => Ok(FontSmoothing::On),
-        "off" => Ok(FontSmoothing::Off),
-        "windfoil" => Ok(FontSmoothing::Windfoil),
-        "windfoil-chromium" | "windfoilchromium" => Ok(FontSmoothing::WindfoilChromium),
-        "windfoil-rgb" | "windfoilrgb" => Ok(FontSmoothing::WindfoilRgb),
-        "slug" => Ok(FontSmoothing::Slug),
-        "hinted-gpu" | "hintedgpu" => Ok(FontSmoothing::HintedGpu),
-        "hinted" => Ok(FontSmoothing::Hinted),
-        "direct-write" | "directwrite" => Ok(FontSmoothing::DirectWrite),
-        "clear-type" | "cleartype" => Ok(FontSmoothing::ClearType),
-        _ => Err(format!(
-            "--font-smoothing is on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write or clear-type: {v}"
-        )),
-    }
+    use crate::FontSmoothing as Fs;
+    const TABLE: &[(&str, Fs)] = &[
+        ("on", Fs::On), ("off", Fs::Off), ("windfoil", Fs::Windfoil),
+        ("windfoil-chromium", Fs::WindfoilChromium), ("windfoilchromium", Fs::WindfoilChromium),
+        ("windfoil-rgb", Fs::WindfoilRgb), ("windfoilrgb", Fs::WindfoilRgb),
+        ("slug", Fs::Slug), ("hinted-gpu", Fs::HintedGpu), ("hintedgpu", Fs::HintedGpu),
+        ("hinted", Fs::Hinted), ("direct-write", Fs::DirectWrite), ("directwrite", Fs::DirectWrite),
+        ("clear-type", Fs::ClearType), ("cleartype", Fs::ClearType),
+    ];
+    let s = v.trim();
+    TABLE
+        .iter()
+        .find_map(|&(name, mode)| s.eq_ignore_ascii_case(name).then_some(mode))
+        .ok_or_else(|| {
+            format!(
+                "--font-smoothing is on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write or clear-type: {v}"
+            )
+        })
 }

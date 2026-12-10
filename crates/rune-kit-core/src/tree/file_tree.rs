@@ -32,8 +32,16 @@ impl<D> FileNode<D> {
 
 /// An icon for a file by its extension: code, text and docs, images, or a plain page.
 pub fn file_icon(name: &str) -> &'static Icon {
-    let ext = name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
-    match ext.as_str() {
+    let raw_ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    if !raw_ext.is_ascii() || raw_ext.len() > 16 {
+        return &crate::glyphs::FILE;
+    }
+    let mut buf = [0u8; 16];
+    for (dst, &src) in buf.iter_mut().zip(raw_ext.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let ext = std::str::from_utf8(&buf[..raw_ext.len()]).unwrap_or("");
+    match ext {
         "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "swift" | "c" | "h" | "cc" | "cpp" | "hpp" | "m" | "mm"
         | "java" | "kt" | "rb" | "php" | "cs" | "zig" | "lua" | "sh" | "bash" | "zsh" | "fish" | "wgsl" | "glsl" | "metal" | "html"
         | "css" | "scss" | "vue" | "svelte" | "sql" | "ex" | "exs" | "hs" | "ml" | "scala" | "dart" => &crate::glyphs::FILE_CODE,
@@ -105,20 +113,29 @@ impl FileTree {
             if path.is_empty() {
                 continue;
             }
-            let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-            let file = parts.pop().unwrap();
-            let dir = parts.iter().fold(&mut root, |d, p| d.dir(p));
-            dir.files.push((file.to_owned(), data));
+            let mut parts = path.split('/').filter(|p| !p.is_empty());
+            let Some(mut cur) = parts.next() else {
+                continue;
+            };
+            let mut dir = &mut root;
+            for next in parts {
+                dir = dir.dir(cur);
+                cur = next;
+            }
+            dir.files.push((cur.to_owned(), data));
         }
-        let mut model = TreeModel::new().key(self.key.clone());
+        let mut model = TreeModel::new().key(self.key);
         fn emit<D>(model: &mut TreeModel<FileNode<D>>, compact: bool, parent: Option<&str>, prefix: &str, dir: Dir<D>) {
-            for (name, mut d) in dir.dirs {
-                let mut name = name;
+            for (mut name, mut d) in dir.dirs {
                 let mut path = join(prefix, &name);
                 while compact && d.files.is_empty() && d.dirs.len() == 1 {
                     let (n, inner) = d.dirs.pop().unwrap();
-                    name = format!("{name}/{n}");
-                    path = join(&path, &n);
+                    name.push('/');
+                    name.push_str(&n);
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(&n);
                     d = inner;
                 }
                 model.insert_branch(parent, path.clone(), FileNode { name, path: path.clone(), dir: true, data: None });
@@ -131,7 +148,14 @@ impl FileTree {
             }
         }
         fn join(a: &str, b: &str) -> String {
-            if a.is_empty() { b.to_owned() } else { format!("{a}/{b}") }
+            if a.is_empty() {
+                return b.to_owned();
+            }
+            let mut out = String::with_capacity(a.len() + 1 + b.len());
+            out.push_str(a);
+            out.push('/');
+            out.push_str(b);
+            out
         }
         emit(&mut model, self.compact, None, "", root);
         let dirs_first = self.dirs_first;

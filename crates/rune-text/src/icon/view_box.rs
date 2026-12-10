@@ -80,12 +80,15 @@ pub(super) fn transform([vx, vy, vw, vh]: [f32; 4], size: f32) -> Transform {
 /// `<svg width="..." height="..." viewBox="...">...</svg>` with non-square dimensions.
 #[cfg(feature = "svg")]
 pub(super) fn svg_document(body: &str, [vx, vy, vw, vh]: [f32; 4], px: u32) -> String {
+    use std::fmt::Write as _;
     if let Some(root) = parse_root_svg(body) {
         let mut out = String::with_capacity(body.len() + 128);
         out.push_str(&body[..root.tag_start]);
-        out.push_str(&format!(
+        write!(
+            out,
             r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{px}" height="{px}" viewBox="{vx} {vy} {vw} {vh}""#,
-        ));
+        )
+        .ok();
         for attr in &root.attrs {
             if matches!(
                 attr.name,

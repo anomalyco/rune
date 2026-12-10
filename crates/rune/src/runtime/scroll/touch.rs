@@ -292,6 +292,7 @@ impl RuntimeCore {
             match effect {
                 TouchEffect::Halt(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.halt(); }
+                    self.cancel_glide_reveal_for(id);
                 }
                 TouchEffect::StopAcross(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. }) { st.x.motion = XMotion::Rest; }
@@ -325,6 +326,7 @@ impl RuntimeCore {
                         st.note_source(crate::ScrollSource::Direct);
                         if track_hand { st.hand_moved(now); }
                     }
+                    if !horizontal { self.cancel_glide_reveal_for(id); }
                     self.pointer.scroll_cancels_press(&self.tree, id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {

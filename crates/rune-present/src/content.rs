@@ -19,7 +19,7 @@ use super::virtual_window::VirtualWindowCertificate;
 pub const MAX_OVERLAY_OCCLUDERS: usize = 512;
 
 /// Content-addressed revision key pairing a committed [`RetainedLayerId`] with its captured
-/// `Arc<[Instance]>` slice and painter z-order slot.
+/// `Arc<Vec<Instance>>` buffer and painter z-order slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LayerContentKey(pub u64);
 
@@ -237,9 +237,9 @@ pub struct RetainedLayerContent {
     pub dpi_scale: f32,
     /// Retained device-pixel GPU instances (`rune_paint::Instance`) with outer ancestor clip edges
     /// normalized to `NO_CLIP` so composition intersects with the live rectangular clip cleanly.
-    pub instances: Arc<[Instance]>,
+    pub instances: Arc<Vec<Instance>>,
     /// Optional mark words aligned 1:1 with `instances` when `RuntimeCore::track_marks` is active.
-    pub marks: Option<Arc<[u32]>>,
+    pub marks: Option<Arc<Vec<u32>>>,
     /// Insertion index into the base (non-retained) instance stream matching painter z-order.
     pub z_slot: usize,
     /// Number of `SurfaceDraw` entries emitted strictly before this retained layer opened so
@@ -251,6 +251,8 @@ pub struct RetainedLayerContent {
     pub wheel_slot: usize,
     /// Insertion index into the base (non-retained) `HitState::help_hits` list.
     pub help_slot: usize,
+    /// Insertion index into the base (non-retained) `HitState::drop_hits` list.
+    pub drop_slot: usize,
     /// Index into base `HitState::overlay_hits` where this layer's `.hit()` rects belong.
     pub overlay_slot: usize,
     /// Screen-space occluder rectangles (logical points, topmost-first) belonging to higher-z
@@ -290,13 +292,13 @@ impl RetainedLayerContent {
         self.occluders_overflowed || self.overlay_occluders.iter().any(|r| r.contains(point))
     }
 
-    /// Approximate heap bytes owned by this retained layer entry (including its `Arc<[Instance]>`).
+    /// Approximate heap bytes owned by this retained layer entry (including its `Arc<Vec<Instance>>`).
     pub fn approx_heap_bytes(&self) -> usize {
-        self.instances.len() * core::mem::size_of::<Instance>()
+        self.instances.capacity() * core::mem::size_of::<Instance>()
             + self
                 .marks
                 .as_ref()
-                .map_or(0, |m| m.len() * core::mem::size_of::<u32>())
+                .map_or(0, |m| m.capacity() * core::mem::size_of::<u32>())
             + self.overlay_occluders.capacity() * core::mem::size_of::<PresentRect>()
             + self.targets.capacity() * core::mem::size_of::<RetainedTargetBinding>()
             + self.wheel_targets.capacity() * core::mem::size_of::<(NodeId, PresentRect)>()
@@ -307,7 +309,7 @@ impl RetainedLayerContent {
 }
 
 /// Computes a fast deterministic hash for normalized retained instances and capture geometry so
-/// unchanged commits reuse the existing `Arc<[Instance]>` without cloning or reallocating.
+/// unchanged commits reuse the existing `Arc<Vec<Instance>>` without cloning or reallocating.
 pub fn hash_retained_content(
     dpi_scale: f32,
     base_bounds: PresentRect,

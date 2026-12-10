@@ -158,6 +158,7 @@ impl SecretString {
     ///
     /// # Panics
     /// Panics if `range` is out of bounds, inverted, or does not lie on UTF-8 char boundaries.
+    #[track_caller]
     pub fn replace_range(&mut self, range: Range<usize>, replacement: &str) {
         assert!(
             range.start <= range.end && range.end <= self.buf.len(),
@@ -183,6 +184,7 @@ impl SecretString {
 
     /// Appends `s`. When growth is required, copies into a newly allocated buffer and wipes the
     /// entire previous allocation before freeing it instead of calling `realloc`.
+    #[track_caller]
     pub fn push_str(&mut self, s: &str) {
         if s.is_empty() {
             return;
@@ -204,6 +206,7 @@ impl SecretString {
 
     /// Appends a single Unicode scalar, wiping the temporary stack UTF-8 encoding buffer even on
     /// unwind.
+    #[track_caller]
     pub fn push(&mut self, ch: char) {
         let mut enc = Zeroizing::new([0u8; 4]);
         let s = ch.encode_utf8(enc.as_mut_slice());
@@ -212,6 +215,7 @@ impl SecretString {
 
     /// Ensures room for at least `additional` more bytes without leaving un-wiped plaintext behind
     /// on reallocation.
+    #[track_caller]
     pub fn reserve(&mut self, additional: usize) {
         let Some(needed) = self.buf.len().checked_add(additional) else {
             panic!("SecretString capacity overflow");
@@ -230,6 +234,7 @@ impl SecretString {
     ///
     /// # Panics
     /// Panics if `new_len` is not on a UTF-8 char boundary when `new_len < self.len()`.
+    #[track_caller]
     pub fn truncate(&mut self, new_len: usize) {
         if new_len < self.buf.len() {
             self.replace_range(new_len..self.buf.len(), "");
@@ -511,6 +516,7 @@ impl SecretInput {
     /// Grants short-lived read-only access to the plaintext inside `f` (e.g. on form submit)
     /// without cloning into an un-zeroized `String`.
     #[inline]
+    #[track_caller]
     pub fn expose_secret<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         assert!(self.inner.is_secure(), "SecretInput inner TextEdit must remain secure");
         f(&self.inner.text)
@@ -622,6 +628,7 @@ impl SecretInput {
     /// Internal runtime bridge for `rune::secret_input`. Always enforces `is_secure() == true`
     /// even in release builds.
     #[doc(hidden)]
+    #[track_caller]
     pub fn as_secure_edit(&self) -> &TextEdit {
         assert!(self.inner.is_secure(), "SecretInput inner TextEdit must remain secure");
         &self.inner

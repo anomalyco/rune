@@ -15,7 +15,7 @@ pub use proof::{
 };
 pub(crate) use proof::{is_slice_sorted_disjoint, record_spans_scanned, resolve_layout_spans};
 pub use style::{LineHeightMode, SpanFamily, SpanStyle, parse_css_features, push_feature};
-pub(crate) use style::{flatten_span_styles, merge_parley_features};
+pub(crate) use style::{FeatureCache, LIGATURES_OFF, LIGATURES_ON, flatten_span_styles, merge_parley_features};
 
 /// Brush carried through Parley: 0 is unspanned, n is the nth layout-affecting span; glyph
 /// colour is resolved from [`TextSystem::set_glyph_inks`] at emission.
@@ -570,7 +570,8 @@ pub fn flatten_spans(spans: &[Span]) -> Vec<Span> {
     }
     bounds.sort_unstable();
     bounds.dedup();
-    order.sort_by_key(|&i| spans[i].start);
+    // `order` holds unique indices, so `(start, i)` is the stable order with no merge scratch.
+    order.sort_unstable_by_key(|&i| (spans[i].start, i));
     // Sweep the elementary intervals, keeping the spans that cover the current one in input
     // order so later spans still win, without rescanning every span per interval.
     let mut active: Vec<usize> = Vec::new();

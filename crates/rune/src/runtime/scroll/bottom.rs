@@ -203,6 +203,7 @@ impl RuntimeCore {
         for (key, animated) in requests {
             let Some(i) = self.scroll_viewport(&key) else { continue };
             let (id, sticky, view_h) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom), f64::from(self.tree.nodes[i].local.h));
+            self.cancel_glide_reveal_for(id);
             let active_stop = self.tree.nodes[i].stick_bottom_stop.as_ref().map(|(k, _)| std::rc::Rc::clone(k));
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let prev_disarmed = targets

@@ -17,10 +17,10 @@ pub(crate) enum Container {
 
 impl Container {
     pub(crate) fn of(path: &Path) -> Result<Container, String> {
-        match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-            Some("mp4") => Ok(Container::Mp4),
-            Some("mov") => Ok(Container::Mov),
-            Some("webm") => Ok(Container::Webm),
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("mp4") => Ok(Container::Mp4),
+            Some(ext) if ext.eq_ignore_ascii_case("mov") => Ok(Container::Mov),
+            Some(ext) if ext.eq_ignore_ascii_case("webm") => Ok(Container::Webm),
             _ => Err(format!("--video {}: use a .mp4, .mov or .webm file", path.display())),
         }
     }
@@ -48,20 +48,27 @@ pub(crate) enum ProResProfile {
 
 /// Parses `--codec h264|hevc`.
 pub(crate) fn parse_video_codec(v: &str) -> Result<VideoCodec, String> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "h264" => Ok(VideoCodec::H264),
-        "hevc" | "h265" => Ok(VideoCodec::Hevc),
-        _ => Err(format!("--codec is h264 or hevc: {v}")),
+    let s = v.trim();
+    if s.eq_ignore_ascii_case("h264") {
+        Ok(VideoCodec::H264)
+    } else if s.eq_ignore_ascii_case("hevc") || s.eq_ignore_ascii_case("h265") {
+        Ok(VideoCodec::Hevc)
+    } else {
+        Err(format!("--codec is h264 or hevc: {v}"))
     }
 }
 
 /// Parses `--prores 4444|4444xq|422hq`.
 pub(crate) fn parse_prores_profile(v: &str) -> Result<ProResProfile, String> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "422hq" | "422-hq" => Ok(ProResProfile::Hq422),
-        "4444" => Ok(ProResProfile::ProRes4444),
-        "4444xq" | "4444-xq" => Ok(ProResProfile::ProRes4444Xq),
-        _ => Err(format!("--prores is 4444, 4444xq or 422hq: {v}")),
+    let s = v.trim();
+    if s.eq_ignore_ascii_case("422hq") || s.eq_ignore_ascii_case("422-hq") {
+        Ok(ProResProfile::Hq422)
+    } else if s.eq_ignore_ascii_case("4444") {
+        Ok(ProResProfile::ProRes4444)
+    } else if s.eq_ignore_ascii_case("4444xq") || s.eq_ignore_ascii_case("4444-xq") {
+        Ok(ProResProfile::ProRes4444Xq)
+    } else {
+        Err(format!("--prores is 4444, 4444xq or 422hq: {v}"))
     }
 }
 

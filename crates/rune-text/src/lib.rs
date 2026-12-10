@@ -517,6 +517,7 @@ pub struct TextSystem {
     /// Localized and alternate family-name aliases mapping into `font_cx.collection`.
     family_aliases: fonts::aliases::FamilyAliases,
     family_stacks: layout::shape_styles::FamilyStackCache,
+    feature_cache: layout::span::FeatureCache,
     /// Installed families looked up by name (`load_installed`), lowercase.
     installed: std::collections::HashSet<String>,
     /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).

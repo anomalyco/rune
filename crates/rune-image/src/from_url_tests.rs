@@ -242,7 +242,7 @@ fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
     use crate::pixels::{ImageAtlas, Pixels};
 
     let solid = |rgba: [u8; 4]| mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips;
-    let frame0_bytes: usize = solid([255, 0, 0, 255]).iter().map(|m| m.pixels.len()).sum();
+    let frame0_bytes: usize = solid([255, 0, 0, 255]).materialized_bytes();
 
     // Infinite loop: frame 0 has 10 ms delay (clamped to 100 ms), frame 1 has 250 ms delay.
     let mut builder = BrowserAnimationBuilder::new(2, f64::INFINITY, ImageLimits::new(), None);
@@ -300,7 +300,7 @@ fn browser_animation_builder_enforces_limits_budget_fallback_and_dimension_consi
 
     // Tight max_alloc fits frame 0 (16*8*4 = 512) but not 2 frames (2 * 16*8*16/3 = 1365).
     let tight = ImageLimits::new().with_max_alloc(1024);
-    let frame0_bytes: usize = solid([255, 0, 0, 255]).iter().map(|m| m.pixels.len()).sum();
+    let frame0_bytes: usize = solid([255, 0, 0, 255]).materialized_bytes();
     let mut capped = BrowserAnimationBuilder::new(3, f64::INFINITY, tight, None);
     assert_eq!(capped.check_frame(16, 8).unwrap(), BrowserFrameStep::Continue);
     assert_eq!(capped.push_frame(100_000.0, solid([255, 0, 0, 255])), BrowserFrameStep::FallBackToStill);

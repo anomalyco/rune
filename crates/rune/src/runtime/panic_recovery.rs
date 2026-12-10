@@ -70,15 +70,18 @@ impl fmt::Display for PanicPhase {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanicReport {
     phase: PanicPhase,
-    message: String,
+    message: Box<str>,
     count: u32,
     repeat: bool,
     clock: f64,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PanicReport>() <= 32);
+
 impl PanicReport {
     pub(crate) fn new(phase: PanicPhase, message: String, count: u32, repeat: bool, clock: f64) -> Self {
-        Self { phase, message, count, repeat, clock }
+        Self { phase, message: message.into_boxed_str(), count, repeat, clock }
     }
 
     /// Which phase of the window's turn panicked.
@@ -137,11 +140,14 @@ pub(in crate::runtime) enum RecoveryState {
     #[default]
     Healthy,
     /// A panic was caught and this window is rendering its fallback UI until recovered.
-    Panicked { report: PanicReport },
+    Panicked { report: Box<PanicReport> },
     /// Recovery was requested at `recovered_at` after `prior_count` panics; a second panic
     /// before `recovered_at + REPEAT_WINDOW_SECS` marks `PanicReport::is_repeat`.
     Recovering { recovered_at: f64, prior_count: u32 },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<RecoveryState>() <= 24);
 
 /// Events driving [`step`].
 #[derive(Clone, Debug, PartialEq)]
@@ -165,7 +171,7 @@ pub(in crate::runtime) fn step(state: &mut RecoveryState, event: RecoveryEvent) 
     match (std::mem::take(state), event) {
         (RecoveryState::Healthy, RecoveryEvent::Panicked { phase, message, now }) => {
             *state = RecoveryState::Panicked {
-                report: PanicReport::new(phase, message, 1, false, now),
+                report: Box::new(PanicReport::new(phase, message, 1, false, now)),
             };
             Effects::two(RecoveryEffect::NotifyApp, RecoveryEffect::Rebuild)
         }
@@ -177,14 +183,14 @@ pub(in crate::runtime) fn step(state: &mut RecoveryState, event: RecoveryEvent) 
                 (1, false)
             };
             *state = RecoveryState::Panicked {
-                report: PanicReport::new(phase, message, count, repeat, now),
+                report: Box::new(PanicReport::new(phase, message, count, repeat, now)),
             };
             Effects::two(RecoveryEffect::NotifyApp, RecoveryEffect::Rebuild)
         }
         (RecoveryState::Panicked { report }, RecoveryEvent::Panicked { phase, message, now }) => {
             let count = report.count.saturating_add(1);
             *state = RecoveryState::Panicked {
-                report: PanicReport::new(phase, message, count, true, now),
+                report: Box::new(PanicReport::new(phase, message, count, true, now)),
             };
             Effects::two(RecoveryEffect::NotifyApp, RecoveryEffect::Rebuild)
         }
@@ -213,22 +219,46 @@ pub(in crate::runtime) fn step(state: &mut RecoveryState, event: RecoveryEvent) 
 /// Per-window panic recovery state owned by [`super::commit::CommitState`].
 #[derive(Default)]
 pub(crate) struct PanicRecovery {
-    enabled: bool,
     state: RecoveryState,
-    pending_notify: Option<PanicReport>,
-    in_hook: bool,
-    caught_in_frame: bool,
+    pending_notify: Option<Box<PanicReport>>,
+    flags: u8,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PanicRecovery>() <= 40);
+
 impl PanicRecovery {
+    const FLAG_ENABLED: u8 = 1 << 0;
+    const FLAG_IN_HOOK: u8 = 1 << 1;
+    const FLAG_CAUGHT_IN_FRAME: u8 = 1 << 2;
+
+    #[inline]
+    fn set_flag(&mut self, bit: u8, on: bool) {
+        if on {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
     #[inline]
     pub(crate) fn enabled(&self) -> bool {
-        self.enabled
+        self.flags & Self::FLAG_ENABLED != 0
     }
 
     #[inline]
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
+        self.set_flag(Self::FLAG_ENABLED, enabled);
+    }
+
+    #[inline]
+    fn in_hook(&self) -> bool {
+        self.flags & Self::FLAG_IN_HOOK != 0
+    }
+
+    #[inline]
+    fn set_in_hook(&mut self, on: bool) {
+        self.set_flag(Self::FLAG_IN_HOOK, on);
     }
 
     #[inline]
@@ -239,29 +269,29 @@ impl PanicRecovery {
     #[inline]
     pub(crate) fn report(&self) -> Option<&PanicReport> {
         match &self.state {
-            RecoveryState::Panicked { report } => Some(report),
+            RecoveryState::Panicked { report } => Some(report.as_ref()),
             _ => None,
         }
     }
 
     #[inline]
     pub(crate) fn caught_in_frame(&self) -> bool {
-        self.caught_in_frame
+        self.flags & Self::FLAG_CAUGHT_IN_FRAME != 0
     }
 
     #[inline]
     pub(crate) fn clear_caught_in_frame(&mut self) {
-        self.caught_in_frame = false;
+        self.set_flag(Self::FLAG_CAUGHT_IN_FRAME, false);
     }
 
     /// Records a panic during view measurement, deferring `on_panic` until `commit` regains
     /// `&mut dyn AppDriver`.
     pub(in crate::runtime) fn note_view_panic(&mut self, message: String, now: f64) -> PanicReport {
-        self.caught_in_frame = true;
+        self.set_flag(Self::FLAG_CAUGHT_IN_FRAME, true);
         let effects = step(&mut self.state, RecoveryEvent::Panicked { phase: PanicPhase::View, message, now });
         let report = self.report().expect("Panicked state holds a report").clone();
         if effects.into_iter().any(|e| e == RecoveryEffect::NotifyApp) {
-            self.pending_notify = Some(report.clone());
+            self.pending_notify = Some(Box::new(report.clone()));
         }
         report
     }
@@ -273,7 +303,7 @@ impl PanicRecovery {
     }
 
     pub(in crate::runtime) fn take_pending_notify(&mut self) -> Option<PanicReport> {
-        self.pending_notify.take()
+        self.pending_notify.take().map(|r| *r)
     }
 }
 
@@ -397,7 +427,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn recover_panic_at(&mut self, now: f64) {
         // Prevent an `on_panic` callback that unconditionally calls `tx.recover_panic()` from
         // spinning in an automatic retry loop when a repeat panic has already happened.
-        if self.commit.panic.in_hook && self.commit.panic.report().is_some_and(PanicReport::is_repeat) {
+        if self.commit.panic.in_hook() && self.commit.panic.report().is_some_and(PanicReport::is_repeat) {
             return;
         }
         let effects = step(&mut self.commit.panic.state, RecoveryEvent::Recover { now });
@@ -417,7 +447,7 @@ impl RuntimeCore {
     pub(crate) fn handle_caught_panic(&mut self, app: &mut dyn AppDriver, phase: PanicPhase, payload: Box<dyn Any + Send>) {
         let message = panic_message(&*payload);
         let now = self.now_clock();
-        self.commit.panic.caught_in_frame = true;
+        self.commit.panic.set_flag(PanicRecovery::FLAG_CAUGHT_IN_FRAME, true);
         self.kbd.clear_held();
         self.stop_drag_edge_scroll();
         self.pointer.clear_for_stage();
@@ -449,10 +479,10 @@ impl RuntimeCore {
     /// Invokes the app's `on_panic` callback (if registered) inside `catch_unwind`, dropping
     /// its `Tx` if the hook itself panics.
     pub(in crate::runtime) fn invoke_on_panic(&mut self, app: &mut dyn AppDriver, report: &PanicReport) {
-        if !app.has_on_panic() || self.commit.panic.in_hook {
+        if !app.has_on_panic() || self.commit.panic.in_hook() {
             return;
         }
-        self.commit.panic.in_hook = true;
+        self.commit.panic.set_in_hook(true);
         let mut one = self.transaction(app);
         let ok = catch_unwind(AssertUnwindSafe(|| app.on_panic(report, &mut one))).is_ok();
         if ok {
@@ -460,7 +490,7 @@ impl RuntimeCore {
             super::merge(&mut self.frame.pending, one);
             self.commit.dirty = true;
         }
-        self.commit.panic.in_hook = false;
+        self.commit.panic.set_in_hook(false);
     }
 
     /// Runs `app.poll(clock, one)`, catching panics when panic recovery is enabled.

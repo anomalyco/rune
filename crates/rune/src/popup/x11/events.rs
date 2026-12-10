@@ -5,7 +5,7 @@
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::KeyButMask;
 
-use crate::popup::{BackendEvent, PopupInputKind};
+use crate::popup::{BackendEvent, BackendKeyEvent, PopupInputKind};
 use crate::{Key, Mods};
 
 use super::backend::X11PopupBackend;
@@ -228,7 +228,7 @@ impl X11PopupBackend {
         } else {
             0
         };
-        self.push_event(BackendEvent::KeyboardKey {
+        self.push_event(BackendEvent::KeyboardKey(Box::new(BackendKeyEvent {
             id: target_id,
             seat: 1,
             serial,
@@ -241,6 +241,6 @@ impl X11PopupBackend {
             modifier_state: translated.modifier_state,
             pressed,
             repeat: false,
-        });
+        })));
     }
 }

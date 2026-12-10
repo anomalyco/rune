@@ -2,12 +2,12 @@
 //! Metal `CAMetalLayer` surfaces sharing the parent window's live [`Gpu`](crate::render::Gpu).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, Weak};
 use objc2_app_kit::{NSApplication, NSEventType, NSWindow};
+use rustc_hash::FxHashMap;
 
 use super::geometry::{
     MacScreenMetrics, ResolvedMacPopupFrame, parent_local_to_screen_top_left,
@@ -47,7 +47,8 @@ pub(crate) struct MacPopupBackend {
     parent_observers: Option<ParentWindowObservers>,
     monitors: Option<MacPopupMonitors>,
     mailbox: Rc<RefCell<MacPopupMailbox>>,
-    entries: HashMap<PopupId, MacPopupEntry>,
+    /// Keyed by trusted internal `PopupId`s (`u64`), so Fx-hashed.
+    entries: FxHashMap<PopupId, MacPopupEntry>,
     order: Vec<PopupId>,
 }
 
@@ -61,7 +62,7 @@ impl MacPopupBackend {
             parent_observers: None,
             monitors: None,
             mailbox: Rc::new(RefCell::new(MacPopupMailbox::default())),
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             order: Vec::new(),
         }
     }

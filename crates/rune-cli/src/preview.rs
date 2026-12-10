@@ -5,6 +5,7 @@
 //! story WASM activation.
 
 mod cli_args;
+mod interactive;
 mod io;
 
 use std::io::{BufWriter, Write};
@@ -17,11 +18,9 @@ use crate::git_rev;
 
 pub use cli_args::PreviewArgs;
 pub(crate) use cli_args::{PREVIEW_HELP, parse_preview};
+use interactive::load_interactive_dir;
 pub use io::build_html_export_flags;
-use io::{
-    LoadedSide, acquire_head, ensure_safe_out_dir, load_interactive_dir, load_side_from_dir,
-    read_action_script,
-};
+use io::{LoadedSide, acquire_head, ensure_safe_out_dir, load_side_from_dir, read_action_script};
 pub use rune_preview::bundle::{
     InteractiveInput, NamedBytes, PreviewBuildInput, RenderedBundle, ViewportInput, build_bundle,
     load_manifest, parse_action_script_json, verify_bundle_assets, write_bundle,

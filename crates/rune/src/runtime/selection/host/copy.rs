@@ -18,27 +18,32 @@ use crate::runtime::{RuntimeCore, ViewDriver};
 
 use super::types::{VirtualSelectionEndpoint, VirtualSelectionQuery};
 
-fn hash_keys(keys: &[String]) -> u64 {
+fn hash_keys(keys: &[crate::el::virtual_list::RowKey]) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     keys.hash(&mut h);
     h.finish()
 }
 
-fn strip_base(path: &str, base: &str) -> String {
+fn strip_base<'a>(path: &'a str, base: &str) -> &'a str {
     if path == base {
-        String::new()
+        ""
     } else {
-        path.strip_prefix(base)
-            .and_then(|p| p.strip_prefix('/'))
-            .unwrap_or(path)
-            .to_owned()
+        path.strip_prefix(base).and_then(|p| p.strip_prefix('/')).unwrap_or(path)
     }
 }
 
-fn relative_path(path: &str, base: Option<&str>) -> String {
+fn strip_base_in_place(path: &mut String, base: &str) {
+    if path == base {
+        path.clear();
+    } else if path.as_bytes().get(base.len()) == Some(&b'/') && path.starts_with(base) {
+        path.drain(..=base.len());
+    }
+}
+
+fn relative_path<'a>(path: &'a str, base: Option<&str>) -> &'a str {
     match base {
         Some(b) => strip_base(path, b),
-        None => path.to_owned(),
+        None => path,
     }
 }
 
@@ -52,25 +57,50 @@ fn clamp_byte(text: &str, byte: usize) -> usize {
 pub(crate) struct HostCopyState {
     anchor: VirtualSelectionEndpoint,
     focus: VirtualSelectionEndpoint,
-    first_row_key: String,
-    last_row_key: String,
-    group_path: Option<String>,
+    first_row_key: Box<str>,
+    last_row_key: Box<str>,
+    group_path: Option<Box<str>>,
     total_rows: usize,
     keys_hash: u64,
-    doc_copy_revision: Option<u64>,
-    checked_doc_copy: bool,
+    doc_copy_revision: u64,
     last_validated_commit: u64,
     cached_r0: usize,
     next_rel_row: usize,
     unbuilt_rows: usize,
-    backward: bool,
     texts: Vec<SelectedText>,
     out: CopyJoin,
-    row_limit_reached: bool,
-    byte_limit_reached: bool,
+    flags: u8,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<HostCopyState>() <= 296);
+
 impl HostCopyState {
+    const FLAG_HAS_DOC_COPY_REV: u8 = 1 << 0;
+    const FLAG_CHECKED_DOC_COPY: u8 = 1 << 1;
+    const FLAG_BACKWARD: u8 = 1 << 2;
+    const FLAG_ROW_LIMIT: u8 = 1 << 3;
+    const FLAG_BYTE_LIMIT: u8 = 1 << 4;
+
+    #[inline]
+    fn doc_copy_revision(&self) -> Option<u64> {
+        (self.flags & Self::FLAG_HAS_DOC_COPY_REV != 0).then_some(self.doc_copy_revision)
+    }
+
+    #[inline]
+    fn has(&self, bit: u8) -> bool {
+        self.flags & bit != 0
+    }
+
+    #[inline]
+    fn set_flag(flags: &mut u8, bit: u8, on: bool) {
+        if on {
+            *flags |= bit;
+        } else {
+            *flags &= !bit;
+        }
+    }
+
     pub(crate) fn progress(&self) -> SelectionCopyProgress {
         SelectionCopyProgress {
             rows_processed: self.next_rel_row,
@@ -166,7 +196,8 @@ impl RuntimeCore {
             start: start_ep.with_byte_offset_ref(s_off, r0),
             end: end_ep.with_byte_offset_ref(e_off, r1),
             backward,
-            list_path: relative_path(anchor.list_path(), Some(self.tree.nodes[p].path.as_str())),
+            list_path: relative_path(anchor.list_path(), Some(self.tree.nodes[p].path.as_str()))
+                .into(),
         };
         (provider.call)(&range)
     }
@@ -308,23 +339,28 @@ impl RuntimeCore {
             .tree
             .virtual_document_copy_provider(list_node)
             .map(|(_, p)| p.revision);
+        let mut flags = if backward { HostCopyState::FLAG_BACKWARD } else { 0 };
+        let doc_copy_revision = match doc_copy_revision {
+            Some(rev) => {
+                flags |= HostCopyState::FLAG_HAS_DOC_COPY_REV;
+                rev
+            }
+            None => 0,
+        };
         Some(HostCopyState {
-            first_row_key: v.keys[r0].clone(),
-            last_row_key: v.keys[r1].clone(),
-            group_path: v.selection.scope.group_path.clone(),
+            first_row_key: v.keys[r0].as_str().into(),
+            last_row_key: v.keys[r1].as_str().into(),
+            group_path: v.selection.scope.group_path.as_deref().map(Box::<str>::from),
             total_rows: r1 - r0 + 1,
             keys_hash: hash_keys(&v.keys[r0..=r1]),
             doc_copy_revision,
-            checked_doc_copy: false,
             last_validated_commit: self.commit.commits,
             cached_r0: r0,
             next_rel_row: 0,
             unbuilt_rows: 0,
-            backward,
             texts: Vec::new(),
             out: CopyJoin::default(),
-            row_limit_reached: false,
-            byte_limit_reached: false,
+            flags,
             anchor,
             focus,
         })
@@ -362,7 +398,7 @@ impl RuntimeCore {
                     .tree
                     .virtual_document_copy_provider(list_node)
                     .map(|(_, p)| p.revision)
-                    != st.doc_copy_revision
+                    != st.doc_copy_revision()
             {
                 return (
                     SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged),
@@ -401,8 +437,8 @@ impl RuntimeCore {
         if budget.max_rows == 0 || budget.max_bytes == 0 {
             return (SelectionCopyStep::Pending(st.progress()), false);
         }
-        if !st.checked_doc_copy {
-            st.checked_doc_copy = true;
+        if !st.has(HostCopyState::FLAG_CHECKED_DOC_COPY) {
+            HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_CHECKED_DOC_COPY, true);
             if let Some(ra) = v.index_of(st.anchor.row_key())
                 && let Some(rb) = v.index_of(st.focus.row_key())
                 && let Some(text) =
@@ -411,7 +447,7 @@ impl RuntimeCore {
                 let sel = TextSelection {
                     texts: Vec::new(),
                     text: text.clone(),
-                    backward: st.backward,
+                    backward: st.has(HostCopyState::FLAG_BACKWARD),
                     truncated: false,
                 };
                 return (
@@ -426,11 +462,13 @@ impl RuntimeCore {
         let r0 = st.cached_r0;
         let r1 = r0 + st.total_rows - 1;
         let (mut step_rows, step_bytes_start) = (0usize, st.out.text().len());
+        let mut backward = st.has(HostCopyState::FLAG_BACKWARD);
         while st.next_rel_row < st.total_rows {
             if step_rows > 0
                 && (step_rows >= budget.max_rows
                     || st.out.text().len().saturating_sub(step_bytes_start) >= budget.max_bytes)
             {
+                HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_BACKWARD, backward);
                 return (SelectionCopyStep::Pending(st.progress()), false);
             }
             let r = r0 + st.next_rel_row;
@@ -444,7 +482,7 @@ impl RuntimeCore {
                 r1,
                 &st.anchor,
                 &st.focus,
-                &mut st.backward,
+                &mut backward,
                 &mut st.unbuilt_rows,
                 max_unbuilt,
                 max_bytes,
@@ -459,7 +497,7 @@ impl RuntimeCore {
                     step_rows += 1;
                 }
                 Ok(RowStepOutcome::ByteCapped) => {
-                    st.byte_limit_reached = true;
+                    HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_BYTE_LIMIT, true);
                     break;
                 }
                 Ok(RowStepOutcome::MissingChild) => {
@@ -469,14 +507,17 @@ impl RuntimeCore {
                     );
                 }
                 Err(()) => {
-                    st.row_limit_reached = true;
+                    HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_ROW_LIMIT, true);
                     break;
                 }
             }
         }
+        HostCopyState::set_flag(&mut st.flags, HostCopyState::FLAG_BACKWARD, backward);
 
+        let row_limit_reached = st.has(HostCopyState::FLAG_ROW_LIMIT);
+        let byte_limit_reached = st.has(HostCopyState::FLAG_BYTE_LIMIT);
         let drawn = std::mem::take(&mut st.out).finish();
-        if drawn.is_empty() && !st.row_limit_reached && !st.byte_limit_reached {
+        if drawn.is_empty() && !row_limit_reached && !byte_limit_reached {
             return (
                 SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared),
                 true,
@@ -485,14 +526,14 @@ impl RuntimeCore {
         let mut sel = TextSelection {
             texts: std::mem::take(&mut st.texts),
             text: drawn,
-            backward: st.backward,
-            truncated: st.row_limit_reached || st.byte_limit_reached,
+            backward,
+            truncated: row_limit_reached || byte_limit_reached,
         };
         let (text, html) =
             if let Some((p, copy_fn)) = self.host_selection_copy_provider(list_node, &st.anchor, &st.focus) {
                 let base = self.tree.nodes[p].path.as_str();
                 for piece in &mut sel.texts {
-                    piece.path = strip_base(&piece.path, base);
+                    strip_base_in_place(&mut piece.path, base);
                 }
                 if let Some(custom) = copy_fn(&sel) {
                     let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
@@ -511,8 +552,8 @@ impl RuntimeCore {
                 text,
                 html,
                 sel,
-                st.row_limit_reached,
-                st.byte_limit_reached,
+                row_limit_reached,
+                byte_limit_reached,
             )),
             true,
         )

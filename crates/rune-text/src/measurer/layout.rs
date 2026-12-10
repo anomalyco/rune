@@ -243,12 +243,18 @@ impl CustomTextLayout {
 
     /// Selection/highlight bounding boxes `(box_px, baseline_px)` covering byte range `a..b`.
     pub fn range_boxes(&self, a: usize, b: usize) -> Vec<(BoundingBox, f32)> {
+        self.range_boxes_with_lines(a, b).into_iter().map(|(bb, base, _)| (bb, base)).collect()
+    }
+
+    /// Selection/highlight bounding boxes `(box_px, baseline_px, line_index)` covering byte range `a..b`.
+    #[doc(hidden)]
+    pub fn range_boxes_with_lines(&self, a: usize, b: usize) -> Vec<(BoundingBox, f32, usize)> {
         let mut out = Vec::new();
         if a >= b {
             return out;
         }
         let s = self.scale;
-        for line in &self.measured.lines {
+        for (line_idx, line) in self.measured.lines.iter().enumerate() {
             let line_overlaps = line.bytes.start < b && a < line.bytes.end;
             let crosses_hard_break =
                 line.end == LineEnd::HardBreak && a <= line.bytes.end && line.bytes.end < b;
@@ -286,6 +292,7 @@ impl CustomTextLayout {
                 out.push((
                     BoundingBox::new(f64::from(x0 * s), f64::from(top), f64::from(x1 * s), f64::from(bot)),
                     base,
+                    line_idx,
                 ));
             }
         }
@@ -603,7 +610,7 @@ pub(crate) fn push_highlight_boxes(
     byte: u32,
     out: &mut Vec<PaintedDeco>,
 ) {
-    for (bb, _) in custom.range_boxes(range.start, range.end) {
+    for (bb, _, line_idx) in custom.range_boxes_with_lines(range.start, range.end) {
         let w = (bb.x1 - bb.x0) as f32;
         if w <= 0.0 {
             continue;
@@ -615,7 +622,7 @@ pub(crate) fn push_highlight_boxes(
         let top = (origin[1] + bb.y0 as f32 - vpad).round();
         let bot = (origin[1] + bb.y1 as f32 + vpad).round();
         let rect = [x0 - pad, top, w + 2.0 * pad, (bot - top).max(0.0)];
-        out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte));
+        out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).with_line(line_idx as u32));
     }
 }
 

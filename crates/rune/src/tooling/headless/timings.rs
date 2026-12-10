@@ -1,6 +1,8 @@
 //! Structured CPU and GPU per-pass timing telemetry and JSON export for deterministic headless
 //! rendering ([`PassTimings`], [`RenderPassTiming`]).
 
+use std::io::Write as _;
+
 use serde_json::{Value, json};
 
 use crate::time::Instant;
@@ -142,12 +144,16 @@ impl PassTimings {
 
     /// Serializes this timing record to a compact JSON string.
     pub fn to_json(&self) -> String {
-        serde_json::to_string(&self.to_json_value()).unwrap_or_else(|_| "{}".to_owned())
+        let mut w = JsonBuf::new(384 + self.passes.len() * 64, false);
+        w.write_pass_timings(self);
+        w.finish("{}")
     }
 
     /// Serializes this timing record to a pretty-printed JSON string.
     pub fn to_json_pretty(&self) -> String {
-        serde_json::to_string_pretty(&self.to_json_value()).unwrap_or_else(|_| "{}".to_owned())
+        let mut w = JsonBuf::new(512 + self.passes.len() * 96, true);
+        w.write_pass_timings(self);
+        w.finish("{}")
     }
 
     /// Serializes a sequence of frame timings to a [`serde_json::Value`] JSON array.
@@ -157,14 +163,176 @@ impl PassTimings {
 
     /// Serializes a sequence of frame timings to a compact JSON array string.
     pub fn export_series_json(frames: &[PassTimings]) -> String {
-        serde_json::to_string(&Self::export_series_json_value(frames))
-            .unwrap_or_else(|_| "[]".to_owned())
+        let cap = 2 + frames.iter().map(|f| 384 + f.passes.len() * 64).sum::<usize>();
+        let mut w = JsonBuf::new(cap, false);
+        w.write_array(frames, JsonBuf::write_pass_timings);
+        w.finish("[]")
     }
 
     /// Serializes a sequence of frame timings to a pretty-printed JSON array string.
     pub fn export_series_json_pretty(frames: &[PassTimings]) -> String {
-        serde_json::to_string_pretty(&Self::export_series_json_value(frames))
-            .unwrap_or_else(|_| "[]".to_owned())
+        let cap = 2 + frames.iter().map(|f| 512 + f.passes.len() * 96).sum::<usize>();
+        let mut w = JsonBuf::new(cap, true);
+        w.write_array(frames, JsonBuf::write_pass_timings);
+        w.finish("[]")
+    }
+}
+
+struct JsonBuf {
+    buf: Vec<u8>,
+    pretty: bool,
+    depth: usize,
+    need_comma: bool,
+}
+
+impl JsonBuf {
+    fn new(cap: usize, pretty: bool) -> Self {
+        Self { buf: Vec::with_capacity(cap), pretty, depth: 0, need_comma: false }
+    }
+
+    fn finish(self, fallback: &str) -> String {
+        String::from_utf8(self.buf).unwrap_or_else(|_| fallback.to_owned())
+    }
+
+    fn newline_indent(&mut self) {
+        if self.pretty {
+            self.buf.push(b'\n');
+            for _ in 0..self.depth {
+                self.buf.extend_from_slice(b"  ");
+            }
+        }
+    }
+
+    fn obj(&mut self, f: impl FnOnce(&mut Self)) {
+        self.buf.push(b'{');
+        if self.pretty {
+            self.depth += 1;
+        }
+        let prev = self.need_comma;
+        self.need_comma = false;
+        f(self);
+        let had_items = self.need_comma;
+        self.need_comma = prev;
+        if self.pretty {
+            self.depth -= 1;
+        }
+        if had_items {
+            self.newline_indent();
+        }
+        self.buf.push(b'}');
+    }
+
+    fn write_array<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        if items.is_empty() {
+            self.buf.extend_from_slice(b"[]");
+            return;
+        }
+        self.buf.push(b'[');
+        if self.pretty {
+            self.depth += 1;
+        }
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                self.buf.push(b',');
+            }
+            self.newline_indent();
+            f(self, item);
+        }
+        if self.pretty {
+            self.depth -= 1;
+        }
+        self.newline_indent();
+        self.buf.push(b']');
+    }
+
+    fn field(&mut self, key: &str) {
+        if self.need_comma {
+            self.buf.push(b',');
+        }
+        self.need_comma = true;
+        self.newline_indent();
+        self.buf.push(b'"');
+        self.buf.extend_from_slice(key.as_bytes());
+        self.buf.extend_from_slice(if self.pretty { b"\": " } else { b"\":" });
+    }
+
+    fn u32_field(&mut self, key: &str, v: u32) {
+        self.field(key);
+        write!(self.buf, "{v}").ok();
+    }
+
+    fn u64_field(&mut self, key: &str, v: u64) {
+        self.field(key);
+        write!(self.buf, "{v}").ok();
+    }
+
+    fn bool_field(&mut self, key: &str, v: bool) {
+        self.field(key);
+        self.buf.extend_from_slice(if v { b"true" } else { b"false" });
+    }
+
+    fn f64_field(&mut self, key: &str, v: f64) {
+        self.field(key);
+        if v.is_finite() {
+            serde_json::to_writer(&mut self.buf, &v).ok();
+        } else {
+            self.buf.extend_from_slice(b"null");
+        }
+    }
+
+    fn opt_f64_field(&mut self, key: &str, v: Option<f64>) {
+        self.field(key);
+        match v {
+            Some(x) if x.is_finite() => {
+                serde_json::to_writer(&mut self.buf, &x).ok();
+            }
+            _ => self.buf.extend_from_slice(b"null"),
+        }
+    }
+
+    fn str_field(&mut self, key: &str, s: &str) {
+        self.field(key);
+        serde_json::to_writer(&mut self.buf, s).ok();
+    }
+
+    fn write_render_pass(&mut self, p: &RenderPassTiming) {
+        self.obj(|j| {
+            j.f64_field("cpu_ms", round_ms(p.cpu_ms));
+            j.opt_f64_field("gpu_ms", p.gpu_ms.map(round_ms));
+            j.str_field("name", &p.name);
+            j.u32_field("pass_count", p.pass_count);
+        });
+    }
+
+    fn write_pass_timings(&mut self, t: &PassTimings) {
+        self.obj(|j| {
+            j.field("cache_counts");
+            j.obj(|j| {
+                j.u32_field("memo_hits", t.cache_counts.memo_hits);
+                j.u32_field("memo_misses", t.cache_counts.memo_misses);
+                j.u32_field("paint_hits", t.cache_counts.paint_hits);
+                j.u32_field("paint_misses", t.cache_counts.paint_misses);
+            });
+            j.u32_field("cache_hits", t.cache_hits);
+            j.u32_field("cache_misses", t.cache_misses);
+            j.f64_field("encode_ms", round_ms(t.encode_ms));
+            j.u32_field("extra_passes", t.extra_passes);
+            j.u64_field("frame_index", t.frame_index);
+            j.opt_f64_field("gpu_ms", t.gpu_ms.map(round_ms));
+            j.u32_field("instance_count", t.instance_count);
+            j.u64_field("layer_allocations", t.layer_allocations);
+            j.u64_field("layer_bytes", t.layer_bytes);
+            j.u32_field("layer_targets", t.layer_targets);
+            j.f64_field("layout_ms", round_ms(t.layout_ms));
+            j.f64_field("paint_ms", round_ms(t.paint_ms));
+            j.field("passes");
+            j.write_array(&t.passes, JsonBuf::write_render_pass);
+            j.u32_field("settle_passes", t.settle_passes);
+            j.bool_field("settled", t.settled);
+            j.f64_field("time_s", sanitize_time_s(t.time_s));
+            j.f64_field("total_cpu_ms", round_ms(t.total_cpu_ms()));
+            j.f64_field("update_ms", round_ms(t.update_ms));
+        });
     }
 }
 

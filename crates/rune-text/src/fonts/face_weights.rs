@@ -22,9 +22,8 @@ static DECLARED: Mutex<&'static [FaceWeights]> = Mutex::new(&[]);
 /// Declares the weights the app's faces answer, as its `@font-face` rules would. Call it before
 /// the first [`crate::TextSystem`] is made: faces are registered then.
 pub fn set_face_weights(faces: &'static [FaceWeights]) {
-    if let Ok(mut d) = DECLARED.lock() {
-        *d = faces;
-    }
+    let Ok(mut d) = DECLARED.lock() else { return };
+    *d = faces;
 }
 
 /// The range declared for the face of `family` with its own `weight` (a browser's page fonts
@@ -32,7 +31,8 @@ pub fn set_face_weights(faces: &'static [FaceWeights]) {
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]
 pub fn declared(family: &str, weight: f32) -> Option<(f32, f32)> {
-    range_in(*DECLARED.lock().ok()?, family, weight)
+    let faces = *DECLARED.lock().ok()?;
+    range_in(faces, family, weight)
 }
 
 fn range_in(faces: &[FaceWeights], family: &str, weight: f32) -> Option<(f32, f32)> {

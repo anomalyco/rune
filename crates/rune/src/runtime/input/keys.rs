@@ -38,12 +38,14 @@ fn classify_command_dispatch(ev: &KeyEvent, commands: &crate::edit::KeyCommands)
     }
 }
 
-fn read_only_allows_key(ev: &KeyEvent) -> bool {
+fn read_only_allows_key(ev: &KeyEvent, platform: crate::KeyPlatform) -> bool {
+    if ev.edit_command_on(platform) == Some('a') {
+        return true;
+    }
     match &ev.key {
         crate::edit::Key::Left | crate::edit::Key::Right | crate::edit::Key::Up | crate::edit::Key::Down
         | crate::edit::Key::Home | crate::edit::Key::End | crate::edit::Key::Escape => true,
-        crate::edit::Key::Command(_) => ev.edit_command() == Some('a'),
-        _ => matches!(ev.control_binding(), Some('a' | 'e' | 'b' | 'f' | 'p' | 'n')),
+        _ => matches!(ev.control_binding_on(platform), Some('a' | 'e' | 'b' | 'f' | 'p' | 'n')),
     }
 }
 
@@ -195,6 +197,8 @@ impl RuntimeCore {
         }
         one.physical_key = None;
         let read_only = self.focused_input_read_only();
+        let key_platform = self.kbd.key_platform;
+        let mac = key_platform == crate::KeyPlatform::Mac;
         // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
         if ev.key == crate::edit::Key::Tab
             && !ev.mods.cmd
@@ -208,19 +212,19 @@ impl RuntimeCore {
             })
         {
             let layout = self.focused_layout();
-            if self.with_focused(app, |e| e.key_in(ev, layout.as_ref().map(TextLayout::view)), one) {
+            if self.with_focused(app, |e| e.key_in_on(ev, layout.as_ref().map(TextLayout::view), key_platform), one) {
                 return Handled;
             }
         }
         if self.focus_key(app, ev, shown, layer_scope, one) { return Handled; }
-        if ev.edit_command() == Some('v') && let Some(target) = self.paste_target() {
+        if ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
             self.queue_paste_request(Some(target));
             one.local_only = true;
             return Handled;
         }
-        if let Some(cmd) = ev.edit_command().filter(|c| matches!(c, 'c' | 'x'))
+        if let Some(cmd) = ev.edit_command_on(key_platform).filter(|c| matches!(c, 'c' | 'x'))
             && self.copy_or_cut_focused(app, cmd == 'x', one)
         {
             if cmd == 'c' { one.local_only = true; }
@@ -234,27 +238,34 @@ impl RuntimeCore {
         }
         let input_handles = if cmd_dispatch == CommandDispatch::SuppressText {
             false
+        } else if matches!(&ev.key, crate::edit::Key::Text(_))
+            && (one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta())
+        {
+            false
+        } else if ev.control_binding_on(key_platform).is_some() {
+            true
+        } else if matches!(&ev.key, crate::edit::Key::Command(_))
+            || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some())
+        {
+            match ev.edit_command_on(key_platform) {
+                Some('a') => true,
+                Some('z') => !read_only,
+                Some('y') => !read_only && !mac,
+                Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord_on(ev, key_platform).is_some()),
+                _ => false,
+            }
         } else {
             match &ev.key {
                 crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
                 | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::CapsLock | crate::edit::Key::NumLock | crate::edit::Key::ScrollLock | crate::edit::Key::ModeChange | crate::edit::Key::GroupNext | crate::edit::Key::Pause
                 | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward => false,
-                crate::edit::Key::Command(_) => match ev.edit_command() {
-                    Some('a') => true,
-                    Some('z') => !read_only,
-                    Some('y') => !read_only && !cfg!(any(target_os = "macos", target_os = "ios")),
-                    Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord(ev).is_some()),
-                    _ => false,
-                },
-                // Hyper / distinct XKB Meta chords never insert text and reach app key handlers.
-                crate::edit::Key::Text(_) if one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta() => false,
                 // Alt+Space is the window menu's, so a field leaves it to the shell.
-                _ if ev.is_window_menu_chord() => false,
-                _ => !ev.is_command_chord() || ev.control_binding().is_some(),
+                _ if ev.is_window_menu_chord_on(key_platform) => false,
+                _ => !ev.is_command_chord_on(key_platform),
             }
         };
         if input_handles && (!read_only || self.focused_input().is_some_and(|i| i.access.is_some())) {
-            if read_only && !read_only_allows_key(ev) {
+            if read_only && !read_only_allows_key(ev, key_platform) {
                 one.live_only();
                 return Handled;
             }
@@ -263,12 +274,12 @@ impl RuntimeCore {
                 app,
                 |e| {
                     let view = layout.as_ref().map(TextLayout::view);
-                    if read_only { e.key_in_read_only(ev, view) } else { e.key_in(ev, view) }
+                    if read_only { e.key_in_read_only_on(ev, view, key_platform) } else { e.key_in_on(ev, view, key_platform) }
                 },
                 one,
             ) {
                 #[cfg(any(target_os = "linux", test))]
-                if ev.edit_command() == Some('a') {
+                if ev.edit_command_on(key_platform) == Some('a') {
                     self.primary_selection_changed();
                 }
                 return Handled;
@@ -286,7 +297,7 @@ impl RuntimeCore {
             return Handled;
         }
         one.physical_key = None;
-        if ev.edit_command() == Some('v') && self.app_paste_handler().is_some() {
+        if ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
             self.queue_paste_request(None);
             one.local_only = true;
             return Handled;
@@ -495,6 +506,7 @@ impl RuntimeCore {
         self.release_hover_hold();
         self.drop_scroll_holds();
         let (id, page, stick) = (self.tree.nodes[i].id, f64::from(self.tree.nodes[i].local.h * 0.9), self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom));
+        self.cancel_glide_reveal_for(id);
         let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| { st.fold_slack(); (st.offset, st.max, to(st.offset, st.max, page).clamp(0.0, st.max)) }) else { return false };
         let snapped = self.snap_step_target(i, false, before, raw, max, (raw - before).signum(), directional && raw != before);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
@@ -699,3 +711,7 @@ mod key_preview_tests;
 #[cfg(test)]
 #[path = "key_scroll_tests.rs"]
 mod key_scroll_tests;
+
+#[cfg(test)]
+#[path = "key_platform_tests.rs"]
+mod key_platform_tests;

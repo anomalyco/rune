@@ -248,13 +248,10 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 }
                 Priority::Prewarm => state.pending.push_back(queued),
             }
-            let need_spawn = self.thread.is_none() || state.worker_exited;
-            if !need_spawn {
-                self.shared.work_cv.notify_one();
-            }
-            need_spawn
+            self.thread.is_none() || state.worker_exited
         };
         if !need_spawn {
+            self.shared.work_cv.notify_one();
             return EnqueueStatus::Pending;
         }
         if let Some(old) = self.thread.take() {
@@ -331,16 +328,19 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
     pub fn cancel_prewarm_only(&mut self) {
         let removed: Vec<Queued<J>> = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut kept = VecDeque::with_capacity(state.pending.len());
             let mut dropped = Vec::new();
-            while let Some(job) = state.pending.pop_front() {
+            // One pass around the ring in place: kept `Demand` jobs return to the back in their
+            // original order, so the queue keeps its own buffer instead of allocating a second one.
+            for _ in 0..state.pending.len() {
+                let Some(job) = state.pending.pop_front() else {
+                    break;
+                };
                 if job.priority == Priority::Prewarm {
                     dropped.push(job);
                 } else {
-                    kept.push_back(job);
+                    state.pending.push_back(job);
                 }
             }
-            state.pending = kept;
             dropped
         };
         drop(removed);
@@ -518,7 +518,9 @@ impl CompileWorker {
         let on_start = Arc::clone(&self.on_compile_start);
         self.core.enqueue(key, priority, wake, payload, move |job_key, job, cancel| {
             #[cfg(any(test, feature = "test-hooks"))]
-            if let Some(hook) = on_start.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let hook = on_start.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(hook) = hook {
                 hook(job_key, cancel);
             }
             if cancel.load(Ordering::Acquire) {
@@ -565,7 +567,8 @@ impl CompileWorker {
     }
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
-        let mut deduped = Vec::new();
+        let specs = specs.into_iter();
+        let mut deduped = Vec::with_capacity(specs.size_hint().0.min(MAX_SHADER_PIPELINES));
         for spec in specs {
             if deduped.len() >= MAX_SHADER_PIPELINES {
                 break;

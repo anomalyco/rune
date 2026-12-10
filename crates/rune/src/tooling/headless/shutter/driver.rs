@@ -331,6 +331,7 @@ fn run_shuttered_frame(
                     ui.set_element_shaders(ort.element_shaders());
                     ui.set_layer_masks(ort.layer_masks());
                     ui.set_layer_motion_blurs(ort.layer_motion_blurs());
+                    ui.set_backdrop_filters(ort.backdrop_filters());
                     ui.prepare_ui(&state.gpu.device, &state.gpu.queue, &mut ort.text.atlas, &ort.instances, (state.wp, state.hp));
                     ui.draw_over(&mut encoder, view);
                 }
@@ -534,19 +535,45 @@ fn run_shuttered_frame(
                 tree["settle"] = outcome.to_json();
             }
             crate::tooling::apply_tree_hook(&mut tree);
-            let text = serde_json::to_string_pretty(&tree).unwrap();
-            if at_snap && let Err(err) = crate::tooling::try_write_tree_file(base, &text) {
-                state.error.get_or_insert(err);
-            }
-            for &(frame, idx) in &state.tree_frames {
-                if frame == ctx.k
-                    && let Err(err) = crate::tooling::try_write_tree_file(&crate::tooling::tree_at_path(base, idx), &text)
-                {
+            if has_extra {
+                // Several files share one rendered text.
+                let text = serde_json::to_string_pretty(&tree).unwrap();
+                if at_snap && let Err(err) = crate::tooling::try_write_tree_file(base, &text) {
                     state.error.get_or_insert(err);
                 }
+                for &(frame, idx) in &state.tree_frames {
+                    if frame == ctx.k
+                        && let Err(err) = crate::tooling::try_write_tree_file(
+                            &crate::tooling::tree_at_path(base, idx),
+                            &text,
+                        )
+                    {
+                        state.error.get_or_insert(err);
+                    }
+                }
+            } else if let Err(err) = write_tree_pretty(base, &tree) {
+                // One file: stream the pretty JSON to it instead of building it all in a String.
+                state.error.get_or_insert(err);
             }
         }
     }
+}
+
+/// Writes `tree` as pretty JSON to `path` through a buffered file, the bytes
+/// `crate::tooling::try_write_tree_file` would write for `serde_json::to_string_pretty`, without
+/// holding the whole text in memory. Creates the parent folder, as it does.
+fn write_tree_pretty(path: &std::path::Path, tree: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let written = std::fs::File::create(path).and_then(|file| {
+        let mut out = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut out, tree)?;
+        out.flush()
+    });
+    written.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

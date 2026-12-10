@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, TxHandler, col, el, icon, rich, row, text};
@@ -97,13 +98,25 @@ impl TreeItem {
             .radius(style.radius)
             .motion(k.motion.control);
         // What the trailing counts and badge show, said in words; the glyphs and dot stay out.
-        let mut said = Vec::new();
+        let mut said = String::new();
         if let Some((add, del)) = self.changes {
-            if add > 0 { said.push(format!("{add} added")); }
-            if del > 0 { said.push(format!("{del} removed")); }
+            if add > 0 {
+                write!(said, "{add} added").ok();
+            }
+            if del > 0 {
+                if !said.is_empty() {
+                    said.push_str(", ");
+                }
+                write!(said, "{del} removed").ok();
+            }
         }
-        said.extend(self.badge.clone());
-        e = e.description(said.join(", "));
+        if let Some(badge) = self.badge.as_deref() {
+            if !said.is_empty() {
+                said.push_str(", ");
+            }
+            said.push_str(badge);
+        }
+        e = e.description(said);
         e = if r.selected { e.fill(style.selected) } else { k.apply_hover_motion(e.hover(style.hover)) };
         if r.cursor && r.is_multi() {
             e = e.outline(1.0, -1.0, c.border_focus);

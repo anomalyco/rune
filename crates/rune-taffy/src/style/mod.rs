@@ -1,20 +1,31 @@
 //! Compact node style representation (64 bytes inline — one CPU cache line — vs 552 bytes for `taffy::Style`).
 //!
-//! Stores the hot Flexbox/Block/Core properties inline in 56 bytes plus an 8-byte `Option<Box<Style>>`
-//! for cold CSS properties (Grid tracks/placement, non-zero margin/border/inset, `aspect_ratio`,
-//! or exotic sizing keywords).
+//! Stores the hot Flexbox/Block/Core properties inline in 56 bytes plus an 8-byte
+//! `Option<Rc<ColdStyle>>` shared across clones (`El`, `Node`, and `LayoutStore`):
+//! - `ColdStyle::BoxModel` (~104 B) holds common box-model and item-placement fields (`margin`,
+//!   `inset`, `border`, exact-`f32` `gap` / `flex_grow` / `flex_shrink`, `flex_basis`,
+//!   `aspect_ratio`, non-named `grid_row` / `grid_column`, `position`, `contain`,
+//!   `justify_items`, `justify_self`, `grid_auto_flow`).
+//! - `ColdStyle::Full(Box<Style>)` handles CSS Grid container tracks/areas/names and exotic
+//!   layout properties without inflating `size_of::<ColdStyle>()`.
 
 #![forbid(unsafe_code)]
 
+use std::rc::Rc;
+
 use taffy::geometry::{Line, Point, Rect, Size};
 use taffy::style::{
-    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, BlockContainerStyle,
-    BlockItemStyle, BoxGenerationMode, BoxSizing, CompactLength, Contain, CoreStyle, Dimension, Direction, Display,
-    FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItemStyle, GridAutoFlow, GridContainerStyle, GridItemStyle,
-    GridPlacement, GridTemplateComponent, JustifyContent, JustifyItems, JustifySelf, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
-    RepetitionCount, Style, TextAlign, TrackSizingFunction,
+    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety,
+    BlockContainerStyle, BlockItemStyle, BoxGenerationMode, BoxSizing, CompactLength, Contain,
+    CoreStyle, Dimension, Direction, Display, FlexDirection, FlexWrap, FlexboxContainerStyle,
+    FlexboxItemStyle, GridAutoFlow, GridContainerStyle, GridItemStyle, GridPlacement,
+    GridTemplateComponent, JustifyContent, JustifyItems, JustifySelf, LengthPercentage,
+    LengthPercentageAuto, OofItemStyle, Overflow, Position, RepetitionCount, Style, TextAlign,
+    TrackSizingFunction,
 };
 use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, length, line, minmax, repeat, span};
+
+use cold::{BoxModelStyle, ColdStyle, ColdTier, CompactGridPlacement, pack_rect_lpa};
 
 const IDX_SIZE_W: usize = 0;
 const IDX_SIZE_H: usize = 1;
@@ -140,26 +151,31 @@ fn has_grid_container_fields(s: &Style) -> bool {
 }
 
 #[inline(always)]
-fn has_cold_fields(s: &Style) -> bool {
+fn has_full_only_fields(s: &Style) -> bool {
     s.display == Display::Grid
-        || s.aspect_ratio.is_some()
-        || !rect_is_zero_lpa(&s.margin)
-        || !rect_is_auto_lpa(&s.inset)
-        || !rect_is_zero_lp(&s.border)
         || s.box_sizing != BoxSizing::BorderBox
         || s.direction != Direction::Ltr
         || s.scrollbar_width != 0.0
-        || s.contain != Contain::NONE
-        || s.justify_items != AlignItems::NORMAL
-        || s.justify_self.is_some()
         || s.text_align != TextAlign::Auto
         || s.item_is_table
         || s.item_is_replaced
         || s.item_is_compressible_replaced
+        || has_grid_container_fields(s)
+}
+
+#[inline(always)]
+fn has_cold_fields(s: &Style) -> bool {
+    has_full_only_fields(s)
+        || s.aspect_ratio.is_some()
+        || !rect_is_zero_lpa(&s.margin)
+        || !rect_is_auto_lpa(&s.inset)
+        || !rect_is_zero_lp(&s.border)
+        || s.contain != Contain::NONE
+        || s.justify_items != AlignItems::NORMAL
+        || s.justify_self.is_some()
         || s.grid_auto_flow != GridAutoFlow::Row
         || s.grid_row != Line { start: GridPlacement::Auto, end: GridPlacement::Auto }
         || s.grid_column != Line { start: GridPlacement::Auto, end: GridPlacement::Auto }
-        || has_grid_container_fields(s)
 }
 
 #[inline(always)]
@@ -195,12 +211,16 @@ const fn encode_position(p: Position) -> Option<u8> {
 }
 
 #[inline(always)]
-fn decode_position(mode_flags: u8, extra: Option<&Style>) -> Position {
+fn decode_position(mode_flags: u8, extra: Option<&ColdStyle>) -> Position {
     match (mode_flags & MODE_POS_MASK) >> MODE_POS_SHIFT {
         0 => Position::Static,
         1 => Position::Relative,
         2 => Position::Absolute,
-        _ => extra.map_or(Position::Static, |s| s.position),
+        _ => match extra {
+            Some(ColdStyle::BoxModel(bm)) => bm.position,
+            Some(ColdStyle::Full(s)) => s.position,
+            None => Position::Static,
+        },
     }
 }
 
@@ -311,12 +331,15 @@ const fn encode_wrap(w: FlexWrap) -> Option<u8> {
 }
 
 #[inline(always)]
-fn decode_wrap(box_flags: u8, extra: Option<&Style>) -> FlexWrap {
+fn decode_wrap(box_flags: u8, extra: Option<&ColdStyle>) -> FlexWrap {
     match (box_flags >> 2) & 0b11 {
         0 => FlexWrap::NoWrap,
         1 => FlexWrap::Wrap,
         2 => FlexWrap::WrapReverse,
-        _ => extra.map_or(FlexWrap::Wrap, |s| s.flex_wrap),
+        _ => match extra {
+            Some(ColdStyle::Full(s)) => s.flex_wrap,
+            _ => FlexWrap::Wrap,
+        },
     }
 }
 
@@ -358,7 +381,7 @@ pub struct CompactStyle {
     len_tags: u16,
     box_flags: u8,
     /// Bits 0..3: `Display`.
-    /// Bits 3..5: `Position` (`Static`, `Relative`, `Absolute`).
+    /// Bits 3..5: `Position` (`Static`, `Relative`, `Absolute`, or `0b11` sentinel for cold).
     /// Bit 5: `gap.width` is `Percent`.
     /// Bit 6: `gap.height` is `Percent`.
     /// Bit 7: `flex_basis` is `Length(0.0)` (otherwise `Auto`).
@@ -367,7 +390,7 @@ pub struct CompactStyle {
     align_self_u8: u8,
     justify_content_u8: u8,
     align_content_u8: u8,
-    extra: Option<Box<Style>>,
+    extra: Option<Rc<ColdStyle>>,
 }
 
 const _: () = assert!(core::mem::size_of::<CompactStyle>() <= 64);
@@ -441,6 +464,19 @@ impl CompactStyle {
         }
     }
 
+    #[inline(always)]
+    fn is_full(&self) -> bool {
+        matches!(self.extra.as_deref(), Some(ColdStyle::Full(_)))
+    }
+
+    #[inline(always)]
+    fn full_style(&self) -> Option<&Style> {
+        match self.extra.as_deref() {
+            Some(ColdStyle::Full(s)) => Some(s),
+            _ => None,
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn clone_cold(&self) -> Self {
@@ -461,18 +497,89 @@ impl CompactStyle {
         }
     }
 
+    #[inline(always)]
+    fn apply_inline_resume(&mut self, r: cold::InlineResume) {
+        self.gap_w_bf16 = r.gap_w_bf16;
+        self.gap_h_bf16 = r.gap_h_bf16;
+        self.flex_grow_bf16 = r.flex_grow_bf16;
+        self.flex_shrink_bf16 = r.flex_shrink_bf16;
+        self.mode_flags = (self.mode_flags & MODE_DISPLAY_MASK) | r.mode_non_display;
+    }
+
+    /// Mutates a non-`Full` style in the compact `BoxModelStyle` cold tier using copy-on-write
+    /// (`Rc::make_mut`), collapsing back to inline (`extra = None`) if all cold properties
+    /// return to their inline-representable values.
+    #[cold]
+    #[inline(never)]
+    fn modify_box_model(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
+        debug_assert!(!self.is_full());
+        if let Some(rc) = &mut self.extra {
+            let outcome = {
+                let ColdStyle::BoxModel(bm) = Rc::make_mut(rc) else {
+                    unreachable!("caller checked !self.is_full()");
+                };
+                f(bm);
+                match bm.can_pack_inline() {
+                    Some(resume) => Ok(resume),
+                    None => Err(encode_position(bm.position).unwrap_or(0b11)),
+                }
+            };
+            match outcome {
+                Ok(resume) => {
+                    self.apply_inline_resume(resume);
+                    self.extra = None;
+                }
+                Err(pos_code) => {
+                    self.mode_flags =
+                        (self.mode_flags & !MODE_POS_MASK) | (pos_code << MODE_POS_SHIFT);
+                }
+            }
+        } else {
+            let mut bm = BoxModelStyle::from_inline(self);
+            f(&mut bm);
+            if let Some(resume) = bm.can_pack_inline() {
+                self.apply_inline_resume(resume);
+                return;
+            }
+            let pos_code = encode_position(bm.position).unwrap_or(0b11);
+            self.mode_flags = (self.mode_flags & !MODE_POS_MASK) | (pos_code << MODE_POS_SHIFT);
+            self.extra = Some(Rc::new(ColdStyle::BoxModel(bm)));
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
         let whole = self.whole_rows();
-        let mut next = if let Some(mut b) = self.extra.take() {
-            f(&mut b);
-            Self::from_boxed_style(b)
-        } else {
-            let mut s = self.to_style();
-            f(&mut s);
-            Self::from_style(s)
-        };
+        if let Some(rc) = &mut self.extra
+            && matches!(rc.as_ref(), ColdStyle::Full(_))
+        {
+            let (mut next, tier) = {
+                let ColdStyle::Full(b) = Rc::make_mut(rc) else {
+                    unreachable!();
+                };
+                f(b);
+                Self::pack_inline(b)
+            };
+            if whole {
+                next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
+            }
+            match tier {
+                ColdTier::Full => {
+                    // Reuse the uniquely owned `Rc<ColdStyle::Full(Box<Style>)>` in place.
+                    next.extra = self.extra.take();
+                }
+                ColdTier::BoxModel(bm) => {
+                    next.extra = Some(Rc::new(ColdStyle::BoxModel(bm)));
+                }
+                ColdTier::Inline => {}
+            }
+            *self = next;
+            return;
+        }
+        let mut s = self.to_style();
+        f(&mut s);
+        let mut next = Self::from_style(s);
         if whole {
             next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }
@@ -598,6 +705,9 @@ impl CompactStyle {
     }
 }
 
+mod cold;
 mod convert;
 mod setters;
+#[cfg(test)]
+mod tests;
 mod traits;

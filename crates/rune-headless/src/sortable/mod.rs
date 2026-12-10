@@ -195,6 +195,13 @@ pub enum SortableEffect {
     ScrollTo(f32),
 }
 
+/// Generates `self`-consuming builder setters, each keeping its own docs.
+macro_rules! setters {
+    ($($(#[$m:meta])* $name:ident($v:ident: $ty:ty) => $field:ident = $rhs:expr;)*) => {
+        $($(#[$m])* pub fn $name(mut self, $v: $ty) -> Self { self.$field = $rhs; self })*
+    };
+}
+
 /// Explicit caller-owned state machine for a sortable list or group set.
 #[derive(Debug, PartialEq)]
 pub struct SortableState {
@@ -212,18 +219,9 @@ pub struct SortableState {
 
 impl Clone for SortableState {
     fn clone(&self) -> Self {
-        Self {
-            phase: self.phase.clone(),
-            axis: self.axis,
-            keyboard_mode: self.keyboard_mode,
-            auto_scroll: self.auto_scroll,
-            drop_onto_fraction: self.drop_onto_fraction,
-            cancel_cross: self.cancel_cross,
-            scroll_offset: self.scroll_offset,
-            last_scroll_clock: self.last_scroll_clock,
-            last_announcement: self.last_announcement.clone(),
-            swallow_click: self.swallow_click,
-        }
+        let mut state = Self::new();
+        state.clone_from(self);
+        state
     }
 
     fn clone_from(&mut self, source: &Self) {
@@ -235,15 +233,9 @@ impl Clone for SortableState {
         self.cancel_cross = source.cancel_cross;
         self.scroll_offset = source.scroll_offset;
         self.last_scroll_clock = source.last_scroll_clock;
-        match (&mut self.last_announcement, &source.last_announcement) {
-            (Some(dst), Some(src)) => {
-                dst.clone_from(src);
-                if dst.capacity() > 1024 && dst.len() < 256 {
-                    dst.shrink_to(1024);
-                }
-            }
-            (_, Some(src)) => self.last_announcement = Some(src.clone()),
-            (dst, None) => *dst = None,
+        match &source.last_announcement {
+            Some(src) => self.set_announcement(src),
+            None => self.last_announcement = None,
         }
         self.swallow_click = source.swallow_click;
     }
@@ -273,38 +265,21 @@ impl SortableState {
         }
     }
 
-    /// Sets the primary reorder axis.
-    pub fn axis(mut self, axis: SortableAxis) -> Self {
-        self.axis = axis;
-        self
-    }
-
-    /// Sets the keyboard reorder mode.
-    pub fn keyboard_mode(mut self, mode: SortableKeyboardMode) -> Self {
-        self.keyboard_mode = mode;
-        self
-    }
-
-    /// Configures edge auto-scroll during pointer drags.
-    pub fn auto_scroll(mut self, config: AutoScrollConfig) -> Self {
-        self.auto_scroll = config;
-        self
-    }
-
-    /// Sets the fraction (`0.0..=0.8`) of an item's extent reserved for its centre `drop_onto`
-    /// nesting zone (`0.0` disables drop-onto targeting).
-    pub fn drop_onto_fraction(mut self, fraction: f32) -> Self {
-        self.drop_onto_fraction =
+    setters! {
+        /// Sets the primary reorder axis.
+        axis(axis: SortableAxis) => axis = axis;
+        /// Sets the keyboard reorder mode.
+        keyboard_mode(mode: SortableKeyboardMode) => keyboard_mode = mode;
+        /// Configures edge auto-scroll during pointer drags.
+        auto_scroll(config: AutoScrollConfig) => auto_scroll = config;
+        /// Sets the fraction (`0.0..=0.8`) of an item's extent reserved for its centre `drop_onto`
+        /// nesting zone (`0.0` disables drop-onto targeting).
+        drop_onto_fraction(fraction: f32) => drop_onto_fraction =
             if fraction.is_finite() { fraction.clamp(0.0, 0.8) } else { 0.0 };
-        self
-    }
-
-    /// Cancels a pointer drop when the pointer drifts farther than `max_delta` points along the
-    /// cross axis from where the press began.
-    pub fn cancel_outside_cross(mut self, max_delta: f32) -> Self {
-        self.cancel_cross =
+        /// Cancels a pointer drop when the pointer drifts farther than `max_delta` points along
+        /// the cross axis from where the press began.
+        cancel_outside_cross(max_delta: f32) => cancel_cross =
             Some(if max_delta.is_finite() { max_delta.max(0.0) } else { 0.0 });
-        self
     }
 
     /// Current gesture phase.
@@ -375,8 +350,7 @@ impl SortableState {
     pub fn cancel(&mut self) -> Effects<SortableEffect> {
         self.last_scroll_clock = None;
         match std::mem::replace(&mut self.phase, SortablePhase::Idle) {
-            SortablePhase::Idle => Effects::none(),
-            SortablePhase::Pressed { .. } => Effects::none(),
+            SortablePhase::Idle | SortablePhase::Pressed { .. } => Effects::none(),
             SortablePhase::PointerDragging {
                 item_ids,
                 origin_group,
@@ -443,22 +417,9 @@ impl SortableState {
                 }
                 match std::mem::replace(&mut self.phase, SortablePhase::Idle) {
                     SortablePhase::Idle | SortablePhase::Pressed { .. } => Effects::none(),
-                    SortablePhase::KeyboardLifted {
-                        item_id,
-                        label,
-                        group,
-                        origin_index,
-                        current_index,
-                        len,
-                    } => {
-                        self.phase = SortablePhase::KeyboardLifted {
-                            item_id,
-                            label,
-                            group,
-                            origin_index,
-                            current_index,
-                            len,
-                        };
+                    // A pointer release never ends a keyboard lift.
+                    lifted @ SortablePhase::KeyboardLifted { .. } => {
+                        self.phase = lifted;
                         Effects::none()
                     }
                     SortablePhase::PointerDragging {
@@ -516,8 +477,7 @@ impl SortableState {
                         return Effects::none();
                     }
                 };
-                let prev = self.last_scroll_clock.replace(now);
-                let Some(prev_t) = prev else {
+                let Some(prev_t) = self.last_scroll_clock.replace(now) else {
                     return Effects::none();
                 };
                 let dt = (now - prev_t) as f32;
@@ -540,26 +500,22 @@ impl SortableState {
     }
 
     fn handle_pointer_move(&mut self, pointer: [f32; 2], items: &[SortableItemBounds]) {
+        let (axis, fraction, cancel_cross) =
+            (self.axis, self.drop_onto_fraction, self.cancel_cross);
+        let resolve = |ids: &[String]| resolve_sortable_target(items, ids, pointer, axis, fraction);
+        // Whether the pointer drifted past `cancel_outside_cross` from `origin`.
+        let crossed = |origin: [f32; 2]| {
+            cancel_cross.is_some_and(|max| (axis.cross(pointer) - axis.cross(origin)).abs() > max)
+        };
         match &mut self.phase {
             SortablePhase::Pressed { item_ids, group, index, origin } => {
-                let dx = pointer[0] - origin[0];
-                let dy = pointer[1] - origin[1];
-                if dx.hypot(dy) < SORTABLE_DRAG_SLOP {
+                if (pointer[0] - origin[0]).hypot(pointer[1] - origin[1]) < SORTABLE_DRAG_SLOP {
                     return;
                 }
-                let origin_pt = *origin;
-                let origin_group = group.take();
-                let origin_index = *index;
+                let (origin_pt, origin_group, origin_index) = (*origin, group.take(), *index);
                 let ids = std::mem::take(item_ids);
-                let out_of_bounds = self.is_out_of_bounds(origin_pt, pointer);
-                let target = resolve_sortable_target(
-                    items,
-                    &ids,
-                    pointer,
-                    self.axis,
-                    self.drop_onto_fraction,
-                )
-                .unwrap_or_else(|| SortableTarget {
+                let out_of_bounds = crossed(origin_pt);
+                let target = resolve(&ids).unwrap_or_else(|| SortableTarget {
                     group: origin_group.clone(),
                     index: origin_index,
                     drop_onto: None,
@@ -583,29 +539,13 @@ impl SortableState {
                 ..
             } => {
                 *cur_ptr = pointer;
-                let oob = self
-                    .cancel_cross
-                    .is_some_and(|max| (self.axis.cross(pointer) - self.axis.cross(*origin)).abs() > max);
-                *out_of_bounds = oob;
-                if !oob
-                    && let Some(resolved) = resolve_sortable_target(
-                        items,
-                        item_ids,
-                        pointer,
-                        self.axis,
-                        self.drop_onto_fraction,
-                    )
-                {
+                *out_of_bounds = crossed(*origin);
+                if !*out_of_bounds && let Some(resolved) = resolve(item_ids) {
                     *target = resolved;
                 }
             }
             SortablePhase::Idle | SortablePhase::KeyboardLifted { .. } => {}
         }
-    }
-
-    fn is_out_of_bounds(&self, origin: [f32; 2], pointer: [f32; 2]) -> bool {
-        self.cancel_cross
-            .is_some_and(|max| (self.axis.cross(pointer) - self.axis.cross(origin)).abs() > max)
     }
 
     /// Handles a keyboard event for the currently focused item `(item_id, label, group, index, len)`.
@@ -629,16 +569,12 @@ impl SortableState {
         }
         let no_mods = !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
         let alt_only = ev.mods.alt && !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.logo;
-        let is_prev = match self.axis {
-            SortableAxis::Vertical => matches!(ev.key, Key::Up),
-            SortableAxis::Horizontal => matches!(ev.key, Key::Left),
+        let (prev_key, next_key) = match self.axis {
+            SortableAxis::Vertical => (Key::Up, Key::Down),
+            SortableAxis::Horizontal => (Key::Left, Key::Right),
         };
-        let is_next = match self.axis {
-            SortableAxis::Vertical => matches!(ev.key, Key::Down),
-            SortableAxis::Horizontal => matches!(ev.key, Key::Right),
-        };
-        let is_space_or_enter = matches!(&ev.key, Key::Enter)
-            || matches!(&ev.key, Key::Text(s) if s == " ");
+        let (is_prev, is_next) = (ev.key == prev_key, ev.key == next_key);
+        let is_space_or_enter = ev.key == Key::Enter || matches!(&ev.key, Key::Text(s) if s == " ");
 
         // Active keyboard lift session.
         if matches!(self.phase, SortablePhase::KeyboardLifted { .. }) {
@@ -656,10 +592,7 @@ impl SortableState {
                     len,
                 } = std::mem::replace(&mut self.phase, SortablePhase::Idle)
             {
-                let msg = format!(
-                    "Dropped {label} at position {} of {len}.",
-                    current_index + 1
-                );
+                let msg = format!("Dropped {label} at position {} of {len}.", current_index + 1);
                 self.set_announcement(&msg);
                 let mut fx = Effects::none();
                 if current_index != origin_index {
@@ -676,24 +609,18 @@ impl SortableState {
             if let SortablePhase::KeyboardLifted { label, current_index, len, .. } = &mut self.phase
             {
                 let max_idx = (*len).saturating_sub(1);
-                let next_idx = if is_prev && no_mods {
-                    Some(current_index.saturating_sub(1))
-                } else if is_next && no_mods {
-                    Some((*current_index + 1).min(max_idx))
-                } else if matches!(ev.key, Key::Home) && no_mods {
-                    Some(0)
-                } else if matches!(ev.key, Key::End) && no_mods {
-                    Some(max_idx)
-                } else {
-                    None
+                let next_idx = match ev.key {
+                    _ if !no_mods => None,
+                    _ if is_prev => Some(current_index.saturating_sub(1)),
+                    _ if is_next => Some((*current_index + 1).min(max_idx)),
+                    Key::Home => Some(0),
+                    Key::End => Some(max_idx),
+                    _ => None,
                 };
                 if let Some(next_idx) = next_idx {
                     if next_idx != *current_index {
                         *current_index = next_idx;
-                        let msg = format!(
-                            "Moved {label} to position {} of {len}.",
-                            next_idx + 1
-                        );
+                        let msg = format!("Moved {label} to position {} of {len}.", next_idx + 1);
                         self.set_announcement(&msg);
                         return (true, Effects::one(SortableEffect::Announce(msg)));
                     }
@@ -705,11 +632,10 @@ impl SortableState {
 
         // Immediate Alt+Arrow single-slot reorder.
         if alt_only && (is_prev || is_next) {
-            let max_idx = len - 1;
             let dst = if is_prev {
                 index.saturating_sub(1)
             } else {
-                (index + 1).min(max_idx)
+                (index + 1).min(len - 1)
             };
             if dst == index {
                 return (true, Effects::none());
@@ -756,11 +682,7 @@ pub fn announce_sortable(tx: &mut Tx, message: impl Into<String>) {
 }
 
 /// Decorates `el` as a WAI-ARIA `list` container for a sortable collection.
-pub fn aria_sortable_list(
-    el: El,
-    label: Option<&str>,
-    orientation: Option<Orientation>,
-) -> El {
+pub fn aria_sortable_list(el: El, label: Option<&str>, orientation: Option<Orientation>) -> El {
     let mut e = el.role("list");
     if let Some(lbl) = label.and_then(nonblank) {
         e = e.label(lbl);

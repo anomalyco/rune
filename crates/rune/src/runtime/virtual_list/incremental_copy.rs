@@ -116,35 +116,38 @@ pub enum SelectionCopyStep {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum EndpointId {
-    Virtual { list_path: String, row_key: String, rel_path: String, byte: usize },
-    Mounted { path: String, byte: usize },
+    Virtual { list_path: Box<str>, row_key: Box<str>, rel_path: Box<str>, byte: usize },
+    Mounted { path: Box<str>, byte: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpanPhase { BeforeList, Rows, AfterList, Finishing }
 
 struct VirtualSpanState {
-    list_path: String,
-    group_path: String,
-    first_in_list: bool,
-    last_in_list: bool,
-    first_row_key: String,
-    last_row_key: String,
+    list_path: Box<str>,
+    group_path: Box<str>,
+    first_row_key: Box<str>,
+    last_row_key: Box<str>,
+    prev_mounted_path: Option<Box<str>>,
     total_rows: usize,
     keys_hash: u64,
     last_validated_commit: u64,
     cached_r0: usize,
-    phase: SpanPhase,
     next_rel_row: usize,
     unbuilt_rows: usize,
-    prev_mounted_path: Option<String>,
     texts: Vec<SelectedText>,
     out: CopyJoin,
-    row_limit_reached: bool,
-    byte_limit_reached: bool,
+    phase: SpanPhase,
+    flags: u8,
 }
 
 impl VirtualSpanState {
+    const FLAG_FIRST_IN_LIST: u8 = 1 << 0;
+    const FLAG_LAST_IN_LIST: u8 = 1 << 1;
+    const FLAG_ROW_LIMIT: u8 = 1 << 2;
+    const FLAG_BYTE_LIMIT: u8 = 1 << 3;
+    #[inline] fn has(&self, bit: u8) -> bool { self.flags & bit != 0 }
+    #[inline] fn set(&mut self, bit: u8) { self.flags |= bit; }
     fn progress(&self) -> SelectionCopyProgress {
         SelectionCopyProgress {
             rows_processed: self.next_rel_row,
@@ -155,7 +158,7 @@ impl VirtualSpanState {
     }
 }
 
-enum JobMode { Immediate, VirtualSpan(VirtualSpanState), HostVirtual(Box<crate::runtime::selection::host::HostCopyState>), Done }
+enum JobMode { Immediate, VirtualSpan(Box<VirtualSpanState>), HostVirtual(Box<crate::runtime::selection::host::HostCopyState>), Done }
 
 /// Opaque pull-based incremental copy job returned by
 /// [`Runtime::begin_selection_copy`](crate::Runtime::begin_selection_copy).
@@ -165,11 +168,27 @@ enum JobMode { Immediate, VirtualSpan(VirtualSpanState), HostVirtual(Box<crate::
 pub struct SelectionCopyJob {
     first_id: EndpointId,
     last_id: EndpointId,
-    doc_copy_revision: Option<u64>,
-    checked_doc_copy: bool,
+    doc_copy_revision: u64,
     max_unbuilt_rows: usize,
     max_bytes: usize,
     mode: JobMode,
+    flags: u8,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<EndpointId>() <= 64);
+    assert!(std::mem::size_of::<VirtualSpanState>() <= 208);
+    assert!(std::mem::size_of::<JobMode>() <= 16);
+    assert!(std::mem::size_of::<SelectionCopyJob>() <= 176);
+};
+
+impl SelectionCopyJob {
+    const FLAG_HAS_DOC_COPY_REV: u8 = 1 << 0;
+    const FLAG_CHECKED_DOC_COPY: u8 = 1 << 1;
+    #[inline] fn doc_copy_revision(&self) -> Option<u64> { (self.flags & Self::FLAG_HAS_DOC_COPY_REV != 0).then_some(self.doc_copy_revision) }
+    #[inline] fn checked_doc_copy(&self) -> bool { self.flags & Self::FLAG_CHECKED_DOC_COPY != 0 }
+    #[inline] fn mark_checked_doc_copy(&mut self) { self.flags |= Self::FLAG_CHECKED_DOC_COPY; }
 }
 
 impl std::fmt::Debug for SelectionCopyJob {
@@ -207,17 +226,17 @@ impl SelectionCopyJob {
 
 type ValidEnds = (EndRef, EndRef, EndRef, usize, EndRef, usize);
 
-fn hash_keys(keys: &[String]) -> u64 {
+fn hash_keys(keys: &[crate::el::virtual_list::RowKey]) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     keys.hash(&mut h);
     h.finish()
 }
 
-fn strip_base(path: &str, base: &str) -> String {
+fn strip_base_in_place(path: &mut String, base: &str) {
     if path == base {
-        String::new()
-    } else {
-        path.strip_prefix(base).and_then(|p| p.strip_prefix('/')).unwrap_or(path).to_owned()
+        path.clear();
+    } else if path.as_bytes().get(base.len()) == Some(&b'/') && path.starts_with(base) {
+        path.drain(..=base.len());
     }
 }
 
@@ -257,9 +276,9 @@ fn push_offscreen_texts<'a>(
 impl RuntimeCore {
     fn endpoint_id(&self, end: EndRef, byte: usize) -> EndpointId {
         if let Some(ve) = self.virtual_end_of(end, byte) {
-            EndpointId::Virtual { list_path: ve.list_path, row_key: ve.row_key, rel_path: ve.rel_path, byte }
+            EndpointId::Virtual { list_path: ve.list_path.into_boxed_str(), row_key: ve.row_key.into_boxed_str(), rel_path: ve.rel_path.into_boxed_str(), byte }
         } else {
-            EndpointId::Mounted { path: self.end_path(end).to_owned(), byte }
+            EndpointId::Mounted { path: self.end_path(end).into(), byte }
         }
     }
 
@@ -269,26 +288,32 @@ impl RuntimeCore {
         if self.is_host_selection() {
             let st = self.begin_host_selection_copy()?;
             return Some(SelectionCopyJob {
-                first_id: EndpointId::Mounted { path: String::new(), byte: 0 },
-                last_id: EndpointId::Mounted { path: String::new(), byte: 0 },
-                doc_copy_revision: None,
-                checked_doc_copy: false,
+                first_id: EndpointId::Mounted { path: Box::<str>::from(""), byte: 0 },
+                last_id: EndpointId::Mounted { path: Box::<str>::from(""), byte: 0 },
+                doc_copy_revision: 0,
                 max_unbuilt_rows: MAX_VIRTUAL_COPY_ROWS,
                 max_bytes: MAX_VIRTUAL_COPY_BYTES,
                 mode: JobMode::HostVirtual(Box::new(st)),
+                flags: 0,
             });
         }
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let sel = self.edit.selectable.phase.selection()?;
-        let make = |first_id, last_id, doc_copy_revision, mode| SelectionCopyJob {
-            first_id,
-            last_id,
-            doc_copy_revision,
-            checked_doc_copy: false,
-            max_unbuilt_rows: MAX_VIRTUAL_COPY_ROWS,
-            max_bytes: MAX_VIRTUAL_COPY_BYTES,
-            mode,
+        let make = |first_id, last_id, doc_copy_revision: Option<u64>, mode| {
+            let (doc_copy_revision, flags) = match doc_copy_revision {
+                Some(rev) => (rev, SelectionCopyJob::FLAG_HAS_DOC_COPY_REV),
+                None => (0, 0),
+            };
+            SelectionCopyJob {
+                first_id,
+                last_id,
+                doc_copy_revision,
+                max_unbuilt_rows: MAX_VIRTUAL_COPY_ROWS,
+                max_bytes: MAX_VIRTUAL_COPY_BYTES,
+                mode,
+                flags,
+            }
         };
 
         if h == f {
@@ -318,11 +343,11 @@ impl RuntimeCore {
             && r0 <= r1
             && r1 < v.keys.len()
         {
-            JobMode::VirtualSpan(VirtualSpanState {
-                first_in_list: self.virtual_end_of(first_end, 0).is_some_and(|e| e.list_path == list_path),
-                last_in_list: self.virtual_end_of(last_end, 0).is_some_and(|e| e.list_path == list_path),
-                first_row_key: v.keys[r0].clone(),
-                last_row_key: v.keys[r1].clone(),
+            let flags = (u8::from(self.virtual_end_of(first_end, 0).is_some_and(|e| e.list_path == list_path)) * VirtualSpanState::FLAG_FIRST_IN_LIST)
+                | (u8::from(self.virtual_end_of(last_end, 0).is_some_and(|e| e.list_path == list_path)) * VirtualSpanState::FLAG_LAST_IN_LIST);
+            JobMode::VirtualSpan(Box::new(VirtualSpanState {
+                first_row_key: v.keys[r0].as_str().into(),
+                last_row_key: v.keys[r1].as_str().into(),
                 total_rows: r1 - r0 + 1,
                 keys_hash: hash_keys(&v.keys[r0..=r1]),
                 last_validated_commit: self.commit.commits,
@@ -333,11 +358,10 @@ impl RuntimeCore {
                 prev_mounted_path: None,
                 texts: Vec::new(),
                 out: CopyJoin::default(),
-                row_limit_reached: false,
-                byte_limit_reached: false,
-                list_path,
-                group_path,
-            })
+                list_path: list_path.into_boxed_str(),
+                group_path: group_path.into_boxed_str(),
+                flags,
+            }))
         } else {
             JobMode::Immediate
         };
@@ -368,7 +392,7 @@ impl RuntimeCore {
         }
         // Check virtual keys and document-copy revision first so a mutation followed by
         // `prune_text_selection()` still reports `VirtualKeysChanged` instead of `SelectionCleared`.
-        let expected_doc_rev = job.doc_copy_revision;
+        let expected_doc_rev = job.doc_copy_revision();
         if let JobMode::VirtualSpan(st) = &mut job.mode
             && let Err(why) = self.validate_virtual_span_keys(st, expected_doc_rev)
         {
@@ -385,8 +409,8 @@ impl RuntimeCore {
         if budget.max_rows == 0 || budget.max_bytes == 0 {
             return SelectionCopyStep::Pending(job.progress());
         }
-        if !job.checked_doc_copy {
-            job.checked_doc_copy = true;
+        if !job.checked_doc_copy() {
+            job.mark_checked_doc_copy();
             if let Some(lazy) = self.lazy_virtual_selection().filter(LazyVirtualSelection::has_provider)
                 && let Some(sel) = lazy.try_provider_selection()
             {
@@ -423,17 +447,20 @@ impl RuntimeCore {
         let JobMode::VirtualSpan(st) = std::mem::replace(&mut job.mode, JobMode::Done) else {
             unreachable!();
         };
+        let st = *st;
+        let row_limit_reached = st.has(VirtualSpanState::FLAG_ROW_LIMIT);
+        let byte_limit_reached = st.has(VirtualSpanState::FLAG_BYTE_LIMIT);
         let drawn = st.out.finish();
-        if drawn.is_empty() && !st.row_limit_reached && !st.byte_limit_reached {
+        if drawn.is_empty() && !row_limit_reached && !byte_limit_reached {
             return SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared);
         }
         let sel = TextSelection {
             texts: st.texts,
             text: drawn,
             backward: self.selection_backward(),
-            truncated: st.row_limit_reached || st.byte_limit_reached,
+            truncated: row_limit_reached || byte_limit_reached,
         };
-        SelectionCopyStep::Complete(self.apply_copy_hooks(h, f, sel, st.row_limit_reached, st.byte_limit_reached))
+        SelectionCopyStep::Complete(self.apply_copy_hooks(h, f, sel, row_limit_reached, byte_limit_reached))
     }
 
     fn validate_virtual_span_keys(
@@ -441,7 +468,7 @@ impl RuntimeCore {
         st: &mut VirtualSpanState,
         expected_doc_rev: Option<u64>,
     ) -> Result<(), SelectionCopyInvalidated> {
-        let Some(v) = self.commit.virtuals.get(&st.list_path) else {
+        let Some(v) = self.commit.virtuals.get(st.list_path.as_ref()) else {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
         if self.commit.commits == st.last_validated_commit {
@@ -452,10 +479,12 @@ impl RuntimeCore {
         let (Some(r0), Some(r1)) = (v.index_of(&st.first_row_key), v.index_of(&st.last_row_key)) else {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
+        let first_in_list = st.has(VirtualSpanState::FLAG_FIRST_IN_LIST);
+        let last_in_list = st.has(VirtualSpanState::FLAG_LAST_IN_LIST);
         if r0 > r1
             || r1 - r0 + 1 != st.total_rows
-            || (!st.first_in_list && r0 != 0)
-            || (!st.last_in_list && r1 + 1 != v.keys.len())
+            || (!first_in_list && r0 != 0)
+            || (!last_in_list && r1 + 1 != v.keys.len())
             || hash_keys(&v.keys[r0..=r1]) != st.keys_hash
         {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
@@ -466,8 +495,8 @@ impl RuntimeCore {
         if self.selection_live(&st.group_path).is_none() {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
-        if st.first_in_list
-            && st.last_in_list
+        if first_in_list
+            && last_in_list
             && self.tree.virtual_document_copy_provider(list_node).map(|(_, p)| p.revision) != expected_doc_rev
         {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
@@ -499,7 +528,7 @@ impl RuntimeCore {
         {
             return Err(SelectionCopyInvalidated::EndpointsMoved);
         }
-        if self.virtual_document_copy_revision_for(first_end, last_end) != job.doc_copy_revision {
+        if self.virtual_document_copy_revision_for(first_end, last_end) != job.doc_copy_revision() {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
         Ok((h, f, first_end, first_byte, last_end, last_byte))
@@ -521,7 +550,7 @@ impl RuntimeCore {
         let (Some(list_node), Some(g), Some(v)) = (
             self.selection_live(&st.list_path),
             self.selection_live(&st.group_path),
-            self.commit.virtuals.get(&st.list_path),
+            self.commit.virtuals.get(st.list_path.as_ref()),
         ) else {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
@@ -548,7 +577,7 @@ impl RuntimeCore {
         if st.phase == SpanPhase::BeforeList {
             for j in (g + 1..list_node).filter(|&j| self.tree.is_descendant(j, g) && self.member(j, g)) {
                 if append_mounted(j, &mut st.out, &mut st.texts, &mut prev_mounted) {
-                    st.byte_limit_reached = true;
+                    st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
                     st.phase = SpanPhase::Finishing;
                     break;
                 }
@@ -557,6 +586,8 @@ impl RuntimeCore {
         }
 
         let (mut step_rows, step_bytes_start) = (0usize, st.out.text().len());
+        let mut built = Vec::new();
+        let mut ignored = Vec::new();
         while st.phase == SpanPhase::Rows {
             if st.next_rel_row >= st.total_rows {
                 st.phase = SpanPhase::AfterList;
@@ -566,7 +597,7 @@ impl RuntimeCore {
                 && (step_rows >= budget.max_rows
                     || st.out.text().len().saturating_sub(step_bytes_start) >= budget.max_bytes)
             {
-                st.prev_mounted_path = prev_mounted.map(|i| self.tree.nodes[i].path.to_string());
+                st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.nodes[i].path.as_str()));
                 return Ok(false);
             }
             let r = st.cached_r0 + st.next_rel_row;
@@ -578,7 +609,7 @@ impl RuntimeCore {
                         .filter(|&j| self.member(j, g))
                     {
                         if append_mounted(j, &mut st.out, &mut st.texts, &mut prev_mounted) {
-                            st.byte_limit_reached = true;
+                            st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
                             st.phase = SpanPhase::Finishing;
                             break;
                         }
@@ -587,7 +618,6 @@ impl RuntimeCore {
             } else {
                 prev_mounted = None;
                 let row_key = &v.keys[r];
-                let mut built = Vec::new();
                 let capped = if v.selection.pins.has_text_row(row_key) {
                     push_offscreen_texts(
                         v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
@@ -597,16 +627,17 @@ impl RuntimeCore {
                         &mut st.out, &mut st.texts,
                     )
                 } else if st.unbuilt_rows >= max_unbuilt {
-                    st.row_limit_reached = true;
+                    st.set(VirtualSpanState::FLAG_ROW_LIMIT);
                     st.phase = SpanPhase::Finishing;
                     false
                 } else if st.out.text().len() >= max_bytes {
-                    st.byte_limit_reached = true;
+                    st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
                     st.phase = SpanPhase::Finishing;
                     false
                 } else {
                     st.unbuilt_rows += 1;
-                    let mut ignored = Vec::new();
+                    built.clear();
+                    ignored.clear();
                     self.build_unmounted_row(app, &st.list_path, r, &mut built, &mut ignored);
                     push_offscreen_texts(
                         built.iter(),
@@ -617,7 +648,7 @@ impl RuntimeCore {
                     )
                 };
                 if capped {
-                    st.byte_limit_reached = true;
+                    st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
                     st.phase = SpanPhase::Finishing;
                 }
             }
@@ -632,14 +663,14 @@ impl RuntimeCore {
                 .filter(|&j| self.member(j, g))
             {
                 if append_mounted(j, &mut st.out, &mut st.texts, &mut prev_mounted) {
-                    st.byte_limit_reached = true;
+                    st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
                     break;
                 }
             }
             st.phase = SpanPhase::Finishing;
         }
 
-        st.prev_mounted_path = prev_mounted.map(|i| self.tree.nodes[i].path.to_string());
+        st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.nodes[i].path.as_str()));
         Ok(st.phase == SpanPhase::Finishing)
     }
 
@@ -742,7 +773,7 @@ impl RuntimeCore {
         {
             let base = self.tree.nodes[p].path.as_str();
             for piece in &mut sel.texts {
-                piece.path = strip_base(&piece.path, base);
+                strip_base_in_place(&mut piece.path, base);
             }
             if let Some(custom_text) = copy_fn(&sel) {
                 let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {

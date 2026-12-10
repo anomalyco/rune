@@ -154,7 +154,16 @@ pub(super) fn line_stops(clusters: &[VisCluster], base_rtl: bool, line: &parley:
     bytes.sort_unstable();
     bytes.dedup();
     let mut stops: Vec<(usize, f32)> = bytes.into_iter().map(|b| (b, primary_x_on_line(clusters, base_rtl, line, b))).collect();
-    stops.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| if base_rtl { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) }));
+    // Byte offsets are deduplicated above, so the `.0` tie-break is total: unstable is exact.
+    stops.sort_unstable_by(|a, b| {
+        a.1.total_cmp(&b.1).then_with(|| {
+            if base_rtl {
+                b.0.cmp(&a.0)
+            } else {
+                a.0.cmp(&b.0)
+            }
+        })
+    });
     stops
 }
 

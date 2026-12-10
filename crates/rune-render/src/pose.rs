@@ -525,6 +525,7 @@ impl Renderer {
         if let Some(submit) =
             self.draw_pose_only_with_stats(device, queue, encoder, view, clear, plan)
         {
+            self.layers.tick_retained_age();
             return Some(submit);
         }
         // Defensive fallback if GPU state drifted between prepare and draw.
@@ -551,6 +552,7 @@ impl Renderer {
         self.set_element_shaders(input.element_shaders);
         self.set_layer_masks(input.layer_masks);
         self.set_layer_motion_blurs(input.layer_motion_blurs);
+        self.set_backdrop_filters(&[]);
         if self.arm_pose_ui(
             device,
             queue,

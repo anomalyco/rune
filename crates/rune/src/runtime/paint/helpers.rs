@@ -23,7 +23,7 @@ pub(in crate::runtime) struct TextPaint<'a> {
 }
 
 /// Formats a `u32` (with optional trailing `'.'`) into a stack buffer with zero heap allocation.
-fn fmt_u32_label(buf: &mut [u8; 12], mut n: u32, dot: bool) -> &str {
+pub(in crate::runtime::paint) fn fmt_u32_label(buf: &mut [u8; 12], mut n: u32, dot: bool) -> &str {
     let mut i = buf.len();
     if dot { i -= 1; buf[i] = b'.'; }
     loop { i -= 1; buf[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { break; } }
@@ -605,7 +605,7 @@ pub(in crate::runtime) fn can_direct_rotate_leaf(
     let border_bottom_spring = store.has(n.id, P_BORDER_BOTTOM)
         && (store.is_animating(n.id, P_BORDER_BOTTOM) || store.is_animating(n.id, P_BORDER));
     if v.slant != 0.0
-        || (n.vis_flags.continuous_corners() && p.radius.0.iter().any(|&r| r > 0.0))
+        || (n.vis_flags.continuous_corners() && (p.radius.0.iter().any(|&r| r > 0.0) || v.cold.get().is_some_and(|c| c.hover_radius.is_some_and(|r| r > 0.0) || c.group_radius.is_some_and(|r| r > 0.0))))
         || v.border_bottom.is_some() || border_bottom_spring
         || v.border_sides.is_some() || v.border_dash.is_some()
     {

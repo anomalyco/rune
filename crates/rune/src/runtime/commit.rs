@@ -161,6 +161,9 @@ pub(crate) struct CommitState {
     state_unchanged: bool,
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
     commit_why: u16,
+    /// Accumulated [`CommitWhy`] bits since the last desktop accessibility sync. Kept separate from
+    /// `commit_why` so `frame-profile` drains never erase the cause before `a11y_turn`.
+    a11y_commit_why: u16,
     /// Commit kind applied on this frame, drained by the trace writer (`"animate"`, `"unprompted"`, etc.).
     last_commit_kind: Option<&'static str>,
     pub(crate) commits: u64,
@@ -248,6 +251,7 @@ impl CommitState {
             state_unchanged: false,
             reuse: Default::default(),
             commit_why: 0,
+            a11y_commit_why: 0,
             last_commit_kind: None,
             watch: Default::default(),
             key_diagnostics: Default::default(),
@@ -320,22 +324,6 @@ impl CommitState {
     }
 
     #[inline]
-    pub(crate) fn take_commit_why(&mut self) -> u16 {
-        std::mem::take(&mut self.commit_why)
-    }
-
-    #[inline]
-    pub(crate) fn clear_commit_why(&mut self) {
-        self.commit_why = 0;
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn commit_why(&self) -> u16 {
-        self.commit_why
-    }
-
-    #[inline]
     pub(in crate::runtime) fn commit_gen(&self) -> u64 {
         self.commit_gen
     }
@@ -359,8 +347,8 @@ impl CommitState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::runtime) fn trim_unused(&mut self) {
-        self.memo.trim_unused();
+    pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
+        self.memo.trim_unused(now_s);
         self.retained.trim_unused();
         self.shrink_tables();
         self.sync_layout_gauge();
@@ -739,7 +727,7 @@ impl RuntimeCore {
         }
         for r in self.scroll.requests.reveals() {
             if r.at_end && let Some(&id) = self.tree.path_ids.get(r.viewport.as_str())
-                && let Some(scroll) = self.scroll.scrolls.get_mut(&id)
+                && self.scroll.requests.glide_reveal_viewport() != Some(id) && let Some(scroll) = self.scroll.scrolls.get_mut(&id)
             {
                 scroll.pin();
             }
@@ -796,7 +784,7 @@ impl RuntimeCore {
         }
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
-        self.commit.memo.keep_since(self.commit.memo_since);
+        self.commit.memo.keep_since(self.commit.memo_since, self.memo_cold_clock());
         if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();
         #[cfg(debug_assertions)]
@@ -808,7 +796,7 @@ impl RuntimeCore {
 
     /// A frame's commit for `why` (`CommitWhy` bits).
     pub(in crate::runtime) fn commit_for(&mut self, app: &mut dyn AppDriver, tx: &Tx, why: u16) {
-        self.commit.begin_watch(why);
+        self.carry_interaction(); self.commit.begin_watch(why);
         self.commit(app, tx);
         self.commit.end_watch();
     }

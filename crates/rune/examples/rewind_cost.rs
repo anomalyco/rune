@@ -102,7 +102,7 @@ fn run(scenario: usize, record: bool) -> Run {
 
 fn pct(v: &[f64], p: f64) -> f64 {
     let mut v = v.to_vec();
-    v.sort_by(f64::total_cmp);
+    v.sort_unstable_by(f64::total_cmp);
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 

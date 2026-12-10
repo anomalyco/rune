@@ -77,8 +77,12 @@ pub struct CaptureOptions {
 
 impl CaptureOptions {
     /// Creates deterministic defaults for a single named story.
+    #[inline]
     pub fn new(story: impl Into<String>) -> Self {
-        let story = story.into();
+        Self::new_inner(story.into())
+    }
+
+    fn new_inner(story: String) -> Self {
         let fixture_id = sanitize_slug(&story);
         Self {
             story,

@@ -454,7 +454,11 @@ impl Renderer {
     /// omitted, matching the slots `encode_layers_with` and `draw_with` will visit.
     /// `EffectSite::backdrop` is always `None` here.
     pub fn effect_sites(&self) -> Vec<EffectSite<'_>> {
-        let mut out = Vec::new();
+        let non_bb = self.effects.iter().filter(|(_, inst)| inst.kind() != Some(Kind::BackdropBlur)).count();
+        if non_bb == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(non_bb);
         let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
         for (at, instance) in &self.effects {
             if instance.kind() == Some(Kind::BackdropBlur) {

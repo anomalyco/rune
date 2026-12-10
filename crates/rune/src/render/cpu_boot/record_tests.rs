@@ -79,6 +79,8 @@ fn round_trip_preserves_valid_playback_and_inactive_image_gaps() {
         smoothing: None,
         atlas_resets: 0,
         fade_stops: [0.0; 2],
+        backdrop_filters: &[],
+        backdrop_filter_offset: 0,
         degraded: false,
     };
 
@@ -351,6 +353,8 @@ fn encode_handles_extreme_image_width_without_overflow_and_decode_rejects_it() {
         smoothing: None,
         atlas_resets: 0,
         fade_stops: [0.0; 2],
+        backdrop_filters: &[],
+        backdrop_filter_offset: 0,
         degraded: false,
     };
     let encoded = encode(&scene);

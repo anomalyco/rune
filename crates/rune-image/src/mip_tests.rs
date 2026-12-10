@@ -104,7 +104,8 @@ fn the_byte_mip_chain_matches_the_float_one_within_one_per_channel() {
         let got = mip_chain(w, h, &src).unwrap().mips;
         let want = reference(w, h, &src);
         assert_eq!(got.len(), want.len(), "{w}x{h}: mip count");
-        for (level, (g, r)) in got.iter().zip(&want).enumerate() {
+        for (level, r) in want.iter().enumerate() {
+            let g = &got[level];
             assert_eq!((g.width, g.height), (r.width, r.height), "{w}x{h} mip {level}: size");
             let worst = g.pixels.iter().zip(r.pixels.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
             assert!(worst <= 1, "{w}x{h} mip {level}: off by {worst}");
@@ -123,7 +124,7 @@ fn the_mip_chain_allocates_little_beyond_its_output() {
     let (w, h) = (512, 256);
     let src = synthetic(w, h);
     let (mips, peak) = peak(|| mip_chain(w, h, &src).unwrap());
-    let output: usize = mips.mips.iter().map(|m| m.pixels.len()).sum();
+    let output: usize = mips.mips.materialized_bytes();
     assert!(peak < output + output / 8, "peak {peak} bytes for {output} bytes of mips");
 }
 
@@ -139,7 +140,8 @@ fn a_mip_chain_built_in_slices_matches_one_built_whole() {
             while !steps.step(budget) { slices += 1; }
             let sliced = steps.finish().mips;
             assert_eq!(sliced.len(), whole.len(), "{w}x{h} by {budget}: mip count");
-            for (level, (s, o)) in sliced.iter().zip(&whole).enumerate() {
+            for level in 0..whole.len() {
+                let (s, o) = (&sliced[level], &whole[level]);
                 assert!((s.width, s.height, &s.pixels) == (o.width, o.height, &o.pixels), "{w}x{h} by {budget}: mip {level} differs");
             }
             if h >= 4 && budget == 1 { assert!(slices > 1, "{w}x{h}: one row per slice takes several"); }
@@ -327,7 +329,8 @@ fn u16_even_2x2_mip_chain_matches_f32_reference_for_power_of_two_and_mixed_chain
         let got = mip_chain(w, h, &src).unwrap().mips;
         let want = reference_f32_per_level(w, h, &src);
         assert_eq!(got.len(), want.len(), "{w}x{h}: mip count");
-        for (level, (g, r)) in got.iter().zip(&want).enumerate() {
+        for (level, r) in want.iter().enumerate() {
+            let g = &got[level];
             assert_eq!((g.width, g.height), (r.width, r.height), "{w}x{h} mip {level}: size");
             let worst = g.pixels.iter().zip(r.pixels.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
             assert!(worst <= 1, "{w}x{h} mip {level}: off by {worst} vs f32 per-level reference");
@@ -347,7 +350,8 @@ fn u16_even_2x2_mip_chain_matches_f32_reference_for_power_of_two_and_mixed_chain
             let mut steps = mips::MipSteps::new(w, h, &src).unwrap();
             while !steps.step(budget) {}
             let sliced = steps.finish().mips;
-            for (level, (s, o)) in sliced.iter().zip(&whole).enumerate() {
+            for level in 0..whole.len() {
+                let (s, o) = (&sliced[level], &whole[level]);
                 assert_eq!((s.width, s.height, &s.pixels), (o.width, o.height, &o.pixels), "{w}x{h} budget {budget} mip {level}");
             }
         }
@@ -399,7 +403,8 @@ fn u16_2x2_premultiplied_and_straight_alpha_edge_cases() {
     let got = mip_chain(4, 4, &quad).unwrap().mips;
     let want = reference(4, 4, &quad);
     assert_eq!(got.len(), 3);
-    for (level, (g, r)) in got.iter().zip(&want).enumerate() {
+    for (level, r) in want.iter().enumerate() {
+        let g = &got[level];
         let worst = g.pixels.iter().zip(r.pixels.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(worst <= 1, "4x4 quad mip {level}: off by {worst}");
     }
@@ -578,9 +583,113 @@ fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
     assert_eq!(anim.wait(), Ok([4, 4]));
     assert!(anim.is_animated());
     assert_eq!(anim.mip_count(), 3);
+    // Before downscaled access, both frames retain only mip 0 (4x4x4 = 64 B each).
+    assert_eq!(anim.decoded_bytes(), 4 * 4 * 4 * 2);
     assert_eq!(anim.with_mip(2, |w, h, b| (w, h, b.to_vec())), Some((1, 1, vec![255, 0, 0, 255])));
     assert_eq!(anim.mip_to_rgba(2), Some((1, 1, vec![255, 0, 0, 255])));
     let f0_bytes: usize = (0..anim.mip_count()).map(|l| anim.with_mip(l, |_, _, b| b.len()).unwrap()).sum();
-    assert_eq!(anim.decoded_bytes(), f0_bytes * 2);
+    // Frame 0 materialized sub-mips (84 B); frame 1 still retains mip 0 only (64 B).
+    assert_eq!(anim.decoded_bytes(), f0_bytes + 4 * 4 * 4);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn lazy_sub_mips_save_ram_at_unit_scale_and_sync_image_caches_gauge() {
+    use crate::pixels::{Backing, ImageAtlas};
+
+    assert_eq!(IMAGE_CACHES_GAUGE.name(), "rune.image.caches");
+    assert_eq!(IMAGE_CACHES_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // 1. Opaque 128x128 image (<= 1024x1024): mip 0 only until downscaled draw (< 0.5x).
+    let mut opaque_src = synthetic(128, 128);
+    for px in opaque_src.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let img = cache.rgba(128, 128, opaque_src.clone());
+    assert_eq!(img.wait(), Ok([128, 128]));
+
+    let mip0_bytes = 128 * 128 * 4;
+    let decoded = img.decoded().unwrap().unwrap();
+    assert!(!decoded.mips.has_sub_mips(), "opaque decode must not eagerly allocate sub-mips");
+    assert_eq!(img.decoded_bytes(), mip0_bytes);
+    assert_eq!(img.mip_count(), 8);
+    assert_eq!(img.mip_level_for([128.0, 128.0]), Some(0));
+    assert!(!decoded.mips.has_sub_mips(), "mip_count / mip_level_for must not allocate sub-mips");
+
+    // 1:1 draw through ImageAtlas keeps sub-mips unallocated.
+    let mut atlas = ImageAtlas::default();
+    let placed_1x = atlas.place(img.pixels(), [128.0, 128.0]).unwrap();
+    assert_eq!([placed_1x.rect[2], placed_1x.rect[3]], [128, 128]);
+    assert!(!decoded.mips.has_sub_mips(), "1:1 draw must keep sub-mips unallocated");
+    assert_eq!(img.decoded_bytes(), mip0_bytes);
+
+    let cache_map_bytes = cache.entries.lock().unwrap().gauge_bytes();
+    let atlas_bytes_cpu = atlas.gauge_bytes();
+    if procwatch::gauges_enabled() {
+        assert!(cache_map_bytes > 0);
+        assert!(atlas_bytes_cpu >= atlas.cpu_bytes() && atlas_bytes_cpu > 0);
+        assert!(
+            procwatch::gauges().iter().any(|(n, _)| *n == "rune.image.caches"),
+            "rune.image.caches must register in procwatch::gauges()"
+        );
+        assert!(IMAGE_CACHES_GAUGE.get() >= (mip0_bytes + cache_map_bytes + atlas_bytes_cpu) as i64);
+    }
+
+    // Switching atlas to Backing::Gpu drops CPU page shadow and updates atlas lease.
+    atlas.set_backing(Backing::Gpu);
+    if procwatch::gauges_enabled() {
+        assert!(atlas.gauge_bytes() < atlas_bytes_cpu, "Backing::Gpu must release page.data from lease");
+    }
+
+    // First downscaled draw (< 0.5x) in Cpu mode lazily materializes sub-mips matching MipSteps bit-exact.
+    atlas.set_backing(Backing::Cpu);
+    let placed_half = atlas.place(img.pixels(), [64.0, 64.0]).unwrap();
+    assert_eq!([placed_half.rect[2], placed_half.rect[3]], [64, 64]);
+    assert!(decoded.mips.has_sub_mips(), "downscaled draw must materialize sub-mips");
+    let full_bytes = mips::mip_chain_bytes(128, 128);
+    assert!(full_bytes > mip0_bytes + mip0_bytes / 4, "sub-mips account for ~33% pixel RAM");
+    assert_eq!(img.decoded_bytes(), full_bytes);
+
+    let mut steps = mips::MipSteps::new(128, 128, &opaque_src).unwrap();
+    while !steps.step(usize::MAX) {}
+    let eager = steps.finish();
+    for lv in 0..decoded.mips.len() {
+        assert_eq!(decoded.mips[lv].pixels, eager.mips[lv].pixels, "opaque lazy mip {lv} parity");
+    }
+
+    // 2. Translucent 128x128 image: eager straight-alpha mip 1 + lazy mip 2+, bit-identical to MipSteps.
+    let trans_src = synthetic(128, 128);
+    let trans = cache.rgba(128, 128, trans_src.clone());
+    assert_eq!(trans.wait(), Ok([128, 128]));
+    let trans_dec = trans.decoded().unwrap().unwrap();
+    assert!(!trans_dec.mips.has_sub_mips(), "translucent decode defers mip 2+ lazily");
+    assert_eq!(trans.decoded_bytes(), 128 * 128 * 4 + 64 * 64 * 4);
+    let _ = atlas.place(trans.pixels(), [32.0, 32.0]).unwrap();
+    assert!(trans_dec.mips.has_sub_mips(), "level >= 2 draw materializes mip 2+");
+    assert_eq!(trans.decoded_bytes(), full_bytes);
+    let mut t_steps = mips::MipSteps::new(128, 128, &trans_src).unwrap();
+    while !t_steps.step(usize::MAX) {}
+    let t_eager = t_steps.finish();
+    for lv in 0..trans_dec.mips.len() {
+        assert_eq!(trans_dec.mips[lv].pixels, t_eager.mips[lv].pixels, "translucent mip {lv} bit-exact parity");
+    }
+
+    // 3. Huge image (> 1024x1024 px): built eagerly off-thread so paint thread never stalls.
+    let huge = mip_chain(1025, 1025, &vec![255u8; 1025 * 1025 * 4]).unwrap();
+    assert!(huge.mips.has_sub_mips(), ">1024x1024 images must materialize full pyramid eagerly");
+    drop(huge);
+
+    // Clearing atlas zeroes its lease; dropping images + cache keeps gauge non-negative.
+    assert!(atlas.clear());
+    assert_eq!(atlas.gauge_bytes(), 0);
+    drop(atlas);
+    drop(trans);
+    drop(img);
+    drop(cache);
+    if procwatch::gauges_enabled() {
+        assert!(IMAGE_CACHES_GAUGE.get() >= 0);
+    }
 }
 

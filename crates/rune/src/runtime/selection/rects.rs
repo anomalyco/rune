@@ -203,10 +203,11 @@ impl RuntimeCore {
             return Vec::new();
         };
         if !inp.edit.focused || inp.edit.preedit().is_some() { return Vec::new(); }
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let secondary = inp.edit.secondary_carets();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(1 + secondary.size_hint().0);
         let (a, b) = inp.edit.range();
         if a != b { ranges.push((a, b)); }
-        for (sa, sf, _) in inp.edit.secondary_carets() {
+        for (sa, sf, _) in secondary {
             if sa != sf { ranges.push((sa.min(sf), sa.max(sf))); }
         }
         if ranges.is_empty() { return Vec::new(); }
@@ -214,7 +215,7 @@ impl RuntimeCore {
         let [ox, oy] = self.field_text_origin(nodes, i, inp, spec, laid);
         let flow = laid.view();
         let s = self.env.scale;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(ranges.len());
         for (ra, rb) in ranges {
             let (da, db) = inp.edit.display_selection_range(ra, rb);
             if da >= db { continue; }

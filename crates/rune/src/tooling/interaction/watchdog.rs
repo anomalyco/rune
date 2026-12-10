@@ -183,7 +183,7 @@ impl Stacks {
     /// Names the samples with `frames`. Slow: never on the UI thread.
     pub(crate) fn names(&self, frames: impl FnMut(&Raw) -> Vec<Frame>) -> Names {
         let named: Vec<Vec<Frame>> = self.raw.iter().map(frames).collect();
-        let spot = |s: &Vec<Frame>| s.iter().find(|f| f.app).or(s.first()).map(|f| f.name.clone());
+        let spot = |s: &Vec<Frame>| s.iter().find(|f| f.app).or_else(|| s.first()).map(|f| f.name.clone());
         let mut hot: Vec<(Arc<str>, u32)> = Vec::new();
         for name in named.iter().filter_map(spot) {
             match hot.iter_mut().find(|(n, _)| *n == name) {

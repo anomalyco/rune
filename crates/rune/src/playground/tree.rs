@@ -20,8 +20,16 @@ impl LiveCore {
     /// Story `i`'s groups, outermost first, each by its path prefix: `"Sidebar"`, then
     /// `"Sidebar/Filter buttons"`.
     pub(super) fn groups_of(&self, i: usize) -> Vec<&'static str> {
+        self.group_prefixes(i).collect()
+    }
+
+    /// [`groups_of`](Self::groups_of) without the `Vec`: story `i`'s groups, outermost first.
+    fn group_prefixes(&self, i: usize) -> impl Iterator<Item = &'static str> + use<> {
         let group = self.group(i);
-        group.match_indices('/').map(|(at, _)| &group[..at]).chain(std::iter::once(group)).collect()
+        group
+            .match_indices('/')
+            .map(move |(at, _)| &group[..at])
+            .chain(std::iter::once(group))
     }
 
     /// Stories in list order: each group gathered where its first story is, at every level, and
@@ -29,7 +37,7 @@ impl LiveCore {
     /// top-level groups `first` names come first, in its order ([`Playground::group_order`]).
     pub(super) fn tree_order(&self, listed: &[usize], first: &[&'static str]) -> Vec<usize> {
         if cfg!(debug_assertions) {
-            for name in first.iter().filter(|&&name| !listed.iter().any(|&i| self.groups_of(i)[0] == name)) {
+            for name in first.iter().filter(|&&name| !listed.iter().any(|&i| self.group_prefixes(i).next() == Some(name))) {
                 eprintln!("rune: Playground::group_order names {name:?}, which isn't a group in the list");
             }
         }
@@ -42,7 +50,7 @@ impl LiveCore {
         // A story here, or a group's stories, in the order they first appear.
         let mut runs: Vec<(Option<&'static str>, Vec<usize>)> = Vec::new();
         for &i in items {
-            match self.groups_of(i).get(depth).copied() {
+            match self.group_prefixes(i).nth(depth) {
                 Some(group) => match runs.iter_mut().find(|(g, _)| *g == Some(group)) {
                     Some((_, inside)) => inside.push(i),
                     None => runs.push((Some(group), vec![i])),
@@ -73,8 +81,11 @@ impl LiveCore {
 
     /// The first story the filter keeps, unless the selected one is among them.
     pub(crate) fn first_match(&self) -> Option<usize> {
-        if self.header.is_none() && self.selected < self.count() && self.matches(self.selected) { return None; }
-        self.order.iter().copied().find(|&i| self.matches(i))
+        let matcher = QueryMatcher::new(self.query());
+        if self.header.is_none() && self.selected < self.count() && matcher.matches(self.path(self.selected)) {
+            return None;
+        }
+        self.order.iter().copied().find(|&i| matcher.matches(self.path(i)))
     }
 
     /// The first story the list shows, which ↓ from the filter goes to.
@@ -83,14 +94,6 @@ impl LiveCore {
             Row::Story(i, _) => Some(i),
             Row::Header(..) => None,
         })
-    }
-
-    /// Whether story `i` matches the filter: each word somewhere in its path, ignoring case.
-    pub(super) fn matches(&self, i: usize) -> bool {
-        let query = self.query();
-        if query.is_empty() { return true; }
-        let path = self.path(i).to_lowercase();
-        query.to_lowercase().split_whitespace().all(|word| path.contains(word))
     }
 
     /// Whether `group` is folded, as the list shows it: a filter shows every match.
@@ -106,7 +109,8 @@ impl LiveCore {
 
     /// The stories in `group` that the filter keeps, which its header counts.
     pub(super) fn count_in(&self, group: &str) -> usize {
-        self.order.iter().filter(|&&i| self.is_in(i, group) && self.matches(i)).count()
+        let matcher = QueryMatcher::new(self.query());
+        self.order.iter().filter(|&&i| self.is_in(i, group) && matcher.matches(self.path(i))).count()
     }
 
     /// The first story in `group`, filter or not, which keys its header.
@@ -124,8 +128,12 @@ impl LiveCore {
     pub(super) fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         let mut open: Vec<&'static str> = Vec::new();
-        for &i in self.order.iter().filter(|&&i| self.matches(i)) {
-            let groups = self.groups_of(i);
+        // One scratch buffer for every story's groups instead of a `Vec` per story per frame.
+        let mut groups: Vec<&'static str> = Vec::new();
+        let matcher = QueryMatcher::new(self.query());
+        for &i in self.order.iter().filter(|&&i| matcher.matches(self.path(i))) {
+            groups.clear();
+            groups.extend(self.group_prefixes(i));
             let same = open.iter().zip(&groups).take_while(|(a, b)| a == b).count();
             open.truncate(same);
             for depth in same..groups.len() {
@@ -161,11 +169,58 @@ impl LiveCore {
     pub(super) fn all_groups(&self) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = Vec::new();
         for &i in &self.order {
-            for g in self.groups_of(i) {
+            for g in self.group_prefixes(i) {
                 if !out.contains(&g) { out.push(g); }
             }
         }
         out
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let (hb, nb) = (haystack.as_bytes(), needle.as_bytes());
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+enum QueryMatcher<'a> {
+    Empty,
+    Ascii(&'a str),
+    Unicode(String),
+}
+
+impl<'a> QueryMatcher<'a> {
+    fn new(query: &'a str) -> Self {
+        if query.is_empty() {
+            Self::Empty
+        } else if query.is_ascii() {
+            Self::Ascii(query)
+        } else {
+            Self::Unicode(query.to_lowercase())
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Ascii(q) if path.is_ascii() => q.split_whitespace().all(|word| contains_ascii_ci(path, word)),
+            Self::Ascii(q) => {
+                let lower = path.to_lowercase();
+                q.split_whitespace().all(|word| {
+                    if !word.bytes().any(|b| b.is_ascii_uppercase()) {
+                        lower.contains(word)
+                    } else {
+                        contains_ascii_ci(&lower, word)
+                    }
+                })
+            }
+            Self::Unicode(q) => {
+                let lower = path.to_lowercase();
+                q.split_whitespace().all(|word| lower.contains(word))
+            }
+        }
     }
 }
 
@@ -181,5 +236,15 @@ impl Row {
     /// A header's element key: by its first story, with its depth below the top.
     pub(super) fn header_key(first: usize, depth: usize) -> String {
         if depth == 0 { format!("playground-group-{first}") } else { format!("playground-group-{first}-{depth}") }
+    }
+
+    /// A header's count key: [`header_key`](Self::header_key) with `count` for `group`, in one
+    /// `format!` instead of formatting the header key and then `replace`-ing into a second string.
+    pub(super) fn count_key(first: usize, depth: usize) -> String {
+        if depth == 0 {
+            format!("playground-count-{first}")
+        } else {
+            format!("playground-count-{first}-{depth}")
+        }
     }
 }

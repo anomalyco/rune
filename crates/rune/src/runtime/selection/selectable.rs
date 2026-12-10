@@ -291,6 +291,7 @@ impl RuntimeCore {
         self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i))
     }
 
+    #[track_caller]
     pub(in crate::runtime) fn content_of(&self, i: usize) -> &str {
         self.tree.nodes[i].text().map_or("", |t| t.content_str())
     }
@@ -603,7 +604,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn group_point(&self, g: usize, anchor: virtual_selection::EndRef, x: f32, y: f32) -> Option<(usize, usize)> {
         use virtual_selection::EndRef;
         let mut boxes: Vec<_> = self.group_texts(g).into_iter().filter_map(|j| Some((j, self.shown_box(j)?))).collect();
-        boxes.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+        boxes.sort_unstable_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
         let bands = group_bands(&boxes);
         let anchor_node = match anchor { EndRef::Mounted(i) => Some(i), EndRef::Offscreen(..) => None };
         if let Some(j) = pick_band_text(&boxes, &bands, anchor_node, x, y) {
@@ -704,10 +705,9 @@ impl RuntimeCore {
     /// an AppKit text view first responder), unless a text field has the keyboard. Only the plain
     /// chord: with Shift, Option (Alt) or Control added it's the app's shortcut.
     pub(in crate::runtime) fn selection_key(&mut self, app: &dyn ViewDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let crate::Key::Command(c @ ('c' | 'a')) = ev.key else { return false };
-        let m = ev.mods;
-        let plain = m.cmd && !m.shift && !m.alt && !(m.ctrl && m.logo);
-        if !plain || self.focused_input().is_some() || (c == 'c' && self.edit.selectable.phase.selection().is_none()) { return false; }
+        let key_platform = self.kbd.key_platform;
+        let Some(c @ ('c' | 'a')) = ev.edit_command_on(key_platform) else { return false };
+        if crate::edit::held(ev.mods, key_platform) != crate::edit::PRIMARY || self.focused_input().is_some() || (c == 'c' && self.edit.selectable.phase.selection().is_none()) { return false; }
         let holder = self.selection_holder_end();
         if holder.is_none() { self.clear_text_selection(); }
         if c == 'a' { return self.select_all_key(app); }

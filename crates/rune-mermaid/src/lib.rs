@@ -606,12 +606,12 @@ pub(crate) fn clean(s: &str) -> String {
     while let Some(i) = rest.find(['<', '#', '&', '\\']) {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let lower = rest.get(..6).unwrap_or(rest).to_ascii_lowercase();
-        let (rep, len) = if lower.starts_with("<br>") {
+        let bytes = rest.as_bytes();
+        let (rep, len) = if bytes.get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"<br>")) {
             ("\n", 4)
-        } else if lower.starts_with("<br/>") {
+        } else if bytes.get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"<br/>")) {
             ("\n", 5)
-        } else if lower.starts_with("<br />") {
+        } else if bytes.get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"<br />")) {
             ("\n", 6)
         } else if rest.starts_with("\\n") {
             ("\n", 2)
@@ -638,7 +638,14 @@ pub(crate) fn clean(s: &str) -> String {
         rest = &rest[len..];
     }
     out.push_str(rest);
-    out.lines().map(str::trim).collect::<Vec<_>>().join("\n")
+    let mut trimmed = String::with_capacity(out.len());
+    for (i, line) in out.lines().enumerate() {
+        if i > 0 {
+            trimmed.push('\n');
+        }
+        trimmed.push_str(line.trim());
+    }
+    trimmed
 }
 
 /// What follows keyword `w` and a space, trimmed.

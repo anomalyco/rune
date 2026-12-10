@@ -674,11 +674,13 @@ impl<S: 'static> LayerHost<S> {
             }
         }
         rt.rest();
-        self.core.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        let released_damage = self.core.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
         if all {
             self.core.damage.reset();
             rune_gpu::health::poll(&self.core.gpu.device, wgpu::PollType::Poll).ok();
             self.core.renderer.trim_uploads();
+        } else if released_damage {
+            rune_gpu::health::poll(&self.core.gpu.device, wgpu::PollType::Poll).ok();
         }
     }
 

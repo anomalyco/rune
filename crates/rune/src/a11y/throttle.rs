@@ -1,11 +1,12 @@
 //! Motion-pacing state machine for desktop AccessKit tree updates.
 //!
-//! At rest every host turn syncs tree changes immediately. While a scroll viewport moves or a
-//! pointer/payload drag is active, non-urgent updates (scroll offsets, sticky bounds, live-only
-//! drag motion) are paced to at most once per [`SYNC_INTERVAL`] (80 ms, 12.5 Hz). Urgent changes
-//! (activation, held announcement, commit, live-text update, focus move, caret-browse selection,
-//! `Tx::announce`) and settling (`motion == false`) always flush immediately so assistive clients
-//! never miss an event or remain stale.
+//! At rest every host turn syncs tree changes immediately. While a scroll viewport moves, a
+//! pointer/payload drag is active, or unprompted streaming text growth/reveal runs, non-urgent
+//! updates (scroll offsets, sticky bounds, live-only drag motion, streaming token commits) are
+//! paced to at most once per [`SYNC_INTERVAL`] (80 ms, 12.5 Hz). Urgent changes (activation, held
+//! announcement, input/non-streaming commit, live-text update, focus move, modal toggle,
+//! caret-browse selection, `Tx::announce`) and settling (`motion == false && streaming == false`)
+//! always flush immediately so assistive clients never miss an event or remain stale.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use std::time::Duration;
@@ -54,8 +55,12 @@ pub(crate) enum Event {
         now: Instant,
         /// A scroll viewport has ongoing motion or a pointer/payload drag is active.
         motion: bool,
-        /// Activation, held announcement, commit, live-text change, focus move, caret-browse
-        /// selection change, or `Tx::announce` requires an immediate flush even during motion.
+        /// Unprompted streaming text growth or reveal (`AnimSource::GROWTH | AnimSource::REVEAL`)
+        /// is active, pacing non-urgent token commits identically to motion.
+        streaming: bool,
+        /// Activation, held announcement, input/non-streaming commit, live-text change, focus
+        /// move, modal toggle, caret-browse selection change, or `Tx::announce` requires an
+        /// immediate flush even during motion or streaming.
         urgent: bool,
     },
     /// Tree deactivated or surface reset: drop any held sync deadline.
@@ -76,15 +81,15 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             *state = State::Rest;
             Effects::none()
         }
-        Event::Turn { motion: false, .. } => {
+        Event::Turn { motion: false, streaming: false, .. } => {
             *state = State::Rest;
             Effects::one(Effect::SyncNow)
         }
-        Event::Turn { now, motion: true, urgent: true } => {
+        Event::Turn { now, urgent: true, .. } => {
             *state = State::Cooldown { last_sync: now };
             Effects::one(Effect::SyncNow)
         }
-        Event::Turn { now, motion: true, urgent: false } => match *state {
+        Event::Turn { now, urgent: false, .. } => match *state {
             State::Rest => {
                 *state = State::Cooldown { last_sync: now };
                 Effects::one(Effect::SyncNow)

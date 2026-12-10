@@ -298,3 +298,65 @@ fn virtual_list_rejects_invalid_count_estimated_row_height_and_gap() {
         rt.frame(0.0);
     }
 }
+
+/// Unkeyed `ui.virtualList` rows borrow static decimal keys for indices `0..1024` (zero per-key
+/// heap allocations) and fall back to owned decimal strings for `>= 1024`.
+#[test]
+fn unkeyed_virtual_list_borrows_static_small_index_keys() {
+    use std::borrow::Cow;
+
+    for i in 0..super::SMALL_INDEX_KEYS_LEN {
+        let key = super::unkeyed_row_key(i);
+        assert!(
+            matches!(key, Cow::Borrowed(_)),
+            "index {i} must return Cow::Borrowed, got {key:?}"
+        );
+        assert_eq!(key.as_ref(), i.to_string());
+    }
+    for i in [
+        super::SMALL_INDEX_KEYS_LEN,
+        super::SMALL_INDEX_KEYS_LEN + 1,
+        50_000,
+    ] {
+        let key = super::unkeyed_row_key(i);
+        assert!(
+            matches!(key, Cow::Owned(_)),
+            "index {i} must return Cow::Owned, got {key:?}"
+        );
+        assert_eq!(key.as_ref(), i.to_string());
+    }
+
+    let src = r#"
+const ui = require("@rune/ui");
+module.exports = {
+    render() {
+        return ui.virtualList({
+            key: "unkeyed_list",
+            w: 200,
+            h: 120,
+            count: 1030,
+            estimatedRowHeight: 30,
+            renderRow(i) {
+                return ui.box({ w: 200, h: 30 }, [ui.text("row-" + i)]);
+            },
+        });
+    },
+};
+"#;
+    let script = Script::new("unkeyed_vlist", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.state.log().is_empty(),
+        "unexpected logs: {:?}",
+        rt.state.log()
+    );
+    assert!(rt.find("0").is_some(), "row 0 mounted under borrowed key \"0\"");
+    assert!(rt.find("3").is_some(), "row 3 mounted under borrowed key \"3\"");
+}

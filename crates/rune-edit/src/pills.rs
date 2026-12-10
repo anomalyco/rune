@@ -24,11 +24,16 @@ impl TextEdit {
     /// the user typed, say), and put the caret after it: one undo step. The range grows to
     /// cover any pill it cuts into. Line breaks in `label` become spaces; an empty label or a
     /// secure field inserts nothing.
+    #[inline]
     pub fn replace_with_pill(&mut self, range: Range<usize>, id: impl Into<String>, label: &str) {
-        let label: String = label.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
         if self.secure || label.is_empty() {
             return;
         }
+        self.replace_with_pill_inner(range, id.into(), label);
+    }
+
+    fn replace_with_pill_inner(&mut self, range: Range<usize>, id: String, label: &str) {
+        let label: String = label.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
         self.sync_invariants();
         // The pill replaces one range: extra carets would be left pointing into it.
         self.clear_extra_carets();
@@ -40,7 +45,7 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((a, b), &label, &[], None, false);
         // Code blocks keep no inline marks: there the label stays plain text.
-        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id.into()) });
+        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id) });
         self.normalize_marks();
         self.record_change_with_shifts(
             before,

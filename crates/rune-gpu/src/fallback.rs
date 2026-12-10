@@ -126,8 +126,13 @@ pub fn is_software_adapter_fields(
         return true;
     }
     if backend == wgpu::Backend::Gl {
-        let lower = name.to_ascii_lowercase();
-        return SOFTWARE_GL_TOKENS.iter().any(|token| lower.contains(token));
+        // The tokens are lowercase ASCII, so an ASCII-case-insensitive byte window matches exactly
+        // what `to_ascii_lowercase().contains(token)` did, without copying the name.
+        let name = name.as_bytes();
+        return SOFTWARE_GL_TOKENS.iter().any(|token| {
+            name.windows(token.len())
+                .any(|w| w.eq_ignore_ascii_case(token.as_bytes()))
+        });
     }
     false
 }
@@ -327,35 +332,39 @@ pub fn order_fallbacks(
     compositor_pci: Option<&str>,
     want_translucent: bool,
 ) -> Vec<usize> {
-    let mut usable: Vec<&Candidate> = candidates
+    // Each key is built once per candidate (`is_software` scans the name) instead of on every
+    // comparison, and it ends in the unique `index` that is returned, so the unstable sort yields
+    // exactly the stable sort's order.
+    let mut keyed: Vec<_> = candidates
         .iter()
         .filter(|candidate| {
             candidate.surface_supported && !tried.iter().any(|seen| seen.same_adapter(candidate))
         })
+        .map(|candidate| {
+            let is_cpu = candidate.is_software();
+            let not_compositor = compositor_pci.is_some_and(|pci| !same_pci(pci, &candidate.pci));
+            let display_rank = if is_cpu {
+                usize::MAX
+            } else {
+                displays
+                    .iter()
+                    .position(|ids| *ids == (candidate.vendor, candidate.device))
+                    .unwrap_or(usize::MAX)
+            };
+            let lacks_translucent = want_translucent && !candidate.translucent;
+            (
+                is_cpu,
+                not_compositor,
+                display_rank,
+                lacks_translucent,
+                backend_rank(candidate.backend),
+                power_rank(candidate.device_type),
+                candidate.index,
+            )
+        })
         .collect();
-    usable.sort_by_key(|candidate| {
-        let is_cpu = candidate.is_software();
-        let not_compositor = compositor_pci.is_some_and(|pci| !same_pci(pci, &candidate.pci));
-        let display_rank = if is_cpu {
-            usize::MAX
-        } else {
-            displays
-                .iter()
-                .position(|ids| *ids == (candidate.vendor, candidate.device))
-                .unwrap_or(usize::MAX)
-        };
-        let lacks_translucent = want_translucent && !candidate.translucent;
-        (
-            is_cpu,
-            not_compositor,
-            display_rank,
-            lacks_translucent,
-            backend_rank(candidate.backend),
-            power_rank(candidate.device_type),
-            candidate.index,
-        )
-    });
-    usable.into_iter().map(|candidate| candidate.index).collect()
+    keyed.sort_unstable();
+    keyed.into_iter().map(|key| key.6).collect()
 }
 
 /// Explicit state of one adapter-selection and surface-configuration attempt.

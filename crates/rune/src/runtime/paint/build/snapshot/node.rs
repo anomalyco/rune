@@ -11,7 +11,7 @@ impl RuntimeCore {
     pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) {
         let primitives::NodePaint {
             i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
-            radii, w, h, sc, o, effective_opacity, m, clip,
+            radii, w, h, sc, o, effective_opacity, m, clip, hit_clip,
             vp, pressed, press_to, loop_value, effect_emitted, cover, scale_motion,
             scale_lands_at_one, snap_rest, default_ring, turn_index, direct_shape_turn,
             caret, video_clock, sel_ranges, mark_ranges, video_signature, gliding,
@@ -24,7 +24,6 @@ impl RuntimeCore {
         let key_arc: Option<Arc<str>> = n.key.as_deref().map(Arc::from);
         let node_id = n.id;
         let has_area = w > 0.0 && h > 0.0;
-        let shape = rounded_box_pt([r[0], r[1], w, h], radii, inv_s);
 
         let wrapped_turn = direct_shape_turn.map(|(angle, pivot)| turn_matrix_pt(angle, pivot, inv_s));
         if let Some(mat) = wrapped_turn
@@ -33,10 +32,13 @@ impl RuntimeCore {
             rec.push(PaintCommand::PushTransform(mat));
         }
 
-        // System material diagnostic (resolve fallback fill matching headless GPU path).
+        // System material diagnostic + fallback tracking (resolve fallback fill matching headless path).
         let has_material = self.tree.nodes[i].material.is_some();
         if has_material && effective_opacity * self.tree.nodes[i].vis.paint_alpha > 0.001 {
             self.paint.snapshot_warn("system_material", key_arc.as_deref());
+            if cold::material_box_in_view(&self.paint, r, clip, hit_clip, vp, turn_index, false) {
+                self.paint.material_fallbacks.push(node_id);
+            }
         }
 
         let stuck_k = self.stuck_shadow_alpha(i);
@@ -58,13 +60,22 @@ impl RuntimeCore {
         } else {
             0.0
         };
-        let (group_fill, group_border) =
-            n.vis.cold.get().map_or((None, None), |c| (c.group_fill, c.group_border));
-        let grp_v = if group_fill.is_some() || group_border.is_some() {
+        let (group_fill, group_border, group_radius, hover_radius) =
+            n.vis.cold.get().map_or((None, None, None, None), |c| {
+                (c.group_fill, c.group_border, c.group_radius, c.hover_radius)
+            });
+        let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
             group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
         } else {
             0.0
         };
+        let radii = paint_tracks::resolve_radius(
+            radii,
+            (group_radius, grp_v),
+            (if focus_flat { None } else { hover_radius }, hov_v),
+            sc * s,
+        );
+        let shape = rounded_box_pt([r[0], r[1], w, h], radii, inv_s);
         let resolve_fill = |rest| {
             paint_tracks::replace_color(
                 rest,
@@ -146,10 +157,13 @@ impl RuntimeCore {
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
             {
                 rec.push(PaintCommand::Fill {
+                    element_index: Some(i),
                     key: key_arc.clone(),
                     role: "surface",
                     shape,
                     color: base_c,
+                    text_line_index: None,
+                    decoration_style: None,
                 });
             }
             let grad_keep = (1.0 - fill_replace_w).clamp(0.0, 1.0);
@@ -192,10 +206,13 @@ impl RuntimeCore {
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
             {
                 rec.push(PaintCommand::Fill {
+                    element_index: Some(i),
                     key: key_arc.clone(),
                     role: "surface",
                     shape,
                     color: unpremul_to_color(ov, srgb),
+                    text_line_index: None,
+                    decoration_style: None,
                 });
             }
         } else if has_area {
@@ -209,10 +226,13 @@ impl RuntimeCore {
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
             {
                 rec.push(PaintCommand::Fill {
+                    element_index: Some(i),
                     key: key_arc.clone(),
                     role: "surface",
                     shape,
                     color: final_fill,
+                    text_line_index: None,
+                    decoration_style: None,
                 });
             }
         }
@@ -266,6 +286,7 @@ impl RuntimeCore {
             }
             if border_visible {
                 rec.push(PaintCommand::Border {
+                    element_index: Some(i),
                     shape,
                     widths: padding_px.map(|v| v * inv_s),
                     color: border_c,
@@ -295,6 +316,7 @@ impl RuntimeCore {
                 }
                 if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                     rec.push(PaintCommand::Outline {
+                        element_index: Some(i),
                         shape: ol_shape,
                         width: ol.width * sc,
                         offset: ol.offset * sc,
@@ -501,6 +523,7 @@ impl RuntimeCore {
             rec.push(PaintCommand::PushOpacityGroup(o));
         }
         rec.push(PaintCommand::Image {
+            element_index: Some(i),
             rect: xywh_pt(rect_px, inv_s),
             size_px,
             rgba8,
@@ -582,6 +605,7 @@ impl RuntimeCore {
             rec.push(PaintCommand::PushTransform([-1.0, 0.0, 0.0, 1.0, 2.0 * cx, 0.0]));
         }
         rec.push(PaintCommand::Icon {
+            element_index: Some(i),
             rect,
             name: ic.name_cow(),
             svg: ic.body_cow(),

@@ -184,10 +184,17 @@ pub(crate) fn speed_control(p: Paint, dark: bool, v: f32) -> El {
 
 pub(crate) fn accent_title(name: &str) -> String {
     let mut chars = name.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-        None => String::new(),
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(name.len());
+    if first.is_ascii() {
+        out.push(first.to_ascii_uppercase());
+    } else {
+        out.extend(first.to_uppercase());
     }
+    out.push_str(chars.as_str());
+    out
 }
 
 pub(crate) fn native_menu_items() -> Vec<MenuItem<Settings>> {

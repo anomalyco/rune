@@ -90,11 +90,14 @@ impl KeySequence {
 
     /// Human-readable platform label on `platform`.
     pub fn label_on(&self, platform: KeyPlatform) -> String {
-        self.chords
-            .iter()
-            .map(|c| c.label_on(platform))
-            .collect::<Vec<_>>()
-            .join(" ")
+        let mut out = String::with_capacity(self.chords.len().saturating_mul(12));
+        for (i, chord) in self.chords.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            chord.write_label_on(platform, &mut out);
+        }
+        out
     }
 
     /// Keycap labels on the host platform: per-key caps for a single stroke (`["⌘", "K"]`), or one

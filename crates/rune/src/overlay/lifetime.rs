@@ -483,7 +483,13 @@ impl OverlayCore {
     fn trim_unused(&mut self, app: &mut dyn OverlayApp) {
         app.rt_mut().trim_unused();
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
-            self.retire.trim_unused(gpu, renderer, app.rt_mut());
+            // An overlay has no window handle, so it publishes owner totals only.
+            self.retire.trim_unused(
+                gpu,
+                renderer,
+                app.rt_mut(),
+                crate::render::residency::ResidencyDetail::Owners,
+            );
         }
         crate::window::rest::maybe_trim_heap();
     }
@@ -494,7 +500,14 @@ impl OverlayCore {
         }
         app.rt_mut().rest();
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
-            self.retire.give_back(gpu, renderer, app.rt_mut(), all, now);
+            self.retire.give_back(
+                gpu,
+                renderer,
+                app.rt_mut(),
+                all,
+                now,
+                crate::render::residency::ResidencyDetail::Owners,
+            );
         }
         crate::window::rest::maybe_trim_heap();
     }

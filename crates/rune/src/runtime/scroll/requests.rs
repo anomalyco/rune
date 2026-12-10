@@ -271,10 +271,15 @@ pub(in crate::runtime) enum Request {
     Reveal(Reveal),
 }
 
+pub(in crate::runtime) use super::reveal::{
+    GlideRevealEffect, GlideRevealEvent, GlideRevealState, step_glide_reveal,
+};
+
 #[derive(Default, Clone)]
 pub(in crate::runtime) struct Requests {
     keeps: Vec<Keep>,
     reveals: Vec<Reveal>,
+    glide_reveal: GlideRevealState,
 }
 
 pub(in crate::runtime) enum Event<'a> {
@@ -336,15 +341,84 @@ pub(in crate::runtime) trait Transition {
 }
 
 impl Requests {
-    pub fn is_empty(&self) -> bool { self.keeps.is_empty() && self.reveals.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.keeps.is_empty() && self.reveals.is_empty() && self.glide_reveal.is_idle()
+    }
     pub fn has_keeps(&self) -> bool { !self.keeps.is_empty() }
     pub fn keeps(&self) -> impl Iterator<Item = &Keep> { self.keeps.iter() }
     pub fn keeps_mut(&mut self) -> impl Iterator<Item = &mut Keep> { self.keeps.iter_mut() }
     pub fn reveals(&self) -> impl Iterator<Item = &Reveal> { self.reveals.iter() }
 
+    #[cfg(test)]
+    pub(in crate::runtime) fn glide_reveal(&self) -> &GlideRevealState { &self.glide_reveal }
+
+    #[inline]
+    pub(in crate::runtime) fn glide_reveal_is_idle(&self) -> bool {
+        self.glide_reveal.is_idle()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn glide_reveal_viewport(&self) -> Option<NodeId> {
+        self.glide_reveal.viewport_id()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn glide_reveal_request(&self) -> Option<&super::reveal::ScrollReveal> {
+        self.glide_reveal.reveal()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn glide_reveal_detached(&self) -> bool {
+        self.glide_reveal.detached()
+    }
+
+    pub(in crate::runtime) fn take_glide_reveal(&mut self) -> Option<(super::reveal::ScrollReveal, bool)> {
+        match std::mem::take(&mut self.glide_reveal) {
+            GlideRevealState::Idle => None,
+            GlideRevealState::Approaching { viewport, reveal, detached, .. }
+            | GlideRevealState::SettlingExact { viewport, reveal, detached, .. } => {
+                self.reveals.retain(|r| r.viewport != viewport);
+                Some((reveal, detached))
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn step_glide_reveal(&mut self, event: GlideRevealEvent<'_>) -> Effects<GlideRevealEffect> {
+        step_glide_reveal(&mut self.glide_reveal, event)
+    }
+
+    /// Cancels any active glide reveal and companion `Reveal` targeting viewport `(id, path)`.
+    /// Returns whether a `GlideRevealState` was active on that viewport.
+    pub(in crate::runtime) fn cancel_reveal_for_viewport(&mut self, id: NodeId, path: Option<&str>) -> bool {
+        let was_glide = self.glide_reveal.viewport_id() == Some(id)
+            || path.is_some_and(|vp| self.glide_reveal.viewport() == Some(vp));
+        if let Some(vp) = path {
+            self.reveals.retain(|r| r.viewport != vp);
+        } else if let Some(vp) = self.glide_reveal.viewport_of(id) {
+            self.reveals.retain(|r| r.viewport != vp);
+        }
+        if was_glide {
+            let _ = step_glide_reveal(&mut self.glide_reveal, GlideRevealEvent::Cancel);
+        }
+        was_glide
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn prune_missing_viewport(&mut self, exists: impl Fn(NodeId) -> bool) {
+        if let Some(id) = self.glide_reveal.viewport_id() && !exists(id) {
+            if let Some(vp) = self.glide_reveal.viewport() {
+                self.reveals.retain(|r| r.viewport != vp);
+            }
+            let _ = step_glide_reveal(&mut self.glide_reveal, GlideRevealEvent::Cancel);
+        }
+    }
+
     /// Keeps some request, of either kind, holds `path` back.
     pub fn owns(&self, path: &str) -> bool {
-        self.keeps.iter().any(|k| k.viewport == path) || self.reveals.iter().any(|r| r.viewport == path)
+        self.keeps.iter().any(|k| k.viewport == path)
+            || self.reveals.iter().any(|r| r.viewport == path)
+            || self.glide_reveal.viewport() == Some(path)
     }
 
     /// Lifts the keeps out for the nested commit that remounts virtual rows, which sees no
@@ -367,6 +441,7 @@ impl Requests {
             Request::Capture(k) => {
                 self.keeps.retain(|old| old.viewport != k.viewport);
                 self.reveals.retain(|old| old.viewport != k.viewport);
+                let _ = step_glide_reveal(&mut self.glide_reveal, GlideRevealEvent::Stop { viewport: &k.viewport });
                 self.keeps.push(k);
             }
             Request::FoldAnchor(k) => {
@@ -375,6 +450,7 @@ impl Requests {
             }
             Request::Reveal(r) => {
                 self.reveals.retain(|old| old.viewport != r.viewport);
+                let _ = step_glide_reveal(&mut self.glide_reveal, GlideRevealEvent::Stop { viewport: &r.viewport });
                 self.reveals.push(r);
             }
         }
@@ -408,11 +484,28 @@ impl Transition for Event<'_> {
                     r.scope = None;
                     r.key = key.to_owned();
                     r.highlight = None;
+                    let _ = step_glide_reveal(&mut requests.glide_reveal, GlideRevealEvent::NewTail { viewport, key });
                 }
             }
-            Event::Cancel => { requests.keeps.clear(); requests.reveals.clear(); }
-            Event::Destination => requests.reveals.clear(),
-            Event::Stop { viewport } => requests.reveals.retain(|r| r.viewport != viewport),
+            Event::Cancel => {
+                requests.keeps.clear();
+                if let Some(vp) = requests.glide_reveal.viewport() {
+                    requests.reveals.retain(|r| r.viewport == vp);
+                } else {
+                    requests.reveals.clear();
+                }
+            }
+            Event::Destination => {
+                if let Some(vp) = requests.glide_reveal.viewport() {
+                    requests.reveals.retain(|r| r.viewport == vp);
+                } else {
+                    requests.reveals.clear();
+                }
+            }
+            Event::Stop { viewport } => {
+                requests.reveals.retain(|r| r.viewport != viewport);
+                let _ = step_glide_reveal(&mut requests.glide_reveal, GlideRevealEvent::Stop { viewport });
+            }
             Event::ReleasePin { viewport } => {
                 for r in &mut requests.reveals {
                     if r.viewport == viewport {
@@ -420,6 +513,7 @@ impl Transition for Event<'_> {
                         r.detach = true;
                     }
                 }
+                let _ = step_glide_reveal(&mut requests.glide_reveal, GlideRevealEvent::ReleasePin { viewport });
             }
         }
         Effects::none()
@@ -458,7 +552,12 @@ where G: Fn(&str) -> bool, A: Fn(&str) -> bool, M: Fn(&Reveal) -> bool {
     fn apply(self, requests: &mut Requests) -> Effects<Effect> {
         let Self { gliding, animating, mounted } = self;
         requests.keeps.retain(|k| animating(&k.viewport));
-        requests.reveals.retain(|r| gliding(&r.viewport) || (animating(&r.viewport) && mounted(r)));
+        let glide_vp = requests.glide_reveal.viewport();
+        requests.reveals.retain(|r| {
+            gliding(&r.viewport)
+                || glide_vp == Some(r.viewport.as_str())
+                || (animating(&r.viewport) && mounted(r))
+        });
         Effects::none()
     }
 }

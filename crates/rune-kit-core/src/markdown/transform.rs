@@ -388,11 +388,11 @@ fn remap_block_map_in_place(
                     stack.push(child);
                 }
             }
-            BlockMap::Table { head, rows } => {
-                for m in head {
+            BlockMap::Table(tm) => {
+                for m in &mut tm.head {
                     *m = remap_span_map(m, edits, raw_len, transformed_len, base_raw);
                 }
-                for row in rows {
+                for row in &mut tm.rows {
                     for m in row {
                         *m = remap_span_map(m, edits, raw_len, transformed_len, base_raw);
                     }

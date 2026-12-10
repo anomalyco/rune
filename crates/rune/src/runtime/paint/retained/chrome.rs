@@ -222,8 +222,12 @@ impl RuntimeCore {
                     return None;
                 }
             }
-            let tr = self.paint.keep.recs.get(track_idx)?.inst;
-            let th = self.paint.keep.recs.get(thumb_idx)?.inst;
+            let tr_rec = self.paint.keep.recs.get(track_idx)?;
+            let th_rec = self.paint.keep.recs.get(thumb_idx)?;
+            if tr_rec.capture_slot != 0 || th_rec.capture_slot != 0 {
+                return None;
+            }
+            let (tr, th) = (tr_rec.inst, th_rec.inst);
             if tr[1] < tr[0] || th[1] < th[0] || th[0] < tr[0] || th[1] > tr[1] {
                 return None;
             }

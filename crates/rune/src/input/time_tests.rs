@@ -221,6 +221,120 @@ fn touch_tap_via_arrived_stamps_input_time_while_headless_stays_none() {
 }
 
 #[test]
+fn only_input_a_person_gave_counts_as_the_first_input() {
+    use std::path::PathBuf;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{
+        DeviceId, ElementState, Modifiers, MouseButton, MouseScrollDelta, Touch,
+        TouchPhase as WinitTouchPhase, WindowEvent,
+    };
+
+    let device = DeviceId::dummy();
+    let touch = |phase| {
+        WindowEvent::Touch(Touch {
+            device_id: device,
+            phase,
+            location: PhysicalPosition::new(1.0, 1.0),
+            force: None,
+            id: 1,
+        })
+    };
+    let given = [
+        (
+            "press",
+            WindowEvent::MouseInput {
+                device_id: device,
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+            },
+        ),
+        (
+            "wheel",
+            WindowEvent::MouseWheel {
+                device_id: device,
+                delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+                phase: WinitTouchPhase::Moved,
+            },
+        ),
+        ("touch", touch(WinitTouchPhase::Started)),
+        (
+            "gesture",
+            WindowEvent::PinchGesture {
+                device_id: device,
+                delta: 0.1,
+                phase: WinitTouchPhase::Moved,
+            },
+        ),
+        (
+            "gesture",
+            WindowEvent::DoubleTapGesture { device_id: device },
+        ),
+        ("drop", WindowEvent::DroppedFile(PathBuf::from("a.txt"))),
+    ];
+    for (kind, event) in &given {
+        assert_eq!(person_input(event), Some(*kind), "{kind}");
+    }
+    let not_given = [
+        WindowEvent::CursorMoved {
+            device_id: device,
+            position: PhysicalPosition::new(5.0, 5.0),
+        },
+        WindowEvent::CursorLeft { device_id: device },
+        WindowEvent::ModifiersChanged(Modifiers::default()),
+        WindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Released,
+            button: MouseButton::Left,
+        },
+        touch(WinitTouchPhase::Moved),
+        WindowEvent::HoveredFile(PathBuf::from("a.txt")),
+        WindowEvent::Focused(true),
+    ];
+    for event in &not_given {
+        assert_eq!(person_input(event), None, "{event:?}");
+    }
+}
+
+#[test]
+fn arrived_marks_the_first_input_only_while_startup_spans_are_on() {
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+
+    let device = DeviceId::dummy();
+    let moved = WindowEvent::CursorMoved {
+        device_id: device,
+        position: PhysicalPosition::new(5.0, 5.0),
+    };
+    let press = WindowEvent::MouseInput {
+        device_id: device,
+        state: ElementState::Pressed,
+        button: MouseButton::Left,
+    };
+    let first = || {
+        crate::marks::marks()
+            .iter()
+            .filter(|(n, _)| *n == "startup.input.first")
+            .count()
+    };
+    {
+        let _marks = crate::marks::test_scope();
+        drop(arrived(&press));
+        assert_eq!(first(), 0, "spans off: nothing recorded");
+    }
+    let _marks = crate::marks::test_scope();
+    crate::marks::record_spans();
+    drop(arrived(&moved));
+    assert_eq!(first(), 0, "a pointer move isn't a person's input");
+    drop(arrived(&press));
+    drop(arrived(&press));
+    assert_eq!(first(), 1);
+    assert_eq!(
+        crate::marks::notes(),
+        vec![("startup.input.first", "press")]
+    );
+}
+
+#[test]
 fn web_dom_input_classification_covers_every_user_input_kind() {
     for kind in [
         "edit", "preedit", "selection", "ime", "secure", "secure_replace",

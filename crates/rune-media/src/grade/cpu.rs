@@ -341,8 +341,8 @@ pub fn eval_wipe_pixel(
                 WipeMode::Vertical => uv[0] - position,
                 WipeMode::Horizontal => uv[1] - position,
                 WipeMode::Diagonal { angle_rad } => {
-                    let ang = sanitize_finite(angle_rad, 0.0);
-                    (uv[0] - position) * ang.cos() + (uv[1] - 0.5) * ang.sin()
+                    let (sin, cos) = sanitize_finite(angle_rad, 0.0).sin_cos();
+                    (uv[0] - position) * cos + (uv[1] - 0.5) * sin
                 }
                 WipeMode::Blend | WipeMode::Difference => 0.0,
             };

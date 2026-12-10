@@ -35,7 +35,7 @@ impl ImageCache {
         hash.update(&[0]);
         hash.update(&size_pt.to_bits().to_le_bytes());
         hash.update(&scale.to_bits().to_le_bytes());
-        self.request(*hash.finalize().as_bytes(), Input::Icon(path, nominal_px, scale_int, raster_px))
+        self.request(*hash.finalize().as_bytes(), Input::Icon(Box::new((path, nominal_px, scale_int, raster_px))))
     }
 }
 

@@ -163,10 +163,10 @@ fn same_visual_cold_semantic(a: &VisualCold, b: &VisualCold) -> bool {
     let VisualCold {
         surface, surface_place, border_bottom, border_sides, border_layout, border_dash, border_dash_phase, shadows, shadow_outside, blur_motion,
         clip, clip_axes, clip_radius, clip_corners, clip_in_scroll, clip_fade_while_moving, cutouts, icon, icon_inked, icon_one_color, icon_stroke_scale, icon_anim_rate, icon_playback, gradient, radial, outline, shape, shape_builder,
-        grid, dot_cycle, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, hover_motion, hover_motion_default, hover_within, press_motion,
+        grid, dot_cycle, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, backdrop_color_matrix, hover_motion, hover_motion_default, hover_within, press_motion,
         group_opacity, group_color, group_fill, group_border, hover_alone, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
-        origin, rotate_motion, rotate_y_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
-        hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, perspective, slant, affine, mask, motion_blur, mark, mirror_rtl, paint_order, screen_units,
+        origin, rotate_motion, rotate_y_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, exit_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
+        hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, hover_radius, group_radius, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, perspective, slant, affine, mask, motion_blur, mark, mirror_rtl, paint_order, screen_units,
     } = b;
     (match (&a.surface, surface) {
         (None, None) => true,
@@ -207,7 +207,7 @@ fn same_visual_cold_semantic(a: &VisualCold, b: &VisualCold) -> bool {
         }
         && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint
         && a.web_image == *web_image && a.image_filter == *image_filter && a.image_menu.is_some() == image_menu.is_some()
-        && a.effect == *effect && (opt_rc_eq(&a.shader, shader) || a.shader == *shader) && f32_eq(a.backdrop_blur, *backdrop_blur)
+        && a.effect == *effect && (opt_rc_eq(&a.shader, shader) || a.shader == *shader) && f32_eq(a.backdrop_blur, *backdrop_blur) && opt_box_eq(&a.backdrop_color_matrix, backdrop_color_matrix)
         && match (&a.hover_motion, hover_motion) { (None, None) => true, (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y, _ => false }
         && a.hover_motion_default == *hover_motion_default
         && match (&a.hover_within, hover_within) { (None, None) => true, (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y, _ => false }
@@ -219,12 +219,13 @@ fn same_visual_cold_semantic(a: &VisualCold, b: &VisualCold) -> bool {
         && opt_box_eq(&a.offset_motion, offset_motion) && opt_box_eq(&a.scale_motion, scale_motion) && a.origin == *origin
         && opt_box_eq(&a.rotate_motion, rotate_motion) && opt_box_eq(&a.rotate_y_motion, rotate_y_motion)
         && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion)
-        && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && f32_eq(a.enter_delay, *enter_delay)
+        && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && f32_eq(a.enter_delay, *enter_delay) && f32_eq(a.exit_delay, *exit_delay)
         && a.motion_intent == *motion_intent && a.instant_motion == *instant_motion && a.clip_to_content == *clip_to_content
         && a.flight_crop == *flight_crop && a.flight_in_place == *flight_in_place && a.hold_landing == *hold_landing && a.row_face == *row_face
         && a.press_color == *press_color && a.hover_fill == *hover_fill && a.press_fill == *press_fill && a.hover_border == *hover_border && a.press_border == *press_border
         && f32_eq(a.brightness, *brightness) && opt_f32_eq(a.hover_brightness, *hover_brightness) && opt_f32_eq(a.press_brightness, *press_brightness)
         && opt_f32_eq(a.hover_scale, *hover_scale) && opt_f32_eq(a.group_scale, *group_scale)
+        && opt_f32_eq(a.hover_radius, *hover_radius) && opt_f32_eq(a.group_radius, *group_radius)
         && opt_box_eq(&a.brightness_motion, brightness_motion) && opt_box_eq(&a.color_matrix, color_matrix) && a.blend_mode == *blend_mode
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.hairline == *hairline && a.no_offset_snap == *no_offset_snap && a.growth_card == *growth_card
         && a.offset == *offset && f32_eq(a.paint_alpha, *paint_alpha) && f32_eq(a.layer_opacity, *layer_opacity) && f32_eq(a.blur, *blur)

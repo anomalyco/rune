@@ -158,13 +158,18 @@ impl RuntimeCore {
                 let to = self.snap_offset_target(i, false, raw_to, max);
                 jumps.push((self.tree.nodes[i].id, false, to, r.source, r.hand));
                 anchors.push((jumps.len() - 1, r.key, r.y.unwrap_or(0.0), r.anchor));
-                if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) { st.halt(); }
+                let id = self.tree.nodes[i].id;
+                self.cancel_glide_reveal_for(id);
+                if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.halt(); }
                 continue;
             }
             let Some(i) = self.scroll_viewport_on(&r.key, r.x.is_some(), r.y.is_some()) else { continue };
             let (id, axes) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll_axes);
             if r.x.is_some() && axes.x() { self.interrupt_scroll_coast(Some((id, true))); }
-            if r.y.is_some() && axes.y() { self.interrupt_scroll_coast(Some((id, false))); }
+            if r.y.is_some() && axes.y() {
+                self.cancel_glide_reveal_for(id);
+                self.interrupt_scroll_coast(Some((id, false)));
+            }
             let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
             let Some((max_x, max_y)) = self.scroll.scrolls.get(&id).map(|st| (st.x.max, st.max)) else { continue };
             let snap_x = r.x.filter(|_| axes.x()).map(|x| self.snap_offset_target(i, true, x.max(0.0), max_x));
