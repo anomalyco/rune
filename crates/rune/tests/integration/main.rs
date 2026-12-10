@@ -30,6 +30,7 @@ mod effect_data;
 mod effect_slot;
 mod emoji_family;
 mod enter_delay;
+mod exit_delay;
 mod env_compat;
 mod expressive_motion;
 mod extra_args;

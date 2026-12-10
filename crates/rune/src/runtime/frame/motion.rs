@@ -125,7 +125,7 @@ impl RuntimeCore {
         let out = self.scene.frame();
         let (out_animating, exited) = (out.animating, !out.exited.is_empty());
         let mut animating = out_animating;
-        // Tracks that only wait for a delayed start (`El::enter_delay`, a delayed `Anim`)
+        // Tracks that only wait for a delayed start (`El::enter_delay`, `El::exit_delay`, a delayed `Anim`)
         // draw nothing new until it: sleep, and wake for it after the build.
         let mut waits = if animating { self.scene.store().waiting_until() } else { None };
         if waits.is_some() { animating = false; }

@@ -269,6 +269,8 @@ pub struct VisualCold {
     pub(crate) child_exit_opacity_motion: Option<Box<Anim>>,
     /// `El::enter_delay`: seconds a new element holds its insertion effect before entering.
     pub(crate) enter_delay: f32,
+    /// `El::exit_delay`: seconds a removed element holds at rest before its exit starts.
+    pub(crate) exit_delay: f32,
     /// `El::motion_intent`: authored motion traits inherited by this subtree.
     pub(crate) motion_intent: crate::el::motion::MotionIntent,
     /// `El::motion(Spring::NONE)` written on this element itself, not inherited or from a
@@ -425,6 +427,7 @@ impl Empty for VisualCold {
         child_exit_motion: None,
         child_exit_opacity_motion: None,
         enter_delay: 0.0,
+        exit_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,
         clip_to_content: false,
