@@ -167,7 +167,7 @@ impl ErasedCombobox {
             None => {
                 let shown = trigger_label.as_deref().unwrap_or(&self.placeholder);
                 row()
-                    .key(format!("{}-value-trigger", self.key))
+                    .key([self.key.as_str(), "-value-trigger"].concat())
                     .child(text(shown).a11y_hidden())
             }
         };
@@ -201,7 +201,7 @@ impl ErasedCombobox {
 
     fn build_open_popover(self, trigger: Option<El>) -> Popover {
         let name = self.name();
-        let listbox_key = format!("{}-listbox", self.key);
+        let listbox_key = [self.key.as_str(), "-listbox"].concat();
         let choices: Rc<[usize]> = self
             .filter
             .apply(&self.options, &self.state.search.text)

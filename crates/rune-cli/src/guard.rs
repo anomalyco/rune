@@ -193,8 +193,8 @@ fn const_scrub_mode(
 
 fn normalize_lit(lit: &mut syn::Lit) {
     *lit = match lit {
-        syn::Lit::Int(i) => syn::parse_str::<syn::Lit>(&format!("0{}", i.suffix())).unwrap_or_else(|_| syn::parse_quote!(0)),
-        syn::Lit::Float(f) => syn::parse_str::<syn::Lit>(&format!("0.0{}", f.suffix())).unwrap_or_else(|_| syn::parse_quote!(0.0)),
+        syn::Lit::Int(i) => syn::parse_str::<syn::Lit>(&["0", i.suffix()].concat()).unwrap_or_else(|_| syn::parse_quote!(0)),
+        syn::Lit::Float(f) => syn::parse_str::<syn::Lit>(&["0.0", f.suffix()].concat()).unwrap_or_else(|_| syn::parse_quote!(0.0)),
         syn::Lit::Str(_) => syn::parse_quote!(""),
         syn::Lit::ByteStr(_) => syn::parse_quote!(b""),
         syn::Lit::CStr(_) => syn::parse_quote!(c""),

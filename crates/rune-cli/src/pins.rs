@@ -117,7 +117,7 @@ pub fn read_rune_pin(path: &Path) -> Result<Option<RunePin>, CliError> {
         return Ok(None);
     }
     let text = fs::read_to_string(path)
-        .map_err(|err| CliError::new(format!("failed to read {}: {err}", path.display())))?;
+        .map_err(|err| read_failed(path, err))?;
     RunePin::parse(&text)
         .map(Some)
         .map_err(|err| CliError::new(format!("{}: {err}", path.display())))
@@ -560,7 +560,7 @@ pub(crate) fn collect_dep_entries(doc: &DocumentMut) -> Vec<DepEntry> {
             if let Some(target_tbl) = item.as_table_like() {
                 for dep_table in DEP_TABLES {
                     if let Some(tbl) = target_tbl.get(dep_table).and_then(Item::as_table_like) {
-                        push_table_entries(&mut entries, &format!("target.{cfg}.{dep_table}"), tbl);
+                        push_table_entries(&mut entries, &["target.", cfg, ".", *dep_table].concat(), tbl);
                     }
                 }
             }
@@ -569,7 +569,7 @@ pub(crate) fn collect_dep_entries(doc: &DocumentMut) -> Vec<DepEntry> {
     if let Some(patches) = doc.get("patch").and_then(Item::as_table_like) {
         for (source, item) in patches.iter() {
             if let Some(tbl) = item.as_table_like() {
-                push_table_entries(&mut entries, &format!("patch.{source}"), tbl);
+                push_table_entries(&mut entries, &["patch.", source].concat(), tbl);
             }
         }
     }
@@ -604,13 +604,18 @@ fn push_table_entries(entries: &mut Vec<DepEntry>, where_key: &str, tbl: &dyn Ta
     }
 }
 
+/// Builds the "failed to read" error off the happy path.
+#[cold]
+#[inline(never)]
+fn read_failed(path: &Path, err: std::io::Error) -> CliError {
+    CliError::new(format!("failed to read {}: {err}", path.display()))
+}
+
 /// Resolves the required patch list from `--rune-manifest` or the CLI's built-in list.
 pub fn resolve_required_patches(rune_manifest: Option<&Path>) -> Result<Vec<String>, CliError> {
     match rune_manifest {
         Some(path) => {
-            let text = fs::read_to_string(path).map_err(|err| {
-                CliError::new(format!("failed to read {}: {err}", path.display()))
-            })?;
+            let text = fs::read_to_string(path).map_err(|err| read_failed(path, err))?;
             required_patches_from_manifest(&text).map_err(CliError::new)
         }
         None => Ok(default_patches()),
@@ -628,15 +633,11 @@ pub fn run_check(opts: &CheckArgs) -> Result<(), CliError> {
     let ws_root = find_workspace_root(crate_dir)?;
     let ws_manifest = ws_root.join("Cargo.toml");
 
-    let ws_text = fs::read_to_string(&ws_manifest).map_err(|err| {
-        CliError::new(format!("failed to read {}: {err}", ws_manifest.display()))
-    })?;
+    let ws_text = fs::read_to_string(&ws_manifest).map_err(|err| read_failed(&ws_manifest, err))?;
     let crate_text = if ws_manifest == manifest_path {
         ws_text.clone()
     } else {
-        fs::read_to_string(&manifest_path).map_err(|err| {
-            CliError::new(format!("failed to read {}: {err}", manifest_path.display()))
-        })?
+        fs::read_to_string(&manifest_path).map_err(|err| read_failed(&manifest_path, err))?
     };
 
     // A workspace pin file makes CI checks fully offline and independent of this binary's
@@ -655,9 +656,7 @@ pub fn run_check(opts: &CheckArgs) -> Result<(), CliError> {
         .clone()
         .unwrap_or_else(|| ws_root.join("Cargo.lock"));
     let lock_text = if lock_path.is_file() {
-        Some(fs::read_to_string(&lock_path).map_err(|err| {
-            CliError::new(format!("failed to read {}: {err}", lock_path.display()))
-        })?)
+        Some(fs::read_to_string(&lock_path).map_err(|err| read_failed(&lock_path, err))?)
     } else {
         None
     };

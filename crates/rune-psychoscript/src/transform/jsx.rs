@@ -262,7 +262,7 @@ fn emit_element_name(name: &JSXElementName<'_>, out: &mut String) {
             out.push_str(id.name.as_str());
         }
         JSXElementName::NamespacedName(ns) => {
-            let full = format!("{}:{}", ns.namespace.name, ns.name.name);
+            let full = [ns.namespace.name.as_str(), ":", ns.name.name.as_str()].concat();
             out.push_str(&js_string_literal(&full));
         }
         JSXElementName::MemberExpression(mem) => {
@@ -297,7 +297,7 @@ fn emit_attr_key(name: &JSXAttributeName<'_>, out: &mut String) {
             }
         }
         JSXAttributeName::NamespacedName(ns) => {
-            let full = format!("{}:{}", ns.namespace.name, ns.name.name);
+            let full = [ns.namespace.name.as_str(), ":", ns.name.name.as_str()].concat();
             out.push_str(&js_string_literal(&full));
         }
     }
