@@ -768,7 +768,7 @@ fn scroll_chain_handoff_and_scroll_observer_callback_reject_with_exact_reasons()
         let rows = (0..8).map(|i| {
             let mut r = el().key(format!("d{i}")).size(120.0, 30.0).fill(ROW_A);
             if i == 2 {
-                r = r.on_visible(|s: &mut TwoScrollers, v| {
+                r = r.on_visible(|s: &mut TwoScrollers, v, _| {
                     s.observed.push(if v { 1.0 } else { 0.0 })
                 });
             }

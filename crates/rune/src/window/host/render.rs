@@ -778,4 +778,3 @@ pub(super) fn finalize_present_retries(
     if lost { surface_retries.note_lost(); } else { surface_retries.note_presented(); }
     !lost
 }
-
