@@ -1,0 +1,600 @@
+//! End-to-end `--inspect-socket` tests that drive offscreen GPU headless hosts over a real
+//! socket or named pipe.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use serde_json::json;
+
+use super::super::super::try_headless;
+use super::*;
+use crate::compose::{Compositor, Frame};
+use crate::tooling::headless_run;
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_socket_path(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    #[cfg(unix)]
+    {
+        PathBuf::from(format!(
+            "/tmp/rune-hl-insp-{tag}-{}-{n}.sock",
+            std::process::id()
+        ))
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(
+            r"\\.\pipe\rune-hl-insp-{tag}-{}-{n}",
+            std::process::id()
+        ))
+    }
+}
+
+fn temp_file(tag: &str, ext: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "rune-hl-insp-{tag}-{}-{n}.{ext}",
+        std::process::id()
+    ))
+}
+
+struct CleanFile(PathBuf);
+impl Drop for CleanFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
+}
+
+struct SocketClient {
+    #[cfg(unix)]
+    writer: std::os::unix::net::UnixStream,
+    #[cfg(unix)]
+    reader: BufReader<std::os::unix::net::UnixStream>,
+    #[cfg(windows)]
+    writer: std::fs::File,
+    #[cfg(windows)]
+    reader: BufReader<std::fs::File>,
+}
+
+impl SocketClient {
+    fn connect(path: &std::path::Path, timeout: Duration) -> Self {
+        let deadline = crate::time::now() + timeout;
+        loop {
+            #[cfg(unix)]
+            let attempt = std::os::unix::net::UnixStream::connect(path).map(|stream| {
+                stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+                let reader = BufReader::new(stream.try_clone().unwrap());
+                Self {
+                    writer: stream,
+                    reader,
+                }
+            });
+            #[cfg(windows)]
+            let attempt = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map(|file| {
+                    let reader = BufReader::new(file.try_clone().unwrap());
+                    Self {
+                        writer: file,
+                        reader,
+                    }
+                });
+            match attempt {
+                Ok(client) => return client,
+                Err(_) if crate::time::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("failed to connect to {}: {err}", path.display()),
+            }
+        }
+    }
+
+    fn call(&mut self, req: &Value) -> Value {
+        let mut bytes = serde_json::to_vec(req).unwrap();
+        bytes.push(b'\n');
+        self.writer.write_all(&bytes).unwrap();
+        self.writer.flush().unwrap();
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("invalid JSON reply {line:?}: {e}"))
+    }
+}
+
+#[test]
+fn headless_gpu_realtime_inspect_socket_full_v2_roundtrip() {
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
+    let _turn = headless_run::test_turn();
+    let sock = temp_socket_path("full");
+    let png_full = temp_file("full", "png");
+    let png_crop = temp_file("crop", "png");
+    let runecap = temp_file("cap", "runecap");
+    let _c1 = CleanFile(png_full.clone());
+    let _c2 = CleanFile(png_crop.clone());
+    let _c3 = CleanFile(runecap.clone());
+
+    let ready_ran = Arc::new(AtomicBool::new(false));
+    let ready_hook = Arc::clone(&ready_ran);
+
+    let sock_arg = sock.to_string_lossy().into_owned();
+    let host_thread = std::thread::spawn(move || {
+        let spec = AppSpec::new(
+            "main",
+            (200.0, 120.0),
+            || CounterState {
+                clicks: 0,
+                tag: "main-root",
+            },
+            counter_view,
+        );
+        let app = App::new(spec).on_ready(move |_| {
+            ready_hook.store(true, Ordering::Release);
+        });
+        let args = Args::parse_from(vec![
+            "--realtime".into(),
+            "--inspect-socket".into(),
+            sock_arg,
+            "--size".into(),
+            "200x120".into(),
+            "--scale".into(),
+            "1".into(),
+            "--theme".into(),
+            "dark".into(),
+            "--max-duration".into(),
+            "15".into(),
+        ]);
+        try_headless(app, args)
+    });
+
+    let mut client = SocketClient::connect(&sock, Duration::from_secs(10));
+
+    // 1. hello + on_ready verified.
+    let hello = client.call(&json!({"jsonrpc":"2.0","id":1,"method":"hello"}));
+    assert_eq!(hello["result"]["protocol"], "rune-inspect");
+    assert_eq!(hello["result"]["version"], 2);
+    assert!(hello["result"]["frame"].as_u64().unwrap() >= 1);
+    assert!(
+        ready_ran.load(Ordering::Acquire),
+        "on_ready must run in headless --inspect-socket"
+    );
+
+    // 2. tree + tree.diff.
+    let tree = client.call(&json!({"jsonrpc":"2.0","id":2,"method":"tree"}));
+    assert_eq!(tree["result"]["window"], "main");
+    assert!(tree["result"]["tree"].to_string().contains("btn"));
+
+    let diff0 = client.call(&json!({"jsonrpc":"2.0","id":3,"method":"tree.diff"}));
+    assert_eq!(diff0["result"]["full"], true);
+    let rev0 = diff0["result"]["revision"].as_u64().unwrap();
+
+    // 3. action + incremental tree.diff + wait.
+    let act = client.call(&json!({
+        "jsonrpc":"2.0","id":4,"method":"action",
+        "params":{"revision":rev0,"key":"btn","action":"click","awaitFrame":true}
+    }));
+    assert_eq!(act["result"]["presented"], true);
+    let diff1 = client.call(&json!({
+        "jsonrpc":"2.0","id":5,"method":"tree.diff",
+        "params":{"sinceRevision":rev0}
+    }));
+    assert_eq!(diff1["result"]["full"], false);
+    let waited = client.call(&json!({
+        "jsonrpc":"2.0","id":6,"method":"wait",
+        "params":{"key":"done","timeout":5}
+    }));
+    assert_eq!(waited["result"]["matched"], true);
+
+    // 4. virtual clock stepping.
+    let clk_on = client.call(&json!({
+        "jsonrpc":"2.0","id":7,"method":"clock",
+        "params":{"mode":"virtual"}
+    }));
+    assert_eq!(clk_on["result"]["mode"], "virtual");
+    let t0 = clk_on["result"]["t"].as_f64().unwrap();
+    let clk_step = client.call(&json!({
+        "jsonrpc":"2.0","id":8,"method":"clock",
+        "params":{"advance":0.25,"awaitFrame":true}
+    }));
+    assert_eq!(clk_step["result"]["presented"], true);
+    assert!(clk_step["result"]["t"].as_f64().unwrap() >= t0 + 0.249);
+
+    // 5. snap (full and cropped rect).
+    let snap = client.call(&json!({
+        "jsonrpc":"2.0","id":9,"method":"snap",
+        "params":{"path":png_full.to_string_lossy()}
+    }));
+    assert_eq!(snap["result"]["width"], 200);
+    assert_eq!(snap["result"]["height"], 120);
+    let bytes = std::fs::read(&png_full).expect("png written");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    let snap_crop = client.call(&json!({
+        "jsonrpc":"2.0","id":10,"method":"snap",
+        "params":{"path":png_crop.to_string_lossy(),"rect":[0,0,50,40]}
+    }));
+    assert_eq!(snap_crop["result"]["width"], 50);
+    assert_eq!(snap_crop["result"]["height"], 40);
+
+    // 6. capture.save.
+    let cap = client.call(&json!({
+        "jsonrpc":"2.0","id":11,"method":"capture.save",
+        "params":{"path":runecap.to_string_lossy()}
+    }));
+    assert!(cap["result"]["bytes"].as_u64().unwrap() > 0);
+    assert!(runecap.exists());
+
+    // 7. QuitRequest shuts down cleanly and cleans up socket.
+    let quit = client.call(&json!({
+        "jsonrpc":"2.0","id":12,"method":"input",
+        "params":{"quit_request":true}
+    }));
+    assert_eq!(quit["result"]["dispatched"], 1);
+    drop(client);
+
+    host_thread
+        .join()
+        .unwrap()
+        .map_err(|e| e.message())
+        .expect("headless inspect host exited cleanly");
+    #[cfg(unix)]
+    assert!(!sock.exists(), "Unix socket must be unlinked on exit");
+}
+
+#[test]
+fn headless_gpu_inspect_socket_captures_custom_compositor_output() {
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
+    let _turn = headless_run::test_turn();
+    let sock = temp_socket_path("comp");
+    let png_path = temp_file("comp", "png");
+    let _clean = CleanFile(png_path.clone());
+
+    struct SolidGreenCompositor;
+    impl Compositor<()> for SolidGreenCompositor {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            let _pass = f.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("solid-green-inspect-test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: f.target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 1.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+    }
+
+    let sock_arg = sock.to_string_lossy().into_owned();
+    let host_thread = std::thread::spawn(move || {
+        let spec = AppSpec::new("main", (64.0, 64.0), || (), |_, _| el().w_full().h_full());
+        let app = App::new(spec).compositor(SolidGreenCompositor);
+        let args = Args::parse_from(vec![
+            "--realtime".into(),
+            "--inspect-socket".into(),
+            sock_arg,
+            "--size".into(),
+            "64x64".into(),
+            "--scale".into(),
+            "1".into(),
+            "--max-duration".into(),
+            "15".into(),
+        ]);
+        try_headless(app, args)
+    });
+
+    let mut client = SocketClient::connect(&sock, Duration::from_secs(10));
+    let snap = client.call(&json!({
+        "jsonrpc":"2.0","id":1,"method":"snap",
+        "params":{"path":png_path.to_string_lossy()}
+    }));
+    assert_eq!(snap["result"]["width"], 64);
+    assert_eq!(snap["result"]["height"], 64);
+
+    let img = ::image::open(&png_path).expect("decode snap png").to_rgba8();
+    let px = img.get_pixel(32, 32).0;
+    assert!(
+        px[0] <= 2 && px[1] >= 250 && px[2] <= 2 && px[3] == 255,
+        "expected compositor green pixel, got {px:?}"
+    );
+
+    let quit = client.call(&json!({
+        "jsonrpc":"2.0","id":2,"method":"input",
+        "params":{"quit_request":true}
+    }));
+    assert_eq!(quit["result"]["dispatched"], 1);
+    drop(client);
+    host_thread
+        .join()
+        .unwrap()
+        .map_err(|e| e.message())
+        .expect("clean compositor exit");
+}
+
+#[test]
+fn headless_gpu_inspect_socket_multi_window_and_duration_exit() {
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
+    let _turn = headless_run::test_turn();
+    let sock = temp_socket_path("multi");
+    let png_sec = temp_file("multi-sec", "png");
+    let _clean = CleanFile(png_sec.clone());
+
+    let sock_arg = sock.to_string_lossy().into_owned();
+    let host_thread = std::thread::spawn(move || {
+        let main_spec = AppSpec::new(
+            "main",
+            (160.0, 100.0),
+            || CounterState {
+                clicks: 0,
+                tag: "main-root",
+            },
+            counter_view,
+        );
+        let sec_spec = AppSpec::new(
+            "inspector",
+            (120.0, 80.0),
+            || CounterState {
+                clicks: 0,
+                tag: "inspector-root",
+            },
+            counter_view,
+        );
+        let mut app = App::new(main_spec);
+        let _inspector = app.window(crate::WindowSpec::new("inspector", sec_spec));
+        let args = Args::parse_from(vec![
+            "--realtime".into(),
+            "--inspect-socket".into(),
+            sock_arg,
+            "--scale".into(),
+            "1".into(),
+            "--duration".into(),
+            "15".into(),
+        ]);
+        try_headless(app, args)
+    });
+
+    let mut client = SocketClient::connect(&sock, Duration::from_secs(10));
+    let wins = client.call(&json!({"jsonrpc":"2.0","id":1,"method":"windows"}));
+    let list = wins["result"]["windows"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().any(|w| w["key"] == "main"));
+    assert!(list.iter().any(|w| w["key"] == "inspector"));
+
+    let tree_sec = client.call(&json!({
+        "jsonrpc":"2.0","id":2,"method":"tree",
+        "params":{"window":"inspector"}
+    }));
+    assert_eq!(tree_sec["result"]["window"], "inspector");
+    assert!(
+        tree_sec["result"]["tree"]
+            .to_string()
+            .contains("inspector-root")
+    );
+
+    let snap_sec = client.call(&json!({
+        "jsonrpc":"2.0","id":3,"method":"snap",
+        "params":{"window":"inspector","path":png_sec.to_string_lossy()}
+    }));
+    assert_eq!(snap_sec["result"]["window"], "inspector");
+    assert_eq!(snap_sec["result"]["width"], 120);
+    assert_eq!(snap_sec["result"]["height"], 80);
+    assert!(png_sec.exists());
+
+    let quit = client.call(&json!({
+        "jsonrpc":"2.0","id":4,"method":"input",
+        "params":{"quit_request":true}
+    }));
+    assert_eq!(quit["result"]["dispatched"], 1);
+    drop(client);
+    host_thread
+        .join()
+        .unwrap()
+        .map_err(|e| e.message())
+        .expect("clean multi-window exit");
+}
+
+#[test]
+fn headless_gpu_inspect_socket_exits_on_duration_and_cleans_up_socket() {
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
+    let _turn = headless_run::test_turn();
+    let sock = temp_socket_path("dur");
+    let spec = AppSpec::new(
+        "main",
+        (80.0, 80.0),
+        || (),
+        |_, _| el().key("root").w_full().h_full(),
+    );
+    let args = Args::parse_from(vec![
+        "--inspect-socket".into(),
+        sock.to_string_lossy().into_owned(),
+        "--duration".into(),
+        "0.15".into(),
+        "--scale".into(),
+        "1".into(),
+    ]);
+    try_headless(App::new(spec), args)
+        .map_err(|e| e.message())
+        .expect("duration-bounded headless inspect exits cleanly");
+    #[cfg(unix)]
+    assert!(
+        !sock.exists(),
+        "Unix socket must be unlinked after duration exit"
+    );
+}
+
+#[test]
+fn headless_gpu_inspect_socket_app_handle_wake_polls_visible_and_hidden() {
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
+    let _turn = headless_run::test_turn();
+
+    // 1. Visible window: background AppHandle::wake / wake_urgent runs poll and updates tree
+    // with no incoming input/action/snap RPC, and rests without busy-spinning once drained.
+    {
+        let sock = temp_socket_path("wake-vis");
+        let sock_arg = sock.to_string_lossy().into_owned();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let host_thread = std::thread::spawn(move || {
+            let (app, handle, tx, polls) = make_wake_poll_app(false);
+            ready_tx.send((handle, tx, polls)).unwrap();
+            let args = Args::parse_from(vec![
+                "--realtime".into(),
+                "--inspect-socket".into(),
+                sock_arg,
+                "--size".into(),
+                "160x100".into(),
+                "--scale".into(),
+                "1".into(),
+                "--max-duration".into(),
+                "15".into(),
+            ]);
+            try_headless(app, args)
+        });
+
+        let mut client = SocketClient::connect(&sock, Duration::from_secs(10));
+        let (handle, tx, polls) = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let tree0 = client.call(&json!({"jsonrpc":"2.0","id":1,"method":"tree"}));
+        let frame0 = tree0["result"]["frame"].as_u64().unwrap();
+        assert!(tree0["result"]["tree"].to_string().contains("initial"));
+
+        let (rtx, rrx) = mpsc::channel();
+        let h_bg = handle.clone();
+        let tx_bg = tx.clone();
+        let bg = std::thread::spawn(move || {
+            tx_bg.send(("bg-woken", rtx)).unwrap();
+            h_bg.wake();
+        });
+        bg.join().unwrap();
+        assert_eq!(
+            rrx.recv_timeout(Duration::from_secs(3))
+                .expect("AppHandle::wake must run AppSpec::poll without socket input"),
+            "bg-woken"
+        );
+
+        let tree1 = client.call(&json!({"jsonrpc":"2.0","id":2,"method":"tree"}));
+        assert!(tree1["result"]["frame"].as_u64().unwrap() > frame0);
+        assert!(tree1["result"]["tree"].to_string().contains("bg-woken"));
+
+        let polls_settled = polls.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            polls.load(Ordering::Acquire),
+            polls_settled,
+            "host must rest without busy-spinning once wake is drained"
+        );
+
+        let (utx, urx) = mpsc::channel();
+        tx.send(("bg-urgent", utx)).unwrap();
+        handle.wake_urgent();
+        assert_eq!(urx.recv_timeout(Duration::from_secs(3)).unwrap(), "bg-urgent");
+        let tree2 = client.call(&json!({"jsonrpc":"2.0","id":3,"method":"tree"}));
+        assert!(tree2["result"]["tree"].to_string().contains("bg-urgent"));
+
+        let quit = client.call(&json!({
+            "jsonrpc":"2.0","id":4,"method":"input","params":{"quit_request":true}
+        }));
+        assert_eq!(quit["result"]["dispatched"], 1);
+        drop(client);
+        host_thread
+            .join()
+            .unwrap()
+            .map_err(|e| e.message())
+            .expect("visible wake host exited cleanly");
+    }
+
+    // 2. Hidden (windowless) window: AppHandle::wake runs AppSpec::poll while hidden with no
+    // socket traffic, does not spin, and showing later renders the state updated while hidden.
+    {
+        let sock = temp_socket_path("wake-hid");
+        let sock_arg = sock.to_string_lossy().into_owned();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let host_thread = std::thread::spawn(move || {
+            let (app, handle, tx, polls) = make_wake_poll_app(true);
+            ready_tx.send((handle, tx, polls)).unwrap();
+            let args = Args::parse_from(vec![
+                "--realtime".into(),
+                "--inspect-socket".into(),
+                sock_arg,
+                "--scale".into(),
+                "1".into(),
+                "--max-duration".into(),
+                "15".into(),
+            ]);
+            try_headless(app, args)
+        });
+
+        let mut client = SocketClient::connect(&sock, Duration::from_secs(10));
+        let (handle, tx, polls) = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let wins = client.call(&json!({"jsonrpc":"2.0","id":1,"method":"windows"}));
+        assert_eq!(wins["result"]["windows"][0]["shown"], false);
+        assert_eq!(polls.load(Ordering::Acquire), 0);
+
+        let (htx, hrx) = mpsc::channel();
+        let h_bg = handle.clone();
+        let bg = std::thread::spawn(move || {
+            tx.send(("hidden-woken", htx)).unwrap();
+            h_bg.wake();
+        });
+        bg.join().unwrap();
+        assert_eq!(
+            hrx.recv_timeout(Duration::from_secs(3))
+                .expect("AppHandle::wake must run AppSpec::poll on hidden windows"),
+            "hidden-woken"
+        );
+        assert_eq!(polls.load(Ordering::Acquire), 1);
+
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            polls.load(Ordering::Acquire),
+            1,
+            "hidden window must not busy-spin once wake is drained"
+        );
+
+        handle.show();
+        let waited = client.call(&json!({
+            "jsonrpc":"2.0","id":2,"method":"wait",
+            "params":{"key":"hidden-woken","timeout":5}
+        }));
+        assert_eq!(waited["result"]["matched"], true);
+        let tree = client.call(&json!({"jsonrpc":"2.0","id":3,"method":"tree"}));
+        assert!(tree["result"]["tree"].to_string().contains("hidden-woken"));
+
+        let quit = client.call(&json!({
+            "jsonrpc":"2.0","id":4,"method":"input","params":{"quit_request":true}
+        }));
+        assert_eq!(quit["result"]["dispatched"], 1);
+        drop(client);
+        host_thread
+            .join()
+            .unwrap()
+            .map_err(|e| e.message())
+            .expect("hidden wake host exited cleanly");
+    }
+}
