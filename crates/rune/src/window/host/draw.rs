@@ -503,25 +503,19 @@ impl WindowFrame<'_> {
         let Some(l) = self.host.win.as_mut() else { return };
         if self.state.hidden || !l.native.launch_drawables.is_capped() { return; }
         let Some(steady) = l.native.launch_drawables.settle(self.host.idle, now) else { return };
-        // Re-resolve auto latency when leaving the launch cap: a window created while hidden may
-        // have had no NSScreen during surface setup and fallen back to steady latency 2.
-        let latency = if self.host.frame_latency.is_none() {
-            crate::window::window_frame_latency(None, &l.window)
-        } else {
-            steady
-        };
-        if latency != l.config.desired_maximum_frame_latency {
-            self.host.apply_frame_latency(latency);
+        if steady != l.config.desired_maximum_frame_latency {
+            self.host.apply_frame_latency(steady);
         }
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Host {
-    /// Reconciles `desired_maximum_frame_latency` against the current macOS display without
-    /// calling `configure`, returning `Some(next)` when the caller must configure the surface
-    /// (unless an upcoming `resize_surface` already does). Skips hidden, shrunk (`1×1`),
-    /// minimized, zero-sized, or unconfigured surfaces so hidden drawables are never expanded.
+    /// Reconciles `desired_maximum_frame_latency` against the macOS target (`FRAME_LATENCY`, 3
+    /// drawables across all refresh rates) without calling `configure`, returning `Some(next)`
+    /// when the caller must configure the surface (unless an upcoming `resize_surface` already
+    /// does). Skips hidden, shrunk (`1×1`), minimized, zero-sized, or unconfigured surfaces so
+    /// hidden drawables are never expanded.
     pub(in crate::window) fn stage_display_frame_latency(&mut self) -> Option<u32> {
         if self.frame_latency.is_some() || !self.life.shown() { return None; }
         let l = self.win.as_mut()?;
@@ -559,10 +553,10 @@ impl Host {
         }
     }
 
-    /// Updates `desired_maximum_frame_latency` when an auto-latency window moves between
-    /// standard (`<= 65 Hz`, 2 drawables) and high-refresh (`> 65 Hz`, 3 drawables) displays.
+    /// Reconciles `desired_maximum_frame_latency` for an auto-latency window against the macOS
+    /// target (`FRAME_LATENCY`, 3 drawables across all display refresh rates, including 60 Hz).
     /// No-ops while hidden/shrunk/minimized/zero-sized, when an explicit `.frame_latency(...)` is
-    /// set, when no display refresh rate is reported, or when the resolved latency is unchanged.
+    /// set, while `LaunchDrawables` holds the launch cap, or when the latency is unchanged.
     pub(in crate::window) fn sync_display_frame_latency(&mut self) {
         if let Some(next) = self.stage_display_frame_latency() {
             self.apply_frame_latency(next);

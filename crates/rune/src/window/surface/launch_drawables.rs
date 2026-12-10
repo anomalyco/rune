@@ -8,9 +8,12 @@ use crate::time::Instant;
 /// shaders compile, which left a settled window one drawable (about 12 MB at 980x760) heavier.
 /// Raising the count later makes no drawable until a frame needs it.
 ///
-/// On displays whose refresh rate resolves to double-buffering (`desired_maximum_frame_latency
-/// == 1`, e.g. `<= 65 Hz`), [`Self::cap`] starts in [`Self::Steady`] and keeps two drawables
-/// unless the window moves onto a high-refresh display.
+/// When a caller explicitly opts into double-buffering (`.frame_latency(1)`, so
+/// `desired_maximum_frame_latency == 1`, e.g. for an auxiliary window), [`Self::cap`] starts in
+/// [`Self::Steady`] and keeps two drawables throughout the window's lifetime. Automatic macOS
+/// main windows default to `desired_maximum_frame_latency = 2` (3 drawables across all refresh
+/// rates, including 60 Hz, where 2 drawables stall `nextDrawable()` for 11–14 ms and drop
+/// continuous trackpad scrolling to 30 Hz), staying capped at 2 during launch until settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LaunchDrawables {
     Capped { steady: u32, since: Option<Instant> },
@@ -22,7 +25,7 @@ pub(crate) enum LaunchDrawables {
 pub(crate) enum LaunchDrawablesEvent {
     /// A frame finished on screen at `now`; `idle` is true when no further frame is queued.
     Settle { idle: bool, now: Instant },
-    /// The window's display refresh rate now resolves to `target` (`1..=2`), while the surface
+    /// The surface's steady target latency is `target` (`1..=2`), while the surface
     /// configuration currently holds `current`.
     DisplayTarget { target: u32, current: u32 },
 }
@@ -49,7 +52,7 @@ impl LaunchDrawables {
         matches!(self, Self::Capped { .. })
     }
 
-    /// Pure state transition for launch capping and display refresh-rate changes.
+    /// Pure state transition for launch capping and target latency reconciliation.
     pub(crate) fn step(&mut self, event: LaunchDrawablesEvent) -> Option<LaunchDrawablesEffect> {
         match (*self, event) {
             (Self::Capped { steady, since }, LaunchDrawablesEvent::Settle { idle, now }) => {
