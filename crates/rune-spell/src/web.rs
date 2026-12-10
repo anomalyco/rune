@@ -169,8 +169,9 @@ mod wasm {
 
     /// Fetches `tag`'s dictionary; once it's in, windows waiting on `tag` check again.
     fn load(tag: String) {
-        let aff = fetch_bytes(&format!("spell/{tag}.aff"), f64::from(MAX_DICT_FILE_BYTES), FETCH_TIMEOUT_MS);
-        let dic = fetch_bytes(&format!("spell/{tag}.dic"), f64::from(MAX_DICT_FILE_BYTES), FETCH_TIMEOUT_MS);
+        // Exact-size joins: no `format!` machinery for a fixed three-part path.
+        let aff = fetch_bytes(&["spell/", tag.as_str(), ".aff"].concat(), f64::from(MAX_DICT_FILE_BYTES), FETCH_TIMEOUT_MS);
+        let dic = fetch_bytes(&["spell/", tag.as_str(), ".dic"].concat(), f64::from(MAX_DICT_FILE_BYTES), FETCH_TIMEOUT_MS);
         wasm_bindgen_futures::spawn_local(async move {
             let text = |v: Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>| {
                 v.ok().and_then(|b| String::from_utf8(js_sys::Uint8Array::new(&b).to_vec()).ok())
@@ -181,12 +182,12 @@ mod wasm {
                 (Some(aff), Some(dic)) => match spellbook::Dictionary::new(&aff, &dic) {
                     Ok(d) => Some(Box::new(d)),
                     Err(e) => {
-                        web_sys::console::warn_1(&format!("rune: the {tag} dictionary didn't parse: {e}").into());
+                        warn_failed(&tag, Some(&e));
                         None
                     }
                 },
                 _ => {
-                    web_sys::console::warn_1(&format!("rune: the {tag} dictionary didn't load").into());
+                    warn_failed(&tag, None);
                     None
                 }
             };
@@ -196,6 +197,18 @@ mod wasm {
                 w.notify();
             }
         });
+    }
+
+    /// Warns that `tag`'s dictionary didn't parse (`error`) or didn't load; outlined, as the
+    /// formatting only runs on the failure path.
+    #[cold]
+    #[inline(never)]
+    fn warn_failed(tag: &str, error: Option<&dyn std::fmt::Display>) {
+        let message = match error {
+            Some(e) => format!("rune: the {tag} dictionary didn't parse: {e}"),
+            None => format!("rune: the {tag} dictionary didn't load"),
+        };
+        web_sys::console::warn_1(&message.into());
     }
 
     /// Calls `f` with the active loaded dictionaries, if any.

@@ -213,10 +213,16 @@ pub fn text_run(scene: &mut Scene, seed: u64) {
     }
     let first = scene.primitives.len() as u32 + 1;
     scene.primitives.reserve(quads.len());
+    // The run's shared `text/<seed>/byte-` prefix is formatted once; each glyph appends its byte.
+    let prefix = format!("text/{seed}/byte-");
     for (n, q) in quads.iter().enumerate() {
+        use std::fmt::Write as _;
+        let mut source = String::with_capacity(prefix.len() + 4);
+        source.push_str(&prefix);
+        write!(source, "{}", q.byte).ok();
         scene.primitives.push(Primitive {
             node: first + n as u32,
-            source: format!("text/{seed}/byte-{}", q.byte),
+            source,
             rect: q.rect,
             radii: [0.0; 4],
             fill: [0.7, 0.6, 0.5, 0.8],

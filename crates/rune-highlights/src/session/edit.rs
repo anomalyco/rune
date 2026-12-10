@@ -556,6 +556,19 @@ pub(super) fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<
     Ok(())
 }
 
+/// Appends `gap` then `tail` to a merged edit's text. A still-borrowed text becomes one exact-size
+/// `concat` (a single allocation) rather than `to_mut`'s copy followed by regrowth.
+fn append_merged(text: &mut Cow<'_, str>, gap: &str, tail: &str) {
+    if let Cow::Borrowed(head) = *text {
+        *text = Cow::Owned([head, gap, tail].concat());
+        return;
+    }
+    let s = text.to_mut();
+    s.reserve(gap.len() + tail.len());
+    s.push_str(gap);
+    s.push_str(tail);
+}
+
 fn resolve_and_merge_live<'a>(
     wasm: &mut Wasm,
     line_count: usize,
@@ -626,9 +639,7 @@ fn resolve_and_merge_live<'a>(
             let gap = live_line_str(wasm, e.sl)
                 .and_then(|s| s.get(prev.ec_byte..e.sc_byte))
                 .unwrap_or("");
-            let text = prev.new_text.to_mut();
-            text.push_str(gap);
-            text.push_str(&e.new_text);
+            append_merged(&mut prev.new_text, gap, &e.new_text);
             prev.el = e.el;
             prev.ec_u16 = e.ec_u16;
             prev.ec_byte = e.ec_byte;
@@ -749,9 +760,7 @@ fn apply_edits_plain(
         {
             let gap_start = doc.lines[e.sl].start + prev.ec_byte;
             let gap_end = doc.lines[e.sl].start + e.sc_byte;
-            let text = prev.new_text.to_mut();
-            text.push_str(&doc.text[gap_start..gap_end]);
-            text.push_str(&e.new_text);
+            append_merged(&mut prev.new_text, &doc.text[gap_start..gap_end], &e.new_text);
             prev.el = e.el;
             prev.ec_u16 = e.ec_u16;
             prev.ec_byte = e.ec_byte;
