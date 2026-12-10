@@ -706,3 +706,51 @@ fn fade_stop_curve_change_forces_whole_damage_and_blocks_loop_patch() {
         Plan::All("fade stops"),
     );
 }
+
+#[test]
+fn loop_patch_rejects_dirty_atlas_rows_with_changed_spinner_and_unpatched_glyph() {
+    let size = (320u32, 240u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let fade = [0.0; 2];
+    let clean = GlyphAtlas { resets: 1, rasterized: 42, dirty_rows: false, pending_fills: false };
+    let inplace_dirty = GlyphAtlas { dirty_rows: true, ..clean };
+
+    let spinner_a = mk_glyph(16.0, 16.0, [1.0, 1.0, 16.0, 16.0]);
+    let spinner_b = mk_glyph(16.0, 16.0, [20.0, 1.0, 16.0, 16.0]);
+    let static_glyph = mk_glyph(180.0, 120.0, [40.0, 1.0, 16.0, 16.0]);
+    let frame_a = [spinner_a, static_glyph];
+    let frame_b = [spinner_b, static_glyph];
+
+    let mut dmg = Damage::default();
+    assert!(matches!(dmg.plan_with(None, &frame_a, size, clear, 1, clean, fade, true, false), Plan::All(_)));
+    // Clean atlas allows patching only the spinner slot.
+    assert!(dmg.can_patch_loop_with(Some(&frame_a), &frame_b, &[0], size, clear, 1, clean, fade, false).is_ok());
+
+    // Dirty atlas rows MUST be rejected by `can_patch_loop_with` even though patched slot 0 differs,
+    // so `arm_loop` cannot bypass `plan_with` and leave unpatched slot 1 sampling stale texels.
+    assert_eq!(
+        dmg.can_patch_loop_with(Some(&frame_a), &frame_b, &[0], size, clear, 1, inplace_dirty, fade, false),
+        Err("glyph atlas"),
+        "dirty glyph atlas rows must decline loop patching and fall through to coverage-aware planning",
+    );
+    assert_eq!(
+        dmg.plan_with(Some(&frame_a), &frame_b, size, clear, 1, inplace_dirty, fade, true, false),
+        Plan::All("glyph atlas"),
+        "fallthrough planner must force whole damage when an unpatched glyph sits outside the spinner rect",
+    );
+
+    // When the changed spinner is the only glyph, `can_patch_loop_with` still declines dirty rows
+    // and the fallthrough planner keeps it partial because every visible glyph is covered.
+    let lone_a = [spinner_a];
+    let lone_b = [spinner_b];
+    let mut lone_dmg = Damage::default();
+    assert!(matches!(lone_dmg.plan_with(None, &lone_a, size, clear, 1, clean, fade, true, false), Plan::All(_)));
+    assert_eq!(
+        lone_dmg.can_patch_loop_with(Some(&lone_a), &lone_b, &[0], size, clear, 1, inplace_dirty, fade, false),
+        Err("glyph atlas"),
+    );
+    assert!(matches!(
+        lone_dmg.plan_with(Some(&lone_a), &lone_b, size, clear, 1, inplace_dirty, fade, true, false),
+        Plan::Part { .. },
+    ));
+}

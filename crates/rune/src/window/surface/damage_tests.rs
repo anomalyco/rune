@@ -308,15 +308,15 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
         "atlas reset must redraw whole even when another instance also changed"
     );
 
-    // Animated icon in-place double-buffered update: dirty rows with flipped icon UV stays
-    // partial in both `can_patch_loop` and `plan`.
+    // Animated icon in-place double-buffered update: dirty rows decline `can_patch_loop` so the
+    // frame falls through to `plan`, where a lone flipped icon still stays partial.
     let icon_a = [glyph(10.0, [1.0, 1.0, 18.0, 18.0])];
     let icon_b = [glyph(10.0, [20.0, 1.0, 18.0, 18.0])];
     let clean = GlyphAtlas { resets: 3, rasterized: 10, dirty_rows: false, pending_fills: false };
     let icon_dirty = GlyphAtlas { dirty_rows: true, ..clean };
     let mut d_icon = TrackedDamage::default();
     let _ = d_icon.plan(&icon_a, size, clear, swap, clean, true);
-    assert!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, icon_dirty).is_ok());
+    assert_eq!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, icon_dirty), Err("glyph atlas"));
     assert!(d_icon.can_patch_loop(&icon_a, &[0], size, clear, swap, icon_dirty).is_err());
     assert!(d_icon.can_patch_loop(&icon_a, &[], size, clear, swap, icon_dirty).is_err());
     assert!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, GlyphAtlas { pending_fills: true, ..clean }).is_err());

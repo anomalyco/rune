@@ -129,9 +129,9 @@ pub(crate) struct ImagePlan {
 impl Damage {
     /// Whether a loop-only frame (`Renderer::arm_loop` / `Renderer::arm_cycle`) may patch only
     /// `patched` instead of going through `plan`: the swap chain, size and clear colour still
-    /// match, the glyph atlas has had no eviction, new rasterization or pending GPU fill since
-    /// the last frame, and if CPU glyph rows are dirty (an animated icon's in-place slot write),
-    /// at least one patched instance's bytes differ from the last frame's.
+    /// match, and the glyph atlas has had no eviction, new rasterization, pending GPU fill or
+    /// dirty CPU rows since the last frame (dirty rows fall through to `plan`, where
+    /// coverage-aware damage handles in-place atlas overwrites safely).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn can_patch_loop(
         &self,
@@ -151,8 +151,8 @@ impl Damage {
     pub(crate) fn can_patch_loop_with(
         &self,
         prev: Option<&[Instance]>,
-        instances: &[Instance],
-        patched: &[u32],
+        _instances: &[Instance],
+        _patched: &[u32],
         size: (u32, u32),
         clear: [f32; 4],
         swap: u64,
@@ -169,14 +169,14 @@ impl Damage {
         if !self.shape.is_some_and(|s| s.fade_stops == fade_stops_bits(fade_stops)) {
             return Err("fade stops");
         }
-        let Some(last) = prev else { return Err("no previous frame"); };
+        if prev.is_none() {
+            return Err("no previous frame");
+        }
         if !self.shape.is_some_and(|s| s.atlas_resets == atlas.resets)
             || self.atlas_rasterized != atlas.rasterized
             || atlas.pending_fills
+            || atlas.dirty_rows
         {
-            return Err("glyph atlas");
-        }
-        if atlas.dirty_rows && !any_patched_differs(last, instances, patched) {
             return Err("glyph atlas");
         }
         Ok(())
@@ -321,13 +321,6 @@ impl Damage {
     pub(crate) fn current(&self, size: (u32, u32), clear: [f32; 4], swap: u64) -> bool {
         self.shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap)
     }
-}
-fn any_patched_differs(last: &[Instance], instances: &[Instance], patched: &[u32]) -> bool {
-    last.len() == instances.len()
-        && patched.iter().any(|&i| {
-            let idx = i as usize;
-            idx < instances.len() && bytemuck::bytes_of(&last[idx]) != bytemuck::bytes_of(&instances[idx])
-        })
 }
 
 /// True only when `instances` is plain-root (no layers, effects, blurs, or unknown kinds) and
