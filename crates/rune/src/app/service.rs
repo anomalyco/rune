@@ -284,7 +284,7 @@ impl ServiceInbox {
             return None;
         }
         let mut state = lock_unpoisoned(&self.state);
-        let (mut listeners, kept, launching) = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
+        let (mut listeners, mut kept, launching) = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
             Funnel::Unprepared { kept } => {
                 if !glue.install(&valid) {
                     state.funnel = Funnel::Unprepared { kept };
@@ -314,19 +314,16 @@ impl ServiceInbox {
                 (Vec::new(), Vec::new(), false)
             }
         };
-        let mut matched = Vec::new();
-        let mut remaining = Vec::new();
-        for item in kept {
-            if valid.iter().any(|m| m == &item.message) {
-                matched.push(item);
-            } else {
-                remaining.push(item);
-            }
+        let matched: Vec<_> = kept
+            .extract_if(.., |item| valid.iter().any(|m| m == &item.message))
+            .collect();
+        if kept.is_empty() {
+            kept.shrink_to(0);
         }
         let id = state.next;
         state.next = state.next.wrapping_add(1);
         listeners.push(Listener { id, messages: valid, sink: Arc::clone(&sink) });
-        state.funnel = Funnel::Listening { listeners, kept: remaining, launching };
+        state.funnel = Funnel::Listening { listeners, kept, launching };
         drop(state);
         for item in matched {
             sink(item);

@@ -323,7 +323,7 @@ async fn connect_fdo(
 }
 
 async fn probe_fdo(conn: &Connection) -> (ActiveBackend, BackendStatus) {
-    match timeout(PROBE_TIMEOUT, connect_fdo(conn)).await {
+    match timeout(PROBE_TIMEOUT, Box::pin(connect_fdo(conn))).await {
         Some(Ok((proxy, signals, caps))) => (
             ActiveBackend::Fdo { proxy, signals, caps, shown: FdoShown::new() },
             BackendStatus::Ready,
@@ -339,7 +339,7 @@ async fn probe_backend(
     portal_shown: Option<PortalShown>,
 ) -> (ActiveBackend, BackendStatus) {
     if sandboxed {
-        match timeout(PROBE_TIMEOUT, connect_portal(conn)).await {
+        match timeout(PROBE_TIMEOUT, Box::pin(connect_portal(conn))).await {
             Some(Ok((proxy, signals, version))) => {
                 return (
                     ActiveBackend::Portal {
@@ -396,7 +396,7 @@ async fn run(commands: Receiver<Command>) {
         if commands.is_closed() {
             return;
         }
-        match timeout(PROBE_TIMEOUT, Connection::session()).await {
+        match timeout(PROBE_TIMEOUT, Box::pin(Connection::session())).await {
             Some(Ok(conn)) => {
                 backoff = RECONNECT_INITIAL;
                 if !Box::pin(run_session(&commands, conn, sandboxed)).await {
@@ -546,7 +546,11 @@ async fn handle_remove(active: &mut ActiveBackend, ids: Vec<String>) {
 /// Runs one D-Bus session-bus lifetime. Returns `false` when `commands` closes (worker should
 /// exit) and `true` when the bus disconnects (caller should reconnect with backoff).
 async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: bool) -> bool {
-    let bus = match timeout(PROBE_TIMEOUT, Proxy::new(&conn, DBUS_NAME, DBUS_PATH, DBUS_NAME)).await
+    let bus = match timeout(
+        PROBE_TIMEOUT,
+        Box::pin(Proxy::new(&conn, DBUS_NAME, DBUS_PATH, DBUS_NAME)),
+    )
+    .await
     {
         Some(Ok(bus)) => bus,
         Some(Err(err)) => {
@@ -562,23 +566,30 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
     // Subscribe to `NameOwnerChanged` before probing so a daemon starting mid-probe is never
     // missed. Inside Flatpak, allow the portal to proceed even if a strict bus proxy blocks one
     // of the owner-watch match rules.
-    let mut fdo_owners =
-        match timeout(PROBE_TIMEOUT, bus.receive_signal_with_args("NameOwnerChanged", &[(0, FDO_NAME)])).await {
-            Some(Ok(stream)) => Some(stream),
-            Some(Err(_)) | None if sandboxed => None,
-            Some(Err(err)) => {
-                publish_status(status_from_error_kind(classify_zbus_error(&err)));
-                return true;
-            }
-            None => {
-                publish_status(BackendStatus::Unavailable);
-                return true;
-            }
-        };
+    let mut fdo_owners = match timeout(
+        PROBE_TIMEOUT,
+        Box::pin(bus.receive_signal_with_args("NameOwnerChanged", &[(0, FDO_NAME)])),
+    )
+    .await
+    {
+        Some(Ok(stream)) => Some(stream),
+        Some(Err(_)) | None if sandboxed => None,
+        Some(Err(err)) => {
+            publish_status(status_from_error_kind(classify_zbus_error(&err)));
+            return true;
+        }
+        None => {
+            publish_status(BackendStatus::Unavailable);
+            return true;
+        }
+    };
     let mut portal_owners = if sandboxed {
-        timeout(PROBE_TIMEOUT, bus.receive_signal_with_args("NameOwnerChanged", &[(0, PORTAL_NAME)]))
-            .await
-            .and_then(Result::ok)
+        timeout(
+            PROBE_TIMEOUT,
+            Box::pin(bus.receive_signal_with_args("NameOwnerChanged", &[(0, PORTAL_NAME)])),
+        )
+        .await
+        .and_then(Result::ok)
     } else {
         None
     };

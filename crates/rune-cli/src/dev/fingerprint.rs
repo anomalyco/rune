@@ -12,23 +12,36 @@ use std::path::Path;
 /// Returns `true` if any changed mirror key is a Cargo manifest, lockfile, or Cargo config file.
 pub fn is_manifest_change(changed_keys: &[String]) -> bool {
     changed_keys.iter().any(|key| {
-        let norm = key.replace('\\', "/");
-        norm == "Cargo.toml"
-            || norm == "Cargo.lock"
-            || norm == ".cargo/config.toml"
-            || norm == ".cargo/config"
-            || norm.ends_with("/Cargo.toml")
+        let norm: std::borrow::Cow<'_, str> = if key.contains('\\') {
+            std::borrow::Cow::Owned(key.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(key.as_str())
+        };
+        matches!(
+            norm.as_ref(),
+            "Cargo.toml" | "Cargo.lock" | ".cargo/config.toml" | ".cargo/config"
+        ) || norm.ends_with("/Cargo.toml")
             || norm.ends_with("/Cargo.lock")
             || norm.ends_with("/.cargo/config.toml")
             || norm.ends_with("/.cargo/config")
     })
 }
 
+fn eq_crate_ident(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes().zip(b.bytes()).all(|(x, y)| {
+            let x = if x == b'-' { b'_' } else { x };
+            let y = if y == b'-' { b'_' } else { y };
+            x == y
+        })
+}
+
 /// Returns `true` if `crate_name` is the app package itself or any `rune` / `rune-*` crate.
 pub fn should_bust_crate(crate_name: &str, app_package: &str) -> bool {
-    let norm = crate_name.replace('-', "_");
-    let app_norm = app_package.replace('-', "_");
-    norm == app_norm || norm == "rune" || norm.starts_with("rune_")
+    eq_crate_ident(crate_name, app_package)
+        || crate_name == "rune"
+        || crate_name.starts_with("rune_")
+        || crate_name.starts_with("rune-")
 }
 
 /// Removes Cargo fingerprint entries for `app_package` and Rune crates under
@@ -101,17 +114,20 @@ fn clear_build_dir_fingerprints(build_root: &Path, app_package: &str) -> usize {
             if !entry_is_dir(&hash_entry) {
                 continue;
             }
-            let unit_dir = hash_entry.path();
+            let mut probe = hash_entry.path();
             // Cargo places a sibling `run` directory on build-script execution units; leave those
             // cached so build scripts do not re-run unnecessarily.
-            if unit_dir.join("run").is_dir() {
+            probe.push("run");
+            let is_build_script = probe.is_dir();
+            probe.pop();
+            if is_build_script {
                 continue;
             }
-            let fp_path = unit_dir.join("fingerprint");
-            match fs::remove_dir_all(&fp_path) {
+            probe.push("fingerprint");
+            match fs::remove_dir_all(&probe) {
                 Ok(()) => removed += 1,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(_) if fs::remove_file(&fp_path).is_ok() => removed += 1,
+                Err(_) if fs::remove_file(&probe).is_ok() => removed += 1,
                 Err(_) => {}
             }
         }
