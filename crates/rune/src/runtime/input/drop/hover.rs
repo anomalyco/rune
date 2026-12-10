@@ -13,7 +13,7 @@ use crate::runtime::AppDriver;
 
 /// Active drag context carried into hover callbacks.
 #[derive(Clone, Copy)]
-struct HoverCtx<'a> {
+pub(super) struct HoverCtx<'a> {
     id: FileDragId,
     payload: &'a DragPayload,
     at: Option<(f32, f32)>,
