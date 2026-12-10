@@ -3,7 +3,9 @@
 use super::*;
 
 /// Clears any latched quiet timer or resting app wake when an unrequested platform/OS expose
-/// arrives (`Redraw::Idle`), so OS expose always draws and presents.
+/// arrives (`Redraw::Idle`), so OS expose always draws and presents. On X11, an `Expose`
+/// arriving while `Redraw::Asked` coalesces into the same `RedrawRequested` event, so
+/// `QuietOrigin::App` is additionally disallowed on X11 (`allows_quiet_app_platform`).
 #[inline]
 pub(in crate::window) fn clear_quiet_on_expose(
     redraw: crate::window::surface::Redraw,

@@ -538,6 +538,7 @@ pub(in crate::window) fn install_cpu_win(
         surface: None,
         config,
         surface_ok: true,
+        swap_generation: 0,
         surface_retries: SurfaceRetries::default(),
         window,
         backoff: Backoff::default(),

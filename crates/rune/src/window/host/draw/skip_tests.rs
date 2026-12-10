@@ -136,16 +136,19 @@ mod resting_app_wake_tests {
     use crate::compose::{Compositor, Frame};
     use crate::el::PassiveShapeMode;
     use crate::frame::clock::FrameClock;
-    use crate::frame::host_step::{self, Acquire, FrameHost, Gate, Outcome, RenderPrep, StepInfo};
+    use crate::frame::host_step::{self, Acquire, FrameHost, Gate, Outcome, PostStepCheck, RenderPrep, StepInfo};
     use crate::runtime::RuntimeCore;
     use crate::time::Instant;
+    use crate::window::DriverBridge;
     use crate::window::WakeEvent;
     use crate::window::host::app::{TypedWindowApp, WindowApp};
-    use crate::window::host::draw::{MissState, apply_missed_core, quiet_frame_unchanged_with};
+    use crate::window::host::draw::{
+        MissState, allows_quiet_app_platform, apply_missed_core, quiet_frame_unchanged_with,
+    };
     use crate::window::host::events::{clear_quiet_on_expose, note_wake_pacing};
     use crate::window::surface::{
         Backoff, LoopFrame, Missed, Presented, PresentedSurface, QuietOrigin, Redraw, TimerFrame,
-        resting_app_runtime_eligible,
+        configure, resting_app_runtime_eligible,
     };
     use crate::{App, AppSpec, Color, Cx, El, Key, KeyEvent, LiveShape, Mods, Shape, Tx, col, el};
 
@@ -161,14 +164,8 @@ mod resting_app_wake_tests {
         fn render(&mut self, f: &mut Frame<'_, WakeState>) {
             f.draw_ui();
         }
-
-        fn animating(&self) -> bool {
-            self.0.animating.load(Ordering::Relaxed)
-        }
-
-        fn draws_own(&self) -> bool {
-            self.0.draws_own.load(Ordering::Relaxed)
-        }
+        fn animating(&self) -> bool { self.0.animating.load(Ordering::Relaxed) }
+        fn draws_own(&self) -> bool { self.0.draws_own.load(Ordering::Relaxed) }
     }
 
     #[derive(Clone, Copy, Default)]
@@ -178,11 +175,13 @@ mod resting_app_wake_tests {
         ChangeVisual,
         StartCompAnimating,
         StartCompDrawsOwn,
+        SetCompositorMark(u32),
         BumpPassiveRev,
     }
 
     struct WakeState {
         width: f32,
+        mark: u32,
         polls: u32,
         views: Cell<u32>,
         action: PollAction,
@@ -191,13 +190,28 @@ mod resting_app_wake_tests {
         live_shape: Option<LiveShape>,
     }
 
+    impl WakeState {
+        fn initial() -> Self {
+            Self {
+                width: 24.0,
+                mark: 0,
+                polls: 0,
+                views: Cell::new(0),
+                action: PollAction::NoopDirty,
+                flags: CompFlags::default(),
+                passive_rev: Rc::new(Cell::new(1u64)),
+                live_shape: None,
+            }
+        }
+    }
+
     fn view(s: &WakeState, _: &mut Cx<WakeState>) -> El {
         s.views.set(s.views.get() + 1);
         let rev_c = Rc::clone(&s.passive_rev);
         let mut root = col()
             .key("root")
             .size(120.0, 60.0)
-            .child(el().key("bar").size(s.width, 16.0).fill(Color::WHITE))
+            .child(el().key("bar").size(s.width, 16.0).fill(Color::WHITE).mark(s.mark))
             .child(
                 el().key("passive")
                     .size(40.0, 16.0)
@@ -216,22 +230,11 @@ mod resting_app_wake_tests {
         s.polls += 1;
         match std::mem::replace(&mut s.action, PollAction::NoopDirty) {
             PollAction::NoopDirty => true,
-            PollAction::ChangeVisual => {
-                s.width += 4.0;
-                true
-            }
-            PollAction::StartCompAnimating => {
-                s.flags.animating.store(true, Ordering::Relaxed);
-                true
-            }
-            PollAction::StartCompDrawsOwn => {
-                s.flags.draws_own.store(true, Ordering::Relaxed);
-                true
-            }
-            PollAction::BumpPassiveRev => {
-                s.passive_rev.set(s.passive_rev.get() + 1);
-                false
-            }
+            PollAction::ChangeVisual => { s.width += 4.0; true }
+            PollAction::StartCompAnimating => { s.flags.animating.store(true, Ordering::Relaxed); true }
+            PollAction::StartCompDrawsOwn => { s.flags.draws_own.store(true, Ordering::Relaxed); true }
+            PollAction::SetCompositorMark(m) => { s.mark = m; true }
+            PollAction::BumpPassiveRev => { s.passive_rev.set(s.passive_rev.get() + 1); false }
         }
     }
 
@@ -263,8 +266,11 @@ mod resting_app_wake_tests {
         now: Instant,
         renderer_srgb: bool,
         quiet_origin: Option<QuietOrigin>,
+        quiet_stepped: bool,
+        post_acquire_live_checked: bool,
         inject_miss: Option<Missed>,
         inject_live_after_step: Option<LiveShape>,
+        inject_live_during_acquire: Option<LiveShape>,
         inject_key_after_step: bool,
         quiet_gates: u32,
         draw_gates: u32,
@@ -276,47 +282,24 @@ mod resting_app_wake_tests {
 
     impl RestingAppHost {
         fn new(now: Instant, flags: CompFlags, with_live: Option<LiveShape>) -> Self {
-            let rev = Rc::new(Cell::new(1u64));
-            let flags_c = flags.clone();
-            let rev_c = Rc::clone(&rev);
-            let live_c = with_live.clone();
-            let spec = AppSpec::new(
-                "Main",
-                (120.0, 60.0),
-                move || WakeState {
-                    width: 24.0,
-                    polls: 0,
-                    views: Cell::new(0),
-                    action: PollAction::NoopDirty,
-                    flags: flags_c.clone(),
-                    passive_rev: Rc::clone(&rev_c),
-                    live_shape: live_c.clone(),
-                },
-                view,
-            );
+            let spec = AppSpec::new("Main", (120.0, 60.0), WakeState::initial, view);
             let mut app = TypedWindowApp::from_app(
-                App::new(spec).compositor(ToggleComp(flags)),
+                App::new(spec).compositor(ToggleComp(flags.clone())),
                 Arc::new(|| {}),
             );
+            app.rt.state.flags = flags;
+            app.rt.state.live_shape = with_live;
+            app.rt.track_marks = true;
             app.rt.poll = Some(poll);
             app.rt.wall_start = Some(now);
             app.rt.set_live_visible(true);
             app.rt.set_live_waker(Arc::new(|| {}));
             assert!(!app.rt.frame(0.0));
             let config = surface_config();
-            let surface = PresentedSurface { swap: 1, has_alpha: false, corners: 0.0 };
+            let surface = PresentedSurface { swap: configure::next_generation(), has_alpha: false, corners: 0.0 };
             let renderer_srgb = app.rt().srgb_blend();
             let mut presented = None;
-            let idle = Presented::settle_surface(
-                &mut presented,
-                app.rt(),
-                &config,
-                surface,
-                false,
-                None,
-                true,
-                false,
-            );
+            let idle = Presented::settle_surface(&mut presented, app.rt(), &config, surface, false, None, true, false);
             assert!(idle && Presented::is_valid(&presented));
             Self {
                 app,
@@ -332,8 +315,11 @@ mod resting_app_wake_tests {
                 now,
                 renderer_srgb,
                 quiet_origin: None,
+                quiet_stepped: false,
+                post_acquire_live_checked: false,
                 inject_miss: None,
                 inject_live_after_step: None,
+                inject_live_during_acquire: None,
                 inject_key_after_step: false,
                 quiet_gates: 0,
                 draw_gates: 0,
@@ -355,12 +341,15 @@ mod resting_app_wake_tests {
 
         fn gate(&mut self) -> Gate {
             self.quiet_origin = None;
+            self.quiet_stepped = false;
+            self.post_acquire_live_checked = false;
             self.timer_frame.drawn();
             let origin = self.timer_frame.take_quiet_origin();
             let quiet_base = origin.is_some()
                 && Presented::is_valid(&self.presented)
                 && !self.app.compositor_animating()
                 && !self.app.compositor_draws_own()
+                && !self.app.rt().paint.has_compositor_markers()
                 && self.renderer_srgb == self.app.rt().srgb_blend()
                 && !self.app.rt().has_pending_frame_captures()
                 && !self.app.rt().has_pending_subtree_captures()
@@ -396,6 +385,7 @@ mod resting_app_wake_tests {
                     h.clock.advance_core(core, &mut driver, h.now, false)
                 },
             );
+            self.quiet_stepped = true;
             if let Some(ls) = self.inject_live_after_step.take() {
                 assert!(ls.update(|sh| sh.rect([0.0, 0.0, 32.0, 12.0], Color::WHITE)));
             }
@@ -435,6 +425,9 @@ mod resting_app_wake_tests {
 
         fn acquire(&mut self) -> Acquire<()> {
             self.acquires += 1;
+            if let Some(ls) = self.inject_live_during_acquire.take() {
+                assert!(ls.update(|sh| sh.rect([0.0, 0.0, 36.0, 12.0], Color::WHITE)));
+            }
             if let Some(missed) = self.inject_miss.take() {
                 return Acquire::Missed(missed);
             }
@@ -446,6 +439,18 @@ mod resting_app_wake_tests {
             let (core, mut driver) = self.app.rt.split_mut();
             let (animating, dt) = self.clock.advance_core(core, &mut driver, self.now, compositing);
             StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
+        }
+
+        fn post_step_check(&mut self, info: &mut StepInfo) -> PostStepCheck {
+            if self.quiet_stepped && !self.post_acquire_live_checked {
+                self.post_acquire_live_checked = true;
+                if self.app.rt().live_pending() {
+                    let more = (&mut self.app as &mut dyn WindowApp).latch_post_acquire_live();
+                    info.runtime_animating |= more;
+                    info.animating |= more;
+                }
+            }
+            PostStepCheck::Keep
         }
 
         fn on_missed(&mut self, missed: Missed, stepped: bool) {
@@ -468,19 +473,9 @@ mod resting_app_wake_tests {
             );
         }
 
-        fn prepare_render(&mut self, (): (), _info: &mut StepInfo) -> RenderPrep<()> {
-            RenderPrep::Ready(())
-        }
-
-        fn render(&mut self, (): &mut (), _info: &StepInfo) -> bool {
-            self.app.compositor_animating()
-        }
-
-        fn submit_and_present(&mut self, (): (), _info: &StepInfo) -> Instant {
-            self.presents += 1;
-            self.now
-        }
-
+        fn prepare_render(&mut self, (): (), _info: &mut StepInfo) -> RenderPrep<()> { RenderPrep::Ready(()) }
+        fn render(&mut self, (): &mut (), _info: &StepInfo) -> bool { self.app.compositor_animating() }
+        fn submit_and_present(&mut self, (): (), _info: &StepInfo) -> Instant { self.presents += 1; self.now }
         fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
             (Some(&mut self.clock), self.app.rt_mut())
         }
@@ -501,7 +496,7 @@ mod resting_app_wake_tests {
     }
 
     #[test]
-    fn resting_app_wake_skips_unchanged_and_draws_on_change_new_swap_or_compositor_without_double_poll() {
+    fn resting_app_wake_skips_unchanged_and_draws_on_change_new_swap_marks_or_compositor() {
         let now = crate::time::now();
         let flags = CompFlags::default();
         let mut host = RestingAppHost::new(now, flags.clone(), None);
@@ -514,16 +509,12 @@ mod resting_app_wake_tests {
         host.timer_frame.asked_quiet_app();
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Unchanged);
-        assert_eq!(host.quiet_gates, 1);
-        assert_eq!(host.unchanged_skips, 1);
-        assert_eq!(host.acquires, 0);
-        assert_eq!(host.presents, 0);
-        assert_eq!(host.app.rt.state.polls, polls0 + 1, "poll runs once");
-        assert_eq!(host.app.rt.state.views.get(), views0 + 1, "view runs once");
+        assert_eq!((host.quiet_gates, host.unchanged_skips, host.acquires, host.presents), (1, 1, 0, 0));
+        assert_eq!((host.app.rt.state.polls, host.app.rt.state.views.get()), (polls0 + 1, views0 + 1));
 
         // 2. Host::drain app_wake() pre-poll path: poll runs in app_wake(), NOT a second time in step_quiet.
         host.app.rt.state.action = PollAction::NoopDirty;
-        let woke = host.app.rt.with_scoped_driver(|core, app| core.app_wake(app));
+        let woke = (&mut host.app as &mut dyn WindowApp).app_wake();
         assert_eq!(woke, Some(true));
         assert_eq!(host.app.rt.state.polls, polls0 + 2);
         host.timer_frame.asked_quiet_app();
@@ -539,76 +530,90 @@ mod resting_app_wake_tests {
         host.timer_frame.asked_quiet_app();
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(host.acquires, 1);
-        assert_eq!(host.presents, 1);
-        assert_eq!(host.app.rt.state.polls, polls1 + 1, "must not re-poll on draw");
-        assert_eq!(host.app.rt.state.views.get(), views1 + 1, "must not re-run view on draw");
+        assert_eq!((host.acquires, host.presents), (1, 1));
+        assert_eq!((host.app.rt.state.polls, host.app.rt.state.views.get()), (polls1 + 1, views1 + 1));
 
-        // 4. Same-sized new swap generation forces full Gate::Draw even with identical instances.
-        host.surface.swap = 2;
+        // 4. Same-sized new monotonic swap generation forces full Gate::Draw even with identical instances.
+        let next_swap = configure::next_generation();
+        assert!(next_swap > host.surface.swap);
+        host.surface.swap = next_swap;
         host.app.rt.state.action = PollAction::NoopDirty;
         host.timer_frame.asked_quiet_app();
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(host.draw_gates, 1, "new swap gen rejects quiet gate pre-step");
-        assert_eq!(host.presents, 2);
+        assert_eq!((host.draw_gates, host.presents), (1, 2));
 
-        // 5. Compositor turning animating() ON during step_quiet forces draw (post-step recheck).
+        // 5. Adding ONLY El::mark with draws_own()==false forces draw post-probe, and subsequent wake fails pre-probe.
+        host.app.rt.state.action = PollAction::SetCompositorMark(7);
+        host.timer_frame.asked_quiet_app();
+        host.advance();
+        assert_eq!(host_step::run(&mut host), Outcome::Presented, "El::mark addition must draw");
+        assert!(host.app.rt().paint.has_compositor_markers());
+        assert_eq!(host.presents, 3);
+        let draws_before_marked = host.draw_gates;
+        host.app.rt.state.action = PollAction::SetCompositorMark(0);
+        host.timer_frame.asked_quiet_app();
+        host.advance();
+        assert_eq!(host_step::run(&mut host), Outcome::Presented);
+        assert_eq!(host.draw_gates, draws_before_marked + 1, "marked resting frame must fail closed pre-probe");
+        assert!(!host.app.rt().paint.has_compositor_markers());
+        assert_eq!(host.presents, 4);
+
+        // 6. Compositor turning animating() ON or draws_own() ON during step_quiet forces draw.
         host.app.rt.state.action = PollAction::StartCompAnimating;
         host.timer_frame.asked_quiet_app();
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(host.presents, 3);
+        assert_eq!(host.presents, 5);
         flags.animating.store(false, Ordering::Relaxed);
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
         assert!(Presented::is_valid(&host.presented));
-        assert_eq!(host.presents, 4);
+        assert_eq!(host.presents, 6);
 
-        // 6. Compositor turning draws_own() ON during step_quiet forces draw (post-step recheck).
         host.app.rt.state.action = PollAction::StartCompDrawsOwn;
         host.timer_frame.asked_quiet_app();
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(host.presents, 5);
+        assert_eq!(host.presents, 7);
     }
 
     #[test]
-    fn resting_app_wake_guard_input_live_slot_wait_os_expose_retry_and_passive_rev() {
+    fn resting_app_wake_guard_input_live_acquire_latch_x11_expose_retry_and_passive_rev() {
         let now = crate::time::now();
 
-        // A. TimerFrame::QuietApp transitions: slot wait, OS expose, mixed wake, coalesced wake.
+        // A. X11 fails closed (Expose coalesces into RedrawRequested); other platforms allow QuietOrigin::App.
+        assert!(!allows_quiet_app_platform(true), "X11 must disallow QuietOrigin::App");
+        assert!(allows_quiet_app_platform(false), "non-X11 platforms allow QuietOrigin::App");
+
+        // B. TimerFrame::QuietApp transitions: slot wait, OS expose, mixed wake, coalesced wake.
         let mut timer = TimerFrame::default();
         let mut loops = LoopFrame::default();
         timer.asked_quiet_app();
         timer.drawn();
         assert_eq!(timer.take_quiet_origin(), Some(QuietOrigin::App));
-        assert_eq!(timer.take_quiet_origin(), None, "consumed once");
+        assert_eq!(timer.take_quiet_origin(), None);
 
-        // Mixed wake (resting app wake + due timer) fails closed while preserving timer stall.
         timer.asked_quiet_app();
         timer.asked_quiet(now);
         assert_eq!(timer.take_quiet_origin(), None, "mixed app+timer wake must draw in full");
         timer.drawn();
         assert!(timer.is_idle());
 
-        // Coalesced resting app wake fails closed.
         timer.asked_quiet_app();
         timer.asked_quiet_app();
         assert_eq!(timer.take_quiet_origin(), None, "coalesced app wakes must fail closed");
 
-        // OS expose (`Redraw::Idle` at paint entry) clears latched QuietApp; host-requested redraw keeps it.
         timer.asked_quiet_app();
         clear_quiet_on_expose(Redraw::Asked { at: now }, &mut timer);
         timer.drawn();
-        assert_eq!(timer.take_quiet_origin(), Some(QuietOrigin::App), "host-requested redraw preserves QuietApp");
+        assert_eq!(timer.take_quiet_origin(), Some(QuietOrigin::App));
 
         timer.asked_quiet_app();
         clear_quiet_on_expose(Redraw::Idle, &mut timer);
         timer.drawn();
         assert_eq!(timer.take_quiet_origin(), None, "OS expose must clear QuietApp");
 
-        // WakeEvent::Live or Focus during slot wait clears QuietApp; FrameSlot defers until outcome.
         timer.asked_quiet_app();
         note_wake_pacing(&WakeEvent::Live(0), &mut timer, &mut loops);
         assert_eq!(timer.take_quiet_origin(), None, "WakeEvent::Live must clear QuietApp");
@@ -616,105 +621,107 @@ mod resting_app_wake_tests {
         timer.asked_quiet_app();
         timer.drawn();
         note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
-        assert_eq!(timer.take_quiet_origin(), Some(QuietOrigin::App), "FrameSlot defers clearing");
+        assert_eq!(timer.take_quiet_origin(), Some(QuietOrigin::App));
 
         #[cfg(target_os = "windows")]
         {
             use crate::window::slot::CameBack;
-
             for ok in [CameBack::Ready, CameBack::Stale] {
                 timer.asked_quiet_app();
                 timer.drawn();
                 ok.apply_quiet_timer(&mut timer);
-                assert_eq!(timer.take_quiet_origin(), Some(QuietOrigin::App), "{ok:?} preserves QuietApp");
+                assert_eq!(timer.take_quiet_origin(), Some(QuietOrigin::App));
             }
             for fail in [CameBack::TimedOut, CameBack::Probe, CameBack::Failed] {
                 timer.asked_quiet_app();
                 timer.drawn();
                 fail.apply_quiet_timer(&mut timer);
-                assert_eq!(timer.take_quiet_origin(), None, "{fail:?} clears QuietApp");
+                assert_eq!(timer.take_quiet_origin(), None);
             }
         }
 
-        // B. Live publication during speculative step forces draw and never loses wake.
+        // C. Live publication arriving during step_quiet OR during acquire() is latched into THIS
+        //    very first presented frame without double-polling (zero 1-frame latency penalty).
         let live_shape = LiveShape::new(Shape::new().rect([0.0, 0.0, 12.0, 12.0], Color::WHITE));
         let mut live_host = RestingAppHost::new(now, CompFlags::default(), Some(live_shape.clone()));
+        let base_live_bytes = bytemuck::cast_slice::<_, u8>(&live_host.app.rt.instances).to_vec();
+        let polls_l0 = live_host.app.rt.state.polls;
         live_host.app.rt.state.action = PollAction::NoopDirty;
-        live_host.inject_live_after_step = Some(live_shape);
+        live_host.inject_live_after_step = Some(live_shape.clone());
         live_host.timer_frame.asked_quiet_app();
         live_host.advance();
-        assert_eq!(host_step::run(&mut live_host), Outcome::Presented, "live update during step must draw");
-        assert!(live_host.app.rt().live_pending(), "live_pending remains latched for next frame if published post-build");
+        assert_eq!(host_step::run(&mut live_host), Outcome::Presented);
+        assert_eq!(live_host.app.rt.state.polls, polls_l0 + 1, "post-acquire live latch must not double-poll");
+        let after_step_live = bytemuck::cast_slice::<_, u8>(&live_host.app.rt.instances).to_vec();
+        assert_ne!(after_step_live, base_live_bytes, "live publication during step landed in first presented frame");
+        assert!(!live_host.app.rt().live_pending(), "latched live publication clears live_pending cleanly");
 
-        // C1. Input queued before gate forces Gate::Draw (never hijacks interactive frame).
+        // Live publication arriving DURING acquire() after quiet probe detected a visual change:
+        let polls_l1 = live_host.app.rt.state.polls;
+        live_host.app.rt.state.action = PollAction::ChangeVisual;
+        live_host.inject_live_during_acquire = Some(live_shape);
+        live_host.timer_frame.asked_quiet_app();
+        live_host.advance();
+        assert_eq!(host_step::run(&mut live_host), Outcome::Presented);
+        assert_eq!(live_host.app.rt.state.polls, polls_l1 + 1, "acquire-time live latch must not double-poll");
+        assert!(!live_host.app.rt().live_pending(), "acquire-time live publication latched into this frame");
+        assert_ne!(bytemuck::cast_slice::<_, u8>(&live_host.app.rt.instances), after_step_live.as_slice());
+
+        // D. Input queued before gate takes Gate::Draw; input arriving during step_quiet forces draw.
         let mut host = RestingAppHost::new(now, CompFlags::default(), None);
         host.app.rt.update(|_, tx| tx.send_key(KeyEvent { key: Key::Tab, mods: Mods::default() }));
         host.timer_frame.asked_quiet_app();
         let draws0 = host.draw_gates;
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(host.draw_gates, draws0 + 1, "pre-existing queued input must take Gate::Draw");
-        assert!(!host.app.rt().has_pending_input());
-        assert!(Presented::is_valid(&host.presented));
+        assert_eq!(host.draw_gates, draws0 + 1);
+        assert!(!host.app.rt().has_pending_input() && Presented::is_valid(&host.presented));
 
-        // C2. Input arriving during speculative step forces draw (never drops input).
         host.app.rt.state.action = PollAction::NoopDirty;
         host.inject_key_after_step = true;
         host.timer_frame.asked_quiet_app();
         host.advance();
-        assert_eq!(host_step::run(&mut host), Outcome::Presented, "input arriving during step must draw");
-        assert!(host.app.rt().has_pending_input(), "input remains queued for delivery on next turn");
-
-        // Drain the queued key input so the host returns cleanly to rest.
+        assert_eq!(host_step::run(&mut host), Outcome::Presented);
+        assert!(host.app.rt().has_pending_input());
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert!(!host.app.rt().has_pending_input());
-        assert!(Presented::is_valid(&host.presented));
+        assert!(!host.app.rt().has_pending_input() && Presented::is_valid(&host.presented));
 
-        // D. Acquire miss after speculative step invalidates Presented and does NOT duplicate poll.
+        // E. Acquire miss after quiet step invalidates Presented and does NOT duplicate poll.
         let polls_before_miss = host.app.rt.state.polls;
         host.app.rt.state.action = PollAction::ChangeVisual;
         host.inject_miss = Some(Missed::Timeout);
         host.timer_frame.asked_quiet_app();
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Missed);
-        assert_eq!(host.misses, 1);
-        assert!(!Presented::is_valid(&host.presented), "acquire miss invalidates Presented");
-        assert_eq!(host.app.rt.state.polls, polls_before_miss + 1, "miss after quiet step must not re-poll");
-        // Retry draws cleanly through Gate::Draw without stale pixels.
+        assert!(!Presented::is_valid(&host.presented));
+        assert_eq!(host.app.rt.state.polls, polls_before_miss + 1);
         let draws_before_retry = host.draw_gates;
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
         assert_eq!(host.draw_gates, draws_before_retry + 1);
         assert!(Presented::is_valid(&host.presented));
 
-        // E. Passive ShapeRev bumped BEFORE resting app wake: fails pre-step -> Gate::Draw -> paints rev 2 on first frame.
+        // F. Passive ShapeRev bumped pre-step -> Gate::Draw; bumped mid-step -> promoted in on_quiet_will_draw.
         let before_rev_bytes = bytemuck::cast_slice::<_, u8>(&host.app.rt.instances).to_vec();
         host.app.rt.state.passive_rev.set(2);
         let draws_before_pre = host.draw_gates;
         host.timer_frame.asked_quiet_app();
         host.advance();
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
-        assert_eq!(host.draw_gates, draws_before_pre + 1, "pre-existing dirty passive rev must take Gate::Draw");
-        assert!(!host.app.rt().has_dirty_versioned_shape(), "passive rev 2 painted on first frame");
+        assert_eq!(host.draw_gates, draws_before_pre + 1);
+        assert!(!host.app.rt().has_dirty_versioned_shape());
         assert_ne!(bytemuck::cast_slice::<_, u8>(&host.app.rt.instances), before_rev_bytes.as_slice());
 
-        // F. Passive ShapeRev bumped DURING speculative step_quiet (in Hold mode): post-step check rejects skip,
-        //    on_quiet_will_draw promotes rev 3 in Live mode without double-polling -> zero stale first frame!
         let rev2_bytes = bytemuck::cast_slice::<_, u8>(&host.app.rt.instances).to_vec();
         let polls_before_pas = host.app.rt.state.polls;
         let quiet_before_pas = host.quiet_gates;
         host.app.rt.state.action = PollAction::BumpPassiveRev;
         host.timer_frame.asked_quiet_app();
         host.advance();
-        assert_eq!(host_step::run(&mut host), Outcome::Presented, "mid-step passive rev bump must draw");
-        assert_eq!(host.quiet_gates, quiet_before_pas + 1, "entered quiet probe before poll bumped rev");
-        assert_eq!(host.app.rt.state.polls, polls_before_pas + 1, "zero duplicated poll on passive rev promotion");
-        assert!(!host.app.rt().has_dirty_versioned_shape(), "passive rev 3 promoted before acquire/present");
-        assert_ne!(
-            bytemuck::cast_slice::<_, u8>(&host.app.rt.instances),
-            rev2_bytes.as_slice(),
-            "first presented frame contains promoted passive rev 3 (no stale first frame)",
-        );
+        assert_eq!(host_step::run(&mut host), Outcome::Presented);
+        assert_eq!((host.quiet_gates, host.app.rt.state.polls), (quiet_before_pas + 1, polls_before_pas + 1));
+        assert!(!host.app.rt().has_dirty_versioned_shape());
+        assert_ne!(bytemuck::cast_slice::<_, u8>(&host.app.rt.instances), rev2_bytes.as_slice());
     }
 }

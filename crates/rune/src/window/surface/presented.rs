@@ -13,7 +13,7 @@ pub(in crate::window) fn composing<S: 'static>(comp: Option<&dyn Compositor<S>>)
 /// or swap-chain identity even when `RuntimeCore::instances` are byte-identical.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PresentedSurface {
-    /// `configure::generation(surface)` (`0` when the host has no GPU swap chain).
+    /// `Win::swap_generation()` (`0` when the host has no GPU swap chain).
     pub(crate) swap: u64,
     /// Whether the window runs a straight-alpha conversion pass (`Win::alpha`).
     pub(crate) has_alpha: bool,
@@ -62,6 +62,8 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
         && !rt.has_pending_input()
         && !rt.keys_queued()
         && !rt.drag_ends_pending()
+        && !rt.has_active_pointer_interaction()
+        && !rt.paint.has_compositor_markers()
         && !rt.live_pending()
         && !rt.text.async_fallbacks_ready()
         && rt.host.window_frame.is_none()
@@ -118,6 +120,7 @@ pub(crate) struct Presented {
     window_scale: f32,
     transparent: bool,
     composed: bool,
+    has_compositor_markers: bool,
     atlas_rasterized: u64,
     atlas_resets: u64,
     outlines_gen: u64,
@@ -138,6 +141,7 @@ impl Presented {
     pub(crate) fn matches_surface(&self, surface: PresentedSurface) -> bool {
         self.valid
             && !self.composed
+            && !self.has_compositor_markers
             && self.swap == surface.swap
             && self.has_alpha == surface.has_alpha
             && self.corners_bits == canon_f32_bits(surface.corners)
@@ -216,6 +220,7 @@ impl Presented {
             rt.transparent,
         );
         let corners_bits = canon_f32_bits(surface.corners);
+        let has_compositor_markers = rt.paint.has_compositor_markers();
         let (atlas_rasterized, atlas_resets, outlines_gen) = (rt.text.atlas.rasterized(), rt.text.atlas.resets(), rt.text.atlas.outlines.generation());
         let p = this.get_or_insert_with(|| Self {
             valid: true,
@@ -240,6 +245,7 @@ impl Presented {
             window_scale,
             transparent,
             composed,
+            has_compositor_markers,
             atlas_rasterized,
             atlas_resets,
             outlines_gen,
@@ -277,6 +283,7 @@ impl Presented {
         p.window_scale = window_scale;
         p.transparent = transparent;
         p.composed = composed;
+        p.has_compositor_markers = has_compositor_markers;
         p.atlas_rasterized = atlas_rasterized;
         p.atlas_resets = atlas_resets;
         p.outlines_gen = outlines_gen;
@@ -329,6 +336,8 @@ impl Presented {
     pub(crate) fn same_surface(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, surface: PresentedSurface) -> bool {
         let atlas = &rt.text.atlas;
         self.valid && !self.composed
+            && !self.has_compositor_markers
+            && !rt.paint.has_compositor_markers()
             && self.size == (config.width, config.height)
             && self.format == config.format
             && self.alpha_mode == config.alpha_mode
@@ -369,3 +378,6 @@ impl Presented {
 #[cfg(test)]
 #[path = "presented_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "presented_surface_tests.rs"]
+mod surface_tests;

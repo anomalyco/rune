@@ -41,6 +41,9 @@ pub(in crate::window) struct Win {
     /// device: no drawable can be taken from it (`acquire`), and its next frame replaces the
     /// surface and the device it drew with (`Host::reattach`).
     pub(in crate::window) surface_ok: bool,
+    /// Monotonic swap-chain configuration generation (`0` when no GPU surface is attached).
+    /// Stored directly on `Win` so moving `wgpu::Surface` into `Win` preserves its generation.
+    pub(in crate::window) swap_generation: u64,
     /// How many times in a row a frame tried to replace that surface and device, and the wait
     /// between tries (`SurfaceRetries`).
     pub(in crate::window) surface_retries: SurfaceRetries,
@@ -108,6 +111,20 @@ pub(in crate::window) const fn user_attention_for_flash(
 }
 
 impl Win {
+    /// Current swap-chain configuration generation (`0` when no GPU surface is attached).
+    #[inline]
+    pub(in crate::window) fn swap_generation(&self) -> u64 {
+        if self.surface.is_some() { self.swap_generation } else { 0 }
+    }
+
+    /// Advances `swap_generation` after a GPU surface is attached or reconfigured.
+    #[inline]
+    pub(in crate::window) fn bump_swap_generation(&mut self) -> u64 {
+        let next = super::configure::next_generation();
+        self.swap_generation = next;
+        next
+    }
+
     /// Windows: its next frame waits for room in the swap chain, and comes when there is (`slot`).
     pub(in crate::window) fn waits_for_slot(&self) -> bool {
         #[cfg(target_os = "windows")]
@@ -173,6 +190,7 @@ impl Win {
             eprintln!("rune: a window's surface refused its new size: {error}");
             self.surface_ok = false;
         } else {
+            self.bump_swap_generation();
             meter.configured();
             if let Some(alpha) = &mut self.alpha { alpha.resize(&gpu.device, (width, height)); }
             #[cfg(target_os = "macos")]
@@ -280,6 +298,7 @@ impl Win {
                 && let Some(surface) = &self.surface
             {
                 crate::platform::macos::set_drawable_size(surface, 1, 1);
+                self.swap_generation = super::configure::next_generation();
                 self.damage.reset();
             }
         }
@@ -292,6 +311,7 @@ impl Win {
                 && let Some(surface) = &self.surface
             {
                 crate::platform::macos::set_drawable_size(surface, self.config.width, self.config.height);
+                self.swap_generation = super::configure::next_generation();
                 self.damage.reset();
             }
         }

@@ -425,6 +425,7 @@ impl Host {
         let answered = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut()) | self.app.rt_mut().take_share_answers();
         let producer_only = !(clipboard || captured || answered);
         let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
+        let poll_only = requests.poll_only();
         let changed = clipboard || captured || answered || updated || self.app.rt().drag_ends_pending() || self.app.rt().has_pending_frame_captures() || self.app.rt().has_pending_after_presented();
         // Only updates that changed nothing (`AppHandle::update_if`), or an empty startup drain
         // after `try_create` already drew the first frame, ran: no poll, no frame.
@@ -435,7 +436,7 @@ impl Host {
         if wake && !quiet { self.app.rt_mut().cancel_timer_frame(); }
         // A plain visible wake polls first. A no-op neither requests pixels nor disqualifies
         // the next loop-only frame. Covered/hidden hosts keep their own polling and input drain.
-        if wake && !quiet && !changed && requests.poll_only() && shown
+        if wake && !quiet && !changed && poll_only && shown
             && self.idle && self.life.uncovered() && self.win.as_ref().is_some_and(|w| !w.minimized() && w.rests())
             && !self.app.compositor_animating()
             && let Some(frame) = self.app.app_wake()
@@ -509,7 +510,7 @@ impl Host {
                 let now = crate::time::now();
                 if let Some(w) = &mut self.win && urgent && !w.backing_off(now) { w.admit_urgent_frame(); }
                 let can_hold = shown && self.can_hold_frame(self.app.compositor_animating(), now);
-                let quiet_app = self.can_arm_quiet_app_wake(wake, producer_only && !answered && !offscreen_changed, !stale_before, untouched_before, requests.poll_only(), urgent, asked_hold.is_none(), shown, now);
+                let quiet_app = self.can_arm_quiet_app_wake(wake, producer_only && !answered && !offscreen_changed, !stale_before, untouched_before, poll_only, urgent, asked_hold.is_none(), shown, now);
                 let requested = self.arm_or_redraw_frame_hold(asked_hold, can_hold, now);
                 if quiet_app && requested && let Some(w) = self.win.as_mut() { w.timer_frame.asked_quiet_app(); }
                 if !requested && self.frame_hold.is_holding() {

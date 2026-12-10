@@ -31,6 +31,11 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn latch_post_acquire_live(&mut self) -> bool {
+        self.driver(|rt, app| rt.latch_post_acquire_live(app))
+    }
+
     fn immediate_input_step(&mut self, immediate: bool, clock: &mut FrameClock, now: Instant, compositing: bool) -> bool {
         self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
     }

@@ -208,40 +208,8 @@ impl FrameHost for WindowFrame<'_> {
         // Only a timer or proven resting producer-only app invalidation woke the window: build
         // the frame first, and take no drawable when it draws what's on screen.
         let quiet_origin = l.timer_frame.take_quiet_origin();
-        let quiet_base = quiet_origin.is_some() && !hidden && !live_resize && Presented::is_valid(&l.presented)
-            && !self.host.app.compositor_animating()
-            && !self.host.app.compositor_draws_own()
-            && !tracing
-            && self.host.app.rt().live_visible()
-            && !window_frame_pending && !frame_moving
-            && !self.host.app.rt().has_pending_frame_captures()
-            && !self.host.app.rt().has_pending_subtree_captures()
-            && !self.host.app.rt().has_pending_after_presented()
-            && renderer.srgb_blend() == self.host.app.rt().srgb_blend();
-        #[cfg(target_os = "macos")]
-        let quiet_base = quiet_base && !native_blocking;
-        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        let quiet_base = quiet_base && !l.native.materials.native();
-        let quiet = quiet_base && match quiet_origin {
-            Some(crate::window::surface::QuietOrigin::Timer) => true,
-            Some(crate::window::surface::QuietOrigin::App) => {
-                let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
-                let surface = crate::window::surface::PresentedSurface { swap, has_alpha: l.alpha.is_some(), corners: self.state.corners };
-                #[cfg(x11)]
-                let resize_ok = !l.has_pending_surface_resize();
-                #[cfg(not(x11))]
-                let resize_ok = true;
-                #[cfg(target_os = "windows")]
-                let video_ok = !l.native.video_layers.needs_frame();
-                #[cfg(not(target_os = "windows"))]
-                let video_ok = true;
-                l.surface_ok && swap != 0 && resize_ok && video_ok && !app_wake_pending && !urgent_admitted
-                    && self.host.after_presented.is_empty() && self.host.subtree_readbacks.is_empty()
-                    && l.presented.as_ref().is_some_and(|p| p.matches_surface(surface))
-                    && crate::window::surface::resting_app_runtime_eligible(self.host.app.rt())
-            }
-            None => false,
-        };
+        let quiet = self.quiet_gate_eligible(quiet_origin, hidden, live_resize, tracing, window_frame_pending, frame_moving, native_blocking, app_wake_pending, urgent_admitted);
+        let Some(l) = self.host.win.as_mut() else { return Gate::Skip };
         if quiet {
             self.state.quiet_origin = quiet_origin;
             #[cfg(target_os = "macos")]
@@ -324,33 +292,13 @@ impl FrameHost for WindowFrame<'_> {
             },
         );
         self.state.profile.take_loop_check(self.host.app.rt_mut());
+        self.host.ensure_edr_observer();
         let _ = self.host.poll_gpu_loss();
         self.state.quiet_step = Some(now.elapsed());
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: self.state.target }
     }
 
-    fn is_unchanged(&mut self, info: &StepInfo) -> bool {
-        let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else { return false };
-        if !l.surface_ok { return false; }
-        let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
-        if swap == 0 { return false; }
-        #[cfg(x11)]
-        if l.has_pending_surface_resize() { return false; }
-        #[cfg(target_os = "windows")]
-        if l.native.video_layers.needs_frame() { return false; }
-        #[cfg(target_os = "macos")]
-        if macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync() || l.native.native_views.requires_sync() || l.native.dot_cycles.requires_sync()) { return false; }
-        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        if l.native.materials.native() { return false; }
-        let surface = crate::window::surface::PresentedSurface { swap, has_alpha: l.alpha.is_some(), corners: self.state.corners };
-        let now = self.state.now.unwrap_or_else(crate::time::now);
-        #[cfg(target_os = "macos")]
-        let next_tick = if self.state.deferred { l.native.pacing.as_ref().map(|p| p.tick_after(now)) } else { l.next_tick(now) };
-        #[cfg(not(target_os = "macos"))]
-        let next_tick = l.next_tick(now);
-        let origin = self.state.quiet_origin.unwrap_or(crate::window::surface::QuietOrigin::Timer);
-        quiet_frame_unchanged_with(&*self.host.app, l.presented.as_ref(), &l.config, surface, renderer.srgb_blend(), self.state.looped.is_some(), info.animating, next_tick, origin)
-    }
+    fn is_unchanged(&mut self, info: &StepInfo) -> bool { self.quiet_is_unchanged(info) }
 
     fn on_unchanged(&mut self, _info: &StepInfo) {
         let menu_scheme = self.host.effective_menu_scheme();
@@ -409,20 +357,14 @@ impl FrameHost for WindowFrame<'_> {
             return Acquire::Missed(Missed::Unconfigured);
         };
         let Some(surface) = l.surface.as_ref() else { return Acquire::Missed(Missed::Unconfigured) };
+        let configures_before = self.host.meter.totals().configures;
         let frame = {
             let _acquire = StageGuard::enter(FrameStage::Acquire);
             #[cfg(target_os = "macos")]
-            let acquired = acquire_with_cause(
-                surface,
-                gpu,
-                &l.config,
-                l.surface_ok,
-                1,
-                &mut self.host.meter,
-                &mut self.state.timeout_cause,
-            );
+            let acquired = acquire_with_cause(surface, gpu, &l.config, l.surface_ok, 1, &mut self.host.meter, &mut self.state.timeout_cause);
             #[cfg(not(target_os = "macos"))]
             let acquired = acquire(surface, gpu, &l.config, l.surface_ok, 1, &mut self.host.meter);
+            if self.host.meter.totals().configures != configures_before { l.bump_swap_generation(); }
             match acquired {
                 Ok(frame) => {
                     #[cfg(target_os = "macos")]
@@ -522,8 +464,7 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn post_step_check(&mut self, info: &mut StepInfo) -> PostStepCheck {
-        #[cfg(not(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-        let _ = info;
+        self.latch_post_acquire_live_if_needed(info);
         // frame-profile, `RUNE_MISS_LOOP_FRAMES=<n>`: every nth loop-only frame ends here as if its
         // drawable never came, after the step: what the next frame redraws (with
         // `RUNE_LOOP_CHECK=2`, whether its picture is right).
@@ -874,9 +815,8 @@ impl FrameHost for WindowFrame<'_> {
         // link going; without one its timer waits a frame in `wake_deadline`.
         let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
         let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
-        let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
-        let surface = crate::window::surface::PresentedSurface { swap, has_alpha: l.alpha.is_some(), corners: self.state.corners };
-        let rests = !self.state.hidden && !async_pending && !trace_frames && swap != 0;
+        let surface = quiet_app::presented_surface(l, self.state.corners);
+        let rests = !self.state.hidden && !async_pending && !trace_frames && surface.swap != 0;
         self.host.idle = Presented::settle_surface(
             &mut l.presented,
             self.host.app.rt(),

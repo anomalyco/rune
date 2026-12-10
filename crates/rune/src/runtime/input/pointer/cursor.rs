@@ -229,6 +229,25 @@ impl RuntimeCore {
         self.edit.selectable.phase.window_moved(dx, dy);
     }
 
+    /// Whether an active pointer capture, drag, pointer lock, autoscroll, or gesture is currently
+    /// in progress (distinct from a stationary resting pointer hover).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn has_active_pointer_interaction(&self) -> bool {
+        self.pointer_captured()
+            || self.pointer_locked()
+            || self.pointer.drag_out_request.is_some()
+            || self.pointer.autoscroll_armed()
+            || self.pointer.touch_hold_deadline().is_some()
+            || self.pointer.long_press.is_active()
+            || self.pointer.gesture_arena.is_active()
+            || self.dragging_files()
+            || !self.pointer.app_drag.is_idle()
+            || self.pointer.app_drag.has_hover()
+            || crate::app_drag::is_globally_active()
+            || self.scroll.drag_edge.running()
+    }
+
     /// Whether any pointer hover, capture, drag-out, autoscroll, touch-hold or file drag is active.
     pub(in crate::runtime) fn has_pointer_activity(&self) -> bool {
         self.pointer.pos.is_some()

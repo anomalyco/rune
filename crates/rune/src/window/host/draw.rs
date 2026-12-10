@@ -36,7 +36,8 @@ use crate::window::WakeEvent;
 
 mod frame;
 mod quiet_app;
-use quiet_app::quiet_frame_unchanged_with;
+#[cfg(test)]
+use quiet_app::{allows_quiet_app_platform, quiet_frame_unchanged_with};
 
 /// The first frame's marks (`crate::marks`), for the first window to draw.
 static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -299,6 +300,7 @@ struct FrameState {
     present_returned: Option<Instant>,
     urgent_admitted: bool,
     quiet_origin: Option<crate::window::surface::QuietOrigin>,
+    post_acquire_live_checked: bool,
 }
 
 struct WindowFrame<'a> {
@@ -366,6 +368,7 @@ impl WindowFrame<'_> {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut()) else { return false };
         let Some(surface) = l.surface.as_ref() else { return false };
         let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut(), Some(&mut self.host.meter));
+        if ok { l.bump_swap_generation(); }
         if ok && crate::window::is_wide_color_config(&l.config) {
             self.host.wide_color_blend = if self.host.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
         }
@@ -442,6 +445,7 @@ impl WindowFrame<'_> {
             Some(&mut self.host.meter),
         ) {
             Ok(true) => {
+                l.bump_swap_generation();
                 l.damage.reset();
                 l.note_surface_configured();
                 true
@@ -471,6 +475,7 @@ impl WindowFrame<'_> {
         let Some(surface) = l.surface.as_ref() else { return false };
         match upgrade_metal_copy_src(surface, gpu, &mut l.config, &mut l.native.copy_src, Some(&mut self.host.meter)) {
             Ok(true) => {
+                l.bump_swap_generation();
                 l.damage.reset();
                 l.note_surface_configured();
                 true
@@ -540,6 +545,7 @@ impl Host {
         let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) else { return };
         match configure(surface, gpu, &l.config) {
             Ok(()) => {
+                l.bump_swap_generation();
                 l.note_surface_configured();
                 self.meter.configured();
             }
@@ -638,7 +644,7 @@ pub(super) fn quiet_frame_unchanged(
     animating: bool,
     next_tick: Option<Instant>,
 ) -> bool {
-    quiet_frame_unchanged_with(
+    quiet_app::quiet_frame_unchanged_with(
         app,
         presented,
         config,
