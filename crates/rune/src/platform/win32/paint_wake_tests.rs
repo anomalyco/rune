@@ -354,16 +354,14 @@ fn failed_full_blit_preserves_os_expose_debt_until_present_succeeds() {
 
 #[test]
 fn modal_loop_steady_ticks_avoid_full_blit_while_resize_and_expose_keep_full_blit() {
-    let mut state = PaintWakeState::default();
-    let mut full_copies = 0u32;
-    let mut partial_copies = 0u32;
-    let mut skipped = 0u32;
-
-    let mut run_turn = |state: &mut PaintWakeState,
-                        os_expose: bool,
-                        resized: bool,
-                        dpi_changed: bool,
-                        dirty: bool| {
+    fn run_turn(
+        state: &mut PaintWakeState,
+        counts: &mut (u32, u32, u32),
+        os_expose: bool,
+        resized: bool,
+        dpi_changed: bool,
+        dirty: bool,
+    ) {
         assert_eq!(
             step_paint_wake(state, PaintWakeEvent::BeginWmPaint { has_os_update_region: os_expose }),
             PaintWakeEffect::None,
@@ -375,17 +373,20 @@ fn modal_loop_steady_ticks_avoid_full_blit_while_resize_and_expose_keep_full_bli
         );
         match decision {
             BlitDecision::Full => {
-                full_copies += 1;
+                counts.0 += 1;
                 assert_eq!(
                     step_paint_wake(state, PaintWakeEvent::AcknowledgeOsExpose),
                     PaintWakeEffect::None,
                 );
             }
-            BlitDecision::DirtyRects => partial_copies += 1,
-            BlitDecision::Skip => skipped += 1,
+            BlitDecision::DirtyRects => counts.1 += 1,
+            BlitDecision::Skip => counts.2 += 1,
         }
         assert_eq!(step_paint_wake(state, PaintWakeEvent::EndWmPaint), PaintWakeEffect::None);
-    };
+    }
+
+    let mut state = PaintWakeState::default();
+    let mut counts = (0u32, 0u32, 0u32);
 
     // 5 modal WM_TIMER ticks while holding the title bar still with unchanged pixels -> 0 copies.
     for _ in 0..5 {
@@ -393,9 +394,9 @@ fn modal_loop_steady_ticks_avoid_full_blit_while_resize_and_expose_keep_full_bli
             step_paint_wake(&mut state, PaintWakeEvent::RequestInternalPaint),
             PaintWakeEffect::RequestInternalPaint,
         );
-        run_turn(&mut state, false, false, false, false);
+        run_turn(&mut state, &mut counts, false, false, false, false);
     }
-    assert_eq!((full_copies, partial_copies, skipped), (0, 0, 5));
+    assert_eq!(counts, (0, 0, 5));
 
     // 3 modal ticks with a blinking caret / spinner -> partial copies only, 0 full copies.
     for _ in 0..3 {
@@ -403,23 +404,23 @@ fn modal_loop_steady_ticks_avoid_full_blit_while_resize_and_expose_keep_full_bli
             step_paint_wake(&mut state, PaintWakeEvent::RequestInternalPaint),
             PaintWakeEffect::RequestInternalPaint,
         );
-        run_turn(&mut state, false, false, false, true);
+        run_turn(&mut state, &mut counts, false, false, false, true);
     }
-    assert_eq!((full_copies, partial_copies, skipped), (0, 3, 5));
+    assert_eq!(counts, (0, 3, 5));
 
     // User drags border to resize -> Full blit.
-    run_turn(&mut state, false, true, false, true);
+    run_turn(&mut state, &mut counts, false, true, false, true);
     // Window crosses to a higher-DPI display -> Full blit.
-    run_turn(&mut state, false, false, true, false);
+    run_turn(&mut state, &mut counts, false, false, true, false);
     // Another window uncovers part of ours (real OS expose) -> Full blit.
-    run_turn(&mut state, true, false, false, false);
-    assert_eq!((full_copies, partial_copies, skipped), (3, 3, 5));
+    run_turn(&mut state, &mut counts, true, false, false, false);
+    assert_eq!(counts, (3, 3, 5));
 
     // Subsequent internal wake with unchanged pixels returns to 0 copies.
     assert_eq!(
         step_paint_wake(&mut state, PaintWakeEvent::RequestInternalPaint),
         PaintWakeEffect::RequestInternalPaint,
     );
-    run_turn(&mut state, false, false, false, false);
-    assert_eq!((full_copies, partial_copies, skipped), (3, 3, 6));
+    run_turn(&mut state, &mut counts, false, false, false, false);
+    assert_eq!(counts, (3, 3, 6));
 }
