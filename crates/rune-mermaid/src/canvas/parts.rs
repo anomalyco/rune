@@ -76,7 +76,9 @@ impl Names {
             .map(|e| {
                 let n = seen.entry((e.from, e.to)).or_insert(0);
                 *n += 1;
-                let mut name = String::with_capacity(16);
+                // Known ends copy their names; an unknown end writes `#<index>` (rarely more than 8).
+                let end_len = |i: usize| nodes.get(i).map_or(8, String::len);
+                let mut name = String::with_capacity(end_len(e.from) + 1 + end_len(e.to) + if *n > 1 { 4 } else { 0 });
                 match nodes.get(e.from) {
                     Some(s) => name.push_str(s),
                     None => {

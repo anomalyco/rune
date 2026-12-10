@@ -104,7 +104,23 @@ pub fn scale(name: &str, dark: bool, step: u8) -> Color {
 /// authored alpha.
 #[track_caller]
 fn authored(dark: bool, name: &str) -> Color {
-    theme(dark).authored(name).unwrap_or_else(|| panic!("theme.json has no {name:?}"))
+    match theme(dark).authored(name) {
+        Some(color) => color,
+        None => missing_token(name),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn missing_token(name: &str) -> ! {
+    panic!("theme.json has no {name:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn missing_shadow(mode: &str, name: &str) -> ! {
+    panic!("theme.json has no {mode} shadow {name:?}")
 }
 
 /// The kit tokens for one appearance, resolved for the blend mode of the window building the
@@ -148,7 +164,7 @@ fn build(dark: bool) -> Kit {
     let data = document();
     let mode = if dark { "dark" } else { "light" };
     let sh = |n: &str| {
-        let src = data["shadows"][mode][n].as_str().unwrap_or_else(|| panic!("theme.json has no {mode} shadow {n:?}"));
+        let Some(src) = data["shadows"][mode][n].as_str() else { missing_shadow(mode, n) };
         css::box_shadows(src, solve)
     };
     let opaque = |n: &str| t.color(n).alpha(1.0);

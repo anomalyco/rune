@@ -24,15 +24,15 @@ pub(super) fn text_input_copy(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
 }
 
 pub(super) fn text_input_controlled(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let value = if s.edits[1].text.is_empty() && !s.is("typed") {
-        "Controlled value".to_owned()
+    let value: &str = if s.edits[1].text.is_empty() && !s.is("typed") {
+        "Controlled value"
     } else {
-        s.edits[1].text.clone()
+        &s.edits[1].text
     };
     col()
         .gap(12.0)
-        .child(TextInput::new(&edit(&value)).placeholder("Type here…").build(k))
-        .child(text(format!("Value: {value}")).font(TextStyle::new(12.0, 440.0).lh(24.0)).color(k.c.std_text))
+        .child(TextInput::new(&edit(value)).placeholder("Type here…").build(k))
+        .child(text(["Value: ", value].concat()).font(TextStyle::new(12.0, 440.0).lh(24.0)).color(k.c.std_text))
 }
 
 pub(super) fn text_input_appearances(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
@@ -502,8 +502,8 @@ pub(super) fn text_input_hooks(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
                 .description("Supports description, on_submit, paste and menu")
                 .on_edit(|s: &mut G| &mut s.edits[6])
                 .on_submit(|s: &mut G, _| {
-                    let v = s.edits[6].text.clone();
-                    s.pick.insert("hooks-status".into(), format!("TextField submitted: {v:?}"));
+                    let status = format!("TextField submitted: {:?}", s.edits[6].text);
+                    s.pick.insert("hooks-status".into(), status);
                 })
                 .on_secondary_press(open_menu("TextField"))
                 .on_input_paste(on_paste(6, "TextField"))

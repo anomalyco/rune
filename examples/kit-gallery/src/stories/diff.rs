@@ -195,7 +195,7 @@ pub(super) fn custom(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
             let file = &s.diff_custom.files()[f];
             let full = file.path();
             let (dir, name) = match full.rsplit_once('/') {
-                Some((d, n)) => (format!("{d}/"), n.to_owned()),
+                Some((d, n)) => ([d, "/"].concat(), n.to_owned()),
                 None => (String::new(), full.to_owned()),
             };
             let status = match file.status {
@@ -217,7 +217,7 @@ pub(super) fn custom(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                 .hover(hover)
                 .cursor(Cursor::Pointer)
                 .role("button")
-                .label(if collapsed { format!("Expand {full}") } else { format!("Collapse {full}") })
+                .label([if collapsed { "Expand " } else { "Collapse " }, full].concat())
                 .expanded(!collapsed)
                 .on_press(move |s: &mut G| s.diff_custom.set_collapsed(f, !collapsed))
                 .child(icon(if collapsed { tri_right } else { tri_down }, 14.0).color(muted));

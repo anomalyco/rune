@@ -330,15 +330,22 @@ fn fmt_num(out: &mut String, v: f32) {
     if (r - r.round()).abs() < 1e-4 {
         write!(out, "{}", r.round() as i64).expect("writing to a String cannot fail");
     } else {
-        let s = format!("{r:.2}");
-        out.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+        push_trimmed(out, format_args!("{r:.2}"));
     }
 }
 
 fn fmt_alpha(out: &mut String, a: f32) {
     let r = (a * 1000.0).round() / 1000.0;
-    let s = format!("{r:.3}");
-    out.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+    push_trimmed(out, format_args!("{r:.3}"));
+}
+
+/// Writes a fixed-precision number straight into `out`, then drops its trailing zeros and any
+/// bare decimal point, without a temporary `String`.
+fn push_trimmed(out: &mut String, num: std::fmt::Arguments<'_>) {
+    let start = out.len();
+    out.write_fmt(num).expect("writing to a String cannot fail");
+    let kept = out[start..].trim_end_matches('0').trim_end_matches('.').len();
+    out.truncate(start + kept);
 }
 
 fn push_xml_escaped(out: &mut String, text: &str) {

@@ -201,7 +201,7 @@ impl PresentBridge {
             desc = desc.with_scroll(scroll);
         }
         if !spec.resource_fences.is_empty() {
-            desc.resource_fences = spec.resource_fences.clone();
+            desc.resource_fences.clone_from(&spec.resource_fences);
         }
         desc
     }
@@ -576,7 +576,7 @@ impl PresentBridge {
                     desc = desc.with_scroll(sc);
                 }
                 if !meta.resource_fences.is_empty() {
-                    desc.resource_fences = meta.resource_fences.clone();
+                    desc.resource_fences.clone_from(&meta.resource_fences);
                 }
                 descs.push(desc);
             }
