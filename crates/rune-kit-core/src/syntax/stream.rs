@@ -24,6 +24,10 @@ pub(super) const STREAM_CACHE_BYTES: usize = 2 << 20;
 /// once retained stream state exceeds half of [`STREAM_CACHE_BYTES`].
 const STREAM_STALE_COMMITS: u64 = 1024;
 
+/// Consecutive [`Lexers::trim_unused`] ticks a streaming session may sit untouched before
+/// eviction, even if a runtime stays settled on its last commit.
+const STREAM_MAX_IDLE_TRIMS: u8 = 2;
+
 /// Per-line highlight scratch threshold above which `shrink_to` hysteresis reclaims slack.
 const LINE_SCRATCH_SHRINK_THRESHOLD: usize = 4096;
 
@@ -110,6 +114,9 @@ pub(super) struct CachedStream {
     themed: Option<ThemedStreamSpans>,
     /// The `rune::commit_generation()` when this stream was last used.
     commit: u64,
+    /// Consecutive [`Lexers::trim_unused`] ticks elapsed without this stream being accessed or
+    /// extended; reset to `0` on access, reset, or extension.
+    idle_trims: u8,
 }
 
 impl CachedStream {
@@ -131,6 +138,7 @@ impl CachedStream {
             rc: None,
             themed: None,
             commit: rune::commit_generation(),
+            idle_trims: 0,
         };
         cs.flush_and_collect(code);
         cs
@@ -189,6 +197,7 @@ impl CachedStream {
 
     fn reset(&mut self, code: &str) {
         self.commit = rune::commit_generation();
+        self.idle_trims = 0;
         self.session.reset(code);
         self.clear_settled();
         self.rc = None;
@@ -207,6 +216,7 @@ impl CachedStream {
 
     fn update_continuing(&mut self, code: &str) {
         self.commit = rune::commit_generation();
+        self.idle_trims = 0;
         // Once settled lines already hit MAX_TOKENS and broke, any extension of that prefix
         // yields the exact same highlights without lexing or mapping more tokens.
         if self.capped {
@@ -309,13 +319,6 @@ impl CachedStream {
             self.line_scratch.shrink_to(used.saturating_mul(2).max(LINE_SCRATCH_SHRINK_THRESHOLD));
         }
         ok
-    }
-
-    fn shrink_scratch(&mut self) {
-        self.session.shrink_scratch();
-        self.line_scratch = Vec::new();
-        self.themed = None;
-        shrink_vec_hysteresis(&mut self.highlights, STREAM_BUFFER_MIN_CAP);
     }
 
     /// Soft-trims temporary scratch and oversized slack while preserving settled streaming state
@@ -433,6 +436,7 @@ impl Lexers {
         if i != back {
             self.streams[i..].rotate_left(1);
         }
+        self.streams[back].idle_trims = 0;
         Some(back)
     }
 
@@ -656,13 +660,16 @@ impl Lexers {
     pub(super) fn trim_unused(&mut self) {
         self.whole.shrink_idle();
         let now = rune::commit_generation();
-        if now > 0 {
-            self.streams.retain(|s| {
-                s.commit == 0
-                    || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS
-                    || rune::is_live_commit(s.commit)
-            });
-        }
+        self.streams.retain_mut(|s| {
+            s.idle_trims = s.idle_trims.saturating_add(1);
+            if s.idle_trims >= STREAM_MAX_IDLE_TRIMS {
+                return false;
+            }
+            now == 0
+                || s.commit == 0
+                || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS
+                || rune::is_live_commit(s.commit)
+        });
         if self.streams.is_empty() && self.streams.capacity() > 0 {
             self.streams.shrink_to_fit();
         }
@@ -680,12 +687,9 @@ impl Lexers {
 
     pub(super) fn rest(&mut self) {
         self.whole.shrink_idle();
-        self.streams.retain(|s| rune::is_live_commit(s.commit));
-        if self.streams.capacity() > self.streams.len() {
+        self.streams.clear();
+        if self.streams.capacity() > 0 {
             self.streams.shrink_to_fit();
-        }
-        for s in &mut self.streams {
-            s.shrink_scratch();
         }
         self.last.clear();
         if self.last.capacity() > 0 {

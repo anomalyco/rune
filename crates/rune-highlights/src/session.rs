@@ -16,6 +16,7 @@
 //! through it in bounded slices so downstream lines preserve exact multiline delimiter state,
 //! while the oversized line itself reports [`LineStatus::Plain`] with empty runs.
 
+mod compact;
 mod edit;
 mod query;
 mod types;
@@ -26,6 +27,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::{Lang, Wasm};
 
+use compact::CompactDoc;
 use edit::PlainDoc;
 use types::line_ending_from_flags;
 
@@ -84,6 +86,8 @@ enum Engine {
         pending: Option<PendingCursor>,
         compact_floor: CompactFloor,
     },
+    /// Settled read-only document compacted out of `Wasm` linear memory into flat boxed slices.
+    Compact(CompactDoc),
     /// Backing memory dropped by [`HighlightSession::evict`].
     Evicted,
     /// Lexer trapped inside generated code; recovers on [`HighlightSession::reset`].
@@ -170,6 +174,11 @@ impl HighlightSession {
             Engine::Evicted | Engine::Faulted => {
                 self.revision = self.revision.saturating_add(1);
             }
+            Engine::Compact(doc) => {
+                let next = init_engine(lang, doc.text());
+                self.revision = self.revision.saturating_add(1);
+                self.engine = next;
+            }
             Engine::Plain(_) | Engine::Live { .. } => {
                 let current = self.text();
                 self.revision = self.revision.saturating_add(1);
@@ -218,13 +227,40 @@ impl HighlightSession {
         self.compact()
     }
 
+    /// Freezes a settled ([`SessionPhase::Ready`]) live session into a compact flat token table,
+    /// releasing its `Box<Wasm>` linear-memory arena while keeping [`revision`](Self::revision)
+    /// and all line queries bit-exact. Subsequent edits transparently re-hydrate the live lexer.
+    /// Returns `true` when the session transitioned from live to compact.
+    pub fn freeze_if_ready(&mut self) -> bool {
+        let Engine::Live { wasm, line_count, byte_len, pending: None, .. } = &mut self.engine
+        else {
+            return false;
+        };
+        let live_bytes = size_of::<Wasm>() + wasm.mem.capacity();
+        let Some(doc) = CompactDoc::from_live(wasm, *line_count, *byte_len) else {
+            return false;
+        };
+        if doc.memory_bytes() >= live_bytes {
+            return false;
+        }
+        self.engine = Engine::Compact(doc);
+        true
+    }
+
+    /// Whether this session currently stores settled tokens in its compact frozen representation.
+    pub fn is_compact(&self) -> bool {
+        matches!(self.engine, Engine::Compact(_))
+    }
+
     /// Rebuilds an active live session into a fresh minimal linear-memory allocation while
     /// preserving document text and language. Returns `true` when a live session was rebuilt.
     /// Call [`step`](Self::step) or [`flush`](Self::flush) afterward to re-tokenize lines.
     pub fn compact(&mut self) -> bool {
         let before_cap = match &self.engine {
             Engine::Live { wasm, .. } => wasm.mem.capacity(),
-            Engine::Plain(_) | Engine::Evicted | Engine::Faulted => return false,
+            Engine::Plain(_) | Engine::Compact(_) | Engine::Evicted | Engine::Faulted => {
+                return false;
+            }
         };
         let current = self.text();
         let fresh = init_engine(self.lang, &current);
@@ -254,7 +290,7 @@ impl HighlightSession {
 
     pub fn phase(&self) -> SessionPhase {
         match &self.engine {
-            Engine::Plain(_) => SessionPhase::Ready,
+            Engine::Plain(_) | Engine::Compact(_) => SessionPhase::Ready,
             Engine::Live { pending: None, .. } => SessionPhase::Ready,
             Engine::Live { pending: Some(c), .. } => {
                 SessionPhase::Pending { next_line: c.next_line, mid_line: c.mid_line }
@@ -289,6 +325,7 @@ impl HighlightSession {
         match &self.engine {
             Engine::Plain(doc) => doc.lines.len(),
             Engine::Live { line_count, .. } => *line_count,
+            Engine::Compact(doc) => doc.line_count(),
             Engine::Evicted | Engine::Faulted => 0,
         }
     }
@@ -298,6 +335,7 @@ impl HighlightSession {
         match &self.engine {
             Engine::Plain(doc) => doc.text.len(),
             Engine::Live { byte_len, .. } => *byte_len,
+            Engine::Compact(doc) => doc.byte_len(),
             Engine::Evicted | Engine::Faulted => 0,
         }
     }
@@ -307,6 +345,7 @@ impl HighlightSession {
         match &self.engine {
             Engine::Plain(doc) => doc.memory_bytes(),
             Engine::Live { wasm, .. } => size_of::<Wasm>() + wasm.mem.capacity(),
+            Engine::Compact(doc) => doc.memory_bytes(),
             Engine::Evicted | Engine::Faulted => 0,
         }
     }
@@ -319,7 +358,7 @@ impl HighlightSession {
         let vp_end = viewport_lines.end.min(lc).max(vp_start);
         match self.engine {
             Engine::Live { pending: Some(c), .. } => c.next_line >= vp_end,
-            Engine::Plain(_) | Engine::Live { pending: None, .. } => true,
+            Engine::Plain(_) | Engine::Compact(_) | Engine::Live { pending: None, .. } => true,
             Engine::Evicted | Engine::Faulted => false,
         }
     }
@@ -341,7 +380,7 @@ impl HighlightSession {
                 revision: rev,
                 lines_processed: 0,
                 bytes_processed: 0,
-                viewport_ready: matches!(self.engine, Engine::Plain(_)),
+                viewport_ready: matches!(self.engine, Engine::Plain(_) | Engine::Compact(_)),
                 pending: false,
                 next_pending_line: None,
                 settled_lines: None,
@@ -473,7 +512,7 @@ impl HighlightSession {
                 revision: rev,
                 lines_processed: 0,
                 bytes_processed: 0,
-                viewport_ready: matches!(self.engine, Engine::Plain(_)),
+                viewport_ready: matches!(self.engine, Engine::Plain(_) | Engine::Compact(_)),
                 pending: false,
                 next_pending_line: None,
                 settled_lines: None,

@@ -644,3 +644,195 @@ fn token_dense_file_settles_without_compaction_livelock_and_skips_rebuild_on_sma
         s.memory_bytes()
     );
 }
+
+#[test]
+fn freeze_if_ready_matches_live_tokens_and_slashes_memory_bytes() {
+    let mut src = String::from(
+        "/* block\r\n   comment ✓ */\r\nfn main() {\n\n    let s = \"é日🎉\";\r\n    let raw = r#\"a\nb\"#;\r    // tail\n}\n",
+    );
+    for i in 0..40 {
+        src.push_str(&format!("let v_{i} = compute(alpha_{i}, \"é🎉\") + {i};\n"));
+    }
+
+    // Plain sessions and pending live sessions do not freeze.
+    let mut plain = HighlightSession::new(Lang::PLAIN, &src);
+    assert!(!plain.freeze_if_ready());
+    assert!(!plain.is_compact());
+
+    let mut session = HighlightSession::new(lang("rust"), &src);
+    assert!(session.is_pending());
+    assert!(!session.freeze_if_ready());
+    assert!(!session.is_compact());
+
+    session.flush();
+    assert_eq!(session.phase(), SessionPhase::Ready);
+    let live_bytes = session.memory_bytes();
+    let lc = session.line_count();
+    let stamp_before = session.stamp();
+    let full_doc_before = session.doc_tokens_in_lines(0..lc);
+    let mut per_line_before = Vec::with_capacity(lc);
+    let mut scratch = Vec::new();
+    for line in 0..lc {
+        let status = session.line_tokens_into(line, &mut scratch).unwrap();
+        per_line_before.push((
+            status,
+            scratch.clone(),
+            session.line_text(line).unwrap().to_owned(),
+            session.line_ending(line).unwrap(),
+            session.line_byte_len(line).unwrap(),
+            session.line_utf16_len(line).unwrap(),
+            session.line_byte_offset(line).unwrap(),
+        ));
+    }
+
+    assert!(session.freeze_if_ready());
+    assert!(session.is_compact());
+    assert!(!session.freeze_if_ready(), "second freeze_if_ready must be a no-op");
+    assert_eq!(session.phase(), SessionPhase::Ready);
+    assert!(!session.is_pending());
+    assert_eq!(session.stamp(), stamp_before, "freezing must preserve revision and stamp");
+    assert_eq!(session.line_count(), lc);
+    assert_eq!(session.byte_len(), src.len());
+    assert!(session.is_viewport_ready(0..lc));
+    assert!(session.step(0..lc, StepBudget::DEFAULT).viewport_ready);
+    assert!(session.flush().viewport_ready);
+
+    let compact_bytes = session.memory_bytes();
+    assert!(
+        compact_bytes * 5 < live_bytes,
+        "expected >80% memory drop on freeze (live={live_bytes}, compact={compact_bytes})"
+    );
+
+    assert_eq!(session.text(), src);
+    assert_eq!(session.doc_tokens_in_lines(0..lc), full_doc_before);
+    for (line, want) in per_line_before.iter().enumerate() {
+        assert_eq!(session.line_status(line), Some(want.0), "status line {line}");
+        let status = session.line_tokens_into(line, &mut scratch).unwrap();
+        assert_eq!(status, want.0, "tokens status line {line}");
+        assert_eq!(scratch, want.1, "tokens mismatch on line {line}");
+        assert_eq!(session.line_text(line), Some(want.2.as_str()), "text line {line}");
+        assert_eq!(session.line_ending(line), Some(want.3), "ending line {line}");
+        assert_eq!(session.line_byte_len(line), Some(want.4), "byte_len line {line}");
+        assert_eq!(session.line_utf16_len(line), Some(want.5), "utf16_len line {line}");
+        assert_eq!(session.line_byte_offset(line), Some(want.6), "byte_offset line {line}");
+    }
+
+    // Unicode UTF-8 <-> UTF-16 conversion parity on the multibyte line (`    let s = "é日🎉";`).
+    let uni_line = 4usize;
+    let emoji_start = session.line_text(uni_line).unwrap().find('🎉').unwrap();
+    let u16_pos = session.utf8_to_utf16(LineBytePos::new(uni_line, emoji_start)).unwrap();
+    assert_eq!(session.utf16_to_utf8(u16_pos), Ok(LineBytePos::new(uni_line, emoji_start)));
+    assert_eq!(
+        session.utf16_to_utf8(Utf16Pos::new(uni_line, u16_pos.unit + 1)),
+        Err(EditError::SplitsSurrogatePair { line: uni_line, unit: u16_pos.unit + 1 })
+    );
+
+    // Language switch and evict work cleanly from Compact.
+    session.set_lang(lang("typescript"));
+    assert!(!session.is_compact());
+    assert_eq!(session.revision(), 1);
+    session.flush();
+    assert!(session.freeze_if_ready());
+    session.evict();
+    assert!(session.is_evicted());
+    assert_eq!(session.memory_bytes(), 0);
+}
+
+#[test]
+fn apply_edits_on_compact_session_rehydrates_live_and_highlights_identically() {
+    let initial = "/*\r\nlet alpha = \"é🎉\";\r\n*/\r\nfn tail() -> i32 { 1 }\r\n";
+    let mut session = HighlightSession::new(lang("rust"), initial);
+    session.flush();
+    assert!(session.freeze_if_ready());
+    assert!(session.is_compact());
+
+    // Empty edit batch leaves compact state untouched.
+    let empty = session.apply_edits(&[]).unwrap();
+    assert!(!empty.changed);
+    assert_eq!(empty.revision, 0);
+    assert!(session.is_compact());
+
+    // Editing a frozen session transparently re-hydrates Engine::Live and updates highlights.
+    let rep = session.apply_byte_edit(0..2, "//").unwrap();
+    assert!(rep.changed);
+    assert_eq!(rep.revision, 1);
+    assert!(!session.is_compact());
+    session.flush();
+    let after_first = "//\r\nlet alpha = \"é🎉\";\r\n*/\r\nfn tail() -> i32 { 1 }\r\n";
+    assert_eq!(session.text(), after_first);
+    assert_eq!(
+        session.doc_tokens_in_lines(0..session.line_count()),
+        Highlighter::new().highlight(lang("rust"), after_first)
+    );
+
+    // Subsequent edits stay live and highlight identically, and the session can freeze again.
+    let rep2 = session
+        .apply_edit(SessionEdit::from_line_bytes(
+            LineBytePos::new(1, 4),
+            LineBytePos::new(1, 9),
+            "beta",
+        ))
+        .unwrap();
+    assert!(rep2.changed);
+    assert_eq!(rep2.revision, 2);
+    session.flush();
+    let after_second = "//\r\nlet beta = \"é🎉\";\r\n*/\r\nfn tail() -> i32 { 1 }\r\n";
+    assert_eq!(session.text(), after_second);
+    assert_eq!(
+        session.doc_tokens_in_lines(0..session.line_count()),
+        Highlighter::new().highlight(lang("rust"), after_second)
+    );
+    assert!(session.freeze_if_ready());
+    assert!(session.is_compact());
+    assert_eq!(
+        session.doc_tokens_in_lines(0..session.line_count()),
+        Highlighter::new().highlight(lang("rust"), after_second)
+    );
+}
+
+#[test]
+fn freeze_if_ready_handles_lines_over_65535_bytes_without_truncation() {
+    let payload = "a".repeat(68_000);
+    let long_src = format!("let s = \"{payload}\"; let tail = 42;\nfn after() -> u32 {{ 7 }}\n");
+    let first_line_len = long_src.find('\n').unwrap();
+    assert!(first_line_len > usize::from(u16::MAX));
+
+    let mut reference = HighlightSession::with_config(
+        lang("rust"),
+        &long_src,
+        SessionConfig::new().with_max_line_bytes(None),
+    );
+    reference.flush();
+    let mut want_l0 = Vec::new();
+    let mut want_l1 = Vec::new();
+    assert_eq!(reference.line_tokens_into(0, &mut want_l0), Some(LineStatus::Ready));
+    assert_eq!(reference.line_tokens_into(1, &mut want_l1), Some(LineStatus::Ready));
+    assert!(
+        want_l0.last().is_some_and(|(r, _)| r.end > usize::from(u16::MAX)),
+        "expected tokens past u16::MAX bytes on line 0"
+    );
+
+    // Freeze under default 20 KiB line cutoff: line 0 reports Plain, line 1 reports Ready.
+    let mut session = HighlightSession::new(lang("rust"), &long_src);
+    session.flush();
+    assert!(session.freeze_if_ready());
+    assert!(session.is_compact());
+    assert_eq!(session.line_byte_len(0), Some(first_line_len));
+    assert_eq!(session.line_byte_offset(1), Some(first_line_len + 1));
+    assert_eq!(session.text(), long_src);
+
+    let mut got = Vec::new();
+    assert_eq!(session.line_tokens_into(0, &mut got), Some(LineStatus::Plain));
+    assert!(got.is_empty());
+    assert_eq!(session.line_tokens_into(1, &mut got), Some(LineStatus::Ready));
+    assert_eq!(got, want_l1);
+
+    // Disabling max_line_bytes exposes line 0's untruncated tokens past byte 65,535.
+    session.set_config(SessionConfig::new().with_max_line_bytes(None));
+    assert_eq!(session.line_tokens_into(0, &mut got), Some(LineStatus::Ready));
+    assert_eq!(got, want_l0);
+    assert_eq!(
+        session.doc_tokens_in_lines(0..session.line_count()),
+        Highlighter::new().highlight(lang("rust"), &long_src)
+    );
+}

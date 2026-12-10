@@ -191,6 +191,24 @@ impl SyntaxSession {
         compacted
     }
 
+    /// Freezes a settled ([`SessionPhase::Ready`]) session into a compact flat token table,
+    /// releasing its backing WebAssembly linear-memory arena and raw-token scratch while keeping
+    /// line queries bit-exact and updating the heap gauge. Subsequent edits transparently
+    /// re-hydrate the live lexer. Returns `true` when the session transitioned to compact storage.
+    pub fn freeze_if_ready(&mut self) -> bool {
+        let froze = self.inner.freeze_if_ready();
+        if froze {
+            self.scratch = Vec::new();
+            self.sync_gauge();
+        }
+        froze
+    }
+
+    /// Whether this session currently stores settled tokens in its compact frozen representation.
+    pub fn is_compact(&self) -> bool {
+        self.inner.is_compact()
+    }
+
     /// Rebuilds the backing live instance into a fresh minimal allocation if doing so shrinks
     /// capacity, updating the heap gauge. Returns `true` when rebuilt.
     pub fn compact(&mut self) -> bool {
@@ -626,13 +644,22 @@ impl<K: Eq> SyntaxSessionPool<K> {
         count
     }
 
-    /// Soft-trims every pooled session's temporary token-decoding scratch buffer, compacts any
-    /// bloated session linear memory via [`SyntaxSession::compact_if_bloated`], and releases
-    /// excess backing-vector capacity with hysteresis while keeping all pooled sessions warm.
+    /// Soft-trims every pooled session's temporary token-decoding scratch buffer, freezes settled
+    /// non-MRU sessions into compact read-only storage (keeping the MRU session warm for live
+    /// editing), compacts any remaining bloated linear memory via
+    /// [`SyntaxSession::compact_if_bloated`], and releases excess backing-vector capacity with
+    /// hysteresis.
     pub fn trim_unused(&mut self) {
-        for (_, session) in &mut self.entries {
+        let last = self.entries.len().saturating_sub(1);
+        for (idx, (_, session)) in self.entries.iter_mut().enumerate() {
             session.shrink_scratch();
-            session.compact_if_bloated();
+            if idx < last {
+                if !session.freeze_if_ready() {
+                    session.compact_if_bloated();
+                }
+            } else {
+                session.compact_if_bloated();
+            }
         }
         self.compact_capacity();
     }
@@ -675,11 +702,24 @@ impl<K: Eq> SyntaxSessionPool<K> {
         drop_lone_oversized: bool,
         mut on_evict: impl FnMut(K, SyntaxSession),
     ) -> usize {
-        let mut bytes = self.total_bytes();
         let (max_len, min_keep, extra) = match incoming_bytes {
             Some(inc) => (self.max_sessions.saturating_sub(1), 0usize, inc),
             None => (self.max_sessions, 1usize, 0usize),
         };
+        // Freeze settled non-MRU sessions that survive the entry-count cap so demoted read-only
+        // files release their Wasm linear-memory arenas before byte-budget eviction runs.
+        let freeze_start = self.entries.len().saturating_sub(max_len);
+        let freeze_end = if incoming_bytes.is_some() {
+            self.entries.len()
+        } else {
+            self.entries.len().saturating_sub(1)
+        };
+        if freeze_start < freeze_end {
+            for (_, session) in &mut self.entries[freeze_start..freeze_end] {
+                session.freeze_if_ready();
+            }
+        }
+        let mut bytes = self.total_bytes();
         let mut evict_n = 0usize;
         while let Some((_, session)) = self.entries.get(evict_n) {
             let remaining = self.entries.len() - evict_n;

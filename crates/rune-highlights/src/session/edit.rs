@@ -11,7 +11,8 @@ use super::query::live_line_str;
 use super::types::{EditRange, line_ending_from_flags};
 use super::{
     CompactFloor, EditError, EditReport, Engine, HighlightSession, LineBytePos, LineChange,
-    LineEnding, SessionEdit, init_engine, mem_slice, mem_slice_mut, read_pending, should_compact,
+    LineEnding, PendingCursor, SessionEdit, init_engine, mem_slice, mem_slice_mut, read_pending,
+    should_compact,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,33 +92,25 @@ impl HighlightSession {
     ///
     /// No-op batches leave [`revision`](Self::revision) unchanged and report `changed: false`.
     pub fn apply_edits(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
+        if let Engine::Compact(doc) = &self.engine {
+            if edits.is_empty() {
+                return Ok(unchanged_report(self.revision, doc.line_count(), None));
+            }
+            let live = init_engine(self.lang, doc.text());
+            self.engine = live;
+        }
         match &mut self.engine {
             Engine::Evicted => Err(EditError::Evicted),
             Engine::Faulted => Err(EditError::Faulted),
+            Engine::Compact(_) => unreachable!("compact engine re-hydrated above"),
             Engine::Plain(doc) => {
                 let prev_lc = doc.lines.len();
                 if edits.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: prev_lc,
-                        pending: false,
-                        next_pending_line: None,
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, prev_lc, None));
                 }
                 let changes = apply_edits_plain(doc, edits)?;
                 if changes.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: doc.lines.len(),
-                        pending: false,
-                        next_pending_line: None,
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, doc.lines.len(), None));
                 }
                 self.revision = self.revision.saturating_add(1);
                 Ok(EditReport {
@@ -133,27 +126,11 @@ impl HighlightSession {
             Engine::Live { wasm, line_count, byte_len, pending, compact_floor } => {
                 let prev_lc = *line_count;
                 if edits.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: prev_lc,
-                        pending: pending.is_some(),
-                        next_pending_line: pending.map(|c| c.next_line),
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, prev_lc, *pending));
                 }
                 let merged = resolve_and_merge_live(wasm, prev_lc, edits)?;
                 if merged.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: prev_lc,
-                        pending: pending.is_some(),
-                        next_pending_line: pending.map(|c| c.next_line),
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, prev_lc, *pending));
                 }
                 let mut removed_total = 0usize;
                 let mut inserted_total = 0usize;
@@ -400,9 +377,33 @@ impl HighlightSession {
                     end_loc.ok_or(EditError::ByteOutOfBounds { offset: end, len: total })?,
                 ))
             }
+            Engine::Compact(doc) => {
+                let total = doc.byte_len();
+                let locate = |offset: usize| -> Result<ByteLoc, EditError> {
+                    let idx = doc.line_of_byte(offset);
+                    let line_start = doc.line_byte_offset(idx).unwrap_or(0);
+                    let s = doc.line_str(idx).unwrap_or("");
+                    let ending = doc.line_ending(idx).unwrap_or(LineEnding::None);
+                    check_byte_in_line(idx, line_start, s, ending, offset)?
+                        .ok_or(EditError::ByteOutOfBounds { offset, len: total })
+                };
+                Ok((locate(start)?, locate(end)?))
+            }
             Engine::Evicted => Err(EditError::Evicted),
             Engine::Faulted => Err(EditError::Faulted),
         }
+    }
+}
+
+fn unchanged_report(revision: u64, line_count: usize, pending: Option<PendingCursor>) -> EditReport {
+    EditReport {
+        revision,
+        changed: false,
+        previous_line_count: line_count,
+        line_count,
+        pending: pending.is_some(),
+        next_pending_line: pending.map(|c| c.next_line),
+        line_changes: Vec::new(),
     }
 }
 

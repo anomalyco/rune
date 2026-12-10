@@ -421,7 +421,8 @@ fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
         }
     });
 
-    // 3. rest() drops streams not used in the active commit, clears `last`, and releases `whole`.
+    // 3. rest() drops settled streams unconditionally even on the active commit, clears `last`,
+    //    and releases `whole`.
     let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
     rt.invalidate();
     rt.frame(0.01);
@@ -429,19 +430,12 @@ fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
     let keep2 = "// keep\nlet k = 1;\nlet k2 = 2;\n";
     let _ = uncached(Some("rust"), keep1);
     let _ = uncached(Some("rust"), keep2);
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1));
     LEXERS.with_borrow_mut(Lexers::rest);
     LEXERS.with_borrow(|l| {
-        assert_eq!(l.streams.len(), 1, "active commit's stream survives rest");
+        assert!(l.streams.is_empty(), "rest() drops settled streams unconditionally");
         assert!(l.last.is_empty(), "last is cleared at rest");
         assert_eq!(l.whole.heap_bytes(), 0, "whole linear memory is released at rest");
-    });
-    // Advance commit without touching the stream -> next rest() drops it.
-    rt.invalidate();
-    rt.frame(0.01);
-    LEXERS.with_borrow_mut(Lexers::rest);
-    LEXERS.with_borrow(|l| {
-        assert!(l.streams.is_empty(), "stale stream is dropped at rest");
-        assert_eq!(l.whole.heap_bytes(), 0, "whole stays released at rest");
         if procwatch::gauges_enabled() {
             assert_eq!(l.gauge.bytes(), 0, "empty Lexers reports zero leased bytes");
         }
@@ -792,4 +786,49 @@ fn shared_spans_caches_rc_distinguishes_theme_and_offset_evicts_and_rests_gauge(
     assert_eq!(shared_span_cache_stats().2, bytes_after);
     rest_syntax_cache();
     assert_eq!(shared_span_cache_stats(), (0, 0, 0));
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn lexers_trim_unused_evicts_idle_streams_after_two_ticks_and_rest_drops_unconditionally() {
+    reset_lexers_and_count();
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    rt.invalidate();
+    rt.frame(0.01);
+
+    // Promote a streaming fence while `rt` stays settled on the current live commit.
+    let s1 = "fn stream() {\n    let a = 1;\n";
+    let _ = Highlighter::builtin().highlight_streaming(Some("rust"), s1);
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1));
+
+    // First idle trim tick keeps the stream warm (idle_trims: 0 -> 1).
+    crate::syntax::trim_unused();
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "stream survives one idle trim tick"));
+
+    // Extending the stream resets idle_trims back to 0 so active streams stay warm indefinitely.
+    let s2 = "fn stream() {\n    let a = 1;\n    let b = 2;\n";
+    let _ = Highlighter::builtin().highlight_streaming(Some("rust"), s2);
+    crate::syntax::trim_unused();
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "access/extend resets idle_trims"));
+
+    // A second consecutive idle trim tick without extension evicts the stream even while its
+    // commit remains live on `rt`.
+    crate::syntax::trim_unused();
+    LEXERS.with_borrow(|l| {
+        assert!(l.streams.is_empty(), "stream un-extended for >= 2 trim ticks must be evicted");
+        if procwatch::gauges_enabled() {
+            assert_eq!(l.gauge.bytes(), 0);
+        }
+    });
+
+    // rest() drops settled streams immediately even on the same live commit.
+    let _ = Highlighter::builtin().highlight_streaming(Some("rust"), s2);
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1));
+    LEXERS.with_borrow_mut(Lexers::rest);
+    LEXERS.with_borrow(|l| {
+        assert!(l.streams.is_empty(), "rest() must drop settled streams unconditionally");
+        if procwatch::gauges_enabled() {
+            assert_eq!(l.gauge.bytes(), 0);
+        }
+    });
 }
