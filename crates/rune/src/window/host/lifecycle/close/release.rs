@@ -39,6 +39,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.menus.detach_window();
         self.win = None;
+        self.app.rt_mut().set_render_tier(None);
         #[cfg(target_os = "macos")]
         self.app.rt_mut().paint.set_native_materials(false);
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

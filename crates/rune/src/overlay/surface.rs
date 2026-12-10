@@ -251,6 +251,27 @@ pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -
     (clamp(size.0), clamp(size.1))
 }
 
+/// Records an overlay's settled GPU `RendererKind` and `RenderTier` from its attached adapter.
+pub(in crate::overlay) fn apply_attached_gpu_renderer(
+    rt: &mut RuntimeCore,
+    info: &wgpu::AdapterInfo,
+) {
+    rt.set_renderer_kind(crate::RendererKind::Gpu);
+    rt.set_render_tier(Some(crate::render::render_tier_for_adapter(info)));
+}
+
+/// Records an overlay's settled Windows CPU layered `RendererKind` and `RenderTier`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(in crate::overlay) fn apply_attached_cpu_renderer(rt: &mut RuntimeCore) {
+    rt.set_renderer_kind(crate::RendererKind::Cpu);
+    rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
+}
+
+/// Clears an overlay's settled `RenderTier` once its native surface detaches or is refused.
+pub(in crate::overlay) fn clear_detached_render_tier(rt: &mut RuntimeCore) {
+    rt.set_render_tier(None);
+}
+
 impl Drop for OverlayCore {
     fn drop(&mut self) {
         self.terminal_loss.disconnect_wake();
@@ -304,6 +325,7 @@ impl OverlayCore {
         self.hide(app);
         self.discard_after_presented_on_hide(app);
         self.release();
+        clear_detached_render_tier(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         app.rt_mut().clear_wayland_backdrop();
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

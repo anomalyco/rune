@@ -480,7 +480,7 @@ pub(in crate::window) fn backoff_to_refresh(win: &mut Win) {
 /// background GPU handover will run (`!handover_possible`, `CpuFirst::Only`, or permanent GPU
 /// startup failure), and `None` (pending) while `CpuFirst::Auto` awaits its idle handover probe.
 #[inline]
-pub(crate) const fn initial_cpu_render_tier(
+pub(in crate::window) const fn initial_cpu_render_tier(
     mode: crate::CpuFirst,
     gpu_failed: bool,
     handover_possible: bool,

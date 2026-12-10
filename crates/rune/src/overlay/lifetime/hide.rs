@@ -60,6 +60,7 @@ impl OverlayCore {
                 presence::Effect::ReleaseGpu => {
                     app.release_compositor_gpu();
                     self.park();
+                    crate::overlay::surface::clear_detached_render_tier(app.rt_mut());
                     if !self.options.prewarm {
                         app.rt_mut().drop_hidden_masks();
                     }
@@ -223,6 +224,7 @@ impl OverlayCore {
                     crate::platform::wayland::pointer::clear_window_focus(window);
                     self.surface.take_live();
                     let rt = app.rt_mut();
+                    crate::overlay::surface::clear_detached_render_tier(rt);
                     rt.clear_wayland_backdrop();
                     self.drop_hidden_images(app);
                     surface_destroyed = true;
@@ -233,6 +235,7 @@ impl OverlayCore {
                 self.wayland_resize.step(sizing::WaylandResizeEvent::Reset);
                 self.surface.take_live();
                 let rt = app.rt_mut();
+                crate::overlay::surface::clear_detached_render_tier(rt);
                 rt.clear_wayland_backdrop();
                 self.drop_hidden_images(app);
                 surface_destroyed = true;
@@ -242,6 +245,7 @@ impl OverlayCore {
                 self.wayland_resize.step(sizing::WaylandResizeEvent::Reset);
                 self.surface.take_live();
                 let rt = app.rt_mut();
+                crate::overlay::surface::clear_detached_render_tier(rt);
                 rt.clear_wayland_backdrop();
                 self.drop_hidden_images(app);
             }

@@ -60,7 +60,9 @@ pub(in crate::window) use recovery::{
     RecoveryGate, TerminalSurfaceRetry, charge_terminal_surface_retry, recovery_gate,
 };
 #[allow(unused_imports)] // named in `Host::reattach` and handover paths
-pub(in crate::window) use surface::{ReattachError, evict_stale_gpu_pool, install_gpu};
+pub(in crate::window) use surface::{
+    ReattachError, apply_reattach_failure_render_tier, evict_stale_gpu_pool, install_gpu,
+};
 pub(in crate::window::host) use surface::set_window_alpha;
 
 impl Host {

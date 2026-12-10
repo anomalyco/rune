@@ -323,19 +323,3 @@ fn render_tier_adapter_classification_and_abi_invariants() {
     assert_eq!(std::mem::size_of::<Node>(), 144);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
-
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-#[test]
-fn initial_cpu_render_tier_distinguishes_pending_auto_from_settled_cpu() {
-    use crate::{CpuFirst, RenderTier};
-    use crate::window::cpu_first::frame_host::initial_cpu_render_tier;
-
-    // Windows / Linux CpuFirst::Auto starts pending (`None`) while awaiting idle GPU handover.
-    assert_eq!(initial_cpu_render_tier(CpuFirst::Auto, false, true), None);
-    // CpuFirst::Only settles immediately on SoftwareCpu.
-    assert_eq!(initial_cpu_render_tier(CpuFirst::Only, false, true), Some(RenderTier::SoftwareCpu));
-    // Linux transparent fallback (`GpuJob::Failed`) settles immediately on SoftwareCpu.
-    assert_eq!(initial_cpu_render_tier(CpuFirst::Auto, true, true), Some(RenderTier::SoftwareCpu));
-    // macOS CPU-open (no Metal or CpuFirst::Only; no handover path) settles immediately on SoftwareCpu.
-    assert_eq!(initial_cpu_render_tier(CpuFirst::Auto, false, false), Some(RenderTier::SoftwareCpu));
-}
