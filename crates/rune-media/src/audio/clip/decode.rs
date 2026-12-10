@@ -2,7 +2,7 @@
 //!
 //! - Uncompressed `RIFF`/`WAVE` (`u8`, `i16`, `i24`, `i32` PCM, `f32`/`f64` IEEE float, and
 //!   `WAVE_FORMAT_EXTENSIBLE`) is decoded unconditionally in pure Rust with zero external crates.
-//! - With `audio-decode` (default) or `ogg-audio`, compressed containers are decoded in pure Rust
+//! - With the opt-in `audio-decode` or `ogg-audio` feature, compressed containers are decoded in pure Rust
 //!   via `symphonia` (`enable_gapless: true` for MP3 LAME/Xing/Info and Ogg Vorbis) and `opuscule`
 //!   (Ogg/WebM Opus with `OpusHead` `pre_skip` and Ogg end-granule trimming).
 //! - For ISO BMFF (`m4a`/`mp4` AAC), `iTunSMPB` freeform tags (preferred) and single-entry audio

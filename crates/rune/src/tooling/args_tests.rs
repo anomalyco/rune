@@ -691,3 +691,46 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
         "Args::try_parse_split must gate try_read_window_script out of non-tooling release builds"
     );
 }
+
+#[test]
+fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
+    fn default_line<'a>(manifest: &'a str, name: &str) -> &'a str {
+        manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("default = ["))
+            .unwrap_or_else(|| panic!("{name} must define default features"))
+    }
+
+    let rune = include_str!("../../Cargo.toml").replace("\r\n", "\n");
+    let rune_default = default_line(&rune, "crates/rune/Cargo.toml");
+    for opt_in in ["audio-decode", "ogg-audio", "woff2"] {
+        assert!(
+            !rune_default.contains(&format!("\"{opt_in}\"")),
+            "crates/rune/Cargo.toml default must keep `{opt_in}` opt-in: {rune_default}"
+        );
+    }
+    assert!(rune.contains("audio-decode = [\"rune-media/audio-decode\"]"));
+    assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media/ogg-audio\"]"));
+    assert!(rune.contains("woff2 = [\"rune-text/woff2\"]"));
+
+    let media = include_str!("../../../rune-media/Cargo.toml").replace("\r\n", "\n");
+    let media_default = default_line(&media, "crates/rune-media/Cargo.toml");
+    for opt_in in ["audio-decode", "ogg-audio"] {
+        assert!(
+            !media_default.contains(&format!("\"{opt_in}\"")),
+            "crates/rune-media/Cargo.toml default must keep `{opt_in}` opt-in: {media_default}"
+        );
+    }
+
+    let text = include_str!("../../../rune-text/Cargo.toml").replace("\r\n", "\n");
+    let text_default = default_line(&text, "crates/rune-text/Cargo.toml");
+    assert!(
+        !text_default.contains("\"woff2\""),
+        "crates/rune-text/Cargo.toml default must keep `woff2` opt-in on native targets: {text_default}"
+    );
+    assert!(text.contains("woff2 = [\"dep:brotli-decompressor\"]"));
+    assert!(
+        text.contains("brotli-decompressor = { workspace = true, optional = true }"),
+        "crates/rune-text/Cargo.toml must keep brotli-decompressor optional on non-browser targets"
+    );
+}
