@@ -76,13 +76,14 @@ impl Snippet {
         };
         let taken = &lines[start..=end];
         let pad = taken.iter().filter(|l| !l.trim().is_empty()).map(|l| indent(l)).min().unwrap_or(0);
-        let mut out: Vec<String> = taken.iter().map(|l| l.get(pad..).unwrap_or("").to_owned()).collect();
+        let mut out: Vec<String> = Vec::with_capacity(taken.len() + 2);
+        out.extend(taken.iter().map(|l| l.get(pad..).unwrap_or("").to_owned()));
         // A block cut short keeps its shape: an elision inside, then its closing brace.
         let (open, close) = out.iter().fold((0, 0), |(o, c), l| (o + l.matches('{').count(), c + l.matches('}').count()));
         if open > close {
             let lead = " ".repeat(indent(lines[first]).saturating_sub(pad));
-            out.push(format!("{lead}    // …"));
-            out.push(format!("{lead}}}"));
+            out.push([lead.as_str(), "    // …"].concat());
+            out.push([lead.as_str(), "}"].concat());
         }
         Some(Cut { code: out.join("\n"), start: start + 1, end: end + 1 })
     }

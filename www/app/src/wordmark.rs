@@ -56,8 +56,9 @@ pub struct Glyphs {
 
 impl Glyphs {
     pub fn new() -> Glyphs {
-        let mut glyphs: Vec<(&'static [&'static str], i32)> = Vec::new();
-        for rows in [&RUNE[..], &U[..], &N[..], &E[..]] {
+        let faces = [&RUNE[..], &U[..], &N[..], &E[..]];
+        let mut glyphs: Vec<(&'static [&'static str], i32)> = Vec::with_capacity(faces.len());
+        for rows in faces {
             let x = glyphs.last().map_or(0, |&(prev, at)| fit(prev, at, rows));
             glyphs.push((rows, x));
         }
@@ -172,8 +173,9 @@ pub fn wordmark(g: &Glyphs, cell: f32, glow: Glow) -> El {
         runs(rows, x, &mut rects);
     }
     let mut shape = Shape::new().view_box(g.width as f32, CAP as f32);
+    let paint = ink();
     for r in rects {
-        shape = shape.fill(rect(r), ink());
+        shape = shape.fill(rect(r), paint);
     }
     let hot = glint();
     for &(x, y, order) in &g.carve {
