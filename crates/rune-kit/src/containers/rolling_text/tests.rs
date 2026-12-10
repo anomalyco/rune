@@ -319,3 +319,65 @@ fn memory_isolates_same_key_across_runtimes_on_one_thread() {
     let (_, wb2) = last_b.borrow().clone().unwrap();
     assert_eq!((wb2.base, wb2.target, wb2.moved, wb2.rolls), (5, 6, 1, 1));
 }
+
+/// Rolled digits ("9" -> "10" -> "11" -> "12") must land on the exact same device-pixel baseline
+/// as unrolled digits and plain `text(...)` at every fractional scale: a reel's internal
+/// `El::offset` cancels its face's `El::absolute` and must not shift rolled digits via
+/// `offset_delta_px`.
+#[test]
+fn rolled_digits_keep_identical_baseline_at_fractional_scales() {
+    use rune::render::KIND_GLYPH;
+    const UI: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0);
+    const SCALES: [f32; 9] = [1.0, 1.1, 1.25, 1.3333334, 1.5, 1.6666666, 1.75, 1.8, 2.0];
+
+    struct State {
+        key: &'static str,
+        label: &'static str,
+    }
+
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        rune::col().size(240.0, 80.0).pt(20.25).child(
+            rune::row()
+                .key("line")
+                .h(28.0)
+                .gap(12.0)
+                .center_y()
+                .child(RollingText::new(s.key, s.label).font(UI).color(Color::WHITE).build(&k))
+                .child(rune::text(s.label).key("plain").font(UI.features("\"tnum\"")).color(Color::WHITE)),
+        )
+    }
+
+    for (idx, scale) in SCALES.into_iter().enumerate() {
+        let key: &'static str = Box::leak(format!("odo-align-{idx}").into_boxed_str());
+        let mut rt = rune::Runtime::new(
+            State { key, label: "9" },
+            view,
+            (240.0, 80.0),
+            rune::Env::new(true, scale),
+        );
+        rt.frame(0.0);
+        for next in ["10", "11", "12", "11"] {
+            rt.update(move |s, _| s.label = next);
+            for f in 0..80 {
+                rt.frame(if f == 0 { 0.0 } else { 1.0 / 60.0 });
+            }
+            let plain = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("plain")).unwrap();
+            let split_x = plain.rect[0] * scale - 2.0;
+            let odo_ys: Vec<f32> = rt.instances.iter()
+                .filter(|q| q.params[1] == KIND_GLYPH && q.rect[0] < split_x && q.fill[3] > 0.5)
+                .map(|q| q.rect[1])
+                .collect();
+            let plain_ys: Vec<f32> = rt.instances.iter()
+                .filter(|q| q.params[1] == KIND_GLYPH && q.rect[0] >= split_x && q.fill[3] > 0.5)
+                .map(|q| q.rect[1])
+                .collect();
+            assert_eq!(odo_ys.len(), 2, "scale={scale} next={next}: expected 2 rolled digit glyphs, got {odo_ys:?}");
+            assert_eq!(plain_ys.len(), 2, "scale={scale} next={next}: expected 2 plain digit glyphs, got {plain_ys:?}");
+            assert_eq!(
+                odo_ys, plain_ys,
+                "scale={scale} next={next}: rolled digits misaligned vs plain text: odo={odo_ys:?} plain={plain_ys:?}"
+            );
+        }
+    }
+}

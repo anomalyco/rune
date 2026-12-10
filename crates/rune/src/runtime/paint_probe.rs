@@ -3,7 +3,44 @@
 use super::*;
 use crate::motion_gate::check::paint::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE, C_SHADOW, C_TEXT, Paint, S_BACKDROP, S_BLUR, S_BORDER, S_RADIUS, S_SHADOW};
 
+/// Per-node device-pixel geometry captured while `paint_rank` is active (`motion_gate`).
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runtime) struct PixelProbe {
+    pub(in crate::runtime) exact_px: [f32; 4],
+    pub(in crate::runtime) box_px: [f32; 4],
+    pub(in crate::runtime) glyph_px: Option<([f32; 4], u32)>,
+}
+
 impl RuntimeCore {
+    /// Captures node `i`'s unsnapped exact rect, snapped box rect, and emitted `KIND_GLYPH`
+    /// device-pixel bounds when `motion_gate` recording (`paint_rank`) is enabled.
+    pub(in crate::runtime) fn record_pixel_probe(
+        &mut self,
+        i: usize,
+        exact_px: [f32; 4],
+        box_px: [f32; 4],
+        content_start: usize,
+    ) {
+        let mut g_bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut g_count = 0u32;
+        for inst in &self.instances[content_start..] {
+            if inst.params[1] == crate::render::KIND_GLYPH {
+                let [x, y, w, h] = inst.rect;
+                g_bounds[0] = g_bounds[0].min(x);
+                g_bounds[1] = g_bounds[1].min(y);
+                g_bounds[2] = g_bounds[2].max(x + w);
+                g_bounds[3] = g_bounds[3].max(y + h);
+                g_count += 1;
+            }
+        }
+        let glyph_px = (g_count > 0).then_some((g_bounds, g_count));
+        let n_nodes = self.tree.nodes.len();
+        if self.paint.pixel_probes.len() < n_nodes {
+            self.paint.pixel_probes.resize(n_nodes, None);
+        }
+        self.paint.pixel_probes[i] = Some(PixelProbe { exact_px, box_px, glyph_px });
+    }
+
     /// Every presented node's paint, keyed by its path and whether it's leaving. Paint ranks come
     /// from the last frame built once [`Runtime::paint_rank`] is on.
     pub(crate) fn paints(&self) -> HashMap<(String, bool), Paint> {
@@ -111,6 +148,9 @@ impl RuntimeCore {
                 instant: n.instant_changes(),
                 at_once: crate::motion_gate::check::paint::at_once(v.instant_motion, v.blur_motion.as_deref().map(|a| a.curve == rune_motion::Curve::Instant)),
                 pointer,
+                exact_px: self.paint.pixel_probes.get(i).and_then(|p| p.map(|p| p.exact_px)),
+                box_px: self.paint.pixel_probes.get(i).and_then(|p| p.map(|p| p.box_px)),
+                glyph_px: self.paint.pixel_probes.get(i).and_then(|p| p.and_then(|p| p.glyph_px)),
             };
             out.entry((n.path.to_string(), self.subtree_exiting(i))).or_insert(paint);
         }

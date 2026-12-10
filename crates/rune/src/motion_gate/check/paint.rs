@@ -52,11 +52,19 @@ pub struct Paint {
     /// when it has a `group_color`). A highlight lands with the pointer by design, so a fill or
     /// group colour that steps with these isn't a snap.
     pub pointer: [f32; 2],
+    /// Unsnapped exact screen edges `[x0, y0, x1, y1]` in device px (before `pixel_snap` /
+    /// `SnapPhase` / `offset_delta_px`), for `pixel-jitter`.
+    pub exact_px: Option<[f32; 4]>,
+    /// Snapped painted box edges `[x0, y0, x1, y1]` in device px, for `pixel-jitter`.
+    pub box_px: Option<[f32; 4]>,
+    /// Device-pixel bounding box `[min_x0, min_y0, max_x1, max_y1]` and count of emitted
+    /// `KIND_GLYPH` instances on this node, for `pixel-jitter`.
+    pub glyph_px: Option<([f32; 4], u32)>,
 }
 
 impl Default for Paint {
     fn default() -> Self {
-        Paint { colors: [Color::TRANSPARENT; COLORS], sizes: [0.0; SIZES], corners: [0.0; 4], gradient_end: Color::TRANSPARENT, effect: None, image: None, rank: 0, intent: 0, instant: false, at_once: 0, pointer: [0.0; 2] }
+        Paint { colors: [Color::TRANSPARENT; COLORS], sizes: [0.0; SIZES], corners: [0.0; 4], gradient_end: Color::TRANSPARENT, effect: None, image: None, rank: 0, intent: 0, instant: false, at_once: 0, pointer: [0.0; 2], exact_px: None, box_px: None, glyph_px: None }
     }
 }
 

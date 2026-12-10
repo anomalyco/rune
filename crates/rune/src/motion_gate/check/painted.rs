@@ -20,7 +20,7 @@ pub fn intent_for(kind: &str) -> MotionIntent {
         "overshoot" => MotionIntent::OVERSHOOT,
         "excursion" => MotionIntent::BOUNCE,
         "reversal" => MotionIntent::RECOIL | MotionIntent::JIGGLE,
-        "jiggle" => MotionIntent::JIGGLE,
+        "jiggle" | "pixel-jitter" => MotionIntent::JIGGLE | MotionIntent::STEP,
         "jerk" | "stop-start" => MotionIntent::IMPULSE,
         "step-snap" => MotionIntent::STEP | MotionIntent::IMPULSE,
         "jump" | "appear-then-jump" | "offset-jump" | "changes-twice" => MotionIntent::STEP,

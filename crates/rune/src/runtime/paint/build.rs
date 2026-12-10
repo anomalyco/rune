@@ -420,10 +420,10 @@ impl RuntimeCore {
                     self_contained = true;
                 }
             }
+            let no_off_snap = n.vis.cold.get().and_then(|c| c.paint_contain) == Some(crate::el::PaintContain::NoOffsetSnap);
+            if no_off_snap { own_offset_snapped = true; }
             let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree.nodes, &self.motion, self.reduced_motion, i);
-            if !self_contained
-                && can_snap
-                && !is_flight
+            if !self_contained && !no_off_snap && can_snap && !is_flight
                 && unscaled
                 && pcold.snap_layer == 0
                 && (pinh.scale - 1.0).abs() <= 1e-5

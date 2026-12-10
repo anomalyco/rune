@@ -789,6 +789,7 @@ impl RuntimeCore {
             let turned_clip = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)).map(|t| (t.bbox(r), t.outer_clip));
             self.record_native_view_draw(i, r, radii, effective_opacity, pinh.clip, content_clip, vp, turned_clip);
         }
+        if self.paint.paint_rank.is_some() { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
         (faded_slot, text_start)
     }
 }

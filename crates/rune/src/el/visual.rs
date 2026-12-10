@@ -124,6 +124,9 @@ pub(crate) enum PaintContain {
     /// Snap this element and its subtree rigidly against its own window-point origin
     /// (`El::paint_contained_self`).
     SelfOrigin,
+    /// Skip paint-only `offset_delta_px` snapping on this element's `El::offset` while preserving
+    /// `exact_off` for descendants (`El::pixel_snap_offset(false)`).
+    NoOffsetSnap,
 }
 
 pub(crate) use crate::el::visuals::shape_builder::{PassiveShapeMode, ShapeBuilder};

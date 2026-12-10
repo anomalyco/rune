@@ -750,7 +750,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     for v in [&mut ps.cache_live_scratch, &mut ps.cache_check_scratch, &mut ps.cache_inside_scratch] { shrink_vec(v, 32); }
     shrink_vec(&mut ps.cache_paint_scratch, 32);
     shrink_vec(&mut ps.materials, 16); shrink_vec(&mut ps.web_images, 16); shrink_vec(&mut ps.native_views, 16); shrink_vec(&mut ps.ca_dot_candidates, 16); shrink_vec(&mut ps.host_dot_cycles, 16);
-    shrink_vec(&mut ps.wayland_material_blurs, 16); shrink_vec(&mut ps.material_fallbacks, 16); shrink_vec(&mut ps.icon_aprons, 16);
+    shrink_vec(&mut ps.wayland_material_blurs, 16); shrink_vec(&mut ps.material_fallbacks, 16); shrink_vec(&mut ps.icon_aprons, 16); shrink_vec(&mut ps.pixel_probes, 16);
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     shrink_vec(&mut ps.windows_material_draws, 16);
     if let Some(rank) = ps.paint_rank.as_mut() { shrink_vec(rank, nf); }

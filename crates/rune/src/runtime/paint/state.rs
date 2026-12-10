@@ -176,6 +176,9 @@ pub(crate) struct PaintState {
     /// While `paint_rank` is kept: this frame's icons drawn through their transparent one-texel
     /// apron (`icon_inst` off the pixel grid), by atlas place (`apron_key`), for the gate's raster.
     pub(super) icon_aprons: Vec<[u32; 3]>,
+    /// While `paint_rank` is kept: per-node unsnapped exact rect, snapped box rect, and emitted
+    /// glyph bounds in device pixels, for `motion_gate`'s `pixel-jitter` check.
+    pub(in crate::runtime) pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
     /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
     pub(in crate::runtime) fast: super::content::shape_patch::PaintFastState,
     pub(in crate::runtime) paint_gauge: procwatch::Lease,
@@ -281,6 +284,7 @@ impl PaintState {
             material_fallback_warned: false,
             paint_rank: None,
             icon_aprons: Vec::new(),
+            pixel_probes: Vec::new(),
             fast: super::content::shape_patch::PaintFastState::default(),
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
             present: None,
@@ -359,6 +363,7 @@ impl PaintState {
         self.material_fallbacks = Vec::new();
         self.paint_rank = None;
         self.icon_aprons = Vec::new();
+        self.pixel_probes = Vec::new();
         self.sync_paint_gauge(0, 0);
     }
 

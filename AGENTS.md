@@ -67,6 +67,16 @@ App-side rules live in "Launching fast" in `crates/rune/README.md` and the "Laun
 - Preserve commit, paint and interaction fast paths: carry `TreeScanSummary` across `memo_reused` spans, close `PaintKeep` (`keep_close(None)`) before `close_layers(None)` at normal → lifted overlay boundaries, dirty only active/previous link nodes (`mark_links_dirty`), key `InteractionStamp` on `hit_geom_gen` + `nodes_gen` + `hover_paused` (never `build_gen`) with `text_rows_stamp` + `text_fill_gen`, and skip `report_layout`/`report_drawn`/`report_visible` when measured inputs are unchanged (see `docs/memory.md`).
 - Keep `VirtualList` (`LeafGens` bijection, `SelectBudget::PinnedFirst` + `PinnedFill::Deferred` updated only when `committing`) and `RetainedRegion` isolated subtree layout (`touch_kept_layouts()` before `end_commit()`) intact; pass explicit `*_key` memo keys on capturing `rune-kit` Markdown link callbacks and route live streaming fences through `Highlighter::highlight_streaming` (see `docs/memory.md`).
 
+## Pixel stability
+
+Keep text, icons, and boxes free of ±1 device-pixel jitter across fractional scales (`1.1×`, `1.25×`, `1.333×`, `1.5×`, `1.667×`, `1.75×`, `1.8×`, `2.0×`):
+
+- **Never feed continuous spring state into viewport-global `SnapPhase`:** `SnapPhase` cancels synchronous layout reflow compensated by scroll; when a viewport is not overflowing (`exact <= 0.0`) or scroll is not tracking `row_dy`, `SnapPhase` must not change while `commit_gen` and `drawn` hold still (guarded by a `debug_assert!` in `runtime/scroll/drawn.rs`).
+- **Never skip mid-flight animation frames in pixel-stability tests:** tests for `SnapPhase`, `pixel_snap`, `scroll_pose`, and `fold_glide` must assert stationary-element rect and glyph stability on **every** frame (expand, collapse, boundary-crossing, and rapid reversal), with `set_paint_keep_strict(true)`, not only before vs after settle.
+- **Keep `motion_gate`'s `pixel-jitter` rule clean:** `motion_gate::check` compares unsnapped `exact_px` against painted `box_px` and `KIND_GLYPH` quads and flags any stationary element shifting by `>= 0.25` device px. Fix findings in Rune rather than suppressing them.
+- **Cancel-pair offsets must opt out of `offset_delta_px`:** an internal reel whose children carry an equal-and-opposite layout offset (such as `RollingText`) must call `El::pixel_snap_offset(false)` so fractional strides never shift rolled children by ±1 device px relative to unrolled siblings.
+- **Run the Pixel Stability Torture Matrix** (`cargo test -p rune --lib pixel_stability_tests` and `cargo test -p rune-kit --lib rolled_digits_keep_identical_baseline_at_fractional_scales`) whenever touching `pixel_snap`, `scroll_pose`, `scroll/drawn`, `paint/build`, `paint/content/text`, or `RollingText`.
+
 ## Memory
 
 Deep per-subsystem invariants (struct ceilings, caches, fonts, GPU backends, runtime, kits and telemetry) live in `docs/memory.md`. Across every change:

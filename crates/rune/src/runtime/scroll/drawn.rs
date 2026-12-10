@@ -107,6 +107,11 @@ pub(crate) enum SnapPhase {
         pending_shift: f64,
         /// Last paint snapshot for detecting synchronous reflow on a new commit.
         anchor: Option<SnapAnchor>,
+        /// Debug self-check: last returned `(commit_gen, drawn, scale, pinned, settled, phase_px)`
+        /// so any regression that spins phase while layout and scroll are stationary panics
+        /// immediately in tests.
+        #[cfg(debug_assertions)]
+        last_returned: Option<(u64, f64, f32, bool, bool, f32)>,
     },
 }
 
@@ -244,10 +249,14 @@ fn match_pinned_reflow(
     prev_map: &mut HashMap<NodeId, usize>,
 ) -> (PinnedReflow, f64) {
     let eval = |prev_e: TailEdges, cur_e: TailEdges, row_dy: f64| {
-        let (drawn, exact) = if transient { (ctx.drawn - row_dy, ctx.exact - row_dy) } else { (ctx.drawn, ctx.exact) };
-        let r = pinned_reflow_absorbed(prev_e, cur_e, ctx.prev_drawn, drawn, ctx.prev_exact, exact, ctx.scale);
+        // Only compensate `row_dy` while the viewport is actively overflowing (`ctx.exact > 0.0`):
+        // when clamped at 0, scroll does not track `row_dy`, so subtracting a continuous spring
+        // `row_dy` fabricates a moving scroll delta that spins `snap_phase_exact` every frame.
+        let use_dy = transient && ctx.exact > 0.0;
+        let (drawn, exact) = if use_dy { (ctx.drawn - row_dy, ctx.exact - row_dy) } else { (ctx.drawn, ctx.exact) };
+        let r = pinned_reflow_absorbed(prev_e, cur_e, ctx.prev_drawn, drawn, ctx.prev_exact, exact, ctx.exact, ctx.scale);
         if !matches!(r, PinnedReflow::None) || row_decisive(prev_e, cur_e, ctx.prev_exact, exact, ctx.scale) {
-            Some((r, if transient { row_dy } else { 0.0 }))
+            Some((r, if use_dy { row_dy } else { 0.0 }))
         } else {
             None
         }
@@ -311,6 +320,7 @@ fn match_pinned_reflow(
 /// growth inside the last row (fixed top, moving bottom) is absorbed alongside reflow above it,
 /// while mixed rigid translations (e.g. an earlier row shrinking while tail padding grows) absorb
 /// the exact shared layout translation regardless of the net scroll delta's sign or magnitude.
+#[allow(clippy::too_many_arguments)]
 fn pinned_reflow_absorbed(
     prev_tail: TailEdges,
     cur_tail: TailEdges,
@@ -318,6 +328,7 @@ fn pinned_reflow_absorbed(
     drawn: f64,
     prev_exact: f64,
     exact: f64,
+    real_exact: f64,
     scale: f64,
 ) -> PinnedReflow {
     let d_top = cur_tail.top - prev_tail.top;
@@ -336,7 +347,7 @@ fn pinned_reflow_absorbed(
         let no_shift = d_top.abs() * scale <= edge_tol_px;
         if no_scroll && no_shift {
             PinnedReflow::None
-        } else if prev_exact > 0.0 && exact > 0.0 {
+        } else if prev_exact > 0.0 && real_exact > 0.0 {
             // Both edges translated rigidly while strictly overflowing at the bottom edge:
             // bottom-pinning absorbs the entire shared layout shift `d_top`, leaving only
             // `de - d_top` (tail padding / viewport size change) as real screen motion.
@@ -599,10 +610,12 @@ impl SnapPhase {
                 let anchor = if tail_settled { build_settled(Vec::new()) } else { build_empty_unsettled() };
                 *self = SnapPhase::Active {
                     scale, phase_px: 0.0, quant_px: 0.0, shift_int: 0, pending_shift: 0.0, anchor,
+                    #[cfg(debug_assertions)]
+                    last_returned: Some((commit_gen, drawn64, scale, pinned, tail_settled, 0.0)),
                 };
                 (0.0, 0.0, 0)
             }
-            SnapPhase::Active { scale: old_scale, mut phase_px, mut quant_px, mut shift_int, pending_shift, mut anchor } => {
+            SnapPhase::Active { scale: old_scale, mut phase_px, mut quant_px, mut shift_int, pending_shift, mut anchor, #[cfg(debug_assertions)] last_returned } => {
                 let scale_changed = old_scale != scale;
                 if scale_changed {
                     // DPI or `Cx::zoom` change re-rasterizes the whole viewport; drop old phase
@@ -656,12 +669,21 @@ impl SnapPhase {
                         );
                         apply_reflow(r, drawn64, exact64, s64, &mut phase_px, &mut quant_px, &mut shift_int);
                     }
+                    let out = pair_phase_triple(phase_px, quant_px, shift_int);
+                    #[cfg(debug_assertions)]
+                    if let Some((pcg, pd, ps, pp, _, po)) = last_returned
+                        && pending_shift == 0.0 && pcg == commit_gen && pd == drawn64 && ps == scale && pp == pinned
+                    {
+                        debug_assert!((out.0 - po).abs() <= 1.0 / 64.0 + 1e-6, "SnapPhase drifted on stationary settle: {po} -> {}", out.0);
+                    }
                     let reuse = anchor.map(|a| a.rows).unwrap_or_default();
                     *self = SnapPhase::Active {
                         scale, phase_px, quant_px, shift_int, pending_shift: 0.0,
                         anchor: build_settled(reuse),
+                        #[cfg(debug_assertions)]
+                        last_returned: Some((commit_gen, drawn64, scale, pinned, true, out.0)),
                     };
-                    pair_phase_triple(phase_px, quant_px, shift_int)
+                    out
                 } else if pinned
                     && let (Some(prev), Some(prev_drawn)) = (anchor.as_mut(), prev_drawn_opt)
                     && prev.has_baseline
@@ -680,20 +702,32 @@ impl SnapPhase {
                         );
                         apply_reflow(r, drawn64 - row_dy, exact64 - row_dy, s64, &mut lp, &mut lq, &mut li);
                     }
+                    let out = pair_phase_triple(lp, lq, li);
+                    #[cfg(debug_assertions)]
+                    if let Some((pcg, pd, ps, pp, false, po)) = last_returned
+                        && pending_shift == 0.0 && pcg == commit_gen && pd == drawn64 && ps == scale && pp == pinned
+                    {
+                        debug_assert_eq!(out.0, po, "SnapPhase spun while scroll and layout were stationary: {po} -> {}", out.0);
+                    }
                     prev.commit_gen = commit_gen;
                     prev.drawn = prev_drawn;
                     prev.settled = false;
                     prev.virtual_before = virtual_before;
                     *self = SnapPhase::Active {
                         scale, phase_px, quant_px, shift_int, pending_shift: 0.0, anchor,
+                        #[cfg(debug_assertions)]
+                        last_returned: Some((commit_gen, drawn64, scale, pinned, false, out.0)),
                     };
-                    pair_phase_triple(lp, lq, li)
+                    out
                 } else {
+                    let out = pair_phase_triple(phase_px, quant_px, shift_int);
                     *self = SnapPhase::Active {
                         scale, phase_px, quant_px, shift_int, pending_shift: 0.0,
                         anchor: build_empty_unsettled(),
+                        #[cfg(debug_assertions)]
+                        last_returned: Some((commit_gen, drawn64, scale, pinned, false, out.0)),
                     };
-                    pair_phase_triple(phase_px, quant_px, shift_int)
+                    out
                 }
             }
         }
@@ -823,6 +857,10 @@ mod snap_phase_matrix_tests;
 #[cfg(test)]
 #[path = "virtual_window_origin_tests.rs"]
 mod virtual_window_origin_tests;
+
+#[cfg(test)]
+#[path = "pixel_stability_tests.rs"]
+mod pixel_stability_tests;
 
 #[cfg(test)]
 mod tests {
