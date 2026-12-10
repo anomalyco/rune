@@ -42,10 +42,21 @@ const RANGE_PREFIX: [char; 6] = ['a', 'b', 'c', 'd', 'e', 'f'];
 /// `a`..`f` and the reserved text class `t`, unambiguous for any `(range, rule)` pair, and
 /// preserves creation order under length-then-lexicographic sorting within a breakpoint.
 fn class_name(range: usize, rule: usize) -> String {
-    let suffix = base36(rule);
     match RANGE_PREFIX.get(range) {
-        Some(&prefix) => format!("{prefix}{suffix}"),
-        None => format!("r{}_{suffix}", base36(range)),
+        Some(&prefix) => {
+            let mut out = String::with_capacity(6);
+            out.push(prefix);
+            write_base36(&mut out, rule);
+            out
+        }
+        None => {
+            let mut out = String::with_capacity(12);
+            out.push('r');
+            write_base36(&mut out, range);
+            out.push('_');
+            write_base36(&mut out, rule);
+            out
+        }
     }
 }
 
@@ -296,7 +307,7 @@ fn flatten_merged<'a>(roots: Vec<MergedNode<'a>>) -> Vec<FlatNode<'a>> {
 }
 
 fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut HashSet<String>>) -> Cow<'a, str> {
-    let mut attrs = Cow::Borrowed(node.rep.attrs.as_str());
+    let mut attrs = Cow::Borrowed(node.rep.attrs.as_ref());
     if let Some(seen) = seen_ids {
         let dup_id = find_attr(&attrs, "id").is_some_and(|id| !seen.insert(id.to_owned()));
         if dup_id
@@ -356,31 +367,39 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
             props.push("display");
         }
         let mut mine = Vec::new();
-        let mut last: Option<String> = None;
+        let mut last: Option<Cow<'static, str>> = None;
         for (k, n) in node.found.iter().enumerate() {
-            let text = match n {
-                None => "display:none".to_owned(),
-                Some(n) => props
-                    .iter()
-                    .map(|p| {
+            let text: Cow<'static, str> = match n {
+                None => Cow::Borrowed("display:none"),
+                Some(n) => {
+                    let mut buf = String::new();
+                    for (idx, p) in props.iter().enumerate() {
+                        if idx > 0 {
+                            buf.push(';');
+                        }
                         let v = n
                             .decls
                             .iter()
                             .rev()
                             .find(|(q, _)| q == p)
-                            .map_or(initial(node.rep.tag, p), |(_, v)| v.as_str());
-                        format!("{p}:{v}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(";"),
+                            .map_or(initial(node.rep.tag, p), |(_, v)| v.as_ref());
+                        buf.push_str(p);
+                        buf.push(':');
+                        buf.push_str(v);
+                    }
+                    Cow::Owned(buf)
+                }
             };
             // Only the base width writes a rule that sets nothing.
-            if last.as_deref() != Some(&text) && !(k == 0 && text.is_empty()) {
-                let next = classes[k].len();
-                let name = classes[k]
-                    .entry(text.clone())
-                    .or_insert_with(|| class_name(k, next))
-                    .clone();
+            let text_str: &str = &text;
+            if last.as_deref() != Some(text_str) && !(k == 0 && text_str.is_empty()) {
+                let name = if let Some(existing) = classes[k].get(text_str) {
+                    existing.clone()
+                } else {
+                    let name = class_name(k, classes[k].len());
+                    classes[k].insert(text.clone().into_owned(), name.clone());
+                    name
+                };
                 mine.push(name);
             }
             last = Some(text);
@@ -390,16 +409,23 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
 
     let mut css = String::from(BASE_CSS);
     for (k, rules) in classes.iter().enumerate() {
-        let mut block = String::new();
+        if rules.is_empty() {
+            continue;
+        }
         let mut sorted: Vec<(&String, &String)> = rules.iter().collect();
         sorted.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then(a.1.cmp(b.1)));
-        for (decls, name) in sorted {
-            write!(block, ".{name}{{{decls}}}").ok();
+        if k > 0 {
+            write!(css, "@media (min-width:{}px){{", widths[k].0).ok();
         }
-        if k == 0 {
-            css.push_str(&block);
-        } else if !block.is_empty() {
-            write!(css, "@media (min-width:{}px){{{block}}}", widths[k].0).ok();
+        for (decls, name) in sorted {
+            css.push('.');
+            css.push_str(name);
+            css.push('{');
+            css.push_str(decls);
+            css.push('}');
+        }
+        if k > 0 {
+            css.push('}');
         }
     }
 
@@ -410,28 +436,37 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
         while open.len() > node.depth
             && let Some(tag) = open.pop()
         {
-            write!(body, "</{tag}>").ok();
+            body.push_str("</");
+            body.push_str(tag);
+            body.push('>');
         }
-        let names: Vec<&str> = node
-            .rep
-            .text
-            .then_some("t")
-            .into_iter()
-            .chain(cls.iter().map(String::as_str))
-            .collect();
-        let class = if names.is_empty() {
-            String::new()
-        } else {
-            format!(" class=\"{}\"", names.join(" "))
-        };
-        let root = if node.depth == 0 { " data-rune-static" } else { "" };
+        body.push('<');
+        body.push_str(node.rep.tag);
+        if node.depth == 0 {
+            body.push_str(" data-rune-static");
+        }
+        if node.rep.text || !cls.is_empty() {
+            body.push_str(" class=\"");
+            let mut sep = false;
+            if node.rep.text {
+                body.push('t');
+                sep = true;
+            }
+            for c in cls {
+                if sep {
+                    body.push(' ');
+                }
+                body.push_str(c);
+                sep = true;
+            }
+            body.push('"');
+        }
         let attrs = emit_attrs(node, seen_ids.as_mut());
-        let sizes = if find_attr(&attrs, "srcset").is_some() {
-            sizes(&node.found, widths)
-        } else {
-            String::new()
-        };
-        write!(body, "<{}{root}{class}{attrs}{sizes}>", node.rep.tag).ok();
+        body.push_str(&attrs);
+        if find_attr(&attrs, "srcset").is_some() {
+            write_sizes(&mut body, &node.found, widths);
+        }
+        body.push('>');
         if node.rep.tag == "img" {
             continue;
         }
@@ -439,37 +474,48 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
         open.push(node.rep.tag);
     }
     while let Some(tag) = open.pop() {
-        write!(body, "</{tag}>").ok();
+        body.push_str("</");
+        body.push_str(tag);
+        body.push('>');
     }
     (body, css, count)
 }
 
 /// An image's `sizes`: the share of the viewport it took at each width, widest first, so the
 /// browser picks a `srcset` file for the width it shows at.
-fn sizes(found: &[Option<&ExportNode>], widths: &[(f32, Vec<ExportNode>)]) -> String {
+fn write_sizes(out: &mut String, found: &[Option<&ExportNode>], widths: &[(f32, Vec<ExportNode>)]) {
     let vw = |k: usize| found[k].map(|n| (n.width / widths[k].0 * 100.0).ceil());
-    let mut parts: Vec<String> = Vec::new();
+    out.push_str(" sizes=\"");
+    let mut sep = false;
     for k in (1..widths.len()).rev() {
         if let Some(v) = vw(k) {
-            parts.push(format!("(min-width:{}px) {v}vw", widths[k].0));
+            if sep {
+                out.push(',');
+            }
+            write!(out, "(min-width:{}px) {v}vw", widths[k].0).ok();
+            sep = true;
         }
     }
-    parts.push(format!("{}vw", vw(0).unwrap_or(100.0)));
-    format!(" sizes=\"{}\"", parts.join(","))
+    if sep {
+        out.push(',');
+    }
+    write!(out, "{}vw\"", vw(0).unwrap_or(100.0)).ok();
 }
 
-fn base36(mut n: usize) -> String {
-    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut out = Vec::new();
+fn write_base36(out: &mut String, mut n: usize) {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf = [0u8; 16];
+    let mut i = buf.len();
     loop {
-        out.push(digits[n % 36]);
+        i -= 1;
+        buf[i] = DIGITS[n % 36];
         n /= 36;
         if n == 0 {
             break;
         }
     }
-    out.reverse();
-    String::from_utf8(out).unwrap_or_default()
+    // All bytes in `buf[i..]` are ASCII alphanumerics.
+    out.push_str(std::str::from_utf8(&buf[i..]).unwrap_or("0"));
 }
 
 #[cfg(test)]
