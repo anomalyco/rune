@@ -268,7 +268,7 @@ impl RuntimeCore {
         }
 
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
-        scratch.snapshot(&self.tree.nodes[..present_len], self.commit.commit_gen());
+        scratch.snapshot(&self.tree.nodes[..present_len], &self.tree.tables, self.commit.commit_gen());
 
         let mut prev_above_fit = std::mem::take(&mut self.commit.reuse.above_fit_styles);
         // Restore authored unclamped styles on fitted anchored overlays *before* patching
@@ -335,13 +335,13 @@ impl RuntimeCore {
             let nodes = &mut all_nodes[..present_len];
             let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
             let mut trailing_sizes = if !use_indices || scratch.has_trailing {
-                indices::measure_trailing(&mut taffy, nodes, &mut self.text, scale, &mut scratch.released_text, reuse_text)
+                indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &mut scratch.released_text, reuse_text)
             } else {
                 Vec::new()
             };
             {
                 let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
-                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 for _ in 0..2 {
                     let now_epoch = self.text.text_epoch();
                     if now_epoch == text_epoch {
@@ -354,11 +354,11 @@ impl RuntimeCore {
                         use_indices.then_some(scratch.text_nodes.as_slice()),
                     );
                     trailing_sizes = if !use_indices || scratch.has_trailing {
-                        indices::measure_trailing(&mut taffy, nodes, &mut self.text, scale, &mut scratch.released_text, reuse_text)
+                        indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &mut scratch.released_text, reuse_text)
                     } else {
                         Vec::new()
                     };
-                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 if fits_w
                     && let Some((max_w, _)) = content_limits.1
@@ -370,14 +370,14 @@ impl RuntimeCore {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     let wrapped_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    indices::compute_layout(&mut taffy, root_id, wrapped_room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, wrapped_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 if indices::fit_aspect_fit_nodes(
                     &mut taffy,
                     nodes,
                     use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
                 ) {
-                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
             }
             self.stats.layout_nodes = taffy.last_computed_nodes();
@@ -391,7 +391,7 @@ impl RuntimeCore {
                 m.fit_anchored(&mut taffy, nodes, &mut above_fit_styles)
             };
             if refit_above {
-                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 let mut m = self.light_measurement(app, content_sizing, content_limits);
                 m.place(&taffy, nodes);
             }
@@ -408,6 +408,7 @@ impl RuntimeCore {
                 &mut taffy,
                 &mut self.text,
                 nodes,
+                &mut self.tree.tables,
                 &scratch.prev,
                 use_indices.then_some(scratch.text_nodes.as_slice()),
                 reuse_text.then_some(&mut scratch.released_text),
@@ -540,6 +541,7 @@ impl RuntimeCore {
                 if animate_reflow {
                     let anim = reflow::reflow_frame_anim(
                         &all_nodes[..present_len],
+                        &self.tree.tables,
                         i,
                         &self.commit.virtuals,
                         &self.scene,

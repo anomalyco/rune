@@ -253,7 +253,7 @@ impl RuntimeCore {
                                 && (desc || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id)))
                     })
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
-                    || (!self.reduced_motion && !n.hidden && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(crate::DotCycle::has_animated_dots)))
+                    || (!self.reduced_motion && !n.hidden() && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(crate::DotCycle::has_animated_dots)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
                         && {
@@ -460,6 +460,7 @@ impl RuntimeCore {
                         c.group_opacity.is_some()
                             || c.group_fill.is_some()
                             || c.group_border.is_some()
+                            || c.group_radius.is_some()
                             || c.group_color.is_some()
                     }));
             if tracks_group && crate::runtime::motion::props::group_focused(true, Some(f.path), n) {

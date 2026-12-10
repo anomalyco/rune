@@ -98,6 +98,7 @@ impl paint_state::PaintState {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
         }
+        let mut has_rewind_target = nodes[oc.node].key.is_some() || nodes[oc.node].trace_name.is_some();
         let mut descendants = Vec::with_capacity(oc.end.saturating_sub(oc.node + 1));
         for (j, m) in nodes.iter().enumerate().take(oc.end).skip(oc.node + 1) {
             if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
@@ -128,6 +129,7 @@ impl paint_state::PaintState {
                     return;
                 }
             }
+            has_rewind_target |= m.key.is_some() || m.trace_name.is_some();
             descendants.push((j, op_scale, hit_scale));
         }
         let kind = if folded {
@@ -158,9 +160,10 @@ impl paint_state::PaintState {
         let root_inh = self.inh_scratch[oc.node];
         let hit_scale = if root_inh.hit_opacity == root_inh.opacity { oc.opacity_scale } else { root_inh.hit_opacity / oc.painted_v };
         if !hit_scale.is_finite() { return; }
+        self.keep.cycles.has_keyed_cycle |= has_rewind_target;
         self.keep.cycles.slots.push(Slot {
             node: oc.node, curve: oc.curve, scale: oc.scale, opacity_scale: oc.opacity_scale,
-            hit_scale, paint_scale: None, kind, descendants,
+            hit_scale, paint_scale: None, kind, descendants, has_rewind_target,
         });
     }
 }
@@ -244,9 +247,12 @@ impl RuntimeCore {
             let Some(saved) = SavedInst::from_scaled(idx, inst, info.o, scale_params_w, is_box_ring) else { return };
             items.push(saved);
         }
+        let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
+        self.paint.keep.cycles.has_keyed_cycle |= has_rewind_target;
         self.paint.keep.cycles.slots.push(Slot {
             node: info.node, curve, scale, opacity_scale: info.base_opacity, hit_scale: info.base_opacity,
             paint_scale: Some(paint_scale), kind: SlotKind::Instances(items), descendants: Vec::new(),
+            has_rewind_target,
         });
     }
 }

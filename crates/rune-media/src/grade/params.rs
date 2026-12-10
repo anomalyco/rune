@@ -11,6 +11,27 @@ pub const DEFAULT_CONTRAST_PIVOT: f32 = 0.18;
 
 const IDENTITY_EPS: f32 = 1e-6;
 
+/// Generates `#[must_use]` by-value `const` builder setters that each assign one field.
+macro_rules! setters {
+    ($($name:ident => $field:ident: $ty:ty),* $(,)?) => {$(
+        #[must_use]
+        pub const fn $name(mut self, $field: $ty) -> Self {
+            self.$field = $field;
+            self
+        }
+    )*};
+}
+
+/// Generates `#[must_use]` [`GradeChain`] builders that each append one [`GradeStage`] variant.
+macro_rules! stage_builders {
+    ($($name:ident($arg:ident: $ty:ty) => $variant:ident),* $(,)?) => {$(
+        #[must_use]
+        pub fn $name(self, $arg: $ty) -> Self {
+            self.with_stage(GradeStage::$variant($arg))
+        }
+    )*};
+}
+
 /// Working color space in which the `Rgba16Float` grading pass chain executes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GradingSpace {
@@ -70,58 +91,16 @@ impl PrimaryGrade {
         }
     }
 
-    #[must_use]
-    pub const fn with_lift(mut self, lift: [f32; 3]) -> Self {
-        self.lift = lift;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_gamma(mut self, gamma: [f32; 3]) -> Self {
-        self.gamma = gamma;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_gain(mut self, gain: [f32; 3]) -> Self {
-        self.gain = gain;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_exposure(mut self, exposure: f32) -> Self {
-        self.exposure = exposure;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_contrast(mut self, contrast: f32) -> Self {
-        self.contrast = contrast;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_pivot(mut self, pivot: f32) -> Self {
-        self.pivot = pivot;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_saturation(mut self, saturation: f32) -> Self {
-        self.saturation = saturation;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_temperature(mut self, temperature: f32) -> Self {
-        self.temperature = temperature;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_tint(mut self, tint: f32) -> Self {
-        self.tint = tint;
-        self
+    setters! {
+        with_lift => lift: [f32; 3],
+        with_gamma => gamma: [f32; 3],
+        with_gain => gain: [f32; 3],
+        with_exposure => exposure: f32,
+        with_contrast => contrast: f32,
+        with_pivot => pivot: f32,
+        with_saturation => saturation: f32,
+        with_temperature => temperature: f32,
+        with_tint => tint: f32,
     }
 
     /// Returns `true` when all parameters evaluate to the identity transform and the pass can be
@@ -176,31 +155,19 @@ impl AscCdl {
     /// Exact no-op ASC CDL transform.
     #[must_use]
     pub const fn identity() -> Self {
-        Self { slope: [1.0; 3], offset: [0.0; 3], power: [1.0; 3], saturation: 1.0 }
+        Self {
+            slope: [1.0; 3],
+            offset: [0.0; 3],
+            power: [1.0; 3],
+            saturation: 1.0,
+        }
     }
 
-    #[must_use]
-    pub const fn with_slope(mut self, slope: [f32; 3]) -> Self {
-        self.slope = slope;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_offset(mut self, offset: [f32; 3]) -> Self {
-        self.offset = offset;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_power(mut self, power: [f32; 3]) -> Self {
-        self.power = power;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_saturation(mut self, saturation: f32) -> Self {
-        self.saturation = saturation;
-        self
+    setters! {
+        with_slope => slope: [f32; 3],
+        with_offset => offset: [f32; 3],
+        with_power => power: [f32; 3],
+        with_saturation => saturation: f32,
     }
 
     /// Returns `true` when this CDL stage is an exact identity transform.
@@ -228,19 +195,16 @@ impl LutStage {
     /// Creates a full-strength tetrahedral LUT stage.
     #[must_use]
     pub fn new(lut: Arc<Lut3d>) -> Self {
-        Self { lut, intensity: 1.0, interpolation: LutInterpolation::Tetrahedral }
+        Self {
+            lut,
+            intensity: 1.0,
+            interpolation: LutInterpolation::Tetrahedral,
+        }
     }
 
-    #[must_use]
-    pub const fn with_intensity(mut self, intensity: f32) -> Self {
-        self.intensity = intensity;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_interpolation(mut self, interpolation: LutInterpolation) -> Self {
-        self.interpolation = interpolation;
-        self
+    setters! {
+        with_intensity => intensity: f32,
+        with_interpolation => interpolation: LutInterpolation,
     }
 
     /// Returns `true` when intensity is zero or non-finite and the LUT stage is a no-op.
@@ -276,36 +240,31 @@ impl FilmGrain {
     /// Disabled film grain (`amount = 0.0`).
     #[must_use]
     pub const fn identity() -> Self {
-        Self { amount: 0.0, size: 1.0, roughness: 0.5, seed: 0, monochrome: true }
+        Self {
+            amount: 0.0,
+            size: 1.0,
+            roughness: 0.5,
+            seed: 0,
+            monochrome: true,
+        }
     }
 
     #[must_use]
     pub const fn new(amount: f32, seed: u32) -> Self {
-        Self { amount, size: 1.0, roughness: 0.5, seed, monochrome: true }
+        Self {
+            amount,
+            size: 1.0,
+            roughness: 0.5,
+            seed,
+            monochrome: true,
+        }
     }
 
-    #[must_use]
-    pub const fn with_size(mut self, size: f32) -> Self {
-        self.size = size;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_roughness(mut self, roughness: f32) -> Self {
-        self.roughness = roughness;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_seed(mut self, seed: u32) -> Self {
-        self.seed = seed;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_monochrome(mut self, monochrome: bool) -> Self {
-        self.monochrome = monochrome;
-        self
+    setters! {
+        with_size => size: f32,
+        with_roughness => roughness: f32,
+        with_seed => seed: u32,
+        with_monochrome => monochrome: bool,
     }
 
     /// Returns `true` when grain amount is zero or non-finite.
@@ -416,31 +375,38 @@ impl WipeComposite {
     /// Creates a crisp horizontal A/B wipe at `position` (`0.0..=1.0`).
     #[must_use]
     pub const fn horizontal(position: f32) -> Self {
-        Self { mode: WipeMode::Horizontal, ..Self::vertical(position) }
+        Self {
+            mode: WipeMode::Horizontal,
+            ..Self::vertical(position)
+        }
     }
 
     /// Creates a diagonal A/B wipe passing through `(position, 0.5)` at `angle_rad`.
     #[must_use]
     pub const fn diagonal(position: f32, angle_rad: f32) -> Self {
-        Self { mode: WipeMode::Diagonal { angle_rad }, ..Self::vertical(position) }
+        Self {
+            mode: WipeMode::Diagonal { angle_rad },
+            ..Self::vertical(position)
+        }
     }
 
     /// Creates an opacity blend `mix(A, B, factor)`.
     #[must_use]
     pub const fn blend(factor: f32) -> Self {
-        Self { mode: WipeMode::Blend, ..Self::vertical(factor) }
+        Self {
+            mode: WipeMode::Blend,
+            ..Self::vertical(factor)
+        }
     }
 
     /// Creates an amplified difference view `abs(A - B) * gain`.
     #[must_use]
     pub const fn difference(gain: f32) -> Self {
-        Self { mode: WipeMode::Difference, difference_gain: gain, ..Self::vertical(0.5) }
-    }
-
-    #[must_use]
-    pub const fn with_feather(mut self, feather: f32) -> Self {
-        self.feather = feather;
-        self
+        Self {
+            mode: WipeMode::Difference,
+            difference_gain: gain,
+            ..Self::vertical(0.5)
+        }
     }
 
     #[must_use]
@@ -450,10 +416,9 @@ impl WipeComposite {
         self
     }
 
-    #[must_use]
-    pub const fn with_swap_ab(mut self, swap_ab: bool) -> Self {
-        self.swap_ab = swap_ab;
-        self
+    setters! {
+        with_feather => feather: f32,
+        with_swap_ab => swap_ab: bool,
     }
 
     /// Returns `true` when this compositor is a pure identity (`Blend` with `position <= 0.0` and
@@ -511,22 +476,10 @@ impl CustomPass {
         self
     }
 
-    #[must_use]
-    pub const fn with_params(mut self, params: [[f32; 4]; 4]) -> Self {
-        self.params = params;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_uses_secondary(mut self, uses_secondary: bool) -> Self {
-        self.uses_secondary = uses_secondary;
-        self
+    setters! {
+        with_params => params: [[f32; 4]; 4],
+        with_enabled => enabled: bool,
+        with_uses_secondary => uses_secondary: bool,
     }
 
     #[must_use]
@@ -544,8 +497,11 @@ impl CustomPass {
     /// and independent of runtime [`Self::params`]).
     #[must_use]
     pub fn variant_hash(&self) -> u64 {
-        let mut sorted: Vec<(&str, &str)> =
-            self.defines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut sorted: Vec<(&str, &str)> = self
+            .defines
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         sorted.sort_unstable();
         let mut h = FNV1A_OFFSET_BASIS;
         for (k, v) in sorted {
@@ -594,11 +550,9 @@ impl GradeStage {
         match self {
             Self::Wipe(_) => true,
             Self::Custom(c) => c.uses_secondary,
-            Self::Primary(_)
-            | Self::Cdl(_)
-            | Self::Lut3d(_)
-            | Self::Grain(_)
-            | Self::Blur(_) => false,
+            Self::Primary(_) | Self::Cdl(_) | Self::Lut3d(_) | Self::Grain(_) | Self::Blur(_) => {
+                false
+            }
         }
     }
 
@@ -630,13 +584,14 @@ impl GradeChain {
     /// Creates an empty (identity) grading chain operating in [`GradingSpace::Linear`].
     #[must_use]
     pub const fn new() -> Self {
-        Self { space: GradingSpace::Linear, stages: Vec::new() }
+        Self {
+            space: GradingSpace::Linear,
+            stages: Vec::new(),
+        }
     }
 
-    #[must_use]
-    pub const fn with_space(mut self, space: GradingSpace) -> Self {
-        self.space = space;
-        self
+    setters! {
+        with_space => space: GradingSpace,
     }
 
     #[must_use]
@@ -645,39 +600,14 @@ impl GradeChain {
         self
     }
 
-    #[must_use]
-    pub fn with_primary(self, primary: PrimaryGrade) -> Self {
-        self.with_stage(GradeStage::Primary(primary))
-    }
-
-    #[must_use]
-    pub fn with_cdl(self, cdl: AscCdl) -> Self {
-        self.with_stage(GradeStage::Cdl(cdl))
-    }
-
-    #[must_use]
-    pub fn with_lut(self, lut: LutStage) -> Self {
-        self.with_stage(GradeStage::Lut3d(lut))
-    }
-
-    #[must_use]
-    pub fn with_grain(self, grain: FilmGrain) -> Self {
-        self.with_stage(GradeStage::Grain(grain))
-    }
-
-    #[must_use]
-    pub fn with_blur(self, blur: PreviewBlur) -> Self {
-        self.with_stage(GradeStage::Blur(blur))
-    }
-
-    #[must_use]
-    pub fn with_wipe(self, wipe: WipeComposite) -> Self {
-        self.with_stage(GradeStage::Wipe(wipe))
-    }
-
-    #[must_use]
-    pub fn with_custom(self, custom: CustomPass) -> Self {
-        self.with_stage(GradeStage::Custom(custom))
+    stage_builders! {
+        with_primary(primary: PrimaryGrade) => Primary,
+        with_cdl(cdl: AscCdl) => Cdl,
+        with_lut(lut: LutStage) => Lut3d,
+        with_grain(grain: FilmGrain) => Grain,
+        with_blur(blur: PreviewBlur) => Blur,
+        with_wipe(wipe: WipeComposite) => Wipe,
+        with_custom(custom: CustomPass) => Custom,
     }
 
     /// Appends a stage to the end of the chain.
@@ -717,7 +647,11 @@ pub(crate) fn sanitize_finite(v: f32, default: f32) -> f32 {
 
 #[inline]
 pub(crate) fn sanitize_clamped(v: f32, min: f32, max: f32, default: f32) -> f32 {
-    if v.is_finite() { v.clamp(min, max) } else { default }
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        default
+    }
 }
 
 #[inline]

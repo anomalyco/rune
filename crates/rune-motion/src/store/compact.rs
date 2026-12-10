@@ -160,14 +160,14 @@ impl AnimationStore {
         if lanes_sparse || extra_sparse || pending_sparse {
             let live_lanes = self.live_lane_count();
             let mut packed = PackedLanes::with_capacity(live_lanes);
-            let mut new_lane0 = self.t_lane0.clone();
-            for (t, meta) in self.t_meta.iter().enumerate() {
-                if !meta.alive {
+            // In place, no `t_lane0` clone: `copy_track` reads only `t_lane0[t]`, before it is
+            // overwritten here, and never another track's.
+            for t in 0..self.t_meta.len() {
+                if !self.t_meta[t].alive {
                     continue;
                 }
-                new_lane0[t] = packed.copy_track(self, t);
+                self.t_lane0[t] = packed.copy_track(self, t);
             }
-            self.t_lane0 = new_lane0;
             packed.install(self);
         }
         shrink_vec(&mut self.active, 64);

@@ -60,6 +60,9 @@ pub struct Layers {
     /// implicit frame-to-frame reuse of unchanged isolated layer targets.
     pub atlas_content_gen: u64,
     pub image_content_gen: u64,
+    /// Per-encoder layer encode tracker confirming only targets encoded into the
+    /// exact `CommandEncoder` passed to `Renderer::before_submit`.
+    pub encode_tracker: encode::EncodeTracker,
     pub cache_budget: u64,
     pub budget_sync: BudgetSync,
     pub frame_stamp: u64,
@@ -129,11 +132,12 @@ impl Layers {
     pub fn is_explicit_format(&self, f: wgpu::TextureFormat) -> bool { self.explicit_formats.contains(&f) }
 
     /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
-    /// `El::cache` targets in `retained` still age out during sustained animation while live
-    /// targets keep a fresh stamp and receive their full grace if hidden later.
+    /// `El::cache` targets in `retained` and parked targets in `spare` still age out during
+    /// sustained animation while live targets keep a fresh stamp and receive their full grace if
+    /// hidden later.
     #[inline]
     pub fn tick_retained_age(&mut self) {
-        if !self.retained.is_empty() || !self.tiled.retained.is_empty() {
+        if !self.retained.is_empty() || !self.tiled.retained.is_empty() || !self.spare.is_empty() {
             self.frame_stamp += 1;
             for t in self.targets.iter_mut().flatten().chain(self.tiled.active_targets_mut()) {
                 t.last_used = self.frame_stamp;
@@ -219,6 +223,7 @@ impl Default for Layers {
             bindings: 0,
             atlas_content_gen: 1,
             image_content_gen: 1,
+            encode_tracker: encode::EncodeTracker::default(),
             cache_budget: DEFAULT_CACHE_BUDGET,
             budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
             frame_stamp: 0,
@@ -245,7 +250,7 @@ impl Default for Layers {
 
 pub struct Target {
     pub identity: u64,
-    pub composite_parent: Option<u64>,
+    pub composite_parent: Option<(u64, u32)>,
     pub composite_slab_gen: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -278,9 +283,13 @@ pub struct Target {
     /// The `Layers::bindings` generation the base bind group was made against.
     pub binding: u64,
     /// Content fingerprint of this target's last uncached render, whether `encode_layers_timed`
-    /// has encoded it, and whether the current frame may reuse it without re-rendering.
+    /// has encoded it, its submission/loss/error epochs and image-page bitmask, and whether the
+    /// current frame may reuse it without re-rendering.
     pub rendered_sig: Option<scan::LayerRenderSig>,
-    pub encoded: std::sync::atomic::AtomicBool,
+    pub rendered_image_mask: u64,
+    pub encoded_lost_gen: u64,
+    pub encoded_error_gen: u64,
+    pub encode_sync: std::sync::Arc<encode::TargetEncodeSync>,
     pub skip_render: bool,
     /// Test-only: the outline texture's height the base bind group was made against.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -383,7 +392,11 @@ impl Renderer {
             }
         }
         self.layers.targets.resize_with(self.layers.plan.len(), || None);
-        if !self.layers.plan.is_empty() || !self.layers.retained.is_empty() || !self.layers.tiled.retained.is_empty() {
+        if !self.layers.plan.is_empty()
+            || !self.layers.retained.is_empty()
+            || !self.layers.tiled.retained.is_empty()
+            || !self.layers.spare.is_empty()
+        {
             self.layers.frame_stamp += 1;
         }
         let max_dim = self.max_texture_dim.min(MAX_CACHE_DIM);
@@ -449,15 +462,16 @@ impl Renderer {
             if self.layers.targets[index].is_none() { continue; }
             let parent = self.layer_target(self.layers.plan[index].parent);
             let t = self.layers.targets[index].as_ref().unwrap();
-            let parent_identity = parent.map(|p| self.layers.targets[p].as_ref().unwrap().identity);
-            if t.composite_parent == parent_identity && (parent_identity.is_none() || t.composite_slab_gen == slab_gen) { continue; }
-            let parent_proj = parent.and_then(|p| {
-                self.layers.slabs.projection_binding(self.layers.targets[p].as_ref().unwrap().slab_slot.index())
+            let parent_key = parent.map(|p| {
+                let pt = self.layers.targets[p].as_ref().unwrap();
+                (pt.identity, pt.slab_slot.index())
             });
+            if t.composite_parent == parent_key && (parent_key.is_none() || t.composite_slab_gen == slab_gen) { continue; }
+            let parent_proj = parent_key.and_then(|(_, slot)| self.layers.slabs.projection_binding(slot));
             let composite = slab::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, parent_proj);
             let t = self.layers.targets[index].as_mut().unwrap();
             t.composite = composite;
-            t.composite_parent = parent_identity;
+            t.composite_parent = parent_key;
             t.composite_slab_gen = slab_gen;
         }
         if !self.layers.tiled.active.is_empty() {
@@ -562,7 +576,8 @@ impl Renderer {
             bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(),
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
-            rendered_sig: None, encoded: std::sync::atomic::AtomicBool::new(false), skip_render: false,
+            rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
+            encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false,
             #[cfg(any(test, feature = "test-hooks"))]
             outline_rows: self.uber.outlines().map_or(0, wgpu::Texture::height) }
     }

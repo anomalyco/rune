@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use rune::{Anim, Color, Drag, El, GrowthSpec, Icon, Key, Phase, PointerEvent, ScrollFade, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use super::reorder::Reorder;
+use crate::overlays::combobox::builder_setters;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 
 type Apply = Box<dyn FnOnce(El) -> El>;
@@ -62,47 +63,31 @@ impl Sidebar {
             row_height: None,
         }
     }
-    /// Points between the sidebar's sides and its rows, header and footer (default 8). A custom
-    /// [`Self::body`] stays flush; pass `el.px(inset)` to align it with the header and footer.
-    pub fn inset(mut self, points: f32) -> Self {
-        self.inset = points.max(0.0);
-        self
-    }
-    /// Points between the header's items (default 2).
-    pub fn header_gap(mut self, points: f32) -> Self {
-        self.header_gap = points.max(0.0);
-        self
+    builder_setters! {
+        /// Points between the sidebar's sides and its rows, header and footer (default 8). A custom
+        /// [`Self::body`] stays flush; pass `el.px(inset)` to align it with the header and footer.
+        [max0] inset(points: f32) => inset;
+        /// Points between the header's items (default 2).
+        [max0] header_gap(points: f32) => header_gap;
+        /// Points between the list's items (default 0). Virtualised rows don't take it: give them
+        /// the space in their height.
+        [max0] row_gap(points: f32) => row_gap;
+        /// The list's accessible name (ignored when [`Self::body`] replaces the list).
+        [into] label(l: impl Into<String>) => label;
+        /// Above the list, outside its scrolling: a "New" row or button, a search field.
+        [push] header(e: El) => header;
+        /// Below the list: an account or settings row, a version line.
+        [push] footer(e: El) => footer;
     }
     /// Points above the header and between it and the list (default 0 and 8).
     pub fn header_padding(mut self, top: f32, bottom: f32) -> Self {
         self.header_pad = [top.max(0.0), bottom.max(0.0)];
         self
     }
-    /// Points between the list's items (default 0). Virtualised rows don't take it: give them
-    /// the space in their height.
-    pub fn row_gap(mut self, points: f32) -> Self {
-        self.row_gap = points.max(0.0);
-        self
-    }
     /// The height of [`Self::virtual_rows`]' rows (default [`ROW_HEIGHT`]). Give the rows the
     /// same height with [`SidebarRow::height`].
     pub fn row_height(mut self, points: f32) -> Self {
         self.row_height = Some(points.max(1.0));
-        self
-    }
-    /// The list's accessible name (ignored when [`Self::body`] replaces the list).
-    pub fn label(mut self, l: impl Into<String>) -> Self {
-        self.label = l.into();
-        self
-    }
-    /// Above the list, outside its scrolling: a "New" row or button, a search field.
-    pub fn header(mut self, e: El) -> Self {
-        self.header.push(e);
-        self
-    }
-    /// Below the list: an account or settings row, a version line.
-    pub fn footer(mut self, e: El) -> Self {
-        self.footer.push(e);
         self
     }
     /// Adds a collapsible [`SidebarSection`] to the list. Replaces any prior [`Self::virtual_rows`]
@@ -162,12 +147,9 @@ impl Sidebar {
         let inset = self.inset;
         let row_height = self.row_height.unwrap_or_else(|| k.text_size(ROW_HEIGHT));
         let middle = match self.body {
-            Body::Custom(body) => col()
-                .key("sidebar-body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(body.w_full().grow(1.0).min_h(0.0)),
+            Body::Custom(body) => {
+                col().key("sidebar-body").w_full().grow(1.0).min_h(0.0).child(body.w_full().grow(1.0).min_h(0.0))
+            }
             Body::Items(items) => sidebar_scroll_list(self.label, inset, row_height, |list| {
                 list.pb(INSET).gap(self.row_gap).children(items.into_iter().map(|f| f(k)))
             }),
@@ -222,19 +204,15 @@ impl SidebarHeader {
     pub fn new(title: impl Into<String>) -> SidebarHeader {
         SidebarHeader { title: title.into(), count: None, collapsed: None, action: None, toggle: None }
     }
-    /// Shows a disclosure triangle for this state. Without it, or `on_toggle`, the header is
-    /// a plain label.
-    pub fn collapsed(mut self, c: bool) -> Self {
-        self.collapsed = Some(c);
-        self
+    builder_setters! {
+        /// Shows a disclosure triangle for this state. Without it, or `on_toggle`, the header is
+        /// a plain label.
+        [some] collapsed(c: bool) => collapsed;
+        /// A trailing element, such as a small "+" icon button.
+        [some] action(e: El) => action;
     }
     pub fn count(mut self, n: usize) -> Self {
         self.count = Some(n.to_string());
-        self
-    }
-    /// A trailing element, such as a small "+" icon button.
-    pub fn action(mut self, e: El) -> Self {
-        self.action = Some(e);
         self
     }
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
@@ -300,10 +278,11 @@ impl SidebarSection {
         let title = title.into();
         SidebarSection { key: title.clone(), header: SidebarHeader::new(title), collapsed: false, rows: Vec::new() }
     }
-    /// Its key among the list's children (default: the title).
-    pub fn key(mut self, k: impl Into<String>) -> Self {
-        self.key = k.into();
-        self
+    builder_setters! {
+        /// Its key among the list's children (default: the title).
+        [into] key(k: impl Into<String>) => key;
+        /// A row: a built [`SidebarRow`], keyed by the app.
+        [push] row(e: El) => rows;
     }
     pub fn collapsed(mut self, c: bool) -> Self {
         self.collapsed = c;
@@ -320,11 +299,6 @@ impl SidebarSection {
     }
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.header = self.header.on_toggle(f);
-        self
-    }
-    /// A row: a built [`SidebarRow`], keyed by the app.
-    pub fn row(mut self, e: El) -> Self {
-        self.rows.push(e);
         self
     }
     pub fn rows(mut self, rows: impl IntoIterator<Item = El>) -> Self {
@@ -423,88 +397,51 @@ impl SidebarRow {
             acts: Vec::new(),
         }
     }
-    pub fn icon(mut self, i: &'static Icon) -> Self {
-        self.icon = Some(i);
-        self
-    }
-    /// A 16 point leading element in place of the icon: a project's avatar, an initial.
-    pub fn avatar(mut self, e: El) -> Self {
-        self.avatar = Some(e);
-        self
-    }
-    /// A second line under the label, smaller and fainter than it (11 point `caption` in
-    /// `text_faint`, under a medium-weight 13 point label). The row's accessible name is then
-    /// "Label, Subtitle". Give the row the height for it (default `TWO_LINE_ROW_HEIGHT`).
-    pub fn subtitle(mut self, s: impl Into<String>) -> Self {
-        self.subtitle = Some(s.into());
-        self
-    }
-    /// The label's type, in place of the default (13 point; medium weight with a subtitle).
-    /// It also sets the inline rename field's type.
-    pub fn title_style(mut self, style: TextStyle) -> Self {
-        self.title_style = Some(style);
-        self
-    }
-    /// The subtitle's type, in place of the default (the kit's `caption`).
-    pub fn subtitle_style(mut self, style: TextStyle) -> Self {
-        self.subtitle_style = Some(style);
-        self
-    }
-    /// The subtitle's colour, in place of the default (`text_faint`).
-    pub fn subtitle_color(mut self, color: Color) -> Self {
-        self.subtitle_color = Some(color);
-        self
-    }
-    /// A row that shows the selection but never takes focus: for a list driven from outside,
-    /// such as one a search field filters and steers with its own keys. The row is out of the
-    /// Tab order, Tab and Space don't act on it, and pressing it selects it (`on_select`)
-    /// while a focused field stays focused (`El::preserve_focus_on_press`). Keyboard navigation
-    /// of a select-only list (Up/Down and Return from the field) is the app's job. The selected
-    /// row is still exposed as selected to assistive tech (`ElementInfo::item_selected`), and
-    /// changing the selection never pulls focus to the row. Equivalent to
-    /// `.focusable(false).focus_selected(..)` on the built row, plus the focus-preserving press.
-    pub fn select_only(mut self) -> Self {
-        self.select_only = true;
-        self
+    builder_setters! {
+        [some] icon(i: &'static Icon) => icon;
+        /// A 16 point leading element in place of the icon: a project's avatar, an initial.
+        [some] avatar(e: El) => avatar;
+        /// A second line under the label, smaller and fainter than it (11 point `caption` in
+        /// `text_faint`, under a medium-weight 13 point label). The row's accessible name is then
+        /// "Label, Subtitle". Give the row the height for it (default `TWO_LINE_ROW_HEIGHT`).
+        [some_into] subtitle(s: impl Into<String>) => subtitle;
+        /// The label's type, in place of the default (13 point; medium weight with a subtitle).
+        /// It also sets the inline rename field's type.
+        [some] title_style(style: TextStyle) => title_style;
+        /// The subtitle's type, in place of the default (the kit's `caption`).
+        [some] subtitle_style(style: TextStyle) => subtitle_style;
+        /// The subtitle's colour, in place of the default (`text_faint`).
+        [some] subtitle_color(color: Color) => subtitle_color;
+        /// A row that shows the selection but never takes focus: for a list driven from outside,
+        /// such as one a search field filters and steers with its own keys. The row is out of the
+        /// Tab order, Tab and Space don't act on it, and pressing it selects it (`on_select`)
+        /// while a focused field stays focused (`El::preserve_focus_on_press`). Keyboard navigation
+        /// of a select-only list (Up/Down and Return from the field) is the app's job. The selected
+        /// row is still exposed as selected to assistive tech (`ElementInfo::item_selected`), and
+        /// changing the selection never pulls focus to the row. Equivalent to
+        /// `.focusable(false).focus_selected(..)` on the built row, plus the focus-preserving press.
+        [flag] select_only() => select_only;
+        /// Faint trailing text: a time ("2m"), a count, a shortcut.
+        [some_into] detail(d: impl Into<String>) => detail;
+        /// A trailing pill (an unread count).
+        [some_into] badge(b: impl Into<String>) => badge;
+        /// Any trailing element (a status dot, a menu button), after the detail and badge.
+        [some] trailing(e: El) => trailing;
+        /// A 20 point slot at the row's end, after everything else.
+        [some] status(s: RowStatus) => status;
+        [set] selected(s: bool) => selected;
+        /// Nesting level: each indents the row by [`INDENT`].
+        [set] depth(d: u8) => depth;
     }
     /// The row's height (default [`ROW_HEIGHT`], or `TWO_LINE_ROW_HEIGHT` with a subtitle).
     pub fn height(mut self, points: f32) -> Self {
         self.height = Some(points.max(1.0));
         self
     }
-    /// Faint trailing text: a time ("2m"), a count, a shortcut.
-    pub fn detail(mut self, d: impl Into<String>) -> Self {
-        self.detail = Some(d.into());
-        self
-    }
-    /// A trailing pill (an unread count).
-    pub fn badge(mut self, b: impl Into<String>) -> Self {
-        self.badge = Some(b.into());
-        self
-    }
-    /// Any trailing element (a status dot, a menu button), after the detail and badge.
-    pub fn trailing(mut self, e: El) -> Self {
-        self.trailing = Some(e);
-        self
-    }
-    /// A 20 point slot at the row's end, after everything else.
-    pub fn status(mut self, s: RowStatus) -> Self {
-        self.status = Some(s);
-        self
-    }
     /// A close button in the status slot, in place of the status while the pointer is on the
     /// row. It swaps at once, with no fade.
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.close = Some(Box::new(move |e: El| e.on_press(f)));
-        self
-    }
-    pub fn selected(mut self, s: bool) -> Self {
-        self.selected = s;
-        self
-    }
-    /// Nesting level: each indents the row by [`INDENT`].
-    pub fn depth(mut self, d: u8) -> Self {
-        self.depth = d;
         self
     }
     /// Called when the row is pressed, or reached with the arrow keys.

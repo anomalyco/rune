@@ -3,7 +3,7 @@
 
 use rune::{Direction, Key, KeyEvent};
 
-use crate::list_nav::{NavStep, TypeAhead, allows_list_mods};
+use crate::list_nav::{NavStep, TypeAhead, allows_list_mods, lowercase_starts_with};
 
 /// Which arrow keys step through a roving focus group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -202,7 +202,7 @@ impl RovingFocus {
             if l.is_ascii() && needle.is_ascii() {
                 l.len() >= needle.len() && l.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
             } else {
-                l.to_lowercase().starts_with(needle)
+                lowercase_starts_with(l, needle)
             }
         });
         if let Some(idx) = found {

@@ -8,8 +8,10 @@
 //! [`RestEffect::TrimUnused`] on active wakes: it releases unused runtime caches and oversized
 //! scratch buffers (`RuntimeCore::trim_unused`), runs the window's opt-in `App::on_active_trim`
 //! callback (if registered), drops unshown `El::cache` textures past a short
-//! frame grace, prunes emptied GPU image atlas pages, and trims spare layer targets down to
-//! a 4 MiB warm pool so menus and hovers stay instant without hoarding 16 MiB forever.
+//! frame grace, prunes emptied GPU image atlas pages, expires retained partial-damage textures
+//! after 360 non-partial frames (`RetainedEvent::ActiveTrim`), and trims spare layer targets past
+//! a 120-frame TTL down to a 4-target / 1 MiB SDR (2 MiB HDR) warm pool so menus and hovers stay
+//! instant without hoarding stale targets forever.
 //!
 //! A window that has drawn nothing for [`REST_AFTER`] (or [`PRESSED_AFTER`] while the system says
 //! memory is low) gives back all of the first kind (including every spare target).
@@ -64,7 +66,7 @@ pub(crate) enum RestEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestEffect {
     /// Periodic soft trim during sustained active drawing (`RuntimeCore::trim_unused`, opt-in
-    /// `App::on_active_trim`, `Renderer::trim_unused` keeping a 4 MiB warm spare layer pool, and
+    /// `App::on_active_trim`, `Renderer::trim_unused` keeping a 4-target / 1 MiB SDR (2 MiB HDR) warm spare layer pool and expiring stale retained damage, and
     /// guarded heap trim); preserves warm-switch caches, skips thread-local rest hooks,
     /// rewind-tape compaction, and `App::on_rest` so animations keep running smoothly.
     TrimUnused,

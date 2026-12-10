@@ -460,7 +460,7 @@ pub(in crate::runtime) fn caret_radius_px(
 }
 
 /// Pixel caret and logical-point IME area use the same shaped cursor geometry.
-pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32, gliding: bool, scrolls: &mut HashMap<String, f32>) -> Option<([f32; 4], [f32; 4])> {
+pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], scale: f32, s: f32, gliding: bool, scrolls: &mut HashMap<String, f32>) -> Option<([f32; 4], [f32; 4])> {
     let (spec, laid, input) = (n.text()?, n.text_layout()?, n.input.as_ref()?);
     let layout = laid.view();
     let e = &input.edit;
@@ -469,7 +469,7 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
     if let Some(g) = input.geometry.as_deref() {
         return geometry_caret(g, content, e, r, scale, s, style);
     }
-    let ins = n.inset.map(|v| v * scale * s);
+    let ins = inset.map(|v| v * scale * s);
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
     // The text scales with its box, so the caret does too.
@@ -605,7 +605,7 @@ pub(in crate::runtime) fn can_direct_rotate_leaf(
     let border_bottom_spring = store.has(n.id, P_BORDER_BOTTOM)
         && (store.is_animating(n.id, P_BORDER_BOTTOM) || store.is_animating(n.id, P_BORDER));
     if v.slant != 0.0
-        || (n.vis_flags.continuous_corners() && p.radius.0.iter().any(|&r| r > 0.0))
+        || (n.vis_flags.continuous_corners() && (p.radius.0.iter().any(|&r| r > 0.0) || v.cold.get().is_some_and(|c| c.hover_radius.is_some_and(|r| r > 0.0) || c.group_radius.is_some_and(|r| r > 0.0))))
         || v.border_bottom.is_some() || border_bottom_spring
         || v.border_sides.is_some() || v.border_dash.is_some()
     {

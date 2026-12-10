@@ -86,7 +86,7 @@ impl RuntimeCore {
                 p.rect = exact;
             }
             let parent_cold = pinh.cold;
-            if self.tree.nodes[i].hidden || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
+            if self.tree.nodes[i].hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
                 if is_sub_root {
                     return Err(format!("element {subtree_key:?} is hidden"));
                 }
@@ -362,16 +362,17 @@ impl RuntimeCore {
                 vp = [x0, y0, x0 + w_px as f32, y0 + h_px as f32];
             }
 
+            let mut turned_layer_idx = None;
             if let Some(lt) = own_turn {
                 if !node_turn.is_some_and(Turn::is_singular) {
-                    open_turned_layer(
+                    turned_layer_idx = Some(open_turned_layer(
                         &mut self.instances,
                         &mut layers,
                         (i, self.surfaces.len()),
                         [r[0], r[1], w, h],
                         lt,
                         (&mut clip, &mut fade, &mut fade_origin, &mut rounded),
-                    );
+                    ));
                 } else {
                     (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
                 }
@@ -394,7 +395,7 @@ impl RuntimeCore {
                 inherit_fade(&mut fade, &mut fade_origin, clip, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
             }
             let m = filter_margin + 2.0;
-            let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s) };
+            let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s) };
             let visible = match node_turn {
                 None => {
                     clip[2] > clip[0]
@@ -437,7 +438,7 @@ impl RuntimeCore {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None,
                 m, base_own: 1.0, base_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark, visible, dissolve,
-                additive_parent, is_flight, allow_cache: false, own_turn,
+                additive_parent, is_flight, allow_cache: false, own_turn, turned_layer_idx,
                 node_turn: node_turn.as_ref(),
                 next, scale_motion, vp, paint_state_hash: 0, glyph_count,
                 clip: &mut clip,
@@ -456,7 +457,7 @@ impl RuntimeCore {
                 n.input
                     .as_ref()
                     .filter(|inp| inp.edit.focused && self.can_focus(i) && !self.node_disabled(i))
-                    .and_then(|_| input_caret(n, r, sc, s, false, &mut self.edit.input_scroll).map(|(c, _)| c))
+                    .and_then(|_| input_caret(n, self.tree.tables.node_inset(n), r, sc, s, false, &mut self.edit.input_scroll).map(|(c, _)| c))
             } else {
                 None
             };

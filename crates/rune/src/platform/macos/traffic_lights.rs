@@ -10,7 +10,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +19,7 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{msg_send, sel};
 use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
 use objc2_foundation::NSPoint;
+use rustc_hash::{FxHashMap, FxHashSet};
 use winit::window::Window;
 
 use crate::platform::macos::ns_window;
@@ -35,14 +35,15 @@ unsafe extern "C" {
 }
 
 thread_local! {
-    /// Each window's spot, by its `NSWindow` pointer, for the layout hook.
-    static SPOTS: RefCell<HashMap<usize, (f64, f64)>> = RefCell::new(HashMap::new());
+    /// Each window's spot, by its `NSWindow` pointer (a trusted internal key, so Fx-hashed), for the
+    /// layout hook that runs on every titlebar `-layout`.
+    static SPOTS: RefCell<FxHashMap<usize, (f64, f64)>> = RefCell::default();
     /// Set while the hook places, so the frames it sets don't place again.
     static PLACING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Classes whose `-layout` Rune has already hooked, by class pointer.
-static HOOKED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static HOOKED: Mutex<Option<FxHashSet<usize>>> = Mutex::new(None);
 
 /// Drops its window's spot when the window goes, so a later window at the same address
 /// doesn't inherit it.
@@ -156,7 +157,7 @@ unsafe fn hold_object(object: &AnyObject) {
     let Some(class) = own_class(object) else { return };
     let key = class as *const AnyClass as usize;
     let mut guard = HOOKED.lock().unwrap_or_else(|e| e.into_inner());
-    let hooked = guard.get_or_insert_with(HashSet::new);
+    let hooked = guard.get_or_insert_with(FxHashSet::default);
     if hooked.contains(&key) {
         return;
     }

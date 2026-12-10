@@ -240,3 +240,258 @@ fn tx_and_runtime_add_font_register_invalidate_deduplicate_and_propagate_body() 
     .join()
     .unwrap();
 }
+
+#[test]
+fn tx_and_runtime_add_static_font_register_deduplicate_and_invalidate() {
+    crate::support::run_isolated(
+        "add_font::tx_and_runtime_add_static_font_register_deduplicate_and_invalidate",
+        tx_and_runtime_add_static_font_register_deduplicate_and_invalidate_body,
+    );
+}
+
+fn tx_and_runtime_add_static_font_register_deduplicate_and_invalidate_body() {
+    let mut rt = launch(&[INTER], ("Inter", "Inter"));
+    rt.frame(1.0 / 120.0);
+    let sans_before = width_of(&rt, "sans");
+    let named_before = width_of(&rt, "named");
+    let epoch0 = font_epoch();
+
+    // Empty and invalid static slices are no-ops.
+    let stale_bad = rt.update_if(|_, tx| {
+        assert!(tx.add_static_font(&[]).is_empty());
+        assert!(tx.add_static_font(b"bad static font").is_empty());
+        false
+    });
+    assert!(!stale_bad);
+    assert!(rt.add_static_font(&[]).is_empty());
+    assert_eq!(font_epoch(), epoch0);
+
+    // `Tx::add_static_font` registers zero-copy static bytes and invalidates layouts.
+    let mut returned = Vec::new();
+    let stale_add = rt.update_if(|_, tx| {
+        returned = tx.add_static_font(PLEX);
+        if let Some(family) = returned.first() {
+            tx.set_font_families(family.clone(), family.clone());
+        }
+        false
+    });
+    assert_eq!(returned, vec!["IBM Plex Mono"]);
+    assert!(stale_add);
+    let epoch1 = font_epoch();
+    assert_ne!(epoch1, epoch0);
+    rt.frame(1.0 / 120.0);
+    assert!((width_of(&rt, "sans") - sans_before).abs() > 10.0);
+
+    // Repeat static and owned calls deduplicate with zero invalidation.
+    let commits_dup = rt.stats.commits;
+    let stale_dup = rt.update_if(|_, tx| {
+        assert_eq!(tx.add_static_font(PLEX), vec!["IBM Plex Mono"]);
+        assert_eq!(tx.add_font(PLEX.to_vec()), vec!["IBM Plex Mono"]);
+        false
+    });
+    assert!(!stale_dup);
+    assert_eq!(font_epoch(), epoch1);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.stats.commits, commits_dup);
+
+    // `Runtime::add_static_font` updates `Family::Named` immediately and deduplicates repeats.
+    assert_eq!(rt.add_static_font(GEIST_MONO), vec!["Geist Mono"]);
+    let epoch2 = font_epoch();
+    assert_ne!(epoch2, epoch1);
+    rt.frame(1.0 / 120.0);
+    let named_after = width_of(&rt, "named");
+    assert!((named_after - named_before).abs() > 10.0);
+
+    let commits_rt_dup = rt.stats.commits;
+    assert_eq!(rt.add_static_font(GEIST_MONO), vec!["Geist Mono"]);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.stats.commits, commits_rt_dup);
+}
+
+fn make_pua_test_font(family: &str, codepoints: &[char]) -> &'static [u8] {
+    let num = u16::from_be_bytes([PLEX[4], PLEX[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num);
+    for rec in PLEX[12..12 + num * 16].as_chunks::<16>().0 {
+        let tag: [u8; 4] = [rec[0], rec[1], rec[2], rec[3]];
+        let off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+        let len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+        tables.push((tag, PLEX[off..off + len].to_vec()));
+    }
+    let mut cps: Vec<u32> = codepoints.iter().map(|&c| c as u32).collect();
+    cps.sort_unstable();
+    cps.dedup();
+    let sub_len = (16 + 12 * cps.len()) as u32;
+    let mut cmap = Vec::with_capacity(12 + sub_len as usize);
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&10u16.to_be_bytes());
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&12u16.to_be_bytes());
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&sub_len.to_be_bytes());
+    cmap.extend_from_slice(&0u32.to_be_bytes());
+    cmap.extend_from_slice(&(cps.len() as u32).to_be_bytes());
+    for (i, cp) in cps.into_iter().enumerate() {
+        cmap.extend_from_slice(&cp.to_be_bytes());
+        cmap.extend_from_slice(&cp.to_be_bytes());
+        cmap.extend_from_slice(&((i as u32) + 1).to_be_bytes());
+    }
+    let ps = family.replace(' ', "");
+    let entries: [(u16, &str); 5] = [
+        (1, family),
+        (2, "Regular"),
+        (4, family),
+        (6, &ps),
+        (16, family),
+    ];
+    let mut str_data = Vec::new();
+    let mut records = Vec::new();
+    for (name_id, val) in entries {
+        let offset = str_data.len() as u16;
+        for u in val.encode_utf16() {
+            str_data.extend_from_slice(&u.to_be_bytes());
+        }
+        let len = (str_data.len() as u16) - offset;
+        records.push((name_id, len, offset));
+    }
+    let storage_off = (6 + records.len() * 12) as u16;
+    let mut name = Vec::with_capacity(storage_off as usize + str_data.len());
+    name.extend_from_slice(&0u16.to_be_bytes());
+    name.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    name.extend_from_slice(&storage_off.to_be_bytes());
+    for (name_id, len, offset) in records {
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&0x0409u16.to_be_bytes());
+        name.extend_from_slice(&name_id.to_be_bytes());
+        name.extend_from_slice(&len.to_be_bytes());
+        name.extend_from_slice(&offset.to_be_bytes());
+    }
+    name.extend_from_slice(&str_data);
+    tables.retain(|(tag, _)| !matches!(tag, b"cmap" | b"name"));
+    tables.push((*b"cmap", cmap));
+    tables.push((*b"name", name));
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let count = tables.len() as u16;
+    let mut entry_sel = 0u16;
+    while (1u16 << (entry_sel + 1)) <= count {
+        entry_sel += 1;
+    }
+    let search_range = (1u16 << entry_sel) * 16;
+    let range_shift = count * 16 - search_range;
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 1, 0, 0]);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(&data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    Box::leak(out.into_boxed_slice())
+}
+
+fn layout_has_zero_notdef(ts: &mut TextSystem, sample: &str, expected_ptr: *const u8) -> bool {
+    let layout = ts.layout_rich(sample, &[], STYLE, 1.0, None);
+    let mut saw_glyph = false;
+    let mut saw_ptr = false;
+    for line in layout.lines() {
+        for item in line.items() {
+            if let rune::text::parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                if std::ptr::eq(gr.run().font().data.as_ref().as_ptr(), expected_ptr) {
+                    saw_ptr = true;
+                }
+                for g in gr.glyphs() {
+                    saw_glyph = true;
+                    if g.id == 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    saw_glyph && saw_ptr
+}
+
+#[test]
+fn global_lazy_pua_fonts_materialize_across_windows_and_additive_subsets() {
+    crate::support::run_isolated(
+        "add_font::global_lazy_pua_fonts_materialize_across_windows_and_additive_subsets",
+        global_lazy_pua_fonts_materialize_across_windows_and_additive_subsets_body,
+    );
+}
+
+fn global_lazy_pua_fonts_materialize_across_windows_and_additive_subsets_body() {
+    let subset_a = make_pua_test_font("Global Lazy PUA Icons", &['\u{E0A0}']);
+    let subset_b = make_pua_test_font("Global Lazy PUA Icons", &['\u{F120}']);
+    let batch: &'static [&'static [u8]] = Box::leak(vec![subset_a, subset_b].into_boxed_slice());
+
+    fn pua_view(s: &String, _: &mut rune::Cx<String>) -> El {
+        col().child(row().child(text(s.as_str()).key("pua").font(STYLE)))
+    }
+
+    let mut spec = AppSpec::new("lazy-pua", (400.0, 200.0), || "plain ascii".to_owned(), pua_view);
+    spec.fonts = ONLY_INTER;
+    spec.families = ("Inter", "Inter");
+
+    let mut win1 = App::new(spec).lazy_pua_fonts(batch).headless_runtime((400.0, 200.0), Env::new(true, 1.0));
+    let mut spec2 = AppSpec::new("lazy-pua-2", (400.0, 200.0), || "plain ascii".to_owned(), pua_view);
+    spec2.fonts = ONLY_INTER;
+    spec2.families = ("Inter", "Inter");
+    let mut win2 = App::new(spec2).headless_runtime((400.0, 200.0), Env::new(true, 1.0));
+
+    let epoch_before = font_epoch();
+    win1.frame(0.0);
+    win2.frame(0.0);
+    assert_eq!(
+        font_epoch(),
+        epoch_before,
+        "non-PUA frames must NOT materialize global lazy PUA fonts",
+    );
+
+    // First PUA glyph in win1 materializes both additive subsets synchronously before shaping.
+    win1.update(|s, _| *s = "git \u{E0A0} \u{F120}".to_owned());
+    win1.frame(1.0 / 60.0);
+    assert_ne!(font_epoch(), epoch_before, "first PUA glyph must materialize and bump font_epoch");
+    assert!(
+        layout_has_zero_notdef(&mut win1.text, "\u{E0A0}", subset_a.as_ptr()),
+        "win1 must resolve subset A zero-copy with zero .notdef",
+    );
+    assert!(
+        layout_has_zero_notdef(&mut win1.text, "\u{F120}", subset_b.as_ptr()),
+        "win1 must resolve subset B zero-copy with zero .notdef (additive, not overwritten)",
+    );
+
+    // Sibling win2 shaping PUA on its very first PUA frame adopts the faces synchronously.
+    assert!(
+        layout_has_zero_notdef(&mut win2.text, "\u{E0A0}", subset_a.as_ptr()),
+        "win2 must adopt materialized lazy PUA subset A before shaping frame 1",
+    );
+    assert!(
+        layout_has_zero_notdef(&mut win2.text, "\u{F120}", subset_b.as_ptr()),
+        "win2 must adopt materialized lazy PUA subset B before shaping frame 1",
+    );
+
+    // Late global registration after a prior `.notdef` PUA layout invalidates and resolves cleanly.
+    let late_c = make_pua_test_font("Global Lazy Late Icons", &['\u{F200}']);
+    let late_batch: &'static [&'static [u8]] = Box::leak(vec![late_c].into_boxed_slice());
+    let _ = win1.text.layout_rich("late \u{F200}", &[], STYLE, 1.0, None);
+    rune::text::register_lazy_pua_fonts(late_batch);
+    assert!(
+        layout_has_zero_notdef(&mut win1.text, "late \u{F200}", late_c.as_ptr()),
+        "late register_lazy_pua_fonts must invalidate prior .notdef cache and resolve on frame 1",
+    );
+}

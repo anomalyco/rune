@@ -25,7 +25,7 @@ impl RuntimeCore {
             clicks,
             cancelled: false,
             escaped: false,
-            rtl: n.flow == crate::el::Flow::Rtl,
+            rtl: n.flow() == crate::el::Flow::Rtl,
             touch,
             window: [x, y],
             screen: self.screen_at(x, y),

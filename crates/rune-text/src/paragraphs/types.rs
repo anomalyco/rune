@@ -49,10 +49,10 @@ impl TextLayout {
     /// Which layout it is, for telling a changed one apart.
     pub fn address(&self) -> usize {
         match self {
-            TextLayout::Single(l) => Rc::as_ptr(l) as usize,
-            TextLayout::Columns(c) => Rc::as_ptr(c) as usize,
-            TextLayout::Paragraphs(p) => Rc::as_ptr(p) as usize,
-            TextLayout::Custom(c) => Rc::as_ptr(c) as usize,
+            TextLayout::Single(l) => Rc::as_ptr(l).addr(),
+            TextLayout::Columns(c) => Rc::as_ptr(c).addr(),
+            TextLayout::Paragraphs(p) => Rc::as_ptr(p).addr(),
+            TextLayout::Custom(c) => Rc::as_ptr(c).addr(),
         }
     }
 

@@ -45,7 +45,7 @@ fn rect_changed(a: MRect, b: MRect) -> bool {
 
 /// Bitmask of input-handling capabilities on a single live (non-inert) node.
 fn input_handler_mask(n: &Node) -> u32 {
-    if n.inert {
+    if n.inert() {
         return 0;
     }
     let mut mask = 0u32;

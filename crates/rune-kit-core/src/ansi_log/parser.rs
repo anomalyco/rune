@@ -428,8 +428,7 @@ impl StreamParser {
         if self.pending.is_empty() {
             return;
         }
-        let raw = std::mem::take(&mut self.pending);
-        let text = String::from_utf8_lossy(&raw);
+        let text = String::from_utf8_lossy(&self.pending);
         let mut clean = String::with_capacity(text.len());
         for ch in text.chars() {
             let code = ch as u32;
@@ -437,6 +436,8 @@ impl StreamParser {
                 clean.push(ch);
             }
         }
+        // Keep the (cap-bounded) escape buffer's allocation for the next sequence.
+        self.pending.clear();
         if !clean.is_empty() {
             self.emit_text(&clean, buf);
         }

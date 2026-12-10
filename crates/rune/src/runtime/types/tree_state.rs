@@ -98,6 +98,9 @@ pub(crate) struct TreeState {
     /// Sibling paint-order anchors (`exiting_id -> before_id`) for exiting roots that stood
     /// before a surviving sibling of the same parent. Empty when no exiting node is anchored.
     pub(in crate::runtime) exit_slots: HashMap<NodeId, NodeId>,
+    /// Per-tree interned lookup tables for `Node`'s `motion`, `hover_within`, and `inset`
+    /// indices (cold tail keeps hot fields inside `disp8`).
+    pub(crate) tables: NodeTables,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
 }
@@ -347,6 +350,7 @@ impl TreeState {
             versioned_shape_nodes: Vec::new(),
             input_indices: InputIndices::default(),
             exit_slots: HashMap::default(),
+            tables: NodeTables::default(),
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
         }
     }
@@ -354,7 +358,7 @@ impl TreeState {
     /// Retained heap bytes of the node arenas, shared `Rc<str>` path strings (counted once across
     /// `path_ids` and `nodes`), per-text `TextSpec`/`TextCold`/`TextRare` boxes, `Handlers`,
     /// `VisualBox`/`VisualCold`, `NodeCold`/`NodeRare` boxes + owned inner buffers, `Node::key`,
-    /// `hover_within`, and id/path/key/input lookup tables.
+    /// per-tree intern tables (`NodeTables`), and id/path/key/input lookup tables.
     ///
     /// For `Rc`-backed boxes that `MemoCache` (`memo`, `region`, `cached`) can share (`TextSpec`,
     /// `Handlers`, `VisualBox`, `VisualCold`, `FocusSpec`):
@@ -362,8 +366,6 @@ impl TreeState {
     ///   `virtual_rows` inside a memo) with zero `HashSet` insertions;
     /// - `strong_count() > 1` is skipped while `memo_active` (already accounted in
     ///   `rune.runtime.memo.{live,cold}`), and deduplicated once via `seen` when `!memo_active`.
-    ///
-    /// `hover_within` (not accounted by `MemoCache`) is always counted once via `seen`.
     pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
         #[inline]
         fn count_memo_shared(
@@ -452,14 +454,6 @@ impl TreeState {
             {
                 extra_box_bytes = extra_box_bytes.saturating_add(visual_cold_retained_bytes(vc));
             }
-            if let Some(hw) = n.hover_within.as_ref()
-                && (std::rc::Rc::strong_count(hw) == 1
-                    || seen.insert(std::rc::Rc::as_ptr(hw) as usize))
-            {
-                extra_box_bytes = extra_box_bytes
-                    .saturating_add(rc_hdr)
-                    .saturating_add(size_of_val(hw.as_ref()));
-            }
             if let Some(c) = n.cold.get()
                 && (n.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(c) as usize))
             {
@@ -480,15 +474,34 @@ impl TreeState {
             .saturating_add(self.node_index.retained_bytes())
             .saturating_add(map_cap_bytes(&self.path_ids))
             .saturating_add(map_cap_bytes(&self.exit_slots))
+            .saturating_add(self.tables.retained_bytes())
             .saturating_add(self.key_index.retained_bytes())
     }
 
-    /// Syncs `rune.runtime.nodes` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
+    /// Compacts per-tree `NodeTables` against live `self.nodes` when `spare_nodes` is empty
+    /// and any table crossed its compaction threshold, preventing permanent saturation after
+    /// responsive resize drags or dynamic inset/motion churn.
     #[inline]
-    pub(in crate::runtime) fn sync_nodes_gauge(&mut self, memo_active: bool) {
+    pub(in crate::runtime) fn maybe_compact_tables(&mut self) {
+        if self.spare_nodes.is_empty() && self.tables.needs_compact() {
+            self.tables.compact(&mut self.nodes);
+        }
+    }
+
+    /// Syncs `rune.runtime.nodes` without compacting `NodeTables` (used on post-commit ticks).
+    #[inline]
+    pub(in crate::runtime) fn sync_nodes_gauge_only(&mut self, memo_active: bool) {
         if procwatch::gauges_enabled() {
             self.nodes_gauge.set(self.retained_bytes(memo_active));
         }
+    }
+
+    /// Compacts saturated `NodeTables` (when `spare_nodes` is empty) and syncs
+    /// `rune.runtime.nodes` on `TreeState::rest` / `release_hidden`.
+    #[inline]
+    pub(in crate::runtime) fn sync_nodes_gauge(&mut self, memo_active: bool) {
+        self.maybe_compact_tables();
+        self.sync_nodes_gauge_only(memo_active);
     }
 
     /// Whether any node in the tree is `El::sticky_top` or `El::sticky_bottom`.
@@ -675,7 +688,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn sync_arena_gauges(&mut self) {
         self.commit.sync_layout_gauge();
-        self.tree.sync_nodes_gauge(!self.commit.memo.is_empty());
+        self.tree.sync_nodes_gauge_only(!self.commit.memo.is_empty());
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.sync_interaction_gauge();
     }

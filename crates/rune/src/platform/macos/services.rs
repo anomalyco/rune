@@ -9,7 +9,6 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +22,7 @@ use objc2_app_kit::{
     NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardTypeURL,
 };
 use objc2_foundation::{NSObject, NSString};
+use rustc_hash::FxHashSet;
 
 use crate::app::service::{ServiceInput, ServiceRequest, is_valid_service_message};
 use crate::sync::lock_unpoisoned;
@@ -53,7 +53,8 @@ pub(super) type ServiceSink = Arc<dyn Fn(ServiceRequest) + Send + Sync>;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SINGLETON: OnceLock<usize> = OnceLock::new();
-static REGISTERED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// App-defined (trusted) `App::on_service` message names already added as selectors.
+static REGISTERED: Mutex<Option<FxHashSet<String>>> = Mutex::new(None);
 
 unsafe extern "C" {
     fn class_addMethod(
@@ -125,7 +126,7 @@ pub(super) fn register_selector(message: &str) -> bool {
         return false;
     };
     let mut guard = lock_unpoisoned(&REGISTERED);
-    let set = guard.get_or_insert_with(HashSet::new);
+    let set = guard.get_or_insert_with(FxHashSet::default);
     if set.contains(message) {
         return true;
     }

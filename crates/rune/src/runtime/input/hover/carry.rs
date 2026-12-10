@@ -132,7 +132,7 @@ impl RuntimeCore {
                     {
                         continue;
                     }
-                    let anim = match n.hover_motion() {
+                    let anim = match n.hover_motion(&self.tree.tables) {
                         Some((enter, exit)) => if f.on { enter } else { exit },
                         None if f.on => Anim::INSTANT,
                         None => rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT).into(),
@@ -158,7 +158,7 @@ impl RuntimeCore {
                         continue;
                     }
                     let target = if f.on { scale.unwrap_or(f.target) } else { 1.0 };
-                    let anim = hover_scale_anim(n.hover_motion(), f.on);
+                    let anim = hover_scale_anim(n.hover_motion(&self.tree.tables), f.on);
                     (target, anim)
                 }
                 FlipKind::GroupScale => {
@@ -179,8 +179,8 @@ impl RuntimeCore {
                     let curves = vc
                         .and_then(|c| c.group_motion.as_deref())
                         .copied()
-                        .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion()))
-                        .or_else(|| n.hover_motion());
+                        .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion(&self.tree.tables)))
+                        .or_else(|| n.hover_motion(&self.tree.tables));
                     let anim = hover_scale_anim(curves, f.on);
                     (target, anim)
                 }

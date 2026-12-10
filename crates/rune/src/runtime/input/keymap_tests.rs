@@ -50,7 +50,7 @@ fn el_node_and_tx_sizes_remain_within_budgets() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 192, "El must stay 192 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 192, "Node must stay 192 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 160, "Node must stay 160 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,

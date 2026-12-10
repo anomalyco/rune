@@ -36,13 +36,14 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
             a.target,
             b.target,
         );
+        let (a_ins, b_ins) = (rt_iso.core().tree.tables.node_inset(a), rt_full.core().tree.tables.node_inset(b));
         assert_eq!(
-            a.inset.map(f32::to_bits),
-            b.inset.map(f32::to_bits),
+            a_ins.map(f32::to_bits),
+            b_ins.map(f32::to_bits),
             "{label}: inset mismatch at node {i} ({:?}): {:?} vs {:?}",
             a.path.as_str(),
-            a.inset,
-            b.inset,
+            a_ins,
+            b_ins,
         );
         assert_eq!(
             a.text_layout().is_some(),

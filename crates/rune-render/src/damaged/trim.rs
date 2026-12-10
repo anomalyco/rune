@@ -227,7 +227,11 @@ impl DamageState {
     }
 
     pub(super) fn clear_retained(&mut self) -> Option<Retained> {
-        let (_, retired) = self.retained.step(RetainedEvent::Release);
+        self.clear_retained_with(RetainedEvent::Release)
+    }
+
+    pub(super) fn clear_retained_with(&mut self, event: RetainedEvent) -> Option<Retained> {
+        let (_, retired) = self.retained.step(event);
         (self.runs, self.drawn, self.cycle) = (None, None, None);
         self.armed.clear();
         self.armed.shrink_to_fit();
@@ -263,11 +267,43 @@ impl Renderer {
         drop(d.clear_retained());
     }
 
-    /// Drops the retained full-window damage texture at rest (`give_back(true)`, macOS `give_back(false)`, `clear_for_park`).
-    /// Keeps blit/clear pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
+    /// Drops the retained full-window damage texture at hidden/parked rest (`give_back(true)`,
+    /// `clear_for_park`), returning `true` if an allocated texture was released. Keeps blit/clear
+    /// pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn release_damage_retained(&mut self) {
-        self.release_damage_copy();
+    pub fn release_damage_retained(&mut self) -> bool {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        let retired = d.clear_retained_with(RetainedEvent::Release);
+        let dropped = retired.is_some();
+        drop(retired);
+        dropped
+    }
+
+    /// Drops the retained full-window damage texture at visible idle rest (`give_back(false)`)
+    /// across all platforms without blocking on GPU work, returning `true` if an allocated
+    /// texture was released. Keeps blit/clear pipelines warm.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn trim_damage_idle(&mut self) -> bool {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        let retired = d.clear_retained_with(RetainedEvent::IdleTrim);
+        let dropped = retired.is_some();
+        drop(retired);
+        dropped
+    }
+
+    /// Drops `RetainedState::Current`/`Behind` during periodic active soft trim (`trim_unused`)
+    /// once `ACTIVE_TRIM_RELEASE_FRAMES` drawn frames have elapsed without a `KeptDraw::Partial`
+    /// draw, returning `true` if an allocated texture was released. Keeps blit/clear pipelines warm.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn trim_damage_active(&mut self) -> bool {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        let (_, retired) = d.retained.step(RetainedEvent::ActiveTrim);
+        let dropped = retired.is_some();
+        if dropped {
+            d.sync_gauge();
+        }
+        drop(retired);
+        dropped
     }
 
     /// Clears cached culling units when visible rest drops the UI instance shadow.

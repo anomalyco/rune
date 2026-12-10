@@ -9,13 +9,13 @@
 //! distinct from OS `Private WS`, `RssAnon`, `phys_footprint`, and Rust `heapLive`. Never sum
 //! `MemoryDomain::GpuLogical` into `heapLive` or subtract it from `procwatch::Snapshot::unaccounted()`.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use rune_image::pixels::ImageAtlas;
 use rune_text::Atlas;
+use rustc_hash::FxHashMap;
 
 pub mod gpu_resources;
 pub mod layer_pools;
@@ -367,10 +367,13 @@ struct SharedEntry {
 }
 
 /// Multi-window CPU/GPU residency ledger with shared-handle deduplication and device-epoch safety.
+///
+/// Keys are trusted internal window ids and handle ids, so the maps use Fx hashing; every
+/// aggregate is an order-independent sum or max, so iteration order never changes a result.
 #[derive(Default)]
 pub struct ResidencyLedger {
-    windows: HashMap<u64, WindowResidency>,
-    shared: HashMap<SharedHandleKey, SharedEntry>,
+    windows: FxHashMap<u64, WindowResidency>,
+    shared: FxHashMap<SharedHandleKey, SharedEntry>,
 }
 
 impl ResidencyLedger {
@@ -401,12 +404,12 @@ impl ResidencyLedger {
 
     /// Detaches `window_id` from a shared handle, dropping the entry when no co-owner remains.
     pub fn release_shared(&mut self, window_id: u64, key: SharedHandleKey) {
-        let empty = self.shared.get_mut(&key).is_some_and(|e| {
-            e.windows.retain(|&id| id != window_id);
-            e.windows.is_empty()
-        });
-        if empty {
-            self.shared.remove(&key);
+        // One probe: detach through the occupied entry and remove it in place when it empties.
+        if let std::collections::hash_map::Entry::Occupied(mut slot) = self.shared.entry(key) {
+            slot.get_mut().windows.retain(|&id| id != window_id);
+            if slot.get().windows.is_empty() {
+                slot.remove();
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 //! Display change events (`DisplayEvent`) and cross-platform watcher backing `App::on_displays`.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::windows::Display;
 
@@ -34,7 +34,8 @@ enum DisplayKey<'a> {
 }
 
 fn build_keys(displays: &[Display]) -> Vec<DisplayKey<'_>> {
-    let mut seen_fallback: HashMap<Option<&str>, usize> = HashMap::new();
+    // Lazily allocated: only displays with neither a native nor a synthetic id insert.
+    let mut seen_fallback: FxHashMap<Option<&str>, usize> = FxHashMap::default();
     displays
         .iter()
         .map(|d| {
@@ -49,6 +50,38 @@ fn build_keys(displays: &[Display]) -> Vec<DisplayKey<'_>> {
             }
         })
         .collect()
+}
+
+/// Display counts at or below this look keys up by a linear scan: no hashing and no map
+/// allocation on every Wayland/X11 `poll` for the usual one to four displays.
+const LINEAR_KEYS_MAX: usize = 16;
+
+/// Key → index lookup over one snapshot's keys, last index winning for a repeated key (as
+/// collecting into a map would).
+enum KeyIndex<'k, 'a> {
+    Linear(&'k [DisplayKey<'a>]),
+    Hashed(FxHashMap<&'k DisplayKey<'a>, usize>),
+}
+
+impl<'k, 'a> KeyIndex<'k, 'a> {
+    fn new(keys: &'k [DisplayKey<'a>]) -> Self {
+        if keys.len() <= LINEAR_KEYS_MAX {
+            return Self::Linear(keys);
+        }
+        // Keys come from the OS's display list (trusted), so Fx hashing is HashDoS-safe here.
+        let mut map = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+        for (i, k) in keys.iter().enumerate() {
+            map.insert(k, i);
+        }
+        Self::Hashed(map)
+    }
+
+    fn get(&self, key: &DisplayKey<'a>) -> Option<usize> {
+        match self {
+            Self::Linear(keys) => keys.iter().rposition(|k| k == key),
+            Self::Hashed(map) => map.get(key).copied(),
+        }
+    }
 }
 
 fn display_changed(a: &Display, b: &Display) -> bool {
@@ -67,27 +100,19 @@ pub(crate) fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<Di
     let prev_keys = build_keys(previous);
     let curr_keys = build_keys(current);
 
-    let prev_index: HashMap<&DisplayKey<'_>, usize> = prev_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k, i))
-        .collect();
-    let curr_index: HashMap<&DisplayKey<'_>, usize> = curr_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k, i))
-        .collect();
+    let prev_index = KeyIndex::new(&prev_keys);
+    let curr_index = KeyIndex::new(&curr_keys);
 
     let mut events = Vec::new();
     // 1. Removals first, so shells can tear down overlays for gone displays first.
     for (i, prev) in previous.iter().enumerate() {
-        if !curr_index.contains_key(&prev_keys[i]) {
+        if curr_index.get(&prev_keys[i]).is_none() {
             events.push(DisplayEvent::Removed(prev.clone()));
         }
     }
     // 2. Changes for displays that stayed connected with updated properties.
     for (i, curr) in current.iter().enumerate() {
-        if let Some(&pi) = prev_index.get(&curr_keys[i])
+        if let Some(pi) = prev_index.get(&curr_keys[i])
             && display_changed(&previous[pi], curr)
         {
             events.push(DisplayEvent::Changed(curr.clone()));
@@ -95,7 +120,7 @@ pub(crate) fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<Di
     }
     // 3. Additions last.
     for (i, curr) in current.iter().enumerate() {
-        if !prev_index.contains_key(&curr_keys[i]) {
+        if prev_index.get(&curr_keys[i]).is_none() {
             events.push(DisplayEvent::Added(curr.clone()));
         }
     }

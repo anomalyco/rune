@@ -22,7 +22,7 @@ pub mod trim;
 pub use cull::{Cull, CullScratch, Runs, cycle_cull, rect_to_u32, u32_rect_to_i32};
 pub use trim::DAMAGE_GAUGE;
 pub use hazards::{HazardScratch, RetainedHazards};
-pub use retained::{APPLE_TBDR_RETAINED_MAX_BYTES, Blit, Clear, IS_APPLE_SILICON_TBDR, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState};
+pub use retained::{ACTIVE_TRIM_RELEASE_FRAMES, APPLE_TBDR_RETAINED_MAX_BYTES, Blit, Clear, IS_APPLE_SILICON_TBDR, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState};
 pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32};
 #[cfg(not(target_arch = "wasm32"))]
 pub use restore::restore_via_copy;
@@ -583,7 +583,7 @@ impl Renderer {
                 self.draw_timed(encoder, dst_view, clear, None);
             }
             let mut d = lock(&self.damage);
-            d.retained.step(RetainedEvent::FinishDraw);
+            d.retained.step(RetainedEvent::FinishDraw { partial: false });
             d.scratch.stash_runs(runs);
             d.drawn = Some(Ok(KeptDraw::Whole));
             return true;
@@ -725,7 +725,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         let mut d = lock(&self.damage);
-        d.retained.step(RetainedEvent::FinishDraw);
+        d.retained.step(RetainedEvent::FinishDraw { partial });
         if let Some(before) = blur_epoch_before
             && let Some((k, true)) = d.retained.as_allocated_mut()
         {

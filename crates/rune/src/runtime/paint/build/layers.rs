@@ -68,6 +68,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) is_flight: bool,
     pub(super) allow_cache: bool,
     pub(super) own_turn: Option<crate::render::LayerTransform>,
+    pub(super) turned_layer_idx: Option<usize>,
     pub(super) node_turn: Option<&'a Turn>,
     pub(super) next: Option<usize>,
     pub(super) scale_motion: ScaleMotion,
@@ -193,7 +194,7 @@ impl RuntimeCore {
         let NodeLayers {
             i, s, now, p, pinh, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
             base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
-            additive_parent, is_flight, allow_cache, own_turn, node_turn, next, scale_motion, vp,
+            additive_parent, is_flight, allow_cache, own_turn, turned_layer_idx, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
             layers, active_cache,
         } = node;
@@ -505,7 +506,20 @@ impl RuntimeCore {
         }
         if !paint_visible_alpha || !clip_non_empty { *isolate = false; open_cache = false; }
         let o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
-        if !skip_paint && *isolate {
+        let folded_turn_opacity = !skip_paint
+            && *isolate
+            && !own_layer_is_non_opacity
+            && !effect_emitted
+            && blur_hole.is_none()
+            && rounded.is_none()
+            && *fade == [0.0; 4]
+            && turned_layer_idx.is_some_and(|t_idx| {
+                layers.last().is_some_and(|&(owner, idx, _)| owner == i && idx == t_idx)
+            });
+        if folded_turn_opacity {
+            let t_idx = turned_layer_idx.unwrap();
+            self.instances[t_idx].fill[3] = (paint_own * pinh.paint_opacity).clamp(0.0, 1.0);
+        } else if !skip_paint && *isolate {
             let start_idx = self.instances.len();
             layers.push((i, start_idx, self.surfaces.len()));
             let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip,

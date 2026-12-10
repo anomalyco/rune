@@ -439,13 +439,16 @@ impl MaskPipelines {
     }
 
     pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        let mut modes: Vec<BlendMode> = vec![BlendMode::Normal];
+        // At most `BlendMode::COUNT` distinct modes: dedup on the stack in first-seen order.
+        let mut modes = [BlendMode::Normal; BlendMode::COUNT];
+        let mut len = 1;
         for &(_, m, _) in &self.entries {
-            if !modes.contains(&m) {
-                modes.push(m);
+            if !modes[..len].contains(&m) {
+                modes[len] = m;
+                len += 1;
             }
         }
-        for mode in modes {
+        for &mode in &modes[..len] {
             self.ensure(device, format, mode);
         }
     }
@@ -483,29 +486,35 @@ impl Renderer {
     /// Ensures the lazy linear-mask composite pipeline exists for every active target format when
     /// the current frame contains at least one visible masked layer.
     pub fn ensure_mask_layer_pipelines(&mut self, device: &wgpu::Device, plus_lighter: bool) {
-        let mut modes: Vec<BlendMode> = Vec::new();
+        // Runs every frame with an isolated layer: dedup the (at most `BlendMode::COUNT`) modes
+        // on the stack in first-seen order instead of allocating a `Vec`.
+        let mut modes = [BlendMode::Normal; BlendMode::COUNT];
+        let mut len = 0;
         let mut has_mask = false;
         for l in &self.layers.plan {
             if l.planned != Planned::Hidden && l.mask.is_some() {
                 has_mask = true;
-                if !modes.contains(&l.blend_mode) {
-                    modes.push(l.blend_mode);
+                if !modes[..len].contains(&l.blend_mode) {
+                    modes[len] = l.blend_mode;
+                    len += 1;
                 }
             }
         }
         if !has_mask {
             return;
         }
-        if !modes.contains(&BlendMode::Normal) {
-            modes.push(BlendMode::Normal);
+        if !modes[..len].contains(&BlendMode::Normal) {
+            modes[len] = BlendMode::Normal;
+            len += 1;
         }
-        if plus_lighter && !modes.contains(&BlendMode::PlusLighter) {
-            modes.push(BlendMode::PlusLighter);
+        if plus_lighter && !modes[..len].contains(&BlendMode::PlusLighter) {
+            modes[len] = BlendMode::PlusLighter;
+            len += 1;
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
         let cache = self.layers.mask.get_or_insert_with(|| MaskPipelines::new(device, &self.bind_layout));
-        for &mode in &modes {
+        for &mode in &modes[..len] {
             cache.ensure(device, main_fmt, mode);
             cache.ensure(device, layer_fmt, mode);
             for fmt in self.layers.explicit_formats.iter().copied().chain(self.extra.iter().map(|&(f, _)| f)) {

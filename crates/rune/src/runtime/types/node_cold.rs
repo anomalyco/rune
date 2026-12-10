@@ -8,7 +8,7 @@
 
 use super::*;
 
-/// Compact per-node cold metadata kept behind `Cold<NodeCold>` so `Node` stays packed at 192
+/// Compact per-node cold metadata kept behind `Cold<NodeCold>` so `Node` stays packed at 160
 /// bytes and common cold nodes (`label`, `help`, `a11y`, `focus`, `elided`, `transition`,
 /// `scroll`, `memo`) fit within `<= 160` bytes on 64-bit without allocating [`NodeRare`].
 #[derive(Clone)]
@@ -129,6 +129,16 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) data: Vec<crate::el::data::ElData>,
     /// Opt-in Phase 1 independently presented retained 2D layer spec (`El::retained_layer`).
     pub(crate) retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
+    /// `El::window_drag` / `El::no_window_drag` / `El::window_resize` region mode.
+    pub(in crate::runtime) window_drag: crate::el::WindowDrag,
+    /// `El::ime_purpose` content purpose hint (default `ImePurpose::Normal`).
+    pub(in crate::runtime) ime_purpose: crate::ImePurpose,
+    /// Overflow layout spring when `Node::motion_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) motion_overflow: Option<Spring>,
+    /// Overflow `hover_motion_within` pair when `Node::hover_within_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) hover_within_overflow: Option<Box<(Anim, Anim)>>,
+    /// Overflow inset when `Node::inset_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) inset_overflow: Option<[f32; 4]>,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     pub(crate) scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -210,6 +220,11 @@ impl crate::cold::Empty for NodeRare {
         help_anchor: None,
         data: Vec::new(),
         retained_layer: None,
+        window_drag: crate::el::WindowDrag::None,
+        ime_purpose: crate::ImePurpose::Normal,
+        motion_overflow: None,
+        hover_within_overflow: None,
+        inset_overflow: None,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
@@ -262,7 +277,7 @@ impl NodeCold {
         }
         if let Some(f) = self.focus.get()
             && (self.focus.strong_count() == 1
-                || (!memo_active && seen.insert(std::ptr::from_ref(f) as usize)))
+                || (!memo_active && seen.insert(std::ptr::from_ref(f).addr())))
         {
             bytes = bytes
                 .saturating_add(rc_hdr)
@@ -271,7 +286,7 @@ impl NodeCold {
                 .saturating_add(f.return_to.as_ref().map_or(0, String::capacity));
         }
         if let Some(r) = self.rare.get()
-            && (self.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(r) as usize))
+            && (self.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(r).addr()))
         {
             bytes = bytes.saturating_add(rc_hdr).saturating_add(r.retained_bytes());
         }
@@ -301,7 +316,8 @@ impl NodeRare {
             .saturating_add(self.help_cut_target.as_ref().map_or(0, String::capacity))
             .saturating_add(self.help_anchor.as_ref().map_or(0, String::capacity))
             .saturating_add(vec_cap_bytes(&self.data))
-            .saturating_add(opt_box_bytes(&self.retained_layer));
+            .saturating_add(opt_box_bytes(&self.retained_layer))
+            .saturating_add(opt_box_bytes(&self.hover_within_overflow));
         if let Some(lp) = self.live_placeholder.as_deref() {
             bytes = bytes
                 .saturating_add(size_of_val(lp))

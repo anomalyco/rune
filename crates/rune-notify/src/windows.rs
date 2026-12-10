@@ -488,7 +488,9 @@ fn main_window() -> Option<HWND> {
 
 /// A tag Windows accepts for `id`: the id itself, or a hash of a longer one.
 fn tag(id: &str) -> String {
-    if id.chars().count() <= TAG_MAX {
+    // At most `TAG_MAX` bytes is at most `TAG_MAX` chars; past that, stop counting at the first
+    // char beyond the limit instead of walking the whole id.
+    if id.len() <= TAG_MAX || id.chars().nth(TAG_MAX).is_none() {
         return id.to_owned();
     }
     use std::hash::{Hash, Hasher};

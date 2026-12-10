@@ -471,7 +471,7 @@ impl RuntimeCore {
             return None;
         }
         let vbox = self.node_visible_box(i, &p, vp)?;
-        let (alpha, color, surface_opaque) = self.resolve_node_surface(i, n, o)?;
+        let (alpha, color, surface_opaque, resolved_radii) = self.resolve_node_surface(i, n, o, p.radius.0)?;
 
         let uw = (vbox.unclipped[2] - vbox.unclipped[0]).max(0.0);
         let uh = (vbox.unclipped[3] - vbox.unclipped[1]).max(0.0);
@@ -479,7 +479,7 @@ impl RuntimeCore {
         let radii = if vbox.turned {
             [0.0; 4]
         } else {
-            let raw = p.radius.0.map(|v| (sanitize_radius(v) * vbox.sc).min(raw_half));
+            let raw = resolved_radii.map(|v| (sanitize_radius(v) * vbox.sc).min(raw_half));
             clip_radii(vbox.unclipped, vbox.vis, raw)
         };
         let rect = [
@@ -518,7 +518,7 @@ impl RuntimeCore {
     /// Resolves `(alpha, color, solid_opaque_across_box)` for node `i`'s painted surface,
     /// mirroring `paint/build/primitives.rs`. Returns `None` for transparent containers, text-only
     /// leaves, icons, borders, outlines, and shadows.
-    fn resolve_node_surface(&self, i: usize, n: &Node, o: f32) -> Option<(f32, Option<Color>, bool)> {
+    fn resolve_node_surface(&self, i: usize, n: &Node, o: f32, rest_radii: [f32; 4]) -> Option<(f32, Option<Color>, bool, [f32; 4])> {
         let store = self.scene.store();
         #[cfg(any(test, target_os = "macos"))]
         let native_materials_on = self.paint.native_materials();
@@ -539,15 +539,23 @@ impl RuntimeCore {
         };
         let cold = n.vis.cold.get();
         let group_fill = cold.and_then(|c| c.group_fill);
+        let group_radius = cold.and_then(|c| c.group_radius);
+        let hover_radius = cold.and_then(|c| c.hover_radius);
         let parent_group = n
             .parent()
             .and_then(|pi| self.paint.inh_scratch.get(pi))
             .map_or(0.0, |ph| ph.group);
-        let grp_v = if group_fill.is_some() {
+        let grp_v = if group_fill.is_some() || group_radius.is_some() {
             group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, parent_group)
         } else {
             0.0
         };
+        let resolved_radii = paint_tracks::resolve_radius(
+            rest_radii,
+            (group_radius, grp_v),
+            (if focus_flat { None } else { hover_radius }, hov_v),
+            1.0,
+        );
         let (base_fill, fill_replace_w) = if is_native_material {
             (Color::TRANSPARENT, 0.0)
         } else {
@@ -661,7 +669,7 @@ impl RuntimeCore {
             } else {
                 (0.5 * (min_a + max_a) * o).clamp(0.0, 1.0)
             };
-            return (eff_a > SURFACE_ALPHA_EPS).then_some((eff_a, None, guaranteed_opaque));
+            return (eff_a > SURFACE_ALPHA_EPS).then_some((eff_a, None, guaranteed_opaque, resolved_radii));
         }
 
         if uniform_a > SURFACE_ALPHA_EPS {
@@ -669,12 +677,13 @@ impl RuntimeCore {
                 uniform_a,
                 Some(Color { a: uniform_a, ..uniform_fill }),
                 base_opaque,
+                resolved_radii,
             ));
         }
 
         let has_backdrop_blur = n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency;
         if is_native_material || has_backdrop_blur {
-            return Some((o, None, false));
+            return Some((o, None, false, resolved_radii));
         }
 
         None

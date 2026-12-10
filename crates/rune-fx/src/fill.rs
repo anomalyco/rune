@@ -46,9 +46,15 @@ impl Stops {
         Stops { n: n as u8, c }
     }
     /// From sRGB hex colours (0xRRGGBB).
+    /// Converted straight into the inline array (the same first `MAX_STOPS`, the same black
+    /// stop when empty as [`Stops::new`]), with no heap list between.
     pub fn hex(hex: &[u32]) -> Stops {
-        let v: Vec<Rgb> = hex.iter().map(|h| rgb(*h)).collect();
-        Stops::new(&v)
+        let mut c = [Rgb([0.0; 3]); MAX_STOPS];
+        for (d, h) in c.iter_mut().zip(hex) {
+            *d = rgb(*h);
+        }
+        let n = hex.len().clamp(1, MAX_STOPS) as u8;
+        Stops { n, c }
     }
     pub fn as_slice(&self) -> &[Rgb] {
         &self.c[..self.n as usize]

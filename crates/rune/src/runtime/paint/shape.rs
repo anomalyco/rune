@@ -1,5 +1,6 @@
 //! Painter-stream instances for vector shapes (`El::shape`, `El::shape_with`).
 mod gradient;
+mod stroke;
 
 use super::*;
 
@@ -338,7 +339,16 @@ fn ready_triangles(
     (tris, fills)
 }
 
-const MAX_RETAINED_SOLID_VERTS: usize = 2048;
+const MAX_RETAINED_SOLID_VERTS: usize = 8192;
+
+pub(in crate::runtime) fn clear_stroke_cache() {
+    stroke::clear_stroke_cache();
+    SOLID_VERTS_SCRATCH.with(|cell| {
+        if let Ok(mut v) = cell.try_borrow_mut() {
+            *v = Vec::new();
+        }
+    });
+}
 
 thread_local! {
     static SOLID_VERTS_SCRATCH: std::cell::RefCell<Vec<[f32; 2]>> =
@@ -642,9 +652,6 @@ fn push_stroke_segments(
     }
 }
 
-/// Expands a styled or translucent stroke in origin-relative device pixels onto non-overlapping
-/// `KIND_TRIANGLE` instances, preserving uniform stroke width under `view_box` scaling and
-/// matching `KIND_SEGMENT` hairline coverage below 1 device px.
 #[allow(clippy::too_many_arguments)]
 fn push_expanded_stroke(
     out: &mut Vec<Instance>,
@@ -661,48 +668,9 @@ fn push_expanded_stroke(
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    let raw_width_px = width * stroke_k_px;
-    if !raw_width_px.is_finite()
-        || raw_width_px <= 0.0
-        || !origin[0].is_finite()
-        || !origin[1].is_finite()
-        || !k[0].is_finite()
-        || !k[1].is_finite()
-    {
-        return;
-    }
-    let width_px = raw_width_px.max(1.0);
-    let weight = raw_width_px.min(1.0);
-    let eff_fill = [fill[0] * weight, fill[1] * weight, fill[2] * weight, fill[3] * weight];
-    if eff_fill[3] <= 0.0005 {
-        return;
-    }
-    let local_px: Vec<[f32; 2]> = points
-        .iter()
-        .map(|&[px, py]| {
-            if quantize {
-                [pixel_snap::quantize_px(px * k[0]), pixel_snap::quantize_px(py * k[1])]
-            } else {
-                [px * k[0], py * k[1]]
-            }
-        })
-        .collect();
-    let dev_style = style.scaled(stroke_k_px);
-    let (verts, tris) = crate::shape::expand_stroke(&local_px, closed, width_px, &dev_style);
-    if tris.is_empty() {
-        return;
-    }
-    let to_window = |p: [f32; 2]| {
-        let q = [origin[0] + p[0], origin[1] + p[1]];
-        match turn_sc {
-            Some((sin, cos, pivot)) => {
-                let (dx, dy) = (q[0] - pivot[0], q[1] - pivot[1]);
-                [pivot[0] + cos * dx - sin * dy, pivot[1] + sin * dx + cos * dy]
-            }
-            None => q,
-        }
-    };
-    push_triangles(out, &verts, &tris, true, to_window, |_| eff_fill, clip, fade);
+    stroke::push_expanded_stroke(
+        out, points, closed, width, style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade,
+    );
 }
 
 #[cfg(test)]

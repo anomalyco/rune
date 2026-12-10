@@ -367,7 +367,7 @@ impl GlyphCache {
         if Rc::weak_count(layout) == 0 {
             return;
         }
-        let at = Rc::as_ptr(layout) as usize;
+        let at = Rc::as_ptr(layout).addr();
         for (_, e) in self.entries.extract_if(|k, _| k.layout == at) {
             retire(&mut self.spare, e);
         }
@@ -506,12 +506,12 @@ impl GlyphCache {
             match tl {
                 TextLayout::Single(l) => {
                     if Rc::weak_count(l) > 0 {
-                        single.insert(Rc::as_ptr(l) as usize);
+                        single.insert(Rc::as_ptr(l).addr());
                     }
                 }
                 TextLayout::Columns(c) => {
                     if Rc::weak_count(&c.layout) > 0 {
-                        single.insert(Rc::as_ptr(&c.layout) as usize);
+                        single.insert(Rc::as_ptr(&c.layout).addr());
                     }
                 }
                 TextLayout::Paragraphs(p) => {
@@ -519,7 +519,7 @@ impl GlyphCache {
                     let mut any = false;
                     for q in &p.paragraphs {
                         if Rc::weak_count(&q.layout) > 0 {
-                            para_groups.insert(Rc::as_ptr(&q.layout) as usize, g);
+                            para_groups.insert(Rc::as_ptr(&q.layout).addr(), g);
                             any = true;
                         }
                     }
@@ -622,7 +622,7 @@ impl TextSystem {
         let apple = self.glyph_key_tag(skia);
         let inks = if skia { self.windows.inks() } else { self.apple.inks() };
         let key = Key {
-            layout: Rc::as_ptr(layout) as usize,
+            layout: Rc::as_ptr(layout).addr(),
             inks: inks.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)),
             apple,
         };

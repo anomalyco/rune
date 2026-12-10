@@ -201,7 +201,8 @@ impl RuntimeCore {
                     && let Some(laid) = &nodes[k].text_layout()
                 {
                     let n = &nodes[k];
-                    let width = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]) * scale;
+                    let ins = self.tree.tables.node_inset(n);
+                    let width = (n.target[2] - n.target[0] - ins[0] - ins[2]) * scale;
                     h = (h - laid.view().stream_height_lag(width, scale)).max(0.0);
                 }
             }

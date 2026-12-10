@@ -150,7 +150,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
         }
     }
     rels.active_descendant(view, i).map(|j| nodes[j].id.0).hash(&mut h);
-    n.text_cut(view.scale()).hash(&mut h);
+    n.text_cut(view.node_tables(), view.scale()).hash(&mut h);
     let secure = n.is_secure();
     let long_field = text::uses_long_field(view, i);
     (secure, long_field).hash(&mut h);
@@ -164,7 +164,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
                 (
                     pt.id(),
                     pt.view_box_size().map(|[w, h]| [w.to_bits(), h.to_bits()]),
-                    n.inset.map(f32::to_bits),
+                    view.node_inset(n).map(f32::to_bits),
                 ).hash(&mut h);
             } else {
                 match long_key {
@@ -242,13 +242,13 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
     // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
     // changes) alongside the scope that turns it off.
-    (n.selection_off, view.is_caret_browsing_node(n)).hash(&mut h);
+    (n.selection_off(), view.is_caret_browsing_node(n)).hash(&mut h);
     if n.input.is_none() && view.is_caret_browsing_node(n) {
         text::caret_selection(view, i)
             .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
             .hash(&mut h);
     }
-    (view.allowed(i), view.can_focus(i), n.inert, w.delegated_a11y && roles::composite_item(resolved_role)).hash(&mut h);
+    (view.allowed(i), view.can_focus(i), n.inert(), w.delegated_a11y && roles::composite_item(resolved_role)).hash(&mut h);
     if let Some(st) = view.scroll_state(n.id).filter(|_| n.scroll.is_some()) {
         [st.offset.to_bits(), st.max.to_bits(), st.x.offset.to_bits(), st.x.max.to_bits()].hash(&mut h);
         [f64::from(st.drawn_x), st.drawn.y()].map(f64::to_bits).hash(&mut h);
@@ -327,7 +327,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     let mut node = AkNode::new(resolved_role);
     // Disabled is what the app says (or an inert subtree); an element that only contains an
     // open modal isn't. Actions go only where input may.
-    let enabled = !view.node_disabled(i) && !n.inert;
+    let enabled = !view.node_disabled(i) && !n.inert();
     let actionable = enabled && view.allowed(i);
     if let Some(key) = n.key.as_deref() { node.set_author_id(key); }
     let more = n.a11y.more.as_deref();
@@ -496,7 +496,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     }
     // A disabled-but-focusable control (`El::aria_disabled`) can still take assistive focus
     // while activation actions stay gated behind `actionable`.
-    if focusable && !n.inert && view.allowed(i) { node.add_action(Ak::Focus); }
+    if focusable && !n.inert() && view.allowed(i) { node.add_action(Ak::Focus); }
     // What a pointer or keyboard user can do to it, routed to the same handlers.
     if actionable {
         if handlers.is_some_and(|h| h.on_press.is_some()) || input.is_some() || (w.delegated_a11y && roles::composite_item(resolved_role)) { node.add_action(Ak::Click); }

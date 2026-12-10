@@ -48,7 +48,8 @@ fn settle<S: 'static>(rt: &mut Runtime<S>, max_frames: usize) -> usize {
 #[test]
 fn size_invariants_hold() {
     assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 192, "Node must remain 192 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 160, "Node must remain 160 bytes");
     assert_eq!(std::mem::size_of::<TextSpec>(), 112, "TextSpec must remain 112 bytes");
     assert!(std::mem::size_of::<TextCold>() <= 96, "TextCold must remain <= 96 bytes");
 }

@@ -2,6 +2,7 @@
 //! [`super::transform`].
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 
 use oxc_ast::ast::{BindingPattern, ModuleExportName, StringLiteral};
 
@@ -51,15 +52,9 @@ pub(super) fn collect_binding_names<'a>(pat: &BindingPattern<'a>, out: &mut Vec<
 }
 
 pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
-    edits.sort_by(|a, b| {
-        a.start.cmp(&b.start).then_with(|| {
-            // Zero-width inserts at `pos` sort BEFORE non-empty edits starting at `pos` so
-            // trailing `; exports.a = a;` on statement A is never skipped by adjacent statement B.
-            (b.start == b.end)
-                .cmp(&(a.start == a.end))
-                .then_with(|| b.end.cmp(&a.end))
-        })
-    });
+    // Zero-width inserts at `pos` sort BEFORE non-empty edits starting at `pos` so
+    // trailing `; exports.a = a;` on statement A is never skipped by adjacent statement B.
+    edits.sort_by_key(|e| (e.start, e.start != e.end, Reverse(e.end)));
     let mut out = String::with_capacity(source.len() + 128);
     let mut cursor = 0usize;
     for Edit { start, end, text } in edits {
@@ -105,14 +100,9 @@ pub(super) fn needs_asi_semicolon(source: &str, end: usize) -> bool {
         return false;
     }
     let next = skip_ws_and_comments(bytes, end, bytes.len());
-    if next >= bytes.len() {
-        return false;
-    }
-    let has_newline = bytes[end..next].contains(&b'\n');
-    if !has_newline {
-        return false;
-    }
-    matches!(bytes[next], b'(' | b'[' | b'`' | b'/' | b'+' | b'-')
+    next < bytes.len()
+        && bytes[end..next].contains(&b'\n')
+        && matches!(bytes[next], b'(' | b'[' | b'`' | b'/' | b'+' | b'-')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,25 +204,17 @@ fn scan_js(source: &str, mut i: usize, in_template_expr: bool, depth: u8) -> Sca
             prev_paren_stmt_kw = false;
             continue;
         }
-        if c == b'\'' || c == b'"' {
-            i = skip_quoted_string(source, i, c);
-            slash = SlashContext::Div;
-            prev_is_dot = false;
-            prev_paren_stmt_kw = false;
-            continue;
-        }
-        if c == b'`' {
-            match skip_template_literal(source, i + 1, depth) {
-                ScanOutcome::Done(after) => i = after,
+        let literal_end = match c {
+            b'\'' | b'"' => Some(skip_quoted_string(source, i, c)),
+            b'`' => match skip_template_literal(source, i + 1, depth) {
+                ScanOutcome::Done(after) => Some(after),
                 ScanOutcome::NeedsParser => return ScanOutcome::NeedsParser,
-            }
-            slash = SlashContext::Div;
-            prev_is_dot = false;
-            prev_paren_stmt_kw = false;
-            continue;
-        }
-        if c.is_ascii_digit() {
-            i = skip_number_literal(b, i);
+            },
+            b'0'..=b'9' => Some(skip_number_literal(b, i)),
+            _ => None,
+        };
+        if let Some(after) = literal_end {
+            i = after;
             slash = SlashContext::Div;
             prev_is_dot = false;
             prev_paren_stmt_kw = false;
@@ -258,18 +240,18 @@ fn scan_js(source: &str, mut i: usize, in_template_expr: bool, depth: u8) -> Sca
             prev_is_dot = false;
             continue;
         }
+        // Punctuators: only a lone `.` sets `prev_is_dot`; `(` reads `prev_paren_stmt_kw` first.
+        prev_is_dot = false;
         match c {
             b'.' => {
                 if i + 2 < len && b[i + 1] == b'.' && b[i + 2] == b'.' {
                     i += 3;
                     slash = SlashContext::Regex;
-                    prev_is_dot = false;
                 } else {
                     i += 1;
                     slash = SlashContext::Div;
                     prev_is_dot = true;
                 }
-                prev_paren_stmt_kw = false;
             }
             b'+' | b'-' => {
                 if i + 1 < len && b[i + 1] == c {
@@ -281,8 +263,6 @@ fn scan_js(source: &str, mut i: usize, in_template_expr: bool, depth: u8) -> Sca
                     i += 1;
                     slash = SlashContext::Regex;
                 }
-                prev_is_dot = false;
-                prev_paren_stmt_kw = false;
             }
             b'(' => {
                 if paren_depth < 64 {
@@ -295,34 +275,22 @@ fn scan_js(source: &str, mut i: usize, in_template_expr: bool, depth: u8) -> Sca
                 paren_depth += 1;
                 i += 1;
                 slash = SlashContext::Regex;
-                prev_is_dot = false;
-                prev_paren_stmt_kw = false;
             }
             b')' => {
-                if paren_depth > 0 {
-                    paren_depth -= 1;
-                    slash = if paren_depth < 64 {
-                        if (paren_stmt_bits & (1u64 << paren_depth)) != 0 {
-                            SlashContext::Regex
-                        } else {
-                            SlashContext::Div
-                        }
-                    } else {
-                        SlashContext::Ambiguous
-                    };
-                } else {
-                    slash = SlashContext::Ambiguous;
-                }
+                slash = match paren_depth.checked_sub(1) {
+                    Some(d) if d < 64 && (paren_stmt_bits & (1u64 << d)) != 0 => {
+                        SlashContext::Regex
+                    }
+                    Some(d) if d < 64 => SlashContext::Div,
+                    _ => SlashContext::Ambiguous,
+                };
+                paren_depth = paren_depth.saturating_sub(1);
                 i += 1;
-                prev_is_dot = false;
-                prev_paren_stmt_kw = false;
             }
             b'{' => {
                 brace_depth += 1;
                 i += 1;
                 slash = SlashContext::Regex;
-                prev_is_dot = false;
-                prev_paren_stmt_kw = false;
             }
             b'}' => {
                 i += 1;
@@ -331,22 +299,17 @@ fn scan_js(source: &str, mut i: usize, in_template_expr: bool, depth: u8) -> Sca
                 }
                 brace_depth = brace_depth.saturating_sub(1);
                 slash = SlashContext::Ambiguous;
-                prev_is_dot = false;
-                prev_paren_stmt_kw = false;
             }
             b']' => {
                 i += 1;
                 slash = SlashContext::Div;
-                prev_is_dot = false;
-                prev_paren_stmt_kw = false;
             }
             _ => {
                 i += 1;
                 slash = SlashContext::Regex;
-                prev_is_dot = false;
-                prev_paren_stmt_kw = false;
             }
         }
+        prev_paren_stmt_kw = false;
     }
 
     if in_template_expr {
@@ -364,12 +327,9 @@ fn is_unicode_ws(ch: char) -> bool {
 #[inline]
 fn is_line_terminator_at(source: &str, i: usize) -> bool {
     let b = source.as_bytes();
-    if i >= b.len() {
-        return false;
-    }
-    match b[i] {
-        b'\n' | b'\r' => true,
-        0xE2 => i + 2 < b.len() && b[i + 1] == 0x80 && matches!(b[i + 2], 0xA8 | 0xA9),
+    match b.get(i) {
+        Some(b'\n' | b'\r') => true,
+        Some(0xE2) => i + 2 < b.len() && b[i + 1] == 0x80 && matches!(b[i + 2], 0xA8 | 0xA9),
         _ => false,
     }
 }
@@ -419,57 +379,32 @@ fn skip_ident_tail(source: &str, mut i: usize) -> usize {
 
 fn skip_number_literal(b: &[u8], mut i: usize) -> usize {
     let len = b.len();
-    if b[i] == b'0' && i + 1 < len {
-        match b[i + 1] {
-            b'x' | b'X' => {
-                i += 2;
-                while i < len && (b[i].is_ascii_hexdigit() || b[i] == b'_') {
-                    i += 1;
-                }
-                if i < len && b[i] == b'n' {
-                    i += 1;
-                }
-                return i;
-            }
-            b'b' | b'B' => {
-                i += 2;
-                while i < len && matches!(b[i], b'0' | b'1' | b'_') {
-                    i += 1;
-                }
-                if i < len && b[i] == b'n' {
-                    i += 1;
-                }
-                return i;
-            }
-            b'o' | b'O' => {
-                i += 2;
-                while i < len && (matches!(b[i], b'0'..=b'7') || b[i] == b'_') {
-                    i += 1;
-                }
-                if i < len && b[i] == b'n' {
-                    i += 1;
-                }
-                return i;
-            }
-            _ => {}
-        }
-    }
-    while i < len && (b[i].is_ascii_digit() || b[i] == b'_') {
-        i += 1;
-    }
-    if i < len && b[i] == b'.' && !(i + 1 < len && b[i + 1] == b'.') {
-        i += 1;
-        while i < len && (b[i].is_ascii_digit() || b[i] == b'_') {
+    // Skips ASCII digits valid in `radix` and `_` separators starting at `i`.
+    let skip_digits = |mut i: usize, radix: u32| {
+        while i < len && (char::from(b[i]).is_digit(radix) || b[i] == b'_') {
             i += 1;
         }
-    }
-    if i < len && matches!(b[i], b'e' | b'E') {
-        i += 1;
-        if i < len && matches!(b[i], b'+' | b'-') {
-            i += 1;
+        i
+    };
+    let radix = match b.get(i + 1) {
+        Some(b'x' | b'X') if b[i] == b'0' => 16,
+        Some(b'b' | b'B') if b[i] == b'0' => 2,
+        Some(b'o' | b'O') if b[i] == b'0' => 8,
+        _ => 10,
+    };
+    if radix != 10 {
+        i = skip_digits(i + 2, radix);
+    } else {
+        i = skip_digits(i, 10);
+        if i < len && b[i] == b'.' && !(i + 1 < len && b[i + 1] == b'.') {
+            i = skip_digits(i + 1, 10);
         }
-        while i < len && (b[i].is_ascii_digit() || b[i] == b'_') {
+        if i < len && matches!(b[i], b'e' | b'E') {
             i += 1;
+            if i < len && matches!(b[i], b'+' | b'-') {
+                i += 1;
+            }
+            i = skip_digits(i, 10);
         }
     }
     if i < len && b[i] == b'n' {

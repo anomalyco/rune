@@ -117,47 +117,50 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
     let slot = bar_map();
     let mut guard = slot.borrow_mut();
     let bars = &mut guard.0;
-    if bars.len() >= KEPT && !bars.contains_key(area_path) {
+    // Every build and pointer move looks its bar up: a hit borrows `area_path` and never
+    // allocates a key.
+    if let Some(hit) = bars.get(area_path) {
+        return Rc::clone(hit);
+    }
+    if bars.len() >= KEPT {
         bars.retain(|_, bar| Rc::strong_count(bar) > 1);
         if bars.len() >= KEPT {
             bars.clear();
         }
     }
-    bars.entry(area_path.to_owned())
-            .or_insert_with(|| {
-                Rc::new(Bar {
-                    pos: Cell::new(ScrollPos::default()),
-                    state: Cell::new(BarState::Uninit),
-                    press: Cell::new(Grip::Idle),
-                    reach: Cell::new(Reach::Away),
-                    arrow_hover: Cell::new(ArrowHit::None),
-                    over_track: Cell::new(false),
-                    inside: Cell::new(false),
-                    target: Cell::new(false),
-                    corner: Cell::new(0.0),
-                    style: Cell::new(None),
-                    last_now: Cell::new(0.0),
-                    hit_gate: Cell::new(HitGate::Off),
-                    track: Live::new([0.0; 4]),
-                    hit_rect: Live::new([0.0; 4]),
-                    slot: Live::new([0.0; 4]),
-                    slot_hit: Live::new([0.0; 4]),
-                    thumb: Live::new([0.0; 4]),
-                    fill: Live::new(Color::TRANSPARENT),
-                    track_fill: Live::new(Color::TRANSPARENT),
-                    track_border: Live::new(Color::TRANSPARENT),
-                    opacity: Live::new(1.0),
-                    hit: Live::new(0.0),
-                    hover_hit: Live::new(0.0),
-                    arrow_start: Live::new([0.0; 4]),
-                    arrow_end: Live::new([0.0; 4]),
-                    arrow_start_fill: Live::new(Color::TRANSPARENT),
-                    arrow_end_fill: Live::new(Color::TRANSPARENT),
-                    arrow_start_ink: Live::new(Color::TRANSPARENT),
-                    arrow_end_ink: Live::new(Color::TRANSPARENT),
-                })
-            })
-            .clone()
+    let created = Rc::new(Bar {
+        pos: Cell::new(ScrollPos::default()),
+        state: Cell::new(BarState::Uninit),
+        press: Cell::new(Grip::Idle),
+        reach: Cell::new(Reach::Away),
+        arrow_hover: Cell::new(ArrowHit::None),
+        over_track: Cell::new(false),
+        inside: Cell::new(false),
+        target: Cell::new(false),
+        corner: Cell::new(0.0),
+        style: Cell::new(None),
+        last_now: Cell::new(0.0),
+        hit_gate: Cell::new(HitGate::Off),
+        track: Live::new([0.0; 4]),
+        hit_rect: Live::new([0.0; 4]),
+        slot: Live::new([0.0; 4]),
+        slot_hit: Live::new([0.0; 4]),
+        thumb: Live::new([0.0; 4]),
+        fill: Live::new(Color::TRANSPARENT),
+        track_fill: Live::new(Color::TRANSPARENT),
+        track_border: Live::new(Color::TRANSPARENT),
+        opacity: Live::new(1.0),
+        hit: Live::new(0.0),
+        hover_hit: Live::new(0.0),
+        arrow_start: Live::new([0.0; 4]),
+        arrow_end: Live::new([0.0; 4]),
+        arrow_start_fill: Live::new(Color::TRANSPARENT),
+        arrow_end_fill: Live::new(Color::TRANSPARENT),
+        arrow_start_ink: Live::new(Color::TRANSPARENT),
+        arrow_end_ink: Live::new(Color::TRANSPARENT),
+    });
+    bars.insert(area_path.to_owned(), Rc::clone(&created));
+    created
 }
 
 /// The thumb's top and length on a track `track` points long, for a viewport scrolled to `at`.

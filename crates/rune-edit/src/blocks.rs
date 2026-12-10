@@ -22,11 +22,7 @@ impl<T> SharedSlice<T> {
     pub(crate) const EMPTY: Self = Self(None);
 
     pub(crate) fn from_vec(v: Vec<T>) -> Self {
-        if v.is_empty() {
-            Self(None)
-        } else {
-            Self(Some(Arc::from(v)))
-        }
+        Self((!v.is_empty()).then(|| Arc::from(v)))
     }
 
     #[inline]
@@ -50,7 +46,7 @@ impl<T> SharedSlice<T> {
 
     #[inline]
     pub(crate) fn data_ptr(&self) -> Option<usize> {
-        self.0.as_ref().map(|a| Arc::as_ptr(a).cast::<()>() as usize)
+        Some(Arc::as_ptr(self.0.as_ref()?).cast::<()>().addr())
     }
 
     #[inline]
@@ -80,10 +76,7 @@ impl<T> SharedSlice<T> {
     where
         T: Clone,
     {
-        let mut v = Vec::with_capacity(self.len() + 1);
-        v.extend_from_slice(self.as_slice());
-        v.push(value);
-        self.0 = Some(Arc::from(v));
+        self.extend_from_iter([value]);
     }
 
     pub(crate) fn extend_from_iter(&mut self, iter: impl IntoIterator<Item = T>)
@@ -109,8 +102,7 @@ impl<T> SharedSlice<T> {
         if s.iter().all(&mut keep) {
             return;
         }
-        let v: Vec<T> = s.iter().filter(|item| keep(item)).cloned().collect();
-        *self = Self::from_vec(v);
+        *self = Self::from_vec(s.iter().filter(|item| keep(item)).cloned().collect());
     }
 }
 
@@ -131,11 +123,8 @@ impl<T> Clone for SharedSlice<T> {
 impl<T: PartialEq> PartialEq for SharedSlice<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || **a == **b,
-            _ => false,
-        }
+        // `Some` is never empty, so a `None`/`Some` pair compares unequal.
+        self.ptr_eq(other) || self.as_slice() == other.as_slice()
     }
 }
 
@@ -203,6 +192,15 @@ fn push_run(out: &mut Vec<BlockRun>, start: usize, end: usize, block: Block) {
     }
 }
 
+/// Pushes the parts of `runs` that lie before line `before`.
+fn push_runs_before(out: &mut Vec<BlockRun>, runs: &[BlockRun], before: usize) {
+    for &r in runs {
+        if (r.start as usize) < before {
+            push_run(out, r.start as usize, (r.end as usize).min(before), r.block);
+        }
+    }
+}
+
 /// Immutable, shared sparse representation of per-line [`Block`] attributes.
 ///
 /// Empty (`None`) whenever every line in the document is [`Block::Paragraph`].
@@ -243,15 +241,11 @@ impl SparseBlocks {
     /// Block attribute for 0-based `line` (`Block::Paragraph` if unstyled or past the last run).
     #[inline]
     pub(crate) fn get(&self, line: usize) -> Block {
-        let runs = self.0.as_slice();
-        if runs.is_empty() {
-            return Block::Paragraph;
-        }
         let Ok(line) = u32::try_from(line) else {
             return Block::Paragraph;
         };
-        let idx = runs.partition_point(|r| r.end <= line);
-        match runs.get(idx) {
+        let runs = self.0.as_slice();
+        match runs.get(runs.partition_point(|r| r.end <= line)) {
             Some(r) if r.start <= line => r.block,
             _ => Block::Paragraph,
         }
@@ -283,10 +277,9 @@ impl SparseBlocks {
     pub(crate) fn to_dense(&self, line_count: usize) -> Vec<Block> {
         let mut out = vec![Block::Paragraph; line_count];
         for r in self.0.as_slice() {
-            let s = (r.start as usize).min(line_count);
             let e = (r.end as usize).min(line_count);
-            if s < e {
-                out[s..e].fill(r.block);
+            if let Some(lines) = out.get_mut(r.start as usize..e) {
+                lines.fill(r.block);
             }
         }
         out
@@ -305,12 +298,8 @@ impl SparseBlocks {
         excluded: Block,
     ) -> Option<usize> {
         debug_assert_ne!(excluded, Block::Paragraph);
-        let start = after_line.saturating_add(1);
-        if start >= line_count {
-            return None;
-        }
         let runs = self.0.as_slice();
-        let mut cur = start;
+        let mut cur = after_line.saturating_add(1);
         let mut idx = runs.partition_point(|r| (r.end as usize) <= cur);
         while cur < line_count {
             match runs.get(idx) {
@@ -333,20 +322,18 @@ impl SparseBlocks {
         let runs = self.0.as_slice();
         let mut cur = before_line - 1;
         let mut idx = runs.partition_point(|r| (r.start as usize) <= cur);
-        loop {
-            if idx > 0 {
-                let r = runs[idx - 1];
-                if (r.start as usize) <= cur && cur < (r.end as usize) && r.block == excluded {
-                    if r.start == 0 {
-                        return None;
-                    }
-                    cur = r.start as usize - 1;
-                    idx -= 1;
-                    continue;
-                }
+        while idx > 0 {
+            let r = runs[idx - 1];
+            if (r.start as usize) > cur || cur >= (r.end as usize) || r.block != excluded {
+                break;
             }
-            return Some(cur);
+            if r.start == 0 {
+                return None;
+            }
+            cur = r.start as usize - 1;
+            idx -= 1;
         }
+        Some(cur)
     }
 
     pub(crate) fn set(&mut self, line: usize, block: Block) -> bool {
@@ -370,19 +357,14 @@ impl SparseBlocks {
         let end = last.saturating_add(1);
         let runs = self.0.as_slice();
         if runs.is_empty() {
-            let b = f(Block::Paragraph).normalize();
-            if b == Block::Paragraph {
-                return false;
-            }
-            let mut out = Vec::with_capacity(1);
-            push_run(&mut out, first, end, b);
+            let mut out = Vec::new();
+            push_run(&mut out, first, end, f(Block::Paragraph).normalize());
             return self.0.replace_if_changed(out);
         }
         let mut out = Vec::with_capacity(runs.len() + 2);
         let mut cur = first;
         for &r in runs {
-            let rs = r.start as usize;
-            let re = r.end as usize;
+            let (rs, re) = (r.start as usize, r.end as usize);
             if re <= first {
                 push_run(&mut out, rs, re, r.block);
                 continue;
@@ -431,27 +413,19 @@ impl SparseBlocks {
         let next_blk = next_blk.normalize();
         let removed = line_b - line_a;
         let runs = self.0.as_slice();
-        if runs.is_empty()
-            && merged == Block::Paragraph
-            && (added == 0 || next_blk == Block::Paragraph)
-        {
+        let plain_insert =
+            merged == Block::Paragraph && (added == 0 || next_blk == Block::Paragraph);
+        if runs.is_empty() && plain_insert {
             return false;
         }
         if removed == 0 && added == 0 {
             return self.set(line_a, merged);
         }
-        if runs.last().is_some_and(|r| (r.end as usize) <= line_a)
-            && merged == Block::Paragraph
-            && (added == 0 || next_blk == Block::Paragraph)
-        {
+        if plain_insert && runs.last().is_some_and(|r| (r.end as usize) <= line_a) {
             return false;
         }
         let mut out = Vec::with_capacity(runs.len() + 2);
-        for &r in runs {
-            if (r.start as usize) < line_a {
-                push_run(&mut out, r.start as usize, (r.end as usize).min(line_a), r.block);
-            }
-        }
+        push_runs_before(&mut out, runs, line_a);
         push_run(&mut out, line_a, line_a + 1, merged);
         if added > 0 {
             push_run(&mut out, line_a + 1, line_a + 1 + added, next_blk);
@@ -484,26 +458,17 @@ impl SparseBlocks {
             return false;
         }
         let mut out = Vec::with_capacity(runs.len() + src.runs().len() + 1);
-        for &r in runs {
-            if (r.start as usize) < dst_start {
-                push_run(&mut out, r.start as usize, (r.end as usize).min(dst_start), r.block);
-            }
-        }
+        push_runs_before(&mut out, runs, dst_start);
         for &r in src.runs() {
-            let s = (r.start as usize).max(src_start);
-            let e = (r.end as usize).min(src_end);
-            if s < e {
-                push_run(
-                    &mut out,
-                    dst_start + (s - src_start),
-                    dst_start + (e - src_start),
-                    r.block,
-                );
-            }
+            // Offsets into `src_start..src_end`; runs outside it come out empty.
+            let s = (r.start as usize).max(src_start) - src_start;
+            let e = (r.end as usize).min(src_end).saturating_sub(src_start);
+            push_run(&mut out, dst_start + s, dst_start + e, r.block);
         }
         for &r in runs {
             if (r.end as usize) > dst_end {
-                push_run(&mut out, (r.start as usize).max(dst_end), r.end as usize, r.block);
+                let s = (r.start as usize).max(dst_end);
+                push_run(&mut out, s, r.end as usize, r.block);
             }
         }
         self.0.replace_if_changed(out)
@@ -527,16 +492,16 @@ impl SparseBlocks {
                 && r.block.normalize() == r.block
                 && allowed_blocks.is_none_or(|bits| bits & r.block.kind_bit() != 0)
         });
-        if all_ok && (!has_rule || !any_non_empty_rule(runs, text)) {
+        if all_ok && (!has_rule || non_empty_rules(runs, text).next().is_none()) {
             return false;
         }
-        let bad_rules = if has_rule {
-            collect_non_empty_rules(runs, text)
+        let bad_rules: Vec<usize> = if has_rule {
+            non_empty_rules(runs, text).collect()
         } else {
             Vec::new()
         };
+        let mut bad_rules = bad_rules.into_iter().peekable();
         let mut out = Vec::with_capacity(runs.len());
-        let mut bad_idx = 0;
         for &r in runs {
             let s = (r.start as usize).min(line_count);
             let e = (r.end as usize).min(line_count);
@@ -549,16 +514,14 @@ impl SparseBlocks {
             {
                 blk = Block::Paragraph;
             }
-            if blk == Block::Rule && !bad_rules.is_empty() {
-                while bad_idx < bad_rules.len() && bad_rules[bad_idx] < s {
-                    bad_idx += 1;
-                }
+            if blk == Block::Rule {
+                // Split the rule run around every non-empty line in `s..e`.
                 let mut cur = s;
-                while bad_idx < bad_rules.len() && bad_rules[bad_idx] < e {
-                    let bad = bad_rules[bad_idx];
-                    push_run(&mut out, cur, bad, Block::Rule);
-                    cur = bad + 1;
-                    bad_idx += 1;
+                while let Some(bad) = bad_rules.next_if(|&bad| bad < e) {
+                    if bad >= s {
+                        push_run(&mut out, cur, bad, Block::Rule);
+                        cur = bad + 1;
+                    }
                 }
                 push_run(&mut out, cur, e, Block::Rule);
             } else {
@@ -569,48 +532,19 @@ impl SparseBlocks {
     }
 }
 
-fn is_rule_at(runs: &[BlockRun], cursor: &mut usize, line: usize) -> bool {
-    while *cursor < runs.len() && (runs[*cursor].end as usize) <= line {
-        *cursor += 1;
-    }
-    runs.get(*cursor)
-        .is_some_and(|r| (r.start as usize) <= line && r.block == Block::Rule)
-}
-
-fn any_non_empty_rule(runs: &[BlockRun], text: &str) -> bool {
+/// Ascending indices of `text` lines that are non-empty and covered by a [`Block::Rule`] run.
+fn non_empty_rules<'a>(runs: &'a [BlockRun], text: &'a str) -> impl Iterator<Item = usize> + 'a {
     let mut cursor = 0;
-    let mut line_start = 0;
-    let mut idx = 0;
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'\n' {
-            if line_start < i && is_rule_at(runs, &mut cursor, idx) {
-                return true;
-            }
-            line_start = i + 1;
-            idx += 1;
+    text.split('\n').enumerate().filter_map(move |(line, s)| {
+        if s.is_empty() {
+            return None;
         }
-    }
-    line_start < text.len() && is_rule_at(runs, &mut cursor, idx)
-}
-
-fn collect_non_empty_rules(runs: &[BlockRun], text: &str) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut cursor = 0;
-    let mut line_start = 0;
-    let mut idx = 0;
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'\n' {
-            if line_start < i && is_rule_at(runs, &mut cursor, idx) {
-                out.push(idx);
-            }
-            line_start = i + 1;
-            idx += 1;
+        while cursor < runs.len() && (runs[cursor].end as usize) <= line {
+            cursor += 1;
         }
-    }
-    if line_start < text.len() && is_rule_at(runs, &mut cursor, idx) {
-        out.push(idx);
-    }
-    out
+        let r = runs.get(cursor)?;
+        ((r.start as usize) <= line && r.block == Block::Rule).then_some(line)
+    })
 }
 
 const STATIC_PARAGRAPHS_LEN: usize = 1024;
@@ -640,9 +574,7 @@ impl BlockStore {
 
     #[inline]
     pub(crate) fn invalidate_cache(&mut self) {
-        if self.cache.get().is_some() {
-            self.cache = OnceLock::new();
-        }
+        self.cache.take();
     }
 
     #[inline]
@@ -701,7 +633,9 @@ impl BlockStore {
         added: usize,
         next_blk: Block,
     ) {
-        let changed = self.runs.splice_lines(line_a, line_b, merged, added, next_blk);
+        let changed = self
+            .runs
+            .splice_lines(line_a, line_b, merged, added, next_blk);
         if changed || added != line_b - line_a {
             self.invalidate_cache();
         }
@@ -733,7 +667,9 @@ impl BlockStore {
         if self.runs.is_empty() && line_count <= STATIC_PARAGRAPHS_LEN {
             return &STATIC_PARAGRAPHS[..line_count];
         }
-        let cached = self.cache.get_or_init(|| Arc::from(self.runs.to_dense(line_count)));
+        let cached = self
+            .cache
+            .get_or_init(|| Arc::from(self.runs.to_dense(line_count)));
         &cached[..line_count.min(cached.len())]
     }
 }

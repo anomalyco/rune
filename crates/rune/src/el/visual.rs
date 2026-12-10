@@ -306,6 +306,11 @@ pub struct VisualCold {
     pub(crate) hover_scale: Option<f32>,
     /// `El::group_scale`: target scale multiplier while the nearest ancestor hover group is lit.
     pub(crate) group_scale: Option<f32>,
+    /// `El::hover_radius`: replacement uniform corner radius (in points) while hovered.
+    pub(crate) hover_radius: Option<f32>,
+    /// `El::group_radius`: replacement uniform corner radius (in points) while the nearest ancestor
+    /// hover group is lit.
+    pub(crate) group_radius: Option<f32>,
     /// `El::brightness_motion`: curve override for `El::brightness` changes.
     pub(crate) brightness_motion: Option<Box<Anim>>,
     /// Cold 5×4 sRGB colour-matrix filter for this element and its subtree (`El::color_matrix`,
@@ -445,6 +450,8 @@ impl Empty for VisualCold {
         press_brightness: None,
         hover_scale: None,
         group_scale: None,
+        hover_radius: None,
+        group_radius: None,
         brightness_motion: None,
         color_matrix: None,
         blend_mode: crate::blend_mode::BlendMode::Normal,
@@ -698,12 +705,18 @@ impl VisualFlags {
 }
 
 impl Visual {
-    /// Whether hover on this element paints a fill, border or brightness state of its own
-    /// (`El::hover`, `El::hover_fill`, `El::hover_border`, or `El::hover_brightness`).
+    /// Whether hover on this element paints a fill, border, corner radius or brightness state of
+    /// its own (`El::hover`, `El::hover_fill`, `El::hover_border`, `El::hover_radius`, or
+    /// `El::hover_brightness`).
     #[inline]
     pub(crate) fn tracks_hover_paint(&self) -> bool {
         self.hover().a > 0.0
-            || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some() || c.hover_brightness.is_some())
+            || self.cold.get().is_some_and(|c| {
+                c.hover_fill.is_some()
+                    || c.hover_border.is_some()
+                    || c.hover_radius.is_some()
+                    || c.hover_brightness.is_some()
+            })
     }
 
     /// Whether hover or an ancestor hover group scales this element (`El::hover_scale` or

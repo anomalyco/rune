@@ -71,7 +71,7 @@ impl HostTemplates {
             .capacity()
             .saturating_mul(std::mem::size_of::<(u64, HostTemplate)>() + 1);
         for t in self.entries.values() {
-            if seen_shared.insert(Rc::as_ptr(&t.entries) as *const CachedEntry as usize) {
+            if seen_shared.insert(Rc::as_ptr(&t.entries).cast::<()>().addr()) {
                 bytes = bytes.saturating_add(
                     RC_HEADER.saturating_add(
                         t.entries
@@ -85,7 +85,7 @@ impl HostTemplates {
                         .saturating_add(prop_retained_bytes(&entry.prop));
                 }
             }
-            if seen_shared.insert(Rc::as_ptr(&t._pinned) as usize) {
+            if seen_shared.insert(Rc::as_ptr(&t._pinned).addr()) {
                 bytes = bytes
                     .saturating_add(RC_HEADER.saturating_add(std::mem::size_of::<PinGuard>()));
             }
@@ -111,7 +111,7 @@ impl Templates {
                         .saturating_mul(std::mem::size_of::<(Box<str>, Color)>()),
                 )
                 .saturating_add(t.colors.iter().map(|(n, _)| n.len()).sum::<usize>());
-            if seen_shared.insert(Rc::as_ptr(&t._pinned) as usize) {
+            if seen_shared.insert(Rc::as_ptr(&t._pinned).addr()) {
                 bytes = bytes
                     .saturating_add(RC_HEADER.saturating_add(std::mem::size_of::<PinGuard>()));
             }

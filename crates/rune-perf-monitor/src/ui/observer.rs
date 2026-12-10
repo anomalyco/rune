@@ -299,7 +299,7 @@ impl PerfObserverHandle {
     /// Opaque pointer identity distinguishing independent window monitor instances in `memo`.
     #[inline]
     pub(crate) fn identity(&self) -> usize {
-        Rc::as_ptr(&self.core) as usize
+        Rc::as_ptr(&self.core).addr()
     }
 
     /// Passive live bar revision cell passed to `El::shape_with_rev`.

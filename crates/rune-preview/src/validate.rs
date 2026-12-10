@@ -3,6 +3,7 @@
 //! Structural, bounds, capability, path-safety, and canonical security validation for
 //! [`PreviewManifest`].
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use super::manifest::{
@@ -104,7 +105,14 @@ impl PreviewManifest {
             if !asset_paths.insert(asset.path.as_str()) {
                 return Err(format!("duplicate asset path {:?}", asset.path));
             }
-            if !asset_paths_lower.insert(asset.path.to_ascii_lowercase()) {
+            // ASCII fast path: a path with no upper-case ASCII is its own lower-case key, so
+            // it's borrowed; only mixed-case paths allocate their folded copy.
+            let lower = if asset.path.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(asset.path.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(asset.path.as_str())
+            };
+            if !asset_paths_lower.insert(lower) {
                 return Err(format!(
                     "case-colliding asset path {:?} is disallowed for cross-platform safety",
                     asset.path

@@ -53,7 +53,7 @@ impl Renderer<'_> {
         if inner.is_empty() {
             return Rc::from("");
         }
-        let key = (std::ptr::from_ref(quote_block) as usize, first_task, flow.cols, flow.lists);
+        let key = (std::ptr::from_ref(quote_block).addr(), first_task, flow.cols, flow.lists);
         if let Some((_, _, cached)) = quote_plain_cache.get(&key) {
             return cached.clone();
         }
@@ -61,7 +61,7 @@ impl Renderer<'_> {
             if grand.is_empty() {
                 return Rc::from("");
             }
-            let child_key = (std::ptr::from_ref(child) as usize, first_task, flow.cols, flow.lists);
+            let child_key = (std::ptr::from_ref(child).addr(), first_task, flow.cols, flow.lists);
             if let Some(&(task_delta, breaks, ref cached)) = quote_plain_cache.get(&child_key) {
                 let rc = cached.clone();
                 quote_plain_cache.insert(key, (task_delta, breaks, rc.clone()));
@@ -157,7 +157,7 @@ fn plain_iter(
                         }
                         if here.is_none()
                             && let Some(&(task_delta, breaks, ref cached)) =
-                                cache.get(&(std::ptr::from_ref(b) as usize, *task, *cols, *lists))
+                                cache.get(&(std::ptr::from_ref(b).addr(), *task, *cols, *lists))
                         {
                             *task += task_delta;
                             if !cached.is_empty() {

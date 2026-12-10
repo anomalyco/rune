@@ -9,12 +9,13 @@
 //!    `ClipboardCmd`): keeps the device linked for the clipboard worker's peer reads and writes.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use rustc_hash::{FxHashMap, FxHashSet};
 use wayland_backend::client::{Backend, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
@@ -36,9 +37,9 @@ use crate::runtime::Waker;
 
 thread_local! {
     /// Whether each display offers data-control, where the clipboard worker reads on its own connection.
-    static DATA_CONTROL: RefCell<HashMap<usize, bool>> = RefCell::new(HashMap::new());
+    static DATA_CONTROL: RefCell<FxHashMap<usize, bool>> = RefCell::new(FxHashMap::default());
     /// Displays where `wl_data_device_manager` binding failed, avoiding repeated roundtrips.
-    static UNAVAILABLE_CLIPBOARD: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static UNAVAILABLE_CLIPBOARD: RefCell<FxHashSet<usize>> = RefCell::new(FxHashSet::default());
 }
 
 pub(super) fn clear_probe_caches() {
@@ -86,12 +87,12 @@ impl Drop for ClipboardHold {
     fn drop(&mut self) {
         CONTROLLERS.try_with(|map| {
             let mut map = map.borrow_mut();
-            let remove = map.get_mut(&self.display).is_some_and(|controller| {
-                controller.release_clipboard(self.token);
-                controller.is_empty()
-            });
-            if remove {
-                map.remove(&self.display);
+            // One probe: release through the entry and remove it in place once empty.
+            if let Entry::Occupied(mut entry) = map.entry(self.display) {
+                entry.get_mut().release_clipboard(self.token);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
             }
         }).ok();
     }
@@ -107,7 +108,6 @@ pub(crate) fn hold_clipboard(window: &winit::window::Window, wake: Waker) -> Opt
         return None;
     }
     CONTROLLERS.with(|map| {
-        use std::collections::hash_map::Entry;
         let mut map = map.borrow_mut();
         let controller = match map.entry(display_ptr) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -175,7 +175,6 @@ pub(crate) fn ensure_clipboard_for_display(display: RawDisplayHandle) {
         return;
     }
     CONTROLLERS.with(|map| {
-        use std::collections::hash_map::Entry;
         let mut map = map.borrow_mut();
         match map.entry(display_ptr) {
             Entry::Occupied(mut entry) => {

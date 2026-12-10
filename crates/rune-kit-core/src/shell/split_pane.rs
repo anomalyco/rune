@@ -169,16 +169,26 @@ fn split_map() -> Rc<RefCell<SplitMap>> {
 fn kept(slot: &RefCell<SplitMap>, path: &str, axis: SplitAxis) -> Rc<SplitDrag> {
     let mut guard = slot.borrow_mut();
     let map = &mut guard.0;
-    if map.len() >= KEPT_SPLITS && !map.contains_key(path) {
-        map.retain(|_, v| Rc::strong_count(v) > 1 || v.is_dragging());
-        if map.len() >= KEPT_SPLITS { map.retain(|_, v| v.is_dragging()); }
-    }
-    let entry = map.entry(path.to_owned()).or_insert_with(|| Rc::new(SplitDrag::new(axis)));
+    // Every build looks its split up: a hit borrows `path` and never allocates a key.
+    let entry = match map.get(path) {
+        Some(hit) => Rc::clone(hit),
+        None => {
+            if map.len() >= KEPT_SPLITS {
+                map.retain(|_, v| Rc::strong_count(v) > 1 || v.is_dragging());
+                if map.len() >= KEPT_SPLITS {
+                    map.retain(|_, v| v.is_dragging());
+                }
+            }
+            let created = Rc::new(SplitDrag::new(axis));
+            map.insert(path.to_owned(), Rc::clone(&created));
+            created
+        }
+    };
     if entry.axis.get() != axis {
         entry.axis.set(axis);
         entry.span.set(0.0);
     }
-    Rc::clone(entry)
+    entry
 }
 
 fn has_active_drag(slot: &RefCell<SplitMap>) -> bool {

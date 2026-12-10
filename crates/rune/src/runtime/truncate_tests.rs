@@ -300,7 +300,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
     single.frame(0.0);
     let n = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
     assert!(n.elided.is_none(), "single grapheme is clipped rather than replaced by an ellipsis");
-    assert!(n.text_cut(scale), "clipped single grapheme still counts as truncated for tooltips");
+    assert!(n.text_cut(&single.tree.tables, scale), "clipped single grapheme still counts as truncated for tooltips");
     let (x0, x1) = (n.target[0] * scale, n.target[2] * scale);
     let glyphs: Vec<_> = single.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
     assert!(!glyphs.is_empty());
@@ -698,7 +698,7 @@ fn truncate_middle_with_tail_longer_than_string_and_zero_tail() {
     single.frame(0.0);
     let wn = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("w")).unwrap();
     assert!(wn.elided.is_none());
-    assert!(wn.text_cut(2.0));
+    assert!(wn.text_cut(&single.tree.tables, 2.0));
 }
 
 #[test]

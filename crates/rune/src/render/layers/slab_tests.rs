@@ -618,3 +618,326 @@ fn renderer_trim_unused_shrinks_layer_slabs_and_draws_surviving_pixels_without_p
     let right = px(12, 8);
     assert!(right[2] > 230 && right[0] < 15 && right[1] < 15, "surviving nested child must be blue, got {right:?}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn renderer_trim_unused_enforces_warm_spare_caps_and_shrinks_layer_slabs() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    assert_eq!(rest::WARM_SPARE_TARGETS, 4);
+    assert_eq!(rest::WARM_SPARE_BYTES, 1024 * 1024);
+    assert_eq!(rest::warm_spare_bytes(4), 1024 * 1024);
+    assert_eq!(rest::warm_spare_bytes(8), 2 * 1024 * 1024);
+    assert_eq!(rest::SPARE_TRIM_GRACE_FRAMES, 120);
+
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let images = crate::pixels::ImageAtlas::default();
+
+    // 20 isolated layers grow LayerSlabs 16 -> 32; dropping to 2 live parks 18 fresh spares.
+    let burst: Vec<Instance> = (0..20)
+        .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.4, 0.8, 1.0]))
+        .collect();
+    renderer.prepare(device, queue, &mut atlas, &burst, (400, 64));
+    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+
+    let small: Vec<Instance> = (0..2)
+        .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.8, 0.2, 0.2, 1.0]))
+        .collect();
+    renderer.prepare(device, queue, &mut atlas, &small, (400, 64));
+    assert_eq!(renderer.spare_layers(), 18);
+    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+
+    // Active trim_unused caps warm spares to 4 targets (<= 1 MiB) and shrinks LayerSlabs 32 -> 16.
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.spare_layers(), rest::WARM_SPARE_TARGETS);
+    assert_eq!(
+        renderer.layers.slabs.capacity(),
+        INITIAL_CAPACITY,
+        "4-target warm spare cap must allow trim_layer_slabs to shrink 32 -> 16 immediately",
+    );
+    assert!(renderer.residency().check_invariants());
+
+    // 4 medium spares (512x256 @ 4 B/px = 512 KiB each = 2 MiB total) get capped to <= 1 MiB.
+    let mut renderer2 = Renderer::new(device, OFFSCREEN_FORMAT);
+    let medium: Vec<Instance> = (0..4)
+        .flat_map(|i| isolated_group([(i as f32) * 512.0, 0.0, 512.0, 256.0], [0.2, 0.6, 0.4, 1.0]))
+        .collect();
+    renderer2.prepare(device, queue, &mut atlas, &medium, (2048, 512));
+    renderer2.prepare(device, queue, &mut atlas, &[], (2048, 512));
+    assert_eq!(renderer2.spare_layers(), 4);
+    let before_bytes: u64 = renderer2.layers.spare.iter().map(Renderer::target_bytes).sum();
+    assert!(before_bytes > rest::WARM_SPARE_BYTES);
+
+    renderer2.trim_unused(&mut atlas.resident_caches, &images);
+    let after_bytes: u64 = renderer2.layers.spare.iter().map(Renderer::target_bytes).sum();
+    assert!(
+        after_bytes <= rest::WARM_SPARE_BYTES,
+        "trim_unused must enforce 1 MiB warm spare byte cap, got {after_bytes}",
+    );
+    assert_eq!(renderer2.spare_layers(), 2);
+
+    // A single spare larger than 1 MiB (1024x512 @ 4 B/px = 2 MiB) is evicted completely.
+    let oversized = isolated_group([0.0, 0.0, 1024.0, 512.0], [0.5, 0.3, 0.7, 1.0]);
+    renderer2.prepare(device, queue, &mut atlas, &oversized, (1024, 512));
+    renderer2.prepare(device, queue, &mut atlas, &[], (1024, 512));
+    renderer2.trim_unused(&mut atlas.resident_caches, &images);
+    assert!(
+        renderer2.layers.spare.iter().all(|t| Renderer::target_bytes(t) <= rest::WARM_SPARE_BYTES),
+        "oversized spare above 1 MiB must be dropped by trim_unused",
+    );
+    assert!(renderer2.residency().check_invariants());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn renderer_trim_unused_evicts_spares_after_120_drawn_frames_and_compacts_high_slots() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let images = crate::pixels::ImageAtlas::default();
+
+    // Park 3 spares at frame_stamp == 1; one empty prepare parks them and advances stamp to 2 (age 1).
+    let trio: Vec<Instance> = (0..3)
+        .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.4, 0.8, 1.0]))
+        .collect();
+    renderer.prepare(device, queue, &mut atlas, &trio, (128, 64));
+    renderer.prepare(device, queue, &mut atlas, &[], (128, 64));
+    assert_eq!(renderer.spare_layers(), 3);
+
+    // Age 1 (< 120): warm spares stay resident across trim_unused.
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.spare_layers(), 3);
+
+    // Advance 118 more frames (age == 119 < 120): spares still stay resident.
+    for _ in 0..(rest::SPARE_TRIM_GRACE_FRAMES - 2) {
+        renderer.prepare(device, queue, &mut atlas, &[], (128, 64));
+    }
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.spare_layers(), 3, "spares below 120-frame TTL must stay warm");
+
+    // One more frame reaches age == 120: trim_unused evicts all aged spares and clears slabs.
+    renderer.prepare(device, queue, &mut atlas, &[], (128, 64));
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.spare_layers(), 0, "spares >= 120 frames old must be evicted");
+    assert_eq!(renderer.layers.slabs.capacity(), 0);
+    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+
+    // Even when the freshest surviving spare sits at a high slab slot (slot 19), trim_unused
+    // compacts spare slots down near 0 so LayerSlabs shrinks 32 -> 16 and rebinds cleanly.
+    let mut renderer2 = Renderer::new(device, OFFSCREEN_FORMAT);
+    let burst: Vec<Instance> = (0..20)
+        .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.4, 0.8, 1.0]))
+        .collect();
+    renderer2.prepare(device, queue, &mut atlas, &burst, (400, 64));
+    let small: Vec<Instance> = (0..2)
+        .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.8, 0.2, 0.2, 1.0]))
+        .collect();
+    renderer2.prepare(device, queue, &mut atlas, &small, (400, 64));
+    assert_eq!(renderer2.spare_layers(), 18);
+    let stamp = renderer2.layers.frame_stamp;
+    let max_spare = renderer2
+        .layers
+        .spare
+        .iter_mut()
+        .max_by_key(|t| t.slab_slot.index())
+        .expect("spare exists");
+    assert!(max_spare.slab_slot.index() >= INITIAL_CAPACITY);
+    max_spare.last_used = stamp;
+    let hi_slot = max_spare.slab_slot.index();
+    for t in &mut renderer2.layers.spare {
+        if t.slab_slot.index() != hi_slot {
+            t.last_used = 0;
+        }
+    }
+    renderer2.layers.frame_stamp = stamp + rest::SPARE_TRIM_GRACE_FRAMES - 1;
+
+    renderer2.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer2.spare_layers(), 1, "only the fresh high-slot spare survives");
+    assert_eq!(renderer2.layers.slabs.capacity(), INITIAL_CAPACITY);
+    let slab_gen = renderer2.layers.slabs.generation();
+    for t in renderer2.layers.targets.iter().flatten().chain(&renderer2.layers.spare) {
+        assert!(t.slab_slot.index() < INITIAL_CAPACITY);
+        assert_eq!(t.slab_gen, slab_gen);
+    }
+    assert!(renderer2.residency().check_invariants());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tick_retained_age_advances_frame_stamp_when_only_spare_is_non_empty() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let images = crate::pixels::ImageAtlas::default();
+
+    // Park 2 uncached spares so `retained` and `tiled.retained` are both empty while `spare` is non-empty.
+    let pair: Vec<Instance> = (0..2)
+        .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.5, 0.8, 1.0]))
+        .collect();
+    renderer.prepare(device, queue, &mut atlas, &pair, (128, 64));
+    renderer.prepare(device, queue, &mut atlas, &[], (128, 64));
+    assert!(renderer.layers.retained.is_empty());
+    assert!(renderer.layers.tiled.retained.is_empty());
+    assert_eq!(renderer.spare_layers(), 2);
+
+    let stamp_before = renderer.layers.frame_stamp;
+    for _ in 0..rest::SPARE_TRIM_GRACE_FRAMES {
+        renderer.layers.tick_retained_age();
+    }
+    assert_eq!(
+        renderer.layers.frame_stamp,
+        stamp_before + rest::SPARE_TRIM_GRACE_FRAMES,
+        "tick_retained_age must advance frame_stamp when only spare is non-empty",
+    );
+
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.spare_layers(), 0);
+
+    // Once spare is also empty, tick_retained_age is a no-op.
+    let stamp_empty = renderer.layers.frame_stamp;
+    renderer.layers.tick_retained_age();
+    assert_eq!(renderer.layers.frame_stamp, stamp_empty);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn non_shrinking_compaction_rebinds_nested_child_composite_after_parent_slot_reuse() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let images = crate::pixels::ImageAtlas::default();
+    let (w, h) = (400u32, 64u32);
+
+    let make_blockers = || -> Vec<Instance> {
+        (0..10)
+            .flat_map(|i| isolated_group([(i as f32) * 14.0, 0.0, 12.0, 12.0], [0.1, 0.7, 0.2, 1.0]))
+            .collect()
+    };
+    // Parent P uses a 192x64 bucket (> 2x a 64x64 bucket) so 12x12 layers can never claim P's spare.
+    let make_parent_and_cached_child = || -> Vec<Instance> {
+        let mut child_open = Instance::begin_layer([112.0, 16.0, 64.0, 32.0], NO_CLIP, LayerSpec::default());
+        child_open.params[3] = 1.0;
+        child_open.radii = crate::render::pack_u64_f32(777);
+        child_open.uv = crate::render::pack_u64_f32(1);
+        vec![
+            Instance::begin_layer([16.0, 16.0, 192.0, 32.0], NO_CLIP, LayerSpec { opacity: 0.99, ..Default::default() }),
+            solid([16.0, 16.0, 192.0, 32.0], [1.0, 0.0, 0.0, 1.0]),
+            child_open,
+            solid([112.0, 16.0, 64.0, 32.0], [0.0, 0.0, 1.0, 1.0]),
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ]
+    };
+
+    // Frame 1: 10 blockers (slots 0..10) + 6 temps (10..16) + parent P (slot 16, 192x64 bucket) +
+    // cached child C (slot 17) + 2 temps (18..20) = 20 targets -> LayerSlabs grows 16 -> 32.
+    let mut frame1 = make_blockers();
+    for i in 0..6 {
+        frame1.extend(isolated_group([150.0 + (i as f32) * 14.0, 0.0, 12.0, 12.0], [0.4, 0.4, 0.4, 1.0]));
+    }
+    frame1.extend(make_parent_and_cached_child());
+    for i in 0..2 {
+        frame1.extend(isolated_group([260.0 + (i as f32) * 14.0, 0.0, 12.0, 12.0], [0.4, 0.4, 0.4, 1.0]));
+    }
+    renderer.prepare(device, queue, &mut atlas, &frame1, (w, h));
+    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+    let out1 = Offscreen::new(device, w, h);
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc1, &out1.view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.submit(queue, enc1);
+
+    let (p_identity, p_slot_before) = renderer
+        .layers
+        .targets
+        .iter()
+        .flatten()
+        .find(|t| t.texture.width() == 192)
+        .map(|t| (t.identity, t.slab_slot.index()))
+        .expect("parent P live target");
+    assert_eq!(p_slot_before, 16);
+    let c_before = renderer
+        .layers
+        .targets
+        .iter()
+        .flatten()
+        .find(|t| t.cache == Some((777, 1)))
+        .expect("cached child C live target");
+    assert_eq!(c_before.composite_parent, Some((p_identity, p_slot_before)));
+
+    // Frame 2: only the 10 blockers stay live (hi >= 10 > 32/4 = 8 -> blocks slab shrink!).
+    // C moves to `retained`; P and 8 temps move to `spare`.
+    let blockers = make_blockers();
+    renderer.prepare(device, queue, &mut atlas, &blockers, (w, h));
+    assert_eq!(renderer.layers.retained.len(), 1);
+    assert_eq!(renderer.layers.retained[0].composite_parent, Some((p_identity, p_slot_before)));
+    let stamp = renderer.layers.frame_stamp;
+    for t in &mut renderer.layers.spare {
+        t.last_used = if t.identity == p_identity { stamp } else { 0 };
+    }
+
+    // Active trim_unused drops 5 temp spares (freeing slots 13..16), compacts P from slot 16 -> 13,
+    // and hits the non-shrinking `else if compacted` path (generation unchanged, capacity still 32).
+    let gen_before = renderer.layers.slabs.generation();
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2, "10 live blockers must prevent shrink");
+    assert_eq!(renderer.layers.slabs.generation(), gen_before, "non-shrinking compaction keeps slab generation");
+    let p_slot_after = renderer
+        .layers
+        .spare
+        .iter()
+        .find(|t| t.identity == p_identity)
+        .expect("parent P survived as warm spare")
+        .slab_slot
+        .index();
+    assert!(p_slot_after < p_slot_before, "parent P must compact into a lower free slot");
+
+    // Frame 3: 10 blockers + 6 extra 12x12 layers (reclaiming old slot 16 with a distant rect) +
+    // reopened P (claims its 192x64 spare at `p_slot_after` with `p_identity`) + cached C (hits retained).
+    let mut frame3 = make_blockers();
+    for i in 0..6 {
+        frame3.extend(isolated_group([300.0 + (i as f32) * 14.0, 0.0, 12.0, 12.0], [0.6, 0.6, 0.1, 1.0]));
+    }
+    frame3.extend(make_parent_and_cached_child());
+    renderer.prepare(device, queue, &mut atlas, &frame3, (w, h));
+    assert_eq!(renderer.layers.slabs.generation(), gen_before);
+    assert!(
+        renderer
+            .layers
+            .targets
+            .iter()
+            .flatten()
+            .any(|t| t.identity != p_identity && t.slab_slot.index() == p_slot_before),
+        "old parent slot {p_slot_before} must be reused by an unrelated layer",
+    );
+    let c_after = renderer
+        .layers
+        .targets
+        .iter()
+        .flatten()
+        .find(|t| t.cache == Some((777, 1)))
+        .expect("cached child C revived");
+    assert_eq!(
+        c_after.composite_parent,
+        Some((p_identity, p_slot_after)),
+        "cached child C must rebind composite to parent P's compacted slot even without slab_gen bump",
+    );
+
+    let out3 = Offscreen::new(device, w, h);
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc3, &out3.view, [0.0, 0.0, 0.0, 1.0]);
+    out3.copy(&mut enc3);
+    renderer.submit(queue, enc3);
+    let pixels = out3.read(device);
+    let px = |x: usize, y: usize| {
+        let o = (y * w as usize + x) * 4;
+        [pixels[o], pixels[o + 1], pixels[o + 2]]
+    };
+    let left = px(40, 32);
+    assert!(left[0] > 230 && left[1] < 15 && left[2] < 15, "parent P left half must be red, got {left:?}");
+    let right = px(140, 32);
+    assert!(right[2] > 230 && right[0] < 15 && right[1] < 15, "cached child C right half must be blue, got {right:?}");
+}

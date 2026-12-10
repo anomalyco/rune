@@ -508,7 +508,9 @@ mod spec {
                 if !found_sub { push(label); }
             }
         }
-        dirs.sort_by(|a, b| {
+        // `seen` keeps every `rel_path` unique, so the key is a total order and an unstable sort
+        // is exact.
+        dirs.sort_unstable_by(|a, b| {
             let rank = |t: DirType| match t { DirType::Fixed | DirType::Threshold => 0u8, DirType::Scalable => 1u8 };
             (rank(a.dir_type), a.size.saturating_mul(a.scale), &a.rel_path).cmp(&(rank(b.dir_type), b.size.saturating_mul(b.scale), &b.rel_path))
         });
@@ -555,11 +557,13 @@ mod spec {
 
     fn lookup_in_theme(index: &ThemeIndex, stem: &str, size: u32, scale: u32) -> Option<PathBuf> {
         if index.theme_roots.is_empty() || index.directories.is_empty() { return None; }
+        // Both file names are built once per lookup, not once per directory and root probed.
+        let files = [format!("{stem}.png"), format!("{stem}.svg")];
         let check_dir = |dir: &ThemeDir| -> Option<PathBuf> {
             for root in &index.theme_roots {
                 let base = root.join(&dir.rel_path);
-                for ext in ["png", "svg"] {
-                    let candidate = base.join(format!("{stem}.{ext}"));
+                for file in &files {
+                    let candidate = base.join(file);
                     if candidate.is_file() { return Some(candidate); }
                 }
             }
@@ -569,7 +573,8 @@ mod spec {
             if dir.matches_size(size, scale) && let Some(found) = check_dir(dir) { return Some(found); }
         }
         let mut ranked: Vec<usize> = (0..index.directories.len()).collect();
-        ranked.sort_by_key(|&i| {
+        // The trailing index `i` makes every key unique, so an unstable sort is exact.
+        ranked.sort_unstable_by_key(|&i| {
             let d = &index.directories[i];
             (d.size_distance(size, scale), !d.covers(size, scale), d.scale != scale, i)
         });

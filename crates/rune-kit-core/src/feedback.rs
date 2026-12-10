@@ -311,7 +311,8 @@ fn arc_icon(v: f32) -> &'static Icon {
         return i;
     }
     let a = step as f32 / 50.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-    let (x, y) = (8.0 + 6.0 * a.cos(), 8.0 + 6.0 * a.sin());
+    let (sin, cos) = a.sin_cos();
+    let (x, y) = (8.0 + 6.0 * cos, 8.0 + 6.0 * sin);
     let large = if step > 25 { 1 } else { 0 };
     let body: &'static str = if step == 0 {
         ""

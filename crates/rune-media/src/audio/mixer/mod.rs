@@ -2,21 +2,19 @@
 //! sample-boundary solo/mute/gain/pan automation, pre-allocated mixing buffers, and direct
 //! [`AudioOutput`](super::AudioOutput) pull-mode integration.
 
-mod track;
+mod output;
 #[cfg(test)]
 mod tests;
+mod track;
 
-pub use track::TrackConfig;
-pub use track::TrackHandle;
-pub use track::TrackId;
-pub use track::TrackRole;
+pub use output::AudioMixerOutput;
+pub use track::{TrackConfig, TrackHandle, TrackId, TrackRole};
 
+use super::MAX_CHANNELS;
 use super::scrub::{PcmWindowSource, ScrubError, sanitize_sample, validate_pcm_format};
-use super::{AudioOutput, AudioOutputError, AudioOutputSpec, MAX_CHANNELS};
-use crate::lock::{lock, try_lock};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use track::{AtomicTrackControls, MAX_LINEAR_GAIN, TrackSlot, stereo_pan_gains};
 
 /// Default pre-allocated per-track read block size in frames.
@@ -487,21 +485,10 @@ impl MultiTrackMixer {
         for track in &mut self.tracks {
             let muted = track.controls.is_muted();
             let solo = track.controls.is_solo();
-            let audible = match solo_mode {
-                SoloMode::SoloInPlace => {
-                    if any_solo {
-                        solo && !muted
-                    } else {
-                        !muted
-                    }
-                }
-                SoloMode::SoloOverridesMute => {
-                    if any_solo {
-                        solo
-                    } else {
-                        !muted
-                    }
-                }
+            let audible = if any_solo {
+                solo && (solo_mode == SoloMode::SoloOverridesMute || !muted)
+            } else {
+                !muted
             };
             let target_gain = if audible { track.controls.gain() } else { 0.0 };
             let prev_gain = if track.gain_initialized {
@@ -643,144 +630,29 @@ fn accumulate_frame(src: &[f32], dst: &mut [f32], gain: f32, pan_l: f32, pan_r: 
     let src_ch = src.len();
     let dst_ch = dst.len();
     if dst_ch == 2 {
-        if src_ch == 1 {
-            let s = sanitize_sample(src[0]) * gain;
-            dst[0] += s * pan_l;
-            dst[1] += s * pan_r;
+        let l = sanitize_sample(src[0]) * gain;
+        let r = if src_ch == 1 {
+            l
         } else {
-            let l = sanitize_sample(src[0]) * gain;
-            let r = sanitize_sample(src[1]) * gain;
-            dst[0] += l * pan_l;
-            dst[1] += r * pan_r;
-        }
+            sanitize_sample(src[1]) * gain
+        };
+        dst[0] += l * pan_l;
+        dst[1] += r * pan_r;
         return;
     }
     if dst_ch == 1 {
-        let mut sum = 0.0f32;
-        for &sample in src {
-            sum += sanitize_sample(sample);
-        }
+        let sum = src
+            .iter()
+            .fold(0.0f32, |sum, &sample| sum + sanitize_sample(sample));
         dst[0] += (sum / (src_ch.max(1) as f32)) * gain;
         return;
     }
     if src_ch == 1 {
         let s = sanitize_sample(src[0]) * gain;
-        for out_s in dst.iter_mut() {
-            *out_s += s;
-        }
+        dst.iter_mut().for_each(|out_s| *out_s += s);
         return;
     }
-    let copy_ch = src_ch.min(dst_ch);
-    for c in 0..copy_ch {
-        dst[c] += sanitize_sample(src[c]) * gain;
-    }
-}
-
-/// Real-time [`AudioOutput`] driver backed by a [`MultiTrackMixer`] through
-/// [`AudioOutputSpec::on_render`].
-///
-/// Per-track [`TrackHandle`] controls remain completely lock-free on the UI thread while playback
-/// renders sample-exact audio on the audio worker. The real-time render callback acquires the mixer
-/// strictly via non-blocking `try_lock` and emits silence on brief contention rather than blocking.
-#[derive(Clone)]
-pub struct AudioMixerOutput {
-    mixer: Arc<Mutex<MultiTrackMixer>>,
-    base_frame: Arc<AtomicU64>,
-    output: AudioOutput,
-}
-
-impl fmt::Debug for AudioMixerOutput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AudioMixerOutput")
-            .field("position_frame", &self.position_frame())
-            .field("output", &self.output)
-            .finish()
-    }
-}
-
-impl AudioMixerOutput {
-    /// Opens a real OS audio stream (or silent fallback in headless mode) driven by `mixer`.
-    pub fn open(mixer: MultiTrackMixer, spec: AudioOutputSpec) -> Result<Self, AudioOutputError> {
-        Self::open_inner(mixer, spec, AudioOutput::open)
-    }
-
-    /// Opens a silent clock-paced virtual audio stream driven by `mixer` (works on all targets,
-    /// including `wasm32`).
-    pub fn open_silent(
-        mixer: MultiTrackMixer,
-        spec: AudioOutputSpec,
-    ) -> Result<Self, AudioOutputError> {
-        Self::open_inner(mixer, spec, AudioOutput::open_silent)
-    }
-
-    fn open_inner(
-        mixer: MultiTrackMixer,
-        spec: AudioOutputSpec,
-        open_fn: impl FnOnce(AudioOutputSpec) -> Result<AudioOutput, AudioOutputError>,
-    ) -> Result<Self, AudioOutputError> {
-        let shared_mixer = Arc::new(Mutex::new(mixer));
-        let base_frame = Arc::new(AtomicU64::new(0));
-        let cb_mixer = shared_mixer.clone();
-        let cb_base = base_frame.clone();
-
-        let configured = spec.on_render(move |dst, info| {
-            let timeline_frame = cb_base
-                .load(Ordering::Acquire)
-                .saturating_add(info.frame_index());
-            let frames = dst.len() / usize::from(info.channels()).max(1);
-            let Some(mut m) = try_lock(&cb_mixer) else {
-                dst.fill(0.0);
-                return frames;
-            };
-            match m.mix_block(timeline_frame, dst) {
-                Ok(mixed) => mixed,
-                Err(_) => {
-                    dst.fill(0.0);
-                    frames
-                }
-            }
-        });
-
-        let output = open_fn(configured)?;
-        Ok(Self {
-            mixer: shared_mixer,
-            base_frame,
-            output,
-        })
-    }
-
-    /// Starts or resumes playback without blocking.
-    pub fn play(&self) {
-        self.output.play();
-    }
-
-    /// Pauses playback without blocking.
-    pub fn pause(&self) {
-        self.output.pause();
-    }
-
-    /// Seeks the timeline playback anchor to `frame` and flushes buffered device audio.
-    pub fn seek_frame(&self, frame: u64) {
-        self.base_frame.store(frame, Ordering::Release);
-        self.output.flush();
-    }
-
-    /// Current heard timeline frame (`base_frame + heard_frames`).
-    #[must_use]
-    pub fn position_frame(&self) -> u64 {
-        self.base_frame
-            .load(Ordering::Acquire)
-            .saturating_add(self.output.position().heard_frames())
-    }
-
-    /// Schedules a sample-exact [`MixerEvent`] on the underlying mixer.
-    pub fn schedule_event(&self, event: MixerEvent) -> Result<(), MixerError> {
-        lock(&self.mixer).schedule_event(event)
-    }
-
-    /// Accesses the underlying [`AudioOutput`] handle.
-    #[must_use]
-    pub fn output(&self) -> &AudioOutput {
-        &self.output
+    for (out_s, &sample) in dst.iter_mut().zip(src) {
+        *out_s += sanitize_sample(sample) * gain;
     }
 }

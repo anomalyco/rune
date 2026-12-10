@@ -23,7 +23,7 @@ use crate::aspect::{
     flex_child_aspect_override, forward_style_methods, grid_child_aspect_override,
     impl_core_style_passthrough, round_dim, round_lpa,
 };
-use crate::store::{BoxLayout, LayoutStore, RetainedSlot, SlotChildIter};
+use crate::store::{LayoutStore, RetainedSlot, SlotChildIter};
 use crate::style::CompactStyle;
 
 const NONE_DETAIL: DetailedLayoutInfo = DetailedLayoutInfo::None;
@@ -123,11 +123,6 @@ where
     }
 
     #[inline(always)]
-    fn slot_mut(&mut self, node_id: NodeId) -> &mut RetainedSlot {
-        &mut self.store.slots[u64::from(node_id) as usize]
-    }
-
-    #[inline(always)]
     fn container_style(&self, node_id: NodeId) -> AspectStyle<'_> {
         let style = &self.slot(node_id).style;
         let aspect = if style.aspect_ratio().is_some() {
@@ -157,7 +152,7 @@ where
         let round_for_parent = core::mem::replace(&mut self.in_whole_rows_col, false);
         let prev_ctx = self.container_ctx.take();
         if inputs.run_mode == RunMode::PerformHiddenLayout {
-            self.slot_mut(node_id).box_layout = BoxLayout::ZERO;
+            self.store.clear_box_layout(u64::from(node_id) as usize);
             let out = compute_hidden_layout(self, node_id);
             self.in_whole_rows_col = round_for_parent;
             self.container_ctx = prev_ctx;
@@ -329,7 +324,7 @@ where
 
     #[inline(always)]
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        self.slot_mut(node_id).box_layout = BoxLayout::from_taffy(layout);
+        self.store.set_box_layout(u64::from(node_id) as usize, layout);
     }
 
     #[inline(always)]
@@ -365,10 +360,14 @@ where
 
     #[inline(always)]
     fn get_detailed_layout_info(&self, node_id: NodeId) -> &DetailedLayoutInfo {
-        self.slot(node_id)
-            .grid_info
-            .as_deref()
-            .unwrap_or(&NONE_DETAIL)
+        if self.store.grid_infos.is_empty() {
+            &NONE_DETAIL
+        } else {
+            self.store
+                .grid_infos
+                .get(&u64::from(node_id))
+                .unwrap_or(&NONE_DETAIL)
+        }
     }
 }
 
@@ -378,17 +377,27 @@ where
 {
     #[inline(always)]
     fn cache_get(&mut self, node_id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-        self.slot_mut(node_id).cache.get(input)
+        let idx = u64::from(node_id) as usize;
+        let store = &mut *self.store;
+        let slot = &mut store.slots[idx];
+        slot.cache.get(slot.cache_overflow, &store.cache_overflows, input)
     }
 
     #[inline(always)]
     fn cache_store(&mut self, node_id: NodeId, input: &LayoutInput, layout_output: LayoutOutput) {
-        self.slot_mut(node_id).cache.store(input, layout_output);
+        let idx = u64::from(node_id) as usize;
+        let store = &mut *self.store;
+        let slot = &mut store.slots[idx];
+        slot.cache
+            .store(&mut slot.cache_overflow, &mut store.cache_overflows, input, layout_output);
     }
 
     #[inline(always)]
     fn cache_clear(&mut self, node_id: NodeId) {
-        self.slot_mut(node_id).cache.clear();
+        let idx = u64::from(node_id) as usize;
+        let store = &mut *self.store;
+        let slot = &mut store.slots[idx];
+        slot.cache.clear(&mut slot.cache_overflow, &mut store.cache_overflows);
     }
 }
 
@@ -497,8 +506,8 @@ where
 
     #[inline(always)]
     fn set_detailed_grid_info(&mut self, node_id: NodeId, detailed_grid_info: DetailedGridInfo) {
-        self.slot_mut(node_id).grid_info = Some(Box::new(DetailedLayoutInfo::Grid(Box::new(
-            detailed_grid_info,
-        ))));
+        self.store
+            .grid_infos
+            .insert(u64::from(node_id), DetailedLayoutInfo::Grid(Box::new(detailed_grid_info)));
     }
 }

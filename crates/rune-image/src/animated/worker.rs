@@ -6,9 +6,13 @@
 //! animation, keeps at most `MAX_DECODERS` decoders holding `MAX_DECODER_BYTES` open (closing
 //! the least recently used), and exits after `IDLE_EXIT` with no queued work.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+// Decoder ids are internal `u64`s no input chooses: Fx hashing (`rune_core::HashMap`) skips
+// SipHash on every decode turn's lookup.
+use rune_core::HashMap;
 
 use super::stream::{BeginDecision, FinishOutcome, SlotEffect, StreamMotion};
 use super::{CodecFrames, decode_frame_mips, open_frames};
@@ -110,7 +114,7 @@ pub(crate) struct WorkerEngine<S: FrameSource> {
 
 impl<S: FrameSource> WorkerEngine<S> {
     pub(crate) fn new(source: S) -> Self {
-        Self { source, decoders: HashMap::new(), bytes: 0, uses: 0 }
+        Self { source, decoders: HashMap::default(), bytes: 0, uses: 0 }
     }
 
     #[cfg(test)]

@@ -697,3 +697,101 @@ fn retire_set_poll_due_prunes_dropped_busy_gpu_before_deadline() {
         "note: software adapter ({adapter_name}) could not keep queued work in flight; skipping dropped-busy-gpu prune assertion",
     );
 }
+
+#[test]
+fn give_back_false_retires_dropped_retained_damage_non_blockingly_and_skips_empty_rest() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::el()
+            .w_full()
+            .h_full()
+            .fill(crate::Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 })
+            .child(
+                crate::el()
+                    .absolute(4.0, 4.0)
+                    .size(16.0, 16.0)
+                    .fill(crate::Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }),
+            )
+    }
+    let Some(mut busy) = BusyGpu::try_new() else { return };
+    let size = (32u32, 32u32);
+    let mut rt = Runtime::new((), view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Empty visible idle rest (no retained damage allocated): must NOT arm deferred retirement
+    //    even while unrelated GPU work is in flight.
+    {
+        busy.drain();
+        let mut renderer = Renderer::new(&busy.gpu.device, OFFSCREEN_FORMAT);
+        let mut retire = Retire::default();
+        let (_, _done) = busy.submit_busy(busy.attempts()[0]);
+        retire.give_back(&busy.gpu, &mut renderer, rt.core_mut(), false, crate::time::now(), ResidencyDetail::Owners);
+        assert_eq!(
+            retire.deadline(),
+            None,
+            "give_back(false) with no retained damage must not arm Retire::Pending",
+        );
+        busy.drain();
+    }
+
+    // 2. Visible idle rest that drops an allocated retained damage texture MUST schedule
+    //    non-blocking retirement (`retire_now`) so DX12/Vulkan/iOS actually free the texture
+    //    while idle without blocking on in-flight work.
+    let target = busy.gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("retire-idle-damage-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let mut overlapped = false;
+    for &planned in busy.attempts() {
+        busy.drain();
+        let mut renderer = Renderer::new(&busy.gpu.device, OFFSCREEN_FORMAT);
+        let clear = rt.clear_color();
+        for _ in 0..2 {
+            let core = rt.core_mut();
+            renderer.prepare_ui(&busy.gpu.device, &busy.gpu.queue, &mut core.text.atlas, &core.instances, size);
+            renderer.arm_damage(&busy.gpu.device, &busy.gpu.queue, &[[0, 0, 16, 16]], clear, size, OFFSCREEN_FORMAT, true);
+            let mut enc = busy.gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &target_view, clear);
+            assert_eq!(renderer.damage_drawn(), Ok(crate::render::KeptDraw::Whole));
+            renderer.submit(&busy.gpu.queue, enc);
+        }
+        assert!(renderer.has_retained_damage());
+
+        let mut retire = Retire::default();
+        let started = crate::time::now();
+        let (chunks, done) = busy.submit_busy(planned);
+        retire.give_back(&busy.gpu, &mut renderer, rt.core_mut(), false, crate::time::now(), ResidencyDetail::Owners);
+        assert!(!busy.gpu.is_lost());
+        assert!(!renderer.has_retained_damage(), "give_back(false) must release retained damage");
+        if !done.load(Ordering::Acquire) {
+            assert!(
+                retire.deadline().is_some(),
+                "give_back(false) dropping retained damage while GPU is busy must arm deferred Retire",
+            );
+            let wait = crate::time::now();
+            while let Some(due) = retire.deadline() {
+                assert!(wait.elapsed() < Duration::from_secs(5), "deferred idle damage retirement did not finish");
+                std::thread::sleep(Duration::from_millis(2));
+                retire.poll_due(due);
+            }
+            assert!(done.load(Ordering::Acquire), "in-flight idle damage work retired via poll_due");
+            overlapped = true;
+            break;
+        }
+        if !busy.async_window {
+            busy.drain();
+            assert_eq!(retire.deadline(), None);
+            break;
+        }
+        busy.per_chunk = busy.per_chunk.min(started.elapsed() / chunks.max(1));
+    }
+    if !overlapped {
+        assert!(!busy.async_window, "give_back(false) with dropped damage must retire without blocking");
+    }
+}

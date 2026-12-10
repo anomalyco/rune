@@ -193,7 +193,8 @@ pub fn step_preview_mode(
         }
         PreviewEvent::RequestInteractive => match state {
             PreviewMode::InteractiveReady { entry_asset, .. } => {
-                let entry = entry_asset.clone();
+                // Moved out of the state it replaces: one copy (for the effect), not two.
+                let entry = std::mem::take(entry_asset);
                 *state = PreviewMode::InteractiveLoading {
                     entry_asset: entry.clone(),
                 };
@@ -216,7 +217,8 @@ pub fn step_preview_mode(
         },
         PreviewEvent::InteractiveLoaded { handoff_ms } => {
             if let PreviewMode::InteractiveLoading { entry_asset } = state {
-                let entry = entry_asset.clone();
+                // Moved out of the state it replaces: no copy.
+                let entry = std::mem::take(entry_asset);
                 *state = PreviewMode::InteractiveActive {
                     entry_asset: entry,
                     handoff_ms,

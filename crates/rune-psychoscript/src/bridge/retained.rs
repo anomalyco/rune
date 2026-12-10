@@ -112,7 +112,7 @@ impl Session {
     /// via `seen_shared`. Does not include allocator metadata or opaque host user-data payloads.
     pub(crate) fn host_retained_bytes(&self, seen_shared: &mut HashSet<usize>) -> usize {
         let mut bytes = 0usize;
-        if seen_shared.insert(Rc::as_ptr(&self.garbage) as usize) {
+        if seen_shared.insert(Rc::as_ptr(&self.garbage).addr()) {
             bytes = bytes.saturating_add(
                 RC_HEADER + std::mem::size_of::<RefCell<Vec<psychoscript::Root>>>(),
             );
@@ -124,7 +124,7 @@ impl Session {
             }
         }
         if let Some(table) = self.user_data_table()
-            && seen_shared.insert(Rc::as_ptr(&table) as usize)
+            && seen_shared.insert(Rc::as_ptr(&table).addr())
         {
             bytes = bytes.saturating_add(RC_HEADER + std::mem::size_of::<UserDataTable>());
             if let Ok(map) = table.try_borrow() {

@@ -80,7 +80,7 @@ impl ColorCache {
     pub(crate) fn key_addr(&self, name: &str) -> Option<usize> {
         self.entries
             .get_key_value(name)
-            .map(|(k, _)| k.as_ptr() as usize)
+            .map(|(k, _)| k.as_ptr().addr())
     }
 
     #[cfg(test)]

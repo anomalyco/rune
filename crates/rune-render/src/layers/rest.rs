@@ -1,14 +1,14 @@
 //! Layer pool memory reporting, rest/trim reclamation, backdrop sizing, and cache stats.
 
 mod residency;
+#[cfg(not(target_arch = "wasm32"))]
+mod spare;
 
 use super::plan::Disposition;
 use super::*;
-
-/// Warm spare layer target pool kept during periodic active soft trims (`Renderer::trim_unused`),
-/// keeping menus and hovers instant without hoarding 8 MiB (SDR) / 16 MiB (HDR) of old resize/popup targets forever.
 #[cfg(not(target_arch = "wasm32"))]
-const WARM_SPARE_BYTES: u64 = 4 * 1024 * 1024;
+pub use spare::{SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_BYTES, WARM_SPARE_TARGETS, warm_spare_bytes};
+
 /// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
 #[cfg(not(target_arch = "wasm32"))]
 const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
@@ -562,25 +562,15 @@ impl Renderer {
         }
     }
 
-    /// What a window at rest gives back (`window::rest`): every spare target (the first menu,
-    /// hover or session after it makes its own again, within a frame's run-to-run spread on an
-    /// Iris Xe), cache textures no layer drew last frame, GPU textures of image atlas pages that
-    /// `ImageAtlas::rest` already freed, the shared layer buffer slabs when zero targets remain,
-    /// and the backdrop copies, blur pyramid, and idle `BackdropBlur` persistent handles when no
-    /// blur is active. On macOS (where `Retire::give_back` polls non-blockingly first), visible
-    /// idle rest also releases the retained partial-damage frame texture so Metal frees it
-    /// immediately (blit/clear pipelines stay cached and periodic active `trim_unused` keeps it
-    /// warm); Windows and Linux skip polling on visible idle rest to avoid post-poll stalls, so
-    /// they drop it only with `all` (or after sustained whole-frame expiry in `RetainedState`).
-    /// With `all`, also the scratch targets of this screen's layers, every image atlas texture
-    /// (recreated from `ImageAtlas` on the next `upload_images`), the retained partial-damage
-    /// frame texture, the glyph atlas rectangle scratch, and its backdrop copies and `BackdropBlur`
-    /// persistent handles, which its next frame makes again (a few ms on an integrated GPU). It
-    /// keeps the textures of caches on screen, which the last frame's instances name instead of
-    /// their contents, and takes the ones it drops out of `resident`, so their next frame paints
-    /// them. What no submission still uses is freed here; the rest when the device next polls.
+    /// What a window at rest gives back (`window::rest`): every spare target, cache textures no
+    /// layer drew last frame, GPU textures of emptied image atlas pages, the retained partial-damage
+    /// frame texture across all platforms (non-blocking — keeping blit/clear pipelines cached),
+    /// shared layer buffer slabs when zero targets remain, and idle backdrop copies, blur pyramids,
+    /// and `BackdropBlur` persistent handles. With `all`, also drops active uncached layer targets,
+    /// every image atlas texture, and glyph/instance scratch. Active on-screen cache targets stay
+    /// resident and evicted cache nodes are removed from `resident`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn give_back(&mut self, all: bool, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
+    pub fn give_back(&mut self, all: bool, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) -> bool {
         for t in self.layers.retained.drain(..) {
             if let Some((node, _)) = t.cache { resident.remove(&node); }
         }
@@ -588,9 +578,11 @@ impl Renderer {
             resident.remove(&rt.key.node);
         }
         self.layers.trim_spare(0);
-        if all || cfg!(target_os = "macos") {
-            self.release_damage_retained();
-        }
+        let released_damage = if all {
+            self.release_damage_retained()
+        } else {
+            self.trim_damage_idle()
+        };
         if all {
             for slot in &mut self.layers.targets {
                 if slot.as_ref().is_some_and(|t| t.cache.is_none()) { *slot = None; }
@@ -631,6 +623,7 @@ impl Renderer {
         self.release_pipeline_cache();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
+        released_damage
     }
 
     /// Releases `wgpu-hal`'s internal DX12 HLSL/blob `shader_cache` on Windows so compiled
@@ -681,9 +674,11 @@ impl Renderer {
     }
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
-    /// expired `El::cache` textures, trims spares to [`WARM_SPARE_BYTES`], prunes emptied image
-    /// atlas textures and unused backdrops, trims staging chunks, demotes quiet UI upload shadows
-    /// to compact block hashes, and releases retained `ShaderModule`s and DX12 shader caches.
+    /// expired `El::cache` textures, evicts spares older than [`SPARE_TRIM_GRACE_FRAMES`] and caps
+    /// warm spares to [`WARM_SPARE_TARGETS`] / [`WARM_SPARE_BYTES`], expires stale retained damage
+    /// after `ACTIVE_TRIM_RELEASE_FRAMES` non-partial frames, prunes emptied image atlas textures
+    /// and unused backdrops, trims staging chunks, demotes quiet UI upload shadows to compact block
+    /// hashes, and releases retained `ShaderModule`s and DX12 shader caches.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         let stamp = self.layers.frame_stamp;
@@ -702,7 +697,9 @@ impl Renderer {
             t.shader = None;
         }
         self.drop_cached_hit_scratches();
-        self.layers.trim_spare(WARM_SPARE_BYTES);
+        let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
+        self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
+        self.trim_damage_active();
         self.prune_images(images);
         self.trim_layer_slabs();
         self.layers.forget_descriptors();

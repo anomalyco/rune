@@ -20,8 +20,16 @@ impl LiveCore {
     /// Story `i`'s groups, outermost first, each by its path prefix: `"Sidebar"`, then
     /// `"Sidebar/Filter buttons"`.
     pub(super) fn groups_of(&self, i: usize) -> Vec<&'static str> {
+        self.group_prefixes(i).collect()
+    }
+
+    /// [`groups_of`](Self::groups_of) without the `Vec`: story `i`'s groups, outermost first.
+    fn group_prefixes(&self, i: usize) -> impl Iterator<Item = &'static str> + use<> {
         let group = self.group(i);
-        group.match_indices('/').map(|(at, _)| &group[..at]).chain(std::iter::once(group)).collect()
+        group
+            .match_indices('/')
+            .map(move |(at, _)| &group[..at])
+            .chain(std::iter::once(group))
     }
 
     /// Stories in list order: each group gathered where its first story is, at every level, and
@@ -29,7 +37,7 @@ impl LiveCore {
     /// top-level groups `first` names come first, in its order ([`Playground::group_order`]).
     pub(super) fn tree_order(&self, listed: &[usize], first: &[&'static str]) -> Vec<usize> {
         if cfg!(debug_assertions) {
-            for name in first.iter().filter(|&&name| !listed.iter().any(|&i| self.groups_of(i)[0] == name)) {
+            for name in first.iter().filter(|&&name| !listed.iter().any(|&i| self.group_prefixes(i).next() == Some(name))) {
                 eprintln!("rune: Playground::group_order names {name:?}, which isn't a group in the list");
             }
         }
@@ -42,7 +50,7 @@ impl LiveCore {
         // A story here, or a group's stories, in the order they first appear.
         let mut runs: Vec<(Option<&'static str>, Vec<usize>)> = Vec::new();
         for &i in items {
-            match self.groups_of(i).get(depth).copied() {
+            match self.group_prefixes(i).nth(depth) {
                 Some(group) => match runs.iter_mut().find(|(g, _)| *g == Some(group)) {
                     Some((_, inside)) => inside.push(i),
                     None => runs.push((Some(group), vec![i])),
@@ -120,9 +128,12 @@ impl LiveCore {
     pub(super) fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         let mut open: Vec<&'static str> = Vec::new();
+        // One scratch buffer for every story's groups instead of a `Vec` per story per frame.
+        let mut groups: Vec<&'static str> = Vec::new();
         let matcher = QueryMatcher::new(self.query());
         for &i in self.order.iter().filter(|&&i| matcher.matches(self.path(i))) {
-            let groups = self.groups_of(i);
+            groups.clear();
+            groups.extend(self.group_prefixes(i));
             let same = open.iter().zip(&groups).take_while(|(a, b)| a == b).count();
             open.truncate(same);
             for depth in same..groups.len() {
@@ -158,7 +169,7 @@ impl LiveCore {
     pub(super) fn all_groups(&self) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = Vec::new();
         for &i in &self.order {
-            for g in self.groups_of(i) {
+            for g in self.group_prefixes(i) {
                 if !out.contains(&g) { out.push(g); }
             }
         }
@@ -225,5 +236,15 @@ impl Row {
     /// A header's element key: by its first story, with its depth below the top.
     pub(super) fn header_key(first: usize, depth: usize) -> String {
         if depth == 0 { format!("playground-group-{first}") } else { format!("playground-group-{first}-{depth}") }
+    }
+
+    /// A header's count key: [`header_key`](Self::header_key) with `count` for `group`, in one
+    /// `format!` instead of formatting the header key and then `replace`-ing into a second string.
+    pub(super) fn count_key(first: usize, depth: usize) -> String {
+        if depth == 0 {
+            format!("playground-count-{first}")
+        } else {
+            format!("playground-count-{first}-{depth}")
+        }
     }
 }

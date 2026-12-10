@@ -143,9 +143,9 @@ fn run_stamp(bridge: &PresentBridge, frame: &PresentedFrame, base_len: usize, gr
         base_len,
         grid_seq,
         contents_len: bridge.contents.len(),
-        contents_ptr: bridge.contents.as_ptr() as usize,
+        contents_ptr: bridge.contents.as_ptr().addr(),
         hit_order_len: frame.hit_order.len(),
-        hit_order_ptr: frame.hit_order.as_ptr() as usize,
+        hit_order_ptr: frame.hit_order.as_ptr().addr(),
     }
 }
 

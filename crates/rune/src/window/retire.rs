@@ -205,18 +205,23 @@ impl Retire<Weak<Gpu>> {
         if !all && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
-        renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        let released_damage = renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
         if all {
             // Poll once so completed submissions retire and hand back staging chunks before
             // trimming; what is still in flight retires on a later turn.
             self.retire_now(gpu, now);
             renderer.trim_uploads();
+        } else if released_damage {
+            // Dropping the full-window retained damage texture at visible idle rest schedules one
+            // non-blocking poll (and deferred retry if still in flight) so DX12/Vulkan/iOS release
+            // its VRAM while idle without polling on empty rests.
+            self.retire_now(gpu, now);
         }
         republish_residency(renderer, rt, detail)
     }
 
     /// Periodic soft give-back during sustained active drawing (`RestEffect::TrimUnused`): uses
-    /// the same non-blocking poll guard as visible idle rest and keeps the warm 4 MiB spare layer
+    /// the same non-blocking poll guard as visible idle rest and keeps the warm 1 MiB SDR / 2 MiB HDR (4-target) spare layer
     /// pool and recently-closed `El::cache` targets resident without blocking the UI thread.
     /// Returns the `LayerSurfaces` breakdown at `detail`, as [`Self::give_back`] does.
     pub(crate) fn trim_unused(

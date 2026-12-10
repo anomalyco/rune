@@ -477,6 +477,22 @@ impl CompactStyle {
         }
     }
 
+    /// Returns `[left, top, right, bottom]` padding in px when `self` uses inline `Length`
+    /// padding (no `Full` style override and no `Percent` padding sides).
+    #[inline(always)]
+    pub(crate) fn inline_length_padding(&self) -> Option<[f32; 4]> {
+        if !self.is_full() && (self.len_tags >> 12) == 0 {
+            Some([
+                f32::from_bits(self.vals[IDX_PAD_L]),
+                f32::from_bits(self.vals[IDX_PAD_T]),
+                f32::from_bits(self.vals[IDX_PAD_R]),
+                f32::from_bits(self.vals[IDX_PAD_B]),
+            ])
+        } else {
+            None
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn clone_cold(&self) -> Self {

@@ -212,7 +212,7 @@ impl RuntimeCore {
             let pl_flow = crate::el::Flow::of_layout(&pl);
             let pl_w = pl.full_width() * tk;
             let (pl_x, pl_clip) = Self::placeholder_x_and_clip(
-                spec.align, own, n.flow, pl_flow, wrap.is_some(), pl_indent, pl_w, ins, x0, x1, off[0], inp.single_line, clip,
+                spec.align, own, n.flow(), pl_flow, wrap.is_some(), pl_indent, pl_w, ins, x0, x1, off[0], inp.single_line, clip,
             );
             let pl_h = crate::text::spec_height_with_mode(&pl, pl_style, s, spec.exact_lines, spec.cold.line_height_mode) * tk;
             let pl_vgap = crate::runtime::commit::text_layout::placeholder_vgap(spec, s) * tk;

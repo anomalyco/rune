@@ -287,6 +287,7 @@ impl timer_wake::FrameState {
     pub(in crate::runtime) fn latch_live(
         &mut self,
         nodes: &mut [Node],
+        tables: &mut types::NodeTables,
         present_len: usize,
         live: &[usize],
         frozen_texts: &crate::runtime::selectable::freeze::FrozenMap,
@@ -442,7 +443,7 @@ impl timer_wake::FrameState {
                     }
                 }
                 if layout_text_in_place {
-                    super::super::commit::relayout::lay_out_live_text_in_place(text, node, scale);
+                    super::super::commit::relayout::lay_out_live_text_in_place(text, node, tables, scale);
                 }
             }
             if node_text_changed
@@ -455,6 +456,7 @@ impl timer_wake::FrameState {
                     taffy,
                     text,
                     &mut nodes[..present_len],
+                    tables,
                     scene,
                     i,
                     scale,
@@ -786,7 +788,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {
         let lists = self.node_lists();
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        self.frame.latch_live(&mut self.tree.nodes, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
+        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
     }
 }
 

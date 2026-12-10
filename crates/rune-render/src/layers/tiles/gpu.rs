@@ -617,20 +617,21 @@ impl Renderer {
         for active_idx in 0..self.layers.tiled.active.len() {
             let layer_index = self.layers.tiled.active[active_idx].layer_index;
             let parent = self.layer_target(self.layers.plan[layer_index].parent);
-            let parent_identity = parent.map(|p| self.layers.targets[p].as_ref().unwrap().identity);
+            let parent_key = parent.map(|p| {
+                let pt = self.layers.targets[p].as_ref().unwrap();
+                (pt.identity, pt.slab_slot.index())
+            });
             let tile_count = self.layers.tiled.active[active_idx].tiles.len();
             for tile_idx in 0..tile_count {
                 let target = &self.layers.tiled.active[active_idx].tiles[tile_idx].target;
-                if target.composite_parent == parent_identity
-                    && (parent_identity.is_none() || target.composite_slab_gen == slab_gen)
+                if target.composite_parent == parent_key
+                    && (parent_key.is_none() || target.composite_slab_gen == slab_gen)
                 {
                     continue;
                 }
                 let composite = {
-                    let parent_proj = parent.and_then(|p| {
-                        self.layers.slabs.projection_binding(
-                            self.layers.targets[p].as_ref().unwrap().slab_slot.index(),
-                        )
+                    let parent_proj = parent_key.and_then(|(_, slot)| {
+                        self.layers.slabs.projection_binding(slot)
                     });
                     let tex = &target.texture;
                     slab::bind_group(
@@ -646,7 +647,7 @@ impl Renderer {
                 };
                 let t = &mut self.layers.tiled.active[active_idx].tiles[tile_idx].target;
                 t.composite = composite;
-                t.composite_parent = parent_identity;
+                t.composite_parent = parent_key;
                 t.composite_slab_gen = slab_gen;
             }
         }

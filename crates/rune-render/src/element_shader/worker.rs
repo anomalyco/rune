@@ -328,16 +328,19 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
     pub fn cancel_prewarm_only(&mut self) {
         let removed: Vec<Queued<J>> = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut kept = VecDeque::with_capacity(state.pending.len());
             let mut dropped = Vec::new();
-            while let Some(job) = state.pending.pop_front() {
+            // One pass around the ring in place: kept `Demand` jobs return to the back in their
+            // original order, so the queue keeps its own buffer instead of allocating a second one.
+            for _ in 0..state.pending.len() {
+                let Some(job) = state.pending.pop_front() else {
+                    break;
+                };
                 if job.priority == Priority::Prewarm {
                     dropped.push(job);
                 } else {
-                    kept.push_back(job);
+                    state.pending.push_back(job);
                 }
             }
-            state.pending = kept;
             dropped
         };
         drop(removed);

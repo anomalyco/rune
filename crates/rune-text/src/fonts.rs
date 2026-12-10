@@ -11,6 +11,7 @@ pub(crate) mod families;
 pub mod full_faces;
 pub(crate) mod hidden_axes;
 pub(crate) mod language;
+pub(crate) mod lazy_pua;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]
 pub mod platform_face;

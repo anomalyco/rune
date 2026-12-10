@@ -20,7 +20,7 @@ pub(crate) fn misspelled(dicts: &[&spellbook::Dictionary], text: &str) -> Vec<(u
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (chunk_at, chunk) in text.split_whitespace().map(|c| (c.as_ptr() as usize - text.as_ptr() as usize, c)) {
+    for (chunk_at, chunk) in text.split_whitespace().map(|c| (c.as_ptr().addr() - text.as_ptr().addr(), c)) {
         // Paths, URLs, addresses and code are not prose.
         if chunk.contains(['/', '@', '`', '_', '\\', '=', '<', '>', '{', '}']) || chunk.contains("::") {
             continue;

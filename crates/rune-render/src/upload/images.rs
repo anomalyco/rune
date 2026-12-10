@@ -38,10 +38,10 @@ impl Renderer {
             images.invalidate();
         }
         let mut dropped_or_replaced = false;
-        let mut image_mutated = false;
         for index in images.pages.len()..self.images.len() {
             if self.images[index].is_some() {
                 self.layers.invalidate_caches_for_image_page(index);
+                self.layers.bump_image_page_content(index);
                 dropped_or_replaced = true;
             }
         }
@@ -58,6 +58,7 @@ impl Renderer {
                 if self.images[index].take().is_some() {
                     self.layers.clear_image_version(index);
                     self.layers.invalidate_caches_for_image_page(index);
+                    self.layers.bump_image_page_content(index);
                     dropped_or_replaced = true;
                 }
                 images.clear_page_uploads(index);
@@ -90,12 +91,11 @@ impl Renderer {
             });
             if recreated || uploaded {
                 self.layers.invalidate_caches_for_image_page(index);
-                image_mutated = true;
+                self.layers.bump_image_page_content(index);
             }
         }
         if !retain_cpu { images.release_cpu_pages(); }
         if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }
-        if dropped_or_replaced || image_mutated { self.layers.bump_image_content_gen(); }
         self.refresh_layer_bindings(device);
     }
 
