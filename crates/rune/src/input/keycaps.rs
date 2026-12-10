@@ -110,7 +110,9 @@ impl Keycaps {
     pub(crate) fn chord(&mut self, t: f64, shortcut: &crate::Shortcut) {
         let name = shortcut.to_string();
         let key = name.rsplit_once('+').map_or(name.as_str(), |(_, k)| k);
-        self.push(t, format!("{}{}", key_table::modifier_glyphs(shortcut.modifiers()), key_table::overlay_named_label(key)), false);
+        let mut label = key_table::modifier_glyphs(shortcut.modifiers());
+        label.push_str(&key_table::overlay_named_label(key));
+        self.push(t, label, false);
     }
 
     fn push(&mut self, t: f64, label: String, typing: bool) {
@@ -158,7 +160,9 @@ fn key_label(ev: &KeyEvent) -> (String, bool) {
         Key::Modifier { .. } => return (key_table::modifier_glyphs(m), false),
         other => key_table::overlay_key_label(other).unwrap_or("").to_owned(),
     };
-    (format!("{}{key}", key_table::modifier_glyphs(m)), false)
+    let mut out = key_table::modifier_glyphs(m);
+    out.push_str(&key);
+    (out, false)
 }
 
 #[cfg(any(debug_assertions, feature = "keys-overlay"))]

@@ -53,6 +53,22 @@ fn hash_key(key: impl Hash) -> u64 {
     hasher.finish()
 }
 
+/// Non-generic so every `Selector<T>` shares one copy of the formatting.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_clear_while_evaluating(id: u64, label: Option<&str>) -> ! {
+    panic!("Selector {} cannot be cleared while evaluating", format_node(id, label));
+}
+
+/// Non-generic so every `Selector<T>` shares one copy of the formatting.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_not_computed(method: &str) -> ! {
+    panic!("Selector::{method} requires Selector::computed*; use get / get_or_compute on Selector::new()");
+}
+
 /// Weak, type-erased invalidation handle for a [`Selector`].
 ///
 /// Cloning or holding a `SelectorInvalidator` never keeps its owning [`Selector`] alive. Calling
@@ -343,10 +359,7 @@ impl<T: 'static> Selector<T> {
                 EvalState::Active => {
                     *slot = EvalState::Active;
                     drop(slot);
-                    panic!(
-                        "Selector {} cannot be cleared while evaluating",
-                        format_node(inner.id, inner.label.as_deref())
-                    );
+                    panic_clear_while_evaluating(inner.id, inner.label.as_deref());
                 }
             }
         };
@@ -414,9 +427,7 @@ impl<T: 'static> Selector<T> {
     /// [`get_or_compute`](Self::get_or_compute) on ad-hoc selectors.
     pub fn read(&self) -> Rc<T> {
         let Some(inner) = self.inner.get() else {
-            panic!(
-                "Selector::read requires Selector::computed*; use get / get_or_compute on Selector::new()"
-            );
+            panic_not_computed("read");
         };
         let (out, _) = inner.eval_computed();
         Self::record_output(inner);
@@ -429,9 +440,7 @@ impl<T: 'static> Selector<T> {
     /// Panics if constructed with [`Selector::new`] / [`Default`].
     pub fn revalidate(&self) -> bool {
         let Some(inner) = self.inner.get() else {
-            panic!(
-                "Selector::revalidate requires Selector::computed*; use get / get_or_compute on Selector::new()"
-            );
+            panic_not_computed("revalidate");
         };
         inner.eval_computed().1
     }

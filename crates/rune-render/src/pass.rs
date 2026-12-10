@@ -421,13 +421,21 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     }
 }
 
+/// Shared by `Deref` and `DerefMut`, out of line of every pass access.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn parked_pass() -> ! {
+    panic!("no active pass: split ended the pass")
+}
+
 impl<'p> std::ops::Deref for ActivePass<'_, 'p> {
     type Target = wgpu::RenderPass<'p>;
     fn deref(&self) -> &Self::Target {
         match self {
             ActivePass::Borrowed { pass, .. } => pass,
             ActivePass::Owned(owned) => &owned.pass,
-            ActivePass::Parked => panic!("no active pass: split ended the pass"),
+            ActivePass::Parked => parked_pass(),
         }
     }
 }
@@ -437,7 +445,7 @@ impl<'p> std::ops::DerefMut for ActivePass<'_, 'p> {
         match self {
             ActivePass::Borrowed { pass, .. } => pass,
             ActivePass::Owned(owned) => &mut owned.pass,
-            ActivePass::Parked => panic!("no active pass: split ended the pass"),
+            ActivePass::Parked => parked_pass(),
         }
     }
 }

@@ -67,7 +67,7 @@ pub(super) fn build_zenity_plan(dialog: &MessageDialog) -> ZenityPlan {
             MessageKind::Error => "--error",
         };
         args.push(mode.into());
-        args.push(format!("--ok-label={}", buttons[0].label()));
+        args.push(["--ok-label=", buttons[0].label()].concat());
         (
             ButtonIx::ZERO,
             cancel_idx.and_then(ButtonIx::from_usize),
@@ -86,13 +86,13 @@ pub(super) fn build_zenity_plan(dialog: &MessageDialog) -> ZenityPlan {
             .filter(|&c| c != ok_i)
             .unwrap_or_else(|| (0..buttons.len()).find(|&i| i != ok_i).unwrap_or(1));
 
-        args.push(format!("--ok-label={}", buttons[ok_i].label()));
-        args.push(format!("--cancel-label={}", buttons[cancel_i].label()));
+        args.push(["--ok-label=", buttons[ok_i].label()].concat());
+        args.push(["--cancel-label=", buttons[cancel_i].label()].concat());
 
         let mut extras = Vec::new();
         for (i, btn) in buttons.iter().enumerate() {
             if i != ok_i && i != cancel_i {
-                args.push(format!("--extra-button={}", btn.label()));
+                args.push(["--extra-button=", btn.label()].concat());
                 extras.push((btn.label().to_owned(), i));
             }
         }
@@ -104,7 +104,7 @@ pub(super) fn build_zenity_plan(dialog: &MessageDialog) -> ZenityPlan {
     };
 
     if !dialog.title_text().is_empty() {
-        args.push(format!("--title={}", dialog.title_text()));
+        args.push(["--title=", dialog.title_text()].concat());
     }
     args.push(format!("--text={body}"));
     args.push("--no-markup".into());

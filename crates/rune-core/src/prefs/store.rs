@@ -33,7 +33,7 @@ impl fmt::Debug for Keyed {
 /// The key an app's settings sit under: `rune.prefs.<app id>`, the id cleaned as a folder
 /// name would be so it matches the native store's folder.
 pub(crate) fn key(app_id: &str) -> String {
-    format!("rune.prefs.{}", super::sanitize(app_id))
+    ["rune.prefs.", super::sanitize(app_id).as_str()].concat()
 }
 
 impl Keyed {
@@ -46,7 +46,7 @@ impl Keyed {
     pub(super) fn load(&self) -> BTreeMap<String, Value> {
         let Ok(Some(text)) = self.store.get(&self.key) else { return BTreeMap::new() };
         if let Ok(values) = serde_json::from_str(&text) { return values; }
-        self.store.set(&format!("{}.bad", self.key), &text).ok();
+        self.store.set(&[self.key.as_str(), ".bad"].concat(), &text).ok();
         self.store.remove(&self.key).ok();
         BTreeMap::new()
     }

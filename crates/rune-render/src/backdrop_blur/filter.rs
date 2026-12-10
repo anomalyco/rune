@@ -250,7 +250,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
 
 /// Full filtered composite shader: `clip.wgsl` followed by [`FILTER_COMPOSITE_WGSL`].
 pub fn filter_composite_wgsl() -> String {
-    format!("{CLIP_WGSL}\n{FILTER_COMPOSITE_WGSL}")
+    [CLIP_WGSL, "\n", FILTER_COMPOSITE_WGSL].concat()
 }
 
 /// Format-specialized `SourceOver` and `Add` pipelines for filtered backdrop compositing.
