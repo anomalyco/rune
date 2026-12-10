@@ -288,6 +288,8 @@ pub use layout::span::DecorationStyle;
 pub use layout::span::TextDecoration;
 pub use layout::span::TextHighlight;
 #[doc(hidden)]
+pub use layout::span::flatten_color_spans;
+#[doc(hidden)]
 pub use layout::span::flatten_spans;
 #[doc(hidden)]
 pub use layout::span::parse_css_features;

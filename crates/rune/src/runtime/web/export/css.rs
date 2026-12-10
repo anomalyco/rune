@@ -600,7 +600,7 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
         2 + (spec.spans.len() + spec.cold.no_wrap_ranges.len() + spec.cold.case_ranges.len() + spec.cold.span_styles.len() + spec.cold.links.len()) * 2,
     );
     cuts.extend([0, content.len()]);
-    for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
+    spec.spans.for_each_color_range(|s, e, _| cuts.extend([s as usize, e as usize]));
     for &(s, e) in &spec.cold.no_wrap_ranges { cuts.extend([s as usize, e as usize]); }
     for &(s, e, _) in &spec.cold.case_ranges { cuts.extend([s as usize, e as usize]); }
     for s in &spec.cold.span_styles { cuts.extend([s.start() as usize, s.end() as usize]); } super::deco::push_cuts(&mut cuts, spec);
@@ -651,7 +651,11 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             style.push_str("text-transform:"); style.push_str(tt); style.push(';');
         }
         let mut span_ul = None;
-        if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
+        if spec.spans.is_color_shared() {
+            if let Some(c) = spec.spans.color_in_range(a, b) {
+                style.push_str("color:"); write_color(&mut style, c); style.push(';');
+            }
+        } else if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
             if let Some(w) = s.weight { push_css_num(&mut style, "font-weight:", w); }
             if s.mono { style.push_str("font-family:var(--rune-mono);"); }
             if let Some(z) = s.size { push_css_px(&mut style, "font-size:", z); }

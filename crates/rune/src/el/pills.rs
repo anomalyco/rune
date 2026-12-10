@@ -60,7 +60,12 @@ impl El {
                 bare: None,
             });
         }
-        t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
+        if t.spans.is_color_shared() {
+            let expanded = t.spans.to_spans_vec();
+            t.spans = SharedSpans::from_vec(with_pill_colors(&expanded, &t.cold.pills));
+        } else {
+            t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
+        }
         self
     }
 
@@ -108,7 +113,12 @@ impl El {
             margin_x: style.margin_x,
             bare: None,
         });
-        t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
+        if t.spans.is_color_shared() {
+            let expanded = t.spans.to_spans_vec();
+            t.spans = SharedSpans::from_vec(with_pill_colors(&expanded, &t.cold.pills));
+        } else {
+            t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
+        }
         self
     }
 }

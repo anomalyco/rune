@@ -232,4 +232,62 @@ fn unweighted_theme_uses_compact_color_spans_and_weighted_falls_back_to_certifie
     let md_weighted = Markdown::new(rust_doc);
     let r_weighted = test_renderer(&md_weighted, &style_weighted, Rc::new(sources.clone()), Rc::new(tasks));
     assert!(r_weighted.color_syntax_spans(rust_code, Some(&sources[0])).is_none());
+
+    // End-to-end through `Renderer::code`: settled rebuilds hit `Rc::ptr_eq` with 0 conversions.
+    let _ = r_plain.code(rust_code, Some(&sources[0]), None, false);
+    let first_rc = r_plain.color_syntax_spans(rust_code, Some(&sources[0])).unwrap();
+    rune::text::reset_span_proof_stats();
+    let _ = r_plain.code(rust_code, Some(&sources[0]), None, false);
+    let second_rc = r_plain.color_syntax_spans(rust_code, Some(&sources[0])).unwrap();
+    assert_eq!(
+        rune::text::reset_span_proof_stats().converted,
+        0,
+        "settled Renderer::code rebuild must convert 0 ColorSpans on cache hit"
+    );
+    assert!(Rc::ptr_eq(&first_rc, &second_rc), "settled ColorSpans must share Rc::ptr_eq");
+
+    // End-to-end streaming through `Renderer::code` under an unweighted theme:
+    // mid-line tokens convert 0 spans, and settling a new line converts ONLY the new line.
+    let s1_src = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet cur";
+    let (sb1, ss1, st1, _, _, _) = parse_doc(s1_src, true);
+    let smd1 = Markdown::new(s1_src).streaming(true);
+    let sr1 = test_renderer(&smd1, &style_plain, Rc::new(ss1.clone()), Rc::new(st1));
+    let crate::markdown::Block::Code(ref sc1) = sb1[0] else { panic!("expected open code block") };
+    let _ = sr1.code(sc1, Some(&ss1[0]), None, false);
+    let s1_rc = sr1.color_syntax_spans(sc1, Some(&ss1[0])).unwrap();
+    let s1_len = s1_rc.len();
+    assert!(s1_len > 0);
+
+    // Mid-line token with unchanged settled prefix: 0 conversions and Rc::ptr_eq hit.
+    rune::text::reset_span_proof_stats();
+    let s2_src = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet current = 3";
+    let (sb2, ss2, st2, _, _, _) = parse_doc(s2_src, true);
+    let smd2 = Markdown::new(s2_src).streaming(true);
+    let sr2 = test_renderer(&smd2, &style_plain, Rc::new(ss2.clone()), Rc::new(st2));
+    let crate::markdown::Block::Code(ref sc2) = sb2[0] else { panic!("expected open code block") };
+    let _ = sr2.code(sc2, Some(&ss2[0]), None, false);
+    let s2_rc = sr2.color_syntax_spans(sc2, Some(&ss2[0])).unwrap();
+    assert_eq!(
+        rune::text::reset_span_proof_stats().converted,
+        0,
+        "mid-line streaming Renderer::code must convert 0 ColorSpans"
+    );
+    assert!(Rc::ptr_eq(&s1_rc, &s2_rc));
+
+    // Newline settles line 3: converts ONLY newly settled tokens, never the prior prefix.
+    rune::text::reset_span_proof_stats();
+    let s3_src = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet current = 3;\nlet next";
+    let (sb3, ss3, st3, _, _, _) = parse_doc(s3_src, true);
+    let smd3 = Markdown::new(s3_src).streaming(true);
+    let sr3 = test_renderer(&smd3, &style_plain, Rc::new(ss3.clone()), Rc::new(st3));
+    let crate::markdown::Block::Code(ref sc3) = sb3[0] else { panic!("expected open code block") };
+    let _ = sr3.code(sc3, Some(&ss3[0]), None, false);
+    let delta_converted = rune::text::reset_span_proof_stats().converted;
+    let s3_rc = sr3.color_syntax_spans(sc3, Some(&ss3[0])).unwrap();
+    assert!(s3_rc.len() > s1_len);
+    assert_eq!(
+        delta_converted as usize,
+        s3_rc.len() - s1_len,
+        "settling a new streaming line must convert only the delta tokens, never the settled prefix"
+    );
 }

@@ -98,6 +98,7 @@ impl RuntimeCore {
         let has_span_boxes = !spec.cold.span_boxes.is_empty();
         let has_rings = !spec.cold.rings.is_empty();
         let needs_span_decos = !spec.spans.is_empty()
+            && !spec.spans.proof().is_paint_only()
             && !flow.span_proof().is_some_and(crate::text::SpanProof::is_paint_only);
         if has_pills || has_span_boxes || has_rings || needs_span_decos {
             let pill_bg = spec.cold.pill_colors.map_or(spec.rich_style().link.alpha(0.2), |(bg, _)| bg);
@@ -214,7 +215,28 @@ impl RuntimeCore {
                     || !overlines.is_empty()
                     || !styled_decos.is_empty()
                 {
-                    let spans_here = piece.spans_into(&spec.spans, &mut self.paint.piece_spans_scratch);
+                    let spans_here: &[crate::text::Span] = if let Some(cspans) = spec.spans.as_color_spans() {
+                        self.paint.piece_spans_scratch.clear();
+                        if piece.is_whole() {
+                            self.paint.piece_spans_scratch.extend(cspans.iter().copied().map(crate::text::ColorSpan::to_span));
+                        } else {
+                            let (a, b) = (piece.start, piece.end);
+                            let first = cspans.partition_point(|s| (s.end as usize) <= a);
+                            for &s in &cspans[first..] {
+                                if (s.start as usize) >= b {
+                                    break;
+                                }
+                                if a < s.end as usize {
+                                    let start = piece.shaped((s.start as usize).max(a)) as u32;
+                                    let end = piece.shaped((s.end as usize).min(b)) as u32;
+                                    self.paint.piece_spans_scratch.push(crate::text::ColorSpan::new(start, end, s.color).to_span());
+                                }
+                            }
+                        }
+                        self.paint.piece_spans_scratch.as_slice()
+                    } else {
+                        piece.spans_into(&spec.spans, &mut self.paint.piece_spans_scratch)
+                    };
                     let drawn_spans = n.elided.map(|e| e.spans(spans_here));
                     let spans = drawn_spans.as_deref().unwrap_or(spans_here);
                     if !double_underlines.is_empty() {

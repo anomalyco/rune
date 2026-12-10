@@ -7,15 +7,15 @@
 //! - storing compact 24-byte paint-only [`ColorSpan`] slices (`-73.9%` vs 92-byte [`Span`])
 //!   zero-copy without allocating `TextCold`.
 
-use std::borrow::Borrow;
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use crate::text::{CertifiedSpans, ColorSpan, Span, SpanProof};
 
-/// Internally-sealed [`SpanProof`] wrapper preventing external construction of forged certified
-/// [`SharedSpans`] variants.
+/// Internally-sealed [`SpanProof`] wrapper preventing construction of forged certified
+/// [`SharedSpans`] variants from arbitrary [`SpanProof`] values.
 #[doc(hidden)]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,10 +30,16 @@ pub enum SharedSpans {
     /// Exact-fit uniquely owned span slice.
     Owned(Box<[Span]>),
     /// Shared, reference-counted span slice carrying an internally-proven [`SpanProof`].
+    #[doc(hidden)]
+    #[non_exhaustive]
     SharedCertified(Rc<[Span]>, SealedSpanProof),
     /// Exact-fit uniquely owned span slice carrying an internally-proven [`SpanProof`].
+    #[doc(hidden)]
+    #[non_exhaustive]
     OwnedCertified(Box<[Span]>, SealedSpanProof),
     /// Shared, reference-counted 24-byte paint-only [`ColorSpan`] slice (`-73.9%` vs `Span`).
+    #[doc(hidden)]
+    #[non_exhaustive]
     ColorShared(Rc<[ColorSpan]>, SealedSpanProof),
 }
 
@@ -97,15 +103,190 @@ impl SharedSpans {
         }
     }
 
-    /// Wraps a shared 24-byte paint-only `Rc<[ColorSpan]>` zero-copy (`Empty` when empty),
-    /// establishing its [`SpanProof`] (always `is_paint_only() == true`).
+    /// Wraps a shared 24-byte paint-only `Rc<[ColorSpan]>` zero-copy when already non-empty,
+    /// sorted, and disjoint (`Empty` when empty). Overlapping, unsorted, or empty entries are
+    /// flattened once on construction (later span wins, matching [`crate::rich`]) so downstream
+    /// lookups stay O(log N) and paint matches full [`Span`]s identically.
     #[inline]
     pub fn from_color_shared(spans: Rc<[ColorSpan]>) -> Self {
         if spans.is_empty() {
-            Self::Empty
-        } else {
-            let proof = SpanProof::verify_color_spans(&spans);
+            return Self::Empty;
+        }
+        let proof = SpanProof::verify_color_spans(&spans);
+        if proof.is_sorted_disjoint() {
             Self::ColorShared(spans, SealedSpanProof(proof))
+        } else {
+            let flat = crate::text::flatten_color_spans(&spans);
+            if flat.is_empty() {
+                Self::Empty
+            } else {
+                Self::ColorShared(flat.into(), SealedSpanProof(SpanProof::EMPTY))
+            }
+        }
+    }
+
+    /// Total number of spans stored (counts both full [`Span`]s and compact [`ColorSpan`]s).
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Shared(rc) | Self::SharedCertified(rc, _) => rc.len(),
+            Self::Owned(b) | Self::OwnedCertified(b, _) => b.len(),
+            Self::ColorShared(rc, _) => rc.len(),
+        }
+    }
+
+    /// Whether zero spans of any kind (full [`Span`] or compact [`ColorSpan`]) are stored.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Returns the glyph [`Color`](crate::Color) covering UTF-8 `byte`, if any, for both full
+    /// [`Span`]s and compact [`ColorSpan`]s.
+    #[inline]
+    pub fn color_at(&self, byte: usize) -> Option<crate::Color> {
+        let byte = u32::try_from(byte).ok()?;
+        match self {
+            Self::Empty => None,
+            Self::ColorShared(rc, _) => {
+                let i = rc.partition_point(|s| s.end <= byte);
+                rc.get(i).filter(|s| s.start <= byte).map(|s| s.color)
+            }
+            _ => self
+                .as_slice()
+                .iter()
+                .rev()
+                .find(|s| s.start <= byte && byte < s.end)
+                .and_then(|s| s.color),
+        }
+    }
+
+    /// Returns the glyph [`Color`](crate::Color) covering the full UTF-8 byte range `start..end`,
+    /// if any, for both full [`Span`]s and compact [`ColorSpan`]s.
+    #[inline]
+    pub(crate) fn color_in_range(&self, start: usize, end: usize) -> Option<crate::Color> {
+        let a = u32::try_from(start).ok()?;
+        let b = u32::try_from(end).ok()?;
+        match self {
+            Self::Empty => None,
+            Self::ColorShared(rc, _) => {
+                let i = rc.partition_point(|s| s.end <= a);
+                rc.get(i).filter(|s| s.start <= a && b <= s.end).map(|s| s.color)
+            }
+            _ => self
+                .as_slice()
+                .iter()
+                .rev()
+                .find(|s| s.start <= a && b <= s.end)
+                .and_then(|s| s.color),
+        }
+    }
+
+    /// Visits `(start, end, color)` for every stored span in order, covering both full [`Span`]s
+    /// and compact [`ColorSpan`]s without allocating.
+    #[inline]
+    pub fn for_each_color_range(&self, mut f: impl FnMut(u32, u32, Option<crate::Color>)) {
+        match self {
+            Self::Empty => {}
+            Self::ColorShared(rc, _) => {
+                for &s in rc.iter() {
+                    f(s.start, s.end, Some(s.color));
+                }
+            }
+            _ => {
+                for s in self.as_slice() {
+                    f(s.start, s.end, s.color);
+                }
+            }
+        }
+    }
+
+    /// Iterates over every stored span in order as [`Cow<'_, Span>`], borrowing full [`Span`]s
+    /// directly and expanding compact [`ColorSpan`]s on the fly.
+    #[inline]
+    pub fn iter_spans(&self) -> impl Iterator<Item = Cow<'_, Span>> + '_ {
+        let (full, colors) = match self {
+            Self::ColorShared(rc, _) => (&[][..], rc.as_ref()),
+            _ => (self.as_slice(), &[][..]),
+        };
+        full.iter()
+            .map(Cow::Borrowed)
+            .chain(colors.iter().copied().map(|c| Cow::Owned(c.to_span())))
+    }
+
+    /// Clones into an owned `Vec<Span>`, expanding compact [`ColorSpan`]s when needed.
+    #[inline]
+    pub(crate) fn to_spans_vec(&self) -> Vec<Span> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::ColorShared(rc, _) => rc.iter().copied().map(ColorSpan::to_span).collect(),
+            _ => self.as_slice().to_vec(),
+        }
+    }
+
+    /// Clips all spans to UTF-8 byte range `a..b` and shifts offsets by `-a`, preserving compact
+    /// [`ColorSpan`] storage when backed by [`Self::ColorShared`].
+    pub(crate) fn clip_range(&self, a: u32, b: u32) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::ColorShared(rc, _) => {
+                let first = rc.partition_point(|s| s.end <= a);
+                let mut out: Vec<ColorSpan> = Vec::new();
+                for &s in &rc[first..] {
+                    if s.start >= b {
+                        break;
+                    }
+                    let start = s.start.max(a);
+                    let end = s.end.min(b);
+                    if start < end {
+                        out.push(ColorSpan::new(start - a, end - a, s.color));
+                    }
+                }
+                Self::from_color_shared(out.into())
+            }
+            _ => {
+                let out: Vec<Span> = self
+                    .as_slice()
+                    .iter()
+                    .filter_map(|s| {
+                        let start = s.start.max(a);
+                        let end = s.end.min(b);
+                        (start < end).then(|| Span {
+                            start: start - a,
+                            end: end - a,
+                            ..s.clone()
+                        })
+                    })
+                    .collect();
+                Self::from_vec(out)
+            }
+        }
+    }
+
+    /// Heap bytes uniquely owned by this `SharedSpans` (`0` for `Empty` or shared `Rc` handles
+    /// with `strong_count > 1`), counting 24 B per `ColorSpan` and 92 B per `Span`.
+    #[inline]
+    pub(crate) fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Owned(b) | Self::OwnedCertified(b, _) => {
+                b.len().saturating_mul(std::mem::size_of::<Span>())
+            }
+            Self::Shared(rc) | Self::SharedCertified(rc, _) => {
+                if Rc::strong_count(rc) == 1 {
+                    rc.len().saturating_mul(std::mem::size_of::<Span>())
+                } else {
+                    0
+                }
+            }
+            Self::ColorShared(rc, _) => {
+                if Rc::strong_count(rc) == 1 {
+                    rc.len().saturating_mul(std::mem::size_of::<ColorSpan>())
+                } else {
+                    0
+                }
+            }
         }
     }
 
@@ -342,10 +523,6 @@ impl AsRef<[Span]> for SharedSpans {
     fn as_ref(&self) -> &[Span] { self.as_slice() }
 }
 
-impl Borrow<[Span]> for SharedSpans {
-    #[inline(always)]
-    fn borrow(&self) -> &[Span] { self.as_slice() }
-}
 
 impl PartialEq for SharedSpans {
     #[inline]

@@ -418,14 +418,32 @@ fn color_span_matches_full_span_rendered_colors_and_invalidates_paint() {
     let _ = probe_spec.fresh_shape_key_for(probe_spec.content_str(), 1.0);
     assert_eq!(reset_span_proof_stats().scanned, 0);
 
-    // Non-disjoint ColorSpans keep `is_paint_only() == true` while clearing `is_sorted_disjoint()`.
+    // `SpanProof::verify_color_spans` records classified spans and detects overlap; `from_color_shared`
+    // flattens overlapping/unsorted inputs (later span wins) into sorted, disjoint ColorSpans.
     let overlapping: Rc<[ColorSpan]> = Rc::from([
         ColorSpan::new(0, 6, kw),
         ColorSpan::new(3, 8, ident),
     ]);
+    reset_span_proof_stats();
+    let raw_proof = SpanProof::verify_color_spans(&overlapping);
+    assert!(raw_proof.is_paint_only() && !raw_proof.is_sorted_disjoint());
+    assert_eq!(reset_span_proof_stats().classified, 2);
+
     let ov = SharedSpans::from_color_shared(overlapping);
-    assert!(ov.proof().is_paint_only());
-    assert!(!ov.proof().is_sorted_disjoint());
+    assert!(ov.proof().is_paint_only_and_disjoint());
+    assert_eq!(ov.len(), 2);
+    assert!(!ov.is_empty());
+    assert_eq!(ov.as_color_spans().unwrap(), &[ColorSpan::new(0, 3, kw), ColorSpan::new(3, 8, ident)]);
+    assert_eq!(ov.color_at(1), Some(kw));
+    assert_eq!(ov.color_at(4), Some(ident));
+    assert_eq!(ov.color_at(9), None);
+    assert_eq!(ov.iter_spans().count(), 2);
+
+    // `owned_heap_bytes` counts 24 B/span when uniquely owned and 0 when shared.
+    let unique_cs = SharedSpans::from_color_shared(Rc::from([ColorSpan::new(0, 2, kw)]));
+    assert_eq!(unique_cs.owned_heap_bytes(), 24);
+    let _shared_copy = unique_cs.clone();
+    assert_eq!(unique_cs.owned_heap_bytes(), 0);
 
     struct State {
         use_color_spans: bool,
@@ -503,4 +521,83 @@ fn color_span_matches_full_span_rendered_colors_and_invalidates_paint() {
     let sig_v2_full = glyph_sig(&rt_full);
     assert_ne!(sig_v2_color, sig_v1_color, "updated ColorSpan colour must invalidate retained paint");
     assert_eq!(sig_v2_color, sig_v2_full, "updated ColorSpan must match updated Span bit-for-bit");
+
+    // Snapshot export sees `ColorSpan` syntax colours directly via `color_at`.
+    let snap = rt_color.frame_snapshot(0.0);
+    let has_updated_kw = snap.snapshot.commands.iter().any(|cmd| {
+        matches!(cmd, crate::PaintCommand::Text(run) if run.color == updated_kw)
+    });
+    assert!(has_updated_kw, "frame_snapshot must carry ColorSpan syntax colours");
+}
+
+#[test]
+fn color_spans_survive_pills_dir_by_paragraph_and_keep_custom_measurer_parity() {
+    use std::cell::Cell;
+
+    use crate::text::{CertifiedSpans, ColorSpan, MeasuredText, TextMeasureRequest, TextMeasurer, TextSystem};
+
+    let kw = crate::color::hex("#c792ea").unwrap();
+    let ident = crate::color::hex("#82aaff").unwrap();
+    let mixed = "fn x\nשלום";
+    let rtl_start = 5u32;
+    let rtl_end = mixed.len() as u32;
+    let cs: Rc<[ColorSpan]> = Rc::from([
+        ColorSpan::new(0, 2, kw),
+        ColorSpan::new(rtl_start, rtl_end, ident),
+    ]);
+
+    // `.pill()` after `.color_spans_shared()` preserves existing colour spans.
+    let with_pill = text(mixed)
+        .color_spans_shared(Rc::clone(&cs))
+        .pill(3..4, crate::PillStyle::default());
+    let pill_spec = with_pill.text.as_deref().unwrap();
+    assert_eq!(pill_spec.spans.color_at(0), Some(kw));
+    assert_eq!(pill_spec.spans.color_at(rtl_start as usize), Some(ident));
+
+    // `dir_by_paragraph` splits mixed LTR/RTL paragraphs and preserves clipped `ColorSpan`s.
+    let split = text(mixed).color_spans_shared(Rc::clone(&cs)).dir_by_paragraph();
+    assert_eq!(split.children.len(), 2);
+    let p0 = split.children[0].text.as_deref().unwrap();
+    let p1 = split.children[1].text.as_deref().unwrap();
+    assert!(p0.spans.is_color_shared());
+    assert!(p1.spans.is_color_shared());
+    assert_eq!(p0.spans.color_at(0), Some(kw));
+    assert_eq!(p1.spans.color_at(0), Some(ident));
+
+    // Custom `TextMeasurer` behaves identically for `rich`, `rich_certified`, and `color_spans_shared`:
+    // all bypass `try_layout_custom`, while plain `text` invokes the measurer.
+    struct CountingMeasurer(Rc<Cell<usize>>);
+    impl TextMeasurer for CountingMeasurer {
+        fn layout(&self, _req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+            self.0.set(self.0.get() + 1);
+            None
+        }
+    }
+
+    fn measurer_view(s: &(u8, Color), _: &mut Cx<(u8, Color)>) -> El {
+        let (kind, kw_c) = *s;
+        let el = match kind {
+            0 => text("fn main()"),
+            1 => rich("fn main()", vec![Span::new(0, 2).color(kw_c)]),
+            2 => {
+                let cert: CertifiedSpans = [Span::new(0, 2).color(kw_c)].into_iter().collect();
+                El::rich_certified("fn main()", cert)
+            }
+            _ => rich("fn main()", Vec::new()).color_spans_shared(Rc::from([ColorSpan::new(0, 2, kw_c)])),
+        };
+        col().size(200.0, 60.0).child(el.key("t").w_full())
+    }
+
+    let run_kind = |kind: u8| -> usize {
+        let calls = Rc::new(Cell::new(0));
+        let ts = TextSystem::new().with_measurer(Rc::new(CountingMeasurer(Rc::clone(&calls))));
+        let mut rt = Runtime::with_text((kind, kw), measurer_view, (200.0, 60.0), Env::new(true, 1.0), ts);
+        rt.frame(0.0);
+        calls.get()
+    };
+
+    assert!(run_kind(0) > 0, "plain text must invoke custom TextMeasurer");
+    assert_eq!(run_kind(1), 0, "rich text must bypass custom TextMeasurer");
+    assert_eq!(run_kind(2), 0, "rich_certified must match rich on custom TextMeasurer");
+    assert_eq!(run_kind(3), 0, "color_spans_shared must match rich on custom TextMeasurer");
 }

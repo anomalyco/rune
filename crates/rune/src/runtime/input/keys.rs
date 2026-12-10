@@ -587,7 +587,7 @@ impl RuntimeCore {
         let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - ins[0] - ins[2]);
         spec.replace_content(n.input.as_ref()?.edit.display().0.into());
         let input = spec.as_text_input(s, false);
-        if self.text.has_measurer() {
+        if self.text.has_measurer() && spec.spans.is_empty() {
             let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
             let pw = crate::runtime::commit::text_layout::plain_wrap(&spec);
             if let Some(custom) = self.text.try_layout_custom(&input, tw, pw, line_alignment(&spec), spec.exact_lines, s) {

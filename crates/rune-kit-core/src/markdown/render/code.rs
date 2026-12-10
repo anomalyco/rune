@@ -421,12 +421,11 @@ impl Renderer<'_> {
         if prefix.is_empty() {
             return Some(std::rc::Rc::from([]));
         }
-        let highlights = if self.streaming && src.open {
-            self.highlighter.highlight_streaming(lang, prefix)
+        if self.streaming && src.open {
+            self.highlighter.color_spans_streaming(lang, prefix, &self.s.syntax, 0)
         } else {
-            self.highlighter.highlight(lang, prefix)
-        };
-        self.s.syntax.color_spans_shared(&highlights, 0)
+            self.highlighter.shared_color_spans(lang, prefix, &self.s.syntax, 0)
+        }
     }
 
     /// Cached shared spans for settled code fences (returns `None` while an open streaming fence

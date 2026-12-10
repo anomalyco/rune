@@ -179,6 +179,7 @@ impl SpanProof {
     /// Every [`ColorSpan`] is paint-only by construction, so `is_paint_only()` is always `true`;
     /// `is_sorted_disjoint()` holds iff every span has `start < end` and `prev.end <= next.start`.
     pub fn verify_color_spans(spans: &[ColorSpan]) -> Self {
+        record_spans_classified(spans.len());
         let mut sorted_disjoint = true;
         let mut last_end = 0u32;
         for s in spans {

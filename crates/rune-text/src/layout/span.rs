@@ -161,6 +161,36 @@ impl From<ColorSpan> for Span {
     }
 }
 
+/// Flattens unsorted, overlapping, or empty [`ColorSpan`]s into sorted, non-overlapping,
+/// non-empty ranges where later entries win on overlap, matching [`flatten_spans`].
+#[doc(hidden)]
+pub fn flatten_color_spans(spans: &[ColorSpan]) -> Vec<ColorSpan> {
+    let mut input: Vec<(u32, u32, usize)> = Vec::with_capacity(spans.len());
+    for (i, s) in spans.iter().enumerate() {
+        if s.start < s.end {
+            input.push((s.start, s.end, i));
+        }
+    }
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut flat: Vec<(u32, u32, usize)> = Vec::with_capacity(input.len());
+    super::span_map::flatten_into(&input, &mut flat);
+    let mut out: Vec<ColorSpan> = Vec::with_capacity(flat.len());
+    for (start, end, idx) in flat {
+        let color = spans[idx].color;
+        if let Some(last) = out.last_mut()
+            && last.end == start
+            && last.color == color
+        {
+            last.end = end;
+        } else {
+            out.push(ColorSpan::new(start, end, color));
+        }
+    }
+    out
+}
+
 /// Non-empty spans in `spans` that change shaping, line metrics or painted decorations.
 /// Shared by the shaping key, Parley `Brush` ordinals, `decorations_into` and `synthetic_bold`,
 /// so a span gets a brush ordinal if and only if it entered the shaping key.
