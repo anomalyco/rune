@@ -2,6 +2,7 @@
 //! chain enforcement, and HTTP header sanitization.
 
 use super::RemoteError;
+use std::borrow::Cow;
 use std::fmt::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -118,7 +119,15 @@ impl UrlPolicy {
     {
         self.allowed_hosts = hosts
             .into_iter()
-            .map(|h| normalize_host_for_match(&h.into()))
+            .map(|h| {
+                let h: String = h.into();
+                // Borrowed at full length means nothing was trimmed or folded: keep `h` as is.
+                let folded = match normalize_host_for_match(&h) {
+                    Cow::Borrowed(n) if n.len() == h.len() => None,
+                    n => Some(n.into_owned()),
+                };
+                folded.unwrap_or(h)
+            })
             .filter(|h| !h.is_empty())
             .collect();
         self
@@ -153,7 +162,7 @@ impl UrlPolicy {
         }
 
         if !self.allowed_hosts.is_empty()
-            && !self.allowed_hosts.iter().any(|allowed| allowed == &normalized)
+            && !self.allowed_hosts.iter().any(|allowed| *allowed == *normalized)
         {
             return Err(RemoteError::BlockedHost(format!(
                 "host '{normalized}' is not in the configured allowlist"
@@ -603,8 +612,15 @@ fn format_canonical(scheme: UrlScheme, host: &str, port: Option<u16>, path_and_q
     out
 }
 
-fn normalize_host_for_match(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+/// `host` trimmed, without trailing dots, and lowercase ASCII; borrowed unless it has an ASCII
+/// uppercase letter to fold (non-ASCII bytes stay as they are, like `to_ascii_lowercase`).
+fn normalize_host_for_match(host: &str) -> Cow<'_, str> {
+    let host = host.trim().trim_end_matches('.');
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
 }
 
 fn parse_literal_ip(host: &str) -> Result<Option<IpAddr>, RemoteError> {

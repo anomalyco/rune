@@ -27,11 +27,12 @@ impl Target {
             MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => Ok(Self::Remote(HSTRING::from(url.as_str()))),
             MediaSource::Url(url) => Err(format!("unsupported URL: {url}")),
             MediaSource::Stream(stream) => {
-                let ext = stream.ext().to_ascii_lowercase();
+                // Validate the borrowed extension first; lowercase it into an owned `String` once.
+                let ext = stream.ext();
                 if ext.is_empty() {
                     return Err("in-memory media has no container extension".into());
                 }
-                Ok(Self::Stream { stream: stream.clone(), ext })
+                Ok(Self::Stream { stream: stream.clone(), ext: ext.to_ascii_lowercase() })
             }
         }
     }
@@ -149,15 +150,20 @@ fn local_media_extension(path: &Path) -> Option<String> {
     let dst = &mut lower[..bytes.len()];
     dst.copy_from_slice(bytes);
     dst.make_ascii_lowercase();
-    matches!(
+    let known = matches!(
         &*dst,
         b"mp4" | b"m4v" | b"mp4v" | b"mov" | b"webm" | b"mkv" | b"mk3d" | b"avi" | b"wmv"
             | b"mpg" | b"mpeg" | b"mp2v" | b"m2t" | b"m2ts" | b"mts" | b"ts" | b"tts" | b"vob" | b"mod" | b"tod"
             | b"3gp" | b"3g2" | b"3gp2" | b"3gpp" | b"uvu" | b"ogv"
             | b"mp3" | b"mpa" | b"m4a" | b"aac" | b"adt" | b"adts" | b"ac3" | b"ec3" | b"amr"
             | b"wav" | b"aif" | b"aiff" | b"flac" | b"ogg" | b"oga" | b"opus" | b"mka" | b"weba" | b"wma"
-    )
-    .then(|| raw_ext.to_ascii_lowercase())
+    );
+    // Every known extension is ASCII, so the lowercased stack bytes are the owned extension: one
+    // copy, with no second lowercase pass over `raw_ext`.
+    if !known {
+        return None;
+    }
+    std::str::from_utf8(dst).ok().map(str::to_owned)
 }
 
 /// Converts a local `file:///X:/...` or `file://localhost/X:/...` URL to a local Windows path,
