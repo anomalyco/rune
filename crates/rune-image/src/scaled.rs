@@ -20,6 +20,14 @@ use crate::mips::scaled_dimensions;
 use crate::ColorGamut;
 use crate::{ImageError, ImageLimits};
 
+/// The pixel-budget refusal every scaled decode path shares, outlined off the row loops.
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cold]
+#[inline(never)]
+fn over_budget() -> ImageError {
+    ImageError("image exceeds pixel budget".into())
+}
+
 /// Outcome of a codec-specific bounded scaled decode attempt.
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub(crate) enum ScaledDecodeOutcome {
@@ -73,7 +81,7 @@ impl RowDownsampler {
             .ok_or_else(|| ImageError("scaled output buffer size overflow".into()))?;
         let mut out = Vec::new();
         out.try_reserve_exact(out_bytes)
-            .map_err(|_| ImageError("image exceeds pixel budget".into()))?;
+            .map_err(|_| over_budget())?;
         let nw = dst_w as usize;
         Ok(Self {
             src_w,
@@ -246,11 +254,11 @@ pub(crate) fn decode_png_scaled(
         Err(e) => return ScaledDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
     };
     if !budget.source_fits_dimensions(dw, dh) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     let (target_w, target_h) = scaled_dimensions(dw, dh, max_px);
     if !budget.fits(target_w, target_h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     if interlaced || (target_w, target_h) == (dw, dh) {
         return ScaledDecodeOutcome::Fallback;
@@ -265,10 +273,10 @@ pub(crate) fn decode_png_scaled(
         return ScaledDecodeOutcome::Fallback;
     }
     let Some(row_bytes) = reader.output_line_size(dw) else {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     };
     if (row_bytes as u64) > budget.max_source_alloc() {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
 
     let opaque = matches!(color_type, png::ColorType::Rgb | png::ColorType::Grayscale);
@@ -293,7 +301,7 @@ pub(crate) fn decode_png_scaled(
     };
     let mut row_buf = Vec::new();
     if row_buf.try_reserve_exact(row_bytes).is_err() {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     row_buf.resize(row_bytes, 0);
 
@@ -304,15 +312,15 @@ pub(crate) fn decode_png_scaled(
         png::ColorType::Indexed => return ScaledDecodeOutcome::Fallback,
     };
     let Some(scratch_len) = scratch_len else {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     };
     if (scratch_len as u64) > budget.max_source_alloc() {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     let mut scratch = Vec::new();
     if scratch_len > 0 {
         if scratch.try_reserve_exact(scratch_len).is_err() {
-            return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+            return ScaledDecodeOutcome::Decoded(Err(over_budget()));
         }
         scratch.resize(scratch_len, 0);
     }
@@ -389,7 +397,7 @@ pub(crate) fn decode_png_scaled(
         Err(e) => return ScaledDecodeOutcome::Decoded(Err(e)),
     };
     if !budget.fits(w, h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
 }
@@ -416,11 +424,11 @@ pub(crate) fn decode_jpeg_scaled(
     };
     let (src_w, src_h) = (u32::from(info.width), u32::from(info.height));
     if !budget.source_fits_dimensions(src_w, src_h) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     let (target_w, target_h) = scaled_dimensions(src_w, src_h, max_px);
     if !budget.fits(target_w, target_h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     if info.coding_process == jpeg_decoder::CodingProcess::Lossless
         || !matches!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8)
@@ -447,10 +455,10 @@ pub(crate) fn decode_jpeg_scaled(
     // full-frame DCT coefficient buffers for progressive JPEGs.
     let bpp = info.pixel_format.pixel_bytes() as u64;
     let Some(dct_bytes) = u64::from(dw).checked_mul(u64::from(dh)).and_then(|n| n.checked_mul(bpp)) else {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     };
     if dct_bytes > budget.max_source_alloc() {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     if info.coding_process == jpeg_decoder::CodingProcess::DctProgressive {
         let coeff_bytes = u64::from(src_w)
@@ -458,7 +466,7 @@ pub(crate) fn decode_jpeg_scaled(
             .and_then(|n| n.checked_mul(bpp))
             .and_then(|n| n.checked_mul(2));
         if coeff_bytes.is_none_or(|b| b > budget.max_source_alloc()) {
-            return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+            return ScaledDecodeOutcome::Decoded(Err(over_budget()));
         }
     }
 
@@ -490,10 +498,10 @@ pub(crate) fn decode_jpeg_scaled(
         jpeg_decoder::PixelFormat::L8 => {
             let mut rgb = Vec::new();
             let Some(rgb_len) = (dw as usize).checked_mul(dh as usize).and_then(|n| n.checked_mul(3)) else {
-                return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+                return ScaledDecodeOutcome::Decoded(Err(over_budget()));
             };
             if rgb.try_reserve_exact(rgb_len).is_err() {
-                return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+                return ScaledDecodeOutcome::Decoded(Err(over_budget()));
             }
             for &g in &raw {
                 rgb.extend_from_slice(&[g, g, g]);
@@ -520,7 +528,7 @@ pub(crate) fn decode_jpeg_scaled(
         Err(e) => return ScaledDecodeOutcome::Decoded(Err(e)),
     };
     if !budget.fits(w, h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
+        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
     ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
 }

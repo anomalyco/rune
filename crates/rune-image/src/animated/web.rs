@@ -110,6 +110,14 @@ pub(crate) enum BrowserFrameStep {
     FallBackToStill,
 }
 
+/// The pixel-budget refusal [`BrowserAnimationBuilder::check_frame`] returns, outlined off it.
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn over_budget() -> ImageError {
+    ImageError("exceeds pixel budget".into())
+}
+
 /// Accumulates WebCodecs `ImageDecoder` frames using the same dimension, memory-budget, timing,
 /// and loop-count rules as native eager animation decoding.
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
@@ -159,17 +167,17 @@ impl BrowserAnimationBuilder {
                 let (out_w, out_h) = match self.max_raster_px {
                     Some(m) => {
                         if !self.limits.source_fits_alloc(src_w, src_h, 4) {
-                            return Err(ImageError("exceeds pixel budget".into()));
+                            return Err(over_budget());
                         }
                         let (ow, oh) = scaled_dimensions(src_w, src_h, m);
                         if !self.limits.fits(ow, oh, 4) {
-                            return Err(ImageError("exceeds pixel budget".into()));
+                            return Err(over_budget());
                         }
                         (ow, oh)
                     }
                     None => {
                         if !self.limits.fits(src_w, src_h, 4) {
-                            return Err(ImageError("exceeds pixel budget".into()));
+                            return Err(over_budget());
                         }
                         (src_w, src_h)
                     }

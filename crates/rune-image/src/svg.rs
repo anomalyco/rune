@@ -28,6 +28,13 @@ mod imp {
     use super::{budget, color};
     use crate::{ImageError, ImageLimits, MAX_SIDE, gzip, header};
 
+    /// The decoded-pixel budget refusal, outlined off the render paths.
+    #[cold]
+    #[inline(never)]
+    fn over_budget() -> ImageError {
+        ImageError("SVG exceeds decoded pixel budget".into())
+    }
+
     /// Maximum raw or decompressed SVG byte length: 32 MiB.
     pub(super) const MAX_SVG_BYTES: usize = 32 << 20;
     /// Maximum raw or decompressed byte length for an embedded `data:image/svg+xml` `<image>`: 256 KiB.
@@ -438,7 +445,7 @@ mod imp {
         let mut nodes = 0usize;
         let mut bytes = f64::from(canvas_w) * f64::from(canvas_h) * 4.0;
         if !bytes.is_finite() || bytes > max_alloc {
-            return Err(ImageError("SVG exceeds decoded pixel budget".into()));
+            return Err(over_budget());
         }
 
         let max_bbox_for = |w: u32, h: u32| -> Option<tiny_skia::IntRect> {
@@ -455,7 +462,7 @@ mod imp {
         let mut add_bytes = |add: f64| -> Result<(), ImageError> {
             bytes += add;
             if !bytes.is_finite() || bytes > max_alloc {
-                return Err(ImageError("SVG exceeds decoded pixel budget".into()));
+                return Err(over_budget());
             }
             Ok(())
         };
@@ -611,7 +618,7 @@ mod imp {
             ((size.height() * k).round() as u32).clamp(1, px),
         );
         if !limits.fits(w, h, 4) {
-            return Err(ImageError("SVG exceeds decoded pixel budget".into()));
+            return Err(over_budget());
         }
         Ok((w, h))
     }
@@ -639,7 +646,7 @@ mod imp {
             ((size.height() * k).round() as u32).clamp(1, px),
         );
         if !limits.fits(w, h, 4) {
-            return Err(ImageError("SVG exceeds decoded pixel budget".into()));
+            return Err(over_budget());
         }
         let t = tiny_skia::Transform::from_scale(k, k);
         check_tree_budget(&tree, t, w, h, limits)?;
@@ -683,10 +690,18 @@ pub fn svg_rgba(bytes: &[u8], px: u32) -> Result<(u32, u32, Vec<u8>), ImageError
     imp::svg_rgba(bytes, px)
 }
 
+/// The refusal every SVG entry point returns when built without the `svg` feature.
+#[cfg(not(feature = "svg"))]
+#[cold]
+#[inline(never)]
+fn needs_svg_feature() -> ImageError {
+    ImageError("SVG images need rune's `svg` feature".into())
+}
+
 #[cfg(not(feature = "svg"))]
 #[doc(hidden)]
 pub fn svg_rgba(_: &[u8], _: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    Err(ImageError("SVG images need rune's `svg` feature".into()))
+    Err(needs_svg_feature())
 }
 
 /// Like [`svg_rgba`], also returning the SVG document's resolved intrinsic CSS-pixel dimensions
@@ -698,7 +713,7 @@ pub(crate) fn svg_rgba_with_size(bytes: &[u8], px: u32) -> Result<(u32, u32, [f3
 
 #[cfg(not(feature = "svg"))]
 pub(crate) fn svg_rgba_with_size(_: &[u8], _: u32) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
-    Err(ImageError("SVG images need rune's `svg` feature".into()))
+    Err(needs_svg_feature())
 }
 
 /// Pre-flights an SVG or SVGZ document's default rasterized pixel dimensions `(w, h)` against
@@ -716,7 +731,7 @@ pub(crate) fn svg_preflight_dimensions(
     _: &[u8],
     _: crate::ImageLimits,
 ) -> Result<(u32, u32), ImageError> {
-    Err(ImageError("SVG images need rune's `svg` feature".into()))
+    Err(needs_svg_feature())
 }
 
 #[cfg(feature = "svg")]
@@ -734,7 +749,7 @@ pub(crate) fn svg_rgba_with_size_and_limits(
     _: u32,
     _: crate::ImageLimits,
 ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
-    Err(ImageError("SVG images need rune's `svg` feature".into()))
+    Err(needs_svg_feature())
 }
 
 /// An SVG centre-cropped to fill `px` square (`object-fit: cover`), as straight-alpha sRGB RGBA8,
@@ -746,7 +761,7 @@ pub fn svg_rgba_cover(bytes: &[u8], px: u32) -> Result<Vec<u8>, ImageError> {
 
 #[cfg(not(feature = "svg"))]
 pub fn svg_rgba_cover(_: &[u8], _: u32) -> Result<Vec<u8>, ImageError> {
-    Err(ImageError("SVG images need rune's `svg` feature".into()))
+    Err(needs_svg_feature())
 }
 
 #[cfg(all(test, feature = "svg"))]

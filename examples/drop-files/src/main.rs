@@ -168,7 +168,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_drop_hover_within(|s: &mut State, over, tx| {
             s.strip_over = over;
             if over {
-                s.dragging = tx.drag_paths().map(<[PathBuf]>::to_vec).unwrap_or_default();
+                // Refills the preview in place, reusing its buffers across hover events.
+                match tx.drag_paths() {
+                    Some(paths) => paths.clone_into(&mut s.dragging),
+                    None => s.dragging.clear(),
+                }
             } else {
                 s.dragging.clear();
                 s.strip_point = None;
@@ -177,7 +181,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_drop_move_within(|s: &mut State, p, tx| {
             s.strip_point = Some((p.x, p.y));
             if let Some(paths) = tx.drag_paths() {
-                s.dragging = paths.to_vec();
+                paths.clone_into(&mut s.dragging);
             }
         })
         .child(zone(s, accent, "pictures", "Pictures", "PNG, JPEG, GIF or HEIC", false)

@@ -448,6 +448,14 @@ pub(super) fn decode_frame_mips(
     mip_chain_eager(w, h, &raw)
 }
 
+/// The size refusal [`decode_with_limits`] returns, outlined off it.
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cold]
+#[inline(never)]
+fn too_large() -> ImageError {
+    ImageError("animation is too large".into())
+}
+
 /// Decodes an animation of more than one frame, returns [`AnimatedDecode::NotAnimated`] for a
 /// still or non-animated format, or returns [`AnimatedDecode::Cancelled`] if `alive` turns false
 /// before or between frames.
@@ -507,17 +515,17 @@ pub(super) fn decode_with_limits(
     let (out_w, out_h) = match max_px {
         Some(m) => {
             if !limits.source_fits_alloc(w, h, 4) {
-                return AnimatedDecode::Done(Err(ImageError("animation is too large".into())));
+                return AnimatedDecode::Done(Err(too_large()));
             }
             let (ow, oh) = scaled_dimensions(w, h, m);
             if !limits.fits(ow, oh, 4) {
-                return AnimatedDecode::Done(Err(ImageError("animation is too large".into())));
+                return AnimatedDecode::Done(Err(too_large()));
             }
             (ow, oh)
         }
         None => {
             if !limits.fits(w, h, 4) {
-                return AnimatedDecode::Done(Err(ImageError("animation is too large".into())));
+                return AnimatedDecode::Done(Err(too_large()));
             }
             (w, h)
         }

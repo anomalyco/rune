@@ -316,7 +316,8 @@ pub(super) fn combine_pair_tracks(
         return Ok(Track::try_from_keys(keys)
             .unwrap_or_else(|| Track::constant([tx.sample(0.0), y])));
     }
-    let mut times = Vec::new();
+    // `collect_track_times` pushes one time per key.
+    let mut times = Vec::with_capacity(tx.key_count() + ty.key_count());
     let mut non_linear = false;
     collect_track_times(tx, &mut times, &mut non_linear);
     collect_track_times(ty, &mut times, &mut non_linear);
@@ -449,7 +450,8 @@ pub(super) fn parse_transform(
         return Ok((track, opacity));
     }
 
-    let mut times = Vec::new();
+    let keys = [anchor.key_count(), position.key_count(), scale.key_count(), rotate.key_count(), skew.key_count(), skew_axis.key_count()];
+    let mut times = Vec::with_capacity(keys.iter().sum());
     let mut non_linear = false;
     collect_track_times(&anchor, &mut times, &mut non_linear);
     collect_track_times(&position, &mut times, &mut non_linear);

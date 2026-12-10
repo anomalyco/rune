@@ -410,9 +410,11 @@ fn arrow(p: Point, ctr: [f32; 2], size: [f32; 2]) -> Vec<[f32; 2]> {
     let shaft = ht * 0.62;
     let both = matches!(p, Point::X | Point::Y);
     let back = if both { -hl + head } else { -hl };
-    let mut pts = vec![[back, -shaft], [hl - head, -shaft], [hl - head, -ht], [hl, 0.0], [hl - head, ht], [hl - head, shaft], [back, shaft]];
+    // Sized for the double-headed tail up front, so extending it never reallocates.
+    let mut pts = Vec::with_capacity(if both { 10 } else { 7 });
+    pts.extend_from_slice(&[[back, -shaft], [hl - head, -shaft], [hl - head, -ht], [hl, 0.0], [hl - head, ht], [hl - head, shaft], [back, shaft]]);
     if both {
-        pts.extend([[back, ht], [-hl, 0.0], [back, -ht]]);
+        pts.extend_from_slice(&[[back, ht], [-hl, 0.0], [back, -ht]]);
     }
     let flip = matches!(p, Point::Left | Point::Up);
     pts.into_iter()

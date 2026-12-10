@@ -302,7 +302,7 @@ fn decode_alive(
         if let Some(max_px) = max_px {
             let (nw, nh) = crate::mips::scaled_dimensions(w, h, max_px);
             if !limits.fits(nw, nh, 4) {
-                return Some(Err(ImageError("image exceeds pixel budget".into())));
+                return Some(Err(over_budget()));
             }
             match downsample_rgba_to_with_max_source(w, h, rgba, nw, nh, limits.max_source_side()) {
                 Ok((rw, rh, rgba)) => (rw, rh, rgba, ColorGamut::Srgb),
@@ -321,7 +321,7 @@ fn decode_alive(
         if let Some(max_px) = max_px {
             let (nw, nh) = crate::mips::scaled_dimensions(w, h, max_px);
             if !limits.fits(nw, nh, 4) {
-                return Some(Err(ImageError("image exceeds pixel budget".into())));
+                return Some(Err(over_budget()));
             }
             match downsample_rgba_to_with_max_source(w, h, rgba, nw, nh, limits.max_source_side()) {
                 Ok((rw, rh, rgba)) => (rw, rh, rgba, ColorGamut::Srgb),
@@ -359,6 +359,13 @@ fn decode_alive(
 }
 
 type DecodedRgba = (u32, u32, Vec<u8>, ColorGamut);
+
+/// The pixel-budget refusal the still decode paths share, outlined off them.
+#[cold]
+#[inline(never)]
+fn over_budget() -> ImageError {
+    ImageError("image exceeds pixel budget".into())
+}
 
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 fn decode_still_raster_with_limits(
@@ -413,19 +420,19 @@ fn decode_still_raster_image_crate(
     let (dw, dh) = decoder.dimensions();
     if let Some(max_px) = max_px {
         if !budget.source_fits_dimensions(dw, dh) {
-            return Err(ImageError("image exceeds pixel budget".into()));
+            return Err(over_budget());
         }
         let (tw, th) = mips::scaled_dimensions(dw, dh, max_px);
         if !budget.fits(tw, th, 4) {
-            return Err(ImageError("image exceeds pixel budget".into()));
+            return Err(over_budget());
         }
         let is_rgb8_downscale = decoder.color_type() == image::ColorType::Rgb8 && (tw, th) != (dw, dh);
         let bpp = if is_rgb8_downscale { 3 } else { 4 };
         if !budget.source_fits_alloc(dw, dh, bpp) {
-            return Err(ImageError("image exceeds pixel budget".into()));
+            return Err(over_budget());
         }
     } else if !budget.fits(dw, dh, 4) {
-        return Err(ImageError("image exceeds pixel budget".into()));
+        return Err(over_budget());
     }
     limits.reserve(decoder.total_bytes()).map_err(error)?;
     decoder.set_limits(limits).map_err(error)?;
@@ -456,7 +463,7 @@ fn decode_still_raster_image_crate(
         };
         let (ow, oh, rgba) = crate::scaled::apply_orientation_rgba(sw, sh, rgba, orientation)?;
         if !budget.fits(ow, oh, 4) {
-            return Err(ImageError("image exceeds pixel budget".into()));
+            return Err(over_budget());
         }
         Ok((ow, oh, rgba, gamut))
     } else {
@@ -464,7 +471,7 @@ fn decode_still_raster_image_crate(
         image.apply_orientation(orientation);
         let (w, h) = (image.width(), image.height());
         if !budget.fits(w, h, 4) {
-            return Err(ImageError("image exceeds pixel budget".into()));
+            return Err(over_budget());
         }
         let mut raw = image.into_rgba8().into_raw();
         let gamut = icc::apply_rgba(icc.as_deref(), cicp, &mut raw);
