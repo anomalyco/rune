@@ -25,7 +25,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsWindow, KillTimer, NCCALCSIZE_PARAMS, SC_MOVE, SC_SIZE, SWP_NOACTIVATE, SWP_NOZORDER,
+    IsWindow, KillTimer, SC_MOVE, SC_SIZE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetTimer, SetWindowPos, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
     WM_NCCALCSIZE, WM_NCDESTROY, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WVR_VALIDRECTS,
 };
@@ -35,6 +35,7 @@ const _: () = {
     assert!(!crate::window::win32_syscommand_is_size(SC_MOVE as usize));
 };
 
+use super::nccalcsize::NcCalcSize;
 use crate::machine::Effects;
 use crate::time::Instant;
 
@@ -420,18 +421,6 @@ pub(super) fn wants_valid_rects(hwnd: HWND) -> bool {
     SYNC.with(|list| list.borrow().iter().any(|e| e.hwnd == key && e.flags.active))
 }
 
-/// Writes `WVR_VALIDRECTS` destination (`rgrc[1]`) and source (`rgrc[2]`) rectangles from the
-/// proposed new client rect (`params.rgrc[0]`) and previous client rect (`old_client`).
-pub(super) fn apply_valid_rects(params: &mut NCCALCSIZE_PARAMS, old_client: RECT) {
-    let new_c = params.rgrc[0];
-    let (dest, src) = crate::window::win32_valid_rects(
-        [new_c.left, new_c.top, new_c.right, new_c.bottom],
-        [old_client.left, old_client.top, old_client.right, old_client.bottom],
-    );
-    params.rgrc[1] = RECT { left: dest[0], top: dest[1], right: dest[2], bottom: dest[3] };
-    params.rgrc[2] = RECT { left: src[0], top: src[1], right: src[2], bottom: src[3] };
-}
-
 /// Runs `f` synchronously inside `WM_PAINT` (`BeginPaint`/`EndPaint`) for `hwnd` by invalidating
 /// the client area and calling `UpdateWindow`. Returns `true` if `WM_PAINT` ran `f`.
 pub(crate) fn run_in_paint(hwnd: HWND, mut f: impl FnMut()) -> bool {
@@ -542,14 +531,14 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
         // Standard-frame windows (`!frame::installed`): return `WVR_VALIDRECTS` while drag-sync
         // is active. Custom-frame windows apply the same helper inside `frame::subclass`.
         WM_NCCALCSIZE if wparam != 0 && wants_valid_rects(hwnd) && !super::frame::installed(hwnd) => {
-            // SAFETY: `lparam` carries the OS-provided `NCCALCSIZE_PARAMS *` when `wparam != 0`.
-            unsafe {
-                let params = &mut *std::ptr::with_exposed_provenance_mut::<NCCALCSIZE_PARAMS>(lparam as usize);
-                let old_client = params.rgrc[2];
-                DefSubclassProc(hwnd, message, wparam, lparam);
-                apply_valid_rects(params, old_client);
-                return WVR_VALIDRECTS as LRESULT;
-            }
+            // SAFETY: with `wparam != 0`, `lparam` is the OS's `NCCALCSIZE_PARAMS *`, live for this
+            // dispatch; `params` holds it raw, so no reference to it crosses `DefSubclassProc`.
+            let params = unsafe { NcCalcSize::from_lparam(lparam) };
+            let old_client = params.rect(2);
+            // SAFETY: forwards the message unchanged; the next procedure owns `*params` meanwhile.
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+            params.set_valid_rects(params.rect(0), old_client);
+            return WVR_VALIDRECTS as LRESULT;
         }
         // Suppress GDI background erase during active synchronized drag resize.
         WM_ERASEBKGND if wants_valid_rects(hwnd) => return 1,

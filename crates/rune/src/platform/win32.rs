@@ -27,6 +27,7 @@ mod frame;
 mod hide_now;
 pub(crate) mod jump_list;
 pub(crate) mod layered;
+mod nccalcsize;
 pub(crate) mod occlusion;
 pub(crate) mod opacity;
 mod placement;
