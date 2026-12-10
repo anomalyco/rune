@@ -24,38 +24,35 @@
 
 #![allow(unsafe_code)]
 
+mod host;
 mod jni;
 mod notify;
 mod permissions;
+mod requests;
 
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use self::jni::{
-    Env, JavaVM, LocalRef, discover_java_vm, jobject, jvalue, with_env, with_env_void,
+use self::host::{
+    api_level, promote_app_context, promote_live_activity, refresh_channels, resolve_vm,
 };
-use self::notify::{
-    ensure_channels, post_with_env, read_activity_launch_intent, read_and_consume_intent,
-};
-use self::permissions::{
-    launch_runtime_permission_request, mark_permission_requested, notification_manager,
-    probe_permission, probe_permission_with, query_notifications_enabled,
-};
-use super::android_format::{
-    self, IntentTapInput, NOTIFICATION_TAG_ID, PENDING_PERMISSION_CBS_MAX, PermissionRequestAction,
-    TapInbox,
-};
-use super::{Click, Notification, Permission};
+use self::jni::{JavaVM, LocalRef, jobject, jvalue, with_env, with_env_void};
+use self::notify::{post_with_env, read_activity_launch_intent, read_and_consume_intent};
+use self::permissions::notification_manager;
+use super::android_format::{self, IntentTapInput, NOTIFICATION_TAG_ID, TapInbox};
+use super::{Click, Notification};
+
+pub(super) use self::host::app_focused;
+pub use self::requests::on_request_permissions_result;
+pub(super) use self::requests::{permission, request_permission};
 
 pub use super::android_format::{
     ACTION_NOTIFICATION_CLICK, CHANNEL_ID_DEFAULT, CHANNEL_ID_SILENT, EXTRA_NOTIFICATION_ACTION,
     EXTRA_NOTIFICATION_ID, EXTRA_NOTIFICATION_NONCE, EXTRA_NOTIFICATION_PAYLOAD,
     POST_NOTIFICATIONS_PERMISSION, REQUEST_CODE_POST_NOTIFICATIONS,
 };
-
-type PermissionCallback = Box<dyn FnOnce(Permission) + Send + 'static>;
 
 static JAVA_VM: AtomicPtr<JavaVM> = AtomicPtr::new(ptr::null_mut());
 static CACHED_API_LEVEL: AtomicI32 = AtomicI32::new(0);
@@ -96,15 +93,6 @@ fn app_name_slot() -> &'static Mutex<Option<String>> {
 fn pending_clicks() -> &'static Mutex<TapInbox> {
     static PENDING: OnceLock<Mutex<TapInbox>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(TapInbox::default()))
-}
-
-fn pending_permission_cbs() -> &'static Mutex<Vec<PermissionCallback>> {
-    static CBS: OnceLock<Mutex<Vec<PermissionCallback>>> = OnceLock::new();
-    CBS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn take_permission_cbs() -> Vec<PermissionCallback> {
-    lock(pending_permission_cbs()).drain(..).collect()
 }
 
 /// Initializes the Android notification backend with the host process's `JavaVM*` and an Android
@@ -218,37 +206,6 @@ pub fn set_app_focused(focused: Option<bool>) {
     FOCUS_OVERRIDE.store(focused.map_or(-1, i8::from), Ordering::Release);
 }
 
-/// Forwards `Activity.onRequestPermissionsResult` so pending [`crate::request_permission`]
-/// callbacks complete with the user's answer. Returns `true` when `request_code` matched
-/// [`REQUEST_CODE_POST_NOTIFICATIONS`].
-pub fn on_request_permissions_result(
-    request_code: i32,
-    permissions: &[&str],
-    grant_results: &[i32],
-) -> bool {
-    if request_code != REQUEST_CODE_POST_NOTIFICATIONS {
-        return false;
-    }
-    let enabled = query_notifications_enabled().unwrap_or(true);
-    let interrupted = android_format::is_interrupted_permission_result(permissions, grant_results);
-    let status = if interrupted {
-        probe_permission().map_or(Permission::Denied, android_format::resolve_permission)
-    } else {
-        mark_permission_requested();
-        android_format::permission_from_request_result(
-            request_code,
-            permissions,
-            grant_results,
-            enabled,
-        )
-        .unwrap_or(Permission::Denied)
-    };
-    for cb in take_permission_cbs() {
-        super::caught("a notification permission callback", (), || cb(status));
-    }
-    true
-}
-
 /// Inspects an Android `Intent` (from `Activity.onCreate` or `Activity.onNewIntent`) for a Rune
 /// notification tap, removes the consumed extras so the same `Intent` is not replayed, and
 /// delivers the [`Click`] to [`crate::on_click`] (or buffers it in FIFO order until installed).
@@ -308,61 +265,6 @@ pub(super) fn available() -> bool {
     };
     // SAFETY: `vm` is live for the process lifetime.
     unsafe { with_env(vm, |env| promote_app_context(env).is_some()).unwrap_or(false) }
-}
-
-pub(super) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
-    let status =
-        probe_permission().map_or(Permission::Unavailable, android_format::resolve_permission);
-    super::caught("a notification permission callback", (), || cb(status));
-}
-
-pub(super) fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
-    // SAFETY: `vm` is live for the process lifetime.
-    let decision = resolve_vm().and_then(|vm| unsafe {
-        with_env(vm, |env| {
-            let ctx = promote_app_context(env)?;
-            let act = promote_live_activity(env);
-            let probe = probe_permission_with(env, &ctx, act.as_ref())?;
-            let has_activity = act.is_some();
-            Some(android_format::plan_permission_request(probe, has_activity))
-        })
-        .flatten()
-    });
-    let Some(action) = decision else {
-        cb(Permission::Unavailable);
-        return;
-    };
-    match action {
-        PermissionRequestAction::ReturnImmediate(status) => {
-            super::caught("a notification permission callback", (), || cb(status));
-        }
-        PermissionRequestAction::PromptRuntimePermission => {
-            let should_launch = {
-                let mut guard = lock(pending_permission_cbs());
-                let first = guard.is_empty();
-                if guard.len() < PENDING_PERMISSION_CBS_MAX {
-                    guard.push(Box::new(cb));
-                } else {
-                    drop(guard);
-                    super::caught("a notification permission callback", (), || {
-                        cb(Permission::Denied);
-                    });
-                    return;
-                }
-                first
-            };
-            if should_launch && !launch_runtime_permission_request() {
-                let callbacks = take_permission_cbs();
-                let fallback = probe_permission()
-                    .map_or(Permission::Unavailable, android_format::resolve_permission);
-                for pending in callbacks {
-                    super::caught("a notification permission callback", (), || {
-                        pending(fallback)
-                    });
-                }
-            }
-        }
-    }
 }
 
 pub(super) fn post(n: &Notification) -> bool {
@@ -454,50 +356,6 @@ pub(super) fn drain_pending_clicks() -> Vec<Click> {
     lock(pending_clicks()).drain()
 }
 
-pub(super) fn app_focused() -> bool {
-    match FOCUS_OVERRIDE.load(Ordering::Acquire) {
-        0 => return false,
-        1 => return true,
-        _ => {}
-    }
-    let Some(vm) = resolve_vm() else {
-        return false;
-    };
-    // SAFETY: `vm` is live for the process lifetime; every JNI method/field ID below is resolved
-    // against its receiver's exact runtime class and invoked with matching argument types.
-    unsafe {
-        with_env(vm, |env| {
-            if let Some(act) = promote_live_activity(env)
-                && let Some(act_cls) = env.get_object_class(&act)
-                && let Some(has_focus) = env.get_method_id(&act_cls, c"hasWindowFocus", c"()Z")
-                && let Some(focused) = env.call_boolean_method(&act, has_focus, &[])
-            {
-                return Some(focused);
-            }
-            let am_cls = env.find_class(c"android/app/ActivityManager")?;
-            let info_cls = env.find_class(c"android/app/ActivityManager$RunningAppProcessInfo")?;
-            let ctor = env.get_method_id(&info_cls, c"<init>", c"()V")?;
-            let info_obj = env.new_object(&info_cls, ctor, &[])?;
-            let get_state = env.get_static_method_id(
-                &am_cls,
-                c"getMyMemoryState",
-                c"(Landroid/app/ActivityManager$RunningAppProcessInfo;)V",
-            )?;
-            let arg = [jvalue { l: info_obj.obj() }];
-            if !env.call_static_void_method(&am_cls, get_state, &arg) {
-                return None;
-            }
-            let imp_field = env.get_field_id(&info_cls, c"importance", c"I")?;
-            Some(
-                env.get_int_field(&info_obj, imp_field)
-                    .is_some_and(android_format::is_process_foreground),
-            )
-        })
-        .flatten()
-        .unwrap_or(false)
-    }
-}
-
 fn deliver_or_buffer((click, dedup_key): (Click, Option<String>)) -> bool {
     // Always lock `super::handler()` before `pending_clicks()` to match `crate::on_click`.
     let target = {
@@ -520,106 +378,4 @@ fn deliver_or_buffer((click, dedup_key): (Click, Option<String>)) -> bool {
         super::caught("a click handler", (), || f(click));
     }
     true
-}
-
-fn resolve_vm() -> Option<*mut JavaVM> {
-    let existing = JAVA_VM.load(Ordering::Acquire);
-    if !existing.is_null() {
-        return Some(existing);
-    }
-    let discovered = discover_java_vm();
-    if discovered.is_null() {
-        return None;
-    }
-    match JAVA_VM.compare_exchange(
-        ptr::null_mut(),
-        discovered,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => Some(discovered),
-        Err(active) => (!active.is_null()).then_some(active),
-    }
-}
-
-fn promote_app_context<'a>(env: Env<'a>) -> Option<LocalRef<'a>> {
-    {
-        let guard = lock(host_refs());
-        if !guard.app_context.is_null() {
-            // SAFETY: `guard.app_context` is a live `android.content.Context` global reference
-            // kept alive for the duration of the mutex guard.
-            return unsafe { LocalRef::promote(env, guard.app_context) };
-        }
-    }
-    // Fallback: `android.app.ActivityThread.currentApplication()` when `init` was not called.
-    let at_cls = env.find_class(c"android/app/ActivityThread")?;
-    let current = env.get_static_method_id(
-        &at_cls,
-        c"currentApplication",
-        c"()Landroid/app/Application;",
-    )?;
-    // SAFETY: `current` is a static zero-arg method returning `android.app.Application` on `at_cls`.
-    let app = unsafe { env.call_static_object_method(&at_cls, current, &[]) }?;
-    let global = env.new_global_ref(&app);
-    if !global.is_null() {
-        let mut guard = lock(host_refs());
-        if guard.app_context.is_null() {
-            guard.app_context = global;
-        } else {
-            drop(guard);
-            // SAFETY: `global` was just created on `env`'s VM and never published to `host_refs`.
-            unsafe { env.delete_global_ref(global) };
-        }
-    }
-    Some(app)
-}
-
-fn promote_live_activity<'a>(env: Env<'a>) -> Option<LocalRef<'a>> {
-    let act = {
-        let guard = lock(host_refs());
-        if guard.activity.is_null() {
-            return None;
-        }
-        // SAFETY: `guard.activity` is a live `android.app.Activity` global reference while locked.
-        unsafe { LocalRef::promote(env, guard.activity)? }
-    };
-    let cls = env.get_object_class(&act)?;
-    for name in [c"isFinishing", c"isDestroyed"] {
-        if let Some(method) = env.get_method_id(&cls, name, c"()Z")
-            // SAFETY: `method` is a zero-arg `Z`-returning instance method on `act`'s runtime class.
-            && unsafe { env.call_boolean_method(&act, method, &[]) } == Some(true)
-        {
-            return None;
-        }
-    }
-    Some(act)
-}
-
-/// Registers or renames the notification channels when an app context is available.
-fn refresh_channels(env: Env<'_>) {
-    if let Some(ctx) = promote_app_context(env) {
-        let api = api_level(env);
-        if let Some(nm) = notification_manager(env, &ctx) {
-            ensure_channels(env, &nm, api);
-        }
-    }
-}
-
-fn api_level(env: Env<'_>) -> i32 {
-    let cached = CACHED_API_LEVEL.load(Ordering::Acquire);
-    if cached > 0 {
-        return cached;
-    }
-    let sdk = env
-        .find_class(c"android/os/Build$VERSION")
-        .and_then(|cls| {
-            let field = env.get_static_field_id(&cls, c"SDK_INT", c"I")?;
-            // SAFETY: `field` is the static `I` field `SDK_INT` resolved on `cls`.
-            unsafe { env.get_static_int_field(&cls, field) }
-        })
-        .unwrap_or(0);
-    if sdk > 0 {
-        CACHED_API_LEVEL.store(sdk, Ordering::Release);
-    }
-    sdk
 }
