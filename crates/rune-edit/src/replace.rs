@@ -7,7 +7,8 @@ use super::*;
 #[doc(hidden)]
 pub fn prev_char(s: &str, i: usize) -> usize {
     use unicode_segmentation::UnicodeSegmentation;
-    s[..i].grapheme_indices(true).next_back().map_or(0, |(j, _)| j)
+    let prev = s[..i].grapheme_indices(true).next_back();
+    prev.map_or(0, |(j, _)| j)
 }
 
 /// Where Backspace deletes back to from `i`, as Chromium's `BackspaceStateMachine` and native
@@ -35,7 +36,8 @@ pub fn next_char(s: &str, i: usize) -> usize {
 /// `\n` bytes in `s`. Counts into `u8` lanes so it vectorizes: `filter().count()` widens every
 /// byte to `usize` and runs several times slower on a long field.
 pub(crate) fn count_newlines(s: &[u8]) -> usize {
-    s.chunks(255).map(|c| c.iter().fold(0u8, |n, &b| n + (b == b'\n') as u8) as usize).sum()
+    let lane = |c: &[u8]| c.iter().fold(0u8, |n, &b| n + (b == b'\n') as u8) as usize;
+    s.chunks(255).map(lane).sum()
 }
 
 /// Line breaks that Parley treats as hard breaks (`Whitespace::Newline`): HTML `<input>`'s LF
@@ -127,29 +129,17 @@ impl TextEdit {
             } else {
                 out.extend(s.chars().filter(|&c| !is_line_break(c)));
             }
-        } else if self.secure {
-            if !s.contains('\r') {
-                out.push_str(s);
-            } else {
-                let mut chars = s.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '\r' {
-                        if chars.peek() != Some(&'\n') {
-                            out.push('\n');
-                        }
-                    } else {
-                        out.push(c);
-                    }
-                }
-            }
         } else if !s.contains('\r') {
             // Most pastes: copied whole, not a character at a time.
             out.push_str(s);
         } else {
             let mut chars = s.chars().peekable();
             while let Some(c) = chars.next() {
-                if c == '\r' && chars.peek() == Some(&'\n') { continue; }
-                out.push(c);
+                match (c, chars.peek()) {
+                    ('\r', Some('\n')) => {}
+                    ('\r', _) if self.secure => out.push('\n'),
+                    _ => out.push(c),
+                }
             }
         }
         out
@@ -182,13 +172,7 @@ impl TextEdit {
             {
                 self.blocks.invalidate_cache();
             }
-            self.text.replace_range(a..b, s);
-            self.content_rev.bump();
-            self.shift_display_transforms_for_replace(a, b, ins_len);
-            self.record_group_shift(a, del_len, ins_len);
-            self.anchor = a + ins_len;
-            self.focus = self.anchor;
-            self.cancel_composition();
+            self.splice_text((a, b), s);
             return;
         }
         let removed_lines = count_newlines(&self.text.as_bytes()[a..b]);
@@ -197,49 +181,38 @@ impl TextEdit {
             let line_a = self.line_of_byte(a);
             let line_b = line_a + removed_lines;
             let takes_line_b = line_a < line_b && {
-                let line_a_range = self.line_range(line_a);
-                let line_b_range = self.line_range(line_b);
-                line_a_range.is_empty() && a == line_a_range.start && b == line_b_range.start
+                let (range_a, range_b) = (self.line_range(line_a), self.line_range(line_b));
+                range_a.is_empty() && a == range_a.start && b == range_b.start
             };
-            // Determine the surviving block for `line_a` when `a..b` merges `line_a..=line_b`.
-            let merged_block = if takes_line_b {
-                self.blocks.get(line_b)
-            } else {
-                self.blocks.get(line_a)
-            };
+            // Determine the surviving line for `line_a` when `a..b` merges `line_a..=line_b`.
+            let merged_line = if takes_line_b { line_b } else { line_a };
+            let merged_block = self.blocks.get(merged_line);
             let next_line_blk = new_line_block.unwrap_or(match merged_block {
                 Block::Code => Block::Code,
                 _ => Block::Paragraph,
             });
-            self.blocks.splice_lines(line_a, line_b, merged_block, added_lines, next_line_blk);
+            let blocks = &mut self.blocks;
+            blocks.splice_lines(line_a, line_b, merged_block, added_lines, next_line_blk);
 
             if !self.soft_breaks.is_empty() || (mark_new_lines_soft && added_lines > 0) {
-                let merged_soft = if takes_line_b {
-                    self.soft_breaks.binary_search(&(line_b as u32)).is_ok() && line_a > 0
-                } else {
-                    self.soft_breaks.binary_search(&(line_a as u32)).is_ok()
-                };
                 let mut next_soft = Vec::with_capacity(
                     self.soft_breaks.len() + if mark_new_lines_soft { added_lines } else { 0 },
                 );
-                for &sb in &self.soft_breaks {
+                let soft = &self.soft_breaks;
+                for &sb in soft {
                     let idx = sb as usize;
                     if idx < line_a {
                         next_soft.push(sb);
                     } else if idx > line_b {
-                        let shifted = idx - removed_lines + added_lines;
-                        if shifted > 0 {
-                            next_soft.push(shifted as u32);
-                        }
+                        // `idx > line_a + removed_lines`, so the shifted line stays above 0.
+                        next_soft.push((idx - removed_lines + added_lines) as u32);
                     }
                 }
-                if merged_soft && line_a > 0 {
+                if line_a > 0 && soft.binary_search(&(merged_line as u32)).is_ok() {
                     next_soft.push(line_a as u32);
                 }
-                if mark_new_lines_soft && added_lines > 0 {
-                    for k in 1..=added_lines {
-                        next_soft.push((line_a + k) as u32);
-                    }
+                if mark_new_lines_soft {
+                    next_soft.extend((1..=added_lines).map(|k| (line_a + k) as u32));
                 }
                 self.soft_breaks.replace_if_changed(next_soft);
             }
@@ -247,39 +220,26 @@ impl TextEdit {
 
         // Shift and split existing inline marks around `a..b`, preserving the shared slice when untouched.
         let has_inserted_marks = ins_len > 0 && inserted_marks.iter().any(|m| !m.is_pill());
-        let marks_untouched = !has_inserted_marks
-            && self
-                .marks
-                .iter()
-                .all(|m| m.end <= a || (del_len == ins_len && m.start >= b));
+        let untouched = |m: &MarkRange| m.end <= a || (del_len == ins_len && m.start >= b);
+        let marks_untouched = !has_inserted_marks && self.marks.iter().all(untouched);
         if !marks_untouched {
             let mut updated_marks = Vec::with_capacity(self.marks.len() + inserted_marks.len());
+            let shift = |x: usize| x - del_len + ins_len;
             for m in self.marks.iter() {
+                let mark = || m.mark.clone();
                 if m.end <= a {
                     updated_marks.push(m.clone());
                 } else if m.start >= b {
-                    updated_marks.push(MarkRange {
-                        start: m.start - del_len + ins_len,
-                        end: m.end - del_len + ins_len,
-                        mark: m.mark.clone(),
-                    });
+                    updated_marks.push(MarkRange::new(shift(m.start)..shift(m.end), mark()));
                 } else if m.mark.is_pill() {
                     // An edit that cuts into a pill leaves its remains as plain text.
                 } else {
                     // `m` overlaps `a..b` (or touches inside it).
                     if m.start < a {
-                        updated_marks.push(MarkRange {
-                            start: m.start,
-                            end: a,
-                            mark: m.mark.clone(),
-                        });
+                        updated_marks.push(MarkRange::new(m.start..a, mark()));
                     }
                     if m.end > b {
-                        updated_marks.push(MarkRange {
-                            start: a + ins_len,
-                            end: m.end - del_len + ins_len,
-                            mark: m.mark.clone(),
-                        });
+                        updated_marks.push(MarkRange::new(a + ins_len..shift(m.end), mark()));
                     }
                 }
             }
@@ -287,53 +247,44 @@ impl TextEdit {
                 // Typed or replacing text never becomes a pill.
                 for im in inserted_marks.iter().filter(|m| !m.is_pill()) {
                     // Avoid wrapping a pure newline at the trailing edge of a mark unless inside the mark.
-                    if s == "\n" {
-                        let was_inside =
-                            updated_marks.iter().any(|m| m.mark == *im && m.start >= a + ins_len);
-                        if !was_inside {
-                            continue;
-                        }
+                    let inside = |m: &MarkRange| m.mark == *im && m.start >= a + ins_len;
+                    if s == "\n" && !updated_marks.iter().any(inside) {
+                        continue;
                     }
-                    updated_marks.push(MarkRange {
-                        start: a,
-                        end: a + ins_len,
-                        mark: im.clone(),
-                    });
+                    updated_marks.push(MarkRange::new(a..a + ins_len, im.clone()));
                 }
             }
             self.marks.replace_if_changed(updated_marks);
         }
-        self.text.replace_range(a..b, s);
-        self.content_rev.bump();
-        self.shift_display_transforms_for_replace(a, b, ins_len);
-        self.record_group_shift(a, del_len, ins_len);
-        self.anchor = a + ins_len;
-        self.focus = self.anchor;
-        self.cancel_composition();
+        self.splice_text((a, b), s);
         self.sync_invariants();
         self.mark_edited();
     }
 
+    /// Replaces `a..b` with `s`, shifting display transforms and the history group, and puts the
+    /// caret after the inserted text.
+    fn splice_text(&mut self, (a, b): (usize, usize), s: &str) {
+        self.text.replace_range(a..b, s);
+        self.content_rev.bump();
+        self.shift_display_transforms_for_replace(a, b, s.len());
+        self.record_group_shift(a, b - a, s.len());
+        self.anchor = a + s.len();
+        self.focus = self.anchor;
+        self.cancel_composition();
+    }
+
     /// Marks inherited by non-empty text replacing byte range `a..b`.
     pub(crate) fn replacement_marks(&self, a: usize, b: usize) -> Vec<Mark> {
-        if a < b {
-            if self.marks.is_empty() {
-                return Vec::new();
-            }
-            // Replacing a selection inherits marks that covered the first character of the selection.
-            let line_idx = self.line_of_byte(a);
-            if matches!(self.blocks.get(line_idx), Block::Code | Block::Rule) {
-                Vec::new()
-            } else {
-                self.marks
-                    .iter()
-                    .filter(|m| m.start <= a && a < m.end)
-                    .map(|m| m.mark.clone())
-                    .collect()
-            }
-        } else {
-            self.inherited_marks_at(a)
+        if a >= b {
+            return self.inherited_marks_at(a);
         }
+        // Replacing a selection inherits marks that covered the first character of the selection.
+        let code_or_rule = |line| matches!(self.blocks.get(line), Block::Code | Block::Rule);
+        if self.marks.is_empty() || code_or_rule(self.line_of_byte(a)) {
+            return Vec::new();
+        }
+        let covering = self.marks.iter().filter(|m| m.start <= a && a < m.end);
+        covering.map(|m| m.mark.clone()).collect()
     }
 
     pub(crate) fn replace(&mut self, range: (usize, usize), s: &str, kind: EditKind) {
@@ -352,21 +303,15 @@ impl TextEdit {
         }
         let inserting = !s.is_empty();
         let budget = self.active_budget(origin);
-        let s = match budget {
-            Some(bgt) => self.fit_with(bgt, a, b, s),
-            None => s,
-        };
+        let s = budget.map_or(s, |bgt| self.fit_with(bgt, a, b, s));
         // Full: a key or paste cut to nothing changes nothing (a selection stays, no undo step),
         // and one that adds nothing over no selection is no edit.
         if s.is_empty() && (inserting || a == b) && budget.is_some() {
             return;
         }
         if self.secure {
-            let mut next = String::with_capacity(self.text.len() - (b - a) + s.len());
-            next.push_str(&self.text[..a]);
-            next.push_str(s);
-            next.push_str(&self.text[b..]);
-            self.replace_text(next);
+            // `concat` sizes the buffer up front, so no partial copy of a secret is reallocated.
+            self.replace_text([&self.text[..a], s, &self.text[b..]].concat());
             self.anchor = a + s.len();
             self.focus = self.anchor;
             self.mark_edited();
@@ -375,10 +320,13 @@ impl TextEdit {
         self.sync_invariants();
         // Backspace or Delete next to a pill, or a selection into one, takes it whole.
         let (a, b) = self.cover_pills(a, b);
-        if kind == EditKind::Other { self.break_history_group(); }
+        if kind == EditKind::Other {
+            self.break_history_group();
+        }
+        let cuts_pill = |m: &MarkRange| m.mark.is_pill() && m.start < b && a < m.end;
         if &self.text[a..b] == s
             && self.typing == Typing::Inherited
-            && !self.marks.iter().any(|m| m.mark.is_pill() && m.start < b && a < m.end)
+            && !self.marks.iter().any(cuts_pill)
         {
             self.anchor = a + s.len();
             self.focus = self.anchor;

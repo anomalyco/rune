@@ -399,13 +399,15 @@ pub(crate) fn scan_candidate_libraries(
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else { continue };
             if manifest_matches_prefixes(name_str, prefixes) {
-                matching_files.push((name_str.to_owned(), entry.path()));
+                // The path ends in this (UTF-8) name: sort by it below instead of cloning it.
+                matching_files.push(entry.path());
             }
         }
-        // Deterministic ordering within each directory across filesystems.
-        matching_files.sort_by(|a, b| a.0.cmp(&b.0));
+        // Deterministic ordering within each directory across filesystems. Names in one directory
+        // are unique, so the unstable sort is exact; a UTF-8 `OsStr` orders as its `str` bytes.
+        matching_files.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
 
-        for (_, manifest_path) in matching_files {
+        for manifest_path in matching_files {
             if stats.manifests_read >= MAX_MANIFEST_FILES {
                 return None;
             }

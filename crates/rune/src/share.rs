@@ -164,11 +164,12 @@ impl Tx {
                 on_done(s, result, tx);
             }
         });
-        self.cold_mut().shares.push(Call(Rc::new(RefCell::new(Some(Request {
-            share,
-            anchor: anchor.into(),
-            on_done,
-        })))));
+        self.push_share(share, anchor.into(), on_done);
+    }
+
+    /// Non-generic body of [`Self::share`], shared by every app state and anchor type.
+    fn push_share(&mut self, share: Share, anchor: PopupAnchor, on_done: DoneFn) {
+        self.cold_mut().shares.push(Call(Rc::new(RefCell::new(Some(Request { share, anchor, on_done })))));
     }
 }
 

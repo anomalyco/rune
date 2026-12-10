@@ -208,6 +208,8 @@ impl Library {
 }
 
 /// What a failed open means to someone looking at a clip that won't play.
+#[cold]
+#[inline(never)]
 fn open_error(e: windows::core::Error) -> String {
     match e.code().0 as u32 {
         0xC00D_36C4 => "Media Foundation can't read this format".into(),

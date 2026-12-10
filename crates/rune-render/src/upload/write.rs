@@ -183,7 +183,7 @@ impl Renderer {
         prefix_env: &prefix::PrefixEnv,
         allow_compact: bool,
     ) -> WriteInstancesOutcome {
-        let id = (instances.as_ptr() as usize, instances.len());
+        let id = (instances.as_ptr().addr(), instances.len());
         let next = self
             .uploads
             .next

@@ -517,7 +517,7 @@ impl Renderer {
         prefix: Option<UploadPrefixProof>,
         instances: &[Instance],
     ) {
-        let id = (instances.as_ptr() as usize, instances.len());
+        let id = (instances.as_ptr().addr(), instances.len());
         self.uploads.next = Some((paint, patched, id));
         self.uploads.next_prefix = prefix.map(|p| (p, id));
     }

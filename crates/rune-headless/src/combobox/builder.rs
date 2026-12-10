@@ -1,10 +1,9 @@
-//! Non-generic [`ErasedCombobox`] builder and generic [`Combobox<S>`] façade.
+//! Non-generic [`ErasedCombobox`] builder; the generic [`Combobox<S>`] façade lives in `facade`.
 
-use std::marker::PhantomData;
 use std::rc::Rc;
 
 use rune::{
-    AutoComplete, EditLens, El, HasPopup, KeyHandler, TextStyle, Tx, TxHandler, col, row, text,
+    AutoComplete, EditLens, El, HasPopup, KeyHandler, TextStyle, TxHandler, col, row, text,
     text_input,
 };
 
@@ -14,13 +13,15 @@ use super::{
     on_combobox_option_hover, on_combobox_search_change, resolve_combobox_trigger_label,
     toggle_combobox,
 };
-use crate::popover::{
-    apply_opt, builder_setters, delegate_builder_methods, floating_builder_setters,
-};
+use crate::popover::{apply_opt, builder_setters, floating_builder_setters};
 use crate::{
     FloatingPlacement, Lens, ListboxItem, Placement, Popover, StrHandler, anchor_trigger,
     content_key, nonblank, pin_lens, trigger_key,
 };
+
+mod facade;
+
+pub use facade::Combobox;
 
 type RenderOptionFn = Box<dyn Fn(ComboboxOptionState<'_>) -> El>;
 
@@ -149,9 +150,7 @@ impl ErasedCombobox {
     }
 
     fn name(&self) -> String {
-        self.label
-            .clone()
-            .unwrap_or_else(|| self.placeholder.clone())
+        self.label.as_ref().unwrap_or(&self.placeholder).clone()
     }
 
     fn make_trigger_el(&mut self) -> El {
@@ -166,9 +165,7 @@ impl ErasedCombobox {
         let mut trigger = match self.trigger.take() {
             Some(custom) => custom,
             None => {
-                let shown = trigger_label
-                    .as_deref()
-                    .unwrap_or(self.placeholder.as_str());
+                let shown = trigger_label.as_deref().unwrap_or(&self.placeholder);
                 row()
                     .key(format!("{}-value-trigger", self.key))
                     .child(text(shown).a11y_hidden())
@@ -223,11 +220,8 @@ impl ErasedCombobox {
             .controls(listbox_key.clone());
         apply_opt!(field; active.map(|i| combobox_option_key(&self.key, &self.options[i].id)) => active_descendant);
 
-        let (edit_access, change_access, key_access) = (
-            Rc::clone(&self.access),
-            Rc::clone(&self.access),
-            Rc::clone(&self.access),
-        );
+        let edit_access = Rc::clone(&self.access);
+        let (change_access, key_access) = (Rc::clone(&self.access), Rc::clone(&self.access));
         let (change_options, key_options) = (Rc::clone(&self.options), Rc::clone(&self.options));
         let (change_filter, key_filter) = (self.filter.clone(), self.filter);
         let (change_key, key_name) = (self.key.clone(), self.key.clone());
@@ -306,11 +300,9 @@ impl ErasedCombobox {
                     .build_virtual_option(visible_idx, count, is_active)
                     .key(combobox_option_key(&self.key, &opt.id));
                 if !opt.disabled {
-                    let (hover_access, hover_options, hover_choices) = (
-                        Rc::clone(&self.access),
-                        Rc::clone(&self.options),
-                        Rc::clone(&choices),
-                    );
+                    let hover_access = Rc::clone(&self.access);
+                    let (hover_options, hover_choices) =
+                        (Rc::clone(&self.options), Rc::clone(&choices));
                     let (choose_access, choose, id) =
                         (Rc::clone(&self.access), self.choose.clone(), opt.id.clone());
                     row_el = row_el
@@ -387,71 +379,5 @@ impl ErasedCombobox {
         } else {
             self.build_open_popover(Some(trigger)).build(layer)
         }
-    }
-}
-
-/// Composable headless searchable combobox builder built on [`Popover`], [`ListboxItem`],
-/// [`FloatingPlacement`], and [`crate::list_nav`].
-///
-/// Thin state-typed wrapper over [`ErasedCombobox`].
-pub struct Combobox<S>(ErasedCombobox, PhantomData<fn(&mut S)>);
-
-impl<S: 'static> Combobox<S> {
-    /// Creates a headless combobox keyed `key` reading from `state` and routing mutations through
-    /// `access`.
-    pub fn new(
-        key: impl Into<String>,
-        state: &ComboboxState,
-        options: &[ComboboxOption],
-        access: impl for<'a> Fn(&'a mut S) -> &'a mut ComboboxState + 'static,
-    ) -> Self {
-        let lens = Rc::new(pin_lens(move |s| access(s.downcast::<S>())));
-        Self(ErasedCombobox::new(key, state, options, lens), PhantomData)
-    }
-
-    /// Unwraps the underlying type-erased [`ErasedCombobox`].
-    pub fn into_erased(self) -> ErasedCombobox {
-        self.0
-    }
-
-    delegate_builder_methods!(
-        0 => "ErasedCombobox";
-        ((impl Into<String>): label, placeholder, search_label)
-        ((Option<&str>): current, current_label)
-        ((bool): external_filter, disabled, modal_wheel_outside, controls, wire_trigger_role)
-        ((El): trigger, search_input, surface, list_container, empty_content, footer)
-        (filter(predicate: impl Fn(&ComboboxOption, &str) -> bool + 'static))
-        (filter_with(rank: impl Fn(&[ComboboxOption], &str) -> Vec<usize> + 'static))
-        (filter_mode(filter: ComboboxFilter))
-        (page_size(page: usize))
-        (placement(placement: Placement))
-        (gap(gap: f32))
-        (floating(floating: FloatingPlacement))
-        (has_popup(popup: Option<HasPopup>))
-        (render_option(render: impl Fn(ComboboxOptionState<'_>) -> El + 'static))
-        (build_trigger() -> El)
-        (build(layer: &mut Vec<El>) -> El)
-    );
-
-    /// Pushes only the open popover's dismiss scrim and anchored dialog into `layer`.
-    pub fn build_overlay(self, layer: &mut Vec<El>) {
-        self.0.build_overlay(layer);
-    }
-
-    /// Called when an enabled option is chosen via click or `Enter`.
-    pub fn on_choose(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.0 = self
-            .0
-            .on_choose_handler(Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)));
-        self
-    }
-
-    /// Called with the updated query when the search field changes, and with `""` when toggling
-    /// open clears a prior non-empty query.
-    pub fn on_search_change(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.0 = self
-            .0
-            .on_search_change_handler(Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)));
-        self
     }
 }
