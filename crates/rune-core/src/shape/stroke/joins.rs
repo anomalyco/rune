@@ -140,11 +140,149 @@ pub(super) fn arc_steps(r: f64, sweep: f64) -> usize {
     tol_steps.clamp(min_steps, max_steps.max(min_steps).min(MAX_CIRCLE_STEPS))
 }
 
-/// Clusters piece indices whose conservative AABBs overlap via X-sweep + union-find into CSR
+/// Returns the `f32` unit-in-the-last-place (ULP) spacing at `max_abs`, used to pad dash
+/// clustering and force snapped-world re-triangulation whenever `f32` quantization can visibly
+/// shift world-space boundary edges.
+#[inline]
+pub(super) fn f32_ulp_at(max_abs: f64) -> f64 {
+    if !max_abs.is_finite() || max_abs <= 0.0 {
+        return 0.0;
+    }
+    let m = (max_abs as f32).abs();
+    if !m.is_finite() {
+        return f64::INFINITY;
+    }
+    let next = m.next_up();
+    if next.is_finite() { f64::from(next) - f64::from(m) } else { f64::INFINITY }
+}
+
+/// Collapses strictly collinear forward interior vertices in-place while preserving open
+/// endpoints, genuine corners, and 180° reversals.
+///
+/// An interior vertex `b` between `a` and `c` is dropped only when `u0 = unit(b - a)` and
+/// `u1 = unit(c - b)` satisfy `|cross(u0, u1)| <= GEOM_EPS`, `dot(u0, u1) > 0.0`, and `b`'s
+/// perpendicular distance from the merged segment `a -> c` is `<= 1e-6` px.
+pub(super) fn collapse_collinear_vertices(clean: &mut Vec<[f64; 2]>, closed: bool) {
+    if clean.len() < 3 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 0..clean.len() {
+        let c = clean[read];
+        if write >= 2 && is_collinear_forward_interior(clean[write - 2], clean[write - 1], c) {
+            clean[write - 1] = c;
+            continue;
+        }
+        clean[write] = c;
+        write += 1;
+    }
+    clean.truncate(write);
+
+    if closed {
+        while clean.len() >= 3 {
+            let n = clean.len();
+            if is_collinear_forward_interior(clean[n - 2], clean[n - 1], clean[0]) {
+                clean.pop();
+            } else if is_collinear_forward_interior(clean[n - 1], clean[0], clean[1]) {
+                clean.remove(0);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_collinear_forward_interior(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let d0 = [b[0] - a[0], b[1] - a[1]];
+    let d1 = [c[0] - b[0], c[1] - b[1]];
+    let l0 = d0[0].hypot(d0[1]);
+    let l1 = d1[0].hypot(d1[1]);
+    if l0 <= GEOM_EPS || l1 <= GEOM_EPS {
+        return false;
+    }
+    let u0 = [d0[0] / l0, d0[1] / l0];
+    let u1 = [d1[0] / l1, d1[1] / l1];
+    let cross = (u0[0] * u1[1] - u0[1] * u1[0]).abs();
+    let dot = u0[0] * u1[0] + u0[1] * u1[1];
+    if cross > GEOM_EPS || dot <= 0.0 {
+        return false;
+    }
+    let ac = [c[0] - a[0], c[1] - a[1]];
+    let ac_len = ac[0].hypot(ac[1]);
+    if ac_len <= GEOM_EPS {
+        return false;
+    }
+    let perp = ((b[0] - a[0]) * ac[1] - (b[1] - a[1]) * ac[0]).abs() / ac_len;
+    perp <= 1e-6
+}
+
+/// Traces closed oriented boundary loops from `tris`'s AA-flagged outer/hole edges using
+/// quantized world vertices recentered around `snap_anchor`.
+pub(super) fn extract_snapped_boundary_loops(
+    world_verts: &[[f32; 2]],
+    tris: &[([usize; 3], u32)],
+    snap_anchor: [f64; 2],
+) -> Vec<Vec<[f32; 2]>> {
+    let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); world_verts.len()];
+    let mut edge_count = 0usize;
+    for &([a, b, c], mask) in tris {
+        if (mask & 0b001) != 0 {
+            out_edges[a].push(b);
+            edge_count += 1;
+        }
+        if (mask & 0b010) != 0 {
+            out_edges[b].push(c);
+            edge_count += 1;
+        }
+        if (mask & 0b100) != 0 {
+            out_edges[c].push(a);
+            edge_count += 1;
+        }
+    }
+    if edge_count < 3 {
+        return Vec::new();
+    }
+    let mut loops = Vec::new();
+    let mut step_guard = edge_count;
+    for start in 0..out_edges.len() {
+        while let Some(mut cur) = out_edges[start].pop() {
+            let mut ring = Vec::new();
+            let mut prev = start;
+            let push_pt = |ring: &mut Vec<[f32; 2]>, idx: usize| {
+                let p = world_verts[idx];
+                let pt = [
+                    (f64::from(p[0]) - snap_anchor[0]) as f32,
+                    (f64::from(p[1]) - snap_anchor[1]) as f32,
+                ];
+                if pt[0].is_finite() && pt[1].is_finite() {
+                    ring.push(pt);
+                }
+            };
+            push_pt(&mut ring, prev);
+            while cur != start && step_guard > 0 {
+                step_guard -= 1;
+                push_pt(&mut ring, cur);
+                prev = cur;
+                let Some(next) = out_edges[prev].pop() else {
+                    break;
+                };
+                cur = next;
+            }
+            if cur == start && ring.len() >= 3 {
+                loops.push(ring);
+            }
+        }
+    }
+    loops
+}
+
+/// Clusters piece indices whose conservative AABBs overlap (within `extra_pad`, including
+/// `2.0 * coord_ulp` for world-space `f32` vertex rounding) via X-sweep + union-find into CSR
 /// ranges (`dash.group_ranges` slicing `dash.group_members`), reusing TLS scratch with zero
 /// per-group `Vec` allocations so disjoint dash pieces expand directly while touching or
-/// overlapping dashes union together under `FillRule::NonZero`.
-pub(super) fn cluster_aabbs_into(dash: &mut DashScratch) {
+/// potentially post-snap-overlapping dashes union together under `FillRule::NonZero`.
+pub(super) fn cluster_aabbs_into(dash: &mut DashScratch, extra_pad: f64) {
     let boxes = &dash.boxes;
     let count = boxes.len();
     dash.parent.clear();
@@ -153,7 +291,8 @@ pub(super) fn cluster_aabbs_into(dash: &mut DashScratch) {
     dash.order.extend(0..count);
     // Unique indices break equal-`min_x` ties deterministically.
     dash.order.sort_unstable_by(|&a, &b| boxes[a][0].total_cmp(&boxes[b][0]).then(a.cmp(&b)));
-    let pad_of = |b: [f64; 4]| (b[2] - b[0]).max(b[3] - b[1]).max(1.0) * 1e-5;
+    let pad_of = |b: [f64; 4]| (b[2] - b[0]).max(b[3] - b[1]).max(1.0) * 1e-5 + extra_pad;
+    let max_pad = boxes.iter().fold(extra_pad, |acc, &b| acc.max(pad_of(b)));
 
     for idx_a in 0..count {
         let i = dash.order[idx_a];
@@ -161,11 +300,11 @@ pub(super) fn cluster_aabbs_into(dash: &mut DashScratch) {
         let pad_i = pad_of(bi);
         for &j in &dash.order[idx_a + 1..] {
             let bj = boxes[j];
-            let pad = pad_i.max(pad_of(bj));
-            if bj[0] > bi[2] + pad {
+            if bj[0] > bi[2] + max_pad {
                 break;
             }
-            if bj[1] <= bi[3] + pad && bi[1] <= bj[3] + pad {
+            let pad = pad_i.max(pad_of(bj));
+            if bj[0] <= bi[2] + pad && bj[1] <= bi[3] + pad && bi[1] <= bj[3] + pad {
                 uf_union(&mut dash.parent, i, j);
             }
         }

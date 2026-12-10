@@ -11,7 +11,7 @@ use std::cell::{RefCell, RefMut};
 use std::f64::consts::{PI, TAU};
 
 use super::dash::DashScratch;
-use super::joins::{arc_steps, offset_pt};
+use super::joins::{arc_steps, collapse_collinear_vertices, offset_pt};
 use super::simple::{SimpleScratch, boundary_is_simple};
 use super::{GEOM_EPS, LineCap, LineJoin, dist2_sq};
 
@@ -180,6 +180,7 @@ pub(super) fn try_expand_direct_ribbon(
             scratch.clean.pop();
         }
     }
+    collapse_collinear_vertices(&mut scratch.clean, closed);
     if scratch.clean.is_empty() {
         return true;
     }

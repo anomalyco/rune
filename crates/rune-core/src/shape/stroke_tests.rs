@@ -614,3 +614,161 @@ fn axis_aligned_square_cap_segment_matches_legacy_quad_diagonal_and_aa_masks() {
     assert_eq!([v[t[1].0[0]], v[t[1].0[1]], v[t[1].0[2]]], [r1, l1, l0]);
     assert_eq!(t[1].1, 0b011, "second quad triangle must flag end-cap and left boundary edges");
 }
+
+#[test]
+fn large_coordinate_dashed_f32_ulp_rounding_never_double_covers() {
+    // At 2^23 (f32 ULP = 1.0 px), two parallel dashes separated by 0.4 px in f64 can shift into
+    // overlapping polygons after final world-f32 rounding even while every local triangle keeps
+    // strictly positive area. ULP-padded dash clustering + snapped-world re-triangulation must
+    // resolve the overlap with zero double-coverage.
+    let p = [8_388_624.0f32, 8_388_624.0f32];
+    let pts = [
+        p,
+        [p[0] + 15.0, p[1] + 20.0],
+        [p[0] + 15.0, p[1] + 24.0],
+        [p[0], p[1] + 4.0],
+    ];
+    let style = StrokeStyle::new()
+        .with_cap(LineCap::Butt)
+        .with_join(LineJoin::Bevel)
+        .with_dash_array([25.0, 4.0]);
+    let (verts, tris) = expand_stroke(&pts, false, 2.0, &style);
+    assert_all_finite(&verts);
+    assert!(!tris.is_empty(), "large-coordinate dashed stroke must emit triangles");
+
+    for &([a, b, c], _) in &tris {
+        let a2 = super::tri_area2_f64(verts[a], verts[b], verts[c]);
+        assert!(
+            a2.is_finite() && a2 > 0.0,
+            "emitted dashed triangle ({a},{b},{c}) has non-positive final f32 area2={a2}"
+        );
+    }
+
+    let exact_probe = [f64::from(p[0]) + 5.5, f64::from(p[1]) + 9.5];
+    let exact_hits = tris
+        .iter()
+        .filter(|([a, b, c], _)| point_in_tri_f64(exact_probe, verts[*a], verts[*b], verts[*c]))
+        .count();
+    assert!(
+        exact_hits <= 1,
+        "double-coverage ({exact_hits} hits) at counterexample probe P+(5.5, 9.5)"
+    );
+
+    let mut covered_samples = 0usize;
+    for iy in -24..=24 {
+        for ix in -24..=24 {
+            let probe = [
+                exact_probe[0] + f64::from(ix) * 0.25,
+                exact_probe[1] + f64::from(iy) * 0.25,
+            ];
+            let hits = tris
+                .iter()
+                .filter(|([a, b, c], _)| point_in_tri_f64(probe, verts[*a], verts[*b], verts[*c]))
+                .count();
+            assert!(
+                hits <= 1,
+                "overlapping dashed triangles ({hits} hits) at {probe:?} near P+(5.5, 9.5)"
+            );
+            if hits == 1 {
+                covered_samples += 1;
+            }
+        }
+    }
+    assert!(covered_samples > 0, "dashed stroke must cover interior samples around P+(5.5, 9.5)");
+
+    // Also verify ULP-padded dash clustering merges axis-aligned parallel dashes separated by less
+    // than 2 * coord_ulp whose f32-snapped edges touch or overlap.
+    let horiz = [p, [p[0] + 20.0, p[1]], [p[0] + 20.0, p[1] + 2.0], [p[0], p[1] + 2.0]];
+    let horiz_style = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([20.0, 2.0]);
+    let (hv, ht) = expand_stroke(&horiz, false, 1.9, &horiz_style);
+    assert_all_finite(&hv);
+    assert!(!ht.is_empty());
+    for ix in 0..=40 {
+        for iy in -4..=12 {
+            let probe = [f64::from(p[0]) + f64::from(ix) * 0.5, f64::from(p[1]) + f64::from(iy) * 0.25];
+            let hits = ht
+                .iter()
+                .filter(|([a, b, c], _)| point_in_tri_f64(probe, hv[*a], hv[*b], hv[*c]))
+                .count();
+            assert!(hits <= 1, "parallel large-coord dashes overlapped ({hits} hits) at {probe:?}");
+        }
+    }
+}
+
+#[test]
+fn collinear_midpoint_square_cap_collapses_to_exact_legacy_aa_coverage() {
+    let pts_mid = [[3.25f32, 3.25], [6.25, 3.25], [9.25, 3.25]];
+    let pts_ref = [[3.25f32, 3.25], [9.25, 3.25]];
+    let style = StrokeStyle::new().with_cap(LineCap::Square).with_join(LineJoin::Miter);
+
+    let (v, t, used_direct) = super::expand_stroke_with_mode(&pts_mid, false, 2.0, &style);
+    let (v_ref, t_ref, ref_direct) = super::expand_stroke_with_mode(&pts_ref, false, 2.0, &style);
+    assert!(used_direct, "collinear square-cap segment must use direct ribbon");
+    assert!(ref_direct);
+    assert_eq!(v, v_ref, "collinear midpoint must collapse to bit-exact vertices");
+    assert_eq!(t, t_ref, "collinear midpoint must collapse to bit-exact triangles and AA masks");
+    assert_eq!(t.len(), 2);
+
+    // Exact KIND_TRIANGLE AA coverage at (9.5, 2.5): owned by tri 1 with hard diagonal, giving 1.0.
+    let probe = [9.5f32, 2.5f32];
+    let mut cov = 0.0f64;
+    for &([a, b, c], mask) in &t {
+        if !point_in_tri(probe, v[a], v[b], v[c]) {
+            continue;
+        }
+        let mut min_d = f64::INFINITY;
+        for (u, w, bit) in [(v[a], v[b], 0b001u32), (v[b], v[c], 0b010), (v[c], v[a], 0b100)] {
+            if (mask & bit) == 0 {
+                continue;
+            }
+            let (ex, ey) = (f64::from(w[0]) - f64::from(u[0]), f64::from(w[1]) - f64::from(u[1]));
+            let len = ex.hypot(ey);
+            let d = (ex * (f64::from(probe[1]) - f64::from(u[1]))
+                - ey * (f64::from(probe[0]) - f64::from(u[0])))
+                / len;
+            min_d = min_d.min(d);
+        }
+        cov += (min_d + 0.5).clamp(0.0, 1.0);
+    }
+    assert!(
+        (cov - 1.0).abs() <= 1e-6,
+        "collapsed collinear square-cap stroke must match legacy AA coverage 1.0 at (9.5, 2.5), got {cov}"
+    );
+
+    // 180-degree reversals must NOT be collapsed.
+    let reversal = [[0.0f32, 0.0], [10.0, 0.0], [0.0, 0.0]];
+    let round_butt = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Round);
+    let (rv, rt) = expand_stroke(&reversal, false, 4.0, &round_butt);
+    assert_all_finite(&rv);
+    assert_eq!(hits_at(&rv, &rt, [11.0, 0.0]), 1, "180-degree round reversal cap must be preserved");
+}
+
+#[test]
+fn collinear_subdivisions_collapse_and_hit_direct_fast_path() {
+    // 100 strictly collinear subdivisions packed into 0.1 px followed by a 1000 px run would
+    // overflow a uniform 2D spatial grid bucket if uncollapsed; collapsing keeps the direct path.
+    let mut pts: Vec<[f32; 2]> = (0..=100).map(|i| [(i as f32) * 0.001, 0.0]).collect();
+    pts.push([1000.1, 0.0]);
+
+    for cap in [LineCap::Butt, LineCap::Square, LineCap::Round] {
+        let style = StrokeStyle::new().with_cap(cap).with_join(LineJoin::Miter);
+        let (v, t, used_direct) = super::expand_stroke_with_mode(&pts, false, 2.0, &style);
+        assert!(used_direct, "100 collinear subdivisions + 1000 px run ({cap:?}) must hit direct path");
+        assert_all_finite(&v);
+        if cap != LineCap::Round {
+            assert_eq!(t.len(), 2, "all 100 collinear subdivisions ({cap:?}) must collapse into 1 quad");
+        }
+        assert_eq!(hits_at(&v, &t, [0.05, 0.0]), 1);
+        assert_eq!(hits_at(&v, &t, [500.0, 0.0]), 1);
+    }
+
+    // With a trailing 90-degree corner, the collinear prefix still collapses while keeping the corner.
+    let mut bent = pts;
+    bent.push([1000.1, 50.0]);
+    let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Bevel);
+    let (bv, bt, bent_direct) = super::expand_stroke_with_mode(&bent, false, 2.0, &style);
+    assert!(bent_direct, "100 collinear subdivisions + corner must stay on direct path");
+    assert_all_finite(&bv);
+    assert_eq!(bt.len(), 5, "two segments + one bevel wedge = 5 triangles after collapse");
+    assert_eq!(hits_at(&bv, &bt, [1000.1, 25.0]), 1);
+}
