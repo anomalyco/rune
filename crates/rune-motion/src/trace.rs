@@ -38,7 +38,7 @@ impl TraceChannels {
             i
         };
         let channel = &mut self.channels[i];
-        if channel.kind != kind { channel.kind = kind.to_owned(); channel.described = false; }
+        if channel.kind != kind { kind.clone_into(&mut channel.kind); channel.described = false; }
         channel.value = Some((f64::from(value) * 1e4).round() / 1e4);
     }
 

@@ -117,6 +117,8 @@ pub(in crate::audio) fn sanitize_c_string(input: &str, fallback: &str) -> CStrin
     CString::new(fb).unwrap_or_default()
 }
 
+#[cold]
+#[inline(never)]
 fn last_dlerror() -> String {
     // SAFETY: `dlerror` returns either NULL or a thread-local NUL-terminated error string.
     let ptr = unsafe { libc::dlerror() };

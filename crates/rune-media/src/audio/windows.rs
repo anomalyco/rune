@@ -147,6 +147,8 @@ fn is_rebind_hresult(code: HRESULT) -> bool {
     )
 }
 
+#[cold]
+#[inline(never)]
 fn map_wasapi_error(err: windows::core::Error) -> SinkError {
     if is_rebind_hresult(err.code()) {
         SinkError::Rebind(err.message())

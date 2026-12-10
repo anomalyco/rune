@@ -201,6 +201,8 @@ pub(super) fn resolved_pulse_device_id(
 /// When an explicit non-default device ID was requested and PulseAudio reported `PA_ERR_NOENTITY`,
 /// returns [`AudioInputError::DeviceNotFound`] to match Windows and macOS; otherwise surfaces both
 /// backend diagnostics in [`AudioInputError::OpenFailed`].
+#[cold]
+#[inline(never)]
 pub(super) fn classify_open_failure(
     device_id: Option<&str>,
     pulse_err: PulseOpenError,

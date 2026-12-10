@@ -2,6 +2,7 @@
 
 //! Deterministic static HTML/CSS extraction and per-viewport diff stats.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::manifest::{MAX_SAMPLE_CHANGES, ViewportDiffStats};
@@ -318,18 +319,20 @@ fn diff_text_samples(base: &[String], head: &[String]) -> (usize, usize, Vec<Str
     (added, removed, samples)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+/// `s` cut to `max_chars` chars with a trailing `…`, borrowed when it already fits so the
+/// caller's `format!` is the only allocation.
+fn truncate_chars(s: &str, max_chars: usize) -> Cow<'_, str> {
     if s.len() <= max_chars {
-        return s.to_owned();
+        return Cow::Borrowed(s);
     }
     match s.char_indices().nth(max_chars) {
         Some((idx, _)) => {
             let mut out = String::with_capacity(idx + '…'.len_utf8());
             out.push_str(&s[..idx]);
             out.push('…');
-            out
+            Cow::Owned(out)
         }
-        None => s.to_owned(),
+        None => Cow::Borrowed(s),
     }
 }
 

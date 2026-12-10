@@ -79,6 +79,8 @@ pub(super) fn validate_source(
 
 /// Maps an HTML `MediaError` code (1..=4) and optional browser diagnostic message to a clear
 /// user-facing error string.
+#[cold]
+#[inline(never)]
 pub(super) fn map_media_error(code: u16, message: &str) -> String {
     let base = match code {
         1 => "media loading aborted",

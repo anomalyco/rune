@@ -9,6 +9,8 @@ use crate::decode::hash_limits;
 
 use super::handle::{Lottie, LottieId, State};
 
+#[cold]
+#[inline(never)]
 pub(super) fn immediate_error(
     id: LottieId,
     source_url: Option<Arc<str>>,

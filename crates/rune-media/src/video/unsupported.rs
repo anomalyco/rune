@@ -3,6 +3,8 @@
 use crate::lock::lock;
 use super::*;
 
+#[cold]
+#[inline(never)]
 fn unsupported(kind: Kind) -> String {
     match kind {
         Kind::Video => "video playback isn't supported on this platform yet".into(),
