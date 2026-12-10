@@ -153,6 +153,9 @@ pub fn ensure_dir_no_symlink(root: &Path, rel_dir_posix: &str) -> Result<PathBuf
     Ok(cur)
 }
 
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 /// Opens `path` read-only without following symlinks (`O_NOFOLLOW | O_NONBLOCK` on Unix,
 /// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows).
 pub fn open_read_no_follow(path: &Path) -> io::Result<File> {
@@ -166,7 +169,6 @@ pub fn open_read_no_follow(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     opts.open(path)
@@ -175,7 +177,27 @@ pub fn open_read_no_follow(path: &Path) -> io::Result<File> {
 fn is_symlink_open_error(err: &io::Error) -> bool {
     #[cfg(unix)]
     {
-        err.raw_os_error() == Some(libc::ELOOP)
+        let code = err.raw_os_error();
+        if code == Some(libc::ELOOP) {
+            return true;
+        }
+        #[cfg(target_os = "freebsd")]
+        if code == Some(libc::EMLINK) {
+            return true;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn is_non_regular_open_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(err.raw_os_error(), Some(libc::ENXIO | libc::EOPNOTSUPP))
     }
     #[cfg(not(unix))]
     {
@@ -216,7 +238,7 @@ fn read_open_file_with_meta(
 /// writer growing the file after `metadata()` cannot cause unbounded allocation.
 pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let file = open_read_no_follow(path).map_err(|e| {
-        if is_symlink_open_error(&e) {
+        if is_symlink_open_error(&e) || is_non_regular_open_error(&e) {
             return format!(
                 "{} must be a regular file (symlinks are rejected)",
                 path.display()
@@ -282,7 +304,11 @@ pub fn try_read_file_with_budget(
 ) -> Result<Option<Vec<u8>>, String> {
     let file = match open_read_no_follow(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound || is_symlink_open_error(&e) => {
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || is_symlink_open_error(&e)
+                || is_non_regular_open_error(&e) =>
+        {
             return Ok(None);
         }
         #[cfg(windows)]
@@ -361,6 +387,11 @@ pub fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         create_opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        create_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut file = match create_opts.open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -385,8 +416,8 @@ fn open_existing_regular_for_write(path: &Path) -> Result<File, String> {
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = opts.open(path).map_err(|e| {
         if is_symlink_open_error(&e)
+            || is_non_regular_open_error(&e)
             || e.kind() == io::ErrorKind::IsADirectory
-            || e.raw_os_error() == Some(libc::ENXIO)
         {
             format!(
                 "refusing to overwrite symlink or non-file {}",

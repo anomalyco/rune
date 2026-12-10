@@ -704,16 +704,12 @@ mod spec {
             let msg = format!("{}: {e}", path.display());
             if e.kind() == std::io::ErrorKind::NotFound { DecodeFailure::not_found(msg) } else { DecodeFailure::from(ImageError(msg)) }
         };
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && path.is_dir() => {
-                return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display()))));
-            }
-            Err(e) => return Err(map_io(e)),
-        };
+        let meta = std::fs::metadata(path).map_err(map_io)?;
+        if !meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
+        if meta.len() > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))); }
+        let file = std::fs::File::open(path).map_err(map_io)?;
         let handle_meta = file.metadata().map_err(map_io)?;
         if !handle_meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-        if handle_meta.len() > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))); }
         let cap = handle_meta.len().min(max_bytes) as usize;
         let mut out = Vec::with_capacity(cap.min(64 * 1024));
         file.take(max_bytes + 1).read_to_end(&mut out).map_err(map_io)?;
