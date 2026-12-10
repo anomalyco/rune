@@ -70,23 +70,30 @@ fn is_row(dir: FlexDirection) -> bool {
     matches!(dir, FlexDirection::Row | FlexDirection::RowReverse)
 }
 
+/// The `width` (when `width`) or `height` component of `s`.
+#[inline(always)]
+fn axis<T>(s: Size<T>, width: bool) -> T {
+    if width { s.width } else { s.height }
+}
+
+#[inline(always)]
+fn axis_mut<T>(s: &mut Size<T>, width: bool) -> &mut T {
+    if width { &mut s.width } else { &mut s.height }
+}
+
 #[inline(always)]
 fn main_of<T>(s: Size<T>, dir: FlexDirection) -> T {
-    if is_row(dir) { s.width } else { s.height }
+    axis(s, is_row(dir))
 }
 
 #[inline(always)]
 fn cross_of<T>(s: Size<T>, dir: FlexDirection) -> T {
-    if is_row(dir) { s.height } else { s.width }
+    axis(s, !is_row(dir))
 }
 
 #[inline(always)]
 fn set_main<T>(s: &mut Size<T>, dir: FlexDirection, val: T) {
-    if is_row(dir) {
-        s.width = val;
-    } else {
-        s.height = val;
-    }
+    *axis_mut(s, is_row(dir)) = val;
 }
 
 #[inline(always)]
@@ -97,19 +104,17 @@ fn with_main<T>(mut s: Size<T>, dir: FlexDirection, val: T) -> Size<T> {
 
 #[inline(always)]
 fn apply_aspect(s: Size<Option<f32>>, ratio: Option<f32>) -> Size<Option<f32>> {
-    match ratio {
-        Some(r) => match (s.width, s.height) {
-            (Some(w), None) => Size {
-                width: Some(w),
-                height: Some(w / r),
-            },
-            (None, Some(h)) => Size {
-                width: Some(h * r),
-                height: Some(h),
-            },
-            _ => s,
+    let Some(r) = ratio else { return s };
+    match (s.width, s.height) {
+        (Some(w), None) => Size {
+            width: Some(w),
+            height: Some(w / r),
         },
-        None => s,
+        (None, Some(h)) => Size {
+            width: Some(h * r),
+            height: Some(h),
+        },
+        _ => s,
     }
 }
 
@@ -119,6 +124,12 @@ pub(crate) fn round_dim(d: Dimension) -> Dimension {
         ExpandedDimension::Length(h) => Dimension::length((h + 0.5).floor()),
         _ => d,
     }
+}
+
+/// Rounds `v` to the nearest whole length (as [`round_dim`] does) when `round` is set.
+#[inline(always)]
+fn round_if(v: f32, round: bool) -> f32 {
+    if round { (v + 0.5).floor() } else { v }
 }
 
 #[inline(always)]
@@ -139,8 +150,7 @@ fn padding_border_sum(style: &CompactStyle, parent_width: Option<f32>) -> Size<f
 #[inline]
 fn border_box_floor(style: &CompactStyle, parent_width: Option<f32>, is_width: bool) -> f32 {
     if style.box_sizing() == BoxSizing::BorderBox {
-        let pb = padding_border_sum(style, parent_width);
-        if is_width { pb.width } else { pb.height }
+        axis(padding_border_sum(style, parent_width), is_width)
     } else {
         0.0
     }
@@ -176,21 +186,9 @@ pub(crate) fn container_aspect_override(
         (Some(_), None) => true,
         (None, Some(_)) => false,
     };
-    let (val, min_v, max_v, parent_axis) = if w_def {
-        (
-            res_w?,
-            style.min_size().width,
-            style.max_size().width,
-            parent_size.width,
-        )
-    } else {
-        (
-            res_h?,
-            style.min_size().height,
-            style.max_size().height,
-            parent_size.height,
-        )
-    };
+    let val = if w_def { res_w? } else { res_h? };
+    let (min_v, max_v) = (axis(style.min_size(), w_def), axis(style.max_size(), w_def));
+    let parent_axis = axis(parent_size, w_def);
     let floor = border_box_floor(style, parent_size.width, w_def);
     let clamped = val
         .maybe_clamp(
@@ -198,17 +196,9 @@ pub(crate) fn container_aspect_override(
             max_v.maybe_resolve(parent_axis, no_calc),
         )
         .max(floor);
-    let size = if w_def {
-        Size {
-            width: raw_size.width,
-            height: Dimension::length(clamped / ratio),
-        }
-    } else {
-        Size {
-            width: Dimension::length(clamped * ratio),
-            height: raw_size.height,
-        }
-    };
+    let transfer = |v: f32| if w_def { v / ratio } else { v * ratio };
+    let mut size = raw_size;
+    *axis_mut(&mut size, !w_def) = Dimension::length(transfer(clamped));
     Some(AspectOverride {
         size,
         aspect_ratio: None,
@@ -238,16 +228,12 @@ fn flex_parent_resolution(
     let eff_size = ov.map_or_else(|| style.size(), |o| o.size);
     let eff_ratio = ov.map_or_else(|| style.aspect_ratio(), |o| o.aspect_ratio);
 
-    let min_size = apply_aspect(
-        style.min_size().maybe_resolve(parent_size, no_calc),
-        eff_ratio,
-    )
-    .maybe_add(box_sizing_adjustment);
-    let max_size = apply_aspect(
-        style.max_size().maybe_resolve(parent_size, no_calc),
-        eff_ratio,
-    )
-    .maybe_add(box_sizing_adjustment);
+    let resolve_bound = |bound: Size<LengthPercentageAuto>| {
+        apply_aspect(bound.maybe_resolve(parent_size, no_calc), eff_ratio)
+            .maybe_add(box_sizing_adjustment)
+    };
+    let min_size = resolve_bound(style.min_size());
+    let max_size = resolve_bound(style.max_size());
     let clamped_style_size = if ctx.sizing_mode == SizingMode::InherentSize {
         apply_aspect(eff_size.maybe_resolve(parent_size, no_calc), eff_ratio)
             .maybe_add(box_sizing_adjustment)
@@ -305,6 +291,9 @@ pub(crate) fn flex_child_aspect_override(
     let (dir, node_inner_size, percent_resolution_size) =
         flex_parent_resolution(parent_style, parent_ctx);
     let row = is_row(dir);
+    let round_main = round_height && !row;
+    let main_basis = main_of(percent_resolution_size, dir);
+    let cross_basis = cross_of(percent_resolution_size, dir);
 
     let mut raw_size = child_style.size();
     let mut raw_min = child_style.min_size();
@@ -317,10 +306,8 @@ pub(crate) fn flex_child_aspect_override(
         raw_fb = round_dim(raw_fb);
     }
 
-    let res_main =
-        main_of(raw_size, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
-    let res_cross =
-        cross_of(raw_size, dir).maybe_resolve(cross_of(percent_resolution_size, dir), no_calc);
+    let res_main = main_of(raw_size, dir).maybe_resolve(main_basis, no_calc);
+    let res_cross = cross_of(raw_size, dir).maybe_resolve(cross_basis, no_calc);
 
     match (res_main, res_cross) {
         (Some(_), Some(_)) => Some(FlexAspectOverride {
@@ -331,10 +318,8 @@ pub(crate) fn flex_child_aspect_override(
         }),
         (None, None) => None,
         (None, Some(cross_val)) => {
-            let min_cross = cross_of(raw_min, dir)
-                .maybe_resolve(cross_of(percent_resolution_size, dir), no_calc);
-            let max_cross = cross_of(raw_max, dir)
-                .maybe_resolve(cross_of(percent_resolution_size, dir), no_calc);
+            let min_cross = cross_of(raw_min, dir).maybe_resolve(cross_basis, no_calc);
+            let max_cross = cross_of(raw_max, dir).maybe_resolve(cross_basis, no_calc);
             let floor_cross = border_box_floor(child_style, node_inner_size.width, !row);
             let clamped_cross = cross_val.maybe_clamp(min_cross, max_cross).max(floor_cross);
             let mut transferred_main = if row {
@@ -343,30 +328,21 @@ pub(crate) fn flex_child_aspect_override(
                 clamped_cross / ratio
             };
 
-            let fb_resolved = raw_fb.maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
+            let fb_resolved = raw_fb.maybe_resolve(main_basis, no_calc);
             let fb_exp = raw_fb.expand();
             let fb_is_definite =
                 fb_resolved.is_some() || matches!(fb_exp, ExpandedDimension::Stretch);
-            let max_main =
-                main_of(raw_max, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
+            let max_main = main_of(raw_max, dir).maybe_resolve(main_basis, no_calc);
 
             if fb_is_definite {
                 let mut min_size = raw_min;
-                let overflow_main = if row {
-                    child_style.overflow().x
-                } else {
-                    child_style.overflow().y
-                };
+                let overflow = child_style.overflow();
+                let overflow_main = if row { overflow.x } else { overflow.y };
                 if main_of(raw_min, dir).is_auto()
                     && matches!(overflow_main, Overflow::Visible | Overflow::Clip)
                 {
                     let auto_min = transferred_main.maybe_min(max_main);
-                    let d = LengthPercentageAuto::length(auto_min);
-                    let d = if round_height && !row {
-                        round_lpa(d)
-                    } else {
-                        d
-                    };
+                    let d = LengthPercentageAuto::length(round_if(auto_min, round_main));
                     set_main(&mut min_size, dir, d);
                 }
                 return Some(FlexAspectOverride {
@@ -378,17 +354,11 @@ pub(crate) fn flex_child_aspect_override(
             }
 
             if child_style.flex_grow() == 0.0 && child_style.flex_shrink() == 0.0 {
-                let min_main = main_of(raw_min, dir)
-                    .maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
+                let min_main = main_of(raw_min, dir).maybe_resolve(main_basis, no_calc);
                 transferred_main = transferred_main.maybe_clamp(min_main, max_main);
             }
             let mut size = raw_size;
-            let main_dim = Dimension::length(transferred_main);
-            let main_dim = if round_height && !row {
-                round_dim(main_dim)
-            } else {
-                main_dim
-            };
+            let main_dim = Dimension::length(round_if(transferred_main, round_main));
             set_main(&mut size, dir, main_dim);
 
             // An unresolvable percentage flex-basis (or `content`) behaves as `content` per
@@ -409,10 +379,8 @@ pub(crate) fn flex_child_aspect_override(
             if child_style.flex_grow() != 0.0 || child_style.flex_shrink() != 0.0 {
                 return None;
             }
-            let min_main =
-                main_of(raw_min, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
-            let max_main =
-                main_of(raw_max, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
+            let min_main = main_of(raw_min, dir).maybe_resolve(main_basis, no_calc);
+            let max_main = main_of(raw_max, dir).maybe_resolve(main_basis, no_calc);
             let floor_main = border_box_floor(child_style, node_inner_size.width, row);
             let clamped_main = main_val.maybe_clamp(min_main, max_main).max(floor_main);
             if (clamped_main - main_val).abs() == 0.0 {
@@ -421,12 +389,7 @@ pub(crate) fn flex_child_aspect_override(
             // Keep the cross dimension `Auto` so `determine_used_cross_size` still stretches
             // `align-self: stretch` items across their flex line.
             let mut size = raw_size;
-            let main_dim = Dimension::length(clamped_main);
-            let main_dim = if round_height && !row {
-                round_dim(main_dim)
-            } else {
-                main_dim
-            };
+            let main_dim = Dimension::length(round_if(clamped_main, round_main));
             set_main(&mut size, dir, main_dim);
             Some(FlexAspectOverride {
                 size,
@@ -616,11 +579,8 @@ pub(crate) fn grid_child_aspect_override(child_style: &CompactStyle) -> Option<G
         (false, true) => false,
     };
     let pb = border_box_floor(child_style, None, def_is_width);
-    let (def_exp, def_min, def_max) = if def_is_width {
-        (w_exp, raw_min.width, raw_max.width)
-    } else {
-        (h_exp, raw_min.height, raw_max.height)
-    };
+    let def_exp = if def_is_width { w_exp } else { h_exp };
+    let (def_min, def_max) = (axis(raw_min, def_is_width), axis(raw_max, def_is_width));
     let transfer = |v: f32| if def_is_width { v / ratio } else { v * ratio };
     let min_v = def_min.maybe_resolve(None, no_calc);
     let max_v = def_max.maybe_resolve(None, no_calc);
@@ -630,12 +590,7 @@ pub(crate) fn grid_child_aspect_override(child_style: &CompactStyle) -> Option<G
     {
         let clamped = len.maybe_clamp(min_v, max_v).max(pb);
         let mut size = raw_size;
-        let other = Dimension::length(transfer(clamped));
-        if def_is_width {
-            size.height = other;
-        } else {
-            size.width = other;
-        }
+        *axis_mut(&mut size, !def_is_width) = Dimension::length(transfer(clamped));
         return Some(GridAspectOverride {
             size,
             min_size: raw_min,
@@ -650,19 +605,11 @@ pub(crate) fn grid_child_aspect_override(child_style: &CompactStyle) -> Option<G
     let mut max_size = raw_max;
     let mut changed = false;
     if let Some(m) = max_v {
-        let target = if def_is_width {
-            &mut max_size.height
-        } else {
-            &mut max_size.width
-        };
+        let target = axis_mut(&mut max_size, !def_is_width);
         changed |= tighten_lpa(target, transfer(m.maybe_max(min_v).max(pb)), true);
     }
     if let Some(m) = min_v {
-        let target = if def_is_width {
-            &mut min_size.height
-        } else {
-            &mut min_size.width
-        };
+        let target = axis_mut(&mut min_size, !def_is_width);
         changed |= tighten_lpa(target, transfer(m.max(pb)), false);
     }
     changed.then_some(GridAspectOverride {
