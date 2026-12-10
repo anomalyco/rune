@@ -38,6 +38,21 @@ pub struct VectorStep {
     pub next_wake_at: Option<f64>,
 }
 
+impl VectorStep {
+    /// A step at `(sample_t, hold_end)` advancing at `velocity` exactly while a wake is due.
+    fn new(sample: (f64, bool), changed: bool, velocity: f64, wake: Option<f64>) -> Self {
+        let advancing = wake.is_some();
+        Self {
+            sample_t: sample.0,
+            hold_end: sample.1,
+            advancing,
+            changed,
+            velocity: if advancing { velocity } else { 0.0 },
+            next_wake_at: wake,
+        }
+    }
+}
+
 /// Stateful, renderer-agnostic playback driver pairing a [`VectorScene`] with [`AnimPlayback`],
 /// [`AnimRate`], visibility gating, reduced-motion handling, flat-hold idle sleep, and
 /// zero-rebuild [`LiveShape`] synchronization.
@@ -182,25 +197,17 @@ impl VectorPlayer {
     fn step_with_playback(
         &mut self,
         playback: AnimPlayback,
-        now: f64,
-        reduced_motion: bool,
+        mut now: f64,
+        reduced: bool,
         visible: bool,
     ) -> VectorStep {
-        let now = if now.is_finite() { now } else { self.last_wall_t };
-        self.last_wall_t = now;
-
-        if !visible {
-            let (sample_t, hold_end) = self.last_sampled.unwrap_or((0.0, false));
-            return VectorStep {
-                sample_t,
-                hold_end,
-                advancing: false,
-                changed: false,
-                velocity: 0.0,
-                next_wake_at: None,
-            };
+        if !now.is_finite() {
+            now = self.last_wall_t;
         }
-
+        self.last_wall_t = now;
+        if !visible {
+            return VectorStep::new(self.last_sampled.unwrap_or((0.0, false)), false, 0.0, None);
+        }
         if self.scene.is_static() {
             let changed = self.last_sampled != Some((0.0, false));
             if changed {
@@ -209,115 +216,58 @@ impl VectorPlayer {
                 self.last_sample_wall_t = Some(now);
             }
             self.last_playback = playback;
-            return VectorStep {
-                sample_t: 0.0,
-                hold_end: false,
-                advancing: false,
-                changed,
-                velocity: 0.0,
-                next_wake_at: None,
-            };
+            return VectorStep::new((0.0, false), changed, 0.0, None);
         }
-
-        let dur = self.scene.duration() as f64;
-        let is_indef = self.scene.is_indefinite();
-        let raw = self.clock.advance(playback, dur, is_indef, now, reduced_motion);
-
+        let (dur, is_indef) = (self.scene.duration() as f64, self.scene.is_indefinite());
+        let raw = self.clock.advance(playback, dur, is_indef, now, reduced);
+        let step_secs = self.rate.step_secs();
         // Enforce capped sampling cadence while playback parameters are unchanged and advancing.
-        if let Some(step_secs) = self.rate.step_secs()
+        if let Some(step_secs) = step_secs
             && raw.advancing
             && playback == self.last_playback
-            && let Some((prev_t, prev_hold)) = self.last_sampled
+            && let Some(prev) = self.last_sampled
             && let Some(prev_wall) = self.last_sample_wall_t
             && now >= prev_wall
             && (now - prev_wall) + EPS < step_secs
         {
-            let rate_wake = prev_wall + step_secs;
-            let hold_wake =
-                self.compute_hold_wake(playback, prev_t, raw.velocity, dur, is_indef, now);
-            let next_wake_at = hold_wake.map(|hw| hw.max(rate_wake));
-            return VectorStep {
-                sample_t: prev_t,
-                hold_end: prev_hold,
-                advancing: next_wake_at.is_some(),
-                changed: false,
-                velocity: if next_wake_at.is_some() { raw.velocity } else { 0.0 },
-                next_wake_at,
-            };
+            let hold_wake = self.hold_wake(playback, prev.0, raw.velocity, now);
+            let next_wake_at = hold_wake.map(|hw| hw.max(prev_wall + step_secs));
+            return VectorStep::new(prev, false, raw.velocity, next_wake_at);
         }
-
         let eff_t = self.scene.normalize_time(raw.sample_t, raw.hold_end);
-        let changed = match self.last_sampled {
-            None => true,
-            Some((prev_t, prev_hold)) => (eff_t - prev_t).abs() > EPS || raw.hold_end != prev_hold,
-        };
+        let changed = self.last_sampled.is_none_or(|(prev_t, prev_hold)| {
+            (eff_t - prev_t).abs() > EPS || raw.hold_end != prev_hold
+        });
         if changed {
             self.rev = self.rev.wrapping_add(1);
         }
         self.last_sampled = Some((eff_t, raw.hold_end));
         self.last_sample_wall_t = Some(now);
         self.last_playback = playback;
-
-        let next_wake_at = if !raw.advancing || raw.velocity == 0.0 {
-            None
-        } else {
-            let hold_wake =
-                self.compute_hold_wake(playback, eff_t, raw.velocity, dur, is_indef, now);
-            match (hold_wake, self.rate.step_secs()) {
-                (Some(hw), Some(step_secs)) => Some(hw.max(now + step_secs)),
-                (hw, None) => hw,
-                (None, Some(_)) => None,
-            }
-        };
-        let advancing = next_wake_at.is_some();
-
-        VectorStep {
-            sample_t: eff_t,
-            hold_end: raw.hold_end,
-            advancing,
-            changed,
-            velocity: if advancing { raw.velocity } else { 0.0 },
-            next_wake_at,
-        }
+        // A paused or finished clip sleeps: zero velocity never wakes.
+        let velocity = if raw.advancing { raw.velocity } else { 0.0 };
+        let cap = |hw: f64| step_secs.map_or(hw, |s| hw.max(now + s));
+        let next_wake_at = self.hold_wake(playback, eff_t, velocity, now).map(cap);
+        VectorStep::new((eff_t, raw.hold_end), changed, raw.velocity, next_wake_at)
     }
 
-    fn compute_hold_wake(
-        &self,
-        playback: AnimPlayback,
-        eff_t: f64,
-        velocity: f64,
-        dur: f64,
-        is_indef: bool,
-        now: f64,
-    ) -> Option<f64> {
-        let speed = velocity.abs();
+    /// When the next frame is due moving at velocity `v` from `eff_t`: `now` while the scene
+    /// changes, the end of a flat hold, or the clip's end when looping; `None` when nothing will.
+    fn hold_wake(&self, playback: AnimPlayback, eff_t: f64, v: f64, now: f64) -> Option<f64> {
+        let (speed, forward, dur) = (v.abs(), v > 0.0, self.scene.duration() as f64);
         if !speed.is_finite() || speed <= EPS {
             return None;
         }
-        let forward = velocity > 0.0;
+        // Clip time left before playback reaches `to` in its direction.
+        let left = |to: f64| if forward { to - eff_t } else { eff_t - to };
+        let wake = |to: f64| Some(now + left(to).max(0.0) / speed);
         match self.scene.activity_at(eff_t, forward) {
             TrackActivity::Changing => Some(now),
-            TrackActivity::HoldUntil(target) => {
-                let delta = if forward {
-                    (target - eff_t).max(0.0)
-                } else {
-                    (eff_t - target).max(0.0)
-                };
-                Some(now + delta / speed)
-            }
-            TrackActivity::Static => match playback.resolve_loop(is_indef) {
+            TrackActivity::HoldUntil(target) => wake(target),
+            TrackActivity::Static => match playback.resolve_loop(self.scene.is_indefinite()) {
                 AnimLoop::Once => None,
-                AnimLoop::Loop | AnimLoop::PingPong => {
-                    if dur <= 0.0 {
-                        return None;
-                    }
-                    let delta = if forward {
-                        (dur - eff_t).max(0.0)
-                    } else {
-                        eff_t.max(0.0)
-                    };
-                    Some(now + delta / speed)
-                }
+                AnimLoop::Loop | AnimLoop::PingPong if dur <= 0.0 => None,
+                AnimLoop::Loop | AnimLoop::PingPong => wake(if forward { dur } else { 0.0 }),
             },
         }
     }
@@ -353,15 +303,10 @@ impl VectorPlayer {
     }
 
     /// Like [`Self::sync_live_shape`], placing the scene inside `viewport` using `fit`.
-    pub fn sync_live_shape_in(
-        &self,
-        live: &LiveShape,
-        viewport: [f32; 2],
-        fit: VectorFit,
-    ) -> bool {
-        let (t, hold_end) = self.last_sampled.unwrap_or((0.0, false));
+    pub fn sync_live_shape_in(&self, live: &LiveShape, viewport: [f32; 2], fit: VectorFit) -> bool {
+        let (t, end) = self.last_sampled.unwrap_or((0.0, false));
         live.update(|mut buf| {
-            self.scene.sample_into_in(viewport, t, hold_end, fit, &mut buf);
+            self.scene.sample_into_in(viewport, t, end, fit, &mut buf);
             buf
         })
     }

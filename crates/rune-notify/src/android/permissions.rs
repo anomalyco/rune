@@ -48,56 +48,39 @@ pub(super) fn query_notifications_enabled() -> Option<bool> {
     }
 }
 
+/// Opens the app's [`PREFS_NAME`] `SharedPreferences`.
+fn shared_prefs<'a>(env: Env<'a>, ctx: &LocalRef<'a>) -> Option<LocalRef<'a>> {
+    let ctx_cls = env.get_object_class(ctx)?;
+    let get_prefs = env.get_method_id(
+        &ctx_cls,
+        c"getSharedPreferences",
+        c"(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+    )?;
+    let name_j = env.to_jstring(PREFS_NAME)?;
+    let args = [jvalue { l: name_j.obj() }, jvalue { i: 0 }];
+    // SAFETY: `get_prefs` was resolved on `ctx`'s runtime class taking `(String, int)`.
+    unsafe { env.call_object_method(ctx, get_prefs, &args) }
+}
+
 fn read_previously_requested<'a>(env: Env<'a>, ctx: &LocalRef<'a>) -> bool {
     if REQUESTED_FLAG.load(Ordering::Acquire) {
         return true;
     }
-    let Some(ctx_cls) = env.get_object_class(ctx) else {
-        return false;
-    };
-    let Some(get_prefs) = env.get_method_id(
-        &ctx_cls,
-        c"getSharedPreferences",
-        c"(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
-    ) else {
-        return false;
-    };
-    let Some(name_j) = env.to_jstring(PREFS_NAME) else {
-        return false;
-    };
-    // SAFETY: `get_prefs` was resolved on `ctx`'s runtime class taking `(String, int)`.
-    let Some(prefs) = (unsafe {
-        env.call_object_method(
-            ctx,
-            get_prefs,
-            &[jvalue { l: name_j.obj() }, jvalue { i: 0 }],
-        )
-    }) else {
-        return false;
-    };
-    let Some(prefs_cls) = env.get_object_class(&prefs) else {
-        return false;
-    };
-    let Some(get_bool) = env.get_method_id(&prefs_cls, c"getBoolean", c"(Ljava/lang/String;Z)Z")
-    else {
-        return false;
-    };
-    let Some(key_j) = env.to_jstring(PREF_POST_NOTIFICATIONS_REQUESTED) else {
-        return false;
-    };
-    // SAFETY: `get_bool` was resolved on `prefs`'s runtime class taking `(String, boolean)Z`.
-    let persisted = unsafe {
-        env.call_boolean_method(
-            &prefs,
-            get_bool,
-            &[jvalue { l: key_j.obj() }, jvalue { z: JNI_FALSE }],
-        )
-    }
-    .unwrap_or(false);
+    let persisted = read_persisted_requested(env, ctx).unwrap_or(false);
     if persisted {
         REQUESTED_FLAG.store(true, Ordering::Release);
     }
     persisted
+}
+
+fn read_persisted_requested<'a>(env: Env<'a>, ctx: &LocalRef<'a>) -> Option<bool> {
+    let prefs = shared_prefs(env, ctx)?;
+    let prefs_cls = env.get_object_class(&prefs)?;
+    let get_bool = env.get_method_id(&prefs_cls, c"getBoolean", c"(Ljava/lang/String;Z)Z")?;
+    let key_j = env.to_jstring(PREF_POST_NOTIFICATIONS_REQUESTED)?;
+    let args = [jvalue { l: key_j.obj() }, jvalue { z: JNI_FALSE }];
+    // SAFETY: `get_bool` was resolved on `prefs`'s runtime class taking `(String, boolean)Z`.
+    unsafe { env.call_boolean_method(&prefs, get_bool, &args) }
 }
 
 pub(super) fn mark_permission_requested() {
@@ -108,78 +91,40 @@ pub(super) fn mark_permission_requested() {
     // SAFETY: `vm` is live for the process lifetime.
     unsafe {
         with_env_void(vm, |env| {
-            let Some(ctx) = promote_app_context(env) else {
-                return;
-            };
-            persist_previously_requested(env, &ctx);
+            if let Some(ctx) = promote_app_context(env) {
+                persist_previously_requested(env, &ctx);
+            }
         });
     }
 }
 
 fn persist_previously_requested<'a>(env: Env<'a>, ctx: &LocalRef<'a>) {
-    let Some(ctx_cls) = env.get_object_class(ctx) else {
-        return;
-    };
-    let Some(get_prefs) = env.get_method_id(
-        &ctx_cls,
-        c"getSharedPreferences",
-        c"(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
-    ) else {
-        return;
-    };
-    let Some(name_j) = env.to_jstring(PREFS_NAME) else {
-        return;
-    };
-    // SAFETY: `get_prefs` was resolved on `ctx`'s runtime class taking `(String, int)`.
-    let Some(prefs) = (unsafe {
-        env.call_object_method(
-            ctx,
-            get_prefs,
-            &[jvalue { l: name_j.obj() }, jvalue { i: 0 }],
-        )
-    }) else {
-        return;
-    };
-    let Some(prefs_cls) = env.get_object_class(&prefs) else {
-        return;
-    };
-    let Some(edit_m) = env.get_method_id(
-        &prefs_cls,
-        c"edit",
-        c"()Landroid/content/SharedPreferences$Editor;",
-    ) else {
-        return;
-    };
-    // SAFETY: `edit_m` is a zero-arg method resolved on `prefs`'s runtime class.
-    let Some(editor) = (unsafe { env.call_object_method(&prefs, edit_m, &[]) }) else {
-        return;
-    };
-    let Some(ed_cls) = env.get_object_class(&editor) else {
-        return;
-    };
-    let Some(put_m) = env.get_method_id(
-        &ed_cls,
-        c"putBoolean",
-        c"(Ljava/lang/String;Z)Landroid/content/SharedPreferences$Editor;",
-    ) else {
-        return;
-    };
-    let Some(apply_m) = env.get_method_id(&ed_cls, c"apply", c"()V") else {
-        return;
-    };
-    let Some(key_j) = env.to_jstring(PREF_POST_NOTIFICATIONS_REQUESTED) else {
-        return;
-    };
-    // SAFETY: `put_m` was resolved on `editor`'s runtime class taking `(String, boolean)`.
-    drop(unsafe {
-        env.call_object_method(
-            &editor,
-            put_m,
-            &[jvalue { l: key_j.obj() }, jvalue { z: JNI_TRUE }],
-        )
-    });
-    // SAFETY: `apply_m` is a zero-arg `V`-returning method resolved on `editor`'s runtime class.
-    unsafe { env.call_void_method(&editor, apply_m, &[]) };
+    let _ = (|| -> Option<()> {
+        let prefs = shared_prefs(env, ctx)?;
+        let prefs_cls = env.get_object_class(&prefs)?;
+        let edit_m = env.get_method_id(
+            &prefs_cls,
+            c"edit",
+            c"()Landroid/content/SharedPreferences$Editor;",
+        )?;
+        // SAFETY: `edit_m` is a zero-arg method resolved on `prefs`'s runtime class.
+        let editor = unsafe { env.call_object_method(&prefs, edit_m, &[]) }?;
+        let ed_cls = env.get_object_class(&editor)?;
+        let put_m = env.get_method_id(
+            &ed_cls,
+            c"putBoolean",
+            c"(Ljava/lang/String;Z)Landroid/content/SharedPreferences$Editor;",
+        )?;
+        let apply_m = env.get_method_id(&ed_cls, c"apply", c"()V")?;
+        let key_j = env.to_jstring(PREF_POST_NOTIFICATIONS_REQUESTED)?;
+        let args = [jvalue { l: key_j.obj() }, jvalue { z: JNI_TRUE }];
+        // SAFETY: `put_m` was resolved on `editor`'s runtime class taking `(String, boolean)`.
+        drop(unsafe { env.call_object_method(&editor, put_m, &args) });
+        // SAFETY: `apply_m` is a zero-arg `V`-returning method resolved on `editor`'s runtime class.
+        unsafe { env.call_void_method(&editor, apply_m, &[]) };
+        Some(())
+    })()
+    .is_some();
 }
 
 pub(super) fn probe_permission() -> Option<PermissionProbe> {
@@ -251,42 +196,24 @@ pub(super) fn launch_runtime_permission_request() -> bool {
     // to `str_cls`, and `req_m` is resolved on `act`'s runtime class taking `(String[], int)V`.
     unsafe {
         with_env(vm, |env| {
-            let Some(act) = promote_live_activity(env) else {
-                return false;
+            let act = promote_live_activity(env)?;
+            let str_cls = env.find_class(c"java/lang/String")?;
+            let perm_j = env.to_jstring(POST_NOTIFICATIONS_PERMISSION)?;
+            let arr = env.new_object_array(1, &str_cls, Some(&perm_j))?;
+            let act_cls = env.get_object_class(&act)?;
+            let req_m =
+                env.get_method_id(&act_cls, c"requestPermissions", c"([Ljava/lang/String;I)V")?;
+            let code = jvalue {
+                i: REQUEST_CODE_POST_NOTIFICATIONS,
             };
-            let Some(str_cls) = env.find_class(c"java/lang/String") else {
-                return false;
-            };
-            let Some(perm_j) = env.to_jstring(POST_NOTIFICATIONS_PERMISSION) else {
-                return false;
-            };
-            let Some(arr) = env.new_object_array(1, &str_cls, Some(&perm_j)) else {
-                return false;
-            };
-            let Some(act_cls) = env.get_object_class(&act) else {
-                return false;
-            };
-            let Some(req_m) =
-                env.get_method_id(&act_cls, c"requestPermissions", c"([Ljava/lang/String;I)V")
-            else {
-                return false;
-            };
-            let ok = env.call_void_method(
-                &act,
-                req_m,
-                &[
-                    jvalue { l: arr.obj() },
-                    jvalue {
-                        i: REQUEST_CODE_POST_NOTIFICATIONS,
-                    },
-                ],
-            );
+            let ok = env.call_void_method(&act, req_m, &[jvalue { l: arr.obj() }, code]);
             if ok && let Some(ctx) = promote_app_context(env) {
                 REQUESTED_FLAG.store(true, Ordering::Release);
                 persist_previously_requested(env, &ctx);
             }
-            ok
+            Some(ok)
         })
+        .flatten()
         .unwrap_or(false)
     }
 }

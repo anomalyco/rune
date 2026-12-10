@@ -477,7 +477,7 @@ pub fn step_codec(
             );
             *remainder_tenths = next_rem;
             if changed {
-                *current = next.clone();
+                current.clone_from(&next);
                 Effects::one(CodecScrubEffect::Changed(next))
             } else {
                 Effects::none()

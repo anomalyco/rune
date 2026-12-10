@@ -42,60 +42,54 @@ pub struct TargetId(pub u64);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetGeneration(pub u32);
 
-impl TargetGeneration {
-    /// Returns the next non-wrapping generation, skipping 0 only on wraparound.
-    #[inline]
-    pub const fn next(self) -> Self {
-        Self(self.0.wrapping_add(1))
-    }
-}
-
 /// Monotonic identifier assigned to each frame sampled by a presenter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FrameId(pub u64);
-
-impl FrameId {
-    /// Returns the next sequential frame identifier.
-    #[inline]
-    pub const fn next(self) -> Self {
-        Self(self.0.wrapping_add(1))
-    }
-}
 
 /// Monotonic revision of committed scene content authored by the app thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SceneGeneration(pub u64);
 
-impl SceneGeneration {
-    /// Returns the next sequential scene generation.
-    #[inline]
-    pub const fn next(self) -> Self {
-        Self(self.0.wrapping_add(1))
-    }
-}
-
 /// Generation of the native or web presentation surface (bumped on recreate/reconfigure).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SurfaceGeneration(pub u64);
-
-impl SurfaceGeneration {
-    /// Returns the next sequential surface generation.
-    #[inline]
-    pub const fn next(self) -> Self {
-        Self(self.0.wrapping_add(1))
-    }
-}
 
 /// Generation of the graphics device (bumped on device loss / adapter recovery).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeviceGeneration(pub u64);
 
-impl DeviceGeneration {
-    /// Returns the next sequential device generation.
-    #[inline]
-    pub const fn next(self) -> Self {
-        Self(self.0.wrapping_add(1))
-    }
+/// Implements a documented, wrapping `next()` on each sequential newtype.
+macro_rules! impl_next {
+    ($($Id:ident => $doc:literal),+ $(,)?) => {$(
+        impl $Id {
+            #[doc = $doc]
+            #[inline]
+            pub const fn next(self) -> Self {
+                Self(self.0.wrapping_add(1))
+            }
+        }
+    )+};
+}
+
+impl_next! {
+    TargetGeneration => "Returns the next non-wrapping generation, skipping 0 only on wraparound.",
+    FrameId => "Returns the next sequential frame identifier.",
+    SceneGeneration => "Returns the next sequential scene generation.",
+    SurfaceGeneration => "Returns the next sequential surface generation.",
+    DeviceGeneration => "Returns the next sequential device generation.",
+}
+
+/// Generates `#[inline] pub const fn` field setters; `=> Some` entries wrap the value in `Some`.
+macro_rules! const_setters {
+    (@value $field:ident) => { $field };
+    (@value $field:ident Some) => { Some($field) };
+    ($($name:ident($field:ident: $T:ty) $(=> $wrap:ident)?),+ $(,)?) => {$(
+        #[inline]
+        pub const fn $name(mut self, $field: $T) -> Self {
+            self.$field = const_setters!(@value $field $($wrap)?);
+            self
+        }
+    )+};
 }
 
 /// Opaque lifetime token representing GPU/atlas/image resources held by a retained layer.
@@ -113,13 +107,7 @@ pub(crate) fn clamp_finite(value: f32, lo: f32, hi: f32) -> f32 {
     if !value.is_finite() {
         return min;
     }
-    if value < min {
-        min
-    } else if value > max {
-        max
-    } else {
-        value
-    }
+    value.clamp(min, max)
 }
 
 /// Normalizes a display scale factor so snapping never divides by zero or NaN.
@@ -141,10 +129,8 @@ pub(crate) fn sanitize_opacity(opacity: f32) -> f32 {
 /// Replaces non-finite vector components with `0.0`.
 #[inline]
 pub(crate) fn sanitize_vec2(v: Vec2) -> Vec2 {
-    Vec2::new(
-        if v.x.is_finite() { v.x } else { 0.0 },
-        if v.y.is_finite() { v.y } else { 0.0 },
-    )
+    let finite = |c: f32| if c.is_finite() { c } else { 0.0 };
+    Vec2::new(finite(v.x), finite(v.y))
 }
 
 /// Explicit Phase 1 exclusions that must route back to the standard paint path instead of
@@ -167,53 +153,42 @@ pub enum FallbackReason {
     NonRectangularClip,
 }
 
+/// Generates `#[inline] pub const fn $name(self) -> Self` setters for `LayerTraits` bit indices.
+macro_rules! trait_setters {
+    ($($name:ident => $bit:literal),+ $(,)?) => {$(
+        #[inline]
+        pub const fn $name(self) -> Self {
+            Self(self.0 | (1 << $bit))
+        }
+    )+};
+}
+
 /// Bitmask declaring subtree features used to gate Phase 1 retained-layer eligibility.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LayerTraits(u8);
 
 impl LayerTraits {
     pub const SUPPORTED_2D: Self = Self(0);
-    const BACKDROP_BLUR: u8 = 1 << 0;
-    const COMPOSING_IME: u8 = 1 << 1;
-    const EXTERNAL_SURFACE: u8 = 1 << 2;
-    const PROJECTIVE_3D: u8 = 1 << 3;
-    const STICKY_OVERLAP: u8 = 1 << 4;
-    const LIVE_REFLOW: u8 = 1 << 5;
-    const NON_RECTANGULAR_CLIP: u8 = 1 << 6;
 
-    #[inline]
-    pub const fn with_backdrop_blur(self) -> Self {
-        Self(self.0 | Self::BACKDROP_BLUR)
-    }
+    /// Fallback reason per `with_*` bit index (the only bits ever set), highest priority first.
+    const REASONS: [FallbackReason; 7] = [
+        FallbackReason::BackdropBlur,
+        FallbackReason::ComposingIme,
+        FallbackReason::ExternalSurface,
+        FallbackReason::Projective3D,
+        FallbackReason::StickyOverlap,
+        FallbackReason::LiveReflow,
+        FallbackReason::NonRectangularClip,
+    ];
 
-    #[inline]
-    pub const fn with_composing_ime(self) -> Self {
-        Self(self.0 | Self::COMPOSING_IME)
-    }
-
-    #[inline]
-    pub const fn with_external_surface(self) -> Self {
-        Self(self.0 | Self::EXTERNAL_SURFACE)
-    }
-
-    #[inline]
-    pub const fn with_projective_3d(self) -> Self {
-        Self(self.0 | Self::PROJECTIVE_3D)
-    }
-
-    #[inline]
-    pub const fn with_sticky_overlap(self) -> Self {
-        Self(self.0 | Self::STICKY_OVERLAP)
-    }
-
-    #[inline]
-    pub const fn with_live_reflow(self) -> Self {
-        Self(self.0 | Self::LIVE_REFLOW)
-    }
-
-    #[inline]
-    pub const fn with_non_rectangular_clip(self) -> Self {
-        Self(self.0 | Self::NON_RECTANGULAR_CLIP)
+    trait_setters! {
+        with_backdrop_blur => 0,
+        with_composing_ime => 1,
+        with_external_surface => 2,
+        with_projective_3d => 3,
+        with_sticky_overlap => 4,
+        with_live_reflow => 5,
+        with_non_rectangular_clip => 6,
     }
 
     /// Combines two trait bitmasks.
@@ -225,23 +200,10 @@ impl LayerTraits {
     /// Returns the first unsupported Phase 1 trait, or `None` when eligible for independent present.
     #[inline]
     pub const fn first_unsupported(self) -> Option<FallbackReason> {
-        if (self.0 & Self::BACKDROP_BLUR) != 0 {
-            Some(FallbackReason::BackdropBlur)
-        } else if (self.0 & Self::COMPOSING_IME) != 0 {
-            Some(FallbackReason::ComposingIme)
-        } else if (self.0 & Self::EXTERNAL_SURFACE) != 0 {
-            Some(FallbackReason::ExternalSurface)
-        } else if (self.0 & Self::PROJECTIVE_3D) != 0 {
-            Some(FallbackReason::Projective3D)
-        } else if (self.0 & Self::STICKY_OVERLAP) != 0 {
-            Some(FallbackReason::StickyOverlap)
-        } else if (self.0 & Self::LIVE_REFLOW) != 0 {
-            Some(FallbackReason::LiveReflow)
-        } else if (self.0 & Self::NON_RECTANGULAR_CLIP) != 0 {
-            Some(FallbackReason::NonRectangularClip)
-        } else {
-            None
+        if self.0 == 0 {
+            return None;
         }
+        Some(Self::REASONS[self.0.trailing_zeros() as usize])
     }
 
     #[inline]
@@ -367,17 +329,8 @@ impl HitRegion {
         }
     }
 
-    #[inline]
-    pub const fn with_pointer_events(mut self, enabled: bool) -> Self {
-        self.pointer_events = enabled;
-        self
-    }
-
-    #[inline]
-    pub const fn with_hit_test_invisible(mut self, enabled: bool) -> Self {
-        self.hit_test_invisible = enabled;
-        self
-    }
+    const_setters! { with_pointer_events(pointer_events: bool) }
+    const_setters! { with_hit_test_invisible(hit_test_invisible: bool) }
 }
 
 /// Initial scroll configuration attached to an opt-in scrollable retained layer.
@@ -403,17 +356,7 @@ impl ScrollConfig {
         }
     }
 
-    #[inline]
-    pub const fn with_decay(mut self, decay: Decay) -> Self {
-        self.decay = decay;
-        self
-    }
-
-    #[inline]
-    pub const fn with_reset_on_snapshot(mut self, reset: bool) -> Self {
-        self.reset_on_snapshot = reset;
-        self
-    }
+    const_setters! { with_decay(decay: Decay), with_reset_on_snapshot(reset_on_snapshot: bool) }
 }
 
 /// Committed description of a Phase 1 opt-in retained 2D subtree.
@@ -467,9 +410,12 @@ impl RetainedLayerDesc {
         }
     }
 
-    pub const fn with_content_id(mut self, content_id: u64) -> Self {
-        self.content_id = Some(content_id);
-        self
+    const_setters! {
+        with_content_id(content_id: u64) => Some,
+        with_force_isolated(force_isolated: bool),
+        with_pinned_for_composition(pinned_for_composition: bool),
+        with_scroll(scroll: ScrollConfig) => Some,
+        with_traits(traits: LayerTraits),
     }
 
     pub fn with_translation(mut self, translation: Vec2) -> Self {
@@ -479,21 +425,6 @@ impl RetainedLayerDesc {
 
     pub fn with_opacity(mut self, opacity: f32) -> Self {
         self.opacity = sanitize_opacity(opacity);
-        self
-    }
-
-    pub const fn with_force_isolated(mut self, isolated: bool) -> Self {
-        self.force_isolated = isolated;
-        self
-    }
-
-    pub const fn with_pinned_for_composition(mut self, pinned: bool) -> Self {
-        self.pinned_for_composition = pinned;
-        self
-    }
-
-    pub const fn with_scroll(mut self, scroll: ScrollConfig) -> Self {
-        self.scroll = Some(scroll);
         self
     }
 
@@ -509,11 +440,6 @@ impl RetainedLayerDesc {
 
     pub fn with_resource_fence(mut self, fence: ResourceFence) -> Self {
         self.resource_fences.push(fence);
-        self
-    }
-
-    pub const fn with_traits(mut self, traits: LayerTraits) -> Self {
-        self.traits = traits;
         self
     }
 }

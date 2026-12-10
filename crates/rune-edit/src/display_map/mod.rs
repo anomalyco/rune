@@ -102,6 +102,71 @@ impl PartialEq for PlainMapCache {
     }
 }
 
+/// Cached preedit-adjusted [`DisplayMap`] for an active IME composition, keyed by the model
+/// byte length and selection range `(sel_a, sel_b)` it was built for.
+#[derive(Debug)]
+pub(crate) struct CachedPreeditMap {
+    pub(crate) model_len: usize,
+    pub(crate) sel: (usize, usize),
+    pub(crate) map: DisplayMap,
+}
+
+/// A preedit-adjusted [`DisplayMap`] built on first use during an active IME composition and
+/// dropped whenever the composition updates or ends, the selection moves, or display transforms
+/// change.
+///
+/// Sits inside the boxed `ComposingState` payload so idle fields pay zero bytes, uses
+/// `OnceLock<Arc<_>>` so `TextEdit` stays `Sync` and per-frame `TextEdit::clone` shares the
+/// warm map with a refcount bump, and is ignored by `PartialEq` and `Hash`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreeditMapCache(std::sync::OnceLock<std::sync::Arc<CachedPreeditMap>>);
+
+impl PreeditMapCache {
+    /// The cached preedit map entry, if one was built since the last invalidation.
+    #[inline]
+    pub(crate) fn get(&self) -> Option<&CachedPreeditMap> {
+        self.0.get().map(|entry| &**entry)
+    }
+
+    /// The cached preedit map entry, building it with `build` on first use.
+    #[inline]
+    pub(crate) fn get_or_build(
+        &self,
+        model_len: usize,
+        sel: (usize, usize),
+        build: impl FnOnce() -> DisplayMap,
+    ) -> &CachedPreeditMap {
+        self.0.get_or_init(|| {
+            std::sync::Arc::new(CachedPreeditMap { model_len, sel, map: build() })
+        })
+    }
+
+    /// Drops the cached preedit map.
+    #[inline]
+    pub(crate) fn forget(&mut self) {
+        self.0 = std::sync::OnceLock::new();
+    }
+
+    /// Drops the cached preedit map when it describes a different model length or selection
+    /// range (for example after direct mutation of `TextEdit::text`, `anchor`, or `focus`).
+    #[inline]
+    pub(crate) fn forget_if_stale(&mut self, model_len: usize, sel: (usize, usize)) {
+        if self.get().is_some_and(|entry| entry.model_len != model_len || entry.sel != sel) {
+            self.forget();
+        }
+    }
+}
+
+impl PartialEq for PreeditMapCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::hash::Hash for PreeditMapCache {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
 impl DisplayMap {
     /// Zero-allocation identity map for text of length `len`.
     pub const fn identity(len: usize) -> Self {
@@ -388,15 +453,29 @@ impl DisplayMap {
     /// overlapped replacement span's display bytes, excluding concealed and preedit-replaced
     /// bytes, and merging contiguous display segments.
     pub fn map_range(&self, start: usize, end: usize) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        self.for_each_mapped_range(start, end, |ds, de| out.push((ds, de)));
+        out
+    }
+
+    /// Like [`map_range`](Self::map_range), emitting each merged `(display_start, display_end)`
+    /// segment to `emit` without allocating a temporary `Vec`.
+    pub(crate) fn for_each_mapped_range(
+        &self,
+        start: usize,
+        end: usize,
+        mut emit: impl FnMut(u32, u32),
+    ) {
         let s = start.min(self.model_len);
         let e = end.min(self.model_len);
         if s >= e {
-            return Vec::new();
+            return;
         }
         if self.spans.is_empty() {
-            return vec![(s as u32, e as u32)];
+            emit(s as u32, e as u32);
+            return;
         }
-        let mut out: Vec<(u32, u32)> = Vec::new();
+        let mut pending: Option<(u32, u32)> = None;
         let mut cur = s;
         let first = self.spans.partition_point(|sp| {
             sp.model.end <= s && !(sp.model.start == sp.model.end && sp.model.start == s)
@@ -410,14 +489,19 @@ impl DisplayMap {
                 let seg_end = sp.model.start.min(e);
                 let ds = self.model_to_display_end(cur) as u32;
                 let de = ds + (seg_end - cur) as u32;
-                push_merged(&mut out, ds, de);
+                push_segment(&mut pending, ds, de, &mut emit);
             }
             if sp.is_replacement()
                 && self.preedit_span != NonZeroUsize::new(idx + 1)
                 && sp.model.start < e
                 && sp.model.end > s
             {
-                push_merged(&mut out, sp.display.start as u32, sp.display.end as u32);
+                push_segment(
+                    &mut pending,
+                    sp.display.start as u32,
+                    sp.display.end as u32,
+                    &mut emit,
+                );
             }
             if sp.model.end > cur {
                 cur = sp.model.end.min(e);
@@ -429,22 +513,30 @@ impl DisplayMap {
         if cur < e {
             let ds = self.model_to_display_end(cur) as u32;
             let de = ds + (e - cur) as u32;
-            push_merged(&mut out, ds, de);
+            push_segment(&mut pending, ds, de, &mut emit);
         }
-        out
+        if let Some((ps, pe)) = pending {
+            emit(ps, pe);
+        }
     }
 }
 
-fn push_merged(out: &mut Vec<(u32, u32)>, ds: u32, de: u32) {
+fn push_segment(
+    pending: &mut Option<(u32, u32)>,
+    ds: u32,
+    de: u32,
+    emit: &mut impl FnMut(u32, u32),
+) {
     if ds >= de {
         return;
     }
-    if let Some(last) = out.last_mut()
-        && last.1 == ds
-    {
-        last.1 = de;
-    } else {
-        out.push((ds, de));
+    match *pending {
+        Some((ps, pe)) if pe == ds => *pending = Some((ps, de)),
+        Some((ps, pe)) => {
+            emit(ps, pe);
+            *pending = Some((ds, de));
+        }
+        None => *pending = Some((ds, de)),
     }
 }
 
@@ -556,5 +648,7 @@ fn sort_drop_overlaps(mut out: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>
     out
 }
 
+#[cfg(test)]
+mod preedit_cache_tests;
 #[cfg(test)]
 mod tests;

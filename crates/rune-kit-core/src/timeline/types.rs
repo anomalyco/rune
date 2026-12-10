@@ -127,10 +127,15 @@ pub struct TimelineTrack {
 
 impl TimelineTrack {
     /// Creates an unlocked, non-overlapping track at [`DEFAULT_TRACK_HEIGHT`].
+    #[inline]
     pub fn new(id: impl Into<TrackId>, name: impl Into<String>) -> Self {
+        Self::new_inner(id.into(), name.into())
+    }
+
+    fn new_inner(id: TrackId, name: String) -> Self {
         Self {
-            id: id.into(),
-            name: name.into(),
+            id,
+            name,
             height: DEFAULT_TRACK_HEIGHT,
             locked: false,
             muted: false,
@@ -204,17 +209,21 @@ pub struct TimelineClip {
 
 impl TimelineClip {
     /// Creates a new clip at `start` with `duration` whole frames on `track_id`.
+    #[inline]
     pub fn new(
         id: impl Into<ClipId>,
         track_id: impl Into<TrackId>,
         start: Frame,
         duration: Frame,
     ) -> Self {
-        let id = id.into();
+        Self::new_inner(id.into(), track_id.into(), start, duration)
+    }
+
+    fn new_inner(id: ClipId, track_id: TrackId, start: Frame, duration: Frame) -> Self {
         let label = id.as_str().to_owned();
         Self {
             id,
-            track_id: track_id.into(),
+            track_id,
             label,
             start: start.max(0),
             duration: duration.max(DEFAULT_MIN_CLIP_DURATION),

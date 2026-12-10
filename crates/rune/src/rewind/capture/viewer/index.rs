@@ -28,27 +28,17 @@ pub struct StageTransform {
 impl StageTransform {
     /// Fits `viewport` inside `stage` with `pad` points of margin on every edge.
     pub fn fit(viewport: [f32; 2], stage: [f32; 2], pad: f32) -> Self {
-        let vw = if viewport[0].is_finite() && viewport[0] > 0.0 {
-            viewport[0]
-        } else {
-            800.0
-        };
-        let vh = if viewport[1].is_finite() && viewport[1] > 0.0 {
-            viewport[1]
-        } else {
-            600.0
-        };
+        let dim = |v: f32, or: f32| if v.is_finite() && v > 0.0 { v } else { or };
+        let (vw, vh) = (dim(viewport[0], 800.0), dim(viewport[1], 600.0));
         let avail_w = (stage[0] - pad * 2.0).max(1.0);
         let avail_h = (stage[1] - pad * 2.0).max(1.0);
         let scale = (avail_w / vw).min(avail_h / vh).max(0.01);
-        let draw_w = vw * scale;
-        let draw_h = vh * scale;
         Self {
             viewport_w: vw,
             viewport_h: vh,
             scale,
-            offset_x: (stage[0] - draw_w) * 0.5,
-            offset_y: (stage[1] - draw_h) * 0.5,
+            offset_x: (stage[0] - vw * scale) * 0.5,
+            offset_y: (stage[1] - vh * scale) * 0.5,
         }
     }
 
@@ -120,24 +110,15 @@ pub(super) fn apply_delta(state: &mut BTreeMap<u32, Q5>, id: u32, mask: u8, valu
         state.remove(&id);
         return;
     }
-    if let Some(q) = state.get_mut(&id) {
-        for (bit, slot) in q.iter_mut().enumerate() {
-            if mask & (1 << bit) != 0 {
-                *slot = values[bit];
-            }
-        }
+    if !state.contains_key(&id) && state.len() >= MAX_CAPTURE_ELEMENTS as usize {
         return;
     }
-    if state.len() >= MAX_CAPTURE_ELEMENTS as usize {
-        return;
-    }
-    let mut q = [0; 5];
+    let q = state.entry(id).or_insert([0; 5]);
     for (bit, slot) in q.iter_mut().enumerate() {
         if mask & (1 << bit) != 0 {
             *slot = values[bit];
         }
     }
-    state.insert(id, q);
 }
 
 /// Builds a typed [`ElementDelta`] from optional pre- and post-frame [`Shot`]s.
@@ -148,41 +129,13 @@ pub(super) fn build_element_delta(
     after: Option<Shot>,
     jump: bool,
 ) -> ElementDelta {
-    match (before, after) {
-        (None, Some(a)) => ElementDelta {
-            id,
-            static_name,
-            before: None,
-            after: Some(a),
-            dx: 0.0,
-            dy: 0.0,
-            dw: 0.0,
-            dh: 0.0,
-            d_opacity: a.opacity,
-            distance_pt: 0.0,
-            kind: DeltaKind::Appeared,
-            jump,
-        },
-        (Some(b), None) => ElementDelta {
-            id,
-            static_name,
-            before: Some(b),
-            after: None,
-            dx: 0.0,
-            dy: 0.0,
-            dw: 0.0,
-            dh: 0.0,
-            d_opacity: -b.opacity,
-            distance_pt: 0.0,
-            kind: DeltaKind::Disappeared,
-            jump,
-        },
+    let [mut dx, mut dy, mut dw, mut dh, mut distance_pt] = [0.0f32; 5];
+    let (d_opacity, kind) = match (before, after) {
+        (None, Some(a)) => (a.opacity, DeltaKind::Appeared),
+        (Some(b), None) => (-b.opacity, DeltaKind::Disappeared),
         (Some(b), Some(a)) => {
-            let dx = a.rect[0] - b.rect[0];
-            let dy = a.rect[1] - b.rect[1];
-            let dw = a.rect[2] - b.rect[2];
-            let dh = a.rect[3] - b.rect[3];
-            let d_opacity = a.opacity - b.opacity;
+            [dx, dy, dw, dh] = std::array::from_fn(|i| a.rect[i] - b.rect[i]);
+            distance_pt = b.distance(&a);
             let moved = dx.abs() >= 0.005 || dy.abs() >= 0.005;
             let resized = dw.abs() >= 0.005 || dh.abs() >= 0.005;
             let kind = match (moved, resized) {
@@ -191,35 +144,23 @@ pub(super) fn build_element_delta(
                 (false, true) => DeltaKind::Resized,
                 (false, false) => DeltaKind::Faded,
             };
-            ElementDelta {
-                id,
-                static_name,
-                before: Some(b),
-                after: Some(a),
-                dx,
-                dy,
-                dw,
-                dh,
-                d_opacity,
-                distance_pt: b.distance(&a),
-                kind,
-                jump,
-            }
+            (a.opacity - b.opacity, kind)
         }
-        (None, None) => ElementDelta {
-            id,
-            static_name,
-            before: None,
-            after: None,
-            dx: 0.0,
-            dy: 0.0,
-            dw: 0.0,
-            dh: 0.0,
-            d_opacity: 0.0,
-            distance_pt: 0.0,
-            kind: DeltaKind::Disappeared,
-            jump,
-        },
+        (None, None) => (0.0, DeltaKind::Disappeared),
+    };
+    ElementDelta {
+        id,
+        static_name,
+        before,
+        after,
+        dx,
+        dy,
+        dw,
+        dh,
+        d_opacity,
+        distance_pt,
+        kind,
+        jump,
     }
 }
 
@@ -241,10 +182,7 @@ pub(super) fn build_timeline_index(runecap: &Runecap) -> TimelineIndex {
     let est_per_cp = state.len().max(1).saturating_mul(CHECKPOINT_ENTRY_BYTES);
     if n > stride {
         let max_cps = (MAX_CHECKPOINT_BYTES / est_per_cp.max(1)).max(1);
-        let needed_stride = n.div_ceil(max_cps);
-        if needed_stride > stride {
-            stride = needed_stride;
-        }
+        stride = stride.max(n.div_ceil(max_cps));
     }
 
     let mut frame_activity = Vec::with_capacity(n);
@@ -270,35 +208,25 @@ pub(super) fn build_timeline_index(runecap: &Runecap) -> TimelineIndex {
         let mut topology_changed = false;
         let mut max_jump = 0.0f32;
         let mut jump_ids = Vec::new();
-        if !jump_seen.is_empty() {
-            jump_seen.clear();
-        }
+        jump_seen.clear();
 
         for d in &frame.deltas {
             let before = state.get(&d.id).copied();
             apply_delta(&mut state, d.id, d.mask, d.values);
             if d.mask == 0 {
-                if before.is_some() {
-                    topology_changed = true;
-                }
+                topology_changed |= before.is_some();
                 continue;
             }
             match (before, state.get(&d.id)) {
                 (Some(prev), Some(&next)) => {
                     let dist = shot_from_q5(prev).distance(&shot_from_q5(next));
-                    if dist > max_dist {
-                        max_dist = dist;
-                    }
-                    if prev[4] != next[4] {
-                        faded = true;
-                    }
+                    max_dist = max_dist.max(dist);
+                    faded |= prev[4] != next[4];
                     if d.jump {
                         max_jump = max_jump.max(dist);
                     }
                 }
-                (None, Some(_)) => {
-                    topology_changed = true;
-                }
+                (None, Some(_)) => topology_changed = true,
                 _ => {}
             }
             if d.jump && jump_seen.insert(d.id) {

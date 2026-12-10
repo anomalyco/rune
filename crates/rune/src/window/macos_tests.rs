@@ -1,6 +1,10 @@
 use std::time::Duration;
 
-use super::{MacCpuPacing, frame_interval, next_cpu_pacing, should_skip_prewarm};
+use std::cell::Cell;
+
+use super::{
+    MacCpuPacing, frame_interval, next_cpu_pacing, should_skip_prewarm, should_skip_prewarm_lazy,
+};
 use crate::gpu::fallback::Policy;
 use crate::window::CpuFirst;
 
@@ -51,4 +55,36 @@ fn macos_cpu_pacing_uses_backoff_only_while_visible_and_active() {
     assert_eq!(next_cpu_pacing(false, true, true), MacCpuPacing::Backoff);
     assert_eq!(next_cpu_pacing(true, false, false), MacCpuPacing::Idle);
     assert_eq!(next_cpu_pacing(true, false, true), MacCpuPacing::Idle);
+}
+
+#[test]
+fn macos_cpu_only_never_probes_metal_device() {
+    let probes = Cell::new(0usize);
+    let probe = |present: bool| {
+        let p = &probes;
+        move || {
+            p.set(p.get() + 1);
+            present
+        }
+    };
+
+    // CpuFirst::Only skips both prewarm and opens on CPU with zero Metal device probes.
+    assert!(should_skip_prewarm_lazy(CpuFirst::Only, Policy::Automatic, probe(true)));
+    assert!(should_skip_prewarm_lazy(CpuFirst::Only, Policy::Pinned, probe(true)));
+    assert!(CpuFirst::Only.macos_opens_on_cpu_lazy(Policy::Automatic, false, probe(true)));
+    assert!(CpuFirst::Only.macos_opens_on_cpu_lazy(Policy::Pinned, false, probe(true)));
+    assert!(!CpuFirst::Only.macos_opens_on_cpu_lazy(Policy::Automatic, true, probe(true)));
+
+    // CpuFirst::Off, has_gpu = true, and Policy::Pinned also never probe Metal.
+    assert!(!should_skip_prewarm_lazy(CpuFirst::Off, Policy::Automatic, probe(false)));
+    assert!(!CpuFirst::Off.macos_opens_on_cpu_lazy(Policy::Automatic, false, probe(false)));
+    assert!(!should_skip_prewarm_lazy(CpuFirst::Auto, Policy::Pinned, probe(false)));
+    assert!(!CpuFirst::Auto.macos_opens_on_cpu_lazy(Policy::Automatic, true, probe(false)));
+    assert_eq!(probes.get(), 0, "CpuFirst::Only/Off/Pinned/has_gpu must never call MTLCopyAllDevices");
+
+    // Only CpuFirst::Auto + Policy::Automatic + !has_gpu probes Metal.
+    assert!(!should_skip_prewarm_lazy(CpuFirst::Auto, Policy::Automatic, probe(true)));
+    assert_eq!(probes.get(), 1);
+    assert!(CpuFirst::Auto.macos_opens_on_cpu_lazy(Policy::Automatic, false, probe(false)));
+    assert_eq!(probes.get(), 2);
 }

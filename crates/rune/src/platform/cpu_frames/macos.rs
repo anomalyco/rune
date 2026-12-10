@@ -245,6 +245,7 @@ mod core_animation {
                     crate::platform::macos::disable_layer_actions(&layer);
                     let _: () = msg_send![&*layer, setOpaque: Bool::new(!alpha)];
                     let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: Bool::NO];
+                    let _: () = msg_send![&*layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
                     let bounds: CGRect = msg_send![&*root_layer, bounds];
                     let _: () = msg_send![&*layer, setFrame: bounds];
                     let _: () = msg_send![&*root_layer, addSublayer: &*layer];
@@ -268,6 +269,8 @@ mod core_animation {
             let root_layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, layer] };
             Self::from_root_layer(root_layer?, alpha, scale, color_space, anchor)
         }
+
+        pub(super) fn retained_layer(&self) -> &Retained<AnyObject> { &self.layer }
 
         #[cfg(test)]
         pub(super) fn layer(&self) -> &AnyObject { &self.layer }
@@ -366,6 +369,10 @@ mod core_animation {
         ) -> Option<Self> {
             let sink = CoreAnimationSink::for_window(window, alpha, scale, color_space, anchor)?;
             Some(Self::with_sink(sink, alpha, scale, anchor))
+        }
+
+        pub(crate) fn layer(&self) -> &Retained<AnyObject> {
+            self.sink.retained_layer()
         }
 
         #[cfg(test)]

@@ -181,10 +181,15 @@ pub struct TabItem {
 
 impl TabItem {
     /// Creates a tab item with stable `id` and accessible `label`.
+    #[inline]
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new_inner(id.into(), label.into())
+    }
+
+    fn new_inner(id: String, label: String) -> Self {
         Self {
-            id: id.into(),
-            label: label.into(),
+            id,
+            label,
             disabled: false,
             controls: None,
             trigger: None,
@@ -212,9 +217,14 @@ pub struct Tabs {
 
 impl Tabs {
     /// Creates a horizontal headless tabs group keyed `key` with [`TabActivation::Automatic`].
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             label: None,
             orientation: Orientation::Horizontal,
             activation: TabActivation::Automatic,

@@ -81,6 +81,7 @@ pub(in crate::window) trait CpuFrameBackend {
     fn advance_runtime(&mut self, h: &mut Host, _s: &CpuFrameState, now: Instant) -> (bool, f64) {
         h.app.clock_advance(&mut h.clock, now, false)
     }
+    fn before_sync_platform(&mut self, _host: &mut Host, _info: &mut StepInfo) {}
     fn after_sync_platform(&mut self, _host: &mut Host, _info: &StepInfo) {}
     fn prepare_render(&mut self, h: &mut Host, s: &mut CpuFrameState) -> RenderPrep<PreparedRects>;
     fn render(&mut self, h: &mut Host, s: &mut CpuFrameState, p: &mut PreparedRects) -> bool;
@@ -173,6 +174,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
     }
 
     fn sync_after_step(&mut self, info: &mut StepInfo) {
+        self.backend.before_sync_platform(self.host, info);
         let now = self.now.unwrap_or_else(crate::time::now);
         info.update_ms = now.elapsed().as_secs_f64() * 1000.0;
         let menu = self.host.effective_menu_scheme();
@@ -348,6 +350,7 @@ pub(in crate::window) fn paint_cpu_buffer(
     let painted = {
         let (inst, atlas, imgs) = (&rt.instances, &rt.text.atlas, &rt.images);
         let scene = Scene::new(inst, atlas, imgs, opts.size, rt.clear_color())
+            .lcd(!rt.transparent && atlas.lcd)
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
             .backdrop_filters(rt.backdrop_filters())

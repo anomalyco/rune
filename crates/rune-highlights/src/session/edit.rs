@@ -7,11 +7,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::Wasm;
 
+use super::compact::{has_effective_edits, rehydrate_compact_settled};
 use super::query::live_line_str;
 use super::types::{EditRange, line_ending_from_flags};
 use super::{
     CompactFloor, EditError, EditReport, Engine, HighlightSession, LineBytePos, LineChange,
-    LineEnding, SessionEdit, init_engine, mem_slice, mem_slice_mut, read_pending, should_compact,
+    LineEnding, PendingCursor, SessionEdit, init_engine, mem_slice, mem_slice_mut, read_pending,
+    should_compact,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,33 +93,30 @@ impl HighlightSession {
     ///
     /// No-op batches leave [`revision`](Self::revision) unchanged and report `changed: false`.
     pub fn apply_edits(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
+        if let Engine::Compact(doc) = &self.engine {
+            if !has_effective_edits(doc, edits)? {
+                return Ok(unchanged_report(self.revision, doc.line_count(), None));
+            }
+            let live = rehydrate_compact_settled(self.lang, doc);
+            if matches!(live, Engine::Faulted) {
+                self.engine = Engine::Faulted;
+                self.revision = self.revision.saturating_add(1);
+                return Err(EditError::Faulted);
+            }
+            self.engine = live;
+        }
         match &mut self.engine {
             Engine::Evicted => Err(EditError::Evicted),
             Engine::Faulted => Err(EditError::Faulted),
+            Engine::Compact(_) => unreachable!("compact engine re-hydrated above"),
             Engine::Plain(doc) => {
                 let prev_lc = doc.lines.len();
                 if edits.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: prev_lc,
-                        pending: false,
-                        next_pending_line: None,
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, prev_lc, None));
                 }
                 let changes = apply_edits_plain(doc, edits)?;
                 if changes.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: doc.lines.len(),
-                        pending: false,
-                        next_pending_line: None,
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, doc.lines.len(), None));
                 }
                 self.revision = self.revision.saturating_add(1);
                 Ok(EditReport {
@@ -133,27 +132,11 @@ impl HighlightSession {
             Engine::Live { wasm, line_count, byte_len, pending, compact_floor } => {
                 let prev_lc = *line_count;
                 if edits.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: prev_lc,
-                        pending: pending.is_some(),
-                        next_pending_line: pending.map(|c| c.next_line),
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, prev_lc, *pending));
                 }
                 let merged = resolve_and_merge_live(wasm, prev_lc, edits)?;
                 if merged.is_empty() {
-                    return Ok(EditReport {
-                        revision: self.revision,
-                        changed: false,
-                        previous_line_count: prev_lc,
-                        line_count: prev_lc,
-                        pending: pending.is_some(),
-                        next_pending_line: pending.map(|c| c.next_line),
-                        line_changes: Vec::new(),
-                    });
+                    return Ok(unchanged_report(self.revision, prev_lc, *pending));
                 }
                 let mut removed_total = 0usize;
                 let mut inserted_total = 0usize;
@@ -400,9 +383,37 @@ impl HighlightSession {
                     end_loc.ok_or(EditError::ByteOutOfBounds { offset: end, len: total })?,
                 ))
             }
+            Engine::Compact(doc) => {
+                let total = doc.byte_len();
+                let locate = |offset: usize| -> Result<ByteLoc, EditError> {
+                    let idx = doc.line_of_byte(offset);
+                    let line_start = doc.line_byte_offset(idx).unwrap_or(0);
+                    let s = doc.line_str(idx).unwrap_or("");
+                    let ending = doc.line_ending(idx).unwrap_or(LineEnding::None);
+                    check_byte_in_line(idx, line_start, s, ending, offset)?
+                        .ok_or(EditError::ByteOutOfBounds { offset, len: total })
+                };
+                Ok((locate(start)?, locate(end)?))
+            }
             Engine::Evicted => Err(EditError::Evicted),
             Engine::Faulted => Err(EditError::Faulted),
         }
+    }
+}
+
+fn unchanged_report(
+    revision: u64,
+    line_count: usize,
+    pending: Option<PendingCursor>,
+) -> EditReport {
+    EditReport {
+        revision,
+        changed: false,
+        previous_line_count: line_count,
+        line_count,
+        pending: pending.is_some(),
+        next_pending_line: pending.map(|c| c.next_line),
+        line_changes: Vec::new(),
     }
 }
 
@@ -514,17 +525,17 @@ pub(super) fn checked_utf16_to_byte(
     }
 }
 
-struct ResolvedEdit<'a> {
-    sl: usize,
-    sc_u16: usize,
-    sc_byte: usize,
-    el: usize,
-    ec_u16: usize,
-    ec_byte: usize,
-    new_text: Cow<'a, str>,
+pub(super) struct ResolvedEdit<'a> {
+    pub(super) sl: usize,
+    pub(super) sc_u16: usize,
+    pub(super) sc_byte: usize,
+    pub(super) el: usize,
+    pub(super) ec_u16: usize,
+    pub(super) ec_byte: usize,
+    pub(super) new_text: Cow<'a, str>,
 }
 
-fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<(), EditError> {
+pub(super) fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<(), EditError> {
     // Valid batches have strictly disjoint ranges; any equal keys fail the overlap check below.
     items.sort_unstable_by_key(|e| (e.sl, e.sc_u16, e.el, e.ec_u16));
     for pair in items.windows(2) {

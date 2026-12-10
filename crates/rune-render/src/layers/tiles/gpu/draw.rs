@@ -47,55 +47,16 @@ impl Renderer {
             if l.planned == Planned::Inline
                 && has_visible_in_range(visible_runs, &(l.begin + 1..l.end))
             {
-                if l.clip != NO_CLIP {
-                    let cx0 = l.clip[0].max(tile_origin[0]);
-                    let cy0 = l.clip[1].max(tile_origin[1]);
-                    let cx1 = l.clip[2].min(tile_origin[0] + tile_size[0] as f32);
-                    let cy1 = l.clip[3].min(tile_origin[1] + tile_size[1] as f32);
-                    if cx1 > cx0 && cy1 > cy0 {
-                        let mut x0 = ((cx0 - tile_origin[0])
-                            .floor()
-                            .clamp(0.0, tile_size[0] as f32))
-                            as u32;
-                        let mut y0 = ((cy0 - tile_origin[1])
-                            .floor()
-                            .clamp(0.0, tile_size[1] as f32))
-                            as u32;
-                        let mut x1 = ((cx1 - tile_origin[0])
-                            .ceil()
-                            .clamp(0.0, tile_size[0] as f32))
-                            as u32;
-                        let mut y1 = ((cy1 - tile_origin[1])
-                            .ceil()
-                            .clamp(0.0, tile_size[1] as f32))
-                            as u32;
-                        if let Some([ox, oy, ow, oh]) = outer_scissor {
-                            x0 = x0.max(ox);
-                            y0 = y0.max(oy);
-                            x1 = x1.min(ox + ow);
-                            y1 = y1.min(oy + oh);
-                        }
-                        if x1 > x0 && y1 > y0 {
-                            let next = [x0, y0, x1 - x0, y1 - y0];
-                            pass.set_scissor_rect(next[0], next[1], next[2], next[3]);
-                            self.draw_tile_range(
-                                pass,
-                                format,
-                                l.begin + 1..l.end,
-                                layer_index,
-                                target,
-                                visible_runs,
-                                tile_origin,
-                                tile_size,
-                                Some(next),
-                            );
-                            match outer_scissor {
-                                Some([ox, oy, ow, oh]) => pass.set_scissor_rect(ox, oy, ow, oh),
-                                None => pass.set_scissor_rect(0, 0, tile_size[0], tile_size[1]),
-                            }
-                        }
-                    }
+                let inner = if l.clip == NO_CLIP {
+                    Some(outer_scissor)
                 } else {
+                    let next = tile_scissor(l.clip, tile_origin, tile_size, outer_scissor);
+                    if let Some([x, y, w, h]) = next {
+                        pass.set_scissor_rect(x, y, w, h);
+                    }
+                    next.map(Some)
+                };
+                if let Some(inner) = inner {
                     self.draw_tile_range(
                         pass,
                         format,
@@ -105,8 +66,13 @@ impl Renderer {
                         visible_runs,
                         tile_origin,
                         tile_size,
-                        outer_scissor,
+                        inner,
                     );
+                    if l.clip != NO_CLIP {
+                        let [x, y, w, h] =
+                            outer_scissor.unwrap_or([0, 0, tile_size[0], tile_size[1]]);
+                        pass.set_scissor_rect(x, y, w, h);
+                    }
                 }
             }
             cursor = l.end + 1;
@@ -133,21 +99,14 @@ impl Renderer {
         visible_runs: &[Range<u32>],
         cull_end: u32,
     ) {
-        if range.is_empty() || visible_runs.is_empty() {
-            return;
-        }
         let run_start = visible_runs.partition_point(|r| r.end <= range.start);
-        if visible_runs
-            .get(run_start)
-            .is_none_or(|r| r.start >= range.end)
-        {
+        let first_run = visible_runs.get(run_start);
+        if range.is_empty() || first_run.is_none_or(|r| r.start >= range.end) {
             return;
         }
         let cull_active = !self.uploads.occlusion.is_empty();
         let pipeline = self.draw_pipeline(format, Some(layer_index));
-        let mut pipeline_bound = false;
         let mut bound_group: Option<BatchBind> = None;
-        let mut vertex_bound = false;
         let first_start = visible_runs[run_start].start.max(range.start);
         let mut batch_idx = self
             .image_batches
@@ -172,28 +131,18 @@ impl Renderer {
                 }
                 let span = batch.start.max(run.start)..batch.end.min(run.end);
                 let mut draw_vis = |vis: Range<u32>| {
-                    if !pipeline_bound {
+                    // The first draw binds the pipeline, instances, and a bind group together.
+                    if bound_group.is_none() {
                         pass.set_pipeline(pipeline);
-                        pipeline_bound = true;
-                    }
-                    if !vertex_bound {
                         pass.set_vertex_buffer(0, self.instances.slice(..));
-                        vertex_bound = true;
                     }
                     if bound_group != Some(*bind_kind) {
-                        let bind = match *bind_kind {
-                            BatchBind::Image(page) => target
-                                .images
-                                .get(page)
-                                .and_then(Option::as_ref)
-                                .unwrap_or(&target.base),
-                            BatchBind::Glyph(page) => target
-                                .glyphs
-                                .get(page)
-                                .and_then(Option::as_ref)
-                                .unwrap_or(&target.base),
+                        let (pages, page) = match *bind_kind {
+                            BatchBind::Image(page) => (&target.images, page),
+                            BatchBind::Glyph(page) => (&target.glyphs, page),
                         };
-                        pass.set_bind_group(0, bind, &[]);
+                        let bind = pages.get(page).and_then(Option::as_ref);
+                        pass.set_bind_group(0, bind.unwrap_or(&target.base), &[]);
                         bound_group = Some(*bind_kind);
                     }
                     #[cfg(any(test, feature = "test-hooks"))]
@@ -210,12 +159,34 @@ impl Renderer {
                 } else {
                     draw_vis(span);
                 }
-                if batch.end <= run.end {
-                    batch_idx += 1;
-                } else {
+                if batch.end > run.end {
                     break;
                 }
+                batch_idx += 1;
             }
         }
     }
+}
+
+/// Device scissor `[x, y, w, h]` for an inline `clip` in the tile at `origin`/`size`, inside `outer`.
+fn tile_scissor(
+    clip: [f32; 4],
+    origin: [f32; 2],
+    size: [u32; 2],
+    outer: Option<[u32; 4]>,
+) -> Option<[u32; 4]> {
+    let (cx0, cy0) = (clip[0].max(origin[0]), clip[1].max(origin[1]));
+    let cx1 = clip[2].min(origin[0] + size[0] as f32);
+    let cy1 = clip[3].min(origin[1] + size[1] as f32);
+    if !(cx1 > cx0 && cy1 > cy0) {
+        return None;
+    }
+    let px =
+        |v: f32, a: usize, r: fn(f32) -> f32| r(v - origin[a]).clamp(0.0, size[a] as f32) as u32;
+    let (mut x0, mut y0) = (px(cx0, 0, f32::floor), px(cy0, 1, f32::floor));
+    let (mut x1, mut y1) = (px(cx1, 0, f32::ceil), px(cy1, 1, f32::ceil));
+    if let Some([ox, oy, ow, oh]) = outer {
+        (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox + ow), y1.min(oy + oh));
+    }
+    (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
 }
