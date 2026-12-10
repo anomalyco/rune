@@ -893,16 +893,18 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
     wheel(rt.core_mut(), MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 40.0)), GesturePhase::Moved, 2.0, ModifiersState::CONTROL);
     // Horizontal line-delta wheel does not pinch.
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(1.0, 0.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
-    // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
     let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
-    assert_eq!(
-        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 700.0, ticks: Some(1.0), unrouted_dy: None, page: true, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true }),
-        WheelOutcome::Pinched,
-    );
-    assert_eq!(
-        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 0.0, ticks: Some(1.0), unrouted_dy: None, page: false, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true }),
-        WheelOutcome::Pinched,
-    );
+    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true };
+    if cfg!(target_os = "macos") {
+        rt.frame(0.0);
+        assert!(rt.state.pinches.is_empty(), "macOS Ctrl+wheel must not synthesize pinch_wheel");
+        for (input, want) in [(pinch_in(0.0, 40.0, Some(1.0), false, false, true), WheelOutcome::Pinched), (pinch_in(0.0, -40.0, Some(-1.0), false, false, true), WheelOutcome::Pinched), (pinch_in(0.0, 20.0, None, false, true, false), WheelOutcome::Pinched), (pinch_in(40.0, 0.0, Some(0.0), false, false, true), WheelOutcome::Scrolled)] {
+            assert_eq!(wheel_core(rt.core_mut(), input), want);
+        }
+    }
+    // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
+    assert_eq!(wheel_core(rt.core_mut(), pinch_in(0.0, 700.0, Some(1.0), true, false, true)), WheelOutcome::Pinched);
+    assert_eq!(wheel_core(rt.core_mut(), pinch_in(0.0, 0.0, Some(1.0), false, false, true)), WheelOutcome::Pinched);
     rt.frame(0.0);
 
     assert_eq!(rt.state.pinches.len(), 5);
