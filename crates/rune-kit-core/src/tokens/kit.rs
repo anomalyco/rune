@@ -126,22 +126,25 @@ pub struct Elevation {
     pub md: Vec<Shadow>,
     /// The standard-appearance switch thumb.
     pub knob: Vec<Shadow>,
-    /// Text fields and field selects (`--v2-elevation-input`); empty for `button_neutral`'s.
-    pub(crate) input: Vec<Shadow>,
+    /// Text fields and field selects (`--v2-elevation-input`); `None` falls back to
+    /// `button_neutral`, while `Some(vec![])` draws no shadow.
+    pub(crate) input: Option<Vec<Shadow>>,
 }
 
 impl Elevation {
     /// Text fields' and field selects' own shadow, `--v2-elevation-input`: in OpenCode's dark
     /// theme lighter than a button's (no drop, a 16% light ring). Without it fields take
-    /// [`Self::button_neutral`].
+    /// [`Self::button_neutral`]; passing an empty list (`vec![]`) clears the field shadow
+    /// instead of falling back.
     pub fn with_input(mut self, layers: impl Into<Vec<Shadow>>) -> Self {
-        self.input = layers.into();
+        self.input = Some(layers.into());
         self
     }
 
-    /// The shadow text fields and field selects draw ([`Self::with_input`]).
+    /// The shadow text fields and field selects draw ([`Self::with_input`]), falling back to
+    /// [`Self::button_neutral`] when unset.
     pub fn input(&self) -> &[Shadow] {
-        if self.input.is_empty() { &self.button_neutral } else { &self.input }
+        self.input.as_deref().unwrap_or(&self.button_neutral)
     }
 }
 
@@ -582,5 +585,67 @@ mod tests {
         let opens = a.instances.iter().filter(|i| i.params[1] == KIND_LAYER).count();
         let closes = a.instances.iter().filter(|i| i.params[1] == KIND_LAYER_END).count();
         assert!(opens >= 1 && opens == closes, "disabled_dim balances compositing layers");
+    }
+
+    #[test]
+    fn elevation_input_distinguishes_unset_from_empty() {
+        let ring = Shadow { spread: 0.5, color: Color::WHITE.alpha(0.2), ..Shadow::default() };
+        let drop = Shadow { y: 1.0, blur: 2.0, color: Color::BLACK.alpha(0.3), ..Shadow::default() };
+
+        let mut e = Elevation::default();
+        e.button_neutral = vec![ring];
+        assert_eq!(e.input(), &[ring]);
+
+        let cleared = e.clone().with_input(Vec::new());
+        assert_eq!(cleared.input(), &[] as &[Shadow]);
+        assert_eq!(cleared.button_neutral, vec![ring]);
+
+        let custom = vec![ring, drop];
+        let overridden = e.with_input(custom.clone());
+        assert_eq!(overridden.input(), custom.as_slice());
+    }
+
+    #[test]
+    fn text_input_with_empty_input_elevation_emits_no_box_shadow() {
+        use rune::render::{KIND_INSET, KIND_SHADOW};
+        use rune::{Cx, Env, Runtime, TextEdit, col};
+
+        struct State {
+            kit: Kit,
+            edit: TextEdit,
+        }
+
+        fn view(s: &State, _: &mut Cx<State>) -> El {
+            col().padding(16.0).child(crate::TextInput::new(&s.edit).build(&s.kit).key("field"))
+        }
+
+        let default_kit = Kit::neutral(true);
+        assert!(!default_kit.elevation.button_neutral.is_empty());
+        let expected_default: Vec<Shadow> = default_kit.shadow_layers(default_kit.elevation.input()).collect();
+        assert!(!expected_default.is_empty());
+
+        let mut rt_default = Runtime::new(
+            State { kit: default_kit, edit: TextEdit::new("") },
+            view,
+            (320.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt_default.frame(0.0);
+        assert_eq!(rt_default.presented_pose("field").unwrap().shadows(), expected_default.as_slice());
+
+        let mut cleared_kit = Kit::neutral(true);
+        cleared_kit.elevation = cleared_kit.elevation.with_input(vec![]);
+        assert!(!cleared_kit.elevation.button_neutral.is_empty());
+        assert!(cleared_kit.elevation.input().is_empty());
+
+        let mut rt_cleared = Runtime::new(
+            State { kit: cleared_kit, edit: TextEdit::new("") },
+            view,
+            (320.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt_cleared.frame(0.0);
+        assert!(rt_cleared.presented_pose("field").unwrap().shadows().is_empty());
+        assert!(!rt_cleared.instances.iter().any(|i| i.params[1] == KIND_SHADOW || i.params[1] == KIND_INSET));
     }
 }
