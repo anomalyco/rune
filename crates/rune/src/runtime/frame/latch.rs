@@ -319,6 +319,13 @@ impl RuntimeCore {
         for request in tx.take_cold(|cold| &mut cold.subtree_captures) {
             self.request_subtree_capture(request);
         }
+        if tx.take_cold(|cold| &mut cold.release_damage_copy) {
+            self.host.companion.request_release_damage_copy();
+        }
+        let gpu_reads = tx.take_cold(|cold| &mut cold.gpu_resource_reads);
+        if !gpu_reads.is_empty() {
+            self.host.companion.push_gpu_resource_reads(gpu_reads);
+        }
         if let Some(mode) = tx.take_cold(|cold| &mut cold.font_smoothing) { self.set_font_smoothing(mode); }
         if tx.take_cold(|cold| &mut cold.fonts_added) { self.follow_font_families(); }
         if let Some((sans, mono)) = tx.take_cold(|cold| &mut cold.font_families) { self.set_font_families(&sans, &mono); }

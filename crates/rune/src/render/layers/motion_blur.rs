@@ -537,6 +537,11 @@ pub(in crate::render) struct MotionBlurPipelines {
 }
 
 impl MotionBlurPipelines {
+    #[inline]
+    pub(in crate::render) fn uniform_bytes(&self) -> u64 {
+        self.uniforms.size()
+    }
+
     pub(super) fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
         let mb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("motion blur bind layout"),

@@ -676,9 +676,8 @@ impl RuntimeCore {
             }
             if !stayed_local { ran_shared = true; }
         }
-        if ran_shared {
-            app.notify_state_changed();
-        }
+        self.run_headless_gpu_resource_reads(app, tx, &mut ran_shared);
+        if ran_shared { app.notify_state_changed(); }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
         self.capture_highlight_read_anchors(tx);
         let again = tx.take_cold(|cold| &mut cold.pick_reads);

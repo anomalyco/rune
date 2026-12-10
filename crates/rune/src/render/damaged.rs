@@ -171,12 +171,19 @@ impl Renderer {
         d.clear_transparent = None;
     }
 
+    /// Drops the retained full-window partial-damage `"last frame"` texture without rebuilding the
+    /// renderer or its blit/clear pipelines. The next eligible partial-damage sequence recreates
+    /// only the texture lazily on demand.
+    pub fn release_damage_copy(&mut self) {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        d.clear_retained();
+    }
+
     /// Drops the retained full-window damage texture at rest (`give_back(true)`, macOS `give_back(false)`, `clear_for_park`).
     /// Keeps blit/clear pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn release_damage_retained(&mut self) {
-        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        d.clear_retained();
+        self.release_damage_copy();
     }
 
     /// Clears cached culling units when visible rest drops the UI instance shadow.

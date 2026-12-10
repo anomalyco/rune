@@ -182,7 +182,8 @@ pub use effect_warm::PrewarmEffects;
 pub use element_shader::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use renderer_kind::RendererKind;
 pub use residency::{
-    LedgerSummary, MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
+    GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage, LedgerSummary,
+    MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
     SharedHandleKey, WindowResidency, mip_chain_bytes, residency_ledger_snapshot,
     residency_tracking_enabled, set_residency_tracking, texture_logical_bytes,
     window_residency_snapshot,

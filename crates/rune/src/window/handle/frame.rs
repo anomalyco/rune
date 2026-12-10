@@ -255,11 +255,29 @@ impl WindowHandle {
     /// [`crate::render::set_residency_tracking`]; `trim_unused` / `give_back` also publish),
     /// after GPU release/close, and on `wasm32` web targets.
     pub fn residency(&self) -> Option<crate::render::WindowResidency> {
-        *crate::sync::lock_unpoisoned(&self.native.residency)
+        crate::sync::lock_unpoisoned(&self.native.residency).0
+    }
+
+    /// Latest per-kind GPU texture and buffer byte breakdown published by this window's host.
+    ///
+    /// Populated on demand via [`crate::Tx::read_gpu_resources`], on rest/trim, and on every drawn
+    /// frame when [`crate::render::set_residency_tracking`] is enabled. Returns `None` before any
+    /// snapshot is published, after GPU release/close, and on `wasm32` web targets.
+    pub fn gpu_resource_usage(&self) -> Option<crate::render::GpuResourceUsage> {
+        crate::sync::lock_unpoisoned(&self.native.residency).1
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn set_gpu_resource_usage(&self, usage: Option<crate::render::GpuResourceUsage>) {
+        crate::sync::lock_unpoisoned(&self.native.residency).1 = usage;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn set_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
-        *crate::sync::lock_unpoisoned(&self.native.residency) = snapshot;
+    pub(crate) fn sync_gpu_snapshots(
+        &self,
+        snapshot: Option<crate::render::WindowResidency>,
+        usage: Option<crate::render::GpuResourceUsage>,
+    ) {
+        *crate::sync::lock_unpoisoned(&self.native.residency) = (snapshot, usage);
     }
 }

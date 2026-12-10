@@ -324,23 +324,23 @@ impl BackdropBlur {
 
     /// Returns `(pyramid_bytes, pyramid_allocs, persistent_bytes, persistent_used_bytes, persistent_allocs)`.
     pub(super) fn residency_bytes(&self) -> (u64, u32, u64, u64, u32) {
+        let (pyr_bytes, pyr_allocs, stand_ins, uniforms) = self.gpu_parts();
+        let uniforms_used = ((self.records.len().saturating_mul(SLOTS)) as u64).saturating_mul(SLOT).min(uniforms);
+        (pyr_bytes, pyr_allocs, uniforms.saturating_add(stand_ins), uniforms_used.saturating_add(stand_ins), 3)
+    }
+
+    /// Returns `(texture_bytes, texture_count, uniform_buffer_bytes, uniform_buffer_count)`.
+    pub(super) fn gpu_resource_bytes(&self) -> (u64, u32, u64, u32) {
+        let (pyr_bytes, pyr_allocs, stand_ins, uniforms) = self.gpu_parts();
+        (pyr_bytes.saturating_add(stand_ins), pyr_allocs.saturating_add(2), uniforms, 1)
+    }
+
+    fn gpu_parts(&self) -> (u64, u32, u64, u64) {
         let bpp = u64::from(self.warmed.format.block_copy_size(None).unwrap_or(4));
-        let (pyr_bytes, pyr_allocs) = match &self.pyramid {
-            Some(p) => {
-                let mips = p.down.len() as u32;
-                let one = super::residency::mip_chain_bytes(p.size[0], p.size[1], mips, 1, bpp);
-                (one.saturating_mul(2), 2)
-            }
-            None => (0, 0),
-        };
-        let uniforms = self.uniforms.size();
-        let uniforms_used = ((self.records.len().saturating_mul(SLOTS)) as u64)
-            .saturating_mul(SLOT)
-            .min(uniforms);
-        let stand_ins = super::residency::texture_logical_bytes(&self.white).saturating_add(bpp);
-        let persistent = uniforms.saturating_add(stand_ins);
-        let persistent_used = uniforms_used.saturating_add(stand_ins);
-        (pyr_bytes, pyr_allocs, persistent, persistent_used, 3)
+        let (pyr_bytes, pyr_allocs) = self.pyramid.as_ref().map_or((0, 0), |p| {
+            (super::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp).saturating_mul(2), 2)
+        });
+        (pyr_bytes, pyr_allocs, super::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size())
     }
 
     /// Drops the retained composite `ShaderModule` while keeping compiled composite pipelines.

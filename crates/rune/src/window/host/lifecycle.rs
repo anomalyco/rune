@@ -582,6 +582,7 @@ impl Host {
         let _guard = (!native_dialogs).then(crate::compose::suppress_offscreen_dialogs);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if native_dialogs { self.flush_deferred_open_urls(Some(event_loop)); }
+        self.apply_gpu_resource_requests();
         self.apply_tx_macos_document();
         self.show_title();
         self.apply_tx_color_scheme();
@@ -764,7 +765,7 @@ impl Host {
         }
         if let Some((gpu, renderer)) = &mut self.gpu {
             self.retire.trim_unused(gpu, renderer, self.app.rt_mut());
-            self.native_handle.set_residency(Some(self.app.rt().residency_snapshot()));
+            self.native_handle.sync_gpu_snapshots(Some(self.app.rt().residency_snapshot()), self.app.rt().gpu_resource_usage());
         } else {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut()) {
@@ -786,7 +787,7 @@ impl Host {
             // Out of sight, what the last frame used goes too, and the staging chunks, without
             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
             self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now());
-            self.native_handle.set_residency(Some(self.app.rt().residency_snapshot()));
+            self.native_handle.sync_gpu_snapshots(Some(self.app.rt().residency_snapshot()), self.app.rt().gpu_resource_usage());
         } else {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut())

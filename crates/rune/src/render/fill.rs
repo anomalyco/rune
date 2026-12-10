@@ -85,11 +85,16 @@ impl FillPass {
         self.binds = self.projections.iter().map(|p| Self::bind(device, &bindings, p)).collect();
     }
 
+    /// Logical GPU bytes and counts split into `(projection_uniforms_bytes, count, instance_bytes, count)`.
+    pub(super) fn buffer_breakdown(&self) -> (u64, u32, u64, u32) {
+        let proj_bytes = self.projections.iter().fold(0u64, |acc, b| acc.saturating_add(b.size()));
+        (proj_bytes, self.projections.len() as u32, self.instances.buffer().size(), 1)
+    }
+
     /// Logical GPU bytes and allocation count of this fill pass's uniform and vertex buffers.
     pub(super) fn buffer_residency(&self) -> (u64, u32) {
-        let proj_bytes = self.projections.iter().fold(0u64, |acc, b| acc.saturating_add(b.size()));
-        let bytes = proj_bytes.saturating_add(self.instances.buffer().size());
-        (bytes, (self.projections.len() as u32).saturating_add(1))
+        let (pb, pc, ib, ic) = self.buffer_breakdown();
+        (pb.saturating_add(ib), pc.saturating_add(ic))
     }
 
     /// Writes the instances of `pages`' fills through `staging`, for [`FillPass::encode`]: the
