@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
 /// The `NCCALCSIZE_PARAMS` of one `WM_NCCALCSIZE` message, held only as a raw pointer so no Rust
 /// reference to the OS buffer exists while the message is forwarded. `rgrc[0]` is the proposed
 /// window rect before forwarding and the new client rect after; `rgrc[1]` and `rgrc[2]` are the
-/// new and previous window rects before, and the `WVR_VALIDRECTS` destination and source after.
+/// previous window and client rects before, and the `WVR_VALIDRECTS` destination and source after.
 pub(super) struct NcCalcSize(*mut NCCALCSIZE_PARAMS);
 
 impl NcCalcSize {
