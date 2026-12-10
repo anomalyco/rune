@@ -7,9 +7,11 @@ use winit::keyboard::ModifiersState;
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
-    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool) -> JsValue;
+    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool, preserve_host_focus: bool) -> JsValue;
     #[wasm_bindgen(js_name = syncClickThrough)]
     fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
+    #[wasm_bindgen(js_name = syncRuneFocus)]
+    fn sync_rune_focus(handle: &JsValue, focused: bool);
     fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool);
     #[wasm_bindgen(js_name = syncCopy)]
     pub(super) fn sync_copy(handle: &JsValue, text: &str);
@@ -86,7 +88,7 @@ pub(super) fn configure_runtime_policies(rt: &mut crate::runtime::RuntimeCore) {
 #[derive(Clone, Copy)]
 pub(super) struct Mode<'a> {
     pub embedded: bool, pub fit_height: bool, pub document: bool,
-    pub test_id_attr: &'a str, pub automation: bool, pub click_through_empty: bool,
+    pub test_id_attr: &'a str, pub automation: bool, pub click_through_empty: bool, pub preserve_host_focus: bool,
 }
 
 pub(super) struct Bridge {
@@ -115,7 +117,7 @@ pub(super) struct Bridge {
     /// The slot families the mirror's text was last set in.
     families: (String, String),
     /// Whether `bridge.js` currently forwards and prevents default on media keys.
-    media_keys: bool, autoscroll: bool,
+    media_keys: bool, autoscroll: bool, pub(super) preserve_host_focus: bool, rune_focused: bool,
     pub(super) click_through: web_math::click_through::ClickThroughSync,
 }
 
@@ -128,7 +130,7 @@ impl Bridge {
     pub(super) fn new(canvas: &web_sys::HtmlCanvasElement,
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
         mode: Mode<'_>) -> Self {
-        let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty } = mode;
+        let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus } = mode;
         let callback = Closure::new(move |event: String| {
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
@@ -143,12 +145,13 @@ impl Bridge {
         // around the notch itself.
         let dispose_viewport = platform::viewport(canvas, callback.as_ref().unchecked_ref(), embedded || document);
         let click_through_empty = web_math::click_through::resolve_click_through_empty(click_through_empty, document);
-        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty);
+        let preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(preserve_host_focus, document);
+        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
-            click_through: web_math::click_through::ClickThroughSync::new(click_through_empty) }
+            preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty) }
     }
 
     /// The first frame is on screen: a page swaps its static export for the live mirror.
@@ -163,6 +166,9 @@ impl Bridge {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
         sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime);
+    }
+    pub(super) fn sync_rune_focus_state(&mut self, focused: bool) {
+        if self.preserve_host_focus && self.rune_focused != focused { self.rune_focused = focused; sync_rune_focus(&self.handle, focused); }
     }
 }
 impl Drop for Bridge {
@@ -195,6 +201,7 @@ impl Running {
     pub(super) fn sync_input(&mut self, focus: bool) {
         self.sync_click_through_state();
         if self.sync_focused_in_canvas_input(focus) { return; }
+        self.input.sync_rune_focus_state(web_math::focus_policy::has_rune_focus(self.app.rt()));
         self.sync_touch_hold();
         let (reset, caret) = crate::input::host_events::ime_sync_state(self.app.rt_mut());
         if reset {
@@ -512,15 +519,9 @@ impl Running {
             }
             Some("pointer_lock") => {
                 let locked = event["locked"].as_bool().unwrap_or(false);
-                let changed = if locked {
-                    self.app.rt_mut().pointer_lock_granted()
-                } else {
-                    self.app.rt_mut().pointer_lock_lost()
-                };
+                let changed = if locked { self.app.rt_mut().pointer_lock_granted() } else { self.app.rt_mut().pointer_lock_lost() };
                 self.sync_pointer_lock();
-                if !changed {
-                    return false;
-                }
+                if !changed { return false; }
                 flush_a11y = true;
             }
             Some(kind @ ("edit" | "selection" | "preedit")) => {
@@ -530,9 +531,8 @@ impl Running {
                 if kind == "edit" && self.sync_live_edit() { return true; }
             }
             Some("sync") => self.input.mirror.invalidate(), // Composition's final sync was deferred by the DOM.
-            Some("field_blur") => {
-                if !self.app.rt_mut().web_field_blur(event["key"].as_str().unwrap_or_default()) { return false; }
-            }
+            Some("field_blur") => if !self.app.rt_mut().web_field_blur(event["key"].as_str().unwrap_or_default()) { return false; },
+            Some("canvas_blur") => if !self.app.rt_mut().web_canvas_blur() { return false; },
             Some("file_drag_over" | "file_drag_leave" | "file_drop" | "text_drag_over" | "text_drop") => return self.handle_file_drop(event, window),
             Some("paste") => {
                 let text = match event["text"].take() {
@@ -630,8 +630,7 @@ impl Running {
         self.app.frame(0.0);
         if is_key { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
         self.commit_requests(window);
-        let activate = (activate || (a11y_press && self.app.rt().web_has_text_proxy_focus()))
-            && self.app.rt().popup_menu().is_none();
+        let activate = web_math::focus_policy::should_activate_dom_event(activate, a11y_press, self.app.rt(), self.input.preserve_host_focus);
         self.sync_input(activate);
         if flush_a11y {
             self.run_a11y_schedule(crate::runtime::web_a11y::schedule::ScheduleEvent::ConsumerDemand);
@@ -784,7 +783,7 @@ impl Running {
             self.app.frame(0.0);
             if is_key_down { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
             self.commit_requests(window);
-            let focus = crate::runtime::web_runtime::should_activate_web(activate, self.app.rt());
+            let focus = web_math::focus_policy::should_activate_web_for_policy(activate, self.app.rt(), self.input.preserve_host_focus);
             self.sync_input(focus);
             let rt = self.app.rt();
             if !rt.pointer_locked() {

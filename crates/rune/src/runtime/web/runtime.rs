@@ -461,6 +461,16 @@ impl RuntimeCore {
         true
     }
 
+    /// Blurs any focused Rune control when the canvas lost DOM focus to an external host element
+    /// under `App::preserve_host_focus(true)`.
+    pub(crate) fn web_canvas_blur(&mut self) -> bool {
+        if !self.has_focus() {
+            return false;
+        }
+        self.frame.queue.push(Action::Blur);
+        true
+    }
+
     pub(crate) fn web_key(&mut self, app: &mut dyn AppDriver, event: &serde_json::Value) -> bool {
         let flag = |key: &str| event[key].as_bool().unwrap_or(false);
         let mods = crate::input::key_table::web_mods(flag("shift"), flag("ctrl"), flag("alt"), flag("meta"));
