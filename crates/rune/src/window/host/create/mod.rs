@@ -469,6 +469,7 @@ impl Host {
             present_log: hook_log,
             shadow,
             aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
+            background_color: Default::default(),
             panel,
             materials,
             native_views,
@@ -575,6 +576,8 @@ impl Host {
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
+        #[cfg(target_os = "macos")]
+        self.sync_macos_window_background();
         self.sync_subpixel_order();
         self.sync_keep_awake();
         self.sync_window_opacity_on_create();

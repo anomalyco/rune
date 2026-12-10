@@ -20,6 +20,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) shadow: Option<crate::platform::macos::window_shape::Shadow>,
     /// Holds `NSWindow.contentAspectRatio` across AppKit live-resize notifications.
     pub(in crate::window) aspect_ratio: crate::platform::macos::AspectRatio,
+    /// Last opaque `NSWindow.backgroundColor` synced from `RuntimeCore::clear_color()`.
+    pub(in crate::window) background_color: crate::platform::macos::background::WindowBackgroundSync,
     pub(in crate::window) panel: Option<crate::platform::macos::Panel>,
     /// `El::system_material` views behind the Metal layer.
     pub(in crate::window) materials: crate::system_material::macos::Materials,

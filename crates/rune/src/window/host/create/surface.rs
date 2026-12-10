@@ -195,6 +195,8 @@ impl Host {
         // switches a window to the GPU through here too).
         install_gpu(&mut self.gpu, &self.terminal_loss, &mut self.recover_wake, self.life.shown(), gpu, renderer);
         self.sync_window_backdrop(true);
+        #[cfg(target_os = "macos")]
+        self.sync_macos_window_background();
         Ok(())
     }
 

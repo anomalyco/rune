@@ -195,6 +195,7 @@ mod live {
                 present_log: None,
                 shadow: None,
                 aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
+                background_color: Default::default(),
                 panel,
                 materials,
                 native_views,
@@ -221,6 +222,7 @@ mod live {
             };
             install_cpu_win(self, window, a11y, native, init);
             self.sync_window_backdrop(false);
+            self.sync_macos_window_background();
             self.sync_keep_awake();
             self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
@@ -302,6 +304,10 @@ mod live {
                 info.runtime_animating |= more;
                 info.animating |= more;
             }
+        }
+
+        fn after_sync_platform(&mut self, host: &mut Host, _info: &StepInfo) {
+            host.sync_macos_window_background();
         }
 
         fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<Option<Vec<[u32; 4]>>> {
