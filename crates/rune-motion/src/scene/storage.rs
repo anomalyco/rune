@@ -427,11 +427,7 @@ impl Scene {
                 anchor: p.anchor,
                 exiting_gen: exiting_gen.unwrap_or(0),
             };
-            if let Some(slot) = self.presented_extras.get_mut(&(i as u32)) {
-                *slot = extra;
-            } else {
-                self.presented_extras.insert(i as u32, extra);
-            }
+            self.presented_extras.insert(i as u32, extra);
         } else if had_extra {
             self.presented_extras.remove(&(i as u32));
         }

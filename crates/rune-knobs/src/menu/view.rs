@@ -9,7 +9,7 @@ use rune::{
 use super::{Event, Hit, Menu, choice_anchor_key, group_hits};
 use crate::{
     Group, Knobs, Style, icons,
-    rows::{CHIP, LABEL, PAD, VALUE},
+    rows::{CHIP, DIGITS, LABEL, PAD, VALUE},
 };
 
 const TAG: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0);
@@ -453,7 +453,7 @@ fn choice_overlay<S: 'static>(
                 row()
                     .w(14.0)
                     .justify_end()
-                    .child(text((j + 1).to_string()).font(VALUE).color(st.fg3))
+                    .child(text(DIGITS[j]).font(VALUE).color(st.fg3))
             } else {
                 el().w(14.0)
             });

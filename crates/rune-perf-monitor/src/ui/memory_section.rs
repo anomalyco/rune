@@ -100,9 +100,9 @@ pub(crate) fn build_memory_rows(
                 "overhead"
             },
         )),
-        None if heap_trimmed => Cow::Owned(format!(
-            "Counted allocator live heap bytes · {HEAP_EXCEEDS_WS_NOTE}"
-        )),
+        None if heap_trimmed => {
+            Cow::Owned(["Counted allocator live heap bytes · ", HEAP_EXCEEDS_WS_NOTE].concat())
+        }
         None => Cow::Borrowed("Counted allocator live heap bytes"),
     };
 

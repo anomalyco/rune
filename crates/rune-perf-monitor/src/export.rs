@@ -452,9 +452,10 @@ fn dur_us(d: Duration) -> u64 {
 }
 
 fn compute_span_us(frames: &[ExportFrame]) -> u64 {
-    let min_at = frames.iter().map(|f| f.at_us).min().unwrap_or(0);
-    let max_at = frames.iter().map(|f| f.at_us).max().unwrap_or(0);
-    max_at.saturating_sub(min_at)
+    let mut at = frames.iter().map(|f| f.at_us);
+    let Some(first) = at.next() else { return 0 };
+    let (min_at, max_at) = at.fold((first, first), |(lo, hi), a| (lo.min(a), hi.max(a)));
+    max_at - min_at
 }
 
 /// Keeps the `k` best entries of `acc` under `cmp`, sorted best first.

@@ -416,8 +416,10 @@ fn split_stem_ext(name: &str) -> (&str, &str) {
     (name, "")
 }
 
+/// Every char takes at most as many UTF-16 units as UTF-8 bytes (1/2/3/4 bytes -> 1/1/1/2
+/// units), so the byte length bounds the UTF-16 length too: no `encode_utf16()` pass needed.
 fn fits_limit(s: &str, max_units: usize) -> bool {
-    s.len() <= max_units && s.encode_utf16().count() <= max_units
+    s.len() <= max_units
 }
 
 fn truncate_prefix(s: &str, max_bytes: usize, max_utf16: usize) -> &str {

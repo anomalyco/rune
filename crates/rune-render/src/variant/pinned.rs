@@ -207,7 +207,7 @@ impl Renderer {
         }
         #[cfg(any(target_os = "android", target_os = "linux"))]
         if matches!(self.uber, Uber::Windfoil { .. }) && self.vertex_entry == "vs"
-            && should_build_vulkan_pinned(device.adapter_info().backend, device.adapter_info().device_type)
+            && builds_vulkan_pinned(device)
         {
             let device_cache = super::super::pipelines::cache::for_device(device);
             if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_pinned(self.format, false)) {
@@ -343,6 +343,14 @@ fn make_pinned(
         );
     }
     Some(if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() })
+}
+
+/// Whether `device` gets Vulkan pinned pipelines. `adapter_info()` returns an owned
+/// `AdapterInfo` (several `String`s), so it is read once for both fields.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn builds_vulkan_pinned(device: &wgpu::Device) -> bool {
+    let info = device.adapter_info();
+    should_build_vulkan_pinned(info.backend, info.device_type)
 }
 
 /// Builds Vulkan pinned pipelines (`Rect`, `Shadow`, Windfoil `Glyph`, `Image`, `image_fast`,

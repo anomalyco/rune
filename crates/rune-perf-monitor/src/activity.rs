@@ -165,10 +165,11 @@ impl ActivityTracker {
             return;
         }
         let elapsed = at.saturating_duration_since(head_start);
-        let steps = (elapsed.as_nanos() / BUCKET_DURATION.as_nanos()) as usize;
-        if steps == 0 {
+        // Most per-frame calls land in the current bucket: skip the 128-bit divide for them.
+        if elapsed < BUCKET_DURATION {
             return;
         }
+        let steps = (elapsed.as_nanos() / BUCKET_DURATION.as_nanos()) as usize;
         if steps >= BUCKETS {
             self.buckets = [RateBucket::default(); BUCKETS];
             self.head_index = 0;
