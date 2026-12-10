@@ -10,7 +10,8 @@ use rune_perf::live::{BinRange, BudgetVerdict, CacheCounts, Quantile, RssTrend};
 
 use crate::activity::Activity;
 use crate::export_ring::{
-    EXPORT_FLAG_BREACH, EXPORT_FLAG_HAS_ALLOC, EXPORT_FLAG_STAGE_VALID, ExportFrame,
+    EXPORT_FLAG_BREACH, EXPORT_FLAG_HAS_ALLOC, EXPORT_FLAG_SATURATED, EXPORT_FLAG_STAGE_VALID,
+    ExportFrame, ExportFrameParts, intern_top_system_into, opt_dur_to_us,
 };
 use crate::fast_paths::FastPathsReport;
 use crate::monitor::{Capture, FrameSample, WindowMonitor};
@@ -158,6 +159,7 @@ pub struct CaptureExport {
     pub(crate) ring: RingSummary,
     pub(crate) top_host_spans: Box<[TopHostSpan]>,
     pub(crate) top_systems: Box<[TopSystem]>,
+    pub(crate) top_system_names: Box<[&'static str]>,
     pub(crate) fast_paths: Option<Box<FastPathsReport>>,
     pub(crate) spikes: Box<[ExportFrame]>,
     pub(crate) process_status: &'static str,
@@ -387,6 +389,8 @@ pub(crate) fn build_export(
     let caches = snap.cache_summary();
     let ring_ref = monitor.export_ring_ref();
     let frames = ring_ref.map_or_else(Vec::new, |r| r.copy_to_vec());
+    let mut top_system_names: Vec<&'static str> =
+        ring_ref.map_or_else(Vec::new, |r| r.top_systems().to_vec());
     let ring = RingSummary {
         retained: frames.len(),
         capacity: ring_ref.map_or(cfg.export_capacity, |r| r.capacity()),
@@ -403,6 +407,7 @@ pub(crate) fn build_export(
         monitor.held_peak_export(frozen_at.unwrap_or(eval_at)),
         epoch,
         cfg.work_budget,
+        &mut top_system_names,
     );
     let (memory_rows, memory_primary, slope_rss_bytes_per_sec, last_rest_reclaim) =
         build_memory(process, epoch, frozen_at);
@@ -410,6 +415,7 @@ pub(crate) fn build_export(
         .frozen_gauges()
         .map_or_else(gauge_breakdown, |frozen| frozen.to_vec());
     let procwatch_keys = memory_breakdown.iter().map(|(k, _)| *k).collect();
+    let top_systems = aggregate_top_systems(&frames, &top_system_names);
 
     CaptureExport {
         meta,
@@ -424,7 +430,8 @@ pub(crate) fn build_export(
         app_cache: monitor.total_app_cache(),
         ring,
         top_host_spans: aggregate_top_host_spans(&frames),
-        top_systems: aggregate_top_systems(&frames),
+        top_systems,
+        top_system_names: top_system_names.into_boxed_slice(),
         fast_paths: snap.fast_paths().map(Box::new),
         spikes,
         process_status,
@@ -442,10 +449,6 @@ pub(crate) fn build_export(
 
 fn dur_us(d: Duration) -> u64 {
     nanos_to_us_round_u64(d.as_nanos())
-}
-
-fn dur_us32(d: Duration) -> u32 {
-    nanos_to_us_round(d.as_nanos())
 }
 
 fn compute_span_us(frames: &[ExportFrame]) -> u64 {
@@ -467,7 +470,7 @@ fn top_k<T>(mut acc: Vec<T>, k: usize, cmp: impl Fn(&T, &T) -> Ordering + Copy) 
 fn aggregate_top_host_spans(frames: &[ExportFrame]) -> Box<[TopHostSpan]> {
     let mut acc: Vec<TopHostSpan> = Vec::new();
     for f in frames.iter().filter(|f| f.host_valid()) {
-        for entry in f.host_span_slice() {
+        for entry in f.host_spans_iter() {
             let us = u64::from(entry.us);
             let breach_us = if f.is_breach() { us } else { 0 };
             if let Some(ex) = acc
@@ -499,21 +502,22 @@ fn aggregate_top_host_spans(frames: &[ExportFrame]) -> Box<[TopHostSpan]> {
     })
 }
 
-fn aggregate_top_systems(frames: &[ExportFrame]) -> Box<[TopSystem]> {
+fn aggregate_top_systems(frames: &[ExportFrame], top_system_names: &[&'static str]) -> Box<[TopSystem]> {
     let mut acc: Vec<TopSystem> = Vec::new();
     for f in frames {
-        let Some(name) = f.top_system.filter(|_| f.host_valid()) else {
+        let Some(name) = f.top_system_from(top_system_names).filter(|_| f.host_valid()) else {
             continue;
         };
+        let top_us = f.top_system_us();
         if let Some(ex) = acc.iter_mut().find(|s| s.name == name) {
-            ex.total_us = ex.total_us.saturating_add(u64::from(f.top_system_us));
-            ex.max_us = ex.max_us.max(f.top_system_us);
+            ex.total_us = ex.total_us.saturating_add(u64::from(top_us));
+            ex.max_us = ex.max_us.max(top_us);
             ex.count = ex.count.saturating_add(1);
         } else {
             acc.push(TopSystem {
                 name,
-                total_us: u64::from(f.top_system_us),
-                max_us: f.top_system_us,
+                total_us: u64::from(top_us),
+                max_us: top_us,
                 count: 1,
             });
         }
@@ -534,33 +538,45 @@ fn export_frame_from_sample(
     let at_us = epoch.map_or(0, |e| dur_us(sample.at.saturating_duration_since(e)));
     let mut stages_us = [0u32; EXPORT_STAGE_COUNT];
     let mut flags = 0;
+    let mut saturated = false;
     if sample.work.is_some_and(|w| w >= budget) {
         flags |= EXPORT_FLAG_BREACH;
     }
     let (ui_alloc_bytes, ui_alloc_count) = match sample.ui_alloc {
         Some(a) => {
             flags |= EXPORT_FLAG_HAS_ALLOC;
+            if a.requests > u64::from(u32::MAX) {
+                saturated = true;
+            }
             (a.bytes, a.requests.min(u64::from(u32::MAX)) as u32)
         }
         None => (0, 0),
     };
     let pacing_us = if let Some(st) = sample.stages {
         flags |= EXPORT_FLAG_STAGE_VALID;
-        for (i, d) in st.known_slice().iter().enumerate() {
-            stages_us[i] = nanos_to_us_round(d.as_nanos());
+        if st.other_ns() == u32::MAX || st.known_ns().contains(&u32::MAX) {
+            saturated = true;
         }
-        stages_us[KNOWN_STAGES] = nanos_to_us_round(st.other().as_nanos());
+        for (dst, &ns) in stages_us[..KNOWN_STAGES].iter_mut().zip(st.known_ns().iter()) {
+            *dst = nanos_to_us_round(u128::from(ns));
+        }
+        stages_us[KNOWN_STAGES] = nanos_to_us_round(u128::from(st.other_ns()));
         nanos_to_us_round(st.pacing_calls().as_nanos())
     } else {
         0
     };
-    ExportFrame {
+    let work_us = opt_dur_to_us(sample.work, &mut saturated);
+    let input_to_frame_us = opt_dur_to_us(sample.input_to_frame, &mut saturated);
+    if saturated {
+        flags |= EXPORT_FLAG_SATURATED;
+    }
+    ExportFrame::from_parts(ExportFrameParts {
         seq: sample.seq,
         at_us,
         outcome: rune::FrameOutcome::Drawn,
-        work_us: sample.work.map(dur_us32),
+        work_us,
         pacing_us,
-        input_to_frame_us: sample.input_to_frame.map(dur_us32),
+        input_to_frame_us,
         poll_count: 0,
         flags,
         ui_alloc_bytes,
@@ -570,14 +586,14 @@ fn export_frame_from_sample(
         host_span_len: 0,
         omitted_host_us: 0,
         runtime_uninstrumented_us: 0,
-        top_system: None,
+        top_system_idx: 0,
         top_system_us: 0,
-    }
+    })
 }
 
 #[inline]
 fn spike_better(a: &ExportFrame, b: &ExportFrame) -> bool {
-    a.work_us > b.work_us || (a.work_us == b.work_us && a.seq > b.seq)
+    a.work_us() > b.work_us() || (a.work_us() == b.work_us() && a.seq > b.seq)
 }
 
 /// Inserts `cand` into bounded top-`MAX_SPIKES` list in `O(MAX_SPIKES)` time, deduplicating by `seq`.
@@ -609,9 +625,10 @@ fn collect_spikes<'a>(
     frames: &[ExportFrame],
     recent_breaches: impl Iterator<Item = &'a FrameSample>,
     held_peak: Option<&'a FrameSample>,
-    held_peak_export: Option<ExportFrame>,
+    held_peak_export: Option<(ExportFrame, Option<&'static str>)>,
     epoch: Option<Instant>,
     budget: Duration,
+    top_system_names: &mut Vec<&'static str>,
 ) -> Box<[ExportFrame]> {
     let mut spikes = Vec::with_capacity(MAX_SPIKES);
     for f in frames.iter().rev().filter(|f| f.is_breach()) {
@@ -625,7 +642,13 @@ fn collect_spikes<'a>(
     }
     if let Some(peak) = held_peak {
         let peak_frame = held_peak_export
-            .filter(|f| f.seq == peak.seq)
+            .filter(|(f, _)| f.seq == peak.seq)
+            .map(|(mut f, sys)| {
+                let mut sat = false;
+                let idx = intern_top_system_into(top_system_names, sys, &mut sat);
+                f.set_top_system_idx(idx, sat);
+                f
+            })
             .or_else(|| find(peak.seq))
             .unwrap_or_else(|| from_sample(peak));
         // Pin active heldPeak in the final slot so it never disappears behind 16 older spikes.

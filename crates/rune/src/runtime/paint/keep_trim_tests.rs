@@ -183,7 +183,7 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
 
     // (a) Periodic active trim (`idle_rest = false`) after 16,000 -> 500 spike: BOTH live buffers
     // and cleared previous-frame twins shrink tightly to 1.5x live (~750), never staying at 16,000.
-    k.rest(500, 500, false);
+    k.rest(500, 500, (500, 500), 500, false);
 
     assert_eq!(k.recs.len(), 500, "active trim preserves live recs");
     assert!(k.recs.capacity() <= 750, "recs shrank to <= 1.5x live (750), got {}", k.recs.capacity());
@@ -237,7 +237,7 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     steady.by_id.reserve(500);
     steady.retained.seed_peak_for_test(4, 2_000, 2, 2_000);
 
-    steady.rest(2_000, 2_000, false);
+    steady.rest(2_000, 2_000, (2_000, 2_000), 2_000, false);
     assert!(steady.recs.capacity() >= 2_000, "steady active trim keeps live recs warm");
     assert!(steady.prev.capacity() >= 2_000, "steady active trim keeps prev twin >= 2000 (no sawtooth), got {}", steady.prev.capacity());
     assert!(steady.rec_extras.capacity() >= 1_000 && steady.prev_rec_extras.capacity() >= 1_000);
@@ -247,7 +247,7 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     assert!(steady_hits.0 >= 2_000 && steady_hits.1 >= 2_000, "steady retained hits stay warm: {steady_hits:?}");
 
     // (c) Idle `rest(true)` drops cleared twins down to tight <= 64 / 0 floors.
-    steady.rest(2_000, 2_000, true);
+    steady.rest(2_000, 2_000, (2_000, 2_000), 2_000, true);
     assert!(steady.prev.capacity() <= 64, "idle rest drops prev to <= 64, got {}", steady.prev.capacity());
     assert!(steady.prev_rec_extras.capacity() <= 64, "idle rest drops prev_rec_extras to <= 64, got {}", steady.prev_rec_extras.capacity());
     assert!(steady.prev_shift.capacity() <= 64, "idle rest drops prev_shift to <= 64, got {}", steady.prev_shift.capacity());
@@ -500,4 +500,142 @@ fn packed_paint_rec_preserves_clips_transforms_dot_cycles_and_scroll_shift_parit
     assert!(saw_shifted_keep, "expected PaintKeep scroll-shift copies on steady scroll frames");
     #[cfg(debug_assertions)]
     assert!(saw_nonzero_shift, "expected nonzero scroll-shift translation in verify_shift");
+}
+
+#[test]
+fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_marks_zero() {
+    // 1. Direct HitState::rest + PaintKeep::rest on a 6,000-node tree with 100 hits & 5 wheel hits.
+    let mut hit = crate::runtime::hit::HitState::new();
+    hit.hits.reserve_exact(12_000);
+    hit.hits.resize(100, (NodeId(1), [0.0, 0.0, 10.0, 10.0]));
+    hit.wheel_hits.reserve_exact(12_000);
+    hit.wheel_hits.resize(5, (NodeId(2), [0.0, 0.0, 100.0, 100.0]));
+    hit.rest();
+    assert_eq!(hit.hits.len(), 100);
+    assert_eq!(hit.wheel_hits.len(), 5);
+    assert!(
+        hit.hits.capacity() <= 256,
+        "HitState::hits must shrink to live hits (<= 256), not 2x live_nodes (12000), got {}",
+        hit.hits.capacity()
+    );
+    assert!(
+        hit.wheel_hits.capacity() <= 64,
+        "HitState::wheel_hits must shrink to live wheel hits (<= 64), got {}",
+        hit.wheel_hits.capacity()
+    );
+
+    let mut keep = PaintKeep::default();
+    keep.hits.reserve_exact(12_000);
+    keep.wheel.reserve_exact(12_000);
+    keep.marks.reserve_exact(12_000);
+    keep.rest(6_000, 6_000, (100, 5), 0, false);
+    assert!(
+        keep.hits.capacity() <= 256,
+        "PaintKeep::hits active trim must follow live hits (<= 256), not 1.5x live_nodes (9000), got {}",
+        keep.hits.capacity()
+    );
+    assert!(
+        keep.wheel.capacity() <= 64,
+        "PaintKeep::wheel active trim must follow live wheel hits (<= 64), got {}",
+        keep.wheel.capacity()
+    );
+    assert_eq!(
+        keep.marks.capacity(),
+        0,
+        "PaintKeep::marks must stay 0 capacity when live_marks == 0"
+    );
+
+    keep.hits.reserve_exact(12_000);
+    keep.wheel.reserve_exact(12_000);
+    keep.marks.reserve_exact(12_000);
+    keep.rest(6_000, 6_000, (100, 5), 0, true);
+    assert!(keep.hits.capacity() <= 64);
+    assert!(keep.wheel.capacity() <= 32);
+    assert_eq!(keep.marks.capacity(), 0);
+
+    // 2. End-to-end Runtime with ~6,000 nodes, 20 clickable hits, 5 scroll containers (25 wheel
+    //    hits), and default track_marks == false: marks stay 0 capacity and hit twins shrink tightly.
+    struct DenseState {
+        clicks: usize,
+        marked: bool,
+    }
+    fn view(s: &DenseState, _: &mut Cx<DenseState>) -> El {
+        let mut root = col().key("root").w_full().h_full().fill(BG);
+        for g in 0..5usize {
+            let mut group = col()
+                .key(format!("scroll-{g}"))
+                .size(200.0, 40.0)
+                .scroll(ScrollSpec { stick_bottom: false });
+            for r in 0..4usize {
+                let idx = g * 4 + r;
+                let mut item = el()
+                    .key(format!("hit-{idx}"))
+                    .size(180.0, 10.0)
+                    .fill(CARD)
+                    .on_press(|st: &mut DenseState| st.clicks += 1);
+                if s.marked && idx == 0 {
+                    item = item.mark(7);
+                }
+                group = group.child(item);
+            }
+            root = root.child(group);
+        }
+        // ~5,975 plain non-hit nodes to reach a 6,000-node tree.
+        let mut filler = col().key("filler");
+        for i in 0..5_975usize {
+            filler = filler.child(el().key(format!("n-{i}")).size(1.0, 1.0));
+        }
+        root.child(filler)
+    }
+
+    let mut rt = Runtime::new(
+        DenseState { clicks: 0, marked: false },
+        view,
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().tree.nodes.len() >= 6_000, "expected >= 6,000 nodes");
+    assert!(!rt.core().track_marks);
+    assert_eq!(rt.core().marks.capacity(), 0, "marks stay lazy (0 cap) when track_marks is off");
+    assert_eq!(rt.core().paint.keep.marks.capacity(), 0);
+
+    // Artificially inflate hit twins to simulate a post-spike peak before resting.
+    rt.core_mut().hit.hits.reserve_exact(12_000);
+    rt.core_mut().hit.wheel_hits.reserve_exact(12_000);
+    rt.core_mut().paint.keep.hits.reserve_exact(12_000);
+    rt.core_mut().paint.keep.wheel.reserve_exact(12_000);
+    rt.rest();
+    assert!(rt.core().hit.hits.capacity() <= 256, "got {}", rt.core().hit.hits.capacity());
+    assert!(rt.core().hit.wheel_hits.capacity() <= 64, "got {}", rt.core().hit.wheel_hits.capacity());
+    assert!(rt.core().paint.keep.hits.capacity() <= 64, "got {}", rt.core().paint.keep.hits.capacity());
+    assert!(rt.core().paint.keep.wheel.capacity() <= 32, "got {}", rt.core().paint.keep.wheel.capacity());
+    assert_eq!(rt.core().marks.capacity(), 0);
+    assert_eq!(rt.core().paint.keep.marks.capacity(), 0);
+
+    // Turning track_marks on populates marks; disabling -> rest() without an intervening frame ->
+    // re-enabling invalidates PaintKeep so kept copies never drop mark 7.
+    rt.core_mut().track_marks = true;
+    rt.update(|s, _| s.marked = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().marks.len(), rt.core().instances.len());
+    assert!(rt.core().marks.contains(&7));
+
+    rt.core_mut().track_marks = false;
+    rt.rest();
+    assert_eq!(rt.core().marks.capacity(), 0, "marks freed on rest once track_marks turns off");
+    assert_eq!(rt.core().paint.keep.marks.capacity(), 0, "PaintKeep::marks freed on rest");
+
+    rt.core_mut().track_marks = true;
+    rt.set_paint_keep_copies(true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().marks.len(), rt.core().instances.len());
+    assert!(rt.core().marks.contains(&7), "re-enabling track_marks after rest must repaint mark 7");
+
+    rt.core_mut().track_marks = false;
+    rt.update(|s, _| s.marked = false);
+    rt.frame(1.0 / 60.0);
+    rt.rest();
+    assert_eq!(rt.core().marks.capacity(), 0, "marks freed once track_marks turns off");
+    assert_eq!(rt.core().paint.keep.marks.capacity(), 0, "PaintKeep::marks freed once track_marks turns off");
 }

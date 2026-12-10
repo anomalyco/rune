@@ -89,10 +89,9 @@ impl types::TreeState {
 }
 
 impl hit::HitState {
-    pub(super) fn rest(&mut self, live_nodes: usize) {
-        let nf = (live_nodes.saturating_mul(2)).max(64);
-        shrink_vec(&mut self.hits, nf);
-        shrink_vec(&mut self.wheel_hits, nf);
+    pub(super) fn rest(&mut self) {
+        shrink_vec(&mut self.hits, 64);
+        shrink_vec(&mut self.wheel_hits, 32);
         shrink_vec(&mut self.overlay_hits, 32);
         shrink_vec(&mut self.help_hits, 32);
         shrink_vec(&mut self.drop_hits, 32);
@@ -251,10 +250,20 @@ impl RuntimeCore {
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
+        let live_hits = (self.hit.hits.len(), self.hit.wheel_hits.len());
         shrink_vec(&mut self.instances, live_inst.max(128));
-        shrink_vec(&mut self.marks, live_inst.max(128));
+        if self.track_marks && !self.marks.is_empty() {
+            shrink_vec(&mut self.marks, live_inst.max(128));
+        } else {
+            if !self.marks.is_empty() {
+                self.paint.keep.invalidate();
+                self.paint.fast.invalidate_idle();
+            }
+            self.marks = Vec::new();
+        }
+        let live_marks = self.marks.len();
         shrink_vec(&mut self.surfaces, 16);
-        self.hit.rest(live_nodes);
+        self.hit.rest();
         if let Some(scope) = self.kbd.modal_scope.as_mut() {
             scope.rest();
         }
@@ -262,7 +271,7 @@ impl RuntimeCore {
         if idle_rest {
             paint::shape::clear_stroke_cache();
         }
-        self.paint.rest(live_nodes, live_inst, idle_rest, &self.tree);
+        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest, &self.tree);
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();
         self.edit.rest();

@@ -390,12 +390,27 @@ impl super::PaintRec {
 }
 
 impl super::PaintKeep {
+    /// Invalidates cached keep records so the next paint repaints fresh rather than copying
+    /// against discarded side buffers (such as cleared `marks`).
+    #[inline]
+    pub(in crate::runtime) fn invalidate(&mut self) {
+        self.off_once = true;
+        self.key = None;
+    }
+
     /// Releases excess capacity in `PaintKeep`'s live record arrays (1.5x target, 64 floor) and
     /// trims cleared previous-frame twins: on periodic active `trim_unused` (`idle_rest = false`),
     /// cleared twins keep 1.5x of the current working set so steady scenes avoid 30s sawtooth
     /// reallocations while post-spike scenes shrink immediately; on idle `rest` (`idle_rest = true`),
     /// cleared twins drop to tight 64/0 floors.
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool) {
+    pub(in crate::runtime) fn rest(
+        &mut self,
+        live_nodes: usize,
+        live_inst: usize,
+        live_hits: (usize, usize),
+        live_marks: usize,
+        idle_rest: bool,
+    ) {
         let twin_target = |len: usize, floor: usize| {
             if idle_rest { floor } else { len.saturating_add(len / 2).max(floor) }
         };
@@ -407,6 +422,8 @@ impl super::PaintKeep {
         let images_floor = twin_target(self.images.len(), 64);
         let dot_floor = twin_target(self.dot_cycles.len(), 16);
         let inst_floor = twin_target(live_inst, 64);
+        let hits_floor = twin_target(live_hits.0, 64);
+        let wheel_floor = twin_target(live_hits.1, 32);
         shrink_tight_vec(&mut self.recs, 64);
         shrink_tight_vec(&mut self.rec_extras, 64);
         shrink_tight_vec(&mut self.shift, 64);
@@ -421,8 +438,13 @@ impl super::PaintKeep {
         shrink_tight_clear(&mut self.prev_images, images_floor);
         shrink_tight_clear(&mut self.prev_dot_cycles, dot_floor);
         shrink_tight_clear(&mut self.instances, inst_floor);
-        shrink_tight_clear(&mut self.marks, inst_floor);
-        for v in [&mut self.hits, &mut self.wheel] { shrink_tight_clear(v, node_floor); }
+        if live_marks > 0 {
+            shrink_tight_clear(&mut self.marks, twin_target(live_marks, 64));
+        } else {
+            self.marks = Vec::new();
+        }
+        shrink_tight_clear(&mut self.hits, hits_floor);
+        shrink_tight_clear(&mut self.wheel, wheel_floor);
         shrink_tight_clear(&mut self.overlay, 32);
         shrink_tight_clear(&mut self.help, 32);
         shrink_tight_clear(&mut self.drop, 32);
@@ -517,6 +539,8 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     ps: &mut crate::runtime::paint::state::PaintState,
     live_nodes: usize,
     live_inst: usize,
+    live_hits: (usize, usize),
+    live_marks: usize,
     idle_rest: bool,
     tree: &crate::runtime::types::TreeState,
 ) {
@@ -589,5 +613,5 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     });
     ps.gradient_glyphs.rest();
     ps.fast.rest(tree);
-    ps.keep.rest(live_nodes, live_inst, idle_rest);
+    ps.keep.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest);
 }

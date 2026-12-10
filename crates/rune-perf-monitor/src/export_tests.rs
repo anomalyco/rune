@@ -689,3 +689,225 @@ fn export_residency_stays_separate_from_heap_breakdown_and_os_rows() {
         "cpu_heap"
     );
 }
+
+#[test]
+fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_drop() {
+    use crate::export_ring::ExportFrameParts;
+
+    assert!(std::mem::size_of::<ExportFrame>() <= 144);
+
+    // 1. Packed ExportFrame round-trips all 18 24-bit stages (including 2s and max 16.78s),
+    //    8 packed host spans, top_system index, and scalars without setting SATURATED.
+    let mut stages = [0u32; EXPORT_STAGE_COUNT];
+    for (i, slot) in stages.iter_mut().enumerate() {
+        *slot = match i {
+            0 => 0,
+            1 => 1,
+            2 => 2_000_000, // 2.0 s: lossless in 24-bit stage slots
+            3 => 0xAB_CDEF,
+            17 => 0x00FF_FFFF, // 16.777 s exact max
+            n => (n as u32) * 1_337,
+        };
+    }
+    let mut spans = [HostSpanEntry::default(); EXPORT_TOP_SPANS];
+    for (i, slot) in spans.iter_mut().enumerate() {
+        *slot = HostSpanEntry {
+            stage_idx: (i as u8 + 10).min(17),
+            span_id: (i as u8 * 2).min(15),
+            us: if i == 7 { (1 << 23) - 1 } else { (i as u32 + 1) * 10_000 },
+        };
+    }
+    let frame = ExportFrame::from_parts(ExportFrameParts {
+        seq: 42,
+        at_us: 123_456_789,
+        outcome: FrameOutcome::Drawn,
+        work_us: Some(4_567),
+        pacing_us: 1_234,
+        input_to_frame_us: Some(9_876),
+        poll_count: 3,
+        flags: EXPORT_FLAG_STAGE_VALID | EXPORT_FLAG_HOST_VALID | EXPORT_FLAG_HAS_ALLOC,
+        ui_alloc_bytes: 262_144,
+        ui_alloc_count: 17,
+        stages_us: stages,
+        host_spans: spans,
+        host_span_len: EXPORT_TOP_SPANS as u8,
+        omitted_host_us: 555,
+        runtime_uninstrumented_us: 777,
+        top_system_idx: 1,
+        top_system_us: 888,
+    });
+    assert!(!frame.is_saturated());
+    assert_eq!(frame.stages_us(), stages);
+    for (i, &expected) in stages.iter().enumerate() {
+        assert_eq!(frame.stage_us(i), expected, "stage {i} mismatch");
+    }
+    assert_eq!(frame.host_spans_iter().collect::<Vec<_>>(), spans);
+    assert_eq!(frame.work_us(), Some(4_567));
+    assert_eq!(frame.pacing_us(), 1_234);
+    assert_eq!(frame.input_to_frame_us(), Some(9_876));
+    assert_eq!(frame.ui_alloc_bytes(), 262_144);
+    assert_eq!(frame.ui_alloc_count, 17);
+    assert_eq!(frame.omitted_host_us(), 555);
+    assert_eq!(frame.runtime_uninstrumented_us(), 777);
+    assert_eq!(frame.top_system_from(&["sys.render"]), Some("sys.render"));
+    assert_eq!(frame.top_system_us(), 888);
+
+    // Saturation sets EXPORT_FLAG_SATURATED and never collides with the u32::MAX None sentinel.
+    let mut over_stages = [0u32; EXPORT_STAGE_COUNT];
+    over_stages[4] = 20_000_000;
+    let mut over_spans = [HostSpanEntry::default(); EXPORT_TOP_SPANS];
+    over_spans[0] = HostSpanEntry { stage_idx: 3, span_id: 1, us: 10_000_000 };
+    let sat_frame = ExportFrame::from_parts(ExportFrameParts {
+        seq: 43,
+        at_us: 0,
+        outcome: FrameOutcome::Drawn,
+        work_us: Some(u32::MAX),
+        pacing_us: 0,
+        input_to_frame_us: Some(u32::MAX),
+        poll_count: 0,
+        flags: EXPORT_FLAG_STAGE_VALID | EXPORT_FLAG_HOST_VALID | EXPORT_FLAG_HAS_ALLOC,
+        ui_alloc_bytes: u64::from(u32::MAX) + 1,
+        ui_alloc_count: 1,
+        stages_us: over_stages,
+        host_spans: over_spans,
+        host_span_len: 1,
+        omitted_host_us: 0,
+        runtime_uninstrumented_us: 0,
+        top_system_idx: 0,
+        top_system_us: 0,
+    });
+    assert!(sat_frame.is_saturated());
+    assert_eq!(sat_frame.stage_us(4), 0x00FF_FFFF);
+    assert_eq!(sat_frame.work_us(), Some(u32::MAX - 1));
+    assert_eq!(sat_frame.input_to_frame_us(), Some(u32::MAX - 1));
+    assert_eq!(sat_frame.ui_alloc_bytes(), u64::from(u32::MAX));
+    assert_eq!(sat_frame.host_spans_iter().next().unwrap().us, (1 << 23) - 1);
+
+    // 2. Hidden monitor + Dormant empty ring holds zero extra bytes until shown or first record.
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let hidden_bytes = mon.retained_bytes();
+    assert!(hidden_bytes <= 5_000, "hidden monitor should be ~4.7 KiB, got {hidden_bytes}");
+    mon.set_export_recording(true);
+    assert!(!mon.is_export_ring_allocated(), "enabling while hidden starts Dormant (0 B)");
+    assert_eq!(mon.retained_bytes(), hidden_bytes);
+
+    mon.set_visible(true);
+    assert!(mon.is_export_ring_allocated());
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+    let initial_visible_bytes = mon.retained_bytes();
+    assert!(
+        initial_visible_bytes < 220 * 1024,
+        "compact visible monitor with geometric ExportRing must stay well below old 871 KiB, got {initial_visible_bytes}"
+    );
+    let empty_ring_bytes = mon.export_ring_ref().unwrap().retained_bytes();
+
+    // Hiding an EMPTY ring releases its heap storage into Dormant; showing re-materializes at 64.
+    mon.set_visible(false);
+    assert!(!mon.is_export_ring_allocated(), "hiding an empty ring releases capacity");
+    assert_eq!(initial_visible_bytes - mon.retained_bytes(), empty_ring_bytes);
+    mon.set_visible(true);
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+
+    // 3. Recorded frames + top_system are PRESERVED across hide -> show -> export!
+    let base = rune::time::now();
+    let table = HostSpanTable::new(&["work"]).unwrap();
+    mon.set_host_span_table(table);
+    let spans_h = mon.host_spans();
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    spans_h.record_system_sample("sys.kept", Duration::from_micros(420));
+    mon.observe_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+
+    mon.set_visible(false);
+    assert!(mon.is_export_ring_allocated(), "hiding must preserve recorded live frames");
+    assert_eq!(mon.export_frame_count(), 1);
+    mon.set_visible(true);
+    assert_eq!(mon.export_frame_count(), 1);
+    let kept_json = JsonParser::parse(
+        &mon.capture_export_at(t(base, 2_000), ExportMeta::default(), None, "off").to_json_string(),
+    )
+    .unwrap();
+    assert_eq!(kept_json.get("frames").get("rows").as_arr().len(), 1);
+    assert_eq!(kept_json.get("frames").get("rows").as_arr()[0].as_arr()[14].as_str(), "sys.kept");
+
+    // 4. Frozen -> Resume while hidden drops an empty ring to Dormant and preserves non-empty frames.
+    mon.control(Control::Clear, t(base, 3_000));
+    mon.control(Control::Freeze, t(base, 3_100));
+    mon.set_visible(false);
+    assert!(mon.is_export_ring_allocated(), "frozen ring stays allocated while hidden");
+    mon.control(Control::Resume, t(base, 3_200));
+    assert!(!mon.is_export_ring_allocated(), "resuming empty ring while hidden drops to Dormant");
+
+    // 5. Armed trigger freeze on frame 65 (64 -> 128 growth) syncs gauge BEFORE enter_frozen().
+    mon.set_visible(true);
+    mon.control(Control::Arm, t(base, 10_000));
+    for seq in 10..74u64 {
+        mon.observe_encoded_parts(t(base, 10_000 + seq * 1_000), seq, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    }
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+    let bytes_at_64 = mon.retained_bytes();
+    // 65th frame grows ExportRing 64 -> 128 AND triggers ArmedTrigger freeze!
+    mon.observe_encoded_parts(t(base, 90_000), 74, FrameOutcome::Drawn, Some(12.0), Some(1.0), None, None);
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 128);
+    assert_eq!(mon.snapshot(t(base, 90_000)).capture(), Capture::Frozen);
+    if procwatch::gauges_enabled() {
+        let expected_min_frozen = bytes_at_64 + 64 * std::mem::size_of::<ExportFrame>();
+        let frozen_exp = mon.capture_export_at(t(base, 95_000), ExportMeta::default(), None, "active");
+        let monitor_gauge = frozen_exp
+            .memory_breakdown()
+            .iter()
+            .find(|&&(k, _)| k == "rune.perf.monitor")
+            .map(|&(_, v)| v as usize)
+            .unwrap_or(0);
+        assert!(
+            monitor_gauge >= expected_min_frozen,
+            "frozen rune.perf.monitor ({monitor_gauge}) must include trigger-frame 64->128 growth (>= {expected_min_frozen})"
+        );
+    }
+}
+
+#[test]
+fn export_ring_geometric_growth_and_wraparound_preserves_fifo_order() {
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        export_capacity: 150,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+
+    let base = rune::time::now();
+    for seq in 0..200u64 {
+        mon.observe_encoded_parts(
+            t(base, seq * 1_000),
+            seq,
+            FrameOutcome::Drawn,
+            Some(1.0),
+            Some(0.5),
+            None,
+            None,
+        );
+        match seq {
+            63 => assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64),
+            64 => assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 128),
+            127 => assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 128),
+            128 => assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 150),
+            _ => {}
+        }
+    }
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 150);
+    assert_eq!(mon.export_frame_count(), 150);
+
+    let parsed = JsonParser::parse(
+        &mon.capture_export_at(t(base, 200_000), ExportMeta::default(), None, "off").to_json_string(),
+    )
+    .unwrap();
+    let frames_obj = parsed.get("frames");
+    assert_eq!(frames_obj.get("seqBase").as_f64(), 50.0);
+    let rows = frames_obj.get("rows").as_arr();
+    assert_eq!(rows.len(), 150);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.as_arr()[0].as_f64(), i as f64, "wrap-around FIFO order broken at row {i}");
+    }
+}

@@ -18,7 +18,7 @@ fn thread_safety_frame_size_and_table_validation() {
     assert_send_sync::<HostSpanHandle>();
     assert_send_sync_static::<CaptureExport>();
     assert!(
-        std::mem::size_of::<ExportFrame>() <= 240,
+        std::mem::size_of::<ExportFrame>() <= 144,
         "ExportFrame grew to {} bytes",
         std::mem::size_of::<ExportFrame>()
     );

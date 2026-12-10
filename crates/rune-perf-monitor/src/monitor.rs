@@ -103,7 +103,7 @@ impl CaptureState {
 #[derive(Clone, Copy, Debug)]
 struct HeldPeak {
     sample: FrameSample,
-    export_frame: Option<ExportFrame>,
+    export_frame: Option<(ExportFrame, Option<&'static str>)>,
     expires_at: Instant,
 }
 
@@ -170,10 +170,7 @@ impl WindowMonitor {
     /// rings, rolling stats window, opt-in export ring, and frozen gauge snapshot).
     pub fn retained_bytes(&self) -> usize {
         use std::mem::size_of;
-        let export_bytes = self.export_ring.readable().map_or(0, |r| {
-            size_of::<ExportRing>()
-                .saturating_add(r.capacity().saturating_mul(size_of::<ExportFrame>()))
-        });
+        let export_bytes = self.export_ring.readable().map_or(0, ExportRing::retained_bytes);
         let frozen_bytes = self.frozen_gauges().map_or(0, |g| {
             g.len().saturating_mul(size_of::<(&'static str, u64)>())
         });
@@ -214,10 +211,12 @@ impl WindowMonitor {
     pub fn set_host_span_table(&mut self, table: HostSpanTable) {
         if self.spans.set_table(table) {
             self.last_host_attribution = None;
-            self.export_ring.step(RingEvent::Clear);
+            self.export_ring
+                .step(RingEvent::Clear { visible: self.visibility == Visibility::Visible });
             if let Some(peak) = &mut self.held_peak {
                 peak.export_frame = None;
             }
+            self.sync_gauge();
         }
     }
 
@@ -241,11 +240,13 @@ impl WindowMonitor {
     /// Lazily allocates (`active && export_capacity > 0`) or drops (`!active`) the export ring.
     /// Dropping is deferred while [`Capture::Frozen`] until unfreeze or [`Self::release_export_ring`].
     pub fn set_export_recording(&mut self, active: bool) {
-        if active {
+        let visible = self.visibility == Visibility::Visible;
+        if active && visible {
             self.reserve_rings();
         }
         self.export_ring.step(RingEvent::SetRecording {
             active,
+            visible,
             frozen: self.capture.is_frozen(),
             capacity: self.config.export_capacity,
         });
@@ -312,6 +313,9 @@ impl WindowMonitor {
     }
 
     fn enter_frozen(&mut self, at: Instant) {
+        // Sync `rune.perf.monitor` before snapshotting gauges so any trigger-frame ring growth is
+        // accurately reflected in frozen exports.
+        self.sync_gauge();
         if let Some(obs) = &mut self.fast_paths {
             obs.freeze();
         }
@@ -339,7 +343,11 @@ impl WindowMonitor {
             }
         }
         if next == Visibility::Visible {
+            self.export_ring.step(RingEvent::Show);
             self.reserve_rings();
+            self.sync_gauge();
+        } else if !self.capture.is_frozen() {
+            self.export_ring.step(RingEvent::HideUnfrozen);
             self.sync_gauge();
         }
         self.sync_gate();
@@ -377,11 +385,12 @@ impl WindowMonitor {
     /// monotonic instant `at` (pins `Freeze` strictly to `at` without jumping backwards on idle
     /// windows or reading an implicit clock).
     pub fn control(&mut self, control: Control, at: Instant) {
+        let visible = self.visibility == Visibility::Visible;
         match control {
             Control::Arm | Control::Resume => {
                 if self.capture.is_frozen() {
                     self.reset_live_trackers();
-                    self.export_ring.step(RingEvent::Unfreeze);
+                    self.export_ring.step(RingEvent::Unfreeze { visible });
                 }
                 self.reset_live_fast_paths();
                 self.capture = if control == Control::Arm {
@@ -398,7 +407,7 @@ impl WindowMonitor {
             Control::Clear => {
                 self.reset_live_trackers();
                 self.last_host_attribution = None;
-                self.export_ring.step(RingEvent::Clear);
+                self.export_ring.step(RingEvent::Clear { visible });
                 self.epoch = None;
                 self.latency.clear();
                 self.frames.clear();
@@ -469,7 +478,10 @@ impl WindowMonitor {
             _ => None,
         }
     }
-    pub(crate) fn held_peak_export(&self, eval_at: Instant) -> Option<ExportFrame> {
+    pub(crate) fn held_peak_export(
+        &self,
+        eval_at: Instant,
+    ) -> Option<(ExportFrame, Option<&'static str>)> {
         self.held_peak
             .filter(|p| eval_at < p.expires_at)
             .and_then(|p| p.export_frame)
@@ -556,7 +568,7 @@ impl WindowMonitor {
         let breached = is_drawn && work.is_some_and(|w| w >= self.config.work_budget);
         let trigger_hit = self.capture == CaptureState::ArmedTrigger && breached;
 
-        let recorded_export = self.export_ring.active_mut().and_then(|ring| {
+        let recorded_export = self.export_ring.active_or_materialize_mut().and_then(|ring| {
             ring.record_attempt(AttemptRecord {
                 seq,
                 epoch,
@@ -574,6 +586,9 @@ impl WindowMonitor {
         });
 
         if !is_drawn {
+            if recorded_export.is_some() {
+                self.sync_gauge();
+            }
             return;
         }
 

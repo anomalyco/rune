@@ -580,3 +580,53 @@ fn latest_frame_tracks_drawn_samples_wraps_and_clears() {
     mon.control(Control::Clear, t(base, 201_000));
     assert_eq!(mon.latest_frame(), None);
 }
+
+#[test]
+fn stage_times_72b_saturation_and_roundtrip_parity() {
+    assert_eq!(std::mem::size_of::<StageTimes>(), 72);
+
+    let mut st = StageTimes::default();
+    st.add_stage(FrameStage::View, Duration::from_nanos(123_456));
+    st.add_stage(FrameStage::Layout, Duration::from_nanos(987_654));
+    st.add_stage(FrameStage::Present, Duration::from_micros(2_500));
+    st.add_stage(FrameStage::Acquire, Duration::from_micros(400));
+    assert_eq!(st.get(FrameStage::View), Duration::from_nanos(123_456));
+    assert_eq!(st.get(FrameStage::Layout), Duration::from_nanos(987_654));
+    assert_eq!(st.pacing_calls(), Duration::from_micros(2_900));
+    assert_eq!(st.largest_non_pacing_stage(), Some(FrameStage::Layout));
+    assert_eq!(st.group(StageGroup::View), Duration::from_nanos(123_456));
+    assert_eq!(st.group(StageGroup::Pacing), Duration::from_micros(2_900));
+    assert_eq!(st.largest_in(StageGroup::Pacing), Some(FrameStage::Present));
+    let collected: Vec<_> = st.iter().collect();
+    assert_eq!(collected.len(), 4);
+
+    // Saturates cleanly at u32::MAX ns (~4.295 s) on single oversized adds and cumulative adds.
+    let sat = Duration::from_nanos(u64::from(u32::MAX));
+    st.add_stage(FrameStage::Paint, Duration::from_secs(10));
+    assert_eq!(st.get(FrameStage::Paint), sat);
+    st.add_stage(FrameStage::Encode, Duration::from_secs(3));
+    st.add_stage(FrameStage::Encode, Duration::from_secs(3));
+    assert_eq!(st.get(FrameStage::Encode), sat);
+    assert_eq!(st.largest_non_pacing_stage(), Some(FrameStage::Paint));
+
+    // StatsWindow input_to_frame packs Option<Duration> as u32 ns with u32::MAX sentinel without
+    // colliding when an oversized Some(Duration) saturates at u32::MAX - 1.
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+    mon.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    assert_eq!(mon.input_to_frame_p95(), None);
+    mon.observe_encoded_parts(
+        t(base, 2_000),
+        2,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        Some(Duration::from_secs(10)),
+        None,
+    );
+    assert_eq!(
+        mon.input_to_frame_p95(),
+        Some(Duration::from_nanos(u64::from(u32::MAX - 1)))
+    );
+}

@@ -326,9 +326,14 @@ impl RuntimeCore {
         self.instances.clear();
         self.instances.reserve(k.instances.len());
         use std::mem::swap;
-        swap(&mut self.marks, &mut k.marks);
-        self.marks.clear();
-        self.marks.reserve(k.marks.len());
+        if self.track_marks {
+            swap(&mut self.marks, &mut k.marks);
+            self.marks.clear();
+            self.marks.reserve(k.marks.len());
+        } else {
+            if self.marks.capacity() > 0 { self.marks = Vec::new(); }
+            if k.marks.capacity() > 0 { k.marks = Vec::new(); }
+        }
         swap(&mut self.paint.drawn, &mut k.drawn);
         swap(&mut self.paint.drawn_scale, &mut k.drawn_scale);
         swap(&mut self.paint.seen, &mut k.seen);

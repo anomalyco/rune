@@ -10,7 +10,7 @@ use crate::export::{CaptureExport, EXPORT_SCHEMA_VERSION};
 use crate::export_ring::outcome_index;
 use crate::monitor::Capture;
 use crate::spans::nanos_to_us_round_u64;
-use crate::stages::{STAGE_NAMES, stage_name_by_index};
+use crate::stages::{EXPORT_STAGE_COUNT, STAGE_NAMES, stage_name_by_index};
 
 pub(crate) fn write_capture_json(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     out.write_all(b"{\n  \"schema\": ")?;
@@ -319,22 +319,23 @@ fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         write!(out, "{{ \"seq\": {}", f.seq)?;
         for (k, v) in [
             ("atMs", Some(f.at_us)),
-            ("workMs", f.work_us.map(u64::from)),
-            ("pacingMs", Some(u64::from(f.pacing_us))),
-            ("inputToFrameMs", f.input_to_frame_us.map(u64::from)),
+            ("workMs", f.work_us().map(u64::from)),
+            ("pacingMs", Some(u64::from(f.pacing_us()))),
+            ("inputToFrameMs", f.input_to_frame_us().map(u64::from)),
         ] {
             write!(out, ", \"{k}\": ")?;
             write_opt(out, v, write_us_as_ms)?;
         }
         write!(out, ", \"pollCount\": {}, \"allocBytes\": ", f.poll_count)?;
-        write_opt(out, alloc.then_some(f.ui_alloc_bytes), write_u64)?;
+        write_opt(out, alloc.then_some(f.ui_alloc_bytes()), write_u64)?;
         out.write_all(b", \"allocCount\": ")?;
         write_opt(out, alloc.then_some(u64::from(f.ui_alloc_count)), write_u64)?;
         out.write_all(b", \"stagesMs\": ")?;
         if f.stage_valid() {
             out.write_all(b"{")?;
             let mut first = true;
-            for (idx, &us) in f.stages_us.iter().enumerate() {
+            for idx in 0..EXPORT_STAGE_COUNT {
+                let us = f.stage_us(idx);
                 if us != 0 {
                     out.write_all(if first { b" " } else { b", " })?;
                     first = false;
@@ -349,26 +350,27 @@ fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         out.write_all(b", \"hostSpansMs\": ")?;
         if f.host_valid() {
             out.write_all(b"{")?;
-            let spans = f.host_span_slice();
-            for (j, entry) in spans.iter().enumerate() {
+            let empty = f.host_span_len == 0;
+            for (j, entry) in f.host_spans_iter().enumerate() {
                 out.write_all(if j == 0 { b" " } else { b", " })?;
                 let (stage, span) = resolve_span(exp, entry.stage_idx, entry.span_id);
                 write_json_pair_key(out, stage, span)?;
                 kv(out, b": ", u64::from(entry.us), write_us_as_ms)?;
             }
-            out.write_all(if spans.is_empty() { b"}" } else { b" }" })?;
+            out.write_all(if empty { b"}" } else { b" }" })?;
             out.write_all(b", \"omittedHostMs\": ")?;
-            write_us_as_ms(out, u64::from(f.omitted_host_us))?;
+            write_us_as_ms(out, u64::from(f.omitted_host_us()))?;
         } else {
             out.write_all(b"null, \"omittedHostMs\": null")?;
         }
         out.write_all(b", \"uninstrumentedRuntimeMs\": ")?;
         let uninstr =
-            (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us));
+            (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us()));
         write_opt(out, uninstr, write_us_as_ms)?;
+        let top_sys = f.top_system_from(&exp.top_system_names);
         out.write_all(b", \"topSystem\": ")?;
-        write_opt(out, f.top_system, write_json_str)?;
-        let top_ms = f.top_system.map(|_| u64::from(f.top_system_us));
+        write_opt(out, top_sys, write_json_str)?;
+        let top_ms = top_sys.map(|_| u64::from(f.top_system_us()));
         out.write_all(b", \"topSystemMs\": ")?;
         write_opt(out, top_ms, write_us_as_ms)?;
         out.write_all(b" }")?;
@@ -503,18 +505,19 @@ fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         out.write_all(b",")?;
         write_i128(out, i128::from(f.at_us) - i128::from(at_base_us))?;
         write_comma_u64(out, outcome_index(f.outcome) as u64)?;
-        write_comma_opt_u64(out, f.work_us.map(u64::from))?;
-        write_comma_u64(out, u64::from(f.pacing_us))?;
-        write_comma_opt_u64(out, f.input_to_frame_us.map(u64::from))?;
+        write_comma_opt_u64(out, f.work_us().map(u64::from))?;
+        write_comma_u64(out, u64::from(f.pacing_us()))?;
+        write_comma_opt_u64(out, f.input_to_frame_us().map(u64::from))?;
         write_comma_u64(out, u64::from(f.poll_count))?;
         write_comma_u64(out, u64::from(f.flags))?;
-        write_comma_opt_u64(out, f.has_alloc().then_some(f.ui_alloc_bytes))?;
+        write_comma_opt_u64(out, f.has_alloc().then_some(f.ui_alloc_bytes()))?;
         write_comma_opt_u64(out, f.has_alloc().then_some(u64::from(f.ui_alloc_count)))?;
         out.write_all(b",")?;
         if f.stage_valid() {
             out.write_all(b"[")?;
             let mut first = true;
-            for (idx, &us) in f.stages_us.iter().enumerate() {
+            for idx in 0..EXPORT_STAGE_COUNT {
+                let us = f.stage_us(idx);
                 if us != 0 {
                     if !first {
                         out.write_all(b",")?;
@@ -531,7 +534,7 @@ fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         out.write_all(b",")?;
         if f.host_valid() {
             out.write_all(b"[")?;
-            for (j, entry) in f.host_span_slice().iter().enumerate() {
+            for (j, entry) in f.host_spans_iter().enumerate() {
                 if j > 0 {
                     out.write_all(b",")?;
                 }
@@ -543,13 +546,14 @@ fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         } else {
             out.write_all(b"null")?;
         }
-        write_comma_opt_u64(out, f.host_valid().then_some(u64::from(f.omitted_host_us)))?;
+        write_comma_opt_u64(out, f.host_valid().then_some(u64::from(f.omitted_host_us())))?;
         let uninstr =
-            (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us));
+            (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us()));
         write_comma_opt_u64(out, uninstr)?;
+        let top_sys = f.top_system_from(&exp.top_system_names);
         out.write_all(b",")?;
-        write_opt(out, f.top_system, write_json_str)?;
-        write_comma_opt_u64(out, f.top_system.map(|_| u64::from(f.top_system_us)))?;
+        write_opt(out, top_sys, write_json_str)?;
+        write_comma_opt_u64(out, top_sys.map(|_| u64::from(f.top_system_us())))?;
         out.write_all(b"]")?;
     }
     close_array(out, exp.frames.is_empty(), b"]\n  }")
