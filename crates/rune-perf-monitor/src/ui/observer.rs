@@ -4,26 +4,26 @@
 //! keeping the off-UI-thread memory worker subscribed only while at least one visible window is
 //! un-frozen.
 
+mod frame;
+mod process;
+
+pub use process::{MEMORY_SAMPLE_INTERVAL, PerfProcessFeed};
+
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use rune::time::Instant;
-use rune::{FrameGate, FrameObservation, FrameOutcome, Shape, Waker};
+use rune::{FrameGate, Waker};
 
 use crate::ui::PerfSpanEntry;
-use crate::ui::charts::{ChartOpts, PerfChartKind, build_live_shape};
-use crate::ui::ring::{CeilEvent, CeilState, LiveBar, LiveRing, step_ceil};
-use crate::ui::snapshot::{ProcessMetrics, dur_ms};
-use crate::ui::theme::PerfTheme;
+use crate::ui::ring::{CeilState, LiveRing};
+use crate::ui::snapshot::dur_ms;
 use crate::{
-    Capture, FastPathsReport, HostAttribution, HostSpanHandle, HostSpanTable, MemorySample,
-    MonitorConfig, ProcessHistory, ProcessSampler, SamplingLease, WindowMonitor, WindowSnapshot,
+    FastPathsReport, HostAttribution, HostSpanHandle, HostSpanTable, MonitorConfig, WindowMonitor,
+    WindowSnapshot,
 };
-
-/// Minimum spacing between shared OS process memory worker requests (`1 Hz`).
-pub const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_000);
 
 /// Minimum spacing between passive live bar chart (`El::shape_with_rev`) revision bumps during
 /// continuous high-refresh drawing. Set below one 120 Hz refresh period (7 ms vs 8.33 ms) so
@@ -131,7 +131,7 @@ pub struct WindowMonitorSnapshot<'a> {
 
 impl WindowMonitorSnapshot<'_> {
     /// Returns the zero-clone [`WindowSnapshot`] evaluated at the requested instant (or the pinned
-    /// freeze instant while [`Capture::Frozen`]).
+    /// freeze instant while [`crate::Capture::Frozen`]).
     #[inline]
     pub fn snapshot(&self) -> WindowSnapshot<'_> {
         self.core.monitor.snapshot(self.at)
@@ -198,7 +198,7 @@ impl WindowMonitorSnapshot<'_> {
 }
 
 /// Cloneable UI-thread handle binding `App::on_frame_observation_when` directly to one window's
-/// [`PerfPanelState`] and its passive `El::shape_with_rev` bar charts.
+/// [`super::PerfPanelState`] and its passive `El::shape_with_rev` bar charts.
 #[derive(Clone)]
 pub struct PerfObserverHandle {
     pub(super) core: Rc<RefCell<MonitorCore>>,
@@ -341,330 +341,5 @@ impl PerfObserverHandle {
         {
             self.bump_drawn_gen();
         }
-    }
-
-    /// Feeds one [`FrameObservation`] from `App::on_frame_observation_when` on the UI thread.
-    ///
-    /// Performs zero allocations and never mutates the live bar ring while frozen.
-    pub fn observe(&self, event: FrameObservation<'_>) {
-        let Ok(mut core) = self.core.try_borrow_mut() else {
-            return;
-        };
-        let FrameObservation::Encoded(enc) = event else {
-            core.monitor.observe(event);
-            return;
-        };
-        let has_input = enc.input_to_frame().is_some();
-        let is_drawn = enc.outcome() == FrameOutcome::Drawn;
-        let at = enc.at();
-        let was_frozen = core.monitor.snapshot(at).capture() == Capture::Frozen;
-        let prev_ceil = core.ceil_state.rung_ms();
-
-        core.monitor.observe(event);
-        let wake = self.finish_encoded(&mut core, at, is_drawn, has_input, was_frozen, prev_ceil);
-        drop(core);
-        if let Some(wake) = wake {
-            wake();
-        }
-    }
-
-    fn finish_encoded(
-        &self,
-        core: &mut MonitorCore,
-        at: Instant,
-        is_drawn: bool,
-        has_input: bool,
-        was_frozen: bool,
-        prev_ceil: f32,
-    ) -> Option<Waker> {
-        if was_frozen {
-            step_ceil(&mut core.ceil_state, CeilEvent::Frozen);
-            return None;
-        }
-        let just_froze = !was_frozen && core.monitor.snapshot(at).capture() == Capture::Frozen;
-        let is_unprompted_self_draw =
-            core.self_draw == SelfDraw::IgnoreNextUnprompted && !has_input && !just_froze;
-        if is_drawn && let Some(sample) = core.monitor.latest_frame().copied() {
-            let bar = LiveBar::from_sample(&sample);
-            let budget_ms = dur_ms(core.config.work_budget) as f32;
-            let breaches_or_spikes = bar.work_ms_pos().is_some_and(|ms| ms > budget_ms || ms > prev_ceil);
-            if !is_unprompted_self_draw || breaches_or_spikes {
-                core.live_ring.push(bar);
-                let latest_p995 = bar.p995_ms_opt();
-                let raw_rung = core.live_ring.raw_ceil_rung(budget_ms, latest_p995);
-                step_ceil(
-                    &mut core.ceil_state,
-                    CeilEvent::Sample { raw_rung, now: at },
-                );
-                let ceil_changed = core.ceil_state.rung_ms() != prev_ceil;
-                if step_live_chart_pace(
-                    &mut core.live_chart_pace,
-                    LiveChartEvent::BarPushed {
-                        now: at,
-                        immediate: just_froze || ceil_changed,
-                    },
-                ) {
-                    self.bump_drawn_gen();
-                }
-            }
-        }
-        let ceil_stepped_up = core.ceil_state.rung_ms() > prev_ceil;
-        if core.self_draw == SelfDraw::IgnoreNextUnprompted {
-            if is_drawn {
-                core.self_draw = SelfDraw::Normal;
-                if !has_input && !just_froze && !ceil_stepped_up {
-                    return None;
-                }
-            } else if !has_input {
-                return None;
-            }
-        }
-
-        core.raw_gen = core.raw_gen.wrapping_add(1);
-        (just_froze || ceil_stepped_up)
-            .then(|| core.waker.clone())
-            .flatten()
-    }
-
-    /// Paints a live frame bar chart into Rune's recycled [`Shape`] buffer.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_live_chart(
-        &self,
-        kind: PerfChartKind,
-        budget_ms: f32,
-        theme: &PerfTheme,
-        size: [f32; 2],
-        scale: f32,
-        opts: &ChartOpts,
-        shape: Shape,
-    ) -> Shape {
-        let Ok(core) = self.core.try_borrow() else {
-            return shape;
-        };
-        build_live_shape(
-            kind,
-            &core.live_ring,
-            budget_ms,
-            core.ceil_state.rung_ms(),
-            theme,
-            size,
-            scale,
-            opts,
-            shape,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn observe_encoded_parts_for_test(
-        &self,
-        at: Instant,
-        seq: u64,
-        outcome: FrameOutcome,
-        update_ms: Option<f64>,
-        encode_ms: Option<f64>,
-        input_to_frame: Option<Duration>,
-        cache: Option<rune::FrameCacheCounts>,
-    ) {
-        let mut core = self.core.borrow_mut();
-        let has_input = input_to_frame.is_some();
-        let is_drawn = outcome == FrameOutcome::Drawn;
-        let was_frozen = core.monitor.snapshot(at).capture() == Capture::Frozen;
-        let prev_ceil = core.ceil_state.rung_ms();
-        core.monitor.observe_encoded_parts(
-            at,
-            seq,
-            outcome,
-            update_ms,
-            encode_ms,
-            input_to_frame,
-            cache,
-        );
-        let wake = self.finish_encoded(&mut core, at, is_drawn, has_input, was_frozen, prev_ceil);
-        drop(core);
-        if let Some(wake) = wake {
-            wake();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn observe_fast_paths_for_test(&self, fp: &rune::FrameFastPaths) {
-        self.core.borrow_mut().monitor.observe_fast_paths(fp);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn observe_stage_parts_for_test(
-        &self,
-        at: Instant,
-        stage: rune::FrameStage,
-        boundary: rune::StageBoundary,
-        seq: Option<u64>,
-    ) {
-        self.core
-            .borrow_mut()
-            .monitor
-            .observe_stage_parts(at, stage, boundary, seq);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SamplingMode {
-    #[default]
-    Auto,
-    #[cfg(test)]
-    Manual,
-}
-
-/// Shared multi-window multiplexer over one [`ProcessSampler`] and one [`ProcessHistory`].
-///
-/// Construct one `PerfProcessFeed` per application process and pass `&mut feed` to each open
-/// window's [`PerfPanelState::poll`]. The underlying OS memory worker stays active only while at
-/// least one visible, un-frozen panel holds a [`SamplingLease`].
-#[derive(Debug)]
-pub struct PerfProcessFeed {
-    sampler: ProcessSampler,
-    history: ProcessHistory,
-    origin: Instant,
-    revision: u64,
-    last_sample_at: Option<Instant>,
-    last_request_at: Option<Instant>,
-    mode: SamplingMode,
-}
-
-impl Default for PerfProcessFeed {
-    fn default() -> Self {
-        Self {
-            sampler: ProcessSampler::default(),
-            history: ProcessHistory::default(),
-            origin: launch_origin(),
-            revision: 0,
-            last_sample_at: None,
-            last_request_at: None,
-            mode: SamplingMode::default(),
-        }
-    }
-}
-
-impl PerfProcessFeed {
-    /// Creates a new idle feed with zero active leases.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Deterministic test feed that keeps real `ProcessSampler` lease refcounting without
-    /// spawning the background OS memory worker thread inside `request_if_due`.
-    #[cfg(test)]
-    pub(crate) fn manual() -> Self {
-        Self {
-            mode: SamplingMode::Manual,
-            ..Self::default()
-        }
-    }
-
-    /// Wraps an existing [`ProcessSampler`] with a fresh [`ProcessHistory`].
-    pub fn from_sampler(sampler: ProcessSampler) -> Self {
-        Self {
-            sampler,
-            ..Self::default()
-        }
-    }
-
-    /// Overrides the monotonic launch origin used when projecting memory timestamps.
-    #[inline]
-    pub fn with_origin(mut self, origin: Instant) -> Self {
-        self.origin = origin;
-        self
-    }
-
-    /// Shared monotonic launch origin used when projecting memory timestamps.
-    #[inline]
-    pub fn origin(&self) -> Instant {
-        self.origin
-    }
-
-    /// Shared [`ProcessSampler`] handle.
-    #[inline]
-    pub fn sampler(&self) -> &ProcessSampler {
-        &self.sampler
-    }
-
-    /// Read-only view of the bounded shared [`ProcessHistory`].
-    #[inline]
-    pub fn history(&self) -> &ProcessHistory {
-        &self.history
-    }
-
-    /// Mutable access to [`ProcessHistory`] (e.g. `set_export_recording`).
-    #[inline]
-    pub fn history_mut(&mut self) -> &mut ProcessHistory {
-        &mut self.history
-    }
-
-    /// Number of currently active [`SamplingLease`] handles across all windows.
-    #[inline]
-    pub fn active_leases(&self) -> usize {
-        self.sampler.active_leases()
-    }
-
-    /// Monotonic revision bumped whenever a new memory sample, rest reclaim, or clear is recorded.
-    #[inline]
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// Pushes a synthetic or externally read [`MemorySample`], deduplicating by timestamp.
-    pub fn push_sample(&mut self, sample: MemorySample) -> bool {
-        if self.last_sample_at.is_some_and(|prev| sample.at <= prev) {
-            return false;
-        }
-        self.last_sample_at = Some(sample.at);
-        self.history.push(sample);
-        self.revision = self.revision.wrapping_add(1);
-        true
-    }
-
-    /// Non-blocking copy of the sampler's latest completed read into [`ProcessHistory`].
-    pub fn ingest_latest(&mut self) -> bool {
-        let Some(sample) = self.sampler.latest() else {
-            return false;
-        };
-        self.push_sample(sample)
-    }
-
-    /// Requests one off-thread memory sample at most once per [`MEMORY_SAMPLE_INTERVAL`].
-    pub fn request_if_due(&mut self, lease: &SamplingLease, now: Instant) -> bool {
-        if cfg!(target_arch = "wasm32") || self.mode != SamplingMode::Auto {
-            return false;
-        }
-        let due = self
-            .last_request_at
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= MEMORY_SAMPLE_INTERVAL);
-        if due {
-            self.last_request_at = Some(now);
-            lease.request();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Records a signed resident memory delta around a bracketed lifecycle rest reclaim.
-    pub fn record_rest_reclaim(&mut self, at: Instant, before_rss: u64, after_rss: u64) {
-        self.history.record_rest_reclaim(at, before_rss, after_rss);
-        self.revision = self.revision.wrapping_add(1);
-    }
-
-    /// Clears retained process history and resets sampling request cadence.
-    pub fn clear(&mut self) {
-        self.history.clear();
-        self.last_sample_at = None;
-        self.last_request_at = None;
-        self.revision = self.revision.wrapping_add(1);
-    }
-
-    /// Projects the current process history into an immutable [`ProcessMetrics`] using
-    /// [`Self::origin`] (shared with [`launch_origin`] by default).
-    pub fn metrics(&self) -> ProcessMetrics {
-        ProcessMetrics::from_history_with_origin(&self.history, self.origin, self.revision)
     }
 }

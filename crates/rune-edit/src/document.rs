@@ -1,0 +1,290 @@
+//! Construct, export, and replace the document owned by a text field.
+
+use super::*;
+
+impl TextEdit {
+    #[inline]
+    pub fn new(text: impl Into<String>) -> TextEdit {
+        Self::from_owned(text.into())
+    }
+
+    /// Non-generic body of [`Self::new`], so each `text` type only instantiates the thin shell.
+    fn from_owned(text: String) -> TextEdit {
+        let n = text.len();
+        TextEdit {
+            text,
+            anchor: n,
+            focus: n,
+            secondary: Vec::new(),
+            composition: ime::Composition::Idle,
+            focused: false,
+            marks: SharedSlice::EMPTY,
+            blocks: BlockStore::default(),
+            soft_breaks: SharedSlice::EMPTY,
+            typing: Typing::Inherited,
+            history: Arc::default(),
+            group: Group::Closed,
+            secure: false,
+            revealed: false,
+            line_mode: LineMode::Default,
+            input_budget: None,
+            line_home_end: false,
+            return_inserts_newline: false,
+            rich: false,
+            allowed_marks: None,
+            allowed_blocks: None,
+            edited_tag: EditedTag::default(),
+            content_rev: EditRevision::default(),
+            column: Column::Free,
+            affinity: parley::Affinity::Downstream,
+            dir: FieldDir::Natural,
+            concealed: Vec::new(),
+            replacements: Vec::new(),
+            plain_map: PlainMapCache::default(),
+            byte_order: false,
+        }
+    }
+
+    /// The seven inline mark kinds allowed on a [`TextEdit`] by default (`Bold`, `Italic`,
+    /// `Underline`, `Strike`, `Code`, `Link`, and `Pill`), excluding [`Mark::Color`] so pasted
+    /// browser or editor ink colours never enter a rich field unless the app opts in.
+    pub(crate) const DEFAULT_ALLOWED_MARKS: u16 =
+        (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6);
+
+    pub(crate) fn effective_allowed_marks(&self) -> u16 {
+        self.allowed_marks.unwrap_or(Self::DEFAULT_ALLOWED_MARKS)
+    }
+
+    fn from_rich_parts(
+        text: String,
+        marks: Vec<MarkRange>,
+        blocks: Vec<Block>,
+        soft_breaks: Vec<u32>,
+        allow_color: bool,
+    ) -> TextEdit {
+        let mut edit = Self::new(text).rich();
+        if allow_color {
+            edit.allowed_marks = Some(Self::DEFAULT_ALLOWED_MARKS | (1 << Mark::Color(String::new()).kind_order()));
+        }
+        edit.marks = SharedSlice::from_vec(marks);
+        edit.blocks.set_dense(&blocks);
+        edit.soft_breaks = SharedSlice::from_vec(soft_breaks);
+        edit.sync_invariants();
+        edit.snap_off_rules(false);
+        edit
+    }
+
+    /// Construct a [`TextEdit`] from plain text, inline [`MarkRange`]s, and per-line [`Block`]s.
+    /// Caret starts at the end of `text`. Ranges are clamped to char boundaries and canonicalized,
+    /// and `blocks` is padded or truncated to match the number of `\n`-separated lines in `text`.
+    /// Passing any [`Mark::Color`] in `marks` enables text colours on the returned field.
+    pub fn from_parts(text: impl Into<String>, marks: Vec<MarkRange>, blocks: Vec<Block>) -> TextEdit {
+        let allow_color = marks.iter().any(|m| matches!(m.mark, Mark::Color(_)));
+        Self::from_rich_parts(text.into(), marks, blocks, Vec::new(), allow_color)
+    }
+
+    /// Internal constructor for `html::parse_html` that keeps parsed [`Mark::Color`] marks until
+    /// [`from_html`](Self::from_html), [`from_html_with_color`](Self::from_html_with_color), or
+    /// [`paste_html`](Self::paste_html) applies the target field's allowed-mark mask.
+    pub(crate) fn from_parsed_html(
+        text: String,
+        marks: Vec<MarkRange>,
+        blocks: Vec<Block>,
+        soft_breaks: Vec<u32>,
+    ) -> TextEdit {
+        Self::from_rich_parts(text, marks, blocks, soft_breaks, true)
+    }
+
+    /// Rich editing: `⌘B` / `⌘I` / `⌘U` toggle marks, `Shift+Return` inserts a soft break and
+    /// [`paste_html`](Self::paste_html) keeps formatting. Off by default, so a plain field leaves
+    /// those keys to the app and pastes plain text. [`from_html`](Self::from_html) and
+    /// [`from_parts`](Self::from_parts) turn it on. The mark and block methods work either way.
+    pub fn rich(mut self) -> Self {
+        self.rich = true;
+        self
+    }
+
+    pub fn is_rich(&self) -> bool {
+        self.rich
+    }
+
+    /// Parse an HTML fragment (`<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<s>`, `<del>`, `<strike>`,
+    /// `<a href>`, `<code>`, `<pre>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<h1>`–`<h6>`,
+    /// `<hr>`, `<p>`, `<div>`, `<br>`, and inline `style` for `font-weight`, `font-style`,
+    /// `text-decoration`) into a
+    /// [`TextEdit`].
+    /// Unknown tags keep their text and strip the wrapper; `<script>` and `<style>` are dropped.
+    /// Text colours (`style="color:..."`, `<font color>`) are stripped by default; use
+    /// [`from_html_with_color`](Self::from_html_with_color) to load saved coloured HTML.
+    pub fn from_html(html_str: &str) -> TextEdit {
+        let mut edit = html::parse_html(html_str).rich();
+        edit.allowed_marks = None;
+        edit.sync_invariants();
+        edit
+    }
+
+    /// Like [`from_html`](Self::from_html), but opts the returned field into [`Mark::Color`]
+    /// (as if built with [`allow_color(true)`](Self::allow_color)) and keeps CSS `style="color:..."`
+    /// and `<font color>` text colours.
+    ///
+    /// ```
+    /// use rune_edit::TextEdit;
+    /// let edit = TextEdit::from_html_with_color(r#"<p><span style="color:#d93025">red</span></p>"#);
+    /// assert_eq!(edit.active_color(), Some("#d93025"));
+    /// ```
+    pub fn from_html_with_color(html_str: &str) -> TextEdit {
+        html::parse_html(html_str).rich().allow_color(true)
+    }
+
+    /// Serialize the entire document's text, inline marks, and paragraph blocks to safe HTML.
+    pub fn to_html(&self) -> String {
+        let e = self.synced();
+        html::serialize_html(&e, 0..e.text.len())
+    }
+
+    /// `self` with marks, blocks and caret fitted to `text`, which an app may have assigned
+    /// directly.
+    fn synced(&self) -> TextEdit {
+        let mut e = self.clone();
+        e.sync_invariants();
+        e
+    }
+
+    /// Serialize the current selection (`self.range()`) to HTML, or `""` when the selection is empty.
+    pub fn selected_html(&self) -> String {
+        let (a, b) = self.range();
+        if a == b || self.secure {
+            return String::new();
+        }
+        html::serialize_html(&self.synced(), a..b)
+    }
+
+    /// Inline [`MarkRange`]s on `self.text`, sorted by start byte.
+    pub fn marks(&self) -> &[MarkRange] {
+        self.marks.as_slice()
+    }
+
+    /// Paragraph [`Block`] attributes, one per `\n`-delimited line of `self.text`.
+    pub fn blocks(&self) -> &[Block] {
+        if self.secure {
+            return blocks::single_paragraph_slice();
+        }
+        self.blocks.as_dense_slice(1 + count_newlines(self.text.as_bytes()))
+    }
+
+    /// Replace the inline [`MarkRange`]s on `self.text` and canonicalize them.
+    pub fn set_marks(&mut self, marks: Vec<MarkRange>) {
+        self.marks = SharedSlice::from_vec(marks);
+        self.sync_invariants();
+    }
+
+    /// Replace the per-line [`Block`] list on `self.text`.
+    pub fn set_blocks(&mut self, blocks: Vec<Block>) {
+        self.blocks.set_dense(&blocks);
+        self.sync_invariants();
+    }
+
+    /// Line indices (`> 0`) created by `Shift+Return` (`<br>`) rather than a hard paragraph break.
+    pub fn soft_breaks(&self) -> &[u32] {
+        self.soft_breaks.as_slice()
+    }
+
+    /// `self` with soft breaks before lines `lines` (indices into `\n`-delimited lines, as
+    /// [`soft_breaks`](Self::soft_breaks) returns them): each of those lines continues the
+    /// paragraph, list item or quote above it, as `Shift+Return` makes, so a draft rebuilt with
+    /// [`from_parts`](Self::from_parts) keeps them. Line 0 and lines past the end are dropped.
+    ///
+    /// ```
+    /// # use rune_edit::{Block, TextEdit};
+    /// // "one" then "two" on a new line of the same bullet.
+    /// # let _ =
+    /// TextEdit::from_parts("one\ntwo", vec![], vec![Block::Bullet(0); 2]).with_soft_breaks(vec![1])
+    /// # ;
+    /// ```
+    pub fn with_soft_breaks(mut self, lines: Vec<u32>) -> Self {
+        self.set_soft_breaks(lines);
+        self
+    }
+
+    /// Replace the soft breaks (see [`with_soft_breaks`](Self::with_soft_breaks)). Like
+    /// `set_marks` and `set_blocks`, this isn't an undo step.
+    pub fn set_soft_breaks(&mut self, lines: Vec<u32>) {
+        self.soft_breaks = SharedSlice::from_vec(lines);
+        self.sync_invariants();
+    }
+
+    #[doc(hidden)]
+    pub fn clear_typing_style(&mut self) {
+        self.typing = Typing::Inherited;
+    }
+
+    /// Replace the whole draft and discard its history, preserving focus and password mode.
+    /// To replace the whole text as a discrete undo step, use [`Self::replace_text_recorded`]; to shape user input in place, use [`Self::amend_text`].
+    #[inline]
+    pub fn replace_text(&mut self, text: impl Into<String>) {
+        self.replace_owned_text(text.into());
+    }
+
+    /// Non-generic body of [`Self::replace_text`].
+    fn replace_owned_text(&mut self, text: String) {
+        wipe(&mut self.text);
+        self.text = text;
+        self.content_rev.bump();
+        self.anchor = self.text.len();
+        self.focus = self.anchor;
+        self.secondary.clear();
+        self.marks.clear();
+        self.blocks.clear();
+        self.soft_breaks.clear();
+        self.concealed.clear();
+        self.replacements.clear();
+        self.forget_display_maps();
+        self.typing = Typing::Inherited;
+        self.cancel_composition();
+        self.edited_tag = EditedTag(false);
+        self.history = Arc::default();
+        if self.group.is_open() {
+            self.group = self.group_from_here();
+        }
+    }
+
+    /// Whether `self.text` is non-empty and still holds the value the app last set, with no user
+    /// edit since [`TextEdit::new`] or [`Self::replace_text`]. An empty field is never pristine.
+    /// Use `replace_text` for app replacements, even with the same value. Direct mutation of
+    /// the public `text` string cannot reset this state and does not zeroize its old allocation.
+    ///
+    /// While a hidden multi-line [`secure`](Self::secure) field is pristine, the first insertion
+    /// replaces the entire value with the new text and the first deletion empties it, regardless
+    /// of caret or selection.
+    pub fn is_pristine(&self) -> bool {
+        !self.text.is_empty() && !self.edited_tag.0
+    }
+
+    /// Mark the current `self.text` as user-edited (`!self.is_pristine()`).
+    pub fn mark_edited(&mut self) {
+        self.edited_tag.0 = true;
+    }
+
+    #[doc(hidden)]
+    pub fn has_history(&self) -> bool { !self.history.undo.is_empty() || !self.history.redo.is_empty() }
+
+    #[doc(hidden)]
+    pub fn same_model(&self, other: &TextEdit) -> bool {
+        Arc::ptr_eq(&self.history, &other.history)
+    }
+
+    #[doc(hidden)]
+    pub fn weak_history(&self) -> std::sync::Weak<History> {
+        Arc::downgrade(&self.history)
+    }
+
+    #[doc(hidden)]
+    pub fn matches_history(&self, weak: &std::sync::Weak<History>) -> bool {
+        weak.ptr_eq(&Arc::downgrade(&self.history))
+    }
+
+    /// Clears the draft and its history after submission, preserving keyboard focus.
+    pub fn clear(&mut self) {
+        self.replace_text("");
+    }
+}
