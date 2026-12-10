@@ -297,15 +297,20 @@ impl TextSystem {
             let points = optical.map_or(size, |o| if (size - style.size).abs() <= style.size * 1e-6 { o } else { o * size / style.size });
             trak.map_or(0.0, |t| t.spacing(px, points, tracked) / scale)
         };
-        let spacing = |trak: Option<Rc<Trak>>, size: f32| style.tracking + trak_spacing(trak, size);
-        let base_spacing = spacing(self.primary_trak(style.family, style.weight, style.italic), style.size);
+        let base_trak = trak_spacing(self.primary_trak(style.family, style.weight, style.italic), style.size);
+        let base_spacing = if style.size <= 0.0 { 0.0 } else { style.tracking + base_trak };
         let has_font_span = spans.iter().any(|s| s.mono || s.italic || s.weight.is_some() || s.size.is_some());
-        let span_spacing: Vec<Option<f32>> = if has_font_span {
+        let span_spacing: Vec<Option<(f32, f32)>> = if has_font_span {
             spans.iter().map(|s| {
                 if !(s.start < s.end && (s.mono || s.italic || s.weight.is_some() || s.size.is_some())) { return None; }
+                let sz = s.size.unwrap_or(style.size);
+                if sz <= 0.0 {
+                    return (base_spacing != 0.0 || base_trak != 0.0).then_some((0.0, 0.0));
+                }
                 let family = if s.mono { Family::Mono } else { style.family };
-                let trak = self.primary_trak(family, s.weight.unwrap_or(style.weight), s.italic || style.italic);
-                Some(spacing(trak, s.size.unwrap_or(style.size))).filter(|&v| v != base_spacing)
+                let trak = trak_spacing(self.primary_trak(family, s.weight.unwrap_or(style.weight), s.italic || style.italic), sz);
+                let sp = style.tracking + trak;
+                (sp != base_spacing || trak != base_trak).then_some((sp, trak))
             }).collect()
         } else { Vec::new() };
         // Each style range's predicted first font at its weight, drawn at its named instance.
@@ -470,7 +475,7 @@ impl TextSystem {
         let span_range = |s: &Span| (s.start as usize).min(text.len())..(s.end as usize).min(text.len());
         let resized_ranges = super::shape_styles::resized_span_ranges(text, spans, &flat_styles);
         let given_map = SpanMap::new(spans.iter().zip(&span_spacing).filter_map(|(s, &v)| v.map(|v| (span_range(s), v))));
-        let span_ls = super::shape_styles::SpanLetterSpacings::new(&resolved_styles.letter_spacings, style.tracking, |at| given_map.get(at).unwrap_or(base_spacing));
+        let span_ls = super::shape_styles::SpanLetterSpacings::new(&resolved_styles.letter_spacings, |at| given_map.get(at).map_or(base_trak, |v| v.1));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
         type Spacings = [(std::ops::Range<usize>, f32)];
         let build_into = |layout: &mut Layout<Ink>, lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, bold: &[(std::ops::Range<usize>, u32)]| {
@@ -491,7 +496,7 @@ impl TextSystem {
             }
             // Parley turns optional ligatures off under letter spacing; Core Text's tracking
             // keeps them, so spacing that only corrects `trak` turns them back on.
-            let corrected = base_spacing != 0.0 || span_spacing.iter().flatten().chain(exact.iter().map(|e| &e.1)).any(|&v| v != 0.0);
+            let corrected = base_spacing != 0.0 || span_spacing.iter().flatten().any(|&(v, _)| v != 0.0) || exact.iter().any(|&(_, v)| v != 0.0);
             if mono_style {
                 b.push_default(StyleProperty::FontFeatures(unligated.as_ref().into()));
             } else if style.tracking == 0.0 && corrected {
@@ -568,7 +573,7 @@ impl TextSystem {
                         (None, settings) => b.push(parley::FontVariations::List(std::borrow::Cow::Owned(settings)), r.clone()),
                     }
                 }
-                if let Some(v) = span_spacing.get(i).copied().flatten() {
+                if let Some((v, _)) = span_spacing.get(i).copied().flatten() && v != base_spacing {
                     b.push(StyleProperty::LetterSpacing(v), r.clone());
                 }
             }
@@ -619,12 +624,12 @@ impl TextSystem {
             let exact_map = if bold.is_empty() || exact.is_empty() { SpanMap::empty() } else { SpanMap::new(exact.iter().map(|(r, v)| (r.clone(), *v))) };
             for (range, _) in bold {
                 let at = range.start;
-                let v = exact_map.get(at).unwrap_or_else(|| span_ls.given_at(at, given_map.get(at).unwrap_or(base_spacing)));
+                let v = exact_map.get(at).unwrap_or_else(|| span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0)));
                 b.push(StyleProperty::LetterSpacing(v + synthetic_bold::ADVANCE), range.clone());
             }
             // CSS Text 3 § 7.2 / 4 § 8.2: letter-spacing skips invisible zero-width format controls.
             if !zero_spacing.is_empty()
-                && (base_spacing != 0.0 || span_spacing.iter().any(Option::is_some) || !span_ls.is_empty() || exact.iter().any(|&(_, v)| v != 0.0) || !bold.is_empty())
+                && (base_spacing != 0.0 || span_spacing.iter().any(|v| v.is_some_and(|(s, _)| s != base_spacing)) || !span_ls.is_empty() || exact.iter().any(|&(_, v)| v != 0.0) || !bold.is_empty())
             {
                 for range in &zero_spacing { b.push(StyleProperty::LetterSpacing(0.0), range.clone()); }
             }
@@ -729,33 +734,15 @@ impl TextSystem {
             build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &fits, &bold);
         }
         // The spacing each run got, against the spacing its own font needs.
-        let given = |at: usize| given_map.get(at).unwrap_or(base_spacing);
-        let mut exact: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
-        let mut mismatch = false;
-        'check: for line in layout.lines() {
-            for run in line.runs() {
-                let range = run.text_range();
-                if range.is_empty() || (!zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control)) { continue; }
-                let font = run.font();
-                let trak = font_trak(&mut self.traks, &font.data, font.index);
-                let needed = span_ls.tracking_at(range.start, style.tracking) + trak_spacing(trak, run.font_size() / scale);
-                if (needed - span_ls.given_at(range.start, given(range.start))).abs() > 1e-4 { mismatch = true; break 'check; }
-            }
-        }
-        if mismatch {
-            for line in layout.lines() {
-                for run in line.runs() {
-                    let range = run.text_range();
-                    if range.is_empty() || (!zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control)) { continue; }
-                    let font = run.font();
-                    let trak = font_trak(&mut self.traks, &font.data, font.index);
-                    let needed = span_ls.tracking_at(range.start, style.tracking) + trak_spacing(trak, run.font_size() / scale);
-                    match exact.last_mut() {
-                        Some((last, v)) if last.end == range.start && *v == needed => last.end = range.end,
-                        _ => exact.push((range, needed)),
-                    }
-                }
-            }
+        let exact = span_ls.exact_spacings(
+            &layout,
+            &zero_spacing,
+            style.tracking,
+            scale,
+            |at| given_map.get(at).map_or(base_spacing, |v| v.0),
+            |font, sz| trak_spacing(font_trak(&mut self.traks, &font.data, font.index), sz),
+        );
+        if !exact.is_empty() {
             build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &bold);
         }
         layout.align(align, justify::alignment(fit));
