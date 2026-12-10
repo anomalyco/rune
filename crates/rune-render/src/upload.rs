@@ -527,21 +527,8 @@ impl Renderer {
             self.uploads.atlas_resets = atlas.resets();
             self.uploads.atlas_external_rows.clear();
         }
-        let mut atlas_mutated = false;
-        // The Windfoil shader, built the first time text draws from outlines (render/variant.rs),
-        // fills atlas pages on the GPU, so the pages are made again as ones it can draw into.
-        if atlas.outlines.has_records() && self.select(device, variant::Event::OutlinesWanted) {
-            let h0 = atlas.page_rows(0).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            self.atlas = Self::atlas_texture(device, true, self.atlas.height().max(h0));
-            for (i, page) in self.atlas_pages.iter_mut().enumerate() {
-                let hi = atlas.page_rows(i + 1).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-                page.0 = Self::atlas_texture(device, true, page.0.height().max(hi));
-            }
-            self.layers.bump_all_glyph_versions(self.atlas_pages.len());
-            self.rebind_all(device);
-            atlas.invalidate();
-            atlas_mutated = true;
-        }
+        let (mut atlas_mutated, mut glyph_dropped_or_replaced, mut atlas_changed) =
+            self.adopt_windfoil_for_atlas(device, atlas);
         // The first page's texture grows with what its shelves hold and its pending explicit rows;
         // a new one starts empty, so every placed row goes up again with those rows and every
         // GPU-filled mask is filled again (rows_uploaded). Only this page's texture changed: pages
@@ -567,11 +554,13 @@ impl Renderer {
         let wrote0 = Self::upload_atlas_page(&staging, &self.atlas, atlas, 0, false, &mut self.uploads.atlas_rect);
         if wrote0 && atlas.page_rows(0) < rows { self.uploads.note_external_atlas_rows(0, rows); }
         atlas_mutated |= wrote0;
-        let mut glyph_dropped_or_replaced = self.atlas_pages.len() > atlas.pages.len();
-        let mut atlas_changed = glyph_dropped_or_replaced;
-        self.atlas_pages.truncate(atlas.pages.len());
-        self.uploads.atlas_external_rows.truncate(1 + atlas.pages.len());
-        self.layers.truncate_glyph_versions(atlas.pages.len());
+        if self.atlas_pages.len() > atlas.pages.len() {
+            self.atlas_pages.truncate(atlas.pages.len());
+            self.uploads.atlas_external_rows.truncate(1 + atlas.pages.len());
+            self.layers.truncate_glyph_versions(atlas.pages.len());
+            glyph_dropped_or_replaced = true;
+            atlas_changed = true;
+        }
         for index in 0..atlas.pages.len() {
             let page_rows = atlas.page_rows(index + 1);
             let needed = page_rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
