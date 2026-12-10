@@ -157,11 +157,13 @@ fn paragraph_layout_id_is_monotonic_cached_when_unchanged_and_bumped_on_fill_or_
     let style = TextStyle::new(13.0, 400.0).mono();
     let doc = "fn main() {\n    println!(\"hello\");\n}";
 
-    let make = |content: &str, spans: &[Span], st: TextStyle| TextInput {
-        by_paragraph: true,
-        by_line: true,
-        ..TextInput::plain(content, spans, st)
-    };
+    fn make<'a>(content: &'a str, spans: &'a [Span], st: TextStyle) -> TextInput<'a> {
+        TextInput {
+            by_paragraph: true,
+            by_line: true,
+            ..TextInput::plain(content, spans, st)
+        }
+    }
     let unwrap_pl = |tl: &TextLayout| match tl {
         TextLayout::Paragraphs(p) => p.clone(),
         TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => {
