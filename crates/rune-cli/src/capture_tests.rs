@@ -281,3 +281,92 @@ fn cli_mcp_adapter_pipe_validation_and_args_parsing() {
         Command::Inspect(InspectCommand::Mcp(ref m)) if m.socket == PathBuf::from(r"\\.\pipe\rune")
     ));
 }
+
+#[test]
+fn capture_view_parses_flags_validates_untrusted_files_and_resolves_plan() {
+    let parsed = parse(&svec(&[
+        "rune",
+        "capture",
+        "view",
+        "glitch.runecap",
+        "--viewer-bin",
+        "custom-viewer",
+        "--dry-run",
+        "--json",
+    ]))
+    .unwrap();
+    let Command::Capture(CaptureCommand::View(view_args)) = parsed else {
+        panic!("expected CaptureCommand::View");
+    };
+    assert_eq!(view_args.path, PathBuf::from("glitch.runecap"));
+    assert_eq!(view_args.viewer_bin, Some(PathBuf::from("custom-viewer")));
+    assert!(view_args.dry_run);
+    assert!(view_args.json);
+
+    let plan = crate::capture::view::resolve_launch_plan(
+        std::path::Path::new("glitch.runecap"),
+        Some(std::path::Path::new("custom-viewer")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(plan.program, PathBuf::from("custom-viewer"));
+    assert_eq!(plan.args, vec!["glitch.runecap".to_owned()]);
+
+    // Missing path fails with usage error.
+    let err = parse(&svec(&["rune", "capture", "view"])).unwrap_err();
+    assert_eq!(err.exit_code, 2);
+
+    // Valid and 0-frame `.runecap` files pass `--dry-run` validation; corrupted files are rejected.
+    let dir =
+        std::env::temp_dir().join(format!("rune-cli-capture-view-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let valid_path = dir.join("valid.runecap");
+    let valid_bytes = pack_for_test(&sample_payload(3, 4800, 1), 3);
+    std::fs::write(&valid_path, &valid_bytes).unwrap();
+    let ok_opts = crate::args::CaptureViewArgs {
+        path: valid_path.clone(),
+        viewer_bin: Some(PathBuf::from("custom-viewer")),
+        manifest_path: None,
+        dry_run: true,
+        json: true,
+    };
+    crate::capture::view::run_view(&ok_opts).expect("valid .runecap dry-run succeeds");
+
+    // Valid 0-frame `.runecap` passes validation cleanly without panicking.
+    let mut zero_payload = sample_payload(3, 4800, 0);
+    zero_payload["timelineFrames"] = json!([]);
+    zero_payload["coverage"]["retainedFrames"] = json!(0);
+    let zero_path = dir.join("zero-frames.runecap");
+    std::fs::write(&zero_path, pack_for_test(&zero_payload, 3)).unwrap();
+    let zero_opts = crate::args::CaptureViewArgs {
+        path: zero_path.clone(),
+        viewer_bin: Some(PathBuf::from("custom-viewer")),
+        manifest_path: None,
+        dry_run: true,
+        json: false,
+    };
+    crate::capture::view::run_view(&zero_opts).expect("0-frame .runecap dry-run succeeds");
+
+    // Tampered checksum is rejected before launching any viewer process.
+    let mut bad_bytes = valid_bytes;
+    let last = bad_bytes.len() - 1;
+    bad_bytes[last] ^= 0xAA;
+    let bad_path = dir.join("tampered.runecap");
+    std::fs::write(&bad_path, &bad_bytes).unwrap();
+    let bad_opts = crate::args::CaptureViewArgs {
+        path: bad_path.clone(),
+        viewer_bin: Some(PathBuf::from("custom-viewer")),
+        manifest_path: None,
+        dry_run: true,
+        json: false,
+    };
+    let bad_err = crate::capture::view::run_view(&bad_opts).unwrap_err();
+    assert!(
+        bad_err.message.contains("checksum"),
+        "expected checksum error, got: {}",
+        bad_err.message
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

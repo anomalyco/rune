@@ -28,6 +28,7 @@ mod ingest;
 mod json;
 mod recorder;
 mod summary;
+pub mod viewer;
 
 #[cfg(test)]
 mod encode_tests;

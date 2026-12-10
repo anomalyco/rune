@@ -101,10 +101,20 @@ pub struct CaptureSaveArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureViewArgs {
+    pub path: PathBuf,
+    pub viewer_bin: Option<PathBuf>,
+    pub manifest_path: Option<PathBuf>,
+    pub dry_run: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureCommand {
     Inspect(CaptureInspectArgs),
     Diff(CaptureDiffArgs),
     Save(CaptureSaveArgs),
+    View(CaptureViewArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,10 +505,9 @@ fn parse_capture(args: &[String]) -> Result<Command, CliError> {
             let path = path.ok_or_else(|| {
                 CliError::usage("`rune capture inspect` requires a <file.runecap> path")
             })?;
-            Ok(Command::Capture(CaptureCommand::Inspect(CaptureInspectArgs {
-                path,
-                json,
-            })))
+            Ok(Command::Capture(CaptureCommand::Inspect(
+                CaptureInspectArgs { path, json },
+            )))
         }
         "diff" => {
             let mut base: Option<PathBuf> = None;
@@ -551,7 +560,9 @@ fn parse_capture(args: &[String]) -> Result<Command, CliError> {
                 match flag {
                     "-h" | "--help" => return Ok(Command::Help(Some("capture".to_string()))),
                     "--socket" => {
-                        socket = Some(PathBuf::from(value_or_next(tail, &mut i, "--socket", inline)?));
+                        socket = Some(PathBuf::from(value_or_next(
+                            tail, &mut i, "--socket", inline,
+                        )?));
                     }
                     "--out" => {
                         out = Some(PathBuf::from(value_or_next(tail, &mut i, "--out", inline)?));
@@ -566,7 +577,8 @@ fn parse_capture(args: &[String]) -> Result<Command, CliError> {
                         })?);
                     }
                     "--build-id" => {
-                        build_id = Some(value_or_next(tail, &mut i, "--build-id", inline)?.to_owned());
+                        build_id =
+                            Some(value_or_next(tail, &mut i, "--build-id", inline)?.to_owned());
                     }
                     "--json" => json = true,
                     other => {
@@ -579,8 +591,9 @@ fn parse_capture(args: &[String]) -> Result<Command, CliError> {
             }
             let socket = socket
                 .ok_or_else(|| CliError::usage("`rune capture save` requires --socket <path>"))?;
-            let out = out
-                .ok_or_else(|| CliError::usage("`rune capture save` requires --out <file.runecap>"))?;
+            let out = out.ok_or_else(|| {
+                CliError::usage("`rune capture save` requires --out <file.runecap>")
+            })?;
             Ok(Command::Capture(CaptureCommand::Save(CaptureSaveArgs {
                 socket,
                 out,
@@ -590,8 +603,9 @@ fn parse_capture(args: &[String]) -> Result<Command, CliError> {
                 json,
             })))
         }
+        "view" => crate::capture::view::parse_view(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown `rune capture` subcommand '{other}'; expected: inspect, diff, save"
+            "unknown `rune capture` subcommand '{other}'; expected: inspect, diff, save, view"
         ))),
     }
 }
@@ -632,8 +646,8 @@ fn parse_replay(args: &[String]) -> Result<Command, CliError> {
         }
         i += 1;
     }
-    let plan = plan
-        .ok_or_else(|| CliError::usage("`rune replay` requires a fixture <plan.json> path"))?;
+    let plan =
+        plan.ok_or_else(|| CliError::usage("`rune replay` requires a fixture <plan.json> path"))?;
     Ok(Command::Replay(ReplayArgs {
         plan,
         actual_revisions,
@@ -641,8 +655,6 @@ fn parse_replay(args: &[String]) -> Result<Command, CliError> {
         json,
     }))
 }
-
-
 
 pub fn help_text(topic: Option<&str>) -> &'static str {
     match topic {
@@ -709,6 +721,7 @@ Usage:
   rune capture inspect <file.runecap> [--json]
   rune capture diff <base.runecap> <other.runecap> [--json]
   rune capture save --socket <path> --out <file.runecap> [options]
+  rune capture view <file.runecap> [--viewer-bin <path>] [--manifest-path <Cargo.toml>] [--dry-run] [--json]
 
 Options (save):
   --socket <path>     Unix socket path or Windows named pipe (\\\\.\\pipe\\<name>)
