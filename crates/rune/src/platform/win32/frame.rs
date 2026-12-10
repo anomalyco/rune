@@ -383,7 +383,8 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
         };
     }
     // SAFETY: each arm reads the message's own parameters as Windows documents them, on a
-    // live window this thread owns; `WM_NCCALCSIZE` keeps only a raw handle (`nccalcsize`).
+    // live window this thread owns; pointer parameters stay raw (`nccalcsize`, `minmaxinfo`, raw
+    // place reads and writes), so no reference to an OS buffer crosses `DefSubclassProc`.
     unsafe {
         match message {
             WM_NCCALCSIZE if wparam != 0 => {
@@ -471,34 +472,32 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             // The default would repaint a title bar this window doesn't have.
             WM_NCACTIVATE => return DefSubclassProc(hwnd, message, wparam, -1),
             WM_GETMINMAXINFO => {
-                let info = &mut *(lparam as *mut MINMAXINFO);
-                let (min, max) = (info.ptMinTrackSize.y, info.ptMaxTrackSize.y);
+                let info = super::minmaxinfo::MinMaxInfo::from_lparam(lparam);
+                let (min, max) = info.track_heights();
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
                 // winit sized them for a title bar: take it back off what it set.
-                let standard = borders(hwnd, GetDpiForWindow(hwnd));
-                info.ptMinTrackSize.y = adjust_track_height(min, info.ptMinTrackSize.y, standard);
-                info.ptMaxTrackSize.y = adjust_track_height(max, info.ptMaxTrackSize.y, standard);
+                let (standard, (set_min, set_max)) = (borders(hwnd, GetDpiForWindow(hwnd)), info.track_heights());
+                info.set_track_heights(adjust_track_height(min, set_min, standard), adjust_track_height(max, set_max, standard));
                 return result;
             }
             WM_GETDPISCALEDSIZE if IsZoomed(hwnd) == 0 => {
                 let dpi = wparam as u32;
                 let (w, h) = client_size(hwnd);
-                let out = &mut *(lparam as *mut SIZE);
-                *out = dpi_scaled_outer_size(w, h, GetDpiForWindow(hwnd), dpi, borders(hwnd, dpi));
+                std::ptr::with_exposed_provenance_mut::<SIZE>(lparam as usize).write(dpi_scaled_outer_size(w, h, GetDpiForWindow(hwnd), dpi, borders(hwnd, dpi)));
                 return 1;
             }
             // winit sizes the window for a title bar; Windows' rect (from WM_GETDPISCALEDSIZE)
             // is right. A maximized window keeps its size.
             WM_DPICHANGED => {
-                if IsZoomed(hwnd) == 0 { state.dpi_rect.set(Some(*(lparam as *const RECT))); }
+                if IsZoomed(hwnd) == 0 { state.dpi_rect.set(Some(std::ptr::with_exposed_provenance::<RECT>(lparam as usize).read())); }
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
                 state.dpi_rect.set(None);
                 return result;
             }
             WM_WINDOWPOSCHANGING if let Some(r) = state.dpi_rect.get() => {
-                let pos = &mut *(lparam as *mut WINDOWPOS);
-                if pos.flags & SWP_NOMOVE == 0 { (pos.x, pos.y) = (r.left, r.top); }
-                if pos.flags & SWP_NOSIZE == 0 { (pos.cx, pos.cy) = (r.right - r.left, r.bottom - r.top); }
+                let pos = std::ptr::with_exposed_provenance_mut::<WINDOWPOS>(lparam as usize);
+                if (*pos).flags & SWP_NOMOVE == 0 { ((*pos).x, (*pos).y) = (r.left, r.top); }
+                if (*pos).flags & SWP_NOSIZE == 0 { ((*pos).cx, (*pos).cy) = (r.right - r.left, r.bottom - r.top); }
             }
             _ => {}
         }
