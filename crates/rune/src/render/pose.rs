@@ -358,6 +358,8 @@ impl Renderer {
             a: clear[3] as f64,
         };
         let target_size = self.target_frame(None).1;
+        let load = wgpu::LoadOp::Clear(clear_color);
+        let prefix = self.cleared_range(&load, self.format, 0..plan.prefix_end);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame-pose-only"),
@@ -366,7 +368,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -379,11 +381,11 @@ impl Renderer {
             let [vw, vh] = target_size;
             if vw > 0 && vh > 0 {
                 // 1. Stable prefix [0..prefix_end) with identity globals and full viewport scissor.
-                if plan.prefix_end > 0 {
+                if !prefix.is_empty() {
                     self.draw_pose_span(
                         &mut pass,
                         self.format,
-                        0..plan.prefix_end,
+                        prefix,
                         PoseBindMode::Normal,
                     );
                 }

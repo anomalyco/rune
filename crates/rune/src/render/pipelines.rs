@@ -599,6 +599,7 @@ impl Renderer {
         // The pinned pipelines go with the frame pipeline: kept for the old format, made on their thread for a new one.
         if let Some(pinned) = self.pinned.take() { self.pinned_extra.push((self.format, pinned)); }
         self.format = format;
+        self.ground = None;
         self.invalidate_damage();
         self.lcd = variant::Lcd::Unbuilt;
         match self.pinned_extra.iter().position(|(f, _)| *f == format) {

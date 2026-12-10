@@ -541,6 +541,7 @@ impl Renderer {
             #[cfg(test)] { self.uploads.globals_writes += 1; }
         }
         self.count = instances.len() as u32;
+        self.ground = draw::ground_of(instances.first(), viewport, self.srgb_blend);
         if !self.uploads.batched {
             self.batch(instances);
         } else {

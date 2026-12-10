@@ -4,9 +4,13 @@ mod classify;
 mod glyph_pack;
 #[cfg(test)]
 mod glyph_pack_tests;
+mod ground;
+#[cfg(test)]
+mod ground_tests;
 mod runs;
 
 pub(in crate::render) use glyph_pack::GlyphPackRecorder;
+pub(in crate::render) use ground::{GroundFill, ground_of};
 pub use glyph_pack::{
     COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES,
     GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket, GlyphPackRejectReasons,
@@ -98,6 +102,7 @@ impl Renderer {
         if range.is_empty() && range.end != self.count { return; }
         self.validate_layer_range(&range);
         self.flush_uploads(encoder);
+        let range = self.cleared_range(&load, format, range);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -495,6 +500,7 @@ impl Renderer {
             t
         });
         let blurs = self.has_backdrop_blur();
+        let range = self.cleared_range(&load, self.format, 0..self.count);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -510,13 +516,13 @@ impl Renderer {
         });
         pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
         if !blurs {
-            self.draw_range(&mut pass, self.format, 0..self.count);
+            self.draw_range(&mut pass, self.format, range);
             return;
         }
         // Backdrop blurs split the frame pass, which needs it owned along with the encoder.
         let pass = pass.forget_lifetime();
         let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps).with_opaque(load_is_opaque(&load));
-        self.draw_layer_range(&mut active, self.format, 0..self.count, None, &mut |_, _| {});
+        self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
     }
 }
 
