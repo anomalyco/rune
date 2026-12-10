@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 18-crate development build
-# (`rune-ui` plus seventeen `rune-ui-*` internal crates) to crates.io without modifying any
+# Stage, package, verify, and (optionally) publish Rune's 19-crate development build
+# (`rune-ui` plus eighteen `rune-ui-*` internal crates) to crates.io without modifying any
 # committed manifest in the repository.
 #
 # Usage:
@@ -18,8 +18,8 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 18-crate core closure (rune-ui + seventeen rune-ui-*
-internal crates), scans for public-repo hygiene and secrets, packages all 18
+staged manifests for the 19-crate core closure (rune-ui + eighteen rune-ui-*
+internal crates), scans for public-repo hygiene and secrets, packages all 19
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -157,7 +157,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 18-crate minimal core closure in topological publish order:
+# 19-crate minimal core closure in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
@@ -176,6 +176,7 @@ CRATES=(
   "crates/rune-edit|rune-edit|rune-ui-edit|rune_ui_edit|MIT"
   "crates/rune-transfer|rune-transfer|rune-ui-transfer|rune_ui_transfer|MIT"
   "crates/rune-media|rune-media|rune-ui-media|rune_ui_media|MIT"
+  "crates/rune-render|rune-render|rune-ui-render|rune_ui_render|MIT"
   "crates/rune-preview|rune-preview|rune-ui-preview|rune_ui_preview|MIT"
   "crates/rune|rune|rune-ui|rune|MIT"
 )
@@ -279,7 +280,7 @@ PAINT_SHADER_FILES=(
 )
 mkdir -p "$SRC/crates/rune-paint/shaders"
 for rel in "${PAINT_SHADER_FILES[@]}"; do
-  src_f="$SRC/crates/rune/src/shaders/$rel"
+  src_f="$SRC/crates/rune-render/src/shaders/$rel"
   dst_f="$SRC/crates/rune-paint/shaders/$rel"
   [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
   cp "$src_f" "$dst_f"

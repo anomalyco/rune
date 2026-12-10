@@ -1,7 +1,7 @@
 //! Extracts canonical shader constants and ABI parameters from Rune's WGSL sources into
 //! `$OUT_DIR/shader_consts.rs`.
 //!
-//! Inside the workspace the canonical WGSL files live in `../rune/src/shaders/*.wgsl`. When
+//! Inside the workspace the canonical WGSL files live in `../rune-render/src/shaders/*.wgsl`. When
 //! packaged for publication (`scripts/publish-crates.sh`), those six files are staged under
 //! `shaders/*.wgsl` so the unpacked crate builds without reaching outside its manifest root.
 //! Each file's `\r\n` is read as `\n` so Windows CRLF checkouts match LF checkouts.
@@ -19,11 +19,11 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=build/consts.rs");
     // Prefer crate-local staged shaders (published .crate archive); otherwise read the workspace's
-    // single source of truth in crates/rune/src/shaders/.
+    // single source of truth in crates/rune-render/src/shaders/.
     let shader_dir = if Path::new("shaders/clip.wgsl").is_file() {
         "shaders"
     } else {
-        "../rune/src/shaders"
+        "../rune-render/src/shaders"
     };
     let read = |name: &str| {
         let path = format!("{shader_dir}/{name}");

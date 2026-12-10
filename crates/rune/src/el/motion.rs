@@ -75,7 +75,7 @@ impl std::ops::BitOrAssign for MotionIntent {
 }
 
 /// Maximum motion-blur smear vector length in device pixels (`MAX_MOTION_BLUR_RADIUS`).
-pub const MAX_MOTION_BLUR_RADIUS: f32 = 128.0;
+pub use rune_render::MAX_MOTION_BLUR_RADIUS;
 
 /// Default maximum motion-blur smear reach in logical points (`64.0`).
 const DEFAULT_MOTION_BLUR_MAX_RADIUS: f32 = 64.0;

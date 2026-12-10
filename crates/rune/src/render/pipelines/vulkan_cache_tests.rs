@@ -820,7 +820,7 @@ fn save_coordinator_deferred_release_borrows_pins_reopen_gen_and_fast_worker() {
 
 #[test]
 fn pipeline_cache_policy_chooses_before_invalidating_and_skips_when_unchanged() {
-    assert!(crate::render::device::pipeline_cache_enabled());
+    assert!(rune_render::pipelines::vulkan_cache::pipeline_cache_enabled());
     let log = std::cell::RefCell::new(Vec::new());
     crate::render::device::apply_pipeline_cache(
         false,
@@ -861,7 +861,7 @@ fn set_pipeline_cache_parked_child() {
     crate::render::prewarm::park(gpu, renderer, crate::render::prewarm::PARKED);
 
     crate::set_pipeline_cache(false);
-    assert!(!crate::render::device::pipeline_cache_enabled());
+    assert!(!rune_render::pipelines::vulkan_cache::pipeline_cache_enabled());
     match mode.as_str() {
         "default-env" => {
             #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -894,7 +894,7 @@ fn set_pipeline_cache_parked_gpu_invalidation_respects_platform_and_env_override
         let mut cmd = std::process::Command::new(&exe);
         cmd.args([
             "--exact",
-            "render::pipelines::vulkan_cache::tests::set_pipeline_cache_parked_child",
+            "render::test_suites::pipelines_suite::vulkan_cache_mod::tests::set_pipeline_cache_parked_child",
             "--ignored",
             "--nocapture",
         ])

@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -19,7 +19,7 @@ embedded-fonts = ["rune-text/embedded-fonts"]
 # returns `None`, and task work runs in 8 ms timer slices. No effect on native targets.
 jspi = ["rune-core/jspi"]
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
-webgl = ["wgpu/webgl"]
+webgl = ["wgpu/webgl", "rune-render/webgl"]
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
 # `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
 # (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback
@@ -40,9 +40,9 @@ keys-overlay = ["tooling"]
 # dictionaries either way. Other native platforms always link the word dictionaries.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["tooling"]
+frame-profile = ["tooling", "rune-render/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
-alloc-sites = ["procwatch/alloc-sites", "wgpu/counters"]
+alloc-sites = ["procwatch/alloc-sites", "wgpu/counters", "rune-render/alloc-sites"]
 # Native Open, Save and folder dialogs: rfd / AppKit NSOpenPanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
 native-file-dialog = ["dep:rfd", "dbus"]
 hot = ["dep:subsecond", "dep:dioxus-devtools"]
@@ -159,7 +159,7 @@ x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]
 # iOS apps keep wgpu unless they choose `GpuBackend::Metal`. It plugs in through wgpu's `custom`
 # backend, which Rune turns on for Apple targets alone. No effect on other platforms: its crates
 # are Apple-only dependencies.
-metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend", "rune-render/metal-backend"]
 # Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
@@ -172,9 +172,9 @@ baseline-taffy = ["rune-taffy/baseline-taffy"]
 # Enable from `[dev-dependencies]` only.
 test-support = []
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
-test-gpu-counters = ["wgpu/counters"]
+test-gpu-counters = ["wgpu/counters", "rune-render/test-gpu-counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
-test-gpu-noop = ["wgpu/noop"]
+test-gpu-noop = ["wgpu/noop", "rune-render/test-gpu-noop"]
 # The CoreText pixel comparison harness (`text::pixel_compare`) and its
 # `--example coretext_compare`: a development tool, off in every app build.
 text-compare = []
@@ -194,6 +194,7 @@ rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true }
 rune-preview = { workspace = true }
+rune-render = { workspace = true }
 rune-spell = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }
@@ -311,17 +312,14 @@ zbus = { version = "5.19", default-features = false, features = ["async-io"], op
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
 
-# build.rs hashes the uber shader's WGSL; share the same feature set as the normal dependency.
-[build-dependencies]
-blake3 = { workspace = true }
-
 [dev-dependencies]
 # Binary16 assertions in unit tests (production f16 helpers live in `rune-paint`).
 half = { workspace = true }
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 log = "0.4"
-# WebGL2 GLSL ES 3.00 shader translation check (`render/webgl_shader_tests.rs`).
+# WGSL validation in mask/motion-blur/transform unit tests.
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
+rune-render = { workspace = true, features = ["test-hooks"] }
 # Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
 skrifa = { workspace = true }
 zeno = { workspace = true }

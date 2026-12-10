@@ -106,7 +106,6 @@ pub(crate) const fn select_overlay_backend(
     cpu_layered_failed: bool,
 ) -> OverlayBackendChoice {
     match requested {
-        RendererKind::Gpu => OverlayBackendChoice::Gpu,
         RendererKind::Cpu => {
             if !matches!(target, OverlayTarget::Windows) {
                 OverlayBackendChoice::GpuPlatformUnsupported
@@ -118,6 +117,8 @@ pub(crate) const fn select_overlay_backend(
                 OverlayBackendChoice::WindowsCpuLayered
             }
         }
+        RendererKind::Gpu => OverlayBackendChoice::Gpu,
+        _ => OverlayBackendChoice::Gpu,
     }
 }
 

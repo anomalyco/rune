@@ -6,7 +6,7 @@
 //! The native Metal backend (`gpu/metal/device.rs`) reports both failed command buffers and
 //! `Device::destroy` through `set_device_lost_callback`, setting `is_lost`.
 
-use super::{Gpu, Renderer};
+use super::Gpu;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
 
 /// The distinct messages `Gpu::made` has printed, bounded: an error inside the frame would
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
 #[cfg(not(target_arch = "wasm32"))]
 const PRINTED: usize = 16;
 
-/// Shared callback state owned by a [`Gpu`] and cloned into a [`Renderer`]'s [`GpuHost`].
+/// Shared callback state owned by a [`Gpu`] and cloned into a [`super::Renderer`]'s [`GpuHost`].
 ///
 /// Sharing `lost`, `uncaptured_logged`, and the deduplication log lets
 /// [`crate::compose::Frame::restore_device_callbacks`] re-register Rune's single-slot wgpu
@@ -133,24 +133,17 @@ pub(crate) struct GpuCallbacks {
     web: Arc<Mutex<Option<crate::platform::web::health::WebRestore>>>,
 }
 
-/// Host GPU handles and callback state attached to a [`Renderer`] for [`crate::compose::Frame`].
+/// Host GPU handles and callback state attached to a [`super::Renderer`] for [`crate::compose::Frame`].
 ///
 /// Intentionally holds only `wgpu::Instance`, `wgpu::Adapter`, [`GpuCallbacks`] and a `Weak` lease
 /// — never a `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
 /// a removed `ID3D12Device`.
 pub(crate) struct GpuHost {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    callbacks: GpuCallbacks,
+    pub(super) instance: wgpu::Instance,
+    pub(super) adapter: wgpu::Adapter,
+    pub(super) callbacks: GpuCallbacks,
     /// The `Gpu`'s device and queue, weakly: `Frame::gpu_handle` lends them to workers.
-    lease: std::sync::Weak<crate::compose::Lease>,
-}
-
-impl GpuHost {
-    pub(crate) fn is_lost(&self) -> bool { self.callbacks.is_lost() }
-    pub(crate) fn error_gen(&self) -> u64 { self.callbacks.error_gen.load(Ordering::Acquire) }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn is_lost_or_terminal_failed(&self) -> bool { self.callbacks.is_lost() || self.callbacks.any_terminal_failed() }
+    pub(super) lease: std::sync::Weak<crate::compose::Lease>,
 }
 
 impl GpuCallbacks {
@@ -310,9 +303,8 @@ impl GpuCallbacks {
         self.uncaptured_logged.load(Ordering::Acquire)
     }
 
-    pub(crate) fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
-    }
+    pub(crate) fn is_lost(&self) -> bool { self.lost.load(Ordering::Acquire) }
+    pub(crate) fn error_gen(&self) -> u64 { self.error_gen.load(Ordering::Acquire) }
 
     pub(crate) fn lost_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.lost)
@@ -492,6 +484,7 @@ impl Gpu {
         #[cfg(not(target_arch = "wasm32"))]
         let whole_frames_reason = rune_gpu::present_policy::whole_frames_reason(&info);
         super::gpu_events::record_ready(draws_surfaces, backend);
+        super::ensure_host_services();
         let pipelines = super::pipelines::cache::DevicePipelineGuard::register(&adapter, &device);
         let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines);
         let removal = rune_gpu::health::Removal::watch(&device);
@@ -621,7 +614,7 @@ impl Gpu {
         crate::compose::GpuHandle::new(Arc::downgrade(&self.lease), self.callbacks.lost_flag(), key)
     }
 
-    /// Captures the owning instance, adapter, and shared callback state for a [`Renderer`].
+    /// Captures the owning instance, adapter, and shared callback state for a [`super::Renderer`].
     pub(crate) fn host(&self) -> GpuHost {
         GpuHost {
             instance: self.instance.clone(),
@@ -639,34 +632,6 @@ impl Gpu {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn set_web_restore(&self, restore: crate::platform::web::health::WebRestore) {
         self.callbacks.set_web_restore(restore);
-    }
-}
-
-impl Renderer {
-    /// Attaches the owning [`Gpu`]'s instance, adapter, and callback state once at renderer setup
-    /// so custom compositors can borrow them through [`crate::compose::Frame`].
-    pub(crate) fn attach_gpu(&mut self, gpu: &Gpu) {
-        self.device_key = gpu.device_key();
-        self.gpu_host = Some(gpu.host());
-    }
-
-    pub(crate) fn gpu_instance(&self) -> Option<&wgpu::Instance> {
-        self.gpu_host.as_ref().map(|host| &host.instance)
-    }
-
-    pub(crate) fn gpu_adapter(&self) -> Option<&wgpu::Adapter> {
-        self.gpu_host.as_ref().map(|host| &host.adapter)
-    }
-
-    pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
-        let host = self.gpu_host.as_ref()?;
-        Some(crate::compose::GpuHandle::new(host.lease.clone(), host.callbacks.lost_flag(), self.device_key()))
-    }
-
-    pub(crate) fn restore_device_callbacks(&self, device: &wgpu::Device) {
-        if let Some(host) = &self.gpu_host {
-            host.callbacks.restore(device);
-        }
     }
 }
 

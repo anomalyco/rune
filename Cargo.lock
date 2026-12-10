@@ -1188,6 +1188,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "electron-port"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "rune-notify",
+]
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4222,6 +4230,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "react-port"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "serde_json",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4398,6 +4414,7 @@ dependencies = [
  "rune-paint",
  "rune-present",
  "rune-preview",
+ "rune-render",
  "rune-spell",
  "rune-staging",
  "rune-taffy",
@@ -4801,6 +4818,32 @@ name = "rune-register"
 version = "0.1.0"
 dependencies = [
  "linkme",
+]
+
+[[package]]
+name = "rune-render"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "libc",
+ "naga",
+ "objc2 0.6.5",
+ "pollster",
+ "procwatch",
+ "rune-core",
+ "rune-gpu",
+ "rune-image",
+ "rune-media",
+ "rune-motion",
+ "rune-paint",
+ "rune-present",
+ "rune-staging",
+ "rune-text",
+ "rustc-hash 2.1.3",
+ "web-sys",
+ "wgpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

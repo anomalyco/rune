@@ -41,6 +41,7 @@ pub use rune_core::RadialRadius;
 
 /// CSS writes an eased fade as a list of stops: 16 holds the eased gradients Desktop draws.
 pub(crate) const MAX_GRADIENT_STOPS: usize = 16;
+const _: () = assert!(MAX_GRADIENT_STOPS == rune_render::MAX_MASK_STOPS);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum GradientGeometry {

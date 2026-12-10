@@ -92,6 +92,21 @@ impl<'d> Scopes<'d> {
     }
 }
 
+pub(crate) fn push_owned_scopes(device: &wgpu::Device) -> Option<rune_render::WebScopes> {
+    let js = js_device(device)?.clone();
+    push_scopes(&js);
+    Some(rune_render::WebScopes::new(move |answer| {
+        let caught = wasm_bindgen_futures::JsFuture::from(pop_scopes(&js));
+        wasm_bindgen_futures::spawn_local(async move {
+            let error = match caught.await {
+                Ok(value) => value.as_string(),
+                Err(e) => Some(format!("{e:?}")),
+            };
+            answer(error);
+        });
+    }))
+}
+
 fn log_error_line(log: &mut ErrorLog, adapter: &str, kind: &str, message: &str) {
     let line = match log.note(message) {
         Note::First => format!("rune: GPU error on {adapter}: {kind}: {message}"),
