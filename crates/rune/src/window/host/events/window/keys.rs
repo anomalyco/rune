@@ -154,6 +154,16 @@ impl Host {
     }
 
     pub(super) fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
+        #[cfg(target_os = "macos")]
+        if (matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape))
+            || matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)))
+            && rune_transfer::drag_out::macos::consume_escape(
+                event.state == ElementState::Pressed,
+                event.repeat,
+            )
+        {
+            return;
+        }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
