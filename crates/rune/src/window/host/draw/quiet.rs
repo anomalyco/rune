@@ -19,6 +19,117 @@ pub(super) fn loop_step(
     Ok((patched, dt))
 }
 
+/// Whether an untouched `DisplayTick` may enter `Gate::QuietTimer` (`quiet_tick`) to step before
+/// acquiring a drawable.
+///
+/// Never hijacks [`crate::window::surface::FrameDecision::PoseOnly`]: an armed 16-byte GPU
+/// pose-only retained-layer scroll frame must run through `Gate::Draw` so `select_quiet_or_draw`
+/// never downgrades `PoseOnly` to `Full` or disarms the GPU pose fast path.
+#[inline]
+pub(super) fn quiet_tick_eligible(
+    rt: &RuntimeCore,
+    frame_decision: crate::window::surface::FrameDecision,
+    host_ready: bool,
+    renderer_srgb: bool,
+) -> bool {
+    host_ready
+        && frame_decision != crate::window::surface::FrameDecision::PoseOnly
+        && !rt.paint.has_compositor_markers()
+        && rt.live_visible()
+        && !rt.has_pending_input()
+        && !rt.stale()
+        && !rt.live_pending()
+        && !rt.has_pending_frame_captures()
+        && !rt.has_pending_subtree_captures()
+        && !rt.has_pending_after_presented()
+        && renderer_srgb == rt.srgb_blend()
+}
+
+/// Pacing and redraw action selected by [`settle_unchanged_core`] after an unchanged
+/// `Gate::QuietTimer` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnchangedPacing {
+    /// Keep pacing active (`DisplayLink::start_slot` / fallback timer on macOS, `request_redraw`
+    /// elsewhere; also requests an immediate redraw on macOS if dirty/pending input arrived).
+    KeepActive { request_immediate_redraw: bool },
+    /// Transition active `DisplayTick` pacing to coasting (macOS) or stopped (elsewhere).
+    CoastToIdle,
+    /// Stop pacing after a resting timer/app quiet check (respecting `deferred` on macOS).
+    StopQuiet,
+}
+
+/// Window-neutral post-unchanged settlement shared by [`WindowFrame::handle_unchanged`] and unit
+/// tests, unifying `keep_active` and `!async_pending` resting parity with `settle_window_frame`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settle_unchanged_core(
+    presented: &mut Option<Presented>,
+    idle_out: &mut bool,
+    rt: &RuntimeCore,
+    animating: bool,
+    window_moving: bool,
+    next_tick: Option<Instant>,
+    gesture_active: bool,
+    trace_frames: bool,
+    hidden: bool,
+    async_pending: bool,
+    surface_swap: u64,
+    no_pose_plan: bool,
+    composed: bool,
+    quiet_tick: bool,
+) -> (UnchangedPacing, bool) {
+    let (idle, keep_active) = super::settle::evaluate_window_keep_active(
+        rt,
+        animating,
+        window_moving,
+        next_tick,
+        quiet_tick && gesture_active,
+        trace_frames,
+    );
+    let rests = super::settle::window_frame_rests(
+        hidden,
+        async_pending,
+        trace_frames,
+        surface_swap,
+        no_pose_plan,
+    );
+    if !hidden && keep_active {
+        *idle_out = idle;
+        Presented::clear_valid(presented);
+        let request_immediate_redraw = rt.stale()
+            || rt.has_pending_input()
+            || rt.keys_queued()
+            || rt.drag_ends_pending();
+        return (
+            UnchangedPacing::KeepActive {
+                request_immediate_redraw,
+            },
+            false,
+        );
+    }
+    if quiet_tick {
+        if !hidden {
+            if rests && !composed {
+                Presented::mark_valid(presented);
+            } else {
+                Presented::invalidate(presented);
+            }
+            *idle_out = true;
+            (UnchangedPacing::CoastToIdle, true)
+        } else {
+            Presented::invalidate(presented);
+            (UnchangedPacing::StopQuiet, false)
+        }
+    } else {
+        if !rests || composed {
+            Presented::invalidate(presented);
+        }
+        if !hidden {
+            *idle_out = true;
+        }
+        (UnchangedPacing::StopQuiet, false)
+    }
+}
+
 impl WindowFrame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn select_quiet_or_draw(
@@ -58,32 +169,27 @@ impl WindowFrame<'_> {
         } else {
             let virtual_clock = self.host.virtual_clock_enabled();
             if let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) {
-                let rt = self.host.app.rt();
-                self.from_display_tick
-                    && untouched
-                    && !app_wake_pending
-                    && !urgent_admitted
-                    && !hidden
-                    && !live_resize
-                    && !tracing
-                    && !virtual_clock
-                    && !native_blocking
-                    && l.surface_ok
-                    && l.swap_generation() != 0
-                    && Presented::has_shown(&l.presented)
-                    && !self.host.app.compositor_animating()
-                    && !self.host.app.compositor_draws_own()
-                    && !rt.paint.has_compositor_markers()
-                    && rt.live_visible()
-                    && !rt.has_pending_input()
-                    && !rt.stale()
-                    && !rt.live_pending()
-                    && !window_frame_pending
-                    && !frame_moving
-                    && !rt.has_pending_frame_captures()
-                    && !rt.has_pending_subtree_captures()
-                    && !rt.has_pending_after_presented()
-                    && renderer.srgb_blend() == rt.srgb_blend()
+                quiet_tick_eligible(
+                    self.host.app.rt(),
+                    self.state.frame_decision,
+                    self.from_display_tick
+                        && untouched
+                        && !app_wake_pending
+                        && !urgent_admitted
+                        && !hidden
+                        && !live_resize
+                        && !tracing
+                        && !virtual_clock
+                        && !native_blocking
+                        && l.surface_ok
+                        && l.swap_generation() != 0
+                        && Presented::has_shown(&l.presented)
+                        && !self.host.app.compositor_animating()
+                        && !self.host.app.compositor_draws_own()
+                        && !window_frame_pending
+                        && !frame_moving,
+                    renderer.srgb_blend(),
+                )
             } else {
                 false
             }
@@ -237,44 +343,81 @@ impl WindowFrame<'_> {
         let now = self.state.now.unwrap_or_else(crate::time::now);
         let window_moving = self.host.window_motion_moving();
         let composed = self.host.app.compositor_draws_own();
+        let trace_frames = self.host.has_trace_frames();
+        let async_pending = self
+            .host
+            .gpu
+            .as_ref()
+            .is_some_and(|(_, r)| r.async_pipelines_pending());
         let Some(l) = self.host.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
         if self.from_display_tick {
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
         }
-        let mut settled_idle = false;
-        let pacing_moving = if self.state.quiet_tick {
-            #[cfg(target_os = "macos")]
+        #[cfg(target_os = "macos")]
+        if self.state.quiet_tick {
             l.unclaim_pacing();
-            let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
-            let rt = self.host.app.rt();
-            let keep_active = info.animating
-                || rt.wheel_gesture_active()
-                || rt.retained_present_animating()
-                || window_moving
-                || crate::window::surface::pacing::timer_wants_frame_core(rt, next_tick);
-            if !keep_active {
+        }
+        let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
+        let surface_swap = l.swap_generation();
+        let gesture_active = self.state.quiet_tick && self.host.app.rt().wheel_gesture_active();
+        let (action, settled_idle) = settle_unchanged_core(
+            &mut l.presented,
+            &mut self.host.idle,
+            self.host.app.rt(),
+            info.animating,
+            window_moving,
+            next_tick,
+            gesture_active,
+            trace_frames,
+            self.state.hidden,
+            async_pending,
+            surface_swap,
+            self.state.pose_plan.is_none(),
+            composed,
+            self.state.quiet_tick,
+        );
+        let pacing_moving = match action {
+            UnchangedPacing::KeepActive {
+                request_immediate_redraw,
+            } => {
+                #[cfg(target_os = "macos")]
+                {
+                    if !crate::platform::display_link::DisplayLink::start_slot(
+                        &mut l.native.pacing,
+                        &l.window,
+                    ) {
+                        l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
+                    }
+                    if request_immediate_redraw {
+                        l.request_redraw();
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = request_immediate_redraw;
+                    l.request_redraw();
+                }
+                true
+            }
+            UnchangedPacing::CoastToIdle => {
                 #[cfg(target_os = "macos")]
                 l.coast_pacing();
                 #[cfg(not(target_os = "macos"))]
                 l.stop_pacing();
-                if !composed && !rt.stale() {
-                    crate::window::Presented::mark_valid(&mut l.presented);
-                    self.host.idle = true;
-                    settled_idle = true;
+                false
+            }
+            UnchangedPacing::StopQuiet => {
+                // When `deferred` is true, the link was already `Stopped` or `Coasting`: leave a
+                // coasting countdown running without aborting or extending it.
+                #[cfg(target_os = "macos")]
+                if !self.state.deferred || self.state.hidden {
+                    l.stop_pacing();
                 }
-            }
-            keep_active
-        } else {
-            // When `deferred` is true, the link was already `Stopped` or `Coasting`: leave a
-            // coasting countdown running without aborting or extending it.
-            #[cfg(target_os = "macos")]
-            if !self.state.deferred {
+                #[cfg(not(target_os = "macos"))]
                 l.stop_pacing();
+                false
             }
-            #[cfg(not(target_os = "macos"))]
-            l.stop_pacing();
-            false
         };
         #[cfg(not(target_os = "macos"))]
         let _ = settled_idle;

@@ -157,3 +157,64 @@ fn moving_pointer_during_phased_trackpad_scroll_resyncs_hover_immediately() {
         rt.state
     );
 }
+
+#[test]
+fn phased_hover_hold_wake_within_slack_and_scaled_time_never_spins_zero_dt() {
+    for scale in [1.0_f32, 0.3, 1.7] {
+        let mut rt = Runtime::new(Vec::new(), trackpad_rows, (200.0, 200.0), Env::new(true, 1.0));
+        rt.time_scale = scale;
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 110.0);
+        rt.frame(1.0 / 120.0);
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.state, [(5, true)]);
+
+        rt.wheel_event(
+            WheelEvent::new(0.0, -60.0)
+                .at(100.0, 110.0)
+                .phase(GesturePhase::Began)
+                .precise(true),
+        );
+        rt.frame(0.0);
+        // Pause fingers past HAND_HOLD (0.10 s) so only phased_carrying holds hover, then lift.
+        rt.frame(0.14);
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(100.0, 110.0)
+                .phase(GesturePhase::Ended)
+                .precise(true),
+        );
+        rt.frame(0.0);
+        let due = rt
+            .core()
+            .scroll
+            .wheel_phased_hover_hold_due(rt.clock)
+            .expect("momentum-gap hover hold armed");
+        assert!(rt.core().scroll.wheel_phased_carrying(rt.clock));
+
+        // Verify `now = due - 1e-9` (within 1e-6 slack) releases cleanly with zero re-wake spin.
+        let slightly_early = due - 1e-9;
+        assert_eq!(rt.core().scroll.wheel_phased_hover_hold_due(slightly_early), None);
+        assert!(!rt.core().scroll.wheel_phased_carrying(slightly_early));
+
+        // Step to the scheduled `wake_deadline()` (which round-tripped through `wake_for_clock`
+        // and `time_scale`) or `slightly_early`, whichever comes first, and confirm hover releases
+        // in one wake without leaving a 0-dt wake pending.
+        let wake = rt.wake_deadline().expect("wake_for_clock armed");
+        let target = wake.min(slightly_early);
+        rt.frame((target - rt.clock).max(0.0));
+        assert_eq!(
+            rt.core().scroll.wheel_phased_hover_hold_due(rt.clock),
+            None,
+            "scale={scale}: phased_hover_hold_due must clear on wake"
+        );
+        assert!(
+            !rt.core().scroll.wheel_phased_carrying(rt.clock),
+            "scale={scale}: phased_carrying must clear on wake"
+        );
+        assert!(
+            !rt.pointer.hover_hold().held(),
+            "scale={scale}: hover hold must release without a second wake"
+        );
+    }
+}

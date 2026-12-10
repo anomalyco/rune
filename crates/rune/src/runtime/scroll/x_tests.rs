@@ -743,3 +743,60 @@ fn scroll_x_wheel_ignores_precise_ctrl_two_axis_and_consumed_on_wheel() {
     assert_eq!(rt.state.seen, [(0.0, -50.0), (0.0, -50.0)]);
     assert!((rt.scroll.scrolls[&strip].x.offset - 50.0).abs() < 0.1);
 }
+
+#[test]
+fn phased_hover_hold_slack_releases_within_one_microsecond_of_due() {
+    let vid = NodeId(7);
+    let hid = NodeId(11);
+    let plain = crate::Mods::default();
+
+    // 1. Vertical phased trackpad gesture + finger-lift MOMENTUM_GAP bridge.
+    let mut vlock = WheelLock::default();
+    vlock.began(1.0, false, false, None, true);
+    vlock.delta(1.0, 0.0, -12.0, plain, None);
+    vlock.set_owner(vlock.gesture, WheelOwner::Vertical);
+    vlock.ran_vertical(vid, 1.0, 50.0, 50.0, -12.0, plain, true, true, false);
+    let active_due = vlock
+        .phased_hover_hold_due(1.0)
+        .expect("active phased vertical scroll arms hold deadline");
+    assert_eq!(
+        vlock.phased_hover_hold_due(active_due - 2e-6),
+        Some(active_due),
+        "2 us before due stays outside 1e-6 slack"
+    );
+    assert!(vlock.phased_carrying(active_due - 2e-6));
+    assert!(vlock.phased_carries_viewport(vid, active_due - 2e-6));
+    assert_eq!(
+        vlock.phased_hover_hold_due(active_due - 1e-9),
+        None,
+        "1 ns before due (within 1e-6 slack) must release cleanly"
+    );
+    assert!(!vlock.phased_carrying(active_due - 1e-9));
+    assert!(!vlock.phased_carries_viewport(vid, active_due - 1e-9));
+
+    // Normal finger lift arms MOMENTUM_GAP bridge with the same 1e-6 slack.
+    vlock.ended_at(1.05, false);
+    let gap_due = vlock
+        .phased_hover_hold_due(1.05)
+        .expect("finger lift arms MOMENTUM_GAP bridge");
+    assert_eq!(vlock.phased_hover_hold_due(gap_due - 2e-6), Some(gap_due));
+    assert!(vlock.phased_carrying(gap_due - 2e-6));
+    assert_eq!(vlock.phased_hover_hold_due(gap_due - 1e-9), None);
+    assert!(!vlock.phased_carrying(gap_due - 1e-9));
+    assert!(!vlock.phased_carries_viewport(vid, gap_due - 1e-9));
+
+    // 2. Horizontal phased trackpad gesture.
+    let mut hlock = WheelLock::default();
+    hlock.began(3.3, false, false, None, true);
+    hlock.delta(3.3, -16.0, 0.0, plain, None);
+    hlock.set_owner(hlock.gesture, WheelOwner::Horizontal(hid));
+    let h_due = hlock
+        .phased_hover_hold_due(3.3)
+        .expect("active phased horizontal scroll arms hold deadline");
+    assert_eq!(hlock.phased_hover_hold_due(h_due - 2e-6), Some(h_due));
+    assert!(hlock.phased_carrying(h_due - 2e-6));
+    assert!(hlock.phased_carries_viewport(hid, h_due - 2e-6));
+    assert_eq!(hlock.phased_hover_hold_due(h_due - 1e-9), None);
+    assert!(!hlock.phased_carrying(h_due - 1e-9));
+    assert!(!hlock.phased_carries_viewport(hid, h_due - 1e-9));
+}

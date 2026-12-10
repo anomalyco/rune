@@ -422,3 +422,518 @@ fn trackpad_fling_60hz_120hz_and_lpm_has_zero_duplicate_presents_and_zero_tick_d
     assert!(legacy_coast_total > 0, "legacy coasting baseline must reproduce mid-gesture Active->Coasting drops");
     assert!(legacy_stale_total > 0, "legacy baseline must reproduce stale tick_is_fresh drops");
 }
+
+#[test]
+fn pose_only_retained_scroll_skips_quiet_tick_and_invalidates_presented_digest() {
+    use crate::present::{
+        PopulatedRange, PoseFastPathEffect, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
+    };
+    use crate::window::host::draw::{quiet_tick_eligible, window_frame_rests};
+    use crate::window::surface::{
+        FrameDecision, LoopGate, PoseGate, PresentedSurface, TouchKind, decide_frame_path,
+    };
+
+    fn retained_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..24).map(|i| {
+            el().key(format!("row-{i}"))
+                .size(200.0, 28.0)
+                .fill(if i % 2 == 0 { Color::WHITE } else { Color::WHITE.alpha(0.5) })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(
+            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 640.0), 0.0),
+        );
+        col()
+            .size(320.0, 240.0)
+            .child(
+                col()
+                    .key("scroller")
+                    .size(200.0, 160.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .gap(4.0)
+                    .children(rows)
+                    .retained_layer(spec),
+            )
+    }
+
+    let mut cfg = surface_config();
+    cfg.width = 320;
+    cfg.height = 240;
+    let surf = PresentedSurface {
+        swap: 1,
+        has_alpha: false,
+        corners: 0.0,
+    };
+
+    let mut rt = Runtime::new((), retained_view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.set_live_visible(true);
+    rt.frame(0.0);
+
+    // 1. Resting base frame at offset D_0 settles a valid `Presented` snapshot.
+    let mut presented = None;
+    let base_rests = window_frame_rests(false, false, false, surf.swap, true);
+    assert!(base_rests);
+    let idle = Presented::settle_surface(&mut presented, rt.core(), &cfg, surf, false, None, base_rests, false);
+    assert!(idle && Presented::is_valid(&presented) && Presented::has_shown(&presented));
+
+    // Arm the single retained scroll layer on the bridge at base offset D_0.
+    let frame0 = rt.present_latest_frame().expect("initial presented frame");
+    let (armed, _) = rt
+        .core()
+        .paint
+        .present
+        .as_deref()
+        .expect("present bridge")
+        .plan_arm_single_layer(&frame0, [320, 240], 1, 1)
+        .expect("retained scroll layer must be pose-armable");
+    assert_eq!(
+        rt.core_mut()
+            .paint
+            .present
+            .as_deref_mut()
+            .expect("present bridge")
+            .commit_armed_pose(armed),
+        PoseFastPathEffect::None
+    );
+
+    // 2. Stage retained pose scroll work on the bridge (`can_pose_only_frame() == Ok(())` while
+    //    `!rt.stale() && !rt.has_pending_input() && !rt.live_pending()`): an untouched `DisplayTick`
+    //    selecting `FrameDecision::PoseOnly` must NEVER enter `quiet_tick` (which would clobber
+    //    `PoseOnly` -> `Full` and disarm the 16-byte GPU pose fast path).
+    rt.wheel_event(
+        WheelEvent::new(0.0, -32.0)
+            .at(80.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+    assert!(!rt.core().stale() && !rt.core().has_pending_input() && !rt.core().live_pending());
+
+    let loop_gate = LoopGate {
+        untouched: true,
+        ..LoopGate::default()
+    };
+    let decision = decide_frame_path(
+        loop_gate,
+        PoseGate {
+            touch: TouchKind::Untouched,
+            has_active_retained: rt.core().has_active_retained_layers(),
+            has_busy_retained: rt.core().has_busy_retained_layers(),
+            runtime_allows_pose: rt.core().can_pose_only_frame().is_ok(),
+            compositor_draws_own: false,
+            srgb_matches: true,
+        },
+    );
+    assert_eq!(decision, FrameDecision::PoseOnly);
+    assert!(
+        !quiet_tick_eligible(rt.core(), FrameDecision::PoseOnly, true, rt.core().srgb_blend()),
+        "untouched DisplayTick must not hijack FrameDecision::PoseOnly into quiet_tick"
+    );
+    assert!(
+        quiet_tick_eligible(rt.core(), FrameDecision::Full, true, rt.core().srgb_blend()),
+        "ordinary Full frames remain eligible for quiet_tick"
+    );
+    assert!(
+        quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, rt.core().srgb_blend()),
+        "LoopOnly frames remain eligible for quiet_tick"
+    );
+
+    // 3. Step that 16-byte GPU pose-only scroll frame to D_1: `rt.instances` stays un-spliced at D_0.
+    let plan = rt
+        .core_mut()
+        .step_retained_pose_only([320, 240], 1, 1)
+        .expect("wheel scroll within painted coverage produces PosePlan");
+    assert_ne!(plan.projection[1], 0.0, "GPU pose translation shifted away from D_0");
+    rt.core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .expect("present bridge")
+        .note_pose_submit_succeeded(plan.encoded_frame_id);
+
+    // Because `rt.instances` is intentionally un-spliced at D_0, the old `presented` snapshot
+    // would falsely match `unchanged_tick_surface` if `settle_window_frame` kept or re-recorded D_0!
+    assert!(
+        presented
+            .as_ref()
+            .unwrap()
+            .unchanged_tick_surface(rt.core(), &cfg, surf),
+        "un-spliced rt.instances still carries base D_0 bytes during PoseOnly"
+    );
+
+    let pose_plan = Some(plan);
+    let pose_rests = window_frame_rests(false, false, false, surf.swap, pose_plan.is_none());
+    assert!(!pose_rests, "active pose_plan must exclude PoseOnly frame from resting Presented");
+    let settled_idle = Presented::settle_surface(
+        &mut presented,
+        rt.core(),
+        &cfg,
+        surf,
+        rt.core().retained_present_animating(),
+        None,
+        pose_rests,
+        false,
+    );
+    assert_eq!(settled_idle, !rt.core().retained_present_animating());
+    assert!(
+        !Presented::is_valid(&presented) && !Presented::has_shown(&presented),
+        "PoseOnly settlement must invalidate Presented so stale D_0 is never cached as shown or valid"
+    );
+}
+
+#[test]
+fn settle_unchanged_core_matches_settle_window_frame_keep_active_and_async_pending_parity() {
+    use std::sync::{Arc, mpsc};
+    use crate::window::host::draw::{
+        UnchangedPacing, evaluate_window_keep_active, settle_unchanged_core,
+    };
+    use crate::window::surface::PresentedSurface;
+
+    const CLOCKED_WGSL: &str = r#"
+@fragment
+fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    return rune_sample_srgb(in.uv);
+}
+"#;
+
+    struct ParityState {
+        live: Live<f32>,
+        clocked_shader: bool,
+    }
+
+    fn parity_view(s: &ParityState, _: &mut Cx<ParityState>) -> El {
+        let mut box_el = el()
+            .key("box")
+            .size(40.0, 40.0)
+            .fill(Color::WHITE)
+            .live_opacity(&s.live)
+            .on_press(|_: &mut ParityState| {});
+        if s.clocked_shader {
+            box_el = box_el.shader(crate::ElementShader::new(CLOCKED_WGSL).with_clock());
+        }
+        col().size(200.0, 120.0).child(box_el)
+    }
+
+    let cfg = surface_config();
+    let surf = PresentedSurface {
+        swap: 1,
+        has_alpha: false,
+        corners: 0.0,
+    };
+
+    let fresh_host = || {
+        let mut rt = Runtime::new(
+            ParityState {
+                live: Live::new(1.0),
+                clocked_shader: false,
+            },
+            parity_view,
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_live_visible(true);
+        rt.frame(0.0);
+        let mut presented = None;
+        let idle = Presented::settle_surface(&mut presented, rt.core(), &cfg, surf, true, None, true, false);
+        assert!(!idle && !Presented::is_valid(&presented) && Presented::has_shown(&presented));
+        (rt, presented)
+    };
+
+    // 1. Clean idle `quiet_tick` with `!async_pending` coasts to idle and promotes `Presented::mark_valid`.
+    {
+        let (rt, mut presented) = fresh_host();
+        let mut host_idle = false;
+        let (action, settled) = settle_unchanged_core(
+            &mut presented,
+            &mut host_idle,
+            rt.core(),
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            surf.swap,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(action, UnchangedPacing::CoastToIdle);
+        assert!(settled && host_idle && Presented::is_valid(&presented));
+    }
+
+    // 2. Clean idle `quiet_tick` with `async_pending = true` gates `Presented::mark_valid` and invalidates `Presented`.
+    {
+        let (rt, mut presented) = fresh_host();
+        let mut host_idle = false;
+        let (action, settled) = settle_unchanged_core(
+            &mut presented,
+            &mut host_idle,
+            rt.core(),
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            true,
+            surf.swap,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(action, UnchangedPacing::CoastToIdle);
+        assert!(settled && host_idle);
+        assert!(
+            !Presented::is_valid(&presented) && !Presented::has_shown(&presented),
+            "async_pending must prevent Presented::mark_valid and invalidate Presented"
+        );
+    }
+
+    // 3. `rt.stale()` (e.g. post-step platform/IME sync dirtying `rt`) must NEVER be stranded:
+    //    requests immediate redraw and keeps pacing active on both `quiet_tick` and `!quiet_tick`.
+    for quiet_tick in [true, false] {
+        let (mut rt, mut presented) = fresh_host();
+        Presented::mark_valid(&mut presented);
+        rt.update(|_, _| {});
+        assert!(rt.core().stale());
+        let mut host_idle = true;
+        let (action, settled) = settle_unchanged_core(
+            &mut presented,
+            &mut host_idle,
+            rt.core(),
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            surf.swap,
+            true,
+            false,
+            quiet_tick,
+        );
+        assert_eq!(
+            action,
+            UnchangedPacing::KeepActive {
+                request_immediate_redraw: true
+            },
+            "quiet_tick={quiet_tick}: stale runtime must keep active and request immediate redraw"
+        );
+        assert!(!settled && !host_idle && !Presented::is_valid(&presented));
+    }
+
+    // 4. `rt.has_pending_input()` -> `KeepActive { request_immediate_redraw: true }`.
+    {
+        let (mut rt, mut presented) = fresh_host();
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        assert!(rt.core().has_pending_input());
+        let mut host_idle = true;
+        let (action, _) = settle_unchanged_core(
+            &mut presented,
+            &mut host_idle,
+            rt.core(),
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            surf.swap,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            action,
+            UnchangedPacing::KeepActive {
+                request_immediate_redraw: true
+            }
+        );
+        assert!(!host_idle);
+    }
+
+    // 5. `rt.live_pending()` -> `KeepActive`.
+    {
+        let (rt, mut presented) = fresh_host();
+        rt.state.live.set(0.5);
+        assert!(rt.core().live_pending());
+        let mut host_idle = true;
+        let (action, _) = settle_unchanged_core(
+            &mut presented,
+            &mut host_idle,
+            rt.core(),
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            surf.swap,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            action,
+            UnchangedPacing::KeepActive {
+                request_immediate_redraw: false
+            }
+        );
+        assert!(!host_idle);
+    }
+
+    // 6. `rt.host.window_frame.is_some()` and `rt.host.window_opacity.is_some()` -> `KeepActive`.
+    for use_opacity in [false, true] {
+        let (mut rt, mut presented) = fresh_host();
+        rt.update(|_, tx| {
+            if use_opacity {
+                tx.set_window_opacity(0.8);
+            } else {
+                tx.resize_window((300.0, 200.0));
+            }
+        });
+        rt.frame(0.0);
+        assert!(!rt.core().stale());
+        if use_opacity {
+            assert!(rt.core().host.window_opacity.is_some());
+        } else {
+            assert!(rt.core().host.window_frame.is_some());
+        }
+        let mut host_idle = true;
+        let (action, _) = settle_unchanged_core(
+            &mut presented,
+            &mut host_idle,
+            rt.core(),
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            surf.swap,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            action,
+            UnchangedPacing::KeepActive {
+                request_immediate_redraw: false
+            },
+            "use_opacity={use_opacity}"
+        );
+        assert!(!host_idle);
+    }
+
+    // 7. `videos_active()`, `animated_icons()`, `shader_clocks_active()`, and `trace_frames` -> `KeepActive`.
+    {
+        let (mut rt, mut presented) = fresh_host();
+        rt.core_mut().paint.set_videos_active_for_test(true);
+        let (idle, keep) = evaluate_window_keep_active(rt.core(), false, false, None, false, false);
+        assert!(!idle && keep, "videos_active must keep active");
+        rt.core_mut().paint.set_videos_active_for_test(false);
+
+        rt.core_mut().paint.set_animated_icons_for_test(true);
+        let (idle, keep) = evaluate_window_keep_active(rt.core(), false, false, None, false, false);
+        assert!(!idle && keep, "animated_icons must keep active");
+        rt.core_mut().paint.set_animated_icons_for_test(false);
+
+        rt.update(|s, tx| {
+            s.clocked_shader = true;
+            tx.instant();
+        });
+        rt.frame(0.0);
+        assert!(rt.core().paint.shader_clocks_active());
+        let (idle, keep) = evaluate_window_keep_active(rt.core(), false, false, None, false, false);
+        assert!(!idle && keep, "shader_clocks_active must keep active");
+
+        rt.update(|s, tx| {
+            s.clocked_shader = false;
+            tx.instant();
+        });
+        rt.frame(0.0);
+        Presented::mark_valid(&mut presented);
+        let mut host_idle = false;
+        let (action, _) = settle_unchanged_core(
+            &mut presented,
+            &mut host_idle,
+            rt.core(),
+            false,
+            false,
+            None,
+            false,
+            true,
+            false,
+            false,
+            surf.swap,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            action,
+            UnchangedPacing::KeepActive {
+                request_immediate_redraw: false
+            },
+            "trace_frames must keep active"
+        );
+        assert!(host_idle && !Presented::is_valid(&presented));
+    }
+
+    // 8. `rt.text.async_fallbacks_ready()` (even after `take_live_wake()` clears `live_pending`) -> `KeepActive`.
+    {
+        let mut rt = Runtime::new(
+            (),
+            |_: &(), _| {
+                col().child(crate::text("probe").font(crate::tok::TextStyle {
+                    family: crate::tok::Family::Named("RuneUncachedParityProbe"),
+                    ..crate::tok::TextStyle::new(14.0, 400.0)
+                }))
+            },
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        let (tx, rx) = mpsc::channel();
+        rt.set_live_waker(Arc::new(move || {
+            tx.send(()).ok();
+        }));
+        rt.core_mut().enable_async_system_fallbacks();
+        rt.frame(0.0);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("async fallback worker wake");
+        let _ = rt.core_mut().take_live_wake();
+        assert!(!rt.core().live_pending() && rt.core().text.async_fallbacks_ready());
+        let mut presented = None;
+        let mut host_idle = true;
+        let (action, _) = settle_unchanged_core(
+            &mut presented,
+            &mut host_idle,
+            rt.core(),
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            surf.swap,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            action,
+            UnchangedPacing::KeepActive {
+                request_immediate_redraw: false
+            }
+        );
+        assert!(!host_idle);
+    }
+}

@@ -15,6 +15,10 @@ pub(super) const MOMENTUM_GAP: f64 = 0.05;
 /// display-link pacing and hover hold (long enough to bridge slow momentum tails, short enough
 /// that fingers resting motionless or a missed `Ended` event release cleanly).
 const ACTIVE_GESTURE_IDLE: f64 = 0.2;
+/// Deadline comparison slack (matching `Nudge`'s `SLACK`) so a wake landing within sub-microsecond
+/// IEEE-754 / `time_scale` round-trip error of `due` releases the phased hover hold instead of
+/// scheduling a `dt = 0.0` wake spin.
+const PHASED_HOLD_SLACK: f64 = 1e-6;
 /// A run of vertical deltas stays with the viewport it began on while each comes within this
 /// many seconds of the last and the pointer within this many points of where it began, as
 /// Chromium latches a wheel's scroll (`content/browser/renderer_host/input/
@@ -372,7 +376,8 @@ impl WheelLock {
     /// content under a stationary pointer at `now`.
     #[inline]
     fn phased_hold_window(&self, now: f64) -> bool {
-        self.phased_hold_deadline().is_some_and(|due| now < due)
+        self.phased_hold_deadline()
+            .is_some_and(|due| now + PHASED_HOLD_SLACK < due)
     }
 
     /// Whether `id` is the latched viewport being scrolled by an active phased trackpad/momentum
@@ -386,19 +391,16 @@ impl WheelLock {
     }
 
     /// Whether any latched viewport is carried by an active phased trackpad/momentum gesture at `now`.
+    #[inline]
     pub(in crate::runtime) fn phased_carrying(&self, now: f64) -> bool {
-        if !self.phased_hold_window(now) {
-            return false;
-        }
-        self.vertical.is_some_and(|v| v.phased)
-            || matches!(self.run.arriving(), WheelOwner::Horizontal(_))
+        self.phased_hover_hold_due(now).is_some()
     }
 
     /// Clock deadline when the phased trackpad hover hold should wake once to re-sync hover if
     /// no further deltas or OS momentum arrive.
     pub(in crate::runtime) fn phased_hover_hold_due(&self, now: f64) -> Option<f64> {
         let due = self.phased_hold_deadline()?;
-        (now < due
+        (now + PHASED_HOLD_SLACK < due
             && (self.vertical.is_some_and(|v| v.phased)
                 || matches!(self.run.arriving(), WheelOwner::Horizontal(_))))
             .then_some(due)

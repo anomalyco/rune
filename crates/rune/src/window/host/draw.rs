@@ -40,10 +40,14 @@ mod quiet_app;
 mod reacquire;
 mod settle;
 #[cfg(test)]
+use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
+#[cfg(test)]
 use quiet_app::{
     allows_quiet_app_platform, latch_post_acquire_live_core, note_post_acquire_ready,
     quiet_frame_unchanged_with,
 };
+#[cfg(test)]
+use settle::{evaluate_window_keep_active, window_frame_rests};
 #[cfg_attr(
     not(any(test, target_os = "windows", target_os = "linux", target_os = "macos")),
     allow(unused_imports)

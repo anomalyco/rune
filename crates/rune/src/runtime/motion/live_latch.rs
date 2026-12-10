@@ -777,7 +777,7 @@ impl RuntimeCore {
     /// a bound value): a concurrent publication either lands in this frame or keeps a wake for
     /// the next. Never clear after reading (lost wake race). Hidden hosts keep the wake for show.
     #[inline]
-    pub(in crate::runtime) fn take_live_wake(&mut self) -> bool { self.frame.live.take() }
+    pub(crate) fn take_live_wake(&mut self) -> bool { self.frame.live.take() }
 
     #[inline]
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {

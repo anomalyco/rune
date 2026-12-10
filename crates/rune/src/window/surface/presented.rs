@@ -200,6 +200,43 @@ impl Presented {
         }
     }
 
+    /// Clears `valid` while keeping any already-recorded `shown` digest alive when an unchanged
+    /// frame stays active (e.g. active trackpad gesture, pending dirty/live work, or tracing).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn clear_valid(this: &mut Option<Self>) {
+        if let Some(p) = this.as_mut() {
+            p.valid = false;
+        }
+    }
+
+    /// Whether `rt` has no active motion, pending dirty/input/live/async-fallback/capture/host-frame
+    /// work, active video/icon/shader clocks, or display-rate timer demanding another frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn runtime_idle(
+        rt: &RuntimeCore,
+        moving: bool,
+        next_tick: Option<crate::time::Instant>,
+    ) -> bool {
+        !(moving
+            || rt.stale()
+            || rt.has_pending_input()
+            || rt.keys_queued()
+            || rt.drag_ends_pending()
+            || rt.live_pending()
+            || rt.text.async_fallbacks_ready()
+            || rt.host.window_frame.is_some()
+            || rt.host.window_opacity.is_some()
+            || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures()
+            || rt.has_pending_after_presented()
+            || rt.paint.shader_clocks_active()
+            || rt.paint.videos_active()
+            || rt.paint.animated_icons()
+            || super::pacing::timer_wants_frame_core(rt, next_tick))
+    }
+
     /// Whether this snapshot is valid, uncomposed, and matches the live surface's swap-chain
     /// generation, alpha pass, and client-side corner radius.
     #[cfg(not(target_arch = "wasm32"))]
@@ -311,19 +348,7 @@ impl Presented {
         rests: bool,
         composed: bool,
     ) -> bool {
-        let idle = !(moving
-            || rt.stale()
-            || rt.live_pending()
-            || rt.text.async_fallbacks_ready()
-            || rt.host.window_frame.is_some()
-            || rt.host.window_opacity.is_some()
-            || rt.has_pending_frame_captures()
-            || rt.has_pending_subtree_captures()
-            || rt.has_pending_after_presented()
-            || rt.paint.shader_clocks_active()
-            || rt.paint.videos_active()
-            || rt.paint.animated_icons()
-            || super::pacing::timer_wants_frame_core(rt, next_tick));
+        let idle = Self::runtime_idle(rt, moving, next_tick);
         if Self::should_record_settle(rests, idle, cfg!(any(test, target_os = "macos"))) {
             Self::record_surface_inner(this, rt, config, surface, composed, idle);
         } else {
