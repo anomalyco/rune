@@ -1,0 +1,238 @@
+//! Starts drag sources and services compositor requests for their payloads.
+
+use std::sync::atomic::Ordering;
+
+use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::wl_data_source::{self, WlDataSource};
+use wayland_client::protocol::wl_surface::{self, WlSurface};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+
+use super::{DndState, Done, DragIconSurfaceTag, LAYER_SEAT_ID, LiveSource};
+use crate::drag_out::{DragImage, DragOutStart, DragOutcome};
+use crate::platform::layer_shell::{LayerSurface, State};
+use crate::platform::wayland::drag_source::icon::{PreparedIcon, prepare_icon_with_viewport};
+use crate::platform::wayland::drag_source::icon::shm::build_icon_surface_with_viewport;
+use crate::platform::wayland::drag_source::machine::{
+    self as src_machine, DragId, Effect as SrcEffect, Event as SrcEvent,
+};
+use crate::platform::wayland::drag_source::mime::{OfferedMime, dnd_action_mask, offers_from_item};
+use crate::platform::wayland::drag_source::report_done;
+use crate::platform::wayland::pipe_write::unix::ActiveWriter;
+use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
+
+impl Dispatch<WlSurface, DragIconSurfaceTag> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlSurface,
+        _: wl_surface::Event,
+        _: &DragIconSurfaceTag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl DndState {
+    pub(super) fn apply_source_effect(&mut self, effect: SrcEffect) {
+        match effect {
+            SrcEffect::StartDrag { .. } => {}
+            SrcEffect::WritePipe { drag_id, fd_id, payload } => {
+                let Some(fd) = self.pending_fds.remove(&fd_id) else { return };
+                let done_tx = self.writer_done_tx.clone();
+                let reply_pending = self.reply_pending.clone();
+                let wake = self.wake.clone();
+                if let Some(writer) = ActiveWriter::spawn_lazy(
+                    "rune-layer-drag-write",
+                    fd,
+                    move || payload.resolve(),
+                    MAX_PIPE_WRITE_BYTES,
+                    PIPE_WRITE_TIMEOUT,
+                    move || {
+                        done_tx.send(drag_id).ok();
+                        reply_pending.store(true, Ordering::Release);
+                        if let Some(wake) = wake {
+                            wake();
+                        }
+                    },
+                ) {
+                    if let Some(live) = self.sources.get_mut(&drag_id) {
+                        live.writers.push(writer);
+                    } else {
+                        writer.cancel_and_join();
+                    }
+                } else {
+                    self.writer_done_tx.send(drag_id).ok();
+                    self.reply_pending.store(true, Ordering::Release);
+                    self.wake();
+                }
+            }
+            SrcEffect::CloseFd { fd_id } => {
+                let _ = self.pending_fds.remove(&fd_id);
+            }
+            SrcEffect::CancelWriters { drag_id } => {
+                if let Some(live) = self.sources.get_mut(&drag_id) {
+                    ActiveWriter::cancel_and_join_all(&mut live.writers);
+                }
+            }
+            SrcEffect::DestroySource { drag_id } => {
+                if let Some(mut live) = self.sources.remove(&drag_id) {
+                    ActiveWriter::cancel_and_join_all(&mut live.writers);
+                    drop(live.icon);
+                    live.source.destroy();
+                }
+            }
+            SrcEffect::Complete { drag_id, outcome } => {
+                if let Some(done) = self.pending_done.remove(&drag_id) {
+                    report_done(done, outcome);
+                }
+            }
+            SrcEffect::Flush => {
+                self.needs_flush = true;
+            }
+        }
+    }
+
+    fn on_source_event(&mut self, drag_id: DragId, event: wl_data_source::Event) {
+        if self.tearing_down {
+            return;
+        }
+        let ev = match event {
+            wl_data_source::Event::Target { mime_type } => SrcEvent::Target { drag_id, mime: mime_type },
+            wl_data_source::Event::Action { dnd_action } => {
+                let mask = match dnd_action {
+                    WEnum::Value(a) => a.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                SrcEvent::Action { drag_id, mask }
+            }
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let fd_id = self.next_fd_id;
+                self.next_fd_id = self.next_fd_id.wrapping_add(1).max(1);
+                self.pending_fds.insert(fd_id, fd);
+                SrcEvent::Send { drag_id, mime: mime_type, fd_id }
+            }
+            wl_data_source::Event::DndDropPerformed => SrcEvent::DropPerformed { drag_id },
+            wl_data_source::Event::DndFinished => SrcEvent::Finished { drag_id },
+            wl_data_source::Event::Cancelled => SrcEvent::Cancelled { drag_id },
+            _ => return,
+        };
+        let effects = src_machine::step(&mut self.source_state, ev);
+        for effect in effects {
+            self.apply_source_effect(effect);
+        }
+    }
+}
+
+impl Dispatch<WlDataSource, DragId> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlDataSource,
+        event: wl_data_source::Event,
+        drag_id: &DragId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.dnd.on_source_event(*drag_id, event);
+    }
+}
+
+impl LayerSurface {
+    /// Starts an outgoing Wayland `wl_data_source` drag from this layer-shell surface.
+    ///
+    /// Invokes `done(DragOutcome::Cancelled)` immediately when the surface is closing, no
+    /// `wl_data_device` or press/touch serial is available, or the item offers no MIME data.
+    pub fn begin_drag(
+        &mut self,
+        start: DragOutStart,
+        snapshot: Option<DragImage>,
+        scale: f32,
+        done: Done,
+    ) {
+        if self.state.readiness.closed() || self.state.readiness.closing() {
+            report_done(done, DragOutcome::Cancelled);
+            return;
+        }
+        let Some(serial) = self.state.dnd.drag_serial.get() else {
+            report_done(done, DragOutcome::Cancelled);
+            return;
+        };
+        let Some(manager) = self.globals.data_device_manager() else {
+            report_done(done, DragOutcome::Cancelled);
+            return;
+        };
+        let Some(device) = self.state.dnd.device.clone() else {
+            report_done(done, DragOutcome::Cancelled);
+            return;
+        };
+        let offers: Vec<OfferedMime> = offers_from_item(&start.item);
+        let actions_mask = dnd_action_mask(start.item.operations());
+        let picture = crate::drag_out::picture(&start.item, snapshot);
+        let has_viewporter = self.globals.has_viewporter();
+        let mut prepared_icon: Option<PreparedIcon> = picture.as_ref().and_then(|img| {
+            prepare_icon_with_viewport(img, start.bounds, start.press, scale, has_viewporter)
+        });
+        let drag_id = self.state.dnd.next_drag_id;
+        self.state.dnd.next_drag_id = self.state.dnd.next_drag_id.wrapping_add(1).max(1);
+        self.state.dnd.pending_done.insert(drag_id, done);
+        let version = manager.version();
+        let with_icon = prepared_icon.is_some();
+        let origin_surface = self.surface.id().protocol_id();
+        let effects = src_machine::step(&mut self.state.dnd.source_state, SrcEvent::Start {
+            drag_id,
+            seat: LAYER_SEAT_ID,
+            origin_surface,
+            serial,
+            version,
+            within_app: start.item.drops_within_app(),
+            offers,
+            actions_mask,
+            with_icon,
+        });
+        let qh = self.queue.handle();
+        for effect in effects {
+            match effect {
+                SrcEffect::StartDrag { drag_id, serial, mimes, actions_mask, with_icon, .. } => {
+                    let source = manager.create_data_source(&qh, drag_id);
+                    for mime in mimes {
+                        source.offer(mime);
+                    }
+                    if let Some(mask) = actions_mask {
+                        source.set_actions(DndAction::from_bits_truncate(mask));
+                    }
+                    let icon_surface = if with_icon
+                        && let Some(prep) = prepared_icon.take()
+                        && let Some(shm) = self.globals.shm()
+                    {
+                        let vp = prep.viewport_size.and_then(|_| self.globals.viewporter());
+                        build_icon_surface_with_viewport(
+                            self.globals.compositor(),
+                            &shm,
+                            vp.as_ref(),
+                            &qh,
+                            &prep,
+                            DragIconSurfaceTag,
+                        )
+                    } else {
+                        None
+                    };
+                    device.start_drag(
+                        Some(&source),
+                        &self.surface,
+                        icon_surface.as_ref().map(|i| &i.surface),
+                        serial,
+                    );
+                    self.state.dnd.sources.insert(drag_id, LiveSource {
+                        source,
+                        icon: icon_surface,
+                        writers: Vec::new(),
+                    });
+                }
+                other => self.state.dnd.apply_source_effect(other),
+            }
+        }
+        if self.state.dnd.needs_flush {
+            self.state.dnd.needs_flush = false;
+            self.flush_checked();
+        }
+    }
+}
