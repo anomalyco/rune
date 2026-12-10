@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 rust-version = "1.87"
-name = "accesskit_atspi_common"
+name = "rune-accesskit-atspi-common"
 version = "0.21.1"
 authors = ["The AccessKit contributors"]
 build = false

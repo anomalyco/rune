@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 rust-version = "1.87"
-name = "accesskit_macos"
+name = "rune-accesskit-macos"
 version = "0.27.2"
 authors = ["The AccessKit contributors"]
 build = false

@@ -15,9 +15,6 @@ const FALLBACK_PATCHES: &[&str] = &[
     "winit",
     "sctk-adwaita",
     "parley_engine",
-    "accesskit_windows",
-    "accesskit_atspi_common",
-    "accesskit_macos",
 ];
 
 fn main() {
