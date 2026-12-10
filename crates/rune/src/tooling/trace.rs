@@ -550,6 +550,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
         .elements()
         .iter()
         .map(|e| {
+            let secure = rt.element_is_secure(&e.path);
             let mut v = json!({
                 "path": e.path,
                 "role": e.role,
@@ -571,11 +572,13 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if let Some(ti) = &e.test_id {
                 v["testId"] = ti.clone().into();
             }
-            if let Some(l) = &e.label {
-                v["label"] = l.clone().into();
-            }
-            if let Some(t) = &e.text {
-                v["text"] = t.clone().into();
+            if !secure {
+                if let Some(l) = &e.label {
+                    v["label"] = l.clone().into();
+                }
+                if let Some(t) = &e.text {
+                    v["text"] = t.clone().into();
+                }
             }
             if let Some(c) = e.border_color {
                 v["borderColor"] = c.hex().into();
@@ -596,14 +599,16 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
                 }
                 v["textStyle"] = style;
             }
-            if let Some(h) = &e.help {
-                v["help"] = h.clone().into();
-            }
-            if let Some(d) = &e.description {
-                v["description"] = d.clone().into();
-            }
-            if let Some(s) = &e.selected {
-                v["selected"] = s.clone().into();
+            if !secure {
+                if let Some(h) = &e.help {
+                    v["help"] = h.clone().into();
+                }
+                if let Some(d) = &e.description {
+                    v["description"] = d.clone().into();
+                }
+                if let Some(s) = &e.selected {
+                    v["selected"] = s.clone().into();
+                }
             }
             if let Some(l) = e.level {
                 v["level"] = l.into();
@@ -620,7 +625,6 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if e.busy {
                 v["busy"] = true.into();
             }
-            let secure = rt.element_is_secure(&e.path);
             if secure {
                 v["secure"] = true.into();
             }
@@ -672,7 +676,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if let Some(c) = e.caret && !secure {
                 v["caret"] = c.map(r2).to_vec().into();
             }
-            if let Some(r) = e.edit_range {
+            if let Some(r) = e.edit_range && !secure {
                 v["selection"] = r.to_vec().into();
             }
             if let Some(video) = videos.get(&e.path) {
@@ -724,15 +728,31 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
     // Where the input method's candidate window opens: the window's IME area, in view points.
     if let Some(area) = rt.ime_area { tree["imeArea"] = area.map(r2).to_vec().into(); }
     // The focused field's open composition, not yet part of its text.
-    if let Some((text, cursor)) = rt.focused_preedit() {
+    if rt.focused_index().is_none_or(|i| !rt.tree.node_is_secure(i))
+        && let Some((text, cursor)) = rt.focused_preedit()
+    {
         tree["preedit"] = json!({ "text": text, "cursor": cursor.map(|(a, b)| [a, b]) });
     }
     if let Some(title) = rt.semantic_view().window_title() { tree["title"] = title.into(); }
-    if let Some((text, rect)) = rt.help_tooltip() { tree["tooltip"] = json!({ "text": text, "rect": rect.map(r2) }); }
+    if !rt.help_tooltip_is_secure()
+        && let Some((text, rect)) = rt.help_tooltip()
+    {
+        tree["tooltip"] = json!({ "text": text, "rect": rect.map(r2) });
+    }
     // Where the pointer is and the shape the shell shows for it: `"default`" over an element
     // that sets none (and inherits none) and outside the window.
     if let Some((x, y)) = rt.pointer() { tree["pointer"] = json!({ "at": [r2(x), r2(y)], "cursor": cursor }); }
-    tree["accessibility"] = crate::a11y::dump::json(&rt.accessibility_tree(), false);
+    let mut secure_a11y = crate::runtime::HashSet::default();
+    for (i, n) in rt.tree.nodes.iter().enumerate() {
+        if rt.tree.node_is_secure(i) {
+            secure_a11y.insert(crate::a11y::tree::element_id(n.id).0);
+        }
+    }
+    if rt.help_tooltip_is_secure() {
+        secure_a11y.insert(crate::a11y::tree::TOOLTIP.0);
+    }
+    tree["accessibility"] =
+        crate::a11y::dump::json_redacted(&rt.accessibility_tree(), false, &secure_a11y);
     tree
 }
 

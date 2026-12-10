@@ -307,6 +307,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn node_is_secure(self, i: usize) -> bool {
+        self.core.tree.node_is_secure(i)
+    }
+
+    #[inline(always)]
     pub(crate) fn is_node_read_only(self, i: usize) -> bool {
         self.core.is_node_read_only(i)
     }

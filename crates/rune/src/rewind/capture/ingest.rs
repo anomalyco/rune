@@ -53,7 +53,7 @@ pub(crate) fn snapshot_semantic_core(
     for (idx, e) in elements.iter().enumerate() {
         let secure = path_to_node
             .get(e.path.as_str())
-            .is_some_and(|&(ni, _)| rt.tree.nodes[ni].is_secure())
+            .is_some_and(|&(ni, _)| rt.tree.node_is_secure(ni))
             || rt.tree.element_is_secure(&e.path);
         if secure {
             secure_nodes = secure_nodes.saturating_add(1);
@@ -265,8 +265,8 @@ pub(crate) fn prepare_runecap_core(
             }
         }
         let mut secure_node_ids: HashSet<u64> = HashSet::default();
-        for n in &rt.tree.nodes {
-            if n.is_secure() {
+        for (ni, n) in rt.tree.nodes.iter().enumerate() {
+            if rt.tree.node_is_secure(ni) {
                 secure_node_ids.insert(n.id.0);
             }
         }

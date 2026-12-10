@@ -663,6 +663,7 @@ impl RuntimeCore {
     /// Reports each link as its own element after its text, which hands it its focus.
     pub(in crate::runtime) fn link_elements(&self, elements: &mut Vec<ElementInfo>) {
         for i in 0..self.tree.nodes.len() {
+            if self.tree.node_is_secure(i) { continue; }
             let n = &self.tree.nodes[i];
             let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) else { continue };
             let Some(at) = elements.iter().position(|e| e.path == n.path) else { continue };

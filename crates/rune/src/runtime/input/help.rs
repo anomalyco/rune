@@ -179,6 +179,16 @@ impl RuntimeCore {
     #[inline]
     pub fn help_tooltip(&self) -> Option<(&str, [f32; 4])> { self.pointer.help_tooltip() }
 
+    /// Whether the currently open tooltip belongs to a secure element or secure container.
+    #[inline]
+    pub(crate) fn help_tooltip_is_secure(&self) -> bool {
+        self.pointer
+            .help
+            .state
+            .target()
+            .is_some_and(|t| self.tree.element_is_secure(&t.path))
+    }
+
     /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
     pub(in crate::runtime) fn tooltip_waiting(&self) -> bool {
         self.pointer.tooltip_waiting(self.clock, self.help_look().fade)
