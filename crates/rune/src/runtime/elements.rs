@@ -479,7 +479,7 @@ impl RuntimeCore {
                     key: n.key.as_deref().map(str::to_owned),
                     test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
                     role: n.role(),
-                    label: n.label.as_deref().map(str::to_owned),
+                    label: (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten(),
                     text: match &n.text() {
                         Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
                         // A text built from several (a rolling label's glyphs) reads as its label.
@@ -540,8 +540,8 @@ impl RuntimeCore {
                     caret: self.caret_rect(&self.tree.nodes, i),
                     edit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
                     drag_out: n.handlers.drag_out.is_some(),
-                    help: self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned()),
-                    description: n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned),
+                    help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
+                    description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
                     selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
                         let (a, b) = selectable::range_in(&sel_ranges, i)?;
                         t.copy_slice(a as u32, b as u32)

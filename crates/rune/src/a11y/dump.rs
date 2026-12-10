@@ -5,7 +5,7 @@
 use accesskit::{Action, Node, NodeId, Role, Toggled, TreeUpdate};
 use serde_json::{Value, json};
 
-use crate::runtime::HashMap;
+use crate::runtime::{HashMap, HashSet};
 
 pub(super) const ACTIONS: [(Action, &str); 17] = [
     (Action::Click, "click"), (Action::Focus, "focus"), (Action::ShowContextMenu, "context-menu"),
@@ -24,14 +24,28 @@ struct Tree<'a> {
     focus: NodeId,
     /// Leave out each text field's runs (their characters' geometry): goldens read the field.
     runs: bool,
+    /// AccessKit node IDs whose sensitive text fields must be stripped for untrusted inspect/trace
+    /// output (live OS screen-reader trees stay untouched).
+    secure: Option<&'a HashSet<u64>>,
 }
 
 /// `update` (a whole tree) as nested JSON from its root.
 pub(crate) fn json(update: &TreeUpdate, runs: bool) -> Value {
+    json_inner(update, runs, None)
+}
+
+/// `update` as nested JSON for inspect/trace output, stripping sensitive text fields
+/// (`name`, `value`, `description`, `placeholder`, `url`, `selection`, `chars`) on every node
+/// in `secure` and its descendants while leaving live OS screen-reader trees untouched.
+pub(crate) fn json_redacted(update: &TreeUpdate, runs: bool, secure: &HashSet<u64>) -> Value {
+    json_inner(update, runs, Some(secure))
+}
+
+fn json_inner(update: &TreeUpdate, runs: bool, secure: Option<&HashSet<u64>>) -> Value {
     let nodes = update.nodes.iter().map(|(id, n)| (id.0, n)).collect();
-    let tree = Tree { nodes, focus: update.focus, runs };
+    let tree = Tree { nodes, focus: update.focus, runs, secure };
     let root = update.tree.as_ref().map_or_else(|| super_root(update), |t| t.root);
-    tree.node(root, [0.0, 0.0], true).unwrap_or(Value::Null)
+    tree.node(root, [0.0, 0.0], true, false).unwrap_or(Value::Null)
 }
 
 fn super_root(update: &TreeUpdate) -> NodeId {
@@ -39,9 +53,15 @@ fn super_root(update: &TreeUpdate) -> NodeId {
 }
 
 impl Tree<'_> {
-    fn node(&self, id: NodeId, origin: [f64; 2], root: bool) -> Option<Value> {
+    #[inline]
+    fn is_secure(&self, id: NodeId) -> bool {
+        self.secure.is_some_and(|s| s.contains(&id.0))
+    }
+
+    fn node(&self, id: NodeId, origin: [f64; 2], root: bool, ancestor_secure: bool) -> Option<Value> {
         let n = *self.nodes.get(&id.0)?;
         if (n.role() == Role::TextRun || matches!(n.class_name(), Some("\x1frune-lines" | "\x1frune-line"))) && !self.runs { return None; }
+        let secure = ancestor_secure || self.is_secure(id);
         // The root's transform scales points to pixels; below it, offsets are points.
         let origin = match n.transform().filter(|_| !root) {
             Some(t) => { let c = t.as_coeffs(); [origin[0] + c[4], origin[1] + c[5]] }
@@ -50,10 +70,12 @@ impl Tree<'_> {
         let mut v = json!({ "role": super::roles::name(n.role()) });
         if let Some(rd) = n.role_description() { v["roleDescription"] = rd.into(); }
         if let Some(key) = n.author_id() { v["key"] = key.into(); }
-        if let Some(name) = self.name(n) { v["name"] = name.into(); }
-        if n.role() != Role::Label && let Some(value) = n.value() { v["value"] = value.into(); }
-        if let Some(d) = n.description() { v["description"] = d.into(); }
-        if let Some(p) = n.placeholder() { v["placeholder"] = p.into(); }
+        if !secure {
+            if let Some(name) = self.name(n) { v["name"] = name.into(); }
+            if n.role() != Role::Label && let Some(value) = n.value() { v["value"] = value.into(); }
+            if let Some(d) = n.description() { v["description"] = d.into(); }
+            if let Some(p) = n.placeholder() { v["placeholder"] = p.into(); }
+        }
         if n.numeric_value().is_some()
             || n.min_numeric_value().is_some()
             || n.max_numeric_value().is_some()
@@ -81,7 +103,7 @@ impl Tree<'_> {
         if let Some(r) = n.row_span() { v["rowSpan"] = r.into(); }
         if let Some(c) = n.column_span() { v["columnSpan"] = c.into(); }
         if let Some(k) = n.keyboard_shortcut() { v["shortcut"] = k.into(); }
-        if let Some(url) = n.url() { v["url"] = url.into(); }
+        if !secure && let Some(url) = n.url() { v["url"] = url.into(); }
         if let Some(a) = n.active_descendant().and_then(|a| self.nodes.get(&a.0)) {
             v["activeDescendant"] = a.author_id().map_or(Value::Null, Into::into);
         }
@@ -178,13 +200,13 @@ impl Tree<'_> {
             v["bounds"] = json!([r1(b.x0 + origin[0]), r1(b.y0 + origin[1]), r1(b.width()), r1(b.height())]);
         }
         if let Some(y) = n.scroll_y() { v["scroll"] = json!([r1(n.scroll_x().unwrap_or(0.0)), r1(y), r1(n.scroll_y_max().unwrap_or(0.0))]); }
-        if let Some(sel) = n.text_selection() {
+        if !secure && let Some(sel) = n.text_selection() {
             v["selection"] = json!([sel.anchor.node.0 & 0xffff, sel.anchor.character_index, sel.focus.node.0 & 0xffff, sel.focus.character_index]);
         }
-        if n.role() == Role::TextRun {
+        if !secure && n.role() == Role::TextRun {
             v["chars"] = n.character_lengths().len().into();
         }
-        let children: Vec<Value> = n.children().iter().filter_map(|c| self.node(*c, origin, false)).collect();
+        let children: Vec<Value> = n.children().iter().filter_map(|c| self.node(*c, origin, false, secure)).collect();
         if !children.is_empty() { v["children"] = Value::Array(children); }
         Some(v)
     }
@@ -202,6 +224,7 @@ impl Tree<'_> {
 
     fn descendant_labels(&self, n: &Node, out: &mut String, count: &mut usize) {
         for c in n.children() {
+            if self.is_secure(*c) { continue; }
             let Some(c) = self.nodes.get(&c.0) else { continue };
             match c.role() {
                 Role::Label => if let Some(v) = c.value() {

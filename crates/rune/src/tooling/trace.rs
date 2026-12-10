@@ -742,7 +742,17 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
     // Where the pointer is and the shape the shell shows for it: `"default`" over an element
     // that sets none (and inherits none) and outside the window.
     if let Some((x, y)) = rt.pointer() { tree["pointer"] = json!({ "at": [r2(x), r2(y)], "cursor": cursor }); }
-    tree["accessibility"] = crate::a11y::dump::json(&rt.accessibility_tree(), false);
+    let mut secure_a11y = crate::runtime::HashSet::default();
+    for (i, n) in rt.tree.nodes.iter().enumerate() {
+        if rt.tree.node_is_secure(i) {
+            secure_a11y.insert(crate::a11y::tree::element_id(n.id).0);
+        }
+    }
+    if rt.help_tooltip_is_secure() {
+        secure_a11y.insert(crate::a11y::tree::TOOLTIP.0);
+    }
+    tree["accessibility"] =
+        crate::a11y::dump::json_redacted(&rt.accessibility_tree(), false, &secure_a11y);
     tree
 }
 
