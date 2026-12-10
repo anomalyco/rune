@@ -35,46 +35,28 @@ pub(super) fn trim_common_edges(
     new_full: &[Instance],
     skip_prefix: usize,
 ) -> (usize, usize) {
-    let shared = old_full.len().min(new_full.len());
+    let (old_len, new_len) = (old_full.len(), new_full.len());
+    let shared = old_len.min(new_len);
     let mut start = skip_prefix.min(shared);
     debug_assert!(
         same_block(&old_full[..start], &new_full[..start]),
         "Damage skip_prefix [0..{start}) differed from previous instances"
     );
+    let same =
+        |o: usize, n: usize, len: usize| same_block(&old_full[o..o + len], &new_full[n..n + len]);
 
-    while start + FAST_BLOCK <= shared
-        && same_block(
-            &old_full[start..start + FAST_BLOCK],
-            &new_full[start..start + FAST_BLOCK],
-        )
-    {
-        start += FAST_BLOCK;
-    }
-    while start < shared
-        && bytemuck::bytes_of(&old_full[start]) == bytemuck::bytes_of(&new_full[start])
-    {
-        start += 1;
+    for step in [FAST_BLOCK, 1] {
+        while start + step <= shared && same(start, start, step) {
+            start += step;
+        }
     }
 
     let max_end = shared - start;
     let mut end = 0usize;
-    let old_len = old_full.len();
-    let new_len = new_full.len();
-    while end + FAST_BLOCK <= max_end {
-        let next_end = end + FAST_BLOCK;
-        if !same_block(
-            &old_full[old_len - next_end..old_len - end],
-            &new_full[new_len - next_end..new_len - end],
-        ) {
-            break;
+    for step in [FAST_BLOCK, 1] {
+        while end + step <= max_end && same(old_len - end - step, new_len - end - step, step) {
+            end += step;
         }
-        end = next_end;
-    }
-    while end < max_end
-        && bytemuck::bytes_of(&old_full[old_len - end - 1])
-            == bytemuck::bytes_of(&new_full[new_len - end - 1])
-    {
-        end += 1;
     }
 
     (start, end)

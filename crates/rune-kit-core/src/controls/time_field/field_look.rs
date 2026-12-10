@@ -8,67 +8,38 @@ macro_rules! field_look_setters {
     ($($kind:ident),* $(,)?) => {
         $( field_look_setters!(@$kind); )*
     };
-    (@label) => {
+    (@label) => { field_look_setters!(@set
         /// Accessible name for the control (not drawn; wrap in [`crate::Field`] for a visible
         /// label).
-        pub fn label(mut self, label: impl Into<String>) -> Self {
-            self.label = Some(label.into());
-            self
-        }
-    };
-    (@description) => {
+        label(label: impl Into<String>) label = Some(label.into())); };
+    (@description) => { field_look_setters!(@set
         /// Accessible description for the control (not drawn).
-        pub fn description(mut self, description: impl Into<String>) -> Self {
-            self.description = Some(description.into());
-            self
-        }
-    };
-    (@large) => {
+        description(description: impl Into<String>) description = Some(description.into())); };
+    (@large) => { field_look_setters!(@set
         /// Uses the large field height (`FieldMetrics::large_height`, 32 pt by default).
-        pub fn large(mut self) -> Self {
-            self.large = true;
-            self
-        }
-    };
-    (@text_style) => {
+        large() large = true); };
+    (@text_style) => { field_look_setters!(@set
         /// Overrides the control's text style (defaults to `k.ty.ui_compact`).
-        pub fn text_style(mut self, style: TextStyle) -> Self {
-            self.style = Some(style);
-            self
-        }
-    };
-    (@height) => {
+        text_style(style: TextStyle) style = Some(style)); };
+    (@height) => { field_look_setters!(@set
         /// Overrides the box height in points (clamped to at least one point).
-        pub fn height(mut self, points: f32) -> Self {
-            self.height = Some(points.max(1.0));
-            self
-        }
-    };
-    (@width) => {
+        height(points: f32) height = Some(points.max(1.0))); };
+    (@width) => { field_look_setters!(@set
         /// Width in points; pass `None` to fill the parent (such as a [`crate::Field`]).
-        pub fn width(mut self, width: Option<f32>) -> Self {
-            self.width = width;
-            self
-        }
-    };
-    (@plain) => {
+        width(width: Option<f32>) width = width); };
+    (@plain) => { field_look_setters!(@set
         /// Borderless appearance with no fill, shadow, hover tint, or focus outline.
-        pub fn plain(mut self) -> Self {
-            self.plain = true;
-            self
-        }
-    };
-    (@invalid) => {
+        plain() plain = true); };
+    (@invalid) => { field_look_setters!(@set
         /// Marks the field invalid in addition to internal validation.
-        pub fn invalid(mut self, invalid: bool) -> Self {
-            self.invalid = invalid;
-            self
-        }
-    };
-    (@read_only) => {
+        invalid(invalid: bool) invalid = invalid); };
+    (@read_only) => { field_look_setters!(@set
         /// Keeps focus, caret, and navigation while refusing edits, stepping, and clearing.
-        pub fn read_only(mut self, read_only: bool) -> Self {
-            self.read_only = read_only;
+        read_only(read_only: bool) read_only = read_only); };
+    (@set $(#[$doc:meta])* $name:ident($($arg:ident: $ty:ty)?) $field:ident = $value:expr) => {
+        $(#[$doc])*
+        pub fn $name(mut self, $($arg: $ty)?) -> Self {
+            self.$field = $value;
             self
         }
     };

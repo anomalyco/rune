@@ -22,57 +22,22 @@ pub mod shader_consts {
     include!(concat!(env!("OUT_DIR"), "/shader_consts.rs"));
 }
 
-pub use bounds::LAYER_AFFINE_PARAM;
-pub use bounds::LayerTransform;
-pub use bounds::affine_bounds;
-pub use bounds::invert_affine_2x3;
-pub use bounds::turned_bounds;
-pub use bounds::unturn_point_2x3;
-pub use homography::LAYER_PERSPECTIVE_PARAM;
-pub use homography::PERSPECTIVE_W_EPS;
-pub use homography::homography_bounds_f64;
-pub use homography::homography_jacobian_2x2;
-pub use homography::invert_homography_3x3;
-pub use homography::mul_homography_3x3;
-pub use homography::perspective_approx_affine;
-pub use homography::perspective_bounds;
-pub use homography::translate_homography_3x3;
-pub use homography::unturn_point_3x3;
-pub use instance::Globals;
-pub use instance::INSTANCE_WORDS;
-pub use instance::Instance;
-pub use instance::KIND_BACKDROP_BLUR;
-pub use instance::KIND_DASHED;
-pub use instance::KIND_EFFECT;
-pub use instance::KIND_GLYPH;
-pub use instance::KIND_GRADIENT;
-pub use instance::KIND_IMAGE;
-pub use instance::KIND_INSET;
-pub use instance::KIND_LAYER;
-pub use instance::KIND_LAYER_END;
-pub use instance::KIND_RADIAL;
-pub use instance::KIND_RECT;
-pub use instance::KIND_SEGMENT;
-pub use instance::KIND_SHADOW;
-pub use instance::KIND_TRIANGLE;
-pub use instance::Kind;
-pub use instance::NO_CLIP;
-pub use instance::OpacityFields;
-pub use instance::STOP_FADE_BIAS;
-pub use instance::effect_mark;
-pub use instance::f16_bits_to_f32;
-pub use instance::pack_clip_radii;
-pub use instance::pack_fade;
-pub use instance::pack_u64_f32;
-pub use instance::unpack_clip_radii;
-pub use instance::unpack_fade;
-pub use instance::unpack_u64_f32;
-pub use instance::word;
-pub use layer::ClipCurve;
-pub use layer::LayerSpec;
-pub use layer::MAX_LAYER_BLUR_SIGMA;
-pub use layer::layer_blur_sigma;
+pub use bounds::{
+    LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds,
+    unturn_point_2x3,
+};
+pub use homography::{
+    LAYER_PERSPECTIVE_PARAM, PERSPECTIVE_W_EPS, homography_bounds_f64, homography_jacobian_2x2,
+    invert_homography_3x3, mul_homography_3x3, perspective_approx_affine, perspective_bounds,
+    translate_homography_3x3, unturn_point_3x3,
+};
+pub use instance::{
+    Globals, INSTANCE_WORDS, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH,
+    KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
+    KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, NO_CLIP, OpacityFields, STOP_FADE_BIAS,
+    effect_mark, f16_bits_to_f32, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
+    unpack_fade, unpack_u64_f32, word,
+};
+pub use layer::{ClipCurve, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma};
 pub use place::Points;
-pub use rune_core::Blend;
-pub use rune_core::BlendMode;
-pub use rune_core::Color;
+pub use rune_core::{Blend, BlendMode, Color};
