@@ -74,7 +74,7 @@ impl DatePickerConfig {
             toggle_ctx.map(|(lens, min, max)| {
                 let (lens, cal, bk, today) = (
                     Rc::clone(lens),
-                    format!("{prefix}-calendar"),
+                    [prefix, "-calendar"].concat(),
                     button_key,
                     self.today,
                 );
@@ -110,8 +110,8 @@ impl DatePickerConfig {
         B::State: PickerState,
     {
         let (min, max, is_disabled) = constraints;
-        let popover_key = format!("{prefix}-popover");
-        let calendar_key = format!("{prefix}-calendar");
+        let popover_key = [prefix, "-popover"].concat();
+        let calendar_key = [prefix, "-calendar"].concat();
         let picker_btn_key = seg_key(prefix, "picker");
         let popover_label = common
             .label
@@ -329,7 +329,7 @@ impl DateField {
             &prefix,
             DateBackend {
                 spec: spec.clone(),
-                calendar_key: Rc::from(format!("{prefix}-calendar").as_str()),
+                calendar_key: Rc::from([prefix.as_str(), "-calendar"].concat()),
                 today: self.picker.today,
                 show_picker: self.show_picker,
             },
@@ -360,7 +360,7 @@ impl DateField {
             self.picker.build_button(
                 &prefix,
                 picker_open,
-                Some(content_key(&format!("{prefix}-popover"))),
+                Some(content_key(&[prefix.as_str(), "-popover"].concat())),
                 self.common.disabled || self.common.read_only,
                 None,
                 wire.as_ref()

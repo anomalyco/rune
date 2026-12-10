@@ -163,8 +163,17 @@ fn enter_next_stage(
     Some(effect)
 }
 
+#[cold]
+#[inline(never)]
 fn missing(what: &str) -> CliError {
     CliError::new(format!("internal pipeline error: missing {what}"))
+}
+
+/// Formats a `{err_prefix}: {err}` failure off the hot path.
+#[cold]
+#[inline(never)]
+fn prefixed_err(err_prefix: &str, err: &dyn std::fmt::Display) -> CliError {
+    CliError::new(format!("{err_prefix}: {err}"))
 }
 
 /// Executes `rune preview`.
@@ -287,11 +296,11 @@ fn write_json_pretty_stdout(value: &serde_json::Value, err_prefix: &str) -> Resu
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     serde_json::to_writer_pretty(&mut writer, value)
-        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))?;
+        .map_err(|e| prefixed_err(err_prefix, &e))?;
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())
-        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))
+        .map_err(|e| prefixed_err(err_prefix, &e))
 }
 
 fn run_verify(bundle_dir: &Path, json_output: bool) -> Result<(), CliError> {

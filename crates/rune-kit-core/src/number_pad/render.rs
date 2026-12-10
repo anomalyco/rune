@@ -107,7 +107,7 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
 
     let mut enabled_grid: Vec<NavRow> = Vec::with_capacity(5);
     let mut main_grid = el()
-        .key(format!("{}-grid", spec.prefix))
+        .key([spec.prefix.as_str(), "-grid"].concat())
         .w_full()
         .grid_columns(&[GridTrack::new(0.0, 1.0); 3])
         .gaps(gap, gap);
@@ -118,7 +118,7 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
             match slot {
                 Some(key) => {
                     let is_disabled = key_is_disabled(&spec, key);
-                    let elem_key = format!("{}-{}", spec.prefix, key.key_suffix());
+                    let elem_key = [spec.prefix.as_str(), "-", key.key_suffix()].concat();
                     nav_row.push((!is_disabled).then(|| (key, elem_key.clone())));
                     main_grid = main_grid.child(build_key(
                         &spec,
@@ -152,14 +152,14 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
     if !rows.extra_row.is_empty() {
         let tracks = vec![GridTrack::new(0.0, 1.0); rows.extra_row.len()];
         let mut extra_el = el()
-            .key(format!("{}-extra", spec.prefix))
+            .key([spec.prefix.as_str(), "-extra"].concat())
             .w_full()
             .grid_columns(&tracks)
             .gaps(gap, gap);
         let mut nav_row = Vec::with_capacity(rows.extra_row.len());
         for &key in &rows.extra_row {
             let is_disabled = key_is_disabled(&spec, key);
-            let elem_key = format!("{}-{}", spec.prefix, key.key_suffix());
+            let elem_key = [spec.prefix.as_str(), "-", key.key_suffix()].concat();
             nav_row.push((!is_disabled).then(|| (key, elem_key.clone())));
             extra_el = extra_el.child(build_key(
                 &spec,

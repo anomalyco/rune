@@ -43,11 +43,11 @@ fn rubber_band(excess: f32, limit: f32) -> f32 {
 }
 
 /// Standard swipe row sliding foreground content key: `{key}-content`.
-pub fn swipe_content_key(key: &str) -> String { format!("{key}-content") }
+pub fn swipe_content_key(key: &str) -> String { [key, "-content"].concat() }
 /// Standard revealed swipe action button key: `{row_key}-action-{action_id}`.
-pub fn swipe_action_key(row_key: &str, action_id: &str) -> String { format!("{row_key}-action-{action_id}") }
+pub fn swipe_action_key(row_key: &str, action_id: &str) -> String { [row_key, "-action-", action_id].concat() }
 /// Standard companion context-menu overlay key: `{key}-context-menu`.
-pub fn swipe_menu_key(key: &str) -> String { format!("{key}-context-menu") }
+pub fn swipe_menu_key(key: &str) -> String { [key, "-context-menu"].concat() }
 
 /// Which edge of a row hosts a revealed swipe action tray.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

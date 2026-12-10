@@ -54,9 +54,9 @@ impl DiffState {
         let wrapped = self.has_annotation.get() && self.row_has_annotations(row);
         match (self.mode, wrapped) {
             (DiffMode::Unified, false) => Some(key.to_owned()),
-            (DiffMode::Unified, true) => Some(format!("{key}/line")),
-            (DiffMode::Split, false) => Some(format!("{key}/{}", side_key(c.at.side))),
-            (DiffMode::Split, true) => Some(format!("{key}/line/{}", side_key(c.at.side))),
+            (DiffMode::Unified, true) => Some([key, "/line"].concat()),
+            (DiffMode::Split, false) => Some([key, "/", side_key(c.at.side)].concat()),
+            (DiffMode::Split, true) => Some([key, "/line/", side_key(c.at.side)].concat()),
         }
     }
 
