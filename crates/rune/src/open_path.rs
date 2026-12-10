@@ -591,7 +591,7 @@ async fn run_linux_portal(request: PathRequest) {
         PathAction::Open => {
             if let Some(conn) = conn {
                 crate::platform::portal::register_app_id(&conn).await;
-                match open_uri_portal(&conn, &resolved, "OpenFile", RPC_TIMEOUT).await {
+                match Box::pin(open_uri_portal(&conn, &resolved, "OpenFile", RPC_TIMEOUT)).await {
                     PortalStep::Done => { conn.close().await.ok(); return; }
                     PortalStep::Failed(msg) => {
                         conn.close().await.ok();
@@ -626,7 +626,7 @@ async fn run_linux_portal(request: PathRequest) {
                     }
                 }
                 crate::platform::portal::register_app_id(&conn).await;
-                match open_uri_portal(&conn, &resolved, "OpenDirectory", RPC_TIMEOUT).await {
+                match Box::pin(open_uri_portal(&conn, &resolved, "OpenDirectory", RPC_TIMEOUT)).await {
                     PortalStep::Done => { conn.close().await.ok(); return; }
                     PortalStep::Failed(msg) => {
                         conn.close().await.ok();

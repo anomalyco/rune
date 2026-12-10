@@ -173,7 +173,7 @@ async fn setup_session() -> zbus::Result<(Connection, MessageStream, zbus::proxy
 
 async fn run(events_tx: Sender<WorkerEvent>, events_rx: Receiver<WorkerEvent>) {
     let Some(Ok((conn, mut coord_owners, mut disconnects))) =
-        portal::timeout(CONNECT_TIMEOUT, setup_session()).await
+        portal::timeout(CONNECT_TIMEOUT, Box::pin(setup_session())).await
     else {
         // No reachable session bus: degrade silently as a no-op without blocking UI.
         return;
@@ -201,7 +201,7 @@ async fn run(events_tx: Sender<WorkerEvent>, events_rx: Receiver<WorkerEvent>) {
                     multiprocess = want_multi;
                     for entry in entries.values_mut() {
                         let actions = entry.machine.set_multiprocess(multiprocess);
-                        execute_actions(&conn, &events_tx, entry, actions).await;
+                        run_actions(&conn, &events_tx, entry, actions).await;
                     }
                 }
                 for update in updates {
@@ -217,11 +217,11 @@ async fn run(events_tx: Sender<WorkerEvent>, events_rx: Receiver<WorkerEvent>) {
                         if is_new && multiprocess {
                             let prep = entry.machine.set_multiprocess(true);
                             let local = entry.machine.set_local(update.state);
-                            execute_actions(&conn, &events_tx, entry, prep).await;
-                            execute_actions(&conn, &events_tx, entry, local).await;
+                            run_actions(&conn, &events_tx, entry, prep).await;
+                            run_actions(&conn, &events_tx, entry, local).await;
                         } else {
                             let actions = entry.machine.set_local(update.state);
-                            execute_actions(&conn, &events_tx, entry, actions).await;
+                            run_actions(&conn, &events_tx, entry, actions).await;
                         }
                     }
                 }
@@ -231,20 +231,20 @@ async fn run(events_tx: Sender<WorkerEvent>, events_rx: Receiver<WorkerEvent>) {
                     multiprocess = want_multi;
                     for entry in entries.values_mut() {
                         let actions = entry.machine.set_multiprocess(multiprocess);
-                        execute_actions(&conn, &events_tx, entry, actions).await;
+                        run_actions(&conn, &events_tx, entry, actions).await;
                     }
                 }
             }
             Wake::Event(Some(WorkerEvent::PeerReport { desktop_id, sender, contribution })) => {
                 if let Some(entry) = entries.get_mut(&desktop_id) {
                     let actions = entry.machine.on_peer_report(&sender, &my_unique_name, contribution);
-                    execute_actions(&conn, &events_tx, entry, actions).await;
+                    run_actions(&conn, &events_tx, entry, actions).await;
                 }
             }
             Wake::Event(Some(WorkerEvent::PeerClear { desktop_id, sender })) => {
                 if let Some(entry) = entries.get_mut(&desktop_id) {
                     let actions = entry.machine.on_peer_clear(&sender, &my_unique_name);
-                    execute_actions(&conn, &events_tx, entry, actions).await;
+                    run_actions(&conn, &events_tx, entry, actions).await;
                 }
             }
             Wake::CoordOwner(Some(Ok(msg))) => {
@@ -253,7 +253,7 @@ async fn run(events_tx: Sender<WorkerEvent>, events_rx: Receiver<WorkerEvent>) {
                     && let Some(entry) = entries.get_mut(desktop_id)
                 {
                     let actions = entry.machine.on_owner_changed(&new_owner, &my_unique_name);
-                    execute_actions(&conn, &events_tx, entry, actions).await;
+                    run_actions(&conn, &events_tx, entry, actions).await;
                 }
             }
             Wake::CoordOwner(Some(Err(_))) => {}
@@ -265,13 +265,25 @@ async fn run(events_tx: Sender<WorkerEvent>, events_rx: Receiver<WorkerEvent>) {
                     if vanished.starts_with(':') {
                         for entry in entries.values_mut() {
                             let actions = entry.machine.on_name_removed(vanished);
-                            execute_actions(&conn, &events_tx, entry, actions).await;
+                            run_actions(&conn, &events_tx, entry, actions).await;
                         }
                     }
                 }
             }
             Wake::Event(None) | Wake::CoordOwner(None) | Wake::Disconnect(None) => break,
         }
+    }
+}
+
+/// Boxes non-empty D-Bus action batches so `execute_actions` stays off `run`'s steady-state future.
+async fn run_actions(
+    conn: &Connection,
+    events_tx: &Sender<WorkerEvent>,
+    entry: &mut EntryRuntime,
+    actions: Vec<PeerAction>,
+) {
+    if !actions.is_empty() {
+        Box::pin(execute_actions(conn, events_tx, entry, actions)).await;
     }
 }
 

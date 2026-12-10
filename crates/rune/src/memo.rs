@@ -530,6 +530,7 @@ pub(crate) struct Guard(bool);
 impl Guard {
     /// The cache back, and the `Cx` reads of the memos this build reused. Unused memos stay
     /// until [`MemoCache::keep_since`], since a commit may build its view more than once.
+    #[track_caller]
     pub(crate) fn finish(mut self) -> (MemoCache, Replayed) {
         self.0 = false;
         let Scope { cache, replayed, .. } = SCOPES.with_borrow_mut(|s| s.pop()).expect("memo scope");
