@@ -152,31 +152,41 @@ fn decode_mask(mask: &MaskData<'_>, w: u32, h: u32) -> Option<Vec<u8>> {
         }
     } else {
         let row_bytes = (wu.checked_mul(mask.bpp as usize)?).div_ceil(8);
-        if src.len() < row_bytes.checked_mul(hu)? {
+        let total_src = row_bytes.checked_mul(hu)?;
+        if src.len() < total_src {
             return None;
         }
-        for y in 0..hu {
-            let srow = &src[y * row_bytes..(y + 1) * row_bytes];
-            let drow = &mut out[y * wu..(y + 1) * wu];
-            match mask.bpp {
-                1 => {
+        match mask.bpp {
+            1 if len > 0 => {
+                for (srow, drow) in
+                    src[..total_src].chunks_exact(row_bytes).zip(out.chunks_exact_mut(wu))
+                {
                     for (x, dst) in drow.iter_mut().enumerate() {
                         *dst = ((srow[x >> 3] >> (7 - (x & 7))) & 1) * 255;
                     }
                 }
-                2 => {
+            }
+            2 if len > 0 => {
+                for (srow, drow) in
+                    src[..total_src].chunks_exact(row_bytes).zip(out.chunks_exact_mut(wu))
+                {
                     for (x, dst) in drow.iter_mut().enumerate() {
                         *dst = ((srow[x >> 2] >> (6 - ((x & 3) * 2))) & 3) * 85;
                     }
                 }
-                4 => {
+            }
+            4 if len > 0 => {
+                for (srow, drow) in
+                    src[..total_src].chunks_exact(row_bytes).zip(out.chunks_exact_mut(wu))
+                {
                     for (x, dst) in drow.iter_mut().enumerate() {
                         *dst = ((srow[x >> 1] >> (4 - ((x & 1) * 4))) & 0xF) * 17;
                     }
                 }
-                8 => drow.copy_from_slice(&srow[..wu]),
-                _ => return None,
             }
+            8 => out.copy_from_slice(&src[..len]),
+            1 | 2 | 4 => {}
+            _ => return None,
         }
     }
     Some(out)

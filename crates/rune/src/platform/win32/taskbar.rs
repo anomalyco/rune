@@ -73,9 +73,30 @@ fn run(from: Receiver<Job>) {
     let started = crate::time::now();
     let Some(list) = list() else { return };
     eprintln!("rune: taskbar: the shell's object in {} µs off the UI thread", started.elapsed().as_micros());
+    const MAX_BATCH: usize = 64;
     let mut icons = HashMap::new();
-    while let Ok(job) = from.recv() {
-        apply(&list, &mut icons, HWND(job.hwnd as *mut _), &job.before, &job.state);
+    let mut batch: Vec<Job> = Vec::new();
+    while let Ok(first) = from.recv() {
+        batch.clear();
+        batch.push(first);
+        for _ in 1..MAX_BATCH {
+            let Ok(next) = from.try_recv() else { break };
+            if let Some(prev) = batch.iter_mut().find(|j| j.hwnd == next.hwnd) {
+                if next.before != prev.state {
+                    // Explorer restarted (`TaskbarButtonCreated` sent `before = default()`):
+                    // reset `before` too so every active field is re-applied to the new button.
+                    prev.before = next.before;
+                }
+                // Advance to the latest target `state` while preserving `prev.before` on normal
+                // incremental transitions.
+                prev.state = next.state;
+            } else {
+                batch.push(next);
+            }
+        }
+        for job in batch.drain(..) {
+            apply(&list, &mut icons, HWND(job.hwnd as *mut _), &job.before, &job.state);
+        }
     }
 }
 /// Flashes `window`'s taskbar button twice and leaves it lit until the window comes forward,
