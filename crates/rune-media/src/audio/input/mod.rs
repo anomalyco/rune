@@ -10,7 +10,10 @@
 //! - [`AudioInputStream::open_silent`] and [`AudioInputStream::open_synthetic`] for deterministic
 //!   headless and CI testing without microphone hardware.
 
+mod config;
 mod devices;
+mod error;
+mod feeder;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", test))]
@@ -32,20 +35,23 @@ use unsupported as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
-use super::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
+use crate::audio::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
+
 use crate::lock::lock;
 use crate::recorder::{Level, Meter};
 use crate::video::WakerSlot;
-pub use devices::{AudioInputDevice, list_audio_input_devices};
+pub use config::AudioInputConfig;
+use config::ValidatedInputConfig;
 #[cfg(test)]
 use devices::normalize_input_devices;
-use devices::clean_device_string;
-use ring::{DEFAULT_INPUT_BUFFER_SAMPLES, MAX_INPUT_BUFFER_SAMPLES, SampleRing, chunk_rms_peak};
+pub use devices::{AudioInputDevice, list_audio_input_devices};
+pub use error::{AudioInputError, AudioInputState};
+pub use feeder::AudioInputFeeder;
+use ring::{SampleRing, chunk_rms_peak};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 /// Default capture sample rate (48 kHz).
 pub(crate) const DEFAULT_INPUT_SAMPLE_RATE: u32 = 48_000;
@@ -55,206 +61,6 @@ pub(crate) const DEFAULT_INPUT_CHANNELS: u16 = 1;
 /// Callback invoked whenever a chunk of live interleaved `f32` PCM samples arrives on an
 /// [`AudioInputStream`].
 pub type AudioInputCallback = Arc<dyn Fn(&[f32]) + Send + Sync>;
-
-/// Error returned when opening an [`AudioInputStream`] fails.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum AudioInputError {
-    /// Sample rate, channel count, or buffer capacity is outside the supported range.
-    InvalidConfig(String),
-    /// The requested input device ID was not found or is not an active capture device.
-    DeviceNotFound(String),
-    /// Microphone access was denied or restricted by the operating system.
-    PermissionDenied(String),
-    /// No native live audio capture backend is available on this platform yet.
-    Unsupported,
-    /// Opening or starting the platform audio input device failed.
-    OpenFailed(String),
-}
-
-impl fmt::Display for AudioInputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidConfig(msg) => write!(f, "invalid audio input config: {msg}"),
-            Self::DeviceNotFound(msg) => write!(f, "audio input device not found: {msg}"),
-            Self::PermissionDenied(msg) => write!(f, "microphone permission denied: {msg}"),
-            Self::Unsupported => write!(f, "live audio input isn't supported on this platform yet"),
-            Self::OpenFailed(msg) => write!(f, "couldn't open audio input: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for AudioInputError {}
-
-/// Lifecycle state of an [`AudioInputStream`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum AudioInputState {
-    /// Actively capturing live PCM samples.
-    Running,
-    /// Cleanly stopped via [`AudioInputStream::stop`].
-    Stopped,
-    /// The input device disconnected or failed unrecoverably.
-    DeviceLost(String),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum BufferSizing {
-    Samples(usize),
-    Duration(Duration),
-}
-
-impl BufferSizing {
-    fn resolve(self, sample_rate: u32, channels: u16) -> usize {
-        match self {
-            Self::Samples(samples) => samples.min(MAX_INPUT_BUFFER_SAMPLES),
-            Self::Duration(duration) => {
-                let frames = duration
-                    .as_nanos()
-                    .saturating_mul(u128::from(sample_rate.max(1)))
-                    / 1_000_000_000;
-                frames
-                    .saturating_mul(u128::from(channels.max(1)))
-                    .clamp(1, MAX_INPUT_BUFFER_SAMPLES as u128) as usize
-            }
-        }
-    }
-}
-
-/// Configuration builder for opening an [`AudioInputStream`].
-///
-/// Defaults to 48 kHz mono with a 24 000-sample (~0.5 s) bounded drop-oldest ring buffer on the
-/// system default input device.
-#[derive(Clone)]
-pub struct AudioInputConfig {
-    device_id: Option<String>,
-    sample_rate: u32,
-    channels: u16,
-    buffer_sizing: BufferSizing,
-    callback: Option<AudioInputCallback>,
-    waker: Option<rune_core::Waker>,
-}
-
-impl Default for AudioInputConfig {
-    fn default() -> Self {
-        Self::new(DEFAULT_INPUT_SAMPLE_RATE, DEFAULT_INPUT_CHANNELS)
-    }
-}
-
-impl fmt::Debug for AudioInputConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let resolved_samples = self.buffer_sizing.resolve(self.sample_rate, self.channels);
-        f.debug_struct("AudioInputConfig")
-            .field("device_id", &self.device_id)
-            .field("sample_rate", &self.sample_rate)
-            .field("channels", &self.channels)
-            .field("buffer_capacity_samples", &resolved_samples)
-            .field("callback", &self.callback.is_some())
-            .field("waker", &self.waker.is_some())
-            .finish()
-    }
-}
-
-impl AudioInputConfig {
-    /// Creates a config with `sample_rate` (`8_000..=192_000` Hz) and interleaved `channels`
-    /// (`1..=8`).
-    pub fn new(sample_rate: u32, channels: u16) -> Self {
-        Self {
-            device_id: None,
-            sample_rate,
-            channels,
-            buffer_sizing: BufferSizing::Samples(DEFAULT_INPUT_BUFFER_SAMPLES),
-            callback: None,
-            waker: None,
-        }
-    }
-
-    /// Selects a specific input device by [`AudioInputDevice::id`]. Empty or whitespace-only IDs
-    /// fall back to the system default input.
-    pub fn device_id(mut self, id: impl Into<String>) -> Self {
-        let cleaned = clean_device_string(&id.into());
-        self.device_id = (!cleaned.is_empty()).then_some(cleaned);
-        self
-    }
-
-    /// Sets the target capture sample rate in Hz (`8_000..=192_000`).
-    pub fn sample_rate(mut self, hz: u32) -> Self {
-        self.sample_rate = hz;
-        self
-    }
-
-    /// Sets the target interleaved channel count (`1..=8`).
-    pub fn channels(mut self, channels: u16) -> Self {
-        self.channels = channels;
-        self
-    }
-
-    /// Sets the bounded ring-buffer capacity in `f32` samples (clamped to `channels..=1_048_576`,
-    /// rounded to whole frames).
-    pub fn buffer_capacity_samples(mut self, samples: usize) -> Self {
-        self.buffer_sizing = BufferSizing::Samples(samples);
-        self
-    }
-
-    /// Sets the bounded ring-buffer capacity by duration (resolved against the final
-    /// `sample_rate` and `channels`, clamped to `1..=1_048_576` samples).
-    pub fn buffer_duration(mut self, duration: Duration) -> Self {
-        self.buffer_sizing = BufferSizing::Duration(duration);
-        self
-    }
-
-    /// Installs a real-time callback invoked with each captured chunk of interleaved `f32`
-    /// samples. Called outside internal ring locks so reading levels or calling `stop` inside
-    /// the callback will not deadlock.
-    pub fn on_samples(mut self, callback: impl Fn(&[f32]) + Send + Sync + 'static) -> Self {
-        self.callback = Some(Arc::new(callback));
-        self
-    }
-
-    /// Installs a waker notified when captured samples arrive or the stream state changes.
-    pub fn waker(mut self, waker: rune_core::Waker) -> Self {
-        self.waker = Some(waker);
-        self
-    }
-
-    pub(crate) fn validate(self) -> Result<ValidatedInputConfig, AudioInputError> {
-        if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&self.sample_rate) {
-            return Err(AudioInputError::InvalidConfig(format!(
-                "sample rate {} Hz outside {MIN_SAMPLE_RATE}..={MAX_SAMPLE_RATE}",
-                self.sample_rate
-            )));
-        }
-        if !(MIN_CHANNELS..=MAX_CHANNELS).contains(&self.channels) {
-            return Err(AudioInputError::InvalidConfig(format!(
-                "channel count {} outside {MIN_CHANNELS}..={MAX_CHANNELS}",
-                self.channels
-            )));
-        }
-        let buffer_capacity_samples = self.buffer_sizing.resolve(self.sample_rate, self.channels);
-        if buffer_capacity_samples == 0 {
-            return Err(AudioInputError::InvalidConfig(
-                "buffer_capacity_samples must be greater than zero".to_owned(),
-            ));
-        }
-        Ok(ValidatedInputConfig {
-            device_id: self.device_id,
-            sample_rate: self.sample_rate,
-            channels: self.channels,
-            buffer_capacity_samples,
-            callback: self.callback,
-            waker: self.waker,
-        })
-    }
-}
-
-pub(crate) struct ValidatedInputConfig {
-    pub(crate) device_id: Option<String>,
-    pub(crate) sample_rate: u32,
-    pub(crate) channels: u16,
-    pub(crate) buffer_capacity_samples: usize,
-    pub(crate) callback: Option<AudioInputCallback>,
-    pub(crate) waker: Option<rune_core::Waker>,
-}
 
 pub(crate) struct SharedInput {
     pub(crate) sample_rate: u32,
@@ -567,59 +373,6 @@ impl AudioInputStream {
     /// Stops capturing cleanly and releases OS capture resources. Idempotent.
     pub fn stop(&self) {
         self.shared.stop_internal();
-    }
-}
-
-/// Synthetic sample producer paired with an [`AudioInputStream`] created by
-/// [`AudioInputStream::open_synthetic`].
-#[derive(Clone, Debug)]
-pub struct AudioInputFeeder {
-    shared: Weak<SharedInput>,
-}
-
-impl AudioInputFeeder {
-    /// Pushes interleaved `f32` PCM samples into the paired stream. Returns the number of
-    /// aligned samples accepted (0 if the stream was stopped or dropped).
-    pub fn push_samples(&self, samples: &[f32]) -> usize {
-        let Some(shared) = self.shared.upgrade() else {
-            return 0;
-        };
-        shared.push_captured(samples)
-    }
-
-    /// Generates and pushes `frames` of a deterministic sine wave across all channels.
-    pub fn push_sine(&self, freq_hz: f32, amplitude: f32, frames: usize) -> usize {
-        let Some(shared) = self.shared.upgrade() else {
-            return 0;
-        };
-        if shared.is_stopped() || frames == 0 {
-            return 0;
-        }
-        let channels = usize::from(shared.channels);
-        let rate = f64::from(shared.sample_rate);
-        let amp = if amplitude.is_finite() { amplitude.clamp(0.0, 1.0) } else { 0.0 };
-        let freq = if freq_hz.is_finite() { f64::from(freq_hz.max(0.0)) } else { 0.0 };
-        let mut buf = Vec::with_capacity(frames.saturating_mul(channels));
-        for frame in 0..frames {
-            let phase = 2.0 * std::f64::consts::PI * freq * (frame as f64 / rate);
-            let sample = (phase.sin() as f32) * amp;
-            for _ in 0..channels {
-                buf.push(sample);
-            }
-        }
-        shared.push_captured(&buf)
-    }
-
-    /// Simulates an unrecoverable device disconnect on the paired stream.
-    pub fn disconnect(&self, reason: impl Into<String>) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.mark_device_lost(reason.into());
-        }
-    }
-
-    /// Whether the paired stream is still alive and running.
-    pub fn is_active(&self) -> bool {
-        self.shared.upgrade().is_some_and(|s| !s.is_stopped())
     }
 }
 
