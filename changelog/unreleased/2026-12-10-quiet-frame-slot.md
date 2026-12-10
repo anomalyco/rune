@@ -1,0 +1,1 @@
+- Preserved already-quiet Windows `Gate::QuietTimer` eligibility across genuine swap-chain readiness (`WakeEvent::FrameSlot` / `WAIT_SIGNALLED`) while keeping conservative non-quiet recovery on timeouts, fallback liveness probes, and failed wait outcomes, avoiding redundant swap-chain acquires and presents on unchanged timer turns.
