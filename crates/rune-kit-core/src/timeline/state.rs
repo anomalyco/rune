@@ -244,15 +244,17 @@ impl TimelineState {
     pub fn remove_track(&mut self, id: &TrackId) -> Option<TimelineTrack> {
         let idx = self.tracks.iter().position(|t| &t.id == id)?;
         let removed = self.tracks.remove(idx);
-        let dropped: Vec<ClipId> =
-            self.clips.iter().filter(|c| &c.track_id == id).map(|c| c.id.clone()).collect();
-        self.clips.retain(|c| &c.track_id != id);
-        for cid in &dropped {
-            self.selected_clips.remove(cid);
-            if self.hovered_clip.as_ref() == Some(cid) {
-                self.hovered_clip = None;
+        self.clips.retain(|c| {
+            if &c.track_id == id {
+                self.selected_clips.remove(&c.id);
+                if self.hovered_clip.as_ref() == Some(&c.id) {
+                    self.hovered_clip = None;
+                }
+                false
+            } else {
+                true
             }
-        }
+        });
         self.clamp_scroll_y();
         self.sync_live_shapes();
         Some(removed)

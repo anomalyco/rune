@@ -1,5 +1,7 @@
 //! [`Canvas`]: the pane that draws content in a [`ZoomPan`] view.
 
+use std::borrow::Cow;
+
 use rune::{Cursor, El, el};
 
 use super::{CanvasBounds, ZoomPan, ZoomPanGeom, bind_canvas};
@@ -33,7 +35,7 @@ pub struct Canvas<S> {
     lens: Lens<S>,
     content: [f32; 2],
     body: Body,
-    key: String,
+    key: Cow<'static, str>,
     label: Option<String>,
     padding: f32,
     min_scale: f32,
@@ -59,7 +61,7 @@ impl<S: 'static> Canvas<S> {
             lens,
             content: content_size,
             body,
-            key: "zoom-pan-canvas".into(),
+            key: Cow::Borrowed("zoom-pan-canvas"),
             label: None,
             padding: g.padding,
             min_scale: g.min_scale,
@@ -70,7 +72,7 @@ impl<S: 'static> Canvas<S> {
 
     /// The pane's key, which a press focuses so its keys work. Give each canvas in a window its own.
     pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = key.into();
+        self.key = Cow::Owned(key.into());
         self
     }
 
@@ -129,8 +131,9 @@ impl<S: 'static> Canvas<S> {
             (false, true) => Cursor::Grab,
             _ => Cursor::Default,
         };
+        let key = self.key.into_owned();
         let mut pane = el()
-            .key(self.key.clone())
+            .key(key.clone())
             .role("group")
             .w_full()
             .grow(1.0)
@@ -139,6 +142,6 @@ impl<S: 'static> Canvas<S> {
             .focusable(true)
             .cursor(cursor);
         if let Some(label) = self.label { pane = pane.label(label); }
-        bind_canvas(pane, self.lens, self.key).child(content)
+        bind_canvas(pane, self.lens, key).child(content)
     }
 }

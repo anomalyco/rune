@@ -535,15 +535,25 @@ impl WheelPickerState {
         labels: &[String],
         disabled: &[bool],
     ) -> Option<usize> {
-        let trimmed: String = fragment.chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect();
-        if trimmed.is_empty() || labels.is_empty() {
+        if labels.is_empty() || !fragment.chars().any(|c| !c.is_control() && !c.is_whitespace()) {
             return None;
         }
         let clock = if now.is_finite() { now } else { 0.0 };
         if clock - self.typeahead_at > TYPEAHEAD_TIMEOUT_SECS {
             self.typeahead.clear();
         }
-        self.typeahead.push_str(&trimmed.to_lowercase());
+        let prev_len = self.typeahead.len();
+        if fragment.is_ascii() {
+            self.typeahead.reserve(fragment.len());
+            for b in fragment.bytes() {
+                if !b.is_ascii_control() && b != b' ' {
+                    self.typeahead.push(b.to_ascii_lowercase() as char);
+                }
+            }
+        } else {
+            let trimmed: String = fragment.chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect();
+            self.typeahead.push_str(&trimmed.to_lowercase());
+        }
         self.typeahead_at = clock;
 
         let len = labels.len();
@@ -554,7 +564,7 @@ impl WheelPickerState {
                 if disabled.get(idx).copied().unwrap_or(false) {
                     continue;
                 }
-                if labels[idx].to_lowercase().starts_with(needle) {
+                if starts_with_lowercase(&labels[idx], needle) {
                     return Some(idx);
                 }
             }
@@ -565,9 +575,8 @@ impl WheelPickerState {
             return Some(found);
         }
         // If extending the buffer matched nothing, retry with just the newest fragment.
-        let single = trimmed.to_lowercase();
-        if single != self.typeahead {
-            self.typeahead = single;
+        if prev_len > 0 {
+            self.typeahead.drain(..prev_len);
             return find_prefix(&self.typeahead);
         }
         None
@@ -657,5 +666,14 @@ impl WheelPickerState {
         if now.is_finite() {
             tx.wake_at(now + FRAME_DT);
         }
+    }
+}
+
+#[inline]
+fn starts_with_lowercase(label: &str, needle: &str) -> bool {
+    if label.is_ascii() && needle.is_ascii() {
+        label.len() >= needle.len() && label.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+    } else {
+        label.to_lowercase().starts_with(needle)
     }
 }

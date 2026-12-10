@@ -347,7 +347,7 @@ pub(super) fn visual_rows_per_logical_line(
     let line_starts = line_starts.filter(|s| !s.is_empty());
     let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
     if display_text.is_empty() {
-        return Rc::from(vec![1usize; line_count]);
+        return std::iter::repeat_n(1usize, line_count).collect();
     }
     let width_q = (wrap_width * 2.0).round() as u32;
     let line_starts_hash = match line_starts {

@@ -217,12 +217,12 @@ fn paint_stroke_kind(
             buf.stroke_with(vec![p0, p1, p2, p3], true, width_px, LineCap::Round, color)
         }
         AnnotationKind::Ellipse { center, radius } => {
-            let mut pts: Vec<[f32; 2]> = sample_ellipse_norm(*center, *radius, 32)
-                .into_iter()
-                .map(|p| media_to_screen(p, stage, camera))
-                .collect();
+            let mut pts = sample_ellipse_norm(*center, *radius, 32);
             if pts.len() > 2 {
                 pts.pop();
+            }
+            for p in &mut pts {
+                *p = media_to_screen(*p, stage, camera);
             }
             buf.stroke_with(pts, true, width_px, LineCap::Round, color)
         }

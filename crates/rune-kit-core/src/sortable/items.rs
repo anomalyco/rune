@@ -589,25 +589,26 @@ pub(crate) fn wrap_with_scroll(
 
 pub(crate) fn collect_selected_ids_from<'a>(
     items: impl Iterator<Item = &'a SortableItem>,
-) -> Option<std::rc::Rc<Vec<String>>> {
-    let mut ids: Vec<String> = Vec::new();
-    let mut seen: Option<std::collections::HashSet<String>> = None;
+) -> Option<std::rc::Rc<[String]>> {
+    let mut refs: Vec<&'a str> = Vec::new();
+    let mut seen: Option<std::collections::HashSet<&'a str>> = None;
     for item in items {
         if !item.selected || !item.draggable {
             continue;
         }
+        let id = item.id.as_str();
         if let Some(set) = &mut seen {
-            if set.insert(item.id.clone()) {
-                ids.push(item.id.clone());
+            if set.insert(id) {
+                refs.push(id);
             }
-        } else if !ids.iter().any(|existing| existing == &item.id) {
-            ids.push(item.id.clone());
-            if ids.len() >= 16 {
-                seen = Some(ids.iter().cloned().collect());
+        } else if !refs.contains(&id) {
+            refs.push(id);
+            if refs.len() >= 16 {
+                seen = Some(refs.iter().copied().collect());
             }
         }
     }
-    (ids.len() > 1).then(|| std::rc::Rc::new(ids))
+    (refs.len() > 1).then(|| refs.into_iter().map(str::to_owned).collect())
 }
 
 pub(crate) fn flat_static_layout(items: &[SortableItem]) -> super::layout::SortableLayout {
