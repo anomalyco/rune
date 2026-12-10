@@ -9,6 +9,26 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use crate::render::Offscreen;
 
+mod pixel;
+mod video;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use pixel::{
+    DecodedFrame, decode_readback_to_srgb_rgba8, encode_linear_rgb_to_u16,
+    expand_rgba8_to_rgba64le, is_high_depth_format, norm_to_u16, rgba16le_to_rgba8,
+    write_png_rgba16le,
+};
+#[cfg(test)]
+pub(crate) use pixel::{
+    decode_readback_to_rgba64le, expand_2_to_16, expand_8_to_16, expand_10_to_16, u16_to_u8,
+    unpack_rgb10a2_to_rgba64le,
+};
+pub(crate) use video::{
+    Container, ProResProfile, VideoCodec, VideoConfig, ffmpeg_args, ffmpeg_args_with,
+    parse_bitrate, parse_crf, parse_prores_profile, parse_video_codec,
+};
+
 /// Readbacks and uncaptured frames in flight: rendering frame n + 1 and n + 2 overlaps frame n.
 pub(crate) const DEPTH: usize = 3;
 
@@ -62,67 +82,6 @@ struct Slot {
     ready: Arc<AtomicBool>,
 }
 
-/// Converts raw tightly packed readback bytes from `format` into tightly packed sRGB RGBA8.
-///
-/// Leaves `Rgba8Unorm` and `Rgba8UnormSrgb` bytes unchanged for zero-overhead default readback.
-/// Swaps R/B for `Bgra8Unorm*`, and sRGB-encodes linear `Rgb10a2Unorm` and `Rgba16Float` pixels
-/// (un-premultiplying when `premultiplied` is `true`, i.e. when `AlphaSurface` did not already
-/// output straight alpha).
-pub(crate) fn decode_readback_to_srgb_rgba8(
-    mut raw: Vec<u8>,
-    format: wgpu::TextureFormat,
-    premultiplied: bool,
-) -> Vec<u8> {
-    match format {
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => raw,
-        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
-            for px in raw.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-            }
-            raw
-        }
-        wgpu::TextureFormat::Rgb10a2Unorm => {
-            for px in raw.as_chunks_mut::<4>().0 {
-                let v = u32::from_le_bytes(*px);
-                let r = (v & 0x3ff) as f32 / 1023.0;
-                let g = ((v >> 10) & 0x3ff) as f32 / 1023.0;
-                let b = ((v >> 20) & 0x3ff) as f32 / 1023.0;
-                let a = ((v >> 30) & 0x3) as f32 / 3.0;
-                if a <= 0.0 {
-                    *px = [0, 0, 0, 0];
-                } else {
-                    let to_u8 = |c: f32| {
-                        let lin = if premultiplied { c / a } else { c }.clamp(0.0, 1.0);
-                        (crate::color::srgb_encode(lin) * 255.0).round().clamp(0.0, 255.0) as u8
-                    };
-                    *px = [to_u8(r), to_u8(g), to_u8(b), (a * 255.0).round() as u8];
-                }
-            }
-            raw
-        }
-        wgpu::TextureFormat::Rgba16Float => {
-            let mut out = Vec::with_capacity(raw.len() / 2);
-            for px in raw.as_chunks::<8>().0 {
-                let r = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
-                let g = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]]));
-                let b = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]]));
-                let a = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]])).clamp(0.0, 1.0);
-                if a <= 0.0 || !a.is_finite() {
-                    out.extend_from_slice(&[0, 0, 0, 0]);
-                } else {
-                    let to_u8 = |c: f32| {
-                        let lin = if premultiplied { c / a } else { c }.clamp(0.0, 1.0);
-                        (crate::color::srgb_encode(lin) * 255.0).round().clamp(0.0, 255.0) as u8
-                    };
-                    out.extend_from_slice(&[to_u8(r), to_u8(g), to_u8(b), (a * 255.0).round() as u8]);
-                }
-            }
-            out
-        }
-        _ => raw,
-    }
-}
-
 /// Staging buffers for an offscreen target, used in order. `T` tags each frame.
 pub(crate) struct Readback<T> {
     slots: Vec<Slot>,
@@ -154,6 +113,16 @@ impl<T> Readback<T> {
         Readback { slots, next: 0, format, premultiplied, pending: VecDeque::new() }
     }
 
+    #[inline]
+    pub(crate) fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    #[inline]
+    pub(crate) fn premultiplied(&self) -> bool {
+        self.premultiplied
+    }
+
     /// Frames that must finish before the next `copy` has a free buffer (waits for the oldest
     /// when every buffer is in flight).
     #[cfg(test)]
@@ -165,6 +134,18 @@ impl<T> Readback<T> {
         let mut done = Vec::new();
         if self.pending.len() >= self.slots.len()
             && let Some(frame) = self.try_pop(device, true)?
+        {
+            done.push(frame);
+        }
+        Ok(done)
+    }
+
+    /// Same as [`try_make_room`](Self::try_make_room), returning raw tightly packed texture bytes
+    /// in `self.format` without down-converting to 8-bit sRGB RGBA.
+    pub(crate) fn try_make_room_raw(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+        let mut done = Vec::new();
+        if self.pending.len() >= self.slots.len()
+            && let Some(frame) = self.try_pop_raw(device, true)?
         {
             done.push(frame);
         }
@@ -212,6 +193,14 @@ impl<T> Readback<T> {
         Ok(done)
     }
 
+    /// Finished frames in submission order as raw texture bytes, without waiting.
+    pub(crate) fn try_ready_raw(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+        rune_gpu::health::poll(device, wgpu::PollType::Poll).ok();
+        let mut done = Vec::new();
+        while let Some(frame) = self.try_pop_raw(device, false)? { done.push(frame); }
+        Ok(done)
+    }
+
     /// Waits for every frame in flight.
     #[cfg(test)]
     pub(crate) fn finish(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
@@ -224,7 +213,20 @@ impl<T> Readback<T> {
         Ok(done)
     }
 
+    /// Waits for every frame in flight and returns raw texture bytes in `self.format`.
+    pub(crate) fn try_finish_raw(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+        let mut done = Vec::new();
+        while let Some(frame) = self.try_pop_raw(device, true)? { done.push(frame); }
+        Ok(done)
+    }
+
     fn try_pop(&mut self, device: &wgpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
+        let Some((tag, raw)) = self.try_pop_raw(device, wait)? else { return Ok(None) };
+        let pixels = decode_readback_to_srgb_rgba8(raw, self.format, self.premultiplied);
+        Ok(Some((tag, pixels)))
+    }
+
+    fn try_pop_raw(&mut self, device: &wgpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
         let Some(&(slot, _, mapping)) = self.pending.front() else { return Ok(None) };
         assert!(mapping, "Readback::submitted after submitting the copy");
         let ready = &self.slots[slot].ready;
@@ -243,8 +245,7 @@ impl<T> Readback<T> {
         }
         let (slot, tag, _) = self.pending.pop_front().unwrap();
         let raw = self.slots[slot].readback.take_mapped();
-        let pixels = decode_readback_to_srgb_rgba8(raw, self.format, self.premultiplied);
-        Ok(Some((tag, pixels)))
+        Ok(Some((tag, raw)))
     }
 }
 
@@ -255,60 +256,7 @@ pub(crate) fn unpad(data: &[u8], width: u32, height: u32, padded_row: u32) -> Ve
 }
 
 // -------------------------------------------------------------------------------------------
-// Video
-
-/// The container and codec `--video` picks from the file extension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Container {
-    /// H.264, yuv420p, `+faststart`: plays everywhere.
-    Mp4,
-    /// ProRes 4444 with alpha, for editing.
-    Mov,
-    /// VP9, yuv420p.
-    Webm,
-}
-
-impl Container {
-    pub(crate) fn of(path: &Path) -> Result<Container, String> {
-        match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-            Some("mp4") => Ok(Container::Mp4),
-            Some("mov") => Ok(Container::Mov),
-            Some("webm") => Ok(Container::Webm),
-            _ => Err(format!("--video {}: use a .mp4, .mov or .webm file", path.display())),
-        }
-    }
-
-    fn codec(self, seekable: bool) -> &'static [&'static str] {
-        // yuv420p needs even sizes; pad odd ones by a pixel. Rune renders sRGB; tag it BT.709
-        // like screen recorders do, and convert with the matching matrix.
-        const EVEN: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
-        const TAGS: [&str; 6] = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
-        match self {
-            Container::Mp4 if seekable => &["-c:v", "libx264", "-preset", "slow", "-crf", "22",
-                "-g", "1", "-keyint_min", "1", "-sc_threshold", "0", "-map_metadata", "-1", "-vf", EVEN,
-                TAGS[0], TAGS[1], TAGS[2], TAGS[3], TAGS[4], TAGS[5], "-movflags", "+faststart"],
-            Container::Mp4 => &["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-vf", EVEN,
-                TAGS[0], TAGS[1], TAGS[2], TAGS[3], TAGS[4], TAGS[5], "-movflags", "+faststart"],
-            Container::Mov => &["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
-                "-vf", "scale=out_color_matrix=bt709:out_range=tv",
-                "-vendor", "apl0", TAGS[0], TAGS[1], TAGS[2], TAGS[3], TAGS[4], TAGS[5]],
-            Container::Webm => &["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-row-mt", "1", "-deadline", "good",
-                "-cpu-used", "4", "-vf", EVEN, TAGS[0], TAGS[1], TAGS[2], TAGS[3], TAGS[4], TAGS[5]],
-        }
-    }
-}
-
-/// The ffmpeg arguments for raw RGBA frames on stdin.
-pub(crate) fn ffmpeg_args(path: &Path, size: (u32, u32), fps: f64, seekable: bool) -> Result<Vec<String>, String> {
-    let container = Container::of(path)?;
-    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba",
-        "-s", &format!("{}x{}", size.0, size.1), "-r", &fps.to_string(), "-i", "-"].map(String::from).into();
-    args.extend(container.codec(seekable).iter().map(|s| (*s).to_owned()));
-    if seekable && container == Container::Webm { args.extend(["-g", "1"].map(String::from)); }
-    let output = path.display().to_string();
-    args.push(if path.is_relative() && output.starts_with('-') { format!("./{output}") } else { output });
-    Ok(args)
-}
+// Writer
 
 /// Messages sent to an attached [`crate::tooling::FrameSink`] worker thread.
 ///
@@ -320,13 +268,26 @@ enum SinkMsg {
     Finish,
 }
 
+enum PngDepth {
+    Eight,
+    Sixteen { is_hdr: bool },
+}
+
+struct PngJob {
+    path: PathBuf,
+    size: (u32, u32),
+    pixels: Vec<u8>,
+    depth: PngDepth,
+}
+
 /// Where finished frames go, off the render thread: ffmpeg's stdin, PNG files, an in-process
 /// [`crate::tooling::FrameSink`], or any combination of them.
 pub(crate) struct Writer {
     #[allow(clippy::type_complexity)]
     video: Option<(mpsc::SyncSender<Vec<u8>>, std::thread::JoinHandle<Result<(), String>>, PathBuf)>,
+    video_high_depth: bool,
     #[allow(clippy::type_complexity)]
-    pngs: Option<(mpsc::SyncSender<(PathBuf, (u32, u32), Vec<u8>)>, Vec<std::thread::JoinHandle<Result<(), String>>>)>,
+    pngs: Option<(mpsc::SyncSender<PngJob>, Vec<std::thread::JoinHandle<Result<(), String>>>)>,
     #[allow(clippy::type_complexity)]
     sink: Option<(mpsc::SyncSender<SinkMsg>, std::thread::JoinHandle<Result<(), String>>)>,
     size: (u32, u32),
@@ -346,16 +307,17 @@ impl Drop for Encoder {
 
 impl Writer {
     pub(crate) fn new(size: (u32, u32)) -> Writer {
-        Writer { video: None, pngs: None, sink: None, size }
+        Writer { video: None, video_high_depth: false, pngs: None, sink: None, size }
     }
 
     pub(crate) fn set_size(&mut self, size: (u32, u32)) {
         self.size = size;
     }
 
-    /// Starts ffmpeg; fails when it isn't installed or the extension is unknown.
-    pub(crate) fn video(&mut self, path: &Path, fps: f64, seekable: bool) -> Result<(), String> {
-        let args = ffmpeg_args(path, self.size, fps, seekable)?;
+    /// Starts ffmpeg using `config`; fails when ffmpeg isn't installed, the extension is unknown,
+    /// or `config` is incompatible with the container.
+    pub(crate) fn video(&mut self, path: &Path, fps: f64, config: &VideoConfig) -> Result<(), String> {
+        let args = ffmpeg_args_with(path, self.size, fps, config)?;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
@@ -365,6 +327,7 @@ impl Writer {
                 std::io::ErrorKind::NotFound => "--video needs ffmpeg on PATH (macOS: brew install ffmpeg; Debian/Ubuntu: apt install ffmpeg)".to_owned(),
                 _ => format!("ffmpeg: {e}"),
             })?;
+        self.video_high_depth = config.pipes_high_depth();
         self.encode(child, path)
     }
 
@@ -394,6 +357,8 @@ impl Writer {
     }
 
     pub(crate) fn has_video(&self) -> bool { self.video.is_some() }
+
+    pub(crate) fn video_is_high_depth(&self) -> bool { self.video_high_depth }
 
     pub(crate) fn has_sink(&self) -> bool { self.sink.is_some() }
 
@@ -433,11 +398,20 @@ impl Writer {
         Ok(())
     }
 
-    /// Encodes `pixels` as a PNG at `path` on a worker thread.
+    /// Encodes `pixels` (RGBA8) as an 8-bit PNG at `path` on a worker thread.
     pub(crate) fn png(&mut self, path: PathBuf, pixels: Vec<u8>) -> Result<(), String> {
+        self.enqueue_png(path, pixels, PngDepth::Eight)
+    }
+
+    /// Encodes `pixels` (`rgba64le`) as a 16-bit RGBA PNG at `path` on a worker thread.
+    pub(crate) fn png16(&mut self, path: PathBuf, pixels: Vec<u8>, is_hdr: bool) -> Result<(), String> {
+        self.enqueue_png(path, pixels, PngDepth::Sixteen { is_hdr })
+    }
+
+    fn enqueue_png(&mut self, path: PathBuf, pixels: Vec<u8>, depth: PngDepth) -> Result<(), String> {
         let size = self.size;
         let (tx, _) = self.pngs.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::sync_channel::<(PathBuf, (u32, u32), Vec<u8>)>(DEPTH * 2);
+            let (tx, rx) = mpsc::sync_channel::<PngJob>(DEPTH * 2);
             let rx = Arc::new(Mutex::new(rx));
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
             let threads = (0..workers).map(|_| {
@@ -445,14 +419,18 @@ impl Writer {
                 std::thread::spawn(move || {
                     loop {
                         let job = rx.lock().unwrap().recv();
-                        let Ok((path, size, px)) = job else { return Ok(()) };
-                        crate::render::write_png(&path, size.0, size.1, &px).map_err(|e| format!("{}: {e}", path.display()))?;
+                        let Ok(PngJob { path, size, pixels, depth }) = job else { return Ok(()) };
+                        let res = match depth {
+                            PngDepth::Eight => crate::render::write_png(&path, size.0, size.1, &pixels),
+                            PngDepth::Sixteen { is_hdr } => write_png_rgba16le(&path, size.0, size.1, &pixels, is_hdr),
+                        };
+                        res.map_err(|e| format!("{}: {e}", path.display()))?;
                     }
                 })
             }).collect();
             (tx, threads)
         });
-        if tx.send((path, size, pixels)).is_err() {
+        if tx.send(PngJob { path, size, pixels, depth }).is_err() {
             self.finish_inner(false)?;
             return Err("PNG writers disconnected".into());
         }
@@ -492,175 +470,5 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         if let Err(e) = self.finish_inner(false) { eprintln!("rune: {e}"); }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn video_containers_follow_the_extension() {
-        assert_eq!(Container::of(Path::new("a/b.MP4")), Ok(Container::Mp4));
-        assert_eq!(Container::of(Path::new("b.mov")), Ok(Container::Mov));
-        assert_eq!(Container::of(Path::new("b.webm")), Ok(Container::Webm));
-        assert!(Container::of(Path::new("b.gif")).is_err());
-        let args = ffmpeg_args(Path::new("out.mp4"), (1920, 1200), 60.0, false).unwrap();
-        let joined = args.join(" ");
-        assert!(joined.contains("-f rawvideo -pix_fmt rgba -s 1920x1200 -r 60 -i -"), "{joined}");
-        assert!(joined.contains("libx264") && joined.contains("+faststart") && joined.ends_with("out.mp4"), "{joined}");
-        for (path, output) in [("-out.mp4", "./-out.mp4"), ("-dir/out.mov", "./-dir/out.mov"), ("dir/-out.webm", "dir/-out.webm")] {
-            assert_eq!(ffmpeg_args(Path::new(path), (2, 2), 60.0, false).unwrap().last().unwrap(), output);
-        }
-    }
-
-    #[test]
-    fn unpad_drops_row_padding() {
-        let data = [1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8, 9, 9, 9, 9];
-        assert_eq!(unpad(&data, 1, 2, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn encoder_errors_close_stdin_and_report_the_exit_status() {
-        let start = |command| {
-            let child = std::process::Command::new("sh").args(["-c", command])
-                .stdin(std::process::Stdio::piped()).spawn().unwrap();
-            let mut writer = Writer::new((64, 64));
-            writer.encode(child, Path::new("test.mp4")).unwrap();
-            writer
-        };
-        let mut early = start("exit 17");
-        let error = (0..20).find_map(|_| early.frame(vec![0; 64 * 64 * 4]).err())
-            .expect("an early exit must stop accepting frames");
-        assert!(error.contains("17") && error.contains("stopped reading"), "{error}");
-
-        // This child cannot exit until finish closes stdin, and fails only after consuming it.
-        let mut late = start("cat >/dev/null; exit 23");
-        late.frame(vec![0; 64 * 64 * 4]).unwrap();
-        let error = late.finish().unwrap_err();
-        assert!(error.contains("23") && error.contains("failed writing"), "{error}");
-
-        let mut success = start("cat >/dev/null");
-        success.frame(vec![0; 64 * 64 * 4]).unwrap();
-        assert_eq!(success.finish().unwrap(), Some(PathBuf::from("test.mp4")));
-    }
-
-    #[test]
-    fn pipelined_readbacks_match_serial_pixels_in_order_across_wraps() {
-        let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-        // An odd width exercises row-padding removal as well as ring reuse and final draining.
-        let target = Offscreen::new(&gpu.device, 37, 23);
-        let mut ring = Readback::new(&gpu.device, &target, DEPTH);
-        let mut actual = Vec::new();
-        let mut expected = Vec::new();
-        for i in 0..11 {
-            actual.extend(ring.make_room(&gpu.device));
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target.view, depth_slice: None, resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-            }
-            ring.copy(&mut encoder, &target, i);
-            gpu.queue.submit([encoder.finish()]);
-            ring.submitted();
-            // Let full rings exercise blocking make_room; others exercise nonblocking ready.
-            if i % 4 == 0 { actual.extend(ring.ready(&gpu.device)); }
-        }
-        actual.extend(ring.finish(&gpu.device));
-        // Independent serial reference, rendered after the pipelined run so it cannot pace it.
-        for i in 0..11 {
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target.view, depth_slice: None, resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-            }
-            target.copy(&mut encoder);
-            gpu.queue.submit([encoder.finish()]);
-            expected.push((i, target.read(&gpu.device)));
-        }
-        assert_eq!(actual, expected, "no drops, duplicates, reordering or stale slot contents");
-    }
-
-    #[test]
-    fn in_flight_paces_fifo_and_bounds_queue_depth() {
-        let mut ring = InFlight::new(DEPTH);
-        let mut waited = Vec::new();
-        for i in 0..10usize {
-            ring.push(i);
-            assert!(ring.pending.len() <= DEPTH);
-            ring.pace_with(|oldest| waited.push(oldest));
-            assert!(ring.pending.len() < DEPTH);
-        }
-        assert_eq!(waited, [0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(ring.pending.iter().copied().collect::<Vec<_>>(), [8, 9]);
-
-        // A full device drain clears tracked entries so subsequent frames start fresh.
-        ring.clear();
-        waited.clear();
-        ring.push(10);
-        ring.push(11);
-        ring.pace_with(|oldest| waited.push(oldest));
-        assert!(waited.is_empty());
-
-        // Depth 0 clamps to 1 so every push retires immediately.
-        let mut serial = InFlight::new(0);
-        serial.push(42usize);
-        serial.pace_with(|oldest| waited.push(oldest));
-        assert_eq!(waited, [42]);
-    }
-
-    #[test]
-    fn in_flight_paces_gpu_submissions_before_exceeding_depth() {
-        use std::sync::atomic::AtomicUsize;
-
-        let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-        let target = Offscreen::new(&gpu.device, 32, 32);
-        let mut ring = InFlight::new(DEPTH);
-        let completed = Arc::new(AtomicUsize::new(0));
-        for i in 0..12usize {
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target.view, depth_slice: None, resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r: i as f64 / 12.0, g: 0.2, b: 0.4, a: 1.0 }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-            }
-            let submission = gpu.queue.submit([encoder.finish()]);
-            let done = completed.clone();
-            gpu.queue.on_submitted_work_done(move || { done.fetch_add(1, Ordering::Release); });
-            ring.push(submission);
-            ring.pace(&gpu.device);
-            let min_done = (i + 1).saturating_sub(DEPTH - 1);
-            assert!(
-                completed.load(Ordering::Acquire) >= min_done,
-                "frame {i}: at most {} submissions may remain unfinished after pace",
-                DEPTH - 1
-            );
-        }
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).unwrap();
-        assert_eq!(completed.load(Ordering::Acquire), 12);
     }
 }

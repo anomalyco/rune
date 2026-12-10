@@ -13,7 +13,7 @@ use super::*;
 #[path = "headless/chrome.rs"] mod chrome;
 #[path = "headless/frame.rs"] mod frame;
 #[path = "headless/gpu_sink.rs"] mod gpu_sink;
-#[path = "headless/hdr_encode.rs"] mod hdr_encode;
+#[path = "headless/hdr_encode.rs"] pub(super) mod hdr_encode;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/inspect.rs"] mod inspect;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/overlay.rs"] mod overlay;
 #[path = "headless/plan.rs"] mod plan;
@@ -291,7 +291,10 @@ fn run_headless_pool(
     let timeline = Timeline::of(&args, &script).map_err(StartError::Headless)?;
     let dark = args.theme.as_deref() != Some("light");
     if let Some(path) = &args.video {
-        crate::tooling::record::Container::of(path).map_err(StartError::Headless)?;
+        let container = crate::tooling::record::Container::of(path).map_err(StartError::Headless)?;
+        crate::tooling::record::VideoConfig::from_args(&args, false, Default::default())
+            .validate_for(container)
+            .map_err(StartError::Headless)?;
     }
     publish_run(&args, &script, &timeline, scale, fallback_size);
 
@@ -637,7 +640,7 @@ fn run_headless_pool(
                 let frame_scope = win.observability.enter_frame(&mut state.reports);
                 let saved_attempt = frame_scope.saved_attempt();
                 let first_frame = k == 0 || win.opened_on_frame == Some(k);
-                let mut deliver = |shot, px| sink.deliver(shot, px);
+                let mut deliver = |shot, frame| sink.deliver_frame(shot, frame);
                 let mut host = HeadlessFrame {
                     state: &mut state, app: win.app.as_mut(), shared_core: &win.shared_core,
                     shortcuts: &win.shortcuts, menus: &mut win.menus, deliver: &mut deliver,
@@ -707,11 +710,7 @@ fn run_headless_pool(
     }
 
     clip::finish_snapshot(&mut state, &mut pool, last_rendered).map_err(StartError::Headless)?;
-    if let Some(rb) = state.readback.as_mut() {
-        for (shot, px) in rb.try_finish(&gpu.device).map_err(StartError::Headless)? {
-            sink.deliver(shot, px).map_err(StartError::Headless)?;
-        }
-    }
+    state.finish_readbacks(&mut sink).map_err(StartError::Headless)?;
     if let Some(driver) = state.gpu_sink.take() {
         driver.finish_all(&gpu.device).map_err(StartError::Headless)?;
     }

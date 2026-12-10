@@ -3,7 +3,6 @@
 //! and the multi-window virtual desktop.
 
 use std::cell::{Cell, RefCell};
-use std::io::Write;
 
 use serde_json::{Value, json};
 
@@ -309,7 +308,7 @@ impl<F> HeadlessFrame<'_, '_, F> {
     }
 }
 
-impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessFrame<'_, '_, F> {
+impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), String>> FrameHost for HeadlessFrame<'_, '_, F> {
     type Drawable = ();
     type Prepared = PreparedHeadlessFrame;
 
@@ -555,24 +554,12 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
             }
         }
         if self.want_pixels {
-            let device = &s.gpu.device;
-            let (wp, hp, fmt, premul) = (s.wp, s.hp, s.target_format, s.alpha.is_none());
-            let room = s.readback.get_or_insert_with(|| {
-                crate::tooling::record::Readback::with_format(device, wp, hp, fmt, premul, crate::tooling::record::DEPTH)
-            }).try_make_room(device);
-            match room {
-                Ok(done) => {
-                    for (shot, px) in done {
-                        if let Err(err) = (self.deliver)(shot, px) { s.record_error(err); }
-                    }
-                    if s.error.is_none() {
-                        let copy_src = if hdr_encode { s.target.texture() } else { prepared.gpu_frame.as_ref().map_or(s.target.texture(), |g| &g.texture) };
-                        if let Some(rb) = s.readback.as_mut() {
-                            rb.copy_texture(&mut prepared.encoder, copy_src, prepared.shot);
-                        }
-                    }
+            s.make_readback_room(self.deliver);
+            if s.error.is_none() {
+                let copy_src = if hdr_encode { s.target.texture() } else { prepared.gpu_frame.as_ref().map_or(s.target.texture(), |g| &g.texture) };
+                if let Some(rb) = s.readback.as_mut() {
+                    rb.copy_texture(&mut prepared.encoder, copy_src, prepared.shot);
                 }
-                Err(err) => s.record_error(err),
             }
         }
         s.run_gpu_before_submit(&mut prepared.encoder, prepared.gpu_frame.as_ref());
@@ -657,34 +644,10 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
         if s.error.is_some() {
             return;
         }
-        if self.first_pixels && let Some(rb) = s.readback.as_mut() {
-            let wait = crate::time::now();
-            match rb.try_finish(&s.gpu.device) {
-                Ok(done) => {
-                    s.in_flight.clear();
-                    let marker = json!({
-                        "headless_ms": s.launched.elapsed().as_secs_f64() * 1000.0,
-                        "state_ms": s.state_ms, "runtime_ms": s.runtime_ms, "gpu_init_ms": s.init_ms,
-                        "frame_cpu_ms": ms, "readback_ms": wait.elapsed().as_secs_f64() * 1000.0,
-                        "pixel_bytes": done.last().map_or(0, |(_, px)| px.len()),
-                    });
-                    println!("rune-first-pixels {marker}");
-                    std::io::stdout().flush().unwrap();
-                    for (shot, px) in done {
-                        if let Err(err) = (self.deliver)(shot, px) { s.error.get_or_insert(err); }
-                    }
-                }
-                Err(err) => { s.error.get_or_insert(err); }
-            }
-        } else if self.want_pixels && let Some(rb) = s.readback.as_mut() {
-            match rb.try_ready(&s.gpu.device) {
-                Ok(done) => {
-                    for (shot, px) in done {
-                        if let Err(err) = (self.deliver)(shot, px) { s.error.get_or_insert(err); }
-                    }
-                }
-                Err(err) => { s.error.get_or_insert(err); }
-            }
+        if self.first_pixels {
+            s.finish_first_pixels_readback(ms, self.deliver);
+        } else if self.want_pixels {
+            s.poll_ready_readbacks(self.deliver);
         }
         s.in_flight.pace(&s.gpu.device);
         s.poll_gpu_sink();

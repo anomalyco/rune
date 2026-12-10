@@ -315,6 +315,26 @@ define_flags! {
         value: FlagValue::Required("OUT.mp4"),
         description: "stream frames into ffmpeg (.mp4, .mov, .webm)",
     },
+    Codec => {
+        name: "--codec",
+        value: FlagValue::Required("CODEC"),
+        description: "video codec override for --video: h264 or hevc (Main 10 for >8-bit)",
+    },
+    Prores => {
+        name: "--prores",
+        value: FlagValue::Required("PROFILE"),
+        description: "ProRes profile override for .mov --video: 4444, 4444xq, or 422hq",
+    },
+    Crf => {
+        name: "--crf",
+        value: FlagValue::Required("N"),
+        description: "constant rate factor override for --video (0-51 H.264/HEVC, 0-63 VP9)",
+    },
+    Bitrate => {
+        name: "--bitrate",
+        value: FlagValue::Required("RATE"),
+        description: "target video bitrate override for --video (for example 20M or 8000k)",
+    },
     Duration => {
         name: "--duration",
         value: FlagValue::Required("SECONDS|auto"),

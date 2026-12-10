@@ -363,6 +363,36 @@ impl ShutterAccumulator {
         self.samples = self.samples.saturating_add(1);
     }
 
+    /// Resolves accumulated subframes into tightly packed straight 16-bit LE RGBA (`rgba64le`),
+    /// applying the sRGB OETF for [`crate::tooling::CaptureEncode::Native`] or BT.2020 PQ/HLG for
+    /// HDR modes.
+    pub(crate) fn resolve_rgba64le(&self, encode: crate::tooling::CaptureEncode) -> Vec<u8> {
+        let mut out = vec![0u8; self.rgba.len().saturating_mul(2)];
+        if self.samples == 0 {
+            return out;
+        }
+        let inv = 1.0 / self.samples as f32;
+        for (dst, src) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.rgba.as_chunks::<4>().0) {
+            let a = (src[3] * inv).clamp(0.0, 1.0);
+            if a <= 0.0 || !a.is_finite() {
+                *dst = [0; 8];
+            } else {
+                let scale = inv / a;
+                let [r, g, b] = crate::tooling::record::encode_linear_rgb_to_u16(
+                    [src[0] * scale, src[1] * scale, src[2] * scale],
+                    encode,
+                );
+                let au = crate::tooling::record::norm_to_u16(a);
+                let [r0, r1] = r.to_le_bytes();
+                let [g0, g1] = g.to_le_bytes();
+                let [b0, b1] = b.to_le_bytes();
+                let [a0, a1] = au.to_le_bytes();
+                *dst = [r0, r1, g0, g1, b0, b1, a0, a1];
+            }
+        }
+        out
+    }
+
     /// Resolves accumulated subframes into tightly packed straight sRGB RGBA8 bytes using the exact
     /// sRGB OETF with nearest-integer rounding and premultiplied-to-straight alpha recovery.
     pub(crate) fn resolve_srgb_rgba8(&self) -> Vec<u8> {

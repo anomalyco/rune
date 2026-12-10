@@ -74,13 +74,18 @@ pub(crate) fn even([x, y, w, h]: [u32; 4]) -> [u32; 4] {
 }
 
 /// Keeps the locked clip rectangle through resizes, padding any pixels outside the frame.
-pub(crate) fn padded(px: &[u8], size: (u32, u32), [x, y, w, h]: [u32; 4]) -> Vec<u8> {
-    let mut out = vec![0; w as usize * h as usize * 4];
-    let width = w.min(size.0.saturating_sub(x)) as usize * 4;
+pub(crate) fn padded(px: &[u8], size: (u32, u32), rect: [u32; 4]) -> Vec<u8> {
+    padded_bpp(px, size, rect, 4)
+}
+
+/// Same as [`padded`], parameterized by bytes per pixel (`4` for RGBA8, `8` for `rgba64le`).
+pub(crate) fn padded_bpp(px: &[u8], size: (u32, u32), [x, y, w, h]: [u32; 4], bpp: usize) -> Vec<u8> {
+    let mut out = vec![0; w as usize * h as usize * bpp];
+    let width = w.min(size.0.saturating_sub(x)) as usize * bpp;
     for row in 0..h.min(size.1.saturating_sub(y)) {
         if width == 0 { break; }
-        let src = ((y + row) as usize * size.0 as usize + x as usize) * 4;
-        let dst = row as usize * w as usize * 4;
+        let src = ((y + row) as usize * size.0 as usize + x as usize) * bpp;
+        let dst = row as usize * w as usize * bpp;
         out[dst..dst + width].copy_from_slice(&px[src..src + width]);
     }
     out

@@ -62,6 +62,11 @@ pub struct Args {
     pub chrome_overlay: bool,
     /// Stream the dumped frames into ffmpeg, which writes this video.
     pub(crate) video: Option<PathBuf>,
+    /// `--codec`, `--prores`, `--crf`, `--bitrate`: `--video` encoder and quality overrides.
+    pub(crate) video_codec: Option<record::VideoCodec>,
+    pub(crate) prores: Option<record::ProResProfile>,
+    pub(crate) crf: Option<u8>,
+    pub(crate) bitrate: Option<String>,
     /// How long to dump frames for, when `frames` isn't given.
     pub(crate) duration: Option<Length>,
     /// `--at mark:NAME±S` and `--start mark:NAME±S`: a script mark's time plus an offset.
@@ -360,6 +365,10 @@ impl Args {
                 Some(FlagId::ListStories) => a.list_stories = Some(crate::playground::arg(&argv, &mut i).map(Into::into)),
                 Some(FlagId::Out) => a.out = Some(val(&mut i)?.into()),
                 Some(FlagId::Video) => a.video = Some(val(&mut i)?.into()),
+                Some(FlagId::Codec) => a.video_codec = Some(record::parse_video_codec(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Prores) => a.prores = Some(record::parse_prores_profile(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Crf) => a.crf = Some(record::parse_crf(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Bitrate) => a.bitrate = Some(record::parse_bitrate(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Duration) => {
                     let v = val(&mut i)?;
                     a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num_val(&v)?) });
@@ -443,30 +452,13 @@ impl Args {
         #[cfg(not(feature = "hot"))]
         let plan_hot_conflict = false;
         if self.plan.is_some()
-            && (self.snap.is_some()
-                || self.video.is_some()
-                || self.out.is_some()
-                || self.strip.is_some()
-                || self.tree.is_some()
-                || self.trace.is_some()
-                || self.html.is_some()
-                || self.desktop.is_some()
-                || self.script.is_some()
-                || self.clip_out.is_some()
-                || self.list_scenes
-                || self.list_stories.is_some()
-                || self.list_windows
-                || self.first_pixels
-                || self.frames.is_some()
-                || self.duration.is_some()
-                || self.until_idle.is_some()
-                || self.max_duration.is_some()
-                || self.at_mark.is_some()
-                || self.start_mark.is_some()
-                || self.native
-                || self.realtime
-                || self.inspect_socket.is_some()
-                || self.shutter.is_some()
+            && (self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some()
+                || self.tree.is_some() || self.trace.is_some() || self.html.is_some() || self.desktop.is_some()
+                || self.script.is_some() || self.clip_out.is_some() || self.list_scenes || self.list_stories.is_some()
+                || self.list_windows || self.first_pixels || self.frames.is_some() || self.duration.is_some()
+                || self.until_idle.is_some() || self.max_duration.is_some() || self.at_mark.is_some() || self.start_mark.is_some()
+                || self.native || self.realtime || self.inspect_socket.is_some() || self.shutter.is_some()
+                || self.video_codec.is_some() || self.prores.is_some() || self.crf.is_some() || self.bitrate.is_some()
                 || plan_hot_conflict)
         {
             return Err("--plan cannot be combined with single-run capture, script, or listing flags");
@@ -497,6 +489,9 @@ impl Args {
         if self.shutter.is_some_and(|s| s.validate().is_err()) { return Err("--shutter expects N or N:ANGLE (samples in 1..=64, angle in (0, 360])"); }
         if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
         if (self.seekable || self.video_fps.is_some()) && self.video.is_none() { return Err("--seekable and --video-fps need --video"); }
+        if (self.video_codec.is_some() || self.prores.is_some() || self.crf.is_some() || self.bitrate.is_some()) && self.video.is_none() { return Err("--codec, --prores, --crf and --bitrate need --video"); }
+        if self.crf.is_some() && self.bitrate.is_some() { return Err("--crf cannot be combined with --bitrate"); }
+        if self.video_codec.is_some() && self.prores.is_some() { return Err("--codec cannot be combined with --prores"); }
         if self.until_idle.is_some_and(|v| !v.is_finite() || v < 0.0) { return Err("--until-idle must be finite and non-negative"); }
         if self.max_duration.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--max-duration must be finite and above zero"); }
         if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some() || self.shutter.is_some()) { return Err("clip capture and shutter flags require a headless run"); }
