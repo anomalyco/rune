@@ -430,18 +430,41 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             Item::Cluster(c) => members[c].as_slice(),
             Item::Node(v) => std::slice::from_ref(&layers[nodes[v].rank][pos[v]]),
         };
-        let first_on_rank: Vec<std::collections::HashMap<usize, usize>> = members
-            .iter()
-            .map(|m| {
-                let mut at = std::collections::HashMap::new();
-                for &v in m {
-                    at.entry(nodes[v].rank).or_insert(v);
+        // Each cluster's first member on each rank it spans, packed into one dense table: cluster
+        // `c` spans ranks `lo..lo + len` at `first_on_rank[start..start + len]` (`usize::MAX`:
+        // no member on that rank). One allocation, and a lookup is an index, not a hash probe.
+        let mut rank_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(members.len());
+        let mut first_on_rank: Vec<usize> = Vec::new();
+        for m in &members {
+            let start = first_on_rank.len();
+            let Some((lo, hi)) =
+                m.iter()
+                    .map(|&v| nodes[v].rank)
+                    .fold(None, |span, r| match span {
+                        None => Some((r, r)),
+                        Some((lo, hi)) => Some((r.min(lo), r.max(hi))),
+                    })
+            else {
+                rank_spans.push((0, start, 0));
+                continue;
+            };
+            first_on_rank.resize(start + (hi - lo + 1), usize::MAX);
+            for &v in m {
+                let slot = &mut first_on_rank[start + nodes[v].rank - lo];
+                if *slot == usize::MAX {
+                    *slot = v;
                 }
-                at
-            })
-            .collect();
+            }
+            rank_spans.push((lo, start, hi - lo + 1));
+        }
         let on_rank = |it: Item, r: usize| match it {
-            Item::Cluster(c) => first_on_rank[c].get(&r).copied(),
+            Item::Cluster(c) => {
+                let (lo, start, len) = rank_spans[c];
+                r.checked_sub(lo)
+                    .filter(|&d| d < len)
+                    .map(|d| first_on_rank[start + d])
+                    .filter(|&v| v != usize::MAX)
+            }
             Item::Node(v) => (nodes[v].rank == r).then_some(v),
         };
         let left_of = |a: Item, b: Item, ba: [f32; 4], bb: [f32; 4]| {

@@ -272,6 +272,32 @@ impl Group {
 /// A preset saved from the panel.
 pub type Saved = Vec<(String, BTreeMap<String, f32>)>;
 
+/// Where a preset's values come from, borrowed, so [`Knobs::drifted`] (run for every preset row
+/// and Reset button drawn) and [`Knobs::apply`] read values without building [`Knobs::preset`]'s
+/// map of owned `String` keys.
+#[derive(Clone, Copy)]
+enum PresetSrc<'a> {
+    Declared(&'static [(&'static str, f32)]),
+    Saved(&'a BTreeMap<String, f32>),
+    Default,
+}
+
+impl PresetSrc<'_> {
+    /// `k`'s value in the preset: the last pair naming it (as `extend` leaves the map), or its
+    /// default where the preset leaves it out.
+    fn value(self, k: &Knob) -> f32 {
+        match self {
+            Self::Declared(vals) => vals
+                .iter()
+                .rev()
+                .find(|(n, _)| *n == k.name)
+                .map_or(k.default, |&(_, v)| v),
+            Self::Saved(vals) => vals.get(k.name).copied().unwrap_or(k.default),
+            Self::Default => k.default,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Knobs {
     /// The layer is showing.
@@ -638,11 +664,28 @@ impl Knobs {
         }
         Some(out)
     }
+    /// Where preset `name` takes its values from, in [`Knobs::preset`]'s order; `None` for none.
+    fn preset_src(&self, g: &Group, name: &str) -> Option<PresetSrc<'_>> {
+        if let Some(p) = g.presets.iter().find(|p| p.name == name) {
+            Some(PresetSrc::Declared(p.values))
+        } else if let Some((_, v)) = self
+            .saved
+            .get(g.name)
+            .and_then(|s| s.iter().find(|(n, _)| n == name))
+        {
+            Some(PresetSrc::Saved(v))
+        } else {
+            (name == DEFAULT).then_some(PresetSrc::Default)
+        }
+    }
     pub fn apply(&mut self, g: &Group, name: &str) {
-        let Some(vals) = self.preset(g, name) else { return };
+        let Some(src) = self.preset_src(g, name) else {
+            return;
+        };
+        // `checkpoint` and `set` need `self` mutably, so read the values out first.
+        let vals: Vec<f32> = g.knobs.iter().map(|k| src.value(k)).collect();
         self.checkpoint();
-        for k in g.knobs {
-            let v = vals.get(k.name).copied().unwrap_or(k.default);
+        for (k, v) in g.knobs.iter().zip(vals) {
             if v == k.default {
                 self.values.remove(k.name);
             } else {
@@ -661,8 +704,12 @@ impl Knobs {
     }
     /// The values have moved off preset `name`.
     pub fn drifted(&self, g: &Group, name: &str) -> bool {
-        let Some(vals) = self.preset(g, name) else { return false };
-        g.knobs.iter().any(|k| (self.get(k) - k.clamp(vals[k.name])).abs() > 1e-4)
+        let Some(src) = self.preset_src(g, name) else {
+            return false;
+        };
+        g.knobs
+            .iter()
+            .any(|k| (self.get(k) - k.clamp(src.value(k))).abs() > 1e-4)
     }
     /// Saves `g`'s values as a new preset and makes it active.
     pub fn save(&mut self, g: &Group) -> String {

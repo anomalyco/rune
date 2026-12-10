@@ -120,16 +120,22 @@ fn resolve_subgraph_endpoints(f: &mut Flowchart) {
             e.on_cluster[1] = (!inside(from, sg)).then_some(sg);
         }
     }
-    let mut keep = Vec::with_capacity(f.nodes.len());
+    // A dense mask of the placeholders that go, then one in-place `retain`: no per-node hash
+    // probes and no rebuilding every node through a map keyed by its index.
+    let mut gone = vec![false; f.nodes.len()];
+    for &i in redirects.keys() {
+        gone[i] = true;
+    }
     let mut remap = vec![0usize; f.nodes.len()];
-    for (i, slot) in remap.iter_mut().enumerate() {
-        if !redirects.contains_key(&i) {
-            *slot = keep.len();
-            keep.push(i);
+    let mut kept = 0;
+    for (slot, &g) in remap.iter_mut().zip(&gone) {
+        if !g {
+            *slot = kept;
+            kept += 1;
         }
     }
-    let mut old = std::mem::take(&mut f.nodes).into_iter().enumerate().collect::<HashMap<_, _>>();
-    f.nodes = keep.into_iter().filter_map(|i| old.remove(&i)).collect();
+    let mut gone = gone.into_iter();
+    f.nodes.retain(|_| !gone.next().unwrap_or(false));
     for e in &mut f.edges {
         e.from = remap[e.from];
         e.to = remap[e.to];
