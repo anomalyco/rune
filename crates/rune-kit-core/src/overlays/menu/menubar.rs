@@ -5,86 +5,27 @@
 //! sibling trigger immediately switches menus while an outside click still dismisses and swallows
 //! by default (matching native Win32, GTK and macOS menu bars).
 
+mod input;
+
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{
-    El, HasPopup, Key, KeyEvent, Picked, PointerButton, PointerEvent, PointerPress, Tx, TxHandler, el, row,
-};
+use rune::{El, HasPopup, Tx, TxHandler, el, row};
 
+use self::input::{ChangeBind, build_scrim, wire_popup_layer, wire_trigger};
 use super::super::overlay::{scrim_key, trigger_key};
 use super::super::popover::anchored;
 use super::access_key::{
     EnabledSlot, access_key_text, default_alt_activation, handle_closed_menubar_key,
     handle_menubar_activation_key, normalize_access_key,
 };
-use super::{
-    AnyState, Bind, Closers, HoverFn, KeyFn, Menu, close_submenus, open_submenus, plain,
-    submenu_arrows,
-};
+use super::{AnyState, Closers, Menu, open_submenus};
 use crate::{Button, ButtonVariant, ControlSize, Kit, headless};
 
 /// Default horizontal spacing between menubar triggers, in points.
 const DEFAULT_GAP: f32 = 2.0;
 
 pub(super) type OpenChangeFn = Rc<dyn Fn(&mut AnyState, Option<&str>, &mut Tx)>;
-type PressFn = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
-type SecondaryPressFn = Rc<dyn Fn(&mut AnyState, PointerPress, &mut Tx)>;
-type AnyPressFn = Rc<dyn Fn(&mut AnyState, PointerButton, PointerEvent, &mut Tx)>;
-type PickStackFn = Rc<dyn Fn(&mut AnyState, Vec<Picked>, &mut Tx)>;
-
-/// State-type-erased handler binder for [`Menubar::on_open_change_tx`], matching [`super::SubToggle`]
-/// so [`Menubar`] stays non-generic over app state.
-#[derive(Clone)]
-struct ChangeBind {
-    set: OpenChangeFn,
-    press: Rc<dyn Fn(El, PressFn) -> El>,
-    secondary: Rc<dyn Fn(El, SecondaryPressFn) -> El>,
-    middle: Rc<dyn Fn(El, PressFn) -> El>,
-    hover: Bind<HoverFn>,
-    key: Bind<KeyFn>,
-    key_layer: Bind<KeyFn>,
-    menu_bar_key: Bind<KeyFn>,
-    escape: Rc<dyn Fn(El, PressFn) -> El>,
-    any_press: Rc<dyn Fn(El, AnyPressFn) -> El>,
-    elements_at: Rc<dyn Fn(&mut Tx, f32, f32, PickStackFn)>,
-    elements_at_in: Rc<dyn Fn(&mut Tx, String, f32, f32, PickStackFn)>,
-}
-
-impl ChangeBind {
-    fn new<S: 'static>(f: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static) -> Self {
-        Self {
-            set: Rc::new(move |s: &mut AnyState, open, tx| {
-                if let Some(s) = s.downcast_mut::<S>() { f(s, open, tx); }
-            }),
-            press: Rc::new(|e, h| e.on_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
-            secondary: Rc::new(|e, h| e.on_secondary_press(move |s: &mut S, p, tx| h(s as &mut AnyState, p, tx))),
-            middle: Rc::new(|e, h| e.on_middle_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
-            hover: Rc::new(|e, h| e.on_hover_change(move |s: &mut S, inside, tx| h(s as &mut AnyState, inside, tx))),
-            key: Rc::new(|e, h| e.on_key(move |s: &mut S, ev, tx| h(s as &mut AnyState, ev, tx))),
-            key_layer: Rc::new(|e, h| e.key_layer(move |s: &mut S, ev, tx| h(s as &mut AnyState, ev, tx))),
-            menu_bar_key: Rc::new(|e, h| e.on_menu_bar_key(move |s: &mut S, ev, tx| h(s as &mut AnyState, ev, tx))),
-            escape: Rc::new(|e, h| e.on_escape(move |s: &mut S, tx| h(s as &mut AnyState, tx))),
-            any_press: Rc::new(|e, h| e.on_any_press(move |s: &mut S, b, p, tx| h(s as &mut AnyState, b, p, tx))),
-            elements_at: Rc::new(|tx, x, y, h| {
-                tx.elements_at(x, y, move |s: &mut S, stack, tx| h(s as &mut AnyState, stack, tx));
-            }),
-            elements_at_in: Rc::new(|tx, within, x, y, h| {
-                tx.elements_at_in(within, x, y, move |s: &mut S, stack, tx| h(s as &mut AnyState, stack, tx));
-            }),
-        }
-    }
-}
-
-/// Wraps around `count` enabled slots when stepping forward or backward; returns `None` when
-/// there is no distinct sibling to move to.
-fn step_enabled(count: usize, current: usize, forward: bool) -> Option<usize> {
-    if count <= 1 || current >= count {
-        return None;
-    }
-    let step = if forward { crate::list_nav::NavStep::Down } else { crate::list_nav::NavStep::Up };
-    headless::RovingFocus::horizontal().wrap(true).active(Some(current)).step(step, count, |_| false)
-}
 
 pub(super) fn focus_slot_menu(tx: &mut Tx, slot: &EnabledSlot, ring: bool, focus_last: bool) {
     if focus_last && let Some(last) = &slot.last_item_key {
@@ -96,37 +37,6 @@ pub(super) fn focus_slot_menu(tx: &mut Tx, slot: &EnabledSlot, ring: bool, focus
     } else {
         tx.blur();
     }
-}
-
-fn dismiss_scrim(s: &mut AnyState, tx: &mut Tx, closers: &Closers, set: &OpenChangeFn) {
-    close_submenus(closers, s);
-    set(s, None, tx);
-    tx.set_keyboard_cues(false);
-    tx.clear_menu_return_focus();
-    if tx.keyboard_focus_only() {
-        tx.blur();
-    }
-}
-
-fn dismiss_escape(
-    s: &mut AnyState,
-    tx: &mut Tx,
-    closers: &Closers,
-    set: &OpenChangeFn,
-    active_anchor: &str,
-) {
-    // Close the innermost open controlled submenu first; otherwise close the menu and return
-    // focus to its menubar trigger with a keyboard ring.
-    if let Some(innermost) = closers.last() {
-        innermost(s, false);
-    } else {
-        set(s, None, tx);
-        tx.return_focus(active_anchor.to_owned(), true);
-    }
-}
-
-fn path_has_segment(path: &str, segment: &str) -> bool {
-    path.split('/').any(|part| part == segment)
 }
 
 /// Keeps clicks on menu padding, separators, group labels and disabled items inside the surface
@@ -522,254 +432,4 @@ impl Menubar {
 
         bar
     }
-}
-
-fn wire_trigger(
-    mut trigger: El,
-    info: EnabledSlot,
-    idx: usize,
-    live_open: &Rc<Cell<Option<usize>>>,
-    active_closers: &Closers,
-    bind: &ChangeBind,
-) -> El {
-    let is_open = live_open.get() == Some(idx);
-    let press_info = info.clone();
-    let press_open = live_open.clone();
-    let press_closers = active_closers.clone();
-    let press_set = bind.set.clone();
-    trigger = (bind.press)(
-        trigger.press_on_down(),
-        Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-            close_submenus(&press_closers, s);
-            let ring = tx.by_keys();
-            if !ring { tx.set_keyboard_cues(false); tx.clear_menu_return_focus(); }
-            if is_open {
-                if press_open.replace(None).is_some() {
-                    press_set(s, None, tx);
-                    tx.return_focus(press_info.anchor_key.clone(), ring);
-                } else {
-                    tx.live_only();
-                }
-            } else if press_open.replace(Some(idx)) != Some(idx) {
-                press_set(s, Some(&press_info.key), tx);
-                focus_slot_menu(tx, &press_info, ring, false);
-            } else {
-                tx.live_only();
-            }
-        }),
-    );
-
-    // Always attach `on_hover_change` so a trigger the pointer already rests on when another menu
-    // opens programmatically does not fire a spurious enter transition and hijack focus.
-    // Checking `live_open` prevents a duplicate `on_open_change` when press and hover-enter drain
-    // in the same frame before `Menubar::build` runs again.
-    let hover_info = info.clone();
-    let hover_open = live_open.clone();
-    let hover_closers = active_closers.clone();
-    let hover_set = bind.set.clone();
-    trigger = (bind.hover)(
-        trigger,
-        Rc::new(move |s: &mut AnyState, inside: bool, tx: &mut Tx| {
-            if inside && hover_open.get().is_some() && hover_open.get() != Some(idx) {
-                hover_open.set(Some(idx));
-                close_submenus(&hover_closers, s);
-                hover_set(s, Some(&hover_info.key), tx);
-                focus_slot_menu(tx, &hover_info, false, false);
-            } else {
-                tx.live_only();
-            }
-        }),
-    );
-
-    let key_info = info;
-    let key_open = live_open.clone();
-    let key_set = bind.set.clone();
-    (bind.key)(
-        trigger,
-        Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
-            if !plain(ev) || key_open.get() == Some(idx) {
-                return false;
-            }
-            let open_last = match &ev.key {
-                Key::Enter | Key::Down => false,
-                Key::Text(t) if t == " " => false,
-                Key::Up => true,
-                _ => return false,
-            };
-            key_open.set(Some(idx));
-            key_set(s, Some(&key_info.key), tx);
-            focus_slot_menu(tx, &key_info, true, open_last);
-            true
-        }),
-    )
-}
-
-fn build_scrim(
-    key: String,
-    menubar_key: String,
-    active_anchor: String,
-    enabled_slots: Rc<[EnabledSlot]>,
-    active_closers: Closers,
-    wheel_dismiss_outside: bool,
-    bind: &ChangeBind,
-) -> El {
-    let mut scrim = el()
-        .key(key)
-        .role("none")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .hover_passes_below()
-        .press_on_down();
-    if wheel_dismiss_outside {
-        scrim = scrim.wheel_dismiss_below(true);
-    }
-
-    let pick = bind.elements_at_in.clone();
-    let set = bind.set.clone();
-    let closers = active_closers.clone();
-    scrim = (bind.press)(
-        scrim,
-        Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-            let Some(point) = tx.press_point() else {
-                dismiss_scrim(s, tx, &closers, &set);
-                return;
-            };
-            let slots = enabled_slots.clone();
-            let active = active_anchor.clone();
-            let closers = closers.clone();
-            let set = set.clone();
-            pick(
-                tx,
-                menubar_key.clone(),
-                point.window_x,
-                point.window_y,
-                Rc::new(move |s: &mut AnyState, stack: Vec<Picked>, tx: &mut Tx| {
-                    let hit = stack.iter().find_map(|picked| {
-                        let key = picked.key()?;
-                        slots.iter().find(|slot| slot.anchor_key == key)
-                    });
-                    match hit {
-                        Some(slot) if slot.anchor_key == active => {
-                            close_submenus(&closers, s);
-                            set(s, None, tx);
-                            tx.return_focus(active.clone(), false);
-                        }
-                        Some(slot) => {
-                            close_submenus(&closers, s);
-                            set(s, Some(&slot.key), tx);
-                            focus_slot_menu(tx, slot, false, false);
-                        }
-                        None => dismiss_scrim(s, tx, &closers, &set),
-                    }
-                }),
-            );
-        }),
-    );
-
-    let sec_set = bind.set.clone();
-    let sec_closers = active_closers.clone();
-    scrim = (bind.secondary)(
-        scrim,
-        Rc::new(move |s: &mut AnyState, _, tx: &mut Tx| dismiss_scrim(s, tx, &sec_closers, &sec_set)),
-    );
-
-    let mid_set = bind.set.clone();
-    (bind.middle)(
-        scrim,
-        Rc::new(move |s: &mut AnyState, tx: &mut Tx| dismiss_scrim(s, tx, &active_closers, &mid_set)),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn wire_popup_layer(
-    mut popup_group: El, menubar_key: String, layer_key: String, active_anchor: String,
-    enabled_slots: Rc<[EnabledSlot]>, enabled_pos: usize, live_open: Rc<Cell<Option<usize>>>,
-    active_closers: Closers, non_blocking_dismiss: bool, alt_activation: bool, bind: &ChangeBind,
-) -> El {
-    let esc_closers = active_closers.clone();
-    let esc_set = bind.set.clone();
-    let esc_anchor = active_anchor.clone();
-    popup_group = (bind.escape)(
-        popup_group,
-        Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-            dismiss_escape(s, tx, &esc_closers, &esc_set, &esc_anchor);
-        }),
-    );
-
-    let key_slots = enabled_slots.clone();
-    let key_closers = active_closers.clone();
-    let key_set = bind.set.clone();
-    let key_anchor = active_anchor;
-    let key_layer_id = layer_key.clone();
-    popup_group = (bind.key_layer)(
-        popup_group,
-        Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
-            if alt_activation && handle_menubar_activation_key(s, ev, tx, &menubar_key, &key_slots, &live_open, &key_closers, &key_set, false) {
-                return true;
-            }
-            if !plain(ev) {
-                return false;
-            }
-            if ev.key == Key::Escape {
-                if !tx.key_repeat() {
-                    dismiss_escape(s, tx, &key_closers, &key_set, &key_anchor);
-                }
-                return true;
-            }
-            let (forward, backward) = submenu_arrows(tx);
-            if ev.key == forward || ev.key == backward {
-                if let Some(next) = step_enabled(key_slots.len(), enabled_pos, ev.key == forward) {
-                    close_submenus(&key_closers, s);
-                    let target = &key_slots[next];
-                    key_set(s, Some(&target.key), tx);
-                    focus_slot_menu(tx, target, true, false);
-                }
-                return true;
-            }
-            if matches!(ev.key, Key::Down | Key::Up) && !tx.focus_within(&key_layer_id) {
-                focus_slot_menu(tx, &key_slots[enabled_pos], true, ev.key == Key::Up);
-                return true;
-            }
-            false
-        }),
-    );
-
-    if non_blocking_dismiss {
-        let pick = bind.elements_at.clone();
-        let anchors: Rc<[String]> =
-            enabled_slots.iter().map(|slot| slot.anchor_key.clone()).collect();
-        let any_set = bind.set.clone();
-        popup_group = (bind.any_press)(
-            popup_group,
-            Rc::new(move |_: &mut AnyState, _, p: PointerEvent, tx: &mut Tx| {
-                let layer_id = layer_key.clone();
-                let anchors = anchors.clone();
-                let closers = active_closers.clone();
-                let set = any_set.clone();
-                pick(
-                    tx,
-                    p.window_x,
-                    p.window_y,
-                    Rc::new(move |s: &mut AnyState, stack: Vec<Picked>, tx: &mut Tx| {
-                        let hit_popup = stack.iter().any(|picked| {
-                            picked.key() != Some(layer_id.as_str())
-                                && path_has_segment(picked.path(), &layer_id)
-                        });
-                        let hit_trigger = stack.iter().any(|picked| {
-                            picked.key().is_some_and(|k| anchors.iter().any(|a| a == k))
-                        });
-                        if !hit_popup && !hit_trigger {
-                            close_submenus(&closers, s);
-                            set(s, None, tx);
-                            tx.set_keyboard_cues(false);
-                            tx.clear_menu_return_focus();
-                        }
-                    }),
-                );
-            }),
-        );
-    }
-
-    popup_group
 }
