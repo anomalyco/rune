@@ -194,6 +194,44 @@ export function passwordInput(event, input, key, send) {
     if (kind === 'secure_replace' || text) send({ kind, key, text });
 }
 
+const BCP47_LANG = /^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$/;
+
+function fallbackDocLang() {
+    const raw = String(globalThis.navigator?.language ?? '').trim();
+    return BCP47_LANG.test(raw) ? raw : 'en';
+}
+
+function syncDocumentLang(h, nextLang) {
+    if (h.embedded || h.clickThroughEmpty) return;
+    const root = typeof document !== 'undefined' ? document?.documentElement : null;
+    if (!root) return;
+    if (nextLang) {
+        if (!h.docLangSaved) {
+            h.docLangBefore = root.getAttribute('lang');
+            h.docLangSaved = true;
+        }
+        if (root.getAttribute('lang') !== nextLang) root.setAttribute('lang', nextLang);
+    } else if (h.docLangSaved) {
+        const restore = h.docLangFallback ?? h.docLangBefore;
+        if (restore !== null && restore !== undefined) {
+            if (root.getAttribute('lang') !== restore) root.setAttribute('lang', restore);
+        } else if (root.getAttribute('lang') !== null) {
+            root.removeAttribute('lang');
+        }
+    }
+}
+
+function focusHashTarget(h, id) {
+    if (!id) return;
+    const target = h.a11y.querySelector(`#${cssEscape(id)}`);
+    if (!target || typeof target.focus !== 'function') return;
+    if (!/^(A|BUTTON|INPUT|TEXTAREA|SELECT)$/.test(target.tagName) && target.getAttribute('tabindex') === null) {
+        target.tabIndex = -1;
+        target.setAttribute('tabindex', '-1');
+    }
+    target.focus({ preventScroll: false });
+}
+
 // What a page's mirror needs: focus rings on its links and buttons, and a selection highlight
 // over its transparent text. The page can restyle both.
 const PAGE_CSS = `[data-rune-a11y] :focus-visible{outline:2px solid var(--rune-focus,Highlight);outline-offset:2px;border-radius:4px}
@@ -391,7 +429,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, a11y, canvasObserver: null, addedRole: false, addedAriaLabel: false, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, a11y, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', autofill: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
@@ -409,6 +447,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         pointerLocked: false, pointerLockPending: false, pointerLockSeq: 0, pointerLockHasPromise: false, pointerLockCalling: false, pointerLockSyncError: false, pointerLockUnadjustedFailed: false,
         clickThroughEmpty: ctEnabled, clickThroughBefore, ctCapture: false, ctRects: null, ctIntercepting: !ctEnabled, ctClientX: NaN, ctClientY: NaN, ctCapturedPointers: new Set(), ctCapturedTouches: new Set(), ctSuppressHostClickUntil: 0,
         preserveHostFocus: phfEnabled, runeFocused: false, priorHostFocus: null };
+    if (!embedded && !ctEnabled && typeof document !== 'undefined' && document?.documentElement) {
+        const existingLang = document.documentElement.getAttribute('lang');
+        if (!existingLang || !existingLang.trim()) {
+            const fallback = fallbackDocLang();
+            h.docLangBefore = existingLang;
+            h.docLangSaved = true;
+            h.docLangFallback = fallback;
+            document.documentElement.setAttribute('lang', fallback);
+        }
+    }
     // `after` runs once the event has reached Rust (or was dropped), even when it is deferred.
     const send = (event, after) => {
         const message = JSON.stringify(event);
@@ -3329,7 +3377,10 @@ function ensureA11yNode(h, item, tag, key) {
                 if (consumeSuppressedClick(h, ev)) return;
                 if (el.getAttribute('aria-disabled') === 'true') { ev.preventDefault(); return; }
                 if (ev.defaultPrevented || (ev.button ?? 0) !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-                if (el.target === '_blank' || !el._sameTabLink) return;
+                if (el.target === '_blank' || !el._sameTabLink) {
+                    if (h.page && el._hashTarget) focusHashTarget(h, el._hashTarget);
+                    return;
+                }
                 ev.preventDefault();
                 h.send({ kind: 'a11y_press', path: el._a11yPath });
             });
@@ -3442,6 +3493,14 @@ function applyA11yItem(h, el, item, tag, origin) {
     const css = itemStyle(h, item, origin);
     if (el._css !== css) { el._css = css; el.style.cssText = css; }
     if (item.i) el.id = item.i; else el.removeAttribute('id');
+    if (tag === 'main' || item.o === 'main') {
+        if (item.i) {
+            el.tabIndex = -1;
+            if (el.getAttribute('tabindex') !== '-1') el.setAttribute('tabindex', '-1');
+        } else if (el.getAttribute('tabindex') === '-1') {
+            el.removeAttribute('tabindex');
+        }
+    }
     if (item.ti) {
         if (el.getAttribute(h.testIdAttr) !== item.ti) el.setAttribute(h.testIdAttr, item.ti);
     } else if (el.getAttribute(h.testIdAttr) !== null) {
@@ -3562,11 +3621,13 @@ function applyA11yItem(h, el, item, tag, origin) {
         const href = item.dis ? null : safeHref(item.h);
         if (href) {
             el.href = href;
+            el._hashTarget = href.startsWith('#') && href.length > 1 ? href.slice(1) : '';
             el._sameTabLink = !webLink(href) && (!h.page || !href.startsWith('#'));
             if (el.getAttribute('role') === 'link') el.removeAttribute('role');
             if (!h.page && webLink(href)) { el.target = '_blank'; el.rel = 'noopener noreferrer'; }
             else { el.removeAttribute('target'); el.removeAttribute('rel'); }
         } else {
+            el._hashTarget = '';
             el._sameTabLink = false;
             el.removeAttribute('href');
             el.removeAttribute('target');
@@ -3643,6 +3704,7 @@ function syncA11yPatch(h, patch) {
         } else if (h.a11y.getAttribute('lang') !== null) {
             h.a11y.removeAttribute('lang');
         }
+        syncDocumentLang(h, patch.lang);
     }
     if (patch.d) {
         for (const key of patch.d) {
@@ -3968,13 +4030,15 @@ export function announceA11y(h, text, assertive) {
         el = document.createElement('div');
         el.setAttribute('aria-live', kind);
         el.setAttribute('aria-atomic', 'true');
-        if (!assertive) el.setAttribute('role', 'status');
+        el.setAttribute('aria-relevant', 'additions text');
+        el.setAttribute('role', assertive ? 'alert' : 'status');
         el.style.cssText = 'position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;';
         (h.a11y.parentNode ?? h.a11y.parentElement)?.insertBefore(el, h.a11y);
         h.live[kind] = el;
     }
+    const seq = (el._liveSeq = (el._liveSeq || 0) + 1);
     el.textContent = '';
-    requestAnimationFrame(() => { if (!h.disposed) el.textContent = text; });
+    requestAnimationFrame(() => { if (!h.disposed && el._liveSeq === seq) el.textContent = text; });
 }
 
 const writeTelemetryOut = (tel, out) => {
@@ -4846,6 +4910,13 @@ export function destroy(h) {
     if (h.addedAriaLabel) {
         h.canvas.removeAttribute('aria-label');
         h.addedAriaLabel = false;
+    }
+    if (h.docLangSaved && typeof document !== 'undefined' && document?.documentElement) {
+        if (h.docLangBefore !== null) document.documentElement.setAttribute('lang', h.docLangBefore);
+        else document.documentElement.removeAttribute('lang');
+        h.docLangSaved = false;
+        h.docLangBefore = null;
+        h.docLangFallback = null;
     }
     h.webImageNodes.clear();
     h.webImages?.remove();

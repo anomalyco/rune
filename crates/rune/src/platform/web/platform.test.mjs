@@ -991,7 +991,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('display'), 'block');
         assert.equal(props.get('width'), '100%');
         assert.equal(props.get('height'), '560px');
-        assert.equal(props.get('touch-action'), 'none');
+        assert.equal(props.get('touch-action'), 'pinch-zoom');
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
@@ -1086,7 +1086,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
     {
         const fit = makeInlineCanvas({ parentWidth: 478 });
         platform.styleInlineCanvas(fit.canvas, 560, true);
-        assert.equal(fit.props.get('touch-action'), 'pan-y');
+        assert.equal(fit.props.get('touch-action'), 'pan-y pinch-zoom');
         assert.equal(fit.props.has('height'), false);
 
         for (const bad of [0, -10, Number.NaN]) {
@@ -1617,6 +1617,7 @@ test('printPdf, printHtml, and printRgbaPages mount hidden iframe, invoke print,
         assert.equal(pagesOk, true);
         assert.equal(createdIframes.length, 3);
         const pagesFrame = createdIframes[2];
+        assert.match(pagesFrame.srcdoc, /<html lang="en">/);
         assert.match(pagesFrame.srcdoc, /<title>Pages<\/title>/);
         assert.equal((pagesFrame.srcdoc.match(/class="rune-print-page"/g) || []).length, 2);
         pagesFrame.fireLoad();
@@ -1952,4 +1953,39 @@ test('watchDocumentFonts notifies on external CSS font loads, ignores Rune addFo
         if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
         else delete globalThis.FontFace;
     }
+});
+
+test('viewport propagates 200% root font-size changes on resize, visualViewport, and visibility return at 320px narrow width', async () => {
+    const { doc, win, body, visualViewport, rootStyle } = installDom({ width: 320, height: 568, rootFontSize: '16px' });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    assert.equal(events[0].kind, 'init');
+    assert.equal(events[0].textScale, 1);
+
+    // Browser root font-size raised to 32px (200% WCAG 1.4.4) caught on resize even if ResizeObserver lags.
+    events.length = 0;
+    rootStyle.fontSize = '32px';
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 2 }]);
+
+    // Pinch-zoom to 2x at 320px keeps visual band null (not a keyboard inset) and catches font-size changes.
+    events.length = 0;
+    rootStyle.fontSize = '24px';
+    visualViewport.scale = 2;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.5 }]);
+    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [null]);
+
+    // Returning from background tab catches root font-size changes made in browser settings.
+    events.length = 0;
+    doc.hidden = false;
+    rootStyle.fontSize = '20px';
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.25 }]);
+    assert.equal(events.some(e => e.kind === 'visibility' && e.visible === true), true);
+
+    dispose();
 });

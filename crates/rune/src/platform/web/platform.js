@@ -834,6 +834,8 @@ export function viewport(canvas, callback, embedded) {
         if (disposed) return;
         checkDpr();
         if (disposed) return;
+        textScale();
+        if (disposed) return;
         callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
     };
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -876,9 +878,10 @@ export function viewport(canvas, callback, embedded) {
     };
     let lastTextScale = readTextScale();
     const textScaleProbe = document.createElement('div');
-    textScaleProbe.style.cssText = 'position:fixed;top:0;left:0;width:10rem;height:0;visibility:hidden;pointer-events:none';
+    textScaleProbe.style.cssText = 'position:fixed;top:0;left:0;width:10rem;height:1px;visibility:hidden;pointer-events:none';
     document.body.append(textScaleProbe);
     const textScale = () => {
+        if (disposed) return;
         const next = readTextScale();
         if (next === lastTextScale) return;
         lastTextScale = next;
@@ -888,7 +891,11 @@ export function viewport(canvas, callback, embedded) {
     const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
     const visibility = () => {
         if (disposed) return;
-        if (!document.hidden) checkDpr();
+        if (!document.hidden) {
+            checkDpr();
+            if (disposed) return;
+            textScale();
+        }
         if (disposed) return;
         callback(JSON.stringify({ kind: 'visibility', visible: !document.hidden, focused: document.hasFocus() }));
     };
@@ -1018,7 +1025,7 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
     const props = [
         ['display', 'block'],
         ['width', '100%'],
-        ['touch-action', fitHeight ? 'pan-y' : 'none'],
+        ['touch-action', fitHeight ? 'pan-y pinch-zoom' : 'pinch-zoom'],
         ['outline', 'none'],
         ['user-select', 'none'],
         ['-webkit-user-select', 'none'],
@@ -1211,6 +1218,8 @@ export function printRgbaPages(dims, buffers, css, title) {
     const pagesHtml = urls
         .map((src) => `<div class="rune-print-page"><img src="${src}" alt=""></div>`)
         .join('');
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style data-rune-print>${css}</style></head><body>${pagesHtml}</body></html>`;
+    const rawLang = String(document.documentElement?.getAttribute?.('lang') ?? document.documentElement?.lang ?? '').trim();
+    const lang = /^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$/.test(rawLang) ? rawLang : 'en';
+    const html = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><title>${title}</title><style data-rune-print>${css}</style></head><body>${pagesHtml}</body></html>`;
     return printHtml(html);
 }
