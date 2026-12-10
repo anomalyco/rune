@@ -185,6 +185,7 @@ pub(crate) struct PaintState {
     /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
     pub(in crate::runtime) fast: super::content::shape_patch::PaintFastState,
     pub(in crate::runtime) paint_gauge: procwatch::Lease,
+    pub(in crate::runtime) interaction_gauge: procwatch::Lease,
     /// Strictly lazy per-window independent presentation bridge (`None` when unused: 0 allocs/threads).
     pub(crate) present: Option<Box<crate::present::PresentBridge>>,
     /// Still texts that copied their quads, for tests.
@@ -200,6 +201,7 @@ impl PaintState {
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
         static PAINT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.paint");
+        static INTERACTION_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.interaction");
         Self {
             inh_scratch: Vec::new(),
             inh_cold: Vec::new(),
@@ -292,10 +294,41 @@ impl PaintState {
             pixel_probes: Vec::new(),
             fast: super::content::shape_patch::PaintFastState::default(),
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
+            interaction_gauge: procwatch::Lease::empty(&INTERACTION_GAUGE),
             present: None,
             #[cfg(test)]
             quads_copied: 0,
         }
+    }
+
+    /// Retained heap bytes of `PaintState`'s scratch vectors and auxiliary maps/sets (excluding
+    /// `keep`, `text_quads`, and `present`, which report separately).
+    pub(in crate::runtime) fn scratch_retained_bytes(&self) -> usize {
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
+        #[inline(always)] fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+            m.capacity().saturating_mul(size_of::<(K, V)>() + 1)
+        }
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        let win_mat = vb(&self.windows_material_draws);
+        #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
+        let win_mat = 0;
+        let unresolved_str: usize = self.unresolved_anchor_warnings.iter().map(|(a, b)| a.capacity() + b.capacity()).sum();
+        let unresolved_tbl = self.unresolved_anchor_warnings.capacity().saturating_mul(size_of::<(String, String)>() + 1);
+        vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen)
+            + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
+            + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
+            + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts)
+            + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
+            + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks) + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
+            + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch)
+            + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch) + vb(&self.bare_scratch) + vb(&self.bare_all_scratch)
+            + vb(&self.pages_scratch) + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.layer_scratch)
+            + vb(&self.cache_live_scratch) + vb(&self.cache_check_scratch) + vb(&self.cache_paint_scratch) + vb(&self.cache_inside_scratch)
+            + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views) + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles)
+            + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks) + vb(&self.icon_aprons) + vb(&self.pixel_probes)
+            + win_mat + self.paint_rank.as_ref().map_or(0, vb)
+            + mb(&self.icon_anim_clocks) + mb(&self.edge_top) + mb(&self.static_scales) + mb(&self.last_anchor_targets)
+            + mb(&self.node_caches) + mb(&self.text_rows) + unresolved_tbl + unresolved_str
     }
 
     #[inline]
@@ -355,6 +388,11 @@ impl PaintState {
         self.cache_check_scratch = Vec::new();
         self.cache_paint_scratch = Vec::new();
         self.cache_inside_scratch = Vec::new();
+        self.icon_anim_clocks = Default::default();
+        self.edge_top = Default::default();
+        self.static_scales = Default::default();
+        self.last_anchor_targets = Default::default();
+        self.unresolved_anchor_warnings = Default::default();
         self.node_caches = Default::default();
         self.text_rows = Default::default();
         self.materials = Vec::new();

@@ -35,6 +35,11 @@ impl<T: Empty> Cold<T> {
     }
 
     #[inline(always)]
+    pub fn strong_count(&self) -> usize {
+        self.0.as_ref().map_or(0, Rc::strong_count)
+    }
+
+    #[inline(always)]
     pub fn get_mut_if_some(&mut self) -> Option<&mut T> {
         self.0.as_mut().map(Rc::make_mut)
     }
@@ -81,6 +86,9 @@ impl<T: Clone> SharedBox<T> {
     pub fn into_inner(self) -> T { Rc::unwrap_or_clone(self.0) }
 
     pub fn ptr_eq(a: &Self, b: &Self) -> bool { Rc::ptr_eq(&a.0, &b.0) }
+
+    #[inline(always)]
+    pub fn strong_count(&self) -> usize { Rc::strong_count(&self.0) }
 }
 
 impl<T: Clone> Deref for SharedBox<T> {

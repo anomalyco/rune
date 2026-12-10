@@ -154,6 +154,57 @@ impl MotionState {
         crate::runtime::rest::shrink_set(&mut self.matched_warned, 16);
     }
 
+    /// Retained per-window heap bytes of motion tracks, flights, growth stacks, reveals, and
+    /// handover buffers (measured by `.capacity()`). Deliberately excludes `rewind` because a
+    /// `Rewind` tape (`Arc<Mutex<Tape>>`) can be shared across windows.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
+        #[inline(always)] fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+            m.capacity().saturating_mul(size_of::<(K, V)>() + 1)
+        }
+        #[cfg(debug_assertions)]
+        let dbg = self.matched_warned.capacity().saturating_mul(size_of::<Rc<str>>() + 1);
+        #[cfg(not(debug_assertions))]
+        let dbg = 0;
+        let mut bytes = vb(&self.flying)
+            .saturating_add(vb(&self.flights))
+            .saturating_add(mb(&self.loops))
+            .saturating_add(vb(&self.launches.launches))
+            .saturating_add(vb(&self.launches.recent_sources))
+            .saturating_add(mb(&self.grows))
+            .saturating_add(mb(&self.stacks))
+            .saturating_add(mb(&self.fold_headers))
+            .saturating_add(mb(&self.reveals))
+            .saturating_add(vb(&self.reveals_kept))
+            .saturating_add(vb(&self.matched))
+            .saturating_add(vb(&self.handovers))
+            .saturating_add(self.motion_scratch.try_borrow().map_or(0, |v| vb(&v)))
+            .saturating_add(dbg);
+        for header in self.fold_headers.values() {
+            bytes = bytes.saturating_add(header.capacity());
+        }
+        for rev in self.reveals.values() {
+            if let RevealPhase::Fading { words, .. } = rev {
+                bytes = bytes.saturating_add(vb(words));
+            }
+        }
+        for h in &self.handovers {
+            bytes = bytes
+                .saturating_add(h.from_path.capacity())
+                .saturating_add(h.to_path.capacity());
+        }
+        for stack in self.stacks.values() {
+            bytes = bytes
+                .saturating_add(vb(&stack.order))
+                .saturating_add(mb(&stack.closing))
+                .saturating_add(mb(&stack.tops))
+                .saturating_add(mb(&stack.pending_heights))
+                .saturating_add(vb(&stack.seams))
+                .saturating_add(vb(&stack.runs));
+        }
+        bytes
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) fn bloat_for_rest_test(
         &mut self,
