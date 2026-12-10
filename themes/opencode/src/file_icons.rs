@@ -22,14 +22,13 @@ use rune::Icon;
 /// the plain document.
 pub fn file(path: &str) -> &'static Icon {
     let name = lower_name(basename(path));
-    if let Some(icon) = catalog::by_file_name(&name) {
-        return icon;
-    }
-    // The whole name counts as a suffix too, so `dockerfile` matches without a dot.
-    std::iter::once(0)
-        .chain(name.match_indices('.').map(|(i, _)| i + 1).filter(|&i| i < name.len()))
-        .find_map(|i| catalog::by_extension(&name[i..]))
-        .unwrap_or(&catalog::DOCUMENT)
+    catalog::by_file_name(&name).unwrap_or_else(|| {
+        // The whole name counts as a suffix too, so `dockerfile` matches without a dot.
+        std::iter::once(0)
+            .chain(name.match_indices('.').map(|(i, _)| i + 1).filter(|&i| i < name.len()))
+            .find_map(|i| catalog::by_extension(&name[i..]))
+            .unwrap_or(&catalog::DOCUMENT)
+    })
 }
 
 /// The icon for a folder at `path`, open or closed: by its name as written, or with a leading
@@ -38,22 +37,11 @@ pub fn folder(path: &str, expanded: bool) -> &'static Icon {
     let name = lower_name(basename(path));
     let pair = catalog::by_folder_name(&name).or_else(|| {
         let mut buf = String::with_capacity(name.len() + 4);
-        buf.push('.');
-        buf.push_str(&name);
-        if let Some(found) = catalog::by_folder_name(&buf) {
-            return Some(found);
-        }
-        buf.clear();
-        buf.push('_');
-        buf.push_str(&name);
-        if let Some(found) = catalog::by_folder_name(&buf) {
-            return Some(found);
-        }
-        buf.clear();
-        buf.push_str("__");
-        buf.push_str(&name);
-        buf.push_str("__");
-        catalog::by_folder_name(&buf)
+        [(".", ""), ("_", ""), ("__", "__")].into_iter().find_map(|(pre, post)| {
+            buf.clear();
+            buf.extend([pre, name.as_ref(), post]);
+            catalog::by_folder_name(&buf)
+        })
     });
     let (closed, open) = pair.unwrap_or((&catalog::FOLDER, &catalog::FOLDER_OPEN));
     if expanded { open } else { closed }

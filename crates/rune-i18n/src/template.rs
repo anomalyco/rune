@@ -1,7 +1,7 @@
 //! `{{name}}` placeholders: whitespace inside the braces is ignored, and a name with no argument
 //! renders as nothing.
 
-use core::fmt::Display;
+use core::fmt::{Display, Write};
 
 /// One piece of a template: literal text or a placeholder's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,32 +14,16 @@ pub enum Part<'a> {
 /// arguments render as their own elements (a bold name, a key chip).
 pub fn parts(template: &str) -> impl Iterator<Item = Part<'_>> {
     let mut rest = template;
-    let mut pending: Option<&str> = None;
     core::iter::from_fn(move || {
-        if let Some(arg) = pending.take() {
-            return Some(Part::Arg(arg));
-        }
-        if rest.is_empty() {
-            return None;
-        }
-        match placeholder(rest) {
-            Some((0, name, end)) => {
-                rest = &rest[end..];
-                Some(Part::Arg(name))
-            }
-            Some((start, name, end)) => {
-                let text = &rest[..start];
-                rest = &rest[end..];
-                pending = Some(name);
-                Some(Part::Text(text))
-            }
-            None => {
-                let text = rest;
-                rest = "";
-                Some(Part::Text(text))
-            }
-        }
+        let (start, arg, end) = match placeholder(rest) {
+            Some((start, name, end)) => (start, Some(Part::Arg(name)), end),
+            None => (!rest.is_empty()).then_some((rest.len(), None, rest.len()))?,
+        };
+        let lit = (start > 0).then_some(Part::Text(&rest[..start]));
+        rest = &rest[end..];
+        Some(lit.into_iter().chain(arg))
     })
+    .flatten()
 }
 
 /// The template with each `{{name}}` replaced by its argument's `Display`.
@@ -47,22 +31,18 @@ pub fn render(template: &str, args: &[(&str, &dyn Display)]) -> String {
     render_with_fallback(template, args, None)
 }
 
-pub(crate) fn render_with_fallback(
+pub(crate) fn render_with_fallback<'a>(
     template: &str,
-    args: &[(&str, &dyn Display)],
-    fallback: Option<(&str, &dyn Display)>,
+    args: &[(&'a str, &'a dyn Display)],
+    fallback: Option<(&'a str, &'a dyn Display)>,
 ) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     for part in parts(template) {
         match part {
             Part::Text(text) => out.push_str(text),
-            Part::Arg(name) => {
-                if let Some((_, value)) = args.iter().find(|(n, _)| *n == name) {
-                    core::fmt::write(&mut out, format_args!("{value}"))
-                        .expect("Display implementation returned an error");
-                } else if let Some((_, value)) = fallback.filter(|(n, _)| *n == name) {
-                    core::fmt::write(&mut out, format_args!("{value}"))
-                        .expect("Display implementation returned an error");
+            Part::Arg(k) => {
+                if let Some((_, v)) = args.iter().copied().chain(fallback).find(|(n, _)| *n == k) {
+                    write!(out, "{v}").expect("Display implementation returned an error");
                 }
             }
         }
