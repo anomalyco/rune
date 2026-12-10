@@ -18,9 +18,19 @@ mod route;
 
 use super::*;
 
+/// `(node_id, action_id)` pairs whose action handler already ran and declined for a single key
+/// event so neither duplicate candidates nor a follow-up `ActionScope::WindowFallback` pass can
+/// invoke the same handler twice for that keystroke.
+pub(in crate::runtime) type TriedKeymapHandlers = Vec<(NodeId, String)>;
+
 /// Queued keymap work carried in `Action::Keymap`.
 pub(in crate::runtime) enum KeymapAction {
-    Replay { keys: Vec<BufferedKey>, exact_len: Option<usize>, scope: ActionScope },
+    Replay {
+        keys: Vec<BufferedKey>,
+        exact_len: Option<usize>,
+        scope: ActionScope,
+        first_tried: TriedKeymapHandlers,
+    },
     Dispatch(String),
 }
 
@@ -71,6 +81,7 @@ pub(in crate::runtime) struct KeymapRuntime {
     keymap: Option<Rc<Keymap>>,
     machine: ChordMachine,
     pending_scope: ActionScope,
+    pending_first_tried: TriedKeymapHandlers,
     tree_has_keymap: bool,
     last_read_mask: u8,
     last_view_snapshot: Option<Rc<KeymapSnapshot>>,
@@ -90,6 +101,7 @@ impl KeymapRuntime {
             keymap: None,
             machine: ChordMachine::default(),
             pending_scope: ActionScope::FocusLocal,
+            pending_first_tried: TriedKeymapHandlers::new(),
             tree_has_keymap: false,
             last_read_mask: 0,
             last_view_snapshot: None,
@@ -223,6 +235,7 @@ impl RuntimeCore {
             return false;
         }
         self.kbd.keymap.pending_scope = ActionScope::FocusLocal;
+        self.kbd.keymap.pending_first_tried.clear();
         let effects = self.kbd.keymap.machine.step(ChordEvent::Cancel);
         self.apply_chord_side_effects(effects);
         true
@@ -344,9 +357,12 @@ impl RuntimeCore {
             now: self.clock,
             scope_matches,
         });
-        if !self.kbd.keymap.machine.is_pending() {
+        let mut first_tried = if !self.kbd.keymap.machine.is_pending() {
             self.kbd.keymap.pending_scope = ActionScope::FocusLocal;
-        }
+            std::mem::take(&mut self.kbd.keymap.pending_first_tried)
+        } else {
+            TriedKeymapHandlers::new()
+        };
         for effect in effects {
             match effect {
                 ChordEffect::WakeAt(_) => {}
@@ -356,6 +372,7 @@ impl RuntimeCore {
                         keys,
                         exact_len,
                         scope: pending_scope,
+                        first_tried: std::mem::take(&mut first_tried),
                     }));
                 }
             }
@@ -558,6 +575,7 @@ impl RuntimeCore {
     fn apply_chord_side_effects(&mut self, effects: crate::machine::Effects<ChordEffect>) -> Option<(Vec<BufferedKey>, Option<usize>)> {
         if !self.kbd.keymap.machine.is_pending() {
             self.kbd.keymap.pending_scope = ActionScope::FocusLocal;
+            self.kbd.keymap.pending_first_tried.clear();
         }
         let mut flush = None;
         for effect in effects {

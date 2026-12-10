@@ -136,7 +136,12 @@ impl RuntimeCore {
             return Handled;
         }
         if self.element_key_preview(app, ev, one, layer_scope) { self.cancel_pending_keymap(); return Handled; }
-        if !composing && !app.playground_typing() && let Some(outcome) = self.route_keymap_key(app, ev, repeat, one, layer_scope) {
+        let mut tried_actions = keymap::TriedKeymapHandlers::new();
+        if !composing
+            && !app.playground_typing()
+            && let Some(outcome) =
+                self.route_keymap_key(app, ev, repeat, one, layer_scope, &mut tried_actions)
+        {
             return outcome;
         }
         let allow_fallback = !composing && !app.playground_typing();
@@ -150,6 +155,7 @@ impl RuntimeCore {
             shown,
             app_first,
             allow_fallback,
+            &mut tried_actions,
         )
     }
 
@@ -166,8 +172,9 @@ impl RuntimeCore {
         shown: bool,
         app_first: bool,
     ) -> input::KeyOutcome {
+        let mut tried = keymap::TriedKeymapHandlers::new();
         self.route_key_after_keymap_with_fallback(
-            app, ev, repeat, one, layer_scope, shown, app_first, false,
+            app, ev, repeat, one, layer_scope, shown, app_first, false, &mut tried,
         )
     }
 
@@ -184,6 +191,7 @@ impl RuntimeCore {
         shown: bool,
         app_first: bool,
         allow_window_fallback: bool,
+        tried_actions: &mut keymap::TriedKeymapHandlers,
     ) -> input::KeyOutcome {
         self.route_key_after_keymap_with_commands(
             app,
@@ -195,6 +203,7 @@ impl RuntimeCore {
             shown,
             app_first,
             allow_window_fallback,
+            tried_actions,
         )
     }
 
@@ -210,8 +219,9 @@ impl RuntimeCore {
         shown: bool,
         app_first: bool,
         allow_window_fallback: bool,
+        tried_actions: &mut keymap::TriedKeymapHandlers,
     ) -> input::KeyOutcome {
-        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
+        use input::KeyOutcome::Handled;
         let physical_key = one.physical_key;
         if self.element_key(app, ev, one, layer_scope) { return Handled; }
         one.physical_key = None;
@@ -332,10 +342,27 @@ impl RuntimeCore {
             return Handled;
         }
         if allow_window_fallback
-            && let Some(outcome) = self.route_keymap_window_fallback(app, ev, repeat, one, layer_scope)
+            && let Some(outcome) =
+                self.route_keymap_window_fallback(app, ev, repeat, one, layer_scope, tried_actions)
         {
             return outcome;
         }
+        self.route_key_after_window_fallback(app, ev, repeat, one, app_first)
+    }
+
+    /// Post-fallback tail of `route_key_after_keymap_with_commands`, also used when replaying a
+    /// buffered [`crate::ActionScope::WindowFallback`] prefix stroke that already passed through
+    /// focus-local handlers before buffering.
+    pub(in crate::runtime) fn route_key_after_window_fallback(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        one: &mut Tx,
+        app_first: bool,
+    ) -> input::KeyOutcome {
+        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
+        let key_platform = self.kbd.key_platform;
         if !app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return Handled;

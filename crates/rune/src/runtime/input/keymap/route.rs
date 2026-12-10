@@ -14,7 +14,14 @@ impl RuntimeCore {
         one: &mut Tx,
         layer_scope: Option<usize>,
     ) -> bool {
-        self.dispatch_keymap_action_for_scope(app, id, one, layer_scope, ActionScope::FocusLocal)
+        self.dispatch_keymap_action_for_scope(
+            app,
+            id,
+            one,
+            layer_scope,
+            ActionScope::FocusLocal,
+            None,
+        )
     }
 
     fn dispatch_keymap_action_for_scope(
@@ -24,12 +31,13 @@ impl RuntimeCore {
         one: &mut Tx,
         layer_scope: Option<usize>,
         scope: ActionScope,
+        tried: Option<&mut TriedKeymapHandlers>,
     ) -> bool {
         if id.is_empty() || !self.kbd.keymap.tree_has_keymap {
             return false;
         }
         let chain = self.keymap_chain_for_scope(layer_scope, scope);
-        self.dispatch_keymap_action_in_chain(app, id, one, &chain)
+        self.dispatch_keymap_action_in_chain(app, id, one, &chain, tried)
     }
 
     fn dispatch_keymap_action_in_chain(
@@ -38,24 +46,32 @@ impl RuntimeCore {
         id: &str,
         one: &mut Tx,
         chain: &[usize],
+        mut tried: Option<&mut TriedKeymapHandlers>,
     ) -> bool {
-        let handlers: Vec<(usize, crate::el::ActionFn)> = chain
+        let handlers: Vec<(usize, NodeId, crate::el::ActionFn)> = chain
             .iter()
             .copied()
             .filter(|&j| !self.node_disabled(j))
             .filter_map(|j| {
-                let f = self.tree.nodes
-                    .get(j)?
+                let node = self.tree.nodes.get(j)?;
+                let node_id = node.id;
+                if tried
+                    .as_deref()
+                    .is_some_and(|t| t.iter().any(|(tid, aid)| *tid == node_id && aid.as_str() == id))
+                {
+                    return None;
+                }
+                let f = node
                     .handlers
                     .get()?
                     .keymap
                     .as_deref()?
                     .handler_for(id)?
                     .clone();
-                Some((j, f))
+                Some((j, node_id, f))
             })
             .collect();
-        for (j, f) in handlers {
+        for (j, node_id, f) in handlers {
             let mut sub = Tx {
                 key_repeat: one.key_repeat,
                 key_inferred: one.key_inferred,
@@ -76,6 +92,9 @@ impl RuntimeCore {
                 }
                 fold_handler_tx(one, sub, true);
                 return true;
+            }
+            if let Some(t) = tried.as_deref_mut() {
+                t.push((node_id, id.to_owned()));
             }
         }
         false
@@ -125,23 +144,35 @@ impl RuntimeCore {
         one: &mut Tx,
         layer_scope: Option<usize>,
         scope: ActionScope,
+        tried: &mut TriedKeymapHandlers,
     ) -> ExactResult {
         for candidate in candidates {
             let Some(id) = candidate.as_deref() else {
                 return ExactResult::Unbound;
             };
-            if self.dispatch_keymap_action_for_scope(app, id, one, layer_scope, scope) {
+            if self.dispatch_keymap_action_for_scope(
+                app,
+                id,
+                one,
+                layer_scope,
+                scope,
+                Some(&mut *tried),
+            ) {
                 return ExactResult::Handled;
             }
         }
         ExactResult::NotHandled
     }
 
-    /// Replays a single buffered key through `route_key_after_keymap` with its original metadata.
+    /// Replays a single buffered key through the remaining post-keymap pipeline with its original
+    /// metadata. When `from_window_fallback` is `true`, the stroke already passed through
+    /// focus-local handlers before buffering, so replay resumes after
+    /// `route_keymap_window_fallback` without re-invoking local handlers.
     fn replay_one_buffered(
         &mut self,
         app: &mut dyn AppDriver,
         bk: &BufferedKey,
+        from_window_fallback: bool,
         one: &mut Tx,
         first: &mut bool,
     ) -> input::KeyOutcome {
@@ -155,12 +186,16 @@ impl RuntimeCore {
             clock: one.clock,
             ..self.transaction(app)
         };
-        let active_layer = self.active_key_layer();
-        let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
-        let shown = self.kbd.focus.keyboard() || self.kbd.focus.hovered();
         let app_first = self.kbd.focus.path().is_none();
         let prev_visual = sub.replace_input_visual(self.focused_input_visual_for(None));
-        let outcome = self.route_key_after_keymap(app, &bk.ev, false, &mut sub, layer_scope, shown, app_first);
+        let outcome = if from_window_fallback {
+            self.route_key_after_window_fallback(app, &bk.ev, false, &mut sub, app_first)
+        } else {
+            let active_layer = self.active_key_layer();
+            let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
+            let shown = self.kbd.focus.keyboard() || self.kbd.focus.hovered();
+            self.route_key_after_keymap(app, &bk.ev, false, &mut sub, layer_scope, shown, app_first)
+        };
         sub.replace_input_visual(prev_visual);
         if outcome.consumed() {
             fold_handler_tx(one, sub, *first);
@@ -171,13 +206,15 @@ impl RuntimeCore {
 
     /// Flushes buffered prefix keys after timeout or mismatch: tries exact match for
     /// `&keys[..exact_len]` first when present, then replays remaining buffered keys skipping
-    /// the keymap engine.
+    /// the keymap engine (and skipping already-run local handlers for a `WindowFallback` first
+    /// stroke).
     fn flush_buffered_keys(
         &mut self,
         app: &mut dyn AppDriver,
         keys: Vec<BufferedKey>,
         exact_len: Option<usize>,
         scope: ActionScope,
+        first_tried: TriedKeymapHandlers,
         one: &mut Tx,
     ) -> input::KeyOutcome {
         let mut outcome = input::KeyOutcome::Ignored;
@@ -202,8 +239,16 @@ impl RuntimeCore {
                 })
                 .collect();
             let m = keymap.match_strokes_scoped(&strokes, &resolved, &layer_refs, scope, |_| false);
+            let mut tried = if n == 1 { first_tried } else { TriedKeymapHandlers::new() };
             if matches!(
-                self.try_dispatch_exact_candidates_in_scope(app, &m.exact, one, layer_scope, scope),
+                self.try_dispatch_exact_candidates_in_scope(
+                    app,
+                    &m.exact,
+                    one,
+                    layer_scope,
+                    scope,
+                    &mut tried,
+                ),
                 ExactResult::Handled
             ) {
                 outcome = input::KeyOutcome::Handled;
@@ -211,8 +256,9 @@ impl RuntimeCore {
                 replay_from = n;
             }
         }
-        for bk in &keys[replay_from..] {
-            let sub = self.replay_one_buffered(app, bk, one, &mut first);
+        for (idx, bk) in keys.iter().enumerate().skip(replay_from) {
+            let from_fallback = scope == ActionScope::WindowFallback && idx == 0;
+            let sub = self.replay_one_buffered(app, bk, from_fallback, one, &mut first);
             outcome = merge_key_outcome(outcome, sub);
         }
         outcome
@@ -244,8 +290,16 @@ impl RuntimeCore {
         };
         let fresh_layer = self.active_layer_scope();
         let prev_visual = sub.replace_input_visual(self.focused_input_visual_for(None));
+        let mut tried_actions = TriedKeymapHandlers::new();
         let outcome = if try_keymap
-            && let Some(o) = self.route_keymap_idle(app, ev, repeat, &mut sub, fresh_layer)
+            && let Some(o) = self.route_keymap_idle(
+                app,
+                ev,
+                repeat,
+                &mut sub,
+                fresh_layer,
+                &mut tried_actions,
+            )
         {
             o
         } else {
@@ -253,7 +307,15 @@ impl RuntimeCore {
             let fresh_app_first = self.kbd.focus.path().is_none();
             let allow_fallback = try_keymap && !self.composing(app) && !app.playground_typing();
             self.route_key_after_keymap_with_fallback(
-                app, ev, repeat, &mut sub, fresh_layer, fresh_shown, fresh_app_first, allow_fallback,
+                app,
+                ev,
+                repeat,
+                &mut sub,
+                fresh_layer,
+                fresh_shown,
+                fresh_app_first,
+                allow_fallback,
+                &mut tried_actions,
             )
         };
         sub.replace_input_visual(prev_visual);
@@ -272,8 +334,8 @@ impl RuntimeCore {
         one: &mut Tx,
     ) -> bool {
         match act {
-            KeymapAction::Replay { keys, exact_len, scope } => {
-                self.run_keymap_replay(app, keys, exact_len, scope, one)
+            KeymapAction::Replay { keys, exact_len, scope, first_tried } => {
+                self.run_keymap_replay(app, keys, exact_len, scope, first_tried, one)
             }
             KeymapAction::Dispatch(id) => self.run_dispatch_action(app, &id, one),
         }
@@ -286,9 +348,10 @@ impl RuntimeCore {
         keys: Vec<BufferedKey>,
         exact_len: Option<usize>,
         scope: ActionScope,
+        first_tried: TriedKeymapHandlers,
         one: &mut Tx,
     ) -> bool {
-        let outcome = self.flush_buffered_keys(app, keys, exact_len, scope, one);
+        let outcome = self.flush_buffered_keys(app, keys, exact_len, scope, first_tried, one);
         outcome.commits()
     }
 
@@ -301,6 +364,7 @@ impl RuntimeCore {
         one: &mut Tx,
         layer_scope: Option<usize>,
         scope: ActionScope,
+        tried: &mut TriedKeymapHandlers,
     ) -> Option<input::KeyOutcome> {
         let keymap = self.kbd.keymap.keymap.clone()?;
         if keymap.is_empty()
@@ -319,7 +383,14 @@ impl RuntimeCore {
         if m.has_longer_prefix {
             if repeat {
                 if matches!(
-                    self.try_dispatch_exact_candidates_in_scope(app, &m.exact, one, layer_scope, scope),
+                    self.try_dispatch_exact_candidates_in_scope(
+                        app,
+                        &m.exact,
+                        one,
+                        layer_scope,
+                        scope,
+                        tried,
+                    ),
                     ExactResult::Handled
                 ) {
                     return Some(input::KeyOutcome::Handled);
@@ -344,6 +415,11 @@ impl RuntimeCore {
                 };
                 let has_exact_match = m.exact.first().is_some_and(Option::is_some);
                 self.kbd.keymap.pending_scope = scope;
+                self.kbd.keymap.pending_first_tried = if scope == ActionScope::WindowFallback {
+                    std::mem::take(tried)
+                } else {
+                    TriedKeymapHandlers::new()
+                };
                 let effects = self.kbd.keymap.machine.step(ChordEvent::Buffer {
                     key: buffered,
                     has_exact_match,
@@ -358,7 +434,14 @@ impl RuntimeCore {
         }
         if !m.exact.is_empty()
             && matches!(
-                self.try_dispatch_exact_candidates_in_scope(app, &m.exact, one, layer_scope, scope),
+                self.try_dispatch_exact_candidates_in_scope(
+                    app,
+                    &m.exact,
+                    one,
+                    layer_scope,
+                    scope,
+                    tried,
+                ),
                 ExactResult::Handled
             )
         {
@@ -375,8 +458,17 @@ impl RuntimeCore {
         repeat: bool,
         one: &mut Tx,
         layer_scope: Option<usize>,
+        tried: &mut TriedKeymapHandlers,
     ) -> Option<input::KeyOutcome> {
-        self.route_keymap_idle_in_scope(app, ev, repeat, one, layer_scope, ActionScope::FocusLocal)
+        self.route_keymap_idle_in_scope(
+            app,
+            ev,
+            repeat,
+            one,
+            layer_scope,
+            ActionScope::FocusLocal,
+            tried,
+        )
     }
 
     /// Attempts to match `ev` against opt-in [`ActionScope::WindowFallback`] bindings after the
@@ -388,6 +480,7 @@ impl RuntimeCore {
         repeat: bool,
         one: &mut Tx,
         layer_scope: Option<usize>,
+        tried: &mut TriedKeymapHandlers,
     ) -> Option<input::KeyOutcome> {
         if !self.kbd.keymap.is_routing_active() || self.kbd.keymap.machine.is_pending() {
             return None;
@@ -399,6 +492,7 @@ impl RuntimeCore {
             one,
             layer_scope,
             ActionScope::WindowFallback,
+            tried,
         )
     }
 
@@ -415,6 +509,7 @@ impl RuntimeCore {
         repeat: bool,
         one: &mut Tx,
         layer_scope: Option<usize>,
+        tried: &mut TriedKeymapHandlers,
     ) -> Option<input::KeyOutcome> {
         if !self.kbd.keymap.is_routing_active() {
             return None;
@@ -431,7 +526,7 @@ impl RuntimeCore {
             let scope_matches = self.kbd.keymap.machine.pending_scope() == Some(&scope);
             if !scope_matches {
                 self.cancel_pending_keymap();
-                return self.route_keymap_idle(app, ev, repeat, one, layer_scope);
+                return self.route_keymap_idle(app, ev, repeat, one, layer_scope, tried);
             }
             // Swallow OS auto-repeat of the chord stroke just buffered so holding a prefix key
             // does not accidentally abort or advance the sequence.
@@ -500,6 +595,7 @@ impl RuntimeCore {
                         one,
                         layer_scope,
                         pending_scope,
+                        tried,
                     ),
                     ExactResult::Handled
                 ) {
@@ -510,23 +606,29 @@ impl RuntimeCore {
                 // keystroke is dropped.
                 let mut outcome = input::KeyOutcome::Ignored;
                 let mut first = true;
-                for bk in &pending_snapshot {
-                    outcome = merge_key_outcome(outcome, self.replay_one_buffered(app, bk, one, &mut first));
+                for (idx, bk) in pending_snapshot.iter().enumerate() {
+                    let from_fallback = pending_scope == ActionScope::WindowFallback && idx == 0;
+                    outcome = merge_key_outcome(
+                        outcome,
+                        self.replay_one_buffered(app, bk, from_fallback, one, &mut first),
+                    );
                 }
                 let cur_outcome = self.route_current_after_replay(app, ev, repeat, one, &mut first, false);
                 return Some(merge_key_outcome(outcome, cur_outcome));
             }
             // Mismatch: flush buffered prefix (exact match if one existed, else replay skipping
             // keymap), then evaluate the mismatched key fresh against the current scope.
+            let first_tried = std::mem::take(&mut self.kbd.keymap.pending_first_tried);
             let effects = self.kbd.keymap.machine.step(ChordEvent::Mismatch { scope_matches: true });
             let mut outcome = input::KeyOutcome::Ignored;
             if let Some((keys, exact_len)) = self.apply_chord_side_effects(effects) {
-                outcome = self.flush_buffered_keys(app, keys, exact_len, pending_scope, one);
+                outcome =
+                    self.flush_buffered_keys(app, keys, exact_len, pending_scope, first_tried, one);
             }
             let mut first = !outcome.consumed();
             let cur_outcome = self.route_current_after_replay(app, ev, repeat, one, &mut first, true);
             return Some(merge_key_outcome(outcome, cur_outcome));
         }
-        self.route_keymap_idle(app, ev, repeat, one, layer_scope)
+        self.route_keymap_idle(app, ev, repeat, one, layer_scope, tried)
     }
 }

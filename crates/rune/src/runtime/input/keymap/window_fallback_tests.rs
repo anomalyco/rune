@@ -555,3 +555,189 @@ fn window_fallback_is_isolated_per_window_and_respects_mac_emacs_text_keys() {
     assert_eq!(win_a.state.edit.text, "", "Mac Ctrl+K must kill line in the modal text field");
     assert!(win_b.state.fired.is_empty());
 }
+
+#[test]
+fn declining_modal_action_handler_is_not_reinvoked_during_window_fallback() {
+    #[derive(Default)]
+    struct S {
+        edit: TextEdit,
+        fired: Vec<&'static str>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(320.0, 220.0)
+            .key_context("Workspace")
+            .on_action_id("app.shared", |s: &mut S, _| { s.fired.push("root.shared"); true })
+            .on_action_id("app.other", |s: &mut S, _| { s.fired.push("root.other"); true })
+            .child(
+                col()
+                    .key("modal")
+                    .size(260.0, 160.0)
+                    .key_context("Modal")
+                    .modal(true, |_: &mut S| {})
+                    .on_action_id("app.shared", |s: &mut S, _| { s.fired.push("modal.shared"); false })
+                    .child(
+                        text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                            .key("field")
+                            .size(220.0, 32.0)
+                            .autofocus()
+                            .on_edit(|s: &mut S| &mut s.edit),
+                    ),
+            )
+    }
+
+    // 1. Same chord + action ID bound in both FocusLocal and WindowFallback: declining modal
+    // handler runs once during FocusLocal and is skipped when WindowFallback bubbles to root.
+    let km = Keymap::new()
+        .bind_when("ctrl+comma", "Modal", "app.shared")
+        .with_binding(KeyBinding::new(KeySequence::new("ctrl+comma"), "app.shared").scope(ActionScope::WindowFallback));
+    let mut rt = Runtime::new(S::default(), view, (320.0, 220.0), Env::new(true, 1.0)).with_keymap(km);
+    rt.set_key_platform(KeyPlatform::Linux);
+    rt.frame(0.0);
+
+    rt.key(ctrl(','));
+    rt.frame(0.0);
+    assert_eq!(rt.state.fired, vec!["modal.shared", "root.shared"]);
+
+    // 2. Same chord + action ID also sharing a WindowFallback multi-stroke prefix: when the
+    // prefix times out and flushes its exact WindowFallback match, modal handler still runs once.
+    rt.set_keymap(
+        Keymap::new()
+            .chord_timeout(Duration::from_millis(400))
+            .bind_when("ctrl+k", "Modal", "app.shared")
+            .with_binding(KeyBinding::new(KeySequence::new("ctrl+k"), "app.shared").scope(ActionScope::WindowFallback))
+            .with_binding(KeyBinding::new(KeySequence::new("ctrl+k s"), "app.other").scope(ActionScope::WindowFallback)),
+    );
+    rt.state.fired.clear();
+    rt.key(ctrl('k'));
+    rt.frame(0.0);
+    assert_eq!(rt.state.fired, vec!["modal.shared"]);
+    assert!(rt.pending_key_sequence().is_some());
+    rt.frame(0.5);
+    assert!(rt.pending_key_sequence().is_none());
+    assert_eq!(rt.state.fired, vec!["modal.shared", "root.shared"]);
+}
+
+#[test]
+fn window_fallback_prefix_mismatch_and_timeout_do_not_replay_local_handlers() {
+    #[derive(Default)]
+    struct S {
+        edit: TextEdit,
+        input_ctrl_k: usize,
+        layer_ctrl_k: usize,
+        modal_on_key_ctrl_k: usize,
+        app_ctrl_k: usize,
+        fired: Vec<&'static str>,
+    }
+
+    fn is_ctrl_k(ev: &KeyEvent) -> bool { ev.key == Key::Command('k') && ev.mods.ctrl }
+
+    fn app_key(s: &mut S, ev: &KeyEvent, _: &mut Tx) -> bool {
+        if is_ctrl_k(ev) { s.app_ctrl_k += 1; true } else { false }
+    }
+
+    fn input_view(s: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(320.0, 220.0)
+            .key_context("Workspace")
+            .on_action_id("app.chord", |s: &mut S, _| { s.fired.push("app.chord"); true })
+            .on_action_id("app.deep", |s: &mut S, _| { s.fired.push("app.deep"); true })
+            .child(
+                col()
+                    .key("modal")
+                    .size(260.0, 160.0)
+                    .key_context("Modal")
+                    .modal(true, |_: &mut S| {})
+                    .key_layer(|s: &mut S, ev, _| { if is_ctrl_k(ev) { s.layer_ctrl_k += 1; } false })
+                    .child(
+                        text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                            .key("field")
+                            .size(220.0, 32.0)
+                            .autofocus()
+                            .on_edit(|s: &mut S| &mut s.edit)
+                            .on_input_key(|s: &mut S, ev, _| { if is_ctrl_k(ev) { s.input_ctrl_k += 1; } false }),
+                    ),
+            )
+    }
+
+    fn elem_view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(320.0, 220.0)
+            .key_context("Workspace")
+            .on_action_id("app.chord", |s: &mut S, _| { s.fired.push("app.chord"); true })
+            .child(
+                col()
+                    .key("modal")
+                    .size(260.0, 160.0)
+                    .key_context("Modal")
+                    .modal(true, |_: &mut S| {})
+                    .on_key(|s: &mut S, ev, _| { if is_ctrl_k(ev) { s.modal_on_key_ctrl_k += 1; } false })
+                    .child(el().key("item").size(120.0, 32.0).focusable(true).autofocus()),
+            )
+    }
+
+    let km = Keymap::new()
+        .chord_timeout(Duration::from_millis(400))
+        .with_binding(KeyBinding::new(KeySequence::new("ctrl+k s"), "app.chord").scope(ActionScope::WindowFallback))
+        .with_binding(KeyBinding::new(KeySequence::new("ctrl+k g s"), "app.deep").scope(ActionScope::WindowFallback));
+
+    let mut rt = Runtime::new(S::default(), input_view, (320.0, 220.0), Env::new(true, 1.0)).with_keymap(km.clone());
+    rt.on_key = Some(app_key);
+    rt.set_key_platform(KeyPlatform::Linux);
+    rt.frame(0.0);
+
+    // 1. Mismatch after WindowFallback prefix: local input/key_layer handlers run once, post-fallback App::on_key once.
+    rt.key(ctrl('k'));
+    rt.frame(0.0);
+    assert_eq!((rt.state.input_ctrl_k, rt.state.layer_ctrl_k, rt.state.app_ctrl_k), (1, 1, 0));
+    rt.key(plain('x'));
+    rt.frame(0.1);
+    assert!(rt.pending_key_sequence().is_none());
+    assert_eq!((rt.state.input_ctrl_k, rt.state.layer_ctrl_k, rt.state.app_ctrl_k), (1, 1, 1));
+    assert_eq!(rt.state.edit.text, "x");
+
+    // 2. Timeout after WindowFallback prefix: local handlers still run once, App::on_key once.
+    (rt.state.input_ctrl_k, rt.state.layer_ctrl_k, rt.state.app_ctrl_k) = (0, 0, 0);
+    rt.key(ctrl('k'));
+    rt.frame(0.0);
+    assert_eq!((rt.state.input_ctrl_k, rt.state.layer_ctrl_k, rt.state.app_ctrl_k), (1, 1, 0));
+    rt.frame(0.5);
+    assert!(rt.pending_key_sequence().is_none());
+    assert_eq!((rt.state.input_ctrl_k, rt.state.layer_ctrl_k, rt.state.app_ctrl_k), (1, 1, 1));
+
+    // 3. 3-stroke WindowFallback mismatch: stroke 0 skips local re-dispatch while continuation
+    // stroke 1 ('g', buffered before local handlers ran) still replays into the text field.
+    (rt.state.input_ctrl_k, rt.state.layer_ctrl_k, rt.state.app_ctrl_k) = (0, 0, 0);
+    rt.key(ctrl('k'));
+    rt.frame(0.0);
+    rt.key(plain('g'));
+    rt.frame(0.1);
+    assert_eq!(rt.pending_key_sequence().unwrap().to_string(), "ctrl+k g");
+    rt.key(plain('z'));
+    rt.frame(0.1);
+    assert!(rt.pending_key_sequence().is_none());
+    assert_eq!((rt.state.input_ctrl_k, rt.state.layer_ctrl_k, rt.state.app_ctrl_k), (1, 1, 1));
+    assert_eq!(rt.state.edit.text, "xgz");
+    assert!(rt.state.fired.is_empty());
+
+    // 4. Focused non-input element inside a modal with El::on_key: mismatch and timeout keep
+    // modal El::on_key at one invocation per prefix keystroke.
+    let mut elem_rt = Runtime::new(S::default(), elem_view, (320.0, 220.0), Env::new(true, 1.0)).with_keymap(km);
+    elem_rt.on_key = Some(app_key);
+    elem_rt.set_key_platform(KeyPlatform::Linux);
+    elem_rt.frame(0.0);
+
+    elem_rt.key(ctrl('k'));
+    elem_rt.frame(0.0);
+    assert_eq!((elem_rt.state.modal_on_key_ctrl_k, elem_rt.state.app_ctrl_k), (1, 0));
+    elem_rt.key(plain('x'));
+    elem_rt.frame(0.1);
+    assert_eq!((elem_rt.state.modal_on_key_ctrl_k, elem_rt.state.app_ctrl_k), (1, 1));
+
+    (elem_rt.state.modal_on_key_ctrl_k, elem_rt.state.app_ctrl_k) = (0, 0);
+    elem_rt.key(ctrl('k'));
+    elem_rt.frame(0.0);
+    elem_rt.frame(0.5);
+    assert_eq!((elem_rt.state.modal_on_key_ctrl_k, elem_rt.state.app_ctrl_k), (1, 1));
+}
