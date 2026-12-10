@@ -61,20 +61,14 @@ pub fn resolve_bin_entry_keys(
         .as_ref()
         .and_then(|d| d.get("package"))
         .and_then(Item::as_table_like);
-    let pkg_name = pkg_table
-        .and_then(|p| p.get("name"))
-        .and_then(Item::as_str)
-        .map(ToString::to_string);
-    let default_run = pkg_table
-        .and_then(|p| p.get("default-run"))
-        .and_then(Item::as_str)
-        .map(ToString::to_string);
+    let pkg_name = pkg_table.and_then(|p| p.get("name")).and_then(Item::as_str);
+    let default_run = pkg_table.and_then(|p| p.get("default-run")).and_then(Item::as_str);
     let autobins = pkg_table
         .and_then(|p| p.get("autobins"))
         .and_then(Item::as_bool)
         .unwrap_or(true);
 
-    let mut candidates: Vec<(Option<String>, String)> = Vec::new();
+    let mut candidates: Vec<(Option<&str>, String)> = Vec::new();
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
 
     if let Some(bins) = doc
@@ -83,17 +77,14 @@ pub fn resolve_bin_entry_keys(
         .and_then(Item::as_array_of_tables)
     {
         for tbl in bins.iter() {
-            let name = tbl
-                .get("name")
-                .and_then(Item::as_str)
-                .map(ToString::to_string);
+            let name = tbl.get("name").and_then(Item::as_str);
             let explicit_path = tbl.get("path").and_then(Item::as_str);
             let key = if let Some(rel) = explicit_path {
                 let norm = glob::normalize_rel(rel);
                 let full = format!("{prefix}/{norm}");
                 snapshot.contains_key(&full).then_some(full)
-            } else if let Some(ref bin_name) = name {
-                infer_named_bin_key(prefix, snapshot, pkg_name.as_deref(), bin_name)
+            } else if let Some(bin_name) = name {
+                infer_named_bin_key(prefix, snapshot, pkg_name, bin_name)
             } else {
                 None
             };
@@ -107,7 +98,7 @@ pub fn resolve_bin_entry_keys(
     if autobins {
         let main_key = format!("{prefix}/src/main.rs");
         if snapshot.contains_key(&main_key) && seen_keys.insert(main_key.clone()) {
-            candidates.push((pkg_name.clone(), main_key));
+            candidates.push((pkg_name, main_key));
         }
         let bin_dir_prefix = format!("{prefix}/src/bin/");
         for key in snapshot.keys() {
@@ -115,12 +106,12 @@ pub fn resolve_bin_entry_keys(
                 continue;
             };
             let inferred_name = if !rest.contains('/') {
-                rest.strip_suffix(".rs").map(ToString::to_string)
+                rest.strip_suffix(".rs")
             } else if let Some((dir, file)) = rest.split_once('/')
                 && file == "main.rs"
                 && !dir.contains('/')
             {
-                Some(dir.to_string())
+                Some(dir)
             } else {
                 None
             };
@@ -132,18 +123,10 @@ pub fn resolve_bin_entry_keys(
         }
     }
 
-    let wanted = bin.or(default_run.as_deref());
-    if let Some(target_name) = wanted {
-        let mut matched: Vec<String> = candidates
-            .iter()
-            .filter(|(name, _)| name.as_deref() == Some(target_name))
-            .map(|(_, key)| key.clone())
-            .collect();
-        matched.sort_unstable();
-        matched.dedup();
-        if !matched.is_empty() {
-            return matched;
-        }
+    if let Some(target) = bin.or(default_run)
+        && candidates.iter().any(|(name, _)| *name == Some(target))
+    {
+        candidates.retain(|(name, _)| *name == Some(target));
     }
 
     if !candidates.is_empty() {

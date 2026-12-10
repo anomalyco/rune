@@ -152,7 +152,7 @@ pub fn upstream_dev_rev(dir: &Path) -> UpstreamRevLookup {
         };
     };
 
-    let mut matching: Vec<String> = remotes_raw
+    let mut matching: Vec<&str> = remotes_raw
         .lines()
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -160,18 +160,17 @@ pub fn upstream_dev_rev(dir: &Path) -> UpstreamRevLookup {
             git_stdout(dir, &["remote", "get-url", name])
                 .is_some_and(|url| is_upstream_rune_url(&url))
         })
-        .map(ToString::to_string)
         .collect();
 
-    matching.sort_by_key(|name| match name.as_str() {
+    matching.sort_by_key(|&name| match name {
         "upstream" => 0u8,
         "origin" => 1u8,
         _ => 2u8,
     });
 
-    for remote in &matching {
+    for remote in matching {
         for suffix in ["dev", "HEAD"] {
-            let ref_name = ["refs/remotes/", remote.as_str(), "/", suffix].concat();
+            let ref_name = ["refs/remotes/", remote, "/", suffix].concat();
             push_git_watch_path(dir, &ref_name, &mut watch_paths);
 
             let Some(ref_sha) = git_stdout(dir, &["rev-parse", "--verify", "--quiet", &ref_name])

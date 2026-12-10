@@ -154,19 +154,19 @@ pub(super) fn invalid_value(flag: &str, raw: &str, why: &str) -> CliError {
 }
 
 pub(super) fn parse_rect_flag(raw: &str) -> Result<[f32; 4], CliError> {
-    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
-    if parts.len() != 4 {
+    let mut fields = raw.splitn(5, ',');
+    let [Some(x), Some(y), Some(w), Some(h), None] = std::array::from_fn(|_| fields.next()) else {
         return Err(invalid_value("--rect", raw, "expected X,Y,W,H (4 comma-separated numbers)"));
-    }
+    };
     let mut out = [0.0f32; 4];
-    for (idx, part) in parts.iter().enumerate() {
+    for (dst, part) in out.iter_mut().zip([x, y, w, h].map(str::trim)) {
         let n = part.parse::<f32>().map_err(|_| {
             CliError::usage(format!("invalid --rect '{raw}': '{part}' is not a valid finite number"))
         })?;
         if !n.is_finite() {
             return Err(invalid_value("--rect", raw, "values must be finite numbers"));
         }
-        out[idx] = n;
+        *dst = n;
     }
     if out[2] <= 0.0 || out[3] <= 0.0 {
         return Err(invalid_value("--rect", raw, "width and height must be positive"));

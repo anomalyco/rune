@@ -40,13 +40,22 @@ impl LottieCache {
     }
 
     /// Like [`Self::load_animation`], with explicit [`DotLottieLimits`].
+    #[inline]
     pub fn load_animation_with_limits(
         &self,
         bytes: impl Into<Arc<[u8]>>,
         animation_id: Option<&str>,
         limits: DotLottieLimits,
     ) -> Lottie {
-        let bytes = bytes.into();
+        self.load_animation_bytes(bytes.into(), animation_id, limits)
+    }
+
+    fn load_animation_bytes(
+        &self,
+        bytes: Arc<[u8]>,
+        animation_id: Option<&str>,
+        limits: DotLottieLimits,
+    ) -> Lottie {
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-lottie-bytes\0");
         hash_opt_str(&mut hash, animation_id);

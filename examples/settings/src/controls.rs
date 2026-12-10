@@ -6,8 +6,6 @@ use rune::{Align, Color, ColorScheme, El, MenuItem, Spring, Tx, WindowBackdrop, 
 use crate::{Paint, Settings, apply_color_scheme, speed_of};
 
 pub(crate) fn section(p: Paint, key: &str, title: &str, rows: impl IntoIterator<Item = El>) -> El {
-    let rows: Vec<El> = rows.into_iter().collect();
-    let count = rows.len();
     let mut card = col()
         .key("card")
         .padding(space::S1)
@@ -17,10 +15,10 @@ pub(crate) fn section(p: Paint, key: &str, title: &str, rows: impl IntoIterator<
         .shadow(1.0, 2.0, p.t.shadow)
         .shadow(8.0, 24.0, p.t.shadow_soft);
     for (i, r) in rows.into_iter().enumerate() {
-        card = card.child(r);
-        if i + 1 < count {
-            card = card.child(el().key(format!("sep{i}")).h(p.hair).ml(space::S3).mr(space::S3).fill(p.t.separator).a11y_hidden());
+        if let Some(previous) = i.checked_sub(1) {
+            card = card.child(el().key(format!("sep{previous}")).h(p.hair).ml(space::S3).mr(space::S3).fill(p.t.separator).a11y_hidden());
         }
+        card = card.child(r);
     }
     col()
         .key(key)
