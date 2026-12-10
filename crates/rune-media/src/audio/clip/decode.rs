@@ -203,12 +203,7 @@ pub(crate) fn decode_wav(bytes: &[u8]) -> Result<DecodedPcm, AudioClipError> {
                     ]) as f32;
                     if v.is_finite() { v } else { 0.0 }
                 }
-                _ => {
-                    return Err(AudioClipError::Unsupported(format!(
-                        "unsupported WAV bit depth {}",
-                        fmt.bits_per_sample
-                    )));
-                }
+                _ => return Err(wav_bit_depth_err_cold(fmt.bits_per_sample)),
             };
             samples.push(sample);
         }
@@ -263,11 +258,24 @@ fn parse_wav_fmt(payload: &[u8]) -> Result<WavFmt, AudioClipError> {
         WavEncoding::Float => matches!(bits_per_sample, 32 | 64),
     };
     if !supported_bits {
-        return Err(AudioClipError::Unsupported(format!(
-            "unsupported WAV bit depth {bits_per_sample}"
-        )));
+        return Err(wav_bit_depth_err_cold(bits_per_sample));
     }
     Ok(WavFmt { encoding, channels, sample_rate, bits_per_sample, block_align })
+}
+
+/// Outlined so the per-sample WAV conversion loop carries no formatting machinery.
+#[cold]
+#[inline(never)]
+fn wav_bit_depth_err_cold(bits_per_sample: u16) -> AudioClipError {
+    AudioClipError::Unsupported(format!("unsupported WAV bit depth {bits_per_sample}"))
+}
+
+/// `{what}: {err}` decode failures, outlined off the per-packet demux/decode loops.
+#[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
+#[cold]
+#[inline(never)]
+fn decode_err_cold(what: &str, err: &dyn std::fmt::Display) -> AudioClipError {
+    AudioClipError::Decode(format!("{what}: {err}"))
 }
 
 #[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
@@ -354,7 +362,7 @@ fn decode_symphonia(
             let packet = match format.next_packet() {
                 Ok(p) => p,
                 Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(AudioClipError::Decode(format!("audio demux error: {e}"))),
+                Err(e) => return Err(decode_err_cold("audio demux error", &e)),
             };
             if packet.track_id() != track_id {
                 continue;
@@ -386,7 +394,7 @@ fn decode_symphonia(
             let packet = match format.next_packet() {
                 Ok(p) => p,
                 Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(AudioClipError::Decode(format!("audio demux error: {e}"))),
+                Err(e) => return Err(decode_err_cold("audio demux error", &e)),
             };
             if packet.track_id() != track_id {
                 continue;
@@ -413,7 +421,7 @@ fn decode_symphonia(
                 // Skip damaged packets cleanly, matching `video::foreign`.
                 Err(Error::DecodeError(_)) => {}
                 Err(Error::ResetRequired) => decoder.reset(),
-                Err(e) => return Err(AudioClipError::Decode(format!("audio decode error: {e}"))),
+                Err(e) => return Err(decode_err_cold("audio decode error", &e)),
             }
         }
 
@@ -452,12 +460,19 @@ fn append_samples(dst: &mut Vec<f32>, src: &[f32]) -> Result<(), AudioClipError>
         .checked_add(src.len())
         .ok_or_else(|| AudioClipError::TooLarge("decoded sample count overflow".into()))?;
     if next_len > MAX_CLIP_SAMPLES {
-        return Err(AudioClipError::TooLarge(format!(
-            "decoded audio exceeds cap of {MAX_CLIP_SAMPLES} samples (256 MiB)"
-        )));
+        return Err(decoded_too_large_err_cold());
     }
     dst.extend(src.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
     Ok(())
+}
+
+#[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
+#[cold]
+#[inline(never)]
+fn decoded_too_large_err_cold() -> AudioClipError {
+    AudioClipError::TooLarge(format!(
+        "decoded audio exceeds cap of {MAX_CLIP_SAMPLES} samples (256 MiB)"
+    ))
 }
 
 #[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
@@ -510,7 +525,7 @@ impl OpusDecoder {
         let frames = match self.decoder.decode(Some(packet), &mut self.buffer, false) {
             Ok(frames) => frames,
             Err(opuscule::Error::InvalidPacket) => return Ok((&self.out, 0)),
-            Err(e) => return Err(AudioClipError::Decode(format!("Opus decode error: {e}"))),
+            Err(e) => return Err(decode_err_cold("Opus decode error", &e)),
         };
         let dropped = self.skip_remaining.min(frames);
         self.skip_remaining -= dropped;

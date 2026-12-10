@@ -205,16 +205,14 @@ impl AssetPool {
         bytes: Vec<u8>,
     ) -> Result<(), String> {
         if self.entries.len() >= MAX_ASSETS {
-            return Err(format!("bundle asset count exceeds maximum {MAX_ASSETS}"));
+            return Err(asset_count_err_cold());
         }
         let next_total = self
             .total_bytes
             .checked_add(len)
             .ok_or_else(|| "bundle asset byte total overflowed u64".to_owned())?;
         if next_total > MAX_TOTAL_BUNDLE_BYTES {
-            return Err(format!(
-                "bundle total size {next_total} bytes exceeds limit {MAX_TOTAL_BUNDLE_BYTES}"
-            ));
+            return Err(bundle_total_err_cold(next_total));
         }
         self.total_bytes = next_total;
         self.lower_paths.insert(path.to_ascii_lowercase());
@@ -231,6 +229,18 @@ impl AssetPool {
         self.files.insert(path, bytes);
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn asset_count_err_cold() -> String {
+    format!("bundle asset count exceeds maximum {MAX_ASSETS}")
+}
+
+#[cold]
+#[inline(never)]
+fn bundle_total_err_cold(next_total: u64) -> String {
+    format!("bundle total size {next_total} bytes exceeds limit {MAX_TOTAL_BUNDLE_BYTES}")
 }
 
 /// Assembles, sanitizes, content-addresses, renders, and validates a complete preview bundle in
@@ -569,14 +579,14 @@ fn insert_interactive_tree(
     inter_bytes = checked_add_len(inter_bytes, inter.wasm.bytes.len())?;
     let wasm_asset = pool.insert_exact(
         AssetRole::InteractiveWasm,
-        format!("{tree_root}/{wasm_rel}"),
+        [tree_root.as_str(), "/", wasm_rel.as_str()].concat(),
         &inter.wasm.media_type,
         inter.wasm.bytes,
     )?;
     inter_bytes = checked_add_len(inter_bytes, inter.entry_js.bytes.len())?;
     let entry_js = pool.insert_exact(
         AssetRole::InteractiveGlue,
-        format!("{tree_root}/{entry_rel}"),
+        [tree_root.as_str(), "/", entry_rel.as_str()].concat(),
         &inter.entry_js.media_type,
         inter.entry_js.bytes,
     )?;
@@ -584,7 +594,7 @@ fn insert_interactive_tree(
         inter_bytes = checked_add_len(inter_bytes, file.bytes.len())?;
         pool.insert_exact(
             AssetRole::InteractiveSupport,
-            format!("{tree_root}/{rel}"),
+            [tree_root.as_str(), "/", rel.as_str()].concat(),
             &file.media_type,
             file.bytes,
         )?;

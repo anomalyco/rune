@@ -16,9 +16,7 @@ impl ByteRange {
     /// Creates an inclusive byte range `[start, end]`, rejecting inverted or overflowing bounds.
     pub fn new(start: u64, end: u64) -> Result<Self, RemoteError> {
         if start > end {
-            return Err(RemoteError::InvalidRange(format!(
-                "range start {start} exceeds end {end}"
-            )));
+            return Err(inverted_range_err_cold(start, end));
         }
         if end == u64::MAX {
             return Err(RemoteError::InvalidRange(
@@ -79,7 +77,7 @@ impl ByteRange {
     pub fn parse_header_value(value: &str) -> Result<Self, RemoteError> {
         let trimmed = value.trim();
         let Some((unit, spec)) = trimmed.split_once('=') else {
-            return Err(RemoteError::InvalidRange(format!("missing '=' in Range header '{value}'")));
+            return Err(header_err_cold("missing '='", "Range header", value));
         };
         if !unit.eq_ignore_ascii_case("bytes") {
             return Err(RemoteError::InvalidRange(format!(
@@ -87,7 +85,7 @@ impl ByteRange {
             )));
         }
         let Some((start_s, end_s)) = spec.trim().split_once('-') else {
-            return Err(RemoteError::InvalidRange(format!("missing '-' in Range header '{value}'")));
+            return Err(header_err_cold("missing '-'", "Range header", value));
         };
         let start = parse_u64_strict(start_s, "Range start")?;
         let end = parse_u64_strict(end_s, "Range end")?;
@@ -134,20 +132,14 @@ impl ContentRange {
             )));
         }
         let Some(spec) = split.next() else {
-            return Err(RemoteError::InvalidRange(format!(
-                "missing range spec in Content-Range '{value}'"
-            )));
+            return Err(header_err_cold("missing range spec", "Content-Range", value));
         };
         if split.next().is_some() {
-            return Err(RemoteError::InvalidRange(format!(
-                "unexpected trailing tokens in Content-Range '{value}'"
-            )));
+            return Err(header_err_cold("unexpected trailing tokens", "Content-Range", value));
         }
 
         let Some((range_part, total_part)) = spec.split_once('/') else {
-            return Err(RemoteError::InvalidRange(format!(
-                "missing '/' in Content-Range '{value}'"
-            )));
+            return Err(header_err_cold("missing '/'", "Content-Range", value));
         };
 
         if range_part == "*" {
@@ -156,9 +148,7 @@ impl ContentRange {
         }
 
         let Some((start_s, end_s)) = range_part.split_once('-') else {
-            return Err(RemoteError::InvalidRange(format!(
-                "missing '-' in Content-Range '{value}'"
-            )));
+            return Err(header_err_cold("missing '-'", "Content-Range", value));
         };
         let start = parse_u64_strict(start_s, "Content-Range start")?;
         let end = parse_u64_strict(end_s, "Content-Range end")?;
@@ -558,8 +548,27 @@ fn mime_from_ext(ext: &str) -> &'static str {
 
 fn parse_u64_strict(raw: &str, label: &str) -> Result<u64, RemoteError> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(RemoteError::InvalidRange(format!("invalid {label} '{raw}'")));
+        return Err(u64_err_cold("invalid ", label, raw, "'"));
     }
-    raw.parse::<u64>()
-        .map_err(|_| RemoteError::InvalidRange(format!("{label} '{raw}' overflows u64")))
+    raw.parse::<u64>().map_err(|_| u64_err_cold("", label, raw, "' overflows u64"))
+}
+
+#[cold]
+#[inline(never)]
+fn inverted_range_err_cold(start: u64, end: u64) -> RemoteError {
+    RemoteError::InvalidRange(format!("range start {start} exceeds end {end}"))
+}
+
+/// `{what} in {header} '{value}'` for malformed `Range`/`Content-Range` headers.
+#[cold]
+#[inline(never)]
+fn header_err_cold(what: &str, header: &str, value: &str) -> RemoteError {
+    RemoteError::InvalidRange([what, " in ", header, " '", value, "'"].concat())
+}
+
+/// `{prefix}{label} '{raw}{suffix}` for rejected integer header fields, one exact-size buffer.
+#[cold]
+#[inline(never)]
+fn u64_err_cold(prefix: &str, label: &str, raw: &str, suffix: &str) -> RemoteError {
+    RemoteError::InvalidRange([prefix, label, " '", raw, suffix].concat())
 }

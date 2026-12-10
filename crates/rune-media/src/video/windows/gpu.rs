@@ -104,6 +104,14 @@ impl Device {
     }
 }
 
+/// `{what}: {message}` for a failed Direct3D/DXGI call, outlined off the per-picture paths
+/// (`Layer::blit`/`Layer::present`) and slot setup.
+#[cold]
+#[inline(never)]
+pub(super) fn hr_err_cold(what: &str, err: &windows::core::Error) -> String {
+    format!("{what}: {}", err.message())
+}
+
 /// A slot's `value` once its picture is known never to reach Rune (`Ring::unread`), or before
 /// it has held one.
 pub(super) const UNREAD: u64 = 0;
@@ -157,7 +165,7 @@ impl Ring {
         let shared = rune_gpu::d3d11_interop::create_shared_fence(&device.d3d12, &device.device5)?;
         // SAFETY: plain non-shared D3D12 fence on Rune's live device.
         let release: ID3D12Fence = unsafe { device.d3d12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
-            .map_err(|e| format!("fence: {}", e.message()))?;
+            .map_err(|e| hr_err_cold("fence", &e))?;
         let fences = Arc::new(VideoFences { ready: shared.d3d12, release });
         Ok(Self { device, slots: Vec::with_capacity(RING), fences, ready: shared.d3d11, value: 0, crop: picture.crop })
     }
@@ -247,13 +255,13 @@ fn slot(device: &Device, fences: &Arc<VideoFences>, w: u32, h: u32) -> Result<Sl
     // SAFETY: a texture of `desc` shared through an NT handle that's closed once D3D12 opened it.
     unsafe {
         let mut texture = None;
-        device.device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(|e| format!("video texture: {}", e.message()))?;
+        device.device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(|e| hr_err_cold("video texture", &e))?;
         let texture = texture.ok_or("video texture")?;
-        let handle = texture.cast::<IDXGIResource1>().and_then(|r| r.CreateSharedHandle(None, GENERIC_ALL.0, None)).map_err(|e| format!("share video texture: {}", e.message()))?;
+        let handle = texture.cast::<IDXGIResource1>().and_then(|r| r.CreateSharedHandle(None, GENERIC_ALL.0, None)).map_err(|e| hr_err_cold("share video texture", &e))?;
         let mut resource: Option<ID3D12Resource> = None;
         let opened = device.d3d12.OpenSharedHandle(handle, &mut resource);
         CloseHandle(handle).ok();
-        opened.map_err(|e| format!("open video texture: {}", e.message()))?;
+        opened.map_err(|e| hr_err_cold("open video texture", &e))?;
         let planes = Arc::new(DecodedPlanes {
             resource: resource.ok_or("open video texture")?,
             size: [w, h],
