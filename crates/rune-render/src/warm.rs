@@ -47,6 +47,9 @@ pub struct WarmRenderer {
     pub(crate) images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
     pub(crate) image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
     pub(crate) instances: rune_staging::GrowBuffer,
+    pub(crate) compact_glyphs: crate::draw::compact_glyph::CompactGlyphState,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) compact_glyphs_enabled: bool,
     pub(crate) count: u32,
     pub(crate) layers: layers::Layers,
     pub(crate) srgb_blend: bool,
@@ -110,6 +113,9 @@ impl Renderer {
             images,
             image_batches,
             instances,
+            compact_glyphs,
+            #[cfg(any(test, feature = "test-hooks"))]
+            compact_glyphs_enabled,
             count,
             layers,
             srgb_blend,
@@ -164,6 +170,9 @@ impl Renderer {
             images,
             image_batches,
             instances,
+            compact_glyphs,
+            #[cfg(any(test, feature = "test-hooks"))]
+            compact_glyphs_enabled,
             count,
             ground: None,
             layers,
@@ -261,6 +270,9 @@ impl Renderer {
             images,
             image_batches,
             instances,
+            compact_glyphs,
+            #[cfg(any(test, feature = "test-hooks"))]
+            compact_glyphs_enabled,
             count,
             ground: _,
             layers,
@@ -317,6 +329,9 @@ impl Renderer {
             images,
             image_batches,
             instances,
+            compact_glyphs,
+            #[cfg(any(test, feature = "test-hooks"))]
+            compact_glyphs_enabled,
             count,
             layers,
             srgb_blend,

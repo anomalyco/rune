@@ -766,6 +766,7 @@ impl Renderer {
         self.layers.affine = None;
         self.backdrop_blur = None;
         self.lcd = Lcd::Unbuilt;
+        self.rebind_compact_glyphs_for_uber(device);
         // The pinned pipelines again from the new shader, on their thread: the general shader draws until they're in.
         self.pinned_extra.clear();
         self.start_pinned(device);

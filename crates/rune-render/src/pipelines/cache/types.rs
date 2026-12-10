@@ -278,3 +278,13 @@ pub struct ElementShaderBase {
     pub pipeline_layout: wgpu::PipelineLayout,
     pub sampler: wgpu::Sampler,
 }
+
+/// Immutable style bind-group layout, pipeline layout, and shader module for the 24 B compact
+/// gray-glyph pipeline (`glyph_compact.wgsl`), keyed per [`UberKey`] because group 0 shares
+/// the uber bind layout (5 entries on Classic, 6 on Windfoil).
+#[derive(Clone)]
+pub struct CompactGlyphBase {
+    pub style_bgl: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub module: Option<wgpu::ShaderModule>,
+}

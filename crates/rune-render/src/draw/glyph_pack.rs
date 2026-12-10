@@ -206,6 +206,18 @@ pub struct GlyphPackStats {
     pub staging_direct_writes: u64,
     /// Staging non-direct writes observed across tracked instance uploads.
     pub staging_staged_writes: u64,
+
+    // -- Actual Phase 2 compact gray-glyph draws & uploads --
+    /// Emitted compact `24 B` gray-glyph draw calls executed via `vs_glyph_compact`.
+    pub compact_drawn_runs: u64,
+    /// Total gray-glyph instances drawn through the `24 B` compact GPU stream.
+    pub compact_drawn_glyphs: u64,
+    /// Actual `24 B` compact glyph records written to the compact GPU vertex buffer.
+    pub compact_upload_glyphs: u64,
+    /// Actual bytes written to the compact GPU glyph vertex buffer (`compact_upload_glyphs * 24`).
+    pub compact_upload_bytes: u64,
+    /// Actual bytes written to the compact GPU style uniform buffer (`styles * 64`).
+    pub compact_style_upload_bytes: u64,
 }
 
 #[inline]
@@ -259,6 +271,11 @@ impl GlyphPackStats {
             gpu_instances_cap_bytes: 0,
             staging_direct_writes: 0,
             staging_staged_writes: 0,
+            compact_drawn_runs: 0,
+            compact_drawn_glyphs: 0,
+            compact_upload_glyphs: 0,
+            compact_upload_bytes: 0,
+            compact_style_upload_bytes: 0,
         }
     }
 
@@ -502,6 +519,11 @@ impl GlyphPackStats {
             actual_upload_bytes,
             staging_direct_writes,
             staging_staged_writes,
+            compact_drawn_runs,
+            compact_drawn_glyphs,
+            compact_upload_glyphs,
+            compact_upload_bytes,
+            compact_style_upload_bytes,
         );
         self.cpu_instances_cap_bytes = self.cpu_instances_cap_bytes.max(o.cpu_instances_cap_bytes);
         self.gpu_instances_cap_bytes = self.gpu_instances_cap_bytes.max(o.gpu_instances_cap_bytes);
@@ -562,12 +584,19 @@ impl GlyphPackStats {
             self.cpu_instances_cap_bytes,
             self.gpu_instances_cap_bytes,
         );
-        let mut out = String::with_capacity(288);
+        let (cr, cg, cub, csb) = (
+            self.compact_drawn_runs,
+            self.compact_drawn_glyphs,
+            self.compact_upload_bytes,
+            self.compact_style_upload_bytes,
+        );
+        let mut out = String::with_capacity(320);
         write!(
             out,
             "draws={d} inst={i} glyphs={g} gray_elig={ge} whole_runs={wr}/{wg} ({pct}) \
              non_elig={nd}/{ng} [lcd={} rot={} emoji={} fade={} mixed={} style_ovf={} pass={} other={}] \
              unmeasured={ud}/{ug} bytes={cb}B->{hb}B+{sb}B(style) save={gs}B(gross)/{ns}B(net) \
+             compact={cr}/{cg}/up:{cub}B+{csb}B \
              spans=split:{sp}/unsplit:{un} binds=pipe:{pb}/bg:{bg}/vb:{vb} \
              upload={us}spans/{ub}B cap=cpu:{cc}B/gpu:{gc}B",
             FmtBucket(r.subpixel_lcd),
@@ -629,6 +658,8 @@ impl GlyphPackRecorder {
         uploaded_instances: u64,
         cpu_cap_bytes: u64,
         gpu_cap_bytes: u64,
+        compact_upload_glyphs: u64,
+        compact_style_upload_bytes: u64,
     ) {
         let direct = after.direct.saturating_sub(before.direct);
         let staged = after
@@ -644,6 +675,9 @@ impl GlyphPackRecorder {
         local.gpu_instances_cap_bytes = gpu_cap_bytes;
         local.staging_direct_writes = direct;
         local.staging_staged_writes = staged;
+        local.compact_upload_glyphs = compact_upload_glyphs;
+        local.compact_upload_bytes = compact_upload_glyphs * COMPACT_GLYPH_BYTES;
+        local.compact_style_upload_bytes = compact_style_upload_bytes;
         self.merge(&local);
         #[cfg(feature = "frame-profile")]
         crate::record_glyph_pack_report(&local);

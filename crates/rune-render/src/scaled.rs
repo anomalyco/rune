@@ -260,7 +260,7 @@ impl Renderer {
         self.set_layer_motion_blurs(&scaled.layer_motion_blurs);
         self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
         self.set_backdrop_filters(&scaled.backdrop_filters);
-        self.uploads.forget_instances();
+        self.forget_instances();
         self.upload_images(device, queue, images);
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
             self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
@@ -295,7 +295,7 @@ impl Renderer {
         self.layers.pending_scroll_fade_blurs = prev_scroll_fade_blurs;
         self.layers.pending_backdrop_filters = prev_backdrop_filters;
         self.lcd_frame = prev_lcd;
-        self.uploads.forget_instances();
+        self.forget_instances();
     }
 
     /// Prepares instances and glyph atlas synchronously for `Offscreen` rendering after caller has
@@ -380,7 +380,7 @@ impl Renderer {
         self.set_layer_motion_blurs(&capture.layer_motion_blurs);
         self.set_layer_scroll_fade_blurs(&capture.layer_scroll_fade_blurs);
         self.set_backdrop_filters(&capture.backdrop_filters);
-        self.uploads.forget_instances();
+        self.forget_instances();
         self.upload_images(device, queue, images);
         let byte_source = capture.srgb_blend
             && matches!(
@@ -441,7 +441,7 @@ impl Renderer {
         self.layers.pending_backdrop_filters = prev_backdrop_filters;
         self.lcd_frame = prev_lcd;
         self.layers.sync_element_shaders = prev_sync;
-        self.uploads.forget_instances();
+        self.forget_instances();
 
         readback
     }
