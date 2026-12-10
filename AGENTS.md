@@ -75,7 +75,7 @@ Keep text, icons, and boxes free of ±1 device-pixel jitter across fractional sc
 - **Never skip mid-flight animation frames in pixel-stability tests:** tests for `SnapPhase`, `pixel_snap`, `scroll_pose`, and `fold_glide` must assert stationary-element rect and glyph stability on **every** frame (expand, collapse, boundary-crossing, and rapid reversal), with `set_paint_keep_strict(true)`, not only before vs after settle.
 - **Keep `motion_gate`'s `pixel-jitter` rule clean:** `motion_gate::check` compares unsnapped `exact_px` against painted `box_px` and `KIND_GLYPH` quads and flags any stationary element shifting by `>= 0.25` device px. Fix findings in Rune rather than suppressing them.
 - **Cancel-pair offsets must opt out of `offset_delta_px`:** an internal reel whose children carry an equal-and-opposite layout offset (such as `RollingText`) must call `El::pixel_snap_offset(false)` so fractional strides never shift rolled children by ±1 device px relative to unrolled siblings.
-- **Run the Pixel Stability Torture Matrix** (`cargo test -p rune --lib pixel_stability_tests` and `cargo test -p rune-kit --lib rolled_digits_keep_identical_baseline_at_fractional_scales`) whenever touching `pixel_snap`, `scroll_pose`, `scroll/drawn`, `paint/build`, `paint/content/text`, or `RollingText`.
+- **Run the Pixel Stability Torture Matrix** (`cargo test-quick -p rune --test pixel_stability`, `cargo test-quick -p rune --lib motion_gate_pixel_jitter_rule_catches_stationary_glyph_and_box_shifts`, and `cargo test -p rune-kit --lib rolled_digits_keep_identical_baseline_at_fractional_scales`) whenever touching `pixel_snap`, `scroll_pose`, `scroll/drawn`, `paint/build`, `paint/content/text`, or `RollingText`.
 
 ## Memory
 

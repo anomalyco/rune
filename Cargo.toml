@@ -322,6 +322,17 @@ opt-level = 2
 [profile.test.package."*"]
 opt-level = 2
 
+# Rapid targeted test loop: inherits test (dependencies stay at opt-level 2 so layout/text/png
+# remain fast), while compiling `rune` itself at opt-level 0 with debug = 0 to avoid multi-minute
+# -O2 codegen when filtering a few tests.
+[profile.test-quick]
+inherits = "test"
+debug = 0
+strip = "debuginfo"
+
+[profile.test-quick.package.rune]
+opt-level = 0
+
 [profile.release]
 codegen-units = 16
 incremental = true

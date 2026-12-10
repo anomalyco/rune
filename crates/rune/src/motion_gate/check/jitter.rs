@@ -125,3 +125,77 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::motion_gate;
+    use crate::{Color, Cx, El, Env, Runtime, col, el, text};
+
+    #[test]
+    fn motion_gate_pixel_jitter_rule_catches_stationary_glyph_and_box_shifts() {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            col().size(400.0, 200.0)
+                .child(text("Steady").key("label").color(Color::WHITE))
+                .child(el().key("card").size(80.0, 24.0).fill(Color::WHITE))
+        }
+        let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.5));
+        rt.core_mut().enable_paint_rank();
+        rt.frame(0.0);
+        let els = rt.elements();
+        let label_path = els.iter().find(|e| e.key.as_deref() == Some("label")).unwrap().path.clone();
+        let card_path = els.iter().find(|e| e.key.as_deref() == Some("card")).unwrap().path.clone();
+        let base_paints = rt.core().paints();
+
+        // 1. Glyph bounds shift, 2. interior glyph hash shift (same outer bounds), 3. box shift.
+        let mut rec = motion_gate::Recording::new((400.0, 200.0), 60.0);
+        rec.start = 0;
+        for step in 0..4usize {
+            rec.commits(false, 0);
+            let mut paints = base_paints.clone();
+            if step == 2
+                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
+                && let Some((ref mut g, _, ref mut h)) = p.glyph_px
+            {
+                g[1] += 1.0;
+                g[3] += 1.0;
+                *h ^= 0x55AA;
+            }
+            if step == 2
+                && let Some(p) = paints.get_mut(&(card_path.clone(), false))
+                && let Some(ref mut b) = p.box_px
+            {
+                b[1] += 1.0;
+                b[3] += 1.0;
+            }
+            rec.sample_with(&els, Some(&paints));
+        }
+        let findings: Vec<_> = motion_gate::check(&rec)
+            .into_iter()
+            .filter(|f| f.kind == "pixel-jitter")
+            .collect();
+        assert_eq!(findings.len(), 2, "expected glyph + box pixel-jitter findings, got {findings:?}");
+        assert!(findings.iter().any(|f| f.frame == 2 && f.detail.contains("glyph")), "{findings:?}");
+        assert!(findings.iter().any(|f| f.frame == 2 && f.detail.contains("box")), "{findings:?}");
+
+        // Interior glyph shift (same outer bounds, different per-glyph hash).
+        let mut rec_h = motion_gate::Recording::new((400.0, 200.0), 60.0);
+        rec_h.start = 0;
+        for step in 0..3usize {
+            rec_h.commits(false, 0);
+            let mut paints = base_paints.clone();
+            if step == 1
+                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
+                && let Some((_, _, ref mut h)) = p.glyph_px
+            {
+                *h ^= 0xDEAD_BEEF;
+            }
+            rec_h.sample_with(&els, Some(&paints));
+        }
+        let interior: Vec<_> = motion_gate::check(&rec_h)
+            .into_iter()
+            .filter(|f| f.kind == "pixel-jitter")
+            .collect();
+        assert_eq!(interior.len(), 1, "expected interior glyph hash finding, got {interior:?}");
+        assert!(interior[0].detail.contains("interior glyph"), "{}", interior[0].detail);
+    }
+}
