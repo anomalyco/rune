@@ -605,7 +605,7 @@ pub(in crate::runtime) fn can_direct_rotate_leaf(
     let border_bottom_spring = store.has(n.id, P_BORDER_BOTTOM)
         && (store.is_animating(n.id, P_BORDER_BOTTOM) || store.is_animating(n.id, P_BORDER));
     if v.slant != 0.0
-        || (n.vis_flags.continuous_corners() && p.radius.0.iter().any(|&r| r > 0.0))
+        || (n.vis_flags.continuous_corners() && (p.radius.0.iter().any(|&r| r > 0.0) || v.cold.get().is_some_and(|c| c.hover_radius.is_some_and(|r| r > 0.0) || c.group_radius.is_some_and(|r| r > 0.0))))
         || v.border_bottom.is_some() || border_bottom_spring
         || v.border_sides.is_some() || v.border_dash.is_some()
     {
