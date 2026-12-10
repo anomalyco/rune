@@ -57,7 +57,7 @@ impl TextEdit {
             steps <= max_steps && bytes <= max_bytes
         };
         let mut redo_lines = doc_lines;
-        let mut redo = Vec::new();
+        let mut redo = Vec::with_capacity(self.history.redo.len());
         for c in self.history.redo.iter().rev() {
             let before_l = redo_lines;
             let after_l = if any_styled {
@@ -74,7 +74,7 @@ impl TextEdit {
             redo.push(change_json(c, before_l, after_l));
         }
         let older = self.history.undo.len().saturating_sub(1);
-        let mut undo = Vec::new();
+        let mut undo = Vec::with_capacity(older + usize::from(newest.is_some()));
         for c in self.history.undo.iter().take(older).rev() {
             let after_l = undo_lines;
             let before_l = step_before_lines(after_l, c);
