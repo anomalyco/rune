@@ -23,7 +23,7 @@ impl RuntimeCore {
             paint_state_hash, flying, tree_order, default_ring, mut active_cache,
         } = self.begin_paint_frame(s);
         // One past the subtree the last one copied from the last paint.
-        let mut skip_to = 0;
+        let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
         for paint_index in 0..n_nodes {
             if paint_index < skip_to { continue; }
             let i = if tree_order { self.paint.layer_paint_order[paint_index] } else { paint_index };
@@ -355,9 +355,11 @@ impl RuntimeCore {
             } else { None };
             let mut r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
             let own_rotate_y = presented_rotate_y(&self.scene, n);
-            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine()
-                && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
-                    && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
+            let base_can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
+            let counter_slide_parent = paint_state::PaintState::slide_counter_parent(&self.tree.nodes, &self.motion, i);
+            let can_snap = base_can_snap && !(counter_slide_parent.is_some()
+                && paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
+                && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
             let snaps = can_snap && (pinh.in_cache() || n.vis_flags.cache() || {
                 let m = filter_margin + 2.0;
                 r_exact[2].max(r_exact[0]) >= clip[0].max(vp[0]) - m && r_exact[0] <= clip[2].min(vp[2]) + m
@@ -377,12 +379,12 @@ impl RuntimeCore {
             } else {
                 node_parent.map_or(([0.0; 2], [0.0; 2]), |p| self.paint.self_origin_delta[p])
             };
-            let mut off_d_rest = if snap_disabled || !can_snap || is_flight || n.above.is_some() {
+            let mut off_d_rest = if !base_can_snap || is_flight || n.above.is_some() {
                 [0.0; 2]
             } else {
                 pcold.snap_offset
             };
-            let mut off_d_now = if snap_disabled || !can_snap || is_flight || n.above.is_some() {
+            let mut off_d_now = if !base_can_snap || is_flight || n.above.is_some() {
                 [0.0; 2]
             } else if self.paint.offset_snap_now.is_empty() {
                 off_d_rest
@@ -644,31 +646,13 @@ impl RuntimeCore {
             };
             self.paint.seen[i] = visible;
 
-            // A slide may sweep wholly outside its clip; judge visibility at its resting place.
-            let home = match n.looping.as_ref().map(|l| l.kind) {
-                Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
-                    let o = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-                    [r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s]
-                }
-                _ => r,
+            if paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i) { slide_outer = Some((i, clip, pinh.clip)); }
+            let (loop_clip, loop_pinh_clip) = match (counter_slide_parent, slide_outer) {
+                (Some(pr), Some((sp, oc, op))) if sp == pr => (oc, op),
+                _ => (clip, pinh.clip),
             };
             // A loop at its brightest under one 8-bit step can't be seen: let it sleep.
-            let loop_vis = match node_turn {
-                None => clip[2] > clip[0] && clip[3] > clip[1]
-                    && home[2] > clip[0].max(vp[0] - filter_margin) && home[0] < clip[2].min(vp[2] + filter_margin)
-                    && home[3] > clip[1].max(vp[1] - filter_margin) && home[1] < clip[3].min(vp[3] + filter_margin),
-                Some(t) if !t.is_singular() => {
-                    let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
-                    let sh = t.bbox(home);
-                    let oc = t.outer_clip;
-                    lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1]
-                        && home[2] > lc[0] - filter_margin && home[0] < lc[2] + filter_margin
-                        && home[3] > lc[1] - filter_margin && home[1] < lc[3] + filter_margin
-                        && sh[2] > oc[0].max(vp[0] - filter_margin) && sh[0] < oc[2].min(vp[2] + filter_margin)
-                        && sh[3] > oc[1].max(vp[1] - filter_margin) && sh[1] < oc[3].min(vp[3] + filter_margin)
-                }
-                Some(_) => false,
-            };
+            let loop_vis = pose::loop_visible(&self.tree.nodes, &self.scene, i, counter_slide_parent, r, loop_clip, loop_pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn.is_some());
             if self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && !self.reduced_motion && loop_vis {
                 self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
             }

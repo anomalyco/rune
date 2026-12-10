@@ -209,6 +209,16 @@ impl paint_state::PaintState {
             && motion.has_loop(n.id) && motion.has_loop(nodes[counter].id)
     }
 
+    /// Parent index of a counter-sliding shimmer child (`i == p + 1` inside a `slide_pair` window).
+    #[inline]
+    pub(in crate::runtime) fn slide_counter_parent(
+        nodes: &[Node],
+        motion: &crate::runtime::tracks::MotionState,
+        i: usize,
+    ) -> Option<usize> {
+        nodes[i].parent().filter(|&p| p + 1 == i && Self::slide_pair(nodes, motion, p))
+    }
+
     /// Paint reached node `i`: a window whose subtree it has passed is complete.
     pub(super) fn slide_node_opens(&mut self, i: usize, instances_len: usize, scale: f32) {
         let c = &mut self.keep.cycles;
