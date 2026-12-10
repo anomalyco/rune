@@ -756,6 +756,8 @@ mod edit_tests;
 #[cfg(test)]
 mod key_tests;
 #[cfg(test)]
+mod nav_visible_tests;
+#[cfg(test)]
 mod prepared_arc_tests;
 #[cfg(test)]
 mod prepared_tests;

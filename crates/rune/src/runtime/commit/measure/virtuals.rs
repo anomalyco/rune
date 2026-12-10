@@ -75,9 +75,10 @@ impl Measurement<'_> {
             let kept = self.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
             let held = !v.horizontal && sticky && (pin_bottom || (!kept && self.scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
             let owned = self.scroll_requests.owns(&v.scroll_path);
+            let anchor_owned = self.scroll_requests.owns_anchor(&v.scroll_path);
             retry |= resize_proportion::finish_measured(
                 self.resize_proportions, self.scrolls, self.touch_scroll, self.pass.forced(), v,
-                resize_proportion::ConfirmInput { committing: self.committing, nodes, scroll_idx: si, list_path: path, held, owned, tx, touch_scroll: *self.touch_scroll },
+                resize_proportion::ConfirmInput { committing: self.committing, nodes, scroll_idx: si, list_path: path, held, owned, anchor_owned, tx, touch_scroll: *self.touch_scroll },
             );
         }
         retry
@@ -443,6 +444,7 @@ impl Measurement<'_> {
         );
         v.anchor = anchor;
         let owned = self.scroll_requests.owns(scroll_path);
+        let anchor_owned = self.scroll_requests.owns_anchor(scroll_path);
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
             && let Some(new_scroll) = self.resize_proportions.predict(resize_proportion::PredictInput {
                 committing: self.committing, hold_windows: self.hold_windows, trusts_estimates: self.pass.trusts_estimates(),
@@ -455,9 +457,9 @@ impl Measurement<'_> {
             offset = v.locate(new_scroll, false).0;
             true
         } else {
-            let delta = if held || owned { 0.0 } else { v.anchor_delta() };
+            let delta = if held || anchor_owned { 0.0 } else { v.anchor_delta() };
             offset = (offset + delta).max(0.0);
-            if !held && !owned && let Some(&scroll_id) = self.path_ids.get(scroll_path) {
+            if !held && !anchor_owned && let Some(&scroll_id) = self.path_ids.get(scroll_path) {
                 let before = self.scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
                 if !horizontal && let Some(st) = self.scrolls.get(&scroll_id) {

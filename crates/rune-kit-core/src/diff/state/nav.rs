@@ -202,13 +202,18 @@ impl DiffState {
     pub(crate) fn set_visible_rows(&mut self, rows: std::ops::Range<usize>) -> (Option<usize>, bool) {
         let before_sticky = self.sticky();
         self.visible_rows = rows;
-        if let Some(&r) = self.rows.get(self.visible_rows.start) {
+        let reported = if !self.visible_rows.is_empty()
+            && !self.files.is_empty()
+            && let Some(&r) = self.rows.get(self.visible_rows.start)
+        {
             self.visible = r.file();
-        }
-        let reported = (!self.files.is_empty() && self.reported != Some(self.visible)).then(|| {
-            self.reported = Some(self.visible);
-            self.visible
-        });
+            (self.reported != Some(self.visible)).then(|| {
+                self.reported = Some(self.visible);
+                self.visible
+            })
+        } else {
+            None
+        };
         (reported, self.sticky() != before_sticky)
     }
 
