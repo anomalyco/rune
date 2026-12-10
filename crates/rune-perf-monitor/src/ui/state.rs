@@ -18,7 +18,7 @@ use crate::ui::ring::LiveBar;
 use crate::ui::snapshot::{PanelSnapshot, ProcessStatus};
 use crate::ui::{PerfAction, PerfSpanEntry};
 use crate::{
-    Capture, CaptureExport, ConfigError, Control, ExportMeta, FastPathsReport, HostAttribution,
+    Capture, CaptureExport, ConfigError, ExportMeta, FastPathsReport, HostAttribution,
     HostSpanHandle, HostSpanTable, MonitorConfig, ProcessHistory, SamplingLease, WindowMonitor,
     WindowSnapshot,
 };

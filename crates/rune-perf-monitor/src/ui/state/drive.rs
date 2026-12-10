@@ -84,7 +84,7 @@ impl PerfPanelState {
 
     /// Applies an explicit capture [`Control`] command (`Arm`, `Freeze`, `Resume`, `Clear`).
     ///
-    /// Releases the [`SamplingLease`] immediately on [`Control::Freeze`] and re-acquires it on
+    /// Releases the [`crate::SamplingLease`] immediately on [`Control::Freeze`] and re-acquires it on
     /// [`Control::Resume`] / [`Control::Arm`] while visible.
     pub fn control(&mut self, cmd: Control, at: Instant, feed: &PerfProcessFeed) {
         let (capture_after, next_fp) = {
