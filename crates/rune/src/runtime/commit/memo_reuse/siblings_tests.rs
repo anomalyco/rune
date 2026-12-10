@@ -9,7 +9,7 @@ use super::*;
 use crate::memo::MemoCache;
 use crate::render::Instance;
 use crate::{
-    Color, Cx, El, Env, Provided, RetainedRegion, Runtime, ScrollSpec, TextEdit, TextStyle, Tx,
+    Color, Cx, El, Env, GrowthSpec, Provided, RetainedRegion, Runtime, ScrollSpec, TextEdit, TextStyle, Tx,
     col, el, memo, region, row, text, text_input,
 };
 
@@ -715,7 +715,7 @@ fn virtual_sibling_view(s: &VirtualSiblingState, _: &mut Cx<VirtualSiblingState>
             .key("v-scroll")
             .size(320.0, 160.0)
             .scroll(ScrollSpec::default())
-            .child(col().key("v-list").w(320.0).virtual_rows(
+            .child(col().key("v-list").w(320.0).growth(GrowthSpec::default()).virtual_rows(
                 80,
                 28.0,
                 |_: &VirtualSiblingState, i| Cow::Owned(format!("row-{i}")),
