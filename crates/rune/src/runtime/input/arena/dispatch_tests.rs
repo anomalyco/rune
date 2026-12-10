@@ -31,7 +31,7 @@ fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
 
 #[test]
 fn sizes_stay_within_budget_and_gesture_arena_handler_api_works() {
-    assert_eq!(size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(size_of::<El>(), 160, "El must remain strictly 160 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 
     #[derive(Default)]

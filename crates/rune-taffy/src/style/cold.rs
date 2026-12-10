@@ -1,10 +1,10 @@
 //! Two-tier cold style storage ([`ColdStyle`]) shared behind `Rc` on [`CompactStyle`].
 //!
-//! - [`ColdStyle::BoxModel`] (~104 B inline payload) covers common box-model and item-placement
-//!   properties (`margin`, `inset`, `border`, exact-`f32` `gap` / `flex_grow` / `flex_shrink`,
-//!   `flex_basis`, `aspect_ratio`, non-named `grid_row` / `grid_column`, `position`, `contain`,
-//!   `justify_items`, `justify_self`, `grid_auto_flow`) without allocating a 552-byte
-//!   `taffy::Style`.
+//! - [`ColdStyle::BoxModel`] (~120 B inline payload) covers common box-model and item-placement
+//!   properties (`margin`, `inset`, `border`, exact-`f32` `padding` / `gap` / `flex_grow` /
+//!   `flex_shrink`, `flex_basis`, `aspect_ratio`, non-named `grid_row` / `grid_column`,
+//!   `position`, `contain`, `justify_items`, `justify_self`, `grid_auto_flow`) without
+//!   allocating a 552-byte `taffy::Style`.
 //! - [`ColdStyle::Full`] boxes `taffy::Style` behind `Box<Style>` so `size_of::<ColdStyle>()`
 //!   stays bounded by the compact `BoxModelStyle` variant rather than the full 552-byte `Style`.
 
@@ -18,6 +18,8 @@ const BM_BORDER_SHIFT: u32 = 16;
 const BM_GAP_W_BIT: u32 = 1 << 20;
 const BM_GAP_H_BIT: u32 = 1 << 21;
 const BM_BASIS_SHIFT: u32 = 22;
+const BM_PAD_SHIFT: u32 = 24;
+const BM_PAD_ACTIVE: u32 = 1 << 28;
 
 const BM_INSET_ALL_AUTO: u32 = 0xAA << BM_INSET_SHIFT;
 const BM_BASIS_AUTO: u32 = 2 << BM_BASIS_SHIFT;
@@ -106,15 +108,15 @@ fn pack_rect_lp(r: &Rect<LengthPercentage>) -> Option<([u32; 4], u8)> {
 
 /// Inline fields restored on [`CompactStyle`] when a [`BoxModelStyle`] collapses back to inline.
 pub(super) struct InlineResume {
-    pub(super) gap_w_bf16: u16,
-    pub(super) gap_h_bf16: u16,
-    pub(super) flex_grow_bf16: u16,
-    pub(super) flex_shrink_bf16: u16,
+    pub(super) gap_w_f16: u16,
+    pub(super) gap_h_f16: u16,
+    pub(super) flex_grow_f16: u16,
+    pub(super) flex_shrink_f16: u16,
     pub(super) mode_non_display: u8,
 }
 
-/// Compact box-model and placement cold tier (~104 bytes) for styles that outgrow the 64-byte
-/// inline cache line without needing CSS Grid tracks or exotic layout keywords.
+/// Compact box-model and placement cold tier (~120 bytes) for styles that outgrow the 48-byte
+/// inline struct without needing CSS Grid tracks or exotic layout keywords.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct BoxModelStyle {
     /// `[left, right, top, bottom]` raw `f32` bits for `margin`.
@@ -123,6 +125,8 @@ pub(super) struct BoxModelStyle {
     pub(super) inset_vals: [u32; 4],
     /// `[left, right, top, bottom]` raw `f32` bits for `border`.
     pub(super) border_vals: [u32; 4],
+    /// `[left, right, top, bottom]` raw `f32` bits for `padding` (active iff `BM_PAD_ACTIVE`).
+    pub(super) padding_vals: [u32; 4],
     /// `[width, height]` raw `f32` bits for `gap`.
     pub(super) gap_vals: [u32; 2],
     /// Raw `f32` bits for `flex_basis` (0 for `Auto` / `MaxContent`).
@@ -136,6 +140,8 @@ pub(super) struct BoxModelStyle {
     /// - bits 16..20: `border` L/R/T/B (1 bit each: `0=Len, 1=Pct`)
     /// - bits 20..22: `gap` W/H (1 bit each: `0=Len, 1=Pct`)
     /// - bits 22..24: `flex_basis` (2 bits: `0=Len, 1=Pct, 2=Auto, 3=MaxContent`)
+    /// - bits 24..28: `padding` L/R/T/B (1 bit each: `0=Len, 1=Pct`)
+    /// - bit 28: `padding_vals` is active (otherwise padding lives inline in `CompactStyle::f16_vals`)
     pub(super) tags: u32,
     pub(super) grid_row: Line<CompactGridPlacement>,
     pub(super) grid_column: Line<CompactGridPlacement>,
@@ -149,8 +155,8 @@ pub(super) struct BoxModelStyle {
 impl BoxModelStyle {
     #[inline]
     pub(super) fn from_inline(cs: &CompactStyle) -> Self {
-        let gap_w_bits = (cs.gap_w_bf16 as u32) << 16;
-        let gap_h_bits = (cs.gap_h_bf16 as u32) << 16;
+        let gap_w_bits = unpack_f16_bits(cs.gap_w_f16);
+        let gap_h_bits = unpack_f16_bits(cs.gap_h_f16);
         let mut tags = BM_INSET_ALL_AUTO;
         if (cs.mode_flags & MODE_GAP_W_PCT) != 0 {
             tags |= BM_GAP_W_BIT;
@@ -165,10 +171,11 @@ impl BoxModelStyle {
             margin_vals: [0; 4],
             inset_vals: [0; 4],
             border_vals: [0; 4],
+            padding_vals: [0; 4],
             gap_vals: [gap_w_bits, gap_h_bits],
             flex_basis_val: 0,
-            flex_grow: unpack_bf16(cs.flex_grow_bf16),
-            flex_shrink: unpack_bf16(cs.flex_shrink_bf16),
+            flex_grow: unpack_f16(cs.flex_grow_f16),
+            flex_shrink: unpack_f16(cs.flex_shrink_f16),
             aspect_ratio: None,
             tags,
             grid_row: AUTO_COMPACT_LINE,
@@ -181,16 +188,23 @@ impl BoxModelStyle {
         }
     }
 
-    pub(super) fn from_style(s: &Style) -> Option<Self> {
+    pub(super) fn from_style(s: &Style, pad_in_cold: bool) -> Option<Self> {
         let (margin_vals, margin_tags) = pack_rect_lpa(&s.margin)?;
         let (inset_vals, inset_tags) = pack_rect_lpa(&s.inset)?;
         let (border_vals, border_tags) = pack_rect_lp(&s.border)?;
+        let (padding_vals, pad_tag_bits) = if pad_in_cold {
+            let (vals, pad_tags) = pack_rect_lp(&s.padding)?;
+            (vals, ((pad_tags as u32) << BM_PAD_SHIFT) | BM_PAD_ACTIVE)
+        } else {
+            ([0; 4], 0)
+        };
 
         let (gw_bits, gw_tag) = pack_raw_len(s.gap.width.into_raw());
         let (gh_bits, gh_tag) = pack_raw_len(s.gap.height.into_raw());
         let mut tags = (margin_tags as u32)
             | ((inset_tags as u32) << BM_INSET_SHIFT)
-            | ((border_tags as u32) << BM_BORDER_SHIFT);
+            | ((border_tags as u32) << BM_BORDER_SHIFT)
+            | pad_tag_bits;
         match gw_tag as usize {
             CompactLength::LENGTH_TAG => {}
             CompactLength::PERCENT_TAG => tags |= BM_GAP_W_BIT,
@@ -220,6 +234,7 @@ impl BoxModelStyle {
             margin_vals,
             inset_vals,
             border_vals,
+            padding_vals,
             gap_vals: [gw_bits, gh_bits],
             flex_basis_val,
             flex_grow: s.flex_grow,
@@ -267,6 +282,77 @@ impl BoxModelStyle {
             top: unpack_lp(self.border_vals[2], (t & (1 << 2)) != 0),
             bottom: unpack_lp(self.border_vals[3], (t & (1 << 3)) != 0),
         }
+    }
+
+    #[inline(always)]
+    pub(super) const fn has_padding(&self) -> bool {
+        (self.tags & BM_PAD_ACTIVE) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn padding(&self) -> Rect<LengthPercentage> {
+        let t = self.tags >> BM_PAD_SHIFT;
+        Rect {
+            left: unpack_lp(self.padding_vals[0], (t & 1) != 0),
+            right: unpack_lp(self.padding_vals[1], (t & (1 << 1)) != 0),
+            top: unpack_lp(self.padding_vals[2], (t & (1 << 2)) != 0),
+            bottom: unpack_lp(self.padding_vals[3], (t & (1 << 3)) != 0),
+        }
+    }
+
+    /// Returns `[left, top, right, bottom]` in px when active cold padding has no `Percent` sides.
+    #[inline(always)]
+    pub(super) fn length_padding(&self) -> Option<[f32; 4]> {
+        if ((self.tags >> BM_PAD_SHIFT) & 0xF) == 0 {
+            Some([
+                f32::from_bits(self.padding_vals[0]),
+                f32::from_bits(self.padding_vals[2]),
+                f32::from_bits(self.padding_vals[1]),
+                f32::from_bits(self.padding_vals[3]),
+            ])
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn ensure_padding(&mut self, (vals, pct_mask): ([u32; 4], u8)) {
+        if !self.has_padding() {
+            self.padding_vals = vals;
+            self.tags = (self.tags & !(0xF << BM_PAD_SHIFT))
+                | (((pct_mask & 0xF) as u32) << BM_PAD_SHIFT)
+                | BM_PAD_ACTIVE;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_padding_side(&mut self, side_idx: usize, p: f32) {
+        self.padding_vals[side_idx] = p.to_bits();
+        self.tags &= !(1 << (BM_PAD_SHIFT + side_idx as u32));
+        self.tags |= BM_PAD_ACTIVE;
+    }
+
+    #[inline(always)]
+    pub(super) fn set_padding_all_lengths(&mut self, p: f32) {
+        self.padding_vals = [p.to_bits(); 4];
+        self.tags = (self.tags & !(0xF << BM_PAD_SHIFT)) | BM_PAD_ACTIVE;
+    }
+
+    /// If active cold padding fits bit-exactly in IEEE `f16`, clears cold padding and returns
+    /// `([L, R, T, B] f16 bits, 4-bit percent mask)` to restore inline on [`CompactStyle`].
+    #[inline]
+    pub(super) fn try_pack_padding_inline(&mut self) -> Option<([u16; 4], u8)> {
+        if !self.has_padding() {
+            return None;
+        }
+        let l = pack_f16_bits_exact(self.padding_vals[0])?;
+        let r = pack_f16_bits_exact(self.padding_vals[1])?;
+        let t = pack_f16_bits_exact(self.padding_vals[2])?;
+        let b = pack_f16_bits_exact(self.padding_vals[3])?;
+        let pct_mask = ((self.tags >> BM_PAD_SHIFT) & 0xF) as u8;
+        self.padding_vals = [0; 4];
+        self.tags &= !((0xF << BM_PAD_SHIFT) | BM_PAD_ACTIVE);
+        Some(([l, r, t, b], pct_mask))
     }
 
     #[inline(always)]
@@ -330,10 +416,11 @@ impl BoxModelStyle {
     }
 
     /// Returns the packed inline fields iff every property in `self` fits back inside
-    /// [`CompactStyle`]'s 64-byte inline cache line with zero loss of precision.
+    /// [`CompactStyle`]'s 48-byte inline struct with zero loss of precision.
     #[inline]
     pub(super) fn can_pack_inline(&self) -> Option<InlineResume> {
-        if self.margin_vals != [0; 4]
+        if self.has_padding()
+            || self.margin_vals != [0; 4]
             || (self.tags & 0xFF) != 0
             || self.inset_vals != [0; 4]
             || ((self.tags >> BM_INSET_SHIFT) & 0xFF) != 0xAA
@@ -350,11 +437,10 @@ impl BoxModelStyle {
             return None;
         }
         let pos_code = encode_position(self.position)?;
-        if (self.gap_vals[0] & 0xFFFF) != 0 || (self.gap_vals[1] & 0xFFFF) != 0 {
-            return None;
-        }
-        let flex_grow_bf16 = pack_bf16_exact(self.flex_grow)?;
-        let flex_shrink_bf16 = pack_bf16_exact(self.flex_shrink)?;
+        let gap_w_f16 = pack_f16_bits_exact(self.gap_vals[0])?;
+        let gap_h_f16 = pack_f16_bits_exact(self.gap_vals[1])?;
+        let flex_grow_f16 = pack_f16_exact(self.flex_grow)?;
+        let flex_shrink_f16 = pack_f16_exact(self.flex_shrink)?;
         let basis_code = (self.tags >> BM_BASIS_SHIFT) & 0b11;
         let basis_zero = match basis_code {
             2 => false,
@@ -372,10 +458,10 @@ impl BoxModelStyle {
             mode_non_display |= MODE_BASIS_ZERO;
         }
         Some(InlineResume {
-            gap_w_bf16: (self.gap_vals[0] >> 16) as u16,
-            gap_h_bf16: (self.gap_vals[1] >> 16) as u16,
-            flex_grow_bf16,
-            flex_shrink_bf16,
+            gap_w_f16,
+            gap_h_f16,
+            flex_grow_f16,
+            flex_shrink_f16,
             mode_non_display,
         })
     }
@@ -383,7 +469,7 @@ impl BoxModelStyle {
 
 /// Two-tier cold style payload shared via `Rc<ColdStyle>` on [`CompactStyle`].
 ///
-/// `Full` boxes `taffy::Style` so `BoxModel` allocations stay ~104–112 bytes instead of
+/// `Full` boxes `taffy::Style` so `BoxModel` allocations stay ~120–128 bytes instead of
 /// inheriting `taffy::Style`'s 552-byte size.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ColdStyle {

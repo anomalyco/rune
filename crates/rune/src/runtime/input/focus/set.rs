@@ -355,12 +355,14 @@ impl RuntimeCore {
                 }
                 return;
             }
-            if let Some(input) = n.cold.rare_mut().input.as_deref_mut() {
+            if let Some(ex) = n.cold.extra_mut()
+                && let Some(input) = ex.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.as_deref_mut())
+            {
                 let focused = next == Some(n.path.as_str());
                 if moved && focused && input.reveal_caret_on_focus {
                     reveal_caret = true;
                 }
-                changed |= sync_one(n.path.as_str(), input, n.text_node.as_deref_mut().map(|t| &mut t.spec), focused);
+                changed |= sync_one(n.path.as_str(), input, ex.text.as_mut().map(|t| &mut t.spec), focused);
                 if input.edit.masking() == crate::edit::Masking::Shown {
                     saw_revealed = true;
                 }

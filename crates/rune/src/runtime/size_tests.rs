@@ -20,13 +20,15 @@ fn elements_and_nodes_stay_small() {
     );
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(el, 192, "El must stay 192 bytes");
-        assert_eq!(node, 160, "Node must stay packed at 160 bytes");
+        assert_eq!(el, 160, "El must stay packed at 160 bytes");
+        assert_eq!(node, 144, "Node must stay packed at 144 bytes");
+        assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must stay packed at 32 bytes");
+        assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 48, "CompactStyle must stay packed at 48 bytes");
         assert!(std::mem::size_of::<super::types::NodeCold>() <= 160, "NodeCold must stay compact (<= 160 bytes)");
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
         assert!(std::mem::size_of::<super::paint::keep::PaintRec>() <= 64, "PaintRec must stay packed to <= 64 bytes");
     }
-    assert!(el <= 192 && node <= 160, "El is {el} bytes and Node {node}");
+    assert!(el <= 160 && node <= 144, "El is {el} bytes and Node {node}");
 }
 
 #[test]
@@ -273,5 +275,111 @@ fn packed_node_runtime_overflow_survives_memo_reuse_relayout_and_compacts_on_res
         let n = find(&rt, &format!("item-{i}"));
         assert!(!n.has_table_overflow(), "compacted item-{i} must recover into u8 table slot");
         assert_eq!(rt.tree.tables.node_inset(n), [i as f32 + 500.0, 0.0, 0.0, 0.0]);
+    }
+}
+
+#[test]
+fn packed_visual_el_and_node_cold_slots_preserve_parity_and_allocation_discipline() {
+    use crate::Color;
+
+    let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    let blue = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+    let green = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+
+    // 1. Visual: plain elements allocate neither VisualExtra nor VisualCold; border/hover allocates
+    // VisualExtra while keeping VisualCold unallocated and get_mut_if_some() returning None.
+    let mut plain = el().fill(red).radius(6.0).opacity(0.8);
+    assert!(plain.vis.cold.extra_get().is_none(), "plain fill/radius/opacity stays inline");
+    assert!(plain.vis.cold.is_empty());
+    assert!(plain.vis.cold.get_mut_if_some().is_none());
+    assert!(plain.vis.cold.extra_get().is_none(), "get_mut_if_some must not allocate VisualExtra");
+
+    let mut bordered = el().border(2.0, blue).hover(green);
+    assert!(bordered.vis.cold.extra_get().is_some());
+    assert!(bordered.vis.cold.is_empty(), "border/hover must not allocate VisualCold");
+    assert!(bordered.vis.cold.get_mut_if_some().is_none());
+    assert!(bordered.vis.cold.is_empty(), "get_mut_if_some must not allocate VisualCold");
+    assert_eq!(bordered.vis.border(), blue);
+    assert_eq!(bordered.vis.border_width(), 2.0);
+    assert_eq!(bordered.vis.hover(), green);
+
+    let cloned_bordered = bordered.clone();
+    assert!(crate::el::VisualColdSlot::extra_ptr_eq(&bordered.vis.cold, &cloned_bordered.vis.cold));
+    // No-op write keeps Rc shared.
+    bordered.vis.set_hover(green);
+    assert!(crate::el::VisualColdSlot::extra_ptr_eq(&bordered.vis.cold, &cloned_bordered.vis.cold));
+
+    let mut cold_vis = bordered.backdrop_blur(4.0);
+    assert!(!cold_vis.vis.cold.is_empty());
+    assert!(cold_vis.vis.cold.get_mut_if_some().is_some());
+    assert_eq!(cold_vis.vis.border(), blue);
+    assert_eq!(cold_vis.vis.backdrop_blur, 4.0);
+
+    // 2. ElColdSlot + NodeColdSlot: memo root with ElCold preserves cold fields through
+    // placeholder, post-memo cold_mut(), and expand_memo(), while plain text nodes keep NodeCold empty.
+    fn view(tick: &u32, _: &mut crate::Cx<u32>) -> El {
+        let m_cold = memo("m-cold", 1u32, || {
+            col().help("from-memo").child(text("inside-memo").key("m-text"))
+        });
+        let m_extra = memo("m-extra", 1u32, || col().child(text("e").key("e-text")))
+            .help("added-after-memo");
+        let mut m_expanded = memo("m-expanded", 1u32, || {
+            col().help("expanded-tip").child(text("x").key("x-text"))
+        });
+        assert!(m_expanded.cold.has_memo());
+        assert_eq!(m_expanded.cold.help.as_deref(), Some("expanded-tip"));
+        m_expanded.expand_memo();
+        assert!(!m_expanded.cold.has_memo());
+        assert_eq!(m_expanded.cold.help.as_deref(), Some("expanded-tip"));
+        assert_eq!(m_expanded.children.len(), 1);
+        col()
+            .key("root")
+            .size(200.0, 200.0)
+            .child(el().key("plain-box").size(10.0, 10.0))
+            .child(text(format!("plain-text-{tick}")).key("plain-text"))
+            .child(text("cold-text").key("cold-text").help("text-tip"))
+            .child(m_cold)
+            .child(m_extra)
+            .child(m_expanded)
+    }
+
+    let mut rt = Runtime::new(0u32, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    fn find<'a>(rt: &'a Runtime<u32>, k: &str) -> &'a Node {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+    }
+
+    for step in 0..2 {
+        if step == 1 {
+            rt.update(|t, _| *t += 1);
+            rt.frame(1.0 / 60.0);
+        }
+        let plain_box = find(&rt, "plain-box");
+        assert!(plain_box.cold.extra().is_none(), "plain keyed container allocates no NodeExtra");
+        assert!(plain_box.cold.is_empty());
+        assert!(!plain_box.has_text());
+
+        let plain_text = find(&rt, "plain-text");
+        assert!(plain_text.has_text());
+        assert!(plain_text.cold.is_empty(), "plain text must not allocate NodeCold");
+        assert_eq!(plain_text.text_spec().unwrap().content.as_str(), format!("plain-text-{step}"));
+
+        let cold_text = find(&rt, "cold-text");
+        assert!(cold_text.has_text());
+        assert!(!cold_text.cold.is_empty());
+        assert_eq!(cold_text.help.as_deref(), Some("text-tip"));
+        assert_eq!(cold_text.text_spec().unwrap().content.as_str(), "cold-text");
+
+        let m_cold_node = find(&rt, "m-cold");
+        assert_eq!(m_cold_node.help.as_deref(), Some("from-memo"));
+        assert_eq!(find(&rt, "m-text").text_spec().unwrap().content.as_str(), "inside-memo");
+
+        let m_extra_node = find(&rt, "m-extra");
+        assert_eq!(m_extra_node.help.as_deref(), Some("added-after-memo"));
+        assert_eq!(find(&rt, "e-text").text_spec().unwrap().content.as_str(), "e");
+
+        let m_expanded_node = find(&rt, "m-expanded");
+        assert_eq!(m_expanded_node.help.as_deref(), Some("expanded-tip"));
+        assert_eq!(find(&rt, "x-text").text_spec().unwrap().content.as_str(), "x");
     }
 }

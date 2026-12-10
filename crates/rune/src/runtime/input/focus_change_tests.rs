@@ -684,7 +684,7 @@ fn any_variants_live_only_wake_after_and_idle_zero_work() {
 
 #[test]
 fn tx_focused_path_unfocused_and_root_single_key() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(Tx::default().focused_path(), None);
     assert_eq!(Tx::default().focused(), None);

@@ -30,7 +30,6 @@ fn stub_node(id: u64) -> Node {
         id: NodeId(id),
         path: types::NodePath::empty(),
         key: None,
-        text_node: None,
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),

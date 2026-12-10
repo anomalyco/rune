@@ -17,7 +17,7 @@ fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
 
 #[test]
 fn el_and_tx_sizes_unchanged_and_plain_el_stays_unallocated() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     let plain = el();
     assert!(plain.handlers.is_empty(), "fresh El must not allocate Cold<Handlers>");

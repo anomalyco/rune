@@ -131,7 +131,7 @@ fn node_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 
 #[test]
 fn two_runtimes_independent_measurers_reflow_invalidation_and_view_parity() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 
     #[derive(Default)]

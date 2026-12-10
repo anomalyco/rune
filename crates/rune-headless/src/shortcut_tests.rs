@@ -249,7 +249,7 @@ fn runtime_headless_shortcut_recorder_aria_and_capture() {
 #[test]
 fn erased_shortcut_recorder_with_optional_lens_matches_state() {
     use std::mem::size_of;
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
 
     #[derive(Default)]

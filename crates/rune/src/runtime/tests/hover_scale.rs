@@ -648,6 +648,6 @@ fn cache_invalidation_paint_keep_observe_pointer_memo_and_size_invariants() {
 
     // Layout sizes and P_PRESS_SCALE constant untouched.
     assert_eq!(P_PRESS_SCALE.id.0, 79);
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

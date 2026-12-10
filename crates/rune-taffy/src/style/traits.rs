@@ -58,31 +58,32 @@ impl CoreStyle for CompactStyle {
         size -> Size<Dimension> = match self.full_style() {
             Some(s) => s.size,
             None => Size {
-                width: unpack_dim(self.vals[IDX_SIZE_W], self.len_tags),
-                height: unpack_dim(self.vals[IDX_SIZE_H], self.len_tags >> 2),
+                width: unpack_dim(self.size_vals[IDX_SIZE_W], self.len_tags),
+                height: unpack_dim(self.size_vals[IDX_SIZE_H], self.len_tags >> 2),
             },
         };
         min_size -> Size<LengthPercentageAuto> = match self.full_style() {
             Some(s) => s.min_size,
             None => Size {
-                width: unpack_lpa(self.vals[IDX_MIN_W], self.len_tags >> 4),
-                height: unpack_lpa(self.vals[IDX_MIN_H], self.len_tags >> 6),
+                width: unpack_lpa(unpack_f16_bits(self.f16_vals[F16_MIN_W]), self.len_tags >> 4),
+                height: unpack_lpa(unpack_f16_bits(self.f16_vals[F16_MIN_H]), self.len_tags >> 6),
             },
         };
         max_size -> Size<LengthPercentageAuto> = match self.full_style() {
             Some(s) => s.max_size,
             None => Size {
-                width: unpack_lpa(self.vals[IDX_MAX_W], self.len_tags >> 8),
-                height: unpack_lpa(self.vals[IDX_MAX_H], self.len_tags >> 10),
+                width: unpack_lpa(unpack_f16_bits(self.f16_vals[F16_MAX_W]), self.len_tags >> 8),
+                height: unpack_lpa(unpack_f16_bits(self.f16_vals[F16_MAX_H]), self.len_tags >> 10),
             },
         };
-        padding -> Rect<LengthPercentage> = match self.full_style() {
-            Some(s) => s.padding,
-            None => Rect {
-                left: unpack_lp(self.vals[IDX_PAD_L], (self.len_tags & (1 << 12)) != 0),
-                right: unpack_lp(self.vals[IDX_PAD_R], (self.len_tags & (1 << 13)) != 0),
-                top: unpack_lp(self.vals[IDX_PAD_T], (self.len_tags & (1 << 14)) != 0),
-                bottom: unpack_lp(self.vals[IDX_PAD_B], (self.len_tags & (1 << 15)) != 0),
+        padding -> Rect<LengthPercentage> = match self.extra.as_deref() {
+            Some(ColdStyle::Full(s)) => s.padding,
+            Some(ColdStyle::BoxModel(bm)) if bm.has_padding() => bm.padding(),
+            _ => Rect {
+                left: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_L]), (self.len_tags & (1 << 12)) != 0),
+                right: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_R]), (self.len_tags & (1 << 13)) != 0),
+                top: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_T]), (self.len_tags & (1 << 14)) != 0),
+                bottom: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_B]), (self.len_tags & (1 << 15)) != 0),
             },
         };
     );
@@ -114,11 +115,11 @@ impl FlexboxContainerStyle for CompactStyle {
             Some(ColdStyle::BoxModel(bm)) => bm.gap(),
             None => Size {
                 width: unpack_lp(
-                    (self.gap_w_bf16 as u32) << 16,
+                    unpack_f16_bits(self.gap_w_f16),
                     (self.mode_flags & MODE_GAP_W_PCT) != 0,
                 ),
                 height: unpack_lp(
-                    (self.gap_h_bf16 as u32) << 16,
+                    unpack_f16_bits(self.gap_h_f16),
                     (self.mode_flags & MODE_GAP_H_PCT) != 0,
                 ),
             },
@@ -134,8 +135,8 @@ impl FlexboxItemStyle for CompactStyle {
             None if (self.mode_flags & MODE_BASIS_ZERO) != 0 => Dimension::ZERO,
             None => Dimension::AUTO,
         };
-        flex_grow -> f32 = cold!(self, unpack_bf16(self.flex_grow_bf16), bm => bm.flex_grow, s => s.flex_grow);
-        flex_shrink -> f32 = cold!(self, unpack_bf16(self.flex_shrink_bf16), bm => bm.flex_shrink, s => s.flex_shrink);
+        flex_grow -> f32 = cold!(self, unpack_f16(self.flex_grow_f16), bm => bm.flex_grow, s => s.flex_grow);
+        flex_shrink -> f32 = cold!(self, unpack_f16(self.flex_shrink_f16), bm => bm.flex_shrink, s => s.flex_shrink);
         align_self -> Option<AlignSelf> = OofItemStyle::align_self(self);
     );
 }

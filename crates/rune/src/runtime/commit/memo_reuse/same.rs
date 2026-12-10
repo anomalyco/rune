@@ -105,10 +105,11 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
 }
 
 pub(crate) fn same_visual(a: &Visual, b: &Visual) -> bool {
-    let Visual { fill, radius, opacity, box_paint, cold } = b;
+    let Visual { fill, radius, opacity, cold } = b;
     a.fill == *fill && a.radius.to_bits() == radius.to_bits() && a.opacity == *opacity
-        && (crate::cold::Cold::ptr_eq(&a.box_paint, box_paint) || *a.box_paint == **box_paint)
-        && (crate::cold::Cold::ptr_eq(&a.cold, cold) || same_visual_cold(&a.cold, cold))
+        && (crate::el::VisualColdSlot::extra_ptr_eq(&a.cold, cold)
+            || (*a.box_paint() == *b.box_paint()
+                && (crate::el::VisualColdSlot::cold_ptr_eq(&a.cold, cold) || same_visual_cold(&a.cold, cold))))
 }
 
 fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_root: bool) -> bool {
@@ -116,6 +117,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, portal, span_y_of, motion, frame_motion, opacity_motion, lead,
         animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
         virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, retained, retained_layer, glide, input, time_scale, help, help_icons, help_cut, help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, material, native_view, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, freeze_while_selected, wheel_scrolls, stick_bottom_stop, scroll_snap, on_path, data,
+        memo: _,
         expanded_memo: _,
         memo_identity: _,
         virtual_flat: _,
@@ -530,7 +532,6 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
         key: _,
         text,
         handlers,
-        memo: _,
         cold,
         scale,
         flags,
@@ -588,5 +589,5 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
         && el.scale == *scale
         && cold.live.is_empty()
         && cold.input.is_none()
-        && (crate::cold::Cold::ptr_eq(&el.cold, cold) || same_el_cold(&el.cold, cold, expanded_virtual_root))
+        && (crate::el::ElColdSlot::cold_ptr_eq(&el.cold, cold) || same_el_cold(&el.cold, cold, expanded_virtual_root))
 }

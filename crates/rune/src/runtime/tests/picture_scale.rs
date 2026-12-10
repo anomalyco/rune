@@ -568,7 +568,7 @@ fn pixels_fit_source_point_matches_emitted_instances_and_cpu_rasterizer() {
     use crate::render::cpu_boot::{Scene, Target, paint};
     use crate::{Align, ImageFilter, Pixels, SurfaceFit, SurfacePlace, Tx};
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     // 1. Emitted KIND_IMAGE rect matches placement_scaled across scales, modes, anchors, and unscaled.
@@ -694,7 +694,7 @@ fn pixels_fit_exact_aspect_covers_snapped_box_without_slivers_or_jitter() {
     use crate::render::{KIND_IMAGE, KIND_RECT};
     use crate::{Color, Live, Pixels, SurfaceFit, Tx};
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     // 1. Exact #4420 repro: 16:9 image pinned inside a 590 x 331.875 box at (8.0, 117.6), 1x.

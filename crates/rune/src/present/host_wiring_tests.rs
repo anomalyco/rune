@@ -61,11 +61,11 @@ fn click_at<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
 
 #[test]
 fn struct_sizes_stay_pinned() {
-    assert_eq!(core::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(core::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert_eq!(
         core::mem::size_of::<crate::runtime::Node>(),
-        192,
-        "Node must remain 192 bytes"
+        144,
+        "Node must remain 144 bytes"
     );
 }
 

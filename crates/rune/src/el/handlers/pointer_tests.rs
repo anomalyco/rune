@@ -10,7 +10,7 @@ use crate::{El, PointerEvent, PointerKind, PointerMetrics, Tx};
 
 #[test]
 fn sizes_stay_within_budget() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(
         size_of::<Tx>() <= 400,
         "size_of::<Tx>() grew to {} (limit 400)",

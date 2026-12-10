@@ -69,7 +69,7 @@ impl Measurement<'_> {
     /// its subtree (excluding nested `El::portal` attachments, handled when those finalize).
     pub(super) fn may_have_retained_in(el: &El) -> bool {
         el.cold.get().is_some_and(|c| c.retained.is_some())
-            || el.memo.as_ref().is_some_and(|b| b.has_retained)
+            || el.cold.memo_ref().is_some_and(|b| b.has_retained)
             || el.children.iter().any(Self::may_have_retained_in)
     }
 
@@ -102,12 +102,12 @@ impl Measurement<'_> {
         let own_retained = el.cold.get().is_some_and(|c| c.retained.is_some());
         if !own_retained
             && el.children.is_empty()
-            && el.memo.as_ref().is_some_and(|b| !b.has_retained)
+            && el.cold.memo_ref().is_some_and(|b| !b.has_retained)
         {
             return el.flags.has(ElFlags::HAS_VIRTUAL);
         }
         let retained_plan_built = memo_reuse::take_retained_sibling_candidate(el, allow_sibling_reuse && !own_retained);
-        if el.memo.as_ref().is_some_and(|b| b.has_retained) {
+        if el.cold.memo_ref().is_some_and(|b| b.has_retained) {
             el.expand_memo();
         }
         let path = node_path(parent, el.key.as_deref(), index);

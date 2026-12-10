@@ -244,7 +244,7 @@ impl El {
             return self;
         }
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
-        let has_memo = self.memo.is_some();
+        let has_memo = self.cold.has_memo();
         let Some(t) = self.text.as_mut() else { return self };
         if at > t.content.len() || !t.content.is_char_boundary(at) {
             return self;
@@ -302,7 +302,7 @@ impl El {
             return self;
         }
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
-        let has_memo = self.memo.is_some();
+        let has_memo = self.cold.has_memo();
         let Some(t) = self.text.as_mut() else { return self };
         let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
         if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
@@ -353,7 +353,7 @@ impl El {
             return self;
         }
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
-        let has_memo = self.memo.is_some();
+        let has_memo = self.cold.has_memo();
         let valid = self.cold.input.as_deref().is_some_and(|inp| {
             !inp.single_line
                 && !inp.edit.is_secure()

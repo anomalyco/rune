@@ -104,10 +104,10 @@ fn normalize_glyph_atlas_origin(instances: &[Instance]) -> Vec<Instance> {
 
 #[test]
 fn struct_sizes_override_tristate_and_memo_same_visual() {
-    assert_eq!(size_of::<El>(), 192);
-    assert_eq!(size_of::<Visual>(), 40);
+    assert_eq!(size_of::<El>(), 160);
+    assert_eq!(size_of::<Visual>(), 32);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<Node>(), 160);
+    assert_eq!(size_of::<Node>(), 144);
     assert!(size_of::<Tx>() <= 400, "Tx grew past 400 bytes: {}", size_of::<Tx>());
     assert!(size_of::<Inh>() <= 96, "Inh grew past 96 bytes: {}", size_of::<Inh>());
     assert_eq!(size_of::<ScreenUnitOverride>(), 1);

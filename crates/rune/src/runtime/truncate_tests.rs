@@ -313,7 +313,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
 fn shrink_preserves_explicit_min_w_in_either_order_and_leaves_min_h_alone() {
     use crate::{el, row};
 
-    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 64, "CompactStyle keeps its 64-byte size");
+    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 48, "CompactStyle keeps its 48-byte size");
 
     fn row_widths(row_w: f32) -> [f32; 5] {
         let mut rt = Runtime::new(
@@ -424,7 +424,7 @@ fn single_line_truncation_preserves_explicit_min_w_in_either_order() {
 fn shrink_by_distributes_overflow_by_weighted_factor() {
     use crate::{el, row};
 
-    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 64, "CompactStyle keeps its 64-byte size");
+    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 48, "CompactStyle keeps its 48-byte size");
 
     let mut rt = Runtime::new(
         (),

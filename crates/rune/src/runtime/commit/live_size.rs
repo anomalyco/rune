@@ -140,17 +140,18 @@ impl RuntimeCore {
             }
             let n = &mut self.tree.nodes[i];
             if !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, n)
-                && let Some(tn) = n.text_node.as_deref_mut()
+                && let Some(ex) = n.cold.extra_mut()
+                && let Some(tn) = ex.text.as_mut()
                 && tn.spec.cold.live_reflow
                 && let Some(live) = tn.spec.cold.live.clone()
-                && live.is_dirty(n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
-                && let Some((cur, _)) = live.read_mode(&mut n.cold.rare_mut().live_text_seen)
+                && live.is_dirty(ex.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
+                && let Some((cur, _)) = live.read_mode(&mut ex.cold.rare_mut().live_text_seen)
                 && tn.spec.source_text() != &*cur
             {
                 tn.spec.replace_content(crate::el::TextStr::from(&*cur));
                 tn.spec.remap_inline_boxes_for_live();
                 tn.spec.apply_case();
-                let cold = &mut *n.cold;
+                let cold = &mut *ex.cold;
                 if let Some(rare) = cold.rare.get_mut_if_some() {
                     rare.tabular_layout = None;
                 }

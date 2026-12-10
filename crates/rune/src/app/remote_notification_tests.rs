@@ -419,7 +419,7 @@ fn ios_payload_and_error_normalizers_handle_edge_cases() {
 
 #[test]
 fn non_ios_noop_parity_and_el_tx_size_invariants() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let captured_tag = String::from("capturing-closure");

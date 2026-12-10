@@ -408,20 +408,6 @@ impl TreeState {
             {
                 key_bytes = key_bytes.saturating_add(rc_hdr).saturating_add(k.len());
             }
-            if let Some(tn) = n.text_node.as_deref() {
-                text_box_bytes = text_box_bytes.saturating_add(size_of::<NodeText>());
-                let spec: &TextSpec = &tn.spec;
-                if count_memo_shared(
-                    tn.spec.strong_count(),
-                    std::ptr::from_ref(spec) as usize,
-                    memo_active,
-                    &mut seen,
-                ) {
-                    text_box_bytes = text_box_bytes
-                        .saturating_add(rc_hdr)
-                        .saturating_add(spec.retained_bytes(&mut seen));
-                }
-            }
             if let Some(h) = n.handlers.get()
                 && count_memo_shared(
                     n.handlers.strong_count(),
@@ -432,32 +418,50 @@ impl TreeState {
             {
                 extra_box_bytes = extra_box_bytes.saturating_add(handlers_retained_bytes(h));
             }
-            if let Some(vb) = n.vis.box_paint.get()
+            if let Some(ex) = n.vis.cold.extra_get()
                 && count_memo_shared(
-                    n.vis.box_paint.strong_count(),
-                    std::ptr::from_ref(vb) as usize,
+                    n.vis.cold.extra_strong_count(),
+                    std::ptr::from_ref(ex) as usize,
                     memo_active,
                     &mut seen,
                 )
             {
                 extra_box_bytes = extra_box_bytes
                     .saturating_add(rc_hdr)
-                    .saturating_add(size_of_val(vb));
+                    .saturating_add(size_of_val(ex));
+                if let Some(vc) = ex.cold.get()
+                    && count_memo_shared(
+                        ex.cold.strong_count(),
+                        std::ptr::from_ref(vc) as usize,
+                        memo_active,
+                        &mut seen,
+                    )
+                {
+                    extra_box_bytes = extra_box_bytes.saturating_add(visual_cold_retained_bytes(vc));
+                }
             }
-            if let Some(vc) = n.vis.cold.get()
-                && count_memo_shared(
-                    n.vis.cold.strong_count(),
-                    std::ptr::from_ref(vc) as usize,
-                    memo_active,
-                    &mut seen,
-                )
-            {
-                extra_box_bytes = extra_box_bytes.saturating_add(visual_cold_retained_bytes(vc));
-            }
-            if let Some(c) = n.cold.get()
-                && (n.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(c) as usize))
-            {
-                cold_box_bytes = cold_box_bytes.saturating_add(c.retained_bytes(&mut seen, memo_active));
+            if let Some(ex) = n.cold.extra() {
+                if let Some(tn) = ex.text.as_ref() {
+                    text_box_bytes = text_box_bytes.saturating_add(size_of_val(ex));
+                    let spec: &TextSpec = &tn.spec;
+                    if count_memo_shared(
+                        tn.spec.strong_count(),
+                        std::ptr::from_ref(spec) as usize,
+                        memo_active,
+                        &mut seen,
+                    ) {
+                        text_box_bytes = text_box_bytes
+                            .saturating_add(rc_hdr)
+                            .saturating_add(spec.retained_bytes(&mut seen));
+                    }
+                } else {
+                    cold_box_bytes = cold_box_bytes.saturating_add(size_of_val(ex));
+                }
+                if let Some(c) = ex.cold.get()
+                    && (ex.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(c) as usize))
+                {
+                    cold_box_bytes = cold_box_bytes.saturating_add(c.retained_bytes(&mut seen, memo_active));
+                }
             }
         }
         (self.nodes.capacity().saturating_add(self.spare_nodes.capacity()))

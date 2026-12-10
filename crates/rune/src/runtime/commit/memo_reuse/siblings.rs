@@ -299,12 +299,11 @@ fn retained_output_blocks_sibling_reuse(el: &El) -> bool {
 pub(in crate::runtime) fn take_retained_sibling_candidate(
     el: &El,
     allow: bool,
-) -> Option<Rc<crate::memo::Built>> {
+) -> Option<crate::memo::BuiltRc> {
     allow
         .then(|| {
-            el.memo_built()
+            el.memo_built_rc()
                 .filter(|b| b.retained_siblings.is_some() && super::same_root_el(el, b, false))
-                .cloned()
         })
         .flatten()
 }
@@ -314,7 +313,7 @@ pub(in crate::runtime) fn take_retained_sibling_candidate(
 pub(in crate::runtime) fn attach_retained_sibling_plan(
     el: &mut El,
     path: &str,
-    built: Rc<crate::memo::Built>,
+    built: crate::memo::BuiltRc,
     focused: Option<&str>,
     retained: &crate::memo::retained::RetainedRegistry,
 ) {

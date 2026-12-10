@@ -5,7 +5,8 @@ use super::time::{STEP_FRAME, TIME_SCALES};
 use super::*;
 use crate::App;
 
-const _: () = assert!(std::mem::size_of::<El>() == 192);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<El>() == 160);
 const _: () = assert!(std::mem::size_of::<Tx>() <= 400);
 
 fn send(rt: &mut Runtime<Real>, req: Request) {

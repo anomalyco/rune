@@ -248,6 +248,6 @@ fn cancel_shares_bounds_re_requesting_callbacks() {
 
 #[test]
 fn tx_and_el_sizes_stay_within_budget() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

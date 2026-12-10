@@ -36,7 +36,7 @@ fn key_input(key: PhysicalKeyCode) -> PhysicalInput {
 
 #[test]
 fn new_handles_sizes_reexports_and_debug_invariants() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
 
     let rc_size = size_of::<Rc<dyn Fn()>>();

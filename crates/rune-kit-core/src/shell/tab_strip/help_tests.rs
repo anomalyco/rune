@@ -560,7 +560,7 @@ fn truncated_title_tooltip_covers_whole_tab_pill_and_ignores_non_truncated() {
             .child(col().w(150.0).h(180.0).child(vert))
     }
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     let k = Kit::neutral(true);
     let borderline = borderline_title(&k, 85.0, 99.0);
     let mut rt = rune::Runtime::new(

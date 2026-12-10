@@ -221,8 +221,8 @@ pub(in crate::runtime) fn has_frozen_live_node(frozen: &FrozenMap, node: &Node) 
     {
         return false;
     }
-    node.text_node
-        .as_deref()
+    node.cold
+        .text_ref()
         .is_some_and(|tn| text_freezable(&tn.spec))
         && lookup_frozen(frozen, &node.path).is_some()
 }
@@ -240,7 +240,7 @@ pub(in crate::runtime) fn suppress_frozen_live_node(frozen: &FrozenMap, node: &N
     {
         return false;
     }
-    let Some(tn) = node.text_node.as_deref() else { return false };
+    let Some(tn) = node.cold.text_ref() else { return false };
     if !text_freezable(&tn.spec) {
         return false;
     }

@@ -319,8 +319,8 @@ fn find_query_scoping_ambiguity_and_secure_redaction() {
 fn window_options_inspect_deny_input_survives_apply_pending_extra_and_size_invariants() {
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(std::mem::size_of::<El>(), 192);
-        assert_eq!(std::mem::size_of::<Node>(), 160);
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<Node>(), 144);
         assert!(std::mem::size_of::<Tx>() <= 400);
         assert!(std::mem::size_of::<WindowOptions>() <= 64);
     }

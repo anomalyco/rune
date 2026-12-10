@@ -533,7 +533,7 @@ fn keep_awake_guard_traits_error_display_and_core_type_sizes() {
     assert_send_sync::<KeepAwakeScope>();
     assert_send_sync::<KeepAwakeError>();
 
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 
     let unsupported = KeepAwakeError::Unsupported("no backend".into());

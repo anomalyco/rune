@@ -206,7 +206,7 @@ fn line_fill_outset_clamping_equality_hash_and_el_sizes() {
         h.finish()
     };
 
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 
     let base = LineFill::new(2, 10).bg(CODE_BG).left_bar(2.0, QUOTE_BAR).radius(4.0);

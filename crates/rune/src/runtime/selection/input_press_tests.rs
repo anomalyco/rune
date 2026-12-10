@@ -51,7 +51,7 @@ fn mid(r: [f32; 4]) -> (f32, f32) {
 
 #[test]
 fn on_input_press_keeps_el_and_tx_size_budgets() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
     // Calling on_input_press on a non-input element is a harmless no-op.
     let _plain = el().on_input_press(|_: &mut (), _, _| true);

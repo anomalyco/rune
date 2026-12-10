@@ -33,7 +33,7 @@ fn send_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
 
 #[test]
 fn chaining_does_not_grow_el_or_tx() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

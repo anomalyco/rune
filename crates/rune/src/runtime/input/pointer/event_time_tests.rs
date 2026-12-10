@@ -383,7 +383,7 @@ fn wheel_event_preserves_explicit_time_auto_stamps_clocks_and_touch_pan() {
 
 #[test]
 fn non_finite_touch_time_falls_back_to_runtime_clock_and_sizes_hold() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 
     fn view(_: &Vec<f64>, _: &mut Cx<Vec<f64>>) -> El {

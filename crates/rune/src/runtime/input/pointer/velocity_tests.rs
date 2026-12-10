@@ -312,7 +312,7 @@ fn edge_drag_claims_drag_axis_and_secondary_button_report_velocity() {
 
 #[test]
 fn drag_repeat_decays_touch_velocity_across_epoch_offset_and_preserves_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     // Non-finite samples never poison velocity state.

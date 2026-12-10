@@ -306,7 +306,7 @@ fn sample_points(w: f32, h: f32, cols: usize, rows: usize) -> Vec<(f32, f32)> {
 
 #[test]
 fn el_and_tx_sizes_and_below_threshold_allocates_no_grid() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 
     // Empty / tiny tree stays below GRID_THRESHOLD and allocates zero grids.

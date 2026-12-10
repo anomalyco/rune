@@ -472,7 +472,7 @@ fn unkeyed_wake_methods_still_return_unit_and_sizes_stay_within_budget() {
     let _: fn(&mut Tx, WakeKey, Duration) = Tx::wake_after_key;
     let _: fn(&mut Tx, WakeKey) = Tx::cancel_wake;
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<WakeKey>(), 8);
 }

@@ -17,7 +17,7 @@ fn approx(a: f32, b: f32) -> bool {
 
 #[test]
 fn sizes_stay_within_budget_and_touch_event_helpers_work() {
-    assert_eq!(size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(size_of::<El>(), 160, "El must remain strictly 160 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 
     let ev = TouchEvent::new(42, TouchPhase::Started);

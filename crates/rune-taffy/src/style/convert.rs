@@ -7,23 +7,17 @@ use super::*;
 
 impl CompactStyle {
     pub(super) fn pack_inline(s: &Style) -> (Self, ColdTier) {
-        let mut vals = [0u32; HOT_VAL_COUNT];
+        let mut size_vals = [0u32; 2];
+        let mut f16_vals = [0u16; F16_VAL_COUNT];
         let mut len_tags: u16 = 0;
         let mut needs_full = has_full_only_fields(s);
         let mut needs_cold = needs_full || has_cold_fields(s);
 
-        let dims = [
-            s.size.width.into_raw(),
-            s.size.height.into_raw(),
-            s.min_size.width.into_raw(),
-            s.min_size.height.into_raw(),
-            s.max_size.width.into_raw(),
-            s.max_size.height.into_raw(),
-        ];
-        for (i, raw) in dims.into_iter().enumerate() {
+        let sizes = [s.size.width.into_raw(), s.size.height.into_raw()];
+        for (i, raw) in sizes.into_iter().enumerate() {
             let (v, t) = pack_raw_len(raw);
-            vals[i] = v;
             if let Some(code) = encode_dim_tag(t) {
+                size_vals[i] = if code >= 2 { 0 } else { v };
                 len_tags |= code << (i * 2);
             } else {
                 needs_full = true;
@@ -31,6 +25,31 @@ impl CompactStyle {
             }
         }
 
+        let min_max = [
+            s.min_size.width.into_raw(),
+            s.min_size.height.into_raw(),
+            s.max_size.width.into_raw(),
+            s.max_size.height.into_raw(),
+        ];
+        for (i, raw) in min_max.into_iter().enumerate() {
+            let (v, t) = pack_raw_len(raw);
+            if let Some(code) = encode_dim_tag(t) {
+                len_tags |= code << ((i + 2) * 2);
+                if code >= 2 {
+                    f16_vals[i] = 0;
+                } else if let Some(h) = pack_f16_bits_exact(v) {
+                    f16_vals[i] = h;
+                } else {
+                    needs_full = true;
+                    needs_cold = true;
+                }
+            } else {
+                needs_full = true;
+                needs_cold = true;
+            }
+        }
+
+        let mut pad_needs_cold = false;
         let pads = [
             s.padding.left.into_raw(),
             s.padding.right.into_raw(),
@@ -39,39 +58,50 @@ impl CompactStyle {
         ];
         for (i, raw) in pads.into_iter().enumerate() {
             let (v, t) = pack_raw_len(raw);
-            vals[IDX_PAD_L + i] = v;
             if t as usize == CompactLength::PERCENT_TAG {
                 len_tags |= 1 << (12 + i);
             } else if t as usize != CompactLength::LENGTH_TAG {
                 needs_full = true;
                 needs_cold = true;
             }
+            if let Some(h) = pack_f16_bits_exact(v) {
+                f16_vals[F16_PAD_L + i] = h;
+            } else {
+                pad_needs_cold = true;
+                needs_cold = true;
+            }
+        }
+        if pad_needs_cold {
+            f16_vals[F16_PAD_L..=F16_PAD_B].fill(0);
+            len_tags &= 0x0FFF;
         }
 
         let (gw_bits, gw_tag) = pack_raw_len(s.gap.width.into_raw());
         let (gh_bits, gh_tag) = pack_raw_len(s.gap.height.into_raw());
-        let gap_w_bf16 = if (gw_bits & 0xFFFF) == 0 {
-            (gw_bits >> 16) as u16
-        } else {
-            needs_cold = true;
-            0
-        };
-        let gap_h_bf16 = if (gh_bits & 0xFFFF) == 0 {
-            (gh_bits >> 16) as u16
-        } else {
-            needs_cold = true;
-            0
-        };
-
-        let flex_grow_bf16 = match pack_bf16_exact(s.flex_grow) {
-            Some(b) => b,
+        let gap_w_f16 = match pack_f16_bits_exact(gw_bits) {
+            Some(h) => h,
             None => {
                 needs_cold = true;
                 0
             }
         };
-        let flex_shrink_bf16 = match pack_bf16_exact(s.flex_shrink) {
-            Some(b) => b,
+        let gap_h_f16 = match pack_f16_bits_exact(gh_bits) {
+            Some(h) => h,
+            None => {
+                needs_cold = true;
+                0
+            }
+        };
+
+        let flex_grow_f16 = match pack_f16_exact(s.flex_grow) {
+            Some(h) => h,
+            None => {
+                needs_cold = true;
+                0
+            }
+        };
+        let flex_shrink_f16 = match pack_f16_exact(s.flex_shrink) {
+            Some(h) => h,
             None => {
                 needs_cold = true;
                 0
@@ -122,7 +152,7 @@ impl CompactStyle {
         let tier = if needs_full {
             ColdTier::Full
         } else if needs_cold {
-            match BoxModelStyle::from_style(s) {
+            match BoxModelStyle::from_style(s, pad_needs_cold) {
                 Some(bm) => ColdTier::BoxModel(bm),
                 None => ColdTier::Full,
             }
@@ -132,11 +162,12 @@ impl CompactStyle {
 
         (
             Self {
-                vals,
-                gap_w_bf16,
-                gap_h_bf16,
-                flex_grow_bf16,
-                flex_shrink_bf16,
+                size_vals,
+                f16_vals,
+                gap_w_f16,
+                gap_h_f16,
+                flex_grow_f16,
+                flex_shrink_f16,
                 len_tags,
                 box_flags,
                 mode_flags,
@@ -271,9 +302,10 @@ impl CompactStyle {
     }
 
     #[inline(always)]
-    fn hot_inline_eq(&self, other: &Self) -> bool {
-        self.vals == other.vals
-            && self.len_tags == other.len_tags
+    fn hot_non_pad_eq(&self, other: &Self) -> bool {
+        self.size_vals == other.size_vals
+            && self.f16_vals[..F16_PAD_L] == other.f16_vals[..F16_PAD_L]
+            && (self.len_tags & 0x0FFF) == (other.len_tags & 0x0FFF)
             && self.box_flags == other.box_flags
             && (self.mode_flags & (MODE_DISPLAY_MASK | MODE_POS_MASK))
                 == (other.mode_flags & (MODE_DISPLAY_MASK | MODE_POS_MASK))
@@ -281,6 +313,13 @@ impl CompactStyle {
             && self.align_self_u8 == other.align_self_u8
             && self.justify_content_u8 == other.justify_content_u8
             && self.align_content_u8 == other.align_content_u8
+    }
+
+    #[inline(always)]
+    fn hot_inline_eq(&self, other: &Self) -> bool {
+        self.hot_non_pad_eq(other)
+            && self.f16_vals[F16_PAD_L..] == other.f16_vals[F16_PAD_L..]
+            && (self.len_tags & 0xF000) == (other.len_tags & 0xF000)
     }
 
     #[inline(always)]
@@ -363,7 +402,8 @@ impl CompactStyle {
     }
 
     fn eq_box_model_with_inline(&self, bm: &BoxModelStyle, inline: &Self) -> bool {
-        self.hot_inline_eq(inline)
+        self.hot_non_pad_eq(inline)
+            && CoreStyle::padding(self) == CoreStyle::padding(inline)
             && bm.position == inline.position()
             && bm.contain == Contain::NONE
             && bm.aspect_ratio.is_none()
@@ -424,11 +464,12 @@ impl PartialEq for CompactStyle {
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         if self.extra.is_none() && other.extra.is_none() {
-            return self.vals == other.vals
-                && self.gap_w_bf16 == other.gap_w_bf16
-                && self.gap_h_bf16 == other.gap_h_bf16
-                && self.flex_grow_bf16 == other.flex_grow_bf16
-                && self.flex_shrink_bf16 == other.flex_shrink_bf16
+            return self.size_vals == other.size_vals
+                && self.f16_vals == other.f16_vals
+                && self.gap_w_f16 == other.gap_w_f16
+                && self.gap_h_f16 == other.gap_h_f16
+                && self.flex_grow_f16 == other.flex_grow_f16
+                && self.flex_shrink_f16 == other.flex_shrink_f16
                 && self.len_tags == other.len_tags
                 && self.box_flags == other.box_flags
                 && self.mode_flags == other.mode_flags

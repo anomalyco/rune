@@ -106,7 +106,7 @@ fn dual_view(s: &DualApp, _: &mut Cx<DualApp>) -> El {
 
 #[test]
 fn el_and_tx_sizes_stay_within_budget() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(
         std::mem::size_of::<Tx>() <= 400,
         "Tx grew to {} (limit 400)",

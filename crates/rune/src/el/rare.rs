@@ -159,8 +159,10 @@ pub(crate) struct ElCold {
     pub(crate) retained: Option<Rc<crate::memo::retained::RetainedSpec>>,
     /// [`El::retained_layer`](crate::El::retained_layer): opt-in independently presented 2D layer.
     pub(crate) retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
+    /// Memo attachment preserved when `cold_mut()` materializes `ElCold` on a memo placeholder.
+    pub(crate) memo: Option<crate::memo::BuiltRc>,
     /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
-    pub(crate) expanded_memo: Option<Rc<crate::memo::Built>>,
+    pub(crate) expanded_memo: Option<crate::memo::BuiltRc>,
     /// Preserved public `memo` / `region` `(path, version)` identity when `El::expand_memo` runs.
     pub(crate) memo_identity: Option<(Rc<str>, u64)>,
     /// Per-list flattened-slice reuse tag for a `virtual_rows` list inside a kept `region`.
@@ -272,6 +274,7 @@ impl Empty for ElCold {
         virtual_items: None,
         retained: None,
         retained_layer: None,
+        memo: None,
         expanded_memo: None,
         memo_identity: None,
         virtual_flat: VirtualFlat::None,
@@ -307,10 +310,195 @@ impl Empty for ElCold {
     };
 }
 
+/// Backing storage behind [`ElColdSlot`], unifying `Cold<ElCold>` and `Option<Rc<Built>>` into
+/// one 8-byte slot on [`El`](crate::El) with a single `Rc` allocation for both cold elements and
+/// cached `memo` / `region` / `cached` placeholders (attaching via one `Rc::clone` with zero heap
+/// allocations on steady memo hits).
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ElColdSlotInner {
+    Cold(ElCold),
+    Memo(crate::memo::Built),
+}
+
+#[inline]
+fn make_cold_mut(rc: &mut Rc<ElColdSlotInner>) -> &mut ElCold {
+    if Rc::get_mut(rc).is_none() {
+        let ElColdSlotInner::Cold(c) = rc.as_ref() else {
+            unreachable!("make_cold_mut called on Memo");
+        };
+        *rc = Rc::new(ElColdSlotInner::Cold(c.clone()));
+    }
+    match Rc::get_mut(rc) {
+        Some(ElColdSlotInner::Cold(c)) => c,
+        _ => unreachable!("make_cold_mut called on Memo"),
+    }
+}
+
+/// 8-byte cold + memo slot on [`El`](crate::El).
+#[derive(Clone, Default)]
+pub(crate) struct ElColdSlot(pub(crate) Option<Rc<ElColdSlotInner>>);
+
+impl ElColdSlot {
+    pub(crate) const NONE: Self = Self(None);
+
+    #[inline(always)]
+    pub(crate) fn get_cold_only(&self) -> Option<&ElCold> {
+        match self.0.as_deref()? {
+            ElColdSlotInner::Cold(c) => Some(c),
+            ElColdSlotInner::Memo(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&ElCold> {
+        match self.0.as_deref()? {
+            ElColdSlotInner::Cold(c) => Some(c),
+            ElColdSlotInner::Memo(b) => {
+                debug_assert!(
+                    !matches!(b.root.cold.0.as_deref(), Some(ElColdSlotInner::Memo(_))),
+                    "Built::root.cold must never hold a nested Memo slot"
+                );
+                b.root.cold.get_cold_only()
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.get().is_none()
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_ref(&self) -> Option<&crate::memo::Built> {
+        match self.0.as_deref()? {
+            ElColdSlotInner::Memo(b) => Some(b),
+            ElColdSlotInner::Cold(c) => c.memo.as_deref(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_memo(&self) -> bool {
+        self.memo_ref().is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_clone(&self) -> Option<crate::memo::BuiltRc> {
+        let rc = self.0.as_ref()?;
+        match rc.as_ref() {
+            ElColdSlotInner::Memo(_) => Some(crate::memo::BuiltRc::from_inner(Rc::clone(rc))),
+            ElColdSlotInner::Cold(c) => c.memo.clone(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_memo(&mut self, built: crate::memo::BuiltRc) {
+        if Self::cold_ptr_eq(self, &built.root.cold) {
+            self.0 = Some(built.0);
+        } else {
+            self.get_mut().memo = Some(built);
+        }
+    }
+
+    pub(crate) fn take_memo(&mut self) -> Option<crate::memo::BuiltRc> {
+        let is_memo = match self.0.as_deref()? {
+            ElColdSlotInner::Memo(_) => true,
+            ElColdSlotInner::Cold(c) => {
+                if c.memo.is_none() {
+                    return None;
+                }
+                false
+            }
+        };
+        if is_memo {
+            let rc = self.0.take()?;
+            let built = crate::memo::BuiltRc::from_inner(rc);
+            self.0 = built.root.cold.0.clone();
+            Some(built)
+        } else {
+            make_cold_mut(self.0.as_mut()?).memo.take()
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut ElCold {
+        if matches!(self.0.as_deref(), Some(ElColdSlotInner::Memo(_))) {
+            let Some(rc) = self.0.take() else {
+                unreachable!()
+            };
+            let built = crate::memo::BuiltRc::from_inner(rc);
+            let mut cold = built
+                .root
+                .cold
+                .get_cold_only()
+                .cloned()
+                .unwrap_or_else(|| ElCold::EMPTY.clone());
+            cold.memo = Some(built);
+            self.0 = Some(Rc::new(ElColdSlotInner::Cold(cold)));
+        }
+        let rc = self
+            .0
+            .get_or_insert_with(|| Rc::new(ElColdSlotInner::Cold(ElCold::EMPTY.clone())));
+        make_cold_mut(rc)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut_if_some(&mut self) -> Option<&mut ElCold> {
+        self.get()?;
+        Some(self.get_mut())
+    }
+
+    pub(crate) fn into_owned(self) -> ElCold {
+        match self.0 {
+            None => ElCold::EMPTY.clone(),
+            Some(rc) => match Rc::try_unwrap(rc) {
+                Ok(ElColdSlotInner::Cold(c)) => c,
+                Ok(ElColdSlotInner::Memo(b)) => b
+                    .root
+                    .cold
+                    .get_cold_only()
+                    .cloned()
+                    .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                Err(shared) => match shared.as_ref() {
+                    ElColdSlotInner::Cold(c) => c.clone(),
+                    ElColdSlotInner::Memo(b) => b
+                        .root
+                        .cold
+                        .get_cold_only()
+                        .cloned()
+                        .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                },
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn cold_ptr_eq(a: &Self, b: &Self) -> bool {
+        match (a.get(), b.get()) {
+            (None, None) => true,
+            (Some(x), Some(y)) => std::ptr::eq(x, y),
+            _ => false,
+        }
+    }
+}
+
+impl std::ops::Deref for ElColdSlot {
+    type Target = ElCold;
+    #[inline(always)]
+    fn deref(&self) -> &ElCold {
+        self.get().unwrap_or(ElCold::EMPTY)
+    }
+}
+
+impl std::ops::DerefMut for ElColdSlot {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ElCold {
+        self.get_mut()
+    }
+}
+
 /// An element's optional sibling key (`El::key`), stored as `Option<Rc<str>>` so memo/region
 /// reuse and flatten move or clone keys in O(1) with zero heap allocations, carrying its caller
 /// source location in debug builds within the same three-word inline footprint (`24` bytes on
-/// 64-bit, `12` bytes on 32-bit) so `size_of::<El>() == 192` on 64-bit in both debug and release
+/// 64-bit, `12` bytes on 32-bit) so `size_of::<El>() == 160` on 64-bit in both debug and release
 /// without allocating `ElCold`.
 #[derive(Clone)]
 pub(crate) struct ElKey {

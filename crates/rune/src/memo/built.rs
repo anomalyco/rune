@@ -5,7 +5,59 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::El;
-use crate::el::ElFlags;
+use crate::el::{ElColdSlotInner, ElFlags};
+
+/// Reference-counted handle to a cached [`Built`] subtree stored inside
+/// [`ElColdSlotInner::Memo`], allowing [`BuiltRc::placeholder`] to attach to an [`El`] with one
+/// `Rc::clone` and zero heap allocations.
+#[repr(transparent)]
+#[derive(Clone)]
+pub(crate) struct BuiltRc(pub(crate) Rc<ElColdSlotInner>);
+
+impl BuiltRc {
+    #[inline]
+    pub(crate) fn new(built: Built) -> Self {
+        Self(Rc::new(ElColdSlotInner::Memo(built)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_inner(rc: Rc<ElColdSlotInner>) -> Self {
+        debug_assert!(matches!(*rc, ElColdSlotInner::Memo(_)));
+        Self(rc)
+    }
+
+    /// The root, with its children shared rather than copied.
+    // Called on every memo hit from `memo.rs`; `#[inline]` keeps it visible across codegen
+    // units so callers avoid copying the `key` argument into a temporary before the call.
+    #[inline]
+    pub(super) fn placeholder(&self, key: Option<Rc<str>>) -> El {
+        if self.has_portal {
+            crate::el::portal::note_portal_seen();
+        }
+        if self.has_overlay_target {
+            crate::el::portal::note_overlay_target_seen();
+        }
+        let mut el = self.root.clone();
+        el.key.replace_rc(key);
+        if self.children.has_virtual {
+            el.flags.set(ElFlags::HAS_VIRTUAL, true);
+        }
+        el.cold.set_memo(self.clone());
+        el
+    }
+}
+
+impl std::ops::Deref for BuiltRc {
+    type Target = Built;
+
+    #[inline(always)]
+    fn deref(&self) -> &Built {
+        match self.0.as_ref() {
+            ElColdSlotInner::Memo(b) => b,
+            ElColdSlotInner::Cold(_) => unreachable!("BuiltRc always holds Memo"),
+        }
+    }
+}
 
 mod seal;
 #[cfg(test)]
@@ -51,20 +103,26 @@ impl El {
     /// The children shared with a memo cache, which come before `children`.
     #[inline]
     pub(crate) fn memo_children(&self) -> Option<&Rc<Shared>> {
-        self.memo.as_ref().map(|b| &b.children)
+        self.cold.memo_ref().map(|b| &b.children)
     }
 
     /// The cached subtree this placeholder is, unless it was expanded or given extra children.
     #[inline]
-    pub(crate) fn memo_built(&self) -> Option<&Rc<Built>> {
-        self.memo.as_ref().filter(|_| !self.flags.has(ElFlags::MEMO_EXTENDED))
+    pub(crate) fn memo_built(&self) -> Option<&Built> {
+        self.cold.memo_ref().filter(|_| !self.flags.has(ElFlags::MEMO_EXTENDED))
+    }
+
+    /// Clones the [`BuiltRc`] for this unextended memo placeholder, if any.
+    #[inline]
+    pub(crate) fn memo_built_rc(&self) -> Option<BuiltRc> {
+        (!self.flags.has(ElFlags::MEMO_EXTENDED)).then(|| self.cold.memo_clone()).flatten()
     }
 
     /// Copies in the children shared with a memo cache, so the element owns all of them.
     pub(crate) fn expand_memo(&mut self) {
         let whole = !self.flags.has(ElFlags::MEMO_EXTENDED);
         self.flags.set(ElFlags::MEMO_EXTENDED, false);
-        if let Some(built) = self.memo.take() {
+        if let Some(built) = self.cold.take_memo() {
             if let Some(identity) = &built.identity {
                 self.cold_mut().memo_identity = Some(identity.clone());
             }
@@ -196,7 +254,7 @@ fn is_fixed_retained_child(e: &El) -> Option<u64> {
     let spec = c.retained.as_deref()?;
     if e.key.as_deref().is_none()
         || !e.children.is_empty()
-        || e.memo.is_some()
+        || e.cold.has_memo()
         || e.text.is_some()
         || e.flags.has(ElFlags::IME_CURSOR)
         || e.flags.has(ElFlags::HAS_VIRTUAL)
@@ -342,11 +400,11 @@ pub(crate) struct Built {
 static NEXT_BUILT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Built {
-    pub(super) fn new(mut el: El, scale: f32, region: bool, identity: Option<(Rc<str>, u64)>) -> (Rc<Built>, Option<Rc<str>>) {
+    pub(super) fn new(mut el: El, scale: f32, region: bool, identity: Option<(Rc<str>, u64)>) -> (BuiltRc, Option<Rc<str>>) {
         let key = el.key.take_rc();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
         let mut hashes = Vec::new();
-        let (shared, shared_bytes, child_max_sub, wrapped_built) = if el.children.is_empty() && let Some(built) = el.memo.take() {
+        let (shared, shared_bytes, child_max_sub, wrapped_built) = if el.children.is_empty() && let Some(built) = el.cold.take_memo() {
             // Shares an inner memo's `Rc<Shared>` (and any unmodified root allocations); keep
             // `shared_bytes = 0` to avoid double-counting while propagating `max_subtree_bytes`
             // so the wrapper drops if the inner memo is oversized.
@@ -410,32 +468,12 @@ impl Built {
         let has_overlay_target = shared.has_overlay_target || root_seal.flags.has(SealFlags::HAS_OVERLAY_TARGET);
         let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
         (
-            Rc::new(Built {
+            BuiltRc::new(Built {
                 id, identity, reusable, has_path_bind, has_pixels, has_surface, has_portal,
                 has_overlay_target, has_retained, retained_siblings, region, own_bytes, max_subtree_bytes, root: el, children: shared,
             }),
             key,
         )
-    }
-
-    /// The root, with its children shared rather than copied.
-    // Called on every memo hit from `memo.rs`; `#[inline]` keeps it visible across codegen
-    // units so callers avoid copying the `key` argument into a temporary before the call.
-    #[inline]
-    pub(super) fn placeholder(self: &Rc<Self>, key: Option<Rc<str>>) -> El {
-        if self.has_portal {
-            crate::el::portal::note_portal_seen();
-        }
-        if self.has_overlay_target {
-            crate::el::portal::note_overlay_target_seen();
-        }
-        let mut el = self.root.clone();
-        el.key.replace_rc(key);
-        if self.children.has_virtual {
-            el.flags.set(ElFlags::HAS_VIRTUAL, true);
-        }
-        el.memo = Some(self.clone());
-        el
     }
 }
 

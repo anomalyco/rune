@@ -411,8 +411,8 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
     }));
     cache = g.finish().0;
     cache.keep_since_with_byte_budget(since, 32, 512, 64 * 1024);
-    let c0_weak = std::rc::Rc::downgrade(&cache.entries["tab/c0"].built);
-    let c1_weak = std::rc::Rc::downgrade(&cache.entries["tab/c1"].built);
+    let c0_weak = std::rc::Rc::downgrade(&cache.entries["tab/c0"].built.0);
+    let c1_weak = std::rc::Rc::downgrade(&cache.entries["tab/c1"].built.0);
 
     let since = cache.next_pass();
     let g = enter_cache(cache);
@@ -436,7 +436,7 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
     }));
     cache = g.finish().0;
     cache.keep_since_with_byte_budget(since, 32, 512, 4096);
-    let big_weak = std::rc::Rc::downgrade(&cache.entries["shell/mid/big"].built);
+    let big_weak = std::rc::Rc::downgrade(&cache.entries["shell/mid/big"].built.0);
     let big_shared_weak = std::rc::Rc::downgrade(&cache.entries["shell/mid/big"].built.children);
 
     let since = cache.next_pass();
@@ -479,7 +479,7 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
     }));
     cache = g.finish().0;
     cache.keep_since_with_byte_budget(since, 32, 512, 4096);
-    let tip_weak = std::rc::Rc::downgrade(&cache.entries["tip-heavy"].built);
+    let tip_weak = std::rc::Rc::downgrade(&cache.entries["tip-heavy"].built.0);
 
     let since = cache.next_pass();
     let g = enter_cache(cache);

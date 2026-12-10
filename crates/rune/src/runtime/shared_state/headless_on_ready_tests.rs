@@ -371,7 +371,7 @@ fn headless_runtime_with_on_ready_without_hook_and_frame_split_and_sizes() {
     split_rt.frame(1.0 / 60.0);
     assert_eq!(split_calls.load(Ordering::SeqCst), 1);
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

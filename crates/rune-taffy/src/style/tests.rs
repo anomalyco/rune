@@ -35,8 +35,8 @@ fn assert_is_full(cs: &CompactStyle, ctx: &str) {
 #[test]
 fn compact_and_cold_style_size_locks() {
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<CompactStyle>(), 64);
-    assert!(size_of::<CompactStyle>() <= 64);
+    assert_eq!(size_of::<CompactStyle>(), 48);
+    assert!(size_of::<CompactStyle>() <= 48);
     assert!(
         size_of::<BoxModelStyle>() <= 128,
         "BoxModelStyle grew to {} B",
@@ -543,4 +543,116 @@ fn take_box_placement_handles_unique_and_shared_box_model_and_full_styles() {
             assert_eq!(k.to_style(), snapshot, "shared Full clone must stay untouched");
         }
     }
+}
+
+#[test]
+fn f16_exact_packing_and_cold_spill_preserve_bit_exact_f32_round_trips() {
+    use super::half::{ONE_F16, pack_f16_exact, unpack_f16};
+
+    assert_eq!(pack_f16_exact(1.0), Some(ONE_F16));
+    assert_eq!(unpack_f16(ONE_F16).to_bits(), 1.0f32.to_bits());
+    assert_eq!(pack_f16_exact(0.0).map(|h| unpack_f16(h).to_bits()), Some(0.0f32.to_bits()));
+    assert_eq!(pack_f16_exact(-0.0).map(|h| unpack_f16(h).to_bits()), Some((-0.0f32).to_bits()));
+
+    // Every integer in 0..=2048, every half-pixel up to 1024.0, and every quarter-pixel up to
+    // 512.0 packs bit-exactly inline.
+    for n in 0..=2048u32 {
+        let v = n as f32;
+        let h = pack_f16_exact(v).expect("integer <= 2048 must fit f16");
+        assert_eq!(unpack_f16(h).to_bits(), v.to_bits());
+    }
+    for n in 0..=2048u32 {
+        let v = n as f32 * 0.5;
+        let h = pack_f16_exact(v).expect("half-pixel <= 1024 must fit f16");
+        assert_eq!(unpack_f16(h).to_bits(), v.to_bits());
+    }
+    for n in 0..=2048u32 {
+        let v = n as f32 * 0.25;
+        let h = pack_f16_exact(v).expect("quarter-pixel <= 512 must fit f16");
+        assert_eq!(unpack_f16(h).to_bits(), v.to_bits());
+    }
+    for exact in [-1.0f32, -16.5, 0.125, 0.375, 65504.0, 2.0f32.powi(-14)] {
+        let h = pack_f16_exact(exact).expect("normal exact f16");
+        assert_eq!(unpack_f16(h).to_bits(), exact.to_bits());
+    }
+
+    // Values that cannot round-trip bit-exactly must return None and spill cleanly.
+    for non_exact in [
+        2049.0f32,
+        65536.0,
+        100_000.0,
+        0.1,
+        0.333_333,
+        12.345,
+        1e-6,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ] {
+        assert_eq!(pack_f16_exact(non_exact), None, "{non_exact} must spill");
+    }
+
+    // Full f32 `size.width` / `size.height` (4K viewports, animated widths, large virtual spacers)
+    // stay 100% inline with zero heap allocation.
+    let mut wide = CompactStyle::rune_base(FlexDirection::Column);
+    wide.set_width(length(2560.75));
+    wide.set_height(length(123_456.78));
+    wide.set_min_width(length(320.5));
+    wide.set_max_width(length(1920.0));
+    wide.set_pad_left(12.5);
+    wide.set_pad_right(12.5);
+    wide.set_pad_top(8.25);
+    wide.set_pad_bottom(8.25);
+    wide.set_gap(300.0, 14.5);
+    assert_eq!(wide.heap_bytes(), 0, "4K size + f16 min/max/pad/gap must stay inline");
+    assert_eq!(wide.size(), Size { width: length(2560.75), height: length(123_456.78) });
+    assert_eq!(wide.min_size().width, length(320.5));
+    assert_eq!(wide.max_size().width, length(1920.0));
+    assert_eq!(wide.inline_length_padding(), Some([12.5, 8.25, 12.5, 8.25]));
+
+    // Virtual-list non-f16 padding (> 65504 px or fine fractions) spills into compact
+    // ColdStyle::BoxModel (NOT 552 B ColdStyle::Full), preserves exact f32 + inline_length_padding,
+    // and collapses back to inline once restored to f16-exact values.
+    let mut vlist = CompactStyle::rune_base(FlexDirection::Column);
+    vlist.set_pad_left(8.0);
+    vlist.set_pad_top(70_000.5);
+    vlist.set_pad_bottom(12.345);
+    assert_is_box_model(&vlist, "virtual list large/fractional padding stays in BoxModel");
+    assert_eq!(vlist.padding().left, length(8.0));
+    assert_eq!(vlist.padding().top, length(70_000.5));
+    assert_eq!(vlist.padding().bottom, length(12.345));
+    assert_eq!(vlist.inline_length_padding(), Some([8.0, 70_000.5, 0.0, 12.345]));
+    let vlist_rt = CompactStyle::from_style(vlist.to_style());
+    assert_is_box_model(&vlist_rt, "from_style preserves BoxModel for non-f16 padding");
+    assert_eq!(vlist, vlist_rt);
+    assert!(vlist == vlist.to_style());
+    vlist.set_pad_top(16.0);
+    vlist.set_pad_bottom(4.0);
+    assert_eq!(vlist.heap_bytes(), 0, "restoring f16-exact padding collapses back inline");
+    assert_eq!(vlist.inline_length_padding(), Some([8.0, 16.0, 0.0, 4.0]));
+
+    // Non-f16 min/max lengths spill losslessly to ColdStyle::Full and demote back to BoxModel /
+    // inline once restored.
+    let mut spilled = CompactStyle::rune_base(FlexDirection::Row);
+    spilled.set_pad_left(12.345);
+    spilled.set_min_width(length(2049.0));
+    spilled.set_max_height(percent(0.333));
+    assert_is_full(&spilled, "non-f16 min/max");
+    assert_eq!(spilled.padding().left, length(12.345));
+    assert_eq!(spilled.min_size().width, length(2049.0));
+    assert_eq!(spilled.max_size().height, percent(0.333));
+    assert_eq!(spilled.inline_length_padding(), None);
+    let round_trip = CompactStyle::from_style(spilled.to_style());
+    assert_eq!(spilled, round_trip);
+    assert_eq!(round_trip.padding().left, length(12.345));
+    assert_eq!(round_trip.min_size().width, length(2049.0));
+    assert_eq!(round_trip.max_size().height, percent(0.333));
+
+    spilled.set_min_width(length(2048.0));
+    spilled.set_max_height(auto());
+    assert_is_box_model(&spilled, "clearing non-f16 min/max demotes to BoxModel while pad is non-f16");
+    assert_eq!(spilled.padding().left, length(12.345));
+    spilled.set_pad_left(12.0);
+    assert_eq!(spilled.heap_bytes(), 0, "restoring f16-exact pad/min/max collapses inline");
+    assert_eq!(spilled.inline_length_padding(), Some([12.0, 0.0, 0.0, 0.0]));
 }

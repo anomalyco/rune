@@ -286,7 +286,7 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
 ///
 /// Excludes `size_of::<El>()` for `el` itself (counted by the enclosing `Box<[El]>` / `Vec<El>`
 /// or `Built`) and skips root allocations shared by pointer identity with an inner memo
-/// placeholder (`shared_root` or `el.memo`) so totals across `MemoCache::entries` never
+/// placeholder (`shared_root` or `el.cold.memo_ref()`) so totals across `MemoCache::entries` never
 /// double-count; nested `Built::max_subtree_bytes` propagates upward so enclosing cold parents
 /// of an oversized memo drop alongside it.
 pub(super) fn seal_memo_el(
@@ -330,10 +330,10 @@ pub(super) fn seal_memo_el(
 
     let mut flags = SealFlags::EMPTY;
     let mut portal_bytes = 0usize;
-    let mut max_sub = el.memo.as_ref().map_or(0, |b| b.max_subtree_bytes);
+    let mut max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
     let cold_shared = shared_root
-        .or_else(|| el.memo.as_deref().map(|b| &b.root))
-        .is_some_and(|r| crate::cold::Cold::ptr_eq(&el.cold, &r.cold));
+        .or_else(|| el.cold.memo_ref().map(|b| &b.root))
+        .is_some_and(|r| crate::el::ElColdSlot::cold_ptr_eq(&el.cold, &r.cold));
     let has_portal_entries = el
         .cold
         .get()
@@ -363,7 +363,7 @@ pub(super) fn seal_memo_el(
     }
 
     let mut bytes = vec_cap_bytes(&el.children);
-    let shared = shared_root.or_else(|| el.memo.as_deref().map(|b| &b.root));
+    let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
     if let Some(k) = el.key.as_deref() {
         bytes = bytes.saturating_add(k.len());
     }
@@ -406,20 +406,20 @@ pub(super) fn seal_memo_el(
             }
         }
     }
-    if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.vis.box_paint, &r.vis.box_paint))
-        && let Some(vb) = el.vis.box_paint.get()
-    {
-        bytes = bytes.saturating_add(std::mem::size_of_val(vb));
-    }
-    if let Some(vc) = el.vis.cold.get() {
-        if vc.pixels.is_some() || vc.image_menu.is_some() {
-            flags.insert_if(SealFlags::HAS_PIXELS, true);
+    if let Some(ex) = el.vis.cold.extra_get() {
+        if !shared.is_some_and(|r| crate::el::VisualColdSlot::extra_ptr_eq(&el.vis.cold, &r.vis.cold)) {
+            bytes = bytes.saturating_add(std::mem::size_of_val(ex));
         }
-        if vc.surface.is_some() {
-            flags.insert_if(SealFlags::HAS_SURFACE, true);
-        }
-        if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.vis.cold, &r.vis.cold)) {
-            bytes = bytes.saturating_add(std::mem::size_of_val(vc));
+        if let Some(vc) = ex.cold.get() {
+            if vc.pixels.is_some() || vc.image_menu.is_some() {
+                flags.insert_if(SealFlags::HAS_PIXELS, true);
+            }
+            if vc.surface.is_some() {
+                flags.insert_if(SealFlags::HAS_SURFACE, true);
+            }
+            if !shared.is_some_and(|r| crate::el::VisualColdSlot::cold_ptr_eq(&el.vis.cold, &r.vis.cold)) {
+                bytes = bytes.saturating_add(std::mem::size_of_val(vc));
+            }
         }
     }
     if let Some(h) = el.handlers.get() {

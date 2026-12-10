@@ -232,7 +232,7 @@ fn queue_prepare_erased(tx: &mut Tx, size: Option<(f32, f32)>) {
 
 #[test]
 fn size_and_single_rc_invariants() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
     let rc_size = size_of::<Rc<dyn Fn()>>();
     assert_eq!(size_of::<VisibleRowsHandler>(), rc_size);

@@ -181,7 +181,7 @@ fn build_transcript(s: &Transcript, _: &mut Cx<Transcript>) -> El {
 
 #[test]
 fn sizes_and_false_does_not_allocate_focus_spec() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     let bare = col().caret_row_stops(false);
     assert!(bare.cold.focus.is_empty(), "caret_row_stops(false) on fresh El must not allocate FocusSpec");

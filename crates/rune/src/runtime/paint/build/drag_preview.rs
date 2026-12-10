@@ -95,9 +95,10 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 
 /// Clones only the visual, layout, and text state of `old` for a standalone preview subtree.
 fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::NodeTables, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
-    let mut text_node = old.text_node.clone();
     let mut cold = old.cold.clone();
-    if let Some(c) = cold.get_mut_if_some() {
+    if let Some(ex) = cold.extra_mut()
+        && let Some(c) = ex.cold.get_mut_if_some()
+    {
         c.focus = Default::default();
         c.time_scale = 1.0;
         c.scroll = None;
@@ -105,8 +106,8 @@ fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::No
             // Materialize direct-borrowed input text before dropping `r.input` so standalone preview
             // nodes stay self-contained (zero extra allocation by moving the cloned `edit.text`).
             if let Some(mut inp) = r.input.take()
-                && text_node.as_deref().is_some_and(|tn| tn.spec.is_input_plain_content())
-                && let Some(tn) = text_node.as_deref_mut()
+                && ex.text.as_ref().is_some_and(|tn| tn.spec.is_input_plain_content())
+                && let Some(tn) = ex.text.as_mut()
             {
                 tn.spec.content = std::mem::take(&mut inp.edit.text).into();
                 tn.spec.set_input_plain_content(false);
@@ -129,7 +130,6 @@ fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::No
     node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
     let mut node = Node {
         id, path: old.path.clone(), key: old.key.clone(),
-        text_node,
         handlers: Default::default(), cold,
         vis: old.vis.clone(),
         target, local, taffy: old.taffy, epoch: old.epoch,

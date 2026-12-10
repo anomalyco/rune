@@ -147,7 +147,7 @@ fn make_card(card_idx: usize, body: &str) -> El {
 
 #[test]
 fn type_size_invariants_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

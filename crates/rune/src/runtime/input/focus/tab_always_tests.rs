@@ -385,7 +385,7 @@ fn tab_always_respects_modal_trap_key_layer_and_cx_press_on_return() {
 
 #[test]
 fn tab_always_avoids_on_key_click_capture_and_preserves_el_and_tx_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     #[derive(Default)]

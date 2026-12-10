@@ -364,8 +364,8 @@ fn unclipped_flights_and_matched_in_place_preserve_existing_clip_semantics() {
         "El::matched_in_place must stay in destination clip from frame 1",
     );
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 160);
+    assert_eq!(std::mem::size_of::<Node>(), 144);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

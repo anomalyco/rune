@@ -54,7 +54,7 @@ fn render_cpu_el<F: Fn() -> El + 'static>(build: F, size: (u32, u32), scale: f32
 
 #[test]
 fn layout_sizes_and_abi_packing_invariants() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<Instance>(), 128);
 

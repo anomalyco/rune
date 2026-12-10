@@ -263,7 +263,7 @@ macro_rules! node_cold_from {
 
 #[cold]
 #[inline(never)]
-pub(super) fn pack_cold_owned(cold: crate::cold::Cold<crate::el::ElCold>, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
+pub(super) fn pack_cold_owned(cold: crate::el::ElColdSlot, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
     let Some(c_ref) = cold.get() else { return crate::cold::Cold::from_owned(node_cold_meta_only(meta)); };
     let rare = needs_node_rare(c_ref, &meta);
     if !rare && !needs_node_cold_core(c_ref, &meta) { return crate::cold::Cold::default(); }
