@@ -19,140 +19,37 @@ pub trait IntoMemoKey {
     fn into_rc_str(self) -> Rc<str>;
 }
 
-impl IntoMemoKey for &str {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
+/// Implements [`IntoMemoKey`] for each `$ty`: `memo_key_str` derefs to `&str`, and
+/// `into_rc_str` binds the key to `$key` and returns `$rc`.
+macro_rules! into_memo_key {
+    ($($ty:ty => |$key:ident| $rc:expr;)+) => {$(
+        impl IntoMemoKey for $ty {
+            #[inline]
+            fn memo_key_str(&self) -> &str {
+                self
+            }
 
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        Rc::from(self)
-    }
+            #[inline]
+            fn into_rc_str(self) -> Rc<str> {
+                let $key: Self = self;
+                $rc
+            }
+        }
+    )+};
 }
 
-impl IntoMemoKey for &mut str {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        let s: &str = self;
-        Rc::from(s)
-    }
-}
-
-impl IntoMemoKey for String {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        Rc::from(self)
-    }
-}
-
-impl IntoMemoKey for &String {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        Rc::from(self.as_str())
-    }
-}
-
-impl IntoMemoKey for Cow<'_, str> {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        Rc::from(self)
-    }
-}
-
-impl IntoMemoKey for &Cow<'_, str> {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        let s: &str = self;
-        Rc::from(s)
-    }
-}
-
-impl IntoMemoKey for Rc<str> {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        self
-    }
-}
-
-impl IntoMemoKey for &Rc<str> {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        Rc::clone(self)
-    }
-}
-
-impl IntoMemoKey for Arc<str> {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        let s: &str = &self;
-        Rc::from(s)
-    }
-}
-
-impl IntoMemoKey for &Arc<str> {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        let s: &str = self;
-        Rc::from(s)
-    }
-}
-
-impl IntoMemoKey for Box<str> {
-    #[inline]
-    fn memo_key_str(&self) -> &str {
-        self
-    }
-
-    #[inline]
-    fn into_rc_str(self) -> Rc<str> {
-        Rc::from(self)
-    }
+into_memo_key! {
+    &str => |k| Rc::from(k);
+    &mut str => |k| Rc::from(&*k);
+    String => |k| Rc::from(k);
+    &String => |k| Rc::from(k.as_str());
+    Cow<'_, str> => |k| Rc::from(k);
+    &Cow<'_, str> => |k| Rc::from(&**k);
+    Rc<str> => |k| k;
+    &Rc<str> => |k| Rc::clone(k);
+    Arc<str> => |k| Rc::from(&*k);
+    &Arc<str> => |k| Rc::from(&**k);
+    Box<str> => |k| Rc::from(k);
 }
 
 /// Type-erased one-shot key slot so `memo_inner` / `region_inner` / `prepare_step` stay

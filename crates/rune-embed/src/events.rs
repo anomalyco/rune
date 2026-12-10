@@ -2,10 +2,9 @@
 //! [`crate::EmbedHandle`].
 
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::Mutex;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use crate::types::EmbedEvent;
 
@@ -57,6 +56,10 @@ impl EventQueue {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Registers a `Send` callback invoked immediately for each emitted event.
     ///
     /// Replaces any previously installed callback. Previously buffered events remain queued until
@@ -64,35 +67,21 @@ impl EventQueue {
     pub(crate) fn set_callback(&self, cb: impl FnMut(EmbedEvent) + Send + 'static) {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
         self.clear_local_callback();
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.callback = Some(Arc::new(Mutex::new(cb)));
+        self.lock().callback = Some(Arc::new(Mutex::new(cb)));
     }
 
     /// Removes any installed event callback so subsequent events buffer for [`Self::drain`].
     pub(crate) fn clear_callback(&self) {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
         self.clear_local_callback();
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.callback = None;
+        self.lock().callback = None;
     }
 
     /// Registers a main-thread `!Send` callback on `wasm32` (such as a `js_sys::Function`) while
     /// keeping `EventQueue` `Send + Sync` without `unsafe`.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
     pub(crate) fn set_local_callback(&self, cb: impl FnMut(EmbedEvent) + 'static) {
-        {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner.callback = None;
-        }
+        self.lock().callback = None;
         let wrapped: LocalCallback = std::rc::Rc::new(std::cell::RefCell::new(Box::new(cb)));
         LOCAL_CALLBACKS.with(|map| {
             map.borrow_mut().insert(self.id, wrapped);
@@ -101,9 +90,7 @@ impl EventQueue {
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
     pub(crate) fn clear_local_callback(&self) {
-        if let Ok(removed) = LOCAL_CALLBACKS.try_with(|map| map.borrow_mut().remove(&self.id)) {
-            drop(removed);
-        }
+        drop(LOCAL_CALLBACKS.try_with(|map| map.borrow_mut().remove(&self.id)));
     }
 
     pub(crate) fn push(&self, event: EmbedEvent) {
@@ -114,64 +101,42 @@ impl EventQueue {
                 .ok()
                 .flatten();
             if let Some(cb) = local {
-                if let Ok(mut f) = cb.try_borrow_mut() {
-                    f(event);
-                    return;
+                match cb.try_borrow_mut() {
+                    Ok(mut f) => f(event),
+                    Err(_) => self.buffer(event),
                 }
-                self.buffer(event);
                 return;
             }
         }
 
         let callback = {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cb) = &inner.callback {
-                Arc::clone(cb)
-            } else {
-                Self::buffer_locked(&mut inner, event);
-                return;
-            }
+            let mut inner = self.lock();
+            let Some(cb) = inner.callback.clone() else {
+                return Self::buffer_locked(&mut inner, event);
+            };
+            cb
         };
 
-        match callback.try_lock() {
-            Ok(mut f) => f(event),
-            Err(std::sync::TryLockError::Poisoned(err)) => {
-                let mut f = err.into_inner();
-                f(event);
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                // Re-entrant emit while the callback is already running on the same thread:
-                // buffer instead of deadlocking.
-                self.buffer(event);
-            }
-        }
+        let mut f = match callback.try_lock() {
+            Ok(f) => f,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            // Re-entrant emit while the callback is already running on the same thread: buffer
+            // instead of deadlocking.
+            Err(TryLockError::WouldBlock) => return self.buffer(event),
+        };
+        f(event);
     }
 
     pub(crate) fn drain(&self) -> Vec<EmbedEvent> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.buffered.drain(..).collect()
+        self.lock().buffered.drain(..).collect()
     }
 
     pub(crate) fn dropped(&self) -> u64 {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.dropped
+        self.lock().dropped
     }
 
     fn buffer(&self, event: EmbedEvent) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::buffer_locked(&mut inner, event);
+        Self::buffer_locked(&mut self.lock(), event);
     }
 
     fn buffer_locked(inner: &mut Inner, event: EmbedEvent) {

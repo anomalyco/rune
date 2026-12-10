@@ -46,80 +46,49 @@ fn match_segments(path: &[&str], pat: &[&str]) -> bool {
         return path.is_empty();
     }
     if pat[0] == "**" {
-        if pat.len() == 1 {
-            return true;
-        }
-        for skip in 0..=path.len() {
-            if match_segments(&path[skip..], &pat[1..]) {
-                return true;
-            }
-        }
-        return false;
+        return pat.len() == 1
+            || (0..=path.len()).any(|skip| match_segments(&path[skip..], &pat[1..]));
     }
-    if path.is_empty() {
-        return false;
-    }
-    match_segment(path[0], pat[0]) && match_segments(&path[1..], &pat[1..])
+    !path.is_empty() && match_segment(path[0], pat[0]) && match_segments(&path[1..], &pat[1..])
 }
 
 fn match_segment(text: &str, pattern: &str) -> bool {
     if text.is_ascii() && pattern.is_ascii() {
-        return match_bytes(text.as_bytes(), pattern.as_bytes());
+        return match_units(text.as_bytes(), pattern.as_bytes());
     }
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
-    match_chars(&t, &p)
+    match_units(&t, &p)
 }
 
-fn match_bytes(t: &[u8], p: &[u8]) -> bool {
-    if p.is_empty() {
+/// Matches one segment's units (ASCII bytes, or `char`s otherwise) against a pattern's.
+fn match_units<T: Copy + Ord + From<u8>>(t: &[T], p: &[T]) -> bool {
+    let Some(&first) = p.first() else {
         return t.is_empty();
+    };
+    if first == T::from(b'*') {
+        let next_p = p.iter().take_while(|&&c| c == first).count();
+        return (0..=t.len()).any(|i| match_units(&t[i..], &p[next_p..]));
     }
-    match p[0] {
-        b'*' => {
-            let mut next_p = 1;
-            while next_p < p.len() && p[next_p] == b'*' {
-                next_p += 1;
-            }
-            for i in 0..=t.len() {
-                if match_bytes(&t[i..], &p[next_p..]) {
-                    return true;
-                }
-            }
-            false
-        }
-        b'?' => !t.is_empty() && match_bytes(&t[1..], &p[1..]),
-        b'[' => {
-            if let Some((matched, rest_p)) = match_byte_class(t.first().copied(), p) {
-                matched && match_bytes(&t[1..], rest_p)
-            } else {
-                // Unclosed '[' is treated as a literal character.
-                t.first() == Some(&b'[') && match_bytes(&t[1..], &p[1..])
-            }
-        }
-        ch => t.first() == Some(&ch) && match_bytes(&t[1..], &p[1..]),
+    if first == T::from(b'?') {
+        return !t.is_empty() && match_units(&t[1..], &p[1..]);
     }
+    if first == T::from(b'[')
+        && let Some((matched, rest_p)) = match_class(t.first().copied(), p)
+    {
+        return matched && match_units(&t[1..], rest_p);
+    }
+    // A literal unit; an unclosed '[' is treated as a literal character.
+    t.first() == Some(&first) && match_units(&t[1..], &p[1..])
 }
 
-fn match_byte_class(ch: Option<u8>, p: &[u8]) -> Option<(bool, &[u8])> {
-    if p.len() < 3 || p[0] != b'[' {
+fn match_class<T: Copy + Ord + From<u8>>(ch: Option<T>, p: &[T]) -> Option<(bool, &[T])> {
+    if p.len() < 3 || p[0] != T::from(b'[') {
         return None;
     }
-    let (negated, mut idx) = if p[1] == b'!' || p[1] == b'^' {
-        (true, 2)
-    } else {
-        (false, 1)
-    };
-    let start = idx;
-    let mut close = None;
-    while idx < p.len() {
-        if p[idx] == b']' && idx > start {
-            close = Some(idx);
-            break;
-        }
-        idx += 1;
-    }
-    let close = close?;
+    let negated = p[1] == T::from(b'!') || p[1] == T::from(b'^');
+    let start = 1 + usize::from(negated);
+    let close = start + 1 + p[start + 1..].iter().position(|&c| c == T::from(b']'))?;
     let Some(c) = ch else {
         return Some((false, &p[close + 1..]));
     };
@@ -127,88 +96,13 @@ fn match_byte_class(ch: Option<u8>, p: &[u8]) -> Option<(bool, &[u8])> {
     let mut hit = false;
     let mut i = 0;
     while i < body.len() {
-        if i + 2 < body.len() && body[i + 1] == b'-' {
-            if (body[i]..=body[i + 2]).contains(&c) {
-                hit = true;
-            }
+        if i + 2 < body.len() && body[i + 1] == T::from(b'-') {
+            hit |= (body[i]..=body[i + 2]).contains(&c);
             i += 3;
         } else {
-            if c == body[i] {
-                hit = true;
-            }
+            hit |= c == body[i];
             i += 1;
         }
     }
-    Some((if negated { !hit } else { hit }, &p[close + 1..]))
-}
-
-fn match_chars(t: &[char], p: &[char]) -> bool {
-    if p.is_empty() {
-        return t.is_empty();
-    }
-    match p[0] {
-        '*' => {
-            let mut next_p = 1;
-            while next_p < p.len() && p[next_p] == '*' {
-                next_p += 1;
-            }
-            for i in 0..=t.len() {
-                if match_chars(&t[i..], &p[next_p..]) {
-                    return true;
-                }
-            }
-            false
-        }
-        '?' => !t.is_empty() && match_chars(&t[1..], &p[1..]),
-        '[' => {
-            if let Some((matched, rest_p)) = match_class(t.first().copied(), p) {
-                matched && match_chars(&t[1..], rest_p)
-            } else {
-                // Unclosed '[' is treated as a literal character.
-                t.first() == Some(&'[') && match_chars(&t[1..], &p[1..])
-            }
-        }
-        ch => t.first() == Some(&ch) && match_chars(&t[1..], &p[1..]),
-    }
-}
-
-fn match_class(ch: Option<char>, p: &[char]) -> Option<(bool, &[char])> {
-    if p.len() < 3 || p[0] != '[' {
-        return None;
-    }
-    let (negated, mut idx) = if p[1] == '!' || p[1] == '^' {
-        (true, 2)
-    } else {
-        (false, 1)
-    };
-    let start = idx;
-    let mut close = None;
-    while idx < p.len() {
-        if p[idx] == ']' && idx > start {
-            close = Some(idx);
-            break;
-        }
-        idx += 1;
-    }
-    let close = close?;
-    let Some(c) = ch else {
-        return Some((false, &p[close + 1..]));
-    };
-    let body = &p[start..close];
-    let mut hit = false;
-    let mut i = 0;
-    while i < body.len() {
-        if i + 2 < body.len() && body[i + 1] == '-' {
-            if c >= body[i] && c <= body[i + 2] {
-                hit = true;
-            }
-            i += 3;
-        } else {
-            if c == body[i] {
-                hit = true;
-            }
-            i += 1;
-        }
-    }
-    Some((if negated { !hit } else { hit }, &p[close + 1..]))
+    Some((hit != negated, &p[close + 1..]))
 }
