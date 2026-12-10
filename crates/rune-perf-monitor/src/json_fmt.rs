@@ -15,30 +15,83 @@ pub(crate) fn write_capture_json(exp: &CaptureExport, out: &mut impl Write) -> i
     out.write_all(b"{\n  \"schema\": ")?;
     write_json_str(out, EXPORT_SCHEMA_VERSION)?;
     out.write_all(b",\n  \"exportedAt\": ")?;
-    match exp.meta.exported_at_ms {
-        Some(ms) => format_utc_iso8601_ms(ms, out)?,
-        None => out.write_all(b"null")?,
-    }
-    out.write_all(b",\n  \"meta\": ")?;
-    write_meta(exp, out)?;
-    out.write_all(b",\n  \"dictionaries\": ")?;
-    write_dictionaries(exp, out)?;
-    out.write_all(b",\n  \"summary\": ")?;
-    write_summary(exp, out)?;
+    write_opt(out, exp.meta.exported_at_ms, format_utc_iso8601_ms)?;
+    kv(out, b",\n  \"meta\": ", exp, write_meta)?;
+    kv(out, b",\n  \"dictionaries\": ", exp, write_dictionaries)?;
+    kv(out, b",\n  \"summary\": ", exp, write_summary)?;
     if let Some(fp) = exp.fast_paths.as_deref() {
-        out.write_all(b",\n  \"fastPaths\": ")?;
-        write_fast_paths(fp, out)?;
+        kv(out, b",\n  \"fastPaths\": ", fp, write_fast_paths)?;
     }
-    out.write_all(b",\n  \"spikes\": ")?;
-    write_spikes(exp, out)?;
-    out.write_all(b",\n  \"memory\": ")?;
-    write_memory(exp, out)?;
-    out.write_all(b",\n  \"frames\": ")?;
-    write_frames(exp, out)?;
+    kv(out, b",\n  \"spikes\": ", exp, write_spikes)?;
+    kv(out, b",\n  \"memory\": ", exp, write_memory)?;
+    kv(out, b",\n  \"frames\": ", exp, write_frames)?;
     out.write_all(b"\n}\n")
 }
 
-fn write_meta(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
+fn kv<T, W: Write>(
+    out: &mut W,
+    prefix: &[u8],
+    v: T,
+    f: impl FnOnce(&mut W, T) -> io::Result<()>,
+) -> io::Result<()> {
+    out.write_all(prefix)?;
+    f(out, v)
+}
+
+fn write_opt<T, W: Write>(
+    out: &mut W,
+    v: Option<T>,
+    f: impl FnOnce(&mut W, T) -> io::Result<()>,
+) -> io::Result<()> {
+    match v {
+        Some(x) => f(out, x),
+        None => out.write_all(b"null"),
+    }
+}
+
+fn close_array(out: &mut impl Write, empty: bool, tail: &[u8]) -> io::Result<()> {
+    if !empty {
+        out.write_all(b"\n    ")?;
+    }
+    out.write_all(tail)
+}
+
+fn write_json_str_array(out: &mut impl Write, items: &[&str]) -> io::Result<()> {
+    out.write_all(b"[")?;
+    for (i, &name) in items.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b", ")?;
+        }
+        write_json_str(out, name)?;
+    }
+    out.write_all(b"]")
+}
+
+fn resolve_span(exp: &CaptureExport, stage_idx: u8, span_id: u8) -> (&'static str, &'static str) {
+    (
+        stage_name_by_index(usize::from(stage_idx)),
+        exp.host_span_table
+            .name_by_index(usize::from(span_id))
+            .unwrap_or("unknown"),
+    )
+}
+
+fn write_ranked_tail(
+    out: &mut impl Write,
+    total_us: u64,
+    max_us: u32,
+    breach_us: Option<u64>,
+    count: u32,
+) -> io::Result<()> {
+    kv(out, b", \"totalMs\": ", total_us, write_us_as_ms)?;
+    kv(out, b", \"maxMs\": ", u64::from(max_us), write_us_as_ms)?;
+    if let Some(b) = breach_us {
+        kv(out, b", \"breachTotalMs\": ", b, write_us_as_ms)?;
+    }
+    write!(out, ", \"count\": {count} }}")
+}
+
+fn write_meta(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     let m = &exp.meta;
     let fields = [
         ("app", m.app),
@@ -52,16 +105,12 @@ fn write_meta(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     ];
     out.write_all(b"{ ")?;
     for (i, (k, v)) in fields.iter().enumerate() {
-        if i > 0 {
-            out.write_all(b", ")?;
-        }
-        write!(out, "\"{k}\": ")?;
+        write!(out, "{}\"{k}\": ", if i == 0 { "" } else { ", " })?;
         write_json_str(out, v)?;
     }
     out.write_all(b", \"displayHz\": ")?;
-    write_opt_f32(out, m.display_hz)?;
-    out.write_all(b", \"scaleFactor\": ")?;
-    write_f32(out, m.scale_factor)?;
+    write_opt(out, m.display_hz, write_f32)?;
+    kv(out, b", \"scaleFactor\": ", m.scale_factor, write_f32)?;
     write!(
         out,
         ", \"viewport\": [{}, {}], \"windowCount\": {}, \"tabCount\": {}, \"runningPluginCount\": {}, \"serverCount\": {} }}",
@@ -74,25 +123,15 @@ fn write_meta(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     )
 }
 
-fn write_dictionaries(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
-    out.write_all(b"{\n    \"stages\": [")?;
-    for (i, &name) in STAGE_NAMES.iter().enumerate() {
-        if i > 0 {
-            out.write_all(b", ")?;
-        }
-        write_json_str(out, name)?;
-    }
-    out.write_all(b"],\n    \"hostSpans\": [")?;
-    for (i, &name) in exp.host_span_table.names().iter().enumerate() {
-        if i > 0 {
-            out.write_all(b", ")?;
-        }
-        write_json_str(out, name)?;
-    }
-    out.write_all(b"],\n    \"outcomes\": [\"drawn\", \"unchanged\", \"skipped\"]\n  }")
+fn write_dictionaries(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
+    out.write_all(b"{\n    \"stages\": ")?;
+    write_json_str_array(out, &STAGE_NAMES)?;
+    out.write_all(b",\n    \"hostSpans\": ")?;
+    write_json_str_array(out, exp.host_span_table.names())?;
+    out.write_all(b",\n    \"outcomes\": [\"drawn\", \"unchanged\", \"skipped\"]\n  }")
 }
 
-fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
+fn write_summary(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     out.write_all(b"{\n    \"verdict\": ")?;
     match exp.verdict {
         BudgetVerdict::Calm => out.write_all(b"{ \"kind\": \"calm\" }")?,
@@ -115,52 +154,54 @@ fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         Activity::Unknown => out.write_all(b"{ \"kind\": \"unknown\" }")?,
         Activity::Rest => out.write_all(b"{ \"kind\": \"rest\" }")?,
         Activity::Idle => out.write_all(b"{ \"kind\": \"idle\" }")?,
-        Activity::Active { drawn_hz } => {
-            out.write_all(b"{ \"kind\": \"active\", \"drawnHz\": ")?;
-            write_f64(out, drawn_hz)?;
-            out.write_all(b" }")?;
-        }
-        Activity::PhantomWake { unchanged_hz } => {
-            out.write_all(b"{ \"kind\": \"phantomWake\", \"unchangedHz\": ")?;
-            write_f64(out, unchanged_hz)?;
+        Activity::Active { drawn_hz: hz } | Activity::PhantomWake { unchanged_hz: hz } => {
+            let (k, f) = if matches!(exp.activity, Activity::Active { .. }) {
+                ("active", "drawnHz")
+            } else {
+                ("phantomWake", "unchangedHz")
+            };
+            write!(out, "{{ \"kind\": \"{k}\", \"{f}\": ")?;
+            write_f64(out, hz)?;
             out.write_all(b" }")?;
         }
     }
-    out.write_all(b",\n    \"budgetMs\": ")?;
-    write_us_as_ms(out, exp.budget_us)?;
+    kv(out, b",\n    \"budgetMs\": ", exp.budget_us, write_us_as_ms)?;
 
     let r = &exp.rolling;
     write!(
         out,
-        ",\n    \"rollingWindow\": {{ \"samples\": {}, \"breaches\": {}, \"p50\": ",
+        ",\n    \"rollingWindow\": {{ \"samples\": {}, \"breaches\": {}",
         r.samples, r.breaches
     )?;
-    write_bin_range(out, r.p50)?;
-    out.write_all(b", \"p95\": ")?;
-    write_bin_range(out, r.p95)?;
-    out.write_all(b", \"p99\": ")?;
-    write_bin_range(out, r.p99)?;
-    out.write_all(b", \"p995\": ")?;
-    write_bin_range(out, r.p995)?;
-    out.write_all(b", \"meanMs\": ")?;
-    write_opt_us_as_ms(out, r.mean_us)?;
-    out.write_all(b", \"maxMs\": ")?;
-    write_opt_us_as_ms(out, r.max_us)?;
-    out.write_all(b", \"inputToFrameP95Ms\": ")?;
-    write_opt_us_as_ms(out, r.input_to_frame_p95_us)?;
+    for (k, v) in [
+        ("p50", r.p50),
+        ("p95", r.p95),
+        ("p99", r.p99),
+        ("p995", r.p995),
+    ] {
+        write!(out, ", \"{k}\": ")?;
+        write_bin_range(out, v)?;
+    }
+    for (k, v) in [
+        ("meanMs", r.mean_us),
+        ("maxMs", r.max_us),
+        ("inputToFrameP95Ms", r.input_to_frame_p95_us),
+    ] {
+        write!(out, ", \"{k}\": ")?;
+        write_opt(out, v, write_us_as_ms)?;
+    }
     out.write_all(b", \"meanAllocBytes\": ")?;
-    write_opt_f64(out, r.mean_alloc_bytes)?;
+    write_opt(out, r.mean_alloc_bytes, write_f64)?;
     out.write_all(b", \"dominantBreachStage\": ")?;
-    write_opt_str(out, r.dominant_breach_stage)?;
+    write_opt(out, r.dominant_breach_stage, write_json_str)?;
 
     out.write_all(b" },\n    \"caches\": { \"memo\": ")?;
     write_cache_counts(out, exp.memo_cache)?;
-    out.write_all(b", \"paint\": ")?;
-    write_cache_counts(out, exp.paint_cache)?;
-    out.write_all(b", \"app\": ")?;
-    write_cache_counts(out, exp.app_cache)?;
+    kv(out, b", \"paint\": ", exp.paint_cache, write_cache_counts)?;
+    kv(out, b", \"app\": ", exp.app_cache, write_cache_counts)?;
 
     let g = &exp.ring;
+    let [drawn, unchanged, skipped] = g.outcome_counts;
     write!(
         out,
         " }},\n    \"ring\": {{ \"retained\": {}, \"capacity\": {}, \"spanMs\": ",
@@ -169,59 +210,38 @@ fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     write_us_as_ms(out, g.span_us)?;
     write!(
         out,
-        ", \"outcomeCounts\": {{ \"drawn\": {}, \"unchanged\": {}, \"skipped\": {} }}, \"omittedQuietAttempts\": {}, \"hostUnavailableCount\": {} }}",
-        g.outcome_counts[0],
-        g.outcome_counts[1],
-        g.outcome_counts[2],
-        g.omitted_quiet_attempts,
-        g.host_unavailable_count,
+        ", \"outcomeCounts\": {{ \"drawn\": {drawn}, \"unchanged\": {unchanged}, \"skipped\": {skipped} }}, \"omittedQuietAttempts\": {}, \"hostUnavailableCount\": {} }}",
+        g.omitted_quiet_attempts, g.host_unavailable_count,
     )?;
 
     out.write_all(b",\n    \"topHostSpans\": [")?;
     for (i, item) in exp.top_host_spans.iter().enumerate() {
         out.write_all(if i == 0 { b"\n      " } else { b",\n      " })?;
-        let stage = stage_name_by_index(usize::from(item.stage_idx));
-        let span = exp
-            .host_span_table
-            .name_by_index(usize::from(item.span_id))
-            .unwrap_or("unknown");
-        out.write_all(b"{ \"stage\": ")?;
-        write_json_str(out, stage)?;
-        out.write_all(b", \"span\": ")?;
-        write_json_str(out, span)?;
-        out.write_all(b", \"totalMs\": ")?;
-        write_us_as_ms(out, item.total_us)?;
-        out.write_all(b", \"maxMs\": ")?;
-        write_us_as_ms(out, u64::from(item.max_us))?;
-        out.write_all(b", \"breachTotalMs\": ")?;
-        write_us_as_ms(out, item.breach_total_us)?;
-        out.write_all(b", \"count\": ")?;
-        write_u64(out, u64::from(item.count))?;
-        out.write_all(b" }")?;
+        let (stage, span) = resolve_span(exp, item.stage_idx, item.span_id);
+        kv(out, b"{ \"stage\": ", stage, write_json_str)?;
+        kv(out, b", \"span\": ", span, write_json_str)?;
+        write_ranked_tail(
+            out,
+            item.total_us,
+            item.max_us,
+            Some(item.breach_total_us),
+            item.count,
+        )?;
     }
-    if !exp.top_host_spans.is_empty() {
-        out.write_all(b"\n    ")?;
-    }
-    out.write_all(b"],\n    \"topSystems\": [")?;
+    close_array(
+        out,
+        exp.top_host_spans.is_empty(),
+        b"],\n    \"topSystems\": [",
+    )?;
     for (i, sys) in exp.top_systems.iter().enumerate() {
         out.write_all(if i == 0 { b"\n      " } else { b",\n      " })?;
-        out.write_all(b"{ \"name\": ")?;
-        write_json_str(out, sys.name)?;
-        out.write_all(b", \"totalMs\": ")?;
-        write_us_as_ms(out, sys.total_us)?;
-        out.write_all(b", \"maxMs\": ")?;
-        write_us_as_ms(out, u64::from(sys.max_us))?;
-        out.write_all(b", \"count\": ")?;
-        write_u64(out, u64::from(sys.count))?;
-        out.write_all(b" }")?;
+        kv(out, b"{ \"name\": ", sys.name, write_json_str)?;
+        write_ranked_tail(out, sys.total_us, sys.max_us, None, sys.count)?;
     }
-    if !exp.top_systems.is_empty() {
-        out.write_all(b"\n    ")?;
-    }
-    out.write_all(b"]\n  }")
+    close_array(out, exp.top_systems.is_empty(), b"]\n  }")
 }
 
-fn write_fast_paths(fp: &crate::FastPathsReport, out: &mut impl Write) -> io::Result<()> {
+fn write_fast_paths(out: &mut impl Write, fp: &crate::FastPathsReport) -> io::Result<()> {
     let r = &fp.remount;
     let b = &r.blockers;
     write!(
@@ -233,7 +253,7 @@ fn write_fast_paths(fp: &crate::FastPathsReport, out: &mut impl Write) -> io::Re
         r.blocked(),
         r.classified(),
     )?;
-    write_opt_f64(out, r.bounded_rate())?;
+    write_opt(out, r.bounded_rate(), write_f64)?;
     write!(
         out,
         ",\n      \"blockers\": {{ \"multiOrItems\": {}, \"sizingOrEpoch\": {}, \"scrollport\": {}, \"boundaryStyle\": {}, \"interiorHazard\": {}, \"crossBoundary\": {}, \"postCheck\": {} }}\n    }}",
@@ -259,9 +279,9 @@ fn write_fast_paths(fp: &crate::FastPathsReport, out: &mut impl Write) -> io::Re
             u.no_candidate_calls,
             u.patched_calls,
         )?;
-        write_opt_f64(out, u.candidate_hit_rate())?;
+        write_opt(out, u.candidate_hit_rate(), write_f64)?;
         out.write_all(b",\n      \"writeCallHitRate\": ")?;
-        write_opt_f64(out, u.write_call_hit_rate())?;
+        write_opt(out, u.write_call_hit_rate(), write_f64)?;
         write!(
             out,
             ",\n      \"skippedPrefixInstances\": {},\n      \"skippedPrefixBytes\": {},\n      \"scannedInstances\": {},\n      \"scannedBytes\": {},\n      \"comparedInstances\": {},\n      \"proofComparedInstances\": {},\n      \"uploadedSpans\": {},\n      \"uploadedInstances\": {},\n      \"uploadedBytes\": {},\n      \"rejectReasons\": {{ \"noShadowBaseline\": {}, \"streamOrPaintMismatch\": {}, \"deviceOrBufferChanged\": {}, \"atlasEpochChanged\": {}, \"imageEpochChanged\": {}, \"surfaceOrEnvChanged\": {}, \"layerOrEffectActive\": {}, \"guardMismatch\": {} }}\n    }}",
@@ -287,42 +307,39 @@ fn write_fast_paths(fp: &crate::FastPathsReport, out: &mut impl Write) -> io::Re
     out.write_all(b"\n  }")
 }
 
-fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
+fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     if exp.spikes.is_empty() {
         return out.write_all(b"[]");
     }
     out.write_all(b"[")?;
     for (i, f) in exp.spikes.iter().enumerate() {
+        let alloc = f.has_alloc();
         out.write_all(if i == 0 { b"\n    " } else { b",\n    " })?;
-        out.write_all(b"{ \"seq\": ")?;
-        write_u64(out, f.seq)?;
-        out.write_all(b", \"atMs\": ")?;
-        write_us_as_ms(out, f.at_us)?;
-        out.write_all(b", \"workMs\": ")?;
-        write_opt_us_as_ms(out, f.work_us.map(u64::from))?;
-        out.write_all(b", \"pacingMs\": ")?;
-        write_us_as_ms(out, u64::from(f.pacing_us))?;
-        out.write_all(b", \"inputToFrameMs\": ")?;
-        write_opt_us_as_ms(out, f.input_to_frame_us.map(u64::from))?;
-        out.write_all(b", \"pollCount\": ")?;
-        write_u64(out, u64::from(f.poll_count))?;
-        out.write_all(b", \"allocBytes\": ")?;
-        write_opt_u64(out, f.has_alloc().then_some(f.ui_alloc_bytes))?;
+        write!(out, "{{ \"seq\": {}", f.seq)?;
+        for (k, v) in [
+            ("atMs", Some(f.at_us)),
+            ("workMs", f.work_us.map(u64::from)),
+            ("pacingMs", Some(u64::from(f.pacing_us))),
+            ("inputToFrameMs", f.input_to_frame_us.map(u64::from)),
+        ] {
+            write!(out, ", \"{k}\": ")?;
+            write_opt(out, v, write_us_as_ms)?;
+        }
+        write!(out, ", \"pollCount\": {}, \"allocBytes\": ", f.poll_count)?;
+        write_opt(out, alloc.then_some(f.ui_alloc_bytes), write_u64)?;
         out.write_all(b", \"allocCount\": ")?;
-        write_opt_u32(out, f.has_alloc().then_some(f.ui_alloc_count))?;
+        write_opt(out, alloc.then_some(u64::from(f.ui_alloc_count)), write_u64)?;
         out.write_all(b", \"stagesMs\": ")?;
         if f.stage_valid() {
             out.write_all(b"{")?;
             let mut first = true;
             for (idx, &us) in f.stages_us.iter().enumerate() {
-                if us == 0 {
-                    continue;
+                if us != 0 {
+                    out.write_all(if first { b" " } else { b", " })?;
+                    first = false;
+                    write_json_str(out, stage_name_by_index(idx))?;
+                    kv(out, b": ", u64::from(us), write_us_as_ms)?;
                 }
-                out.write_all(if first { b" " } else { b", " })?;
-                first = false;
-                write_json_str(out, stage_name_by_index(idx))?;
-                out.write_all(b": ")?;
-                write_us_as_ms(out, u64::from(us))?;
             }
             out.write_all(if first { b"}" } else { b" }" })?;
         } else {
@@ -331,68 +348,56 @@ fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         out.write_all(b", \"hostSpansMs\": ")?;
         if f.host_valid() {
             out.write_all(b"{")?;
-            let mut first = true;
-            for entry in f.host_span_slice() {
-                out.write_all(if first { b" " } else { b", " })?;
-                first = false;
-                let stage = stage_name_by_index(usize::from(entry.stage_idx));
-                let span = exp
-                    .host_span_table
-                    .name_by_index(usize::from(entry.span_id))
-                    .unwrap_or("unknown");
+            let spans = f.host_span_slice();
+            for (j, entry) in spans.iter().enumerate() {
+                out.write_all(if j == 0 { b" " } else { b", " })?;
+                let (stage, span) = resolve_span(exp, entry.stage_idx, entry.span_id);
                 write_json_pair_key(out, stage, span)?;
-                out.write_all(b": ")?;
-                write_us_as_ms(out, u64::from(entry.us))?;
+                kv(out, b": ", u64::from(entry.us), write_us_as_ms)?;
             }
-            out.write_all(if first { b"}" } else { b" }" })?;
+            out.write_all(if spans.is_empty() { b"}" } else { b" }" })?;
             out.write_all(b", \"omittedHostMs\": ")?;
             write_us_as_ms(out, u64::from(f.omitted_host_us))?;
         } else {
             out.write_all(b"null, \"omittedHostMs\": null")?;
         }
         out.write_all(b", \"uninstrumentedRuntimeMs\": ")?;
-        if f.stage_valid() && f.host_valid() {
-            write_us_as_ms(out, u64::from(f.runtime_uninstrumented_us))?;
-        } else {
-            out.write_all(b"null")?;
-        }
+        let uninstr =
+            (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us));
+        write_opt(out, uninstr, write_us_as_ms)?;
         out.write_all(b", \"topSystem\": ")?;
-        write_opt_str(out, f.top_system)?;
+        write_opt(out, f.top_system, write_json_str)?;
+        let top_ms = f.top_system.map(|_| u64::from(f.top_system_us));
         out.write_all(b", \"topSystemMs\": ")?;
-        write_opt_us_as_ms(out, f.top_system.map(|_| u64::from(f.top_system_us)))?;
+        write_opt(out, top_ms, write_us_as_ms)?;
         out.write_all(b" }")?;
     }
     out.write_all(b"\n  ]")
 }
 
-fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
+fn write_memory(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     out.write_all(b"{\n    \"status\": ")?;
     write_json_str(out, exp.process_status)?;
     out.write_all(b",\n    \"primary\": ")?;
     write_json_str(out, exp.memory_primary)?;
     out.write_all(b",\n    \"slopeRssBytesPerSec\": ")?;
-    write_opt_f64(out, exp.slope_rss_bytes_per_sec)?;
+    write_opt(out, exp.slope_rss_bytes_per_sec, write_f64)?;
     out.write_all(b",\n    \"lastRestReclaim\": ")?;
-    match exp.last_rest_reclaim {
-        Some(r) => {
-            out.write_all(b"{ \"atMs\": ")?;
-            write_signed_us_as_ms(out, r.at_us_signed)?;
-            write!(out, ", \"deltaBytes\": {} }}", r.delta_bytes)?;
-        }
-        None => out.write_all(b"null")?,
-    }
+    write_opt(out, exp.last_rest_reclaim, |o, r| {
+        kv(o, b"{ \"atMs\": ", r.at_us_signed, write_signed_us_as_ms)?;
+        write!(o, ", \"deltaBytes\": {} }}", r.delta_bytes)
+    })?;
     if !exp.memory_breakdown.is_empty() {
         out.write_all(b",\n    \"breakdown\": {")?;
         for (i, &(name, bytes)) in exp.memory_breakdown.iter().enumerate() {
             out.write_all(if i == 0 { b" " } else { b", " })?;
             write_json_str(out, name)?;
-            out.write_all(b": ")?;
-            write_u64(out, bytes)?;
+            write!(out, ": {bytes}")?;
         }
         out.write_all(b" }")?;
     }
     if let Some(res) = exp.residency {
-        write_residency(res, out)?;
+        write_residency(out, res)?;
     }
     out.write_all(
         b",\n    \"cols\": [\"atMs\",\"rss\",\"footprint\",\"commit\",\"heapLive\",\"rssPeak\",\"footprintPeak\",\"anonRss\"],\n    \"rows\": [",
@@ -400,31 +405,27 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     for (i, row) in exp.memory_rows.iter().enumerate() {
         out.write_all(if i == 0 { b"\n      [" } else { b",\n      [" })?;
         write_signed_us_as_ms(out, row.at_us_signed)?;
-        write_comma_opt_u64(out, row.rss)?;
-        write_comma_opt_u64(out, row.footprint)?;
-        write_comma_opt_u64(out, row.commit)?;
+        for v in [row.rss, row.footprint, row.commit] {
+            write_comma_opt_u64(out, v)?;
+        }
         out.write_all(b",")?;
-        write_opt_i64(out, row.heap_live)?;
-        write_comma_opt_u64(out, row.rss_peak)?;
-        write_comma_opt_u64(out, row.footprint_peak)?;
-        write_comma_opt_u64(out, row.anon_rss)?;
+        write_opt(out, row.heap_live.map(i128::from), write_i128)?;
+        for v in [row.rss_peak, row.footprint_peak, row.anon_rss] {
+            write_comma_opt_u64(out, v)?;
+        }
         out.write_all(b"]")?;
     }
-    if !exp.memory_rows.is_empty() {
-        out.write_all(b"\n    ")?;
-    }
-    out.write_all(b"]\n  }")
+    close_array(out, exp.memory_rows.is_empty(), b"]\n  }")
 }
 
 fn write_owner_residency(
+    out: &mut impl Write,
     r: rune::render::OwnerResidency,
     domain: Option<&'static str>,
-    out: &mut impl Write,
 ) -> io::Result<()> {
     out.write_all(b"{ ")?;
     if let Some(d) = domain {
-        out.write_all(b"\"domain\": ")?;
-        write_json_str(out, d)?;
+        kv(out, b"\"domain\": ", d, write_json_str)?;
         out.write_all(b", ")?;
     }
     write!(
@@ -439,15 +440,15 @@ fn write_owner_residency(
     )
 }
 
-fn write_residency(res: rune::render::WindowResidency, out: &mut impl Write) -> io::Result<()> {
+fn write_residency(out: &mut impl Write, res: rune::render::WindowResidency) -> io::Result<()> {
     write!(
         out,
         ",\n    \"residency\": {{\n      \"deviceEpoch\": {},\n      \"windowId\": {},\n      \"gpuLogical\": ",
         res.device_epoch, res.window_id,
     )?;
-    write_owner_residency(res.gpu_logical_totals(), None, out)?;
+    write_owner_residency(out, res.gpu_logical_totals(), None)?;
     out.write_all(b",\n      \"cpuHeap\": ")?;
-    write_owner_residency(res.cpu_heap_totals(), None, out)?;
+    write_owner_residency(out, res.cpu_heap_totals(), None)?;
     out.write_all(b",\n      \"owners\": {")?;
     for (i, (owner, r)) in res.iter().enumerate() {
         out.write_all(if i == 0 {
@@ -457,12 +458,12 @@ fn write_residency(res: rune::render::WindowResidency, out: &mut impl Write) -> 
         })?;
         write_json_str(out, owner.as_str())?;
         out.write_all(b": ")?;
-        write_owner_residency(r, Some(owner.domain().as_str()), out)?;
+        write_owner_residency(out, r, Some(owner.domain().as_str()))?;
     }
     out.write_all(b"\n      }\n    }")
 }
 
-fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
+fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     let seq_base = exp.frames.first().map_or(0, |f| f.seq);
     let at_base_us = exp.frames.first().map_or(0, |f| f.at_us);
     write!(
@@ -470,12 +471,10 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         "{{\n    \"seqBase\": {seq_base},\n    \"atBaseUs\": {at_base_us},\n    \"cols\": [\"dSeq\",\"dAtUs\",\"outcome\",\"workUs\",\"pacingUs\",\"inToFrUs\",\"pollN\",\"flags\",\"allocB\",\"allocN\",\"stages\",\"hostSpans\",\"omittedHostUs\",\"rtUninstrUs\",\"topSys\",\"topSysUs\"],\n    \"rows\": ["
     )?;
     for (i, f) in exp.frames.iter().enumerate() {
-        let d_seq = i128::from(f.seq) - i128::from(seq_base);
-        let d_at = i128::from(f.at_us) - i128::from(at_base_us);
         out.write_all(if i == 0 { b"\n      [" } else { b",\n      [" })?;
-        write_i128(out, d_seq)?;
+        write_i128(out, i128::from(f.seq) - i128::from(seq_base))?;
         out.write_all(b",")?;
-        write_i128(out, d_at)?;
+        write_i128(out, i128::from(f.at_us) - i128::from(at_base_us))?;
         write_comma_u64(out, outcome_index(f.outcome) as u64)?;
         write_comma_opt_u64(out, f.work_us.map(u64::from))?;
         write_comma_u64(out, u64::from(f.pacing_us))?;
@@ -489,15 +488,14 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
             out.write_all(b"[")?;
             let mut first = true;
             for (idx, &us) in f.stages_us.iter().enumerate() {
-                if us == 0 {
-                    continue;
+                if us != 0 {
+                    if !first {
+                        out.write_all(b",")?;
+                    }
+                    first = false;
+                    write_u64(out, idx as u64)?;
+                    write_comma_u64(out, u64::from(us))?;
                 }
-                if !first {
-                    out.write_all(b",")?;
-                }
-                first = false;
-                write_u64(out, idx as u64)?;
-                write_comma_u64(out, u64::from(us))?;
             }
             out.write_all(b"]")?;
         } else {
@@ -519,19 +517,15 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
             out.write_all(b"null")?;
         }
         write_comma_opt_u64(out, f.host_valid().then_some(u64::from(f.omitted_host_us)))?;
-        write_comma_opt_u64(
-            out,
-            (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us)),
-        )?;
+        let uninstr =
+            (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us));
+        write_comma_opt_u64(out, uninstr)?;
         out.write_all(b",")?;
-        write_opt_str(out, f.top_system)?;
+        write_opt(out, f.top_system, write_json_str)?;
         write_comma_opt_u64(out, f.top_system.map(|_| u64::from(f.top_system_us)))?;
         out.write_all(b"]")?;
     }
-    if !exp.frames.is_empty() {
-        out.write_all(b"\n    ")?;
-    }
-    out.write_all(b"]\n  }")
+    close_array(out, exp.frames.is_empty(), b"]\n  }")
 }
 
 pub(crate) fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
@@ -579,13 +573,6 @@ fn write_json_escaped_inner(out: &mut impl Write, s: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn write_opt_str(out: &mut impl Write, v: Option<&str>) -> io::Result<()> {
-    match v {
-        Some(s) => write_json_str(out, s),
-        None => out.write_all(b"null"),
-    }
-}
-
 fn write_f32(out: &mut impl Write, v: f32) -> io::Result<()> {
     if !v.is_finite() {
         out.write_all(b"null")
@@ -594,25 +581,11 @@ fn write_f32(out: &mut impl Write, v: f32) -> io::Result<()> {
     }
 }
 
-fn write_opt_f32(out: &mut impl Write, v: Option<f32>) -> io::Result<()> {
-    match v {
-        Some(n) => write_f32(out, n),
-        None => out.write_all(b"null"),
-    }
-}
-
 fn write_f64(out: &mut impl Write, v: f64) -> io::Result<()> {
     if !v.is_finite() {
         out.write_all(b"null")
     } else {
         write!(out, "{}", if v == 0.0 { 0.0 } else { v })
-    }
-}
-
-fn write_opt_f64(out: &mut impl Write, v: Option<f64>) -> io::Result<()> {
-    match v {
-        Some(n) => write_f64(out, n),
-        None => out.write_all(b"null"),
     }
 }
 
@@ -645,9 +618,7 @@ fn write_comma_u64(out: &mut impl Write, n: u64) -> io::Result<()> {
 
 #[inline]
 fn write_i128(out: &mut impl Write, n: i128) -> io::Result<()> {
-    let mut buf = [0u8; 40];
-    let mut v = n.unsigned_abs();
-    let mut i = buf.len();
+    let (mut buf, mut v, mut i) = ([0u8; 40], n.unsigned_abs(), 40);
     loop {
         i -= 1;
         buf[i] = b'0' + (v % 10) as u8;
@@ -663,20 +634,6 @@ fn write_i128(out: &mut impl Write, n: i128) -> io::Result<()> {
     out.write_all(&buf[i..])
 }
 
-fn write_opt_u32(out: &mut impl Write, v: Option<u32>) -> io::Result<()> {
-    match v {
-        Some(n) => write_u64(out, u64::from(n)),
-        None => out.write_all(b"null"),
-    }
-}
-
-fn write_opt_u64(out: &mut impl Write, v: Option<u64>) -> io::Result<()> {
-    match v {
-        Some(n) => write_u64(out, n),
-        None => out.write_all(b"null"),
-    }
-}
-
 #[inline]
 fn write_comma_opt_u64(out: &mut impl Write, v: Option<u64>) -> io::Result<()> {
     match v {
@@ -685,33 +642,21 @@ fn write_comma_opt_u64(out: &mut impl Write, v: Option<u64>) -> io::Result<()> {
     }
 }
 
-fn write_opt_i64(out: &mut impl Write, v: Option<i64>) -> io::Result<()> {
-    match v {
-        Some(n) => write_i128(out, i128::from(n)),
-        None => out.write_all(b"null"),
-    }
-}
-
 fn write_us_as_ms(out: &mut impl Write, us: u64) -> io::Result<()> {
     let mut buf = [0u8; 24];
     let (whole, frac) = (us / 1_000, (us % 1_000) as u16);
     let mut pos = buf.len();
     if frac != 0 {
-        let digits = [
-            (frac / 100) as u8,
-            ((frac / 10) % 10) as u8,
-            (frac % 10) as u8,
-        ];
-        let keep = if digits[2] != 0 {
-            3
-        } else if digits[1] != 0 {
-            2
-        } else {
-            1
-        };
-        for &d in digits[..keep].iter().rev() {
+        let mut f = frac;
+        let mut n = 3;
+        while f % 10 == 0 {
+            f /= 10;
+            n -= 1;
+        }
+        for _ in 0..n {
             pos -= 1;
-            buf[pos] = b'0' + d;
+            buf[pos] = b'0' + (f % 10) as u8;
+            f /= 10;
         }
         pos -= 1;
         buf[pos] = b'.';
@@ -723,17 +668,8 @@ fn write_us_as_ms(out: &mut impl Write, us: u64) -> io::Result<()> {
 fn write_signed_us_as_ms(out: &mut impl Write, us: i128) -> io::Result<()> {
     if us < 0 {
         out.write_all(b"-")?;
-        write_us_as_ms(out, us.unsigned_abs().min(u128::from(u64::MAX)) as u64)
-    } else {
-        write_us_as_ms(out, (us as u128).min(u128::from(u64::MAX)) as u64)
     }
-}
-
-fn write_opt_us_as_ms(out: &mut impl Write, us: Option<u64>) -> io::Result<()> {
-    match us {
-        Some(v) => write_us_as_ms(out, v),
-        None => out.write_all(b"null"),
-    }
+    write_us_as_ms(out, us.unsigned_abs().min(u128::from(u64::MAX)) as u64)
 }
 
 fn write_bin_range(out: &mut impl Write, range: Option<BinRange>) -> io::Result<()> {
@@ -743,10 +679,10 @@ fn write_bin_range(out: &mut impl Write, range: Option<BinRange>) -> io::Result<
     out.write_all(b"[")?;
     write_us_as_ms(out, nanos_to_us_round_u64(r.lower.as_nanos()))?;
     out.write_all(b", ")?;
-    match r.upper_exclusive {
-        Some(hi) => write_us_as_ms(out, nanos_to_us_round_u64(hi.as_nanos()))?,
-        None => out.write_all(b"null")?,
-    }
+    let hi = r
+        .upper_exclusive
+        .map(|h| nanos_to_us_round_u64(h.as_nanos()));
+    write_opt(out, hi, write_us_as_ms)?;
     out.write_all(b"]")
 }
 
@@ -756,13 +692,13 @@ fn write_cache_counts(out: &mut impl Write, counts: CacheCounts) -> io::Result<(
         "{{ \"hits\": {}, \"misses\": {}, \"hitRate\": ",
         counts.hits, counts.misses
     )?;
-    write_opt_f64(out, counts.hit_rate())?;
+    write_opt(out, counts.hit_rate(), write_f64)?;
     out.write_all(b" }")
 }
 
 /// Pure-integer proleptic Gregorian UTC RFC 3339 formatter (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
 /// Writes `null` when the computed year exceeds 4 digits (`> 9999`).
-fn format_utc_iso8601_ms(ms: u64, out: &mut impl Write) -> io::Result<()> {
+fn format_utc_iso8601_ms(out: &mut impl Write, ms: u64) -> io::Result<()> {
     let (total_secs, millis) = (ms / 1_000, ms % 1_000);
     let secs_of_day = total_secs % 86_400;
     let days = (total_secs / 86_400) as i64;
