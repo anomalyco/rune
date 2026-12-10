@@ -218,7 +218,7 @@ pub fn classify_diagram_path(
 struct CachedEntry {
     key: DiagramPathKey,
     spec: DiagramPathSpec,
-    texels: Vec<[u32; 4]>,
+    texels: Box<[[u32; 4]]>,
     bbox: [f32; 4],
     stats: DiagramBuildStats,
     last_used: u64,
@@ -599,7 +599,7 @@ impl DiagramPathCache {
         self.hits = self.hits.saturating_add(1);
         let entry = &mut self.entries[idx];
         entry.last_used = self.clock;
-        Some((entry.texels.as_slice(), entry.bbox, entry.stats))
+        Some((entry.texels.as_ref(), entry.bbox, entry.stats))
     }
 
     #[inline]
@@ -659,7 +659,7 @@ impl DiagramPathCache {
         self.entries.push(CachedEntry {
             key,
             spec,
-            texels: compiled.texels,
+            texels: compiled.texels.into_boxed_slice(),
             bbox: compiled.bbox,
             stats: compiled.stats,
             last_used: self.clock,

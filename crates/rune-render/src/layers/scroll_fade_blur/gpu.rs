@@ -284,24 +284,19 @@ impl Renderer {
         device: &wgpu::Device,
         plus_lighter: bool,
     ) {
-        let mut modes: Vec<BlendMode> = Vec::new();
-        let mut has_sfb = false;
+        const _: () = assert!(BlendMode::COUNT <= 16);
+        let mut mode_bits = 0u16;
         for l in &self.layers.plan {
             if l.planned != Planned::Hidden && l.scroll_fade_blur.is_some() {
-                has_sfb = true;
-                if !modes.contains(&l.blend_mode) {
-                    modes.push(l.blend_mode);
-                }
+                mode_bits |= 1u16 << l.blend_mode.as_u8();
             }
         }
-        if !has_sfb {
+        if mode_bits == 0 {
             return;
         }
-        if !modes.contains(&BlendMode::Normal) {
-            modes.push(BlendMode::Normal);
-        }
-        if plus_lighter && !modes.contains(&BlendMode::PlusLighter) {
-            modes.push(BlendMode::PlusLighter);
+        mode_bits |= 1u16 << BlendMode::Normal.as_u8();
+        if plus_lighter {
+            mode_bits |= 1u16 << BlendMode::PlusLighter.as_u8();
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
@@ -311,7 +306,10 @@ impl Renderer {
             .pipelines
             .get_or_insert_with(|| ScrollFadeBlurPipelines::new(device, &self.bind_layout));
         cache.ensure_pass1(device, layer_fmt);
-        for &mode in &modes {
+        for mode in BlendMode::ALL {
+            if (mode_bits & (1u16 << mode.as_u8())) == 0 {
+                continue;
+            }
             cache.ensure_pass2(device, main_fmt, mode);
             cache.ensure_pass2(device, layer_fmt, mode);
             for fmt in self.layers.explicit_formats.iter().copied().chain(self.extra.iter().map(|&(f, _)| f)) {

@@ -286,7 +286,7 @@ impl GpuResourceUsage {
         let total = self.total();
         let tex = self.texture_totals();
         let buf = self.buffer_totals();
-        let mut out = String::new();
+        let mut out = String::with_capacity(192);
         write!(
             out,
             "total={}B({}) textures={}B({}) buffers={}B({})",

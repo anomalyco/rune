@@ -26,7 +26,7 @@ use crate::fonts::system_fonts::LoadedFiles;
 /// Callers beyond this bound fall back to an isolated per-`TextSystem` collection.
 pub(crate) const MAX_CUSTOM_FONT_SETS: usize = 8;
 
-type FontSetKey = Vec<(usize, usize)>;
+type FontSetKey = Box<[(usize, usize)]>;
 type FontSetSlot = Arc<OnceLock<Arc<SharedDefaultFonts>>>;
 
 #[inline]
@@ -88,7 +88,7 @@ pub(crate) struct SharedFontParts {
 pub(crate) struct SharedDefaultFonts {
     collection: Collection,
     source_cache: SourceCache,
-    registered: Vec<FamilyId>,
+    registered: Box<[FamilyId]>,
     family_aliases: FamilyAliases,
     font_files: LoadedFiles,
     state: Arc<SharedCollectionState>,
@@ -108,7 +108,7 @@ impl SharedDefaultFonts {
             Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut family_aliases = FamilyAliases::new_shared();
         let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
-        let mut registered = Vec::new();
+        let mut registered = Vec::with_capacity(list.len());
         for data in list {
             let mut added = face_weights::register(&mut collection, &mut family_aliases, data);
             added.sort_unstable();
@@ -140,7 +140,7 @@ impl SharedDefaultFonts {
         Self {
             collection,
             source_cache: SourceCache::new_shared(),
-            registered,
+            registered: registered.into_boxed_slice(),
             family_aliases,
             font_files: LoadedFiles::new_shared(),
             state: Arc::new(SharedCollectionState::default()),
@@ -169,7 +169,7 @@ impl SharedDefaultFonts {
         SharedFontParts {
             collection: self.collection.clone(),
             source_cache: self.source_cache.clone(),
-            registered: self.registered.clone(),
+            registered: self.registered.to_vec(),
             family_aliases: self.family_aliases.clone(),
             font_files: self.font_files.clone(),
             state: Arc::clone(&self.state),

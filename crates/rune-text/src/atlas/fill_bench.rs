@@ -93,7 +93,7 @@ impl FillSet {
             let start = rune_core::time::now();
             let mut groups = outline::share_rows(&self.fills);
             let size = |g: &Vec<u32>| g.iter().map(|&i| self.fills[i as usize].rect[2] * self.fills[i as usize].rect[3]).sum::<u32>();
-            groups.sort_by_key(|g| std::cmp::Reverse(size(g)));
+            groups.sort_unstable_by_key(|g| std::cmp::Reverse(size(g)));
             let order = order.get_or_init(|| groups);
             go.store(true, Ordering::Release);
             work(order);
@@ -121,7 +121,8 @@ fn fill(store: &OutlineStore, fills: &[QueuedFill], group: &[u32], lanes: FillLa
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
 fn encode(store: &OutlineStore, fills: &[QueuedFill]) -> Vec<u8> {
     let texels = store.used_texels();
-    let mut out = MAGIC.to_vec();
+    let mut out = Vec::with_capacity(MAGIC.len() + 8 + texels.len() * 16 + fills.len() * 44);
+    out.extend_from_slice(&MAGIC);
     let mut put = |v: u32| out.extend_from_slice(&v.to_le_bytes());
     put(texels.len() as u32);
     texels.iter().flatten().for_each(|&v| put(v));

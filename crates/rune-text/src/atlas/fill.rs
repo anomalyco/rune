@@ -167,8 +167,12 @@ impl Atlas {
     }
 
     fn take_fills_as(&mut self, ran: ResidencyEvent) -> Vec<(usize, Vec<QueuedFill>)> {
-        let mut out = Vec::new();
-        for (page, keys) in std::mem::take(&mut self.fills).into_iter().enumerate() {
+        if self.fills.is_empty() {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut self.fills);
+        let mut out = Vec::with_capacity(pending.len());
+        for (page, keys) in pending.into_iter().enumerate() {
             let mut fills = Vec::with_capacity(keys.len());
             for key in keys {
                 // A key whose page went since may live on another page now, queued there.

@@ -471,6 +471,7 @@ impl SaveCoordinator {
                 FinishSpawnAction::Done
             }
         };
+        drop(s);
         self.spawn_done.notify_all();
         action
     }

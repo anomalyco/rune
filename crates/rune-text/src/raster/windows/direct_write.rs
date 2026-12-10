@@ -65,10 +65,13 @@ pub(crate) struct DirectWrite {
 struct Source {
     resource: IDWriteFontResource,
     /// The `gasp` ranges (max ppem, behaviour) when its version is 1 or later.
-    gasp: Option<Vec<(u16, u16)>>,
+    gasp: Option<Box<[(u16, u16)]>>,
     /// The font has TrueType bytecode (`maxp.maxSizeOfInstructions` above zero).
     hinted: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Source>() <= 32);
 
 impl DirectWrite {
     /// The shared DirectWrite factory, or None where the system lacks variable-font support
@@ -265,7 +268,7 @@ fn rendering_mode(source: &Source, ppem: f32) -> (DWRITE_RENDERING_MODE, f32) {
     if ppem > 20.0 || !source.hinted { (DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, ppem) } else { (DWRITE_RENDERING_MODE_NATURAL, gdi) }
 }
 
-fn gasp(font: &FontRef<'_>) -> Option<Vec<(u16, u16)>> {
+fn gasp(font: &FontRef<'_>) -> Option<Box<[(u16, u16)]>> {
     let t = font.table_data(Tag::new(b"gasp"))?;
     let t = t.as_bytes();
     let u16_at = |i: usize| t.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));

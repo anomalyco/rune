@@ -6,6 +6,7 @@
 //! When disabled (default in ordinary builds), the hot draw/upload paths execute a single relaxed
 //! atomic load and perform zero per-glyph work or heap allocations.
 
+use std::fmt::{self, Write as _};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -508,22 +509,23 @@ impl GlyphPackStats {
 
     /// Formats a single-line telemetry summary suitable for `frame-profile` logs.
     pub fn format_summary(&self) -> String {
-        let pct = self
-            .eligible_glyph_pct()
-            .map_or_else(|| "n/a".to_owned(), |p| format!("{p:.1}%"));
+        struct FmtPct(Option<f64>);
+        impl fmt::Display for FmtPct {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self.0 {
+                    Some(p) => write!(f, "{p:.1}%"),
+                    None => f.write_str("n/a"),
+                }
+            }
+        }
+        struct FmtBucket(GlyphPackReasonBucket);
+        impl fmt::Display for FmtBucket {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}/{}", self.0.draws, self.0.glyphs)
+            }
+        }
+        let pct = FmtPct(self.eligible_glyph_pct());
         let r = &self.reject_reasons;
-        let b = |x: GlyphPackReasonBucket| format!("{}/{}", x.draws, x.glyphs);
-        let reasons = format!(
-            "lcd={} rot={} emoji={} fade={} mixed={} style_ovf={} pass={} other={}",
-            b(r.subpixel_lcd),
-            b(r.rotated_transformed),
-            b(r.color_emoji),
-            b(r.gradient_clip_fade),
-            b(r.mixed_with_non_glyph),
-            b(r.style_table_overflow),
-            b(r.non_plain_pass),
-            b(r.invalid_or_other_glyph),
-        );
         let (d, i, g, ge) = (
             self.emitted_draws,
             self.emitted_instances,
@@ -560,13 +562,25 @@ impl GlyphPackStats {
             self.cpu_instances_cap_bytes,
             self.gpu_instances_cap_bytes,
         );
-        format!(
+        let mut out = String::with_capacity(288);
+        write!(
+            out,
             "draws={d} inst={i} glyphs={g} gray_elig={ge} whole_runs={wr}/{wg} ({pct}) \
-             non_elig={nd}/{ng} [{reasons}] unmeasured={ud}/{ug} \
-             bytes={cb}B->{hb}B+{sb}B(style) save={gs}B(gross)/{ns}B(net) \
+             non_elig={nd}/{ng} [lcd={} rot={} emoji={} fade={} mixed={} style_ovf={} pass={} other={}] \
+             unmeasured={ud}/{ug} bytes={cb}B->{hb}B+{sb}B(style) save={gs}B(gross)/{ns}B(net) \
              spans=split:{sp}/unsplit:{un} binds=pipe:{pb}/bg:{bg}/vb:{vb} \
-             upload={us}spans/{ub}B cap=cpu:{cc}B/gpu:{gc}B"
+             upload={us}spans/{ub}B cap=cpu:{cc}B/gpu:{gc}B",
+            FmtBucket(r.subpixel_lcd),
+            FmtBucket(r.rotated_transformed),
+            FmtBucket(r.color_emoji),
+            FmtBucket(r.gradient_clip_fade),
+            FmtBucket(r.mixed_with_non_glyph),
+            FmtBucket(r.style_table_overflow),
+            FmtBucket(r.non_plain_pass),
+            FmtBucket(r.invalid_or_other_glyph),
         )
+        .ok();
+        out
     }
 }
 
