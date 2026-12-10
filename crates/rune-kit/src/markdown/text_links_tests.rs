@@ -30,11 +30,7 @@ fn link_inline_links_custom_patterns_and_respects_excluded_ranges() {
     assert!(edits.is_empty(), "no replacement text -> no edits");
     assert_eq!(linked.text, inl.text);
 
-    let targets: Vec<(&str, &str)> = linked
-        .links
-        .iter()
-        .map(|(a, b, u)| (&linked.text[*a..*b], u.as_str()))
-        .collect();
+    let targets: Vec<(&str, &str)> = linked.links.iter().map(|(a, b, u)| (&linked.text[*a..*b], u.as_str())).collect();
     assert_eq!(
         targets,
         [
@@ -45,12 +41,8 @@ fn link_inline_links_custom_patterns_and_respects_excluded_ranges() {
             ("#123", "issue:123"),
         ]
     );
-    let link_spans: Vec<(usize, usize)> = linked
-        .spans
-        .iter()
-        .filter(|s| s.2 == Style::Link)
-        .map(|&(a, b, _)| (a as usize, b as usize))
-        .collect();
+    let link_spans: Vec<(usize, usize)> =
+        linked.spans.iter().filter(|s| s.2 == Style::Link).map(|&(a, b, _)| (a as usize, b as usize)).collect();
     let link_ranges: Vec<(usize, usize)> = linked.links.iter().map(|&(a, b, _)| (a, b)).collect();
     assert_eq!(link_spans, link_ranges);
 }
@@ -71,10 +63,7 @@ fn emphasis_does_not_split_runs_and_preserves_surrounding_styles() {
 
     // Emphasis never splits a run: the whole paragraph is passed as one run.
     assert_eq!(*seen.borrow(), ["Check see @410/8 now and @410/8 and @410/8."]);
-    assert_eq!(
-        linked.text,
-        "Check see Block 410, parcel 8 now and Block 410, parcel 8 and Block 410, parcel 8."
-    );
+    assert_eq!(linked.text, "Check see Block 410, parcel 8 now and Block 410, parcel 8 and Block 410, parcel 8.");
     assert_eq!(edits.len(), 3);
 
     let strong_texts: Vec<&str> = linked
@@ -130,15 +119,8 @@ fn drops_invalid_empty_oob_non_boundary_and_overlapping_links() {
     .expect("valid links kept");
 
     assert_eq!(linked.text, "héllo Alpha@b Earth");
-    let targets: Vec<(&str, &str)> = linked
-        .links
-        .iter()
-        .map(|(a, b, u)| (&linked.text[*a..*b], u.as_str()))
-        .collect();
-    assert_eq!(
-        targets,
-        [("Alpha", "target:a"), ("@b", "target:b"), ("Earth", "target:world")]
-    );
+    let targets: Vec<(&str, &str)> = linked.links.iter().map(|(a, b, u)| (&linked.text[*a..*b], u.as_str())).collect();
+    assert_eq!(targets, [("Alpha", "target:a"), ("@b", "target:b"), ("Earth", "target:world")]);
 }
 
 #[test]
@@ -186,35 +168,20 @@ fn remap_span_map_moves_highlights_across_longer_shorter_and_emphasis_split_repl
     let m_parcel = find(src, "@410/8", Case::Sensitive);
     assert_eq!(m_parcel.len(), 2);
     assert_eq!(
-        smap.map_ranges(&m_parcel[0], &inl.text)
-            .into_iter()
-            .map(|r| &inl.text[r])
-            .collect::<Vec<_>>(),
+        smap.map_ranges(&m_parcel[0], &inl.text).into_iter().map(|r| &inl.text[r]).collect::<Vec<_>>(),
         ["Block 410, parcel 8"]
     );
     assert_eq!(
-        smap.map_ranges(&m_parcel[1], &inl.text)
-            .into_iter()
-            .map(|r| &inl.text[r])
-            .collect::<Vec<_>>(),
+        smap.map_ranges(&m_parcel[1], &inl.text).into_iter().map(|r| &inl.text[r]).collect::<Vec<_>>(),
         ["Block 410, parcel 8"]
     );
 
     let m_short = find(src, "@very-long-id", Case::Sensitive);
-    assert_eq!(
-        smap.map_ranges(&m_short[0], &inl.text)
-            .into_iter()
-            .map(|r| &inl.text[r])
-            .collect::<Vec<_>>(),
-        ["OK"]
-    );
+    assert_eq!(smap.map_ranges(&m_short[0], &inl.text).into_iter().map(|r| &inl.text[r]).collect::<Vec<_>>(), ["OK"]);
 
     let m_after = find(src, "after", Case::Sensitive);
     assert_eq!(
-        smap.map_ranges(&m_after[0], &inl.text)
-            .into_iter()
-            .map(|r| &inl.text[r])
-            .collect::<Vec<_>>(),
+        smap.map_ranges(&m_after[0], &inl.text).into_iter().map(|r| &inl.text[r]).collect::<Vec<_>>(),
         ["after"]
     );
 }
@@ -315,10 +282,7 @@ fn streaming_calls_text_links_only_for_arriving_blocks_and_keeps_settled_memoise
                 .text_links(rev, move |run| {
                     calls.borrow_mut().push(run.to_owned());
                     run.match_indices("@410/8")
-                        .map(|(at, m)| {
-                            TextLink::new(at..at + m.len(), "parcel:410/8")
-                                .text(format!("Parcel v{rev}"))
-                        })
+                        .map(|(at, m)| TextLink::new(at..at + m.len(), "parcel:410/8").text(format!("Parcel v{rev}")))
                         .collect()
                 })
                 .on_link(|_: &mut App, _| {})
@@ -334,12 +298,8 @@ fn streaming_calls_text_links_only_for_arriving_blocks_and_keeps_settled_memoise
         "Trailing open block ",
     );
     let calls = Rc::new(RefCell::new(Vec::new()));
-    let mut rt = Runtime::new(
-        App { src: base.into(), rev: 1, calls: calls.clone() },
-        view,
-        (520.0, 480.0),
-        Env::new(true, 1.0),
-    );
+    let mut rt =
+        Runtime::new(App { src: base.into(), rev: 1, calls: calls.clone() }, view, (520.0, 480.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(!calls.borrow().is_empty());
     calls.borrow_mut().clear();
@@ -393,7 +353,9 @@ fn text_links_integrates_with_link_targets_style_help_ring_and_tab_stops() {
                     out
                 })
                 .link_targets(move |url| url.starts_with("parcel:") || (allow_secret && url.starts_with("secret:")))
-                .link_style(move |url| url.starts_with("parcel:").then_some((Span::new(0, 0).bg(bg, 2.0), LinkPaint::new())))
+                .link_style(move |url| {
+                    url.starts_with("parcel:").then_some((Span::new(0, 0).bg(bg, 2.0), LinkPaint::new()))
+                })
                 .link_ring(|url| url.starts_with("parcel:").then_some((Color::WHITE, 1.0)))
                 .link_help(|url| Some(format!("Jump to {url}")))
                 .on_link(|s: &mut App, url| s.opened.push(url.to_owned()))
@@ -404,12 +366,8 @@ fn text_links_integrates_with_link_targets_style_help_ring_and_tab_stops() {
     let mut rt = Runtime::new(App::default(), view, (520.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let links: Vec<(String, Option<String>)> = rt
-        .elements()
-        .into_iter()
-        .filter(|e| e.role == "link")
-        .map(|e| (e.key.unwrap_or_default(), e.help))
-        .collect();
+    let links: Vec<(String, Option<String>)> =
+        rt.elements().into_iter().filter(|e| e.role == "link").map(|e| (e.key.unwrap_or_default(), e.help)).collect();
     assert_eq!(links, [("parcel:410/8".into(), Some("Jump to parcel:410/8".into()))]);
     assert!(rt.find("secret:9").is_none());
 
