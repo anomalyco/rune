@@ -520,7 +520,7 @@ impl RuntimeCore {
             let start = r0.saturating_add(1).max(range.start);
             let end = r1.min(range.end);
             let keys: Vec<String> = (start..end)
-                .filter_map(|r| v.keys.get(r).cloned())
+                .filter_map(|r| v.keys.get(r).map(|k| k.as_str().to_owned()))
                 .collect();
             for key in keys {
                 if let Some(hash) = self.mounted_row_hash(&list_path, &key, &g_path) {
@@ -547,7 +547,7 @@ impl RuntimeCore {
             let start = r0.saturating_add(1).max(range.start);
             let end = r1.min(range.end);
             let keys: Vec<String> = (start..end)
-                .filter_map(|r| v.keys.get(r).cloned())
+                .filter_map(|r| v.keys.get(r).map(|k| k.as_str().to_owned()))
                 .collect();
             for key in keys {
                 if let Some(hash) = self.mounted_row_hash(&list_path, &key, &g_path) {

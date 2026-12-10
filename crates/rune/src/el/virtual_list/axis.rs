@@ -336,7 +336,7 @@ impl super::VirtualList {
         }
         self.grid_cols = cols;
         let rows = self.row_count();
-        self.measured = vec![None; rows];
+        self.measured = vec![super::OptExtent::NONE; rows];
         self.known.clear();
         self.estimates = Vec::new();
         self.heights_cache.clear_stamp();

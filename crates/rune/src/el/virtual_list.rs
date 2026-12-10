@@ -14,14 +14,18 @@ mod estimates;
 mod extent_index;
 mod heights;
 mod mounted;
+mod opt_extent;
 mod places;
 mod reconcile;
+mod row_key;
 pub use anchor::ScrollAnchor;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
 pub(crate) use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
 pub(crate) use mounted::{PinnedFill, SelectBudget};
 pub(crate) use reconcile::{ExactNeed, SyncContext};
+pub(crate) use row_key::RowKey;
+use opt_extent::OptExtent;
 use places::Places;
 
 /// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
@@ -40,16 +44,16 @@ pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
 #[derive(Debug, Default)]
 pub(crate) struct VirtualList {
     /// Row keys in order; replace them with [`VirtualList::set_keys`].
-    pub keys: Vec<String>,
+    pub keys: Vec<RowKey>,
     places: Places,
     /// Each row's measured height, once it has been laid out, in `keys` order.
-    measured: Vec<Option<f32>>,
+    measured: Vec<OptExtent>,
     /// Each row's app-supplied known height (`El::virtual_row_heights`), in `keys` order; stays
     /// empty (zero allocations) when no known heights are supplied.
-    known: Vec<Option<f32>>,
+    known: Vec<OptExtent>,
     /// Unmeasured-only per-row estimates (`El::virtual_row_estimates`), in `keys` order; stays
     /// empty (zero allocations) when no unmeasured estimates are stored.
-    estimates: Vec<Option<f32>>,
+    estimates: Vec<OptExtent>,
     heights_cache: heights::HeightsCache,
     /// Rows excluded from scroll anchoring (`El::no_scroll_anchor`), in `keys` order; stays empty
     /// (zero allocations) until a row opts out.
@@ -260,8 +264,8 @@ impl VirtualList {
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i]));
-        if !quiet { self.entering.insert(self.keys[i].clone()); }
+        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(self.keys[i].as_str()));
+        if !quiet { self.entering.insert(self.keys[i].as_str().to_owned()); }
         quiet
     }
 
@@ -288,6 +292,7 @@ impl VirtualList {
     /// top before the change, to anchor the reader to: none when no row in view stays.
     #[cfg(test)]
     pub fn set_keys(&mut self, keys: Vec<String>, commit: u64, offset: Option<f64>) -> Option<(String, f64)> {
+        let keys = keys.into_iter().map(RowKey::from).collect();
         let (anchor, renamed) = self.set_keys_deduping(keys, commit, offset, false);
         assert!(renamed.is_empty(), "virtual row keys must be unique");
         anchor
@@ -299,7 +304,7 @@ impl VirtualList {
     #[allow(clippy::type_complexity)]
     pub(crate) fn set_keys_deduping(
         &mut self,
-        mut keys: Vec<String>,
+        mut keys: Vec<RowKey>,
         commit: u64,
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
@@ -311,7 +316,7 @@ impl VirtualList {
             let (places, renamed) = Places::from_keys_deduping(&mut keys);
             if n > 0 { self.keys_fresh = true; self.held = false; }
             let extents = RowExtentIndex::with_gap(row_len, f64::from(self.estimate), f64::from(self.gap));
-            self.finish_rekey(keys, places, vec![None; row_len], Vec::new(), Vec::new(), Vec::new(), vec![commit; n], extents);
+            self.finish_rekey(keys, places, vec![OptExtent::NONE; row_len], Vec::new(), Vec::new(), Vec::new(), vec![commit; n], extents);
             return (None, renamed);
         }
         self.materialize_pending();
@@ -344,8 +349,8 @@ impl VirtualList {
             }
             renamed
         };
-        if !known.iter().any(Option::is_some) { known = Vec::new(); }
-        if !estimates.iter().any(Option::is_some) { estimates = Vec::new(); }
+        if !known.iter().any(|k| k.is_some()) { known = Vec::new(); }
+        if !estimates.iter().any(|e| e.is_some()) { estimates = Vec::new(); }
         if !row_no_anchor.iter().any(|&v| v) { row_no_anchor = Vec::new(); }
         let effective_offset = (!(skip_anchor_on_reorder && all_existed)).then_some(offset).flatten();
         // A change that keeps none of the rows in view (a filter) leaves nothing to hold.
@@ -361,7 +366,7 @@ impl VirtualList {
             };
         }
         let extents = if grid_cols > 0 {
-            measured = vec![None; row_len];
+            measured = vec![OptExtent::NONE; row_len];
             known = Vec::new();
             estimates = Vec::new();
             RowExtentIndex::with_gap(row_len, f64::from(self.estimate), f64::from(self.gap))
@@ -375,7 +380,7 @@ impl VirtualList {
     #[allow(clippy::too_many_arguments)]
     fn carry_row(
         &self, idx: usize, old: Option<usize>, commit: u64,
-        born: &mut Vec<u64>, extents: &mut extent_index::ExtentBuilder, measured: &mut Vec<Option<f32>>, known: Option<&mut Vec<Option<f32>>>, estimates: Option<&mut Vec<Option<f32>>>, row_no_anchor: Option<&mut Vec<bool>>,
+        born: &mut Vec<u64>, extents: &mut extent_index::ExtentBuilder, measured: &mut Vec<OptExtent>, known: Option<&mut Vec<OptExtent>>, estimates: Option<&mut Vec<OptExtent>>, row_no_anchor: Option<&mut Vec<bool>>,
         all_existed: &mut bool, same_order: &mut bool, any_stayed: &mut bool,
     ) {
         match old {
@@ -383,9 +388,11 @@ impl VirtualList {
                 *any_stayed = true; *same_order &= i == idx;
                 born.push(self.born[i]);
                 if self.grid_cols == 0 {
-                    let (height, k, e) = (self.measured[i], self.known_height(i), self.row_estimate(i));
-                    extents.push(height.or(k).or(e).map(f64::from));
-                    measured.push(height);
+                    let m = self.measured[i];
+                    let k = self.known.get(i).copied().unwrap_or(OptExtent::NONE);
+                    let e = self.estimates.get(i).copied().unwrap_or(OptExtent::NONE);
+                    extents.push(m.to_option().or_else(|| k.to_option()).or_else(|| e.to_option()).map(f64::from));
+                    measured.push(m);
                     if let Some(ks) = known { ks.push(k); }
                     if let Some(es) = estimates { es.push(e); }
                 }
@@ -396,9 +403,9 @@ impl VirtualList {
                 born.push(commit);
                 if self.grid_cols == 0 {
                     extents.push(None);
-                    measured.push(None);
-                    if let Some(ks) = known { ks.push(None); }
-                    if let Some(es) = estimates { es.push(None); }
+                    measured.push(OptExtent::NONE);
+                    if let Some(ks) = known { ks.push(OptExtent::NONE); }
+                    if let Some(es) = estimates { es.push(OptExtent::NONE); }
                 }
                 if let Some(flags) = row_no_anchor { flags.push(false); }
             }
@@ -406,7 +413,7 @@ impl VirtualList {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_rekey(&mut self, keys: Vec<String>, places: Places, measured: Vec<Option<f32>>, known: Vec<Option<f32>>, estimates: Vec<Option<f32>>, row_no_anchor: Vec<bool>, born: Vec<u64>, mut extents: RowExtentIndex) {
+    fn finish_rekey(&mut self, keys: Vec<RowKey>, places: Places, measured: Vec<OptExtent>, known: Vec<OptExtent>, estimates: Vec<OptExtent>, row_no_anchor: Vec<bool>, born: Vec<u64>, mut extents: RowExtentIndex) {
         extents.advance_extents_gen_from(self.extents.extents_gen());
         self.places = places; self.measured = measured; self.known = known; self.estimates = estimates; self.row_no_anchor = row_no_anchor; self.born = born;
         self.keys = keys; self.extents = extents;
@@ -573,7 +580,7 @@ impl VirtualList {
             let lo = r * cols;
             let hi = (lo + cols).min(self.keys.len());
             if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
-                return Some((self.keys[i].clone(), pad + self.prefix(r)));
+                return Some((self.keys[i].as_str().to_owned(), pad + self.prefix(r)));
             }
         }
         None
@@ -593,7 +600,7 @@ impl VirtualList {
             let lo = r * cols;
             let hi = (lo + cols).min(self.keys.len());
             if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
-                return Some((self.keys[i].clone(), row_start));
+                return Some((self.keys[i].as_str().to_owned(), row_start));
             }
         }
         None
@@ -686,7 +693,7 @@ impl VirtualList {
         let range = self.visible_range(offset, false);
         range.clone().find(|&i| !self.is_row_no_anchor(i) && self.measured[self.row_of_item(i)].is_some())
             .or_else(|| (!self.known.is_empty()).then(|| range.into_iter().find(|&i| !self.is_row_no_anchor(i) && self.known_height(self.row_of_item(i)).is_some())).flatten())
-            .map(|i| (self.keys[i].clone(), pad + self.prefix(self.row_of_item(i))))
+            .map(|i| (self.keys[i].as_str().to_owned(), pad + self.prefix(self.row_of_item(i))))
             .or_else(|| self.first_visible(offset, |_| true))
     }
 
@@ -787,6 +794,9 @@ mod lazy_resize_tests;
 
 #[cfg(test)]
 mod overscan_tests;
+
+#[cfg(test)]
+mod packing_tests;
 
 #[cfg(test)]
 mod rebase_tests;

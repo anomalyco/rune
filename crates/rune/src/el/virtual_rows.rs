@@ -715,7 +715,7 @@ impl crate::el::virtual_list::VirtualList {
     pub(crate) fn retain_row_reads(&self) {
         if let Some(rows) = self.selection.pins.source().and_then(|s| s.rebuild()) {
             rows.retain_rows(|i| self.is_mounted(i) || self.keys.get(i).is_some_and(|key| {
-                self.focused_row.as_ref() == Some(key) || self.selection.pins.rows().contains(key)
+                self.focused_row.as_deref() == Some(key.as_str()) || self.selection.pins.rows().iter().any(|r| r == key)
             }));
         }
     }

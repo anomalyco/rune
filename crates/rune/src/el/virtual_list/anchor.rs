@@ -7,8 +7,13 @@ use std::ops::Range;
 use std::rc::Rc;
 
 #[cfg(test)]
+use super::RowKey;
+#[cfg(test)]
 use super::places::Places;
-use super::{SCENE_ORIGIN_SPAN, VIRTUAL_REBASE_THRESHOLD, VirtualList, extent_index::ExtentBuilder};
+use super::{
+    OptExtent, SCENE_ORIGIN_SPAN, VIRTUAL_REBASE_THRESHOLD, VirtualList,
+    extent_index::ExtentBuilder,
+};
 #[cfg(test)]
 use crate::runtime::HashSet;
 
@@ -270,7 +275,7 @@ impl VirtualList {
                 let rel = top + row_start - scroll_offset;
                 if rel < f64::from(self.viewport) {
                     return Some(ScrollAnchor::from_viewport_offset(
-                        self.keys[i].clone(),
+                        self.keys[i].as_str(),
                         rel,
                     ));
                 }
@@ -286,7 +291,7 @@ impl VirtualList {
             .measured
             .get(row)
             .copied()
-            .flatten()
+            .and_then(OptExtent::to_option)
             .or_else(|| self.known_height(row))
             .or_else(|| self.row_estimate(row))
         {
@@ -303,6 +308,7 @@ impl VirtualList {
         let mut builder = ExtentBuilder::new();
         for r in 0..rows {
             let explicit = self.measured[r]
+                .to_option()
                 .or_else(|| self.known_height(r))
                 .or_else(|| self.row_estimate(r))
                 .map(f64::from);
@@ -485,40 +491,40 @@ impl VirtualList {
         self.born
             .splice(range.clone(), std::iter::repeat_n(commit, added));
         self.measured
-            .splice(range.clone(), std::iter::repeat_n(None, added));
+            .splice(range.clone(), std::iter::repeat_n(OptExtent::NONE, added));
         if !self.known.is_empty() {
             self.known
-                .splice(range.clone(), std::iter::repeat_n(None, added));
-            if !self.known.iter().any(Option::is_some) {
+                .splice(range.clone(), std::iter::repeat_n(OptExtent::NONE, added));
+            if !self.known.iter().any(|k| k.is_some()) {
                 self.known.clear();
             }
         }
         let has_new_est = new_extents.is_some_and(|exts| exts.iter().any(Option::is_some));
         if !self.estimates.is_empty() || has_new_est {
             if self.estimates.is_empty() {
-                self.estimates.resize(prev_len, None);
+                self.estimates.resize(prev_len, OptExtent::NONE);
             }
             match new_extents {
                 Some(exts) => {
                     self.estimates.splice(
                         range.clone(),
                         exts.iter().map(|o| {
-                            o.map(|v| {
+                            OptExtent::from_option(o.map(|v| {
                                 if !v.is_finite() || v <= 0.0 {
                                     0.0
                                 } else {
                                     v as f32
                                 }
-                            })
+                            }))
                         }),
                     );
                 }
                 None => {
                     self.estimates
-                        .splice(range.clone(), std::iter::repeat_n(None, added));
+                        .splice(range.clone(), std::iter::repeat_n(OptExtent::NONE, added));
                 }
             }
-            if !self.estimates.iter().any(Option::is_some) {
+            if !self.estimates.iter().any(|e| e.is_some()) {
                 self.estimates = Vec::new();
             }
         }
@@ -529,7 +535,12 @@ impl VirtualList {
                 self.row_no_anchor = Vec::new();
             }
         }
+        let new_keys: Vec<RowKey> = new_keys.into_iter().map(RowKey::from).collect();
         if is_pure_append {
+            assert!(
+                u32::try_from(self.keys.len().saturating_add(added)).is_ok(),
+                "VirtualList row count exceeds u32::MAX"
+            );
             self.places.reserve(added);
             self.keys.reserve(added);
             for key in new_keys {
