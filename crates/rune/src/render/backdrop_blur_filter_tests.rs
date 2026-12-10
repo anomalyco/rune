@@ -10,7 +10,7 @@ use crate::render::{
     BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, Globals, Gpu, Kind,
     Offscreen, Renderer, pack_u64_f32, shader_consts,
 };
-use crate::runtime::types::Node;
+use crate::runtime::Node;
 use crate::{BackdropBlur, Color, ColorMatrix, El, Env, Runtime, Tx, el};
 
 fn srgb_color(r: u8, g: u8, b: u8) -> Color {
@@ -176,8 +176,8 @@ fn cpu_boot_pixels_match_exact_color_matrix_on_blurred_backdrop() {
 
     let run = |blur: BackdropBlur, tint: Option<Color>| -> [u8; 4] {
         let mut rt = Runtime::new(
-            (),
-            move |_, _| {
+            (w, h, bg, blur, tint),
+            |&(w, h, bg, blur, tint), _| {
                 let mut card = el().absolute(16.0, 12.0).size(64.0, 40.0).backdrop_blur(blur);
                 if let Some(c) = tint {
                     card = card.fill(c);
@@ -252,8 +252,8 @@ fn gpu_filtered_backdrop_blur_matches_cpu_boot_on_opaque_and_alpha_modifying_mat
 
     for &(label, blur, transparent_bg) in cases {
         let mut rt = Runtime::new(
-            (),
-            move |_, _| {
+            (w, h, transparent_bg, blur),
+            |&(w, h, transparent_bg, blur), _| {
                 let mut root = el().size(w as f32, h as f32);
                 if !transparent_bg {
                     root = root.fill(srgb_color(40, 60, 90));
