@@ -111,7 +111,7 @@ unsafe extern "C" fn observe(this: *mut AnyObject, cmd: Sel, key_path: *mut AnyO
 /// Checking `NSApp` before calling `NSApplication::sharedApplication` ensures queries before
 /// winit initializes its `WinitApplication` subclass never prematurely create a plain
 /// `NSApplication` (which would cause winit 0.30 to panic).
-fn existing_shared_app(mtm: MainThreadMarker) -> Option<Retained<NSApplication>> {
+pub(crate) fn existing_shared_app(mtm: MainThreadMarker) -> Option<Retained<NSApplication>> {
     // SAFETY: main thread (`mtm`); `NSApp` is AppKit's global `NSApplication *`, NULL until
     // `+[NSApplication sharedApplication]` (or winit's `WinitApplication`) initializes it.
     let raw: *mut AnyObject = unsafe { (&raw const NSApp).read() };
