@@ -640,10 +640,11 @@ fn trim_unused_drops_shader_modules_keeps_pipelines_and_rebuilds_lazily() {
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
 #[test]
-fn vulkan_disk_cache_releases_on_rest_and_reopens_lazily() {
+fn vulkan_disk_cache_releases_on_rest_respects_borrows_and_pins_external_clones() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let cache = for_device(&gpu.device).expect("live device cache");
     if cache.disk_cache_handle_open().is_none() {
+        assert!(super::borrow_pipeline_cache(&gpu.device).is_none());
         assert!(super::wgpu_pipeline_cache(&gpu.device).is_none());
         return;
     }
@@ -651,8 +652,17 @@ fn vulkan_disk_cache_releases_on_rest_and_reopens_lazily() {
     let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     r.wait_pinned();
     let mut resident = std::collections::HashMap::new();
-    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
 
+    // Active periodic trim_unused must NOT release the persistent PipelineCache handle.
+    r.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(true),
+        "trim_unused must keep Vulkan PipelineCache open during active drawing"
+    );
+
+    // Idle rest (give_back) flushes and releases the driver handle.
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
     let deadline = crate::time::now() + std::time::Duration::from_secs(2);
     while cache.disk_cache_handle_open() == Some(true) && crate::time::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -663,11 +673,26 @@ fn vulkan_disk_cache_releases_on_rest_and_reopens_lazily() {
         "give_back must release the Vulkan PipelineCache handle once flushed"
     );
 
-    // Lazy query reopens the handle from disk on demand.
-    assert!(super::wgpu_pipeline_cache(&gpu.device).is_some());
+    // Internal borrow lazily reopens and pins the handle while held; dropping allows release.
+    let guard = super::borrow_pipeline_cache(&gpu.device).expect("lazy reopen on internal borrow");
     assert_eq!(cache.disk_cache_handle_open(), Some(true));
-
-    // Clean trim_unused releases it again immediately.
-    r.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(true),
+        "active PipelineCacheGuard borrow must prevent release during give_back"
+    );
+    drop(guard);
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
     assert_eq!(cache.disk_cache_handle_open(), Some(false));
+
+    // External Gpu::pipeline_cache / wgpu_pipeline_cache clone reopens and pins across give_back.
+    let _external = super::wgpu_pipeline_cache(&gpu.device).expect("lazy reopen on external clone");
+    assert_eq!(cache.disk_cache_handle_open(), Some(true));
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(true),
+        "external PipelineCache clone must keep store handle pinned across give_back"
+    );
 }

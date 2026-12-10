@@ -9,9 +9,9 @@ pub use policy::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use policy::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
-#[cfg(any(target_os = "android", target_os = "linux", test))]
+#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
 pub(crate) use policy::pipeline_cache_enabled;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(in crate::render) use policy::apply_pipeline_cache;
 pub(crate) use policy::{choose_gpu_backend, discard_prewarm};
 #[cfg(test)]

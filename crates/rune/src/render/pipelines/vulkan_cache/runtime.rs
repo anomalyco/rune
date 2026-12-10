@@ -6,9 +6,9 @@ use std::sync::{Arc, OnceLock};
 
 use super::{
     BeginSpawn, CacheHandleEffect, CacheHandleEvent, CacheHandleState, CacheKeyInput, EnvOverride,
-    FinishStep, PrunePolicy, ReleaseDecision, SaveCoordinator, cache_file_path_in_dir,
-    compute_cache_key, env_allows_cache, parse_env_override, read_cache_file,
-    should_open_disk_cache, step_cache_handle, sync_cache_payload,
+    FinishSpawnAction, FinishStep, PrunePolicy, ReleaseDecision, SaveCoordinator, SyncOutcome,
+    cache_file_path_in_dir, compute_cache_key, env_allows_cache, parse_env_override,
+    read_cache_file, should_open_disk_cache, step_cache_handle, sync_cache_payload,
 };
 
 #[cfg(target_os = "linux")]
@@ -105,20 +105,41 @@ fn create_wgpu_pipeline_cache(
     }
 }
 
+/// Whether a caller is borrowing the cache for a single internal compile or cloning it externally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcquireMode {
+    /// Short-lived internal `PipelineCacheGuard` compile borrow (`active_borrows`).
+    InternalBorrow,
+    /// Long-lived external clone (`Gpu::pipeline_cache` / `Frame::pipeline_cache`; `pinned_external`).
+    ExternalPin,
+}
+
+/// Outcome of installing a lazily reopened `wgpu::PipelineCache` into [`DeviceDiskCache`].
+pub(crate) enum InstallReopenedResult {
+    /// Installed (or adopted an already-open handle); drop `discard` (if any) outside the lock.
+    Installed {
+        cache: wgpu::PipelineCache,
+        coordinator: Arc<SaveCoordinator>,
+        discard: Option<wgpu::PipelineCache>,
+    },
+    /// A newer disk save completed while reopening; drop `discard` outside the lock and re-read.
+    RetryStale { discard: wgpu::PipelineCache, key: [u8; 32], reopen_gen: u64 },
+}
+
 /// Action returned by [`DeviceDiskCache::request_release`] for the caller to run outside `store`.
 pub(crate) enum DiskReleaseAction {
-    /// Nothing to drop or flush (already released, deferred to an in-flight save, or shutting down).
+    /// Nothing to drop or flush (already released, pinned, deferred to in-flight save, or shutting down).
     None,
     /// Transitioned `Open -> Released`; drop this `wgpu::PipelineCache` outside the store lock.
     DropOutsideLock(wgpu::PipelineCache),
-    /// Unsaved pipelines exist; kick off an async flush that releases the handle once saved.
-    FlushThenRelease([u8; 32], Arc<SaveCoordinator>),
+    /// Unsaved pipelines exist; kick off an async flush that releases the handle for `ticket`.
+    FlushThenRelease([u8; 32], Arc<SaveCoordinator>, u64),
 }
 
 /// Per-device Vulkan `wgpu::PipelineCache` paired with its persistence key and async save
 /// coordinator. Held inside `DevicePipelineCache`'s store so device drop or loss releases the
-/// `wgpu::PipelineCache` handle before `wgpu::Device` drops, and `drop_shader_modules()` releases
-/// the handle after flushing until another pipeline compiles lazily.
+/// `wgpu::PipelineCache` handle before `wgpu::Device` drops, and `give_back()` / `clear_for_park()`
+/// releases the handle after flushing until another pipeline compiles lazily.
 pub(crate) struct DeviceDiskCache {
     handle: CacheHandleState<wgpu::PipelineCache>,
     key: [u8; 32],
@@ -208,36 +229,65 @@ impl DeviceDiskCache {
         (create_wgpu_pipeline_cache(device, initial_data.as_deref()), initial_hash)
     }
 
-    /// Attempts to acquire the live `wgpu::PipelineCache` handle; returns `Err(key)` when the
-    /// handle is currently `Released` and must be reopened outside locks via [`Self::reopen_handle`].
-    pub(crate) fn try_acquire(&mut self) -> Result<wgpu::PipelineCache, [u8; 32]> {
+    /// Attempts to acquire the live `wgpu::PipelineCache` handle; returns `Err((key, reopen_gen))`
+    /// when `Released` so the caller can reopen outside locks via [`Self::reopen_handle`].
+    pub(crate) fn try_acquire(
+        &mut self,
+        mode: AcquireMode,
+    ) -> Result<(wgpu::PipelineCache, Arc<SaveCoordinator>), ([u8; 32], u64)> {
         match step_cache_handle(&mut self.handle, CacheHandleEvent::Acquire) {
             CacheHandleEffect::Use { handle, .. } => {
-                self.coordinator.note_acquire();
-                Ok(handle)
+                match mode {
+                    AcquireMode::InternalBorrow => self.coordinator.begin_borrow(),
+                    AcquireMode::ExternalPin => self.coordinator.pin_external(),
+                }
+                Ok((handle, Arc::clone(&self.coordinator)))
             }
-            CacheHandleEffect::Reopen => Err(self.key),
+            CacheHandleEffect::Reopen => Err((self.key, self.coordinator.reopen_gen())),
             _ => unreachable!("Acquire only yields Use or Reopen"),
         }
     }
 
-    /// Installs a handle reopened outside locks, returning `(handle_to_use, optional_discard)` so
-    /// any race-losing handle is dropped outside the mutex.
+    /// Installs a handle reopened outside locks, rejecting stale reads if a newer disk save
+    /// bumped `reopen_gen` in the meantime.
     pub(crate) fn install_reopened(
         &mut self,
         fresh: wgpu::PipelineCache,
         loaded_hash: Option<[u8; 32]>,
-    ) -> (wgpu::PipelineCache, Option<wgpu::PipelineCache>) {
-        match step_cache_handle(&mut self.handle, CacheHandleEvent::InstallReopened(fresh)) {
+        observed_reopen_gen: u64,
+        mode: AcquireMode,
+    ) -> InstallReopenedResult {
+        let current_reopen_gen = self.coordinator.reopen_gen();
+        let stale = current_reopen_gen != observed_reopen_gen;
+        match step_cache_handle(
+            &mut self.handle,
+            CacheHandleEvent::InstallReopened { handle: fresh, stale },
+        ) {
             CacheHandleEffect::Use { handle, discard } => {
                 if discard.is_none() {
-                    self.coordinator.note_reopened(loaded_hash);
+                    self.coordinator.note_reopened(
+                        loaded_hash,
+                        observed_reopen_gen,
+                        matches!(mode, AcquireMode::ExternalPin),
+                    );
                 } else {
-                    self.coordinator.note_acquire();
+                    match mode {
+                        AcquireMode::InternalBorrow => self.coordinator.begin_borrow(),
+                        AcquireMode::ExternalPin => self.coordinator.pin_external(),
+                    }
                 }
-                (handle, discard)
+                InstallReopenedResult::Installed {
+                    cache: handle,
+                    coordinator: Arc::clone(&self.coordinator),
+                    discard,
+                }
             }
-            _ => unreachable!("InstallReopened only yields Use"),
+            CacheHandleEffect::RetryReopen { discard } => InstallReopenedResult::RetryStale {
+                discard,
+                key: self.key,
+                reopen_gen: current_reopen_gen,
+            },
+            _ => unreachable!("InstallReopened only yields Use or RetryReopen"),
         }
     }
 
@@ -273,7 +323,7 @@ impl DeviceDiskCache {
         (self.key, Arc::clone(&self.coordinator))
     }
 
-    /// Requests releasing the `wgpu::PipelineCache` handle on `trim_unused()` / `give_back()`.
+    /// Requests releasing the `wgpu::PipelineCache` handle on `give_back()` / `clear_for_park()`.
     pub(crate) fn request_release(&mut self) -> DiskReleaseAction {
         if matches!(self.handle, CacheHandleState::Released) {
             return DiskReleaseAction::None;
@@ -288,18 +338,18 @@ impl DeviceDiskCache {
                     _ => DiskReleaseAction::None,
                 }
             }
-            ReleaseDecision::FlushThenRelease => {
+            ReleaseDecision::FlushThenRelease { ticket } => {
                 let (key, coord) = self.save_handle();
-                DiskReleaseAction::FlushThenRelease(key, coord)
+                DiskReleaseAction::FlushThenRelease(key, coord, ticket)
             }
-            ReleaseDecision::DeferredToInFlightSave | ReleaseDecision::ShuttingDown => {
-                DiskReleaseAction::None
-            }
+            ReleaseDecision::DeferredToInFlightSave
+            | ReleaseDecision::Pinned
+            | ReleaseDecision::ShuttingDown => DiskReleaseAction::None,
         }
     }
 
     /// Releases the `wgpu::PipelineCache` handle after a save drained, only if `ticket` is still
-    /// current (no new `Acquire` or `mark_dirty` intervened).
+    /// current (no new borrow, external pin, or `mark_dirty` intervened).
     pub(crate) fn release_for_ticket(&mut self, ticket: u64) -> Option<wgpu::PipelineCache> {
         if !self.coordinator.can_release_for_ticket(ticket) {
             return None;
@@ -313,60 +363,93 @@ impl DeviceDiskCache {
     /// Spawns a single background save worker when new pipelines were compiled and a valid
     /// cache directory is resolved. `snapshot` retrieves a fresh `PipelineCache::get_data()`
     /// blob via a weak device-cache reference so no strong GPU handles are held across I/O;
-    /// `on_release` drops the driver handle outside locks if a deferred release was armed.
+    /// `on_release` drops the driver handle outside locks if a verified release ticket drained.
     pub(crate) fn flush_async_with_release(
         key: [u8; 32],
         coordinator: Arc<SaveCoordinator>,
-        release_when_idle: bool,
-        snapshot: impl Fn() -> Option<Vec<u8>> + Send + 'static,
-        on_release: impl Fn(u64) + Send + 'static,
+        release_ticket: Option<u64>,
+        snapshot: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static,
+        on_release: impl Fn(u64) + Send + Sync + 'static,
     ) {
-        if !env_allows_cache(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref()) {
-            return;
-        }
-        let Some(dir) = platform_cache_dir() else {
-            return;
-        };
-        let first_gen = match coordinator.try_begin_spawn_for(release_when_idle) {
-            BeginSpawn::Spawn(gen_id) => gen_id,
-            BeginSpawn::AlreadyCleanRelease(ticket) => {
+        let cache_dir = env_allows_cache(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref())
+            .then(platform_cache_dir)
+            .flatten();
+        let Some(dir) = cache_dir else {
+            if let Some(ticket) = release_ticket
+                && coordinator.clear_unpersistable_dirty(ticket)
+            {
                 on_release(ticket);
-                return;
             }
-            BeginSpawn::Skip => return,
+            return;
         };
         let policy = platform_prune_policy();
-        let thread_coord = Arc::clone(&coordinator);
-        let spawn = std::thread::Builder::new().name("rune-vk-cache-save".into()).spawn(move || {
-            let coordinator = thread_coord;
-            let mut guard = FlushGuard { coordinator: Arc::clone(&coordinator), armed: true };
-            let mut current = Some(first_gen);
-            while let Some(gen_id) = current {
-                if coordinator.is_shutdown() {
+        let snapshot = Arc::new(snapshot);
+        let on_release = Arc::new(on_release);
+        let mut pending_release = release_ticket;
+        loop {
+            let (first_gen, prev_worker) = match coordinator.try_begin_spawn_for(pending_release) {
+                BeginSpawn::Spawn { gen_id, prev_worker } => (gen_id, prev_worker),
+                BeginSpawn::AlreadyCleanRelease(ticket) => {
+                    on_release(ticket);
                     return;
                 }
-                let persisted = match snapshot() {
-                    Some(bytes) => {
+                BeginSpawn::Skip => return,
+            };
+            // Join any previously finished worker BEFORE spawning the next worker or clearing
+            // `Spawning`, so `shutdown_and_join` never returns while an earlier worker is exiting.
+            if let Some(prev) = prev_worker {
+                prev.join().ok();
+            }
+            if coordinator.is_shutdown() {
+                coordinator.finish_spawn(None);
+                return;
+            }
+            let thread_coord = Arc::clone(&coordinator);
+            let thread_dir = dir.clone();
+            let thread_snap = Arc::clone(&snapshot);
+            let thread_rel = Arc::clone(&on_release);
+            let spawn =
+                std::thread::Builder::new().name("rune-vk-cache-save".into()).spawn(move || {
+                    let coordinator = thread_coord;
+                    let mut guard =
+                        FlushGuard { coordinator: Arc::clone(&coordinator), armed: true };
+                    let mut current = Some(first_gen);
+                    while let Some(gen_id) = current {
                         if coordinator.is_shutdown() {
                             return;
                         }
-                        sync_cache_payload(&dir, &key, &bytes, policy, &coordinator)
-                    }
-                    None => None,
-                };
-                match coordinator.finish_step_with_release(gen_id, persisted) {
-                    FinishStep::Continue(next) => current = Some(next),
-                    FinishStep::Done { release_ticket } => {
-                        guard.armed = false;
-                        if let Some(ticket) = release_ticket {
-                            on_release(ticket);
+                        let outcome = match thread_snap() {
+                            Some(bytes) => {
+                                if coordinator.is_shutdown() {
+                                    return;
+                                }
+                                sync_cache_payload(&thread_dir, &key, &bytes, policy, &coordinator)
+                            }
+                            None => SyncOutcome::Failed,
+                        };
+                        match coordinator.finish_step_with_release(gen_id, outcome) {
+                            FinishStep::Continue(next) => current = Some(next),
+                            FinishStep::Done { release_ticket } => {
+                                guard.armed = false;
+                                if let Some(ticket) = release_ticket {
+                                    thread_rel(ticket);
+                                }
+                                return;
+                            }
                         }
-                        return;
                     }
+                    guard.armed = false;
+                });
+            match coordinator.finish_spawn(spawn.ok()) {
+                FinishSpawnAction::Done => return,
+                FinishSpawnAction::Release(ticket) => {
+                    on_release(ticket);
+                    return;
+                }
+                FinishSpawnAction::Respawn { release_ticket } => {
+                    pending_release = release_ticket;
                 }
             }
-            guard.armed = false;
-        });
-        coordinator.finish_spawn(spawn.ok());
+        }
     }
 }

@@ -30,7 +30,9 @@ use std::{
 
 mod disk;
 
-pub(crate) use disk::{flush_pipeline_cache_async, note_pipeline_compiled, wgpu_pipeline_cache};
+pub(crate) use disk::{
+    borrow_pipeline_cache, flush_pipeline_cache_async, note_pipeline_compiled, wgpu_pipeline_cache,
+};
 
 use super::super::{Blend, dxbc, element_shader::MAX_SHADER_PIPELINES, layer_blur, variant};
 
@@ -654,11 +656,10 @@ impl DevicePipelineCache {
         drop((displaced, shader));
     }
 
-    /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts,
-    /// and on Linux/Android Vulkan releases (or flushes then releases) the persistent `wgpu::PipelineCache`.
+    /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts.
     /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn drop_shader_modules(self: &Arc<Self>) {
+    pub(crate) fn drop_shader_modules(&self) {
         let mut dropped = Vec::new();
         self.write(|s| {
             let push = |out: &mut Vec<wgpu::ShaderModule>, sh: dxbc::Shaders| { out.push(sh.vertex); out.push(sh.fragment); };
@@ -672,8 +673,6 @@ impl DevicePipelineCache {
             if let Some(m) = s.csd_corners_shader.take() { dropped.push(m); }
         });
         drop(dropped);
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        self.release_disk_cache();
     }
 
     fn read<R>(&self, f: impl FnOnce(&Store) -> R) -> Option<R> {

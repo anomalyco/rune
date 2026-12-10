@@ -24,11 +24,14 @@
 //! NVIDIA's own disk cache was disabled (`__GL_SHADER_DISK_CACHE=0`) or the user explicitly sets
 //! `RUNE_PIPELINE_CACHE=on`.
 //!
-//! On all other Vulkan adapters (Android, Linux Mesa RADV/Intel/NVK/llvmpipe, or when forced on),
-//! Rune drops the `wgpu::PipelineCache` handle after flushing to disk during `trim_unused()` /
-//! `give_back()` and reopens it lazily from `vk-*.bin` if another pipeline compiles later. Apps
-//! can also opt out process-wide via [`crate::App::pipeline_cache`] or
-//! [`crate::set_pipeline_cache`]; `RUNE_PIPELINE_CACHE=on|off` overrides the API setting.
+//! On all other Vulkan adapters (Android, Linux Mesa RADV/ANV/NVK/llvmpipe, or when forced on),
+//! Rune drops the `wgpu::PipelineCache` handle after flushing to disk during idle rest
+//! (`give_back()`) or park (`clear_for_park()`) — keeping it live across active `trim_unused()`
+//! frames — and reopens it lazily from `vk-*.bin` if another pipeline compiles later. Active
+//! internal compiles hold a `PipelineCacheGuard` borrow and external `Gpu::pipeline_cache()` /
+//! `Frame::pipeline_cache()` clones pin the handle open so in-flight or companion builds never
+//! detach from persistence. Apps can also opt out process-wide via [`crate::App::pipeline_cache`]
+//! or [`crate::set_pipeline_cache`]; `RUNE_PIPELINE_CACHE=on|off` overrides the API setting.
 //!
 //! # On-disk envelope (`RUNEVPC1`)
 //!
@@ -58,13 +61,15 @@ mod storage;
 pub(crate) use coordinator::SaveCoordinator;
 #[cfg(any(target_os = "android", target_os = "linux", test))]
 use coordinator::{
-    BeginSpawn, CacheHandleEffect, CacheHandleEvent, CacheHandleState, FinishStep,
-    ReleaseDecision, step_cache_handle,
+    BeginSpawn, CacheHandleEffect, CacheHandleEvent, CacheHandleState, FinishSpawnAction,
+    FinishStep, ReleaseDecision, step_cache_handle,
 };
 #[cfg(any(target_os = "android", target_os = "linux"))]
-pub(crate) use runtime::{DeviceDiskCache, DiskReleaseAction};
+pub(crate) use runtime::{
+    AcquireMode, DeviceDiskCache, DiskReleaseAction, InstallReopenedResult,
+};
 #[cfg(any(target_os = "android", target_os = "linux", test))]
-use storage::{PrunePolicy, read_cache_file, sync_cache_payload};
+use storage::{PrunePolicy, SyncOutcome, read_cache_file, sync_cache_payload};
 #[cfg(test)]
 use storage::{
     CacheRejectReason, decode_cache, encode_cache, is_expired_orphan_tmp,

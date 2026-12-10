@@ -110,17 +110,18 @@ impl<S: 'static> App<S> {
     /// Enables or opts out of Rune's persistent on-disk Vulkan `wgpu::PipelineCache` for devices
     /// created from here on, process-wide (see [`crate::set_pipeline_cache`]).
     ///
-    /// Defaults to `true`: Rune persists Vulkan pipelines on Android and Linux Mesa/llvmpipe
-    /// (releasing the driver `wgpu::PipelineCache` handle after flushing at trim/rest and
-    /// reopening lazily on demand) and automatically skips proprietary Linux NVIDIA drivers where
-    /// the driver's own shader disk cache already matches warm-start latency without pinning
-    /// `~12.4 MiB` of resident compiler memory.
+    /// Defaults to `true`: Rune persists Vulkan pipelines on Android and Linux Mesa
+    /// (RADV/ANV/NVK) and llvmpipe (releasing the driver `wgpu::PipelineCache` handle after
+    /// flushing on idle rest / park and reopening lazily on demand) and automatically skips
+    /// proprietary Linux NVIDIA drivers where the driver's own shader disk cache already matches
+    /// warm-start latency without pinning `~12.4 MiB` of resident compiler memory.
     ///
     /// Pass `false` to opt out of Rune's persistent Vulkan pipeline cache entirely (for example
     /// in memory-constrained long-running apps that prefer zero disk-cache I/O or driver cache
     /// overhead). Explicit `RUNE_PIPELINE_CACHE=on` or `RUNE_PIPELINE_CACHE=off` always overrides
-    /// this setting. Discards any prewarmed or parked GPU built under the previous setting;
-    /// ignored on non-Vulkan backends and the web.
+    /// this setting. On Android and Linux (when not overridden by `RUNE_PIPELINE_CACHE`),
+    /// discards any prewarmed or parked GPU built under the previous setting; ignored on macOS,
+    /// Windows, non-Vulkan backends, and the web.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};

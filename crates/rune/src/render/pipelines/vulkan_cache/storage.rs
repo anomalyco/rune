@@ -40,6 +40,20 @@ pub(crate) enum CacheRejectReason {
     ChecksumMismatch,
 }
 
+/// Result of attempting to synchronize a serialized `wgpu::PipelineCache` payload to disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncOutcome {
+    /// Payload hash matched the last on-disk blob (`wrote_disk: false`) or was written atomically
+    /// (`wrote_disk: true`). Safe to advance `flushed_gen`.
+    Persisted { hash: [u8; 32], wrote_disk: bool },
+    /// Driver returned an empty blob or an oversized blob whose stale cache file was removed.
+    /// Safe to advance `flushed_gen` without recording a persisted hash.
+    Cleared,
+    /// Snapshot was unavailable (already released or evicted) or the atomic disk write failed.
+    /// Must NOT advance `flushed_gen` or release the handle.
+    Failed,
+}
+
 /// Wraps `payload` in the validated `RUNEVPC1` envelope, returning `None` if `payload` is empty
 /// or exceeds [`MAX_CACHE_BYTES`].
 pub(crate) fn encode_cache(key: &[u8; 32], payload: &[u8]) -> Option<Vec<u8>> {
@@ -280,17 +294,21 @@ pub(crate) fn sync_cache_payload(
     bytes: &[u8],
     policy: PrunePolicy,
     coordinator: &SaveCoordinator,
-) -> Option<[u8; 32]> {
+) -> SyncOutcome {
     if bytes.is_empty() {
-        return None;
+        return SyncOutcome::Cleared;
     }
     if bytes.len() > MAX_CACHE_BYTES {
         remove_file_quiet(&cache_file_path_in_dir(dir, key));
         coordinator.clear_last_hash();
-        return None;
+        return SyncOutcome::Cleared;
     }
     let hash = *blake3::hash(bytes).as_bytes();
-    (!coordinator.should_write(&hash)
-        || write_cache_file_atomic_in_dir(dir, key, bytes, policy).is_ok())
-    .then_some(hash)
+    if !coordinator.should_write(&hash) {
+        return SyncOutcome::Persisted { hash, wrote_disk: false };
+    }
+    match write_cache_file_atomic_in_dir(dir, key, bytes, policy) {
+        Ok(_) => SyncOutcome::Persisted { hash, wrote_disk: true },
+        Err(_) => SyncOutcome::Failed,
+    }
 }

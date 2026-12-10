@@ -645,6 +645,7 @@ impl Renderer {
             self.uploads.trim_oversized();
         }
         self.drop_shader_modules();
+        self.release_pipeline_cache();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
@@ -664,8 +665,7 @@ impl Renderer {
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
     /// (keeping compiled `RenderPipeline`s and layouts warm; uncached pipelines rebuild lazily).
-    /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache`; on Linux/Android
-    /// Vulkan, releases (or flushes then releases) the persistent `wgpu::PipelineCache` handle.
+    /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache` via the attached GPU.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_shader_modules(&mut self) {
         self.shader = None;
@@ -676,6 +676,16 @@ impl Renderer {
         #[cfg(target_os = "windows")]
         if let Some(handle) = self.gpu_handle() {
             handle.with(|device, _| Self::clear_dx12_shader_cache(device));
+        }
+    }
+
+    /// Releases (or flushes then releases) the persistent Vulkan `wgpu::PipelineCache` handle at
+    /// idle rest (`give_back`) or park (`clear_for_park`), never during active `trim_unused`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn release_pipeline_cache(&mut self) {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
+            cache.release_disk_cache();
         }
     }
 
