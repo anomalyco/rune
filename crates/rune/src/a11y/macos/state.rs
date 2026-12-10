@@ -6,8 +6,147 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use crate::machine::Effects;
+use crate::time::Instant;
 
 use super::super::{Inbox, Shared};
+
+/// Idle duration without incoming `NSAccessibility` queries before a `Lazy`-mode direct-view
+/// activation lease expires and deactivates the accessibility tree.
+pub(crate) const IDLE_DEACTIVATE_DURATION: Duration = Duration::from_secs(30);
+
+/// Mode of the per-window macOS direct-view (`Lazy` mode) idle-deactivation lease.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DirectViewLease {
+    /// Window is inactive or owned by app-level `AppAxMode` (`AXManualAccessibility` /
+    /// `AXEnhancedUserInterface`); no idle timer is armed.
+    #[default]
+    Inactive,
+    /// Window was activated by a direct `NSView` accessibility query while `AppAxMode::Lazy`.
+    /// Holds a one-shot wake deadline at `due`; when `now >= due`, the adapter probes
+    /// `last_ax_query_elapsed`, `NSWorkspace` assistive tech, and `AppAxMode`.
+    Leased { due: Instant },
+    /// A due lease probe observed `NSWorkspace` VoiceOver or Switch Control active while
+    /// `AppAxMode::Lazy`. No background timer stays armed (`deadline() == None`); future
+    /// workspace display-option notifications or active turns re-check lazily at most once per
+    /// [`IDLE_DEACTIVATE_DURATION`].
+    HeldByWorkspaceAt { next_check: Instant },
+}
+
+impl DirectViewLease {
+    /// One-shot wake deadline for an active direct-view lease, or `None` when inactive or
+    /// deferred by an active system assistive client.
+    #[inline]
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        match *self {
+            Self::Leased { due } => Some(due),
+            Self::Inactive | Self::HeldByWorkspaceAt { .. } => None,
+        }
+    }
+}
+
+/// Inputs to [`step_direct_view_lease`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectViewEvent {
+    /// Direct `NSView` activation was observed while `AppAxMode::Lazy`.
+    Activated { now: Instant },
+    /// `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` fired; re-evaluate any
+    /// deferred [`DirectViewLease::HeldByWorkspaceAt`] lease on the next turn.
+    WorkspaceOptionsChanged { now: Instant },
+    /// End-of-turn check (`sync_core` / `sync_immediate`).
+    Turn { now: Instant },
+    /// Probe saw an incoming `NSAccessibility` query `elapsed` ago
+    /// (`elapsed < IDLE_DEACTIVATE_DURATION`); extend the one-shot deadline by the remaining window.
+    Renewed { now: Instant, elapsed: Duration },
+    /// Probe saw `NSWorkspace` VoiceOver or Switch Control active; disarm the background timer
+    /// until workspace options change or the next lazy active-turn check.
+    DeferredByWorkspaceAt { now: Instant },
+    /// Lease expired and deactivated, ownership transferred to `AppAxMode`, or window deactivated.
+    Disarmed,
+}
+
+/// Side effect emitted by [`step_direct_view_lease`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectViewEffect {
+    /// Probe `last_ax_query_elapsed`, `workspace_at_active`, and `AppAxMode` now.
+    CheckLease,
+}
+
+/// Pure transition for [`DirectViewLease`].
+pub(crate) fn step_direct_view_lease(
+    state: &mut DirectViewLease,
+    event: DirectViewEvent,
+) -> Effects<DirectViewEffect> {
+    match event {
+        DirectViewEvent::Activated { now } => {
+            *state = DirectViewLease::Leased { due: now + IDLE_DEACTIVATE_DURATION };
+            Effects::none()
+        }
+        DirectViewEvent::WorkspaceOptionsChanged { now } => {
+            if matches!(*state, DirectViewLease::HeldByWorkspaceAt { .. }) {
+                *state = DirectViewLease::Leased { due: now };
+            }
+            Effects::none()
+        }
+        DirectViewEvent::Turn { now } => match *state {
+            DirectViewLease::Inactive => Effects::none(),
+            DirectViewLease::Leased { due } if now >= due => {
+                Effects::one(DirectViewEffect::CheckLease)
+            }
+            DirectViewLease::HeldByWorkspaceAt { next_check } if now >= next_check => {
+                Effects::one(DirectViewEffect::CheckLease)
+            }
+            DirectViewLease::Leased { .. } | DirectViewLease::HeldByWorkspaceAt { .. } => {
+                Effects::none()
+            }
+        },
+        DirectViewEvent::Renewed { now, elapsed } => {
+            let remaining = IDLE_DEACTIVATE_DURATION
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(1));
+            *state = DirectViewLease::Leased { due: now + remaining };
+            Effects::none()
+        }
+        DirectViewEvent::DeferredByWorkspaceAt { now } => {
+            *state = DirectViewLease::HeldByWorkspaceAt {
+                next_check: now + IDLE_DEACTIVATE_DURATION,
+            };
+            Effects::none()
+        }
+        DirectViewEvent::Disarmed => {
+            *state = DirectViewLease::Inactive;
+            Effects::none()
+        }
+    }
+}
+
+/// Result of attempting to expire a window's direct-view pin under [`AppAxRegistry`]'s lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectViewExpireResult {
+    /// `AppAxMode` is `Lazy` and `direct_view_active` cleared `true -> false`.
+    Expired,
+    /// `AppAxMode` is pinned (`Active` or `HeldByWorkspaceAt`); any stale direct-view pin was
+    /// cleared so a subsequent `AppAxMode -> Lazy` transition deactivates the window cleanly.
+    OwnedByAppAx,
+    /// Window was not direct-view pinned (already cleared or registry dropped).
+    NotPinned,
+}
+
+/// Outcome of polling a macOS direct-view idle lease at a host turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseTickOutcome {
+    /// Lease is inactive or not yet due.
+    NotDue,
+    /// Probe ran and kept the tree active (recent AX query, workspace AT active, or `AppAxMode`
+    /// pinned).
+    KeptActive,
+    /// Lease expired in `AppAxMode::Lazy` with `!workspace_at_active` and `>= 30 s` idle:
+    /// `direct_view_active` was cleared, `lease` was disarmed, and `Inbox::deactivate` was
+    /// pushed to `shared`.
+    Deactivated,
+}
 
 /// The two `NSApplication` accessibility attributes assistive and window-management
 /// clients set to request lazy accessibility activation on macOS.
@@ -159,6 +298,21 @@ pub(crate) struct WindowRegistration {
     id: u64,
 }
 
+impl WindowRegistration {
+    /// Atomically checks `AppAxMode` under the owning registry lock, clears `direct_view_active`,
+    /// and queues `Inbox::deactivate` before releasing the lock (waking outside the lock).
+    pub(crate) fn try_expire_direct_view(
+        &self,
+        direct_view_active: &AtomicBool,
+        shared: &Shared,
+    ) -> DirectViewExpireResult {
+        let Some(registry) = self.registry.upgrade() else {
+            return DirectViewExpireResult::NotPinned;
+        };
+        registry.try_expire_direct_view(direct_view_active, shared)
+    }
+}
+
 impl Drop for WindowRegistration {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
@@ -190,10 +344,14 @@ impl AppAxRegistry {
                 shared: Arc::downgrade(shared),
                 direct_view_active: Arc::clone(&direct_view_active),
             });
-            (id, inner.mode.is_active())
+            let active = inner.mode.is_active();
+            if active {
+                shared.enqueue(Inbox::activate);
+            }
+            (id, active)
         };
         if activate_now {
-            shared.push(Inbox::activate);
+            shared.wake();
         }
         (
             WindowRegistration { registry: Arc::downgrade(self), id },
@@ -210,6 +368,34 @@ impl AppAxRegistry {
         if !inner.mode.is_active() {
             direct_view_active.store(true, Ordering::Release);
         }
+    }
+
+    /// Atomically checks `AppAxMode` under the registry lock, clears `direct_view_active`,
+    /// and enqueues `Inbox::deactivate` before releasing the lock (calling `wake()` outside all
+    /// locks). Pairing the enqueue with `apply_event` under the same registry lock prevents a
+    /// concurrent `AXManualAccessibility` / `AXEnhancedUserInterface` activation from being
+    /// overwritten by a stale deactivation.
+    pub(crate) fn try_expire_direct_view(
+        &self,
+        direct_view_active: &AtomicBool,
+        shared: &Shared,
+    ) -> DirectViewExpireResult {
+        let result = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.mode.is_active() {
+                direct_view_active.store(false, Ordering::Release);
+                DirectViewExpireResult::OwnedByAppAx
+            } else if direct_view_active.swap(false, Ordering::AcqRel) {
+                shared.enqueue(Inbox::deactivate);
+                DirectViewExpireResult::Expired
+            } else {
+                DirectViewExpireResult::NotPinned
+            }
+        };
+        if result == DirectViewExpireResult::Expired {
+            shared.wake();
+        }
+        result
     }
 
     /// Applies an `NSApplication` attribute update and notifies affected windows outside the lock.
@@ -244,34 +430,93 @@ impl AppAxRegistry {
     }
 
     fn apply_event(&self, event: AppAxEvent) {
-        let (effect, targets): (Option<AppAxEffect>, Vec<Arc<Shared>>) = {
+        let targets: Vec<Arc<Shared>> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let effect = step(&mut inner.mode, event);
             inner.windows.retain(|entry| entry.shared.strong_count() > 0);
-            let targets = if effect.is_some() {
-                inner
-                    .windows
-                    .iter()
-                    .filter(|entry| !entry.direct_view_active.load(Ordering::Acquire))
-                    .filter_map(|entry| entry.shared.upgrade())
-                    .collect()
-            } else {
-                Vec::new()
+            let Some(effect) = effect else {
+                return;
             };
-            (effect, targets)
+            let targets: Vec<Arc<Shared>> = inner
+                .windows
+                .iter()
+                .filter(|entry| !entry.direct_view_active.load(Ordering::Acquire))
+                .filter_map(|entry| entry.shared.upgrade())
+                .collect();
+            match effect {
+                AppAxEffect::ActivateUnpinned => {
+                    for shared in &targets {
+                        shared.enqueue(Inbox::activate);
+                    }
+                }
+                AppAxEffect::DeactivateUnpinned => {
+                    for shared in &targets {
+                        shared.enqueue(Inbox::deactivate);
+                    }
+                }
+            }
+            targets
         };
-        match effect {
-            Some(AppAxEffect::ActivateUnpinned) => {
-                for shared in targets {
-                    shared.push(Inbox::activate);
-                }
-            }
-            Some(AppAxEffect::DeactivateUnpinned) => {
-                for shared in targets {
-                    shared.push(Inbox::deactivate);
-                }
-            }
-            None => {}
+        for shared in targets {
+            shared.wake();
         }
     }
 }
+
+/// Evaluates `lease` at `now` and, when due, probes `workspace_at_active`,
+/// `last_ax_query_elapsed`, and `registration`'s `AppAxMode`. Checking `workspace_at_active`
+/// before `last_ax_query_elapsed` guarantees active VoiceOver / Switch Control clients disarm
+/// to [`DirectViewLease::HeldByWorkspaceAt`] with zero background timer wakes even while queries
+/// arrive continuously. When expired in `AppAxMode::Lazy` with no active workspace AT and
+/// `>= 30 s` elapsed since the most recent AX query, atomically clears `direct_view_active`,
+/// enqueues `Inbox::deactivate` under the registry lock (waking outside it), and disarms `lease`.
+pub(crate) fn poll_direct_view_lease(
+    lease: &mut DirectViewLease,
+    registration: &WindowRegistration,
+    direct_view_active: &AtomicBool,
+    shared: &Arc<Shared>,
+    now: Instant,
+    last_ax_query_elapsed: impl FnOnce() -> Option<Duration>,
+    workspace_at_active: impl FnOnce() -> bool,
+) -> LeaseTickOutcome {
+    let mut should_check = false;
+    for DirectViewEffect::CheckLease in step_direct_view_lease(lease, DirectViewEvent::Turn { now })
+    {
+        should_check = true;
+    }
+    if !should_check {
+        return LeaseTickOutcome::NotDue;
+    }
+    if !direct_view_active.load(Ordering::Acquire) {
+        let _ = step_direct_view_lease(lease, DirectViewEvent::Disarmed);
+        return LeaseTickOutcome::NotDue;
+    }
+    if workspace_at_active() {
+        let _ = step_direct_view_lease(lease, DirectViewEvent::DeferredByWorkspaceAt { now });
+        return LeaseTickOutcome::KeptActive;
+    }
+    if let Some(elapsed) = last_ax_query_elapsed()
+        && elapsed < IDLE_DEACTIVATE_DURATION
+    {
+        let _ = step_direct_view_lease(lease, DirectViewEvent::Renewed { now, elapsed });
+        return LeaseTickOutcome::KeptActive;
+    }
+    match registration.try_expire_direct_view(direct_view_active, shared) {
+        DirectViewExpireResult::Expired => {
+            let _ = step_direct_view_lease(lease, DirectViewEvent::Disarmed);
+            LeaseTickOutcome::Deactivated
+        }
+        DirectViewExpireResult::OwnedByAppAx => {
+            let _ = step_direct_view_lease(lease, DirectViewEvent::Disarmed);
+            LeaseTickOutcome::KeptActive
+        }
+        DirectViewExpireResult::NotPinned => {
+            let _ = step_direct_view_lease(lease, DirectViewEvent::Disarmed);
+            LeaseTickOutcome::NotDue
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

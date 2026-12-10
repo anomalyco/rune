@@ -11,6 +11,7 @@ use objc2::rc::{Id, WeakId};
 use objc2_app_kit::*;
 use objc2_foundation::MainThreadMarker;
 use std::fmt::Debug;
+use std::sync::{Arc, atomic::AtomicU64};
 use std::{cell::RefCell, rc::Rc};
 
 pub(crate) trait ActionHandlerNoMut {
@@ -37,6 +38,10 @@ pub(crate) struct Context {
     pub(crate) action_handler: Rc<dyn ActionHandlerNoMut>,
     platform_nodes: RefCell<HashMap<FullNodeId, Id<PlatformNode>>>,
     pub(crate) mtm: MainThreadMarker,
+    // Rune (vendor/accesskit_macos.patch): per-adapter monotonic timestamp (milliseconds since
+    // `AX_QUERY_EPOCH`, biased by `+1` so `0` means unobserved) updated by external `NSView`,
+    // `PlatformNode`, and `CustomActionTarget` selectors.
+    pub(crate) last_ax_query_ms: Arc<AtomicU64>,
 }
 
 impl Debug for Context {
@@ -47,16 +52,37 @@ impl Debug for Context {
             .field("action_handler", &"ActionHandler")
             .field("platform_nodes", &self.platform_nodes)
             .field("mtm", &self.mtm)
+            .field("last_ax_query_ms", &self.last_ax_query_ms)
             .finish()
     }
 }
 
 impl Context {
+    #[allow(dead_code)]
     pub(crate) fn new(
         view: WeakId<NSView>,
         tree: Tree,
         action_handler: Rc<dyn ActionHandlerNoMut>,
         mtm: MainThreadMarker,
+    ) -> Rc<Self> {
+        Self::with_ax_query_tracker(
+            view,
+            tree,
+            action_handler,
+            mtm,
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    // Rune (vendor/accesskit_macos.patch): constructs a `Context` sharing the owning adapter's
+    // per-window AX query timestamp so `PlatformNode` and `CustomActionTarget` reads renew only
+    // that window's idle lease.
+    pub(crate) fn with_ax_query_tracker(
+        view: WeakId<NSView>,
+        tree: Tree,
+        action_handler: Rc<dyn ActionHandlerNoMut>,
+        mtm: MainThreadMarker,
+        last_ax_query_ms: Arc<AtomicU64>,
     ) -> Rc<Self> {
         Rc::new(Self {
             view,
@@ -64,6 +90,7 @@ impl Context {
             action_handler,
             platform_nodes: RefCell::new(HashMap::new()),
             mtm,
+            last_ax_query_ms,
         })
     }
 
