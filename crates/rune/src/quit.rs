@@ -21,15 +21,27 @@ use std::sync::Mutex;
 pub(crate) mod cleanup;
 #[cfg(target_os = "macos")]
 mod mac;
+/// macOS Apple Event four-character codes (`CoreServices/AE/AppleEvents.h` and `AERegistry.h`).
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod mac_ae;
+mod process;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod relaunch;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod request;
 #[cfg(target_os = "windows")]
 mod win32;
+/// Windows session-end message classification (`WM_QUERYENDSESSION`, `WM_ENDSESSION`).
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) mod win32_session;
 
 pub use cleanup::QuitCleanup;
 pub use cleanup::QuitCleanupStatus;
+pub use process::{fast_exit, orderly_exit};
+#[cfg(not(target_arch = "wasm32"))]
+pub use process::exit_deadline;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use process::{end_fast, end_process_with_code, fast_exit_hook};
 
 /// Why the application was asked to quit or is quitting.
 ///
@@ -69,94 +81,6 @@ impl QuitReason {
             (Self::SessionEnd, _) | (_, Self::SessionEnd) => Self::SessionEnd,
             (Self::User, _) | (_, Self::User) => Self::User,
             (Self::Unknown, Self::Unknown) => Self::Unknown,
-        }
-    }
-}
-
-/// macOS Apple Event four-character codes (`CoreServices/AE/AppleEvents.h` and `AERegistry.h`).
-#[cfg(any(test, target_os = "macos"))]
-pub(crate) mod mac_ae {
-    use super::QuitReason;
-
-    /// `'aevt'` (`kCoreEventClass`).
-    pub(crate) const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
-    /// `'quit'` (`kAEQuitApplication`).
-    pub(crate) const QUIT_APPLICATION: u32 = u32::from_be_bytes(*b"quit");
-    /// `'why?'` (`kAEQuitReason` / `kEventParamReason`).
-    pub(crate) const QUIT_REASON_KEYWORD: u32 = u32::from_be_bytes(*b"why?");
-
-    /// `'logo'` (`kAELogOut`).
-    pub(crate) const LOG_OUT: u32 = u32::from_be_bytes(*b"logo");
-    /// `'rlgo'` (`kAEReallyLogOut`).
-    pub(crate) const REALLY_LOG_OUT: u32 = u32::from_be_bytes(*b"rlgo");
-    /// `'rrst'` (`kAEShowRestartDialog`).
-    pub(crate) const SHOW_RESTART_DIALOG: u32 = u32::from_be_bytes(*b"rrst");
-    /// `'rest'` (`kAERestart`).
-    pub(crate) const RESTART: u32 = u32::from_be_bytes(*b"rest");
-    /// `'rsdn'` (`kAEShowShutdownDialog`).
-    pub(crate) const SHOW_SHUTDOWN_DIALOG: u32 = u32::from_be_bytes(*b"rsdn");
-    /// `'shut'` (`kAEShutDown`).
-    pub(crate) const SHUT_DOWN: u32 = u32::from_be_bytes(*b"shut");
-
-    /// Classifies an optional `kAEQuitReason` (`'why?'`) four-character code captured from a
-    /// macOS `kCoreEventClass`/`kAEQuitApplication` Apple Event inside
-    /// `applicationShouldTerminate:`.
-    pub(crate) const fn classify_quit_reason(reason_code: Option<u32>) -> QuitReason {
-        match reason_code {
-            None => QuitReason::User,
-            Some(
-                LOG_OUT
-                | REALLY_LOG_OUT
-                | SHOW_RESTART_DIALOG
-                | RESTART
-                | SHOW_SHUTDOWN_DIALOG
-                | SHUT_DOWN,
-            ) => QuitReason::SessionEnd,
-            Some(_) => QuitReason::Unknown,
-        }
-    }
-}
-
-/// Windows session-end message classification (`WM_QUERYENDSESSION`, `WM_ENDSESSION`).
-#[cfg(any(test, target_os = "windows"))]
-pub(crate) mod win32_session {
-    use super::QuitReason;
-
-    /// `WM_QUERYENDSESSION` (`0x0011`).
-    pub(crate) const WM_QUERYENDSESSION: u32 = 0x0011;
-    /// `WM_ENDSESSION` (`0x0016`).
-    pub(crate) const WM_ENDSESSION: u32 = 0x0016;
-    /// `ENDSESSION_CLOSEAPP` (`0x0000_0001`, Restart Manager).
-    #[cfg(test)]
-    pub(crate) const ENDSESSION_CLOSEAPP: isize = 0x0000_0001;
-    /// `ENDSESSION_CRITICAL` (`0x4000_0000`, forced shutdown).
-    #[cfg(test)]
-    pub(crate) const ENDSESSION_CRITICAL: isize = 0x4000_0000;
-    /// `ENDSESSION_LOGOFF` (`0x8000_0000`, user logoff).
-    #[cfg(test)]
-    pub(crate) const ENDSESSION_LOGOFF: isize = 0x8000_0000_u32 as isize;
-
-    /// Action the hidden `RuneSession` window takes for one Win32 message.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum SessionMessage {
-        /// `WM_QUERYENDSESSION`: the session may end; run `App::on_quit` hooks and stay alive in
-        /// case another app or the user cancels.
-        Query(QuitReason),
-        /// `WM_ENDSESSION` with `wParam != 0`: the session is ending now; run hooks and close.
-        End(QuitReason),
-        /// `WM_ENDSESSION` with `wParam == 0`: shutdown/logoff was cancelled; clear quit state.
-        Cancel,
-        /// Any other window message; forward to `DefWindowProcW`.
-        Other,
-    }
-
-    /// Classifies a Win32 message received by the hidden `RuneSession` window.
-    pub(crate) const fn classify_message(message: u32, wparam: usize, _lparam: isize) -> SessionMessage {
-        match message {
-            WM_QUERYENDSESSION => SessionMessage::Query(QuitReason::SessionEnd),
-            WM_ENDSESSION if wparam != 0 => SessionMessage::End(QuitReason::SessionEnd),
-            WM_ENDSESSION => SessionMessage::Cancel,
-            _ => SessionMessage::Other,
         }
     }
 }
@@ -267,10 +191,6 @@ pub(crate) fn step(state: State, event: Event) -> (State, Vec<Effect>) {
 
 #[cfg(not(target_arch = "wasm32"))]
 static STATE: Mutex<State> = Mutex::new(State::Running);
-static FAST_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
-
-/// How a quitting app ends: fast, unless it asked for an orderly exit (`orderly_exit`).
-static ORDERLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Thread-local quit override for headless script replay and isolated unit tests so parallel
 /// tests never mutate the process-wide quit state machine.
@@ -302,99 +222,6 @@ pub(crate) fn with_scoped_quit<T>(scope: ScopedQuit, f: impl FnOnce() -> T) -> T
     f()
 }
 
-/// What a fast exit runs last: once the app has quit, every window has hidden (as the quit
-/// started) and run its `App::on_quit`, the clipboard has handed over what it holds, tray icons
-/// have left the notification area and a relaunch has started, `last` runs (the app's final
-/// durable write, a trace) and the process ends at once. Windows, GPU devices, threads and memory
-/// aren't dropped: the OS takes them back, which on Windows skips tens to hundreds of milliseconds
-/// of destructors and graphics-driver `DllMain` detach, and a window is gone the moment its quit
-/// is done. Every normal quit ends this way unless the app calls [`orderly_exit`]; `fast_exit`
-/// only adds `last`. Startup window creation failures and lost display connections bypass fast
-/// exit so `try_run` returns the error and `run` prints it to stderr and exits 1. Nothing after
-/// a normal event loop exit runs, so whatever the app does there belongs in `last` or its quit
-/// hooks. Set it once, before the app runs; a later call does nothing. On the web the page's own
-/// lifetime applies instead.
-pub fn fast_exit(last: fn()) {
-    FAST_EXIT.set(last).ok();
-}
-
-/// Tears the process down in order when the app quits instead of ending it at once (the default,
-/// [`fast_exit`]): windows, GPU devices and threads are dropped and `run` returns, for an app with
-/// work after `run` or destructors that must run. Call it before the app runs.
-///
-/// Windows, overlays and tray icons are hidden and removed before exit waits for any in-flight
-/// background GPU warm-up. Warm-up is cancelled as soon as the event loop begins exiting, and
-/// exit waits up to 10 seconds for those warm-up threads to finish so slow driver or shader
-/// startup under load drains cleanly and `run` returns. As a last resort against a driver call
-/// that is truly hung, if a warm-up thread has still not exited after 10 seconds, Rune logs to
-/// stderr and ends the process immediately (`_exit` on Unix, `TerminateProcess` on Windows)
-/// without running destructors under the stuck thread or returning from `run`.
-pub fn orderly_exit() {
-    ORDERLY.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The app's last step before a fast exit: its `fast_exit`, or nothing; none for an orderly exit.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn fast_exit_hook() -> Option<fn()> {
-    if ORDERLY.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-    Some(FAST_EXIT.get().copied().unwrap_or(|| {}))
-}
-/// A fast exit, once the windows' hooks ran and the loop is ending: what must leave the system
-/// tidy goes in order (the clipboard's hand-over, tray icons, a relaunch), then the app's
-/// `last`, then the process ends without dropping a window, a device or an allocation.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn end_fast(last: fn()) -> ! {
-    // The windows go now, not when the process's threads are torn down (Wayland surfaces were
-    // already released and synced in `Windows::exiting` while winit's display handle is in scope).
-    #[cfg(target_os = "windows")]
-    crate::platform::win32::destroy_own_windows();
-    // What the loop's end does for an orderly exit (`event_loop::run_configured`).
-    crate::tooling::interaction::flush();
-    crate::platform::ready_signal::clear();
-    crate::clipboard::shutdown();
-    crate::tray::remove_all();
-    if send(Event::Exited).contains(&Effect::Relaunch) {
-        relaunch::spawn();
-    }
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    crate::open_url::instance::exited();
-    crate::marks::mark("quit.last");
-    last();
-    end_process()
-}
-
-/// Ends this process now with exit code 0 (3 when `RUNE_LOOP_CHECK=2` found a differing picture,
-/// `render::pixel_check`): no destructors, no `atexit`, no DLL detach.
-#[cfg(not(target_arch = "wasm32"))]
-fn end_process() -> ! {
-    let code = if crate::render::loop_pixel_check_failed() { 3 } else { 0 };
-    end_process_with_code(code)
-}
-
-/// Ends this process immediately with `code`: no destructors, no `atexit`, no DLL detach.
-/// Used by fast exit, `exit_deadline`, and orderly/error exits whose GPU warm-up threads stayed
-/// wedged in a driver call past the bounded shutdown wait.
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(unsafe_code)]
-pub(crate) fn end_process_with_code(code: i32) -> ! {
-    crate::marks::mark("quit.end");
-    // A process ends once each of its threads has run to its end: an idle-priority one (D3D12's
-    // shader threads) on a busy machine can hold it for seconds.
-    #[cfg(target_os = "windows")]
-    crate::platform::win32::raise_threads(|_| true, windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
-    #[cfg(target_os = "windows")]
-    // SAFETY: the pseudo-handle names this process; TerminateProcess on it doesn't return.
-    unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-        TerminateProcess(GetCurrentProcess(), code as u32);
-    }
-    #[cfg(unix)]
-    // SAFETY: `_exit` ends the process without running anything of this process's.
-    unsafe { libc::_exit(code) }
-    #[allow(unreachable_code)]
-    std::process::exit(code)
-}
-
 /// Steps the app's quit, returning what the loop must do.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn send(event: Event) -> Vec<Effect> {
@@ -403,51 +230,10 @@ pub(crate) fn send(event: Event) -> Vec<Effect> {
     if *state == State::Running && matches!(next, State::Quitting { .. }) {
         crate::marks::mark("quit.start");
         #[cfg(not(target_arch = "wasm32"))]
-        watch_quit();
+        process::watch_quit();
     }
     *state = next;
     effects
-}
-
-/// A quit still running this long after it started says where it is on stderr, and again as long
-/// as it runs: the last step it reached and, on Windows, the threads still alive.
-#[cfg(not(target_arch = "wasm32"))]
-const QUIT_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
-
-#[cfg(not(target_arch = "wasm32"))]
-fn watch_quit() {
-    let started = crate::time::now();
-    std::thread::Builder::new().name("rune-quit-watch".into()).spawn(move || loop {
-        std::thread::sleep(QUIT_REPORT_EVERY);
-        if cleanup::is_active() {
-            continue;
-        }
-        eprintln!("rune: still quitting {} ms after the quit started: {}", started.elapsed().as_millis(), where_the_quit_is());
-    }).ok();
-}
-
-/// Ends the process `after` from now if it's still alive then, saying on stderr what it was
-/// waiting for (the last step it reached, the threads still alive) and marking `quit.deadline`.
-/// For an app to call once nothing of its own is left to lose, after its storage has closed, so
-/// that a quit always ends.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn exit_deadline(after: std::time::Duration) {
-    std::thread::Builder::new().name("rune-exit-deadline".into()).spawn(move || {
-        std::thread::sleep(after);
-        eprintln!("rune: the quit didn't end within {} ms of the app's last step, so the process ends itself: {}", after.as_millis(), where_the_quit_is());
-        crate::marks::mark("quit.deadline");
-        end_process();
-    }).ok();
-}
-
-/// The quit's last step reached and how long ago, and the process's threads.
-#[cfg(not(target_arch = "wasm32"))]
-fn where_the_quit_is() -> String {
-    let last = crate::marks::marks().into_iter().last().map_or_else(|| "no step".to_owned(), |(name, at)| format!("last step {name}, {} ms ago", at.elapsed().as_millis()));
-    #[cfg(target_os = "windows")]
-    return format!("{last}; threads: {}", crate::platform::win32::threads_summary());
-    #[cfg(not(target_os = "windows"))]
-    last
 }
 
 #[cfg(not(target_arch = "wasm32"))]
