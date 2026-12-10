@@ -509,7 +509,7 @@ pub(super) fn build_fold_controls(
             .pin(None, Some(pad_y + m.y), Some(4.0), None)
             .size(FOLD_LANE_WIDTH, line_px)
             .center()
-            .radius(2.0)
+            .radius(k.radius_xs().min(2.0))
             .child(icon(glyph, glyph_size).color(tint));
         if !disabled && let Some(cb) = on_toggle {
             let cb = cb.clone();

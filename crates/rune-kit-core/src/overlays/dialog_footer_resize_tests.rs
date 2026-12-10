@@ -220,7 +220,7 @@ fn footer_band_divider_padding_fill_corners_scrolling_and_rtl() {
 
     // footer_fill paints bottom-only corner radii matching custom DialogMetrics and divider_thickness.
     let custom_fill = Color { r: 0.18, g: 0.22, b: 0.31, a: 1.0 };
-    let custom_metrics = DialogMetrics { radius: 14.0, padding: 20.0, title: None };
+    let custom_metrics = DialogMetrics { radius: 14.0, padding: 20.0, title: None, fill: None, border_width: 0.0, border_color: None, close_button_size: None };
     let mut rt_fill = Runtime::new(
         FooterApp {
             mode: HeightMode::Default,

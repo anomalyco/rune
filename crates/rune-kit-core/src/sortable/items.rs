@@ -537,7 +537,7 @@ pub(crate) fn build_ghost_el(
 pub(crate) fn drop_indicator_bar(list_key: &str, k: &Kit) -> El {
     el().key(format!("{list_key}-drop-bar"))
         .h(2.0)
-        .radius(1.0)
+        .radius(k.radius_xs().min(1.0))
         .fill(k.c.border_focus)
         .transition(Transition::none())
         .motion_intent(MotionIntent::CUT)

@@ -76,7 +76,7 @@ fn kit_checked_colours_hold_at_rest_and_under_the_pointer() {
     const MARK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
     fn kit() -> Kit {
         let mut k = Kit::neutral(true);
-        k.metrics.checkbox = Some(crate::CheckboxColors { fill: FILL, border: BORDER, mark: MARK });
+        k.metrics.checkbox = Some(crate::CheckboxColors { fill: FILL, border: BORDER, mark: MARK, ..crate::CheckboxColors::kit(&k) });
         k
     }
     fn view(_: &(), _: &mut Cx<()>) -> El {

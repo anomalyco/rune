@@ -144,6 +144,8 @@ fn keybind_metrics_apply_border_and_label_style_with_unchanged_defaults() {
             border_width: 2.0,
             border_color: RIM,
             label: TextStyle::new(14.0, 600.0).lh(18.0).italic(),
+            fill: None,
+            text_color: None,
         });
 
         let mut transparent_rim = base.clone();

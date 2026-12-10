@@ -610,15 +610,33 @@ impl Dialog {
                 let close_label = self.close_label
                     .filter(|l| !l.trim().is_empty())
                     .unwrap_or_else(|| rune::labels::label(rune::Label::Close));
+                let close_size = dm.close_button_size.unwrap_or(ControlSize::Regular);
                 let dismiss = IconButton::new(k.glyph.close).variant(self.close_variant)
-                    .control_size(ControlSize::Regular).label(close_label).disabled(self.close_disabled)
+                    .control_size(close_size).label(close_label).disabled(self.close_disabled)
                     .build(k).key("close");
                 let dismiss = if self.close_disabled {
                     if is_movable { dismiss.hit() } else { dismiss }
                 } else {
                     button(dismiss)
-                }
-                .size(k.text_size(20.0), k.text_size(20.0)).mt(-2.0).mr(-2.0);
+                };
+                // Keep the compact 20×20 (-2, -2) close button on untouched default kits; honour
+                // `IconButtonMetrics` directly whenever a theme customizes `metrics.icon_button`
+                // or sets `DialogMetrics::close_button_size`.
+                let use_icon_button_metrics = dm.close_button_size.is_some()
+                    || k.metrics.icon_button.is_some_and(|ib| {
+                        let scale = k.text_scale();
+                        let def = crate::IconButtonMetrics::kit(k).regular;
+                        let expected_icon = (def.icon as f64 * scale as f64) as f32;
+                        let expected_size = (def.size as f64 + (expected_icon as f64 - def.icon as f64)) as f32;
+                        (ib.regular.size - expected_size).abs() > 1e-3
+                            || (ib.regular.icon - expected_icon).abs() > 1e-3
+                            || (ib.regular.radius - def.radius).abs() > 1e-3
+                    });
+                let dismiss = if use_icon_button_metrics {
+                    dismiss
+                } else {
+                    dismiss.size(k.text_size(20.0), k.text_size(20.0)).mt(-2.0).mr(-2.0)
+                };
                 header = header.child(dismiss);
             }
             panel = panel.child(header);
@@ -651,11 +669,22 @@ impl Dialog {
             }
             panel = panel.child((resizable.attach)(handle, start_size, movable_state));
         }
-        let mut panel = k.elevate(
-            panel.w_full().max_w(width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01)
-                .token_motion(k.motion.overlay),
-            &k.elevation.overlay,
-        );
+        let panel_fill = dm.fill.unwrap_or(k.c.layer_01);
+        let mut panel_el = panel
+            .w_full()
+            .max_w(width)
+            .shrink()
+            .min_h(0.0)
+            .radius(dm.radius)
+            .fill(panel_fill)
+            .token_motion(k.motion.overlay);
+        if dm.border_width > 0.0 {
+            let bc = dm.border_color.unwrap_or(k.c.border_base);
+            if bc.a > 0.0 {
+                panel_el = panel_el.border(dm.border_width, bc);
+            }
+        }
+        let mut panel = k.elevate(panel_el, &k.elevation.overlay);
         if let Some([ox, oy]) = offset {
             panel = panel.offset(ox, oy).offset_motion(Anim::INSTANT);
         }

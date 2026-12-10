@@ -68,13 +68,14 @@ impl ControlsConfig {
     /// the close button. `leading` and `trailing` flank the centred pill as separate elements at
     /// an 8-point gap and share `controls` transition while the pill stays centred in the window.
     pub fn build_row(self, level: Option<String>, k: &Kit, bind: &dyn ControlsBind) -> El {
-        let fill = self.bar_fill.unwrap_or(k.c.layer_01);
+        let izm = k.image_zoom_metrics();
+        let fill = self.bar_fill.or(izm.preview_bar_fill).unwrap_or(k.c.layer_01);
         let mut bar = row()
             .key("image-preview-controls")
             .gap(2.0)
             .padding(2.0)
             .center_y()
-            .radius(8.0)
+            .radius(izm.bar_radius)
             .fill(fill)
             // Primary hit target without a press handler: stops clicks on the pill background,
             // gaps, and divider from dismissing the preview backdrop while keeping the bar a plain
