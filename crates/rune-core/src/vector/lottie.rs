@@ -8,7 +8,8 @@
 mod anim;
 mod compose;
 mod control;
-mod deflate;
+#[doc(hidden)]
+pub mod deflate;
 mod dotlottie;
 mod limits;
 mod lower;
