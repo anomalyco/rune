@@ -25,6 +25,93 @@ use super::popup_list::{PopupHandlers, PopupListCore, PopupRows};
 use crate::list_nav::page_size;
 use crate::{Kit, Placement, Popover, PopupItem, Select, SelectAppearance, TextInput};
 
+/// Generates repetitive builder setters forwarding to fields on `self` (such as `self.core.*`,
+/// `self.handlers.*`, `self.headless`, or direct fields), preserving doc comments and signatures.
+macro_rules! builder_setters {
+    (@one $(#[$m:meta])* [set] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p; self }
+    };
+    (@one $(#[$m:meta])* [some] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p); self }
+    };
+    (@one $(#[$m:meta])* [into] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p.into(); self }
+    };
+    (@one $(#[$m:meta])* [some_into] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p.into()); self }
+    };
+    (@one $(#[$m:meta])* [rc] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some(::std::rc::Rc::new($p)); self }
+    };
+    (@one $(#[$m:meta])* [push] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+.push($p); self }
+    };
+    (@one $(#[$m:meta])* [flag] $f:ident() => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self) -> Self { self.$($path).+ = true; self }
+    };
+    (@one $(#[$m:meta])* [opt_owned] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p.map(str::to_owned); self }
+    };
+    (@one $(#[$m:meta])* [max0] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p.max(0.0); self }
+    };
+    (@one $(#[$m:meta])* [some_max0] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p.max(0.0)); self }
+    };
+    (@one $(#[$m:meta])* [non_empty] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self {
+            let v: String = $p.into();
+            self.$($path).+ = (!v.is_empty()).then_some(v);
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [call] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = self.$($path).+.$f($p); self }
+    };
+    (@one $(#[$m:meta])* [call_s($S:ident)] $f:ident($p:ident: $T:ty) => $($path:ident).+) => {
+        $(#[$m])* pub fn $f<$S: 'static>(mut self, $p: $T) -> Self { self.$($path).+ = self.$($path).+.$f($p); self }
+    };
+    ($($(#[$meta:meta])* [$($kind:tt)+] $name:ident ($($args:tt)*) => $($path:ident).+;)*) => {
+        $(crate::overlays::combobox::builder_setters!(@one $(#[$meta])* [$($kind)+] $name ($($args)*) => $($path).+);)*
+    };
+}
+pub(crate) use builder_setters;
+
+/// Generates `backdrop_blur` and `surface_fill` setters forwarding to a [`PopupSurface`] field.
+macro_rules! popup_surface_setters {
+    ($($path:ident).+) => {
+        /// Blurs what the window draws behind the popup surface ([`rune::El::backdrop_blur`]),
+        /// overriding [`crate::Kit::metrics`]'s `popup_backdrop`. `0.0` turns blur off; negative or
+        /// non-finite values clamp to `0.0`.
+        pub fn backdrop_blur(mut self, sigma: f32) -> Self { self.$($path).+ = self.$($path).+.backdrop_blur(sigma); self }
+        /// Replaces the popup's surface fill colour (for example a translucent tint over
+        /// [`Self::backdrop_blur`]), overriding the theme fill and `Kit::metrics.popup_backdrop`.
+        pub fn surface_fill(mut self, fill: rune::Color) -> Self { self.$($path).+ = self.$($path).+.surface_fill(fill); self }
+    };
+}
+pub(crate) use popup_surface_setters;
+
+/// Generates `menu_width`, `match_trigger_width`, and `menu_min_width` setters forwarding to a
+/// [`MenuWidth`] field.
+macro_rules! menu_width_setters {
+    ($($path:ident).+) => {
+        /// Explicit width in points for the open popup (clamped to `>= 0.0`; non-finite values
+        /// clear it), overriding [`Self::match_trigger_width`] and [`Self::menu_min_width`]
+        /// regardless of call order while leaving the trigger's own width unchanged.
+        pub fn menu_width(mut self, width: f32) -> Self { self.$($path).+ = self.$($path).+.fixed(width); self }
+        /// Matches the open popup's width to the trigger's laid-out width (floored at
+        /// [`Self::menu_min_width`] when set and clamped to the viewport bounds), updating when the
+        /// trigger resizes. Works with both [`Self::build`] and split [`Self::build_trigger`] /
+        /// [`Self::build_overlay`]; overridden by explicit [`Self::menu_width`] regardless of order.
+        pub fn match_trigger_width(mut self) -> Self { self.$($path).+ = self.$($path).+.match_trigger(); self }
+        /// Minimum width floor in points for the open popup (clamped to `>= 0.0`; non-finite values
+        /// clear it). Floors [`Self::match_trigger_width`] (`trigger_w.max(min_w)`); overridden by
+        /// explicit [`Self::menu_width`].
+        pub fn menu_min_width(mut self, width: f32) -> Self { self.$($path).+ = self.$($path).+.min(width); self }
+    };
+}
+pub(crate) use menu_width_setters;
+
 type RowContentFn = Rc<dyn Fn(&ComboboxOption, bool) -> El>;
 type RowLeadingFn = Rc<dyn Fn(&ComboboxOption) -> Option<El>>;
 type RowTrailingFn = Rc<dyn Fn(&ComboboxOption, bool) -> Option<El>>;
@@ -201,32 +288,13 @@ struct ComboboxCore {
 impl ComboboxCore {
     fn new(key: String, state: &ComboboxState, options: &[ComboboxOption]) -> Self {
         Self {
-            key,
-            state: state.clone(),
-            options: Rc::new(options.to_vec()),
-            filter: ComboboxFilter::BuiltIn,
-            current: None,
-            current_label: None,
-            placeholder: String::new(),
-            search_placeholder: None,
-            search_label: None,
-            empty: "No results".into(),
-            width: 280.0,
-            fill: false,
-            menu_width: MenuWidth::default(),
-            max_height: 192.0,
-            placement: Placement::BottomStart,
-            trigger: None,
-            footer: None,
-            show_check: true,
-            leading: None,
-            trailing: None,
-            render_option: None,
-            disabled: false,
-            animate_filtering: false,
-            label: None,
-            surface: PopupSurface::default(),
-            modal_wheel_outside: false,
+            key, state: state.clone(), options: Rc::new(options.to_vec()), filter: ComboboxFilter::BuiltIn,
+            current: None, current_label: None, placeholder: String::new(), search_placeholder: None,
+            search_label: None, empty: "No results".into(), width: 280.0, fill: false,
+            menu_width: MenuWidth::default(), max_height: 192.0, placement: Placement::BottomStart,
+            trigger: None, footer: None, show_check: true, leading: None, trailing: None,
+            render_option: None, disabled: false, animate_filtering: false, label: None,
+            surface: PopupSurface::default(), modal_wheel_outside: false,
         }
     }
 
@@ -386,35 +454,80 @@ impl<S: 'static> Combobox<S> {
             handlers: ComboboxHandlers { access: Rc::new(access), choose: None, search_change: None },
         }
     }
-    /// The accessible name: what the choice is for ("Model"). The chosen option is read as its
-    /// value; without it the placeholder names the field.
-    pub fn label(mut self, text: impl Into<String>) -> Self { self.core.label = Some(text.into()); self }
-    pub fn current(mut self, id: Option<&str>) -> Self { self.core.current = id.map(str::to_owned); self }
-    /// Explicit label shown on the default field trigger instead of looking up [`Self::current`]
-    /// inside `options`. Useful with [`Self::external_filter`] (when a query hides the chosen
-    /// option) or [`Self::build_trigger`] inside a `rune::memo` subtree passed an empty slice.
-    pub fn current_label(mut self, label: Option<&str>) -> Self { self.core.current_label = label.map(str::to_owned); self }
-    pub fn placeholder(mut self, text: impl Into<String>) -> Self { self.core.placeholder = text.into(); self }
-    pub fn search_placeholder(mut self, text: impl Into<String>) -> Self { self.core.search_placeholder = Some(text.into()); self }
-    /// The accessible name for the popover's search input (the web's `aria-label`), for
-    /// localisation or a more specific prompt than the default `"Search"` / `"Search <label>"`.
-    /// Accessibility-only (not drawn); blank values fall back to the default.
-    ///
-    /// ```
-    /// # use rune_kit::{Combobox, ComboboxOption, ComboboxState, Kit};
-    /// # struct App { combo: ComboboxState }
-    /// # let s = App { combo: ComboboxState::default() };
-    /// # let options: [ComboboxOption; 0] = [];
-    /// # let kit = Kit::neutral(true);
-    /// # let mut layer = Vec::new();
-    /// Combobox::new("models", &s.combo, &options, |s: &mut App| &mut s.combo)
-    ///     .label("Modèle")
-    ///     .search_placeholder("Rechercher des modèles…")
-    ///     .search_label("Rechercher des modèles")
-    ///     .build(&kit, &mut layer);
-    /// ```
-    pub fn search_label(mut self, text: impl Into<String>) -> Self { self.core.search_label = Some(text.into()); self }
-    pub fn empty_message(mut self, text: impl Into<String>) -> Self { self.core.empty = text.into(); self }
+    menu_width_setters!(core.menu_width);
+    popup_surface_setters!(core.surface);
+    builder_setters! {
+        /// The accessible name: what the choice is for ("Model"). The chosen option is read as its
+        /// value; without it the placeholder names the field.
+        [some_into] label(text: impl Into<String>) => core.label;
+        [opt_owned] current(id: Option<&str>) => core.current;
+        /// Explicit label shown on the default field trigger instead of looking up [`Self::current`]
+        /// inside `options`. Useful with [`Self::external_filter`] (when a query hides the chosen
+        /// option) or [`Self::build_trigger`] inside a `rune::memo` subtree passed an empty slice.
+        [opt_owned] current_label(label: Option<&str>) => core.current_label;
+        [into] placeholder(text: impl Into<String>) => core.placeholder;
+        [some_into] search_placeholder(text: impl Into<String>) => core.search_placeholder;
+        /// The accessible name for the popover's search input (the web's `aria-label`), for
+        /// localisation or a more specific prompt than the default `"Search"` / `"Search <label>"`.
+        /// Accessibility-only (not drawn); blank values fall back to the default.
+        ///
+        /// ```
+        /// # use rune_kit::{Combobox, ComboboxOption, ComboboxState, Kit};
+        /// # struct App { combo: ComboboxState }
+        /// # let s = App { combo: ComboboxState::default() };
+        /// # let options: [ComboboxOption; 0] = [];
+        /// # let kit = Kit::neutral(true);
+        /// # let mut layer = Vec::new();
+        /// Combobox::new("models", &s.combo, &options, |s: &mut App| &mut s.combo)
+        ///     .label("Modèle")
+        ///     .search_placeholder("Rechercher des modèles…")
+        ///     .search_label("Rechercher des modèles")
+        ///     .build(&kit, &mut layer);
+        /// ```
+        [some_into] search_label(text: impl Into<String>) => core.search_label;
+        [into] empty_message(text: impl Into<String>) => core.empty;
+        /// Notified with the updated search query whenever the user edits the search field, and with
+        /// `""` when toggling the combobox open clears a prior non-empty query.
+        [rc] on_search_change(f: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.search_change;
+        /// Lazy per-row custom content replacing the default `label` and `detail` text inside each
+        /// mounted virtual row (`(&ComboboxOption, selected)`). `option.label` remains the option's
+        /// accessible name while the returned element fills the row width and is hidden from the
+        /// accessibility tree. Composes with [`Self::option_leading`], [`Self::option_trailing`], and
+        /// [`Self::show_check`].
+        [rc] render_option(render: impl Fn(&ComboboxOption, bool) -> El + 'static) => core.render_option;
+        /// Lazy leading element (icon, colour swatch, or visual preview) placed before each mounted
+        /// row's label.
+        [rc] option_leading(render: impl Fn(&ComboboxOption) -> Option<El> + 'static) => core.leading;
+        /// Lazy trailing element (badge, preview, or code hint) placed before each mounted row's
+        /// selection checkmark (`(&ComboboxOption, selected)`).
+        [rc] option_trailing(render: impl Fn(&ComboboxOption, bool) -> Option<El> + 'static) => core.trailing;
+        /// Whether each row shows the default trailing selection checkmark column (default `true`).
+        [set] show_check(show: bool) => core.show_check;
+        /// Optional status or warning footer pinned below a hairline divider beneath the scrolling
+        /// result list inside the open popover.
+        [some] footer(footer: El) => core.footer;
+        /// The popover's width, 280 by default; a custom trigger keeps its own.
+        [set] width(width: f32) => core.width;
+        /// Makes the trigger anchor (and default field trigger) fill its parent's width instead of
+        /// using [`Self::width`] (taking precedence regardless of call order), shrinking inside a
+        /// horizontal row beside a label (matching [`Select::fill`]).
+        [flag] fill() => core.fill;
+        /// The tallest the result list grows, 192 by default. A window with less room below (or
+        /// above) the trigger shortens it further, and it scrolls.
+        [set] max_height(height: f32) => core.max_height;
+        [set] placement(placement: Placement) => core.placement;
+        /// Replaces the default field trigger (the chosen label and a chevron) with any element;
+        /// pressing it opens and closes the popover.
+        [some] trigger(trigger: El) => core.trigger;
+        [set] disabled(disabled: bool) => core.disabled;
+        /// Animate each keystroke's filtering: the popover springs to its new height and the
+        /// rows crossfade, as [`crate::PopupList::animate_filtering`]. Off by default.
+        [set] animate_filtering(animate: bool) => core.animate_filtering;
+        /// Dismisses the open combobox popover on a non-momentum wheel event outside its surface and
+        /// forwards that wheel to what lies beneath (matching [`Popover::modal_wheel_outside`]).
+        [set] modal_wheel_outside(enabled: bool) => core.modal_wheel_outside;
+        [rc] on_choose(choose: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.choose;
+    }
     /// Skips the built-in subsequence filter when `true` and renders `options` in slice order as
     /// supplied by the caller (for pre-filtered, locale-folded, domain-ranked, or pinned results).
     /// Passing `false` restores the built-in filter; last call among `external_filter`,
@@ -454,82 +567,6 @@ impl<S: 'static> Combobox<S> {
     /// Last call among [`Self::external_filter`], [`Self::filter`], and `filter_with` wins.
     pub fn filter_with(mut self, rank: impl Fn(&[ComboboxOption], &str) -> Vec<usize> + 'static) -> Self {
         self.core.filter = ComboboxFilter::custom(rank);
-        self
-    }
-    /// Notified with the updated search query whenever the user edits the search field, and with
-    /// `""` when toggling the combobox open clears a prior non-empty query.
-    pub fn on_search_change(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.handlers.search_change = Some(Rc::new(f));
-        self
-    }
-    /// Lazy per-row custom content replacing the default `label` and `detail` text inside each
-    /// mounted virtual row (`(&ComboboxOption, selected)`). `option.label` remains the option's
-    /// accessible name while the returned element fills the row width and is hidden from the
-    /// accessibility tree. Composes with [`Self::option_leading`], [`Self::option_trailing`], and
-    /// [`Self::show_check`].
-    pub fn render_option(mut self, render: impl Fn(&ComboboxOption, bool) -> El + 'static) -> Self {
-        self.core.render_option = Some(Rc::new(render));
-        self
-    }
-    /// Lazy leading element (icon, colour swatch, or visual preview) placed before each mounted
-    /// row's label.
-    pub fn option_leading(mut self, render: impl Fn(&ComboboxOption) -> Option<El> + 'static) -> Self {
-        self.core.leading = Some(Rc::new(render));
-        self
-    }
-    /// Lazy trailing element (badge, preview, or code hint) placed before each mounted row's
-    /// selection checkmark (`(&ComboboxOption, selected)`).
-    pub fn option_trailing(mut self, render: impl Fn(&ComboboxOption, bool) -> Option<El> + 'static) -> Self {
-        self.core.trailing = Some(Rc::new(render));
-        self
-    }
-    /// Whether each row shows the default trailing selection checkmark column (default `true`).
-    pub fn show_check(mut self, show: bool) -> Self { self.core.show_check = show; self }
-    /// Optional status or warning footer pinned below a hairline divider beneath the scrolling
-    /// result list inside the open popover.
-    pub fn footer(mut self, footer: El) -> Self { self.core.footer = Some(footer); self }
-    /// The popover's width, 280 by default; a custom trigger keeps its own.
-    pub fn width(mut self, width: f32) -> Self { self.core.width = width; self }
-    /// Makes the trigger anchor (and default field trigger) fill its parent's width instead of
-    /// using [`Self::width`] (taking precedence regardless of call order), shrinking inside a
-    /// horizontal row beside a label (matching [`Select::fill`]).
-    pub fn fill(mut self) -> Self { self.core.fill = true; self }
-    /// Explicit width in points for the open popover (clamped to `>= 0.0`; non-finite values
-    /// clear it), overriding [`Self::match_trigger_width`], [`Self::menu_min_width`], and
-    /// [`Self::width`] regardless of call order while leaving the trigger's own width unchanged.
-    pub fn menu_width(mut self, width: f32) -> Self { self.core.menu_width = self.core.menu_width.fixed(width); self }
-    /// Matches the open popover's width to the trigger's laid-out width (floored at
-    /// [`Self::menu_min_width`] when set and clamped to the viewport bounds), updating when the
-    /// trigger resizes. Works with both [`Self::build`] and split [`Self::build_trigger`] /
-    /// [`Self::build_overlay`]; overridden by explicit [`Self::menu_width`] regardless of order.
-    pub fn match_trigger_width(mut self) -> Self { self.core.menu_width = self.core.menu_width.match_trigger(); self }
-    /// Minimum width floor in points for the open popover (clamped to `>= 0.0`; non-finite values
-    /// clear it). Floors [`Self::match_trigger_width`] (`trigger_w.max(min_w)`) or [`Self::width`];
-    /// overridden by explicit [`Self::menu_width`].
-    pub fn menu_min_width(mut self, width: f32) -> Self { self.core.menu_width = self.core.menu_width.min(width); self }
-    /// The tallest the result list grows, 192 by default. A window with less room below (or
-    /// above) the trigger shortens it further, and it scrolls.
-    pub fn max_height(mut self, height: f32) -> Self { self.core.max_height = height; self }
-    pub fn placement(mut self, placement: Placement) -> Self { self.core.placement = placement; self }
-    /// Blurs what the window draws behind the open popover surface ([`El::backdrop_blur`](rune::El::backdrop_blur)),
-    /// overriding [`Kit::metrics`](crate::Kit::metrics)'s `popup_backdrop`. `0.0` turns blur off;
-    /// negative or non-finite values clamp to `0.0`.
-    pub fn backdrop_blur(mut self, sigma: f32) -> Self { self.core.surface = self.core.surface.backdrop_blur(sigma); self }
-    /// Replaces the open popover's surface fill colour (for example a translucent tint over
-    /// [`Self::backdrop_blur`]), overriding the theme fill and `Kit::metrics.popup_backdrop`.
-    pub fn surface_fill(mut self, fill: Color) -> Self { self.core.surface = self.core.surface.surface_fill(fill); self }
-    /// Replaces the default field trigger (the chosen label and a chevron) with any element;
-    /// pressing it opens and closes the popover.
-    pub fn trigger(mut self, trigger: El) -> Self { self.core.trigger = Some(trigger); self }
-    pub fn disabled(mut self, disabled: bool) -> Self { self.core.disabled = disabled; self }
-    /// Animate each keystroke's filtering: the popover springs to its new height and the
-    /// rows crossfade, as [`crate::PopupList::animate_filtering`]. Off by default.
-    pub fn animate_filtering(mut self, animate: bool) -> Self { self.core.animate_filtering = animate; self }
-    /// Dismisses the open combobox popover on a non-momentum wheel event outside its surface and
-    /// forwards that wheel to what lies beneath (matching [`Popover::modal_wheel_outside`]).
-    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self { self.core.modal_wheel_outside = enabled; self }
-    pub fn on_choose(mut self, choose: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.handlers.choose = Some(Rc::new(choose));
         self
     }
     /// Builds only the keyed trigger anchor (`{key}-trigger`) without mounting any overlay, for

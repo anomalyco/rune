@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use rune::{Align, Color, El, GrowthSpec, PointerButton, PointerEvent, Side, Transition, Tx, TxHandler, col, el, row, text};
 
+use super::combobox::{builder_setters, popup_surface_setters};
 use super::overlay::{Placement, anchor_origin, content_key, scrim, scrim_key};
 use super::popover::{PopupSurface, fit_scroll, raised_with, scroll_area_key};
 use crate::{ComboboxOption, Kit, headless};
@@ -36,65 +37,41 @@ impl PopupItem {
             disabled: false,
         }
     }
-    /// Custom element drawn in place of the plain label text (such as highlighted match spans).
-    /// The plain `label` passed to [`Self::new`] remains the option's accessible name, and the
-    /// custom element is hidden from the accessibility tree so it is not read twice.
-    ///
-    /// ```
-    /// use rune::{row, text};
-    /// use rune_kit::PopupItem;
-    ///
-    /// let _item = PopupItem::new("review", "/review")
-    ///     .label_with(row().child(text("/rev")).child(text("iew")));
-    /// ```
-    pub fn label_with(mut self, el: El) -> Self {
-        self.label_el = Some(el);
-        self
+    builder_setters! {
+        /// Custom element drawn in place of the plain label text (such as highlighted match spans).
+        /// The plain `label` passed to [`Self::new`] remains the option's accessible name, and the
+        /// custom element is hidden from the accessibility tree so it is not read twice.
+        ///
+        /// ```
+        /// use rune::{row, text};
+        /// use rune_kit::PopupItem;
+        ///
+        /// let _item = PopupItem::new("review", "/review")
+        ///     .label_with(row().child(text("/rev")).child(text("iew")));
+        /// ```
+        [some] label_with(el: El) => label_el;
+        /// Secondary muted text shown after the label on the same row.
+        [non_empty] description(text: impl Into<String>) => description;
+        /// Leading element before the label (an icon, avatar, or swatch).
+        [some] leading(el: El) => leading;
+        /// Trailing element at the right edge of the row (a keybind hint, badge, or check icon).
+        [some] trailing(el: El) => trailing;
+        [set] disabled(disabled: bool) => disabled;
     }
-    /// Secondary muted text shown after the label on the same row.
-    pub fn description(mut self, text: impl Into<String>) -> Self {
-        let text = text.into();
-        self.description = (!text.is_empty()).then_some(text);
-        self
-    }
-    /// Leading element before the label (an icon, avatar, or swatch).
-    pub fn leading(mut self, el: El) -> Self {
-        self.leading = Some(el);
-        self
-    }
-    /// Trailing element at the right edge of the row (a keybind hint, badge, or check icon).
-    pub fn trailing(mut self, el: El) -> Self {
-        self.trailing = Some(el);
-        self
-    }
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-    pub fn label(&self) -> &str {
-        &self.label
-    }
+    pub fn id(&self) -> &str { &self.id }
+    pub fn label(&self) -> &str { &self.label }
 }
 
 impl From<&PopupItem> for PopupItem {
-    fn from(item: &PopupItem) -> Self {
-        item.clone()
-    }
+    fn from(item: &PopupItem) -> Self { item.clone() }
 }
 
 impl From<&ComboboxOption> for PopupItem {
-    fn from(o: &ComboboxOption) -> Self {
-        Self::new(&o.id, &o.label).description(&o.detail).disabled(o.disabled)
-    }
+    fn from(o: &ComboboxOption) -> Self { Self::new(&o.id, &o.label).description(&o.detail).disabled(o.disabled) }
 }
 
 impl From<ComboboxOption> for PopupItem {
-    fn from(o: ComboboxOption) -> Self {
-        Self::new(o.id, o.label).description(o.detail).disabled(o.disabled)
-    }
+    fn from(o: ComboboxOption) -> Self { Self::new(o.id, o.label).description(o.detail).disabled(o.disabled) }
 }
 
 /// The rows a popup list shows. It builds only those in its mounted window, asking each for its
@@ -285,26 +262,11 @@ pub(super) struct PopupListCore {
 impl PopupListCore {
     pub(super) fn new(key: String, anchor: String) -> Self {
         Self {
-            key,
-            anchor,
-            open: true,
-            side: Side::Top,
-            align: Align::Start,
-            gutter: 4.0,
-            boundary: None,
-            width: 260.0,
-            max_height: 240.0,
-            padding: 4.0,
-            row_radius: None,
-            items: Vec::new(),
-            rows: None,
-            animate_filtering: false,
-            active: None,
-            empty: "No results".into(),
-            label: None,
-            surface: PopupSurface::default(),
-            modal_wheel_outside: false,
-            non_blocking_dismiss: false,
+            key, anchor, open: true, side: Side::Top, align: Align::Start, gutter: 4.0,
+            boundary: None, width: 260.0, max_height: 240.0, padding: 4.0, row_radius: None,
+            items: Vec::new(), rows: None, animate_filtering: false, active: None,
+            empty: "No results".into(), label: None, surface: PopupSurface::default(),
+            modal_wheel_outside: false, non_blocking_dismiss: false,
         }
     }
 
@@ -374,29 +336,17 @@ impl PopupListCore {
         if !self.open {
             return;
         }
-        let non_blocking = self.non_blocking_dismiss;
-        let dismiss = (!non_blocking)
+        let dismiss = (!self.non_blocking_dismiss)
             .then(|| bind.scrim(scrim_key(&self.key)))
             .flatten()
             .map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
         let key = content_key(&self.key);
-        let anchor = self.anchor.clone();
-        let side = self.side;
-        let align = self.align;
-        let gutter = self.gutter;
-        let boundary = self.boundary.clone();
-        let width = self.width;
-        let padding = self.padding;
-        let instant = !self.animate_filtering;
-        let surface_cfg = self.surface;
+        let (anchor, side, align, gutter, boundary) =
+            (self.anchor.clone(), self.side, self.align, self.gutter, self.boundary.clone());
+        let (width, padding, instant, surface_cfg) =
+            (self.width, self.padding, !self.animate_filtering, self.surface);
         let list = self.build_list(k, bind);
-        let mut content = bind.bind_content(
-            col()
-                .key(key)
-                .preserve_focus_on_press(true)
-                .w(width)
-                .padding(padding),
-        );
+        let mut content = bind.bind_content(col().key(key).preserve_focus_on_press(true).w(width).padding(padding));
         if let Some(observer) = outside_observer {
             content = content.child(observer);
         }
@@ -439,20 +389,23 @@ fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, 
     if let Some(leading) = &option.leading {
         item = item.child(leading.clone());
     }
-    if let Some(desc) = option.description.as_deref().filter(|d| !d.is_empty()) {
-        let label = match &option.label_el {
-            Some(el) => el.clone().shrink().a11y_hidden(),
-            None => text(&option.label).font(k.ty.ui_compact).color(k.c.text_base).shrink().truncate().a11y_hidden(),
-        };
-        item = item
-            .child(label)
-            .child(text(desc).key("description").font(k.ty.ui_compact).color(k.c.text_weak).grow(1.0).shrink().truncate().a11y_hidden());
-    } else {
-        let label = match &option.label_el {
-            Some(el) => el.clone().grow(1.0).shrink().a11y_hidden(),
-            None => text(&option.label).font(k.ty.ui_compact).color(k.c.text_base).grow(1.0).shrink().truncate().a11y_hidden(),
-        };
-        item = item.child(label);
+    let desc = option.description.as_deref().filter(|d| !d.is_empty());
+    let mut label = match &option.label_el {
+        Some(el) => el.clone(),
+        None => text(&option.label).font(k.ty.ui_compact).color(k.c.text_base),
+    };
+    if desc.is_none() {
+        label = label.grow(1.0);
+    }
+    label = label.shrink();
+    if option.label_el.is_none() {
+        label = label.truncate();
+    }
+    item = item.child(label.a11y_hidden());
+    if let Some(desc) = desc {
+        item = item.child(
+            text(desc).key("description").font(k.ty.ui_compact).color(k.c.text_weak).grow(1.0).shrink().truncate().a11y_hidden(),
+        );
     }
     if let Some(trailing) = &option.trailing {
         item = item.child(trailing.clone());
@@ -517,63 +470,114 @@ impl<S: 'static> PopupList<S> {
             on_outside_press: None,
         }
     }
-    pub fn anchor(mut self, anchor: impl Into<String>) -> Self { self.core.anchor = anchor.into(); self }
     /// Anchor to `anchor` with explicit side, alignment and offset, as [`El::anchored`].
     pub fn anchored(mut self, anchor: impl Into<String>, side: Side, align: Align, gap: f32) -> Self {
         self.core.anchor = anchor.into();
-        self.core.side = side;
-        self.core.align = align;
-        self.core.gutter = gap;
+        (self.core.side, self.core.align, self.core.gutter) = (side, align, gap);
         self
     }
     pub fn placement(mut self, placement: Placement) -> Self {
         (self.core.side, self.core.align) = placement.split();
         self
     }
-    pub fn side(mut self, side: Side) -> Self { self.core.side = side; self }
-    pub fn align(mut self, align: Align) -> Self { self.core.align = align; self }
-    pub fn offset(mut self, gap: f32) -> Self { self.core.gutter = gap; self }
-    pub fn gutter(mut self, gap: f32) -> Self { self.core.gutter = gap; self }
-    /// Confines flipping, alignment flipping, clamping, and shrinking to the element keyed
-    /// `boundary_key` (intersected with the window), forwarding to
-    /// [`FloatingPlacement::boundary`](crate::FloatingPlacement::boundary) and
-    /// [`El::anchored_in`](rune::El::anchored_in).
-    ///
-    /// Passing an empty string clears any previously configured boundary and returns to clamping
-    /// against the full window. Falls back to the window when no element with `boundary_key` is
-    /// mounted.
-    ///
-    /// ```
-    /// use rune_kit::PopupList;
-    ///
-    /// struct App;
-    /// let _list = PopupList::<App>::new("entities", "click").boundary("viewport-pane");
-    /// ```
-    pub fn boundary(mut self, boundary_key: impl Into<String>) -> Self {
-        let key = boundary_key.into();
-        self.core.boundary = (!key.is_empty()).then_some(key);
-        self
-    }
-    pub fn open(mut self, open: bool) -> Self { self.core.open = open; self }
-    pub fn width(mut self, width: f32) -> Self { self.core.width = width; self }
-    pub fn max_height(mut self, max_height: f32) -> Self { self.core.max_height = max_height; self }
-    /// Space between the popover's edge and its rows, in points (default 4).
-    pub fn padding(mut self, padding: f32) -> Self { self.core.padding = padding; self }
-    /// Corner radius of each row's highlight, in points (overrides `Kit::metrics.popup_row`).
-    pub fn row_radius(mut self, radius: f32) -> Self { self.core.row_radius = Some(radius); self }
-    /// Blurs what the window draws behind the anchored popup surface ([`El::backdrop_blur`](rune::El::backdrop_blur)),
-    /// overriding [`Kit::metrics`](crate::Kit::metrics)'s `popup_backdrop` when mounted with
-    /// [`Self::build`]. `0.0` turns blur off; negative or non-finite values clamp to `0.0`.
-    pub fn backdrop_blur(mut self, sigma: f32) -> Self {
-        self.core.surface = self.core.surface.backdrop_blur(sigma);
-        self
-    }
-    /// Replaces the anchored popup's surface fill colour (for example a translucent tint over
-    /// [`Self::backdrop_blur`]), overriding the theme fill and `Kit::metrics.popup_backdrop` when
-    /// mounted with [`Self::build`].
-    pub fn surface_fill(mut self, fill: Color) -> Self {
-        self.core.surface = self.core.surface.surface_fill(fill);
-        self
+    popup_surface_setters!(core.surface);
+    builder_setters! {
+        [into] anchor(anchor: impl Into<String>) => core.anchor;
+        [set] side(side: Side) => core.side;
+        [set] align(align: Align) => core.align;
+        [set] offset(gap: f32) => core.gutter;
+        [set] gutter(gap: f32) => core.gutter;
+        /// Confines flipping, alignment flipping, clamping, and shrinking to the element keyed
+        /// `boundary_key` (intersected with the window), forwarding to
+        /// [`FloatingPlacement::boundary`](crate::FloatingPlacement::boundary) and
+        /// [`El::anchored_in`](rune::El::anchored_in).
+        ///
+        /// Passing an empty string clears any previously configured boundary and returns to clamping
+        /// against the full window. Falls back to the window when no element with `boundary_key` is
+        /// mounted.
+        ///
+        /// ```
+        /// use rune_kit::PopupList;
+        ///
+        /// struct App;
+        /// let _list = PopupList::<App>::new("entities", "click").boundary("viewport-pane");
+        /// ```
+        [non_empty] boundary(boundary_key: impl Into<String>) => core.boundary;
+        [set] open(open: bool) => core.open;
+        [set] width(width: f32) => core.width;
+        [set] max_height(max_height: f32) => core.max_height;
+        /// Space between the popover's edge and its rows, in points (default 4).
+        [set] padding(padding: f32) => core.padding;
+        /// Corner radius of each row's highlight, in points (overrides `Kit::metrics.popup_row`).
+        [some] row_radius(radius: f32) => core.row_radius;
+        /// Animate a change to the rows: the popover springs to its new height, and the rows it
+        /// drops fade out where they stood (a 0.24 s spring) as the new ones fade in (0.3 s).
+        /// Off by default, so a list that follows each keystroke swaps at once. Opening, closing
+        /// and the hover highlight animate either way.
+        [set] animate_filtering(animate: bool) => core.animate_filtering;
+        [set] active(active: Option<usize>) => core.active;
+        [into] empty_message(text: impl Into<String>) => core.empty;
+        [some_into] label(label: impl Into<String>) => core.label;
+        /// Like [`Self::on_active`], also passing [`Tx`] so live-preview callers can call
+        /// [`Tx::live_only`] and avoid full-view commits.
+        [rc] on_active_tx(f: impl Fn(&mut S, usize, &mut Tx) + 'static) => handlers.on_active;
+        /// Like [`Self::on_hover_change`], also passing [`Tx`] so live-preview callers can update
+        /// [`rune::Live`] state and call [`Tx::live_only`] without committing the view.
+        [rc] on_hover_change_tx(f: impl Fn(&mut S, Option<usize>, &mut Tx) + 'static) => handlers.on_hover_change;
+        [rc] on_choose(f: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.on_choose;
+        [rc] on_close(f: impl Fn(&mut S) + 'static) => handlers.on_close;
+        /// Called on pointer button-down outside the popup surface when [`Self::non_blocking_dismiss`]
+        /// is `true` (in any builder call order), receiving the pressed [`PointerButton`], a
+        /// [`PointerEvent`] relative to the popup surface's layout box (plus window coordinates), and
+        /// the action's [`Tx`].
+        ///
+        /// Runs before [`Self::on_close`] (so popup state is still intact when inspecting or recording
+        /// dismissal context, such as flagging an underlying canvas to swallow the dismissing click)
+        /// and before the underlying target's press handler. Also works without [`Self::on_close`] for
+        /// conditional dismissal by button or coordinates. Applies only to [`Self::build`]; when
+        /// `non_blocking_dismiss` is `false`, the blocking scrim intercepts outside presses instead
+        /// and this callback is not invoked.
+        ///
+        /// ```
+        /// use rune::{PointerButton, PointerEvent, Tx};
+        /// use rune_kit::PopupList;
+        ///
+        /// struct App { open: bool, swallow_canvas: bool }
+        /// let _list = PopupList::<App>::new("entities", "click")
+        ///     .non_blocking_dismiss(true)
+        ///     .on_outside_press(|s: &mut App, btn: PointerButton, _p: PointerEvent, _tx: &mut Tx| {
+        ///         s.swallow_canvas = btn == PointerButton::Primary;
+        ///     })
+        ///     .on_close(|s: &mut App| s.open = false);
+        /// ```
+        [rc] on_outside_press(f: impl Fn(&mut S, PointerButton, PointerEvent, &mut Tx) + 'static) => on_outside_press;
+        /// Dismisses the popup list on a non-momentum wheel event outside its surface and forwards
+        /// that wheel to what lies beneath (matching [`El::modal_wheel_outside`](rune::El::modal_wheel_outside))
+        /// without stealing keyboard focus from the outside field.
+        ///
+        /// Off by default (`false`). Requires [`Self::on_close`] (in any order) and applies when the
+        /// blocking scrim is active (`non_blocking_dismiss(false)`).
+        [set] modal_wheel_outside(enabled: bool) => core.modal_wheel_outside;
+        /// Dismisses on outside pointer presses without mounting a blocking scrim (`false` by default).
+        ///
+        /// When `true` (and [`Self::on_close`] or [`Self::on_outside_press`] is set, in any order),
+        /// no full-window scrim is pushed to `layer`; instead, a hidden pinned child covering the
+        /// popup surface passively observes window presses via
+        /// [`El::on_any_press`](rune::El::on_any_press), leaving the returned surface element's own
+        /// `on_any_press` slot untouched if a caller attaches one. When a press lands outside the
+        /// popup's bounds, [`Self::on_outside_press`] (if set) runs first, then [`Self::on_close`]
+        /// (if set), letting underlying clicks (such as toolbar or dock buttons), hover, and wheel
+        /// events pass straight through.
+        ///
+        /// ```
+        /// use rune_kit::PopupList;
+        ///
+        /// struct App { open: bool }
+        /// let _list = PopupList::<App>::new("entities", "click")
+        ///     .on_close(|s: &mut App| s.open = false)
+        ///     .non_blocking_dismiss(true);
+        /// ```
+        [set] non_blocking_dismiss(enabled: bool) => core.non_blocking_dismiss;
     }
     /// The rows. A change lands at once: the popover takes its new height and rows appear and
     /// go in the same frame, even in a commit that animates the field the list follows (one
@@ -582,6 +586,11 @@ impl<S: 'static> PopupList<S> {
     pub fn items(mut self, items: impl IntoIterator<Item = impl Into<PopupItem>>) -> Self {
         self.core.rows = None;
         self.core.items = items.into_iter().map(Into::into).collect();
+        self
+    }
+    fn set_indexed(mut self, count: usize, id: Option<RowKey>, row_fn: impl Fn(usize) -> PopupItem + 'static) -> Self {
+        self.core.items.clear();
+        self.core.rows = Some(Rc::new(IndexedRows { count, id, build: Rc::new(row_fn) }));
         self
     }
     /// Supplies `count` lazy rows built on demand by `row_fn` as `virtual_rows` mounts them,
@@ -600,18 +609,8 @@ impl<S: 'static> PopupList<S> {
     /// let _list = PopupList::<App>::new("entities", "click")
     ///     .from_count(10_000, |i| PopupItem::new(format!("e-{i}"), format!("Entity {i}")));
     /// ```
-    pub fn from_count(
-        mut self,
-        count: usize,
-        row_fn: impl Fn(usize) -> PopupItem + 'static,
-    ) -> Self {
-        self.core.items.clear();
-        self.core.rows = Some(Rc::new(IndexedRows {
-            count,
-            id: None,
-            build: Rc::new(row_fn),
-        }));
-        self
+    pub fn from_count(self, count: usize, row_fn: impl Fn(usize) -> PopupItem + 'static) -> Self {
+        self.set_indexed(count, None, row_fn)
     }
     /// Like [`Self::from_count`], using a cheap `id_fn` to derive stable row element keys
     /// (`{key}-option-{id}`) without invoking `row_fn` for unmounted rows — useful with
@@ -629,43 +628,23 @@ impl<S: 'static> PopupList<S> {
     /// );
     /// ```
     pub fn from_count_keyed(
-        mut self,
+        self,
         count: usize,
         id_fn: impl Fn(usize) -> String + 'static,
         row_fn: impl Fn(usize) -> PopupItem + 'static,
     ) -> Self {
-        self.core.items.clear();
-        self.core.rows = Some(Rc::new(IndexedRows {
-            count,
-            id: Some(Rc::new(id_fn)),
-            build: Rc::new(row_fn),
-        }));
-        self
+        self.set_indexed(count, Some(Rc::new(id_fn)), row_fn)
     }
-    /// Animate a change to the rows: the popover springs to its new height, and the rows it
-    /// drops fade out where they stood (a 0.24 s spring) as the new ones fade in (0.3 s).
-    /// Off by default, so a list that follows each keystroke swaps at once. Opening, closing
-    /// and the hover highlight animate either way.
-    pub fn animate_filtering(mut self, animate: bool) -> Self { self.core.animate_filtering = animate; self }
     pub fn item(mut self, item: impl Into<PopupItem>) -> Self {
         self.core.rows = None;
         self.core.items.push(item.into());
         self
     }
-    pub fn active(mut self, active: Option<usize>) -> Self { self.core.active = active; self }
-    pub fn empty_message(mut self, text: impl Into<String>) -> Self { self.core.empty = text.into(); self }
-    pub fn label(mut self, label: impl Into<String>) -> Self { self.core.label = Some(label.into()); self }
     /// Called when a moving pointer enters an enabled row; suppressed during stationary-pointer
     /// scroll frames so scrolling does not commit the view. Pointer hover paints via GPU
     /// [`El::hover`] by default without setting this callback.
     pub fn on_active(self, f: impl Fn(&mut S, usize) + 'static) -> Self {
         self.on_active_tx(move |s: &mut S, index: usize, _: &mut Tx| f(s, index))
-    }
-    /// Like [`Self::on_active`], also passing [`Tx`] so live-preview callers can call
-    /// [`Tx::live_only`] and avoid full-view commits.
-    pub fn on_active_tx(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
-        self.handlers.on_active = Some(Rc::new(f));
-        self
     }
     /// Called with `Some(index)` when a moving pointer enters an enabled row and `None` when it
     /// moves onto a disabled row, leaves the list viewport, or the list unmounts while hovered.
@@ -674,78 +653,6 @@ impl<S: 'static> PopupList<S> {
     /// Works in [`Self::build`] and [`Self::build_list`], and composes with [`Self::on_active`].
     pub fn on_hover_change(self, f: impl Fn(&mut S, Option<usize>) + 'static) -> Self {
         self.on_hover_change_tx(move |s: &mut S, hovered: Option<usize>, _: &mut Tx| f(s, hovered))
-    }
-    /// Like [`Self::on_hover_change`], also passing [`Tx`] so live-preview callers can update
-    /// [`rune::Live`] state and call [`Tx::live_only`] without committing the view.
-    pub fn on_hover_change_tx(mut self, f: impl Fn(&mut S, Option<usize>, &mut Tx) + 'static) -> Self {
-        self.handlers.on_hover_change = Some(Rc::new(f));
-        self
-    }
-    pub fn on_choose(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self { self.handlers.on_choose = Some(Rc::new(f)); self }
-    pub fn on_close(mut self, f: impl Fn(&mut S) + 'static) -> Self { self.handlers.on_close = Some(Rc::new(f)); self }
-    /// Called on pointer button-down outside the popup surface when [`Self::non_blocking_dismiss`]
-    /// is `true` (in any builder call order), receiving the pressed [`PointerButton`], a
-    /// [`PointerEvent`] relative to the popup surface's layout box (plus window coordinates), and
-    /// the action's [`Tx`].
-    ///
-    /// Runs before [`Self::on_close`] (so popup state is still intact when inspecting or recording
-    /// dismissal context, such as flagging an underlying canvas to swallow the dismissing click)
-    /// and before the underlying target's press handler. Also works without [`Self::on_close`] for
-    /// conditional dismissal by button or coordinates. Applies only to [`Self::build`]; when
-    /// `non_blocking_dismiss` is `false`, the blocking scrim intercepts outside presses instead
-    /// and this callback is not invoked.
-    ///
-    /// ```
-    /// use rune::{PointerButton, PointerEvent, Tx};
-    /// use rune_kit::PopupList;
-    ///
-    /// struct App { open: bool, swallow_canvas: bool }
-    /// let _list = PopupList::<App>::new("entities", "click")
-    ///     .non_blocking_dismiss(true)
-    ///     .on_outside_press(|s: &mut App, btn: PointerButton, _p: PointerEvent, _tx: &mut Tx| {
-    ///         s.swallow_canvas = btn == PointerButton::Primary;
-    ///     })
-    ///     .on_close(|s: &mut App| s.open = false);
-    /// ```
-    pub fn on_outside_press(
-        mut self,
-        f: impl Fn(&mut S, PointerButton, PointerEvent, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_outside_press = Some(Rc::new(f));
-        self
-    }
-    /// Dismisses the popup list on a non-momentum wheel event outside its surface and forwards
-    /// that wheel to what lies beneath (matching [`El::modal_wheel_outside`](rune::El::modal_wheel_outside))
-    /// without stealing keyboard focus from the outside field.
-    ///
-    /// Off by default (`false`). Requires [`Self::on_close`] (in any order) and applies when the
-    /// blocking scrim is active (`non_blocking_dismiss(false)`).
-    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
-        self.core.modal_wheel_outside = enabled;
-        self
-    }
-    /// Dismisses on outside pointer presses without mounting a blocking scrim (`false` by default).
-    ///
-    /// When `true` (and [`Self::on_close`] or [`Self::on_outside_press`] is set, in any order),
-    /// no full-window scrim is pushed to `layer`; instead, a hidden pinned child covering the
-    /// popup surface passively observes window presses via
-    /// [`El::on_any_press`](rune::El::on_any_press), leaving the returned surface element's own
-    /// `on_any_press` slot untouched if a caller attaches one. When a press lands outside the
-    /// popup's bounds, [`Self::on_outside_press`] (if set) runs first, then [`Self::on_close`]
-    /// (if set), letting underlying clicks (such as toolbar or dock buttons), hover, and wheel
-    /// events pass straight through.
-    ///
-    /// ```
-    /// use rune_kit::PopupList;
-    ///
-    /// struct App { open: bool }
-    /// let _list = PopupList::<App>::new("entities", "click")
-    ///     .on_close(|s: &mut App| s.open = false)
-    ///     .non_blocking_dismiss(true);
-    /// ```
-    pub fn non_blocking_dismiss(mut self, enabled: bool) -> Self {
-        self.core.non_blocking_dismiss = enabled;
-        self
     }
 
     /// Builds the scrollable listbox element without anchoring it into an overlay layer, so an
