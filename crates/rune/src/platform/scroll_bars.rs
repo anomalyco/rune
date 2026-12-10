@@ -164,16 +164,23 @@ impl PortalOverlayScrolling {
     }
 
     pub(crate) fn bars(&self) -> ScrollBars {
-        Self::resolve_bars(self.0.load(std::sync::atomic::Ordering::Relaxed))
+        Self::resolve_bars(self.0.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn update(&self, f: impl Fn(u8) -> u8) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut prev = self.0.load(Relaxed);
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mut prev = self.0.load(Acquire);
         loop {
             let next = f(prev);
-            match self.0.compare_exchange_weak(prev, next, Relaxed, Relaxed) {
-                Ok(_) => return Self::resolve_bars(prev) != Self::resolve_bars(next),
+            match self.0.compare_exchange_weak(prev, next, AcqRel, Acquire) {
+                Ok(_) => {
+                    let changed = Self::resolve_bars(prev) != Self::resolve_bars(next);
+                    #[cfg(all(target_os = "linux", feature = "dbus"))]
+                    if changed {
+                        linux::bump_generation();
+                    }
+                    return changed;
+                }
                 Err(actual) => prev = actual,
             }
         }
@@ -278,6 +285,15 @@ impl WindowsCache {
         (Self::state(bars), changed)
     }
 
+    /// Returns a non-zero monotonic generation stamp once populated, or `0` while unset.
+    pub(super) fn paint_generation(&self) -> u64 {
+        let stamp = self.generation.load(std::sync::atomic::Ordering::Acquire) as u64;
+        if self.value.load(std::sync::atomic::Ordering::Acquire) == Self::UNSET {
+            return 0;
+        }
+        stamp.wrapping_add(1).max(1)
+    }
+
     #[cfg(test)]
     fn generation(&self) -> usize {
         self.generation.load(std::sync::atomic::Ordering::Acquire)
@@ -333,6 +349,44 @@ pub fn system_scroller_overlay() -> bool {
 /// headless). Option-click does the other.
 pub fn system_scroller_jumps() -> bool {
     scoped().unwrap_or_else(current).jump_to_click
+}
+
+/// Lock-free monotonic generation stamp for [`current`], or `0` when the active platform cache is
+/// not yet initialized (or has no generation tracker).
+///
+/// Bumped whenever the OS reports a scroll-bar preference change so `Host::paint` skips mutex
+/// locks and redundant runtime writes on steady frames via a single atomic load.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn generation() -> u64 {
+    let platform = platform_generation();
+    #[cfg(test)]
+    {
+        let override_stamp = test_overrides::generation();
+        if override_stamp != 0 {
+            return if platform == 0 {
+                0
+            } else {
+                let mixed =
+                    platform.wrapping_add(override_stamp.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                if mixed == 0 { 1 } else { mixed }
+            };
+        }
+    }
+    platform
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn platform_generation() -> u64 {
+    #[cfg(target_os = "macos")]
+    { mac::generation() }
+    #[cfg(target_os = "windows")]
+    { win::generation() }
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    { linux::generation() }
+    #[cfg(all(target_os = "linux", not(feature = "dbus")))]
+    { 0 }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    { 1 }
 }
 
 pub(crate) fn current() -> SystemScrollBars {
@@ -400,24 +454,66 @@ mod mac {
         NSApplication, NSPreferredScrollerStyleDidChangeNotification, NSScroller, NSScrollerStyle,
     };
     use objc2_foundation::{NSNotification, NSNotificationCenter, NSString, NSUserDefaults};
-    use std::{cell::Cell, ptr::NonNull, sync::Mutex};
+    use std::cell::Cell;
+    use std::ptr::NonNull;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static CURRENT: Mutex<Option<SystemScrollBars>> = Mutex::new(None);
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static CACHE: Cell<(u64, SystemScrollBars)> =
+            const { Cell::new((0, SystemScrollBars::DEFAULT)) };
+    }
+
+    pub(super) fn generation() -> u64 {
+        GENERATION.load(Ordering::Acquire)
+    }
+
+    fn store(state: SystemScrollBars) {
+        let mut cur = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        *cur = Some(state);
+        let next = GENERATION.fetch_add(1, Ordering::Release).wrapping_add(1);
+        drop(cur);
+        if next != 0 {
+            CACHE.with(|c| c.set((next, state)));
+        }
+    }
 
     pub(super) fn current() -> SystemScrollBars {
-        let mut cur = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-        if cur.is_none() && let Some(mtm) = MainThreadMarker::new() {
-            *cur = Some(read(mtm));
+        let stamp = GENERATION.load(Ordering::Acquire);
+        if stamp != 0 {
+            let (cached_stamp, cached) = CACHE.with(Cell::get);
+            if cached_stamp == stamp {
+                return cached;
+            }
         }
-        cur.unwrap_or_default()
+        let existing = {
+            let cur = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            cur.map(|state| (GENERATION.load(Ordering::Acquire), state))
+        };
+        if let Some((settled, state)) = existing {
+            if settled != 0 {
+                CACHE.with(|c| c.set((settled, state)));
+            }
+            return state;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return SystemScrollBars::DEFAULT;
+        };
+        let state = read(mtm);
+        store(state);
+        state
     }
 
     pub(super) fn reread() -> SystemScrollBars {
-        let mut cur = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mtm) = MainThreadMarker::new() {
-            *cur = Some(read(mtm));
-        }
-        cur.unwrap_or_default()
+        let Some(mtm) = MainThreadMarker::new() else {
+            return current();
+        };
+        let state = read(mtm);
+        store(state);
+        state
     }
 
     fn read(mtm: MainThreadMarker) -> SystemScrollBars {
@@ -442,12 +538,12 @@ mod mac {
         if WATCHING.replace(true) {
             return;
         }
-        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(read(mtm));
+        store(read(mtm));
         let block = block2::RcBlock::new(|_: NonNull<NSNotification>| {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
-            *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(read(mtm));
+            store(read(mtm));
             for window in NSApplication::sharedApplication(mtm).windows().iter() {
                 if let Some(view) = window.contentView() {
                     view.setNeedsDisplay(true);
@@ -499,6 +595,10 @@ mod win {
             .and_then(|s| s.AutoHideScrollBars().ok());
         let dynamic = if auto_hide.is_none() { read_registry() } else { None };
         resolve_windows_scroll_bars(auto_hide, dynamic)
+    }
+
+    pub(super) fn generation() -> u64 {
+        CACHED.paint_generation()
     }
 
     pub(super) fn current() -> SystemScrollBars {
@@ -613,6 +713,19 @@ mod linux {
     use super::SystemScrollBars;
 
     #[cfg(feature = "dbus")]
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    #[cfg(feature = "dbus")]
+    pub(super) fn generation() -> u64 {
+        GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(feature = "dbus")]
+    pub(super) fn bump_generation() {
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "dbus")]
     pub(super) fn current() -> SystemScrollBars {
         SystemScrollBars {
             bars: crate::platform::portal_appearance::scroll_bars(),
@@ -663,10 +776,22 @@ pub(crate) mod test_overrides {
 
     thread_local! {
         static STATE: Cell<Option<SystemScrollBars>> = const { Cell::new(None) };
+        #[cfg(not(target_arch = "wasm32"))]
+        static GENERATION: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(super) fn get() -> Option<SystemScrollBars> {
         STATE.with(Cell::get)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn generation() -> u64 {
+        GENERATION.with(Cell::get)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bump() {
+        GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
     }
 
     #[must_use]
@@ -677,11 +802,15 @@ pub(crate) mod test_overrides {
     impl Drop for Guard {
         fn drop(&mut self) {
             STATE.with(|c| c.set(self.prev));
+            #[cfg(not(target_arch = "wasm32"))]
+            bump();
         }
     }
 
     pub(crate) fn set(state: SystemScrollBars) -> Guard {
         let prev = STATE.with(|c| c.replace(Some(state)));
+        #[cfg(not(target_arch = "wasm32"))]
+        bump();
         Guard { prev }
     }
 }
@@ -689,3 +818,22 @@ pub(crate) mod test_overrides {
 #[cfg(test)]
 #[path = "scroll_bars_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod generation_tests {
+    use super::{ScrollBars, WindowsCache};
+
+    #[test]
+    fn windows_cache_paint_generation_starts_zero_then_advances_on_change() {
+        let cache = WindowsCache::new();
+        assert_eq!(cache.paint_generation(), 0, "unset cache must report 0 so first paint syncs");
+        let _ = cache.get_or_init(|| ScrollBars::WhenScrolling);
+        let first = cache.paint_generation();
+        assert_eq!(first, 1, "populated cache reports non-zero stamp");
+        assert!(!cache.refresh(ScrollBars::WhenScrolling).1);
+        assert_eq!(cache.paint_generation(), first, "no-op refresh keeps stamp stable");
+        assert!(cache.refresh(ScrollBars::Always).1);
+        let second = cache.paint_generation();
+        assert!(second > first, "real preference change advances stamp");
+    }
+}

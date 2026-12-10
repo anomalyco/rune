@@ -66,7 +66,7 @@ impl Host {
         {
             let rt = self.app.rt_mut();
             rt.set_system_accent(crate::system_accent());
-            rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current().with_override(self.args.scroll_bars));
+            sync_scroll_bars_if_changed(rt, self.args.scroll_bars);
             rt.set_system_text_scale(crate::platform::text_scale::cached());
             #[cfg(target_os = "windows")]
             {
@@ -136,5 +136,117 @@ impl Host {
         // What asked for a frame while it painted waits for the turn's end.
         #[cfg(not(target_os = "macos"))]
         if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Painted); }
+    }
+}
+
+/// Per-UI-thread cache of the last `scroll_bars::generation()` applied to each window runtime
+/// (`RuntimeCore::residency_window_id()`), skipping `scroll_bars::current()` on steady frames via
+/// a single atomic generation check.
+struct PaintStampCache {
+    front: (u64, u64),
+    extra: Vec<(u64, u64)>,
+    evict_next: usize,
+}
+
+impl PaintStampCache {
+    const MAX_EXTRA: usize = 64;
+
+    const fn new() -> Self {
+        Self { front: (0, 0), extra: Vec::new(), evict_next: 0 }
+    }
+
+    #[inline]
+    fn matches(&self, window_id: u64, stamp: u64) -> bool {
+        if stamp == 0 || window_id == 0 {
+            return false;
+        }
+        if self.front.0 == window_id {
+            return self.front.1 == stamp;
+        }
+        self.extra.iter().any(|&(id, s)| id == window_id && s == stamp)
+    }
+
+    fn record(&mut self, window_id: u64, stamp: u64) {
+        if stamp == 0 || window_id == 0 {
+            return;
+        }
+        if self.front.0 == 0 || self.front.0 == window_id {
+            self.front = (window_id, stamp);
+            return;
+        }
+        if let Some(entry) = self.extra.iter_mut().find(|(id, _)| *id == window_id) {
+            entry.1 = stamp;
+            return;
+        }
+        if self.extra.len() >= Self::MAX_EXTRA {
+            let slot = self.evict_next % Self::MAX_EXTRA;
+            self.evict_next = self.evict_next.wrapping_add(1);
+            self.extra[slot] = (window_id, stamp);
+        } else {
+            self.extra.push((window_id, stamp));
+        }
+    }
+}
+
+thread_local! {
+    static SCROLL_BARS_STAMPS: std::cell::RefCell<PaintStampCache> =
+        const { std::cell::RefCell::new(PaintStampCache::new()) };
+}
+
+fn sync_scroll_bars_if_changed(
+    rt: &mut crate::runtime::RuntimeCore,
+    override_bars: Option<crate::platform::scroll_bars::ScrollBars>,
+) {
+    let window_id = rt.residency_window_id();
+    let before = crate::platform::scroll_bars::generation();
+    if before != 0 && SCROLL_BARS_STAMPS.with(|c| c.borrow().matches(window_id, before)) {
+        return;
+    }
+    rt.set_system_scroll_bars_state(
+        crate::platform::scroll_bars::current().with_override(override_bars),
+    );
+    // Record `before` only if the generation was already non-zero and did not advance while
+    // `current()` ran; a concurrent background update leaves the stamp uncached so the next paint
+    // picks up the newer value without losing it.
+    if before != 0 && crate::platform::scroll_bars::generation() == before {
+        SCROLL_BARS_STAMPS.with(|c| c.borrow_mut().record(window_id, before));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PaintStampCache;
+
+    #[test]
+    fn paint_stamp_cache_skips_matching_generation_and_resyncs_on_bump() {
+        let mut cache = PaintStampCache::new();
+        assert!(!cache.matches(1, 0), "stamp 0 never skips");
+        assert!(!cache.matches(1, 1), "cold window must sync on first frame");
+
+        cache.record(1, 1);
+        assert!(cache.matches(1, 1), "steady frame skips when generation is unchanged");
+        assert!(!cache.matches(1, 2), "bumped generation forces resync");
+        assert!(!cache.matches(2, 1), "second window syncs independently");
+
+        cache.record(2, 1);
+        assert!(cache.matches(1, 1));
+        assert!(cache.matches(2, 1));
+
+        cache.record(1, 2);
+        assert!(cache.matches(1, 2));
+        assert!(!cache.matches(1, 1));
+        assert!(cache.matches(2, 1));
+    }
+
+    #[test]
+    fn paint_stamp_cache_bounds_extra_entries() {
+        let mut cache = PaintStampCache::new();
+        cache.record(1, 1);
+        for id in 2..=(PaintStampCache::MAX_EXTRA as u64 + 10) {
+            cache.record(id, 3);
+        }
+        assert!(cache.matches(1, 1), "front slot stays pinned");
+        assert_eq!(cache.extra.len(), PaintStampCache::MAX_EXTRA);
+        assert!(cache.matches(PaintStampCache::MAX_EXTRA as u64 + 10, 3));
     }
 }
