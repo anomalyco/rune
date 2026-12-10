@@ -166,8 +166,9 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     #[inline]
     fn sync_gauge(&mut self) {
+        let total = self.bytes.saturating_add(self.table_bytes());
         if let Some(g) = &mut self.gauge {
-            g.set(self.bytes.saturating_add(self.table_bytes()));
+            g.set(total);
         }
     }
 
