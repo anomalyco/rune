@@ -23,6 +23,8 @@ pub(in crate::runtime) enum Action {
     PointerLockMotion(String, [f32; 2]),
     Hover(String),
     HoverChange(String, bool),
+    /// `El::on_pressing_change`: passive press-ownership observer.
+    PressingChange(String, bool),
     /// `El::on_selection_change`.
     SelectionChange(String, crate::SelectionChange),
     AtBottom(String, bool),

@@ -247,6 +247,23 @@ impl El {
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
         self
     }
+    /// Passively observes Rune's press ownership on this element: called with `true` once when a
+    /// press begins on this element and `false` once when that press ends through release,
+    /// cancellation, loss of ownership (such as touch scroll takeover or ancestor drag claim),
+    /// disabling, or unmount.
+    ///
+    /// Strictly passive: does not register a hit target, consume input, promote a drag, or alter
+    /// tap/scroll arbitration or when [`El::on_press`] fires. Disabled controls never begin a
+    /// press.
+    pub fn on_pressing_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.handlers.on_pressing_change = Some(Rc::new(move |s, pressing, tx| f(downcast::<S>(s), pressing, tx)));
+        self
+    }
+    /// [`El::on_pressing_change`] for a component that doesn't read the app's state.
+    pub fn on_pressing_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
+        self.handlers.on_pressing_change = Some(Rc::new(move |_, pressing, tx| f(pressing, tx)));
+        self
+    }
     /// Delay [`Self::on_hover_change`]: `true` arrives once the pointer has rested inside for
     /// `enter`, and `false` once it has stayed out for `leave`. A pass shorter than the delay
     /// reports nothing, and a held button never starts the wait (a press during it cancels it;

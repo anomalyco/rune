@@ -287,6 +287,7 @@ impl RuntimeCore {
         held.click_slop = self.tree.nodes[di].handlers.click_slop.filter(|_| !touch);
         held.touch = touch;
         self.pointer.hold_press(held);
+        self.begin_pressing_observer();
         true
     }
 

@@ -106,6 +106,7 @@ fn handlers_heap_bytes(h: &crate::el::Handlers) -> usize {
         + usize::from(h.on_any_press.is_some())
         + usize::from(h.on_hover.is_some())
         + usize::from(h.on_hover_change.is_some())
+        + usize::from(h.on_pressing_change.is_some())
         + usize::from(h.on_focus_change.is_some())
         + usize::from(h.on_focus_within_change.is_some())
         + usize::from(h.on_pointer_move.is_some())

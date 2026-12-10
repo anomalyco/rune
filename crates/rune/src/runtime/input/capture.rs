@@ -161,6 +161,14 @@ pub(in crate::runtime) struct HoveredLink {
     pub(in crate::runtime) handler: crate::el::LinkHoverFn,
 }
 
+/// Active [`crate::El::on_pressing_change`] observer notified `true` for the current held press.
+#[derive(Clone)]
+pub(in crate::runtime) struct PressingObserver {
+    pub(in crate::runtime) path: String,
+    pub(in crate::runtime) handler: crate::el::WindowFocusFn,
+    pub(in crate::runtime) activation: Option<crate::PressActivation>,
+}
+
 /// Pointer position, button capture, hover/tooltip tracking, touch, autoscroll, file drops and OS
 /// drag-out sessions owned by [`crate::runtime::RuntimeCore`]. Ordered hot-first under
 /// `#[repr(C)]` so pointer position, press capture and hover state sit together at offset 0.
@@ -194,6 +202,10 @@ pub(in crate::runtime) struct PointerState {
     pub(in crate::runtime) link_hover: Option<Box<HoveredLink>>,
     /// `on_link_hover` handlers of elements whose leave was queued when they left or switched.
     link_hover_gone: Vec<(String, crate::el::LinkHoverFn)>,
+    /// Active `El::on_pressing_change` observer notified `true` for the current held press.
+    pub(in crate::runtime) pressing_observer: Option<Box<PressingObserver>>,
+    /// `on_pressing_change` handlers whose `false` transition was queued when ownership ended.
+    pressing_gone: Vec<(String, crate::el::WindowFocusFn)>,
     /// `on_drag` handlers of cancelled drags, kept so the queued cancelled `Up` still reaches them.
     drag_gone: Vec<(String, crate::el::DragFn)>,
     /// The presses counted into `Drag::clicks`.
@@ -246,6 +258,7 @@ impl PointerState {
         shrink_vec(&mut self.hover_within, 16);
         shrink_vec(&mut self.hover_gone, 8);
         shrink_vec(&mut self.link_hover_gone, 8);
+        shrink_vec(&mut self.pressing_gone, 8);
         shrink_vec(&mut self.other_buttons_down, 8);
         self.hover_hold.rest();
     }
@@ -272,6 +285,8 @@ impl PointerState {
             hover_gone: Vec::new(),
             link_hover: None,
             link_hover_gone: Vec::new(),
+            pressing_observer: None,
+            pressing_gone: Vec::new(),
             drag_gone: Vec::new(),
             hover_delays: Default::default(),
             hover_paused: false,
@@ -506,6 +521,23 @@ impl PointerState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn push_pressing_gone(&mut self, path: String, f: crate::el::WindowFocusFn) {
+        self.pressing_gone.push((path, f));
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_pressing_gone(&mut self, path: &str) -> Option<crate::el::WindowFocusFn> {
+        self.pressing_gone.iter().position(|g| g.0 == path).map(|i| self.pressing_gone.remove(i).1)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn discard_pressing_gone(&mut self, path: &str) {
+        if let Some(i) = self.pressing_gone.iter().position(|g| g.0 == path) {
+            self.pressing_gone.remove(i);
+        }
+    }
+
+    #[inline]
     pub(super) fn push_drag_gone(&mut self, path: String, f: crate::el::DragFn) {
         self.drag_gone.push((path, f));
     }
@@ -531,6 +563,9 @@ impl PointerState {
     pub(in crate::runtime) fn rebind_press_path(&mut self, next: &str) {
         if let Some(held) = self.press.held_mut() {
             let old = std::mem::replace(&mut held.path, next.to_owned());
+            if let Some(obs) = self.pressing_observer.as_deref_mut() && obs.path == old {
+                obs.path = next.to_owned();
+            }
             self.press_repeat.rebind(&old, next);
             self.app_drag.rebind_path(&old, next);
             self.long_press.rebind_path(&old, next);
@@ -565,6 +600,8 @@ impl PointerState {
     /// swaps views.
     pub(in crate::runtime) fn clear_for_stage(&mut self) {
         self.press = Press::default();
+        self.pressing_observer = None;
+        self.pressing_gone.clear();
         self.end_press_repeat();
         self.secondary = Secondary::Up;
         self.clear_buttons_down();

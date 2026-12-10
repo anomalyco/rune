@@ -82,6 +82,7 @@ impl RuntimeCore {
             | Action::Intersection(p, _)
             | Action::Hover(p)
             | Action::HoverChange(p, _)
+            | Action::PressingChange(p, _)
             | Action::SelectionChange(p, _)
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
@@ -183,6 +184,7 @@ impl Action {
             | Action::PointerLockMotion(..)
             | Action::Hover(_)
             | Action::HoverChange(..)
+            | Action::PressingChange(..)
             | Action::Press(..)
             | Action::DoublePress(..)
             | Action::MiddlePress(..)
@@ -402,6 +404,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::PointerLockMotion(..) => "pointer_lock",
         Action::Hover(_) => "on_hover",
         Action::HoverChange(..) => "on_hover_change",
+        Action::PressingChange(..) => "on_pressing_change",
         Action::SelectionChange(..) => "on_selection_change",
         Action::Press(..) => "on_press",
         Action::DoublePress(..) => "on_double_press",
@@ -454,6 +457,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::ScreenLayout(path, _)
         | Action::Hover(path)
         | Action::HoverChange(path, _)
+        | Action::PressingChange(path, _)
         | Action::SelectionChange(path, _)
         | Action::Press(path, ..)
         | Action::DoublePress(path, ..)
@@ -530,6 +534,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::PointerLockMotion(..)
         | Action::Hover(_)
         | Action::HoverChange(..)
+        | Action::PressingChange(..)
         | Action::SelectionChange(..)
         | Action::Press(..)
         | Action::DoublePress(..)

@@ -327,7 +327,7 @@ impl RuntimeCore {
                         if track_hand { st.hand_moved(now); }
                     }
                     if !horizontal { self.cancel_glide_reveal_for(id); }
-                    self.pointer.scroll_cancels_press(&self.tree, id);
+                    self.scroll_cancels_press(id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
                     if self.is_touch_viewport_hidden(id) { continue; }

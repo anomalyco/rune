@@ -194,7 +194,7 @@ impl RuntimeCore {
             for q in std::mem::take(&mut self.frame.queue) {
                 if matches!(
                     q.action,
-                    Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
+                    Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
                         | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
                         | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
@@ -428,7 +428,7 @@ impl RuntimeCore {
         if !self.host.popup_fallback.is_active() && self.release_pointer_for_popup() {
             let mut popup_handler_ran = false;
             for queued in std::mem::take(&mut self.frame.queue) {
-                if !matches!(queued.action, Action::HoverChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
+                if !matches!(queued.action, Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
                 let res = self.run_action(app, queued.action, queued.press_activation, &mut tx);

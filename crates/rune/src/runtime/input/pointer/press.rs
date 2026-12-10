@@ -295,6 +295,7 @@ impl RuntimeCore {
         held.click_slop = click_slop;
         held.touch = touch;
         self.pointer.hold_press(held);
+        self.begin_pressing_observer();
         if !touch && prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }
@@ -471,6 +472,7 @@ impl RuntimeCore {
             && self.live_index(&h.path).is_some_and(|i| self.tree.nodes[i].handlers.on_double_press.is_some()))
             .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at, touch: h.touch });
         let Some(held) = self.pointer.press.release(first) else { return false };
+        self.sync_pressing_observer(false);
         let (inside, double) = (held.inside(), held.hit.second());
         let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, activation, vel, .. } = *held;
         if moved { self.pointer.clear_press_clicks(); }
@@ -541,6 +543,75 @@ impl RuntimeCore {
         }
         if sync_hover && !left { self.refresh_hover(x, y); }
         moved
+    }
+
+    /// Starts passive `El::on_pressing_change` observation for the newly held press, ending any
+    /// previously observed press first (for example on ancestor drag claim).
+    pub(in crate::runtime) fn begin_pressing_observer(&mut self) {
+        self.end_pressing_observer(false);
+        let Some(held) = self.pointer.press.held() else { return };
+        if held.hit == capture::Hit::Cancelled {
+            return;
+        }
+        let Some(i) = self.node_index(&held.path) else { return };
+        if !self.allowed(i) || self.node_disabled(i) {
+            return;
+        }
+        let Some(handler) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_pressing_change.clone()) else {
+            return;
+        };
+        let path = held.path.clone();
+        let activation = held.activation;
+        self.pointer.pressing_observer = Some(Box::new(capture::PressingObserver {
+            path: path.clone(),
+            handler,
+            activation,
+        }));
+        self.frame.queue.push_press(Action::PressingChange(path, true), activation);
+    }
+
+    /// Ends any active `El::on_pressing_change` observation, queuing a single `false` transition.
+    fn end_pressing_observer(&mut self, observed: bool) {
+        let Some(old) = self.pointer.pressing_observer.take() else { return };
+        let capture::PressingObserver { path, handler, activation } = *old;
+        self.pointer.push_pressing_gone(path.clone(), handler);
+        let queued = self.frame.queue.len();
+        let activation = (!observed).then_some(activation).flatten();
+        self.frame.queue.push_press(Action::PressingChange(path, false), activation);
+        if observed {
+            self.frame.queue.observe_since(queued);
+        }
+    }
+
+    /// Verifies that any active `El::on_pressing_change` observer still owns a live, enabled,
+    /// non-cancelled press; refreshes its fallback closure or queues its single `false` transition.
+    pub(in crate::runtime) fn sync_pressing_observer(&mut self, observed: bool) {
+        let Some(obs_path) = self.pointer.pressing_observer.as_deref().map(|o| o.path.as_str()) else {
+            return;
+        };
+        let still_owns = self.pointer.press.held().is_some_and(|h| {
+            h.hit != capture::Hit::Cancelled && h.path == obs_path
+        });
+        if still_owns
+            && let Some(i) = self.node_index(obs_path)
+            && self.allowed(i)
+            && !self.node_disabled(i)
+        {
+            if let Some(fresh) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_pressing_change.clone())
+                && let Some(obs) = self.pointer.pressing_observer.as_deref_mut()
+            {
+                obs.handler = fresh;
+            }
+            return;
+        }
+        self.end_pressing_observer(observed);
+    }
+
+    /// Cancels any non-drag held press inside scrolling viewport `id` and notifies its
+    /// `El::on_pressing_change` observer if ownership ended.
+    pub(in crate::runtime) fn scroll_cancels_press(&mut self, id: rune_motion::NodeId) {
+        self.pointer.scroll_cancels_press(&self.tree, id);
+        self.sync_pressing_observer(false);
     }
 }
 

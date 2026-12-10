@@ -105,6 +105,27 @@ impl RuntimeCore {
                 f(app.states(), inside, one);
                 true
             }
+            Action::PressingChange(path, pressing) => {
+                if pressing {
+                    let Some(i) = self.node_index(&path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else {
+                        self.pointer.discard_pressing_gone(&path);
+                        return false;
+                    };
+                    let Some(f) = self.tree.nodes[i].handlers.on_pressing_change.clone() else {
+                        self.pointer.discard_pressing_gone(&path);
+                        return false;
+                    };
+                    f(app.states(), true, one);
+                    true
+                } else {
+                    let Some(gone) = self.pointer.take_pressing_gone(&path) else { return false };
+                    let f = self.node(&path)
+                        .and_then(|n| n.handlers.on_pressing_change.clone())
+                        .unwrap_or(gone);
+                    f(app.states(), false, one);
+                    true
+                }
+            }
             Action::SelectionChange(path, change) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_selection_change.clone()) else { return false };
                 f(app.states(), &change, one);
