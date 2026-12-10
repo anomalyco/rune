@@ -227,7 +227,7 @@ impl Host {
         }
         self.app.set_live_visible(false);
         // While the window still shows its last frames.
-        if let Some(trace) = &mut self.trace { trace.settle_presents(crate::frame::present_time::SETTLE); }
+        self.settle_trace_presents();
         if self.keep_running {
             self.drain_frame_presented_with(false);
         } else {
@@ -629,7 +629,7 @@ impl Host {
             // Preserve `Host` field drop order (`trace` -> `idle_inhibit` -> `win` -> `gpu`) so
             // tracing and Wayland idle inhibition settle before the surface drops, and surface,
             // compositor holds, and staging readbacks release before `strong_count` or polling.
-            self.trace = None;
+            self.clear_trace();
             self.idle_inhibit.release();
             if self.win.is_some() {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

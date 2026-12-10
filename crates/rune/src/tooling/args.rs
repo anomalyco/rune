@@ -409,6 +409,7 @@ impl Args {
         }
         a.validate().map_err(|e| StartError::Headless(e.into()))?;
         // Parsed here, before any window opens: an unreadable or malformed file ends the run now.
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         if a.window_script.is_some() {
             super::try_read_window_script(&a).map_err(StartError::Headless)?;
         }

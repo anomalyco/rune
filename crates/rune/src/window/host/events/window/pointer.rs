@@ -112,7 +112,7 @@ impl Host {
     /// scroll/inertia or pinch steps. Returns `true` while another frame-paced poll is needed.
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn flush_direct_manipulation(&mut self) -> bool {
-        if self.window_script.is_some() || self.poll_gpu_loss() {
+        if self.has_window_script() || self.poll_gpu_loss() {
             return false;
         }
         let (steps, scale, keep_polling) = {
@@ -140,7 +140,7 @@ impl Host {
     /// Requests a redraw on `about_to_wait` when `DM_POINTERHITTEST` claimed a touchpad contact.
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn wake_direct_manipulation_if_pending(&mut self) {
-        if self.window_script.is_some() || self.poll_gpu_loss() {
+        if self.has_window_script() || self.poll_gpu_loss() {
             return;
         }
         if let Some(l) = self.win.as_ref()

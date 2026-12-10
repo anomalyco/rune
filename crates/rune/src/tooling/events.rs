@@ -622,11 +622,13 @@ pub(crate) fn script_point(
 
 /// The `--window-script` file's events, parsed as `--script` parses its own. An unreadable or
 /// unparsable file ends the process before any window opens.
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
     try_read_window_script(args).unwrap_or_else(|e| die(&e))
 }
 
 /// Fallible counterpart of [`read_window_script`].
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 pub(crate) fn try_read_window_script(args: &Args) -> Result<Option<Vec<Ev>>, String> {
     args.window_script.as_ref().map(|path| {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
