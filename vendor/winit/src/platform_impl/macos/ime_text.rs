@@ -12,6 +12,10 @@ thread_local! {
     pub(crate) static CLAUSES: RefCell<Option<(String, Vec<(Range<usize>, bool)>)>> = const { RefCell::new(None) };
     /// The range of `TEXT` a reconversion's marked text replaces, UTF-8 bytes.
     pub(crate) static REPLACEMENT: RefCell<Option<Range<usize>>> = const { RefCell::new(None) };
+    /// Non-`noop:` AppKit `doCommandBySelector:` selector names recorded during the current
+    /// `keyDown:`'s `interpretKeyEvents:` pass, scoped to the emitting window.
+    pub(crate) static KEY_COMMANDS: RefCell<Option<(super::WindowId, Vec<String>)>> =
+        const { RefCell::new(None) };
 }
 
 /// `utf16` UTF-16 units into `text` as a UTF-8 byte offset, clamped to its end.

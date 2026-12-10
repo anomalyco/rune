@@ -484,15 +484,25 @@ impl AnyHost for OverlayHost {
                 if crate::platform::wayland::serial::wire::has_listeners() {
                     crate::platform::wayland::serial::wire::drain_all();
                 }
-                let queued = if event.state == winit::event::ElementState::Pressed
-                    && let Some(window) = core.live_window().cloned()
+                let pressed = event.state == winit::event::ElementState::Pressed;
+                let live_window = pressed.then(|| core.live_window().cloned()).flatten();
+                let key_commands = live_window
+                    .as_ref()
+                    .map(|window| crate::platform::ime::take_key_commands(window))
+                    .unwrap_or_default();
+                let queued = if let Some(window) = live_window
                     && let Some(text) = crate::platform::ime::take_direct_commit(&window)
                 {
                     let has_on_ime = app.has_on_ime();
                     host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, winit::event::Ime::Commit(text)).redraw
                 } else {
                     let suppress = core.ime.step_dead_key(&event);
-                    app.keyboard(&event, core.mods, None, suppress)
+                    let commands = if pressed && !suppress {
+                        crate::edit::KeyCommands::from_macos_selectors(&key_commands)
+                    } else {
+                        crate::edit::KeyCommands::default()
+                    };
+                    app.keyboard_with_commands(&event, core.mods, None, suppress, commands)
                 };
                 if queued {
                     core.dirty = true;

@@ -586,6 +586,18 @@ pub fn take_ime_replacement() -> Option<std::ops::Range<usize>> {
     crate::platform_impl::ime_text::REPLACEMENT.with_borrow_mut(|r| r.take())
 }
 
+/// Rune: non-`noop:` AppKit `doCommandBySelector:` selector names (in invocation order) recorded
+/// during the current `keyDown:`'s `interpretKeyEvents:` pass for `window_id`, once.
+pub fn take_key_commands(window_id: crate::window::WindowId) -> Vec<String> {
+    crate::platform_impl::ime_text::KEY_COMMANDS.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|(id, _)| *id == window_id.0) {
+            slot.take().map_or_else(Vec::new, |(_, cmds)| cmds)
+        } else {
+            Vec::new()
+        }
+    })
+}
+
 /// Rune: whether AppKit's current `NSEvent` is the mouse-down event it just asked
 /// `WinitView::acceptsFirstMouse:` about (i.e. a click that brought an inactive window forward).
 /// Returns `false` off the main thread or for any other event.

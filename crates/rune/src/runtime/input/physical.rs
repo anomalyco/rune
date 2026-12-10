@@ -11,12 +11,17 @@ fn pair_text(event: &mut PhysicalInput, key: Option<&KeyEvent>) {
     }
 }
 
-pub(in crate::runtime) struct Fallback { key: KeyEvent, base: Option<char>, unhandled: Option<Unhandled> }
+pub(in crate::runtime) struct Fallback {
+    key: Option<KeyEvent>,
+    base: Option<char>,
+    unhandled: Option<Unhandled>,
+    commands: crate::edit::KeyCommands,
+}
 
 impl Fallback {
     #[inline]
-    pub(in crate::runtime) fn key(&self) -> &KeyEvent {
-        &self.key
+    pub(in crate::runtime) fn has_commands(&self) -> bool {
+        !self.commands.is_empty()
     }
 }
 
@@ -170,16 +175,23 @@ impl RuntimeCore {
     /// `physical_then`, carrying a layout-level logical modifier override (such as
     /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
     /// `ISO_Level3_Shift`).
-    pub(crate) fn physical_then_with_modifier(&mut self, app: &mut dyn AppDriver, mut event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>, logical_modifier: Option<crate::Modifier>) -> bool {
+    pub(crate) fn physical_then_with_modifier(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>, logical_modifier: Option<crate::Modifier>) -> bool {
+        self.physical_then_with_commands(app, event, key, base, unhandled, logical_modifier, crate::edit::KeyCommands::default())
+    }
+    /// [`Self::physical_then_with_modifier`], also carrying platform text-editing selector
+    /// commands (macOS AppKit `doCommandBySelector:`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn physical_then_with_commands(&mut self, app: &mut dyn AppDriver, mut event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>, logical_modifier: Option<crate::Modifier>, commands: crate::edit::KeyCommands) -> bool {
         pair_text(&mut event, key.as_ref());
         if self.cancel_drag_key(&event) { self.kbd.note_key_consumed(true); return true; }
         // A key ends a middle-click autoscroll, and does nothing else.
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) && self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return true; }
-        if key.is_none() && matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::Key { pressed: false, .. }) {
+        if key.is_none() && commands.is_empty() && matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::Key { pressed: false, .. }) {
             return self.physical_observation_with_modifier(app, event, logical_modifier);
         }
         if !matches!(event, PhysicalInput::Key { pressed: false, .. }) { self.dismiss_help(); }
-        self.frame.queue.push(Action::Physical(event, key.map(|key| Fallback { key, base, unhandled }), logical_modifier));
+        let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands });
+        self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
         true
     }
     /// Modifier/release events have no logical action. When input is already queued,
@@ -236,15 +248,16 @@ impl RuntimeCore {
             | Code::Hyper | Code::CapsLock | Code::Fn);
         match event {
             PhysicalInput::Key { key, pressed: true, repeat, .. } => {
-                if self.kbd.held_gate(Some(key), fallback.as_ref().map(|f| &f.key.key), repeat) {
+                let logical_key = fallback.as_ref().and_then(|f| f.key.as_ref()).map(|k| &k.key);
+                if self.kbd.held_gate(Some(key), logical_key, repeat) {
                     self.kbd.note_key_consumed(false);
                     return false;
                 }
-                if !is_mod(key) { self.note_key_down(app, Some(key), fallback.as_ref().map(|f| &f.key.key), repeat); }
+                if !is_mod(key) { self.note_key_down(app, Some(key), logical_key, repeat); }
             }
             PhysicalInput::Key { key, pressed: false, .. } => {
                 self.kbd.release_held(key);
-                if fallback.is_none() && !is_mod(key) {
+                if fallback.as_ref().and_then(|f| f.key.as_ref()).is_none() && !is_mod(key) {
                     let composing = self.composing(app);
                     self.kbd.release_unrouted_key(composing, Some(key), None);
                 }
@@ -283,17 +296,17 @@ impl RuntimeCore {
         let earlier = consumed || observed || chord;
         let (fallback_consumed, fallback_commits) = if earlier {
             if let PhysicalInput::Key { key, pressed: false, .. } = event
-                && let Some(fb) = fallback.as_ref()
+                && let Some(logical_key) = fallback.as_ref().and_then(|fb| fb.key.as_ref()).map(|k| &k.key)
                 && !is_mod(key)
             {
                 let composing = self.composing(app);
-                self.kbd.release_unrouted_key(composing, Some(key), Some(&fb.key.key));
+                self.kbd.release_unrouted_key(composing, Some(key), Some(logical_key));
             }
             (false, false)
         } else {
             match fallback {
                 // A release's logical key, for `on_key_up`.
-                Some(Fallback { key, base, .. }) if matches!(event, PhysicalInput::Key { pressed: false, .. }) => {
+                Some(Fallback { key: Some(key), base, .. }) if matches!(event, PhysicalInput::Key { pressed: false, .. }) => {
                     let mut one = Tx { physical_key: code, key_base: base, ..self.transaction(app) };
                     let ran = self.route_key_up(app, &key, &mut one);
                     fold_live(&mut live, ran, &one);
@@ -301,14 +314,14 @@ impl RuntimeCore {
                     merge(tx, one);
                     (ran, ran)
                 }
-                Some(Fallback { key, base, unhandled }) => {
+                Some(Fallback { key: Some(key), base, unhandled, commands }) => {
                     let mut one = Tx {
                         physical_key: code,
                         key_base: base,
                         key_fallback: pending_fallback,
                         ..self.transaction(app)
                     };
-                    let outcome = self.route_key(app, &key, repeat, &mut one);
+                    let outcome = self.route_key_with_commands(app, &key, repeat, &commands, &mut one);
                     let took = outcome.consumed();
                     let unhandled = unhandled.filter(|u| !took && u.fires_on(repeat));
                     let fell = unhandled.is_some();
@@ -325,7 +338,23 @@ impl RuntimeCore {
                     merge(tx, one);
                     (took || fell, commits)
                 }
-                None => (false, false),
+                Some(Fallback { key: None, base, commands, .. })
+                    if matches!(event, PhysicalInput::Key { pressed: true, .. }) && !commands.is_empty() =>
+                {
+                    let mut one = Tx {
+                        physical_key: code,
+                        key_base: base,
+                        key_repeat: repeat,
+                        ..self.transaction(app)
+                    };
+                    let outcome = self.route_commands_only(app, &commands, &mut one);
+                    let commits = outcome.commits();
+                    fold_live(&mut live, commits, &one);
+                    fold_local(&mut local, commits, &one);
+                    merge(tx, one);
+                    (outcome.consumed(), commits)
+                }
+                Some(Fallback { key: None, .. }) | None => (false, false),
             }
         };
         let key_consumed = earlier || modifier || access_consumed || fallback_consumed;

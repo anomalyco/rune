@@ -168,6 +168,11 @@ impl Host {
             crate::input::time::current(),
         );
         if pressed { crate::marks::input_arrived(true); }
+        let key_commands = if pressed {
+            crate::platform::ime::take_key_commands(&l.window)
+        } else {
+            Vec::new()
+        };
         if pressed && let Some(text) = crate::platform::ime::take_direct_commit(&l.window) {
             let has_on_ime = app.has_on_ime();
             let outcome = host_events::ime(app.rt_mut(), has_on_ime, &l.window, &mut self.ime, winit::event::Ime::Commit(text));
@@ -180,6 +185,11 @@ impl Host {
         // A menu item handing Rune its key: it acts after, if no handler takes it. So do
         // Windows' Alt+F4 close shortcut and the window menu's Alt+Space.
         let suppress = self.ime.step_dead_key(&event);
+        let commands = if pressed && !suppress {
+            crate::edit::KeyCommands::from_macos_selectors(&key_commands)
+        } else {
+            crate::edit::KeyCommands::default()
+        };
         let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
         #[cfg(target_os = "windows")]
         let win_menu_accel = if pressed && !suppress && !event.repeat {
@@ -203,7 +213,7 @@ impl Host {
         let unhandled = win_menu_accel
             .or_else(|| crate::native_menu::take_unhandled(logical.as_ref()))
             .or_else(|| window_key_fallback(logical.as_ref(), &l.window));
-        if app.keyboard(&event, self.mods, unhandled, suppress)
+        if app.keyboard_with_commands(&event, self.mods, unhandled, suppress, commands)
             && !self.dispatch_immediate_keyboard(event_loop)
         {
             self.reset_frame_hold();

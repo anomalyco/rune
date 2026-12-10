@@ -18,6 +18,7 @@ mod amend;
 mod blocks;
 mod budget;
 mod caret_motion;
+mod commands;
 mod direction_keys;
 mod display;
 mod display_map;
@@ -61,6 +62,8 @@ pub use caret_motion::prev_word_in;
 pub use caret_motion::space_ahead;
 #[doc(hidden)]
 pub use caret_motion::visual_in;
+#[doc(hidden)]
+pub use commands::{EditCmd, KeyCommands};
 #[doc(hidden)]
 pub use direction_keys::DirChord;
 #[doc(hidden)]
