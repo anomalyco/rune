@@ -915,3 +915,50 @@ fn shared_spans_reuses_cache_rc_str_without_double_counting_source_bytes() {
     .join()
     .unwrap();
 }
+
+#[cfg(feature = "syntax")]
+#[test]
+fn cached_stream_continues_handles_append_mid_edit_shrink_and_line_endings() {
+    let lang = Lang::from_name("rust").unwrap();
+    let head = "// head_segment ".repeat(6);
+    let mid = "// middle_segment ".repeat(6);
+    let tail = "// tail_segment ".repeat(6);
+    let base = format!("{head}\n{mid}\n{tail}\n");
+    assert!(base.len() > 192, "exercise head, middle-only hash, and tail sentinels");
+
+    let mut cs = CachedStream::from_code(lang, &base);
+    let appended = format!("{base}let tail = 42;");
+    assert!(cs.continues(&appended), "extending settled prefix must continue");
+    cs.update(&appended);
+    let grown = format!("{base}let tail = 42;\nlet next = 99;");
+    assert!(cs.continues(&grown));
+    cs.update(&grown);
+    assert_eq!(cs.highlights, reference_builtin(Some("rust"), &grown));
+
+    // Mutating head, middle (outside both 64-byte sentinels), or tail bytes must reject.
+    let mut head_edit = grown.clone().into_bytes();
+    head_edit[4] ^= 1;
+    assert!(!cs.continues(std::str::from_utf8(&head_edit).unwrap()));
+
+    let mut mid_edit = grown.clone().into_bytes();
+    mid_edit[head.len() + 20] ^= 1;
+    assert!(!cs.continues(std::str::from_utf8(&mid_edit).unwrap()));
+
+    let mut tail_edit = grown.clone().into_bytes();
+    tail_edit[base.len() - 4] ^= 1;
+    assert!(!cs.continues(std::str::from_utf8(&tail_edit).unwrap()));
+
+    // Changing a settled line ending (`\n` -> `\r\n`), shrinking, or crossing UTF-8 boundaries rejects.
+    let lf_to_crlf = grown.replacen('\n', "\r\n", 1);
+    assert!(!cs.continues(&lf_to_crlf));
+    assert!(!cs.continues(&base[..32]));
+    assert!(!cs.continues(""));
+    let utf8_cross = format!("a{}", "é".repeat(base.len()));
+    assert!(!cs.continues(&utf8_cross));
+
+    // CRLF-settled streams continue on CRLF appends and reject LF conversion.
+    let crlf = format!("{head}\r\n{mid}\r\n");
+    let mut cs_crlf = CachedStream::from_code(lang, &crlf);
+    assert!(cs_crlf.continues(&format!("{crlf}let x = 1;")));
+    assert!(!cs_crlf.continues(&crlf.replace("\r\n", "\n")));
+}

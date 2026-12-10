@@ -17,7 +17,63 @@
 //! markers) mean the same in the parse. A finished document never comes here.
 
 use super::*;
-use super::parser::{ParsedDoc, Scope, Tail, parse_doc_tail, parse_doc_with_refs};
+use super::parser::{ParsedDoc, Scope, Tail, parse_doc_with_refs, probe_doc_tail};
+
+/// Capacity cap for the reusable thread-local scratch buffer used to assemble patched streaming
+/// views (`kept + closers`, `cut + "|"`) without per-token heap allocations.
+const STREAM_SCRATCH_CAP: usize = 64 * 1024;
+
+thread_local! {
+    static STREAM_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Runs `f` on the concatenation of `a` and `b`, reusing a thread-local buffer capped at
+/// [`STREAM_SCRATCH_CAP`] (falling back to a local `String` when larger or re-entrant).
+fn with_stream_scratch<R>(a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
+    let need = a.len() + b.len();
+    if need <= STREAM_SCRATCH_CAP {
+        let mut f = Some(f);
+        let hit = STREAM_SCRATCH.with(|cell| {
+            let Ok(mut buf) = cell.try_borrow_mut() else {
+                return None;
+            };
+            buf.clear();
+            buf.reserve(need);
+            buf.push_str(a);
+            buf.push_str(b);
+            let res = f.take().unwrap()(&buf);
+            buf.clear();
+            if buf.capacity() > STREAM_SCRATCH_CAP {
+                buf.shrink_to(STREAM_SCRATCH_CAP);
+            }
+            Some(res)
+        });
+        if let Some(res) = hit {
+            return res;
+        }
+        let mut local = String::with_capacity(need);
+        local.push_str(a);
+        local.push_str(b);
+        return f.take().unwrap()(&local);
+    }
+    let mut local = String::with_capacity(need);
+    local.push_str(a);
+    local.push_str(b);
+    f(&local)
+}
+
+/// Whether `src` contains any byte that can trigger [`held_table`] or [`close_tail`]. When
+/// `false`, streaming parsing is guaranteed to equal an unpatched [`parse_doc_with_refs`].
+fn may_need_stream_patch(src: &str) -> bool {
+    let body = src.strip_suffix('\n').unwrap_or(src);
+    let last_line_start = body.rfind('\n').map_or(0, |i| i + 1);
+    if body[last_line_start..].trim_start().starts_with('|') {
+        return true;
+    }
+    src.as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'`' | b'!' | b'[' | b'*' | b'_' | b'~'))
+}
 
 /// [`parse_doc`] of `src` as a stream's current text.
 #[cfg(test)]
@@ -35,8 +91,11 @@ pub(super) fn parse_streaming_with(src: &str, dialect: Dialect) -> ParsedDoc {
 /// registered any link reference definition and the starting byte offset in `src` when
 /// [`close_tail`] produced a streaming tail patch.
 pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool, Option<usize>) {
-    let (raw, tail, raw_has_ref_def) = parse_doc_tail(src, dialect);
-    let end = held_table(src, tail, raw.0.last()).unwrap_or(src.len());
+    if !may_need_stream_patch(src) {
+        return parse_doc_with_refs(src, dialect);
+    }
+    let (tail, raw_has_ref_def, raw_table_cols) = probe_doc_tail(src, dialect);
+    let end = held_table(src, tail, raw_table_cols > 0).unwrap_or(src.len());
     let (patch, patch_start) = match tail {
         Tail::Inline(start, scope) if start < end => {
             let p = close_tail(&src[start..end], start, scope);
@@ -46,18 +105,15 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
         _ => (None, None),
     };
     let Some(Patch { cut, closers, markers, code }) = patch else {
-        return if end == src.len() {
-            (raw, raw_has_ref_def, None)
-        } else {
-            let (doc, has_ref, _) = parse_doc_with_refs(&src[..end], dialect);
-            (doc, raw_has_ref_def || has_ref, None)
-        };
+        let (doc, has_ref, _) = parse_doc_with_refs(&src[..end], dialect);
+        return (doc, raw_has_ref_def || has_ref, None);
     };
     if !closers.is_empty() {
         let kept = src[..cut].trim_end();
-        let view = [kept, closers.as_str()].concat();
-        let (mut doc, has_ref, _) = parse_doc_with_refs(&view, dialect);
-        let added = kept.len()..view.len();
+        let added = kept.len()..kept.len() + closers.len();
+        let (mut doc, has_ref, _) = with_stream_scratch(kept, closers.as_str(), |view| {
+            parse_doc_with_refs(view, dialect)
+        });
         if !markers.iter().chain([&added]).any(|r| doc.5.iter().any(|m| shows(m, r))) {
             if code {
                 drop_closing_pad(&mut doc);
@@ -66,17 +122,19 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
         }
     }
     let (doc, has_ref, _) = parse_doc_with_refs(&src[..cut], dialect);
-    if columns(&doc) >= columns(&raw) {
+    if columns(&doc) >= raw_table_cols {
         return (doc, raw_has_ref_def || has_ref, patch_start);
     }
     // Leaving markers out of a header's last cell (`| a | *`) left that cell out too: keep it,
     // empty, so the table keeps its columns.
-    let with_pipe = [&src[..cut], "|"].concat();
-    let (doc, pipe_has_ref, _) = parse_doc_with_refs(&with_pipe, dialect);
-    if columns(&doc) >= columns(&raw) {
+    let (doc, pipe_has_ref, _) = with_stream_scratch(&src[..cut], "|", |with_pipe| {
+        parse_doc_with_refs(with_pipe, dialect)
+    });
+    if columns(&doc) >= raw_table_cols {
         (doc, raw_has_ref_def || pipe_has_ref, patch_start)
     } else {
-        (raw, raw_has_ref_def, patch_start)
+        let (raw, has_ref, _) = parse_doc_with_refs(src, dialect);
+        (raw, raw_has_ref_def || has_ref, patch_start)
     }
 }
 
@@ -91,8 +149,8 @@ fn columns(doc: &ParsedDoc) -> usize {
 /// Where the trailing `|` lines start, when they may still become a table's header or row and
 /// don't draw as a table yet: a `|` line still arriving, a finished one that may be a header
 /// waiting for its delimiter row, or a header with its delimiter row still arriving.
-fn held_table(src: &str, tail: Tail, last: Option<&Block>) -> Option<usize> {
-    if tail == Tail::Code || matches!(last, Some(Block::Table(_))) {
+fn held_table(src: &str, tail: Tail, last_is_table: bool) -> Option<usize> {
+    if tail == Tail::Code || last_is_table {
         return None;
     }
     let body = src.strip_suffix('\n').unwrap_or(src);

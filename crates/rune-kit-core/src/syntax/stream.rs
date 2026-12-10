@@ -32,6 +32,111 @@ const LINE_SCRATCH_SHRINK_THRESHOLD: usize = 4096;
 /// Minimum retained element/byte floor for 4× hysteresis shrinking of reusable stream buffers.
 const STREAM_BUFFER_MIN_CAP: usize = 64;
 
+/// Byte length of the head and tail sentinels kept inline on [`CachedStream`] for O(1) prefix
+/// mismatch rejection in [`CachedStream::continues`].
+const SETTLED_SENTINEL_LEN: usize = 64;
+
+/// Chunk-boundary-independent 128-bit streaming byte hash (8 B/step) incrementally updated as
+/// lines settle in [`CachedStream::flush_and_collect`].
+#[derive(Clone, Copy)]
+struct SettledPrefixHash {
+    a: u64,
+    b: u64,
+    rem: [u8; 8],
+    rem_len: u8,
+}
+
+impl SettledPrefixHash {
+    const SEED_A: u64 = 0x9e37_79b9_7f4a_7c15;
+    const SEED_B: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const MUL_A: u64 = 0x517c_c1b7_2722_0a95;
+    const MUL_B: u64 = 0x94d0_49bb_1331_11eb;
+
+    #[inline]
+    const fn new() -> Self {
+        Self { a: Self::SEED_A, b: Self::SEED_B, rem: [0; 8], rem_len: 0 }
+    }
+
+    #[inline]
+    fn mix(&mut self, w: u64) {
+        self.a = (self.a.rotate_left(5) ^ w).wrapping_mul(Self::MUL_A);
+        self.b = (self.b.rotate_right(11) ^ w.wrapping_mul(Self::MUL_A)).wrapping_mul(Self::MUL_B);
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        if self.rem_len > 0 {
+            let have = self.rem_len as usize;
+            let take = (8 - have).min(bytes.len());
+            self.rem[have..have + take].copy_from_slice(&bytes[..take]);
+            self.rem_len += take as u8;
+            bytes = &bytes[take..];
+            if self.rem_len == 8 {
+                let w = u64::from_le_bytes(self.rem);
+                self.mix(w);
+                self.rem = [0; 8];
+                self.rem_len = 0;
+            }
+        }
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            self.mix(u64::from_le_bytes(c));
+        }
+        if !tail.is_empty() {
+            self.rem[..tail.len()].copy_from_slice(tail);
+            self.rem_len = tail.len() as u8;
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> (u64, u64) {
+        let (mut a, mut b) = (self.a, self.b);
+        if self.rem_len > 0 {
+            let n = self.rem_len as usize;
+            let mut pad = [0u8; 8];
+            pad[..n].copy_from_slice(&self.rem[..n]);
+            let w = u64::from_le_bytes(pad);
+            a = (a.rotate_left(5) ^ w ^ (n as u64)).wrapping_mul(Self::MUL_A);
+            b = (b.rotate_right(11) ^ w.wrapping_mul(Self::MUL_A) ^ ((n as u64) << 32)).wrapping_mul(Self::MUL_B);
+        }
+        a = (a ^ (a >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        b = (b ^ (b >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        (a ^ (a >> 33), b ^ (b >> 27))
+    }
+
+    #[inline]
+    fn matches(&self, bytes: &[u8]) -> bool {
+        let mut fresh = Self::new();
+        fresh.update(bytes);
+        fresh.finish() == self.finish()
+    }
+}
+
+fn update_settled_sentinels(
+    head: &mut [u8; SETTLED_SENTINEL_LEN],
+    tail: &mut [u8; SETTLED_SENTINEL_LEN],
+    start_off: usize,
+    chunk: &[u8],
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    if start_off < SETTLED_SENTINEL_LEN {
+        let take = (SETTLED_SENTINEL_LEN - start_off).min(chunk.len());
+        head[start_off..start_off + take].copy_from_slice(&chunk[..take]);
+    }
+    let prev_tail = start_off.min(SETTLED_SENTINEL_LEN);
+    if chunk.len() >= SETTLED_SENTINEL_LEN {
+        tail.copy_from_slice(&chunk[chunk.len() - SETTLED_SENTINEL_LEN..]);
+    } else if prev_tail + chunk.len() <= SETTLED_SENTINEL_LEN {
+        tail[prev_tail..prev_tail + chunk.len()].copy_from_slice(chunk);
+    } else {
+        let keep = SETTLED_SENTINEL_LEN - chunk.len();
+        let drop_left = prev_tail - keep;
+        tail.copy_within(drop_left..prev_tail, 0);
+        tail[keep..SETTLED_SENTINEL_LEN].copy_from_slice(chunk);
+    }
+}
+
 #[inline]
 fn shrink_vec_hysteresis<T>(vec: &mut Vec<T>, min_cap: usize) {
     let target = vec.len().saturating_mul(2).max(min_cap);
@@ -135,6 +240,12 @@ pub(super) struct CachedStream {
     settled_lines: usize,
     /// Byte offset right after the last settled `\n` (`0` before any line settles).
     settled_bytes: usize,
+    /// Incremental 128-bit hash of the settled prefix `0..settled_bytes`.
+    settled_hash: SettledPrefixHash,
+    /// First `min(settled_bytes, 64)` bytes of the settled prefix for O(1) mismatch rejection.
+    settled_head: [u8; SETTLED_SENTINEL_LEN],
+    /// Last `min(settled_bytes, 64)` bytes of the settled prefix for O(1) mismatch rejection.
+    settled_tail: [u8; SETTLED_SENTINEL_LEN],
     /// How many entries of `highlights` belong to settled lines.
     settled: usize,
     /// Whether `highlights[..settled]` already hit `MAX_TOKENS` and broke.
@@ -164,6 +275,9 @@ impl CachedStream {
             line_scratch: Vec::new(),
             settled_lines: 0,
             settled_bytes: 0,
+            settled_hash: SettledPrefixHash::new(),
+            settled_head: [0; SETTLED_SENTINEL_LEN],
+            settled_tail: [0; SETTLED_SENTINEL_LEN],
             settled: 0,
             capped: false,
             rc: None,
@@ -179,6 +293,9 @@ impl CachedStream {
         self.highlights.clear();
         self.settled_lines = 0;
         self.settled_bytes = 0;
+        self.settled_hash = SettledPrefixHash::new();
+        self.settled_head = [0; SETTLED_SENTINEL_LEN];
+        self.settled_tail = [0; SETTLED_SENTINEL_LEN];
         self.settled = 0;
         self.capped = false;
         if let Some(t) = &mut self.themed {
@@ -186,10 +303,21 @@ impl CachedStream {
         }
     }
 
-    fn continues(&mut self, code: &str) -> bool {
+    pub(super) fn continues(&mut self, code: &str) -> bool {
         if self.settled_bytes == 0 || code.len() < self.settled_bytes || self.session.is_faulted() {
             return false;
         }
+        let prefix = &code.as_bytes()[..self.settled_bytes];
+        let n = self.settled_bytes.min(SETTLED_SENTINEL_LEN);
+        let matched = prefix[..n] == self.settled_head[..n]
+            && prefix[self.settled_bytes - n..] == self.settled_tail[..n]
+            && self.settled_hash.matches(prefix);
+        debug_assert_eq!(matched, self.continues_slow(code));
+        matched
+    }
+
+    #[cfg(debug_assertions)]
+    fn continues_slow(&mut self, code: &str) -> bool {
         let mut pos = 0usize;
         for line in 0..self.settled_lines {
             let Some(text) = self.session.line_text(line) else { return false };
@@ -297,8 +425,22 @@ impl CachedStream {
         let mut line = self.settled_lines;
         let mut off = self.settled_bytes;
         while off < target_settled && line < lc {
-            let line_len = self.session.line_text(line).map_or(0, str::len);
-            let end_len = self.session.line_ending(line).map_or(0, LineEnding::len_bytes);
+            let line_len = if let Some(text) = self.session.line_text(line) {
+                let bytes = text.as_bytes();
+                self.settled_hash.update(bytes);
+                update_settled_sentinels(&mut self.settled_head, &mut self.settled_tail, off, bytes);
+                bytes.len()
+            } else {
+                0
+            };
+            let end_len = if let Some(ending) = self.session.line_ending(line) {
+                let bytes = ending.as_str().as_bytes();
+                self.settled_hash.update(bytes);
+                update_settled_sentinels(&mut self.settled_head, &mut self.settled_tail, off + line_len, bytes);
+                bytes.len()
+            } else {
+                0
+            };
             let kept_going = self.push_session_line(line, off, true);
             off += line_len + end_len;
             line += 1;

@@ -291,3 +291,60 @@ fn unweighted_theme_uses_compact_color_spans_and_weighted_falls_back_to_certifie
         "settling a new streaming line must convert only the delta tokens, never the settled prefix"
     );
 }
+
+#[test]
+fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit_shrink_and_rest() {
+    let font = rune::TextStyle::new(13.0, 400.0).mono();
+    let width = Some(260.0);
+    let (inset, pad_x, scale) = (0.0, 12.0, 1.0);
+    let wide_line = "let wide = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";";
+
+    let steps = vec![
+        "let a = 1;\n".to_owned(),
+        "let a = 1;\nlet b = 2;".to_owned(),
+        "let a = 1;\nlet b = 2;\nlet c = 3;".to_owned(),
+        "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n".to_owned(),
+        format!("let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n{wide_line}"),
+        "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nlet short = 5;".to_owned(),
+        format!("let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n{wide_line}\nlet tail = 1;"),
+        format!("let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n{wide_line}\nlet tail = 1;\nlet more = 2;"),
+        format!("let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nlet wide = \"x\";\nlet tail = 1;\nlet more = 2;"),
+        "let a = 1;\nlet b = 2;\n".to_owned(),
+        format!("short\r\n{wide_line}\r\nend"),
+        format!("short\r\nshort2\r{wide_line}"),
+    ];
+
+    // Collect ground truth from fresh uncached scans first.
+    let expected: Vec<bool> = steps
+        .iter()
+        .map(|s| {
+            super::test_rest_code_caches();
+            super::code_overflows_at(s, None, font, width, inset, pad_x, scale)
+        })
+        .collect();
+    assert!(!expected[0] && !expected[3] && expected[4] && !expected[5] && expected[6] && expected[7] && !expected[8]);
+
+    // Replay incrementally without resetting caches; verify parity and zero OverflowCache thrash.
+    super::test_rest_code_caches();
+    let mut after_seed_overflow_entries = 0usize;
+    for (i, (src, want)) in steps.iter().zip(expected.iter()).enumerate() {
+        let got = super::code_overflows_at(src, None, font, width, inset, pad_x, scale);
+        assert_eq!(got, *want, "step {i} mismatch for {src:?}");
+        if i == 0 {
+            after_seed_overflow_entries = super::test_overflow_cache_counts().0;
+        } else if i <= 4 {
+            let (ov_len, stream_len) = super::test_overflow_cache_counts();
+            assert_eq!(ov_len, after_seed_overflow_entries, "growing streaming step {i} must not thrash OverflowCache");
+            assert_eq!(stream_len, 1);
+        }
+    }
+
+    // 5 distinct blocks stay bounded by the 4-slot LRU streaming memo, and rest() clears both.
+    for k in 0..5 {
+        let blk = format!("// block {k}\nlet v = {k};\n");
+        let _ = super::code_overflows_at(&blk, None, font, width, inset, pad_x, scale);
+    }
+    assert!(super::test_overflow_cache_counts().1 <= 4);
+    super::test_rest_code_caches();
+    assert_eq!(super::test_overflow_cache_counts(), (0, 0));
+}
