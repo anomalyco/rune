@@ -293,8 +293,12 @@ impl TextSystem {
 
     /// Removes any registered fallback families for `script` on this text system. Returns
     /// `true` if an entry was removed.
+    #[inline]
     pub fn clear_script_fallback(&mut self, script: impl Into<ScriptTag>) -> bool {
-        let key = script.into().as_bytes();
+        self.clear_script_fallback_inner(script.into().as_bytes())
+    }
+
+    fn clear_script_fallback_inner(&mut self, key: [u8; 4]) -> bool {
         if self.script_fallbacks.remove(&key).is_none() {
             return false;
         }

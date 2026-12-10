@@ -440,13 +440,11 @@ impl KeyEvent {
 
     #[doc(hidden)]
     pub fn is_command_chord_on(&self, platform: KeyPlatform) -> bool {
+        if !matches!(self.key, Key::Text(_)) {
+            return false;
+        }
         let h = held(self.mods, platform);
-        matches!(self.key, Key::Text(_))
-            && if platform.mac() {
-                h & (PRIMARY | CTRL) != 0
-            } else {
-                (h & PRIMARY != 0) ^ (h & ALT != 0)
-            }
+        if platform.mac() { h & (PRIMARY | CTRL) != 0 } else { (h & PRIMARY != 0) ^ (h & ALT != 0) }
     }
 
     /// The standard edit command this is (paste, copy, cut, select all, undo, redo, format):
@@ -511,7 +509,7 @@ impl KeyEvent {
             Key::Command(c) => c.to_ascii_lowercase(),
             _ => return None,
         };
-        "abefpndhk".contains(c).then_some(c)
+        matches!(c, 'a' | 'b' | 'e' | 'f' | 'p' | 'n' | 'd' | 'h' | 'k').then_some(c)
     }
 }
 

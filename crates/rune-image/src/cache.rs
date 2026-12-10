@@ -166,8 +166,13 @@ impl ImageCache {
     /// same timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent
     /// (such as Safari), they fall back to their first frame through `createImageBitmap`, as do
     /// animated AVIF and animated JPEG XL.
+    #[inline]
     pub fn load(&self, bytes: impl Into<Arc<[u8]>>) -> Image {
-        let bytes = bytes.into();
+        self.load_arc(bytes.into())
+    }
+
+    /// Non-generic body of [`ImageCache::load`].
+    fn load_arc(&self, bytes: Arc<[u8]>) -> Image {
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-encoded\0");
         hash.update(&bytes);
@@ -183,11 +188,16 @@ impl ImageCache {
     /// inputs before allocating large frame buffers. Default limits share cache entries with
     /// [`ImageCache::load`]; tighter limits use distinct cache keys so a rejected preview load
     /// never poisons a full-budget load of the same bytes.
+    #[inline]
     pub fn load_with_limits(&self, bytes: impl Into<Arc<[u8]>>, limits: ImageLimits) -> Image {
+        self.load_limited_arc(bytes.into(), limits)
+    }
+
+    /// Non-generic body of [`ImageCache::load_with_limits`].
+    fn load_limited_arc(&self, bytes: Arc<[u8]>, limits: ImageLimits) -> Image {
         if limits.is_default() {
-            return self.load(bytes);
+            return self.load_arc(bytes);
         }
-        let bytes = bytes.into();
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-encoded-limited\0");
         hash_limits(&mut hash, limits);
@@ -286,8 +296,13 @@ impl ImageCache {
     /// assert_eq!(thumb.intrinsic_size(), Some([16.0, 8.0]));
     /// # }
     /// ```
+    #[inline]
     pub fn load_scaled(&self, bytes: impl Into<Arc<[u8]>>, size_pt: f32, scale: f32) -> Image {
-        let bytes = bytes.into();
+        self.load_scaled_arc(bytes.into(), size_pt, scale)
+    }
+
+    /// Non-generic body of [`ImageCache::load_scaled`].
+    fn load_scaled_arc(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
         let max_px = scaled_pixels(size_pt, scale);
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-encoded-scaled\0");
@@ -305,10 +320,11 @@ impl ImageCache {
         scale: f32,
         limits: ImageLimits,
     ) -> Image {
+        let bytes = bytes.into();
         if limits.is_default() {
-            return self.load_scaled(bytes, size_pt, scale);
+            return self.load_scaled_arc(bytes, size_pt, scale);
         }
-        self.load_scaled_limited(bytes.into(), size_pt, scale, limits)
+        self.load_scaled_limited(bytes, size_pt, scale, limits)
     }
 
     /// Non-generic body of [`ImageCache::load_scaled_with_limits`] for non-default `limits`.
@@ -326,8 +342,13 @@ impl ImageCache {
     /// point (pass the window's `Env::scale`), keeping the drawing's aspect ratio.
     /// Rasterize at the largest size the image draws at: smaller draws use its mips, so 16 pt at
     /// 2× stays crisp. Handles are shared by content, size and scale.
+    #[inline]
     pub fn svg(&self, bytes: impl Into<Arc<[u8]>>, size_pt: f32, scale: f32) -> Image {
-        let bytes = bytes.into();
+        self.svg_arc(bytes.into(), size_pt, scale)
+    }
+
+    /// Non-generic body of [`ImageCache::svg`].
+    fn svg_arc(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
         let px = icon_pixels(size_pt, scale);
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-svg\0");
@@ -340,7 +361,8 @@ impl ImageCache {
     /// rasterizes like [`ImageCache::svg`], anything else decodes like [`ImageCache::load`].
     pub fn load_mime(&self, bytes: impl Into<Arc<[u8]>>, mime: &str, size_pt: f32, scale: f32) -> Image {
         let essence = mime.split(';').next().unwrap_or("").trim();
-        if essence.eq_ignore_ascii_case("image/svg+xml") { self.svg(bytes, size_pt, scale) } else { self.load(bytes) }
+        let bytes = bytes.into();
+        if essence.eq_ignore_ascii_case("image/svg+xml") { self.svg_arc(bytes, size_pt, scale) } else { self.load_arc(bytes) }
     }
 
     /// An image file, read and decoded on the worker. `.svg` and `.svgz` files (or SVG content)
@@ -348,8 +370,14 @@ impl ImageCache {
     /// the size. Handles are shared by path, size and scale, so an edited file needs a new handle
     /// once the old ones drop. On web the path is a URL relative to the page, fetched as
     /// [`ImageCache::url`] does, so `cache.file("assets/logo.webp", ..)` works in both builds.
+    #[inline]
     pub fn file(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
-        let path = path.as_ref().to_path_buf();
+        self.file_at(path.as_ref(), size_pt, scale)
+    }
+
+    /// Non-generic body of [`ImageCache::file`].
+    fn file_at(&self, path: &std::path::Path, size_pt: f32, scale: f32) -> Image {
+        let path = path.to_path_buf();
         let px = icon_pixels(size_pt, scale);
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-file\0");
@@ -376,8 +404,14 @@ impl ImageCache {
     ///
     /// Use [`ImageCache::file_scaled_with_limits`] to opt in to source dimensions over 8192 px a
     /// side (via [`ImageLimits::with_max_source_side`] / [`ImageLimits::with_max_source_pixels`]).
+    #[inline]
     pub fn file_scaled(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
-        let path = path.as_ref().to_path_buf();
+        self.file_scaled_at(path.as_ref(), size_pt, scale)
+    }
+
+    /// Non-generic body of [`ImageCache::file_scaled`].
+    fn file_scaled_at(&self, path: &std::path::Path, size_pt: f32, scale: f32) -> Image {
+        let path = path.to_path_buf();
         let max_px = scaled_pixels(size_pt, scale);
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-file-scaled\0");
@@ -407,7 +441,7 @@ impl ImageCache {
         limits: ImageLimits,
     ) -> Image {
         if limits.is_default() {
-            return self.file_scaled(path, size_pt, scale);
+            return self.file_scaled_at(path.as_ref(), size_pt, scale);
         }
         self.file_scaled_limited(path.as_ref(), size_pt, scale, limits)
     }
@@ -430,8 +464,13 @@ impl ImageCache {
     }
 
     /// Straight-alpha sRGB RGBA8. Validation, premultiplication and mips happen off-thread.
+    #[inline]
     pub fn rgba(&self, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) -> Image {
-        let bytes = bytes.into();
+        self.rgba_arc(width, height, bytes.into())
+    }
+
+    /// Non-generic body of [`ImageCache::rgba`].
+    fn rgba_arc(&self, width: u32, height: u32, bytes: Arc<[u8]>) -> Image {
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-rgba8\0");
         hash.update(&width.to_le_bytes());

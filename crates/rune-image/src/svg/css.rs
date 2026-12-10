@@ -144,11 +144,15 @@ pub(super) struct InlineStyleInfo {
 fn add_scan_bytes(acc: &mut usize, offset: usize) -> Result<(), ImageError> {
     *acc = acc.saturating_add(offset.max(1));
     if *acc > MAX_CSS_SCAN_BYTES {
-        return Err(ImageError(format!(
-            "SVG CSS exceeds maximum scan budget of {MAX_CSS_SCAN_BYTES} bytes"
-        )));
+        return Err(scan_budget_exceeded());
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn scan_budget_exceeded() -> ImageError {
+    ImageError(format!("SVG CSS exceeds maximum scan budget of {MAX_CSS_SCAN_BYTES} bytes"))
 }
 
 fn is_css_space(c: u8) -> bool {

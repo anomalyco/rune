@@ -189,7 +189,7 @@ impl CodeSurfaceOpts {
             let theme = self.syntax_theme.take().unwrap_or_else(|| SyntaxTheme::from_kit(k));
             let syntax_spans = resolve_spans(highlighter, highlight_key, language, &theme, text);
             let mut combined = Vec::with_capacity(syntax_spans.len() + extra.len());
-            combined.extend(syntax_spans.iter().cloned());
+            combined.extend_from_slice(&syntax_spans);
             combined.extend(extra);
             combined
         } else {
@@ -213,7 +213,7 @@ impl CodeSurfaceOpts {
                 return rune::SharedSpans::from_shared(syntax_spans);
             }
             let mut combined = Vec::with_capacity(syntax_spans.len() + extra.len());
-            combined.extend(syntax_spans.iter().cloned());
+            combined.extend_from_slice(&syntax_spans);
             combined.extend(extra);
             rune::SharedSpans::from_vec(combined)
         } else {

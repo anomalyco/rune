@@ -145,7 +145,7 @@ pub struct TreeRowRenderState<'a> {
 
 /// Computes the element key used by [`Tree`] for node `id` inside tree `tree_key`.
 pub fn tree_item_key(tree_key: &str, id: &str) -> String {
-    format!("{tree_key}-item-{id}")
+    [tree_key, "-item-", id].concat()
 }
 
 /// Zero-chrome, type-erased virtualized WAI-ARIA `tree` builder backed by [`TreeState`] and

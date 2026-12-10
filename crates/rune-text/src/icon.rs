@@ -626,22 +626,23 @@ pub(super) fn then(a: Transform, b: Transform) -> Transform {
 
 /// The numbers in a transform's arguments or a `points` list, which commas, spaces or a sign
 /// separate.
+///
+/// Each number is a contiguous slice of `s` (separators never join one), so it parses in place
+/// without an owned scratch `String`.
 fn numbers(s: &str) -> Vec<f32> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut start = 0;
     let mut prev = ' ';
-    for c in s.chars() {
+    for (i, c) in s.char_indices() {
+        let sep = c == ',' || c.is_whitespace();
         let starts = (c == '-' || c == '+') && !matches!(prev, 'e' | 'E');
-        if c == ',' || c.is_whitespace() || (starts && !cur.is_empty()) {
-            out.extend(cur.parse::<f32>().ok());
-            cur.clear();
-        }
-        if !(c == ',' || c.is_whitespace()) {
-            cur.push(c);
+        if sep || (starts && start < i) {
+            out.extend(s[start..i].parse::<f32>().ok());
+            start = if sep { i + c.len_utf8() } else { i };
         }
         prev = c;
     }
-    out.extend(cur.parse::<f32>().ok());
+    out.extend(s[start..].parse::<f32>().ok());
     out
 }
 
