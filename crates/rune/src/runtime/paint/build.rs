@@ -304,7 +304,7 @@ impl RuntimeCore {
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
             // A product of 1 (0.5 inside 2.0) can still move the box.
             let mut rect_pt = if let Some(dest) = flight_dest {
-                pose::flight_frame(&self.scene, n, &p, own_sc, self.paint.row_h[i], dest)
+                pose::flight_frame(&self.scene, n, &p, own_sc, self.paint.row_h[i], dest, Some(self.pointer.flight_rests_mut()))
             } else if (sc - 1.0).abs() > 1e-5 || anchor != anchor_to {
                 [
                     anchor_to[0] + (raw_edges[0] - anchor[0]) * sc,

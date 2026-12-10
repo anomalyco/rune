@@ -588,6 +588,8 @@ impl RuntimeCore {
         self.frame.queue.extend(changes);
         if self.needs_frame_interaction() {
             self.update_interaction(None);
+        } else {
+            self.land_carried_interaction();
         }
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }
