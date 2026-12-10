@@ -58,13 +58,11 @@ fn decode_gradient_stops(
         rgb_stops.push((pos, [r, g, b]));
     }
     let alpha_start = color_count * 4;
-    let mut alpha_stops: Vec<(f32, f32)> = Vec::new();
-    if alpha_start < nums.len() {
-        let pairs = ((nums.len() - alpha_start) / 2).min(MAX_GRADIENT_STOPS);
-        for idx in 0..pairs {
-            let base = alpha_start + idx * 2;
-            alpha_stops.push((nums[base].clamp(0.0, 1.0), nums[base + 1].clamp(0.0, 1.0)));
-        }
+    let pairs = (nums.len().saturating_sub(alpha_start) / 2).min(MAX_GRADIENT_STOPS);
+    let mut alpha_stops: Vec<(f32, f32)> = Vec::with_capacity(pairs);
+    for idx in 0..pairs {
+        let base = alpha_start + idx * 2;
+        alpha_stops.push((nums[base].clamp(0.0, 1.0), nums[base + 1].clamp(0.0, 1.0)));
     }
     let sample_alpha = |t: f32| -> f32 {
         if alpha_stops.is_empty() {
@@ -180,13 +178,11 @@ pub(super) fn parse_gradient_track(
     }
 
     // Collect unified timeline timestamps across start, end, and stop keyframes.
-    let mut times: Vec<f64> = Vec::new();
-    for k in start_track.iter_keys() {
-        times.push(k.time as f64);
-    }
-    for k in end_track.iter_keys() {
-        times.push(k.time as f64);
-    }
+    let mut times: Vec<f64> = Vec::with_capacity(
+        (start_track.key_count() + end_track.key_count() + stops_keyframes.len()).max(1),
+    );
+    times.extend(start_track.iter_keys().map(|k| k.time as f64));
+    times.extend(end_track.iter_keys().map(|k| k.time as f64));
     for &(t, _, _) in &stops_keyframes {
         if t >= 0.0 {
             times.push(t);

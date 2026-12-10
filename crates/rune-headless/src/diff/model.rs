@@ -285,7 +285,7 @@ impl Source {
     }
 
     pub(super) fn from_string(text: String) -> Source {
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity(text.bytes().filter(|&b| b == b'\n').count() + 1);
         let mut start = 0;
         for (i, _) in text.match_indices('\n') {
             let end = i - usize::from(text[..i].ends_with('\r'));

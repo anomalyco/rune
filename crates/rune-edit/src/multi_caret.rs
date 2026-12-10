@@ -185,7 +185,9 @@ impl TextEdit {
             }
         }
         ranges.sort_unstable();
-        let mut out = String::new();
+        let joined =
+            ranges.iter().map(|&(a, b)| b - a).sum::<usize>() + ranges.len().saturating_sub(1);
+        let mut out = String::with_capacity(joined);
         for (idx, (a, b)) in ranges.into_iter().enumerate() {
             if idx > 0 {
                 out.push('\n');

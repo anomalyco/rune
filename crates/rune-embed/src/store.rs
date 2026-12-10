@@ -412,7 +412,7 @@ impl TreeStore {
                 if node.key == *key {
                     return Ok(false);
                 }
-                node.key = key.clone();
+                node.key.clone_from(key);
                 self.bump_ancestors(*id);
                 Ok(true)
             }

@@ -387,7 +387,7 @@ impl TextEdit {
         }
         let (disp_text, _) = self.display();
         let map = self.display_map_cow();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.soft_breaks.len());
         let mut line_idx = 0u32;
         let mut cursor = LineCursor::new(&self.text);
         for (i, b) in disp_text.bytes().enumerate() {
