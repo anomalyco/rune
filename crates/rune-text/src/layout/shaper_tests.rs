@@ -212,3 +212,102 @@ fn feature_cache_stops_at_first_malformed_css_error_and_caps_oversized_entries()
     cache.clear();
     assert_eq!((cache.len(), cache.bytes()), (0, 0));
 }
+
+#[test]
+fn shape_scratch_reuses_buffers_skips_plain_rebreak_and_drops_to_zero_on_trim_and_rest() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    assert!(!text.family_stacks.has_shape_scratch(), "fresh TextSystem starts with 0 B shape scratch");
+    assert_eq!(text.family_stacks.shape_scratch_total_capacity(), 0);
+
+    // First cold shape with non-ASCII punctuation, emoji, zero-width control, spans, and no-wrap
+    // populates and retains the boxed ShapeScratch.
+    let rich_a = "Streaming\u{200B} token\u{2019}s \u{1F525} with bold and mono";
+    let spans_a = [
+        crate::Span { start: 0, end: 9, weight: Some(700.0), ..Default::default() },
+        crate::Span { start: rich_a.find("mono").unwrap() as u32, end: rich_a.len() as u32, mono: true, ..Default::default() },
+    ];
+    let input_a = crate::TextInput {
+        no_wrap_ranges: &[(0, 9)],
+        ..crate::TextInput::plain(rich_a, &spans_a, style)
+    };
+    let _ = text.layout_input(&input_a, 1.0, Some(240.0), parley::Alignment::Start, crate::Keep::Cached);
+    assert!(text.family_stacks.has_shape_scratch());
+    let ptr_first = text.family_stacks.shape_scratch_ptr().expect("scratch allocated on cold shape");
+    assert!(text.family_stacks.shape_scratch_total_capacity() > 0);
+    assert_eq!(text.family_stacks.scratch_reuses, 0);
+
+    // Subsequent cold shapes reuse the exact same boxed ShapeScratch allocation.
+    let rich_b = "Next\u{200B} update \u{2014} 1\u{FE0F}\u{20E3} and more text";
+    let spans_b = [crate::Span { start: 0, end: 4, italic: true, ..Default::default() }];
+    let input_b = crate::TextInput {
+        no_wrap_ranges: &[(0, 4)],
+        ..crate::TextInput::plain(rich_b, &spans_b, style)
+    };
+    let _ = text.layout_input(&input_b, 1.0, Some(240.0), parley::Alignment::Start, crate::Keep::Cached);
+    assert_eq!(text.family_stacks.shape_scratch_ptr(), Some(ptr_first));
+    assert_eq!(text.family_stacks.scratch_reuses, 1);
+
+    // Plain single-line and multi-line re-breaks hit the cached fast path before taking scratch.
+    let plain = "Re-break fast path skips scratch allocation on width changes";
+    let held = text.layout_rich(plain, &[], style, 1.0, None);
+    text.end_commit();
+    text.trim_unused();
+    assert!(
+        !text.family_stacks.has_shape_scratch(),
+        "trim_unused must drop boxed ShapeScratch to 0 B"
+    );
+    assert_eq!(text.family_stacks.shape_scratch_total_capacity(), 0);
+
+    let rebroken_before = text.rebroken;
+    let wide = text.layout_rich(plain, &[], style, 1.0, Some(2000.0));
+    assert!(wide.lines().count() == 1);
+    assert!(
+        !text.family_stacks.has_shape_scratch(),
+        "plain_single single-line re-break must not allocate ShapeScratch"
+    );
+    let narrow = text.layout_rich(plain, &[], style, 1.0, Some(80.0));
+    assert!(narrow.lines().count() > 1);
+    assert_eq!(text.rebroken, rebroken_before + 1);
+    assert!(
+        !text.family_stacks.has_shape_scratch(),
+        "plain multi-line re-break without inline extras must not allocate ShapeScratch"
+    );
+    drop((held, wide, narrow));
+
+    // Cold shape after trim_unused re-allocates scratch cleanly, and rest() drops it back to 0 B.
+    let _ = text.layout_rich("Fresh text \u{2014} \u{1F525} after trim", &[], style, 1.0, None);
+    assert!(text.family_stacks.has_shape_scratch());
+    assert!(text.family_stacks.shape_scratch_total_capacity() > 0);
+    text.end_commit();
+    text.rest();
+    assert!(!text.family_stacks.has_shape_scratch(), "rest() must drop boxed ShapeScratch to 0 B");
+    assert_eq!(text.family_stacks.shape_scratch_total_capacity(), 0);
+
+    // Keep::Secret uses a throwaway scratch box and never populates or reuses cached ShapeScratch.
+    let secret_input = crate::TextInput::plain("Secret\u{200B} \u{1F525} passphrase", &[], style);
+    let _ = text.layout_input(&secret_input, 1.0, Some(200.0), parley::Alignment::Start, crate::Keep::Secret);
+    assert!(
+        !text.family_stacks.has_shape_scratch(),
+        "Keep::Secret must not populate retained ShapeScratch"
+    );
+
+    // Shaping still works identically after rest(), Keep::Secret does not increment scratch_reuses
+    // when scratch is already retained, and release_hidden() drops scratch back to 0 B.
+    let rebuilt = text.layout_rich("Post-rest \u{1F525} layout check", &[], style, 1.0, Some(200.0));
+    assert_eq!(rebuilt.lines().count(), 1);
+    assert!(text.family_stacks.has_shape_scratch());
+    let reuses_before_secret = text.family_stacks.scratch_reuses;
+    let ptr_before_secret = text.family_stacks.shape_scratch_ptr();
+    let _ = text.layout_input(&secret_input, 1.0, Some(200.0), parley::Alignment::Start, crate::Keep::Secret);
+    assert_eq!(text.family_stacks.scratch_reuses, reuses_before_secret);
+    assert_eq!(text.family_stacks.shape_scratch_ptr(), ptr_before_secret);
+
+    text.release_hidden();
+    assert!(
+        !text.family_stacks.has_shape_scratch(),
+        "release_hidden() must drop boxed ShapeScratch to 0 B"
+    );
+    assert_eq!(text.family_stacks.shape_scratch_total_capacity(), 0);
+}
