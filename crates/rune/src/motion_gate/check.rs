@@ -453,7 +453,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     let paired = handovers::check(rec, &mut out);
     let mut left: HashMap<usize, Vec<(usize, Snap)>> = HashMap::new(); // frame → (track, last state) of pop-outs
     let mut ks: Vec<&usize> = deaths.keys().collect();
-    ks.sort();
+    ks.sort_unstable();
     for &k in ks {
         for i in outermost(&deaths[&k]) {
             if paired.deaths.contains(&(k, i)) { continue; }
@@ -481,7 +481,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         }
     }
     let mut ks: Vec<&usize> = births.keys().collect();
-    ks.sort();
+    ks.sort_unstable();
     for &k in ks {
         for i in outermost(&births[&k]) {
             if paired.births.contains(&(k, i)) { continue; }

@@ -203,7 +203,7 @@ impl<'a> Ctx<'a> {
                 ends.push((from, sides[i][0], natural[i][0], departure(anchors, true), i, 0));
                 ends.push((to, sides[i][1], natural[i][1], departure(anchors, false), i, 1));
             }
-            ends.sort_by(|p, q| (p.0, p.1).cmp(&(q.0, q.1)).then(p.2.total_cmp(&q.2)));
+            ends.sort_unstable_by(|p, q| (p.0, p.1).cmp(&(q.0, q.1)).then(p.2.total_cmp(&q.2)));
             let mut changed = false;
             for group in ends.chunk_by(|p, q| (p.0, p.1) == (q.0, q.1)) {
                 let (c, reach) = (self.centers[group[0].0][0], self.fan_reach(group[0].0));

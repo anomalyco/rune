@@ -598,7 +598,7 @@ pub fn plan_batches(
             total_size: cur_pack.total_size,
         });
     }
-    out.sort_by_key(|g| inputs[g.members[0]].at);
+    out.sort_unstable_by_key(|g| inputs[g.members[0]].at);
     out
 }
 

@@ -339,10 +339,10 @@ impl Renderer {
         self.layers.tiled.park_active_to_retained();
         self.layers.plan.clear();
         self.layers.stack.clear();
-        if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { self.layers.pending_shaders.sort_by_key(|s| s.layer_instance); }
-        if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_masks.sort_by_key(|m| m.layer_instance); }
-        if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_motion_blurs.sort_by_key(|m| m.layer_instance); }
-        if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_scroll_fade_blurs.sort_by_key(|m| m.layer_instance); }
+        if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { self.layers.pending_shaders.sort_unstable_by_key(|s| s.layer_instance); }
+        if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_masks.sort_unstable_by_key(|m| m.layer_instance); }
+        if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_motion_blurs.sort_unstable_by_key(|m| m.layer_instance); }
+        if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_scroll_fade_blurs.sort_unstable_by_key(|m| m.layer_instance); }
         if use_scoped {
             #[cfg(any(test, feature = "test-hooks"))]
             { self.layers.scoped_scans += 1; }

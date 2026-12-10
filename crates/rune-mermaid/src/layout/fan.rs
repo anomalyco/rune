@@ -41,7 +41,7 @@ pub(super) fn spread(group: &[FanEnd], c: f32, reach: f32) -> Vec<f32> {
     for r in &runs {
         let mid = group[r.clone()].iter().map(|e| e.2).sum::<f32>() / r.len() as f32;
         let slope = |e: &FanEnd| (e.3[0] - mid) / e.3[1];
-        order[r.clone()].sort_by(|&a, &b| {
+        order[r.clone()].sort_unstable_by(|&a, &b| {
             slope(&group[a])
                 .total_cmp(&slope(&group[b]))
                 .then(group[a].2.total_cmp(&group[b].2))
