@@ -4,8 +4,10 @@ use std::rc::Rc;
 
 use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, TxHandler, col, el, icon, rich, row, text};
 
+use crate::containers::table::{ViewportScrollBar, scroll_bar_setters};
 use crate::list_nav::allows_list_mods;
-use crate::{Checkbox, Kit, ScrollBarStyle};
+use crate::overlays::combobox::builder_setters;
+use crate::{Checkbox, Kit};
 
 use super::{FileNode, TreeKey, TreeModel, TreeRow};
 
@@ -28,38 +30,14 @@ pub struct TreeItem {
 impl TreeItem {
     pub fn new(label: impl Into<String>) -> TreeItem {
         TreeItem {
-            label: label.into(),
-            leading: None,
-            icon: None,
-            icon_color: None,
-            label_color: None,
-            highlight: None,
-            changes: None,
-            dot: None,
-            badge: None,
-            trailing: Vec::new(),
+            label: label.into(), leading: None, icon: None, icon_color: None, label_color: None,
+            highlight: None, changes: None, dot: None, badge: None, trailing: Vec::new(),
         }
     }
     /// A file tree's row: the node's name and its folder or file icon ([`super::file_icon`]). A
     /// tree styled [`TreeStyle::chevron_only_folders`] leaves the folder icon out.
     pub fn file<D>(node: &FileNode<D>, row: &TreeRow) -> TreeItem {
         TreeItem::new(node.name.clone()).icon(node.icon(row.expanded == Some(true)))
-    }
-    /// An element placed between the disclosure chevron and the icon (or label when there is no
-    /// icon), vertically centred and indented with the row. Presses on it go to the leading
-    /// element only and never select, open or toggle the row.
-    ///
-    /// ```
-    /// # use rune_kit::{Checkbox, Kit, TreeItem};
-    /// # let kit = Kit::neutral(true);
-    /// # let _ =
-    /// TreeItem::new("src")
-    ///     .leading(Checkbox::new(true).build(&kit))
-    /// # ;
-    /// ```
-    pub fn leading(mut self, e: El) -> Self {
-        self.leading = Some(e);
-        self
     }
     fn prepend_leading(mut self, e: El, gap: f32) -> Self {
         self.leading = Some(match self.leading.take() {
@@ -68,44 +46,37 @@ impl TreeItem {
         });
         self
     }
-    pub fn icon(mut self, i: &'static Icon) -> Self {
-        self.icon = Some(i);
-        self
-    }
-    pub fn icon_color(mut self, c: Color) -> Self {
-        self.icon_color = Some(c);
-        self
-    }
-    /// The label's colour (the theme's text colour by default): dimmed for an ignored file, say.
-    pub fn label_color(mut self, c: Color) -> Self {
-        self.label_color = Some(c);
-        self
-    }
-    /// Marks the first case-insensitive occurrence of `query` in the label, as a search does.
-    pub fn highlight(mut self, query: impl Into<String>) -> Self {
-        let q = query.into();
-        self.highlight = (!q.is_empty()).then_some(q);
-        self
-    }
     /// Lines added and removed, as `+12 −3` (a zero side is left out; both zero shows nothing).
     pub fn changes(mut self, added: u32, removed: u32) -> Self {
         self.changes = (added > 0 || removed > 0).then_some((added, removed));
         self
     }
-    /// A small status dot at the end of the row.
-    pub fn dot(mut self, c: Color) -> Self {
-        self.dot = Some(c);
-        self
-    }
-    /// A short status letter or count at the end of the row (`M`, `3`).
-    pub fn badge(mut self, b: impl Into<String>) -> Self {
-        self.badge = Some(b.into());
-        self
-    }
-    /// Any element at the end of the row.
-    pub fn trailing(mut self, e: El) -> Self {
-        self.trailing.push(e);
-        self
+    builder_setters! {
+        /// An element placed between the disclosure chevron and the icon (or label when there is no
+        /// icon), vertically centred and indented with the row. Presses on it go to the leading
+        /// element only and never select, open or toggle the row.
+        ///
+        /// ```
+        /// # use rune_kit::{Checkbox, Kit, TreeItem};
+        /// # let kit = Kit::neutral(true);
+        /// # let _ =
+        /// TreeItem::new("src")
+        ///     .leading(Checkbox::new(true).build(&kit))
+        /// # ;
+        /// ```
+        [some] leading(e: El) => leading;
+        [some] icon(i: &'static Icon) => icon;
+        [some] icon_color(c: Color) => icon_color;
+        /// The label's colour (the theme's text colour by default): dimmed for an ignored file, say.
+        [some] label_color(c: Color) => label_color;
+        /// Marks the first case-insensitive occurrence of `query` in the label, as a search does.
+        [non_empty] highlight(query: impl Into<String>) => highlight;
+        /// A small status dot at the end of the row.
+        [some] dot(c: Color) => dot;
+        /// A short status letter or count at the end of the row (`M`, `3`).
+        [some_into] badge(b: impl Into<String>) => badge;
+        /// Any element at the end of the row.
+        [push] trailing(e: El) => trailing;
     }
 
     /// The row as [`Tree`] draws it, without handlers: indent guides, chevron, icon, label and
@@ -295,45 +266,31 @@ impl TreeStyle {
             guides_hover: None,
         }
     }
-    /// The overlay a row shows under the pointer (the theme's hover colour by default). A
-    /// selected row keeps its selected fill instead.
-    pub fn hover(mut self, c: Color) -> Self {
-        self.hover = c;
-        self
-    }
-    /// Space between the chevron, the icon and the label (4 points by default).
-    pub fn gap(mut self, gap: f32) -> Self {
-        self.gap = gap;
-        self
-    }
-    /// The rows' corner radius (the theme's small radius by default).
-    pub fn radius(mut self, r: f32) -> Self {
-        self.radius = r;
-        self
+    builder_setters! {
+        /// The overlay a row shows under the pointer (the theme's hover colour by default). A
+        /// selected row keeps its selected fill instead.
+        [set] hover(c: Color) => hover;
+        /// Space between the chevron, the icon and the label (4 points by default).
+        [set] gap(gap: f32) => gap;
+        /// The rows' corner radius (the theme's small radius by default).
+        [set] radius(r: f32) => radius;
+        /// A label too long for its row fades out over its last `width` points instead of ending in
+        /// an ellipsis.
+        [some_max0] fade_long_labels(width: f32) => label_fade;
+        /// Folders show only their chevron, and a file's icon takes the chevron's place, as a file
+        /// tree whose folders need no glyph of their own does. Off, every row keeps a chevron lane
+        /// and folders show their folder icon ([`TreeItem::file`]).
+        [set] chevron_only_folders(on: bool) => chevron_only;
+        /// The disclosure glyph, drawn as it is on an open folder and turned a quarter
+        /// anticlockwise on a closed one (the theme's `chevron_down` by default).
+        [some] chevron(glyph: &'static Icon) => chevron;
+        /// Moves the chevron down `dy` points, open or closed, to sit on the label's baseline.
+        [set] chevron_nudge(dy: f32) => chevron_nudge;
     }
     /// The labels' font, and their colour at rest and on a selected row (the theme's UI font in
     /// its text colour by default). A [`TreeItem::label_color`] still wins.
     pub fn label(mut self, font: TextStyle, rest: Color, selected: Color) -> Self {
         (self.label, self.label_rest, self.label_selected) = (font, rest, selected);
-        self
-    }
-    /// A label too long for its row fades out over its last `width` points instead of ending in
-    /// an ellipsis.
-    pub fn fade_long_labels(mut self, width: f32) -> Self {
-        self.label_fade = Some(width.max(0.0));
-        self
-    }
-    /// Folders show only their chevron, and a file's icon takes the chevron's place, as a file
-    /// tree whose folders need no glyph of their own does. Off, every row keeps a chevron lane
-    /// and folders show their folder icon ([`TreeItem::file`]).
-    pub fn chevron_only_folders(mut self, on: bool) -> Self {
-        self.chevron_only = on;
-        self
-    }
-    /// The disclosure glyph, drawn as it is on an open folder and turned a quarter
-    /// anticlockwise on a closed one (the theme's `chevron_down` by default).
-    pub fn chevron(mut self, glyph: &'static Icon) -> Self {
-        self.chevron = Some(glyph);
         self
     }
     /// The chevron's colour at rest and on a selected row (the theme's muted icon colour for both
@@ -342,18 +299,12 @@ impl TreeStyle {
         (self.chevron_rest, self.chevron_selected) = (rest, selected);
         self
     }
-    /// Moves the chevron down `dy` points, open or closed, to sit on the label's baseline.
-    pub fn chevron_nudge(mut self, dy: f32) -> Self {
-        self.chevron_nudge = dy;
-        self
-    }
     /// The indent guides hide until the pointer is over the tree, then show at `opacity`.
     pub fn guides_on_hover(mut self, opacity: f32) -> Self {
         self.guides_hover = Some(opacity.clamp(0.0, 1.0));
         self
     }
 }
-
 
 type RowFn<T> = Rc<dyn for<'a> Fn(&T, &TreeRow<'a>) -> TreeItem>;
 type IdFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
@@ -516,20 +467,12 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
     }
 }
 
-// `Copy` per-view builder value; boxing would heap-allocate on every view build.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Copy)]
-enum TreeScrollBar {
-    None,
-    Kit,
-    Styled(ScrollBarStyle),
-}
-
+#[derive(Default)]
 struct TreeCore {
     style: Option<TreeStyle>,
     name: Option<String>,
     rtl: bool,
-    scroll_bar: TreeScrollBar,
+    scroll_bar: ViewportScrollBar,
 }
 
 impl TreeCore {
@@ -548,10 +491,9 @@ impl TreeCore {
                 style.row_height,
             )
             .child(rows);
-        let viewport = match self.scroll_bar {
-            TreeScrollBar::None => viewport,
-            TreeScrollBar::Kit => crate::ScrollBar::scroll_bar_styled(viewport, ScrollBarStyle::from_kit(k)),
-            TreeScrollBar::Styled(bar) => crate::ScrollBar::scroll_bar_styled(viewport, bar),
+        let viewport = match self.scroll_bar.resolve(k) {
+            Some(bar) => crate::ScrollBar::scroll_bar_styled(viewport, bar),
+            None => viewport,
         };
         // Focus stays on the tree; the row under the cursor is what a screen reader follows.
         let mut root = rune_headless::tree::aria_tree(
@@ -587,80 +529,67 @@ impl<S: 'static, T: 'static> Tree<S, T> {
         label: impl for<'a> Fn(&'a T) -> &'a str + 'static,
     ) -> Self {
         Tree {
-            core: TreeCore { style: None, name: None, rtl: false, scroll_bar: TreeScrollBar::None },
+            core: TreeCore::default(),
             handlers: TreeHandlers {
-                get: Rc::new(get),
-                get_mut: Rc::new(get_mut),
-                label: Rc::new(label),
-                row: None,
-                on_select: None,
-                on_open: None,
-                on_toggle: None,
-                on_menu: None,
-                checkboxes: None,
+                get: Rc::new(get), get_mut: Rc::new(get_mut), label: Rc::new(label),
+                row: None, on_select: None, on_open: None, on_toggle: None, on_menu: None, checkboxes: None,
             },
         }
     }
-    /// What each row shows; by default its label alone.
-    pub fn row(mut self, f: impl for<'a> Fn(&T, &TreeRow<'a>) -> TreeItem + 'static) -> Self {
-        self.handlers.row = Some(Rc::new(f));
-        self
-    }
-    /// The cursor moved to `id`, by click or key: a diff view can follow it.
-    pub fn on_select(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.handlers.on_select = Some(Rc::new(f));
-        self
-    }
-    /// A leaf row was double-clicked, or Return or Space pressed on it.
-    pub fn on_open(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.handlers.on_open = Some(Rc::new(f));
-        self
-    }
-    /// A branch was opened (`open == true`) or closed (`open == false`) by click, keyboard, or an
-    /// assistive `Expand` / `Collapse` action, after the model's expanded state has updated. Use
-    /// this to lazily insert children under a branch added with [`TreeModel::insert_branch`].
-    ///
-    /// ```
-    /// # use rune_kit::{Kit, Tree, TreeModel};
-    /// # struct FileNode(String);
-    /// # impl FileNode { fn label(&self) -> &str { &self.0 } }
-    /// # struct App { files: TreeModel<FileNode> }
-    /// # impl App { fn load_dir(&mut self, _: &str) {} }
-    /// # let s = &App { files: TreeModel::new() };
-    /// # let kit = Kit::neutral(true);
-    /// # let _ =
-    /// Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, FileNode::label)
-    ///     .on_toggle(|s: &mut App, id, open, _| {
-    ///         if open && !s.files.has_children(id) {
-    ///             s.load_dir(id);
-    ///         }
-    ///     })
-    ///     .build(s, &kit)
-    /// # ;
-    /// ```
-    pub fn on_toggle(mut self, f: impl Fn(&mut S, &str, bool, &mut Tx) + 'static) -> Self {
-        self.handlers.on_toggle = Some(Rc::new(f));
-        self
-    }
-    /// A row's context menu was asked for: a secondary press on it, the Menu key or Shift+F10
-    /// on the cursor row, or an assistive `ShowContextMenu` action on it. `point` is in window
-    /// points; store it with the id and build a [`crate::context_menu`] there.
-    ///
-    /// ```
-    /// # use rune::PointerPress;
-    /// # use rune_kit::{FileNode, Kit, Tree, TreeModel};
-    /// # struct App { files: TreeModel<FileNode<()>>, menu: Option<(String, PointerPress)> }
-    /// # let s = &App { files: TreeModel::new(), menu: None };
-    /// # let kit = Kit::neutral(true);
-    /// # let _ =
-    /// Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, FileNode::label)
-    ///     .on_menu(|s: &mut App, id, point, _| s.menu = Some((id.to_owned(), point)))
-    ///     .build(s, &kit)
-    /// # ;
-    /// ```
-    pub fn on_menu(mut self, f: impl Fn(&mut S, &str, PointerPress, &mut Tx) + 'static) -> Self {
-        self.handlers.on_menu = Some(Rc::new(f));
-        self
+    scroll_bar_setters!(core.scroll_bar);
+    builder_setters! {
+        /// What each row shows; by default its label alone.
+        [rc] row(f: impl for<'a> Fn(&T, &TreeRow<'a>) -> TreeItem + 'static) => handlers.row;
+        /// The cursor moved to `id`, by click or key: a diff view can follow it.
+        [rc] on_select(f: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.on_select;
+        /// A leaf row was double-clicked, or Return or Space pressed on it.
+        [rc] on_open(f: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.on_open;
+        /// A branch was opened (`open == true`) or closed (`open == false`) by click, keyboard, or an
+        /// assistive `Expand` / `Collapse` action, after the model's expanded state has updated. Use
+        /// this to lazily insert children under a branch added with [`TreeModel::insert_branch`].
+        ///
+        /// ```
+        /// # use rune_kit::{Kit, Tree, TreeModel};
+        /// # struct FileNode(String);
+        /// # impl FileNode { fn label(&self) -> &str { &self.0 } }
+        /// # struct App { files: TreeModel<FileNode> }
+        /// # impl App { fn load_dir(&mut self, _: &str) {} }
+        /// # let s = &App { files: TreeModel::new() };
+        /// # let kit = Kit::neutral(true);
+        /// # let _ =
+        /// Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, FileNode::label)
+        ///     .on_toggle(|s: &mut App, id, open, _| {
+        ///         if open && !s.files.has_children(id) {
+        ///             s.load_dir(id);
+        ///         }
+        ///     })
+        ///     .build(s, &kit)
+        /// # ;
+        /// ```
+        [rc] on_toggle(f: impl Fn(&mut S, &str, bool, &mut Tx) + 'static) => handlers.on_toggle;
+        /// A row's context menu was asked for: a secondary press on it, the Menu key or Shift+F10
+        /// on the cursor row, or an assistive `ShowContextMenu` action on it. `point` is in window
+        /// points; store it with the id and build a [`crate::context_menu`] there.
+        ///
+        /// ```
+        /// # use rune::PointerPress;
+        /// # use rune_kit::{FileNode, Kit, Tree, TreeModel};
+        /// # struct App { files: TreeModel<FileNode<()>>, menu: Option<(String, PointerPress)> }
+        /// # let s = &App { files: TreeModel::new(), menu: None };
+        /// # let kit = Kit::neutral(true);
+        /// # let _ =
+        /// Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, FileNode::label)
+        ///     .on_menu(|s: &mut App, id, point, _| s.menu = Some((id.to_owned(), point)))
+        ///     .build(s, &kit)
+        /// # ;
+        /// ```
+        [rc] on_menu(f: impl Fn(&mut S, &str, PointerPress, &mut Tx) + 'static) => handlers.on_menu;
+        [some] style(s: TreeStyle) => core.style;
+        /// The tree's accessibility label ("Files").
+        [some_into] name(n: impl Into<String>) => core.name;
+        /// It lies in a right-to-left window: Left opens a folder and Right closes it
+        /// ([`TreeModel::set_right_to_left`]).
+        [set] right_to_left(on: bool) => core.rtl;
     }
     /// Draws a [`Checkbox`] as each row's leading element, reports its checked state (`checked`,
     /// `unchecked` or `mixed`) on each `treeitem` in the accessibility tree, and makes Space
@@ -696,48 +625,6 @@ impl<S: 'static, T: 'static> Tree<S, T> {
         self.handlers.checkboxes = Some((Rc::new(get), Rc::new(set)));
         self
     }
-    /// Draws a kit scroll bar on the tree's viewport using [`ScrollBarStyle::from_kit`] when
-    /// `on` is true, following [`rune::system_scroll_bars`]. Off by default.
-    ///
-    /// ```
-    /// # use rune_kit::{FileNode, Kit, Tree, TreeModel};
-    /// # struct App { files: TreeModel<FileNode<()>> }
-    /// # let s = &App { files: TreeModel::new() };
-    /// # let kit = Kit::neutral(true);
-    /// # let _ =
-    /// Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, FileNode::label)
-    ///     .scroll_bar(true)
-    ///     .build(s, &kit)
-    /// # ;
-    /// ```
-    pub fn scroll_bar(mut self, on: bool) -> Self {
-        self.core.scroll_bar = if on { TreeScrollBar::Kit } else { TreeScrollBar::None };
-        self
-    }
-    /// Draws a scroll bar on the tree's viewport in `style`, following
-    /// [`rune::system_scroll_bars`].
-    ///
-    /// ```
-    /// # use rune_kit::{FileNode, Kit, ScrollBarStyle, Tree, TreeModel};
-    /// # struct App { files: TreeModel<FileNode<()>> }
-    /// # let s = &App { files: TreeModel::new() };
-    /// # let kit = Kit::neutral(true);
-    /// # let _ =
-    /// Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, FileNode::label)
-    ///     .scroll_bar_styled(ScrollBarStyle::scroll_view(&kit))
-    ///     .build(s, &kit)
-    /// # ;
-    /// ```
-    pub fn scroll_bar_styled(mut self, style: ScrollBarStyle) -> Self {
-        self.core.scroll_bar = TreeScrollBar::Styled(style);
-        self
-    }
-    pub fn style(mut self, s: TreeStyle) -> Self { self.core.style = Some(s); self }
-    /// The tree's accessibility label ("Files").
-    pub fn name(mut self, n: impl Into<String>) -> Self { self.core.name = Some(n.into()); self }
-    /// It lies in a right-to-left window: Left opens a folder and Right closes it
-    /// ([`TreeModel::set_right_to_left`]).
-    pub fn right_to_left(mut self, on: bool) -> Self { self.core.rtl = on; self }
 
     /// The tree, filling the height its parent gives it (set one with `.h(..)`, `.grow(..)`,
     /// or [`crate::Sidebar::body`]).

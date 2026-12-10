@@ -10,13 +10,14 @@
 //! All WAI-ARIA semantics, closed arrow stepping, modal dismissal, focus return, and floating
 //! placement delegate directly to [`crate::headless::Select`].
 
-use rune::{Color, El, Icon, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
+use rune::{El, Icon, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_motion::{Effect, Spring, SpringPair, tokens};
 
 pub use rune_headless::{SelectEvent, SelectOption, SelectPhase, SelectState};
 #[cfg(test)]
 use rune_headless::step_select_option as step_option;
 
+use super::combobox::{builder_setters, menu_width_setters, popup_surface_setters};
 use super::overlay::{Placement, trigger_key};
 use super::popover::{MenuWidth, PopupSurface, fit_scroll_bar};
 use crate::{ControlSize, Kit, State, headless, over};
@@ -126,17 +127,10 @@ impl Select {
                 .key_options_by_index(!keyed_options)
                 .match_current_by_id(keyed_options)
                 .emit_active_descendant(false),
-            width: 280.0,
-            fill: false,
-            menu_width: MenuWidth::default(),
-            icon: None,
-            leading: None,
-            trailing: None,
-            invalid: false,
-            state: State::Rest,
-            appearance: SelectAppearance::Inline,
-            size: None,
-            surface: PopupSurface::default(),
+            width: 280.0, fill: false, menu_width: MenuWidth::default(),
+            icon: None, leading: None, trailing: None, invalid: false,
+            state: State::Rest, appearance: SelectAppearance::Inline,
+            size: None, surface: PopupSurface::default(),
         }
     }
 
@@ -197,132 +191,6 @@ impl Select {
         self
     }
 
-    /// The field trigger's width in points (default 280). Ignored when [`Self::fill`] is set
-    /// or when the appearance is [`SelectAppearance::Inline`].
-    pub fn width(mut self, w: f32) -> Self {
-        self.width = w;
-        self
-    }
-
-    /// The [`SelectAppearance::Field`] trigger fills its parent's width instead of using
-    /// [`Self::width`] (taking precedence regardless of call order), shrinking inside a
-    /// horizontal row beside a label. Has no effect on [`SelectAppearance::Inline`].
-    ///
-    /// ```
-    /// use rune_kit::{Select, SelectAppearance};
-    ///
-    /// let _select = Select::new("theme", &["System", "Light", "Dark"])
-    ///     .appearance(SelectAppearance::Field)
-    ///     .fill();
-    /// ```
-    pub fn fill(mut self) -> Self {
-        self.fill = true;
-        self
-    }
-
-    /// The open listbox's width in points for any [`SelectAppearance`], such as the trigger's
-    /// measured width (clamped to the window bounds when wider than the viewport). Without it
-    /// the listbox sizes itself to its labels, between 160 and 368 points.
-    ///
-    /// ```
-    /// use rune_kit::{Select, SelectAppearance};
-    ///
-    /// let _select = Select::new("theme", &["System", "Light", "Dark"])
-    ///     .appearance(SelectAppearance::Field)
-    ///     .fill()
-    ///     .menu_width(320.0);
-    /// ```
-    pub fn menu_width(mut self, w: f32) -> Self {
-        self.menu_width = self.menu_width.fixed(w);
-        self
-    }
-
-    /// Matches the open listbox's width to the trigger's laid-out width (floored at
-    /// [`Self::menu_min_width`] when set and clamped to the viewport bounds), updating when the
-    /// trigger resizes. Works with both [`Self::build`] and split [`Self::build_trigger`] /
-    /// [`Self::build_overlay`]; overridden by explicit [`Self::menu_width`] regardless of order.
-    pub fn match_trigger_width(mut self) -> Self {
-        self.menu_width = self.menu_width.match_trigger();
-        self
-    }
-
-    /// Minimum width floor in points for the open listbox (clamped to `>= 0.0`; non-finite values
-    /// clear it). Floors [`Self::match_trigger_width`] (`trigger_w.max(min_w)`) or adjusts the
-    /// default 160-point content floor; overridden by explicit [`Self::menu_width`].
-    pub fn menu_min_width(mut self, w: f32) -> Self {
-        self.menu_width = self.menu_width.min(w);
-        self
-    }
-
-    /// The currently chosen option (its display label for [`Self::new`]/[`Self::grouped`], or its
-    /// [`SelectOption::id`] for [`Self::options`]).
-    pub fn current(mut self, c: Option<&str>) -> Self {
-        self.headless = self.headless.current(c);
-        self
-    }
-
-    /// Explicit display label shown on the trigger (and exposed as its accessibility value)
-    /// instead of looking up [`Self::current`] inside `options`.
-    ///
-    /// Useful with [`Self::options`] for custom or out-of-list values (such as `"1:750"` in a
-    /// scale preset dropdown) or with [`Self::build_trigger`] inside a `rune::memo` subtree
-    /// passed an empty option slice (matching [`crate::Combobox::current_label`]).
-    ///
-    /// ```
-    /// # use rune_kit::{Kit, Select, SelectOption};
-    /// # let kit = Kit::neutral(true);
-    /// let presets = [SelectOption::new("100", "1:100"), SelectOption::new("500", "1:500")];
-    /// let _trigger = Select::options("scale", &presets)
-    ///     .current(Some("custom"))
-    ///     .current_label(Some("1:750"))
-    ///     .build_trigger(&kit);
-    /// ```
-    pub fn current_label(mut self, label: Option<impl Into<String>>) -> Self {
-        self.headless = self.headless.current_label(label);
-        self
-    }
-
-    pub fn placeholder(mut self, p: impl Into<String>) -> Self {
-        self.headless = self.headless.placeholder(p);
-        self
-    }
-
-    /// The accessible name: what the choice is for ("Model"). Assistive technology reads the
-    /// chosen option as its value. Without it the placeholder names the select.
-    pub fn label(mut self, l: impl Into<String>) -> Self {
-        self.headless = self.headless.label(l);
-        self
-    }
-
-    /// An icon placed before the trigger label (14 pt by default, scaled with
-    /// [`Self::control_size`] and [`Kit::with_text_scale`]; after [`Self::leading`] when both are
-    /// set), hidden from assistive technology. Matches [`crate::MenuItem::icon`].
-    pub fn icon(mut self, i: &'static Icon) -> Self {
-        self.icon = Some(i);
-        self
-    }
-
-    /// A custom element (such as a colour swatch, logo, or glyph) placed before the trigger label,
-    /// vertically centred and hidden from assistive technology.
-    pub fn leading(mut self, e: El) -> Self {
-        self.leading = Some(e);
-        self
-    }
-
-    /// An optional compact element (such as a status badge or chip) placed between the trigger
-    /// label and the disclosure chevron, vertically centred and hidden from assistive technology.
-    pub fn trailing(mut self, e: El) -> Self {
-        self.trailing = Some(e);
-        self
-    }
-
-    /// Controls whether the listbox overlay is mounted manually (clears any prior
-    /// [`Self::open_state`] binding; last call wins).
-    pub fn open(mut self, o: bool) -> Self {
-        self.headless = self.headless.open(o);
-        self
-    }
-
     /// Binds this select's open state to an app-owned [`SelectState`] reached through `access`
     /// (following [`crate::Combobox`] and [`crate::ComboboxState`]).
     ///
@@ -355,121 +223,111 @@ impl Select {
         self
     }
 
-    /// Step through options with Up and Down while the select is closed, calling
-    /// [`Self::on_choose`] without opening the popup (matching Chromium and Windows native
-    /// `<select>` behaviour).
-    ///
-    /// Defaults to `false`, where Up and Down open the popup (AppKit `NSPopUpButton`). When
-    /// enabled, Up and Down clamp at the first and last option, start from the first option on
-    /// Down or last option on Up when [`Self::current`] is `None`, and leave `Alt+Down`, Space,
-    /// and pointer press opening the popup as usual.
-    pub fn step_closed(mut self, enabled: bool) -> Self {
-        self.headless = self.headless.step_closed(enabled);
-        self
-    }
-
-    pub fn invalid(mut self, i: bool) -> Self {
-        self.invalid = i;
-        self
-    }
-
-    pub fn appearance(mut self, a: SelectAppearance) -> Self {
-        self.appearance = a;
-        self
-    }
-
-    /// Scales the trigger to a [`ControlSize`], taking its height from `Kit::metrics.button`
-    /// (`Mini` 16 pt, `Small` 20 pt, `Regular` 24 pt, `Large` 28 pt, `ExtraLarge` 36 pt by
-    /// default, following [`Kit::with_text_scale`]) so selects line up with neighbouring buttons
-    /// and icon buttons at the same size. Compact sizes also tighten padding, gap, typography,
-    /// leading icon, and default chevron metrics. Without this call, [`SelectAppearance::Inline`]
-    /// stays at 24 pt (`Regular`) and [`SelectAppearance::Field`] stays at 28 pt (`Large`).
-    pub fn control_size(mut self, size: ControlSize) -> Self {
-        self.size = Some(size);
-        self
-    }
-
-    /// The keyboard-highlighted option while open (its display label for
-    /// [`Self::new`]/[`Self::grouped`], or its [`SelectOption::id`] for [`Self::options`]).
-    pub fn highlighted(mut self, o: Option<&str>) -> Self {
-        self.headless = self.headless.highlighted(o);
-        self
-    }
-
-    pub fn placement(mut self, p: Placement) -> Self {
-        self.headless = self.headless.placement(p);
-        self
-    }
-
-    /// Blurs what the window draws behind the open listbox surface ([`El::backdrop_blur`](rune::El::backdrop_blur)),
-    /// overriding [`Kit::metrics`](crate::Kit::metrics)'s `popup_backdrop`. `0.0` turns blur off;
-    /// negative or non-finite values clamp to `0.0`.
-    pub fn backdrop_blur(mut self, sigma: f32) -> Self {
-        self.surface = self.surface.backdrop_blur(sigma);
-        self
-    }
-
-    /// Replaces the open listbox's surface fill colour (for example a translucent tint over
-    /// [`Self::backdrop_blur`]), overriding the theme fill and `Kit::metrics.popup_backdrop`.
-    pub fn surface_fill(mut self, fill: Color) -> Self {
-        self.surface = self.surface.surface_fill(fill);
-        self
-    }
-
+    menu_width_setters!(menu_width);
+    popup_surface_setters!(surface);
     crate::controls::state_setters!();
 
-    /// The trigger's press (open or close the listbox).
-    pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.headless = self.headless.on_toggle(f);
-        self
-    }
-
-    /// [`Self::on_toggle`] whose callback receives the change's [`Tx`], so opening or closing
-    /// can focus, scroll, or announce in the same commit.
-    pub fn on_toggle_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.headless = self.headless.on_toggle_tx(f);
-        self
-    }
-
-    /// Presses outside and Escape close the listbox. While open it holds keyboard focus.
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.headless = self.headless.on_close(f);
-        self
-    }
-
-    /// [`Self::on_close`] whose callback receives the change's [`Tx`], so closing on an outside
-    /// press or Escape can focus, scroll, or announce in the same commit.
-    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.headless = self.headless.on_close_tx(f);
-        self
-    }
-
-    /// Dismisses the open listbox on a non-momentum wheel event outside its surface and forwards
-    /// that wheel to what lies beneath ([`El::modal_wheel_outside`](rune::El::modal_wheel_outside)).
-    ///
-    /// Off by default (`false`). Requires [`Self::open_state`], [`Self::on_close`], or
-    /// [`Self::on_close_tx`] (in any order).
-    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
-        self.headless = self.headless.modal_wheel_outside(enabled);
-        self
-    }
-
-    /// Choosing an option: `f(state, value, tx)`, where `value` is the option label for
-    /// [`Self::new`]/[`Self::grouped`] or [`SelectOption::id`] for [`Self::options`].
-    pub fn on_choose<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + Clone + 'static) -> Self {
-        self.headless = self.headless.on_choose(f);
-        self
+    builder_setters! {
+        /// The field trigger's width in points (default 280). Ignored when [`Self::fill`] is set
+        /// or when the appearance is [`SelectAppearance::Inline`].
+        [set] width(w: f32) => width;
+        /// The [`SelectAppearance::Field`] trigger fills its parent's width instead of using
+        /// [`Self::width`] (taking precedence regardless of call order), shrinking inside a
+        /// horizontal row beside a label. Has no effect on [`SelectAppearance::Inline`].
+        ///
+        /// ```
+        /// use rune_kit::{Select, SelectAppearance};
+        ///
+        /// let _select = Select::new("theme", &["System", "Light", "Dark"])
+        ///     .appearance(SelectAppearance::Field)
+        ///     .fill();
+        /// ```
+        [flag] fill() => fill;
+        /// The currently chosen option (its display label for [`Self::new`]/[`Self::grouped`], or its
+        /// [`SelectOption::id`] for [`Self::options`]).
+        [call] current(c: Option<&str>) => headless;
+        /// Explicit display label shown on the trigger (and exposed as its accessibility value)
+        /// instead of looking up [`Self::current`] inside `options`.
+        ///
+        /// Useful with [`Self::options`] for custom or out-of-list values (such as `"1:750"` in a
+        /// scale preset dropdown) or with [`Self::build_trigger`] inside a `rune::memo` subtree
+        /// passed an empty option slice (matching [`crate::Combobox::current_label`]).
+        ///
+        /// ```
+        /// # use rune_kit::{Kit, Select, SelectOption};
+        /// # let kit = Kit::neutral(true);
+        /// let presets = [SelectOption::new("100", "1:100"), SelectOption::new("500", "1:500")];
+        /// let _trigger = Select::options("scale", &presets)
+        ///     .current(Some("custom"))
+        ///     .current_label(Some("1:750"))
+        ///     .build_trigger(&kit);
+        /// ```
+        [call] current_label(label: Option<impl Into<String>>) => headless;
+        [call] placeholder(p: impl Into<String>) => headless;
+        /// The accessible name: what the choice is for ("Model"). Assistive technology reads the
+        /// chosen option as its value. Without it the placeholder names the select.
+        [call] label(l: impl Into<String>) => headless;
+        /// An icon placed before the trigger label (14 pt by default, scaled with
+        /// [`Self::control_size`] and [`Kit::with_text_scale`]; after [`Self::leading`] when both are
+        /// set), hidden from assistive technology. Matches [`crate::MenuItem::icon`].
+        [some] icon(i: &'static Icon) => icon;
+        /// A custom element (such as a colour swatch, logo, or glyph) placed before the trigger label,
+        /// vertically centred and hidden from assistive technology.
+        [some] leading(e: El) => leading;
+        /// An optional compact element (such as a status badge or chip) placed between the trigger
+        /// label and the disclosure chevron, vertically centred and hidden from assistive technology.
+        [some] trailing(e: El) => trailing;
+        /// Controls whether the listbox overlay is mounted manually (clears any prior
+        /// [`Self::open_state`] binding; last call wins).
+        [call] open(o: bool) => headless;
+        /// Step through options with Up and Down while the select is closed, calling
+        /// [`Self::on_choose`] without opening the popup (matching Chromium and Windows native
+        /// `<select>` behaviour).
+        ///
+        /// Defaults to `false`, where Up and Down open the popup (AppKit `NSPopUpButton`). When
+        /// enabled, Up and Down clamp at the first and last option, start from the first option on
+        /// Down or last option on Up when [`Self::current`] is `None`, and leave `Alt+Down`, Space,
+        /// and pointer press opening the popup as usual.
+        [call] step_closed(enabled: bool) => headless;
+        [set] invalid(i: bool) => invalid;
+        [set] appearance(a: SelectAppearance) => appearance;
+        /// Scales the trigger to a [`ControlSize`], taking its height from `Kit::metrics.button`
+        /// (`Mini` 16 pt, `Small` 20 pt, `Regular` 24 pt, `Large` 28 pt, `ExtraLarge` 36 pt by
+        /// default, following [`Kit::with_text_scale`]) so selects line up with neighbouring buttons
+        /// and icon buttons at the same size. Compact sizes also tighten padding, gap, typography,
+        /// leading icon, and default chevron metrics. Without this call, [`SelectAppearance::Inline`]
+        /// stays at 24 pt (`Regular`) and [`SelectAppearance::Field`] stays at 28 pt (`Large`).
+        [some] control_size(size: ControlSize) => size;
+        /// The keyboard-highlighted option while open (its display label for
+        /// [`Self::new`]/[`Self::grouped`], or its [`SelectOption::id`] for [`Self::options`]).
+        [call] highlighted(o: Option<&str>) => headless;
+        [call] placement(p: Placement) => headless;
+        /// The trigger's press (open or close the listbox).
+        [call_s(S)] on_toggle(f: impl Fn(&mut S) + 'static) => headless;
+        /// [`Self::on_toggle`] whose callback receives the change's [`Tx`], so opening or closing
+        /// can focus, scroll, or announce in the same commit.
+        [call_s(S)] on_toggle_tx(f: impl Fn(&mut S, &mut Tx) + 'static) => headless;
+        /// Presses outside and Escape close the listbox. While open it holds keyboard focus.
+        [call_s(S)] on_close(f: impl Fn(&mut S) + 'static) => headless;
+        /// [`Self::on_close`] whose callback receives the change's [`Tx`], so closing on an outside
+        /// press or Escape can focus, scroll, or announce in the same commit.
+        [call_s(S)] on_close_tx(f: impl Fn(&mut S, &mut Tx) + 'static) => headless;
+        /// Dismisses the open listbox on a non-momentum wheel event outside its surface and forwards
+        /// that wheel to what lies beneath ([`El::modal_wheel_outside`](rune::El::modal_wheel_outside)).
+        ///
+        /// Off by default (`false`). Requires [`Self::open_state`], [`Self::on_close`], or
+        /// [`Self::on_close_tx`] (in any order).
+        [call] modal_wheel_outside(enabled: bool) => headless;
+        /// Choosing an option: `f(state, value, tx)`, where `value` is the option label for
+        /// [`Self::new`]/[`Self::grouped`] or [`SelectOption::id`] for [`Self::options`].
+        [call_s(S)] on_choose(f: impl Fn(&mut S, &str, &mut Tx) + Clone + 'static) => headless;
     }
 
     /// The field alone, for an app that opens its own menu or picker on press (`on_toggle`):
     /// `open` still turns the chevron and highlights the field, but no listbox is built.
     pub fn trigger(mut self, k: &Kit) -> El {
         let visual = self.field_visual(k);
-        self.headless
-            .disabled(self.state == State::Disabled)
-            .has_popup(false)
-            .trigger(visual)
-            .build_trigger()
+        self.headless.disabled(self.state == State::Disabled).has_popup(false).trigger(visual).build_trigger()
     }
 
     /// Builds only the keyed trigger element (`{key}-trigger`) with listbox popup semantics
@@ -478,10 +336,7 @@ impl Select {
     /// at the window root (matching [`crate::Combobox::build_trigger`]).
     pub fn build_trigger(mut self, k: &Kit) -> El {
         let visual = self.field_visual(k);
-        self.headless
-            .disabled(self.state == State::Disabled)
-            .trigger(visual)
-            .build_trigger()
+        self.headless.disabled(self.state == State::Disabled).trigger(visual).build_trigger()
     }
 
     fn configure_overlay(self, k: &Kit) -> headless::Select {
@@ -561,11 +416,7 @@ impl Select {
                         ),
                     );
                 if !opt.disabled {
-                    item = if opt.highlighted {
-                        item.fill(hover)
-                    } else {
-                        item.focus_highlight(hover)
-                    };
+                    item = if opt.highlighted { item.fill(hover) } else { item.focus_highlight(hover) };
                 } else {
                     item = item.layer_opacity(0.5);
                 }
@@ -592,16 +443,13 @@ impl Select {
     /// [`crate::Combobox::build_overlay`]).
     pub fn build_overlay(self, k: &Kit, layer: &mut Vec<El>) {
         let key = self.headless.key().to_owned();
-        self.configure_overlay(k)
-            .build_overlay_with(layer, |rows| fit_scroll_bar(k, &key, rows));
+        self.configure_overlay(k).build_overlay_with(layer, |rows| fit_scroll_bar(k, &key, rows));
     }
 
     pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
         let key = self.headless.key().to_owned();
         let visual = self.field_visual(k);
-        self.configure_overlay(k)
-            .trigger(visual)
-            .build_with(layer, |rows| fit_scroll_bar(k, &key, rows))
+        self.configure_overlay(k).trigger(visual).build_with(layer, |rows| fit_scroll_bar(k, &key, rows))
     }
 
     /// Visual chrome for the closed or open trigger; ARIA roles, states, and handlers attach in
@@ -628,6 +476,20 @@ impl Select {
         };
         let m = trigger_metrics(k, self.appearance, self.size);
         let chevron: &'static Icon = if open { k.glyph.chevron_up } else { k.glyph.chevron_down };
+        let (leading, ic, trailing) = (self.leading.take(), self.icon, self.trailing.take());
+        let attach_children = |mut t: El, value: El, chevron_el: El| -> El {
+            if let Some(leading) = leading {
+                t = t.child(row().key("leading").center_y().a11y_hidden().child(leading));
+            }
+            if let Some(ic) = ic {
+                t = t.child(icon(ic, m.icon).key("icon").color(icon_ink).a11y_hidden());
+            }
+            t = t.child(value);
+            if let Some(trailing) = trailing {
+                t = t.child(row().key("trailing").center_y().a11y_hidden().child(trailing));
+            }
+            t.child(chevron_el)
+        };
         let base = row().center_y();
         let trigger = match self.appearance {
             SelectAppearance::Inline => {
@@ -639,51 +501,20 @@ impl Select {
                 } else {
                     k.focus_ring_state(base, 2.0, 2.0, self.state == State::Focus)
                 };
-                let mut t = t.h(m.height).pl(m.pl).pr(m.pr).py(m.py).gap(m.gap).radius(m.radius);
-                if let Some(leading) = self.leading.take() {
-                    t = t.child(row().key("leading").center_y().a11y_hidden().child(leading));
-                }
-                if let Some(ic) = self.icon {
-                    t = t.child(icon(ic, m.icon).key("icon").color(icon_ink).a11y_hidden());
-                }
-                t = t.child(text(label).key("value").font(m.font).color(ink).truncate().a11y_hidden());
-                if let Some(trailing) = self.trailing.take() {
-                    t = t.child(row().key("trailing").center_y().a11y_hidden().child(trailing));
-                }
-                t = t.child(icon(chevron, m.chevron).key("chevron").color(c.icon_muted).a11y_hidden());
+                let t = attach_children(
+                    t.h(m.height).pl(m.pl).pr(m.pr).py(m.py).gap(m.gap).radius(m.radius),
+                    text(label).key("value").font(m.font).color(ink).truncate().a11y_hidden(),
+                    icon(chevron, m.chevron).key("chevron").color(c.icon_muted).a11y_hidden(),
+                );
                 k.overlay_state(t, self.state, hover, !disabled)
             }
             SelectAppearance::Field => {
                 let t = if self.fill { base.w_full().shrink() } else { base.w(self.width) };
-                let mut t = t
-                    .h(m.height)
-                    .pl(m.pl)
-                    .pr(m.pr)
-                    .gap(m.gap)
-                    .radius(m.radius)
-                    .fill(if open || self.state == State::Hover {
-                        over(c.hover, c.bg_base)
-                    } else {
-                        c.bg_base
-                    });
-                if let Some(leading) = self.leading.take() {
-                    t = t.child(row().key("leading").center_y().a11y_hidden().child(leading));
-                }
-                if let Some(ic) = self.icon {
-                    t = t.child(icon(ic, m.icon).key("icon").color(icon_ink).a11y_hidden());
-                }
-                t = t.child(
-                    row()
-                        .key("value")
-                        .grow(1.0)
-                        .shrink()
-                        .child(text(label).font(m.font).color(ink).truncate())
-                        .a11y_hidden(),
-                );
-                if let Some(trailing) = self.trailing.take() {
-                    t = t.child(row().key("trailing").center_y().a11y_hidden().child(trailing));
-                }
-                t = t.child(
+                let mut t = attach_children(
+                    t.h(m.height).pl(m.pl).pr(m.pr).gap(m.gap).radius(m.radius).fill(
+                        if open || self.state == State::Hover { over(c.hover, c.bg_base) } else { c.bg_base },
+                    ),
+                    row().key("value").grow(1.0).shrink().child(text(label).font(m.font).color(ink).truncate()).a11y_hidden(),
                     el().size(m.chevron_box, m.chevron_box)
                         .center()
                         .child(icon(chevron, m.chevron).key("chevron").color(c.icon_muted))
