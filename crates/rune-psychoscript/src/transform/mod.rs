@@ -68,7 +68,7 @@ pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>,
             .first()
             .map(|l| byte_to_line_col(source, l.offset() as usize))
             .map(|(line, col)| format!("{path}:{line}:{col}: "))
-            .unwrap_or_else(|| format!("{path}: "));
+            .unwrap_or_else(|| [path, ": "].concat());
         return Err(ScriptError::new(
             ErrorKind::Syntax,
             format!("{loc}{}", diag.message),
@@ -99,7 +99,7 @@ fn esm_member(tmp: &str, name: &str) -> String {
     if name == "default" {
         format!("{tmp} && {tmp}.__esModule ? {tmp}.default : {tmp}")
     } else {
-        format!("{tmp}{}", prop_access(name))
+        [tmp, prop_access(name).as_str()].concat()
     }
 }
 
@@ -340,7 +340,7 @@ impl<'s> Collector<'s> {
     fn export_binding(&mut self, end: u32, key: &str, local: &str) {
         self.insert(
             end as usize,
-            format!(" exports.__esModule = true; exports.{key} = {local};"),
+            [" exports.__esModule = true; exports.", key, " = ", local, ";"].concat(),
         );
     }
 
@@ -364,7 +364,7 @@ impl<'s> Collector<'s> {
                 && let Some(src) = source
             {
                 let lit = js_string_literal(&str_lit(src));
-                return self.replace_span(span, format!("require({lit});"));
+                return self.replace_span(span, ["require(", lit.as_str(), ");"].concat());
             }
             return self.erase_stmt(span);
         }
@@ -607,7 +607,7 @@ impl<'a> Visit<'a> for Collector<'_> {
         }
         let lit = js_string_literal(&str_lit(&it.source));
         let Some(specs) = it.specifiers.as_deref().filter(|s| !s.is_empty()) else {
-            return self.replace_span(it.span, format!("require({lit});"));
+            return self.replace_span(it.span, ["require(", lit.as_str(), ");"].concat());
         };
         let (mut def, mut ns, mut named) = (None, None, Vec::with_capacity(specs.len()));
         for s in specs {
@@ -633,7 +633,7 @@ impl<'a> Visit<'a> for Collector<'_> {
             && named.is_empty()
             && let Some(ns) = ns
         {
-            format!("const {ns} = require({lit});")
+            ["const ", ns, " = require(", lit.as_str(), ");"].concat()
         } else {
             let tmp = self.fresh_mod();
             let mut out = format!("const {tmp} = require({lit})");

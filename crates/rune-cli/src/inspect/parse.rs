@@ -130,14 +130,14 @@ fn next_non_empty(
 ) -> Result<String, CliError> {
     let raw = value_or_next(args, i, flag, inline)?;
     if raw.is_empty() {
-        return Err(CliError::usage(format!("{flag} must not be empty")));
+        return Err(CliError::usage([flag, " must not be empty"].concat()));
     }
     Ok(raw.to_owned())
 }
 
 fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, CliError> {
     raw.parse::<u64>()
-        .map_err(|_| CliError::usage(format!("invalid {flag} '{raw}': expected non-negative integer")))
+        .map_err(|_| invalid_value(flag, raw, "expected non-negative integer"))
 }
 
 fn parse_range_f64(flag: &str, raw: &str, max: f64) -> Result<f64, CliError> {
@@ -165,12 +165,17 @@ fn parse_await_frame_flag(args: &[String], i: &mut usize, inline: Option<&str>) 
     }
 }
 
+/// `invalid <flag> '<raw>': <why>`, built off the flag-parsing path.
+#[cold]
+#[inline(never)]
+fn invalid_value(flag: &str, raw: &str, why: &str) -> CliError {
+    CliError::usage(format!("invalid {flag} '{raw}': {why}"))
+}
+
 fn parse_rect_flag(raw: &str) -> Result<[f32; 4], CliError> {
     let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
     if parts.len() != 4 {
-        return Err(CliError::usage(format!(
-            "invalid --rect '{raw}': expected X,Y,W,H (4 comma-separated numbers)"
-        )));
+        return Err(invalid_value("--rect", raw, "expected X,Y,W,H (4 comma-separated numbers)"));
     }
     let mut out = [0.0f32; 4];
     for (idx, part) in parts.iter().enumerate() {
@@ -178,12 +183,12 @@ fn parse_rect_flag(raw: &str) -> Result<[f32; 4], CliError> {
             CliError::usage(format!("invalid --rect '{raw}': '{part}' is not a valid finite number"))
         })?;
         if !n.is_finite() {
-            return Err(CliError::usage(format!("invalid --rect '{raw}': values must be finite numbers")));
+            return Err(invalid_value("--rect", raw, "values must be finite numbers"));
         }
         out[idx] = n;
     }
     if out[2] <= 0.0 || out[3] <= 0.0 {
-        return Err(CliError::usage(format!("invalid --rect '{raw}': width and height must be positive")));
+        return Err(invalid_value("--rect", raw, "width and height must be positive"));
     }
     Ok(out)
 }
@@ -378,9 +383,9 @@ fn parse_action(tail: &[String], socket: Option<PathBuf>, compact: bool) -> Resu
             "--revision" => revision = Some(parse_u64_flag(flag, value_or_next(a, i, flag, inline)?)?),
             "--node-id" => {
                 let v = value_or_next(a, i, flag, inline)?;
-                let id = v.parse::<u32>().map_err(|_| {
-                    CliError::usage(format!("invalid --node-id '{v}': expected positive integer"))
-                })?;
+                let id = v
+                    .parse::<u32>()
+                    .map_err(|_| invalid_value("--node-id", v, "expected positive integer"))?;
                 if id == 0 {
                     return Err(CliError::usage("invalid --node-id '0': expected positive integer >= 1"));
                 }
@@ -518,9 +523,10 @@ fn parse_capture_save(tail: &[String], socket: Option<PathBuf>, compact: bool) -
             "--out" => out = Some(PathBuf::from(next_non_empty(a, i, flag, inline)?)),
             "--max-bytes" => {
                 let v = value_or_next(a, i, flag, inline)?;
-                max_bytes = Some(v.parse::<usize>().map_err(|_| {
-                    CliError::usage(format!("invalid --max-bytes '{v}': expected integer"))
-                })?);
+                max_bytes = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| invalid_value("--max-bytes", v, "expected integer"))?,
+                );
             }
             "--build-id" => build_id = Some(next_non_empty(a, i, flag, inline)?),
             "--allow-key" => push_allow_keys(&mut allow_keys, value_or_next(a, i, flag, inline)?)?,
@@ -591,7 +597,7 @@ fn parse_clock(tail: &[String], socket: Option<PathBuf>, compact: bool) -> Resul
             "--mode" => {
                 let v = value_or_next(a, i, flag, inline)?;
                 if !matches!(v, "wall" | "virtual") {
-                    return Err(CliError::usage(format!("invalid --mode '{v}': expected 'wall' or 'virtual'")));
+                    return Err(invalid_value("--mode", v, "expected 'wall' or 'virtual'"));
                 }
                 mode = Some(v.to_owned());
             }

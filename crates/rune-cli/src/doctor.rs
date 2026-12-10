@@ -310,13 +310,13 @@ fn linux_static_lib_dirs() -> Vec<PathBuf> {
         dirs.extend(env::split_paths(&ld_path).filter(|p| !p.as_os_str().is_empty()));
     }
     let arch = env::consts::ARCH;
-    let musl_path_file = format!("/etc/ld-musl-{arch}.path");
+    let musl_path_file = ["/etc/ld-musl-", arch, ".path"].concat();
     if let Ok(contents) = fs::read_to_string(&musl_path_file) {
         dirs.extend(parse_musl_ld_path(&contents));
     }
     for multiarch in [
-        format!("/lib/{arch}-linux-gnu"),
-        format!("/usr/lib/{arch}-linux-gnu"),
+        ["/lib/", arch, "-linux-gnu"].concat(),
+        ["/usr/lib/", arch, "-linux-gnu"].concat(),
     ] {
         dirs.push(PathBuf::from(multiarch));
     }

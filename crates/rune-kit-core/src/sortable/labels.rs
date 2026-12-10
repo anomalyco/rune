@@ -143,7 +143,7 @@ pub(crate) fn default_text(label: SortableLabel<'_>) -> String {
             None => format!("Moved {item} to position {position} of {total}"),
         },
         SortableLabel::AnnounceCancelled { item } => {
-            format!("Reorder cancelled. {item} returned to original position.")
+            ["Reorder cancelled. ", item, " returned to original position."].concat()
         }
     }
 }

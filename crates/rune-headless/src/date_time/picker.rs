@@ -510,7 +510,7 @@ impl DatePicker {
                 None => row().child(text(action.default_text()).unselectable().a11y_hidden()),
             };
             let mut btn = visual
-                .key(format!("{prefix}-{}", action.key_suffix()))
+                .key([prefix.as_str(), "-", action.key_suffix()].concat())
                 .role("button")
                 .label(action.label())
                 .disabled(!active);
@@ -527,24 +527,26 @@ impl DatePicker {
             Some(f) => f(month),
             None => row().child(text(month.title()).unselectable()),
         };
-        let heading =
-            heading_visual.key(format!("{prefix}-heading")).live_region(LiveRegion::Polite);
+        let heading = heading_visual
+            .key([prefix.as_str(), "-heading"].concat())
+            .live_region(LiveRegion::Polite);
 
         let header = self
             .header_container
             .unwrap_or_else(row)
-            .key(format!("{prefix}-header"))
+            .key([prefix.as_str(), "-header"].concat())
             .child(make_nav(CalendarNavAction::PrevYear, constraints.can_go_prev_year(month)))
             .child(make_nav(CalendarNavAction::PrevMonth, constraints.can_go_prev_month(month)))
             .child(heading)
             .child(make_nav(CalendarNavAction::NextMonth, constraints.can_go_next_month(month)))
             .child(make_nav(CalendarNavAction::NextYear, constraints.can_go_next_year(month)));
 
-        let grid_label = self.label.unwrap_or_else(|| format!("Calendar, {}", month.title()));
+        let grid_label =
+            self.label.unwrap_or_else(|| ["Calendar, ", month.title().as_str()].concat());
         let mut weekday_row = self
             .weekdays_row
             .unwrap_or_else(row)
-            .key(format!("{prefix}-weekdays"))
+            .key([prefix.as_str(), "-weekdays"].concat())
             .role("row")
             .row_index(1);
         for (col_idx, wd) in grid.weekdays.into_iter().enumerate() {
@@ -567,7 +569,7 @@ impl DatePicker {
         let mut grid_col = self
             .grid_container
             .unwrap_or_else(col)
-            .key(format!("{prefix}-grid"))
+            .key([prefix.as_str(), "-grid"].concat())
             .role("grid")
             .label(grid_label)
             .row_count(7)
@@ -610,7 +612,7 @@ impl DatePicker {
                 let visual = match &self.render_day {
                     Some(f) => f(info),
                     None => row()
-                        .child(text(format!("{}", day.date.day())).unselectable().a11y_hidden()),
+                        .child(text(day.date.day().to_string()).unselectable().a11y_hidden()),
                 };
                 let mut cell_el = visual
                     .key(day_key(&prefix, day.date))

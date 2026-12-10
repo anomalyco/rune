@@ -397,58 +397,46 @@ fn parse_dev_table(table: &dyn TableLike, path: &Path) -> Result<FileDevConfig, 
         cfg.features = Some(parse_string_array(item, "features", path)?);
     }
     if let Some(item) = table.get("bin") {
-        let s = item.as_str().ok_or_else(|| {
-            CliError::new(format!("{}: `bin` must be a string", path.display()))
-        })?;
+        let s = item.as_str().ok_or_else(|| invalid_field(path, "bin", "must be a string"))?;
         cfg.bin = Some(s.to_string());
     }
     if let Some(item) = table.get("package") {
-        let s = item.as_str().ok_or_else(|| {
-            CliError::new(format!("{}: `package` must be a string", path.display()))
-        })?;
+        let s = item.as_str().ok_or_else(|| invalid_field(path, "package", "must be a string"))?;
         cfg.package = Some(s.to_string());
     }
     if let Some(item) = table.get("port") {
-        let n = item.as_integer().ok_or_else(|| {
-            CliError::new(format!("{}: `port` must be an integer", path.display()))
-        })?;
+        let n = item.as_integer().ok_or_else(|| invalid_field(path, "port", "must be an integer"))?;
         let port = u16::try_from(n)
             .ok()
             .filter(|p| *p > 0)
-            .ok_or_else(|| {
-                CliError::new(format!(
-                    "{}: `port` must be between 1 and 65535",
-                    path.display()
-                ))
-            })?;
+            .ok_or_else(|| invalid_field(path, "port", "must be between 1 and 65535"))?;
         cfg.port = Some(port);
     }
     if let Some(item) = table.get("mode") {
-        let s = item.as_str().ok_or_else(|| {
-            CliError::new(format!("{}: `mode` must be a string", path.display()))
-        })?;
+        let s = item.as_str().ok_or_else(|| invalid_field(path, "mode", "must be a string"))?;
         cfg.mode = Some(DevMode::parse(s)?);
     }
     if let Some(item) = table.get("interactive") {
-        let b = item.as_bool().ok_or_else(|| {
-            CliError::new(format!(
-                "{}: `interactive` must be a boolean",
-                path.display()
-            ))
-        })?;
+        let b = item
+            .as_bool()
+            .ok_or_else(|| invalid_field(path, "interactive", "must be a boolean"))?;
         cfg.interactive = Some(b);
     }
 
     Ok(cfg)
 }
 
+/// Error for a mistyped `[dev]` field, built off the parse path.
+#[cold]
+#[inline(never)]
+fn invalid_field(path: &Path, key: &str, rule: &str) -> CliError {
+    CliError::new(format!("{}: `{key}` {rule}", path.display()))
+}
+
 fn parse_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
-    let arr = item.as_array().ok_or_else(|| {
-        CliError::new(format!(
-            "{}: `{key}` must be an array of strings",
-            path.display()
-        ))
-    })?;
+    let arr = item
+        .as_array()
+        .ok_or_else(|| invalid_field(path, key, "must be an array of strings"))?;
     let mut values = Vec::with_capacity(arr.len());
     for elem in arr.iter() {
         let s = elem.as_str().ok_or_else(|| {
