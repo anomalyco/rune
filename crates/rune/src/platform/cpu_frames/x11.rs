@@ -261,6 +261,15 @@ impl Frames {
         }
     }
 
+    /// Runs a synchronous X11 round-trip (`GetInputFocus`), drains queued X11 events **before**
+    /// finalizing pending SHM state so async errors such as `BadMatch` queued during the sync are
+    /// never missed, and handles `sync()` failure without treating it as completion.
+    fn sync_shm(&mut self) {
+        let sync_ok = self.conn.sync().is_ok();
+        self.poll_events();
+        self.shm.on_sync_result(sync_ok);
+    }
+
     /// Ensures the X server has finished reading any in-flight `ShmPutImage` before writing into
     /// or detaching the SHM segment. Uses already-arrived `ShmCompletion` events with zero extra
     /// round-trips when ready, falling back to `GetInputFocus` (`conn.sync()`) so it never hangs.
@@ -270,14 +279,14 @@ impl Frames {
         }
         self.poll_events();
         if self.shm.is_in_flight() {
-            self.conn.sync().ok();
-            self.shm.on_synced();
-            self.poll_events();
+            self.sync_shm();
         }
     }
 
     /// Detaches an active SHM segment and replaces it with heap backing. When `preserve_pixels`
-    /// is true, copies the active frame bytes into the heap buffer before detaching.
+    /// is true, copies the active frame bytes into the heap buffer before detaching. Skips
+    /// `ShmDetach` when a prior `sync()` failed while a transfer was in flight so an unconfirmed
+    /// segment is never detached unsafely.
     fn demote_shm_to_heap(&mut self, preserve_pixels: bool) -> bool {
         let Backing::Shm { mut segment, len } =
             std::mem::replace(&mut self.backing, Backing::Heap(Vec::new()))
@@ -295,8 +304,11 @@ impl Frames {
         } else {
             Some(Vec::new())
         };
-        segment.detach(&self.conn);
-        self.conn.flush().ok();
+        if !self.shm.has_unconfirmed_in_flight() {
+            segment.detach(&self.conn);
+            self.conn.flush().ok();
+        }
+        self.shm.on_segment_abandoned();
         match copied {
             Some(buf) => {
                 self.backing = Backing::Heap(buf);
@@ -424,6 +436,7 @@ impl Frames {
         let count = self.plan_buf.len();
         let mut first_seq: Option<u16> = None;
         let mut last_seq: u16 = 0;
+        let mut put_failed = false;
 
         for (idx, &rect) in self.plan_buf.iter().enumerate() {
             let Some(p) = shm::validate_put_rect(rect, self.size, seg_cap) else {
@@ -450,11 +463,8 @@ impl Frames {
             ) {
                 Ok(c) => c,
                 Err(_) => {
-                    if first_seq.is_some() {
-                        self.conn.sync().ok();
-                        self.shm.on_synced();
-                    }
-                    return ShmPresent::Fallback;
+                    put_failed = true;
+                    break;
                 }
             };
             let seq16 = (cookie.sequence_number() & 0xffff) as u16;
@@ -462,6 +472,14 @@ impl Frames {
                 first_seq = Some(seq16);
             }
             last_seq = seq16;
+        }
+
+        if put_failed {
+            if let Some(first) = first_seq {
+                self.shm.on_submitted(seg_id, first, last_seq);
+                self.sync_shm();
+            }
+            return ShmPresent::Fallback;
         }
 
         if let Some(first) = first_seq {
@@ -515,7 +533,12 @@ impl Frames {
         if self.size.0 == 0 || self.size.1 == 0 {
             return false;
         }
-        match put {
+        let mut effective_put = if self.shm.needs_full_socket_repaint() {
+            Put::All
+        } else {
+            put
+        };
+        match effective_put {
             Put::All => {
                 self.plan_buf.clear();
                 self.plan_buf.push([0, 0, self.size.0, self.size.1]);
@@ -534,10 +557,10 @@ impl Frames {
                     return false;
                 }
             } else {
-                match self.present_shm(put) {
+                match self.present_shm(effective_put) {
                     ShmPresent::Sent(flushed) => return flushed,
                     ShmPresent::Fallback => {
-                        self.shm.disable(DisableReason::PutFailed);
+                        self.shm.on_put_failed();
                         if !self.demote_shm_to_heap(true) {
                             return false;
                         }
@@ -546,16 +569,25 @@ impl Frames {
             }
         }
 
-        self.present_socket(put)
+        if self.shm.needs_full_socket_repaint() && !matches!(effective_put, Put::All) {
+            effective_put = Put::All;
+            self.plan_buf.clear();
+            self.plan_buf.push([0, 0, self.size.0, self.size.1]);
+        }
+        let sent = self.present_socket(effective_put);
+        if sent && matches!(effective_put, Put::All) {
+            self.shm.clear_full_socket_repaint();
+        }
+        sent
     }
 
     pub(super) fn exposed(&mut self, wait: bool) -> bool {
         if wait {
-            self.conn.sync().ok();
-            self.shm.on_synced();
+            self.sync_shm();
+        } else {
+            self.poll_events();
         }
-        self.poll_events();
-        self.exposed
+        self.exposed || self.shm.needs_full_socket_repaint()
     }
 
     pub(super) fn forget(&mut self) {
@@ -571,7 +603,9 @@ impl Frames {
 impl Drop for Frames {
     fn drop(&mut self) {
         self.wait_shm_idle();
-        if let Backing::Shm { segment, .. } = &mut self.backing {
+        if !self.shm.has_unconfirmed_in_flight()
+            && let Backing::Shm { segment, .. } = &mut self.backing
+        {
             segment.detach(&self.conn);
         }
         if let Ok(cookie) = self.conn.free_gc(self.gc) {

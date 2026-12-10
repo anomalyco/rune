@@ -45,6 +45,9 @@ pub(super) enum DisableReason {
     AttachFailed,
     /// Runtime `ShmPutImage` failed or reported an X11 error (`ShmBadSeg` / sequence error).
     PutFailed,
+    /// Synchronous X11 round-trip (`GetInputFocus`) failed while an `ShmPutImage` was in flight,
+    /// leaving server completion unconfirmed.
+    SyncFailed,
 }
 
 /// Surface-scoped MIT-SHM negotiation status.
@@ -100,11 +103,23 @@ struct PendingTransfer {
 pub(super) struct ShmState {
     status: ShmStatus,
     pending: Option<PendingTransfer>,
+    /// Set whenever an async SHM error, `ShmPutImage` failure, or failed `sync()` disables SHM so
+    /// the next socket present uploads the full framebuffer instead of leaving rejected pixels
+    /// stale on screen.
+    force_full_socket_repaint: bool,
+    /// Set when `sync()` fails while a transfer is still in flight; callers must not write into
+    /// or send `ShmDetach` for an unconfirmed segment.
+    unconfirmed_in_flight: bool,
 }
 
 impl ShmState {
     pub(super) fn new(status: ShmStatus) -> Self {
-        Self { status, pending: None }
+        Self {
+            status,
+            pending: None,
+            force_full_socket_repaint: false,
+            unconfirmed_in_flight: false,
+        }
     }
 
     #[cfg(test)]
@@ -122,6 +137,21 @@ impl ShmState {
         self.pending.is_some()
     }
 
+    #[inline]
+    pub(super) fn needs_full_socket_repaint(&self) -> bool {
+        self.force_full_socket_repaint
+    }
+
+    #[inline]
+    pub(super) fn clear_full_socket_repaint(&mut self) {
+        self.force_full_socket_repaint = false;
+    }
+
+    #[inline]
+    pub(super) fn has_unconfirmed_in_flight(&self) -> bool {
+        self.unconfirmed_in_flight
+    }
+
     /// Permanently disables MIT-SHM for this surface, preserving the first recorded root cause.
     pub(super) fn disable(&mut self, reason: DisableReason) {
         if self.status == ShmStatus::Available {
@@ -129,10 +159,18 @@ impl ShmState {
         }
     }
 
+    /// Permanently disables MIT-SHM after a `ShmPutImage` failure and arms a full socket repaint
+    /// so rejected or partially-submitted pixels are never left stale on screen.
+    pub(super) fn on_put_failed(&mut self) {
+        self.force_full_socket_repaint = true;
+        self.disable(DisableReason::PutFailed);
+    }
+
     /// Records a batch of `ShmPutImage` requests (`first_seq..=last_seq`) whose final request
     /// asked for an `ShmCompletion` event.
     pub(super) fn on_submitted(&mut self, seg: shm::Seg, first_seq: u16, last_seq: u16) {
         self.pending = Some(PendingTransfer { seg, first_seq, last_seq });
+        self.unconfirmed_in_flight = false;
     }
 
     /// Processes an incoming `ShmCompletion` event; returns `true` when it completes the pending
@@ -143,28 +181,52 @@ impl ShmState {
         };
         if pending.seg == seg && pending.last_seq == sequence {
             self.pending = None;
+            self.unconfirmed_in_flight = false;
             return true;
         }
         false
     }
 
     /// Processes an incoming X11 error event; returns `true` if the error belonged to MIT-SHM and
-    /// permanently disabled SHM for this surface.
+    /// permanently disabled SHM for this surface, arming a full socket repaint.
     pub(super) fn on_error(&mut self, is_bad_seg: bool, sequence: u16) -> bool {
         let matches_pending = self
             .pending
             .is_some_and(|p| seq_in_range(sequence, p.first_seq, p.last_seq));
         if is_bad_seg || matches_pending {
             self.pending = None;
+            self.unconfirmed_in_flight = false;
+            self.force_full_socket_repaint = true;
             self.disable(DisableReason::PutFailed);
             return true;
         }
         false
     }
 
-    /// Marks any in-flight transfer complete after a synchronous X11 round-trip (`GetInputFocus`).
-    pub(super) fn on_synced(&mut self) {
+    /// Finalizes a synchronous X11 round-trip (`GetInputFocus`) **after** queued X11 events have
+    /// been drained (so async errors like `BadMatch` queued during the sync already matched
+    /// `pending`).
+    ///
+    /// A failed `sync()` is **not** treated as completion: any still-pending transfer stays
+    /// unconfirmed (`unconfirmed_in_flight = true`), SHM is permanently disabled, and a full
+    /// socket repaint is armed.
+    pub(super) fn on_sync_result(&mut self, sync_ok: bool) {
+        if sync_ok {
+            self.pending = None;
+            self.unconfirmed_in_flight = false;
+        } else if self.pending.is_some() {
+            self.unconfirmed_in_flight = true;
+            self.force_full_socket_repaint = true;
+            self.disable(DisableReason::SyncFailed);
+        }
+    }
+
+    /// Clears in-flight tracking after an SHM segment has been demoted out of active backing to
+    /// heap storage (without reusing it, and without sending `ShmDetach` if unconfirmed), while
+    /// preserving disabled status and any pending full socket repaint.
+    pub(super) fn on_segment_abandoned(&mut self) {
         self.pending = None;
+        self.unconfirmed_in_flight = false;
     }
 }
 
@@ -282,28 +344,35 @@ pub(super) fn validate_put_rect(
     })
 }
 
-/// RAII guard ensuring `shmctl(IPC_RMID)` always runs even on early error returns.
-struct ShmidGuard {
+/// RAII guard ensuring `shmctl(IPC_RMID)` always runs even on early error returns, retrying in
+/// `Drop` if an earlier `remove_now()` call failed.
+struct ShmidGuard<F: FnMut(libc::c_int) -> bool> {
     shmid: libc::c_int,
     removed: bool,
+    remove_op: F,
 }
 
-impl ShmidGuard {
-    fn remove_now(&mut self) {
-        if !self.removed {
+impl<F: FnMut(libc::c_int) -> bool> ShmidGuard<F> {
+    fn new(shmid: libc::c_int, remove_op: F) -> Self {
+        Self { shmid, removed: false, remove_op }
+    }
+
+    fn remove_now(&mut self) -> bool {
+        if self.removed {
+            return true;
+        }
+        if (self.remove_op)(self.shmid) {
             self.removed = true;
-            // SAFETY: `self.shmid` was returned by a successful `libc::shmget` and has not yet
-            // been marked with `IPC_RMID`. Passing null `buf` is specified by POSIX for `IPC_RMID`.
-            unsafe {
-                libc::shmctl(self.shmid, libc::IPC_RMID, std::ptr::null_mut());
-            }
+            true
+        } else {
+            false
         }
     }
 }
 
-impl Drop for ShmidGuard {
+impl<F: FnMut(libc::c_int) -> bool> Drop for ShmidGuard<F> {
     fn drop(&mut self) {
-        self.remove_now();
+        let _ = self.remove_now();
     }
 }
 
@@ -334,7 +403,11 @@ impl ShmSegment {
         if shmid < 0 {
             return Err(ShmCreateError::LocalAllocFailed);
         }
-        let mut guard = ShmidGuard { shmid, removed: false };
+        let mut guard = ShmidGuard::new(shmid, |id| {
+            // SAFETY: `id` was returned by a successful `libc::shmget` and has not yet been
+            // marked with `IPC_RMID`. Passing null `buf` is specified by POSIX for `IPC_RMID`.
+            unsafe { libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()) == 0 }
+        });
         let Ok(shmid_u32) = u32::try_from(shmid) else {
             return Err(ShmCreateError::LocalAllocFailed);
         };
@@ -362,7 +435,7 @@ impl ShmSegment {
 
         // Mark for kernel destruction right after the synchronous attach check so the segment can
         // never leak on resize, fallback, drop, or process crash.
-        guard.remove_now();
+        let _ = guard.remove_now();
 
         if !attach_ok {
             return Err(ShmCreateError::AttachFailed);
@@ -575,23 +648,112 @@ mod tests {
         assert!(state.is_in_flight());
 
         // Sync clears in-flight when completion wasn't delivered yet.
-        state.on_synced();
+        state.on_sync_result(true);
         assert!(!state.is_in_flight());
         assert!(state.is_available());
+        assert!(!state.needs_full_socket_repaint());
 
-        // An X11 error matching a wrapped in-flight batch permanently disables SHM.
+        // An X11 error matching a wrapped in-flight batch permanently disables SHM and arms a
+        // full socket repaint.
         state.on_submitted(0x100, 65_535, 1);
         assert!(state.on_error(false, 0));
         assert!(!state.is_in_flight());
         assert_eq!(state.status(), ShmStatus::Disabled(DisableReason::PutFailed));
+        assert!(state.needs_full_socket_repaint());
 
         // Subsequent disable calls preserve the original root-cause reason.
         state.disable(DisableReason::AttachFailed);
         assert_eq!(state.status(), ShmStatus::Disabled(DisableReason::PutFailed));
 
-        // ShmBadSeg disables even when no transfer is currently tracked.
+        // ShmBadSeg disables even when no transfer is currently tracked and arms full repaint.
         let mut bad_seg_state = ShmState::new(ShmStatus::Available);
         assert!(bad_seg_state.on_error(true, 42));
         assert_eq!(bad_seg_state.status(), ShmStatus::Disabled(DisableReason::PutFailed));
+        assert!(bad_seg_state.needs_full_socket_repaint());
+    }
+
+    #[test]
+    fn async_shm_error_before_sync_finalization_arms_full_socket_repaint() {
+        let mut state = ShmState::new(ShmStatus::Available);
+        state.on_submitted(0x200, 10, 12);
+
+        // Poll queued X11 errors (e.g. BadMatch at seq 11) BEFORE finalizing sync so the error
+        // still matches the in-flight range, disables SHM, and forces a full socket repaint.
+        assert!(state.on_error(false, 11));
+        state.on_sync_result(true);
+        assert!(!state.is_available());
+        assert_eq!(state.status(), ShmStatus::Disabled(DisableReason::PutFailed));
+        assert!(!state.is_in_flight());
+        assert!(!state.has_unconfirmed_in_flight());
+        assert!(state.needs_full_socket_repaint());
+
+        // Clearing after a full socket upload resets the repaint trigger but keeps SHM disabled.
+        state.clear_full_socket_repaint();
+        assert!(!state.needs_full_socket_repaint());
+        assert!(!state.is_available());
+
+        // Direct ShmPutImage submission failure also disables SHM and triggers a full repaint.
+        let mut put_fail_state = ShmState::new(ShmStatus::Available);
+        put_fail_state.on_put_failed();
+        assert_eq!(put_fail_state.status(), ShmStatus::Disabled(DisableReason::PutFailed));
+        assert!(put_fail_state.needs_full_socket_repaint());
+    }
+
+    #[test]
+    fn failed_sync_does_not_mark_completion_and_blocks_unsafe_detach() {
+        let mut state = ShmState::new(ShmStatus::Available);
+        state.on_submitted(0x300, 20, 22);
+
+        // A failed `sync()` while in-flight must NOT pretend the transfer completed.
+        state.on_sync_result(false);
+        assert!(state.is_in_flight());
+        assert!(state.has_unconfirmed_in_flight());
+        assert!(!state.is_available());
+        assert_eq!(state.status(), ShmStatus::Disabled(DisableReason::SyncFailed));
+        assert!(state.needs_full_socket_repaint());
+
+        // Abandoning the segment during safe heap demotion clears in-flight tracking without
+        // clearing the pending full socket repaint or re-enabling SHM.
+        state.on_segment_abandoned();
+        assert!(!state.is_in_flight());
+        assert!(!state.has_unconfirmed_in_flight());
+        assert!(!state.is_available());
+        assert!(state.needs_full_socket_repaint());
+
+        // A failed `sync()` when nothing is in flight does not falsely disable SHM.
+        let mut idle = ShmState::new(ShmStatus::Available);
+        idle.on_sync_result(false);
+        assert!(idle.is_available());
+        assert!(!idle.is_in_flight());
+        assert!(!idle.has_unconfirmed_in_flight());
+        assert!(!idle.needs_full_socket_repaint());
+    }
+
+    #[test]
+    fn shmid_guard_retries_ipc_rmid_in_drop_only_after_failure() {
+        use std::cell::Cell;
+
+        let failed_then_ok_calls = Cell::new(0usize);
+        {
+            let mut guard = ShmidGuard::new(7, |_| {
+                let n = failed_then_ok_calls.get() + 1;
+                failed_then_ok_calls.set(n);
+                n > 1
+            });
+            assert!(!guard.remove_now());
+            assert_eq!(failed_then_ok_calls.get(), 1);
+        }
+        assert_eq!(failed_then_ok_calls.get(), 2);
+
+        let immediate_ok_calls = Cell::new(0usize);
+        {
+            let mut guard = ShmidGuard::new(9, |_| {
+                immediate_ok_calls.set(immediate_ok_calls.get() + 1);
+                true
+            });
+            assert!(guard.remove_now());
+            assert_eq!(immediate_ok_calls.get(), 1);
+        }
+        assert_eq!(immediate_ok_calls.get(), 1);
     }
 }
