@@ -10,7 +10,9 @@
 //!   frames during nearby disclosure, mode, or menu transitions).
 //! - Whenever a painted element's unsnapped `exact_px` rect itself jitters out and back by at
 //!   least the rule's threshold (even by `1.00 px`) with no user input asking for the return,
-//!   `pixel-jitter` catches that real layout/transform jitter too.
+//!   `pixel-jitter` catches that real layout/transform jitter too — while allowing smooth
+//!   post-input spring retarget turnarounds that decelerate through zero velocity and continue
+//!   monotonically toward the new target.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -207,39 +209,75 @@ impl StationaryGlyphSpan {
     }
 }
 
+#[inline]
+fn is_exact_eligible(s0: &Snap, s1: &Snap, p0: &Paint, p1: &Paint) -> bool {
+    if (s0.flags | s1.flags) & SCROLLING != 0 {
+        return false;
+    }
+    p0.paints_box()
+        || p1.paints_box()
+        || p0.colors[paint::C_TEXT].a > 0.02
+        || p1.colors[paint::C_TEXT].a > 0.02
+        || p0.glyph_px.is_some()
+        || p1.glyph_px.is_some()
+}
+
+/// Returns `(k1, e1 - e0)` for frame pair `idx -> idx + 1` when it is eligible for exact-rect
+/// jitter evaluation.
+fn exact_delta_at(rec: &Recording, t: &Track, idx: usize) -> Option<(usize, [f32; 4])> {
+    let (k0, s0) = t.frames.get(idx).map(|(k, s)| (*k, s))?;
+    let (k1, s1) = t.frames.get(idx + 1).map(|(k, s)| (*k, s))?;
+    let (p0, p1, e0, e1) = pair_eligible(rec, t, k0, s0, k1, s1)?;
+    is_exact_eligible(s0, s1, p0, p1).then(|| (k1, std::array::from_fn(|ax| e1[ax] - e0[ax])))
+}
+
 #[derive(Clone, Copy)]
 struct PendingExactStep {
     frame: usize,
     delta: f32,
     hold_frames: usize,
+    retargeted: bool,
+    from_rest: bool,
 }
 
 /// Detects out-and-back exact-rect jitter (stepping out by `>= thresh` from rest or reversal and
 /// snapping back by `>= thresh` within a few frames with no intervening user input) without
-/// flagging smooth monotonic animations or smooth bouncy-spring peaks.
+/// flagging smooth monotonic animations, bouncy-spring peaks, or smooth post-input spring
+/// retarget turnarounds.
 #[derive(Default)]
 struct ExactJitterState {
     prev_delta: [Option<f32>; 4],
     pending: [Option<PendingExactStep>; 4],
+    retarget_budget: [bool; 4],
+    still_frames: [usize; 4],
 }
 
 impl ExactJitterState {
-    fn reset(&mut self) {
+    fn reset(&mut self, keep_retarget: bool, had_input: bool) {
         self.prev_delta = [None; 4];
         self.pending = [None; 4];
+        self.still_frames = [0; 4];
+        if had_input {
+            self.retarget_budget = [true; 4];
+        } else if !keep_retarget {
+            self.retarget_budget = [false; 4];
+        }
     }
 
     fn step(
         &mut self,
         rec: &Recording,
-        k1: usize,
-        e0: [f32; 4],
-        e1: [f32; 4],
+        t: &Track,
+        idx: usize,
+        deltas: [f32; 4],
         thresh: f32,
     ) -> Option<(usize, String)> {
         let mut best: Option<(usize, &'static str, f32, f32)> = None;
+        let k1 = t.frames[idx + 1].0;
+        let had_input_here = user_input_between(rec, k1, k1);
+        let mut next_delta: Option<Option<(usize, [f32; 4])>> = None;
         for (ax, &name) in EDGE_NAMES.iter().enumerate() {
-            let d = e1[ax] - e0[ax];
+            let d = deltas[ax];
             if d.abs() < STATIONARY_EXACT_PX {
                 if let Some(p) = &mut self.pending[ax] {
                     p.hold_frames += 1;
@@ -248,7 +286,17 @@ impl ExactJitterState {
                     }
                 }
                 self.prev_delta[ax] = Some(0.0);
+                self.still_frames[ax] = self.still_frames[ax].saturating_add(1);
+                if had_input_here {
+                    self.retarget_budget[ax] = true;
+                } else if self.still_frames[ax] >= 2 {
+                    self.retarget_budget[ax] = false;
+                }
                 continue;
+            }
+            self.still_frames[ax] = 0;
+            if had_input_here {
+                self.retarget_budget[ax] = true;
             }
             if d.abs() < thresh {
                 self.pending[ax] = None;
@@ -257,25 +305,56 @@ impl ExactJitterState {
             }
             if let Some(p) = self.pending[ax]
                 && p.delta * d < 0.0
-                && !user_input_between(rec, p.frame.saturating_add(1), k1)
             {
-                let mag = p.delta.abs().max(d.abs());
-                if best.is_none_or(|(_, _, bd1, bd2)| mag > bd1.abs().max(bd2.abs())) {
-                    best = Some((p.frame, name, p.delta, d));
+                let input_between = user_input_between(rec, p.frame.saturating_add(1), k1);
+                let smooth_retarget_turnaround = if !input_between
+                    && p.hold_frames == 0
+                    && p.retargeted
+                {
+                    match *next_delta.get_or_insert_with(|| exact_delta_at(rec, t, idx + 1)) {
+                        Some((k2, nd)) => {
+                            nd[ax].abs() >= STATIONARY_EXACT_PX
+                                && (nd[ax] * d > 0.0
+                                    || (!p.from_rest && user_input_between(rec, k2, k2)))
+                        }
+                        None => !p.from_rest,
+                    }
+                } else {
+                    false
+                };
+                if !input_between && !smooth_retarget_turnaround {
+                    let mag = p.delta.abs().max(d.abs());
+                    if best.is_none_or(|(_, _, bd1, bd2)| mag > bd1.abs().max(bd2.abs())) {
+                        best = Some((p.frame, name, p.delta, d));
+                    }
                 }
                 self.pending[ax] = None;
+                if smooth_retarget_turnaround {
+                    self.retarget_budget[ax] = false;
+                }
                 self.prev_delta[ax] = Some(d);
                 continue;
             }
-            let before_still_or_reversing = match self.prev_delta[ax] {
-                None => true,
-                Some(prev) => prev.abs() < thresh * 0.5 || prev * d < 0.0,
+            let from_rest = match self.prev_delta[ax] {
+                None => k1 == rec.start.saturating_add(1),
+                Some(prev) => prev.abs() < thresh * 0.5,
             };
-            self.pending[ax] = before_still_or_reversing.then_some(PendingExactStep {
-                frame: k1,
-                delta: d,
-                hold_frames: 0,
-            });
+            let reversing = self.prev_delta[ax].is_some_and(|prev| prev * d < 0.0);
+            if from_rest || reversing {
+                let retargeted = self.retarget_budget[ax];
+                if !had_input_here {
+                    self.retarget_budget[ax] = false;
+                }
+                self.pending[ax] = Some(PendingExactStep {
+                    frame: k1,
+                    delta: d,
+                    hold_frames: 0,
+                    retargeted,
+                    from_rest,
+                });
+            } else {
+                self.pending[ax] = None;
+            }
             self.prev_delta[ax] = Some(d);
         }
         best.map(|(frame, axis, d1, d2)| {
@@ -296,25 +375,28 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
         let mut extra = 0usize;
         let mut glyph_span: Option<StationaryGlyphSpan> = None;
         let mut exact_jitter = ExactJitterState::default();
-        for w in t.frames.windows(2) {
-            let (k0, s0) = (w[0].0, &w[0].1);
-            let (k1, s1) = (w[1].0, &w[1].1);
+        for idx in 0..t.frames.len().saturating_sub(1) {
+            let (k0, s0) = (t.frames[idx].0, &t.frames[idx].1);
+            let (k1, s1) = (t.frames[idx + 1].0, &t.frames[idx + 1].1);
             let Some((p0, p1, e0, e1)) = pair_eligible(rec, t, k0, s0, k1, s1) else {
                 glyph_span = None;
-                exact_jitter.reset();
+                let contiguous = k1 == k0 + 1
+                    && (s0.flags | s1.flags) & SCROLLING == 0
+                    && seen(s0, rec.size)
+                    && seen(s1, rec.size);
+                exact_jitter.reset(contiguous, contiguous && user_input_between(rec, k1, k1));
                 continue;
             };
             let paints_surface = p0.paints_box()
                 || p1.paints_box()
                 || p0.colors[paint::C_TEXT].a > 0.02
                 || p1.colors[paint::C_TEXT].a > 0.02;
-            let exact_hit = if (s0.flags | s1.flags) & SCROLLING != 0
-                || (!paints_surface && p0.glyph_px.is_none() && p1.glyph_px.is_none())
-            {
-                exact_jitter.reset();
+            let exact_hit = if !is_exact_eligible(s0, s1, p0, p1) {
+                exact_jitter.reset(false, false);
                 None
             } else {
-                exact_jitter.step(rec, k1, e0, e1, thresh)
+                let deltas = std::array::from_fn(|ax| e1[ax] - e0[ax]);
+                exact_jitter.step(rec, t, idx, deltas, thresh)
             };
             let stationary_hit = if max_edge_delta(e0, e1) < STATIONARY_EXACT_PX {
                 let text_label = is_text_label(t, s0, s1);
@@ -388,390 +470,5 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::{GlyphProbe, Paint};
-    use crate::motion_gate::{self, Finding, Run};
-    use crate::runtime::HashMap;
-    use crate::{Color, Curve, Cx, Easing, El, ElementInfo, Env, Runtime, col, el, row, text};
-
-    fn sample_scene(
-        view: fn(&(), &mut Cx<()>) -> El,
-        scale: f32,
-    ) -> (Vec<ElementInfo>, HashMap<(String, bool), Paint>) {
-        let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, scale));
-        rt.core_mut().enable_paint_rank();
-        rt.frame(0.0);
-        (rt.elements(), rt.core().paints())
-    }
-
-    fn path_of(els: &[ElementInfo], key: &str) -> String {
-        els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().path.clone()
-    }
-
-    fn shift_glyph_y(g: &mut GlyphProbe, dy: f32) {
-        g.bounds[1] += dy;
-        g.bounds[3] += dy;
-        g.origins = Arc::from(g.origins.iter().map(|&[x, y]| [x, y + dy]).collect::<Vec<_>>());
-    }
-
-    fn shift_mid_glyph_x(g: &mut GlyphProbe, dx: f32) {
-        assert!(g.origins.len() >= 3, "label must have an interior glyph");
-        let mid = g.origins.len() / 2;
-        let mut origins = g.origins.to_vec();
-        origins[mid][0] += dx;
-        g.origins = Arc::from(origins);
-    }
-
-    fn pixel_jitter_findings(rec: &motion_gate::Recording) -> Vec<Finding> {
-        motion_gate::check(rec).into_iter().filter(|f| f.kind == "pixel-jitter").collect()
-    }
-
-    fn label_view(_: &(), _: &mut Cx<()>) -> El {
-        col().size(400.0, 200.0).child(text("Steady label").key("label").color(Color::WHITE))
-    }
-
-    #[test]
-    fn motion_gate_pixel_jitter_rule_catches_stationary_glyph_and_box_shifts() {
-        fn view(_: &(), _: &mut Cx<()>) -> El {
-            col().size(400.0, 200.0)
-                .child(text("Steady").key("label").color(Color::WHITE))
-                .child(el().key("card").size(80.0, 24.0).fill(Color::WHITE))
-        }
-        let (els, base_paints) = sample_scene(view, 1.5);
-        let (label_path, card_path) = (path_of(&els, "label"), path_of(&els, "card"));
-
-        // 1. Stationary text glyph shift (> 1.00 px) and box shift (>= 0.25 px).
-        let mut rec = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec.start = 0;
-        for step in 0..4usize {
-            rec.commits(false, 0);
-            let mut paints = base_paints.clone();
-            if step == 2 {
-                if let Some(p) = paints.get_mut(&(label_path.clone(), false))
-                    && let Some(ref mut g) = p.glyph_px
-                {
-                    shift_glyph_y(g, 2.0);
-                }
-                if let Some(p) = paints.get_mut(&(card_path.clone(), false))
-                    && let Some(ref mut b) = p.box_px
-                {
-                    b[1] += 1.0;
-                    b[3] += 1.0;
-                }
-            }
-            rec.sample_with(&els, Some(&paints));
-        }
-        let findings = pixel_jitter_findings(&rec);
-        assert_eq!(findings.len(), 2, "expected glyph + box pixel-jitter findings, got {findings:?}");
-        assert!(findings.iter().any(|f| f.frame == 2 && f.detail.contains("glyph")), "{findings:?}");
-        assert!(findings.iter().any(|f| f.frame == 2 && f.detail.contains("box")), "{findings:?}");
-
-        // 2. Interior glyph shift > 1.00 px (same outer bounds, middle glyph moved by +2.0 px).
-        let mut rec_h = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec_h.start = 0;
-        for step in 0..3usize {
-            rec_h.commits(false, 0);
-            let mut paints = base_paints.clone();
-            if step == 1
-                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
-                && let Some(ref mut g) = p.glyph_px
-            {
-                shift_mid_glyph_x(g, 2.0);
-            }
-            rec_h.sample_with(&els, Some(&paints));
-        }
-        let interior = pixel_jitter_findings(&rec_h);
-        assert_eq!(interior.len(), 1, "expected interior glyph finding, got {interior:?}");
-        assert!(interior[0].detail.contains("interior glyph"), "{}", interior[0].detail);
-
-        // 3. Sub-threshold interior glyph drift (< 0.25 px, including crossing a 0.125 px boundary)
-        // must not trigger a false positive.
-        let mut rec_sub = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec_sub.start = 0;
-        for step in 0..3usize {
-            rec_sub.commits(false, 0);
-            let mut paints = base_paints.clone();
-            if let Some(p) = paints.get_mut(&(label_path.clone(), false))
-                && let Some(ref mut g) = p.glyph_px
-            {
-                let mid = g.origins.len() / 2;
-                let mut origins = g.origins.to_vec();
-                let base_x = origins[mid][0].floor() + 0.1249;
-                origins[mid][0] = match step {
-                    0 => base_x,
-                    1 => base_x + 0.0002,
-                    _ => base_x + 0.001,
-                };
-                g.origins = Arc::from(origins);
-            }
-            rec_sub.sample_with(&els, Some(&paints));
-        }
-        let sub_findings = pixel_jitter_findings(&rec_sub);
-        assert!(sub_findings.is_empty(), "sub-threshold drift must not trigger pixel-jitter: {sub_findings:?}");
-    }
-
-    #[test]
-    fn stationary_text_label_1px_glyph_snap_passes_pixel_jitter() {
-        for scale in [1.0f32, 1.5, 2.0] {
-            let (els, base_paints) = sample_scene(label_view, scale);
-            let label_path = path_of(&els, "label");
-
-            // Exact rect, painted box, and scale all hold still while glyph quads snap by 1.00 px
-            // across frames (outer y snap on frame 2, back on frame 3; interior x snap on frame 4,
-            // back on frame 5), matching macOS/CoreText integer-pixel rasterization snaps.
-            let mut rec = motion_gate::Recording::new((400.0, 200.0), 60.0);
-            rec.start = 0;
-            for step in 0..6usize {
-                rec.commits(false, 0);
-                let mut paints = base_paints.clone();
-                if let Some(p) = paints.get_mut(&(label_path.clone(), false))
-                    && let Some(ref mut g) = p.glyph_px
-                {
-                    if step == 2 {
-                        shift_glyph_y(g, 1.0);
-                    } else if step == 4 {
-                        shift_mid_glyph_x(g, 1.0);
-                    }
-                }
-                rec.sample_with(&els, Some(&paints));
-            }
-            let findings = pixel_jitter_findings(&rec);
-            assert!(
-                findings.is_empty(),
-                "scale={scale}: 1.00 px glyph snap on stationary text label must pass pixel-jitter: {findings:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn exact_layout_rect_1px_jitter_still_triggers_pixel_jitter() {
-        let scale = 1.5f32;
-        let (els, base_paints) = sample_scene(label_view, scale);
-        let label_path = path_of(&els, "label");
-        let shift_label_frame = |dy_px: f32| {
-            let mut frame_els = els.clone();
-            let mut paints = base_paints.clone();
-            if dy_px != 0.0 {
-                let e = frame_els.iter_mut().find(|e| e.key.as_deref() == Some("label")).unwrap();
-                e.rect[1] += dy_px / scale;
-                e.visible[1] += dy_px / scale;
-                if let Some(p) = paints.get_mut(&(label_path.clone(), false)) {
-                    if let Some(ref mut ex) = p.exact_px {
-                        ex[1] += dy_px;
-                        ex[3] += dy_px;
-                    }
-                    if let Some(ref mut b) = p.box_px {
-                        b[1] += dy_px;
-                        b[3] += dy_px;
-                    }
-                    if let Some(ref mut g) = p.glyph_px {
-                        shift_glyph_y(g, dy_px);
-                    }
-                }
-            }
-            (frame_els, paints)
-        };
-
-        // 1. Exact layout rect jitters +1.0 px on frame 2 and snaps back on frame 3: caught.
-        let mut rec = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec.start = 0;
-        for step in 0..4usize {
-            rec.commits(false, 0);
-            let (frame_els, paints) = shift_label_frame(if step == 2 { 1.0 } else { 0.0 });
-            rec.sample_with(&frame_els, Some(&paints));
-        }
-        let findings = pixel_jitter_findings(&rec);
-        assert_eq!(findings.len(), 1, "1.0 px exact layout rect jitter must trigger pixel-jitter: {findings:?}");
-        assert_eq!(findings[0].frame, 2, "{findings:?}");
-        assert!(findings[0].detail.contains("exact rect"), "{findings:?}");
-
-        // 2. Smooth monotonic exact-rect motion (+1.0 px per frame, no reversal) must NOT trigger.
-        let mut rec_smooth = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec_smooth.start = 0;
-        for step in 0..6usize {
-            rec_smooth.commits(false, 0);
-            let (frame_els, paints) = shift_label_frame(step as f32);
-            rec_smooth.sample_with(&frame_els, Some(&paints));
-        }
-        let smooth_findings = pixel_jitter_findings(&rec_smooth);
-        assert!(smooth_findings.is_empty(), "monotonic motion must not trigger pixel-jitter: {smooth_findings:?}");
-    }
-
-    #[test]
-    fn stationary_text_label_over_1px_pixel_shift_still_triggers_pixel_jitter() {
-        let (els, base_paints) = sample_scene(label_view, 2.0);
-        let label_path = path_of(&els, "label");
-
-        // 1. Single-frame 2.0 px glyph shift on stationary label: caught.
-        let mut rec_jump = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec_jump.start = 0;
-        for step in 0..4usize {
-            rec_jump.commits(false, 0);
-            let mut paints = base_paints.clone();
-            if step == 2
-                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
-                && let Some(ref mut g) = p.glyph_px
-            {
-                shift_glyph_y(g, 2.0);
-            }
-            rec_jump.sample_with(&els, Some(&paints));
-        }
-        let jump_findings = pixel_jitter_findings(&rec_jump);
-        assert_eq!(jump_findings.len(), 1, "2.0 px stationary glyph shift must trigger pixel-jitter: {jump_findings:?}");
-        assert_eq!(jump_findings[0].frame, 2, "{jump_findings:?}");
-        assert!(jump_findings[0].detail.contains("glyph"), "{jump_findings:?}");
-
-        // 2. Cumulative +1.0 px then +1.0 px stationary glyph drift (2.0 px total): caught.
-        let mut rec_creep = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec_creep.start = 0;
-        for step in 0..4usize {
-            rec_creep.commits(false, 0);
-            let mut paints = base_paints.clone();
-            let shift = match step {
-                0 | 1 => 0.0,
-                2 => 1.0,
-                _ => 2.0,
-            };
-            if shift > 0.0
-                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
-                && let Some(ref mut g) = p.glyph_px
-            {
-                shift_glyph_y(g, shift);
-            }
-            rec_creep.sample_with(&els, Some(&paints));
-        }
-        let creep_findings = pixel_jitter_findings(&rec_creep);
-        assert_eq!(creep_findings.len(), 1, "2.0 px cumulative stationary glyph drift must trigger pixel-jitter: {creep_findings:?}");
-        assert_eq!(creep_findings[0].frame, 3, "{creep_findings:?}");
-
-        // 3. Stationary label whose painted box_px shifts by 1.0 px while exact_px holds still: caught.
-        let mut rec_box = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec_box.start = 0;
-        for step in 0..4usize {
-            rec_box.commits(false, 0);
-            let mut paints = base_paints.clone();
-            if step == 2
-                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
-                && let Some(ref mut b) = p.box_px
-            {
-                b[1] += 1.0;
-                b[3] += 1.0;
-            }
-            rec_box.sample_with(&els, Some(&paints));
-        }
-        let box_findings = pixel_jitter_findings(&rec_box);
-        assert_eq!(box_findings.len(), 1, "1.0 px stationary box_px shift on text label must trigger pixel-jitter: {box_findings:?}");
-        assert_eq!(box_findings[0].frame, 2, "{box_findings:?}");
-        assert!(box_findings[0].detail.contains("box"), "{box_findings:?}");
-    }
-
-    #[test]
-    fn press_scale_release_settling_produces_zero_pixel_jitter() {
-        fn view(_: &u8, _: &mut Cx<u8>) -> El {
-            col().w_full().h_full().child(
-                row()
-                    .key("btn")
-                    .h(32.0)
-                    .px(12.0)
-                    .center()
-                    .press_scale(0.98)
-                    .on_press(|_: &mut u8| {})
-                    .child(text("Save")),
-            )
-        }
-
-        for scale in [1.0f32, 1.5, 2.0] {
-            let mut run = Run::new(Runtime::new(0u8, view, (400.0, 200.0), Env::new(false, scale)), 120.0);
-            run.step();
-            run.act("press", |rt| {
-                let (x, y) = rt.find("btn").unwrap();
-                rt.pointer_down(x, y);
-            });
-            run.play(0.4);
-            run.act("release", |rt| {
-                let (x, y) = rt.find("btn").unwrap();
-                rt.pointer_up(x, y);
-            });
-            run.play(1.0);
-            assert!(
-                run.rec.tracks.iter().any(|t| t.paint.iter().flatten().any(|p| p.glyph_px.is_some())),
-                "scale={scale}: label must record glyph pixel probes"
-            );
-            let findings = run.finish();
-            assert!(findings.is_empty(), "scale={scale}: unexpected findings on press_scale settle: {findings:#?}");
-        }
-
-        // Also cover a slow ease-in press curve whose initial frame stays within |sc - 1| <= 1e-5
-        // while actively scaling away from 1.0 on a fractional origin.
-        fn ease_in_view(_: &u8, _: &mut Cx<u8>) -> El {
-            col().w_full().h_full().child(
-                row()
-                    .key("btn")
-                    .absolute(80.4, 104.5)
-                    .h(32.0)
-                    .px(12.0)
-                    .center()
-                    .press_scale(0.98)
-                    .press_motion(Curve::tween(0.2, Easing::EASE_IN), Curve::tween(0.16, Easing::EASE_OUT))
-                    .on_press(|_: &mut u8| {})
-                    .child(text("Save").color(Color::WHITE)),
-            )
-        }
-        for scale in [1.0f32, 1.5] {
-            let mut run = Run::new(Runtime::new(0u8, ease_in_view, (400.0, 200.0), Env::new(true, scale)), 120.0);
-            run.step();
-            run.act("press", |rt| {
-                let (x, y) = rt.find("btn").unwrap();
-                rt.pointer_down(x, y);
-            });
-            run.play(0.3);
-            run.act("release", |rt| {
-                let (x, y) = rt.find("btn").unwrap();
-                rt.pointer_up(x, y);
-            });
-            run.play(0.5);
-            let jitter: Vec<_> = run.finish().into_iter().filter(|f| f.kind == "pixel-jitter").collect();
-            assert!(jitter.is_empty(), "scale={scale}: ease-in press_scale triggered pixel-jitter: {jitter:#?}");
-        }
-    }
-
-    #[test]
-    fn ancestor_scale_change_skips_descendant_pixel_jitter() {
-        fn view(_: &(), _: &mut Cx<()>) -> El {
-            col().size(400.0, 200.0).child(
-                row()
-                    .key("wrap")
-                    .h(32.0)
-                    .px(12.0)
-                    .center()
-                    .child(text("Steady").key("label").color(Color::WHITE)),
-            )
-        }
-        let (els, base_paints) = sample_scene(view, 1.5);
-        let label_path = path_of(&els, "label");
-
-        let mut rec = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec.start = 0;
-        for step in 0..4usize {
-            rec.commits(false, 0);
-            let mut frame_els = els.clone();
-            if step == 1 {
-                // Ancestor scales while descendant keeps composed scale 1.0 (e.g. screen_text).
-                frame_els.iter_mut().find(|e| e.key.as_deref() == Some("wrap")).unwrap().scale = 0.98;
-            }
-            let mut paints = base_paints.clone();
-            if (step == 1 || step == 3)
-                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
-                && let Some(ref mut g) = p.glyph_px
-            {
-                shift_glyph_y(g, 2.0);
-            }
-            rec.sample_with(&frame_els, Some(&paints));
-        }
-        let findings = pixel_jitter_findings(&rec);
-        assert_eq!(findings.len(), 1, "expected jitter only when ancestor scale holds still: {findings:?}");
-        assert_eq!(findings[0].frame, 3, "frame 1/2 skipped while ancestor scaled; frame 3 caught: {findings:?}");
-    }
-}
+#[path = "jitter_tests.rs"]
+mod tests;
