@@ -1,6 +1,7 @@
 //! Bounded cold-memo retention for [`MemoCache`]: keeps unmounted subtrees across warm tab
 //! switches for a short commit grace window and caps total cold entries with oldest-first LRU
-//! eviction, flushing all cold entries immediately on [`MemoCache::rest`].
+//! eviction, flushing all cold entries immediately on [`MemoCache::rest`]. On native targets the
+//! periodic active trim also drops cold entries aged past `COLD_MAX_AGE_SECS` (see `cold_age`).
 
 use crate::El;
 
@@ -65,12 +66,13 @@ pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 /// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
 pub(crate) const COLD_MAX_BYTES: u64 = 6 << 20;
 
-/// Marks `e` live (`cold_since = 0`), transferring its bytes from `cold` to `live` when
-/// gauges are enabled and it was previously cold.
+/// Marks `e` live (`cold_since = 0`, cold clock stamp cleared), transferring its bytes from
+/// `cold` to `live` when gauges are enabled and it was previously cold.
 #[inline]
 pub(super) fn revive_entry(gauges: &mut MemoGauges, e: &mut super::Entry) {
     if e.cold_since != 0 {
         e.cold_since = 0;
+        super::cold_age::clear(e);
         if procwatch::gauges_enabled() {
             gauges.revive_cold(entry_cold_bytes(e));
         }
@@ -203,18 +205,39 @@ impl MemoCache {
     /// Keeps memos used since pass `since` (live) and retains eligible unmounted memos within the
     /// bounded `(COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES)` grace window for fast warm
     /// tab switches without pinning huge unmounted subtrees.
-    pub(crate) fn keep_since(&mut self, since: u64) {
-        self.keep_since_with_byte_budget(since, COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES);
+    ///
+    /// `now_s` is one `RuntimeCore::now_clock()` sample stamped on entries that go cold in this
+    /// pass, for native age expiry on `TrimUnused` (`NaN` leaves them unstamped).
+    pub(crate) fn keep_since(&mut self, since: u64, now_s: f64) {
+        self.keep_since_inner(
+            since,
+            now_s,
+            COLD_GRACE_COMMITS,
+            COLD_MAX_ENTRIES,
+            COLD_MAX_BYTES,
+        );
     }
 
     #[cfg(test)]
     pub(super) fn keep_since_with_budget(&mut self, since: u64, grace: u64, max_cold: usize) {
-        self.keep_since_with_byte_budget(since, grace, max_cold, COLD_MAX_BYTES);
+        self.keep_since_inner(since, f64::NAN, grace, max_cold, COLD_MAX_BYTES);
     }
 
+    #[cfg(test)]
     pub(super) fn keep_since_with_byte_budget(
         &mut self,
         since: u64,
+        grace: u64,
+        max_cold: usize,
+        max_cold_bytes: u64,
+    ) {
+        self.keep_since_inner(since, f64::NAN, grace, max_cold, max_cold_bytes);
+    }
+
+    fn keep_since_inner(
+        &mut self,
+        since: u64,
+        now_s: f64,
         grace: u64,
         max_cold: usize,
         max_cold_bytes: u64,
@@ -234,6 +257,7 @@ impl MemoCache {
         self.entries.retain(|_, e| {
             if e.pass >= since {
                 e.cold_since = 0;
+                super::cold_age::clear(e);
                 if procwatch::gauges_enabled() {
                     live_bytes = live_bytes.saturating_add(entry_cold_bytes(e));
                 }
@@ -252,6 +276,8 @@ impl MemoCache {
                     return false;
                 }
                 e.cold_since = epoch;
+                // First live -> cold transition only: a still-cold entry keeps its stamp.
+                super::cold_age::stamp(e, now_s);
             }
             if epoch.saturating_sub(e.cold_since) >= grace {
                 return false;
@@ -330,10 +356,13 @@ impl MemoCache {
         }
     }
 
-    /// Shrinks table and scratch capacities to retained bounds while keeping in-grace cold memos
-    /// warm for fast tab switches during sustained continuous drawing (`RestEffect::TrimUnused`).
+    /// Drops proven-cold memos aged `>= COLD_MAX_AGE_SECS` at `now_s` (with their cold parents),
+    /// then shrinks table and scratch capacities to retained bounds, keeping younger in-grace cold
+    /// memos warm for fast tab switches during sustained continuous drawing
+    /// (`RestEffect::TrimUnused`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn trim_unused(&mut self) {
+    pub(crate) fn trim_unused(&mut self, now_s: f64) {
+        self.expire_aged_cold(now_s, super::cold_age::COLD_MAX_AGE_SECS);
         self.shrink_sparse();
     }
 

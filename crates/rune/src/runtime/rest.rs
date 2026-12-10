@@ -278,16 +278,18 @@ impl RuntimeCore {
     /// node/commit/paint/motion/a11y scratch capacity (with 2x live headroom), and dormant scene
     /// slots (when no spring, exit, or travel is running), plus per-runtime companion soft-trim
     /// callbacks and thread-local soft-trim hooks (which sweep stale entries while preserving live
-    /// sibling windows). Keeps in-grace cold memos and parked virtual lists warm, skips full
-    /// companion thread-local rest hooks, rewind-tape compaction, and `App::on_rest`, never
-    /// disturbs active loops or springs, and never marks the view dirty.
+    /// sibling windows). Drops cold memos unmounted for `>= 15 s` of clock time (with their cold
+    /// parents; never live or live-reachable ones), keeps younger in-grace cold memos and parked
+    /// virtual lists warm, skips full companion thread-local rest hooks, rewind-tape compaction,
+    /// and `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self) {
         // Release `spare_nodes` before trimming text/images so stale `Rc<Layout>` references from
         // prior commits drop their strong counts on this pass.
         self.prune_path_ids();
         self.tree.rest(false, !self.commit.memo.is_empty());
-        self.commit.trim_unused();
+        let now_s = self.now_clock();
+        self.commit.trim_unused(now_s);
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);

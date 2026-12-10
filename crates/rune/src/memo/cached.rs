@@ -339,6 +339,8 @@ pub(super) fn finish_build(
             nested,
             pass: s.cache.pass,
             cold_since: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            cold_at_s: super::cold_age::UNSET,
             virtual_row: s.virtual_row,
             retained_region: s.retained_region,
         };

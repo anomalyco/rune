@@ -59,6 +59,9 @@ use crate::runtime::layout_read::LayoutRects;
 
 mod built;
 mod cached;
+mod cold_age;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cold_age_tests;
 pub(crate) mod deferred;
 pub(crate) mod provided;
 #[cfg(test)]
@@ -141,6 +144,10 @@ struct Entry {
     pass: u64,
     /// `0` while live; otherwise the `keep_epoch` when this entry first went unmounted.
     cold_since: u64,
+    /// `NaN` while live; otherwise the clock seconds (`RuntimeCore::now_clock`) when this entry
+    /// first went unmounted, for native age expiry on `TrimUnused` (see `cold_age`).
+    #[cfg(not(target_arch = "wasm32"))]
+    cold_at_s: f64,
     /// `0` when built in `view`, else [`virtual_row_tag`] of the `virtual_rows` row that built it.
     virtual_row: u64,
     /// `0` outside a [`RetainedRegion`], else the owning region's monotonic id.
