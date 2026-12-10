@@ -14,9 +14,11 @@ impl Layers {
         match disposition {
             Disposition::Skip => Some(backdrop_blur::LayerStep::Skip { end: l.end }),
             Disposition::Inline => Some(backdrop_blur::LayerStep::Inline),
-            Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } | Disposition::Tiled { rect } => {
+            Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } | Disposition::Tiled { rect } | Disposition::ScrollFadeBlur { rect } => {
                 let has_backing = if matches!(disposition, Disposition::Tiled { .. }) {
                     self.tiled.get(index).is_some_and(|al| !al.tiles.is_empty())
+                } else if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
+                    self.scroll_fade_blur.get(index).is_some()
                 } else {
                     self.targets.get(index).and_then(Option::as_ref).is_some()
                 };
@@ -92,6 +94,7 @@ impl Renderer {
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             match disposition {
                 Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } => return None,
+                Disposition::ScrollFadeBlur { .. } => { layer = l.parent; }
                 Disposition::Render { .. } => {
                     if self.layers.targets[index].is_some() {
                         return Some((Some(index), clip));
@@ -143,6 +146,10 @@ impl Renderer {
         let mut first = true;
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
+            if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
+                self.encode_scroll_fade_blur_layer(encoder, index, &mut first, timestamps);
+                continue;
+            }
             if matches!(disposition, Disposition::Tiled { .. }) {
                 let Some(al) = self.layers.tiled.get(index) else { continue };
                 for tile in &al.tiles {
@@ -203,7 +210,7 @@ impl Renderer {
         }
     }
 
-    fn layer_composite_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+    pub(super) fn layer_composite_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
         #[cfg(feature = "frame-profile")]
         let allowed = super::super::pinned_forced() != Some(false);
         #[cfg(not(feature = "frame-profile"))]
@@ -260,6 +267,8 @@ impl Renderer {
                     pass.set_vertex_buffer(0, t.quad.slice(..));
                     pass.draw(0..4, 0..1);
                 }
+            } else if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
+                self.draw_scroll_fade_blur_layer(pass, format, index, target, hook);
             } else if let (Disposition::Tiled { .. }, Some(al)) = (disposition, self.layers.tiled.get(index))
                 && !al.tiles.is_empty()
             {

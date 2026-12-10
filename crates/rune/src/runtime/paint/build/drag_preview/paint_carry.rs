@@ -33,6 +33,8 @@ pub(crate) struct PaintCarry<'a> {
     element_shaders_len: usize,
     layer_masks_len: usize,
     layer_motion_blurs_len: usize,
+    layer_scroll_fade_blurs_len: usize,
+    open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     shader_clocks_active: bool,
     icon_aprons_len: usize,
     scale_frame: Option<AnotherFrame>,
@@ -100,6 +102,7 @@ impl Drop for PaintCarry<'_> {
             paint.element_shaders.truncate(self.element_shaders_len);
             paint.layer_masks.truncate(self.layer_masks_len);
             paint.layer_motion_blurs.truncate(self.layer_motion_blurs_len);
+            paint.layer_scroll_fade_blurs.truncate(self.layer_scroll_fade_blurs_len);
             paint.shader_clocks_active = self.shader_clocks_active;
             paint.icon_aprons.truncate(self.icon_aprons_len);
             paint.scale_frame = self.scale_frame;
@@ -117,6 +120,7 @@ impl Drop for PaintCarry<'_> {
         paint.unturned_drawn = std::mem::take(&mut self.unturned_drawn);
         paint.self_origin_delta = std::mem::take(&mut self.self_origin_delta);
         paint.pixel_probes = std::mem::take(&mut self.pixel_probes);
+        paint.open_sfb_exempt = std::mem::take(&mut self.open_sfb_exempt);
     }
 }
 
@@ -149,6 +153,8 @@ impl RuntimeCore {
             element_shaders_len: self.paint.element_shaders.len(),
             layer_masks_len: self.paint.layer_masks.len(),
             layer_motion_blurs_len: self.paint.layer_motion_blurs.len(),
+            layer_scroll_fade_blurs_len: self.paint.layer_scroll_fade_blurs.len(),
+            open_sfb_exempt: std::mem::take(&mut self.paint.open_sfb_exempt),
             shader_clocks_active: self.paint.shader_clocks_active,
             icon_aprons_len: self.paint.icon_aprons.len(),
             scale_frame: self.paint.scale_frame,

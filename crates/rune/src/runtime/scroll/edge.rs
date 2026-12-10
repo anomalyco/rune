@@ -53,6 +53,71 @@ impl requests::ScrollTables {
         }
         (own, origin)
     }
+
+    /// Like [`Self::edge_fade`], also resolving active progressive blur strips (`ScrollFade::blur`)
+    /// when `allow_blur` is true (i.e. `!system_reduced_transparency`). For any edge with active
+    /// blur, returns its strip parameters and moves that edge's alpha fade from the child `own`
+    /// array into `blurred_fade`/`blurred_origin` so the GPU blurs sharp scrolled content BEFORE
+    /// applying the alpha fade.
+    pub(super) fn edge_fade_with_blur(
+        &self,
+        n: &Node,
+        f: [f32; 4],
+        r: [f32; 4],
+        k: f32,
+        stuck: Option<f64>,
+        allow_blur: bool,
+    ) -> ([f32; 4], [f32; 4], Option<([crate::render::ScrollFadeBlurEdge; 4], [f32; 4], [f32; 4])>) {
+        if !allow_blur || !n.scroll_edges.fade_style.has_blur() {
+            let (own, origin) = self.edge_fade(n, f, r, k, stuck);
+            return (own, origin, None);
+        }
+        let mut own = f.map(|v| (v * k).clamp(-65504.0, 65504.0));
+        let width = n.scroll_edges.fade;
+        let Some(st) = self.scrolls.get(&n.id).filter(|_| width > 0.0 && n.scroll.is_some()) else {
+            return (own, r, None);
+        };
+        let offset = stuck.unwrap_or(st.offset) + f64::from(st.slack.height());
+        let below = if stuck.is_some() { f64::from((-st.slack.height()).max(0.0)) } else { (st.max - offset).max(0.0) };
+        let mut origin = r;
+        let (y, x) = (n.scroll_axes.y(), n.scroll_axes.x());
+        let style = n.scroll_edges.fade_style;
+        let (left, right) = (st.x.offset, st.x.max - st.x.offset);
+        let (left, right) = match st.x.flow { crate::el::Flow::Ltr => (left, right), crate::el::Flow::Rtl => (right, left) };
+        let edges = [(y, 1, offset, -1.0), (y, 3, below, 1.0), (x, 0, left, -1.0), (x, 2, right, 1.0)];
+        let mut blur_edges = [crate::render::ScrollFadeBlurEdge::default(); 4];
+        let mut blur_fade = [0.0f32; 4];
+        let mut blur_origin = r;
+        let mut any_blur = false;
+        for (_, edge, hidden, out) in edges.into_iter().filter(|e| e.0 && !(style.end_only && e.3 < 0.0)) {
+            let (es, ew) = style.edge(width, out > 0.0);
+            let (w, o) = edge_ramp(es, ew * k, hidden, k);
+            let eff_origin = r[edge] + out * o * paint::soft_edges::fade_extent(w);
+            // `below_sticky` top blur is deferred; keep alpha-only on the top edge when set.
+            let blur_allowed = !(es.below_sticky && edge == 1);
+            if blur_allowed && es.blur > 0.0 && w != 0.0 {
+                let (strength, cur_w_pt) = edge_strength(es, ew, hidden);
+                let sigma_px = (es.blur * k * strength).clamp(0.0, crate::render::layer_blur::MAX_SIGMA);
+                let strip_w_px = (cur_w_pt * k).clamp(0.0, 65504.0);
+                if sigma_px > crate::render::MIN_SCROLL_FADE_BLUR_PX && strip_w_px > 0.0 {
+                    blur_edges[edge] = crate::render::ScrollFadeBlurEdge {
+                        strip_width_px: strip_w_px,
+                        sigma_edge_px: sigma_px,
+                    };
+                    blur_fade[edge] = w;
+                    blur_origin[edge] = eff_origin;
+                    own[edge] = 0.0;
+                    origin[edge] = r[edge];
+                    any_blur = true;
+                    continue;
+                }
+            }
+            own[edge] = w;
+            origin[edge] = eff_origin;
+        }
+        let blur = any_blur.then_some((blur_edges, blur_fade, blur_origin));
+        (own, origin, blur)
+    }
 }
 
 impl RuntimeCore {
@@ -84,6 +149,23 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         self.scroll.edge_fade(n, f, r, k, stuck)
+    }
+
+    /// Like [`Self::scroll_edge_fade`], also returning active [`ScrollFade::blur`](crate::ScrollFade::blur)
+    /// strip specs when blur is enabled and `system_reduced_transparency` is off.
+    pub(in crate::runtime) fn scroll_edge_fade_with_blur(
+        &self,
+        i: usize,
+        f: [f32; 4],
+        r: [f32; 4],
+        k: f32,
+        bottom: f32,
+    ) -> ([f32; 4], [f32; 4], Option<([crate::render::ScrollFadeBlurEdge; 4], [f32; 4], [f32; 4])>) {
+        let f = if self.clip_fade_active(i) { f } else { [0.0; 4] };
+        let n = &self.tree.nodes[i];
+        let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
+        let allow_blur = !self.host.system_reduced_transparency;
+        self.scroll.edge_fade_with_blur(n, f, r, k, stuck, allow_blur)
     }
 
     /// Under [`crate::ScrollFade::below_sticky`], the fade under the header heading `section`
@@ -138,6 +220,22 @@ impl RuntimeCore {
         self.scroll.sticky_bands.push((section, inh.paint_clip[1]));
         inh.paint_clip[1] = inh.paint_clip[1].max(bottom);
         inh.cold = new_cold;
+    }
+}
+
+/// Effective edge fade strength `s` (`0..=1`) and active strip width (points) for `ScrollFade::blur`:
+/// `hidden / full_at` for `strength`, `min(hidden, max) / max` for `feather`.
+fn edge_strength(style: crate::el::FadeStyle, width_pt: f32, hidden: f64) -> (f32, f32) {
+    let hidden = hidden.max(0.0);
+    if width_pt <= 0.0 || hidden <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if style.feather {
+        let cur_w = width_pt.min(hidden as f32);
+        ((cur_w / width_pt).clamp(0.0, 1.0), cur_w)
+    } else {
+        let full = if style.full_at > 0.0 { f64::from(style.full_at) } else { FADE_IN };
+        ((hidden / full).clamp(0.0, 1.0) as f32, width_pt)
     }
 }
 

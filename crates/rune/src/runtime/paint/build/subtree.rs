@@ -95,6 +95,7 @@ pub(super) fn translate_layer_draws(
     element_shaders: &mut [crate::render::ElementShaderDraw],
     layer_masks: &mut [crate::render::LayerMaskDraw],
     layer_motion_blurs: &mut [crate::render::LayerMotionBlurDraw],
+    layer_scroll_fade_blurs: &mut [crate::render::LayerScrollFadeBlurDraw],
     dx: f32,
     dy: f32,
 ) {
@@ -114,6 +115,12 @@ pub(super) fn translate_layer_draws(
         mb.translate(dx, dy);
         if let Some(inst) = instances.get_mut(mb.layer_instance as usize) {
             inst.uv = crate::render::pack_u64_f32(mb.state_hash);
+        }
+    }
+    for sfb in layer_scroll_fade_blurs {
+        sfb.translate(dx, dy);
+        if let Some(inst) = instances.get_mut(sfb.layer_instance as usize) {
+            inst.uv = crate::render::pack_u64_f32(sfb.state_hash);
         }
     }
 }
@@ -151,17 +158,17 @@ impl RuntimeCore {
         } else {
             crate::el::PassiveShapeMode::Peek
         };
-        let (result, mut element_shaders, mut layer_masks, mut layer_motion_blurs) =
+        let (result, mut element_shaders, mut layer_masks, mut layer_motion_blurs, mut layer_scroll_fade_blurs) =
             RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
-                let (shader_base, mask_base, mb_base) = (rt.paint.element_shaders.len(), rt.paint.layer_masks.len(), rt.paint.layer_motion_blurs.len());
+                let (shader_base, mask_base, mb_base, sfb_base) = (rt.paint.element_shaders.len(), rt.paint.layer_masks.len(), rt.paint.layer_motion_blurs.len(), rt.paint.layer_scroll_fade_blurs.len());
                 let mut carry = rt.carry_paint(false);
                 let res = carry.paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold);
-                let (shaders, masks, motion_blurs) = if res.is_ok() {
-                    (carry.paint.element_shaders.split_off(shader_base), carry.paint.layer_masks.split_off(mask_base), carry.paint.layer_motion_blurs.split_off(mb_base))
+                let (shaders, masks, motion_blurs, sfb) = if res.is_ok() {
+                    (carry.paint.element_shaders.split_off(shader_base), carry.paint.layer_masks.split_off(mask_base), carry.paint.layer_motion_blurs.split_off(mb_base), carry.paint.layer_scroll_fade_blurs.split_off(sfb_base))
                 } else {
-                    (Vec::new(), Vec::new(), Vec::new())
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
                 };
-                (res, shaders, masks, motion_blurs)
+                (res, shaders, masks, motion_blurs, sfb)
             });
 
         let captured_instances = std::mem::replace(&mut self.instances, saved_instances);
@@ -179,7 +186,7 @@ impl RuntimeCore {
             for inst in &mut instances {
                 inst.translate(-origin_px[0], -origin_px[1]);
             }
-            translate_layer_draws(&mut instances, &mut element_shaders, &mut layer_masks, &mut layer_motion_blurs, -origin_px[0], -origin_px[1]);
+            translate_layer_draws(&mut instances, &mut element_shaders, &mut layer_masks, &mut layer_motion_blurs, &mut layer_scroll_fade_blurs, -origin_px[0], -origin_px[1]);
         }
 
         Ok(SubtreeCapture {
@@ -192,6 +199,7 @@ impl RuntimeCore {
             element_shaders,
             layer_masks,
             layer_motion_blurs,
+            layer_scroll_fade_blurs,
         })
     }
 
@@ -240,7 +248,7 @@ impl RuntimeCore {
                 self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
             }
             if !is_root {
-                self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
+                self.close_layers_for_node(i, node_parent, &mut layers, &mut active_cache, &mut glyph_count);
             }
 
             let Some(mut p) = self.scene.presented(node_id) else {
@@ -331,7 +339,7 @@ impl RuntimeCore {
             }
 
             let kids_fade = if !is_root && self.tree.has_sticky {
-                self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pcold_buf)
+                self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pcold_buf, &layers)
             } else {
                 1.0
             };
@@ -700,8 +708,13 @@ impl RuntimeCore {
                     if unscaled { 1.0 } else { sc },
                 );
                 clip = axes.intersect(clip, rs);
-                let (own, origin) = self.scroll_edge_fade(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3]);
+                let (own, origin, blur_spec) = self.scroll_edge_fade_with_blur(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3]);
                 inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
+                if let Some((blur_edges, blur_fade, blur_origin)) = blur_spec
+                    && !skip_paint && !in_cache && effective_opacity > 0.001 && o > 0.001
+                {
+                    self.maybe_open_scroll_fade_blur_layer(i, clip, rounded, blur_edges, blur_fade, blur_origin, &mut layers);
+                }
             } else if n.collapsing() {
                 clip = intersect(r, clip);
             }

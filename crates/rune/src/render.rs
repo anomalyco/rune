@@ -160,6 +160,7 @@ pub(crate) use subtree_readback::SubtreeCapture;
 pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
 pub(crate) use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw};
 pub(crate) use layers::motion_blur::{LAYER_MOTION_BLUR_PARAM, LayerMotionBlurDraw};
+pub(crate) use layers::scroll_fade_blur::{LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, MIN_SCROLL_FADE_BLUR_PX, ScrollFadeBlurEdge, ScrollFadeExemptRange};
 pub(crate) use layers::{MAX_CACHE_DIM, can_tile_cache_bounds, tiled_cache_resident};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::park_gpu;
@@ -681,6 +682,12 @@ impl Renderer {
     pub(crate) fn set_layer_motion_blurs(&mut self, blurs: &[LayerMotionBlurDraw]) {
         self.layers.pending_motion_blurs.clear();
         self.layers.pending_motion_blurs.extend_from_slice(blurs);
+    }
+
+    /// Supplies this frame's progressive scroll-fade blur records ahead of `prepare` / `prepare_ui`.
+    pub(crate) fn set_layer_scroll_fade_blurs(&mut self, blurs: &[LayerScrollFadeBlurDraw]) {
+        self.layers.pending_scroll_fade_blurs.clear();
+        self.layers.pending_scroll_fade_blurs.extend_from_slice(blurs);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {

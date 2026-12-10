@@ -130,6 +130,7 @@ impl Renderer {
         self.set_element_shaders(&scaled.element_shaders);
         self.set_layer_masks(&scaled.layer_masks);
         self.set_layer_motion_blurs(&scaled.layer_motion_blurs);
+        self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
         self.prepare(device, queue, atlas, &scaled.instances, scaled.size);
         if scaled.grayscale_text {
             self.lcd_frame = false;
@@ -171,6 +172,7 @@ impl Renderer {
         self.set_element_shaders(&scaled.element_shaders);
         self.set_layer_masks(&scaled.layer_masks);
         self.set_layer_motion_blurs(&scaled.layer_motion_blurs);
+        self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
         self.uploads.forget_instances();
         self.upload_images(device, queue, images);
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {

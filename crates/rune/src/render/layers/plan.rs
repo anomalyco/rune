@@ -29,6 +29,7 @@ pub(super) struct Layer {
     pub(super) mask: Option<usize>,
     pub(super) motion_blur: Option<usize>,
     pub(super) motion_blur_reach: [f32; 2],
+    pub(super) scroll_fade_blur: Option<usize>,
     pub(super) support: f32,
     /// The node and signature `El::cache` asked to keep it under.
     pub(super) cache: Option<(u64, u64)>,
@@ -74,13 +75,15 @@ pub(super) enum Disposition {
     Cached { rect: [f32; 4], cache: Option<(u64, u64)> },
     /// Oversized or over-budget `El::cache` backed by viewport-culled 512 px tiles in `Layers::tiled`.
     Tiled { rect: [f32; 4] },
+    /// Progressive scroll-fade blur backed by strip-sized targets in `Layers::scroll_fade_blur`.
+    ScrollFadeBlur { rect: [f32; 4] },
 }
 
 impl Disposition {
     /// The place of the layer's target in the window, for the variants that cover one.
     pub(super) fn rect(self) -> [f32; 4] {
         match self {
-            Self::Render { rect, .. } | Self::Cached { rect, .. } | Self::Tiled { rect } => rect,
+            Self::Render { rect, .. } | Self::Cached { rect, .. } | Self::Tiled { rect } | Self::ScrollFadeBlur { rect } => rect,
             Self::Skip | Self::Inline => [0.0; 4],
         }
     }
@@ -189,12 +192,14 @@ pub(crate) fn isolated_surfaces(
                 let shader = inst.params[3] == LAYER_SHADER_PARAM;
                 let mask = inst.params[3] == LAYER_MASK_PARAM;
                 let motion_blur = inst.params[3] == LAYER_MOTION_BLUR_PARAM;
+                let sfb = inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM;
                 let turn = inst.layer_transform().is_some();
                 let hole = if cache { 0.0 } else { inst.radii[3] };
                 let isolates = cache
                     || shader
                     || mask
                     || motion_blur
+                    || sfb
                     || opacity != 1.0
                     || additive
                     || has_blend_mode
@@ -479,6 +484,10 @@ impl Planner {
                 self.dispositions[index] = Disposition::Inline;
                 continue;
             }
+            if layer.scroll_fade_blur.is_some() {
+                self.dispositions[index] = Disposition::ScrollFadeBlur { rect };
+                continue;
+            }
             let mut bounds = rect;
             let bucket = bucket_of(bounds).0;
             let mut cache = None;
@@ -548,7 +557,7 @@ impl Planner {
         for (index, layer) in plan.iter().enumerate() {
             let bounds = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
-                Disposition::Skip | Disposition::Inline => {
+                Disposition::Skip | Disposition::Inline | Disposition::ScrollFadeBlur { .. } => {
                     self.park_slot(index, pools);
                     continue;
                 }

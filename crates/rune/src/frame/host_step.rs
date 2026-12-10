@@ -636,6 +636,7 @@ pub(crate) fn prepare_gpu_resources_with(
     renderer.set_sync_element_shaders(rt.has_pending_frame_captures());
     renderer.set_layer_masks(rt.layer_masks());
     renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
+    renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
     if async_surfaces {
         renderer.set_frame_wake(rt.live_wake());
     }

@@ -23,7 +23,7 @@
 //!    cached tile, still falls back to whole-frame redraw.
 
 use super::cull::{effect_pixel_bounds, rect_empty, rect_union, u32_rect_to_i32};
-use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SHADER_PARAM, MAX_RECTS, Renderer};
+use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, MAX_RECTS, Renderer};
 use crate::render::backdrop_blur;
 
 /// Canonical IEEE-754 `f32` bit pattern with `-0.0` normalized to `+0.0`.
@@ -499,6 +499,7 @@ pub(super) fn check_patched_slots(
                 || inst.params[3] == LAYER_SHADER_PARAM
                 || inst.params[3] == LAYER_MASK_PARAM
                 || inst.params[3] == LAYER_MOTION_BLUR_PARAM
+                || inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
                 || inst.is_affine_layer()
                 || inst.is_perspective_layer())
     };

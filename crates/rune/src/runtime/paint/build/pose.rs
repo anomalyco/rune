@@ -327,6 +327,7 @@ impl RuntimeCore {
         p: &rune_motion::Presented,
         pinh: &mut Inh,
         pcold_buf: &mut Option<InhCold>,
+        layers: &[(usize, usize, usize)],
     ) -> f32 {
         // `El::stuck_fade`: how much of a stuck header's title shows.
         let mut kids_fade = 1.0f32;
@@ -365,6 +366,7 @@ impl RuntimeCore {
             }
             let slot = if edge == crate::el::StickyEdge::Top { 1 } else { 3 };
             self.exempt_sticky_fade(i, viewport, slot, pinh, pcold_buf);
+            if !layers.is_empty() { self.note_nested_sticky_sfb_exempt(i, viewport, slot, layers); }
         }
         if let Some((edge, inset)) = sticky_x {
             let (frame, viewport) = self.sticky_frame_of(i, edge);
@@ -374,6 +376,7 @@ impl RuntimeCore {
             pinh.scroll_rigid(0, dx);
             let slot = if edge == crate::el::StickyEdge::Left { 0 } else { 2 };
             self.exempt_sticky_fade(i, viewport, slot, pinh, pcold_buf);
+            if !layers.is_empty() { self.note_nested_sticky_sfb_exempt(i, viewport, slot, layers); }
         }
         self.scroll.stuck[i] = stuck_xy;
         kids_fade

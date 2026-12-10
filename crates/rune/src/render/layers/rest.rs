@@ -92,7 +92,7 @@ impl Layers {
             }
             let l = &self.plan[k];
             let disp = self.planner.dispositions.get(k).copied()?;
-            if matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. }) {
+            if matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. }) {
                 let rect = disp.rect();
                 if !rect.iter().all(|v| v.is_finite())
                     || !l.clip.iter().all(|v| v.is_finite())
@@ -162,6 +162,7 @@ impl Layers {
         for (i, l) in self.plan.iter().enumerate() {
             let disp = match self.planner.dispositions.get(i).copied() {
                 Some(d @ (Disposition::Render { .. } | Disposition::Cached { .. })) => d,
+                Some(Disposition::ScrollFadeBlur { .. }) => { self.hazards.has_shader = true; continue; }
                 Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => continue,
             };
             if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() {
@@ -232,7 +233,7 @@ impl Layers {
                         content_size: [f32_bits(t.content_size[0]), f32_bits(t.content_size[1])],
                     }
                 }
-                Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. } => continue,
+                Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => continue,
             };
             self.hazards.scopes.push((l.begin, l.end));
             self.hazards.entries.push(LayerHazard {
@@ -283,6 +284,7 @@ impl Layers {
         self.targets.clear();
         self.retained.clear();
         self.tiled.clear();
+        self.scroll_fade_blur.release_targets();
         self.spare.clear();
         self.hazards.clear();
         self.top_scopes = Vec::new();
@@ -328,11 +330,12 @@ impl Renderer {
         self.layers.blend_pipelines.clear();
         self.layers.affine = None;
         self.layers.mask = None;
-        self.layers.motion_blur = None;
+        self.layers.motion_blur = None; self.layers.scroll_fade_blur.pipelines = None;
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
             self.layers.tiled.clear();
+            self.layers.scroll_fade_blur.release_targets();
             self.layers.spare.clear();
         }
     }
@@ -376,7 +379,7 @@ impl Renderer {
         self.layers.element_shaders = None;
         self.element_shader_worker.cancel_pending();
         self.layers.mask = None;
-        self.layers.motion_blur = None;
+        self.layers.motion_blur = None; self.layers.scroll_fade_blur.clear_all();
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         if !self.layers.is_explicit_format(old_layer_fmt) {
             self.extra.retain(|(f, _)| *f != old_layer_fmt);
@@ -761,6 +764,7 @@ impl Renderer {
             stats.targets += 1;
             stats.bytes += Self::target_bytes(&rt.target);
         }
+        self.layers.scroll_fade_blur.add_layer_stats(&mut stats);
         stats
     }
 }

@@ -66,6 +66,7 @@ pub(super) fn scope_is_tileable(
             && c.shader.is_none()
             && c.mask.is_none()
             && c.motion_blur.is_none()
+            && c.scroll_fade_blur.is_none()
             && c.opacity == 1.0
             && c.blend == Blend::SourceOver
             && c.blend_mode.is_normal()
@@ -264,6 +265,7 @@ impl Renderer {
                 && l.shader.is_none()
                 && l.mask.is_none()
                 && l.motion_blur.is_none()
+                && l.scroll_fade_blur.is_none()
                 && l.turn.is_none()
                 && !l.free
                 && l.blend == Blend::SourceOver

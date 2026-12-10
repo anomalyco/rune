@@ -47,6 +47,7 @@ impl Layers {
                 t.invalidate_render_reuse();
             }
         }
+        self.scroll_fade_blur.invalidate_image_reuse();
     }
 
     #[inline]
@@ -54,6 +55,7 @@ impl Layers {
         for t in self.targets.iter_mut().flatten() {
             t.invalidate_render_reuse();
         }
+        self.scroll_fade_blur.invalidate_render_reuse();
     }
 }
 
@@ -123,6 +125,7 @@ impl Renderer {
             || !layers.pending_shaders.is_empty()
             || !layers.pending_masks.is_empty()
             || !layers.pending_motion_blurs.is_empty()
+            || !layers.pending_scroll_fade_blurs.is_empty()
             || self.breakers.checking()
             || layers.element_shaders.as_ref().is_some_and(element_shader::Cache::checking)
             || layers.has_pending_cache_renders()
@@ -132,7 +135,7 @@ impl Renderer {
         }
         let mut any_target = false;
         for (i, l) in layers.plan.iter().enumerate() {
-            if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() {
+            if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() {
                 return false;
             }
             let disp = layers.planner.dispositions[i];
@@ -140,7 +143,8 @@ impl Renderer {
                 Disposition::Skip | Disposition::Inline => continue,
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { cache: None, .. }
-                | Disposition::Tiled { .. } => return false,
+                | Disposition::Tiled { .. }
+                | Disposition::ScrollFadeBlur { .. } => return false,
                 Disposition::Cached { cache: Some(key), .. } => {
                     any_target = true;
                     if !layers.targets[i].as_ref().is_some_and(|t| t.cache == Some(key)) {
@@ -221,6 +225,9 @@ impl Renderer {
             let motion_blur = (i.params[3] == LAYER_MOTION_BLUR_PARAM)
                 .then(|| self.layers.pending_motion_blurs.binary_search_by_key(&(index as u32), |m| m.layer_instance).ok())
                 .flatten();
+            let scroll_fade_blur = (i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM)
+                .then(|| self.layers.pending_scroll_fade_blurs.binary_search_by_key(&(index as u32), |m| m.layer_instance).ok())
+                .flatten();
             let motion_blur_reach = motion_blur
                 .and_then(|idx| self.layers.pending_motion_blurs.get(idx))
                 .map_or([0.0; 2], |d| d.reach_px);
@@ -276,6 +283,7 @@ impl Renderer {
                 mask,
                 motion_blur,
                 motion_blur_reach,
+                scroll_fade_blur,
                 support: parent.map_or(0.0, |p| self.layers.plan[p].support)
                     + (3.0 * blur).ceil()
                     + motion_blur_reach[0].max(motion_blur_reach[1]).ceil(),
@@ -383,6 +391,7 @@ impl Renderer {
             || l.shader.is_some()
             || l.mask.is_some()
             || l.motion_blur.is_some()
+            || l.scroll_fade_blur.is_some()
             || !rect.iter().all(|v| v.is_finite())
         {
             return None;
@@ -414,6 +423,7 @@ impl Renderer {
                 || child.shader.is_some()
                 || child.mask.is_some()
                 || child.motion_blur.is_some()
+                || child.scroll_fade_blur.is_some()
             {
                 return None;
             }
@@ -428,7 +438,8 @@ impl Renderer {
                 Disposition::Render { rect, cache: None } => (2u32, rect),
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { .. }
-                | Disposition::Tiled { .. } => return None,
+                | Disposition::Tiled { .. }
+                | Disposition::ScrollFadeBlur { .. } => return None,
             };
             if !disp_rect.iter().all(|v| v.is_finite()) {
                 return None;

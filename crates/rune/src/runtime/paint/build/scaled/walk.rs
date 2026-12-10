@@ -68,7 +68,7 @@ impl RuntimeCore {
                 self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
             }
             if !is_sub_root {
-                self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
+                self.close_layers_for_node(i, node_parent, &mut layers, &mut active_cache, &mut glyph_count);
             }
 
             let Some(mut p) = self.scene.presented(node_id) else {
@@ -168,7 +168,7 @@ impl RuntimeCore {
             }
 
             let kids_fade = if !is_sub_root && self.tree.has_sticky {
-                let kf = self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pcold_buf);
+                let kf = self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pcold_buf, &layers);
                 if ratio != 1.0
                     && let Some(&(_, top)) = self.scroll.sticky_bands.iter().find(|b| Some(b.0) == node_parent)
                 {
@@ -544,8 +544,13 @@ impl RuntimeCore {
             if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
                 let (axes, fade_axes) = (n.child_clip_axes(), n.clip_axes().unwrap_or(crate::el::ClipAxes::Both));
                 clip = axes.intersect(clip, r);
-                let (own, origin) = self.scroll_edge_fade(i, fade_axes.mask_fade(f), r, sc * s, p.rect.edges()[3]);
+                let (own, origin, blur_spec) = self.scroll_edge_fade_with_blur(i, fade_axes.mask_fade(f), r, sc * s, p.rect.edges()[3]);
                 inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
+                if let Some((blur_edges, blur_fade, blur_origin)) = blur_spec
+                    && !skip_paint && !in_cache && effective_opacity > 0.001 && o > 0.001
+                {
+                    self.maybe_open_scroll_fade_blur_layer(i, clip, rounded, blur_edges, blur_fade, blur_origin, &mut layers);
+                }
             } else if n.collapsing() {
                 clip = intersect(r, clip);
             }

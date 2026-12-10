@@ -68,6 +68,7 @@ pub struct ScaledPaint {
     pub(crate) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws attached to motion-blurred layers inside [`Self::instances`].
     pub(crate) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
+    pub(crate) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
 }
 
 impl ScaledPaint {
@@ -302,6 +303,7 @@ impl RuntimeCore {
                 element_shaders: self.paint.element_shaders.clone(),
                 layer_masks: self.paint.layer_masks.clone(),
                 layer_motion_blurs: self.paint.layer_motion_blurs.clone(),
+                layer_scroll_fade_blurs: self.paint.layer_scroll_fade_blurs.clone(),
             });
         }
 
@@ -323,6 +325,7 @@ impl RuntimeCore {
                 element_shaders: Vec::new(),
                 layer_masks: Vec::new(),
                 layer_motion_blurs: Vec::new(),
+                layer_scroll_fade_blurs: Vec::new(),
             });
         }
 
@@ -369,22 +372,24 @@ impl RuntimeCore {
         };
 
         let mut guard = ScaledGuard::enter(self, order);
-        let (walk_res, mut element_shaders, mut layer_masks, mut layer_motion_blurs) = RuntimeCore::with_passive_shape_mode_in(&mut *guard, |rt| rt, off_mode, |rt| {
+        let (walk_res, mut element_shaders, mut layer_masks, mut layer_motion_blurs, mut layer_scroll_fade_blurs) = RuntimeCore::with_passive_shape_mode_in(&mut *guard, |rt| rt, off_mode, |rt| {
             let shader_base = rt.paint.element_shaders.len();
             let mask_base = rt.paint.layer_masks.len();
             let mb_base = rt.paint.layer_motion_blurs.len();
+            let sfb_base = rt.paint.layer_scroll_fade_blurs.len();
             let mut carry = rt.carry_paint(false);
             let res = carry.paint_scaled_nodes(order, scale, ratio, scope);
-            let (shaders, masks, motion_blurs) = if res.is_ok() {
+            let (shaders, masks, motion_blurs, sfb) = if res.is_ok() {
                 (
                     carry.paint.element_shaders.split_off(shader_base),
                     carry.paint.layer_masks.split_off(mask_base),
                     carry.paint.layer_motion_blurs.split_off(mb_base),
+                    carry.paint.layer_scroll_fade_blurs.split_off(sfb_base),
                 )
             } else {
-                (Vec::new(), Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             };
-            (res, shaders, masks, motion_blurs)
+            (res, shaders, masks, motion_blurs, sfb)
         });
         let (mut instances, marks, mut surfaces) = guard.take_outputs();
         drop(guard);
@@ -407,6 +412,7 @@ impl RuntimeCore {
                 &mut element_shaders,
                 &mut layer_masks,
                 &mut layer_motion_blurs,
+                &mut layer_scroll_fade_blurs,
                 -origin_px[0],
                 -origin_px[1],
             );
@@ -424,6 +430,7 @@ impl RuntimeCore {
             element_shaders,
             layer_masks,
             layer_motion_blurs,
+            layer_scroll_fade_blurs,
         })
     }
 

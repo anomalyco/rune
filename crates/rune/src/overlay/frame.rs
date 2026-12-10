@@ -402,6 +402,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_layer_masks(rt.layer_masks());
         f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());
+        f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.set_frame_wake(rt.live_wake());
     }
     if app.has_compositor() {
@@ -412,6 +413,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_layer_masks(rt.layer_masks());
         f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());
+        f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.prepare_ui(f.device, f.queue, &mut rt.text.atlas, &rt.instances, f.size);
         f.ui.draw(f.encoder, f.target, [0.0; 4]);
         false

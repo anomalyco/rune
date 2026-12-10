@@ -295,6 +295,7 @@ impl<'a> Scene<'a> {
                 Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
                 Some(Kind::Layer) if i.params[3] == super::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
                 Some(Kind::Layer) if i.params[3] == super::LAYER_MOTION_BLUR_PARAM => NeedsGpu::LayerMotionBlur,
+                Some(Kind::Layer) if i.params[3] == super::LAYER_SCROLL_FADE_BLUR_PARAM => NeedsGpu::ScrollFadeBlur,
                 // A general affine, perspective, or non-quarter turn needs the GPU's resampling.
                 Some(Kind::Layer) if i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) => NeedsGpu::TurnedLayer,
                 Some(Kind::Layer) => { depth += 1; return None; }
@@ -361,6 +362,8 @@ pub enum NeedsGpu {
     LayerMask,
     /// A layer blurred along its shutter motion vector (`El::motion_blur` / `El::live_motion_blur`).
     LayerMotionBlur,
+    /// Progressive blur coupled to a scroll viewport's edge fade (`ScrollFade::blur`).
+    ScrollFadeBlur,
     /// A layer turned as a whole (`Instance::turned`) by anything but a multiple of 90°, or a
     /// turned layer that is cached or plus-lighter.
     TurnedLayer,
@@ -388,6 +391,7 @@ impl NeedsGpu {
             Self::ElementShader => "ElementShader",
             Self::LayerMask => "LayerMask",
             Self::LayerMotionBlur => "LayerMotionBlur",
+            Self::ScrollFadeBlur => "ScrollFadeBlur",
             Self::TurnedLayer => "TurnedLayer",
             Self::BackdropBlur => "BackdropBlur",
             Self::Effect => "Effect",
@@ -424,6 +428,7 @@ impl NeedsGpu {
                 | Self::ElementShader
                 | Self::LayerMask
                 | Self::LayerMotionBlur
+                | Self::ScrollFadeBlur
                 | Self::TurnedLayer
                 | Self::BackdropBlur
                 | Self::Effect
