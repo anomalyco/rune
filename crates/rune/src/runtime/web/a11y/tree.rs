@@ -3,13 +3,27 @@
 
 use super::text::{Inline, inset_rect, join_inline, merge_flow, positioned_runs, text_runs};
 use super::{
-    A11yFont, A11yItem, CheckedAttr, MirrorAria, align_name, anchor_id, checked_attr, checked_str,
-    clean_slice, effective_live, family_name, finite_range, flow_name, patch, round1, takes_pointer,
+    A11yFont, A11yItem, CheckedAttr, align_name, checked_attr, checked_str, clean_slice,
+    effective_live, family_name, finite_range, flow_name, patch, round1, takes_pointer,
     text_transform_name,
 };
 use crate::a11y::roles;
 use crate::el::Align;
 use crate::runtime::{RuntimeCore, text_height, text_y};
+
+mod mirror;
+
+fn test_id_div(path: &str, rect: [f32; 4], busy: bool, test_id: String) -> A11yItem {
+    let mut item = A11yItem::new("group", path, rect);
+    item.tag = Some("div");
+    item.busy = busy;
+    item.test_id = Some(test_id);
+    item
+}
+
+fn is_mergeable_text(it: &A11yItem) -> bool {
+    it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none() && it.test_id.is_none()
+}
 
 impl RuntimeCore {
     pub(crate) fn subtree_end(&self, root: usize) -> usize {
@@ -192,6 +206,13 @@ impl RuntimeCore {
             let parent_flow = parent.map_or(root_flow, |p| item_flows[p]);
             let node_flow = n.flow;
             let item_dir = (node_flow != parent_flow).then(|| flow_name(node_flow));
+            let last_item_flow = item_flows.last().copied();
+            let mut push = |out: &mut Vec<A11yItem>, mut item: A11yItem| {
+                item.parent = parent;
+                item.dir = item_dir;
+                out.push(item);
+                item_flows.push(node_flow);
+            };
             if self.host.page.is_some() && n.scroll_axes == crate::el::ScrollAxes::X {
                 let rect = self.mirror_rect(i, [0.0, 0.0]);
                 let shift = self.scroll.scrolls.get(&n.id).map_or(0.0, |st| st.x.shift());
@@ -199,10 +220,7 @@ impl RuntimeCore {
                 item.tag = Some("div");
                 item.busy = busy;
                 item.test_id = test_id;
-                item.parent = parent;
-                item.dir = item_dir;
-                out.push(item);
-                item_flows.push(node_flow);
+                push(&mut out, item);
                 open.push((end, out.len() - 1));
                 scrollers.push((end, [shift, 0.0]));
                 last_flow_parent = None;
@@ -211,49 +229,16 @@ impl RuntimeCore {
             }
             let shift = scrollers.iter().fold([0.0f64; 2], |acc, &(_, off)| [acc[0] + off[0], acc[1] + off[1]]);
             let rect = self.mirror_rect(i, shift);
-            let last_item_flow = item_flows.last().copied();
-            let mut push = |out: &mut Vec<A11yItem>, mut item: A11yItem| {
-                item.parent = parent;
-                item.dir = item_dir;
-                out.push(item);
-                item_flows.push(node_flow);
-            };
-
 
             let in_control = i < control_end;
             if let Some(inp) = n.input.as_deref() {
                 let secure = n.is_secure();
                 let automation = self.host.web_automation;
-                // Mirror editable comboboxes (`text_input(...).role("combobox")`) alongside
-                // non-editable comboboxes so `aria-autocomplete`, `aria-expanded`, `aria-haspopup`,
-                // and `aria-controls` stay readable both closed and while a popup is open.
-                if !in_control && !secure && n.role() == "combobox" && rect[2] > 0.0 && rect[3] > 0.0 {
-                    let (named, help_as_name) = self.mirror_name_with_help(i, None);
-                    let label = named.unwrap_or_else(|| inp.placeholder.clone());
-                    let value = self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain());
-                    if automation || !label.is_empty() || !value.is_empty() || test_id.is_some() {
-                        let mut item = A11yItem::new(if automation { "textbox" } else { "button" }, &n.path, rect);
-                        if automation { item.tag = Some("input"); }
-                        item.role = Some("combobox");
-                        item.level = n.a11y.level;
-                        item.expanded = n.a11y.expanded;
-                        item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
-                        item.text = label;
-                        item.disabled = self.node_disabled(i);
-                        item.busy = busy;
-                        item.value = value;
-                        item.aria = self.mirror_aria(i);
-                        item.test_id = test_id;
-                        push(&mut out, item);
-                    }
-                } else if !in_control && (automation || self.focused_index() != Some(i)) && rect[2] > 0.0 && rect[3] > 0.0 {
-                    // Mirror unfocused text_input, text_area, and password fields so touch
-                    // exploration, screen-reader form navigation, and getByRole('textbox') find
-                    // them before focus. In default mode omit while focused so the bridge's
-                    // active <textarea> or <input type="password"> is the sole textbox in the
-                    // tree; in opt-in automation mode keep the mirror <input>/<textarea> mounted
-                    // while focused so fill()/inputValue()/toHaveValue() stay stable. Secure
-                    // fields never place their value into the DOM mirror.
+                // Editable comboboxes mirror both closed and open; other text/password fields omit
+                // while focused in default mode (so the bridge's active field is sole textbox) and
+                // stay mounted in automation mode. Secure inputs never place their value in DOM.
+                let is_combo = !secure && n.role() == "combobox";
+                if !in_control && rect[2] > 0.0 && rect[3] > 0.0 && (is_combo || automation || self.focused_index() != Some(i)) {
                     let (named, help_as_name) = self.mirror_name_with_help(i, None);
                     let label = named.unwrap_or_else(|| inp.placeholder.clone());
                     let value = if secure {
@@ -261,27 +246,24 @@ impl RuntimeCore {
                     } else {
                         self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain())
                     };
-                    let aria = self.mirror_aria(i);
-                    let mut item = A11yItem::new("textbox", &n.path, rect);
-                    if automation {
-                        item.tag = Some(if aria.multiline { "textarea" } else { "input" });
-                        item.secure = secure;
+                    if !is_combo || automation || !label.is_empty() || !value.is_empty() || test_id.is_some() {
+                        let aria = self.mirror_aria(i);
+                        let mut item = A11yItem::new(if is_combo && !automation { "button" } else { "textbox" }, &n.path, rect);
+                        if automation {
+                            item.tag = Some(if !is_combo && aria.multiline { "textarea" } else { "input" });
+                            if !is_combo { item.secure = secure; }
+                        }
+                        item.role = Some(if is_combo { "combobox" } else if !secure && n.role() == "searchbox" { "searchbox" } else { "textbox" });
+                        if is_combo {
+                            item.level = n.a11y.level;
+                            item.expanded = n.a11y.expanded;
+                        }
+                        item.value = value;
+                        self.stamp_mirror_item(&mut item, i, label, help_as_name, self.node_disabled(i), busy, test_id, Some(aria));
+                        push(&mut out, item);
                     }
-                    item.role = Some(if !secure && n.role() == "searchbox" { "searchbox" } else { "textbox" });
-                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
-                    item.text = label;
-                    item.disabled = self.node_disabled(i);
-                    item.busy = busy;
-                    item.value = value;
-                    item.aria = aria;
-                    item.test_id = test_id;
-                    push(&mut out, item);
                 }
-                if n.text_spec().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
-                    i += 1;
-                } else {
-                    i = end;
-                }
+                i = if n.text_spec().is_some_and(|t| !t.cold.line_widgets.is_empty()) { i + 1 } else { end };
                 last_flow_parent = None;
                 continue;
             }
@@ -309,11 +291,7 @@ impl RuntimeCore {
                 && (in_control || (!keep_pres_group && !keep_pres_live_box && !keep_pres_live_text))
             {
                 if !in_control && let Some(ti) = test_id {
-                    let mut item = A11yItem::new("group", &n.path, rect);
-                    item.tag = Some("div");
-                    item.busy = busy;
-                    item.test_id = Some(ti);
-                    push(&mut out, item);
+                    push(&mut out, test_id_div(&n.path, rect, busy, ti));
                     open.push((end, out.len() - 1));
                     inline = None;
                 }
@@ -341,18 +319,14 @@ impl RuntimeCore {
                 item.live = live;
                 item.level = n.a11y.level;
                 item.expanded = n.a11y.expanded;
-                item.disabled = if presentational { self.node_disabled(i) } else { n.a11y.disabled };
-                item.busy = busy;
                 item.id = self.mirror_node_id(i);
+                item.set = self.mirror_set_pos(i);
                 let pres_text = keep_pres_group
                     .then(|| n.text_spec().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
                     .flatten();
                 let (named, help_as_name) = self.mirror_name_with_help(i, pres_text);
-                item.text = named.unwrap_or_default();
-                item.description = self.mirror_description(i, (!item.text.is_empty()).then_some(item.text.as_str()), help_as_name);
-                item.set = self.mirror_set_pos(i);
-                item.aria = self.mirror_aria(i);
-                item.test_id = test_id;
+                let disabled = if presentational { self.node_disabled(i) } else { n.a11y.disabled };
+                self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, disabled, busy, test_id, None);
                 if app_scroll {
                     let [sx, sy] = self.scroll.scrolls.get(&n.id).map_or([0.0, 0.0], |st| {
                         self.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()])
@@ -375,16 +349,10 @@ impl RuntimeCore {
                 let desc = self.descendant_label_with_mask(i, end, modal_mask.as_ref());
                 let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
                 if (named.is_some() || test_id.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
-                    let label = named.unwrap_or_default();
                     let mut item = A11yItem::new("link", &n.path, rect);
-                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
-                    item.text = label;
                     item.href = Some(href);
                     item.id = self.mirror_node_id(i);
-                    item.disabled = n.a11y.disabled;
-                    item.busy = busy;
-                    item.aria = self.mirror_aria(i);
-                    item.test_id = test_id;
+                    self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None);
                     push(&mut out, item);
                 }
                 i = end;
@@ -393,11 +361,7 @@ impl RuntimeCore {
             }
             if !in_control && matches!(n.role(), "image" | "img") && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
                 let mut item = A11yItem::new("image", &n.path, rect);
-                item.description = self.mirror_description(i, Some(&label), help_as_name);
-                item.text = label;
-                item.busy = busy;
-                item.aria = self.mirror_aria(i);
-                item.test_id = test_id;
+                self.stamp_mirror_item(&mut item, i, label, help_as_name, false, busy, test_id, None);
                 push(&mut out, item);
                 i = end;
                 last_flow_parent = None;
@@ -406,18 +370,12 @@ impl RuntimeCore {
             if !in_control && n.role() == "progressbar" {
                 let (named, help_as_name) = self.mirror_name_with_help(i, None);
                 if named.is_some() || test_id.is_some() {
-                    let label = named.unwrap_or_default();
                     let mut item = A11yItem::new("progressbar", &n.path, rect);
                     item.role = Some("progressbar");
                     item.live = live;
-                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
-                    item.text = label;
                     item.range = finite_range(n);
                     item.value_text = self.mirror_value(i).unwrap_or_default().to_owned();
-                    item.disabled = n.a11y.disabled;
-                    item.busy = busy;
-                    item.aria = self.mirror_aria(i);
-                    item.test_id = test_id;
+                    self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None);
                     push(&mut out, item);
                     i = end;
                     last_flow_parent = None;
@@ -431,11 +389,7 @@ impl RuntimeCore {
                 && self.a11y_action_ancestor(i).is_some();
             let range_or_combo = matches!(control_role, Some("combobox" | "slider" | "spinbutton" | "scrollbar"));
             let stateful_control = control_role.is_some()
-                && (n.a11y.disabled
-                    || self.takes_focus(n)
-                    || n.a11y.checked.is_some()
-                    || n.focus.selected
-                    || n.a11y.expanded.is_some());
+                && (n.a11y.disabled || self.takes_focus(n) || n.a11y.checked.is_some() || n.focus.selected || n.a11y.expanded.is_some());
             let button_like = raw_href.is_none()
                 && n.handlers.on_a11y_action.is_none()
                 && (n.role() == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
@@ -447,9 +401,7 @@ impl RuntimeCore {
             let nested_press = (i + 1..end).any(|j| {
                 let nj = &self.tree.nodes[j];
                 !matches!(nj.role(), "none" | "presentation")
-                    && (nj.handlers.on_press.is_some()
-                        || nj.role() == "button"
-                        || roles::web_control_role(nj.role()).is_some())
+                    && (nj.handlers.on_press.is_some() || nj.role() == "button" || roles::web_control_role(nj.role()).is_some())
             });
             if !presentational && button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
                 let desc = self.descendant_label_with_mask(i, end, modal_mask.as_ref());
@@ -462,18 +414,8 @@ impl RuntimeCore {
                     let mut item = A11yItem::new("button", &n.path, rect);
                     item.level = n.a11y.level;
                     item.expanded = n.a11y.expanded;
-                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
-                    item.text = label;
-                    item.disabled = n.a11y.disabled;
-                    item.busy = busy;
-                    if is_range {
-                        item.range = range;
-                        item.value_text = value;
-                    } else {
-                        item.value = value;
-                    }
-                    item.aria = self.mirror_aria(i);
-                    item.test_id = test_id;
+                    if is_range { item.range = range; item.value_text = value; } else { item.value = value; }
+                    self.stamp_mirror_item(&mut item, i, label, help_as_name, n.a11y.disabled, busy, test_id, None);
                     if let Some(role) = control_role {
                         item.role = Some(role);
                         if self.a11y_role(i).is_some_and(roles::selectable_item) { item.selected = Some(n.focus.selected); }
@@ -491,12 +433,7 @@ impl RuntimeCore {
                     }
                     push(&mut out, item);
                     self.push_web_custom_actions(i, rect, parent, node_flow, item_dir, &mut out, &mut item_flows);
-                    if nested_press {
-                        control_end = control_end.max(end);
-                        i += 1;
-                    } else {
-                        i = end;
-                    }
+                    if nested_press { control_end = control_end.max(end); i += 1; } else { i = end; }
                     last_flow_parent = None;
                     continue;
                 }
@@ -524,28 +461,16 @@ impl RuntimeCore {
                     // Flowed word-by-word paragraphs (`pr_chips::flow`) put sibling words (or 1-word
                     // wrapper rows) inside one flex-wrap line row: merge consecutive inline text runs
                     // sharing that flow container so screen readers and Find-in-page see whole sentences.
-                    let flow_group = n.parent().and_then(|p| {
-                        if self.tree.nodes[p].key.as_deref().is_none() && self.tree.nodes[p].parent().is_some()
-                            && self.tree.nodes[i].key.as_deref().is_some_and(|k| k.starts_with("flow-"))
-                        {
-                            self.tree.nodes[p].parent()
-                        } else if self.tree.nodes[i].key.as_deref().is_some_and(|k| k.starts_with("flow-")) {
-                            Some(p)
-                        } else {
-                            None
-                        }
-                    });
+                    let flow_group = n.key.as_deref().is_some_and(|k| k.starts_with("flow-"))
+                        .then(|| n.parent().map(|p| {
+                            if self.tree.nodes[p].key.is_none() { self.tree.nodes[p].parent().unwrap_or(p) } else { p }
+                        }))
+                        .flatten();
                     let text_transform = text_transform_name(spec.case());
                     if plain_text && flow_group.is_some() && flow_group == last_flow_parent
                         && last_item_flow == Some(node_flow)
                         && let Some(prev) = out.last_mut().filter(|it| {
-                            it.kind == "text"
-                                && it.role.is_none()
-                                && it.live.is_none()
-                                && !it.busy
-                                && it.aria.current.is_none()
-                                && it.test_id.is_none()
-                                && it.font.as_ref().and_then(|f| f.text_transform) == text_transform
+                            is_mergeable_text(it) && it.font.as_ref().and_then(|f| f.text_transform) == text_transform
                         })
                     {
                         merge_flow(prev, rect, runs);
@@ -562,7 +487,7 @@ impl RuntimeCore {
                     if plain_text && !caret_browsable && flow_group.is_none()
                         && let Some(prev) = inline.filter(|l| l.item + 1 == out.len() && l.parent == n.parent())
                         && let Some(gap) = prev.gap(n.target, spec.style, spec.case(), selectable, node_flow)
-                        && let Some(item) = out.last_mut().filter(|it| it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none() && it.test_id.is_none())
+                        && let Some(item) = out.last_mut().filter(|it| is_mergeable_text(it))
                     {
                         join_inline(item, text_rect, runs, gap > spec.style.size * 0.15);
                         inline = Some(Inline { right: n.target[2], ..prev });
@@ -576,7 +501,7 @@ impl RuntimeCore {
                     } else {
                         (String::new(), runs)
                     };
-                    let mut item = A11yItem::new(if is_heading { "heading" } else { "text" }, &n.path, rect);
+                    let mut item = A11yItem::new(if is_heading { "heading" } else { "text" }, &n.path, text_rect);
                     item.font_size = round1(spec.style.size * zoom);
                     item.level = is_heading.then(|| n.a11y.level.unwrap_or(2).clamp(1, 6));
                     item.role = if is_heading { None } else { live_role.or(text_aria) };
@@ -590,7 +515,6 @@ impl RuntimeCore {
                     item.id = if is_heading { self.mirror_node_id(i) } else { None };
                     // Laid out in the drawn text's font, so the browser's Find highlight (and, in a
                     // page, its selection) lands on the glyphs.
-                    item.rect = text_rect;
                     let style = spec.style;
                     item.font = Some(A11yFont {
                         family: family_name(style.family),
@@ -601,21 +525,13 @@ impl RuntimeCore {
                         align: align_name(spec.align),
                         text_transform,
                     });
-                    if self.host.page.is_some() {
-                        item.selectable = selectable;
-                    }
+                    if self.host.page.is_some() { item.selectable = selectable; }
                     push(&mut out, item);
                     last_flow_parent = if plain_text { flow_group } else { None };
                     inline = (plain_text && !caret_browsable && flow_group.is_none()).then(|| Inline {
-                        parent: n.parent(),
-                        item: out.len() - 1,
-                        right: n.target[2],
-                        top: n.target[1],
-                        bottom: n.target[3],
-                        style: spec.style,
-                        case: spec.case(),
-                        selectable,
-                        flow: node_flow,
+                        parent: n.parent(), item: out.len() - 1, right: n.target[2],
+                        top: n.target[1], bottom: n.target[3], style: spec.style,
+                        case: spec.case(), selectable, flow: node_flow,
                     });
                     i += 1;
                     continue;
@@ -640,11 +556,7 @@ impl RuntimeCore {
             // role-less `<div>` holding its mirrored children so `getByTestId` resolves it
             // without altering the accessibility tree.
             if !in_control && let Some(ti) = test_id {
-                let mut item = A11yItem::new("group", &n.path, rect);
-                item.tag = Some("div");
-                item.busy = busy;
-                item.test_id = Some(ti);
-                push(&mut out, item);
+                push(&mut out, test_id_div(&n.path, rect, busy, ti));
                 open.push((end, out.len() - 1));
                 last_flow_parent = None;
                 inline = None;
@@ -652,152 +564,5 @@ impl RuntimeCore {
             i += 1;
         }
         out
-    }
-
-    /// Node `i`'s name in the mirror, as the native tree names it: its label, else the words of
-    /// the element `El::labelled_by` names.
-    pub(super) fn mirror_name(&self, i: usize) -> Option<String> {
-        let n = &self.tree.nodes[i];
-        n.label.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_owned).or_else(|| {
-            let key = n.a11y.more.as_deref()?.labelled_by.as_deref()?;
-            Some(self.a11y_words(self.a11y_keyed(i, key)?)).filter(|w| !w.trim().is_empty())
-        })
-    }
-
-    /// Node `i`'s name in the mirror (explicit `mirror_name`, else `content_name`, else
-    /// non-blank non-truncation tooltip `El::help`), paired with whether `El::help` supplied it.
-    pub(super) fn mirror_name_with_help(&self, i: usize, content_name: Option<String>) -> (Option<String>, bool) {
-        if let Some(name) = self.mirror_name(i).or_else(|| content_name.filter(|s| !s.trim().is_empty())) {
-            return (Some(name), false);
-        }
-        match self.a11y_help_name(i) {
-            Some(words) => (Some(words.into_owned()), true),
-            None => (None, false),
-        }
-    }
-
-    /// Node `i`'s description in the mirror: `El::description`, else the words of the element
-    /// `El::described_by` names, else its tooltip (`El::help`) unless it already supplied the
-    /// name, repeats that name, or is truncation-only while not cut.
-    pub(super) fn mirror_description(&self, i: usize, name: Option<&str>, help_as_name: bool) -> String {
-        let more = self.tree.nodes[i].a11y.more.as_deref();
-        if let Some(desc) = more.and_then(|m| m.description.as_deref()) {
-            return if desc.trim().is_empty() { String::new() } else { desc.to_owned() };
-        }
-        if let Some(words) = more
-            .and_then(|m| m.described_by.as_deref())
-            .and_then(|k| self.a11y_keyed(i, k))
-            .map(|j| self.a11y_words(j))
-            .filter(|w| !w.trim().is_empty())
-        {
-            return words;
-        }
-        if help_as_name {
-            return String::new();
-        }
-        self.a11y_help_description(i, name)
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_default()
-    }
-
-    /// Node `i`'s explicit value (`El::a11y_value`) for the web mirror and focus proxy, omitted
-    /// for secure nodes (or descendants of secure containers) and empty values.
-    pub(super) fn mirror_value(&self, i: usize) -> Option<&str> {
-        if std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent()).any(|j| self.tree.nodes[j].is_secure()) {
-            return None;
-        }
-        self.tree.nodes[i].a11y.more.as_ref().and_then(|m| m.value.as_deref()).filter(|s| !s.is_empty())
-    }
-
-    fn mirror_node_id(&self, j: usize) -> Option<String> {
-        let n = self.tree.nodes.get(j)?;
-        let key = n.key.as_deref()?;
-        let base = anchor_id(Some(key))?;
-        if !self.tree.has_portal || self.enclosing_portal_owner_index(j).is_none() {
-            return Some(base);
-        }
-        let collides = self.tree.nodes.iter().enumerate().any(|(k, other)| {
-            k != j && !self.subtree_exiting(k) && !other.is_moved_stub() && other.key.as_deref() == Some(key)
-        });
-        Some(if collides { format!("{base}--p{}", n.id.0) } else { base })
-    }
-
-    fn mirror_related_id(&self, i: usize, key: Option<&str>) -> Option<String> {
-        let j = self.a11y_related_target(i, key?)?;
-        self.mirror_node_id(j)
-    }
-
-    /// 1-based `(position, optional_size)` for a mirrored ordered-set item or focus proxy:
-    /// explicit `El::position_in_set` wins over the enclosing virtual list's position.
-    /// `None` size maps to `aria-setsize="-1"` in `bridge.js`.
-    pub(super) fn mirror_set_pos(&self, i: usize) -> Option<(usize, Option<usize>)> {
-        let n = &self.tree.nodes[i];
-        let role = self.a11y_role(i)?;
-        let parent_role = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
-            .find_map(|p| self.a11y_role(p))
-            .unwrap_or(accesskit::Role::Window);
-        if !roles::ordered_set_item_in(role, parent_role) {
-            return None;
-        }
-        n.a11y.more.as_ref().and_then(|m| m.set)
-            .map(|(pos, size)| (pos, Some(size)))
-            .or_else(|| {
-                let (pos, size, _) = self.a11y_virtual_set_pos(i, parent_role)?;
-                Some((pos, size))
-            })
-    }
-
-    pub(super) fn mirror_aria(&self, i: usize) -> MirrorAria {
-        let n = &self.tree.nodes[i];
-        let secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .any(|j| self.tree.nodes[j].is_secure());
-        let mut aria = MirrorAria::default();
-        if let Some(m) = n.a11y.more.as_deref() {
-            aria.multiselectable = m.multiselectable;
-            aria.required = m.required;
-            aria.read_only = m.read_only;
-            aria.invalid = m.invalid;
-            aria.role_description = self.a11y_role_description(i).map(str::to_owned);
-            aria.current = m.current.map(crate::Current::as_aria);
-            // Password inputs are exposed strictly as secure textboxes, never as comboboxes with
-            // popup/autocomplete/controls relations (matching HTML <input type="password">).
-            if !secure {
-                aria.has_popup = m.has_popup.map(crate::HasPopup::as_aria);
-                aria.orientation = m.orientation.map(crate::Orientation::as_aria);
-                aria.auto_complete = m.auto_complete.map(crate::AutoComplete::as_aria);
-                aria.controls = self.mirror_related_id(i, m.controls.as_deref());
-                aria.owns = self.mirror_related_id(i, m.owns.as_deref());
-            }
-            aria.row_count = m.row_count;
-            aria.column_count = m.column_count;
-            aria.row_index = m.row_index;
-            aria.column_index = m.column_index;
-            if n.role() == "list" {
-                aria.list_start = m.list_start.filter(|&s| s != 1);
-            }
-        }
-        // Use non-reparenting `aria-controls` (space-separated unique IDs) in the HTML mirror so
-        // browsers do not reparent mirrored DOM nodes or collide duplicate portal keys.
-        if !secure && n.owns_portal() {
-            let mut tokens: Vec<String> = aria.controls.take()
-                .map(|s| s.split_whitespace().map(str::to_owned).collect())
-                .unwrap_or_default();
-            for j in self.a11y_portal_owned(i) {
-                if let Some(id) = self.mirror_node_id(j) && !tokens.iter().any(|t| t == &id) {
-                    tokens.push(id);
-                }
-            }
-            if !tokens.is_empty() {
-                aria.controls = Some(tokens.join(" "));
-            }
-        }
-        if let Some(inp) = n.input.as_deref() {
-            aria.multiline = !inp.single_line && !secure;
-            aria.read_only |= inp.access.is_none() || self.is_node_read_only(i);
-            if !inp.placeholder.is_empty() {
-                aria.placeholder = Some(inp.placeholder.clone());
-            }
-        }
-        aria
     }
 }
