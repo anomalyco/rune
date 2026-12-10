@@ -217,6 +217,14 @@ impl HostedWindow {
     }
 }
 
+/// `StartError::Headless("<path>: <io error>")`, outlined off the standalone entrypoint.
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+fn io_error(path: &std::path::Path, e: &std::io::Error) -> StartError {
+    StartError::Headless(format!("{}: {e}", path.display()))
+}
+
 /// Standalone headless entrypoint for a single selected overlay (used for `--list-scenes`,
 /// `--list-stories`, or single-overlay direct invocation).
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
@@ -231,10 +239,10 @@ pub(crate) fn headless_overlay_standalone(
         if let Some(path) = path {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)
-                    .map_err(|e| StartError::Headless(format!("{}: {e}", parent.display())))?;
+                    .map_err(|e| io_error(parent, &e))?;
             }
             std::fs::write(path, text)
-                .map_err(|e| StartError::Headless(format!("{}: {e}", path.display())))?;
+                .map_err(|e| io_error(path, &e))?;
         } else {
             println!("{text}");
         }

@@ -91,7 +91,8 @@ impl Equivalent {
     /// `None` for an item without one.
     pub(crate) fn new(key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> Option<Self> {
         if key.is_empty() { return None; }
-        let lower = key.to_lowercase();
+        // ASCII keys (nearly all) take the byte-wise lowercase; it matches `to_lowercase` on ASCII.
+        let lower = if key.is_ascii() { key.to_ascii_lowercase() } else { key.to_lowercase() };
         Some(Self { shift: shift || lower != key, key: lower, cmd, alt, ctrl })
     }
 }

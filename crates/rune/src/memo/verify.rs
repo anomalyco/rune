@@ -227,6 +227,8 @@ pub(super) fn verify_memo_hit(
 }
 
 #[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
 fn record_stale_reuse(memo_id: &str, diff: &diff::MemoDiff, strict: bool) {
     let head = format!("rune: stale memo {memo_id:?} reused at {} ({}", diff.path, diff.kind);
     let detail = match &diff.detail {

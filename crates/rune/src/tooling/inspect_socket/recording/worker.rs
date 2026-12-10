@@ -353,7 +353,7 @@ fn run_worker(
     };
     let staging_path = staging_dir
         .path()
-        .join(format!("out.{}", config.format.as_str()));
+        .join(["out.", config.format.as_str()].concat());
     let args = match ffmpeg_args_for_recording(
         &staging_path,
         config.format,
@@ -460,7 +460,7 @@ fn run_worker(
                     stdin.write_all(&fitted_buf)
                 };
                 if let Err(err) = write_res {
-                    pipe_err = Some(format!("ffmpeg stopped reading frames: {err}"));
+                    pipe_err = Some(pipe_stopped(&err));
                     stopped.store(true, Ordering::Release);
                     continue;
                 }
@@ -481,7 +481,7 @@ fn run_worker(
                     LastFrame::Fitted => &fitted_buf,
                 };
                 if let Err(err) = stdin.write_all(buf) {
-                    pipe_err = Some(format!("ffmpeg stopped reading frames: {err}"));
+                    pipe_err = Some(pipe_stopped(&err));
                     stopped.store(true, Ordering::Release);
                     continue;
                 }
@@ -613,6 +613,13 @@ fn run_worker(
             }
         }
     }
+}
+
+/// The error for ffmpeg closing its stdin mid-recording, outlined off the per-frame write loop.
+#[cold]
+#[inline(never)]
+fn pipe_stopped(err: &std::io::Error) -> String {
+    format!("ffmpeg stopped reading frames: {err}")
 }
 
 fn open_staged_for_read(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {

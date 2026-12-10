@@ -67,7 +67,7 @@ pub(super) fn install() {
             libc::dup2(write_fd, libc::STDERR_FILENO);
             libc::close(write_fd);
         }
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("rune-logcat".into())
             .spawn(move || {
                 // SAFETY: `read_fd` is an owned open file descriptor from `pipe`.
@@ -94,6 +94,7 @@ pub(super) fn install() {
                         }
                     }
                 }
-            });
+            })
+            .ok();
     });
 }

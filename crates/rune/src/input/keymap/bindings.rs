@@ -197,7 +197,10 @@ impl KeyBindings {
     /// [`Self::parse_alternatives`] or [`str::parse`] for user-supplied input.
     #[track_caller]
     pub fn new(spec: &str) -> Self {
-        Self::parse_alternatives(spec).unwrap_or_else(|e| panic!("{e}"))
+        match Self::parse_alternatives(spec) {
+            Ok(bindings) => bindings,
+            Err(e) => super::sequence::invalid_literal(&e),
+        }
     }
 
     /// Parses comma-separated alternative [`KeySequence`]s without splitting literal comma chords
