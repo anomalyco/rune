@@ -204,14 +204,15 @@ pub fn text_run(scene: &mut Scene, seed: u64) {
     if text.atlas.data.len() < need_bytes {
         text.atlas.data.resize(need_bytes, 0);
     }
+    let cols = scene.atlas.width.min(32) as usize;
+    let src_stride = scene.atlas.width as usize;
     for y in 0..copy_rows {
-        let n = scene.atlas.width.min(32) as usize;
         let start = (y + 960) * ATLAS_SIZE as usize + 960;
-        text.atlas.data[start..start + n].copy_from_slice(
-            &scene.atlas.data[y * scene.atlas.width as usize..y * scene.atlas.width as usize + n],
-        );
+        let src = y * src_stride;
+        text.atlas.data[start..start + cols].copy_from_slice(&scene.atlas.data[src..src + cols]);
     }
     let first = scene.primitives.len() as u32 + 1;
+    scene.primitives.reserve(quads.len());
     for (n, q) in quads.iter().enumerate() {
         scene.primitives.push(Primitive {
             node: first + n as u32,

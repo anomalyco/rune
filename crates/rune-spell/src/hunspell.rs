@@ -49,10 +49,11 @@ pub(crate) fn checked(word: &str) -> bool {
 /// Suggestions for `word` across `dicts`, deduplicated in dictionary order.
 pub(crate) fn suggest(dicts: &[&spellbook::Dictionary], word: &str) -> Vec<String> {
     let mut out = Vec::new();
+    // One scratch list, drained after each dictionary, rather than a new one per dictionary.
+    let mut found = Vec::new();
     for d in dicts {
-        let mut found = Vec::new();
         d.suggest(word, &mut found);
-        for s in found {
+        for s in found.drain(..) {
             if !out.contains(&s) {
                 out.push(s);
             }
@@ -136,22 +137,25 @@ fn decode_bytes(bytes: &[u8], enc: Encoding) -> Option<String> {
             let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
             std::str::from_utf8(bytes).ok().map(str::to_owned)
         }
-        Encoding::Iso8859_1 => Some(bytes.iter().map(|&b| b as char).collect()),
-        Encoding::Iso8859_15 => Some(
-            bytes
-                .iter()
-                .map(|&b| match b {
-                    0xA4 => '\u{20AC}',
-                    0xA6 => '\u{0160}',
-                    0xA8 => '\u{0161}',
-                    0xB4 => '\u{017D}',
-                    0xB8 => '\u{017E}',
-                    0xBC => '\u{0152}',
-                    0xBD => '\u{0153}',
-                    0xBE => '\u{0178}',
-                    _ => b as char,
-                })
-                .collect(),
-        ),
+        Encoding::Iso8859_1 => Some(decode_single_byte(bytes, |b| b as char)),
+        Encoding::Iso8859_15 => Some(decode_single_byte(bytes, |b| match b {
+            0xA4 => '\u{20AC}',
+            0xA6 => '\u{0160}',
+            0xA8 => '\u{0161}',
+            0xB4 => '\u{017D}',
+            0xB8 => '\u{017E}',
+            0xBC => '\u{0152}',
+            0xBD => '\u{0153}',
+            0xBE => '\u{0178}',
+            _ => b as char,
+        })),
     }
+}
+
+/// Each byte as `map`'s character, into a `String` sized exactly up front: a multi-megabyte
+/// `.dic` with non-ASCII letters never regrows (and copies) itself on the way.
+fn decode_single_byte(bytes: &[u8], map: impl Fn(u8) -> char) -> String {
+    let mut out = String::with_capacity(bytes.iter().map(|&b| map(b).len_utf8()).sum());
+    out.extend(bytes.iter().map(|&b| map(b)));
+    out
 }

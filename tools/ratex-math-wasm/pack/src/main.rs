@@ -124,13 +124,13 @@ fn hash_guest_sources(guest_dir: &Path) -> String {
     ] {
         let p = guest_dir.join(rel);
         let raw = std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+        buf.reserve(rel.len() + raw.len() + 2);
         buf.extend_from_slice(rel.as_bytes());
         buf.push(0);
-        // Normalize CRLF -> LF so Windows and Unix checkouts hash identically.
-        for &b in &raw {
-            if b != b'\r' {
-                buf.push(b);
-            }
+        // Normalize CRLF -> LF so Windows and Unix checkouts hash identically: copy the runs
+        // between `\r`s whole rather than a byte at a time.
+        for run in raw.split(|&b| b == b'\r') {
+            buf.extend_from_slice(run);
         }
         buf.push(0);
     }
@@ -165,10 +165,9 @@ fn build_wasm_deflate(repo_root: &Path, guest_dir: &Path) -> Vec<u8> {
     }
     let status = cmd.status().expect("spawn cargo build for ratex-math-wasm");
     assert!(status.success(), "cargo build for ratex-math-wasm failed");
-    let wasm_path = target_dir
-        .join("wasm32-unknown-unknown")
-        .join("release")
-        .join("ratex_math_wasm.wasm");
+    // `target_dir` is done with: extend it in place rather than `join` a copy per component.
+    let mut wasm_path = target_dir;
+    wasm_path.extend(["wasm32-unknown-unknown", "release", "ratex_math_wasm.wasm"]);
     let wasm = std::fs::read(&wasm_path).expect("read compiled ratex_math_wasm.wasm");
     let deflated = miniz_oxide::deflate::compress_to_vec(&wasm, 9);
     eprintln!(

@@ -655,7 +655,8 @@ impl Scene {
         let translucent_top = last_contributor
             .as_ref()
             .is_some_and(|c| c.alpha > 0.0 && !c.opaque);
-        let contributors: Vec<PixelContribution> = ring.into_iter().collect();
+        // `Vec::from` reuses the ring's buffer in place; collecting would allocate and copy.
+        let contributors: Vec<PixelContribution> = Vec::from(ring);
         let contributors_truncated = total_contributors > contributors.len();
 
         PixelAttribution {
