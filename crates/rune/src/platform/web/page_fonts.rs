@@ -23,7 +23,7 @@ extern "C" {
 /// Validates and decodes a fetched web font payload (TTF, OTF, TTC, or WOFF2) with strict size
 /// bounds, logging a console warning and returning `None` for empty, oversized, or corrupt WOFF2
 /// inputs.
-pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
+pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str>) -> Option<Vec<u8>> {
     if bytes.is_empty() || bytes.len() > crate::text::MAX_WOFF2_DECOMPRESSED_BYTES {
         let msg = format!(
             "font {url} rejected (size {} bytes exceeds limit {} bytes)",
@@ -35,7 +35,7 @@ pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>) -> Option<Vec<u8>> 
             rune_core::diagnostic::DiagnosticSubsystem::Image,
             rune_core::diagnostic::DiagnosticSeverity::Degraded,
             rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
-            None,
+            window,
             &msg,
         );
         return None;
@@ -50,7 +50,7 @@ pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>) -> Option<Vec<u8>> 
                     rune_core::diagnostic::DiagnosticSubsystem::Image,
                     rune_core::diagnostic::DiagnosticSeverity::Degraded,
                     rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
-                    None,
+                    window,
                     &msg,
                 );
                 None

@@ -46,6 +46,7 @@ impl Browser {
     /// pages or pauses inline/document pages without exiting, so a later `webglcontextrestored`
     /// brings WebGL2 back. True when the app ended.
     pub(super) fn lost_device(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        self.islands.drain_lost_devices(&mut self.shared_webgpu);
         let mut loss = self.lost.borrow_mut().take();
         if loss.is_none()
             && self.webgl_watch.as_ref().is_some_and(health::WebglWatch::is_lost)
@@ -57,14 +58,7 @@ impl Browser {
         let Some(window) = self.window.clone() else { return false };
         let why = loss.reason();
         let window_key = self.running.borrow().as_ref().map(|r| r.window_key.clone());
-        let kind = if loss.is_webgl() { "WebGL2 context" } else { "WebGPU device" };
-        rune_core::diagnostic::emit(
-            rune_core::diagnostic::DiagnosticSubsystem::Gpu,
-            rune_core::diagnostic::DiagnosticSeverity::Error,
-            rune_core::diagnostic::DiagnosticCode::GpuDeviceLost,
-            window_key.as_deref(),
-            format!("the {kind} was lost ({why})"),
-        );
+        loss.emit_diagnostic(window_key.as_deref());
         if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
             self.enter_terminal_gpu_loss(why.to_owned());
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);

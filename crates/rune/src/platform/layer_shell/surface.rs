@@ -191,15 +191,10 @@ impl LayerSurface {
                 layer.set_keyboard_interactivity(KeyboardInteractivity::None);
                 surface.commit();
                 conn.flush().ok();
-                let msg = format!("overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys");
-                eprintln!("rune: {msg}");
-                rune_core::diagnostic::emit(
-                    rune_core::diagnostic::DiagnosticSubsystem::Overlay,
-                    rune_core::diagnostic::DiagnosticSeverity::Error,
-                    rune_core::diagnostic::DiagnosticCode::OverlayKeyboardWatchdogReleased,
-                    Some(namespace.as_str()),
-                    &msg,
-                );
+                Some(key_watchdog::ReleaseDiagnostic {
+                    window: Some(namespace.clone()),
+                    message: format!("overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"),
+                })
             });
         }
         if let Some(watchdog) = &self.key_watchdog { watchdog.arm_with(send); } else { send(); }

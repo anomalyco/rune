@@ -6,6 +6,18 @@ use super::super::{Wake, error, web_math};
 use super::IslandManager;
 
 impl IslandManager {
+    /// Drains pending device/context losses on mounted islands and emits `GpuDeviceLost` with each
+    /// island's window key (ignoring terminal uncaptured errors already reported as `GpuUncapturedError`).
+    pub(in crate::platform::web) fn drain_lost_devices(&mut self, shared_webgpu: &mut Option<crate::render::Gpu>) {
+        for slot in &self.slots {
+            let Some(loss) = slot.lost.borrow_mut().take() else { continue };
+            if loss.is_device_loss() && !loss.is_webgl() { *shared_webgpu = None; }
+            let key = slot.running.borrow().as_ref().map(|r| r.window_key.clone())
+                .or_else(|| slot.pending.as_ref().map(|p| p.window_key.clone()));
+            loss.emit_diagnostic(key.as_deref());
+        }
+    }
+
     /// Processes `IslandHandle::unmount()`, `IslandHandle::request_redraw()`, and independent
     /// `AppHandle` updates/closes across all islands.
     pub(in crate::platform::web) fn process_controls(&mut self, proxy: &EventLoopProxy<Wake>) {

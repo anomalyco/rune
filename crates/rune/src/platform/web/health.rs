@@ -126,7 +126,18 @@ fn emit_uncaptured_error(adapter: &str, kind: &str, message: &str) {
     );
 }
 
-type WebGlLostSlot = Arc<PageOnly<RefCell<Option<Box<dyn FnOnce(String)>>>>>;
+pub(super) fn emit_device_lost(is_webgl: bool, why: &str, window_key: Option<&str>) {
+    let kind = if is_webgl { "WebGL2 context" } else { "WebGPU device" };
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuDeviceLost,
+        window_key,
+        format!("the {kind} was lost ({why})"),
+    );
+}
+
+type WebGlLostSlot = Arc<PageOnly<RefCell<Option<Box<dyn FnOnce(String, bool)>>>>>;
 
 /// Restores Rune's web device-lost and uncaptured-error callbacks after an embedded renderer
 /// overwrites single-slot handlers on the shared `wgpu::Device`.
@@ -189,7 +200,7 @@ fn install_webgl2_callbacks(
             let PageOnly(slot) = &*on_lost_err;
             let taken = slot.borrow_mut().take();
             if let Some(lost) = taken {
-                lost(format!("uncaptured GPU error ({kind}): {message}, on WebGL2"));
+                lost(format!("uncaptured GPU error ({kind}): {message}, on WebGL2"), false);
             }
         }
     }));
@@ -199,7 +210,7 @@ fn install_webgl2_callbacks(
         let PageOnly(slot) = &*on_lost;
         let taken = slot.borrow_mut().take();
         if let Some(lost) = taken {
-            lost(format!("{reason:?}: {message}, on WebGL2"));
+            lost(format!("{reason:?}: {message}, on WebGL2"), true);
         }
     });
 }
@@ -211,12 +222,12 @@ pub(super) fn watch(
     device: &wgpu::Device,
     gpu_lost: Arc<AtomicBool>,
     terminal: bool,
-    lost: impl FnOnce(String) + 'static,
+    lost: impl FnOnce(String, bool) + 'static,
 ) -> WebRestore {
     if let Some(js) = js_device(device) {
         let adapter = gpu_summary(js);
         let log = RefCell::new(ErrorLog::default());
-        let lost_slot: std::rc::Rc<RefCell<Option<Box<dyn FnOnce(String)>>>> = std::rc::Rc::new(RefCell::new(Some(Box::new(lost))));
+        let lost_slot: std::rc::Rc<RefCell<Option<Box<dyn FnOnce(String, bool)>>>> = std::rc::Rc::new(RefCell::new(Some(Box::new(lost))));
         let on_error = {
             let adapter = adapter.clone();
             let lost_slot = std::rc::Rc::clone(&lost_slot);
@@ -231,7 +242,7 @@ pub(super) fn watch(
                     gpu_lost.store(true, Ordering::Release);
                     let taken = lost_slot.borrow_mut().take();
                     if let Some(lost) = taken {
-                        lost(format!("uncaptured GPU error ({kind}): {message}, on {adapter}"));
+                        lost(format!("uncaptured GPU error ({kind}): {message}, on {adapter}"), false);
                     }
                 }
             })
@@ -240,7 +251,7 @@ pub(super) fn watch(
             gpu_lost.store(true, Ordering::Release);
             let taken = lost_slot.borrow_mut().take();
             if let Some(lost) = taken {
-                lost(format!("{reason}: {message}, on {adapter}"));
+                lost(format!("{reason}: {message}, on {adapter}"), true);
             }
         });
         watch_gpu(js, on_error.as_ref().unchecked_ref(), on_lost.unchecked_ref(), terminal);

@@ -242,7 +242,8 @@ fn spin_warning_emits_surface_spin_detected_diagnostic_with_window_name() {
             meter.redraw(false);
             meter.presented();
         }
-        let _ = meter.tick(start + Duration::from_secs(second));
+        let warned = meter.tick(start + Duration::from_secs(second));
+        assert_eq!(warned.is_some(), second == 2);
     }
 
     let list = rune_core::sync::lock_unpoisoned(&seen);

@@ -125,7 +125,7 @@ impl ApplicationHandler<Wake> for Browser {
             let mut loaded = Vec::new();
             for (url, font) in fonts {
                 match wasm_bindgen_futures::JsFuture::from(font).await {
-                    Ok(bytes) => loaded.extend(super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec())),
+                    Ok(bytes) => loaded.extend(super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec(), None)),
                     Err(e) => {
                         web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e);
                         rune_core::diagnostic::emit(
@@ -161,6 +161,7 @@ impl ApplicationHandler<Wake> for Browser {
             Wake::Islands => {
                 self.islands.drain_queued(event_loop, &self.proxy, &mut self.shared_webgpu);
                 self.islands.try_start_ready(&self.proxy, &mut self.shared_webgpu);
+                self.islands.drain_lost_devices(&mut self.shared_webgpu);
                 self.islands.process_controls(&self.proxy);
                 if self.islands.should_exit_loop() { event_loop.exit(); }
                 return;

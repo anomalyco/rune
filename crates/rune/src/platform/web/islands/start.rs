@@ -95,7 +95,7 @@ impl IslandManager {
                     let mut loaded = Vec::new();
                     for (url, fut) in fetches {
                         match wasm_bindgen_futures::JsFuture::from(fut).await {
-                            Ok(bytes) => loaded.extend(super::super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec())),
+                            Ok(bytes) => loaded.extend(super::super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec(), Some(font_key.as_str()))),
                             Err(e) => {
                                 web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e);
                                 rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Image, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed, Some(font_key.as_str()), format!("font {url} did not load: {e:?}"));

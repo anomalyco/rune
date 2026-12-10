@@ -40,10 +40,13 @@ impl GpuSide {
     }
 }
 
-/// A GPU device or WebGL2 context loss waiting for `Browser::lost_device` to handle.
+/// A GPU device or WebGL2 context loss (or terminal uncaptured error) waiting for
+/// `Browser::lost_device` or `IslandManager::drain_lost_devices` to handle.
 pub(super) enum Loss {
     WebGpu(String),
     WebGl(String),
+    /// Terminal uncaptured GPU error already emitted as `DiagnosticCode::GpuUncapturedError`.
+    TerminalError(String),
 }
 
 impl Loss {
@@ -51,9 +54,19 @@ impl Loss {
         matches!(self, Loss::WebGl(_))
     }
 
+    pub(super) fn is_device_loss(&self) -> bool {
+        matches!(self, Loss::WebGpu(_) | Loss::WebGl(_))
+    }
+
     pub(super) fn reason(&self) -> &str {
         match self {
-            Loss::WebGpu(why) | Loss::WebGl(why) => why,
+            Loss::WebGpu(why) | Loss::WebGl(why) | Loss::TerminalError(why) => why,
+        }
+    }
+
+    pub(super) fn emit_diagnostic(&self, window_key: Option<&str>) {
+        if self.is_device_loss() {
+            health::emit_device_lost(self.is_webgl(), self.reason(), window_key);
         }
     }
 }
@@ -206,8 +219,14 @@ pub(super) fn gpu_side(
     let backend = gpu.adapter.get_info().backend;
     let is_gl = backend == wgpu::Backend::Gl;
     let watch_proxy = proxy.clone();
-    let restore = health::watch(&gpu.device, gpu.lost_flag(), policy == crate::GpuLossPolicy::Terminal, move |why| {
-        *lost.borrow_mut() = Some(if is_gl { Loss::WebGl(why) } else { Loss::WebGpu(why) });
+    let restore = health::watch(&gpu.device, gpu.lost_flag(), policy == crate::GpuLossPolicy::Terminal, move |why, is_device_loss| {
+        *lost.borrow_mut() = Some(if !is_device_loss {
+            Loss::TerminalError(why)
+        } else if is_gl {
+            Loss::WebGl(why)
+        } else {
+            Loss::WebGpu(why)
+        });
         watch_proxy.send_event(Wake::App).ok();
     });
     gpu.set_web_restore(restore);

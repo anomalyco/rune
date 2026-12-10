@@ -90,6 +90,7 @@ fn load(urls: Vec<String>, all_or_none: bool, share: bool, wake: impl FnOnce() +
                     match super::page_fonts::decode_fetched_font(
                         &url,
                         js_sys::Uint8Array::new(&bytes).to_vec(),
+                        None,
                     ) {
                         Some(decoded) => faces.push(decoded),
                         None if all_or_none => return,

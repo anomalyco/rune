@@ -426,13 +426,18 @@ impl PageStack {
         let mut frame = match result {
             Ok(frame) => frame,
             Err(err) => {
+                let window_key = self
+                    .slots
+                    .get(top_slot)
+                    .and_then(Option::as_deref)
+                    .map(AndroidPage::key);
                 let msg = format!("android page draw failed: {err}");
                 eprintln!("rune: {msg}");
                 rune_core::diagnostic::emit(
                     rune_core::diagnostic::DiagnosticSubsystem::Surface,
                     rune_core::diagnostic::DiagnosticSeverity::Error,
                     rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
-                    None,
+                    window_key,
                     &msg,
                 );
                 return None;

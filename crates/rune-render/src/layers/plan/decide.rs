@@ -213,8 +213,14 @@ impl Planner {
                 // No texture that size can be made: drawn unisolated beats failing the frame.
                 static LOGGED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                let first_log = !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
-                if first_log || rune_core::diagnostic::has_listeners() {
+                static EMITTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                let first_log = !LOGGED.load(std::sync::atomic::Ordering::Relaxed)
+                    && !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
+                let first_emit = !EMITTED.load(std::sync::atomic::Ordering::Relaxed)
+                    && rune_core::diagnostic::has_listeners()
+                    && !EMITTED.swap(true, std::sync::atomic::Ordering::Relaxed);
+                if first_log || first_emit {
                     let msg = format!(
                         "layer target {}x{} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
                         bucket[0], bucket[1],
@@ -222,13 +228,15 @@ impl Planner {
                     if first_log {
                         eprintln!("rune: {msg}");
                     }
-                    rune_core::diagnostic::emit(
-                        rune_core::diagnostic::DiagnosticSubsystem::Shader,
-                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                        rune_core::diagnostic::DiagnosticCode::ShaderLayerInlineFallback,
-                        None,
-                        &msg,
-                    );
+                    if first_emit {
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                            rune_core::diagnostic::DiagnosticCode::ShaderLayerInlineFallback,
+                            None,
+                            &msg,
+                        );
+                    }
                 }
                 Disposition::Inline
             } else {
