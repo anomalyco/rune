@@ -581,7 +581,7 @@ pub(crate) struct PrivateStagingDir {
 impl PrivateStagingDir {
     pub(crate) fn create(prefix: &str) -> Result<Self, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
+        use std::time::UNIX_EPOCH;
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -596,7 +596,7 @@ impl PrivateStagingDir {
         }
         for _ in 0..64 {
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = SystemTime::now()
+            let nanos = rune_core::time::system_now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as u64);
             let candidate = base.join(format!("{prefix}-{pid}-{seq}-{nanos:x}"));
