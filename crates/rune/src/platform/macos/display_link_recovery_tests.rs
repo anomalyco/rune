@@ -228,7 +228,13 @@ fn wake_signal_marks_stale_silently_when_idle_or_sleeping_and_coalesces_running_
 
 #[test]
 fn display_link_native_source_detaches_callback_observes_wake_and_avoids_instant_now() {
-    let link_src = include_str!("../display_link.rs");
+    let link_src = concat!(
+        include_str!("../display_link/mod.rs"),
+        include_str!("../display_link/backend.rs"),
+        include_str!("../display_link/callback.rs"),
+        include_str!("../display_link/slots.rs"),
+        include_str!("../display_link/timing.rs"),
+    );
     let rec_src = include_str!("display_link_recovery.rs");
     assert!(
         link_src.contains("link.set_output_callback(None, std::ptr::null_mut())"),

@@ -170,20 +170,20 @@ mod live {
         )
     }
 
-    pub(super) fn read() -> Option<SystemAccent> {
+    pub(in super::super) fn read() -> Option<SystemAccent> {
         let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
         read_from(&settings)
     }
 
-    pub(super) fn current() -> SystemAccent {
+    pub(in super::super) fn current() -> SystemAccent {
         CACHE.get_or_init(read)
     }
 
-    pub(super) fn reread() -> SystemAccent {
+    pub(in super::super) fn reread() -> SystemAccent {
         CACHE.reread(read)
     }
 
-    pub(super) fn refresh() {
+    pub(in super::super) fn refresh() {
         if CACHE.refresh_if(true, read) {
             redraw_windows();
         }
@@ -200,7 +200,7 @@ mod live {
         }
     }
 
-    pub(super) fn follow(window: &Arc<Window>) {
+    pub(in super::super) fn follow(window: &Arc<Window>) {
         let weak = Arc::downgrade(window);
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         windows.retain(|w| w.strong_count() > 0);
