@@ -694,12 +694,12 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
 
 #[test]
 fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
-    let default_line = |manifest: &str, name: &str| {
+    fn default_line<'a>(manifest: &'a str, name: &str) -> &'a str {
         manifest
             .lines()
             .find(|line| line.trim_start().starts_with("default = ["))
             .unwrap_or_else(|| panic!("{name} must define default features"))
-    };
+    }
 
     let rune = include_str!("../../Cargo.toml").replace("\r\n", "\n");
     let rune_default = default_line(&rune, "crates/rune/Cargo.toml");

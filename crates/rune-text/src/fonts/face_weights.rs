@@ -65,7 +65,10 @@ pub(crate) fn register_blob(
 ) -> Vec<FamilyId> {
     let faces = DECLARED.lock().map_or(&[][..], |d| *d);
     let blob = if super::woff2::is_woff2(data) {
-        let Ok(decoded) = super::woff2::decode_woff2(data) else {
+        let Some(decoded) = super::woff2::decode_woff2_for_registration(
+            data,
+            super::woff2::MAX_WOFF2_DECOMPRESSED_BYTES,
+        ) else {
             return Vec::new();
         };
         Blob::new(Arc::new(Arc::<[u8]>::from(decoded)))

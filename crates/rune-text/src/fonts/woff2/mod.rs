@@ -191,12 +191,41 @@ pub fn decode_woff2_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>
 /// Without the opt-in `woff2` feature on native targets, non-WOFF2 inputs return
 /// [`Woff2Error::InvalidSignature`] and WOFF2 containers return [`Woff2Error::Unsupported`].
 #[cfg(not(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown"))))]
-pub fn decode_woff2_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, Woff2Error> {
-    let _ = max_bytes;
+pub fn decode_woff2_with_limit(bytes: &[u8], _max_bytes: usize) -> Result<Vec<u8>, Woff2Error> {
     if bytes.len() < 4 || !is_woff2(bytes) {
         return Err(Woff2Error::InvalidSignature);
     }
     Err(Woff2Error::Unsupported)
+}
+
+#[cfg(not(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown"))))]
+fn warn_woff2_disabled_once() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "rune-text: dropping WOFF2 font because native WOFF2 decoding is disabled; enable the `woff2` Cargo feature"
+        );
+    }
+}
+
+/// Decodes a WOFF2 font for registration, emitting a one-time stderr warning when a WOFF2 font
+/// is dropped because the opt-in native `woff2` Cargo feature is disabled.
+pub(crate) fn decode_woff2_for_registration(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    #[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        decode_woff2_with_limit(bytes, max_bytes).ok()
+    }
+    #[cfg(not(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown"))))]
+    {
+        match decode_woff2_with_limit(bytes, max_bytes) {
+            Ok(decoded) => Some(decoded),
+            Err(Woff2Error::Unsupported) => {
+                warn_woff2_disabled_once();
+                None
+            }
+            Err(_) => None,
+        }
+    }
 }
 
 /// Normalizes owned/shared font bytes for registration: passes raw SFNT bytes through untouched
@@ -207,7 +236,7 @@ pub(crate) fn decode_if_woff2(bytes: Arc<[u8]>, max_bytes: usize) -> Option<Arc<
         return None;
     }
     if is_woff2(&bytes) {
-        decode_woff2_with_limit(&bytes, max_bytes).ok().map(Arc::from)
+        decode_woff2_for_registration(&bytes, max_bytes).map(Arc::from)
     } else {
         Some(bytes)
     }
@@ -221,7 +250,7 @@ pub(crate) fn normalize_static_font(data: &'static [u8]) -> Option<Blob<u8>> {
         return None;
     }
     if is_woff2(data) {
-        let decoded = decode_woff2_with_limit(data, MAX_WOFF2_DECOMPRESSED_BYTES).ok()?;
+        let decoded = decode_woff2_for_registration(data, MAX_WOFF2_DECOMPRESSED_BYTES)?;
         Some(Blob::new(Arc::new(Arc::<[u8]>::from(decoded))))
     } else {
         Some(Blob::new(Arc::new(data)))
