@@ -58,7 +58,9 @@ impl Stagger {
             StaggerFrom::Index(i) => i.min(count - 1) as f32,
         };
         let distance = (index as f32 - origin).abs();
-        let max = (0..count).map(|i| (i as f32 - origin).abs()).fold(0.0, f32::max);
+        // `origin` lies in `[0, count - 1]`, so the farthest item is one of the two ends:
+        // O(1) instead of an O(count) scan per item (O(count²) per stagger).
+        let max = origin.max((count - 1) as f32 - origin);
         let d = match self.ease {
             Some(e) if max > 0.0 => e.eval(distance / max) * max,
             _ => distance,

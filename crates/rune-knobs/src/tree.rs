@@ -257,7 +257,11 @@ impl Knobs {
             _ => return,
         };
         if let Some(grp) = groups.get(g) {
-            self.group = Some(grp.name.to_owned());
+            // Reuse the held name's buffer: arrow keys mostly stay inside one group.
+            match &mut self.group {
+                Some(held) => grp.name.clone_into(held),
+                None => self.group = Some(grp.name.to_owned()),
+            }
             self.cursor = i;
         }
     }

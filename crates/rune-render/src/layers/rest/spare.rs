@@ -33,11 +33,19 @@ impl Layers {
         max_targets: usize,
         max_bytes: u64,
     ) {
+        // One pass: drop aged or oversized spares and total the survivors' bytes.
+        let mut bytes: u64 = 0;
         self.spare.retain(|t| {
-            stamp.saturating_sub(t.last_used) < grace_frames
-                && Renderer::target_bytes(t) <= max_bytes
+            if stamp.saturating_sub(t.last_used) >= grace_frames {
+                return false;
+            }
+            let b = Renderer::target_bytes(t);
+            let keep = b <= max_bytes;
+            if keep {
+                bytes += b;
+            }
+            keep
         });
-        let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
         while bytes > max_bytes || self.spare.len() > max_targets {
             let oldest = self
                 .spare

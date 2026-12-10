@@ -69,7 +69,10 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
                 let Value::Object(map) = value else {
                     return Err(invalid(format!("{} is not a JSON object", path.display())));
                 };
-                merged.extend(map.into_iter().filter_map(|(key, value)| Some((key, value.as_str()?.to_owned()))));
+                merged.extend(map.into_iter().filter_map(|(key, value)| match value {
+                    Value::String(text) => Some((key, text)),
+                    _ => None,
+                }));
             }
             Ok(merged)
         })

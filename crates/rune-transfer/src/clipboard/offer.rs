@@ -178,8 +178,10 @@ impl ClipboardOffer {
 
     /// Adds plain UTF-8 text (`text/plain;charset=utf-8` and `text/plain`) sharing one buffer.
     pub fn text(mut self, text: impl Into<String>) -> Self {
-        let shared: Arc<[u8]> = Arc::from(text.into().into_bytes());
-        if shared.len() <= MAX_FORMAT_BYTES {
+        let text: String = text.into();
+        // Check the cap before copying the bytes into the shared `Arc<[u8]>`.
+        if text.len() <= MAX_FORMAT_BYTES {
+            let shared: Arc<[u8]> = Arc::from(text.into_bytes());
             self.insert(MIME_TEXT_UTF8.to_owned(), OfferData::Eager(shared.clone()));
             self.insert(MIME_TEXT_PLAIN.to_owned(), OfferData::Eager(shared));
         }
