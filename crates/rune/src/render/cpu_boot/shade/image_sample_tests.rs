@@ -534,7 +534,8 @@ fn image_under_occluder_and_inside_opacity_layer_matches_reference() {
         }
     }
     let mut actual_occ = vec![0u8; (w * h * 4) as usize];
-    let scene_occ = Scene::new(&[img, occluder], &atlas, &images, (w, h), clear).srgb_blend(true);
+    let insts = [img, occluder];
+    let scene_occ = Scene::new(&insts, &atlas, &images, (w, h), clear).srgb_blend(true);
     let r_occ = paint(&scene_occ, &mut Target::new(&mut actual_occ, w, h), 1)
         .expect("paints occluded 1:1 image");
     assert_eq!(actual_occ, expected_occ);
