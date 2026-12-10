@@ -277,6 +277,9 @@ impl RuntimeCore {
             self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
         );
+        if flights_active {
+            self.paint.fast.invalidate_upload_prefix();
+        }
         animating |= source(flights_active, AnimSource::TEXT_FLIGHT);
         // A launch that lands fast still leaves its input's placeholder fading back in.
         animating |= source(self.motion.launches().placeholder_fading(self.t, self.reduced_motion), AnimSource::TEXT_FLIGHT);

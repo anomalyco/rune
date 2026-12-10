@@ -332,8 +332,57 @@ pub fn diff_with_shadow(
     occ_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
 ) -> DiffOutcome {
-    let shared = instances.len().min(held.len());
-    let same_len = instances.len() == held.len();
+    diff_with_shadow_from(
+        buffer,
+        held,
+        scratch,
+        staging,
+        instances,
+        occ_valid,
+        layer_scopes,
+        0,
+    )
+    .0
+}
+
+/// Like [`diff_with_shadow`], skipping block and slot comparisons over a certified unchanged
+/// same-offset prefix `[0..skip_prefix)` (clamped to `instances.len().min(held.len())`) and
+/// returning `(outcome, compared_instances)`.
+#[allow(clippy::too_many_arguments)]
+pub fn diff_with_shadow_from(
+    buffer: &wgpu::Buffer,
+    held: &mut Vec<Instance>,
+    scratch: &mut Vec<Instance>,
+    staging: &Staging,
+    instances: &[Instance],
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+    skip_prefix: usize,
+) -> (DiffOutcome, u64) {
+    diff_shadow_with(
+        held,
+        instances,
+        occ_valid,
+        layer_scopes,
+        skip_prefix,
+        |start, slice| image_fast::write_promoted(buffer, staging, scratch, start, slice),
+    )
+}
+
+/// Pure shadow-diff engine invoked by [`diff_with_shadow_from`], parameterized over `emit_span`
+/// so both live GPU staging and deterministic CPU equivalence tests run the single canonical loop.
+pub fn diff_shadow_with(
+    held: &mut Vec<Instance>,
+    instances: &[Instance],
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+    skip_prefix: usize,
+    mut emit_span: impl FnMut(usize, &[Instance]),
+) -> (DiffOutcome, u64) {
+    let prev_len = held.len();
+    let shared = instances.len().min(prev_len);
+    let prefix = skip_prefix.min(shared);
+    let same_len = instances.len() == prev_len;
     let mut outcome = DiffOutcome {
         rebatch: !same_len,
         layer_structure_changed: !same_len || layer_scopes.is_none(),
@@ -345,23 +394,83 @@ pub fn diff_with_shadow(
     let scopes = layer_scopes.unwrap_or(&[]);
     held.resize(instances.len(), Instance::zeroed());
     let mut open: Option<std::ops::Range<usize>> = None;
-    for start in (0..shared).step_by(BLOCK) {
-        let end = (start + BLOCK).min(shared);
-        let differs = |i: &usize| !same(&instances[*i..=*i], &held[*i..=*i]);
-        // The first instance alone, so a block that all moved costs one compare to find.
-        let first = if differs(&start) { start } else if same(&instances[start..end], &held[start..end]) { continue } else {
-            (start + 1..end).find(differs).unwrap_or(start)
+    let mut compared = 0u64;
+
+    let mut scan_subblock = |sub_start: usize, end: usize, compared: &mut u64| {
+        if sub_start >= end {
+            return;
+        }
+        *compared += 1;
+        let first = if !same(&instances[sub_start..=sub_start], &held[sub_start..=sub_start]) {
+            sub_start
+        } else if sub_start + 1 >= end {
+            return;
+        } else {
+            *compared += (end - (sub_start + 1)) as u64;
+            if same(&instances[sub_start + 1..end], &held[sub_start + 1..end]) {
+                return;
+            }
+            (sub_start + 1..end)
+                .find(|&i| {
+                    *compared += 1;
+                    !same(&instances[i..=i], &held[i..=i])
+                })
+                .unwrap_or(sub_start + 1)
         };
-        let last = (first..end).rfind(differs).map_or(end, |i| i + 1);
-        join_shadow(buffer, held, scratch, staging, instances, &mut open, first..last, scopes, &mut outcome);
+        let last = (first + 1..end)
+            .rfind(|&i| {
+                *compared += 1;
+                !same(&instances[i..=i], &held[i..=i])
+            })
+            .map_or(first + 1, |i| i + 1);
+        join_shadow_with(
+            held,
+            instances,
+            &mut open,
+            first..last,
+            scopes,
+            &mut outcome,
+            compared,
+            &mut emit_span,
+        );
+    };
+
+    let aligned_block = (prefix / BLOCK) * BLOCK;
+    let first_full_block = if prefix > aligned_block {
+        let block_end = (aligned_block + BLOCK).min(shared);
+        scan_subblock(prefix, block_end, &mut compared);
+        aligned_block + BLOCK
+    } else {
+        aligned_block
+    };
+    for start in (first_full_block..shared).step_by(BLOCK) {
+        let end = (start + BLOCK).min(shared);
+        scan_subblock(start, end, &mut compared);
     }
     if instances.len() > shared {
-        join_shadow(buffer, held, scratch, staging, instances, &mut open, shared..instances.len(), scopes, &mut outcome);
+        join_shadow_with(
+            held,
+            instances,
+            &mut open,
+            shared..instances.len(),
+            scopes,
+            &mut outcome,
+            &mut compared,
+            &mut emit_span,
+        );
     }
     if let Some(span) = open {
-        write_shadow_span(buffer, held, scratch, staging, instances, span, scopes, &mut outcome);
+        write_shadow_span_with(
+            held,
+            instances,
+            span,
+            scopes,
+            &mut outcome,
+            &mut compared,
+            &mut emit_span,
+        );
     }
-    outcome
+    (outcome, compared)
 }
 
 /// Diffs `instances` purely via per-[`BLOCK`] `hashes` (zero `Vec<Instance>` shadow), writing only
@@ -493,37 +602,35 @@ fn note_changed_slot(idx: u32, old: &Instance, new: &Instance, scopes: &[(u32, u
 }
 
 #[allow(clippy::too_many_arguments)]
-fn join_shadow(
-    buffer: &wgpu::Buffer,
+fn join_shadow_with(
     held: &mut [Instance],
-    scratch: &mut Vec<Instance>,
-    staging: &Staging,
     instances: &[Instance],
     open: &mut Option<std::ops::Range<usize>>,
     span: std::ops::Range<usize>,
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
+    compared: &mut u64,
+    emit_span: &mut impl FnMut(usize, &[Instance]),
 ) {
     match open {
         Some(o) if span.start <= o.end + BLOCK => o.end = span.end,
         _ => {
             if let Some(o) = open.replace(span) {
-                write_shadow_span(buffer, held, scratch, staging, instances, o, scopes, outcome);
+                write_shadow_span_with(held, instances, o, scopes, outcome, compared, emit_span);
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_shadow_span(
-    buffer: &wgpu::Buffer,
+fn write_shadow_span_with(
     held: &mut [Instance],
-    scratch: &mut Vec<Instance>,
-    staging: &Staging,
     instances: &[Instance],
     span: std::ops::Range<usize>,
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
+    compared: &mut u64,
+    emit_span: &mut impl FnMut(usize, &[Instance]),
 ) {
     let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
     for (offset, (h, i)) in held[span.clone()].iter().zip(&instances[span.clone()]).enumerate() {
@@ -532,14 +639,18 @@ fn write_shadow_span(
         }
         if !outcome.rebatch
             && (params(h) != params(i)
-                || (matches!(i.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph)) && RunKind::of(h) != RunKind::of(i)))
+                || (matches!(i.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph))
+                    && RunKind::of(h) != RunKind::of(i)))
         {
             outcome.rebatch = true;
         }
         if outcome.invalidate_occlusion && outcome.layers_touched {
-            if outcome.rebatch && outcome.layer_structure_changed { break; }
+            if outcome.rebatch && outcome.layer_structure_changed {
+                break;
+            }
             continue;
         }
+        *compared += 1;
         if same(std::slice::from_ref(h), std::slice::from_ref(i)) {
             continue;
         }
@@ -548,5 +659,5 @@ fn write_shadow_span(
     held[span.clone()].copy_from_slice(&instances[span.clone()]);
     outcome.uploaded_spans += 1;
     outcome.uploaded_instances += span.len() as u64;
-    image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
+    emit_span(span.start, &instances[span]);
 }

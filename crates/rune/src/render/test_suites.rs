@@ -328,5 +328,6 @@ mod upload_suite {
     mod occlude_skip_tests;
     mod occlude_tests;
     mod pixels_tests;
+    mod prefix_tests;
     mod tests;
 }

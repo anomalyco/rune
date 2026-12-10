@@ -446,6 +446,7 @@ impl RuntimeCore {
         }
         self.clear_versioned_shape_frame_revs();
         self.paint.keep.cycles.begin(self.commit.commits);
+        self.paint.fast.invalidate_upload_prefix();
         let total = self.tree.nodes.len();
         let misses = patches.len().min(total);
         self.paint.keep.frame_hits = (total - misses).min(u32::MAX as usize) as u32;

@@ -311,6 +311,43 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn next_instances_with_prefix(
+        &mut self,
+        paint: u64,
+        patched: Option<Vec<u32>>,
+        prefix: Option<UploadPrefixProof>,
+        instances: &[Instance],
+    ) {
+        self.core
+            .next_instances_with_prefix(paint, patched, prefix, instances);
+    }
+
+    /// Cumulative telemetry for verified same-offset prefix skipping and shadow diffing.
+    #[inline]
+    pub fn upload_prefix_stats(&self) -> UploadPrefixStats {
+        self.core.upload_prefix_stats()
+    }
+
+    /// Atomically returns and zeroes [`Self::upload_prefix_stats`].
+    #[inline]
+    pub fn take_upload_prefix_stats(&mut self) -> UploadPrefixStats {
+        self.core.take_upload_prefix_stats()
+    }
+
+    /// Resets [`Self::upload_prefix_stats`] to zero.
+    #[inline]
+    pub fn reset_upload_prefix_stats(&mut self) {
+        self.core.reset_upload_prefix_stats();
+    }
+
+    /// Forces full bit-for-bit `[0..prefix_len)` shadow comparison whenever a prefix skip fires,
+    /// even when `debug_assertions` are disabled.
+    #[inline]
+    pub fn set_strict_upload_prefix_check(&mut self, strict: bool) {
+        self.core.set_strict_upload_prefix_check(strict);
+    }
+
+    #[inline]
     pub fn uber_shader(&self) -> &'static str {
         self.core.uber_shader()
     }

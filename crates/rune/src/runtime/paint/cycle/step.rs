@@ -176,6 +176,7 @@ impl RuntimeCore {
         // wakes or input ask, each of which takes an ordinary frame.
         self.clock = wall;
         let _ = self.text.mask_cache_frame(false);
+        self.paint.fast.invalidate_upload_prefix();
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
         if let Some(bridge) = self.paint.present.as_deref_mut()
@@ -322,6 +323,7 @@ impl RuntimeCore {
         self.t = t;
         self.scene.set_time(t);
         let _ = self.text.mask_cache_frame(false);
+        self.paint.fast.invalidate_upload_prefix();
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
         self.apply_rotations(&turns, &mut patched);

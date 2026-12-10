@@ -729,13 +729,7 @@ impl state::PaintState {
     }
 }
 
-pub(in crate::runtime::paint) fn rest_paint_state(
-    ps: &mut state::PaintState,
-    live_nodes: usize,
-    live_inst: usize,
-    idle_rest: bool,
-    tree: &types::TreeState,
-) {
+pub(in crate::runtime::paint) fn rest_paint_state(ps: &mut state::PaintState, live_nodes: usize, live_inst: usize, idle_rest: bool, tree: &types::TreeState) {
     use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
     let nf = (live_nodes.saturating_mul(2)).max(64);
     shrink_vec(&mut ps.inh_scratch, nf); shrink_vec(&mut ps.inh_cold, 32); shrink_vec(&mut ps.drawn, nf);
@@ -785,29 +779,20 @@ impl RuntimeCore {
     /// scene-wide, the element and its ancestors have no key, or `PaintKeep` did not record spans.
     ///
     /// Called only on the cold `NeedsGpu` refusal path so normal frames allocate nothing.
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
-        allow(dead_code)
-    )]
-    pub(crate) fn needs_gpu_element_label(
-        &self,
-        why: crate::render::cpu_boot::NeedsGpu,
-        instance_index: Option<usize>,
-    ) -> Option<String> {
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> {
         let node_idx = if let Some(idx) = instance_index {
             self.paint.keep.node_for_instance(&self.tree.nodes, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
-            self.tree.nodes.iter().enumerate().find_map(|(i, n)| {
-                (n.vis.surface.is_some() && self.paint.seen.get(i).copied().unwrap_or(false))
-                    .then_some(i)
-            })?
-        } else {
-            return None;
-        };
+            self.tree.nodes.iter().enumerate().find_map(|(i, n)| (n.vis.surface.is_some() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i))?
+        } else { return None; };
         let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
         (!label.is_empty()).then_some(label)
     }
 }
+
+#[path = "build/upload_prefix.rs"]
+mod upload_prefix;
 
 #[cfg(test)]
 #[path = "keep_scan_tests.rs"]

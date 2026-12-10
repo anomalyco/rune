@@ -104,6 +104,7 @@ impl RuntimeCore {
     #[inline(always)]
     pub(super) fn begin_paint_frame(&mut self, s: f32) -> PaintFrameInit {
         self.begin_retained_paint();
+        self.begin_upload_prefix_frame();
         self.keep_swap();
         self.instances.clear();
         // Quads a text hasn't drawn with for a while go, with the layouts they hold.
@@ -577,6 +578,7 @@ impl RuntimeCore {
             self.paint.videos_active = true;
         }
         if self.track_marks { self.marks.resize(self.instances.len(), 0); }
+        self.finish_upload_prefix_frame();
         self.stats.glyphs = glyph_count;
         self.ambient = ambient;
         // A live transform can change hover paint with no handler and no running spring.
