@@ -2,6 +2,13 @@
 
 /// Normalizes a relative path to POSIX forward slashes without a leading `./`.
 pub fn normalize_rel(path: &str) -> String {
+    segments(path).join("/")
+}
+
+/// `path`'s segments as [`normalize_rel`] folds them, borrowed from `path`: exactly what
+/// `normalize_rel(path).split('/')` yields (none when that is empty), without building and
+/// re-splitting the joined `String`. No segment is empty or holds a separator.
+fn segments(path: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     for seg in path.split(['/', '\\']) {
         match seg {
@@ -16,30 +23,22 @@ pub fn normalize_rel(path: &str) -> String {
             other => parts.push(other),
         }
     }
-    parts.join("/")
+    parts
 }
 
 /// Returns `true` if `path` matches `pattern` with segment-aware globbing:
 /// `*`, `?`, and `[...]` match within one path segment, and `**` matches zero or more segments.
 pub fn matches(path: &str, pattern: &str) -> bool {
-    let norm_path = normalize_rel(path);
-    let norm_pat = normalize_rel(pattern);
-    let path_segs: Vec<&str> = if norm_path.is_empty() {
-        Vec::new()
-    } else {
-        norm_path.split('/').collect()
-    };
-    let pat_segs: Vec<&str> = if norm_pat.is_empty() {
-        Vec::new()
-    } else {
-        norm_pat.split('/').collect()
-    };
-    match_segments(&path_segs, &pat_segs)
+    match_segments(&segments(path), &segments(pattern))
 }
 
-/// Returns `true` if `path` matches any glob in `patterns`.
+/// Returns `true` if `path` matches any glob in `patterns`, splitting `path` once for all
+/// of them.
 pub fn matches_any(path: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|pat| matches(path, pat))
+    let path_segs = segments(path);
+    patterns
+        .iter()
+        .any(|pat| match_segments(&path_segs, &segments(pat)))
 }
 
 fn match_segments(path: &[&str], pat: &[&str]) -> bool {

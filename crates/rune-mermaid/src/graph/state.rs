@@ -394,25 +394,32 @@ impl Parser {
         }
         for e in 0..self.d.edges.len() {
             let (from, to) = (self.d.edges[e].from, self.d.edges[e].to);
-            let from = moves.get(&from).map_or_else(|| vec![from], |m| m.1.clone());
-            let to = moves.get(&to).map_or_else(|| vec![to], |m| m.0.clone());
+            // Borrow the moved ends (or the one end itself) instead of a fresh `Vec` per edge.
+            let from: &[usize] = moves
+                .get(&from)
+                .map_or(std::slice::from_ref(&from), |m| m.1.as_slice());
+            let to: &[usize] = moves
+                .get(&to)
+                .map_or(std::slice::from_ref(&to), |m| m.0.as_slice());
             (self.d.edges[e].from, self.d.edges[e].to) = (from[0], to[0]);
-            self.hold_regions(&from, &to);
+            self.hold_regions(from, to);
         }
-        let mut remap = Vec::with_capacity(self.d.states.len());
+        // A dense mask of the states that go, so the remap and `retain` index instead of hashing.
+        let mut gone = vec![false; self.d.states.len()];
+        for &i in moves.keys() {
+            gone[i] = true;
+        }
+        let mut remap = Vec::with_capacity(gone.len());
         let mut kept = 0;
-        for i in 0..self.d.states.len() {
+        for &g in &gone {
             remap.push(kept);
-            kept += usize::from(!moves.contains_key(&i));
+            kept += usize::from(!g);
         }
         for e in &mut self.d.edges {
             (e.from, e.to) = (remap[e.from], remap[e.to]);
         }
-        let mut i = 0;
-        self.d.states.retain(|_| {
-            i += 1;
-            !moves.contains_key(&(i - 1))
-        });
+        let mut gone = gone.into_iter();
+        self.d.states.retain(|_| !gone.next().unwrap_or(false));
         self.ids.clear();
     }
 

@@ -97,15 +97,33 @@ fn blur3(v: &[f32], radius: f32, wrap: bool) -> Vec<f32> {
     }
     let mut a = v.to_vec();
     let mut b = vec![0.0f32; v.len()];
-    let at = |a: &[f32], i: i64| -> f32 {
-        if wrap { a[i.rem_euclid(n) as usize] } else { a[i.clamp(0, n - 1) as usize] }
+    let idx = |i: i64| -> usize {
+        if wrap {
+            i.rem_euclid(n) as usize
+        } else {
+            i.clamp(0, n - 1) as usize
+        }
     };
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let last = v.len() - 1;
     for _ in 0..3 {
-        let mut acc: f32 = (-r..=r).map(|k| at(&a, k)).sum();
-        let inv = 1.0 / (2 * r + 1) as f32;
-        for i in 0..n {
-            b[i as usize] = acc * inv;
-            acc += at(&a, i + r + 1) - at(&a, i - r);
+        let mut acc: f32 = (-r..=r).map(|k| a[idx(k)]).sum();
+        // The window's entering (`hi`, sample `i + r + 1`) and leaving (`lo`, sample `i - r`)
+        // indices step by one per output, wrapping or clamping at the ends: the same samples
+        // the per-sample `rem_euclid`/`clamp` picked, without an `i64` division per step.
+        let (mut lo, mut hi) = (idx(-r), idx(r + 1));
+        let mut logical_lo = -r;
+        for out in b.iter_mut() {
+            *out = acc * inv;
+            acc += a[hi] - a[lo];
+            if wrap {
+                hi = if hi == last { 0 } else { hi + 1 };
+                lo = if lo == last { 0 } else { lo + 1 };
+            } else {
+                hi = (hi + 1).min(last);
+                logical_lo += 1;
+                lo = logical_lo.max(0) as usize;
+            }
         }
         std::mem::swap(&mut a, &mut b);
     }

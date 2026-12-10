@@ -44,8 +44,10 @@ pub(super) fn order_layers(
     }
     align_clusters(&mut layers, node_chains, parents);
     let mut best = layers.clone();
-    let mut best_x = crossings(&layers, nodes);
+    // One set of scratch buffers for every crossing count and sweep below.
     let mut pos = vec![0usize; nodes.len()];
+    let (mut edges, mut bit) = (Vec::new(), Vec::new());
+    let mut best_x = crossings_with(&layers, nodes, &mut pos, &mut edges, &mut bit);
     for it in 0..16 {
         if best_x == 0 {
             break;
@@ -69,7 +71,7 @@ pub(super) fn order_layers(
             }
         }
         align_clusters(&mut layers, node_chains, parents);
-        let x = crossings(&layers, nodes);
+        let x = crossings_with(&layers, nodes, &mut pos, &mut edges, &mut bit);
         if x < best_x {
             best_x = x;
             for (dst, src) in best.iter_mut().zip(&layers) {
@@ -232,10 +234,22 @@ fn align_clusters(layers: &mut [Vec<usize>], chains: &[&[usize]], parents: &[Opt
 }
 
 pub(super) fn crossings(layers: &[Vec<usize>], nodes: &[LNode]) -> usize {
-    let pos = positions(layers, nodes.len());
+    let mut pos = vec![0usize; nodes.len()];
+    crossings_with(layers, nodes, &mut pos, &mut Vec::new(), &mut Vec::new())
+}
+
+/// [`crossings`] into caller scratch: `pos` (one slot per node, refilled with each node's
+/// place in `layers`), `edges` and `bit`, so the sweeps' repeated counts reuse three buffers
+/// instead of allocating them on every call.
+fn crossings_with(
+    layers: &[Vec<usize>],
+    nodes: &[LNode],
+    pos: &mut [usize],
+    edges: &mut Vec<(usize, usize)>,
+    bit: &mut Vec<usize>,
+) -> usize {
+    fill_positions(layers, pos);
     let mut total = 0;
-    let mut edges: Vec<(usize, usize)> = Vec::new();
-    let mut bit: Vec<usize> = Vec::new();
     for layer in layers {
         edges.clear();
         for &v in layer {
