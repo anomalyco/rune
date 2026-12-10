@@ -1,6 +1,5 @@
 //! GPU pipeline cache, uniform ABI, background compilation worker, and offscreen scratch pass for
 //! per-element custom WGSL fragment shaders (`El::shader`).
-use std::mem::size_of;
 
 pub mod abi;
 pub mod worker;
@@ -38,8 +37,8 @@ pub struct CacheEntry {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<CompileState>() <= size_of::<wgpu::RenderPipeline>() + 8);
-    assert!(size_of::<CacheEntry>() <= 40);
+    assert!(std::mem::size_of::<CompileState>() <= std::mem::size_of::<wgpu::RenderPipeline>() + 8);
+    assert!(std::mem::size_of::<CacheEntry>() <= 40);
 };
 
 /// Bounded LRU pipeline cache for custom per-element WGSL fragment shaders.
