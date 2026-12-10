@@ -449,3 +449,214 @@ pub(in crate::runtime::paint) fn rounded_contains(
             || (dx == 0.0 && dy == 0.0 && oq[k] == iq[k] && corner_fits_cut(i_rect, o_rect, oq[k]))
     })
 }
+
+#[inline(always)]
+fn clamp_signed_radii(edges: [f32; 4], radii: [f32; 4]) -> [f32; 4] {
+    let half = ((edges[2] - edges[0]) * 0.5).min((edges[3] - edges[1]) * 0.5).max(0.0);
+    radii.map(|r| {
+        if !r.is_finite() || r == 0.0 {
+            0.0
+        } else {
+            r.abs().min(half).copysign(r)
+        }
+    })
+}
+
+/// Returns `(edges, radii)` when `inst` already anti-aliases its own outer boundary via
+/// `clamp(0.5 - sd_rounded(p - center, half, inst.radii), 0, 1)`.
+#[inline(always)]
+fn rounded_box_shape(inst: &Instance) -> Option<([f32; 4], [f32; 4])> {
+    let [x, y, w, h] = inst.rect;
+    if !(w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let ok = match inst.kind()? {
+        crate::render::Kind::Rect => !(inst.uv[2] == 0.0 && inst.uv[3] < 0.0) && inst.params[2] <= 0.5,
+        crate::render::Kind::Gradient => inst.params[2] <= 0.5,
+        crate::render::Kind::Radial => !(inst.uv[2] == 0.0 && inst.uv[3] != 0.0) && inst.params[2] <= 0.5,
+        crate::render::Kind::Dashed => inst.uv[3] <= 0.5 && inst.params[2] <= 0.5,
+        crate::render::Kind::Inset | crate::render::Kind::Image | crate::render::Kind::BackdropBlur => true,
+        _ => false,
+    };
+    ok.then_some(([x, y, x + w, y + h], inst.radii))
+}
+
+/// Returns the subset of `clip_radii` that `clip_edges` still needs to mask when the primitive
+/// itself already clips its outer boundary to rounded rectangle `(shape_edges, shape_radii)`.
+///
+/// Any corner where the primitive sits flush on the clip corner (`dx == 0 && dy == 0`, or a
+/// sub-pixel concentric inset `0 < dx < 1 && 0 < dy < 1` such as `border_paint::fill_under` under
+/// a 1 px border) with the same curve style (circular vs. continuous) and an equal or tighter
+/// clamped radius is already anti-aliased by the primitive's own `sd_rounded` and drops to `0.0`,
+/// preventing the clip mask from squaring edge alpha.
+fn residual_clip_radii(
+    shape_edges: [f32; 4],
+    shape_radii: [f32; 4],
+    clip_edges: [f32; 4],
+    clip_radii: [f32; 4],
+) -> Option<[f32; 4]> {
+    if !(shape_edges[2] > shape_edges[0]
+        && shape_edges[3] > shape_edges[1]
+        && clip_edges[2] > clip_edges[0]
+        && clip_edges[3] > clip_edges[1]
+        && shape_edges.iter().all(|v| v.is_finite())
+        && clip_edges.iter().all(|v| v.is_finite()))
+    {
+        return Some(clip_radii);
+    }
+    let cr = clamp_signed_radii(clip_edges, clip_radii);
+    if cr == [0.0; 4] {
+        return None;
+    }
+    let sr = clamp_signed_radii(shape_edges, shape_radii);
+    let cut = intersect(shape_edges, clip_edges);
+    if !(cut[2] > cut[0] && cut[3] > cut[1]) {
+        return Some(clip_radii);
+    }
+    let mut next = cr;
+    let mut changed = false;
+    for (k, slot) in next.iter_mut().enumerate() {
+        let rk = cr[k];
+        if rk == 0.0 {
+            continue;
+        }
+        let sk = sr[k];
+        if sk == 0.0 || (sk < 0.0) != (rk < 0.0) {
+            continue;
+        }
+        let (dx, dy) = corner_deltas(shape_edges, clip_edges, k);
+        if dx < -1e-4 || dy < -1e-4 {
+            continue;
+        }
+        let (dx, dy) = (dx.max(0.0), dy.max(0.0));
+        let covered = if dx <= 1e-4 && dy <= 1e-4 {
+            sk.abs() + 1e-4 >= rk.abs() && corner_fits_cut(cut, clip_edges, rk)
+        } else if dx < 1.0 && dy < 1.0 && corner_fits_cut(cut, clip_edges, rk) {
+            if rk > 0.0 {
+                let r_eff = sk.min(rk);
+                let cx = (rk - dx - r_eff).max(0.0);
+                let cy = (rk - dy - r_eff).max(0.0);
+                cx.hypot(cy) + r_eff <= rk + 1e-4
+            } else {
+                (-sk) + dx.min(dy) + 1e-4 >= -rk
+            }
+        } else {
+            false
+        };
+        if covered {
+            *slot = 0.0;
+            changed = true;
+        }
+    }
+    if !changed {
+        return Some(clip_radii);
+    }
+    if next == [0.0; 4] {
+        return None;
+    }
+    let orig_q = crate::render::unpack_clip_radii(crate::render::pack_clip_radii(clip_edges, clip_radii));
+    let next_q = crate::render::unpack_clip_radii(crate::render::pack_clip_radii(clip_edges, next));
+    if (0..4).all(|k| next[k] == 0.0 || next_q[k] == orig_q[k]) {
+        Some(next)
+    } else {
+        Some(clip_radii)
+    }
+}
+
+/// Applies `clip_radii` to `inst.fade[3]`, omitting corners that `inst`'s own rounded-rect SDF
+/// already enforces identically or more tightly so edge coverage is anti-aliased once.
+#[inline]
+pub(in crate::runtime::paint) fn apply_rounded_clip_to_instance(inst: &mut Instance, clip_radii: [f32; 4]) {
+    if let Some((shape_edges, shape_radii)) = rounded_box_shape(inst) {
+        if let Some(radii) = residual_clip_radii(shape_edges, shape_radii, inst.clip, clip_radii) {
+            inst.round_clip_corners(radii);
+        }
+    } else {
+        inst.round_clip_corners(clip_radii);
+    }
+}
+
+/// Strips matching corner radii from fill-only instances whose box equals `layer_clip` when an
+/// enclosing non-blur, non-shader layer composite already applies `layer_radii` (unpacked from
+/// that layer's `fade[3]`) once on composite.
+pub(in crate::runtime::paint) fn strip_layer_round_radii(
+    instances: &mut [Instance],
+    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    (layer_clip, layer_radii): ([f32; 4], [f32; 4]),
+) {
+    if !(layer_clip[2] > layer_clip[0]
+        && layer_clip[3] > layer_clip[1]
+        && layer_clip.iter().all(|v| v.is_finite()))
+    {
+        return;
+    }
+    let strip = |rect: [f32; 4], radii: &mut [f32; 4]| {
+        let edges = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
+        if !(0..4).all(|e| (edges[e] - layer_clip[e]).abs() <= 1e-4) {
+            return;
+        }
+        let sr = clamp_signed_radii(edges, *radii);
+        for (slot, (&lr, &sk)) in radii.iter_mut().zip(layer_radii.iter().zip(&sr)) {
+            if lr != 0.0 && sk != 0.0 && (sk < 0.0) == (lr < 0.0) && sk.abs() <= lr.abs() + 1e-4 {
+                *slot = 0.0;
+            }
+        }
+    };
+    for inst in instances {
+        let fill_only = match inst.kind() {
+            Some(crate::render::Kind::Rect) => {
+                inst.params[0] == 0.0
+                    && inst.params[2] <= 0.5
+                    && !(inst.uv[2] == 0.0 && inst.uv[3] < 0.0)
+            }
+            Some(crate::render::Kind::Gradient) => inst.params[0] == 0.0 && inst.params[2] <= 0.5,
+            Some(crate::render::Kind::Radial) => {
+                inst.params[2] <= 0.5 && !(inst.uv[2] == 0.0 && inst.uv[3] != 0.0)
+            }
+            Some(crate::render::Kind::Image) => true,
+            _ => false,
+        };
+        if fill_only {
+            strip(inst.rect, &mut inst.radii);
+        }
+    }
+    for surface in surfaces {
+        strip(surface.rect, &mut surface.radii);
+    }
+}
+
+/// Applies direct rounded-clip corners (skipping corners already enforced by each primitive's own
+/// rounded-rect SDF) or strips redundant fill-only radii already enforced by an enclosing layer's
+/// rounded clip composite.
+#[inline]
+pub(in crate::runtime::paint) fn apply_node_rounded_clip(
+    instances: &mut [Instance],
+    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    clip: [f32; 4],
+    rounded: Option<([f32; 4], [f32; 4])>,
+    layer_round: Option<([f32; 4], [f32; 4])>,
+    glyphs_clear: bool,
+    rel_text_start: Option<usize>,
+) {
+    if let Some((_, radii)) = rounded {
+        for (idx, instance) in instances.iter_mut().enumerate() {
+            if glyphs_clear && rel_text_start.is_some_and(|ts| idx >= ts) && instance.clip != clip {
+                continue;
+            }
+            apply_rounded_clip_to_instance(instance, radii);
+        }
+        for surface in surfaces {
+            let [x, y, w, h] = surface.rect;
+            let residual = if w > 0.0 && h > 0.0 {
+                residual_clip_radii([x, y, x + w, y + h], surface.radii, clip, radii)
+            } else {
+                Some(radii)
+            };
+            if let Some(r) = residual {
+                surface.fade[3] = crate::render::pack_clip_radii(clip, r);
+            }
+        }
+    } else if let Some(lr) = layer_round {
+        strip_layer_round_radii(instances, surfaces, lr);
+    }
+}

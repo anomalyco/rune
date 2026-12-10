@@ -578,3 +578,201 @@ fn per_corner_continuous_card_clips_image_child_and_nested_layers() {
     }
     assert_eq!(out[(48 * 128 + 64) * 4 + 3], 255, "interior remains opaque");
 }
+
+#[test]
+fn radius_plus_same_radius_clip_rounded_matches_single_aa() {
+    fn view(mode: &u8, _: &mut Cx<u8>) -> El {
+        let card = match *mode {
+            0 => el().key("card").size(100.0, 100.0).radius(20.0).fill(Color::WHITE),
+            1 => el().key("card").size(100.0, 100.0).radius(20.0).fill(Color::WHITE).clip_rounded(20.0),
+            2 => el().key("card").size(100.0, 100.0).clip_rounded(20.0).fill(Color::WHITE),
+            _ => el()
+                .key("card")
+                .size(100.0, 100.0)
+                .radius(20.0)
+                .fill(Color::WHITE)
+                .clip_rounded(20.0)
+                .child(el().size(100.0, 100.0).fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })),
+        };
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+
+    let mut captures: Vec<Vec<u8>> = Vec::new();
+    for mode in 0..4u8 {
+        let mut rt = Runtime::new(mode, view, (120.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER), "mode={mode}: stays direct");
+        let rects: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).collect();
+        match mode {
+            0 | 1 => {
+                assert_eq!(rects.len(), 1);
+                assert_eq!(rects[0].fade[3], 0, "mode={mode}: same-radius clip_rounded must not duplicate clip radii on own fill");
+            }
+            2 => {
+                assert_eq!(rects.len(), 1);
+                assert_eq!(unpack_clip_radii(rects[0].fade[3]), [20.0; 4], "clip_rounded-only fill retains clip radii");
+            }
+            _ => {
+                assert_eq!(rects.len(), 2);
+                assert_eq!(rects[0].fade[3], 0, "card's own matching fill skips redundant clip radii");
+                assert_eq!(unpack_clip_radii(rects[1].fade[3]), [20.0; 4], "square child stays clipped to card's rounded rect");
+            }
+        }
+        let pix = rt.capture_subtree_pixels("card").expect("capture_subtree_pixels");
+        let rgba = pix.with_rgba(|w, h, bytes| {
+            assert_eq!((w, h), (100, 100));
+            bytes.to_vec()
+        }).expect("captured RGBA");
+        captures.push(rgba);
+    }
+
+    // CPU subtree capture: radius + clip_rounded (`b`) matches radius-only (`a`) and clip-only (`c`)
+    // everywhere, with single-AA corner coverage (not squared).
+    let corner_alpha = |rgba: &[u8], x: usize, y: usize| rgba[(y * 100 + x) * 4 + 3];
+    assert!(corner_alpha(&captures[1], 9, 2) >= 140, "expected single-AA edge alpha, got {}", corner_alpha(&captures[1], 9, 2));
+    for (idx, (&a, (&b, &c))) in captures[0].iter().zip(captures[1].iter().zip(&captures[2])).enumerate() {
+        assert!(b.abs_diff(a) <= 1, "capture b vs a byte {idx}: {b} vs {a}");
+        assert!(b.abs_diff(c) <= 1, "capture b vs c byte {idx}: {b} vs {c}");
+    }
+    // Overflowing child in mode 3 is clipped to zero outside the rounded corners.
+    for (x, y) in [(0, 0), (99, 0), (99, 99), (0, 99)] {
+        assert_eq!(corner_alpha(&captures[3], x, y), 0, "child corner ({x},{y}) clipped");
+    }
+
+    // Headless GPU check when available: verify `a`, `b`, `c` match pixel-for-pixel.
+    if let Some(gpu) = Gpu::test_headless() {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::new(&gpu.device, format);
+        let target = Offscreen::with_format(&gpu.device, 120, 120, format);
+        let mut outs = Vec::new();
+        for mode in 0..3u8 {
+            let mut rt = Runtime::new(mode, view, (120.0, 120.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (120, 120));
+            outs.push(pixels(&gpu, &renderer, &target));
+        }
+        for (idx, (&a, (&b, &c))) in outs[0].iter().zip(outs[1].iter().zip(&outs[2])).enumerate() {
+            assert!(b.abs_diff(a) <= 1, "gpu b vs a byte {idx}: {b} vs {a}");
+            assert!(b.abs_diff(c) <= 1, "gpu b vs c byte {idx}: {b} vs {c}");
+        }
+    }
+}
+
+#[test]
+fn radius_plus_clip_rounded_preserves_borders_continuous_mismatched_and_layers() {
+    fn capture_rgba<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El) -> Vec<u8> {
+        let mut rt = Runtime::new(state, view, (120.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let pix = rt.capture_subtree_pixels("card").expect("capture");
+        pix.with_rgba(|_, _, bytes| bytes.to_vec()).expect("rgba")
+    }
+
+    // 1. Bordered card (both direct and opacity-isolated layer): same-radius `clip_rounded` matches
+    //    the unclipped bordered card while still clipping an interior child.
+    fn bordered(s: &(bool, f32), _: &mut Cx<(bool, f32)>) -> El {
+        let mut card = el()
+            .key("card")
+            .size(100.0, 100.0)
+            .radius(20.0)
+            .fill(Color::WHITE)
+            .border(2.0, Color::BLACK)
+            .opacity(s.1)
+            .child(el().absolute(30.0, 30.0).size(40.0, 40.0).fill(Color { r: 0.2, g: 0.4, b: 0.9, a: 1.0 }));
+        if s.0 { card = card.clip_rounded(20.0); }
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+    for opacity in [1.0, 0.6] {
+        let plain = capture_rgba((false, opacity), bordered);
+        let clipped = capture_rgba((true, opacity), bordered);
+        for (idx, (&a, &b)) in plain.iter().zip(&clipped).enumerate() {
+            assert!(a.abs_diff(b) <= 1, "bordered opacity={opacity} byte {idx}: {a} vs {b}");
+        }
+    }
+
+    // 2. Opacity-isolated and cached fill-only cards with same-radius `clip_rounded` stay single-AA.
+    fn layer_card(s: &(bool, bool), _: &mut Cx<(bool, bool)>) -> El {
+        let mut card = el()
+            .key("card")
+            .size(100.0, 100.0)
+            .radius(20.0)
+            .fill(Color::WHITE)
+            .opacity(if s.1 { 1.0 } else { 0.6 })
+            .child(el().absolute(30.0, 30.0).size(40.0, 40.0).fill(Color::BLACK));
+        if s.1 { card = card.cache(); }
+        if s.0 { card = card.clip_rounded(20.0); }
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+    for cached in [false, true] {
+        let plain = capture_rgba((false, cached), layer_card);
+        let clipped = capture_rgba((true, cached), layer_card);
+        for (idx, (&a, &b)) in plain.iter().zip(&clipped).enumerate() {
+            assert!(a.abs_diff(b) <= 1, "layer_card cached={cached} byte {idx}: {a} vs {b}");
+        }
+    }
+    let mut rt_cached = Runtime::new((true, true), layer_card, (120.0, 120.0), Env::new(true, 1.0));
+    rt_cached.frame(0.0);
+    let cache_layer = rt_cached.instances.iter().find(|i| i.params[1] == KIND_LAYER).expect("cache layer");
+    assert_eq!(unpack_clip_radii(cache_layer.fade[3]), [20.0; 4], "cache layer carries rounded clip");
+    let cache_fill = rt_cached.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("cache card fill");
+    assert_eq!(cache_fill.radii, [0.0; 4], "cache card fill drops redundant corner radii");
+
+    // 3. Mixed continuous corners match single-AA and still clip overflowing children.
+    fn continuous_card(s: &bool, _: &mut Cx<bool>) -> El {
+        let mut card = el()
+            .key("card")
+            .size(100.0, 100.0)
+            .corners([20.0, 8.0, 0.0, 14.0])
+            .continuous_corners()
+            .fill(Color::WHITE);
+        if *s { card = card.clip_rounded(20.0); }
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+    let cont_a = capture_rgba(false, continuous_card);
+    let cont_b = capture_rgba(true, continuous_card);
+    for (idx, (&a, &b)) in cont_a.iter().zip(&cont_b).enumerate() {
+        assert!(a.abs_diff(b) <= 1, "continuous byte {idx}: {a} vs {b}");
+    }
+
+    // 4. Mismatched radii: tighter clip (20 > 10) still clips; looser clip (10 < 20) keeps fill's
+    //    20 px single-AA; partial match ([20, 20, 0, 0] vs [20; 4]) drops only matched corners.
+    fn mismatched(mode: &u8, _: &mut Cx<u8>) -> El {
+        let card = match *mode {
+            0 => el().key("card").size(100.0, 100.0).radius(10.0).clip_corners([20.0; 4]).fill(Color::WHITE),
+            1 => el().key("card").size(100.0, 100.0).clip_rounded(20.0).fill(Color::WHITE),
+            2 => el().key("card").size(100.0, 100.0).radius(20.0).clip_corners([10.0; 4]).fill(Color::WHITE),
+            3 => el().key("card").size(100.0, 100.0).radius(20.0).fill(Color::WHITE),
+            _ => el().key("card").size(100.0, 100.0).corners([20.0, 20.0, 0.0, 0.0]).clip_corners([20.0; 4]).fill(Color::WHITE),
+        };
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+    // Check instance fade[3] expectations directly.
+    let mut rt_tight = Runtime::new(0u8, mismatched, (120.0, 120.0), Env::new(true, 1.0));
+    rt_tight.frame(0.0);
+    let r_tight = rt_tight.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("tight rect");
+    assert_eq!(unpack_clip_radii(r_tight.fade[3]), [20.0; 4], "tighter clip_corners must stay active");
+
+    let mut rt_loose = Runtime::new(2u8, mismatched, (120.0, 120.0), Env::new(true, 1.0));
+    rt_loose.frame(0.0);
+    let r_loose = rt_loose.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("loose rect");
+    assert_eq!(r_loose.fade[3], 0, "looser clip_corners is redundant with tighter fill radius");
+
+    let mut rt_partial = Runtime::new(4u8, mismatched, (120.0, 120.0), Env::new(true, 1.0));
+    rt_partial.frame(0.0);
+    let r_partial = rt_partial.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("partial rect");
+    assert_eq!(unpack_clip_radii(r_partial.fade[3]), [0.0, 0.0, 20.0, 20.0], "only unmatched bottom corners stay in clip mask");
+
+    let tight_got = capture_rgba(0u8, mismatched);
+    let tight_want = capture_rgba(1u8, mismatched);
+    let loose_got = capture_rgba(2u8, mismatched);
+    let loose_want = capture_rgba(3u8, mismatched);
+    let partial_got = capture_rgba(4u8, mismatched);
+    for (idx, (&a, &b)) in tight_got.iter().zip(&tight_want).enumerate() {
+        assert!(a.abs_diff(b) <= 1, "tight clip byte {idx}: {a} vs {b}");
+    }
+    for (idx, (&a, &b)) in loose_got.iter().zip(&loose_want).enumerate() {
+        assert!(a.abs_diff(b) <= 1, "loose clip byte {idx}: {a} vs {b}");
+    }
+    for (idx, (&a, &b)) in partial_got.iter().zip(&loose_want).enumerate() {
+        assert!(a.abs_diff(b) <= 1, "partial clip byte {idx}: {a} vs {b}");
+    }
+}

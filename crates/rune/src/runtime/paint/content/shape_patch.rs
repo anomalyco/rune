@@ -50,6 +50,7 @@ pub(in crate::runtime::paint) struct ShapePostArgs {
     pub(super) fade_origin: [f32; 4],
     pub(super) clip: [f32; 4],
     pub(super) rounded: Option<[f32; 4]>,
+    pub(super) layer_round: Option<([f32; 4], [f32; 4])>,
     pub(super) mark: u32,
 }
 
@@ -293,6 +294,7 @@ impl RuntimeCore {
         fade_origin: [f32; 4],
         clip: [f32; 4],
         rounded: Option<[f32; 4]>,
+        layer_round: Option<([f32; 4], [f32; 4])>,
         mark: u32,
         isolate: bool,
         own_faded: bool,
@@ -330,7 +332,7 @@ impl RuntimeCore {
                 in_open_cycle,
                 in_retained_capture,
                 emit: p.emit,
-                post: ShapePostArgs { eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded, mark },
+                post: ShapePostArgs { eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded, layer_round, mark },
             },
             _ => VersionedShapeSlot {
                 node_id: n.id,
@@ -575,8 +577,10 @@ impl RuntimeCore {
             }
             if let Some(radii) = slot.post.rounded {
                 for inst in slice.iter_mut() {
-                    inst.round_clip_corners(radii);
+                    super::clip::apply_rounded_clip_to_instance(inst, radii);
                 }
+            } else if let Some(lr) = slot.post.layer_round {
+                super::clip::strip_layer_round_radii(slice, &mut [], lr);
             }
             patches.push(PreparedSplice {
                 node_idx: i,
