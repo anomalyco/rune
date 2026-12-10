@@ -155,6 +155,12 @@ pub(crate) fn check_launch_support(dev_tooling: bool) -> Result<(), String> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn pipe_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Validates and normalizes a Windows local named-pipe path (`\\.\pipe\<name>`).
 ///
 /// Rejects empty paths, NUL bytes, control characters, remote UNC pipe hosts (`\\server\pipe\...`),
@@ -178,26 +184,26 @@ pub(crate) fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
         .filter(|prefix| prefix.eq_ignore_ascii_case(r"\\.\pipe\"))
         .map(|_| &normalized[9..])
     else {
-        return Err(format!(
+        return Err(pipe_err(format_args!(
             "--inspect-socket on Windows requires a local named pipe path starting with \\\\.\\pipe\\ (got {raw:?})"
-        ));
+        )));
     };
     if rest.is_empty() || rest.starts_with('\\') || rest.ends_with('\\') {
-        return Err(format!(
+        return Err(pipe_err(format_args!(
             "--inspect-socket Windows pipe name after \\\\.\\pipe\\ must be non-empty without leading/trailing backslashes (got {raw:?})"
-        ));
+        )));
     }
     if rest.split('\\').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
-        return Err(format!(
+        return Err(pipe_err(format_args!(
             "--inspect-socket Windows pipe path contains invalid relative or empty segment (got {raw:?})"
-        ));
+        )));
     }
     let canonical = [r"\\.\pipe\", rest].concat();
     let utf16_len = canonical.encode_utf16().count();
     if utf16_len > MAX_WINDOWS_PIPE_UNITS {
-        return Err(format!(
+        return Err(pipe_err(format_args!(
             "--inspect-socket Windows pipe path is {utf16_len} UTF-16 units, exceeding limit of {MAX_WINDOWS_PIPE_UNITS}"
-        ));
+        )));
     }
     Ok(canonical)
 }

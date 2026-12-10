@@ -203,7 +203,7 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &FxHashMap<u64, usize>, text: &str,
         }
     }
     // Where a line ending before cluster `i` ends: after the last cluster that isn't a space.
-    let end_before = |i: usize| clusters[..i].iter().rev().find(|c| !c.3).map_or(0.0, |c| c.1 + c.2);
+    let end_before = |i: usize| clusters[..i].iter().rfind(|c| !c.3).map_or(0.0, |c| c.1 + c.2);
     let css = |px: f32| px / scale;
     let mut cands = vec![Candidate { at: span.start, no_break: 0.0, if_break: 0.0, penalty: 0.0 }];
     for b in breaks {

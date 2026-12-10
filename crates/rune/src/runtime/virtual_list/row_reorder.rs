@@ -86,7 +86,7 @@ impl RuntimeCore {
             .any(|n| n.parent() == Some(parent) && n.target[3] > node.target[3]) { return None; }
         let range = list.visible_range(0.0, true);
         if (stack.viewport_height - list.viewport).abs() >= 1.0 / 64.0
-            && let Some((_, row, room)) = tx.tail_rooms_asked().iter().rev().find(|(key, _, _)| node.named(key))
+            && let Some((_, row, room)) = tx.tail_rooms_asked().iter().rfind(|(key, _, _)| node.named(key))
         {
             if !range.contains(&list.index_of(row)?) { return None; }
             stack.handoff = self.tree.tail_handoff(&self.scene, &self.motion.grows, nodes, i, parent, row, room)?;

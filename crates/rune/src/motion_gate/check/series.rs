@@ -88,7 +88,7 @@ pub fn events(vals: &[Option<V>], tune: &Tune, weight: &dyn Fn(usize) -> f32) ->
         // Into a still state after drifting from one: a snap back.
         if next < step / 4.0 && !taken[k] {
             let from = k.saturating_sub(tune.horizon).max(2);
-            if let Some(j) = (from..k - 1).rev().find(|&j| still(j) && still(j - 1) && vals[j].is_some())
+            if let Some(j) = (from..k - 1).rfind(|&j| still(j) && still(j - 1) && vals[j].is_some())
                 && (j + 1..k).all(|i| d(i).is_some_and(|x| x < step / 2.0))
             {
                 let s = vals[j].unwrap();

@@ -178,7 +178,7 @@ impl RuntimeCore {
                     && self.tab_mode_admits(m, ctx.option_tab)
             };
             if back {
-                (g + 1..end).rev().find(ok)
+                (g + 1..end).rfind(ok)
             } else {
                 (g + 1..end).find(ok)
             }

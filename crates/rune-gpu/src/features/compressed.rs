@@ -1,5 +1,11 @@
 use super::COMPRESSED_TEXTURE_USAGES;
 
+#[cold]
+#[inline(never)]
+fn texture_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Validates a compressed `TextureDescriptor` against `device_features` and WebGPU/Metal rules so
 /// unsupported formats, disallowed usages (`RENDER_ATTACHMENT`, `STORAGE_BINDING`, etc.),
 /// multisampling, invalid dimensions, misaligned block extents, and incompatible `view_formats`
@@ -14,10 +20,10 @@ pub(crate) fn validate_compressed_texture(
     let name = desc.label.unwrap_or("texture");
     let required = desc.format.required_features();
     if required.is_empty() || !device_features.contains(required) {
-        return Err(format!(
+        return Err(texture_err(format_args!(
             "{name}: texture format {:?} requires {required:?}, which is not enabled on this Metal device",
             desc.format,
-        ));
+        )));
     }
     match desc.dimension {
         wgpu::TextureDimension::D2 => {}
@@ -32,68 +38,68 @@ pub(crate) fn validate_compressed_texture(
             match sliced {
                 Some(feat) if device_features.contains(feat) => {}
                 Some(feat) => {
-                    return Err(format!(
+                    return Err(texture_err(format_args!(
                         "{name}: 3D compressed texture format {:?} requires {feat:?}, which is not enabled on this Metal device",
                         desc.format,
-                    ));
+                    )));
                 }
                 None => {
-                    return Err(format!(
+                    return Err(texture_err(format_args!(
                         "{name}: compressed texture format {:?} cannot be created with dimension D3",
                         desc.format,
-                    ));
+                    )));
                 }
             }
         }
         wgpu::TextureDimension::D1 => {
-            return Err(format!(
+            return Err(texture_err(format_args!(
                 "{name}: compressed texture format {:?} cannot be created with dimension D1",
                 desc.format,
-            ));
+            )));
         }
     }
     if desc.usage.is_empty() {
-        return Err(format!("{name}: texture usage must not be empty"));
+        return Err(texture_err(format_args!("{name}: texture usage must not be empty")));
     }
     let disallowed = desc.usage - COMPRESSED_TEXTURE_USAGES;
     if !disallowed.is_empty() {
-        return Err(format!(
+        return Err(texture_err(format_args!(
             "{name}: compressed texture format {:?} does not allow usages {disallowed:?} (only COPY_SRC | COPY_DST | TEXTURE_BINDING)",
             desc.format,
-        ));
+        )));
     }
     if desc.sample_count > 1 {
-        return Err(format!(
+        return Err(texture_err(format_args!(
             "{name}: compressed texture format {:?} cannot be multisampled (sample_count={})",
             desc.format, desc.sample_count,
-        ));
+        )));
     }
     if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
-        return Err(format!(
+        return Err(texture_err(format_args!(
             "{name}: compressed texture format {:?} has zero extent {}x{}x{}",
             desc.format, desc.size.width, desc.size.height, desc.size.depth_or_array_layers,
-        ));
+        )));
     }
     let (bw, bh) = desc.format.block_dimensions();
     if !desc.size.width.is_multiple_of(bw) || !desc.size.height.is_multiple_of(bh) {
-        return Err(format!(
+        return Err(texture_err(format_args!(
             "{name}: compressed texture format {:?} extent {}x{} must be a multiple of block size {bw}x{bh}",
             desc.format, desc.size.width, desc.size.height,
-        ));
+        )));
     }
     let max_mips = desc.size.max_mips(desc.dimension);
     if desc.mip_level_count == 0 || desc.mip_level_count > max_mips {
-        return Err(format!(
+        return Err(texture_err(format_args!(
             "{name}: compressed texture format {:?} mip_level_count {} out of range 1..={max_mips}",
             desc.format, desc.mip_level_count,
-        ));
+        )));
     }
     for &vf in desc.view_formats {
         if vf.remove_srgb_suffix() != desc.format.remove_srgb_suffix() {
-            return Err(format!(
+            return Err(texture_err(format_args!(
                 "{name}: view format {vf:?} is incompatible with compressed texture format {:?}",
                 desc.format,
-            ));
+            )));
         }
     }
     Ok(())
