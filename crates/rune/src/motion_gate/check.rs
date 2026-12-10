@@ -64,7 +64,7 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "reversal", threshold: 1.0, means: "a travelling edge heads this many pt the wrong way and turns back, with no input mid-flight (one monotonic path)" },
     Rule { kind: "overshoot", threshold: 1.0, means: "passes where it comes to rest by this many pt (bounce 0)" },
     Rule { kind: "jiggle", threshold: 1.0, means: "an edge reverses twice or more within one motion, over at least this many pt" },
-    Rule { kind: "pixel-jitter", threshold: 0.25, means: "a stationary element's painted box or glyph quads shifted by at least this many device px while its unsnapped exact rect held still" },
+    Rule { kind: "pixel-jitter", threshold: 0.25, means: "a stationary element's painted box or glyph quads shifted while its unsnapped exact rect held still (ignoring <= 1 px glyph snaps on stationary text labels), or its exact rect jittered out and back by at least this many device px" },
     Rule { kind: "text-swap", threshold: 0.5, means: "a text element's words change in one frame at or above this opacity, with no roll or crossfade (streaming text excepted)" },
     Rule { kind: "fade-snap", threshold: 0.5, means: "a mounted element's opacity steps by at least this in one frame: it blinks on or off instead of fading" },
     Rule { kind: "flicker", threshold: 0.3, means: "opacity dips by at least this much and comes back within 0.3 s, or an element vanishes and comes back at its place" },
