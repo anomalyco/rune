@@ -137,8 +137,8 @@ pub(in crate::runtime) struct PaintKeep {
     #[cfg(debug_assertions)] verify: Vec<u32>,
     #[cfg(debug_assertions)] verify_shift: Vec<Option<shift::ShiftPlan>>,
     #[cfg(debug_assertions)] verify_span: (usize, usize),
-    /// Tests: execute actual keep copies instead of the debug-only verify pass.
-    #[cfg(test)]
+    /// Debug/tests: execute actual keep copies instead of the verify pass (`Runtime::set_paint_keep_copies`).
+    #[cfg(any(test, debug_assertions))]
     pub(in crate::runtime) force_copy: bool,
     /// Tests: nodes copied (or verified as copyable) in the last paint.
     #[cfg(test)]
@@ -349,9 +349,8 @@ impl RuntimeCore {
         k.vp = vp;
         let n = self.tree.nodes.len();
         #[cfg(debug_assertions)] {
-            k.verify.clear(); k.verify.resize(n, NONE);
-            k.verify_shift.clear(); k.verify_shift.resize(n, None);
-            k.verify_span = (0, 0);
+            k.verify.clear(); k.verify_shift.clear(); k.verify_span = (0, 0);
+            if !k.force_copy { k.verify.resize(n, NONE); k.verify_shift.resize(n, None); }
         }
         if !k.recording {
             scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);
@@ -506,10 +505,8 @@ impl RuntimeCore {
         let r = k.prev[o];
         let end = k.end[i] as usize;
         if !r.keep || r.end as usize - o != end - i { return None; }
-        #[cfg(all(debug_assertions, test))]
+        #[cfg(debug_assertions)]
         let force_copy = k.force_copy;
-        #[cfg(all(debug_assertions, not(test)))]
-        let force_copy = false;
         let imgs = r.images[0] as usize..r.images[1] as usize;
         if r.inh == inh {
             #[cfg(debug_assertions)]

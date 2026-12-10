@@ -209,6 +209,11 @@ impl RuntimeCore {
         self.paint.keep.cycles.check_clock = Some(clock);
     }
 
+    #[inline]
+    pub(crate) fn set_paint_keep_copies(&mut self, copies: bool) {
+        self.paint.set_paint_keep_copies(copies);
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) fn set_paint_keep_force_copy(&mut self, on: bool) {
         self.paint.keep.force_copy = on;

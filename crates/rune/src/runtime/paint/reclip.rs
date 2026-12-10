@@ -135,8 +135,10 @@ impl super::PaintKeep {
         #[cfg(debug_assertions)]
         let (check_mismatches, verify_mismatches, strict_check) =
             (self.check_mismatches, self.verify_mismatches, self.strict_check);
+        #[cfg(any(test, debug_assertions))]
+        let force_copy = self.force_copy;
         #[cfg(test)]
-        let (force_copy, allow_check_mismatch) = (self.force_copy, self.allow_check_mismatch);
+        let allow_check_mismatch = self.allow_check_mismatch;
         *self = Self::default();
         self.frame = frame;
         self.cycles = cycles;
@@ -146,9 +148,12 @@ impl super::PaintKeep {
             self.verify_mismatches = verify_mismatches;
             self.strict_check = strict_check;
         }
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         {
             self.force_copy = force_copy;
+        }
+        #[cfg(test)]
+        {
             self.allow_check_mismatch = allow_check_mismatch;
         }
     }
