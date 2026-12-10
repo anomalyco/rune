@@ -576,7 +576,7 @@ impl NumberField {
         let show_invalid = wire.is_invalid();
         let red = show_invalid && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
-        let hint = if red { c.danger.fg } else { c.text_faint };
+        let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
         let style = self.style.unwrap_or(k.ty.ui_compact);
         let m = k.field_metrics();
         let base = if self.large { m.large_height } else { m.height };

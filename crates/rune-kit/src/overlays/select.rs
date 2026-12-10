@@ -616,7 +616,7 @@ impl Select {
             Some(v) => (v.clone(), if red { c.danger.fg } else { c.text_base }),
             None => (
                 self.headless.placeholder_text().to_owned(),
-                if red { c.danger.fg } else { c.text_faint },
+                if red { c.danger.fg } else { k.field_placeholder_color() },
             ),
         };
         let icon_ink = if red {

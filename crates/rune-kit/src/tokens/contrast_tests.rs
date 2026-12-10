@@ -262,3 +262,155 @@ fn change_tint_stays_opaque_and_caps_increased_contrast_tints_for_seven_to_one()
         contrast_ratio(Color::WHITE, neon_word),
     );
 }
+
+#[test]
+fn field_placeholder_and_hint_colors_clear_wcag_aa_contrast_across_light_dark_and_palette_themes() {
+    let assert_clears = |label: &str, fg: Color, bg_name: &str, bg: Color, floor: f32| {
+        let lin = ratio_linear(fg, bg);
+        let srgb = rune::theme::with_blend(true, || ratio_over(fg, bg));
+        assert!(
+            lin >= floor,
+            "{label} linear contrast on {bg_name} fell below {floor}:1 ({lin:.3})"
+        );
+        assert!(
+            srgb >= floor,
+            "{label} sRGB contrast on {bg_name} fell below {floor}:1 ({srgb:.3})"
+        );
+    };
+
+    for (name, kit) in [
+        ("neutral-light", Kit::neutral(false)),
+        ("neutral-dark", Kit::neutral(true)),
+        ("neutral-light-hc", Kit::neutral(false).increased_contrast()),
+        ("neutral-dark-hc", Kit::neutral(true).increased_contrast()),
+        (
+            "palette-dark",
+            Kit::from_palette(PaletteSeed {
+                bg: hex("#0a0a0a").unwrap(),
+                fg: hex("#ededed").unwrap(),
+                accent: hex("#e5484d").unwrap(),
+            }),
+        ),
+        (
+            "palette-light",
+            Kit::from_palette(PaletteSeed {
+                bg: hex("#ffffff").unwrap(),
+                fg: hex("#171717").unwrap(),
+                accent: hex("#e5484d").unwrap(),
+            }),
+        ),
+        (
+            "palette-warm-light",
+            Kit::from_palette(PaletteSeed {
+                bg: hex("#e8e4dc").unwrap(),
+                fg: Color::BLACK,
+                accent: hex("#d81414").unwrap(),
+            }),
+        ),
+        (
+            "palette-slate-dark",
+            Kit::from_palette(PaletteSeed {
+                bg: hex("#1a1f2c").unwrap(),
+                fg: hex("#e2e8f0").unwrap(),
+                accent: hex("#38bdf8").unwrap(),
+            }),
+        ),
+    ] {
+        let floor = kit.text_floor();
+        let placeholder = kit.field_placeholder_color();
+        for (surf_name, surface) in [("bg_base", kit.c.bg_base), ("page", kit.c.page)] {
+            assert_clears(&format!("{name} placeholder"), placeholder, surf_name, surface, floor);
+            if !kit.is_increased_contrast() {
+                assert_clears(&format!("{name} field hint"), kit.c.text_muted, surf_name, surface, 4.5);
+                assert_clears(&format!("{name} text_weak"), kit.c.text_weak, surf_name, surface, 4.5);
+                assert_clears(&format!("{name} danger.fg"), kit.c.danger.fg, surf_name, surface, 4.5);
+            }
+        }
+        assert_ne!(placeholder, kit.c.text_base, "{name}: placeholder remains distinct from typed ink");
+    }
+
+    // Dark neutral text_faint already clears 4.5:1 in both blend modes and stays untouched.
+    let dark = Kit::neutral(true);
+    assert_eq!(dark.field_placeholder_color(), dark.c.text_faint);
+
+    // Light neutral text_faint falls below 4.5:1 and is lifted to opaque AA contrast.
+    let light = Kit::neutral(false);
+    let lifted_light = light.field_placeholder_color();
+    assert_ne!(lifted_light, light.c.text_faint);
+    assert_eq!(lifted_light.a, 1.0);
+
+    // Translucent dark text_faint that passes in linear blending but fails in sRGB blending
+    // must still be lifted so both blend modes clear 4.5:1.
+    let mut sneaky = Kit::neutral(true);
+    sneaky.c.bg_base = hex("#1e1e1e").unwrap();
+    sneaky.c.page = hex("#1e1e1e").unwrap();
+    sneaky.c.text_faint = Color::WHITE.alpha(0.4);
+    assert!(ratio_linear(sneaky.c.text_faint, sneaky.c.bg_base) >= 4.5);
+    assert!(rune::theme::with_blend(true, || ratio_over(sneaky.c.text_faint, sneaky.c.bg_base)) < 4.5);
+    let lifted_sneaky = sneaky.field_placeholder_color();
+    assert_eq!(lifted_sneaky.a, 1.0);
+    assert_clears("sneaky-translucent", lifted_sneaky, "bg_base", sneaky.c.bg_base, 4.5);
+}
+
+#[test]
+fn rendered_field_hints_and_placeholders_clear_wcag_aa_in_light_and_dark_neutral() {
+    use rune::{Cx, El, Env, Runtime, TextEdit, col};
+
+    use crate::{Field, Select, ShortcutRecorder, ShortcutRecorderState, TextInput, root};
+
+    struct Form {
+        dark: bool,
+        edit: TextEdit,
+        recorder: ShortcutRecorderState,
+    }
+
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let k = Kit::neutral(s.dark);
+        let mut layer = Vec::new();
+        let sel = Select::new("pick", &["Alpha", "Beta"])
+            .placeholder("Choose option")
+            .build(&k, &mut layer);
+        let rec = ShortcutRecorder::new("rec", &s.recorder, |s: &mut Form| &mut s.recorder)
+            .build(&k);
+        let field = Field::new()
+            .label("Host")
+            .prefix("Server hostname or IP")
+            .control(TextInput::new(&s.edit).label("Host").placeholder("api.example.com").width(None).build(&k))
+            .suffix("Used for API requests")
+            .build(&k);
+        root(col().w(360.0).gap(8.0).child(field).child(sel).child(rec), layer)
+    }
+
+    for dark in [false, true] {
+        let k = Kit::neutral(dark);
+        let mut rt = Runtime::new(
+            Form { dark, edit: TextEdit::default(), recorder: ShortcutRecorderState::default() },
+            view,
+            (400.0, 320.0),
+            Env::new(dark, 1.0),
+        );
+        rt.frame(0.0);
+        let els = rt.elements();
+
+        for (label, needle) in [
+            ("select placeholder", "Choose option"),
+            ("shortcut placeholder", crate::headless::shortcut::DEFAULT_PLACEHOLDER),
+            ("field prefix hint", "Server hostname or IP"),
+            ("field suffix hint", "Used for API requests"),
+        ] {
+            let color = els
+                .iter()
+                .find(|e| e.text.as_deref() == Some(needle))
+                .and_then(|e| e.text_color)
+                .unwrap_or_else(|| panic!("missing rendered text element {needle:?} (dark={dark})"));
+            for (surf_name, surface) in [("bg_base", k.c.bg_base), ("page", k.c.page)] {
+                let lin = ratio_linear(color, surface);
+                let srgb = rune::theme::with_blend(true, || ratio_over(color, surface));
+                assert!(
+                    lin >= 4.5 && srgb >= 4.5,
+                    "{label} (dark={dark}) on {surf_name}: linear={lin:.3}, srgb={srgb:.3}"
+                );
+            }
+        }
+    }
+}

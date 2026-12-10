@@ -219,6 +219,40 @@ impl Kit {
         self.text_floors().0
     }
 
+    /// Contrast-safe placeholder / hint colour for form fields ([`crate::TextInput`],
+    /// [`crate::TextArea`], [`crate::NumberField`], [`crate::Select`], [`crate::TimeField`],
+    /// [`crate::DateField`], [`crate::DateTimeField`], [`crate::ShortcutRecorder`], and
+    /// [`crate::CodeEditor`]).
+    ///
+    /// Keeps `c.text_faint` when it already meets the kit's body-text contrast floor (`4.5:1`
+    /// WCAG 2.1 AA by default, `7.0:1` under [`Self::increased_contrast`]) against both
+    /// `c.bg_base` (boxed fields) and `c.page` (plain fields) in both linear-light and sRGB
+    /// blending; otherwise lifts `c.text_faint` in OKLab along its hue via [`legible_on_all`] to
+    /// clear that floor.
+    pub fn field_placeholder_color(&self) -> Color {
+        let fg = self.c.text_faint;
+        let fg_clean = Color {
+            a: if fg.a.is_finite() { fg.a.clamp(0.0, 1.0) } else { 0.0 },
+            ..fg
+        };
+        let base = Color { a: 1.0, ..self.c.bg_base };
+        let surfaces = [base, opaque_over(self.c.page, base)];
+        let floor = self.text_floor();
+        let passes_srgb = surfaces.iter().all(|&bg| {
+            let blended = rune::theme::with_blend(true, || crate::over(fg_clean, bg));
+            contrast(blended, bg) >= floor
+        });
+        if passes_srgb && worst_contrast(fg_clean, &surfaces) >= floor {
+            return fg;
+        }
+        let seed = if passes_srgb {
+            fg_clean
+        } else {
+            rune::theme::with_blend(true, || crate::over(fg_clean, base))
+        };
+        legible_on_all(seed, &surfaces, floor)
+    }
+
     /// Tints `base` `amount` of the way toward `hue` in OKLab as an opaque fill (compositing
     /// translucent inputs over `bg_base` so tinted rows never depend on the window's blend mode).
     ///
