@@ -26,6 +26,7 @@ pub(crate) mod launch_policy;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;
+pub(crate) mod popup;
 pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;

@@ -2,7 +2,7 @@
 
 use super::{Gpu, Renderer, warm_machine::ShutdownOutcome, warmup::WarmRenderer};
 use crate::compose::GpuHandle;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -212,6 +212,20 @@ fn run(prepare: Prepare, gpu: GpuHandle) {
 
 static GLOBAL: Slot = Slot::new();
 static PREPARED: Prepared = Prepared::new();
+/// The device a live window or overlay surface draws with on macOS, for shared-device children
+/// such as native `PopupHost` panels.
+static LIVE: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+
+pub(super) fn surface_gpu(gpu: &Arc<Gpu>) {
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(gpu);
+}
+
+pub(super) fn live() -> Option<Arc<Gpu>> {
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upgrade()
+        .filter(|gpu| !gpu.is_lost())
+}
 
 pub(super) fn start() { GLOBAL.start(); }
 pub(super) fn take() -> Option<(Gpu, Renderer)> { GLOBAL.take() }
