@@ -1,0 +1,427 @@
+//! Win32 clipboard access (`OpenClipboard` / `GetClipboardData` / `SetClipboardData`) for the
+//! native Windows backend.
+
+use std::time::Duration;
+
+use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, IsClipboardFormatAvailable,
+    OpenClipboard as Win32OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+
+use super::{
+    CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, WinFormatKind, decode_utf16_nul,
+    dib_allows_fallback, encode_utf16_nul, mime_to_win_format, pack_dibv5, pack_hdrop,
+    unpack_dib, unpack_hdrop, win_format_name_to_mime,
+};
+use crate::clipboard::{ClipboardImage, MAX_IMAGE_BYTES};
+use crate::clipboard::html;
+use crate::clipboard::offer::{
+    ClipboardOffer, MAX_FORMAT_BYTES, MIME_TEXT_UTF8, MIME_URI_LIST, normalize_offered_types,
+    parse_uri_list_paths, uri_list_from_paths,
+};
+
+fn register_format(name: &str) -> u32 {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16.
+    unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+}
+
+fn open_clipboard_retry() -> bool {
+    for _ in 0..5 {
+        // SAFETY: null HWND opens the clipboard for the current task.
+        if unsafe { Win32OpenClipboard(core::ptr::null_mut()) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// The clipboard, opened for this task and closed when dropped, so every early return below
+/// releases it instead of repeating `CloseClipboard`.
+struct OpenClipboard;
+
+impl OpenClipboard {
+    /// Opens the clipboard, retrying while another process holds it.
+    fn acquire() -> Option<Self> {
+        open_clipboard_retry().then_some(Self)
+    }
+}
+
+impl Drop for OpenClipboard {
+    fn drop(&mut self) {
+        // SAFETY: this guard only exists when its own `acquire` opened the clipboard on this
+        // thread, and it closes it exactly once.
+        unsafe { let _ = CloseClipboard(); }
+    }
+}
+
+/// Global-memory handles allocated for one clipboard write: whatever is still here when the
+/// guard drops was never accepted by Windows, so it is freed then.
+struct Handles(Vec<(u32, HGLOBAL)>);
+
+impl Handles {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Allocates `bytes` for clipboard format `fmt`, freeing earlier handles if it fails.
+    fn push(&mut self, fmt: u32, bytes: &[u8]) -> Result<(), String> {
+        let handle = alloc_global(bytes)?;
+        self.0.push((fmt, handle));
+        Ok(())
+    }
+
+    /// Hands every handle to `SetClipboardData`, which owns the ones it accepts, and frees
+    /// the rejected ones. Returns how many formats Windows took.
+    ///
+    /// Format `0` (a name Windows refused to register) is never offered.
+    fn hand_over(mut self) -> usize {
+        let mut accepted = 0;
+        for (fmt, handle) in self.0.drain(..) {
+            if fmt == 0 {
+                // SAFETY: `handle` was allocated by `alloc_global` and never handed to Windows.
+                unsafe { let _ = GlobalFree(handle); }
+                continue;
+            }
+            // SAFETY: the clipboard is open and `handle` was allocated by `alloc_global`;
+            // `SetClipboardData` owns it when it returns non-null.
+            if unsafe { SetClipboardData(fmt, handle) }.is_null() {
+                // SAFETY: Windows did not take the handle, so it is still ours to free.
+                unsafe { let _ = GlobalFree(handle); }
+            } else {
+                accepted += 1;
+            }
+        }
+        accepted
+    }
+}
+
+impl Drop for Handles {
+    fn drop(&mut self) {
+        for (_, handle) in self.0.drain(..) {
+            // SAFETY: a handle still held here was never handed to Windows.
+            unsafe { let _ = GlobalFree(handle); }
+        }
+    }
+}
+
+fn alloc_global(bytes: &[u8]) -> Result<HGLOBAL, String> {
+    if bytes.is_empty() {
+        return Err("empty clipboard buffer".into());
+    }
+    // SAFETY: allocates movable global memory, copies `bytes` into the locked pointer, and
+    // unlocks before handing ownership of the HGLOBAL to the caller.
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if h.is_null() {
+            return Err("GlobalAlloc failed for clipboard data".into());
+        }
+        let ptr = GlobalLock(h) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(h);
+            return Err("GlobalLock failed for clipboard data".into());
+        }
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        let _ = GlobalUnlock(h);
+        Ok(h)
+    }
+}
+
+fn read_format_bytes(fmt: u32, max_bytes: usize) -> Option<Vec<u8>> {
+    if fmt == 0 {
+        return None;
+    }
+    // SAFETY: caller holds the clipboard open; handle is locked with `GlobalLock` and unlocked
+    // before returning.
+    unsafe {
+        if IsClipboardFormatAvailable(fmt) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(fmt);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if size == 0 || size > max_bytes {
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = core::slice::from_raw_parts(ptr, size).to_vec();
+        let _ = GlobalUnlock(handle);
+        Some(bytes)
+    }
+}
+
+/// Writes every MIME format in `offer` in one atomic Windows clipboard transaction.
+///
+/// Allocates every `HGLOBAL` before calling `EmptyClipboard` so an allocation or encoding
+/// failure leaves the existing clipboard contents untouched.
+pub(in crate::clipboard) fn write_offer(
+    offer: &ClipboardOffer,
+    exclude_from_monitoring: bool,
+) -> Result<(), String> {
+    let formats = offer.formats();
+    let mut prepared: Vec<(u32, Vec<u8>)> =
+        Vec::with_capacity(formats.len() + usize::from(exclude_from_monitoring) * 2);
+    let mut has_text = false;
+
+    for mime in formats {
+        let Some(bytes) = offer.resolve(mime) else { continue };
+        match mime_to_win_format(mime) {
+            WinFormatKind::UnicodeText => {
+                if !has_text && let Ok(text) = std::str::from_utf8(&bytes) {
+                    prepared.push((CF_UNICODETEXT, encode_utf16_nul(text)));
+                    has_text = true;
+                }
+            }
+            WinFormatKind::HtmlFormat => {
+                if let Ok(html_str) = std::str::from_utf8(&bytes) {
+                    let fmt = register_format("HTML Format");
+                    if fmt != 0 {
+                        let mut cf = html::pack_cf_html(html_str).into_bytes();
+                        cf.push(0);
+                        prepared.push((fmt, cf));
+                    }
+                }
+            }
+            WinFormatKind::Rtf => {
+                let fmt = register_format("Rich Text Format");
+                if fmt != 0 && !bytes.is_empty() {
+                    prepared.push((fmt, bytes));
+                }
+            }
+            WinFormatKind::Png => {
+                let png_fmt = register_format("PNG");
+                if png_fmt != 0 && !bytes.is_empty() {
+                    prepared.push((png_fmt, bytes.clone()));
+                }
+                if let Ok(rgba) = rune_image::png_rgba8(&bytes)
+                    && let Some(dib) = pack_dibv5(rgba.width(), rgba.height(), &rgba.into_raw())
+                {
+                    prepared.push((CF_DIBV5, dib));
+                }
+            }
+            WinFormatKind::HDrop => {
+                let paths = parse_uri_list_paths(&bytes);
+                if let Some(hdrop) = pack_hdrop(&paths) {
+                    prepared.push((CF_HDROP, hdrop));
+                }
+                let uri_fmt = register_format(MIME_URI_LIST);
+                if uri_fmt != 0 && !bytes.is_empty() {
+                    prepared.push((uri_fmt, bytes));
+                }
+            }
+            WinFormatKind::Registered(name) => {
+                let fmt = register_format(name);
+                if fmt != 0 && !bytes.is_empty() {
+                    prepared.push((fmt, bytes));
+                }
+            }
+        }
+    }
+
+    if prepared.is_empty() {
+        return Err("clipboard offer contained no writable formats".into());
+    }
+
+    if exclude_from_monitoring {
+        for hint in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory"] {
+            let fmt = register_format(hint);
+            if fmt != 0 {
+                prepared.push((fmt, 0u32.to_le_bytes().to_vec()));
+            }
+        }
+    }
+
+    let mut handles = Handles::new();
+    for (fmt, bytes) in prepared {
+        handles.push(fmt, &bytes)?;
+    }
+
+    let Some(_clipboard) = OpenClipboard::acquire() else {
+        return Err("OpenClipboard failed".into());
+    };
+
+    // SAFETY: clipboard is open; `EmptyClipboard` clears it and `hand_over` gives each handle
+    // to `SetClipboardData`, which owns the ones it accepts.
+    let written = unsafe {
+        if EmptyClipboard() == 0 {
+            return Err("EmptyClipboard failed".into());
+        }
+        handles.hand_over()
+    };
+    if written > 0 {
+        Ok(())
+    } else {
+        Err("SetClipboardData failed for every format".into())
+    }
+}
+
+/// Enumerates all clipboard formats currently offered on Windows, mapped to MIME names.
+pub(in crate::clipboard) fn available_formats() -> Vec<String> {
+    let Some(_clipboard) = OpenClipboard::acquire() else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
+    let mut fmt = 0u32;
+    let mut name_buf = [0u16; 256];
+    // SAFETY: clipboard is open for enumeration; `name_buf` is valid for 256 UTF-16 units.
+    unsafe {
+        loop {
+            fmt = EnumClipboardFormats(fmt);
+            if fmt == 0 {
+                break;
+            }
+            match fmt {
+                CF_UNICODETEXT => raw.push(MIME_TEXT_UTF8.to_owned()),
+                CF_HDROP => raw.push(MIME_URI_LIST.to_owned()),
+                _ => {
+                    let len = GetClipboardFormatNameW(fmt, name_buf.as_mut_ptr(), name_buf.len() as i32);
+                    if len > 0 {
+                        let name = String::from_utf16_lossy(&name_buf[..len as usize]);
+                        raw.push(win_format_name_to_mime(&name));
+                    }
+                }
+            }
+        }
+    }
+    normalize_offered_types(raw)
+}
+
+/// Reads raw bytes for `mime` from the Windows clipboard, supporting standard and custom
+/// `RegisterClipboardFormatW` formats.
+pub(in crate::clipboard) fn read_format(mime: &str) -> Option<Vec<u8>> {
+    let _clipboard = OpenClipboard::acquire()?;
+    match mime_to_win_format(mime) {
+        WinFormatKind::UnicodeText => read_format_bytes(CF_UNICODETEXT, MAX_FORMAT_BYTES)
+            .and_then(|b| decode_utf16_nul(&b))
+            .map(String::into_bytes)
+            .or_else(|| read_format_bytes(register_format(mime), MAX_FORMAT_BYTES)),
+        WinFormatKind::HtmlFormat => read_format_bytes(register_format("HTML Format"), html::MAX_RICH_BYTES * 2)
+            .and_then(|b| html::unpack_cf_html(&b))
+            .map(String::into_bytes)
+            .or_else(|| read_format_bytes(register_format(mime), MAX_FORMAT_BYTES)),
+        WinFormatKind::Rtf => read_format_bytes(register_format("Rich Text Format"), MAX_FORMAT_BYTES)
+            .or_else(|| read_format_bytes(register_format(mime), MAX_FORMAT_BYTES)),
+        WinFormatKind::Png => read_format_bytes(register_format("PNG"), MAX_FORMAT_BYTES)
+            .or_else(|| read_format_bytes(register_format(mime), MAX_FORMAT_BYTES)),
+        WinFormatKind::HDrop => read_format_bytes(register_format(MIME_URI_LIST), MAX_FORMAT_BYTES).or_else(|| {
+            read_format_bytes(CF_HDROP, MAX_FORMAT_BYTES).map(|b| uri_list_from_paths(&unpack_hdrop(&b)))
+        }),
+        WinFormatKind::Registered(name) => read_format_bytes(register_format(name), MAX_FORMAT_BYTES),
+    }
+}
+
+/// Writes registered `"PNG"` first and `CF_DIBV5` second in one clipboard transaction,
+/// matching Chromium's `ClipboardWin::WriteBitmap`. Allocates both buffers before emptying
+/// the clipboard so a failure never wipes what the user already had.
+pub(in crate::clipboard) fn write_image(
+    png: &[u8],
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
+    let dib = pack_dibv5(width, height, rgba)
+        .ok_or_else(|| "clipboard image exceeds DIB size limits".to_string())?;
+    let png_fmt = register_format("PNG");
+    let mut handles = Handles::new();
+    handles.push(png_fmt, png)?;
+    handles.push(CF_DIBV5, &dib)?;
+
+    let Some(_clipboard) = OpenClipboard::acquire() else {
+        return Err("OpenClipboard failed".into());
+    };
+    // SAFETY: clipboard is open; `EmptyClipboard` clears it and `hand_over` gives each handle
+    // to `SetClipboardData`, which owns the ones it accepts.
+    let written = unsafe {
+        if EmptyClipboard() == 0 {
+            return Err("EmptyClipboard failed".into());
+        }
+        handles.hand_over()
+    };
+    if written > 0 {
+        Ok(())
+    } else {
+        Err("SetClipboardData failed for clipboard image".into())
+    }
+}
+
+/// Outcome of a direct Windows clipboard image read (`PNG`, `CF_DIBV5`, then `CF_DIB`).
+pub(in crate::clipboard) enum ImageRead { Image(ClipboardImage), Unsupported, None }
+
+/// 64 MP of 32-bit pixels (256 MiB) plus 4 MiB headroom for DIB header, palette, and ICC profile.
+const MAX_DIB_BYTES: usize = 8 * MAX_IMAGE_BYTES + 4 * 1024 * 1024;
+
+/// Reads registered `"PNG"` verbatim first, then `CF_DIBV5`, then `CF_DIB`, releasing the
+/// clipboard lock before decoding pixels or encoding PNG. Works around `arboard` 3.7 + `image`
+/// 0.25.10 skipping 12 extra mask bytes on packed V4/V5 `BI_BITFIELDS` headers.
+pub(in crate::clipboard) fn read_image() -> ImageRead {
+    let png_fmt = register_format("PNG");
+    // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.
+    let (has_png, has_dib) = unsafe {
+        (
+            png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0,
+            IsClipboardFormatAvailable(CF_DIBV5) != 0 || IsClipboardFormatAvailable(CF_DIB) != 0,
+        )
+    };
+    if !has_png && !has_dib { return ImageRead::None; }
+    let dibv5 = {
+        let Some(_clipboard) = OpenClipboard::acquire() else { return ImageRead::None; };
+        if let Some(img) = read_format_bytes(png_fmt, MAX_IMAGE_BYTES).and_then(ClipboardImage::from_png) {
+            return ImageRead::Image(img);
+        }
+        read_format_bytes(CF_DIBV5, MAX_DIB_BYTES)
+    };
+    let mut unsupported = false;
+    if let Some(raw) = dibv5 {
+        if let Some((w, h, rgba)) = unpack_dib(&raw) {
+            drop(raw);
+            if let Some(img) = ClipboardImage::from_rgba(w, h, &rgba) { return ImageRead::Image(img); }
+        } else { unsupported = dib_allows_fallback(&raw); }
+    }
+    if let Some(raw) = OpenClipboard::acquire().and_then(|_| read_format_bytes(CF_DIB, MAX_DIB_BYTES))
+        && let Some((w, h, rgba)) = unpack_dib(&raw)
+    {
+        drop(raw);
+        if let Some(img) = ClipboardImage::from_rgba(w, h, &rgba) { return ImageRead::Image(img); }
+    }
+    if unsupported && !has_png { ImageRead::Unsupported } else { ImageRead::None }
+}
+
+/// Reads Windows `CF_HTML` (`HTML Format`) directly so `-1` offsets and
+/// `<!--StartFragment-->` markers from other apps work instead of failing `clipboard-win`'s
+/// unsigned offset parser.
+pub(in crate::clipboard) fn read_html() -> Option<String> {
+    let format = register_format("HTML Format");
+    // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.
+    if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
+        return None;
+    }
+    let _clipboard = OpenClipboard::acquire()?;
+    // SAFETY: the clipboard is held open by the guard, and `ptr` is non-null and locked via
+    // `GlobalLock` for `size` bytes.
+    unsafe {
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        let ptr = GlobalLock(handle) as *const u8;
+        let out = (!ptr.is_null() && size > 0 && size <= html::MAX_RICH_BYTES * 2)
+            .then(|| html::unpack_cf_html(core::slice::from_raw_parts(ptr, size)))
+            .flatten();
+        if !ptr.is_null() {
+            let _ = GlobalUnlock(handle);
+        }
+        out
+    }
+}
