@@ -124,8 +124,13 @@ impl FileDrop {
                 FileStep::MoveWith { at, mods, allowed, operation } => {
                     rt.drag_files_to_with_selected(Some(view_at(at)), mods, allowed, operation)
                 }
-                FileStep::Drop(paths, Some(p)) => { rt.drop_files(paths, Some(view_at(p))); true }
+                FileStep::Drop(paths, Some(p)) => {
+                    crate::marks::first_input("drop");
+                    rt.drop_files(paths, Some(view_at(p)));
+                    true
+                }
                 FileStep::Drop(paths, None) => {
+                    crate::marks::first_input("drop");
                     let at = drop_at(self).or_else(|| rt.pointer());
                     rt.drop_files(paths, at);
                     true
@@ -139,14 +144,17 @@ impl FileDrop {
                     true
                 }
                 FileStep::DropWith { paths, at, mods, allowed, operation } => {
+                    crate::marks::first_input("drop");
                     rt.drop_files_with(paths, Some(view_at(at)), mods, allowed, operation);
                     true
                 }
                 FileStep::DropTextWith { text, at, mods, allowed, operation } => {
+                    crate::marks::first_input("drop");
                     rt.drop_text_with(text, Some(view_at(at)), mods, allowed, operation);
                     true
                 }
                 FileStep::DropFilesAndTextWith { paths, text, at, mods, allowed, operation } => {
+                    crate::marks::first_input("drop");
                     rt.drop_files_and_text_with(paths, text, Some(view_at(at)), mods, allowed, operation);
                     true
                 }

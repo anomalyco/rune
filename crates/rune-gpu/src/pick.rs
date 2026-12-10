@@ -541,11 +541,15 @@ pub fn has_hardware_dxgi_in(adapters: &[(u32, u32, bool)]) -> bool {
 /// Zero-device DXGI check on Windows: returns `Some(true)` if any hardware DXGI adapter exists
 /// (excluding both `DXGI_ADAPTER_FLAG_SOFTWARE` and headless non-software WARP entries
 /// `0x1414:0x008C`), `Some(false)` if only software adapters exist, or `None` if DXGI factory
-/// creation fails. Makes no D3D12 device and loads no driver.
+/// creation fails. Makes no D3D12 device and loads no driver. Startup span `startup.dxgi_probe`.
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub fn dxgi_has_hardware_adapter() -> Option<bool> {
-    dxgi::has_hardware_adapter()
+    const PROBE: (&str, &str) = ("startup.dxgi_probe.begin", "startup.dxgi_probe.end");
+    let found = rune_core::marks::timed(PROBE, dxgi::has_hardware_adapter);
+    let kind = found.map(|hw| if hw { "hardware" } else { "software_only" });
+    rune_core::marks::span_note("startup.dxgi_probe", kind.unwrap_or("unavailable"));
+    found
 }
 
 /// Fallback policy for an optional user-supplied adapter name (`WGPU_ADAPTER_NAME`).
