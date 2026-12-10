@@ -166,7 +166,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
     page::occupy(quitting(&shared), None);
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     proxy.send_event(Wake::Islands).ok();
-    event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, owns_canvas: false,
+    event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, click_through_empty: false, owns_canvas: false,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
@@ -220,7 +220,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     islands.install_page_host(&proxy);
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
-    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, owns_canvas: true,
+    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
@@ -250,6 +250,8 @@ struct Browser {
     document: bool,
     /// `WindowOptions::transparent`: transparent canvas composited over the page.
     transparent: bool,
+    /// `App::click_through_empty`: pass pointer events over empty canvas regions through to host DOM.
+    click_through_empty: bool,
     /// Rune made the canvas (no `App::canvas_id`), so it removes it when the app ends.
     owns_canvas: bool,
     borrowed: page::Borrowed,
@@ -614,7 +616,7 @@ impl Browser {
         let cursor = crate::cursor::os::OsCursor::new();
         input::configure_runtime_policies(app.rt_mut());
         let input = input::Bridge::new(&window.canvas().unwrap(), Rc::downgrade(&self.running), window.clone(),
-            input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute(), automation: app.rt().host.web_automation });
+            input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute(), automation: app.rt().host.web_automation, click_through_empty: self.click_through_empty });
         if keep_awake { input::sync_keep_awake(&input.handle, true); }
         #[cfg(debug_assertions)]
         let _dev_state = dev_state_key.map(|key| dev_state::install(key, Rc::downgrade(&self.running)));

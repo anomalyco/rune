@@ -3,6 +3,7 @@
 //! `platform/web.rs`, which only builds on `wasm32`, so the tests run headless.
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod click_through;
 pub(crate) mod cpu_canvas;
 pub(crate) mod draw_mode;
 pub(crate) mod gpu_recovery;

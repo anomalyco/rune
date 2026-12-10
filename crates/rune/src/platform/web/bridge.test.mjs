@@ -7434,3 +7434,250 @@ test('takePointerTelemetry and takeTouchTelemetry capture W3C Pointer Events Lev
     }
 });
 
+
+test('clickThroughEmpty mounts with pointer-events:none, preserves host focus, transitions cleanly without flicker, and restores on destroy', async () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostBtn = doc.createElement('button');
+    body.append(hostBtn);
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 10, top: 20, width: 400, height: 300, right: 410, bottom: 320 });
+    let peValue = 'auto';
+    let peWrites = 0;
+    Object.defineProperty(canvas.style, 'pointerEvents', {
+        configurable: true,
+        get() { return peValue; },
+        set(v) { peValue = v; peWrites++; },
+    });
+    body.append(canvas);
+
+    const events = [];
+    const forwarded = [];
+    canvas.addEventListener('pointermove', ev => forwarded.push({ type: ev.type, x: ev.offsetX, y: ev.offsetY }));
+
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), false, false, false, 'data-testid', false, true);
+    try {
+        assert.equal(canvas.style.pointerEvents, 'none', 'starts in pass-through mode');
+        await Promise.resolve();
+        assert.equal(doc.activeElement, body, 'clickThroughEmpty full-viewport overlay must not steal initial focus from host page');
+
+        // Sync button rect [100, 50, 220, 90] in canvas-local CSS points (viewport [110..230, 70..110]).
+        // Verify Float32Array is copied out of caller buffer (subsequent mutation must not corrupt hit rects).
+        const src = new Float32Array([100, 50, 220, 90]);
+        bridge.syncClickThrough(h, false, src);
+        src.fill(0);
+        assert.equal(canvas.style.pointerEvents, 'none');
+
+        const writesBefore = peWrites;
+        // Move over empty region -> stays pointer-events:none with zero style writes and zero forwarding.
+        win.dispatchEvent({ type: 'pointermove', target: hostBtn, pointerType: 'mouse', pointerId: 1, clientX: 30, clientY: 40 });
+        assert.equal(canvas.style.pointerEvents, 'none');
+        assert.equal(peWrites, writesBefore);
+        assert.equal(forwarded.length, 0);
+
+        // Move into button rect (local 150, 70 => client 160, 90) -> flips to auto and forwards move to canvas.
+        win.dispatchEvent({ type: 'pointermove', target: hostBtn, pointerType: 'mouse', pointerId: 1, clientX: 160, clientY: 90 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        assert.equal(peWrites, writesBefore + 1);
+        assert.deepEqual(forwarded, [{ type: 'pointermove', x: 150, y: 70 }]);
+
+        // Move within the same button rect -> zero redundant style writes (no flicker).
+        win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'mouse', pointerId: 1, clientX: 170, clientY: 95 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        assert.equal(peWrites, writesBefore + 1);
+
+        // Move off button into empty canvas space -> flips to none and emits deferred leave.
+        win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'mouse', pointerId: 1, clientX: 310, clientY: 95 });
+        assert.equal(canvas.style.pointerEvents, 'none');
+        assert.equal(peWrites, writesBefore + 2);
+        await Promise.resolve();
+        assert.ok(events.some(e => e.kind === 'leave'), 'leaving Rune hit rect notifies runtime');
+
+        // Moving back onto button then leaving browser viewport (pointerout relatedTarget=null) resets to none.
+        win.dispatchEvent({ type: 'pointermove', target: hostBtn, pointerType: 'mouse', pointerId: 1, clientX: 160, clientY: 90 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        win.dispatchEvent({ type: 'pointerout', target: canvas, relatedTarget: null });
+        assert.equal(canvas.style.pointerEvents, 'none');
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.equal(canvas.style.pointerEvents, 'auto', 'destroy restores original canvas pointer-events');
+});
+
+test('clickThroughEmpty pins pointer-events:auto during active drag, capture, and popup menu then releases cleanly', async () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostEl = doc.createElement('div');
+    body.append(hostEl);
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(canvas);
+
+    const events = [];
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), false, false, false, 'data-testid', false, true);
+    try {
+        bridge.syncClickThrough(h, false, new Float32Array([40, 40, 140, 80]));
+        // Hover button -> auto.
+        win.dispatchEvent({ type: 'pointermove', target: hostEl, pointerType: 'mouse', pointerId: 1, clientX: 80, clientY: 60 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+
+        // Start press/drag on canvas + Rust capture flag.
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 1, clientX: 80, clientY: 60 });
+        bridge.syncClickThrough(h, true, new Float32Array([40, 40, 140, 80]));
+
+        // Drag far out into empty canvas region -> stays auto with zero flicker.
+        win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'mouse', pointerId: 1, buttons: 1, clientX: 400, clientY: 320 });
+        assert.equal(canvas.style.pointerEvents, 'auto', 'active drag over empty space stays intercepting');
+
+        // Release in empty space: Rust clears capture, then window bubble finishes pressedPointers -> flips to none.
+        bridge.syncClickThrough(h, false, new Float32Array([40, 40, 140, 80]));
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 0, clientX: 400, clientY: 320 });
+        assert.equal(canvas.style.pointerEvents, 'none', 'releasing drag over empty space returns to pass-through');
+
+        // DOM popup menu over empty space pins canvas to auto while open, lets menu item receive pointerdown, and releases on hideMenu.
+        bridge.showMenu(h, JSON.stringify({ items: [{ kind: 'item', id: 'copy', label: 'Copy' }] }), 260, 260, 120, false);
+        assert.equal(canvas.style.pointerEvents, 'auto', 'open DOM popup menu keeps canvas capturing');
+        const menuEl = h.menu.menus[0].menu;
+        const menuDown = {
+            type: 'pointerdown', target: menuEl, pointerType: 'mouse', pointerId: 2, button: 0, clientX: 270, clientY: 270,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(menuDown);
+        assert.equal(menuDown.propagationStopped, false, 'clicks inside DOM popup menu must not be intercepted');
+        bridge.hideMenu(h);
+        assert.equal(canvas.style.pointerEvents, 'none', 'closing DOM popup menu restores pass-through over empty space');
+
+        // Stationary cursor under a dynamically appearing/disappearing popover updates synchronously.
+        win.dispatchEvent({ type: 'pointermove', target: hostEl, pointerType: 'mouse', pointerId: 1, clientX: 250, clientY: 200 });
+        assert.equal(canvas.style.pointerEvents, 'none');
+        bridge.syncClickThrough(h, false, new Float32Array([200, 150, 320, 260]));
+        assert.equal(canvas.style.pointerEvents, 'auto', 'popover opening under stationary cursor intercepts immediately');
+        events.length = 0;
+        bridge.syncClickThrough(h, false, new Float32Array([]));
+        assert.equal(canvas.style.pointerEvents, 'none', 'popover closing under stationary cursor passes through immediately');
+        await Promise.resolve();
+        assert.ok(events.some(e => e.kind === 'leave'), 'closing popover under stationary cursor emits deferred leave');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('clickThroughEmpty forwards direct touch/mouse press and wheel on hit rects while passing empty events to host DOM', () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostBtn = doc.createElement('button');
+    body.append(hostBtn);
+    const canvas = doc.createElement('canvas');
+    let canvasTop = 0;
+    canvas.getBoundingClientRect = () => ({ left: 0, top: canvasTop, width: 500, height: 400, right: 500, bottom: canvasTop + 400 });
+    body.append(canvas);
+
+    const events = [];
+    const canvasEvents = [];
+    for (const type of ['pointermove', 'pointerdown', 'pointerup', 'wheel']) {
+        canvas.addEventListener(type, ev => canvasEvents.push({ type: ev.type, pointerType: ev.pointerType, x: ev.offsetX ?? ev.clientX, y: ev.offsetY ?? ev.clientY }));
+    }
+
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false, 'data-testid', false, true);
+    try {
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        // 1. Direct click on empty region passes through untouched to hostBtn.
+        const emptyDown = {
+            type: 'pointerdown', target: hostBtn, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 1, clientX: 20, clientY: 20,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(emptyDown);
+        assert.equal(emptyDown.defaultPrevented, false);
+        assert.equal(emptyDown.propagationStopped, false);
+        assert.equal(canvas.style.pointerEvents, 'none');
+        assert.equal(canvasEvents.length, 0);
+
+        // 2. Direct touch tap on Rune button (no prior hover while pointer-events:none) intercepts cleanly.
+        const touchDown = {
+            type: 'pointerdown', target: hostBtn, pointerType: 'touch', pointerId: 7, button: 0, buttons: 1, clientX: 150, clientY: 70,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(touchDown);
+        assert.equal(touchDown.defaultPrevented, true, 'direct touch tap on Rune rect must not activate host DOM');
+        assert.equal(touchDown.propagationStopped, true);
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        assert.deepEqual(canvasEvents.map(e => e.type), ['pointerdown']);
+
+        // Follow-up touch move & release on original host target continue forwarding to canvas.
+        const touchMove = {
+            type: 'pointermove', target: hostBtn, pointerType: 'touch', pointerId: 7, button: -1, buttons: 1, clientX: 165, clientY: 72,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(touchMove);
+        assert.equal(touchMove.propagationStopped, true);
+
+        const touchUp = {
+            type: 'pointerup', target: hostBtn, pointerType: 'touch', pointerId: 7, button: 0, buttons: 0, clientX: 165, clientY: 72,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(touchUp);
+        assert.equal(touchUp.propagationStopped, true);
+        assert.deepEqual(canvasEvents.map(e => e.type), ['pointerdown', 'pointermove', 'pointerup']);
+        assert.equal(canvas.style.pointerEvents, 'none', 'touch release clears hover so canvas returns to pass-through');
+
+        // Synthetic compatibility click on hostBtn right after intercepted tap is suppressed.
+        const compatClick = {
+            type: 'click', target: hostBtn, defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(compatClick);
+        assert.equal(compatClick.defaultPrevented, true);
+        assert.equal(compatClick.propagationStopped, true);
+
+        // 3. Wheel over empty region passes through without preventDefault; wheel over hit rect forwards to canvas.
+        canvasEvents.length = 0;
+        const emptyWheel = {
+            type: 'wheel', target: hostBtn, clientX: 20, clientY: 20, deltaX: 0, deltaY: 60, deltaMode: 0,
+            defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(emptyWheel);
+        assert.equal(emptyWheel.defaultPrevented, false);
+        assert.equal(canvasEvents.length, 0);
+
+        const hitWheel = {
+            type: 'wheel', target: hostBtn, clientX: 150, clientY: 70, deltaX: 0, deltaY: 60, deltaMode: 0,
+            defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(hitWheel);
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        assert.equal(hitWheel.defaultPrevented, true, 'wheel over Rune surface prevents host page scroll');
+        assert.ok(events.some(e => e.kind === 'hover' && e.x === 150 && e.y === 70));
+        assert.equal(canvasEvents.filter(e => e.type === 'wheel').length, 1);
+
+        // 4. Host page scroll moves canvas out from under stationary pointer -> flips to none.
+        canvasTop = 200;
+        win.dispatchEvent({ type: 'scroll' });
+        assert.equal(canvas.style.pointerEvents, 'none', 'scrolling canvas away from stationary pointer restores pass-through');
+    } finally {
+        bridge.destroy(h);
+    }
+
+    // 5. Document mode ignores clickThroughEmpty.
+    const docCanvas = doc.createElement('canvas');
+    docCanvas.style.pointerEvents = 'auto';
+    body.append(docCanvas);
+    const docH = bridge.mount(docCanvas, () => {}, false, true, true, 'data-testid', false, true);
+    try {
+        assert.equal(docH.clickThroughEmpty, false);
+        assert.equal(docCanvas.style.pointerEvents, 'auto');
+    } finally {
+        bridge.destroy(docH);
+    }
+});

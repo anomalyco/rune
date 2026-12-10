@@ -139,6 +139,19 @@ impl InCanvasManager {
         self.interaction.is_active() || self.pointer_capture.is_some() || self.hovered.is_some()
     }
 
+    /// Appends interactive bounds for all visible non-click-through in-canvas windows and overlays
+    /// into `out` (`[x0, y0, x1, y1, ...]`) and returns `true` when any active chrome or content
+    /// capture requires keeping the host canvas in `pointer-events: auto`.
+    pub(crate) fn collect_click_through(&self, out: &mut Vec<f32>) -> bool {
+        let mut capture = self.interaction.is_active() || self.pointer_capture.is_some();
+        for &idx in &self.z_order {
+            if let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) {
+                capture |= slot.collect_click_through(out);
+            }
+        }
+        capture
+    }
+
     #[inline]
     pub(crate) fn primary_should_have_focus(&self) -> bool {
         self.host_focused && self.focused.is_none()

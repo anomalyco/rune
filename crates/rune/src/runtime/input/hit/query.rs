@@ -169,7 +169,7 @@ impl RuntimeCore {
 
     /// Conservative upright screen-space bounding rect of node `i`, plus whether the rect matches
     /// [`Self::node_contains`] exactly (unturned, unslanted, finite). `None` when empty or `NaN`.
-    fn node_conservative_screen_rect(&self, i: usize) -> Option<([f32; 4], bool)> {
+    pub(in crate::runtime) fn node_conservative_screen_rect(&self, i: usize) -> Option<([f32; 4], bool)> {
         let s = self.env.scale;
         if !self.paint.turn_scratch.is_empty()
             && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| h.turn).filter(|&k| k != 0)

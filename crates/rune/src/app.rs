@@ -213,6 +213,7 @@ pub struct App<S: 'static> {
     pub(crate) aspect_ratio: Option<(f32, f32)>,
     pub(crate) web_document: bool,
     pub(crate) web_automation: bool,
+    pub(crate) click_through_empty: bool,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
     pub(crate) font_urls: Vec<String>,
@@ -342,6 +343,7 @@ impl<S: 'static> App<S> {
             aspect_ratio: None,
             web_document: false,
             web_automation: false,
+            click_through_empty: false,
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]

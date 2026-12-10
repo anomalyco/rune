@@ -7,7 +7,9 @@ use winit::keyboard::ModifiersState;
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
-    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool) -> JsValue;
+    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool) -> JsValue;
+    #[wasm_bindgen(js_name = syncClickThrough)]
+    fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
     fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool);
     #[wasm_bindgen(js_name = syncCopy)]
     pub(super) fn sync_copy(handle: &JsValue, text: &str);
@@ -83,11 +85,8 @@ pub(super) fn configure_runtime_policies(rt: &mut crate::runtime::RuntimeCore) {
 /// How the canvas sits in the page.
 #[derive(Clone, Copy)]
 pub(super) struct Mode<'a> {
-    pub embedded: bool,
-    pub fit_height: bool,
-    pub document: bool,
-    pub test_id_attr: &'a str,
-    pub automation: bool,
+    pub embedded: bool, pub fit_height: bool, pub document: bool,
+    pub test_id_attr: &'a str, pub automation: bool, pub click_through_empty: bool,
 }
 
 pub(super) struct Bridge {
@@ -116,8 +115,8 @@ pub(super) struct Bridge {
     /// The slot families the mirror's text was last set in.
     families: (String, String),
     /// Whether `bridge.js` currently forwards and prevents default on media keys.
-    media_keys: bool,
-    autoscroll: bool,
+    media_keys: bool, autoscroll: bool,
+    pub(super) click_through: web_math::click_through::ClickThroughSync,
 }
 
 /// Reads the pasted image bytes from the page's clipboard bridge.
@@ -129,7 +128,7 @@ impl Bridge {
     pub(super) fn new(canvas: &web_sys::HtmlCanvasElement,
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
         mode: Mode<'_>) -> Self {
-        let Mode { embedded, fit_height, document, test_id_attr, automation } = mode;
+        let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty } = mode;
         let callback = Closure::new(move |event: String| {
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
@@ -143,10 +142,13 @@ impl Bridge {
         // A page's canvas is sized by its style and reports no safe area: the page lays out
         // around the notch itself.
         let dispose_viewport = platform::viewport(canvas, callback.as_ref().unchecked_ref(), embedded || document);
-        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation);
+        let click_through_empty = web_math::click_through::resolve_click_through_empty(click_through_empty, document);
+        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
-            mirror: Default::default(), a11y: Default::default(),
-            copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false }
+            mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
+            visual_viewport: None, visual_viewport_sent: None, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
+            a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
+            click_through: web_math::click_through::ClickThroughSync::new(click_through_empty) }
     }
 
     /// The first frame is on screen: a page swaps its static export for the live mirror.
@@ -173,16 +175,11 @@ impl Drop for Bridge {
 impl Running {
     fn sync_touch_hold(&mut self) {
         match self.app.rt_mut().take_touch_hold_command() {
-            Some(crate::runtime::TouchHoldCommand::Confirm(attempt)) => {
-                schedule_touch_hold_confirm(&self.input.handle, attempt.0);
-            }
-            Some(crate::runtime::TouchHoldCommand::Cancel) => {
-                cancel_touch_hold_confirm(&self.input.handle);
-            }
+            Some(crate::runtime::TouchHoldCommand::Confirm(a)) => schedule_touch_hold_confirm(&self.input.handle, a.0),
+            Some(crate::runtime::TouchHoldCommand::Cancel) => cancel_touch_hold_confirm(&self.input.handle),
             None => {}
         }
     }
-
     fn sync_pointer_lock(&mut self) {
         match self.app.rt_mut().take_pointer_lock_effect() {
             Some(crate::runtime::LockEffect::Grab) => request_pointer_lock(&self.input.handle),
@@ -190,8 +187,13 @@ impl Running {
             None => {}
         }
     }
-
+    fn sync_click_through_state(&mut self) {
+        if let Some((capture, rects)) = self.input.click_through.sync(self.app.rt(), &self.in_canvas.manager) {
+            sync_click_through(&self.input.handle, capture, rects);
+        }
+    }
     pub(super) fn sync_input(&mut self, focus: bool) {
+        self.sync_click_through_state();
         if self.sync_focused_in_canvas_input(focus) { return; }
         self.sync_touch_hold();
         let (reset, caret) = crate::input::host_events::ime_sync_state(self.app.rt_mut());
@@ -788,6 +790,8 @@ impl Running {
             if !rt.pointer_locked() {
                 self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());
             }
+        } else if matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::Touch(_)) {
+            self.sync_click_through_state();
         }
         true
     }

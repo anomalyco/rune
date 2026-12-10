@@ -19,6 +19,7 @@ pub(crate) struct PendingIsland {
     pub(super) size: (f32, f32),
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
+    pub(super) click_through_empty: bool,
     pub(super) keep_awake: bool,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
@@ -79,6 +80,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let size = app.spec.size;
     let fit_height = app.fit_content_height;
     let transparent = app.window_options.transparent;
+    let click_through_empty = app.click_through_empty;
     let keep_awake = app.keep_awake;
     let gpu_loss_policy = app.gpu_loss_policy;
     let font_urls = std::mem::take(&mut app.font_urls);
@@ -111,6 +113,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         size,
         fit_height,
         transparent,
+        click_through_empty,
         keep_awake,
         gpu_loss_policy,
         font_urls,
@@ -142,6 +145,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
+    let click_through_empty = island.click_through_empty;
     let keep_awake = defaults.keep_awake;
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let shared_for_app = shared.clone();
@@ -171,6 +175,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         size,
         fit_height,
         transparent,
+        click_through_empty,
         keep_awake,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         font_urls: Vec::new(),

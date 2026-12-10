@@ -185,6 +185,22 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, lets pointer clicks, hovers, and wheel events over empty or transparent regions of
+    /// this canvas pass through (`pointer-events: none`) to underlying host DOM elements while
+    /// interactive Rune surfaces (buttons, inputs, popovers, menus, scroll views, tooltips, drop
+    /// zones, `.hit()` panels, disabled controls, and active presses, drags, or pointer captures)
+    /// reliably intercept pointer events (`pointer-events: auto`).
+    ///
+    /// Pair with [`WindowOptions::transparent`](crate::WindowOptions::transparent) when mounting a
+    /// Rune overlay (such as a floating menu or HUD) above host HTML. Full-viewport overlays with
+    /// `click_through_empty(true)` keep `document.body` scrollable, preserve `document.title`, and
+    /// do not steal initial DOM focus on mount. Ignored in [`Self::web_document`] mode and on
+    /// native platforms. Defaults to `false`.
+    pub fn click_through_empty(mut self, enabled: bool) -> Self {
+        self.click_through_empty = enabled;
+        self
+    }
+
     /// Add a font file (TrueType or OpenType, not WOFF) to [`AppSpec::fonts`] by URL, so a web
     /// app shares one download with the page's own `@font-face`. On web the browser fetches
     /// it, relative to the page, while the GPU starts, and the first frame waits for it; a
