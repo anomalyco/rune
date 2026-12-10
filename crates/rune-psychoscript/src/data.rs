@@ -298,17 +298,22 @@ fn to_val_inner(data: &Data, ctx: &mut HostCtx<'_>, depth: usize) -> Val {
         Data::Bytes(b) => ctx.new_bytes(b),
         Data::List(_) | Data::Map(_) if depth >= MAX_DEPTH => Val::NULL,
         Data::List(items) => {
-            let vals: Vec<Val> = items
-                .iter()
-                .map(|item| to_val_inner(item, ctx, depth + 1))
-                .collect();
-            ctx.new_array_from(&vals)
+            let arr = ctx.new_array_with_capacity(items.len());
+            for item in items {
+                let mark = ctx.slot_mark();
+                let val = to_val_inner(item, ctx, depth + 1);
+                ctx.array_push(arr, val);
+                ctx.truncate_slots(mark);
+            }
+            arr
         }
         Data::Map(fields) => {
             let obj = ctx.new_object(fields.len());
             for (k, v) in fields {
+                let mark = ctx.slot_mark();
                 let val = to_val_inner(v, ctx, depth + 1);
                 ctx.obj_set_str(obj, k, val);
+                ctx.truncate_slots(mark);
             }
             obj
         }

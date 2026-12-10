@@ -6,6 +6,8 @@
 pub(crate) mod atoms;
 mod colors;
 pub(crate) mod effects;
+#[cfg(test)]
+mod handle_tests;
 
 pub(crate) use colors::ColorCache;
 #[cfg(test)]
@@ -23,7 +25,7 @@ pub(crate) mod view;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use crate::bridge::{FnHandle, HostCtx, Key, Val};
+use crate::bridge::{FnHandle, HostCtx, Val};
 use rune::{Color, El, Tx};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -509,7 +511,7 @@ impl Event {
     }
 }
 
-/// One render's built elements, addressed by generation-tagged numeric handles (52-bit exact f64).
+/// One render's built elements, addressed by generation-tagged 48-bit inline token handles.
 pub(crate) struct Arena {
     slots: Vec<Option<El>>,
     generation: u64,
@@ -536,7 +538,15 @@ pub(crate) fn next_render() -> u64 {
 
 const SLOT_BITS: u32 = 20;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
-const GEN_MASK: u64 = 0xFFFF_FFFF; // 32-bit generation + 20-bit slot = 52 bits <= 53-bit f64 mantissa
+const GEN_BITS: u32 = 28;
+const GEN_MASK: u64 = (1 << GEN_BITS) - 1; // 28-bit generation + 20-bit slot = 48 bits <= TOKEN_MASK
+const _: () = assert!(((GEN_MASK << SLOT_BITS) | SLOT_MASK) <= psychoscript::TOKEN_MASK);
+
+#[inline]
+pub(crate) const fn next_generation(cur: u64) -> u64 {
+    let next = cur.wrapping_add(1) & GEN_MASK;
+    if next == 0 { 1 } else { next }
+}
 /// Upper bound on pooled per-thread render arena buffers and per-buffer slot capacity so a large
 /// burst render never pins multi-MiB `Vec<Option<El>>` allocations permanently.
 pub(crate) const ARENA_POOL_MAX_BUFFERS: usize = 8;
@@ -578,7 +588,7 @@ pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnc
             }
         }
     }
-    let generation = GENERATION.get().wrapping_add(1) & GEN_MASK;
+    let generation = next_generation(GENERATION.get());
     GENERATION.set(generation);
     env.templates.borrow_mut().sync_salt(env.salt);
     let slots = POOL.with_borrow_mut(Vec::pop).unwrap_or_default();
@@ -664,34 +674,32 @@ pub(crate) struct Slots<'a> {
 
 impl Slots<'_> {
     pub(crate) fn slot(&mut self, handle: u64) -> Result<&mut Option<El>, String> {
-        let slot = ((handle & SLOT_MASK).wrapping_sub(1)) as usize;
         if (handle >> SLOT_BITS) != self.generation {
             return Err(
                 "a node from an earlier render can't be reused; build it again or use view.Memo"
                     .into(),
             );
         }
+        let Some(slot) = (handle & SLOT_MASK).checked_sub(1) else {
+            return Err("not a ui node".to_owned());
+        };
         self.slots
-            .get_mut(slot)
+            .get_mut(slot as usize)
             .ok_or_else(|| "not a ui node".to_owned())
     }
 }
 
-const EL_HANDLE_KEY: Key = Key::new("__rune_el");
-
-/// Wraps a numeric arena handle into a minimal 1-field JS handle object.
+/// Wraps a 48-bit arena handle into an inline, zero-allocation NaN-boxed [`Val::Token`].
 #[inline]
-pub(crate) fn wrap_handle(ctx: &mut HostCtx<'_>, handle: u64) -> Val {
-    ctx.new_object_with(&[(EL_HANDLE_KEY, Val::num(handle as f64))])
+pub(crate) const fn wrap_handle(handle: u64) -> Val {
+    debug_assert!(handle <= Val::MAX_TOKEN);
+    Val::token(handle)
 }
 
-/// Extracts the numeric arena handle from a JS element handle object.
+/// Extracts the 48-bit arena handle from an inline [`Val::Token`] element handle.
 #[inline]
-pub(crate) fn unwrap_handle(ctx: &HostCtx<'_>, v: Val) -> Option<u64> {
-    if !ctx.is_plain_object(v) {
-        return None;
-    }
-    ctx.obj_get_f64(v, EL_HANDLE_KEY).map(|n| n as u64)
+pub(crate) const fn unwrap_handle(v: Val) -> Option<u64> {
+    v.as_token()
 }
 
 impl Env {

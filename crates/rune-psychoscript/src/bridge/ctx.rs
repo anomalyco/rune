@@ -115,6 +115,7 @@ impl<'a> HostCtx<'a> {
             Val::Null => "null",
             Val::Bool(_) => "boolean",
             Val::Num(_) => "number",
+            Val::Token(_) => "object",
             Val::Slot(_, _, SlotKind::Str) => "string",
             Val::Slot(_, _, SlotKind::Function) => "function",
             Val::Slot(_, _, SlotKind::Object | SlotKind::Array | SlotKind::Bytes) => "object",
@@ -238,22 +239,29 @@ impl<'a> HostCtx<'a> {
     }
 
     #[inline]
-    pub fn new_object(&mut self, _capacity: usize) -> Val {
-        self.raw.borrow_mut().new_object()
+    pub fn new_object(&mut self, capacity: usize) -> Val {
+        self.raw.borrow_mut().new_object(capacity)
     }
 
     pub fn new_object_with(&mut self, fields: &[(Key, Val)]) -> Val {
         let mut raw = self.raw.borrow_mut();
-        let obj = raw.new_object();
+        let obj = raw.new_object(fields.len());
         for &(k, v) in fields {
             raw.obj_set(obj, k.as_str(), v);
         }
         obj
     }
 
+    /// Creates an empty JS array with pre-reserved backing capacity for up to `capacity` elements.
     #[inline]
-    pub fn new_array(&mut self, _capacity: usize) -> Val {
-        self.raw.borrow_mut().new_array_from(&[])
+    pub fn new_array(&mut self, capacity: usize) -> Val {
+        self.raw.borrow_mut().new_array_with_capacity(capacity)
+    }
+
+    /// Creates an empty JS array with pre-reserved backing capacity for up to `capacity` elements.
+    #[inline]
+    pub fn new_array_with_capacity(&mut self, capacity: usize) -> Val {
+        self.raw.borrow_mut().new_array_with_capacity(capacity)
     }
 
     /// Creates a JS array initialized from `items` in a single native allocation.
