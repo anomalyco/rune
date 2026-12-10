@@ -361,13 +361,13 @@ impl Measurement<'_> {
             anchor
         } else {
             let mut had_unkeyed = false;
-            let keys: Vec<_> = match source {
-                Some(rows) => (0..rows.count).map(|i| (rows.key)(state, i).into_owned()).collect(),
+            let keys: Vec<crate::el::virtual_list::RowKey> = match source {
+                Some(rows) => (0..rows.count).map(|i| crate::el::virtual_list::RowKey::from((rows.key)(state, i))).collect(),
                 None => el.children.iter().enumerate().map(|(i, c)| match c.key.as_deref() {
-                    Some(k) => k.to_owned(),
+                    Some(k) => crate::el::virtual_list::RowKey::from(k),
                     None => {
                         had_unkeyed = true;
-                        format!("__unkeyed_{i}")
+                        crate::el::virtual_list::RowKey::from(format!("__unkeyed_{i}"))
                     }
                 }).collect(),
             };
@@ -400,14 +400,14 @@ impl Measurement<'_> {
                     }
                 }).collect();
                 if source.is_none() && !had_unkeyed {
-                    renamed_children = renamed.iter().map(|(i, _)| (*i, v.keys[*i].clone())).collect();
+                    renamed_children = renamed.iter().map(|(i, _)| (*i, v.keys[*i].as_str().to_owned())).collect();
                 }
                 self.key_diagnostics.record_duplicates(duplicates);
             }
             if had_unkeyed {
                 renamed_children = el.children.iter().enumerate()
                     .filter(|(i, c)| c.key.as_deref() != Some(v.keys[*i].as_str()))
-                    .map(|(i, _)| (i, v.keys[i].clone()))
+                    .map(|(i, _)| (i, v.keys[i].as_str().to_owned()))
                     .collect();
             }
             anchor
@@ -625,7 +625,7 @@ impl Measurement<'_> {
                     let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
                     // Memo rows already carry their key. Keep that allocation when it agrees
                     // with the source; the source still wins over any different builder key.
-                    if row.key.as_deref() != Some(key) { row.set_key(key.clone()); }
+                    if row.key.as_deref() != Some(key.as_str()) { row.set_key(key.as_str()); }
                     // The view's key repair ran before these rows existed.
                     if crate::input::key_diagnostics::clean(&row) { return row; }
                     repair_path.clear();

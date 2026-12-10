@@ -168,7 +168,7 @@ impl VirtualList {
                 let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
                 let any_visible = !shown.is_empty() && (first..last).any(|r| {
                     let first_k = r * cols;
-                    first_k < self.keys.len() && shown.contains(&self.keys[first_k])
+                    first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
                 });
                 if any_visible {
                     (full_start, full_end)
@@ -235,7 +235,7 @@ impl VirtualList {
     ) -> (usize, usize) {
         let row_mounted = |r: usize| {
             let first_k = r * cols;
-            first_k < self.keys.len() && shown.contains(&self.keys[first_k])
+            first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
         };
         // The viewport's own rows always mount; the overscan takes new rows up to `budget`.
         let first = self.extents.first_ending_after_with_pad(pad, offset).max(start);
@@ -284,8 +284,8 @@ impl VirtualList {
         let capacity = (self.range.len().saturating_add(1).saturating_mul(4)).max(64);
         if shown.capacity() > capacity { shown.shrink_to(capacity); }
         for i in self.mounted_indices() {
-            let key = &self.keys[i];
-            if !shown.contains(key) { shown.insert(key.clone()); }
+            let key = self.keys[i].as_str();
+            if !shown.contains(key) { shown.insert(key.to_owned()); }
         }
         self.shown = shown;
         let next_mounted = self.indexed.then(|| Mounted::of(self));
@@ -385,12 +385,12 @@ impl VirtualList {
             .filter(|h| Rc::strong_count(h) == 1)
             .map_or(0, |h| h.len().saturating_mul(size_of::<usize>()));
         [
-            self.keys.capacity().saturating_mul(size_of::<String>()),
-            self.places.keys_bytes(),
+            self.keys.capacity().saturating_mul(size_of::<RowKey>()),
+            self.places.keys_heap_bytes(),
             self.places.estimated_bytes(),
-            self.measured.capacity().saturating_mul(size_of::<Option<f32>>()),
-            self.known.capacity().saturating_mul(size_of::<Option<f32>>()),
-            self.estimates.capacity().saturating_mul(size_of::<Option<f32>>()),
+            self.measured.capacity().saturating_mul(size_of::<OptExtent>()),
+            self.known.capacity().saturating_mul(size_of::<OptExtent>()),
+            self.estimates.capacity().saturating_mul(size_of::<OptExtent>()),
             self.row_no_anchor.capacity().saturating_mul(size_of::<bool>()),
             self.born.capacity().saturating_mul(size_of::<u64>()),
             self.extents.estimated_bytes(),

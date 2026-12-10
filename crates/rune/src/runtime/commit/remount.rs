@@ -262,7 +262,7 @@ impl Measurement<'_> {
                     outer.can_reuse_row(self.nodes, self.layout, &outer_keys[row_i], row_i)
                         && outer
                             .mounted_rows
-                            .get(&outer_keys[row_i])
+                            .get(outer_keys[row_i].as_str())
                             .is_some_and(|&(rs, re)| rs <= child_idx && child_idx < re)
                 })
             };
