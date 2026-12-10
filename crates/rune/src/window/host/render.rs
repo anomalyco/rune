@@ -294,7 +294,7 @@ pub(super) fn prepare_window_render(
         #[cfg(not(target_os = "windows"))]
         let _ = info;
         // The paint the instances come from, and on a loop-only frame the only ones it changed.
-        renderer.next_instances(rt.paint_count(), looped.cloned(), &rt.instances);
+        renderer.next_instances_with_prefix(rt.paint_count(), looped.cloned(), rt.upload_prefix_proof(looped.is_some()), &rt.instances);
     }
     profile.mark_uploaded();
     let encoder = create_frame_encoder(gpu);

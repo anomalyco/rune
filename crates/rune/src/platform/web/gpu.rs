@@ -501,7 +501,7 @@ pub(super) fn prepare_gpu_frame(
             }
         }
     };
-    side.renderer.next_instances(paint, armed_cycle.then_some(slots), &rt.instances);
+    side.renderer.next_instances_with_prefix(paint, armed_cycle.then_some(slots), rt.upload_prefix_proof(armed_cycle), &rt.instances);
     let encoder = side.gpu.device.create_command_encoder(&Default::default());
     PreparedGpu { frame, encoder, size, armed_cycle, part, whole_why, readback, copy: None, capture: None }
 }

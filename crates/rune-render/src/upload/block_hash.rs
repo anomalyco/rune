@@ -341,38 +341,59 @@ pub fn diff_with_shadow_with(
     instances: &[Instance],
     occ_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
-    mut write_span: impl FnMut(u64, &[u8]),
+    write_span: impl FnMut(u64, &[u8]),
 ) -> DiffOutcome {
-    let shared = instances.len().min(held.len());
-    let same_len = instances.len() == held.len();
-    let mut outcome = DiffOutcome {
-        rebatch: !same_len,
-        layer_structure_changed: !same_len || layer_scopes.is_none(),
-        invalidate_occlusion: !same_len || !occ_valid,
-        layers_touched: !same_len || layer_scopes.is_none(),
-        uploaded_spans: 0,
-        uploaded_instances: 0,
-    };
-    let scopes = layer_scopes.unwrap_or(&[]);
-    held.resize(instances.len(), Instance::zeroed());
-    let mut open: Option<std::ops::Range<usize>> = None;
-    for start in (0..shared).step_by(BLOCK) {
-        let end = (start + BLOCK).min(shared);
-        let differs = |i: &usize| !same(&instances[*i..=*i], &held[*i..=*i]);
-        // The first instance alone, so a block that all moved costs one compare to find.
-        let first = if differs(&start) { start } else if same(&instances[start..end], &held[start..end]) { continue } else {
-            (start + 1..end).find(differs).unwrap_or(start)
-        };
-        let last = (first..end).rfind(differs).map_or(end, |i| i + 1);
-        join_shadow(held, scratch, instances, &mut open, first..last, scopes, &mut outcome, &mut write_span);
-    }
-    if instances.len() > shared {
-        join_shadow(held, scratch, instances, &mut open, shared..instances.len(), scopes, &mut outcome, &mut write_span);
-    }
-    if let Some(span) = open {
-        write_shadow_span(held, scratch, instances, span, scopes, &mut outcome, &mut write_span);
-    }
-    outcome
+    diff_with_shadow_from_with(held, scratch, instances, occ_valid, layer_scopes, 0, write_span).0
+}
+
+/// Like [`diff_with_shadow_with`], skipping block and slot comparisons over a certified unchanged
+/// same-offset prefix `[0..skip_prefix)` (clamped to `instances.len().min(held.len())`) and
+/// returning `(outcome, compared_instances)`.
+pub fn diff_with_shadow_from_with(
+    held: &mut Vec<Instance>,
+    scratch: &mut Vec<Instance>,
+    instances: &[Instance],
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+    skip_prefix: usize,
+    mut write_span: impl FnMut(u64, &[u8]),
+) -> (DiffOutcome, u64) {
+    diff_shadow_spans_from(held, instances, occ_valid, layer_scopes, skip_prefix, |span, scan| {
+        image_fast::write_promoted_with_scan(scratch, span.start, &instances[span], scan, &mut write_span);
+    })
+}
+
+/// Pure shadow-diff engine parameterized over unpromoted `(start_index, slice)` spans for
+/// deterministic CPU equivalence testing alongside [`diff_with_shadow_from_with`].
+pub fn diff_shadow_with(
+    held: &mut Vec<Instance>,
+    instances: &[Instance],
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+    skip_prefix: usize,
+    mut emit_span: impl FnMut(usize, &[Instance]),
+) -> (DiffOutcome, u64) {
+    diff_shadow_spans_from(held, instances, occ_valid, layer_scopes, skip_prefix, |span, _| {
+        emit_span(span.start, &instances[span]);
+    })
+}
+
+/// Like [`diff_with_shadow`], skipping block and slot comparisons over a certified unchanged
+/// same-offset prefix `[0..skip_prefix)` and returning `(outcome, compared_instances)`.
+#[allow(clippy::too_many_arguments)]
+pub fn diff_with_shadow_from(
+    buffer: &wgpu::Buffer,
+    held: &mut Vec<Instance>,
+    scratch: &mut Vec<Instance>,
+    staging: &Staging,
+    instances: &[Instance],
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+    skip_prefix: usize,
+) -> (DiffOutcome, u64) {
+    diff_with_shadow_from_with(held, scratch, instances, occ_valid, layer_scopes, skip_prefix, |offset, bytes| {
+        staging.write_buffer(buffer, offset, bytes);
+    })
 }
 
 /// Diffs `instances` against a live `Baseline::Shadow` with zero block hashing, writing exact
@@ -387,9 +408,76 @@ pub fn diff_with_shadow(
     occ_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
 ) -> DiffOutcome {
-    diff_with_shadow_with(held, scratch, instances, occ_valid, layer_scopes, |offset, bytes| {
-        staging.write_buffer(buffer, offset, bytes);
-    })
+    diff_with_shadow_from(buffer, held, scratch, staging, instances, occ_valid, layer_scopes, 0).0
+}
+
+fn diff_shadow_spans_from(
+    held: &mut Vec<Instance>,
+    instances: &[Instance],
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+    skip_prefix: usize,
+    mut flush_span: impl FnMut(std::ops::Range<usize>, SpanImageScan),
+) -> (DiffOutcome, u64) {
+    let prev_len = held.len();
+    let shared = instances.len().min(prev_len);
+    let prefix = skip_prefix.min(shared);
+    let same_len = instances.len() == prev_len;
+    let mut outcome = DiffOutcome {
+        rebatch: !same_len,
+        layer_structure_changed: !same_len || layer_scopes.is_none(),
+        invalidate_occlusion: !same_len || !occ_valid,
+        layers_touched: !same_len || layer_scopes.is_none(),
+        uploaded_spans: 0,
+        uploaded_instances: 0,
+    };
+    let scopes = layer_scopes.unwrap_or(&[]);
+    held.resize(instances.len(), Instance::zeroed());
+    let mut open: Option<std::ops::Range<usize>> = None;
+    let mut compared = 0u64;
+
+    let mut scan_subblock = |sub_start: usize, end: usize, compared: &mut u64| {
+        if sub_start >= end {
+            return;
+        }
+        *compared += 1;
+        let first = if !same(&instances[sub_start..=sub_start], &held[sub_start..=sub_start]) {
+            sub_start
+        } else if sub_start + 1 >= end {
+            return;
+        } else {
+            *compared += (end - (sub_start + 1)) as u64;
+            if same(&instances[sub_start + 1..end], &held[sub_start + 1..end]) {
+                return;
+            }
+            (sub_start + 1..end)
+                .find(|&i| { *compared += 1; !same(&instances[i..=i], &held[i..=i]) })
+                .unwrap_or(sub_start + 1)
+        };
+        let last = (first + 1..end)
+            .rfind(|&i| { *compared += 1; !same(&instances[i..=i], &held[i..=i]) })
+            .map_or(first + 1, |i| i + 1);
+        join_shadow_span(held, instances, &mut open, first..last, scopes, &mut outcome, compared, &mut flush_span);
+    };
+
+    let aligned_block = (prefix / BLOCK) * BLOCK;
+    let first_full_block = if prefix > aligned_block {
+        let block_end = (aligned_block + BLOCK).min(shared);
+        scan_subblock(prefix, block_end, &mut compared);
+        aligned_block + BLOCK
+    } else {
+        aligned_block
+    };
+    for start in (first_full_block..shared).step_by(BLOCK) {
+        scan_subblock(start, (start + BLOCK).min(shared), &mut compared);
+    }
+    if instances.len() > shared {
+        join_shadow_span(held, instances, &mut open, shared..instances.len(), scopes, &mut outcome, &mut compared, &mut flush_span);
+    }
+    if let Some(span) = open {
+        write_shadow_span(held, instances, span, scopes, &mut outcome, &mut compared, &mut flush_span);
+    }
+    (outcome, compared)
 }
 
 /// Diffs `instances` purely via per-[`BLOCK`] `hashes` (zero `Vec<Instance>` shadow), emitting
@@ -504,6 +592,7 @@ pub fn write_patched_slots_with(
 
 /// Writes only `patched` (ascending) loop-only slots against `held` with zero block hashing,
 /// updating `held` and returning a [`DiffOutcome`].
+#[allow(clippy::too_many_arguments)]
 pub fn write_patched_slots(
     buffer: &wgpu::Buffer,
     held: &mut [Instance],
@@ -580,6 +669,18 @@ pub fn classify_shadow_span(
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
 ) -> SpanImageScan {
+    let mut ignored = 0u64;
+    classify_shadow_span_counted(held, instances, span, scopes, outcome, &mut ignored)
+}
+
+fn classify_shadow_span_counted(
+    held: &[Instance],
+    instances: &[Instance],
+    span: std::ops::Range<usize>,
+    scopes: &[(u32, u32)],
+    outcome: &mut DiffOutcome,
+    compared: &mut u64,
+) -> SpanImageScan {
     if all_outcome_flags_set(outcome) {
         return SpanImageScan::Unknown;
     }
@@ -603,6 +704,7 @@ pub fn classify_shadow_span(
             continue;
         }
         scan.observe(offset, i);
+        *compared += 1;
         if same(std::slice::from_ref(h), std::slice::from_ref(i)) {
             continue;
         }
@@ -625,21 +727,22 @@ fn note_changed_slot(idx: u32, old: &Instance, new: &Instance, scopes: &[(u32, u
     }
 }
 
-fn join_shadow(
+#[allow(clippy::too_many_arguments)]
+fn join_shadow_span(
     held: &mut [Instance],
-    scratch: &mut Vec<Instance>,
     instances: &[Instance],
     open: &mut Option<std::ops::Range<usize>>,
     span: std::ops::Range<usize>,
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
-    write_span: &mut impl FnMut(u64, &[u8]),
+    compared: &mut u64,
+    flush_span: &mut impl FnMut(std::ops::Range<usize>, SpanImageScan),
 ) {
     match open {
         Some(o) if span.start <= o.end + BLOCK => o.end = span.end,
         _ => {
             if let Some(o) = open.replace(span) {
-                write_shadow_span(held, scratch, instances, o, scopes, outcome, write_span);
+                write_shadow_span(held, instances, o, scopes, outcome, compared, flush_span);
             }
         }
     }
@@ -647,16 +750,16 @@ fn join_shadow(
 
 fn write_shadow_span(
     held: &mut [Instance],
-    scratch: &mut Vec<Instance>,
     instances: &[Instance],
     span: std::ops::Range<usize>,
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
-    write_span: &mut impl FnMut(u64, &[u8]),
+    compared: &mut u64,
+    flush_span: &mut impl FnMut(std::ops::Range<usize>, SpanImageScan),
 ) {
-    let scan = classify_shadow_span(held, instances, span.clone(), scopes, outcome);
+    let scan = classify_shadow_span_counted(held, instances, span.clone(), scopes, outcome, compared);
     held[span.clone()].copy_from_slice(&instances[span.clone()]);
     outcome.uploaded_spans += 1;
     outcome.uploaded_instances += span.len() as u64;
-    image_fast::write_promoted_with_scan(scratch, span.start, &instances[span], scan, write_span);
+    flush_span(span, scan);
 }
