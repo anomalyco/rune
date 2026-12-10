@@ -1,4 +1,4 @@
-//! Damage, upload, surface, effect-warm, pose, and residency forwarders on [`Renderer`].
+//! Damage, upload, surface, effect-warm, pose, and GPU usage forwarders on [`Renderer`].
 
 use super::super::*;
 
@@ -656,21 +656,6 @@ impl Renderer {
     #[inline]
     pub fn pose_draws(&self) -> u64 {
         self.core.pose_draws()
-    }
-
-    #[inline]
-    pub fn residency(&self) -> WindowResidency {
-        self.core.residency()
-    }
-
-    #[inline]
-    pub fn residency_snapshot(
-        &self,
-        window_id: u64,
-        atlas: Option<&Atlas>,
-        images: Option<&ImageAtlas>,
-    ) -> WindowResidency {
-        self.core.residency_snapshot(window_id, atlas, images)
     }
 
     #[inline]

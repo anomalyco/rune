@@ -232,6 +232,72 @@ fn fresh_renderer_reports_empty_layer_surface_pools() {
     assert!(pools.is_empty(), "{pools:?}");
 }
 
+#[test]
+fn residency_detail_round_trips_and_owner_samples_carry_no_breakdown() {
+    assert_eq!(ResidencyDetail::default(), ResidencyDetail::Owners);
+    for detail in [ResidencyDetail::Owners, ResidencyDetail::LayerPools] {
+        assert_eq!(ResidencyDetail::from_u8(detail.as_u8()), detail);
+    }
+    assert_eq!(ResidencyDetail::from_u8(u8::MAX), ResidencyDetail::Owners);
+
+    let mut snap = WindowResidency::new(1, 2);
+    let mut pools = LayerSurfacePools::ZERO;
+    add_ops(&mut LayerTally::new(
+        snap.owner_mut(ResourceOwner::LayerSurfaces),
+        Some(&mut pools),
+    ));
+    let owners = ResidencySample::owners(snap);
+    assert_eq!((owners.residency(), owners.layer_pools()), (snap, None));
+    assert!(
+        owners.reconciles(),
+        "nothing to reconcile without a breakdown"
+    );
+    let paired = ResidencySample::new(snap, Some(pools));
+    assert_eq!(paired.layer_pools(), Some(pools));
+    assert!(paired.reconciles());
+    // Pools from another walk do not reconcile with these owners.
+    let mut other = OwnerResidency::ZERO;
+    let mut other_pools = LayerSurfacePools::ZERO;
+    LayerTally::new(&mut other, Some(&mut other_pools)).add_pinned(
+        LayerSurfaceClass::Spare,
+        1,
+        1,
+        1,
+    );
+    assert!(!other_pools.reconciles_with(snap.owner(ResourceOwner::LayerSurfaces)));
+}
+
+/// `residency_sample` takes one walk at either detail; a fresh renderer reports a measured,
+/// empty breakdown (`Some`, all zero), not an unavailable one (`None`).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn residency_sample_is_one_walk_at_either_detail() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let fresh = renderer.residency_sample(5, None, None, ResidencyDetail::LayerPools);
+    assert_eq!(fresh.layer_pools(), Some(LayerSurfacePools::ZERO));
+    assert!(fresh.reconciles());
+
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let burst: Vec<Instance> = (0..6)
+        .flat_map(|i| isolated_group(i as f32 * 16.0))
+        .collect();
+    renderer.prepare(device, queue, &mut atlas, &burst, (128, 64));
+    let pools = capture(&renderer, "sampled");
+    let plain = renderer.residency_snapshot(5, None, None);
+    let owners = renderer.residency_sample(5, None, None, ResidencyDetail::Owners);
+    assert_eq!(owners, ResidencySample::owners(plain));
+    let sampled = renderer.residency_sample(5, None, None, ResidencyDetail::LayerPools);
+    assert_eq!(
+        (sampled.residency(), sampled.layer_pools()),
+        (plain, Some(pools))
+    );
+    assert!(sampled.reconciles() && !pools.is_empty());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn live_reused_and_rested_layer_pools_reconcile_with_layer_surfaces() {

@@ -1,6 +1,7 @@
 //! Public and crate-internal method delegation on Rune's [`Renderer`] facade.
 
 mod damage_pose;
+mod residency;
 
 use super::*;
 
