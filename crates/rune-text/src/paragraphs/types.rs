@@ -148,10 +148,17 @@ impl ParagraphLayout {
         self.paragraphs[..index.min(self.paragraphs.len())].iter().map(flow::para_visual_lines).sum()
     }
 
+    /// Widest line width (device px) when this layout is unwrapped (`max_width.is_none()`),
+    /// used to right-align non-blank RTL paragraphs against the widest line as Parley does.
+    #[inline]
+    pub(super) fn nowrap_rtl_width(&self) -> Option<f32> {
+        self.max_width.is_none().then_some(self.width)
+    }
+
     /// Paragraphs whose byte range or trailing newline intersects `a..b`.
     pub(crate) fn paragraph_window(&self, a: usize, b: usize) -> impl Iterator<Item = Piece<'_>> {
-        let (from, disjoint) = (self.paragraphs.partition_point(|q| q.end < a), self.disjoint_spans);
-        self.paragraphs[from..].iter().enumerate().take_while(move |(_, q)| q.start < b).map(move |(i, q)| Piece::of_paragraph(from + i, q, disjoint))
+        let (from, disjoint, nowrap_w) = (self.paragraphs.partition_point(|q| q.end < a), self.disjoint_spans, self.nowrap_rtl_width());
+        self.paragraphs[from..].iter().enumerate().take_while(move |(_, q)| q.start < b).map(move |(i, q)| Piece::of_paragraph(from + i, q, disjoint, nowrap_w))
     }
 
     /// Rebuilds this layout after filling waiting paragraphs, preserving all metadata fields
@@ -236,8 +243,9 @@ pub struct Piece<'a> {
 }
 
 impl<'a> Piece<'a> {
-    pub(crate) fn of_paragraph(k: usize, p: &'a Paragraph, disjoint_spans: bool) -> Piece<'a> {
-        Piece { layout: &p.layout, shared: Some(&p.layout), start: p.start, end: p.end, x: 0.0, y: p.y, height: p.height, flow: p.flow, index: k, shaped: p.shaped, pad: p.pad, isolates: &p.isolates, disjoint_spans, whole: false, line_start: 0, line_end: p.layout.len() }
+    pub(crate) fn of_paragraph(k: usize, p: &'a Paragraph, disjoint_spans: bool, nowrap_width: Option<f32>) -> Piece<'a> {
+        let x = if let Some(w) = nowrap_width && p.flow == Flow::Rtl && p.start < p.end { (w - p.widths[0]).max(0.0) } else { 0.0 };
+        Piece { layout: &p.layout, shared: Some(&p.layout), start: p.start, end: p.end, x, y: p.y, height: p.height, flow: p.flow, index: k, shaped: p.shaped, pad: p.pad, isolates: &p.isolates, disjoint_spans, whole: false, line_start: 0, line_end: p.layout.len() }
     }
 
     pub(crate) fn of_column(k: usize, cl: &'a crate::ColumnLayout, col: &'a crate::ColumnSlice) -> Piece<'a> {
@@ -523,6 +531,7 @@ pub struct Pieces<'a> {
     pub(super) paragraphs: std::iter::Enumerate<std::slice::Iter<'a, Paragraph>>,
     pub(super) columns: Option<(&'a crate::ColumnLayout, std::iter::Enumerate<std::slice::Iter<'a, crate::ColumnSlice>>)>,
     pub(super) disjoint_spans: bool,
+    pub(super) nowrap_width: Option<f32>,
     pub(super) top: f32,
     pub(super) bottom: f32,
 }
@@ -540,7 +549,7 @@ impl<'a> Iterator for Pieces<'a> {
             return None;
         }
         let (k, p) = self.paragraphs.next()?;
-        (p.y <= self.bottom).then(|| Piece::of_paragraph(k, p, self.disjoint_spans))
+        (p.y <= self.bottom).then(|| Piece::of_paragraph(k, p, self.disjoint_spans, self.nowrap_width))
     }
 }
 

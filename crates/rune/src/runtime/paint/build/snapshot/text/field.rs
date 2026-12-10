@@ -93,7 +93,7 @@ impl RuntimeCore {
                 let pl_indent = crate::runtime::commit::text_layout::placeholder_indent(spec, s) * tk;
                 let wraps = crate::runtime::commit::text_layout::placeholder_wraps(spec, inp);
                 let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
-                let own = spec.by_paragraph_for(spec.display_str(Some(inp)), true);
+                let own = !inp.single_line && spec.by_paragraph_for(spec.display_str(Some(inp)), true);
                 let options = crate::runtime::commit::text_layout::placeholder_options(spec, inp, wraps);
                 let pl_vgap = crate::runtime::commit::text_layout::placeholder_vgap(spec, s) * tk;
                 (

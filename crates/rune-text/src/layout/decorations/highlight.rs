@@ -83,7 +83,7 @@ impl TextSystem {
                         flow.push_newline_box(pl, &p, a, b, &mut boxes);
                         let (sa, sb) = clipped.unwrap_or((p.shaped(p.end), p.shaped(p.end)));
                         let base_line = pl.paragraph_line_offset(p.index);
-                        push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), boxes, sa..sb, [origin[0], origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
+                        push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), boxes, sa..sb, [origin[0] + p.x, origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
                     }
                 }
             }

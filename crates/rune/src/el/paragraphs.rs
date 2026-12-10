@@ -13,10 +13,11 @@ impl El {
     /// with no monospace font installed and none bundled—lines shape eagerly instead) while staying
     /// one selectable text element in its own direction.
     ///
-    /// Silently falls back to a single layout when the text does not wrap, is truncated or
-    /// line-clamped, is live (`El::live` / `El::advance_in`), is redacted, or is a shared-run
-    /// cell (multi-line inputs already lay out by paragraph with greedy wrapping); a text flight
-    /// landing on a `by_line` node is dropped so the text appears in place without flying.
+    /// Works on both wrapped and unwrapped (`El::nowrap`) multi-line text. Silently falls back to a
+    /// single layout when the text is truncated or line-clamped, is live (`El::live` /
+    /// `El::advance_in`), is redacted, is multi-column, is a single-line input, or is a shared-run
+    /// cell (multi-line inputs already lay out by paragraph); a text flight landing on a `by_line`
+    /// node is dropped so the text appears in place without flying.
     pub fn by_line(mut self) -> El {
         if let Some(t) = self.text.as_mut() {
             t.by_line = true;

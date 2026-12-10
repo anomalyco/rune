@@ -710,7 +710,7 @@ pub(in crate::runtime) fn placeholder_options(
     let pl_align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
     // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
     // Desktop's composer draws it: in its own direction, its field's padding with it.
-    let own = spec.by_paragraph_for(spec.display_str(Some(inp)), true);
+    let own = !inp.single_line && spec.by_paragraph_for(spec.display_str(Some(inp)), true);
     match spec.dir() {
         crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
         crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),

@@ -1,0 +1,260 @@
+use rune::text::{RichLayoutOptions, measure_lines_with};
+use rune::{Cx, El, Env, Runtime, TextEdit, TextStyle};
+
+use super::wrap_rows::take_measured_logical_lines;
+use super::{GutterOptions, GutterPlan, visual_rows_per_logical_line};
+use crate::code_editor::fold::{FoldMap, FoldRange};
+use crate::{CodeEditor, Kit};
+
+/// Reference oracle matching full-document `measure_lines_with` row counting.
+fn reference_rows(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: f32,
+    wrap_anywhere: bool,
+    line_starts: Option<&[usize]>,
+) -> Vec<usize> {
+    let line_starts = line_starts.filter(|s| !s.is_empty());
+    let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
+    if display_text.is_empty() {
+        return vec![1usize; line_count];
+    }
+    let options = if wrap_anywhere { RichLayoutOptions::new().wrap_anywhere() } else { RichLayoutOptions::default() };
+    let lines = measure_lines_with(display_text, style, Some(wrap_width), options);
+    let mut counts = vec![0usize; line_count];
+    if !lines.is_empty() {
+        let bytes = display_text.as_bytes();
+        if let Some(starts) = line_starts {
+            let base = starts[0];
+            let last_rel = starts[starts.len() - 1].saturating_sub(base);
+            let trailing_nl = bytes.last() == Some(&b'\n');
+            let mut logical = 0usize;
+            for (range, _) in lines {
+                let start = range.start.min(bytes.len());
+                if range.is_empty() && start == bytes.len() && trailing_nl && last_rel < bytes.len() {
+                    continue;
+                }
+                while logical + 1 < starts.len() && starts[logical + 1].saturating_sub(base) <= start {
+                    logical += 1;
+                }
+                counts[logical] += 1;
+            }
+        } else {
+            let mut cursor = 0usize;
+            let mut logical = 0usize;
+            for (range, _) in lines {
+                let start = range.start.min(bytes.len());
+                while cursor < start {
+                    if bytes[cursor] == b'\n' {
+                        logical += 1;
+                    }
+                    cursor += 1;
+                }
+                if let Some(slot) = counts.get_mut(logical) {
+                    *slot += 1;
+                }
+            }
+        }
+    }
+    for c in &mut counts {
+        if *c == 0 {
+            *c = 1;
+        }
+    }
+    counts
+}
+
+fn build_fixture(n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| match i % 7 {
+            0 => format!("fn item_{i:03}(alpha: i32, beta: i32, gamma: i32) -> i32 {{ alpha + beta + gamma }}"),
+            1 => String::new(),
+            2 => format!("\t\tlet tabbed_{i:03} = \"wide tabbed content that wraps cleanly across narrow widths\";"),
+            3 => format!("// 中文测试行 {i:03} 很长的中文字符内容用于验证软换行计数一致性"),
+            4 => format!("unbroken_token_{i:03}_{}", "x".repeat(48)),
+            5 => format!("short_{i}"),
+            _ => format!("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda {i}"),
+        })
+        .collect()
+}
+
+#[test]
+fn incremental_visual_rows_matches_full_measure_and_remeasures_only_changed_lines() {
+    std::thread::spawn(|| {
+    let k = Kit::neutral(true);
+    let style = k.ty.mono;
+    let width = 180.0;
+    let mut lines = build_fixture(320);
+
+    // 1. Cold load measures all 320 lines and matches full-document reference identically.
+    let doc0 = lines.join("\n");
+    take_measured_logical_lines();
+    let got0 = visual_rows_per_logical_line(&doc0, lines.len(), style, width, false, None);
+    let cold_measured = take_measured_logical_lines();
+    assert_eq!(cold_measured, lines.len(), "cold load measures all logical lines");
+    assert_eq!(&*got0, &reference_rows(&doc0, lines.len(), style, width, false, None));
+
+    // 2. Identical query (caret/selection move): 0 lines measured.
+    let got_same = visual_rows_per_logical_line(&doc0, lines.len(), style, width, false, None);
+    assert_eq!(take_measured_logical_lines(), 0, "unchanged text must measure 0 logical lines");
+    assert_eq!(&*got_same, &*got0);
+
+    // 3. Single-character edit in middle line (line 160): measures <= 1 logical line.
+    lines[160].push_str(" extra words that force additional wrapping on this line");
+    let doc1 = lines.join("\n");
+    let got1 = visual_rows_per_logical_line(&doc1, lines.len(), style, width, false, None);
+    let m1 = take_measured_logical_lines();
+    assert!(m1 <= 1, "single-line character edit must measure <= 1 line, measured {m1}");
+    assert_eq!(&*got1, &reference_rows(&doc1, lines.len(), style, width, false, None));
+
+    // 4. Newline insert splitting wrapped line 160 into two lines: measures <= 2 logical lines.
+    let tail = lines[160].split_off(24);
+    lines.insert(161, tail);
+    let doc2 = lines.join("\n");
+    let got2 = visual_rows_per_logical_line(&doc2, lines.len(), style, width, false, None);
+    let m2 = take_measured_logical_lines();
+    assert!(m2 <= 2, "newline split must measure <= 2 lines, measured {m2}");
+    assert_eq!(&*got2, &reference_rows(&doc2, lines.len(), style, width, false, None));
+
+    // 5. Newline delete joining lines 160 and 161 back together: measures <= 1 logical line.
+    let joined_tail = lines.remove(161);
+    lines[160].push_str(&joined_tail);
+    let doc3 = lines.join("\n");
+    let got3 = visual_rows_per_logical_line(&doc3, lines.len(), style, width, false, None);
+    let m3 = take_measured_logical_lines();
+    assert!(m3 <= 1, "newline join must measure <= 1 line, measured {m3}");
+    assert_eq!(&*got3, &reference_rows(&doc3, lines.len(), style, width, false, None));
+
+    // 6. Edit on first line (0) and last line (len - 1): each measures <= 1 logical line.
+    lines[0].push_str(" tail0");
+    let doc_head = lines.join("\n");
+    let got_head = visual_rows_per_logical_line(&doc_head, lines.len(), style, width, false, None);
+    assert!(take_measured_logical_lines() <= 1, "line 0 edit must measure <= 1 line");
+    assert_eq!(&*got_head, &reference_rows(&doc_head, lines.len(), style, width, false, None));
+
+    let last_idx = lines.len() - 1;
+    lines[last_idx].push_str(" tail_end");
+    let doc_tail = lines.join("\n");
+    let got_tail = visual_rows_per_logical_line(&doc_tail, lines.len(), style, width, false, None);
+    assert!(take_measured_logical_lines() <= 1, "last line edit must measure <= 1 line");
+    assert_eq!(&*got_tail, &reference_rows(&doc_tail, lines.len(), style, width, false, None));
+
+    // 7. Empty trailing line added via trailing '\n': measures 0 lines (empty line needs no Parley call).
+    let doc_trailing = format!("{doc_tail}\n");
+    let got_trailing = visual_rows_per_logical_line(&doc_trailing, lines.len() + 1, style, width, false, None);
+    assert!(take_measured_logical_lines() <= 1, "trailing empty line must measure <= 1 line");
+    assert_eq!(&*got_trailing, &reference_rows(&doc_trailing, lines.len() + 1, style, width, false, None));
+
+    // 8. Width resize invalidates cleanly and matches full reference at new width.
+    let narrow_w = 95.0;
+    let got_narrow = visual_rows_per_logical_line(&doc_tail, lines.len(), style, narrow_w, false, None);
+    assert_eq!(take_measured_logical_lines(), lines.len(), "width resize re-measures all lines");
+    assert_eq!(&*got_narrow, &reference_rows(&doc_tail, lines.len(), style, narrow_w, false, None));
+
+    // 9. `wrap_anywhere` toggle invalidates cleanly and matches full reference.
+    let got_any = visual_rows_per_logical_line(&doc_tail, lines.len(), style, width, true, None);
+    assert_eq!(take_measured_logical_lines(), lines.len(), "wrap_anywhere toggle re-measures all lines");
+    assert_eq!(&*got_any, &reference_rows(&doc_tail, lines.len(), style, width, true, None));
+
+    // 10. Font/style change invalidates cleanly and matches full reference.
+    let big_style = TextStyle::new(style.size + 4.0, style.weight).mono();
+    let got_big = visual_rows_per_logical_line(&doc_tail, lines.len(), big_style, width, false, None);
+    assert_eq!(take_measured_logical_lines(), lines.len(), "style change re-measures all lines");
+    assert_eq!(&*got_big, &reference_rows(&doc_tail, lines.len(), big_style, width, false, None));
+
+    // 11. Fold collapse & expand reuse cached prefix/suffix rows without full re-measurement.
+    let expanded_doc = doc_tail.clone();
+    let warmed = visual_rows_per_logical_line(&expanded_doc, lines.len(), style, width, false, None);
+    assert_eq!(warmed.len(), lines.len());
+    take_measured_logical_lines();
+    let collapsed = FoldMap::new(lines.len(), &[FoldRange::collapsed(40, 120)]);
+    let collapsed_display = collapsed.display_text(&expanded_doc, None);
+    let vis_count = collapsed.visible_source_lines().len();
+    let got_fold = visual_rows_per_logical_line(&collapsed_display, vis_count, style, width, false, None);
+    assert_eq!(take_measured_logical_lines(), 0, "collapsing a fold must measure 0 logical lines");
+    assert_eq!(&*got_fold, &reference_rows(&collapsed_display, vis_count, style, width, false, None));
+    let got_unfold = visual_rows_per_logical_line(&expanded_doc, lines.len(), style, width, false, None);
+    assert_eq!(take_measured_logical_lines(), 0, "re-expanding a fold hits retained cache with 0 lines measured");
+    assert_eq!(&*got_unfold, &reference_rows(&expanded_doc, lines.len(), style, width, false, None));
+
+    // 12. Multi-chunk isolation: two unrelated chunks at the same config do not thrash each other.
+    let chunk_a = (0..40).map(|i| format!("chunk_a line {i} alpha beta gamma delta")).collect::<Vec<_>>().join("\n");
+    let chunk_b = (0..40).map(|i| format!("chunk_b line {i} omega sigma tau upsilon")).collect::<Vec<_>>().join("\n");
+    let ra1 = visual_rows_per_logical_line(&chunk_a, 40, style, width, false, None);
+    let rb1 = visual_rows_per_logical_line(&chunk_b, 40, style, width, false, None);
+    take_measured_logical_lines();
+    let ra2 = visual_rows_per_logical_line(&chunk_a, 40, style, width, false, None);
+    let rb2 = visual_rows_per_logical_line(&chunk_b, 40, style, width, false, None);
+    assert_eq!(take_measured_logical_lines(), 0, "interleaved chunks must both hit cache");
+    assert_eq!(&*ra1, &*ra2);
+    assert_eq!(&*rb1, &*rb2);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn gutter_plan_with_folds_and_code_editor_gutter_stay_aligned() {
+    let k = Kit::neutral(true);
+    let style = k.ty.mono;
+    let lines = build_fixture(120);
+    let source = lines.join("\n");
+    let fold_map = FoldMap::new(lines.len(), &[FoldRange::collapsed(10, 30)]);
+    let display = fold_map.display_text(&source, None);
+
+    let plan = GutterPlan::build_with_folds(
+        &source,
+        &display,
+        lines.len(),
+        style,
+        GutterOptions {
+            first_line: 1,
+            min_digits: None,
+            explicit_width: None,
+            active_line: Some(35),
+            wrap_width: Some(160.0),
+            wrap_anywhere: false,
+            line_starts: None,
+            format_numbers: true,
+        },
+        Some(&fold_map),
+    );
+    let ref_rows = reference_rows(&display, fold_map.visible_source_lines().len(), style, 160.0, false, None);
+    let expected_total_rows: usize = ref_rows.iter().sum();
+    assert_eq!(plan.gutter_text.matches('\n').count() + 1, expected_total_rows);
+
+    // Mount CodeEditor in both nowrap and wrap modes: gutter height aligns with code pane.
+    for wrap in [false, true] {
+        struct App {
+            code: TextEdit,
+            wrap: bool,
+        }
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            let k = Kit::neutral(true);
+            CodeEditor::new(&s.code)
+                .wrap(s.wrap)
+                .height(220.0)
+                .on_edit(|s: &mut App| &mut s.code)
+                .build(&k)
+        }
+        let mut rt = Runtime::new(
+            App { code: TextEdit::new(&source), wrap },
+            view,
+            (420.0, 260.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(2.0 / 60.0);
+        let els = rt.elements();
+        let gutter = els.iter().find(|e| e.key.as_deref() == Some("gutter-numbers")).expect("gutter-numbers");
+        let input = els.iter().find(|e| e.key.as_deref() == Some("input")).expect("input");
+        assert!(
+            (gutter.rect[3] - input.rect[3]).abs() <= 2.0,
+            "wrap={wrap}: gutter height {} must match code input height {}",
+            gutter.rect[3],
+            input.rect[3],
+        );
+    }
+}

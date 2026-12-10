@@ -1,46 +1,37 @@
 //! Line-number gutter layout, soft-wrap row alignment, and active-line band geometry.
 
+mod wrap_rows;
+#[cfg(test)]
+mod wrap_rows_tests;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
-use std::hash::{BuildHasherDefault, Hash as _, Hasher as _};
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::text::RichLayoutOptions;
 use rune::{Align, Color, El, MotionIntent, Span, Spring, TextStyle, Tx, col, el, text};
 
+pub(super) use self::wrap_rows::visual_rows_per_logical_line;
+use self::wrap_rows::{WRAP_ROWS_BUDGET, WrapRowsBucket};
 use super::fold::{
     FOLD_LANE_WIDTH, FoldMap, FoldMarker, FoldRange, FoldToggleFn, build_fold_controls, erase_fold_toggle,
     map_source_to_display_byte, resolve_line_starts,
 };
 use crate::Kit;
 use crate::budget::Budget;
-use crate::syntax::hash_of;
 
 /// Horizontal padding inside the line-number gutter (left and right of the digits).
 pub(super) const GUTTER_PAD_X: f32 = 10.0;
 
 /// Maximum cached wrap-width entries per runtime.
 const MAX_WRAP_WIDTHS: usize = 64;
-/// Byte budget for cached soft-wrap visual row counts per runtime.
-const WRAP_ROWS_BUDGET: usize = 512 * 1024;
-
-struct WrapRowsEntry {
-    src: Box<str>,
-    style: TextStyle,
-    width_q: u32,
-    wrap_anywhere: bool,
-    line_count: usize,
-    line_starts_hash: u64,
-    rows: Rc<[usize]>,
-}
 
 pub(crate) struct GutterCaches {
     wrap_widths: HashMap<u64, f32, BuildHasherDefault<rune_motion::Fx>>,
-    wrap_rows: Budget<u64, WrapRowsEntry>,
+    wrap_rows: Budget<u64, WrapRowsBucket>,
 }
 
 impl GutterCaches {
@@ -342,116 +333,6 @@ impl GutterPlan {
     }
 }
 
-/// Counts visual lines per logical line at `wrap_width` points using Parley's own line breaker,
-/// cached by content, style, quantized width, wrap mode, and optional line-start offsets.
-pub(super) fn visual_rows_per_logical_line(
-    display_text: &str,
-    line_count: usize,
-    style: TextStyle,
-    wrap_width: f32,
-    wrap_anywhere: bool,
-    line_starts: Option<&[usize]>,
-) -> Rc<[usize]> {
-    let line_starts = line_starts.filter(|s| !s.is_empty());
-    let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
-    if display_text.is_empty() {
-        return std::iter::repeat_n(1usize, line_count).collect();
-    }
-    let width_q = (wrap_width * 2.0).round() as u32;
-    let line_starts_hash = match line_starts {
-        None => 0,
-        Some(starts) => {
-            let base = starts[0];
-            let mut h = DefaultHasher::new();
-            starts.len().hash(&mut h);
-            for &s in starts {
-                s.saturating_sub(base).hash(&mut h);
-            }
-            h.finish() | 1
-        }
-    };
-    let key = hash_of((style, width_q, wrap_anywhere, line_count, line_starts_hash, display_text));
-    let caches = gutter_caches_slot();
-    if let Some(hit) = caches
-        .borrow_mut()
-        .wrap_rows
-        .get(&key)
-        .filter(|e| {
-            e.width_q == width_q
-                && e.wrap_anywhere == wrap_anywhere
-                && e.line_count == line_count
-                && e.line_starts_hash == line_starts_hash
-                && e.style == style
-                && e.src.as_ref() == display_text
-        })
-        .map(|e| e.rows.clone())
-    {
-        return hit;
-    }
-
-    let options = if wrap_anywhere { RichLayoutOptions::new().wrap_anywhere() } else { RichLayoutOptions::default() };
-    let lines = rune::text::measure_lines_with(display_text, style, Some(wrap_width), options);
-    let mut counts = vec![0usize; line_count];
-    if !lines.is_empty() {
-        let bytes = display_text.as_bytes();
-        if let Some(starts) = line_starts {
-            let base = starts[0];
-            let last_rel = starts[starts.len() - 1].saturating_sub(base);
-            let trailing_nl = bytes.last() == Some(&b'\n');
-            let mut logical = 0usize;
-            for (range, _) in lines {
-                let start = range.start.min(bytes.len());
-                if range.is_empty() && start == bytes.len() && trailing_nl && last_rel < bytes.len() {
-                    continue;
-                }
-                while logical + 1 < starts.len() && starts[logical + 1].saturating_sub(base) <= start {
-                    logical += 1;
-                }
-                counts[logical] += 1;
-            }
-        } else {
-            // Walk forward once in O(len) instead of rescanning from byte 0 per visual line.
-            let mut cursor = 0usize;
-            let mut logical = 0usize;
-            for (range, _) in lines {
-                let start = range.start.min(bytes.len());
-                while cursor < start {
-                    if bytes[cursor] == b'\n' {
-                        logical += 1;
-                    }
-                    cursor += 1;
-                }
-                if let Some(slot) = counts.get_mut(logical) {
-                    *slot += 1;
-                }
-            }
-        }
-    }
-    for c in &mut counts {
-        if *c == 0 {
-            *c = 1;
-        }
-    }
-    let rows: Rc<[usize]> = counts.into();
-    let bytes = display_text.len() + rows.len() * size_of::<usize>() + 96;
-    if bytes <= WRAP_ROWS_BUDGET {
-        caches.borrow_mut().wrap_rows.insert(
-            key,
-            WrapRowsEntry {
-                src: display_text.into(),
-                style,
-                width_q,
-                wrap_anywhere,
-                line_count,
-                line_starts_hash,
-                rows: rows.clone(),
-            },
-            bytes,
-        );
-    }
-    rows
-}
-
 fn digit_count(n: usize) -> usize {
     if n < 10 { 1 } else { (n.ilog10() as usize) + 1 }
 }
@@ -477,7 +358,8 @@ pub(super) fn build_gutter(
         .font(style)
         .align(Align::End)
         .color(k.c.text_faint)
-        .w_full();
+        .w_full()
+        .by_line();
     if active_bg.is_some() && plan.active_num_range.start < plan.active_num_range.end {
         numbers =
             numbers.spans(vec![Span::new(plan.active_num_range.start, plan.active_num_range.end).color(k.c.text_base)]);

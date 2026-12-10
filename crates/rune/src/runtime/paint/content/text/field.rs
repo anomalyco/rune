@@ -205,7 +205,7 @@ impl RuntimeCore {
             // same line alignment as entered text.
             let wraps = crate::runtime::commit::text_layout::placeholder_wraps(spec, inp);
             let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
-            let own = spec.by_paragraph_for(spec.display_str(Some(inp)), true);
+            let own = !inp.single_line && spec.by_paragraph_for(spec.display_str(Some(inp)), true);
             let options = crate::runtime::commit::text_layout::placeholder_options(spec, inp, wraps);
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
             let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
