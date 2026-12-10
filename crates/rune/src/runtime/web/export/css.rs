@@ -371,19 +371,30 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
         && rw > 0.0 && rh > 0.0 && rx.is_finite() && ry.is_finite() && rw.is_finite() && rh.is_finite()
         && let Some(url) = v.cold.pixels.as_ref().and_then(|p| p.source_url())
     {
+        const CSS_URL_LUT: [u8; 256] = {
+            let mut t = [0u8; 256];
+            t[b'\\' as usize] = 1;
+            t[b'"' as usize] = 2;
+            t[b'\n' as usize] = 3;
+            t[b'\r' as usize] = 3;
+            t
+        };
+        const CSS_URL_ESC: [&str; 4] = ["", "\\\\", "\\\"", ""];
         let repeat = match wrap {
             crate::PixelsWrap::Repeat => "repeat",
             crate::PixelsWrap::Mirror | crate::PixelsWrap::Extend => "no-repeat",
         };
         bg.push_str("url(\"");
-        for c in url.chars() {
-            match c {
-                '\\' => bg.push_str("\\\\"),
-                '"' => bg.push_str("\\\""),
-                '\n' | '\r' => {}
-                c => bg.push(c),
+        let mut last = 0;
+        for (i, &b) in url.as_bytes().iter().enumerate() {
+            let idx = CSS_URL_LUT[b as usize];
+            if idx != 0 {
+                bg.push_str(&url[last..i]);
+                bg.push_str(CSS_URL_ESC[idx as usize]);
+                last = i + 1;
             }
         }
+        bg.push_str(&url[last..]);
         bg.push_str("\") ");
         write_px(&mut bg, rx); bg.push(' '); write_px(&mut bg, ry);
         bg.push_str(" / ");
