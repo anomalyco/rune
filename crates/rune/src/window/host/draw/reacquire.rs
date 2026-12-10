@@ -278,7 +278,10 @@ impl WindowFrame<'_> {
         ))]
         self.host.sync_wayland_drop();
         #[cfg(target_os = "macos")]
-        self.record_copy_src_usage();
+        {
+            self.host.sync_macos_window_background();
+            self.record_copy_src_usage();
+        }
     }
 
     pub(super) fn prepare_render_inner(
