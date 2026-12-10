@@ -307,6 +307,7 @@ pub(super) fn dispatch_with_target(
                 Effect::SetDark(dark) => host.stack.set_dark(dark),
                 Effect::SetAccent(accent) => host.stack.set_accent(accent),
                 Effect::SetReducedTransparency(reduced) => host.stack.set_reduced_transparency(reduced),
+                Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
