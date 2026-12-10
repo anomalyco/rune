@@ -545,7 +545,7 @@ fn rtl_ltr_toggle_updates_shadow_tracks_retreat_and_bleed_cleanly() {
     rt.frame(0.0);
     let card_bleed = |rt: &Runtime<ToggleState>| {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap();
-        rt.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, 1.0)
+        rt.core().shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, 1.0)
     };
     let ltr_bleed = card_bleed(&rt);
     assert_eq!(ltr_bleed, 21.0);
