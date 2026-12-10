@@ -1,0 +1,226 @@
+//! Unit tests for per-window `FrameObservation::FastPaths` emission, ordering before `Encoded`,
+//! zero disabled/legacy-only overhead, CPU-only upload omission, per-runtime producer isolation,
+//! and `.runecap` v1 non-interference.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use super::*;
+use crate::frame::encoded::FrameReports;
+use crate::{App, AppSpec, Env, Runtime, el, text};
+
+fn spec() -> AppSpec<()> {
+    AppSpec::new("fast-paths-test", (160.0, 120.0), || (), |_, _| el())
+}
+
+#[test]
+fn fast_paths_orders_after_redraw_end_and_before_encoded_with_zero_disabled_overhead() {
+    let gate = FrameGate::new(false);
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let log_obs = log.clone();
+    let encoded_calls = Rc::new(Cell::new(0u32));
+    let enc_cb = encoded_calls.clone();
+
+    let mut app = App::new(spec())
+        .on_frame_encoded(move |_| enc_cb.set(enc_cb.get() + 1))
+        .on_frame_observation_when(gate.clone(), move |obs| match obs {
+            FrameObservation::Stage(ev) => {
+                if ev.stage() == FrameStage::Redraw {
+                    log_obs
+                        .borrow_mut()
+                        .push(format!("redraw:{:?}:{:?}", ev.boundary(), ev.seq()));
+                }
+            }
+            FrameObservation::FastPaths(fp) => {
+                log_obs.borrow_mut().push(format!(
+                    "fast:seq={}:ep={}:b={}:has_up={}",
+                    fp.seq(),
+                    fp.gate_epoch(),
+                    fp.remount().bounded,
+                    fp.upload().is_some(),
+                ));
+            }
+            FrameObservation::Encoded(enc) => {
+                log_obs
+                    .borrow_mut()
+                    .push(format!("encoded:seq={}", enc.seq()));
+            }
+            _ => {}
+        });
+
+    let obs = new_host_observability(app.observability.take(), Some("win-a"));
+    let mut reports = FrameReports::with_observability(
+        app.on_frame_encoded.take(),
+        obs.wants_stages(),
+        obs.observation_slot(),
+        Some("win-a"),
+    );
+
+    let mut rt = Runtime::new(
+        0u32,
+        |n, _| el().child(text(format!("row {n}"))),
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.stats.bounded_remounts = 7;
+
+    // 1. Gate disabled (even with `on_frame_encoded` active!): `obs_fast_path_target` is `None`,
+    //    performing zero allocations and emitting zero `FastPaths` observations.
+    let alloc_before = procwatch::alloc::thread_allocations();
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let started = crate::time::now();
+        scope.end();
+        assert_eq!(reports.obs_fast_path_target(), None);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::window::emit_fast_paths_if_observed(&reports, reports.stamp(), rt.core(), None);
+        let stamp = reports.stamp();
+        reports.drawn(stamp, None, started, 0.4);
+        reports.end_attempt(scope.saved_attempt());
+    }
+    assert_eq!(procwatch::alloc::thread_allocations(), alloc_before);
+    assert_eq!(encoded_calls.get(), 1);
+    assert!(log.borrow().is_empty());
+
+    // 2. Enable gate (epoch 0 -> 1): `Redraw::End` fires before `FastPaths`, and `FastPaths` fires
+    //    strictly before `Encoded` on the exact same `seq = 1`.
+    gate.set_enabled(true);
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let started = crate::time::now();
+        let stamp = reports.stamp();
+        scope.end();
+        let (ep, seq) = reports
+            .obs_fast_path_target()
+            .expect("active gated attempt must expose (gate_epoch, seq)");
+        assert_eq!((ep, seq), (1, 1));
+        let snap = FrameFastPaths::new(
+            ep,
+            seq,
+            rt.core().fast_path_remount_snapshot(),
+            Some({
+                let mut u = UploadFastPathSnapshot::new();
+                u.write_calls = 4;
+                u.prefix_hits = 3;
+                u.with_producer(10, 20)
+            }),
+        );
+        reports.deliver_fast_paths(&snap);
+        reports.drawn(stamp, None, started, 0.5);
+        reports.end_attempt(scope.saved_attempt());
+    }
+
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "redraw:Begin:Some(1)",
+            "redraw:End:Some(1)",
+            "fast:seq=1:ep=1:b=7:has_up=true",
+            "encoded:seq=1",
+        ]
+    );
+
+    // 3. Disable and re-enable gate across an unobserved frame -> `gate_epoch` advances (1 -> 3).
+    log.borrow_mut().clear();
+    gate.set_enabled(false);
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        scope.end();
+        assert_eq!(reports.obs_fast_path_target(), None);
+        reports.drawn(reports.stamp(), None, crate::time::now(), 0.2);
+        reports.end_attempt(scope.saved_attempt());
+    }
+    gate.set_enabled(true);
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let started = crate::time::now();
+        let stamp = reports.stamp();
+        scope.end();
+        let (ep, seq) = reports.obs_fast_path_target().unwrap();
+        assert_eq!((ep, seq), (3, 3));
+        // CPU-only frame omits upload (`None`).
+        let snap = FrameFastPaths::new(ep, seq, rt.core().fast_path_remount_snapshot(), None);
+        reports.deliver_fast_paths(&snap);
+        reports.drawn(stamp, None, started, 0.3);
+        reports.end_attempt(scope.saved_attempt());
+    }
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "redraw:Begin:Some(3)",
+            "redraw:End:Some(3)",
+            "fast:seq=3:ep=3:b=7:has_up=false",
+            "encoded:seq=3",
+        ]
+    );
+}
+
+#[test]
+fn per_window_runtime_snapshots_isolate_producers_and_preserve_runecap_v1() {
+    let mut rt_a = Runtime::new(
+        0u32,
+        |_, _| el().key("a").size(40.0, 20.0),
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_b = Runtime::new(
+        0u32,
+        |_, _| el().key("b").size(60.0, 30.0),
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+
+    rt_a.stats.bounded_remounts = 11;
+    rt_a.stats.remount_blocked_multi_or_items = 1;
+    rt_a.stats.remount_blocked_sizing_or_epoch = 2;
+    rt_a.stats.remount_blocked_scrollport = 3;
+    rt_a.stats.remount_blocked_boundary_style = 4;
+    rt_a.stats.remount_blocked_interior_hazard = 5;
+    rt_a.stats.remount_blocked_cross_boundary = 6;
+    rt_a.stats.remount_blocked_post_check = 7;
+    // Last-commit layout visit fields must not affect cumulative remount snapshots.
+    rt_a.stats.layout_solver_visits = 99_999;
+    rt_a.stats.layout_placed_nodes = 88_888;
+    rt_a.stats.layout_text_visited_nodes = 77_777;
+
+    rt_b.stats.bounded_remounts = 3;
+    rt_b.stats.remount_blocked_boundary_style = 9;
+
+    let snap_a = rt_a.core().fast_path_remount_snapshot();
+    let snap_b = rt_b.core().fast_path_remount_snapshot();
+    assert_ne!(
+        snap_a.producer_id(),
+        snap_b.producer_id(),
+        "independent window runtimes must carry distinct producer identities"
+    );
+    assert_eq!(snap_a.bounded, 11);
+    assert_eq!(snap_a.blocked_total(), 28);
+    assert_eq!(snap_a.classified_total(), 39);
+    assert_eq!(snap_b.bounded, 3);
+    assert_eq!(snap_b.blocked_total(), 9);
+    assert_eq!(
+        snap_b.checked_delta_since(&snap_a),
+        None,
+        "cross-window subtraction must be rejected"
+    );
+
+    // Verify `.runecap` v1 binary envelope and JSON schema stay 100% untouched.
+    let opts = crate::rewind::capture::CaptureOptions::default();
+    let (cap, bytes) =
+        crate::rewind::capture::freeze_from_runtime(&rt_a, None, 12, &opts).expect("runecap v1");
+    assert_eq!(cap.schema_version, crate::rewind::capture::RUNECAP_VERSION);
+    assert_eq!(crate::rewind::capture::RUNECAP_VERSION, 1);
+    assert!(bytes.len() > crate::rewind::capture::RUNECAP_HEADER_LEN);
+    let header =
+        crate::rewind::capture::read_header(&bytes, bytes.len()).expect("68-byte v1 header");
+    assert_eq!(header.version, 1);
+    let payload_str =
+        std::str::from_utf8(&bytes[crate::rewind::capture::RUNECAP_HEADER_LEN..]).unwrap();
+    assert!(
+        !payload_str.contains("fastPaths"),
+        ".runecap v1 payload must remain unchanged"
+    );
+    let decoded = crate::rewind::capture::decode_runecap(&bytes).expect("v1 round-trip decode");
+    assert_eq!(decoded.schema_version, 1);
+    assert!(decoded.perf_observations.is_empty());
+}

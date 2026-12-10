@@ -254,6 +254,12 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         self.state.frame_scope.end();
         let counts = self.host.app.rt().cache_counts();
         self.host.frame_reports.set_cache_counts(counts);
+        crate::window::host::draw::emit_fast_paths_if_observed(
+            &self.host.frame_reports,
+            self.encoded,
+            self.host.app.rt(),
+            None,
+        );
         let hidden = B::REPORT_HIDDEN && self.state.hidden;
         self.host.frame_reports.drawn_with_present(
             self.encoded,

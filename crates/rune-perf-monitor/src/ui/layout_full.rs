@@ -260,7 +260,12 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     } else {
         (ctx.attribution.spans.len().min(4) as f32) * 14.5 + 6.0
     };
-    let stages_h = (ring_size + 68.0).max(6.0 * 16.0 + 72.0) + extra_span_h;
+    let extra_fp_h = if inner_w >= 230.0 && ctx.fast_paths.is_some() {
+        23.0
+    } else {
+        0.0
+    };
+    let stages_h = (ring_size + 68.0).max(6.0 * 16.0 + 72.0) + extra_span_h + extra_fp_h;
     let mem_avail_h = (inner_h - frame_h - stages_h - 49.0).max(120.0);
     let spark_h = (mem_avail_h - 89.0).max(40.0);
 

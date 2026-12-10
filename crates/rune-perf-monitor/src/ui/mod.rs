@@ -12,6 +12,7 @@ mod charts;
 mod dock;
 mod donut;
 mod export;
+mod fast_paths;
 mod format;
 mod layout_full;
 mod layout_tape;
@@ -27,6 +28,8 @@ mod state;
 mod theme;
 mod widgets;
 
+#[cfg(test)]
+mod fast_paths_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
@@ -46,6 +49,10 @@ pub use export::DEFAULT_PANEL_TITLE;
 pub use export::SUMMARY_SCHEMA_VERSION;
 pub use export::format_summary_json;
 pub use export::format_summary_text;
+pub use fast_paths::format_remount_fast_path;
+pub use fast_paths::format_remount_fast_path_help;
+pub use fast_paths::format_upload_fast_path;
+pub use fast_paths::format_upload_fast_path_help;
 pub use format::capture_label;
 pub use format::format_1;
 pub use format::format_2;
@@ -138,7 +145,7 @@ use std::rc::Rc;
 use rune::{Cx, El, Tx, el};
 
 use crate::stages::stage_name_by_index;
-use crate::{Control, HostSpanSummary, HostSpanTable};
+use crate::{Control, FastPathsReport, HostSpanSummary, HostSpanTable};
 
 /// Action intent returned to the host application when a user activates a control in [`PerfPanel`].
 ///
@@ -278,6 +285,7 @@ pub struct PerfPanel<'a> {
     title: &'a str,
     theme: Option<PerfTheme>,
     attribution: PerfAttribution<'a>,
+    fast_paths: Option<Option<FastPathsReport>>,
     export_enabled: bool,
     export_busy: bool,
     viewport: Option<[f32; 2]>,
@@ -297,6 +305,7 @@ impl<'a> PerfPanel<'a> {
                 spans: &[],
                 gauges: &[],
             },
+            fast_paths: None,
             export_enabled: true,
             export_busy: false,
             viewport: None,
@@ -327,6 +336,14 @@ impl<'a> PerfPanel<'a> {
     #[inline]
     pub const fn attribution(mut self, attribution: PerfAttribution<'a>) -> Self {
         self.attribution = attribution;
+        self
+    }
+
+    /// Overrides the displayed fast-path counter aggregate (defaults to the published snapshot on
+    /// [`PerfPanelState::fast_paths`]).
+    #[inline]
+    pub const fn fast_paths(mut self, fast_paths: Option<FastPathsReport>) -> Self {
+        self.fast_paths = Some(fast_paths);
         self
     }
 
@@ -416,11 +433,16 @@ impl<'a> PerfPanel<'a> {
         let live_bars = self.state.allows_live_bars();
         let observer = self.state.observer();
         let budget_ms = observer.budget_ms();
+        let fast_paths = match self.fast_paths {
+            Some(explicit) => explicit.map(Rc::new),
+            None => self.state.fast_paths_rc(),
+        };
         let view_ctx = PanelViewCtx {
             title: self.title,
             theme,
             pub_rev: self.state.pub_rev(),
             snapshot,
+            fast_paths,
             observer,
             budget_ms,
             live_bars,

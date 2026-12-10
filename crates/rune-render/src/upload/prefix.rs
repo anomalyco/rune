@@ -15,6 +15,14 @@ use super::block_hash::same;
 
 const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
 
+/// Process-unique monotonic epoch assigned to each [`Uploads`] counter interval (creation, park,
+/// or explicit reset/take) so observers detect counter resets even on a reused `DeviceKey`.
+#[inline]
+pub(crate) fn next_upload_stats_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Certified proof from `PaintKeep` that `[0..prefix_len)` in the upcoming UI `Instance` slice
 /// was copied verbatim at identical `[0..prefix_len)` offsets from the prior UI stream
 /// `(base_paint, base_stream_gen, base_len)` under unchanged inherited clip/transform/opacity and
@@ -520,15 +528,24 @@ impl Renderer {
         self.uploads.prefix_stats
     }
 
+    /// Monotonic producer epoch for [`Self::upload_prefix_stats`]; advances on renderer creation,
+    /// parking reset, [`Self::take_upload_prefix_stats`], and [`Self::reset_upload_prefix_stats`].
+    #[inline]
+    pub fn upload_stats_epoch(&self) -> u64 {
+        self.uploads.stats_epoch
+    }
+
     /// Atomically returns and zeroes [`Self::upload_prefix_stats`].
     #[inline]
     pub fn take_upload_prefix_stats(&mut self) -> UploadPrefixStats {
+        self.uploads.stats_epoch = next_upload_stats_epoch();
         std::mem::take(&mut self.uploads.prefix_stats)
     }
 
     /// Resets [`Self::upload_prefix_stats`] to zero.
     #[inline]
     pub fn reset_upload_prefix_stats(&mut self) {
+        self.uploads.stats_epoch = next_upload_stats_epoch();
         self.uploads.prefix_stats = UploadPrefixStats::new();
     }
 

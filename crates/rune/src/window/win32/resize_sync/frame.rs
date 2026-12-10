@@ -10,7 +10,6 @@
 use super::DragResizeSync;
 use super::gpu::DragSeam;
 use super::present::Win32DragSeam;
-use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::encoded::FrameReports;
 use crate::frame::host_step::{draw_ui, prepare_gpu_resources_with};
@@ -20,6 +19,7 @@ use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
 #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
 use crate::tooling::Trace;
+use crate::window::DriverBridge;
 use crate::window::chrome::sync_platform_core;
 use crate::window::host::draw::display_hz;
 use crate::window::host::render::FrameProfile;
@@ -88,8 +88,7 @@ pub(super) struct DragFrameOutcome {
 /// to `Frame::draw_ui`, which clips to `(0, 0)..size` via `apply_subrect_viewport` and safely
 /// reuses the capacited 2-slot shared texture ring without per-step reallocation.
 pub(super) fn drag_target_exact(app: &dyn WindowApp) -> bool {
-    app.has_compositor()
-        && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
+    app.has_compositor() && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
 }
 
 /// Runs one drag-sync frame against `seam` and feeds every presented-frame consumer.
@@ -112,7 +111,17 @@ pub(super) fn run_drag_frame<S: DragSeam>(
         .map(|o| o.enter_frame(consumers.frame_reports))
         .unwrap_or_default();
     let saved_attempt = frame_scope.saved_attempt();
-    let result = run_drag_frame_inner(sync, gpu, renderer, consumers, seam, size, phase, pre_present, frame_scope);
+    let result = run_drag_frame_inner(
+        sync,
+        gpu,
+        renderer,
+        consumers,
+        seam,
+        size,
+        phase,
+        pre_present,
+        frame_scope,
+    );
     consumers.frame_reports.end_attempt(saved_attempt);
     result
 }
@@ -159,7 +168,9 @@ fn run_drag_frame_inner<S: DragSeam>(
         consumers.frame_reports.latch_input();
         let compositing = consumers.app.compositor_animating();
         consumers.app.rt_mut().host.window_resting = false;
-        consumers.app.clock_advance(consumers.clock, now, compositing)
+        consumers
+            .app
+            .clock_advance(consumers.clock, now, compositing)
     };
     profile.take_loop_check(consumers.app.rt_mut());
     let update_ms = now.elapsed().as_secs_f64() * 1000.0;
@@ -195,9 +206,11 @@ fn run_drag_frame_inner<S: DragSeam>(
     let (drag, target) = sync.borrow_slot(slot_idx)?;
     drag.wait_before_d3d12(&gpu.queue, slot_release)?;
     let mut encode_stage = StageGuard::enter(FrameStage::Encode);
-    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("rune drag resize frame"),
-    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rune drag resize frame"),
+        });
     // Disarm any stray pending partial-damage rects before encoding so drag frames always render
     // whole into the capacited shared target without double-counting `RetainedState::Behind`.
     renderer.disarm_damage();
@@ -262,16 +275,45 @@ fn run_drag_frame_inner<S: DragSeam>(
     crate::render::gpu_events::presented();
     renderer.warm_effects(&gpu.device);
     #[cfg(feature = "frame-profile")]
-    profile.build_frame_core(consumers.app.rt_mut(), consumers.damage.seen, animating, None, None);
+    profile.build_frame_core(
+        consumers.app.rt_mut(),
+        consumers.damage.seen,
+        animating,
+        None,
+        None,
+    );
 
-    consumers.clock.presented_core(consumers.app.rt_mut(), submitted);
-    consumers.app.rt_mut().interaction_presented(submitted, None);
+    consumers
+        .clock
+        .presented_core(consumers.app.rt_mut(), submitted);
+    consumers
+        .app
+        .rt_mut()
+        .interaction_presented(submitted, None);
     crate::haptics::flush_live(consumers.app.rt_mut(), true);
     consumers.meter.presented();
     frame_scope.end();
-    consumers.frame_reports.set_cache_counts(consumers.app.rt().cache_counts());
-    let _ = consumers.frame_reports.drawn_with_present(encoded, present_returned, None, now, update_ms, false);
-    consumers.app.rt_mut().record_presented_damage_whole("drag resize sync");
+    consumers
+        .frame_reports
+        .set_cache_counts(consumers.app.rt().cache_counts());
+    crate::window::host::draw::emit_fast_paths_if_observed(
+        consumers.frame_reports,
+        encoded,
+        consumers.app.rt(),
+        Some(&*renderer),
+    );
+    let _ = consumers.frame_reports.drawn_with_present(
+        encoded,
+        present_returned,
+        None,
+        now,
+        update_ms,
+        false,
+    );
+    consumers
+        .app
+        .rt_mut()
+        .record_presented_damage_whole("drag resize sync");
     consumers.app.inspect_frame();
 
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
@@ -291,7 +333,10 @@ fn run_drag_frame_inner<S: DragSeam>(
             timing,
         );
         *consumers.trace_frames += 1;
-        if consumers.trace_limit.is_some_and(|n| *consumers.trace_frames >= n) {
+        if consumers
+            .trace_limit
+            .is_some_and(|n| *consumers.trace_frames >= n)
+        {
             trace.settle_presents(crate::frame::present_time::SETTLE);
             true
         } else {
@@ -304,12 +349,31 @@ fn run_drag_frame_inner<S: DragSeam>(
     let trace_finished = false;
 
     consumers.damage.reset();
-    let _ = rest::step(consumers.rest, RestEvent::Drew { now, low: rest::low_memory() });
+    let _ = rest::step(
+        consumers.rest,
+        RestEvent::Drew {
+            now,
+            low: rest::low_memory(),
+        },
+    );
     *consumers.idle = !animating && !consumers.frame_moving;
-    consumers.meter.set_pacing(if *consumers.idle { Pacing::Idle } else { Pacing::Vsync });
-    profile.flush_core(consumers.app.rt(), consumers.frame_moving, animating, consumers.next_tick);
+    consumers.meter.set_pacing(if *consumers.idle {
+        Pacing::Idle
+    } else {
+        Pacing::Vsync
+    });
+    profile.flush_core(
+        consumers.app.rt(),
+        consumers.frame_moving,
+        animating,
+        consumers.next_tick,
+    );
 
-    Ok(DragFrameOutcome { animating, trace_finished, dwm_frame })
+    Ok(DragFrameOutcome {
+        animating,
+        trace_finished,
+        dwm_frame,
+    })
 }
 
 impl Host {
@@ -397,7 +461,9 @@ impl Host {
         let menu_scheme = match self.args.theme.as_deref() {
             Some("light") => crate::ColorScheme::Light,
             Some("dark") => crate::ColorScheme::Dark,
-            _ => self.color_scheme.effective_for_window(crate::window::app_color_scheme()),
+            _ => self
+                .color_scheme
+                .effective_for_window(crate::window::app_color_scheme()),
         };
         sync_platform_core(
             l,
