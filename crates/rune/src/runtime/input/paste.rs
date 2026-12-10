@@ -62,11 +62,11 @@ pub(crate) struct PasteQueue {
     buffered_count: usize,
 }
 
-fn is_paste_key_action(action: &Action) -> bool {
+fn is_paste_key_action(action: &Action, platform: crate::KeyPlatform) -> bool {
     match action {
-        Action::Key { ev, .. } => ev.edit_command() == Some('v'),
+        Action::Key { ev, .. } => ev.edit_command_on(platform) == Some('v'),
         Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _) => {
-            fb.key().is_some_and(|k| k.edit_command() == Some('v'))
+            fb.key().is_some_and(|k| k.edit_command_on(platform) == Some('v'))
         }
         _ => false,
     }
@@ -190,12 +190,12 @@ impl PasteQueue {
     /// off macOS), key releases, and modifier transitions pass through so rapid repeated pastes
     /// enqueue immediately without a round-trip stall. Once any keystroke or IME action is
     /// buffered, all subsequent keyboard/IME actions (except `FocusLost`) wait behind it.
-    pub(in crate::runtime) fn should_buffer(&self, action: &Action) -> bool {
+    pub(in crate::runtime) fn should_buffer(&self, action: &Action, platform: crate::KeyPlatform) -> bool {
         if self.pending.is_empty() {
             return false;
         }
         if self.buffered_count == 0 {
-            if is_paste_key_action(action) || is_modifier_key_action(action) {
+            if is_paste_key_action(action, platform) || is_modifier_key_action(action) {
                 return false;
             }
             matches!(

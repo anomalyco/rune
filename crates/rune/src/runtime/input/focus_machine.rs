@@ -493,6 +493,9 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) tab_visits_controls: bool,
     /// `App::media_keys`: deliver hardware media transport keys (`Key::Media`). Off by default.
     pub(in crate::runtime) media_keys: bool,
+    /// Active [`KeyPlatform`](crate::KeyPlatform) for chords, keymaps, and built-in editing
+    /// shortcuts (`Runtime::set_key_platform`, defaulting to `KeyPlatform::current()`).
+    pub(in crate::runtime) key_platform: crate::KeyPlatform,
     /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
     /// doesn't take as where focus was.
     focus_returned: bool,
@@ -526,6 +529,7 @@ impl KeyboardState {
             full_keyboard_access: true,
             tab_visits_controls: false,
             media_keys: false,
+            key_platform: crate::KeyPlatform::current(),
             modal_focus: crate::runtime::modal_focus::ModalFocus::Closed,
             focus_before_commit: None,
             focus_request: None,

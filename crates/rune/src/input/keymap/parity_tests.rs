@@ -168,10 +168,8 @@ fn shifted_comma_matches_shift_comma_without_matching_plain_comma() {
         mods: shift_lt_cmd.mods,
     };
     let with_base = StrokeRef {
-        ev: &shift_lt_cmd,
         key_base: Some(','),
-        physical_key: None,
-        key_modifier_state: KeyModifierState::default(),
+        ..StrokeRef::from_event(&shift_lt_cmd)
     };
 
     for s in [
@@ -544,18 +542,14 @@ fn ctrl_char_folding_matches_c0_control_letters_and_keeps_named_keys_distinct() 
     assert!(!StrokeRef::from_event(&ctrl_shift_r).matches(&ctrl_r_chord, KeyPlatform::Linux));
 
     let xkb_meta = StrokeRef {
-        ev: &ctrl_r,
-        key_base: None,
-        physical_key: None,
         key_modifier_state: KeyModifierState::default().with_xkb_meta(true),
+        ..StrokeRef::from_event(&ctrl_r)
     };
     assert!(!xkb_meta.matches(&ctrl_r_chord, KeyPlatform::Linux));
 
     let hyper = StrokeRef {
-        ev: &ctrl_r,
-        key_base: None,
-        physical_key: None,
         key_modifier_state: KeyModifierState::default().with_hyper(true),
+        ..StrokeRef::from_event(&ctrl_r)
     };
     assert!(hyper.matches(&Chord::parse("ctrl+hyper+r").unwrap(), KeyPlatform::Linux));
     assert!(!hyper.matches(&ctrl_r_chord, KeyPlatform::Linux));

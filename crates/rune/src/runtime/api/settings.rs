@@ -43,6 +43,10 @@ impl<S: 'static> Runtime<S> {
         pub(crate) fn system_accent() -> crate::SystemAccent;
         /// Whether menu access-key underline cues are currently visible on this window.
         pub fn keyboard_cues() -> bool;
+        /// The [`KeyPlatform`](crate::KeyPlatform) active for this runtime's chord matching,
+        /// keymap resolution, and built-in editing shortcuts (defaults to
+        /// [`KeyPlatform::current()`](crate::KeyPlatform::current)).
+        pub fn key_platform() -> crate::KeyPlatform;
         /// Whether pop-up and text-field menus route to
         /// [`App::on_popup_menu`](crate::App::on_popup_menu) /
         /// [`App::on_field_menu`](crate::App::on_field_menu) on macOS and Windows too (default `false`).
@@ -264,6 +268,25 @@ impl<S: 'static> Runtime<S> {
         pub fn set_system_accent(accent: crate::SystemAccent);
         pub fn set_full_keyboard_access(on: bool);
         pub fn set_tab_visits_controls(on: bool);
+        /// Overrides the [`KeyPlatform`](crate::KeyPlatform) used by this runtime for
+        /// [`Chord::matches_tx`](crate::Chord::matches_tx),
+        /// [`Keybind::matches_tx`](crate::Keybind::matches_tx),
+        /// [`Keymap`](crate::Keymap) matching via [`StrokeRef::from_tx`](crate::StrokeRef::from_tx),
+        /// and built-in text editing, paste, selection, and caret-browsing shortcuts.
+        ///
+        /// Defaults to [`KeyPlatform::current()`](crate::KeyPlatform::current). Useful for terminal
+        /// hosts on macOS that follow Linux/Ctrl conventions, cross-platform previews, and
+        /// deterministic tests.
+        ///
+        /// ```
+        /// use rune::{Env, KeyPlatform, Runtime, el};
+        ///
+        /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 100.0), Env::default());
+        /// assert_eq!(rt.key_platform(), KeyPlatform::current());
+        /// rt.set_key_platform(KeyPlatform::Linux);
+        /// assert_eq!(rt.key_platform(), KeyPlatform::Linux);
+        /// ```
+        pub fn set_key_platform(platform: crate::KeyPlatform);
         /// Overrides whether menu access-key underline cues are always shown (matching Windows'
         /// `SPI_GETKEYBOARDCUES` setting). Headless runtimes default to `false`.
         pub fn set_keyboard_cues(always_show: bool);

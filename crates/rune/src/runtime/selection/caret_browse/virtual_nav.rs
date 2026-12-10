@@ -638,11 +638,11 @@ impl RuntimeCore {
             Landing::Start => (first, 0, parley::Affinity::Downstream),
             Landing::End => (last, self.content_of(last).len(), parley::Affinity::Downstream),
             Landing::WordForward => {
-                let byte = if cfg!(any(target_os = "macos", target_os = "ios"))
+                let byte = if self.kbd.key_platform == crate::KeyPlatform::Mac
                     && let Some(spec) = self.tree.nodes[first].text()
                 {
                     let pills = pill_ranges(spec);
-                    crate::edit::next_word_in(spec.content_str(), 0, &pills)
+                    crate::edit::next_word_in_on(spec.content_str(), 0, &pills, self.kbd.key_platform)
                 } else {
                     0
                 };

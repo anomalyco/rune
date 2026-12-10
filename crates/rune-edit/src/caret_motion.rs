@@ -157,6 +157,12 @@ pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
 /// Shared by `TextEdit` and selectable-text caret browsing.
 #[doc(hidden)]
 pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
+    next_word_in_on(s, i, pills, super::KeyPlatform::current())
+}
+
+/// [`next_word_in`] evaluated under `platform`'s word-landing conventions.
+#[doc(hidden)]
+pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: super::KeyPlatform) -> usize {
     let pill_after = |at: usize| pills.iter().find(|&&(a, b)| a <= at && at < b).map(|&(_, b)| b);
     let clip_to_pill_start = |from: usize, end: usize| {
         pills.iter().filter(|&&(a, _)| from < a && a < end).map(|&(a, _)| a).min().unwrap_or(end)
@@ -164,7 +170,7 @@ pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
     let len = s.len();
     let mut cache: Option<CachedLine> = None;
     let mut j = i.min(len);
-    if !cfg!(any(target_os = "macos", target_os = "ios")) {
+    if !platform.mac() {
         match pill_after(j) {
             Some(end) => j = end,
             None => match run_after_in(s, j, &mut cache) {
@@ -229,17 +235,21 @@ impl TextEdit {
     }
 
     pub(super) fn next_word(&self, i: usize) -> usize {
+        self.next_word_on(i, super::KeyPlatform::current())
+    }
+
+    pub(super) fn next_word_on(&self, i: usize, platform: super::KeyPlatform) -> usize {
         if self.is_masked() {
             return self.text.len();
         }
         if self.has_display_transforms() {
             let disp = self.display_plain();
             let atomic = self.display_atomic_ranges();
-            let d = next_word_in(&disp, self.transform_model_to_display(i), &atomic);
+            let d = next_word_in_on(&disp, self.transform_model_to_display(i), &atomic, platform);
             return self.transform_display_to_model(d);
         }
         let pills = self.pill_ranges();
-        next_word_in(&self.text, i, &pills)
+        next_word_in_on(&self.text, i, &pills, platform)
     }
 }
 
@@ -385,7 +395,7 @@ pub enum CaretMove {
 /// visual line edges). Shared by `TextEdit::home_end_target` and caret browsing.
 #[doc(hidden)]
 pub fn home_end_is_doc(m: super::Mods, macos: bool, line_home_end: bool) -> bool {
-    m.ctrl || (macos && (m.cmd || !line_home_end))
+    m.ctrl || (macos && (m.cmd || m.logo || !line_home_end))
 }
 
 /// Classifies a logical key event into a caret-navigation movement and whether `Shift` extends
@@ -393,12 +403,19 @@ pub fn home_end_is_doc(m: super::Mods, macos: bool, line_home_end: bool) -> bool
 /// `TextEdit::key_in_read_only`.
 #[doc(hidden)]
 pub fn classify_caret_key(ev: &super::KeyEvent, macos: bool, line_home_end: bool) -> Option<(CaretMove, bool)> {
+    let platform = if macos { super::KeyPlatform::Mac } else { super::KeyPlatform::Linux };
+    classify_caret_key_on(ev, platform, line_home_end)
+}
+
+/// [`classify_caret_key`] evaluated under `platform`'s modifier and control-key conventions.
+#[doc(hidden)]
+pub fn classify_caret_key_on(ev: &super::KeyEvent, platform: super::KeyPlatform, line_home_end: bool) -> Option<(CaretMove, bool)> {
     use super::Key;
     if matches!(ev.key, Key::Modifier { .. } | Key::Media(_)) {
         return None;
     }
     let m = ev.mods;
-    if let Some(c) = ev.control_binding() {
+    if let Some(c) = ev.control_binding_on(platform) {
         let mov = match c {
             'a' => CaretMove::LineStart,
             'e' => CaretMove::LineEnd,
@@ -410,11 +427,16 @@ pub fn classify_caret_key(ev: &super::KeyEvent, macos: bool, line_home_end: bool
         };
         return Some((mov, m.shift));
     }
-    if ev.is_command_chord() || ev.is_window_menu_chord() {
+    if ev.is_command_chord_on(platform) || ev.is_window_menu_chord_on(platform) {
         return None;
     }
+    let macos = platform.mac();
     let word = m.alt || (m.ctrl && !macos);
-    let line = m.cmd && (macos || !m.ctrl);
+    let line = if macos {
+        super::keys::held(m, platform) & super::keys::PRIMARY != 0
+    } else {
+        m.cmd && !m.ctrl && !m.logo
+    };
     let mov = match &ev.key {
         Key::Left if line => CaretMove::LineStart,
         Key::Left if word => CaretMove::WordLeft,

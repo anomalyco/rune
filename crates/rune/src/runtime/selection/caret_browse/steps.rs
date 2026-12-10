@@ -95,7 +95,7 @@ impl RuntimeCore {
             if let Some((landing, dir)) = crate::edit::visual_in(flow, drawn, affinity, arrow, false) {
                 match landing {
                     CaretLanding::At(mut j, mut side) => {
-                        if word && !cfg!(any(target_os = "macos", target_os = "ios")) {
+                        if word && self.kbd.key_platform != crate::KeyPlatform::Mac {
                             let step = if right { CaretArrow::Right } else { CaretArrow::Left };
                             while crate::edit::space_ahead(flow, j, side, right)
                                 && let Some((CaretLanding::At(k, s), _)) = crate::edit::visual_in(flow, j, side, step, false)
@@ -136,7 +136,7 @@ impl RuntimeCore {
         if forward {
             if focus_byte < content.len() {
                 let next = if word {
-                    crate::edit::next_word_in(content, focus_byte, pills)
+                    crate::edit::next_word_in_on(content, focus_byte, pills, self.kbd.key_platform)
                 } else {
                     crate::edit::next_char(content, focus_byte)
                 };
@@ -152,11 +152,11 @@ impl RuntimeCore {
             }
             if focus_pos + 1 < texts.len() {
                 let next_node = texts[focus_pos + 1];
-                let next_byte = if word && cfg!(any(target_os = "macos", target_os = "ios"))
+                let next_byte = if word && self.kbd.key_platform == crate::KeyPlatform::Mac
                     && let Some(next_spec) = self.tree.nodes[next_node].text()
                 {
                     let next_pills = pill_ranges(next_spec);
-                    crate::edit::next_word_in(next_spec.content_str(), 0, &next_pills)
+                    crate::edit::next_word_in_on(next_spec.content_str(), 0, &next_pills, self.kbd.key_platform)
                 } else {
                     0
                 };
