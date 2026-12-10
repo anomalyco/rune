@@ -2,30 +2,24 @@
 
 #![allow(unsafe_code)]
 
-use std::future::ready;
-use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
 
-#[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-#[cfg(debug_assertions)]
-use objc2_metal::MTLEvent;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
-use super::cache::PipelineCache;
-use super::encode::{MetalEncoder, Zeros, zero_shared_texture, zero_texture};
-use super::layout::{BindGroup, BindGroupLayout, PipelineLayout};
-use super::resource::{Live, MetalBuffer, MetalSampler, MetalTexture};
-use super::shader::ShaderModule;
-use super::queue::MetalQueue;
+use super::encode::Zeros;
 use super::submit::{Callback, State};
-use super::{Obj, info, send_sync};
+use super::{Obj, send_sync};
+
+mod create;
+mod interface;
+
+pub(super) use create::new;
 
 /// One-shot fault-injection flags for unit-testing nullable Metal returns without exhausting memory.
 #[cfg(test)]
@@ -498,140 +492,6 @@ pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::Meta
     }
 }
 
-pub(super) fn new(
-    device: Obj<dyn MTLDevice>,
-    caps: crate::features::MetalCapabilities,
-    supported_features: wgpu::Features,
-    desc: &wgpu::DeviceDescriptor<'_>,
-) -> Result<(MetalDevice, MetalQueue), wgpu::RequestDeviceError> {
-    if desc.required_features.intersects(wgpu::Features::all_experimental_mask())
-        && !desc.experimental_features.is_enabled()
-    {
-        return Err(wgpu::RequestDeviceError::from_message(
-            "Experimental features require `ExperimentalFeatures::enabled()`".into(),
-        ));
-    }
-    let unsupported = desc.required_features - supported_features;
-    if !unsupported.is_empty() {
-        return Err(wgpu::RequestDeviceError::from_message(format!(
-            "Metal device does not support required features: {unsupported:?}",
-        )));
-    }
-    let queue = device.newCommandQueue().ok_or_else(|| {
-        wgpu::RequestDeviceError::from_message("Metal device could not create a command queue".into())
-    })?;
-    let event = device.newSharedEvent().ok_or_else(|| {
-        wgpu::RequestDeviceError::from_message("Metal device does not support MTLSharedEvent".into())
-    })?;
-    #[cfg(debug_assertions)]
-    {
-        queue.setLabel(Some(&NSString::from_str("rune metal queue")));
-        event.setLabel(Some(&NSString::from_str("rune metal event")));
-    }
-    let device_name = device.name().to_string();
-    let timestamp_period = crate::query_check::timestamp_period_for_device(&device_name);
-    let shared_textures = AtomicBool::new(crate::shared_texture::device_supports_shared_textures(
-        caps.apple1,
-        &device_name,
-    ));
-    let counter_caps = super::query::CounterCaps {
-        timestamp_stage: caps.timestamp_query,
-        blit_boundary: caps.timestamp_at_blit_boundary,
-        draw_boundary: caps.timestamp_at_draw_boundary,
-        dispatch_boundary: caps.timestamp_at_dispatch_boundary,
-        statistic_set: caps.statistic_counter_set,
-    };
-    let hw_max_color = crate::features::max_color_attachments(caps);
-    let max_color_attachments = desc.required_limits.max_color_attachments.min(hw_max_color);
-    let apple4 = device.supportsFamily(MTLGPUFamily::Apple4);
-    let apple7 = device.supportsFamily(MTLGPUFamily::Apple7);
-    let hw_max_bytes = crate::features::max_color_attachment_bytes_per_sample(apple4, caps);
-    let max_color_attachment_bytes_per_sample = desc
-        .required_limits
-        .max_color_attachment_bytes_per_sample
-        .min(hw_max_bytes);
-    let hw_max_array_elements = crate::binding_array::max_elements_per_shader_stage(apple4, caps);
-    let hw_max_array_samplers = crate::binding_array::max_sampler_elements_per_shader_stage(apple7, caps);
-    let binding_array_limits = crate::binding_array::BindingArrayLimits {
-        max_elements_per_shader_stage: desc
-            .required_limits
-            .max_binding_array_elements_per_shader_stage
-            .min(hw_max_array_elements),
-        max_sampler_elements_per_shader_stage: desc
-            .required_limits
-            .max_binding_array_sampler_elements_per_shader_stage
-            .min(hw_max_array_samplers),
-    };
-    let sample_counts = crate::features::SampleCounts {
-        x2: device.supportsTextureSampleCount(2),
-        x4: device.supportsTextureSampleCount(4),
-        x8: device.supportsTextureSampleCount(8),
-    };
-    let hw_rq = crate::ray_query::adapter_limits(caps);
-    let ray_query_limits = crate::ray_query::RayQueryLimits::clamp_for_device(
-        desc.required_features,
-        &desc.required_limits,
-        hw_rq,
-    );
-    let supports_residency_set = probe_residency_set(&device);
-    let supports_indirect = crate::features::supports_indirect_first_instance(caps);
-    let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
-    let shared = Arc::new(Shared {
-        queue,
-        event,
-        msl,
-        builtin_disabled: AtomicBool::new(false),
-        shared_textures,
-        max_color_attachments: max_color_attachments as usize,
-        max_color_attachment_bytes_per_sample,
-        sample_counts,
-        supports_indirect,
-        device_features: desc.required_features,
-        binding_array_limits,
-        ray_query_limits,
-        supports_residency_set,
-        #[cfg(test)]
-        force_legacy_residency: AtomicBool::new(false),
-        counter_caps,
-        timestamp_period,
-        state: Mutex::new(State::default()),
-        buffers: Arc::default(),
-        bind_groups: Arc::default(),
-        textures: Arc::default(),
-        render_pipelines: Arc::default(),
-        recording: AtomicUsize::new(0),
-        blit_encoders: AtomicU64::new(0),
-        has_spares: AtomicBool::new(false),
-        spare_stores: Mutex::new(Vec::new()),
-        zeros: OnceLock::new(),
-        timestamp_scratch: OnceLock::new(),
-        default_external_texture_params: OnceLock::new(),
-        rt_zero_buffer: OnceLock::new(),
-        default_depth_stencil: OnceLock::new(),
-        builtin: Mutex::new(crate::builtin_lib::BuiltinLibState::new()),
-        lost: Mutex::new(Lost::default()),
-        dispatch: Mutex::new(()),
-        scopes: Mutex::new(ErrorScopes::default()),
-        uncaptured: Mutex::new(None),
-        #[cfg(test)]
-        faults: AtomicU32::new(0),
-        device,
-    });
-    let mut limits = desc.required_limits.clone();
-    limits.max_color_attachments = max_color_attachments;
-    limits.max_binding_array_elements_per_shader_stage = binding_array_limits.max_elements_per_shader_stage;
-    limits.max_binding_array_sampler_elements_per_shader_stage = binding_array_limits.max_sampler_elements_per_shader_stage;
-    limits.max_blas_primitive_count = ray_query_limits.max_blas_primitive_count;
-    limits.max_blas_geometry_count = ray_query_limits.max_blas_geometry_count;
-    limits.max_tlas_instance_count = ray_query_limits.max_tlas_instance_count;
-    limits.max_acceleration_structures_per_shader_stage = ray_query_limits.max_acceleration_structures_per_shader_stage;
-    limits.max_buffers_and_acceleration_structures_per_shader_stage = limits
-        .max_buffers_and_acceleration_structures_per_shader_stage
-        .min(crate::ray_query::MAX_BUFFERS_AND_ACCELERATION_STRUCTURES_PER_SHADER_STAGE);
-    let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits };
-    Ok((device, MetalQueue(shared)))
-}
-
 /// Maps a supported MSL `(major, minor)` tuple to its `MTLLanguageVersion` constant.
 pub(super) fn metal_language_version(lang: (u8, u8)) -> MTLLanguageVersion {
     match lang {
@@ -663,134 +523,5 @@ impl MetalDevice {
     /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
     pub(crate) fn drop_builtin_shader_library(&self) -> bool {
         self.shared.drop_builtin_shader_library()
-    }
-}
-
-impl DeviceInterface for MetalDevice {
-    fn features(&self) -> wgpu::Features { self.features }
-    fn limits(&self) -> wgpu::Limits { self.limits.clone() }
-    fn adapter_info(&self) -> wgpu::AdapterInfo { info(&self.shared.device) }
-    fn create_shader_module(&self, desc: wgpu::ShaderModuleDescriptor<'_>, checks: wgpu::ShaderRuntimeChecks) -> DispatchShaderModule {
-        DispatchShaderModule::custom(ShaderModule::new(&self.shared, desc, checks))
-    }
-    unsafe fn create_shader_module_passthrough(&self, desc: &wgpu::ShaderModuleDescriptorPassthrough<'_>) -> DispatchShaderModule {
-        DispatchShaderModule::custom(ShaderModule::passthrough(&self.shared, desc))
-    }
-    fn create_bind_group_layout(&self, desc: &wgpu::BindGroupLayoutDescriptor<'_>) -> DispatchBindGroupLayout {
-        DispatchBindGroupLayout::custom(BindGroupLayout::new(&self.shared, self.features, desc))
-    }
-    fn create_bind_group(&self, desc: &wgpu::BindGroupDescriptor<'_>) -> DispatchBindGroup {
-        DispatchBindGroup::custom(BindGroup::new(&self.shared, desc, Live::new(&self.shared.bind_groups)))
-    }
-    fn create_pipeline_layout(&self, desc: &wgpu::PipelineLayoutDescriptor<'_>) -> DispatchPipelineLayout {
-        DispatchPipelineLayout::custom(PipelineLayout::new(&self.shared, desc))
-    }
-    fn create_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> DispatchRenderPipeline {
-        DispatchRenderPipeline::custom(super::pipeline::create(&self.shared, desc))
-    }
-    fn create_mesh_pipeline(&self, _: &wgpu::MeshPipelineDescriptor<'_>) -> DispatchRenderPipeline {
-        super::unsupported!("mesh shaders")
-    }
-    fn create_compute_pipeline(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> DispatchComputePipeline {
-        DispatchComputePipeline::custom(super::compute::create(&self.shared, desc))
-    }
-    unsafe fn create_pipeline_cache(&self, desc: &wgpu::PipelineCacheDescriptor<'_>) -> DispatchPipelineCache {
-        let (cache, refused) = PipelineCache::new(&self.shared.device, desc);
-        if refused && !desc.fallback {
-            let label = desc.label.unwrap_or("PipelineCache");
-            self.shared.report(wgpu::ErrorFilter::Validation, format!("{label}: the data isn't a cache for this GPU and macOS build"));
-        }
-        DispatchPipelineCache::custom(cache)
-    }
-    fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> DispatchBuffer {
-        DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.usage, desc.label))
-    }
-    fn create_texture(&self, desc: &wgpu::TextureDescriptor<'_>) -> DispatchTexture {
-        let texture = MetalTexture::new(&self.shared, self.features, desc);
-        let raw = texture.raw.clone();
-        if !raw.is_valid() {
-            return DispatchTexture::custom(texture);
-        }
-        if raw.is_shared() {
-            zero_shared_texture(&raw);
-        } else if raw.is_lazy() {
-            // Single-aspect 2D Private RENDER_ATTACHMENT textures clear lazily via render passes.
-        } else if raw.format.is_depth_stencil_format()
-            && raw.dimension == wgpu::TextureDimension::D2
-        {
-            let subs = (0..raw.layers).flat_map(|layer| {
-                (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
-            });
-            self.shared.clear_subresources(&raw, subs);
-        } else if raw.sample_count == 1 {
-            let Some(zeros) = self.shared.zeros() else {
-                drop(raw);
-                return DispatchTexture::custom(MetalTexture::invalid(&self.shared, desc));
-            };
-            self.shared.upload("zero_texture", |blit| zero_texture(blit, zeros, &raw), [raw.clone() as _], None);
-        }
-        DispatchTexture::custom(texture)
-    }
-    fn create_external_texture(&self, desc: &wgpu::ExternalTextureDescriptor<'_>, planes: &[&wgpu::TextureView]) -> DispatchExternalTexture {
-        DispatchExternalTexture::custom(super::external_texture::MetalExternalTexture::new(&self.shared, self.features, desc, planes))
-    }
-    fn create_blas(&self, desc: &wgpu::CreateBlasDescriptor<'_>, sizes: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
-        super::ray_query::create_blas(&self.shared, desc, sizes)
-    }
-    fn create_tlas(&self, desc: &wgpu::CreateTlasDescriptor<'_>) -> DispatchTlas {
-        super::ray_query::create_tlas(&self.shared, desc)
-    }
-    fn create_sampler(&self, desc: &wgpu::SamplerDescriptor<'_>) -> DispatchSampler {
-        DispatchSampler::custom(MetalSampler::new(&self.shared, desc))
-    }
-    fn create_query_set(&self, desc: &wgpu::QuerySetDescriptor<'_>) -> DispatchQuerySet {
-        DispatchQuerySet::custom(super::query::QuerySet::new(&self.shared, desc))
-    }
-    fn create_command_encoder(&self, desc: &wgpu::CommandEncoderDescriptor<'_>) -> DispatchCommandEncoder {
-        DispatchCommandEncoder::custom(MetalEncoder::new(self.shared.clone(), desc.label))
-    }
-    fn create_render_bundle_encoder(&self, desc: &wgpu::RenderBundleEncoderDescriptor<'_>) -> DispatchRenderBundleEncoder {
-        DispatchRenderBundleEncoder::custom(super::bundle::MetalRenderBundleEncoder::create(&self.shared, desc))
-    }
-    fn set_device_lost_callback(&self, callback: BoxDeviceLostCallback) {
-        let mut lost = self.shared.lost.lock();
-        match lost.message.clone() {
-            Some(message) => {
-                let reason = lost.reason;
-                drop(lost);
-                callback(reason, message);
-            }
-            None => lost.callback = Some(callback),
-        }
-    }
-    fn on_uncaptured_error(&self, handler: Arc<dyn wgpu::UncapturedErrorHandler>) { *self.shared.uncaptured.lock() = Some(Uncaptured(handler)); }
-    fn push_error_scope(&self, filter: wgpu::ErrorFilter) -> u32 {
-        let mut scopes = self.shared.scopes.lock();
-        scopes.next = scopes.next.wrapping_add(1);
-        let id = scopes.next;
-        scopes.stack.push((id, std::thread::current().id(), filter, None));
-        id
-    }
-    fn pop_error_scope(&self, index: u32) -> Pin<Box<dyn PopErrorScopeFuture>> {
-        let error = {
-            let mut scopes = self.shared.scopes.lock();
-            scopes.stack.iter().rposition(|(id, _, _, _)| *id == index).and_then(|pos| scopes.stack.remove(pos).3)
-        };
-        Box::pin(ready(error))
-    }
-    unsafe fn start_graphics_debugger_capture(&self) {}
-    unsafe fn stop_graphics_debugger_capture(&self) {}
-    fn poll(&self, poll: wgpu::wgt::PollType<u64>) -> Result<wgpu::PollStatus, wgpu::PollError> { self.shared.poll(poll) }
-    fn get_internal_counters(&self) -> wgpu::InternalCounters {
-        let counters = wgpu::InternalCounters::default();
-        counters.hal.buffers.set(self.shared.buffers.load(Ordering::Relaxed));
-        counters.hal.bind_groups.set(self.shared.bind_groups.load(Ordering::Relaxed));
-        counters.hal.textures.set(self.shared.textures.load(Ordering::Relaxed));
-        counters.hal.render_pipelines.set(self.shared.render_pipelines.load(Ordering::Relaxed));
-        counters
-    }
-    fn generate_allocator_report(&self) -> Option<wgpu::AllocatorReport> { None }
-    fn destroy(&self) {
-        self.shared.mark_lost(wgpu::DeviceLostReason::Destroyed, "Device was destroyed.".to_owned());
     }
 }
