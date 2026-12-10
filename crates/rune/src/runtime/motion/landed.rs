@@ -40,7 +40,9 @@ impl Landed {
     pub(in crate::runtime) fn flush_pending(&mut self) {
         if !self.pending_next_build.is_empty() {
             for (id, bits) in self.pending_next_build.drain(..) {
-                self.note(id, bits);
+                if bits != 0 {
+                    *self.nodes.entry(id).or_default() |= bits;
+                }
             }
         }
     }
@@ -164,7 +166,9 @@ impl RuntimeCore {
         let mut bits = 0u32;
         let radius_cut = (node.instant_changes() && !riding && !joins) || out_of_sight;
         if radius_cut
-            && self.scene.get(id, prop::RADIUS).is_some_and(|prev| (prev.0[0] - node.vis.radii()[0]).abs() > 1e-4)
+            && self.scene.get(id, prop::RADIUS).is_some_and(|prev| {
+                prev.0.iter().zip(node.vis.radii()).any(|(a, b)| (a - b).abs() > 1e-4)
+            })
         {
             bits |= Intent::SHAPE;
         }
