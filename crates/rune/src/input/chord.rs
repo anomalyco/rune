@@ -357,7 +357,7 @@ impl Keybind {
         let mut out = String::new();
         for (i, chord) in chords.iter().enumerate() {
             if i > 0 { out.push_str(", "); }
-            let _ = write!(out, "{chord}");
+            if write!(out, "{chord}").is_err() { break; }
         }
         out
     }
