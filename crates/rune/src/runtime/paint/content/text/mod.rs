@@ -11,42 +11,42 @@ use super::{clip::band_line_range, icon::IconPaint, *};
 
 /// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
 /// glyph emission.
-pub(super) struct TextLeaf {
-    pub(super) i: usize,
-    pub(super) text_start: usize,
-    pub(super) s: f32,
-    pub(super) srgb: bool,
-    pub(super) now: f64,
-    pub(super) r: [f32; 4],
-    pub(super) o: f32,
-    pub(super) color: Color,
-    pub(super) tk: f32,
-    pub(super) raster: f32,
-    pub(super) scale_motion: ScaleMotion,
-    pub(super) gliding: bool,
-    pub(super) resting_image: bool,
-    pub(super) place_masks: bool,
-    pub(super) direct: bool,
-    pub(super) ins: [f32; 4],
-    pub(super) x0: f32,
-    pub(super) x1: f32,
-    pub(super) y0: f32,
-    pub(super) y1: f32,
-    pub(super) origin: [f32; 2],
-    pub(super) rest_origin: [f32; 2],
-    pub(super) still_origin: Option<[f32; 2]>,
-    pub(super) glide: [f32; 2],
-    pub(super) off: [f32; 2],
-    pub(super) clip: [f32; 4],
-    pub(super) fade: [f32; 4],
-    pub(super) shown: [f32; 2],
-    pub(super) shown_x: [f32; 2],
-    pub(super) text_fades: bool,
-    pub(super) input_caret: Option<[f32; 4]>,
-    pub(super) caret: Option<[f32; 4]>,
-    pub(super) selected_ink: Option<(usize, usize, [f32; 4])>,
-    pub(super) rows: std::ops::Range<f32>,
-    pub(super) inline_image_wake: Option<f64>,
+pub(in crate::runtime::paint) struct TextLeaf {
+    pub(in crate::runtime::paint) i: usize,
+    pub(in crate::runtime::paint) text_start: usize,
+    pub(in crate::runtime::paint) s: f32,
+    pub(in crate::runtime::paint) srgb: bool,
+    pub(in crate::runtime::paint) now: f64,
+    pub(in crate::runtime::paint) r: [f32; 4],
+    pub(in crate::runtime::paint) o: f32,
+    pub(in crate::runtime::paint) color: Color,
+    pub(in crate::runtime::paint) tk: f32,
+    pub(in crate::runtime::paint) raster: f32,
+    pub(in crate::runtime::paint) scale_motion: ScaleMotion,
+    pub(in crate::runtime::paint) gliding: bool,
+    pub(in crate::runtime::paint) resting_image: bool,
+    pub(in crate::runtime::paint) place_masks: bool,
+    pub(in crate::runtime::paint) direct: bool,
+    pub(in crate::runtime::paint) ins: [f32; 4],
+    pub(in crate::runtime::paint) x0: f32,
+    pub(in crate::runtime::paint) x1: f32,
+    pub(in crate::runtime::paint) y0: f32,
+    pub(in crate::runtime::paint) y1: f32,
+    pub(in crate::runtime::paint) origin: [f32; 2],
+    pub(in crate::runtime::paint) rest_origin: [f32; 2],
+    pub(in crate::runtime::paint) still_origin: Option<[f32; 2]>,
+    pub(in crate::runtime::paint) glide: [f32; 2],
+    pub(in crate::runtime::paint) off: [f32; 2],
+    pub(in crate::runtime::paint) clip: [f32; 4],
+    pub(in crate::runtime::paint) fade: [f32; 4],
+    pub(in crate::runtime::paint) shown: [f32; 2],
+    pub(in crate::runtime::paint) shown_x: [f32; 2],
+    pub(in crate::runtime::paint) text_fades: bool,
+    pub(in crate::runtime::paint) input_caret: Option<[f32; 4]>,
+    pub(in crate::runtime::paint) caret: Option<[f32; 4]>,
+    pub(in crate::runtime::paint) selected_ink: Option<(usize, usize, [f32; 4])>,
+    pub(in crate::runtime::paint) rows: std::ops::Range<f32>,
+    pub(in crate::runtime::paint) inline_image_wake: Option<f64>,
 }
 
 impl RuntimeCore {
@@ -196,6 +196,9 @@ impl RuntimeCore {
         self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
         self.paint_text_glyphs(&leaf, &link_fx, glyph_count);
         self.paint_text_carets(&leaf);
+        if self.paint.is_capturing_retained() {
+            self.record_captured_text_coverage(&leaf);
+        }
         if let Some(at) = leaf.inline_image_wake {
             self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
         }

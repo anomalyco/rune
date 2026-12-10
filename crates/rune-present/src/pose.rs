@@ -23,6 +23,18 @@ pub const POSE_MAX_RETAINED_INSTANCES: usize = 65_536;
 /// Exact GPU payload size of one pose projection uniform (`vec4<f32>` = 16 bytes).
 pub const POSE_PROJECTION_UNIFORM_BYTES: u64 = 16;
 
+/// Maximum scroll-capture overscan per scrolling side, in viewports.
+pub const POSE_MAX_CAPTURE_OVERSCAN_VP: f32 = 8.0;
+
+/// Minimum scroll-capture overscan floor per scrolling side, in logical points.
+pub const POSE_MIN_CAPTURE_OVERSCAN_PT: f32 = 1_024.0;
+
+/// Bit flag in [`PaintedCoverage::scroll_axes_mask`] marking an active horizontal scroll axis.
+pub const POSE_AXIS_X: u8 = 1 << 0;
+
+/// Bit flag in [`PaintedCoverage::scroll_axes_mask`] marking an active vertical scroll axis.
+pub const POSE_AXIS_Y: u8 = 1 << 1;
+
 /// Tolerance in device pixels when verifying that an outer rectangular clip aligns with an
 /// integer hardware scissor rectangle (absorbs `(px / scale) * scale` float round-trip noise).
 const SCISSOR_INT_EPS_PX: f32 = 1e-2;
@@ -46,22 +58,31 @@ pub enum ClipProvenance {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PaintedCoverage {
     /// Contiguous content-local coordinate interval `[min_x, max_x] × [min_y, max_y]` actually
-    /// painted without culling during capture (narrowed strictly away from any culled descendants).
+    /// painted without culling during capture (narrowed strictly away from culled descendants,
+    /// omitted text lines/paragraphs/inline images, and unmounted virtual spacer padding).
     pub painted_interval: PopulatedRange,
     /// Conservative union of painted instance bounds in content-local logical points.
     pub painted_bounds: PresentRect,
-    /// `true` when at least one non-empty descendant in the retained subtree was culled by paint.
+    /// `true` when at least one non-empty descendant or leaf run in the retained subtree was
+    /// culled or omitted during capture.
     pub culled_any: bool,
     /// Number of enclosing `Kind::Layer` scopes around the retained root (`0` = direct window pass).
     pub enclosing_layer_depth: usize,
     /// `true` when the captured slice contains any `Kind::Layer`, `Kind::LayerEnd`, `Kind::Effect`,
     /// or `Kind::BackdropBlur` instance.
     pub has_inner_layers_or_effects: bool,
-    /// `true` when a descendant carries scroll/layout/visibility/intersection observers, a focused
-    /// text input/caret, or an external anchored overlay/popover targeting the scrolled subtree.
+    /// `true` when a descendant carries scroll/layout/visibility/intersection observers, a
+    /// descendant virtual list, a cached raster scope, a focused text input/caret, or an external
+    /// anchored overlay/popover targeting the scrolled subtree.
     pub has_pose_blocking_descendants: bool,
     /// Provenance of the outer clip removed at capture.
     pub clip_provenance: ClipProvenance,
+    /// Bitmask of active scrolling axes (`POSE_AXIS_X`, `POSE_AXIS_Y`) whose full viewport extent
+    /// must fit inside [`Self::painted_interval`].
+    pub scroll_axes_mask: u8,
+    /// `true` when the scroll viewport's own stationary box (background, border, shadows) and root
+    /// wheel/hit targets remained in the fixed non-posed prefix `0..prefix_end`.
+    pub fixed_viewport_box: bool,
 }
 
 impl PaintedCoverage {
@@ -74,6 +95,14 @@ impl PaintedCoverage {
         enclosing_layer_depth: usize,
         has_inner_layers_or_effects: bool,
     ) -> Self {
+        let has_x = painted_interval.max_x > painted_interval.min_x;
+        let has_y = painted_interval.max_y > painted_interval.min_y;
+        let scroll_axes_mask = match (has_x, has_y) {
+            (true, true) => POSE_AXIS_X | POSE_AXIS_Y,
+            (true, false) => POSE_AXIS_X,
+            (false, true) => POSE_AXIS_Y,
+            (false, false) => POSE_AXIS_X | POSE_AXIS_Y,
+        };
         Self {
             painted_interval,
             painted_bounds,
@@ -82,7 +111,36 @@ impl PaintedCoverage {
             has_inner_layers_or_effects,
             has_pose_blocking_descendants: false,
             clip_provenance: ClipProvenance::ProvenFixedRect,
+            scroll_axes_mask,
+            fixed_viewport_box: false,
         }
+    }
+
+    /// Sets which axes actively scroll and therefore require full viewport containment.
+    #[inline]
+    pub const fn with_scroll_axes(mut self, scrolls_x: bool, scrolls_y: bool) -> Self {
+        self.scroll_axes_mask =
+            (if scrolls_x { POSE_AXIS_X } else { 0 }) | (if scrolls_y { POSE_AXIS_Y } else { 0 });
+        self
+    }
+
+    /// Marks whether the scroll viewport's own stationary box remained in the fixed prefix.
+    #[inline]
+    pub const fn with_fixed_viewport_box(mut self, fixed: bool) -> Self {
+        self.fixed_viewport_box = fixed;
+        self
+    }
+
+    /// Returns `true` when horizontal scrolling requires full viewport width containment.
+    #[inline]
+    pub const fn scrolls_x(&self) -> bool {
+        (self.scroll_axes_mask & POSE_AXIS_X) != 0
+    }
+
+    /// Returns `true` when vertical scrolling requires full viewport height containment.
+    #[inline]
+    pub const fn scrolls_y(&self) -> bool {
+        (self.scroll_axes_mask & POSE_AXIS_Y) != 0
     }
 
     /// Validates whether this captured layer satisfies the static direct-pose invariants.
@@ -108,18 +166,36 @@ impl PaintedCoverage {
         Ok(())
     }
 
-    /// Returns `true` when scrolling to `offset` with `viewport` size stays wholly inside the
-    /// painted interval `[a, b)` (valid offsets `[a, b - h]`).
+    /// Returns `true` when scrolling to `offset` with `viewport` size fits the full candidate
+    /// viewport along every active scrolling axis inside [`Self::painted_interval`] (never
+    /// allowing `offset_bounds` to collapse an interval shorter than `viewport` onto its minimum).
     #[inline]
     pub fn covers_scroll_offset(&self, offset: Vec2, viewport: Vec2) -> bool {
-        if !offset.x.is_finite() || !offset.y.is_finite() || self.painted_bounds.is_empty() {
+        if !offset.x.is_finite()
+            || !offset.y.is_finite()
+            || !viewport.x.is_finite()
+            || !viewport.y.is_finite()
+            || self.painted_bounds.is_empty()
+        {
             return false;
         }
-        let (min_off, max_off) = self.painted_interval.offset_bounds(viewport);
-        offset.x >= min_off.x - COVERAGE_BOUND_EPS_PT
-            && offset.x <= max_off.x + COVERAGE_BOUND_EPS_PT
-            && offset.y >= min_off.y - COVERAGE_BOUND_EPS_PT
-            && offset.y <= max_off.y + COVERAGE_BOUND_EPS_PT
+        let vw = viewport.x.max(0.0);
+        let vh = viewport.y.max(0.0);
+        let x_ok = if self.scrolls_x() {
+            offset.x >= self.painted_interval.min_x - COVERAGE_BOUND_EPS_PT
+                && offset.x + vw <= self.painted_interval.max_x + COVERAGE_BOUND_EPS_PT
+        } else {
+            offset.x >= self.painted_interval.min_x - COVERAGE_BOUND_EPS_PT
+                && offset.x <= self.painted_interval.max_x + COVERAGE_BOUND_EPS_PT
+        };
+        let y_ok = if self.scrolls_y() {
+            offset.y >= self.painted_interval.min_y - COVERAGE_BOUND_EPS_PT
+                && offset.y + vh <= self.painted_interval.max_y + COVERAGE_BOUND_EPS_PT
+        } else {
+            offset.y >= self.painted_interval.min_y - COVERAGE_BOUND_EPS_PT
+                && offset.y <= self.painted_interval.max_y + COVERAGE_BOUND_EPS_PT
+        };
+        x_ok && y_ok
     }
 }
 
@@ -280,13 +356,7 @@ pub struct ArmedPoseLayer {
     pub last_translation: Vec2,
 }
 
-/// Validated, zero-allocation GPU draw plan for one pose-only window frame.
-///
-/// The GPU instance buffer already holds `[prefix, raw_retained_instances, suffix]`. The renderer
-/// writes only the 16-byte `projection` uniform `[-dx_px, -dy_px, 0.0, 0.0]` before the render
-/// pass, draws `0..prefix_end` with fallback identity globals, binds the pose projection and sets
-/// `scissor_px` for `retained_start..retained_end`, then restores scissor and identity globals for
-/// `retained_end..total_instances`.
+/// Validated, zero-allocation GPU draw plan for one pose-only window frame (`[prefix, retained, suffix]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PosePlan {
     /// Exact [`FrameId`] latched at prepare time and carried through submit/settle (never re-queried).
@@ -692,6 +762,11 @@ fn validate_pose_input(
     }
     if !input.sample.is_visible() {
         return Err(PoseRejectReason::EmptyOrClippedOut);
+    }
+    if armed.painted_coverage.fixed_viewport_box
+        && (input.sample.snapped_translation.x != 0.0 || input.sample.snapped_translation.y != 0.0)
+    {
+        return Err(PoseRejectReason::NonDirectCompositing);
     }
     armed
         .painted_coverage

@@ -49,11 +49,23 @@ impl RuntimeCore {
             if node.vis.clip_radius.is_some()
                 || node.vis.clip_corners.is_some()
                 || !node.vis.cutouts.is_empty()
+                || node.scroll_edges.fade != 0.0
+                || node.vis.clip.is_some_and(|f| f != [0.0; 4])
+                || self
+                    .scene
+                    .presented(node.id)
+                    .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4])
             {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
             if j > root_idx && node.vis_flags.raise() {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
+            }
+            if node.virtual_list()
+                || node.virtual_items()
+                || (j > root_idx && node.vis_flags.cache())
+            {
+                pose_blocked = true;
             }
             if node.ime_cursor() && app_ime {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
@@ -332,7 +344,13 @@ impl RuntimeCore {
             retain_shifted_rects(&mut self.hit.overlay_hits, cap.overlay_start, shift_clip);
             if dx_pt_snapped != 0.0 || dy_pt_snapped != 0.0 {
                 let n_nodes = self.tree.nodes.len();
-                for j in cap.node_index..n_nodes {
+                let start_j =
+                    if cap.fixed_viewport_box && pose.translation == rune_motion::Vec2::ZERO {
+                        cap.node_index + 1
+                    } else {
+                        cap.node_index
+                    };
+                for j in start_j..n_nodes {
                     if j > cap.node_index && !self.is_descendant_of(j, cap.node_index) {
                         break;
                     }
@@ -506,4 +524,28 @@ fn retain_shifted_rects(
         }
     }
     vec.truncate(write);
+}
+
+/// Applies deterministic `z_slot` splice offsets from `bridge.base_*_offsets` so repeated
+/// presenter-only re-composites never double-add shifts and videos emitted immediately before a
+/// retained layer (`surface_idx < surface_slot`) stay behind it.
+pub(super) fn apply_composite_shifts(
+    bridge: &crate::present::PresentBridge,
+    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    shaders: &mut [crate::render::ElementShaderDraw],
+    masks: &mut [crate::render::LayerMaskDraw],
+) {
+    for (idx, (surface, &base)) in surfaces
+        .iter_mut()
+        .zip(&bridge.base_surface_offsets)
+        .enumerate()
+    {
+        surface.before_instance = bridge.shifts.surface_offset_for(idx, base);
+    }
+    for (shader, &base) in shaders.iter_mut().zip(&bridge.base_shader_offsets) {
+        shader.layer_instance = bridge.shifts.offset_for(base);
+    }
+    for (mask, &base) in masks.iter_mut().zip(&bridge.base_mask_offsets) {
+        mask.layer_instance = bridge.shifts.offset_for(base);
+    }
 }

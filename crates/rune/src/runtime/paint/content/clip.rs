@@ -277,7 +277,7 @@ impl RuntimeCore {
 }
 
 /// Line index range `lo..hi` in `layout` visited by `glyphs_in_band_cached` for `band`.
-pub(super) fn band_line_range(layout: &parley::Layout<crate::text::Ink>, band: &std::ops::Range<f32>) -> (usize, usize) {
+pub(in crate::runtime::paint) fn band_line_range(layout: &parley::Layout<crate::text::Ink>, band: &std::ops::Range<f32>) -> (usize, usize) {
     let len = layout.len();
     if len == 0 {
         return (0, 0);
