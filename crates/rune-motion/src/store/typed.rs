@@ -213,6 +213,20 @@ impl AnimationStore {
     #[inline]
     pub fn has_pending_sets(&self) -> bool { !self.set_touched.is_empty() }
 
+    /// True when `set_touched` still holds at least one live track (ignoring tracks of nodes that
+    /// were unmounted before the next `tick`).
+    #[inline]
+    pub(crate) fn has_live_pending_sets(&self) -> bool {
+        self.set_touched.iter().any(|&id| self.contains(id))
+    }
+
+    /// Emits an immediate `MotionEvent::Completed { finished: true }` for a no-op animation that
+    /// already rests at its target without allocating a track.
+    #[inline]
+    pub(crate) fn push_completed(&mut self, node: NodeId, prop: PropId, token: u64) {
+        self.events.push(MotionEvent::Completed { token, node, prop, finished: true });
+    }
+
     /// The exact value at the current `now()` (may be between ticks).
     pub fn sample<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;

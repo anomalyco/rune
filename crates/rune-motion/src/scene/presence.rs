@@ -314,8 +314,6 @@ impl Scene {
             .map_or(spatial_p, |(x, _)| x[0])
     }
 
-
-
     pub(super) fn enter_anim(&self, i: usize) -> Anim {
         if !self.transition_motion.is_empty()
             && let Some(&(enter, _)) = self.transition_motion.get(&self.nodes[i].id.0)

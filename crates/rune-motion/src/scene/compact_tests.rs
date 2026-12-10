@@ -631,6 +631,7 @@ fn active_store_compaction_runs_while_spring_animates_with_zero_discontinuity() 
     }
     compacted.frame_at(0.0);
     let peak_store_bytes = compacted.store().estimated_bytes();
+    let peak_lane_cap = compacted.store.lane_capacity();
     for i in 0..600u64 {
         compacted.unmount(NodeId(2000 + i));
     }
@@ -658,13 +659,20 @@ fn active_store_compaction_runs_while_spring_animates_with_zero_discontinuity() 
         s.frame_at(0.10);
     }
 
+    let spinner_track = compacted.store.track_id(spinner, prop::ROTATION).expect("active spinner track");
     assert!(compacted.store.is_animating_any(), "animations actively running before compact");
     compacted.shrink_to_live();
     assert!(compacted.store.is_animating_any(), "active animations preserved across store compaction");
+    assert!(compacted.store.contains(spinner_track), "external TrackId stays valid across active lane compaction");
+    assert!(
+        compacted.store.lane_capacity() < peak_lane_cap / 4,
+        "lanes compacted while active: {} vs peak {peak_lane_cap}",
+        compacted.store.lane_capacity()
+    );
     let compacted_store_bytes = compacted.store().estimated_bytes();
     assert!(
-        compacted_store_bytes < peak_store_bytes / 4,
-        "store compacted while active: {compacted_store_bytes} vs peak {peak_store_bytes}"
+        compacted_store_bytes < peak_store_bytes / 2,
+        "store compacted lanes while active: {compacted_store_bytes} vs peak {peak_store_bytes}"
     );
 
     // Idempotent second call while still animating.
@@ -690,6 +698,12 @@ fn active_store_compaction_runs_while_spring_animates_with_zero_discontinuity() 
         }
     }
     assert!(!compacted.store.is_animating_any(), "all springs settled cleanly");
+    compacted.shrink_to_live();
+    assert!(
+        compacted.store().estimated_bytes() < peak_store_bytes / 8,
+        "full track compaction runs once idle: {} vs peak {peak_store_bytes}",
+        compacted.store().estimated_bytes()
+    );
 }
 
 #[test]
@@ -697,7 +711,7 @@ fn settled_at_base_tracks_retire_and_idle_out_buffer_shrinks_to_256() {
     let mut scene = Scene::new();
     let root = NodeId(1);
     scene.insert(root, NodeSpec::new(Rect::new(0.0, 0.0, 1000.0, 800.0)), Mount::Initial);
-    let base_fill = Color::rgba(0.2, 0.3, 0.4, 1.0);
+    let base_fill = Color::TRANSPARENT;
     for i in 0..1000u64 {
         let id = NodeId(10 + i);
         let mount = if i < 200 { Mount::Animated } else { Mount::Initial };
@@ -738,7 +752,9 @@ fn settled_at_base_tracks_retire_and_idle_out_buffer_shrinks_to_256() {
     scene.set(keep_scroll, prop::SCROLL, Vec2::new(0.0, 120.0));
 
     scene.frame_at(4.0);
+    scene.frame_at(4.1);
     assert!(!scene.store.is_animating_any());
+    assert!(scene.changed().is_empty() && scene.paint_changed().is_empty());
     assert!(scene.store.track_len() >= 1000, "settled tracks present before retirement: {}", scene.store.track_len());
 
     let sample_id = NodeId(10);

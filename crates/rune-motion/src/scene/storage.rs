@@ -21,7 +21,7 @@ pub(super) const HOT_TRACK_MASK: u16 = (1 << prop::OPACITY.id.0)
 pub(super) const ALL_BUILTIN_MASK: u16 = (1 << B) - 1;
 pub(super) const COLD_TRACK_MASK: u16 = ALL_BUILTIN_MASK & !HOT_TRACK_MASK;
 
-const _: () = assert!(B <= 16);
+const _: () = assert!(B < 16);
 const _: () = assert!(prop::OPACITY.id.0 == 0);
 const _: () = assert!(prop::FRAME.id.0 == 1);
 const _: () = assert!(prop::OFFSET.id.0 == 2);
@@ -233,6 +233,8 @@ impl PresenceSlab {
 
     #[inline]
     pub(super) fn free(&mut self, idx: u32) {
+        debug_assert!((idx as usize) < self.entries.len(), "PresenceSlab::free out-of-bounds idx {idx}");
+        debug_assert!(!self.free.contains(&idx), "PresenceSlab::free double-free idx {idx}");
         self.free.push(idx);
     }
 
@@ -488,7 +490,6 @@ impl Scene {
             PresenceSlot::Active(idx) => self.presences.get(idx).public(self.nodes[i].generation),
         }
     }
-
 
     pub(super) fn presence_pair(&self, i: usize) -> (phase::Fx, phase::Fx) {
         match self.nodes[i].presence {

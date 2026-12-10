@@ -188,6 +188,14 @@ impl Scene {
     /// (`order` puts each parent before its children). A node `dirty` presents its subtree
     /// again; one only `paint_dirty` presents alone.
     fn present_dirty(&mut self) {
+        let scale = self.store.pixel_scale();
+        if scale != self.presented_scale {
+            self.mark_all_dirty();
+            if !self.dirty_all {
+                self.presented_scale = scale;
+                return;
+            }
+        }
         #[cfg(test)]
         let force_full = self.force_full_present;
         #[cfg(not(test))]
@@ -195,7 +203,6 @@ impl Scene {
         if !force_full && !self.dirty_all && self.dirty_slots.is_empty() {
             return;
         }
-        let scale = self.store.pixel_scale();
         let reduced = self.store.reduced_motion();
         let cap = (self.order.len() / 2).max(8);
         if !force_full && !self.dirty_all && self.dirty_slots.len() <= cap {

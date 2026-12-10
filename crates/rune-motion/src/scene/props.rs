@@ -8,9 +8,14 @@ impl Scene {
     pub fn animate<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, target: T, anim: impl Into<Anim>) {
         let Some(i) = self.slot(id) else { return };
         let anim = anim.into();
-        if !self.at_base(i, prop, target) {
+        let needs_track = !self.at_base(i, prop, target)
+            || matches!(anim.velocity, crate::curve::Velocity::Uniform(_))
+            || matches!(anim.curve, Curve::Decay(_));
+        if needs_track {
             self.ensure_prop(i, prop);
             self.track_animate(i, prop, target, anim);
+        } else if anim.token != 0 {
+            self.store.push_completed(id, prop.id, anim.token);
         }
         let bits = Intent::for_prop(prop.id);
         self.intent(id, bits, anim.curve.logical_duration());

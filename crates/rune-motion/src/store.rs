@@ -34,7 +34,7 @@ const NONE: u32 = u32::MAX;
 /// A generational handle to one track.
 ///
 /// `generation` starts at `1` and wraps `u32::MAX -> 1` via [`NonZeroU32`] so `Option<TrackId>`
-/// niche-packs into 8 bytes (cutting `[Option<TrackId>; 12]` on every scene node from 144 B to 96 B).
+/// niche-packs into 8 bytes (keeping the 4 inline hot tracks on every scene node at 32 B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TrackId {
     index: u32,

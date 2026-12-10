@@ -261,30 +261,32 @@ impl super::Scene {
         if self.transitions.matches(old, id, &key) {
             return;
         }
+        // Snapshot the previous insertion look BEFORE `intern_with_key`, which removes or
+        // overwrites `overflow[id.0]` when `old == TransitionId::OVERFLOW`.
+        let old_fx = matches!(self.nodes[i].presence, super::PresenceSlot::LandedTransition)
+            .then(|| super::phase::fx_of(&self.transitions.get(old, id).insertion.kit_rules(false)));
         let next = self.transitions.intern_with_key(id, transition, key);
-        if old != next {
-            let new_fx = super::phase::fx_of(&transition.insertion.kit_rules(false));
-            match self.nodes[i].presence {
-                super::PresenceSlot::LandedTransition => {
-                    let old_fx =
-                        super::phase::fx_of(&self.transitions.get(old, id).insertion.kit_rules(false));
-                    if !super::storage::fx_bits_eq(&old_fx, &new_fx) {
-                        let state = super::Presence::Present { at0: old_fx, at1: super::phase::FX_ID };
-                        let idx = self.presences.alloc(state);
-                        self.nodes[i].presence = super::PresenceSlot::Active(idx);
-                    }
+        let new_fx = super::phase::fx_of(&transition.insertion.kit_rules(false));
+        match self.nodes[i].presence {
+            super::PresenceSlot::LandedTransition => {
+                if let Some(old_fx) = old_fx && !super::storage::fx_bits_eq(&old_fx, &new_fx) {
+                    let state = super::Presence::Present { at0: old_fx, at1: super::phase::FX_ID };
+                    let idx = self.presences.alloc(state);
+                    self.nodes[i].presence = super::PresenceSlot::Active(idx);
                 }
-                super::PresenceSlot::Active(idx) => {
-                    if let super::Presence::Present { at0, at1 } = *self.presences.get(idx)
-                        && super::storage::fx_bits_eq(&at1, &super::phase::FX_ID)
-                        && super::storage::fx_bits_eq(&at0, &new_fx)
-                    {
-                        self.presences.free(idx);
-                        self.nodes[i].presence = super::PresenceSlot::LandedTransition;
-                    }
-                }
-                super::PresenceSlot::LandedIdentity => {}
             }
+            super::PresenceSlot::Active(idx) => {
+                if let super::Presence::Present { at0, at1 } = *self.presences.get(idx)
+                    && super::storage::fx_bits_eq(&at1, &super::phase::FX_ID)
+                    && super::storage::fx_bits_eq(&at0, &new_fx)
+                {
+                    self.presences.free(idx);
+                    self.nodes[i].presence = super::PresenceSlot::LandedTransition;
+                }
+            }
+            super::PresenceSlot::LandedIdentity => {}
+        }
+        if old != next {
             self.transitions.release(old, id);
             self.nodes[i].transition = next;
         }
