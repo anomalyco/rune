@@ -43,89 +43,58 @@ impl TextField {
             copy_acts: Acts::default(),
         }
     }
-    pub fn placeholder(mut self, p: impl Into<String>) -> Self {
-        self.placeholder = p.into();
-        self
-    }
-    pub fn hide_label(mut self) -> Self {
-        self.hide_label = true;
-        self
-    }
-    pub fn ghost(mut self) -> Self {
-        self.ghost = true;
-        self
-    }
-    pub fn multiline(mut self) -> Self {
-        self.multiline = true;
-        self
-    }
-    pub fn copyable(mut self) -> Self {
-        self.copyable = true;
-        self
-    }
-    /// Trailing accessory element inside the field's box.
-    pub fn trailing(mut self, e: El) -> Self {
-        self.trailing = Some(e);
-        self
-    }
+
     /// The trailing copy button's press.
     pub fn on_action<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.copy_acts.press_tx(f);
         self
     }
-    /// Help text for the inner editor, separate from its label and [`Self::error`].
-    /// Accessibility-only (not drawn); when [`Self::error`] is also set, both describe the
-    /// editor, with the description before the error.
-    ///
-    /// ```
-    /// # use rune::TextEdit;
-    /// # use rune_kit::{Kit, TextField};
-    /// # struct App { name: TextEdit }
-    /// # let s = App { name: TextEdit::default() };
-    /// # let k = Kit::neutral(true);
-    /// # let _ =
-    /// TextField::new("Name", &s.name).description("Letters and digits only").build(&k)
-    /// # ;
-    /// ```
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-    pub fn error(mut self, e: impl Into<String>) -> Self {
-        self.error = Some(e.into());
-        self
-    }
+
     pub fn disabled(mut self, d: bool) -> Self {
         if d {
             self.state = State::Disabled;
         }
         self
     }
-    pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
-        self.edits.edit(f);
-        self
+
+    field_setters! {
+        [flag] hide_label => hide_label;
+        [flag] ghost => ghost;
+        [flag] multiline => multiline;
+        [flag] copyable => copyable;
+        /// Trailing accessory element inside the field's box.
+        [some] trailing(e: El) => trailing;
+        /// Help text for the inner editor, separate from its label and [`Self::error`].
+        /// Accessibility-only (not drawn); when [`Self::error`] is also set, both describe the
+        /// editor, with the description before the error.
+        ///
+        /// ```
+        /// # use rune::TextEdit;
+        /// # use rune_kit::{Kit, TextField};
+        /// # struct App { name: TextEdit }
+        /// # let s = App { name: TextEdit::default() };
+        /// # let k = Kit::neutral(true);
+        /// # let _ =
+        /// TextField::new("Name", &s.name).description("Letters and digits only").build(&k)
+        /// # ;
+        /// ```
+        [some_into] description(description: impl Into<String>) => description;
+        [some_into] error(e: impl Into<String>) => error;
     }
-    /// Fallible [`Self::on_edit`] ([`El::on_edit_opt`](rune::El::on_edit_opt)): returning `None`
-    /// drops events and focus sync for this field when its [`TextEdit`] is gone.
-    pub fn on_edit_opt<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static) -> Self {
-        self.edits.edit_opt(f);
-        self
-    }
-    /// Called when the user submits the focused field with Return (`El::on_submit`). Skipped when disabled.
-    /// ```
-    /// # use rune::{TextEdit, Tx};
-    /// # use rune_kit::{Kit, TextField};
-    /// # struct App { name: TextEdit }
-    /// # impl App { fn save(&mut self, _: &mut Tx) {} }
-    /// # let s = App { name: TextEdit::default() };
-    /// # let k = Kit::neutral(true);
-    /// # let _ =
-    /// TextField::new("Name", &s.name).on_edit(|s: &mut App| &mut s.name).on_submit(|s: &mut App, tx: &mut Tx| s.save(tx)).build(&k)
-    /// # ;
-    /// ```
-    pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.edits.submit(f);
-        self
+
+    edit_core_forwarders! {
+        /// Called when the user submits the focused field with Return (`El::on_submit`). Skipped when disabled.
+        /// ```
+        /// # use rune::{TextEdit, Tx};
+        /// # use rune_kit::{Kit, TextField};
+        /// # struct App { name: TextEdit }
+        /// # impl App { fn save(&mut self, _: &mut Tx) {} }
+        /// # let s = App { name: TextEdit::default() };
+        /// # let k = Kit::neutral(true);
+        /// # let _ =
+        /// TextField::new("Name", &s.name).on_edit(|s: &mut App| &mut s.name).on_submit(|s: &mut App, tx: &mut Tx| s.save(tx)).build(&k)
+        /// # ;
+        /// ```
     }
     field_hook_forwarders!("TextField::new(\"Name\", &s.edit)");
     rich_forwarders!();
@@ -134,9 +103,8 @@ impl TextField {
         let c = &k.c;
         let disabled = self.state == State::Disabled;
         let body = k.text(TextStyle::new(14.0, 400.0).lh(21.0));
-        let raw = editor_input(k, &self.edit, body, c.text_strong, self.placeholder.clone(), c.text_weak)
-            .grow(1.0)
-            .shrink();
+        let raw =
+            editor_input(k, &self.edit, body, c.text_strong, self.placeholder.clone(), c.text_weak).grow(1.0).shrink();
         // Description and error describe the editor; the label above names it.
         let field = headless::TextField::wrap(raw)
             .multiline(self.multiline)
@@ -182,7 +150,9 @@ impl TextField {
         }
         let mut root = headless::TextField::textbox_container(col()).gap(8.0).w_full();
         if !self.hide_label {
-            root = root.child(text(self.label.clone()).key("label").font(k.ty.text_xsmall_medium).color(c.text_weak).a11y_hidden());
+            root = root.child(
+                text(self.label.clone()).key("label").font(k.ty.text_xsmall_medium).color(c.text_weak).a11y_hidden(),
+            );
         }
         root = root.child(wrapper);
         if let Some(e) = &self.error {
