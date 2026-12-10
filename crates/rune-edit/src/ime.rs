@@ -82,6 +82,10 @@ pub struct ImeText {
 }
 
 impl ImeText {
+    fn slice(t: &str, start: usize, end: usize, a: usize, b: usize) -> Self {
+        Self { text: t[start..end].to_owned(), start, selection: a - start..b - start }
+    }
+
     /// The word (UAX #29) around byte `at` of `text`, for reconversion with no selection.
     #[doc(hidden)]
     pub fn word_at(&self, at: usize) -> Range<usize> {
@@ -234,6 +238,87 @@ fn snap_window_end(t: &str, raw: usize, b: usize, start: usize, max_bytes: usize
 }
 
 impl crate::TextEdit {
+    /// Iterate the `\n`-delimited paragraphs of `self.text` with their byte range and [`crate::Block`].
+    pub fn paragraphs(&self) -> Vec<crate::ParagraphInfo> {
+        let mut out = Vec::new();
+        let mut line_start = 0;
+        let mut idx = 0;
+        for (i, b) in self.text.bytes().enumerate() {
+            if b == b'\n' {
+                let block = self.blocks.get(idx);
+                let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
+                out.push(crate::ParagraphInfo { index: idx, range: line_start..i, block, soft_break });
+                line_start = i + 1;
+                idx += 1;
+            }
+        }
+        let block = self.blocks.get(idx);
+        let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
+        out.push(crate::ParagraphInfo { index: idx, range: line_start..self.text.len(), block, soft_break });
+        out
+    }
+
+    /// The input method's composition, drawn at the caret and not yet part of `text`, with the
+    /// byte range of its cursor or selection in it.
+    pub fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
+        self.composition.preedit()
+    }
+
+    /// An input method is composing in this field.
+    pub fn is_composing(&self) -> bool {
+        self.composition != Composition::Idle
+    }
+
+    /// The clause the input method is converting, a byte range of the preedit, when it marks
+    /// one.
+    pub fn preedit_target(&self) -> Option<(usize, usize)> {
+        self.composition.target()
+    }
+
+    /// The composition's clauses, each a byte range of the preedit, the one being converted
+    /// marked (one clause over the whole preedit when the input method gives none). Empty when
+    /// not composing.
+    pub fn preedit_clauses(&self) -> Vec<Clause> {
+        self.composition.clauses()
+    }
+
+    /// The text around the selection for the platform's input method to read (reconversion,
+    /// document feed); none for a secret or mid-composition.
+    #[doc(hidden)]
+    pub fn ime_text(&self) -> Option<ImeText> {
+        if self.secure || self.is_composing() { return None; }
+        let (a, b) = self.range();
+        let t = &self.text;
+        let mut start = t[..a].rfind('\n').map_or(0, |i| i + 1).max(a.saturating_sub(1024));
+        while !t.is_char_boundary(start) { start += 1; }
+        let mut end = t[b..].find('\n').map_or(t.len(), |i| b + i).min(b + 1024);
+        while !t.is_char_boundary(end) { end -= 1; }
+        Some(ImeText::slice(t, start, end, a, b))
+    }
+
+    /// Ends the input method's composition without writing it, as an edit replacing the text
+    /// under it does.
+    pub fn cancel_composition(&mut self) {
+        let _ = step(&mut self.composition, Event::Cancel);
+    }
+
+    /// Writes what the composition shows into the text and ends it, as a field that loses
+    /// focus or the window mid-composition keeps it (a browser's field and an `NSTextView`
+    /// do). True when there was one. The runtime tells the platform's input method to drop its
+    /// own copy.
+    pub fn finish_composition(&mut self) -> bool {
+        if self.secure { self.cancel_composition(); return false; }
+        let mut finished = false;
+        for effect in step(&mut self.composition, Event::Finish) {
+            if let Effect::Commit(mut s) = effect {
+                self.commit_composed(&s);
+                s.zeroize();
+                finished = true;
+            }
+        }
+        finished
+    }
+
     /// A bounded multi-line slice around the selection for platform input methods that navigate
     /// across newlines (such as Android's `InputConnection`). Keeps `prev_start` steady while
     /// the selection stays inside `max_bytes` with edge margin so `restartInput` remains rare,
@@ -264,30 +349,18 @@ impl crate::TextEdit {
             let left_ok = ps == 0 || a - ps >= margin;
             let right_ok = kept_end == t.len() || kept_end - b >= margin;
             if left_ok && right_ok {
-                return Some(ImeText {
-                    text: t[ps..kept_end].to_owned(),
-                    start: ps,
-                    selection: a - ps..b - ps,
-                });
+                return Some(ImeText::slice(t, ps, kept_end, a, b));
             }
         }
 
         if t.len() <= max_bytes {
-            return Some(ImeText {
-                text: t.clone(),
-                start: 0,
-                selection: a..b,
-            });
+            return Some(ImeText::slice(t, 0, t.len(), a, b));
         }
 
         let half = slack / 2;
         let start = snap_window_start(t, a.saturating_sub(half), a, b, max_bytes);
         let end = snap_window_end(t, start.saturating_add(max_bytes), b, start, max_bytes);
-        Some(ImeText {
-            text: t[start..end].to_owned(),
-            start,
-            selection: a - start..b - start,
-        })
+        Some(ImeText::slice(t, start, end, a, b))
     }
 }
 

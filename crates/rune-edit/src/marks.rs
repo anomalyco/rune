@@ -230,70 +230,49 @@ impl TextEdit {
                         merged.push(m);
                     }
                 }
-            } else if kind_idx == 5 || kind_idx == 7 {
+                continue;
+            }
+            if kind_idx == 5 || kind_idx == 7 {
                 // `Mark::Link` / `Mark::Color`: resolve overlaps so later entries overwrite earlier
                 // ones, then merge adjacent equal values.
                 let mut bounds: Vec<(usize, usize)> = list.iter().map(|m| (m.start, m.end)).collect();
                 bounds.sort_unstable();
-                let overlapping = bounds.windows(2).any(|w| w[1].0 < w[0].1);
-                let mut resolved: Vec<MarkRange> = Vec::new();
-                if !overlapping {
-                    resolved = std::mem::take(&mut list);
-                }
-                let mut scratch: Vec<MarkRange> = Vec::new();
-                for entry in list {
-                    scratch.clear();
-                    scratch.reserve(resolved.len() + 1);
-                    for old in resolved.drain(..) {
-                        if old.end <= entry.start || old.start >= entry.end {
-                            scratch.push(old);
-                        } else {
-                            if old.start < entry.start {
-                                scratch.push(MarkRange {
-                                    start: old.start,
-                                    end: entry.start,
-                                    mark: old.mark.clone(),
-                                });
-                            }
-                            if old.end > entry.end {
-                                scratch.push(MarkRange {
-                                    start: entry.end,
-                                    end: old.end,
-                                    mark: old.mark,
-                                });
+                if bounds.windows(2).any(|w| w[1].0 < w[0].1) {
+                    let mut resolved: Vec<MarkRange> = Vec::new();
+                    let mut scratch: Vec<MarkRange> = Vec::new();
+                    for entry in list {
+                        scratch.clear();
+                        scratch.reserve(resolved.len() + 1);
+                        for old in resolved.drain(..) {
+                            if old.end <= entry.start || old.start >= entry.end {
+                                scratch.push(old);
+                            } else {
+                                if old.start < entry.start {
+                                    scratch.push(MarkRange { start: old.start, end: entry.start, mark: old.mark.clone() });
+                                }
+                                if old.end > entry.end {
+                                    scratch.push(MarkRange { start: entry.end, end: old.end, mark: old.mark });
+                                }
                             }
                         }
+                        scratch.push(entry);
+                        std::mem::swap(&mut resolved, &mut scratch);
                     }
-                    scratch.push(entry);
-                    std::mem::swap(&mut resolved, &mut scratch);
+                    list = resolved;
                 }
-                resolved.sort_by_key(|m| (m.start, m.end));
-                let mut iter = resolved.into_iter();
-                if let Some(mut cur) = iter.next() {
-                    for m in iter {
-                        if m.mark == cur.mark && m.start <= cur.end {
-                            cur.end = cur.end.max(m.end);
-                        } else {
-                            merged.push(cur);
-                            cur = m;
-                        }
+            }
+            list.sort_by_key(|m| (m.start, m.end));
+            let mut iter = list.into_iter();
+            if let Some(mut cur) = iter.next() {
+                for m in iter {
+                    if m.mark == cur.mark && m.start <= cur.end {
+                        cur.end = cur.end.max(m.end);
+                    } else {
+                        merged.push(cur);
+                        cur = m;
                     }
-                    merged.push(cur);
                 }
-            } else {
-                list.sort_by_key(|m| (m.start, m.end));
-                let mut iter = list.into_iter();
-                if let Some(mut cur) = iter.next() {
-                    for m in iter {
-                        if m.start <= cur.end {
-                            cur.end = cur.end.max(m.end);
-                        } else {
-                            merged.push(cur);
-                            cur = m;
-                        }
-                    }
-                    merged.push(cur);
-                }
+                merged.push(cur);
             }
         }
 
@@ -309,11 +288,7 @@ impl TextEdit {
             return Vec::new();
         }
         let line_idx = self.line_of_byte(pos);
-        if matches!(self.blocks.get(line_idx), Block::Code | Block::Rule) {
-            return Vec::new();
-        }
-        let line_start = self.line_range(line_idx).start;
-        if pos <= line_start {
+        if matches!(self.blocks.get(line_idx), Block::Code | Block::Rule) || pos <= self.line_range(line_idx).start {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -329,9 +304,7 @@ impl TextEdit {
         match (present, query) {
             (Mark::Link(_), Mark::Link(u)) if u.is_empty() => true,
             (Mark::Color(_), Mark::Color(c)) if c.is_empty() => true,
-            (Mark::Color(a), Mark::Color(b)) => {
-                a == b || html::normalize_hex(b).as_deref() == Some(a.as_str())
-            }
+            (Mark::Color(a), Mark::Color(b)) => a == b || html::normalize_hex(b).as_deref() == Some(a.as_str()),
             _ => present == query,
         }
     }
@@ -359,11 +332,8 @@ impl TextEdit {
                     continue;
                 }
                 let lr = self.line_range(idx);
-                let sub_s = lr.start.max(start);
-                let sub_e = lr.end.min(end);
-                if sub_s < sub_e
-                    && !self.marks.iter().any(|m| m.mark == Mark::Bold && m.start <= sub_s && sub_e <= m.end)
-                {
+                let (sub_s, sub_e) = (lr.start.max(start), lr.end.min(end));
+                if sub_s < sub_e && !self.marks.iter().any(|m| m.mark == Mark::Bold && m.start <= sub_s && sub_e <= m.end) {
                     return false;
                 }
             }
@@ -421,27 +391,27 @@ impl TextEdit {
         self.active_marks().iter().any(|m| Self::mark_matches(m, mark))
     }
 
-    /// The URL of the active [`Mark::Link`] at the caret or covering the selection, if any.
-    pub fn active_link(&self) -> Option<&str> {
+    fn active_mark_str(&self, extract: fn(&Mark) -> Option<&str>) -> Option<&str> {
         let (a, b) = self.range();
         if a == b {
-            if let Some(p) = self.typing.at((self.anchor, self.focus)) {
-                return p.iter().find_map(Mark::link_url);
-            }
             let line_idx = self.line_of_byte(a);
-            if matches!(self.blocks.get(line_idx), Block::Code | Block::Rule)
-                || a <= self.line_range(line_idx).start
-            {
+            if matches!(self.blocks.get(line_idx), Block::Code | Block::Rule) {
                 return None;
             }
-            return self
-                .marks
-                .iter()
-                .find_map(|m| (m.start < a && a <= m.end).then(|| m.mark.link_url()).flatten());
+            if let Some(p) = self.typing.at((self.anchor, self.focus)) {
+                return p.iter().find_map(extract);
+            }
+            if a <= self.line_range(line_idx).start {
+                return None;
+            }
+            return self.marks.iter().find_map(|m| if m.start < a && a <= m.end { extract(&m.mark) } else { None });
         }
-        self.marks
-            .iter()
-            .find_map(|m| (m.start <= a && b <= m.end).then(|| m.mark.link_url()).flatten())
+        self.marks.iter().find_map(|m| if m.start <= a && b <= m.end { extract(&m.mark) } else { None })
+    }
+
+    /// The URL of the active [`Mark::Link`] at the caret or covering the selection, if any.
+    pub fn active_link(&self) -> Option<&str> {
+        self.active_mark_str(Mark::link_url)
     }
 
     /// The normalized lowercase `#rrggbb` hex colour of the active [`Mark::Color`] at the caret
@@ -455,26 +425,7 @@ impl TextEdit {
     /// assert_eq!(e.active_color(), Some("#d93025"));
     /// ```
     pub fn active_color(&self) -> Option<&str> {
-        let (a, b) = self.range();
-        if a == b {
-            let line_idx = self.line_of_byte(a);
-            if matches!(self.blocks.get(line_idx), Block::Code | Block::Rule) {
-                return None;
-            }
-            if let Some(p) = self.typing.at((self.anchor, self.focus)) {
-                return p.iter().find_map(Mark::color_hex);
-            }
-            if a <= self.line_range(line_idx).start {
-                return None;
-            }
-            return self
-                .marks
-                .iter()
-                .find_map(|m| (m.start < a && a <= m.end).then(|| m.mark.color_hex()).flatten());
-        }
-        self.marks
-            .iter()
-            .find_map(|m| (m.start <= a && b <= m.end).then(|| m.mark.color_hex()).flatten())
+        self.active_mark_str(Mark::color_hex)
     }
 
     fn edit_typing_style(&mut self, pos: usize, f: impl FnOnce(&mut Vec<Mark>)) {
@@ -490,35 +441,43 @@ impl TextEdit {
         self.typing = Typing::Armed { at: (self.anchor, self.focus), marks: active };
     }
 
+    fn prepare_mark(&mut self, mark: Mark, allow_empty_color: bool) -> Option<(Mark, usize, usize)> {
+        if self.secure || !self.allows_mark(&mark) {
+            return None;
+        }
+        let mark = match mark {
+            Mark::Color(ref raw) if allow_empty_color && raw.is_empty() => mark,
+            Mark::Color(raw) => Mark::Color(html::normalize_hex(&raw)?),
+            other => other,
+        };
+        self.sync_invariants();
+        if mark == Mark::Bold && self.selection_all_headings() {
+            return None;
+        }
+        let (a, b) = self.range();
+        Some((mark, a, b))
+    }
+
+    fn commit_mark_change(&mut self, mutate: impl FnOnce(&mut Self)) {
+        self.break_history_group();
+        let before = self.snapshot();
+        mutate(self);
+        self.typing = Typing::Inherited;
+        self.normalize_marks();
+        self.record_change(before, EditKind::Other);
+    }
+
     /// Toggle `mark` on the selection, or in the pending typing style when the selection is empty.
     /// Inside a [`Block::Code`] paragraph, inline marks do not apply, nor does a mark the field
     /// doesn't [allow](Self::allow_marks).
     pub fn toggle_mark(&mut self, mark: Mark) {
-        if self.secure || !self.allows_mark(&mark) {
-            return;
-        }
-        let mark = match mark {
-            Mark::Color(ref raw) if raw.is_empty() => mark,
-            Mark::Color(raw) => match html::normalize_hex(&raw) {
-                Some(norm) => Mark::Color(norm),
-                None => return,
-            },
-            other => other,
-        };
+        let Some((mark, a, b)) = self.prepare_mark(mark, true) else { return };
         let empty_color = matches!(mark, Mark::Color(ref c) if c.is_empty());
-        self.sync_invariants();
-        if mark == Mark::Bold && self.selection_all_headings() {
-            return;
-        }
-        let (a, b) = self.range();
         if a == b {
             if !mark.is_pill() {
                 self.edit_typing_style(a, |active| {
                     if let Some(pos) = active.iter().position(|m| m.same_kind(&mark)) {
-                        if active[pos] == mark
-                            || matches!(mark, Mark::Link(ref u) if u.is_empty())
-                            || empty_color
-                        {
+                        if active[pos] == mark || matches!(mark, Mark::Link(ref u) if u.is_empty()) || empty_color {
                             active.remove(pos);
                         } else {
                             active[pos] = mark;
@@ -539,21 +498,7 @@ impl TextEdit {
 
     /// Apply `mark` to the current selection (or add it to pending typing style when empty).
     pub fn set_mark(&mut self, mark: Mark) {
-        if self.secure || !self.allows_mark(&mark) {
-            return;
-        }
-        let mark = match mark {
-            Mark::Color(raw) => match html::normalize_hex(&raw) {
-                Some(norm) => Mark::Color(norm),
-                None => return,
-            },
-            other => other,
-        };
-        self.sync_invariants();
-        if mark == Mark::Bold && self.selection_all_headings() {
-            return;
-        }
-        let (a, b) = self.range();
+        let Some((mark, a, b)) = self.prepare_mark(mark, false) else { return };
         if a == b {
             if !mark.is_pill() {
                 self.edit_typing_style(a, |active| {
@@ -566,15 +511,12 @@ impl TextEdit {
             }
             return;
         }
-        self.break_history_group();
-        let before = self.snapshot();
-        if mark.is_pill() {
-            self.marks.retain(|m| !m.mark.is_pill() || m.end <= a || m.start >= b);
-        }
-        self.marks.push(MarkRange { start: a, end: b, mark });
-        self.typing = Typing::Inherited;
-        self.normalize_marks();
-        self.record_change(before, EditKind::Other);
+        self.commit_mark_change(|this| {
+            if mark.is_pill() {
+                this.marks.retain(|m| !m.mark.is_pill() || m.end <= a || m.start >= b);
+            }
+            this.marks.push(MarkRange { start: a, end: b, mark });
+        });
     }
 
     /// Remove `mark` (matching by [`Mark::same_kind`]) from the current selection, or from pending
@@ -592,27 +534,23 @@ impl TextEdit {
             self.edit_typing_style(a, |active| active.retain(|m| !m.same_kind(mark)));
             return;
         }
-        self.break_history_group();
-        let before = self.snapshot();
-        let mut out = Vec::with_capacity(self.marks.len());
-        for m in self.marks.iter() {
-            if !m.mark.same_kind(mark) || m.end <= a || m.start >= b {
-                out.push(m.clone());
-            } else if m.mark.is_pill() {
-                // A pill goes whole: its label stays as plain text.
-            } else {
-                if m.start < a {
-                    out.push(MarkRange { start: m.start, end: a, mark: m.mark.clone() });
-                }
-                if m.end > b {
-                    out.push(MarkRange { start: b, end: m.end, mark: m.mark.clone() });
+        self.commit_mark_change(|this| {
+            let mut out = Vec::with_capacity(this.marks.len());
+            for m in this.marks.iter() {
+                if !m.mark.same_kind(mark) || m.end <= a || m.start >= b {
+                    out.push(m.clone());
+                } else if !m.mark.is_pill() {
+                    // A pill goes whole: its label stays as plain text.
+                    if m.start < a {
+                        out.push(MarkRange { start: m.start, end: a, mark: m.mark.clone() });
+                    }
+                    if m.end > b {
+                        out.push(MarkRange { start: b, end: m.end, mark: m.mark.clone() });
+                    }
                 }
             }
-        }
-        self.marks.replace_if_changed(out);
-        self.typing = Typing::Inherited;
-        self.normalize_marks();
-        self.record_change(before, EditKind::Other);
+            this.marks.replace_if_changed(out);
+        });
     }
 
     /// Apply or remove a [`Mark::Link`] on the selection (or pending style when empty).
@@ -686,6 +624,17 @@ impl TextEdit {
         (first..=last).any(|i| self.blocks.get(i).is_list())
     }
 
+    fn commit_block_change(&mut self, first: usize, last: usize, block: Block, f: impl FnMut(Block) -> Block) {
+        self.break_history_group();
+        let before = self.snapshot();
+        self.blocks.update_range(first, last, f);
+        if block == Block::Code {
+            self.typing = Typing::Inherited;
+        }
+        self.sync_invariants();
+        self.record_change(before, EditKind::Other);
+    }
+
     /// Set the [`Block`] attribute for all paragraphs in the current selection, unless the field
     /// doesn't [allow](Self::allow_blocks) it.
     pub fn set_block(&mut self, block: Block) {
@@ -694,8 +643,8 @@ impl TextEdit {
         }
         let block = block.normalize();
         self.sync_invariants();
+        let (first, last) = self.selected_line_range();
         if block == Block::Rule {
-            let (first, last) = self.selected_line_range();
             if first == last && self.line_range(first).is_empty() {
                 self.break_history_group();
                 let before = self.snapshot();
@@ -709,15 +658,7 @@ impl TextEdit {
             }
             return;
         }
-        self.break_history_group();
-        let before = self.snapshot();
-        let (first, last) = self.selected_line_range();
-        self.blocks.update_range(first, last, |_| block);
-        if block == Block::Code {
-            self.typing = Typing::Inherited;
-        }
-        self.sync_invariants();
-        self.record_change(before, EditKind::Other);
+        self.commit_block_change(first, last, block, |_| block);
     }
 
     /// Toggle `block` on all paragraphs in the selection: if every selected paragraph already has
@@ -732,66 +673,50 @@ impl TextEdit {
         let block = block.normalize();
         self.sync_invariants();
         let (first, last) = self.selected_line_range();
-        let all_match = (first..=last).all(|i| self.blocks.get(i).same_kind(block));
-        if all_match {
+        if (first..=last).all(|i| self.blocks.get(i).same_kind(block)) {
             self.set_block(Block::Paragraph);
         } else if block == Block::Rule {
             self.insert_rule();
         } else {
-            self.break_history_group();
-            let before = self.snapshot();
-            self.blocks.update_range(first, last, |cur| match (cur.list_level(), block) {
+            self.commit_block_change(first, last, block, |cur| match (cur.list_level(), block) {
                 (Some(lvl), Block::Bullet(0)) => Block::Bullet(lvl),
                 (Some(lvl), Block::Numbered(0)) => Block::Numbered(lvl),
                 _ => block,
             });
-            if block == Block::Code {
-                self.typing = Typing::Inherited;
-            }
-            self.sync_invariants();
-            self.record_change(before, EditKind::Other);
         }
+    }
+
+    fn step_list_indent(&mut self, delta: i8) -> bool {
+        if self.secure || self.is_single_line() {
+            return false;
+        }
+        self.sync_invariants();
+        if !self.selection_in_list() {
+            return false;
+        }
+        self.break_history_group();
+        let before = self.snapshot();
+        let (first, last) = self.selected_line_range();
+        self.blocks.update_range(first, last, |cur| match cur.list_level() {
+            Some(lvl) => {
+                let next = if delta > 0 { (lvl + 1).min(MAX_LIST_LEVEL) } else { lvl.saturating_sub(1) };
+                cur.with_level(next)
+            }
+            None => cur,
+        });
+        self.record_change(before, EditKind::Other);
+        true
     }
 
     /// Increase list nesting level (`Tab`) for list items in the selection, up to [`MAX_LIST_LEVEL`].
     /// Returns `true` if the selection was inside a list item.
     pub fn indent_list(&mut self) -> bool {
-        if self.secure || self.is_single_line() {
-            return false;
-        }
-        self.sync_invariants();
-        if !self.selection_in_list() {
-            return false;
-        }
-        self.break_history_group();
-        let before = self.snapshot();
-        let (first, last) = self.selected_line_range();
-        self.blocks.update_range(first, last, |cur| match cur.list_level() {
-            Some(lvl) => cur.with_level((lvl + 1).min(MAX_LIST_LEVEL)),
-            None => cur,
-        });
-        self.record_change(before, EditKind::Other);
-        true
+        self.step_list_indent(1)
     }
 
     /// Decrease list nesting level (`Shift+Tab`) for list items in the selection.
     /// Returns `true` if the selection was inside a list item.
     pub fn outdent_list(&mut self) -> bool {
-        if self.secure || self.is_single_line() {
-            return false;
-        }
-        self.sync_invariants();
-        if !self.selection_in_list() {
-            return false;
-        }
-        self.break_history_group();
-        let before = self.snapshot();
-        let (first, last) = self.selected_line_range();
-        self.blocks.update_range(first, last, |cur| match cur.list_level() {
-            Some(lvl) => cur.with_level(lvl.saturating_sub(1)),
-            None => cur,
-        });
-        self.record_change(before, EditKind::Other);
-        true
+        self.step_list_indent(-1)
     }
 }
