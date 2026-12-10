@@ -224,8 +224,8 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
     let (_, radial_stop_eps_lit) = parse_f32(shader_path, "RADIAL_STOP_EPSILON", capture_once(shader_path, "radial stop epsilon", &fs, "t1 <= t0 + {})")[0]);
     let (_, inset_sharp_lit) = parse_f32(shader_path, "INSET_SHARP_SIGMA", capture_once(shader_path, "inset sharp sigma", &fs, "if (i.params.z < {}) { lit = box_cov")[0]);
     let (flag_on, flag_on_lit) = parse_f32(shader_path, "FLAG_ON_THRESHOLD", capture_once(shader_path, "segment round-cap flag", &fs, "segment(screen, i.radii.xy, i.radii.zw, i.params.x, i.params.z > {})")[0]);
-    let img_encode = wgsl_block(shader_path, &shader_code, "fn", "image_encode");
-    assert_eq!(parse_f32(shader_path, "g.flags.x", capture_once(shader_path, "g.flags.x", &img_encode, "if (g.flags.x > {})")[0]).0, flag_on);
+    let img_texel = wgsl_block(shader_path, &shader_code, "fn", "image_texel");
+    assert_eq!(parse_f32(shader_path, "g.flags.x", capture_once(shader_path, "g.flags.x", &img_texel, "if (g.flags.x > {})")[0]).0, flag_on);
     assert_eq!(parse_f32(shader_path, "g.flags.y", capture_once(shader_path, "g.flags.y", &fs, "if (g.flags.y > {} &&")[0]).0, flag_on);
     let image_flag_premul = parse_u32(
         shader_path,
