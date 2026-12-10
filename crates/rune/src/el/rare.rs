@@ -311,11 +311,13 @@ impl Empty for ElCold {
 }
 
 /// Backing storage behind [`ElColdSlot`], unifying `Cold<ElCold>` and `Option<Rc<Built>>` into
-/// one 8-byte slot on [`El`](crate::El) so plain elements stay 160 bytes and steady `memo` /
-/// `region` / `cached` hits attach via one `Rc::clone` with zero heap allocations.
+/// one 8-byte slot on [`El`](crate::El) with a single `Rc` allocation for both cold elements and
+/// cached `memo` / `region` / `cached` placeholders (attaching via one `Rc::clone` with zero heap
+/// allocations on steady memo hits).
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ElColdSlotInner {
-    Cold(Box<ElCold>),
-    Memo(Box<crate::memo::Built>),
+    Cold(ElCold),
+    Memo(crate::memo::Built),
 }
 
 #[inline]
@@ -351,7 +353,13 @@ impl ElColdSlot {
     pub(crate) fn get(&self) -> Option<&ElCold> {
         match self.0.as_deref()? {
             ElColdSlotInner::Cold(c) => Some(c),
-            ElColdSlotInner::Memo(b) => b.root.cold.get_cold_only(),
+            ElColdSlotInner::Memo(b) => {
+                debug_assert!(
+                    !matches!(b.root.cold.0.as_deref(), Some(ElColdSlotInner::Memo(_))),
+                    "Built::root.cold must never hold a nested Memo slot"
+                );
+                b.root.cold.get_cold_only()
+            }
         }
     }
 
@@ -384,7 +392,7 @@ impl ElColdSlot {
 
     #[inline]
     pub(crate) fn set_memo(&mut self, built: crate::memo::BuiltRc) {
-        if self.0.is_none() || Self::cold_ptr_eq(self, &built.root.cold) {
+        if Self::cold_ptr_eq(self, &built.root.cold) {
             self.0 = Some(built.0);
         } else {
             self.get_mut().memo = Some(built);
@@ -424,19 +432,17 @@ impl ElColdSlot {
                 .cloned()
                 .unwrap_or_else(|| ElCold::EMPTY.clone());
             cold.memo = Some(built);
-            self.0 = Some(Rc::new(ElColdSlotInner::Cold(Box::new(cold))));
+            self.0 = Some(Rc::new(ElColdSlotInner::Cold(cold)));
         }
         let rc = self
             .0
-            .get_or_insert_with(|| Rc::new(ElColdSlotInner::Cold(Box::new(ElCold::EMPTY.clone()))));
+            .get_or_insert_with(|| Rc::new(ElColdSlotInner::Cold(ElCold::EMPTY.clone())));
         make_cold_mut(rc)
     }
 
     #[inline]
     pub(crate) fn get_mut_if_some(&mut self) -> Option<&mut ElCold> {
-        if self.get().is_none() {
-            return None;
-        }
+        self.get()?;
         Some(self.get_mut())
     }
 
@@ -444,7 +450,7 @@ impl ElColdSlot {
         match self.0 {
             None => ElCold::EMPTY.clone(),
             Some(rc) => match Rc::try_unwrap(rc) {
-                Ok(ElColdSlotInner::Cold(c)) => *c,
+                Ok(ElColdSlotInner::Cold(c)) => c,
                 Ok(ElColdSlotInner::Memo(b)) => b
                     .root
                     .cold
@@ -452,7 +458,7 @@ impl ElColdSlot {
                     .cloned()
                     .unwrap_or_else(|| ElCold::EMPTY.clone()),
                 Err(shared) => match shared.as_ref() {
-                    ElColdSlotInner::Cold(c) => (**c).clone(),
+                    ElColdSlotInner::Cold(c) => c.clone(),
                     ElColdSlotInner::Memo(b) => b
                         .root
                         .cold

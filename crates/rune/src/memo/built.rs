@@ -17,7 +17,7 @@ pub(crate) struct BuiltRc(pub(crate) Rc<ElColdSlotInner>);
 impl BuiltRc {
     #[inline]
     pub(crate) fn new(built: Built) -> Self {
-        Self(Rc::new(ElColdSlotInner::Memo(Box::new(built))))
+        Self(Rc::new(ElColdSlotInner::Memo(built)))
     }
 
     #[inline(always)]

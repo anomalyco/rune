@@ -317,49 +317,69 @@ fn packed_visual_el_and_node_cold_slots_preserve_parity_and_allocation_disciplin
 
     // 2. ElColdSlot + NodeColdSlot: memo root with ElCold preserves cold fields through
     // placeholder, post-memo cold_mut(), and expand_memo(), while plain text nodes keep NodeCold empty.
-    fn view(_: &(), _: &mut crate::Cx<()>) -> El {
+    fn view(tick: &u32, _: &mut crate::Cx<u32>) -> El {
         let m_cold = memo("m-cold", 1u32, || {
-            col().key("m-cold-root").help("from-memo").child(text("inside-memo").key("m-text"))
+            col().help("from-memo").child(text("inside-memo").key("m-text"))
         });
-        let m_extra = memo("m-extra", 1u32, || col().key("m-extra-root").child(text("e").key("e-text")))
+        let m_extra = memo("m-extra", 1u32, || col().child(text("e").key("e-text")))
             .help("added-after-memo");
+        let mut m_expanded = memo("m-expanded", 1u32, || {
+            col().help("expanded-tip").child(text("x").key("x-text"))
+        });
+        assert!(m_expanded.cold.has_memo());
+        assert_eq!(m_expanded.cold.help.as_deref(), Some("expanded-tip"));
+        m_expanded.expand_memo();
+        assert!(!m_expanded.cold.has_memo());
+        assert_eq!(m_expanded.cold.help.as_deref(), Some("expanded-tip"));
+        assert_eq!(m_expanded.children.len(), 1);
         col()
             .key("root")
             .size(200.0, 200.0)
             .child(el().key("plain-box").size(10.0, 10.0))
-            .child(text("plain-text").key("plain-text"))
+            .child(text(format!("plain-text-{tick}")).key("plain-text"))
             .child(text("cold-text").key("cold-text").help("text-tip"))
             .child(m_cold)
             .child(m_extra)
+            .child(m_expanded)
     }
 
-    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(0u32, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    fn find<'a>(rt: &'a Runtime<()>, k: &str) -> &'a Node {
+    fn find<'a>(rt: &'a Runtime<u32>, k: &str) -> &'a Node {
         rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
 
-    let plain_box = find(&rt, "plain-box");
-    assert!(plain_box.cold.extra().is_none(), "plain keyed container allocates no NodeExtra");
-    assert!(plain_box.cold.is_empty());
-    assert!(!plain_box.has_text());
+    for step in 0..2 {
+        if step == 1 {
+            rt.update(|t, _| *t += 1);
+            rt.frame(1.0 / 60.0);
+        }
+        let plain_box = find(&rt, "plain-box");
+        assert!(plain_box.cold.extra().is_none(), "plain keyed container allocates no NodeExtra");
+        assert!(plain_box.cold.is_empty());
+        assert!(!plain_box.has_text());
 
-    let plain_text = find(&rt, "plain-text");
-    assert!(plain_text.has_text());
-    assert!(plain_text.cold.is_empty(), "plain text must not allocate NodeCold");
-    assert_eq!(plain_text.text_spec().unwrap().content.as_str(), "plain-text");
+        let plain_text = find(&rt, "plain-text");
+        assert!(plain_text.has_text());
+        assert!(plain_text.cold.is_empty(), "plain text must not allocate NodeCold");
+        assert_eq!(plain_text.text_spec().unwrap().content.as_str(), format!("plain-text-{step}"));
 
-    let cold_text = find(&rt, "cold-text");
-    assert!(cold_text.has_text());
-    assert!(!cold_text.cold.is_empty());
-    assert_eq!(cold_text.help.as_deref(), Some("text-tip"));
-    assert_eq!(cold_text.text_spec().unwrap().content.as_str(), "cold-text");
+        let cold_text = find(&rt, "cold-text");
+        assert!(cold_text.has_text());
+        assert!(!cold_text.cold.is_empty());
+        assert_eq!(cold_text.help.as_deref(), Some("text-tip"));
+        assert_eq!(cold_text.text_spec().unwrap().content.as_str(), "cold-text");
 
-    let m_cold_node = find(&rt, "m-cold-root");
-    assert_eq!(m_cold_node.help.as_deref(), Some("from-memo"));
-    assert_eq!(find(&rt, "m-text").text_spec().unwrap().content.as_str(), "inside-memo");
+        let m_cold_node = find(&rt, "m-cold");
+        assert_eq!(m_cold_node.help.as_deref(), Some("from-memo"));
+        assert_eq!(find(&rt, "m-text").text_spec().unwrap().content.as_str(), "inside-memo");
 
-    let m_extra_node = find(&rt, "m-extra-root");
-    assert_eq!(m_extra_node.help.as_deref(), Some("added-after-memo"));
-    assert_eq!(find(&rt, "e-text").text_spec().unwrap().content.as_str(), "e");
+        let m_extra_node = find(&rt, "m-extra");
+        assert_eq!(m_extra_node.help.as_deref(), Some("added-after-memo"));
+        assert_eq!(find(&rt, "e-text").text_spec().unwrap().content.as_str(), "e");
+
+        let m_expanded_node = find(&rt, "m-expanded");
+        assert_eq!(m_expanded_node.help.as_deref(), Some("expanded-tip"));
+        assert_eq!(find(&rt, "x-text").text_spec().unwrap().content.as_str(), "x");
+    }
 }

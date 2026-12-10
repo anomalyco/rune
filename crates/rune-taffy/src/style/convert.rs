@@ -49,6 +49,7 @@ impl CompactStyle {
             }
         }
 
+        let mut pad_needs_cold = false;
         let pads = [
             s.padding.left.into_raw(),
             s.padding.right.into_raw(),
@@ -66,9 +67,13 @@ impl CompactStyle {
             if let Some(h) = pack_f16_bits_exact(v) {
                 f16_vals[F16_PAD_L + i] = h;
             } else {
-                needs_full = true;
+                pad_needs_cold = true;
                 needs_cold = true;
             }
+        }
+        if pad_needs_cold {
+            f16_vals[F16_PAD_L..=F16_PAD_B].fill(0);
+            len_tags &= 0x0FFF;
         }
 
         let (gw_bits, gw_tag) = pack_raw_len(s.gap.width.into_raw());
@@ -147,7 +152,7 @@ impl CompactStyle {
         let tier = if needs_full {
             ColdTier::Full
         } else if needs_cold {
-            match BoxModelStyle::from_style(s) {
+            match BoxModelStyle::from_style(s, pad_needs_cold) {
                 Some(bm) => ColdTier::BoxModel(bm),
                 None => ColdTier::Full,
             }
@@ -297,10 +302,10 @@ impl CompactStyle {
     }
 
     #[inline(always)]
-    fn hot_inline_eq(&self, other: &Self) -> bool {
+    fn hot_non_pad_eq(&self, other: &Self) -> bool {
         self.size_vals == other.size_vals
-            && self.f16_vals == other.f16_vals
-            && self.len_tags == other.len_tags
+            && self.f16_vals[..F16_PAD_L] == other.f16_vals[..F16_PAD_L]
+            && (self.len_tags & 0x0FFF) == (other.len_tags & 0x0FFF)
             && self.box_flags == other.box_flags
             && (self.mode_flags & (MODE_DISPLAY_MASK | MODE_POS_MASK))
                 == (other.mode_flags & (MODE_DISPLAY_MASK | MODE_POS_MASK))
@@ -308,6 +313,13 @@ impl CompactStyle {
             && self.align_self_u8 == other.align_self_u8
             && self.justify_content_u8 == other.justify_content_u8
             && self.align_content_u8 == other.align_content_u8
+    }
+
+    #[inline(always)]
+    fn hot_inline_eq(&self, other: &Self) -> bool {
+        self.hot_non_pad_eq(other)
+            && self.f16_vals[F16_PAD_L..] == other.f16_vals[F16_PAD_L..]
+            && (self.len_tags & 0xF000) == (other.len_tags & 0xF000)
     }
 
     #[inline(always)]
@@ -390,7 +402,8 @@ impl CompactStyle {
     }
 
     fn eq_box_model_with_inline(&self, bm: &BoxModelStyle, inline: &Self) -> bool {
-        self.hot_inline_eq(inline)
+        self.hot_non_pad_eq(inline)
+            && CoreStyle::padding(self) == CoreStyle::padding(inline)
             && bm.position == inline.position()
             && bm.contain == Contain::NONE
             && bm.aspect_ratio.is_none()

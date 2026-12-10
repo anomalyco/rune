@@ -418,17 +418,17 @@ impl TreeState {
             {
                 extra_box_bytes = extra_box_bytes.saturating_add(handlers_retained_bytes(h));
             }
-            if let Some(ex) = n.vis.cold.extra_get() {
-                if count_memo_shared(
+            if let Some(ex) = n.vis.cold.extra_get()
+                && count_memo_shared(
                     n.vis.cold.extra_strong_count(),
                     std::ptr::from_ref(ex) as usize,
                     memo_active,
                     &mut seen,
-                ) {
-                    extra_box_bytes = extra_box_bytes
-                        .saturating_add(rc_hdr)
-                        .saturating_add(size_of_val(ex));
-                }
+                )
+            {
+                extra_box_bytes = extra_box_bytes
+                    .saturating_add(rc_hdr)
+                    .saturating_add(size_of_val(ex));
                 if let Some(vc) = ex.cold.get()
                     && count_memo_shared(
                         ex.cold.strong_count(),

@@ -90,7 +90,7 @@ impl VisualColdSlot {
 
     #[inline]
     pub(crate) fn box_paint_mut(&mut self) -> &mut VisualBox {
-        &mut (*self.0).box_paint
+        &mut self.0.box_paint
     }
 
     #[inline(always)]
@@ -130,6 +130,6 @@ impl Deref for VisualColdSlot {
 impl DerefMut for VisualColdSlot {
     #[inline]
     fn deref_mut(&mut self) -> &mut VisualCold {
-        &mut *(*self.0).cold
+        &mut self.0.cold
     }
 }

@@ -4,8 +4,8 @@
 //! `size.height` plus exact IEEE-754 `f16` `min_size`, `max_size`, `padding`, `gap`,
 //! `flex_grow`, and `flex_shrink`) plus an 8-byte `Option<Rc<ColdStyle>>` shared across
 //! clones (`El`, `Node`, and `LayoutStore`):
-//! - `ColdStyle::BoxModel` (~104 B) holds common box-model and item-placement fields (`margin`,
-//!   `inset`, `border`, exact-`f32` `gap` / `flex_grow` / `flex_shrink`, `flex_basis`,
+//! - `ColdStyle::BoxModel` (~120 B) holds common box-model and item-placement fields (`margin`,
+//!   `inset`, `border`, exact-`f32` `padding` / `gap` / `flex_grow` / `flex_shrink`, `flex_basis`,
 //!   `aspect_ratio`, non-named `grid_row` / `grid_column`, `position`, `contain`,
 //!   `justify_items`, `justify_self`, `grid_auto_flow`).
 //! - `ColdStyle::Full(Box<Style>)` handles CSS Grid container tracks/areas/names and exotic
@@ -472,19 +472,49 @@ impl CompactStyle {
         }
     }
 
-    /// Returns `[left, top, right, bottom]` padding in px when `self` uses inline `Length`
-    /// padding (no `Full` style override and no `Percent` padding sides).
+    #[inline(always)]
+    fn has_cold_padding(&self) -> bool {
+        matches!(self.extra.as_deref(), Some(ColdStyle::BoxModel(bm)) if bm.has_padding())
+    }
+
+    #[inline(always)]
+    fn inline_pad_raw(&self) -> ([u32; 4], u8) {
+        (
+            [
+                unpack_f16_bits(self.f16_vals[F16_PAD_L]),
+                unpack_f16_bits(self.f16_vals[F16_PAD_R]),
+                unpack_f16_bits(self.f16_vals[F16_PAD_T]),
+                unpack_f16_bits(self.f16_vals[F16_PAD_B]),
+            ],
+            (self.len_tags >> 12) as u8,
+        )
+    }
+
+    #[inline(always)]
+    fn sync_pad_from_box_model(&mut self, pad_sync: Option<([u16; 4], u8)>, cold_pad_active: bool) {
+        if let Some((f16s, pct_mask)) = pad_sync {
+            self.f16_vals[F16_PAD_L..=F16_PAD_B].copy_from_slice(&f16s);
+            self.len_tags = (self.len_tags & 0x0FFF) | ((pct_mask as u16) << 12);
+        } else if cold_pad_active {
+            self.f16_vals[F16_PAD_L..=F16_PAD_B].fill(0);
+            self.len_tags &= 0x0FFF;
+        }
+    }
+
+    /// Returns `[left, top, right, bottom]` padding in px when `self` uses `Length` padding
+    /// (inline or `BoxModel`, with no `Full` style override and no `Percent` padding sides).
     #[inline(always)]
     pub(crate) fn inline_length_padding(&self) -> Option<[f32; 4]> {
-        if !self.is_full() && (self.len_tags >> 12) == 0 {
-            Some([
+        match self.extra.as_deref() {
+            Some(ColdStyle::Full(_)) => None,
+            Some(ColdStyle::BoxModel(bm)) if bm.has_padding() => bm.length_padding(),
+            _ if (self.len_tags >> 12) == 0 => Some([
                 unpack_f16(self.f16_vals[F16_PAD_L]),
                 unpack_f16(self.f16_vals[F16_PAD_T]),
                 unpack_f16(self.f16_vals[F16_PAD_R]),
                 unpack_f16(self.f16_vals[F16_PAD_B]),
-            ])
-        } else {
-            None
+            ]),
+            _ => None,
         }
     }
 
@@ -526,16 +556,20 @@ impl CompactStyle {
     fn modify_box_model(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
         debug_assert!(!self.is_full());
         if let Some(rc) = &mut self.extra {
-            let outcome = {
+            let (pad_sync, cold_pad_active, outcome) = {
                 let ColdStyle::BoxModel(bm) = Rc::make_mut(rc) else {
                     unreachable!("caller checked !self.is_full()");
                 };
                 f(bm);
-                match bm.can_pack_inline() {
+                let pad_sync = bm.try_pack_padding_inline();
+                let cold_pad_active = bm.has_padding();
+                let outcome = match bm.can_pack_inline() {
                     Some(resume) => Ok(resume),
                     None => Err(encode_position(bm.position).unwrap_or(0b11)),
-                }
+                };
+                (pad_sync, cold_pad_active, outcome)
             };
+            self.sync_pad_from_box_model(pad_sync, cold_pad_active);
             match outcome {
                 Ok(resume) => {
                     self.apply_inline_resume(resume);
@@ -549,6 +583,9 @@ impl CompactStyle {
         } else {
             let mut bm = BoxModelStyle::from_inline(self);
             f(&mut bm);
+            let pad_sync = bm.try_pack_padding_inline();
+            let cold_pad_active = bm.has_padding();
+            self.sync_pad_from_box_model(pad_sync, cold_pad_active);
             if let Some(resume) = bm.can_pack_inline() {
                 self.apply_inline_resume(resume);
                 return;

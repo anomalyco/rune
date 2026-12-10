@@ -5,8 +5,11 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ## Struct Packing, Cold Boxing & Allocator Hygiene
 
 - **64-bit `#[cfg(target_pointer_width = "64")] const _` size locks:**
-  - `El == 192 B` (`crates/rune/src/el.rs`)
-  - `Node == 160 B` (`crates/rune/src/runtime/types.rs`)
+  - `El == 160 B` (`crates/rune/src/el.rs`)
+  - `Node == 144 B` (`crates/rune/src/runtime/types.rs`)
+  - `Visual == 32 B` (`crates/rune/src/el.rs`)
+  - `CompactStyle == 48 B` (`crates/rune-taffy/src/style/mod.rs`)
+  - `RetainedSlot == 144 B` (`crates/rune-taffy/src/store/slot.rs`)
   - `NodeCold <= 160 B` (`crates/rune/src/runtime/types/node_cold.rs`)
   - `TextSpec == 112 B` and `TextCold <= 96 B` (`crates/rune/src/el/text_spec.rs`)
   - `Entry<Rc<Layout<Ink>>> == 32 B` (`crates/rune-text/src/layout/cache.rs`)

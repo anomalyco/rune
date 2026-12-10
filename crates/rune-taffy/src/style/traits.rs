@@ -76,9 +76,10 @@ impl CoreStyle for CompactStyle {
                 height: unpack_lpa(unpack_f16_bits(self.f16_vals[F16_MAX_H]), self.len_tags >> 10),
             },
         };
-        padding -> Rect<LengthPercentage> = match self.full_style() {
-            Some(s) => s.padding,
-            None => Rect {
+        padding -> Rect<LengthPercentage> = match self.extra.as_deref() {
+            Some(ColdStyle::Full(s)) => s.padding,
+            Some(ColdStyle::BoxModel(bm)) if bm.has_padding() => bm.padding(),
+            _ => Rect {
                 left: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_L]), (self.len_tags & (1 << 12)) != 0),
                 right: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_R]), (self.len_tags & (1 << 13)) != 0),
                 top: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_T]), (self.len_tags & (1 << 14)) != 0),

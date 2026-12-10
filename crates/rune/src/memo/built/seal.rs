@@ -286,7 +286,7 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
 ///
 /// Excludes `size_of::<El>()` for `el` itself (counted by the enclosing `Box<[El]>` / `Vec<El>`
 /// or `Built`) and skips root allocations shared by pointer identity with an inner memo
-/// placeholder (`shared_root` or `el.memo`) so totals across `MemoCache::entries` never
+/// placeholder (`shared_root` or `el.cold.memo_ref()`) so totals across `MemoCache::entries` never
 /// double-count; nested `Built::max_subtree_bytes` propagates upward so enclosing cold parents
 /// of an oversized memo drop alongside it.
 pub(super) fn seal_memo_el(

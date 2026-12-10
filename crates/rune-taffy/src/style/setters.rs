@@ -97,15 +97,23 @@ macro_rules! compact_setters {
             }
         )*
     };
-    (pad: $( $name:ident => ($idx:ident, $bit:expr, $side:ident); )*) => {
+    (pad: $( $name:ident => ($idx:ident, $side_idx:expr, $bit:expr, $side:ident); )*) => {
         $(
             #[inline(always)]
             pub fn $name(&mut self, p: f32) {
-                if !self.is_full()
-                    && let Some(h) = pack_f16_exact(p)
-                {
-                    self.f16_vals[$idx] = h;
-                    self.len_tags &= !(1 << $bit);
+                if !self.is_full() {
+                    if !self.has_cold_padding()
+                        && let Some(h) = pack_f16_exact(p)
+                    {
+                        self.f16_vals[$idx] = h;
+                        self.len_tags &= !(1 << $bit);
+                        return;
+                    }
+                    let cur_pad = self.inline_pad_raw();
+                    self.modify_box_model(|bm| {
+                        bm.ensure_padding(cur_pad);
+                        bm.set_padding_side($side_idx, p);
+                    });
                 } else {
                     self.modify_cold(|s| s.padding.$side = LengthPercentage::length(p));
                 }
@@ -297,19 +305,23 @@ impl CompactStyle {
 
     compact_setters! {
         pad:
-        set_pad_left => (F16_PAD_L, 12, left);
-        set_pad_right => (F16_PAD_R, 13, right);
-        set_pad_top => (F16_PAD_T, 14, top);
-        set_pad_bottom => (F16_PAD_B, 15, bottom);
+        set_pad_left => (F16_PAD_L, 0, 12, left);
+        set_pad_right => (F16_PAD_R, 1, 13, right);
+        set_pad_top => (F16_PAD_T, 2, 14, top);
+        set_pad_bottom => (F16_PAD_B, 3, 15, bottom);
     }
 
     #[inline(always)]
     pub fn set_padding_all(&mut self, p: f32) {
-        if !self.is_full()
-            && let Some(h) = pack_f16_exact(p)
-        {
-            self.f16_vals[F16_PAD_L..=F16_PAD_B].fill(h);
-            self.len_tags &= !0xF000;
+        if !self.is_full() {
+            if !self.has_cold_padding()
+                && let Some(h) = pack_f16_exact(p)
+            {
+                self.f16_vals[F16_PAD_L..=F16_PAD_B].fill(h);
+                self.len_tags &= !0xF000;
+                return;
+            }
+            self.modify_box_model(|bm| bm.set_padding_all_lengths(p));
         } else {
             let lp = LengthPercentage::length(p);
             self.modify_cold(|s| {

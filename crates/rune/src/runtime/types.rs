@@ -80,7 +80,7 @@ pub(crate) struct Node {
 
 // Keep `Node` packed at 144 bytes on 64-bit (down from 160 B, saving 16 B per node across
 // both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero extra heap boxes
-// on keyed container nodes or memo roots).
+// on keyed container nodes; text nodes and cold/memo roots share one 40 B `NodeExtra` box).
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Node>() == 144);
 
