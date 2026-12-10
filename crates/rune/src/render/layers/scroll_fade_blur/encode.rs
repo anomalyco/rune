@@ -142,6 +142,10 @@ impl Renderer {
                             } else {
                                 BlendMode::from(self.layer_blend(Some(layer_index)))
                             };
+                            let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) else {
+                                cursor = l.end + 1;
+                                continue;
+                            };
                             if let Some(mb_idx) = l.motion_blur
                                 && let Some(cache) = self.layers.motion_blur.as_ref()
                                 && let Some(p) = cache.get(format, blend_mode)
@@ -149,7 +153,7 @@ impl Renderer {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);
                                 pass.set_bind_group(1, &cache.bind_group, &[cache.dynamic_offset(mb_idx)]);
-                                pass.set_vertex_buffer(0, t.quad.slice(..));
+                                pass.set_vertex_buffer(0, quad);
                                 pass.draw(0..4, 0..1);
                             } else if let Some(mask_idx) = l.mask
                                 && let Some(cache) = self.layers.mask.as_ref()
@@ -158,27 +162,27 @@ impl Renderer {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);
                                 pass.set_bind_group(1, &cache.bind_group, &[cache.dynamic_offset(mask_idx)]);
-                                pass.set_vertex_buffer(0, t.quad.slice(..));
+                                pass.set_vertex_buffer(0, quad);
                                 pass.draw(0..4, 0..1);
                             } else if matches!(l.turn, Some(crate::render::LayerTransform::Affine(_) | crate::render::LayerTransform::Perspective(_)))
                                 && let Some(p) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode))
                             {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);
-                                pass.set_vertex_buffer(0, t.quad.slice(..));
+                                pass.set_vertex_buffer(0, quad);
                                 pass.draw(0..4, 0..1);
                             } else if !l.blend_mode.is_normal()
                                 && let Some((_, _, p)) = self.layers.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode)
                             {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);
-                                pass.set_vertex_buffer(0, t.quad.slice(..));
+                                pass.set_vertex_buffer(0, quad);
                                 pass.draw(0..4, 0..1);
                             } else {
                                 let p = self.layer_composite_pipeline(format);
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);
-                                pass.set_vertex_buffer(0, t.quad.slice(..));
+                                pass.set_vertex_buffer(0, quad);
                                 pass.draw(0..4, 0..1);
                             }
                         }

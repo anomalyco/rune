@@ -198,9 +198,9 @@ fn run_drag_frame_inner<S: DragSeam>(
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("rune drag resize frame"),
     });
-    // Disarm any stray retained partial-damage state before encoding so drag frames always render
-    // whole into the capacited shared target (never via `draw_armed` against a mismatched buffer).
-    let _ = renderer.damage_drawn().ok();
+    // Disarm any stray pending partial-damage rects before encoding so drag frames always render
+    // whole into the capacited shared target without double-counting `RetainedState::Behind`.
+    renderer.disarm_damage();
     let comp_animating = if consumers.app.has_compositor() {
         consumers.app.render_compositor(CompositorFrame {
             device: &gpu.device,

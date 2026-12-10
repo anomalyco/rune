@@ -529,10 +529,13 @@ impl Renderer {
             debug_assert!(false, "prepared linear mask layer composite pipeline");
             return;
         };
+        let Some(quad) = self.layers.slabs.quad_slice(target.slab_slot.index()) else {
+            return;
+        };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &target.composite, &[]);
         pass.set_bind_group(1, &cache.bind_group, &[cache.dynamic_offset(mask_idx)]);
-        pass.set_vertex_buffer(0, target.quad.slice(..));
+        pass.set_vertex_buffer(0, quad);
         pass.draw(0..4, 0..1);
     }
 }

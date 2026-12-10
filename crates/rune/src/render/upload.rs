@@ -563,6 +563,7 @@ impl Renderer {
             }
             if self.surfaces.is_some() { self.position_layer_surfaces(queue); }
             self.sync_kept_layer_reuse();
+            self.layers.flush_slabs(&staging);
         }
         self.sync_resident_caches(&mut atlas.resident_caches);
         self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
@@ -827,6 +828,7 @@ impl Renderer {
         self.layers.bump_image_content_gen();
         self.layers.invalidate_all_render_reuse();
         self.layers.forget_blur_uniforms();
+        self.layers.mark_slabs_dirty();
     }
 }
 

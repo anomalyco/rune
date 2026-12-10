@@ -124,8 +124,8 @@ pub(super) struct DamageState {
 enum Slots { #[default] Off, Armed, Unchanged }
 
 impl DamageState {
-    fn clear_retained(&mut self) {
-        self.retained.step(RetainedEvent::Release);
+    fn clear_retained(&mut self) -> Option<Retained> {
+        let (_, retired) = self.retained.step(RetainedEvent::Release);
         (self.runs, self.drawn, self.cycle) = (None, None, None);
         self.armed.clear();
         self.armed.shrink_to_fit();
@@ -134,15 +134,17 @@ impl DamageState {
         (self.layers_reached, self.loop_armed, self.slots, self.use_copy, self.last_restore) = (false, false, Slots::Off, false, Default::default());
         #[cfg(not(target_arch = "wasm32"))]
         { (self.loop_units, self.pixel, self.looped, self.present_baseline) = (None, None, false, PresentBaseline::Stale); }
+        retired
     }
 }
 
 /// The damage state. After a frame panicked holding it, the kept frame may not hold what the state
 /// says: it's marked behind and nothing stays armed, so the next armed frame draws whole.
 fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, DamageState> {
-    damage.lock().unwrap_or_else(|poisoned| {
+    let mut retired = None;
+    let guard = damage.lock().unwrap_or_else(|poisoned| {
         let mut d = poisoned.into_inner();
-        d.retained.step(RetainedEvent::DrawFailedOrUnarmed);
+        retired = d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1;
         d.armed.clear(); d.hazard_scratch.reset_armed();
         d.scratch.clear_units_cache();
         d.runs = None;
@@ -151,7 +153,13 @@ fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, Dam
         { d.present_baseline = PresentBaseline::Stale; }
         damage.clear_poison();
         d
-    })
+    });
+    if retired.is_some() {
+        drop(guard);
+        drop(retired);
+        return lock(damage);
+    }
+    guard
 }
 
 impl Renderer {
@@ -166,7 +174,7 @@ impl Renderer {
     /// (`Renderer::try_set_format`) so the next armed frame rebuilds them for the new format.
     pub(super) fn invalidate_damage(&mut self) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        d.clear_retained();
+        drop(d.clear_retained());
         d.blit = None;
         d.clear_transparent = None;
     }
@@ -176,7 +184,7 @@ impl Renderer {
     /// only the texture lazily on demand.
     pub fn release_damage_copy(&mut self) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        d.clear_retained();
+        drop(d.clear_retained());
     }
 
     /// Drops the retained full-window damage texture at rest (`give_back(true)`, macOS `give_back(false)`, `clear_for_park`).
@@ -235,7 +243,7 @@ impl Renderer {
         let clear_transparent = clear == [0.0; 4];
         let needs_blit = !copy_dst;
         let spec = RetainedSpec { size, format, view_format: self.format, needs_blit };
-        let effect = d.retained.step(RetainedEvent::Arm(spec));
+        let (effect, retired) = d.retained.step(RetainedEvent::Arm(spec));
         if effect != RetainedEffect::PrimeDirect {
             if clear_transparent && d.clear_transparent.as_ref().is_none_or(|c| c.format != self.format) {
                 d.clear_transparent = Some(Clear::new(device, self.format));
@@ -293,6 +301,8 @@ impl Renderer {
         d.drawn = Some(Err("drawn by the compositor"));
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.begin_frame();
+        drop(d);
+        drop(retired);
     }
 
     /// Like [`Self::arm_damage`], additionally culling `instances` and isolated layers per armed
@@ -455,7 +465,11 @@ impl Renderer {
         };
         let slots = std::mem::replace(&mut d.slots, Slots::Off);
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
-        if drawn.is_err() { d.retained.step(RetainedEvent::DrawFailedOrUnarmed); }
+        let retired = if drawn.is_err() {
+            d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1
+        } else {
+            None
+        };
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.finish_frame(
             drawn.is_ok() && self.in_place_besides_effects().is_ok(),
@@ -464,9 +478,30 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let _ = slots;
         drop(d);
+        drop(retired);
         #[cfg(not(target_arch = "wasm32"))]
         drop(stale);
         drawn
+    }
+
+    /// Disarms any pending partial-damage rectangles before encoding a forced whole-frame draw
+    /// (such as Win32 drag-resize into a shared target) without advancing `RetainedState::Behind`
+    /// frame expiry — the completed frame still reports once via [`Self::damage_drawn`].
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn disarm_damage(&self) {
+        let mut d = lock(&self.damage);
+        d.armed.clear();
+        d.loop_armed = false;
+        d.hazard_scratch.reset_armed();
+        let old_runs = d.runs.take();
+        d.scratch.stash_runs(old_runs);
+        d.layers_reached = false;
+        d.drawn = None;
+        d.slots = Slots::Off;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            d.looped = false;
+        }
     }
 
     /// Whether the frame about to be armed is an opted-in compositor's, set every frame before arming.

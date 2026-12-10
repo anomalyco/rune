@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::super::plan::{Disposition, Layer, Planned, bucket_of, is_scissor_clip, rect_of};
-use super::super::{Layers, MAX_RETAINED_TARGETS, Target};
+use super::super::{Layers, MAX_RETAINED_TARGETS, Target, slab};
 use crate::render::{BatchBind, Blend, Instance, LayerSpec, NO_CLIP, Renderer};
 use super::{
     ActiveTile, ActiveTiledLayer, MAX_VISIBLE_TILES_PER_LAYER, ResidentTileEntry, RetainedTile,
@@ -303,7 +303,6 @@ impl Renderer {
     pub(in crate::render::layers) fn commit_tiled_layers(
         &mut self,
         device: &wgpu::Device,
-        staging: &rune_staging::Staging,
         instances: &[Instance],
         tiled_plan: TiledFramePlan,
         spare_cap: u64,
@@ -422,7 +421,7 @@ impl Renderer {
                 t.cache = Some((node, sig));
                 t.last_used = stamp;
                 t.content_size = [tp.rect[2], tp.rect[3]];
-                staging.write_buffer(&t.projection, 0, bytemuck::cast_slice(&tp.rect));
+                self.layers.slabs.write_projection(t.slab_slot.index(), tp.rect);
                 cur.tiles.push(ActiveTile { key, rect: tp.rect, needs_render: true, visible_runs: Vec::new(), target: t });
             }
             cur.tiles.sort_unstable_by_key(|t| pack_tile_coord(t.key.col, t.key.row));
@@ -474,7 +473,7 @@ impl Renderer {
                     LayerSpec { opacity: l.opacity, blend: l.blend, ..Default::default() },
                 );
                 quad.fade = l.fade;
-                staging.write_buffer(&tile.target.quad, 0, bytemuck::bytes_of(&quad));
+                self.layers.slabs.write_quad(tile.target.slab_slot.index(), &quad);
             }
             let active_slot = self.layers.tiled.active.len();
             self.layers.tiled.by_layer[idx] = Some(active_slot);
@@ -497,25 +496,34 @@ impl Renderer {
 
     /// Rebinds each active tile's composite bind group to its nearest materialized parent target.
     pub(in crate::render::layers) fn rebind_tiled_composites(&mut self, device: &wgpu::Device) {
+        let slab_gen = self.layers.slabs.generation();
         for active_idx in 0..self.layers.tiled.active.len() {
             let layer_index = self.layers.tiled.active[active_idx].layer_index;
             let parent = self.layer_target(self.layers.plan[layer_index].parent);
             let parent_identity = parent.map(|p| self.layers.targets[p].as_ref().unwrap().identity);
             let tile_count = self.layers.tiled.active[active_idx].tiles.len();
             for tile_idx in 0..tile_count {
-                if self.layers.tiled.active[active_idx].tiles[tile_idx].target.composite_parent == parent_identity {
+                let target = &self.layers.tiled.active[active_idx].tiles[tile_idx].target;
+                if target.composite_parent == parent_identity
+                    && (parent_identity.is_none() || target.composite_slab_gen == slab_gen)
+                {
                     continue;
                 }
                 let composite = {
-                    let parent_proj = parent.map(|p| &self.layers.targets[p].as_ref().unwrap().projection);
-                    let tex = &self.layers.tiled.active[active_idx].tiles[tile_idx].target.texture;
-                    Self::bind_group(
+                    let parent_proj = parent.and_then(|p| {
+                        self.layers
+                            .slabs
+                            .projection_binding(self.layers.targets[p].as_ref().unwrap().slab_slot.index())
+                    });
+                    let tex = &target.texture;
+                    slab::bind_group(
                         device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, tex, &self.image_sampler, parent_proj,
                     )
                 };
                 let t = &mut self.layers.tiled.active[active_idx].tiles[tile_idx].target;
                 t.composite = composite;
                 t.composite_parent = parent_identity;
+                t.composite_slab_gen = slab_gen;
             }
         }
     }

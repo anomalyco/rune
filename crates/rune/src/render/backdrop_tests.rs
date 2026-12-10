@@ -659,3 +659,52 @@ fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
     assert_eq!(renderer.backdrops.len(), count_before, "idle cooldown must not seed new backdrop formats");
     assert!(!renderer.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn give_back_releases_idle_backdrop_blur_handles_and_recreates_lazily() {
+    use crate::render::residency::ResourceOwner;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let images = crate::pixels::ImageAtlas::default();
+    let size = (256, 256);
+
+    let blurred = [
+        rect([0.0, 0.0, 256.0, 256.0], [0.2, 0.3, 0.4, 1.0]),
+        blur([32.0, 32.0, 96.0, 48.0], 8.0),
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &blurred, size);
+    assert!(renderer.backdrop_blur.is_some());
+    assert!(renderer.residency().owner(ResourceOwner::BlurSurfaces).allocations >= 3);
+
+    // Visible idle rest while blur is still on screen must keep active BackdropBlur live.
+    renderer.give_back(false, &mut text.atlas.resident_caches, &images);
+    assert!(renderer.backdrop_blur.is_some(), "active visible blur must stay live across give_back(false)");
+
+    // Blur disappears -> after idle cooldown, persistent handles are classified as evictable.
+    let plain = [rect([0.0, 0.0, 256.0, 256.0], [0.2, 0.3, 0.4, 1.0])];
+    for _ in 0..pass::BACKDROP_IDLE_FRAMES {
+        renderer.prepare(device, queue, &mut text.atlas, &plain, size);
+    }
+    let idle_res = renderer.residency().owner(ResourceOwner::BlurSurfaces);
+    assert_eq!(idle_res.pinned_bytes, 0, "idle BackdropBlur persistent handles must be evictable: {idle_res:?}");
+    assert!(idle_res.evictable_bytes > 0);
+
+    // Idle rest drops BackdropBlur completely (0 blur_surfaces allocations).
+    renderer.give_back(false, &mut text.atlas.resident_caches, &images);
+    assert!(renderer.backdrop_blur.is_none(), "idle give_back(false) must drop BackdropBlur persistent handles");
+    let blur_res = renderer.residency().owner(ResourceOwner::BlurSurfaces);
+    assert_eq!(blur_res.allocated_bytes, 0, "idle rest must drop blur_surfaces bytes to 0: {blur_res:?}");
+    assert_eq!(blur_res.allocations, 0, "idle rest must drop blur_surfaces allocations to 0: {blur_res:?}");
+
+    // Next blurred frame recreates BackdropBlur lazily; hidden give_back(true) drops even active blur.
+    renderer.prepare(device, queue, &mut text.atlas, &blurred, size);
+    assert!(renderer.backdrop_blur.is_some());
+    assert!(renderer.has_backdrop_blur());
+    renderer.give_back(true, &mut text.atlas.resident_caches, &images);
+    assert!(renderer.backdrop_blur.is_none(), "give_back(true) must release hidden BackdropBlur handles");
+    assert_eq!(renderer.residency().owner(ResourceOwner::BlurSurfaces).allocations, 0);
+}

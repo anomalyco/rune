@@ -722,7 +722,11 @@ impl Renderer {
                 }
             }
             if persist > 0 {
-                blur.add_pinned(persist, persist_used, persist_allocs);
+                if bb.is_idle() {
+                    blur.add_evictable(persist, persist_used, persist_allocs);
+                } else {
+                    blur.add_pinned(persist, persist_used, persist_allocs);
+                }
             }
         }
         *snap.owner_mut(ResourceOwner::LayerSurfaces) = layers;

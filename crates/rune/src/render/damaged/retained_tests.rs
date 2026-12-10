@@ -19,39 +19,220 @@ fn retained_state_machine_requires_two_consecutive_matching_frames_before_alloca
 
     let mut st = RetainedState::Cold;
     // 1st arm -> Priming (no allocation); repeated arm without FinishDraw stays Priming.
-    assert_eq!(st.step(RetainedEvent::Arm(s1)), RetainedEffect::PrimeDirect);
+    assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::PrimeDirect);
     assert_eq!(st.priming_spec(), Some(s1));
-    assert_eq!(st.step(RetainedEvent::Arm(s1)), RetainedEffect::PrimeDirect);
+    assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::PrimeDirect);
     assert_eq!(st.priming_spec(), Some(s1));
 
     // Hazard abort / whole draw during Priming resets to Cold.
-    assert_eq!(st.step(RetainedEvent::DrawFailedOrUnarmed), RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::DrawFailedOrUnarmed).0, RetainedEffect::None);
     assert!(matches!(st, RetainedState::Cold));
 
     // Prime completes cleanly -> Primed; a whole frame resets Primed -> Cold (sparse boot / scroll).
-    assert_eq!(st.step(RetainedEvent::Arm(s1)), RetainedEffect::PrimeDirect);
-    assert_eq!(st.step(RetainedEvent::FinishDraw), RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::PrimeDirect);
+    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
     assert!(matches!(st, RetainedState::Primed(p) if p == s1));
-    assert_eq!(st.step(RetainedEvent::DrawFailedOrUnarmed), RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::DrawFailedOrUnarmed).0, RetainedEffect::None);
     assert!(matches!(st, RetainedState::Cold));
 
     // Geometry or mode mismatch between frame 1 and frame 2 re-primes instead of allocating.
-    assert_eq!(st.step(RetainedEvent::Arm(s1)), RetainedEffect::PrimeDirect);
-    assert_eq!(st.step(RetainedEvent::FinishDraw), RetainedEffect::None);
-    assert_eq!(st.step(RetainedEvent::Arm(s2)), RetainedEffect::PrimeDirect);
+    assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::PrimeDirect);
+    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::Arm(s2)).0, RetainedEffect::PrimeDirect);
     assert_eq!(st.priming_spec(), Some(s2));
-    assert_eq!(st.step(RetainedEvent::FinishDraw), RetainedEffect::None);
-    assert_eq!(st.step(RetainedEvent::Arm(s1_blit)), RetainedEffect::PrimeDirect);
+    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::Arm(s1_blit)).0, RetainedEffect::PrimeDirect);
     assert_eq!(st.priming_spec(), Some(s1_blit));
 
     // Two consecutive matching frames trigger Allocate.
-    assert_eq!(st.step(RetainedEvent::FinishDraw), RetainedEffect::None);
-    assert_eq!(st.step(RetainedEvent::Arm(s1_blit)), RetainedEffect::Allocate);
+    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::Arm(s1_blit)).0, RetainedEffect::Allocate);
     assert!(!st.is_allocated());
 
     // Release always resets to Cold.
-    assert_eq!(st.step(RetainedEvent::Release), RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::Release).0, RetainedEffect::None);
     assert!(matches!(st, RetainedState::Cold));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn retained_behind_expires_to_cold_after_threshold_and_resets_on_recovery() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let s1 = spec((64, 64), OFFSCREEN_FORMAT, false);
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("retained-behind-test"),
+        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let mut st = RetainedState::Cold;
+    st.install(Retained {
+        texture: tex,
+        view,
+        view_format: OFFSCREEN_FORMAT,
+        blit_bind: None,
+        hazards: RetainedHazards::default(),
+    });
+    assert_eq!(st.behind_frames(), Some(0));
+    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert!(st.is_current());
+    assert_eq!(st.behind_frames(), None);
+
+    // Whole-frame burst below threshold keeps the texture warm, and a clean partial draw resets it.
+    let mid = BEHIND_RELEASE_FRAMES / 2;
+    for expected in 1..=mid {
+        let (effect, retired) = st.step(RetainedEvent::DrawFailedOrUnarmed);
+        assert_eq!(effect, RetainedEffect::None);
+        assert!(retired.is_none());
+        assert!(st.is_allocated());
+        assert_eq!(st.behind_frames(), Some(expected));
+    }
+    assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::Reuse);
+    assert_eq!(st.step(RetainedEvent::BeginDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert!(st.is_current());
+    assert_eq!(st.behind_frames(), None);
+
+    // Sustained BEHIND_RELEASE_FRAMES consecutive whole frames expire Behind -> Cold and return
+    // the retired GPU handle so the caller drops it outside the damage mutex.
+    for expected in 1..BEHIND_RELEASE_FRAMES {
+        let (effect, retired) = st.step(RetainedEvent::DrawFailedOrUnarmed);
+        assert_eq!(effect, RetainedEffect::None);
+        assert!(retired.is_none(), "frame {expected} must not retire below threshold");
+        assert!(st.is_allocated(), "frame {expected} must remain allocated below threshold");
+        assert_eq!(st.behind_frames(), Some(expected));
+    }
+    let (effect, retired) = st.step(RetainedEvent::DrawFailedOrUnarmed);
+    assert_eq!(effect, RetainedEffect::None);
+    assert!(retired.is_some(), "expiry must hand back the retired GPU handle to drop outside the mutex");
+    assert!(matches!(st, RetainedState::Cold), "reaching BEHIND_RELEASE_FRAMES must drop to Cold");
+    assert!(!st.is_allocated());
+    assert_eq!(st.behind_frames(), None);
+    // After expiry, a single partial frame re-primes instead of allocating immediately.
+    assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::PrimeDirect);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disarm_damage_clears_pending_rects_without_advancing_behind_frames() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full().h_full().fill(Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 })
+    }
+    let size = (64u32, 64u32);
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("disarm-damage-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let tex_view = tex.create_view(&Default::default());
+    let clear = rt.clear_color();
+    // Reach Current.
+    for _ in 0..2 {
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        renderer.arm_damage(&gpu.device, &gpu.queue, &[[0, 0, 16, 16]], clear, size, OFFSCREEN_FORMAT, true);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &tex_view, clear);
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+        renderer.submit(&gpu.queue, enc);
+    }
+    assert!(lock(&renderer.damage).retained.is_current());
+
+    // Arm, then disarm before a forced whole draw (Win32 drag-resize path): disarm clears armed
+    // rects without advancing Behind.frames, so damage_drawn counts exactly 1 frame.
+    renderer.arm_damage(&gpu.device, &gpu.queue, &[[0, 0, 16, 16]], clear, size, OFFSCREEN_FORMAT, true);
+    assert!(renderer.armed());
+    renderer.disarm_damage();
+    assert!(!renderer.armed(), "disarm_damage must clear pending armed rects");
+    assert!(lock(&renderer.damage).retained.is_current(), "disarm_damage must not demote Current or increment Behind");
+    assert_eq!(renderer.damage_drawn(), Err("not armed"));
+    assert_eq!(lock(&renderer.damage).retained.behind_frames(), Some(1));
+    renderer.disarm_damage();
+    assert_eq!(lock(&renderer.damage).retained.behind_frames(), Some(1), "repeated disarm must not increment Behind");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sustained_whole_frames_expire_renderer_retained_damage_texture() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 })
+            .child(el().absolute(8.0, 8.0).size(24.0, 24.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }))
+    }
+    let size = (64u32, 64u32);
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("behind-expire-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let tex_view = tex.create_view(&Default::default());
+    let draw_once = |renderer: &mut Renderer, rt: &mut Runtime<u8>, arm: bool| {
+        let clear = rt.clear_color();
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        if arm {
+            renderer.arm_damage_culled(
+                &gpu.device,
+                &gpu.queue,
+                &rt.instances,
+                &[[4, 4, 32, 32]],
+                clear,
+                size,
+                OFFSCREEN_FORMAT,
+                true,
+            );
+        }
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &tex_view, clear);
+        let drawn = renderer.damage_drawn();
+        renderer.submit(&gpu.queue, enc);
+        drawn
+    };
+
+    // Prime + allocate + verify Current.
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Partial));
+    assert!(renderer.has_retained_damage());
+
+    // BEHIND_RELEASE_FRAMES - 1 consecutive whole frames keep it allocated.
+    for _ in 1..BEHIND_RELEASE_FRAMES {
+        assert_eq!(draw_once(&mut renderer, &mut rt, false), Err("not armed"));
+        assert!(renderer.has_retained_damage());
+    }
+    // The BEHIND_RELEASE_FRAMES-th consecutive whole frame drops the stale retained texture.
+    assert_eq!(draw_once(&mut renderer, &mut rt, false), Err("not armed"));
+    assert!(!renderer.has_retained_damage(), "sustained whole-frame draws must release stale retained damage");
+
+    // Partial damage cleanly re-primes and resumes after two consecutive matching arms.
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    assert!(!renderer.has_retained_damage());
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    assert!(renderer.has_retained_damage());
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Partial));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
