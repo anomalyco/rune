@@ -661,6 +661,7 @@ pub(super) fn carry_versioned_shapes(
     old_nodes: &[Node],
     nodes: &[Node],
     node_index: &NodeIndex,
+    paint: &mut crate::runtime::paint_state::PaintState,
 ) {
     if versioned_shape_nodes.is_empty() {
         return;
@@ -670,8 +671,12 @@ pub(super) fn carry_versioned_shapes(
             && let Some(old_sb) = old.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
             && let Some(&new_i) = node_index.get(&old.id)
             && let Some(new_sb) = nodes[new_i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
+            && new_sb.carry_last_painted_from(old_sb)
         {
-            new_sb.carry_last_painted_from(old_sb);
+            let local = paint.fast.carry_painted_rev_epoch(old.id, old.epoch, nodes[new_i].epoch);
+            if std::rc::Rc::strong_count(new_sb) == 1 {
+                new_sb.sync_carried_painted_rev(local);
+            }
         }
     }
 }

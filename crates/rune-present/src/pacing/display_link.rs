@@ -426,7 +426,11 @@ impl DisplayLinkCore {
                 let _ = self.take_urgent();
                 return (Opportunity::Tick(orig_target), None);
             }
-        } else if retry_urgent && !self.is_urgent() {
+            if !retry_urgent && !self.is_urgent() {
+                return (Opportunity::Wait, stale_tick.then_some(PacingSkip::Stale));
+            }
+        }
+        if retry_urgent && !self.is_urgent() {
             self.admit_once();
         }
         self.claim_with_skip(None, stale_tick, now)
