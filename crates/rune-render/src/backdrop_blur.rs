@@ -156,12 +156,13 @@ pub struct Pyramid {
     pub generation: u64,
     /// Level 0 in texels; level m is `size >> m`.
     pub size: [u32; 2],
-    pub down: Vec<wgpu::TextureView>,
-    pub up: Vec<wgpu::TextureView>,
+    /// Frozen at build: `MIPS` views per chain, so each is one exact-size allocation.
+    pub down: Box<[wgpu::TextureView]>,
+    pub up: Box<[wgpu::TextureView]>,
     /// The down pass into level m + 1 reads level m.
-    pub down_binds: Vec<wgpu::BindGroup>,
+    pub down_binds: Box<[wgpu::BindGroup]>,
     /// The up pass into level m reads down level m + 1 (where the chain starts) or up level m + 1.
-    pub up_binds: Vec<(wgpu::BindGroup, Option<wgpu::BindGroup>)>,
+    pub up_binds: Box<[(wgpu::BindGroup, Option<wgpu::BindGroup>)]>,
     /// Up level 0, what the composite samples.
     pub result: wgpu::BindGroup,
     /// 1x1 opaque white texture bound with `result_layout` so the composite shader emits
@@ -453,7 +454,7 @@ impl BackdropBlur {
             });
             (0..mips)
                 .map(|m| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
-                .collect::<Vec<_>>()
+                .collect::<Box<[_]>>()
         };
         let (down, up) = (chain("backdrop blur down"), chain("backdrop blur up"));
         let m = down.len();
@@ -545,8 +546,26 @@ impl BackdropBlur {
         #[cfg(any(test, feature = "test-hooks"))]
         self.encoded_passes.fetch_add(plan::batch_pyramid_passes(max_n) as u64, std::sync::atomic::Ordering::Relaxed);
         let epoch = NEXT_PYRAMID_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let records = members.iter().map(|&idx| self.records[idx as usize].cache_key()).collect();
-        *pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner()) = Some(EncodedBatch { epoch, format, in_layer, records });
+        let keys = members
+            .iter()
+            .map(|&idx| self.records[idx as usize].cache_key());
+        let mut encoded = pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner());
+        // Reuse the previous batch's record buffer: a blurred frame re-encodes every frame.
+        match encoded.as_mut() {
+            Some(enc) => {
+                (enc.epoch, enc.format, enc.in_layer) = (epoch, format, in_layer);
+                enc.records.clear();
+                enc.records.extend(keys);
+            }
+            None => {
+                *encoded = Some(EncodedBatch {
+                    epoch,
+                    format,
+                    in_layer,
+                    records: keys.collect(),
+                })
+            }
+        }
     }
 }
 
