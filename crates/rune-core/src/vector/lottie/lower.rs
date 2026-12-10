@@ -9,7 +9,7 @@ use crate::color::Color;
 use crate::shape::Path;
 
 use super::anim::{
-    LowerCtx, TimeMap, parse_path_track, parse_scalar_track, parse_vec2_track,
+    LowerCtx, TimeMap, parse_path_track, parse_scalar_track, parse_vec2_track, path_vertex_count,
 };
 use super::compose::parse_transform;
 use super::shapes::lower_shape_items;
@@ -67,7 +67,16 @@ pub(super) fn parse_lottie_slice(
         .ok_or(LottieError::InvalidDocument("missing or invalid in-point `ip`"))?;
     let out_frame = field_f64(root, "op")
         .ok_or(LottieError::InvalidDocument("missing or invalid out-point `op`"))?;
-    if !in_frame.is_finite() || !out_frame.is_finite() || out_frame < in_frame {
+    let frame_span = out_frame - in_frame;
+    let duration_f64 = frame_span / frame_rate;
+    let comp_dur = duration_f64.max(0.0) as f32;
+    if !in_frame.is_finite()
+        || !out_frame.is_finite()
+        || out_frame < in_frame
+        || !frame_span.is_finite()
+        || !duration_f64.is_finite()
+        || !comp_dur.is_finite()
+    {
         return Err(LottieError::InvalidFrameRange { in_frame, out_frame });
     }
 
@@ -105,7 +114,6 @@ pub(super) fn parse_lottie_slice(
         }
     }
 
-    let comp_dur = ((out_frame - in_frame) / frame_rate).max(0.0) as f32;
     let time = TimeMap { comp_ip: in_frame, frame_rate, offset_frames: 0.0, stretch: 1.0 };
     let mut ctx = LowerCtx::new(limits);
     let mut precomp_stack: Vec<&str> = Vec::new();
@@ -181,6 +189,7 @@ fn lower_layers<'a>(
     let mut out = Vec::new();
     for idx in (0..layers.len()).rev() {
         if matte_sources[idx] {
+            ctx.count_layer()?;
             continue;
         }
         let Some(layer) = layers[idx].as_object() else { continue };
@@ -432,7 +441,7 @@ fn extract_matte_path(
     let Some(local) = local_path else {
         return Ok(None);
     };
-    Ok(Some(transform_path_track(&local, &matte_xform, ctx.limits.max_keyframes)))
+    Ok(Some(transform_path_track(&local, &matte_xform, ctx)?))
 }
 
 fn extract_first_shape_path(
@@ -458,24 +467,20 @@ fn extract_first_shape_path(
                 let c = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
                 let s = parse_vec2_track(item.get("s"), [0.0, 0.0], 1.0, time, ctx)?;
                 let r = parse_scalar_track(item.get("r"), 0.0, 1.0, time, ctx)?;
-                let p = sample_rect_to_path(&c, &s, &r, ctx.limits.max_keyframes);
+                let p = sample_rect_to_path(&c, &s, &r, ctx)?;
                 return Ok(Some(p));
             }
             "el" => {
                 let c = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
                 let r = parse_vec2_track(item.get("s"), [0.0, 0.0], 0.5, time, ctx)?;
-                let p = sample_ellipse_to_path(&c, &r, ctx.limits.max_keyframes);
+                let p = sample_ellipse_to_path(&c, &r, ctx)?;
                 return Ok(Some(p));
             }
             "gr" => {
                 if let Some(sub) = field_array(item, "it") {
                     let group_xform = find_group_transform(sub, time, ctx)?.0;
                     if let Some(inner) = extract_first_shape_path(sub, time, depth + 1, ctx)? {
-                        return Ok(Some(transform_path_track(
-                            &inner,
-                            &group_xform,
-                            ctx.limits.max_keyframes,
-                        )));
+                        return Ok(Some(transform_path_track(&inner, &group_xform, ctx)?));
                     }
                 }
             }
@@ -489,8 +494,8 @@ fn sample_rect_to_path(
     center: &Track<[f32; 2]>,
     size: &Track<[f32; 2]>,
     radius: &Track<f32>,
-    max_keys: usize,
-) -> Track<Path> {
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Track<Path>, LottieError> {
     let eval = |t: f64| {
         let c = center.sample(t);
         let s = size.sample(t);
@@ -498,7 +503,9 @@ fn sample_rect_to_path(
         rounded_rect_path([c[0] - s[0] * 0.5, c[1] - s[1] * 0.5, s[0], s[1]], [r; 4])
     };
     if center.is_constant() && size.is_constant() && radius.is_constant() {
-        return Track::constant(eval(0.0));
+        let p = eval(0.0);
+        ctx.count_vertices(path_vertex_count(&p))?;
+        return Ok(Track::constant(p));
     }
     let mut times: Vec<f32> = center
         .iter_keys()
@@ -508,19 +515,26 @@ fn sample_rect_to_path(
         .collect();
     times.sort_by(|a, b| a.total_cmp(b));
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-    times.truncate(max_keys);
-    let keys: Vec<TrackKey<Path>> = times.into_iter().map(|t| TrackKey::new(t, eval(t as f64))).collect();
-    Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(eval(0.0)))
+    times.truncate(ctx.limits.max_keyframes);
+    let mut keys: Vec<TrackKey<Path>> = Vec::with_capacity(times.len());
+    for t in times {
+        let p = eval(t as f64);
+        ctx.count_vertices(path_vertex_count(&p))?;
+        keys.push(TrackKey::new(t, p));
+    }
+    Ok(Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(eval(0.0))))
 }
 
 fn sample_ellipse_to_path(
     center: &Track<[f32; 2]>,
     radius: &Track<[f32; 2]>,
-    max_keys: usize,
-) -> Track<Path> {
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Track<Path>, LottieError> {
     let eval = |t: f64| ellipse_path(center.sample(t), radius.sample(t));
     if center.is_constant() && radius.is_constant() {
-        return Track::constant(eval(0.0));
+        let p = eval(0.0);
+        ctx.count_vertices(path_vertex_count(&p))?;
+        return Ok(Track::constant(p));
     }
     let mut times: Vec<f32> = center
         .iter_keys()
@@ -529,18 +543,26 @@ fn sample_ellipse_to_path(
         .collect();
     times.sort_by(|a, b| a.total_cmp(b));
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-    times.truncate(max_keys);
-    let keys: Vec<TrackKey<Path>> = times.into_iter().map(|t| TrackKey::new(t, eval(t as f64))).collect();
-    Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(eval(0.0)))
+    times.truncate(ctx.limits.max_keyframes);
+    let mut keys: Vec<TrackKey<Path>> = Vec::with_capacity(times.len());
+    for t in times {
+        let p = eval(t as f64);
+        ctx.count_vertices(path_vertex_count(&p))?;
+        keys.push(TrackKey::new(t, p));
+    }
+    Ok(Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(eval(0.0))))
 }
 
 fn transform_path_track(
     path: &Track<Path>,
     xform: &Track<Transform2D>,
-    max_keys: usize,
-) -> Track<Path> {
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Track<Path>, LottieError> {
     if path.is_constant() && xform.is_constant() {
-        return Track::constant(transform_path(&path.sample(0.0), xform.sample(0.0).to_affine()));
+        return Ok(Track::constant(transform_path(
+            &path.sample(0.0),
+            xform.sample(0.0).to_affine(),
+        )));
     }
     let mut times: Vec<f32> = path
         .iter_keys()
@@ -552,17 +574,23 @@ fn transform_path_track(
     }
     times.sort_by(|a, b| a.total_cmp(b));
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-    times.truncate(max_keys);
-    let keys: Vec<TrackKey<Path>> = times
-        .into_iter()
-        .map(|t| {
-            let p = path.sample(t as f64);
-            let m = xform.sample(t as f64).to_affine();
-            TrackKey::new(t, transform_path(&p, m))
-        })
-        .collect();
-    Track::try_from_keys(keys)
-        .unwrap_or_else(|| Track::constant(transform_path(&path.sample(0.0), xform.sample(0.0).to_affine())))
+    times.truncate(ctx.limits.max_keyframes);
+    let extra_keys = times.len().saturating_sub(path.key_count() + xform.key_count());
+    if extra_keys > 0 {
+        ctx.count_keyframes(extra_keys)?;
+    }
+    let mut keys: Vec<TrackKey<Path>> = Vec::with_capacity(times.len());
+    for (idx, t) in times.into_iter().enumerate() {
+        let p = path.sample(t as f64);
+        if idx > 0 {
+            ctx.count_vertices(path_vertex_count(&p))?;
+        }
+        let m = xform.sample(t as f64).to_affine();
+        keys.push(TrackKey::new(t, transform_path(&p, m)));
+    }
+    Ok(Track::try_from_keys(keys).unwrap_or_else(|| {
+        Track::constant(transform_path(&path.sample(0.0), xform.sample(0.0).to_affine()))
+    }))
 }
 
 pub(super) fn find_group_transform(

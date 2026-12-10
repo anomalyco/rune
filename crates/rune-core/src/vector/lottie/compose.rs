@@ -107,6 +107,7 @@ pub(super) fn parse_gradient_track(
         return Ok(Track::constant(ShapeGradient::linear([0.0, 0.0], [1.0, 0.0], [])));
     };
 
+    let mut animated_stops = false;
     let stops_keyframes: Vec<(f64, Vec<(f32, Color)>, TrackEasing)> = if !is_animated_prop(k_prop) {
         let stops = k_val
             .as_array()
@@ -120,6 +121,8 @@ pub(super) fn parse_gradient_track(
         if arr.len() > ctx.limits.max_keyframes {
             return Err(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_keyframes });
         }
+        ctx.count_keyframes(arr.len())?;
+        animated_stops = true;
         let mut list = Vec::with_capacity(arr.len());
         for (idx, entry) in arr.iter().enumerate() {
             let Some(kf) = entry.as_object() else { continue };
@@ -164,6 +167,13 @@ pub(super) fn parse_gradient_track(
         times.push(0.0);
     }
     let sample_times = dedup_and_subdivide_times(times, ctx.limits.max_keyframes);
+    let base_keys = start_track.key_count()
+        + end_track.key_count()
+        + if animated_stops { stops_keyframes.len() } else { 0 };
+    let extra_keys = sample_times.len().saturating_sub(base_keys);
+    if extra_keys > 0 {
+        ctx.count_keyframes(extra_keys)?;
+    }
 
     let sample_stops_at = |t: f64| -> Vec<(f32, Color)> {
         if stops_keyframes.is_empty() {
@@ -181,7 +191,7 @@ pub(super) fn parse_gradient_track(
             seg += 1;
         }
         let (t0, ref s0, easing) = stops_keyframes[seg];
-        let Some((t1, ref s1, _)) = stops_keyframes.get(seg + 1) else {
+        let Some((t1, s1, _)) = stops_keyframes.get(seg + 1) else {
             return s0.clone();
         };
         let span = *t1 - t0;
@@ -250,10 +260,10 @@ fn dedup_and_subdivide_times(mut times: Vec<f64>, max_keys: usize) -> Vec<f64> {
 pub(super) fn combine_pair_tracks(
     tx: &Track<f32>,
     ty: &Track<f32>,
-    max_keys: usize,
-) -> Track<[f32; 2]> {
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Track<[f32; 2]>, LottieError> {
     if tx.is_constant() && ty.is_constant() {
-        return Track::constant([tx.sample(0.0), ty.sample(0.0)]);
+        return Ok(Track::constant([tx.sample(0.0), ty.sample(0.0)]));
     }
     if tx.is_constant() {
         let x = tx.sample(0.0);
@@ -261,8 +271,8 @@ pub(super) fn combine_pair_tracks(
             .iter_keys()
             .map(|k| TrackKey::with_easing(k.time, [x, k.value], k.easing))
             .collect();
-        return Track::try_from_keys(keys)
-            .unwrap_or_else(|| Track::constant([x, ty.sample(0.0)]));
+        return Ok(Track::try_from_keys(keys)
+            .unwrap_or_else(|| Track::constant([x, ty.sample(0.0)])));
     }
     if ty.is_constant() {
         let y = ty.sample(0.0);
@@ -270,26 +280,30 @@ pub(super) fn combine_pair_tracks(
             .iter_keys()
             .map(|k| TrackKey::with_easing(k.time, [k.value, y], k.easing))
             .collect();
-        return Track::try_from_keys(keys)
-            .unwrap_or_else(|| Track::constant([tx.sample(0.0), y]));
+        return Ok(Track::try_from_keys(keys)
+            .unwrap_or_else(|| Track::constant([tx.sample(0.0), y])));
     }
     let mut times = Vec::new();
     let mut non_linear = false;
     collect_track_times(tx, &mut times, &mut non_linear);
     collect_track_times(ty, &mut times, &mut non_linear);
     let sample_times = if non_linear {
-        dedup_and_subdivide_times(times, max_keys)
+        dedup_and_subdivide_times(times, ctx.limits.max_keyframes)
     } else {
         times.sort_by(|a, b| a.total_cmp(b));
         times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
         times
     };
+    let extra_keys = sample_times.len().saturating_sub(tx.key_count() + ty.key_count());
+    if extra_keys > 0 {
+        ctx.count_keyframes(extra_keys)?;
+    }
     let keys: Vec<TrackKey<[f32; 2]>> = sample_times
         .into_iter()
         .map(|t| TrackKey::new(t as f32, [tx.sample(t), ty.sample(t)]))
         .collect();
-    Track::try_from_keys(keys)
-        .unwrap_or_else(|| Track::constant([tx.sample(0.0), ty.sample(0.0)]))
+    Ok(Track::try_from_keys(keys)
+        .unwrap_or_else(|| Track::constant([tx.sample(0.0), ty.sample(0.0)])))
 }
 
 fn compose_transform_sample(
@@ -418,6 +432,16 @@ pub(super) fn parse_transform(
         times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
         times
     };
+    let input_keys = anchor.key_count()
+        + position.key_count()
+        + scale.key_count()
+        + rotate.key_count()
+        + skew.key_count()
+        + skew_axis.key_count();
+    let extra_keys = sample_times.len().saturating_sub(input_keys);
+    if extra_keys > 0 {
+        ctx.count_keyframes(extra_keys)?;
+    }
     let keys: Vec<TrackKey<Transform2D>> =
         sample_times.into_iter().map(|t| TrackKey::new(t as f32, eval_at(t))).collect();
     let track = Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(eval_at(0.0)));

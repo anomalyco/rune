@@ -7,7 +7,7 @@ use crate::live::{Live, LiveShape};
 use crate::shape::Op;
 use crate::vector::{
     LottieAnimation, LottieControl, LottieError, LottieLimits, LottiePlayer, LottieWarningKind,
-    VectorFit,
+    VectorFit, VectorNode,
 };
 
 const MOVING_BOX_JSON: &str = r#"{
@@ -542,4 +542,174 @@ fn lottie_control_completion_callback_live_rev_and_flat_hold_sleep() {
     assert!(!sampled.is_empty());
     let fitted = player.sample_shape_in([200.0, 100.0], VectorFit::Contain);
     assert!(!fitted.is_empty());
+}
+
+#[test]
+fn rejects_nested_repeater_and_paint_geom_amplification() {
+    let mut nested = String::from(
+        r#"{"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[4,4]},"r":{"a":0,"k":0}},{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}"#,
+    );
+    for _ in 0..5 {
+        nested = format!(
+            r#"{{"ty":"gr","it":[{nested},{{"ty":"rp","c":{{"a":0,"k":64}},"o":{{"a":0,"k":0}},"tr":{{"p":{{"a":0,"k":[1,0]}},"s":{{"a":0,"k":[100,100]}},"r":{{"a":0,"k":0}},"so":{{"a":0,"k":100}},"eo":{{"a":0,"k":100}}}}}}]}}"#,
+        );
+    }
+    let repeater_bomb = format!(
+        r#"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[{nested}]}}]}}"#,
+    );
+    assert!(repeater_bomb.len() < 2048);
+    assert!(matches!(
+        LottieAnimation::from_json_str(&repeater_bomb),
+        Err(LottieError::ShapeLimitExceeded { .. })
+    ));
+
+    let mut items = Vec::with_capacity(160);
+    for _ in 0..80 {
+        items.push(
+            r#"{"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[4,4]},"r":{"a":0,"k":0}}"#,
+        );
+    }
+    for _ in 0..80 {
+        items.push(r#"{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}"#);
+    }
+    let paint_geom_bomb = format!(
+        r#"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[{}]}}]}}"#,
+        items.join(","),
+    );
+    assert!(matches!(
+        LottieAnimation::from_json_str(&paint_geom_bomb),
+        Err(LottieError::ShapeLimitExceeded { .. })
+    ));
+}
+
+#[test]
+fn rejects_precomp_vertex_and_keyframe_amplification() {
+    let verts: Vec<String> = (0..1000).map(|i| format!("[{i},0]")).collect();
+    let precomp_refs: Vec<String> = (1..=200)
+        .map(|ind| format!(r#"{{"ind":{ind},"ty":0,"refId":"heavy_v","st":0,"ip":0,"op":30}}"#))
+        .collect();
+    let vertex_bomb = format!(
+        r#"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,"assets":[{{"id":"heavy_v","layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[{{"ty":"sh","ks":{{"a":0,"k":{{"c":true,"v":[{}],"i":[],"o":[]}}}}}},{{"ty":"fl","c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}}}}]}}]}}],"layers":[{}]}}"#,
+        verts.join(","),
+        precomp_refs.join(","),
+    );
+    assert!(matches!(
+        LottieAnimation::from_json_str(&vertex_bomb),
+        Err(LottieError::VertexLimitExceeded { max }) if max == LottieLimits::default().max_total_vertices
+    ));
+
+    let kfs: Vec<String> = (0..400)
+        .map(|i| format!(r#"{{"t":{i},"s":[{}]}}"#, if i % 2 == 0 { 100 } else { 50 }))
+        .collect();
+    let kf_refs: Vec<String> = (1..=200)
+        .map(|ind| format!(r#"{{"ind":{ind},"ty":0,"refId":"heavy_k","st":0,"ip":0,"op":400}}"#))
+        .collect();
+    let keyframe_bomb = format!(
+        r#"{{"w":100,"h":100,"fr":30,"ip":0,"op":400,"assets":[{{"id":"heavy_k","layers":[{{"ind":1,"ty":4,"ip":0,"op":400,"ks":{{"o":{{"a":1,"k":[{}]}}}},"shapes":[{{"ty":"rc","p":{{"a":0,"k":[0,0]}},"s":{{"a":0,"k":[10,10]}},"r":{{"a":0,"k":0}}}},{{"ty":"fl","c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}}}}]}}]}}],"layers":[{}]}}"#,
+        kfs.join(","),
+        kf_refs.join(","),
+    );
+    assert!(matches!(
+        LottieAnimation::from_json_str(&keyframe_bomb),
+        Err(LottieError::KeyframeLimitExceeded { max }) if max == LottieLimits::default().max_total_keyframes
+    ));
+}
+
+#[test]
+fn rejects_matte_precomp_layer_amplification() {
+    let mut inner_layers: Vec<String> = (1..=10)
+        .map(|ind| {
+            format!(
+                r#"{{"ind":{ind},"ty":4,"td":1,"ip":0,"op":30,"shapes":[{{"ty":"rc","p":{{"a":0,"k":[0,0]}},"s":{{"a":0,"k":[20,20]}},"r":{{"a":0,"k":0}}}}]}}"#,
+            )
+        })
+        .collect();
+    inner_layers.push(
+        r#"{"ind":11,"ty":1,"sw":20,"sh":20,"sc":"#ffffff","ip":0,"op":30}"#.to_owned(),
+    );
+    let refs: Vec<String> = (1..=5)
+        .map(|ind| format!(r#"{{"ind":{ind},"ty":0,"refId":"matte_pack","st":0,"ip":0,"op":30}}"#))
+        .collect();
+    let matte_bomb = format!(
+        r#"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,"assets":[{{"id":"matte_pack","layers":[{}]}}],"layers":[{}]}}"#,
+        inner_layers.join(","),
+        refs.join(","),
+    );
+    let tight = LottieLimits { max_layers: 20, ..LottieLimits::default() };
+    assert!(matches!(
+        LottieAnimation::from_json_str_with_limits(&matte_bomb, &tight),
+        Err(LottieError::LayerLimitExceeded { max: 20 })
+    ));
+}
+
+#[test]
+fn guards_extreme_frame_range_and_negative_scale_repeater() {
+    assert!(matches!(
+        LottieAnimation::from_json_str(
+            r#"{"w": 100, "h": 100, "fr": 60, "ip": -1e308, "op": 1e308}"#
+        ),
+        Err(LottieError::InvalidFrameRange { .. })
+    ));
+    assert!(matches!(
+        LottieAnimation::from_json_str(
+            r#"{"w": 100, "h": 100, "fr": 60, "ip": 0, "op": 1e100}"#
+        ),
+        Err(LottieError::InvalidFrameRange { .. })
+    ));
+
+    let neg_scale_repeater = r#"{
+      "w": 100, "h": 100, "fr": 30, "ip": 0, "op": 30,
+      "layers": [{
+        "ind": 1, "ty": 4, "ip": 0, "op": 30,
+        "shapes": [{
+          "ty": "gr",
+          "it": [
+            { "ty": "rc", "p": { "a": 0, "k": [20, 20] }, "s": { "a": 0, "k": [10, 10] }, "r": { "a": 0, "k": 0 } },
+            { "ty": "fl", "c": { "a": 0, "k": [1, 0, 0, 1] }, "o": { "a": 0, "k": 100 } },
+            {
+              "ty": "rp",
+              "c": { "a": 0, "k": 4 },
+              "o": { "a": 0, "k": 0.5 },
+              "tr": {
+                "p": { "a": 0, "k": [12, 0] },
+                "a": { "a": 0, "k": [0, 0] },
+                "s": { "a": 0, "k": [-100, -50] },
+                "r": { "a": 0, "k": 0 },
+                "so": { "a": 0, "k": 100 },
+                "eo": { "a": 0, "k": 100 }
+              }
+            },
+            { "ty": "tr", "p": { "a": 0, "k": [0, 0] }, "a": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [100, 100] }, "r": { "a": 0, "k": 0 }, "o": { "a": 0, "k": 100 } }
+          ]
+        }]
+      }]
+    }"#;
+    let anim = LottieAnimation::from_json_str(neg_scale_repeater)
+        .expect("negative-scale repeater with fractional offset parses cleanly");
+    fn assert_all_transforms_finite(nodes: &[VectorNode]) {
+        for node in nodes {
+            match node {
+                VectorNode::Group(g) => {
+                    assert!(
+                        g.transform.sample(0.0).to_affine().is_finite(),
+                        "repeater group transform must be finite"
+                    );
+                    assert_all_transforms_finite(&g.children);
+                }
+                VectorNode::Shape(s) => {
+                    assert!(
+                        s.transform.sample(0.0).to_affine().is_finite(),
+                        "shape transform must be finite"
+                    );
+                }
+            }
+        }
+    }
+    assert_all_transforms_finite(anim.scene().nodes());
+    let shape = anim.sample_shape(0.0);
+    assert!(!shape.is_empty(), "negative-scale repeater should still emit geometry");
+    assert!(
+        max_x(&shape).is_some_and(f32::is_finite),
+        "emitted geometry coordinates must be finite"
+    );
 }

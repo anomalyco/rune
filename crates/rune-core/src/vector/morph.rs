@@ -404,6 +404,37 @@ impl MorphPath {
         self.track.activity_at(time_secs, forward)
     }
 
+    /// Total flattened vertices owned across all keyframes and aligned morph segments.
+    pub(super) fn vertex_count(&self) -> usize {
+        let track_verts = if let Some(p) = self.track.as_constant() {
+            p.subpaths.iter().map(|s| s.points.len()).fold(0usize, usize::saturating_add)
+        } else {
+            self.track
+                .iter_keys()
+                .map(|k| {
+                    k.value
+                        .subpaths
+                        .iter()
+                        .map(|s| s.points.len())
+                        .fold(0usize, usize::saturating_add)
+                })
+                .fold(0usize, usize::saturating_add)
+        };
+        let seg_verts = self
+            .segments
+            .iter()
+            .flat_map(|seg| seg.aligned.iter())
+            .map(|sub| sub.from.len().saturating_add(sub.to.len()))
+            .fold(0usize, usize::saturating_add);
+        track_verts.saturating_add(seg_verts)
+    }
+
+    /// Number of keyframe poses stored on this morph track.
+    #[inline]
+    pub(super) fn key_count(&self) -> usize {
+        self.track.key_count()
+    }
+
     /// Samples the morphed [`Path`] at `time_secs` using the pre-aligned vertex pairs.
     pub fn sample(&self, time_secs: f64) -> Path {
         if self.segments.is_empty() {

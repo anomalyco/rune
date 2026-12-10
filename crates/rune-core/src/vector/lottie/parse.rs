@@ -8,6 +8,7 @@ use serde_json::{Map, Number, Value};
 use crate::color::{Color, hex as parse_hex_str, srgb_decode};
 use crate::shape::Path;
 
+use super::anim::LowerCtx;
 use super::limits::{LottieError, LottieLimits};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,7 +260,7 @@ pub(super) fn parse_vec2(v: &Value) -> Option<[f32; 2]> {
 pub(super) fn parse_bezier_path(
     val: &Value,
     reverse: bool,
-    limits: &LottieLimits,
+    ctx: &mut LowerCtx<'_>,
 ) -> Result<Path, LottieError> {
     let obj = match val {
         Value::Object(m) => m,
@@ -272,12 +273,13 @@ pub(super) fn parse_bezier_path(
     let Some(verts_raw) = field_array(obj, "v") else {
         return Ok(Path::new());
     };
-    if verts_raw.len() > limits.max_vertices {
-        return Err(LottieError::VertexLimitExceeded { max: limits.max_vertices });
+    if verts_raw.len() > ctx.limits.max_vertices {
+        return Err(LottieError::VertexLimitExceeded { max: ctx.limits.max_vertices });
     }
     if verts_raw.is_empty() {
         return Ok(Path::new());
     }
+    ctx.count_vertices(verts_raw.len())?;
     let closed = field_bool(obj, "c");
     let ins_raw = field_array(obj, "i").unwrap_or(&[]);
     let outs_raw = field_array(obj, "o").unwrap_or(&[]);
@@ -321,7 +323,13 @@ pub(super) fn parse_bezier_path(
         } else {
             let c1 = [p0[0] + o[0], p0[1] + o[1]];
             let c2 = [p1[0] + i[0], p1[1] + i[1]];
+            let before = path.subpaths.last().map_or(0, |s| s.points.len());
             path = path.cubic_to(c1, c2, p1);
+            let after = path.subpaths.last().map_or(0, |s| s.points.len());
+            let extra = after.saturating_sub(before).saturating_sub(1);
+            if extra > 0 {
+                ctx.count_vertices(extra)?;
+            }
         }
     }
     if closed {

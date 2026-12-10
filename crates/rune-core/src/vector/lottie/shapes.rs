@@ -10,15 +10,16 @@ use crate::shape::{DEFAULT_MITER_LIMIT, FillRule, LineCap, LineJoin, Path};
 
 use super::anim::{
     LowerCtx, TimeMap, parse_color_track, parse_path_track, parse_scalar_track, parse_vec2_track,
+    path_track_vertex_count, path_vertex_count,
 };
 use super::compose::{parse_gradient_track, parse_transform};
 use super::limits::{LottieError, LottieWarningKind};
 use super::lower::find_group_transform;
 use super::parse::{field_array, field_bool, field_f32, field_i64, field_obj, field_str};
-use super::super::item::VectorShape;
+use super::super::item::{VectorGeometry, VectorShape};
 use super::super::morph::{MorphPath, regular_polygon_path, star_path};
 use super::super::scene::{MAX_GROUP_DEPTH, VectorGroup, VectorNode};
-use super::super::style::{VectorFill, VectorStroke};
+use super::super::style::{VectorFill, VectorPaint, VectorStroke};
 use super::super::track::{Track, TrackKey};
 use super::super::transform::Transform2D;
 
@@ -81,6 +82,11 @@ fn parse_trim(
     times.sort_by(|a, b| a.total_cmp(b));
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
     times.truncate(ctx.limits.max_keyframes);
+    let extra_keys =
+        times.len().saturating_mul(2).saturating_sub(raw_s.key_count() + raw_e.key_count());
+    if extra_keys > 0 {
+        ctx.count_keyframes(extra_keys)?;
+    }
     let mut s_keys = Vec::with_capacity(times.len());
     let mut e_keys = Vec::with_capacity(times.len());
     for t in times {
@@ -108,7 +114,7 @@ pub(super) fn lower_shape_items(
     let mut group_trim: Option<TrimSpec> = inherited_trim.cloned();
     let mut round_radius: Option<Track<f32>> = None;
     let mut repeater: Option<&Map<String, Value>> = None;
-    let mut geoms: Vec<(usize, ShapeGeom)> = Vec::new();
+    let mut geoms: Vec<(usize, ShapeGeom, bool)> = Vec::new();
 
     for (idx, iv) in items.iter().enumerate() {
         let Some(item) = iv.as_object() else { continue };
@@ -121,20 +127,20 @@ pub(super) fn lower_shape_items(
                 ctx.count_shape()?;
                 let rev = field_i64(item, "d").unwrap_or(1) == 3;
                 let path = parse_path_track(item.get("ks"), rev, time, ctx)?;
-                geoms.push((idx, ShapeGeom::Path(path)));
+                geoms.push((idx, ShapeGeom::Path(path), false));
             }
             "rc" => {
                 ctx.count_shape()?;
                 let center = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
                 let size = parse_vec2_track(item.get("s"), [0.0, 0.0], 1.0, time, ctx)?;
                 let radius = parse_scalar_track(item.get("r"), 0.0, 1.0, time, ctx)?;
-                geoms.push((idx, ShapeGeom::Rect { center, size, radius }));
+                geoms.push((idx, ShapeGeom::Rect { center, size, radius }, false));
             }
             "el" => {
                 ctx.count_shape()?;
                 let center = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
                 let radius = parse_vec2_track(item.get("s"), [0.0, 0.0], 0.5, time, ctx)?;
-                geoms.push((idx, ShapeGeom::Ellipse { center, radius }));
+                geoms.push((idx, ShapeGeom::Ellipse { center, radius }, false));
             }
             "sr" => {
                 ctx.count_shape()?;
@@ -152,7 +158,8 @@ pub(super) fn lower_shape_items(
                 } else {
                     regular_polygon_path([0.0, 0.0], outer, count, -FRAC_PI_2)
                 };
-                geoms.push((idx, ShapeGeom::PolyStar { path, center, rotate }));
+                ctx.count_vertices(path_vertex_count(&path))?;
+                geoms.push((idx, ShapeGeom::PolyStar { path, center, rotate }, false));
             }
             "tm" => {
                 group_trim = Some(parse_trim(item, time, ctx)?);
@@ -206,7 +213,7 @@ pub(super) fn lower_shape_items(
                     FillRule::NonZero
                 };
                 let fill = VectorFill::solid(color).rule(rule).opacity(opacity);
-                emit_painted_geoms(&geoms, idx, round_radius.as_ref(), Some(fill), None, &mut nodes);
+                emit_painted_geoms(&mut geoms, idx, round_radius.as_ref(), Some(fill), None, &mut nodes, ctx)?;
             }
             "gf" => {
                 let grad = parse_gradient_track(item, time, ctx)?;
@@ -217,15 +224,15 @@ pub(super) fn lower_shape_items(
                     FillRule::NonZero
                 };
                 let fill = VectorFill::gradient(grad).rule(rule).opacity(opacity);
-                emit_painted_geoms(&geoms, idx, round_radius.as_ref(), Some(fill), None, &mut nodes);
+                emit_painted_geoms(&mut geoms, idx, round_radius.as_ref(), Some(fill), None, &mut nodes, ctx)?;
             }
             "st" => {
                 let stroke = parse_stroke(item, false, group_trim.as_ref(), time, ctx)?;
-                emit_painted_geoms(&geoms, idx, round_radius.as_ref(), None, Some(stroke), &mut nodes);
+                emit_painted_geoms(&mut geoms, idx, round_radius.as_ref(), None, Some(stroke), &mut nodes, ctx)?;
             }
             "gs" => {
                 let stroke = parse_stroke(item, true, group_trim.as_ref(), time, ctx)?;
-                emit_painted_geoms(&geoms, idx, round_radius.as_ref(), None, Some(stroke), &mut nodes);
+                emit_painted_geoms(&mut geoms, idx, round_radius.as_ref(), None, Some(stroke), &mut nodes, ctx)?;
             }
             _ => {}
         }
@@ -365,19 +372,44 @@ fn build_uniform_radii_track(radius: &Track<f32>) -> Track<[f32; 4]> {
     Track::try_from_keys(keys).unwrap_or_else(|| Track::constant([0.0; 4]))
 }
 
+fn geom_cost(geom: &ShapeGeom) -> (usize, usize) {
+    match geom {
+        ShapeGeom::Path(track) => (path_track_vertex_count(track), track.key_count()),
+        ShapeGeom::Rect { center, size, radius } => {
+            (0, center.key_count() + size.key_count() + radius.key_count())
+        }
+        ShapeGeom::Ellipse { center, radius } => (0, center.key_count() + radius.key_count()),
+        ShapeGeom::PolyStar { path, center, rotate } => {
+            (path_vertex_count(path), center.key_count() + rotate.key_count())
+        }
+    }
+}
+
 fn emit_painted_geoms(
-    geoms: &[(usize, ShapeGeom)],
+    geoms: &mut [(usize, ShapeGeom, bool)],
     paint_idx: usize,
     round_radius: Option<&Track<f32>>,
     fill: Option<VectorFill>,
     stroke: Option<VectorStroke>,
     out: &mut Vec<VectorNode>,
-) {
-    for (g_idx, geom) in geoms.iter().rev() {
+    ctx: &mut LowerCtx<'_>,
+) -> Result<(), LottieError> {
+    for (g_idx, geom, emitted) in geoms.iter_mut().rev() {
         if *g_idx >= paint_idx {
             continue;
         }
-        let mut shape = match geom {
+        ctx.count_shape()?;
+        if *emitted {
+            let (verts, keys) = geom_cost(geom);
+            if verts > 0 {
+                ctx.count_vertices(verts)?;
+            }
+            if keys > 0 {
+                ctx.count_keyframes(keys)?;
+            }
+        }
+        *emitted = true;
+        let mut shape = match &*geom {
             ShapeGeom::Path(track) => {
                 if track.is_constant() {
                     VectorShape::path(track.sample(0.0))
@@ -441,6 +473,116 @@ fn emit_painted_geoms(
         }
         out.push(VectorNode::Shape(shape));
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+struct SubtreeCost {
+    nodes: usize,
+    vertices: usize,
+    keyframes: usize,
+}
+
+fn add_subtree_cost(nodes: &[VectorNode], depth: usize, cost: &mut SubtreeCost) {
+    if depth >= MAX_GROUP_DEPTH {
+        cost.nodes = cost.nodes.saturating_add(nodes.len());
+        return;
+    }
+    for node in nodes {
+        cost.nodes = cost.nodes.saturating_add(1);
+        match node {
+            VectorNode::Group(g) => {
+                cost.keyframes = cost
+                    .keyframes
+                    .saturating_add(g.transform.key_count())
+                    .saturating_add(g.opacity.key_count());
+                if let Some(clip) = &g.clip {
+                    cost.vertices =
+                        cost.vertices.saturating_add(path_track_vertex_count(&clip.path));
+                    cost.keyframes = cost.keyframes.saturating_add(clip.path.key_count());
+                }
+                if let Some(matte) = &g.matte {
+                    cost.vertices =
+                        cost.vertices.saturating_add(path_track_vertex_count(&matte.path));
+                    cost.keyframes = cost.keyframes.saturating_add(matte.path.key_count());
+                }
+                add_subtree_cost(&g.children, depth + 1, cost);
+            }
+            VectorNode::Shape(s) => {
+                cost.keyframes = cost
+                    .keyframes
+                    .saturating_add(s.transform.key_count())
+                    .saturating_add(s.opacity.key_count());
+                match &s.geometry {
+                    VectorGeometry::Path(p) => {
+                        cost.vertices = cost.vertices.saturating_add(path_vertex_count(p));
+                    }
+                    VectorGeometry::Morph(m) => {
+                        cost.vertices = cost.vertices.saturating_add(m.vertex_count());
+                        cost.keyframes = cost.keyframes.saturating_add(m.key_count());
+                    }
+                    VectorGeometry::Rect { origin, size, radii } => {
+                        cost.keyframes = cost
+                            .keyframes
+                            .saturating_add(origin.key_count())
+                            .saturating_add(size.key_count())
+                            .saturating_add(radii.key_count());
+                    }
+                    VectorGeometry::Ellipse { center, radius } => {
+                        cost.keyframes = cost
+                            .keyframes
+                            .saturating_add(center.key_count())
+                            .saturating_add(radius.key_count());
+                    }
+                    VectorGeometry::Area(_) => {}
+                }
+                if let Some(fill) = &s.fill {
+                    cost.keyframes = cost.keyframes.saturating_add(fill.opacity.key_count());
+                    match &fill.paint {
+                        VectorPaint::Solid(t) => {
+                            cost.keyframes = cost.keyframes.saturating_add(t.key_count());
+                        }
+                        VectorPaint::Gradient(t) => {
+                            cost.keyframes = cost.keyframes.saturating_add(t.key_count());
+                        }
+                    }
+                }
+                if let Some(stroke) = &s.stroke {
+                    cost.keyframes = cost
+                        .keyframes
+                        .saturating_add(stroke.color.key_count())
+                        .saturating_add(stroke.width.key_count())
+                        .saturating_add(stroke.dash_offset.key_count())
+                        .saturating_add(stroke.trim_start.key_count())
+                        .saturating_add(stroke.trim_end.key_count())
+                        .saturating_add(stroke.trim_offset.key_count())
+                        .saturating_add(stroke.opacity.key_count());
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Evaluates `base^k` for repeater step scale without producing `NaN` or `Inf` when negative
+/// scales meet fractional `offset` values or zero scales meet negative exponents.
+#[inline]
+fn repeater_scale(base: f32, k: f32) -> f32 {
+    if !base.is_finite() || !k.is_finite() {
+        return 1.0;
+    }
+    let v = if base < 0.0 {
+        let mag = base.abs().powf(k);
+        let sign = if (k.round() as i64).rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+        sign * mag
+    } else {
+        base.powf(k)
+    };
+    if v.is_finite() { v } else { 0.0 }
 }
 
 fn apply_repeater(
@@ -455,6 +597,30 @@ fn apply_repeater(
     if copies == 0 {
         return Ok(Vec::new());
     }
+    let extra_copies = copies.saturating_sub(1);
+    if extra_copies > 0 {
+        let mut cost = SubtreeCost::default();
+        add_subtree_cost(&base_nodes, 0, &mut cost);
+        let per_copy_nodes = cost.nodes.max(base_nodes.len());
+        let added_shapes = extra_copies
+            .checked_mul(per_copy_nodes)
+            .ok_or(LottieError::ShapeLimitExceeded { max: ctx.limits.max_shapes })?;
+        ctx.count_shapes(added_shapes)?;
+        if cost.vertices > 0 {
+            let added_vertices = extra_copies
+                .checked_mul(cost.vertices)
+                .ok_or(LottieError::VertexLimitExceeded { max: ctx.limits.max_total_vertices })?;
+            ctx.count_vertices(added_vertices)?;
+        }
+        if cost.keyframes > 0 {
+            let added_keys = extra_copies
+                .checked_mul(cost.keyframes)
+                .ok_or(LottieError::KeyframeLimitExceeded {
+                    max: ctx.limits.max_total_keyframes,
+                })?;
+            ctx.count_keyframes(added_keys)?;
+        }
+    }
     let offset = offset_t.sample(0.0);
     let tr = field_obj(rp, "tr");
     let (step_xform_t, _) = parse_transform(rp.get("tr"), time, ctx)?;
@@ -466,12 +632,16 @@ fn apply_repeater(
     for idx in 0..copies {
         let k = idx as f32 + offset;
         let frac = if copies > 1 { idx as f32 / (copies - 1) as f32 } else { 0.0 };
-        let opacity = (so + (eo - so) * frac).clamp(0.0, 1.0);
+        let raw_opacity = so + (eo - so) * frac;
+        let opacity = if raw_opacity.is_finite() { raw_opacity.clamp(0.0, 1.0) } else { 1.0 };
         let xform = Transform2D {
-            translate: [step_t2d.translate[0] * k, step_t2d.translate[1] * k],
-            scale: [step_t2d.scale[0].powf(k), step_t2d.scale[1].powf(k)],
-            rotate: step_t2d.rotate * k,
-            skew: [step_t2d.skew[0] * k, step_t2d.skew[1] * k],
+            translate: [
+                finite_or_zero(step_t2d.translate[0] * k),
+                finite_or_zero(step_t2d.translate[1] * k),
+            ],
+            scale: [repeater_scale(step_t2d.scale[0], k), repeater_scale(step_t2d.scale[1], k)],
+            rotate: finite_or_zero(step_t2d.rotate * k),
+            skew: [finite_or_zero(step_t2d.skew[0] * k), finite_or_zero(step_t2d.skew[1] * k)],
             pivot: step_t2d.pivot,
         };
         let mut g = VectorGroup::new().transform(xform).opacity(opacity);

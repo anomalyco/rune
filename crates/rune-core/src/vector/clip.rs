@@ -151,5 +151,3 @@ pub(super) fn clip_segment_against_convex(
         [p0[0] + (p1[0] - p0[0]) * t1, p0[1] + (p1[1] - p0[1]) * t1],
     ))
 }
-
-/// [`VectorSink`] implementation emitting resolution-independent operations into a [`Shape`].

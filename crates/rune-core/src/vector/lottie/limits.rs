@@ -28,8 +28,14 @@ pub struct LottieLimits {
     pub max_shapes: usize,
     /// Maximum keyframes accepted in any single animated property track (default `4_096`).
     pub max_keyframes: usize,
+    /// Maximum total keyframes lowered across the entire document, including precomp reuse and
+    /// repeater copies (default `65_536`).
+    pub max_total_keyframes: usize,
     /// Maximum Bézier vertices accepted in any single path keyframe (default `8_192`).
     pub max_vertices: usize,
+    /// Maximum total path vertices lowered across the entire document, including precomp reuse
+    /// and repeater copies (default `131_072`).
+    pub max_total_vertices: usize,
     /// Maximum nested precomp expansion depth (default `16`).
     pub max_precomp_depth: usize,
     /// Maximum copies expanded by a single repeater modifier (default `64`).
@@ -48,7 +54,9 @@ impl Default for LottieLimits {
             max_layers: 2_048,
             max_shapes: 4_096,
             max_keyframes: 4_096,
+            max_total_keyframes: 65_536,
             max_vertices: 8_192,
+            max_total_vertices: 131_072,
             max_precomp_depth: 16,
             max_repeater_copies: 64,
             max_markers: 512,
@@ -79,9 +87,11 @@ pub enum LottieError {
     LayerLimitExceeded { max: usize },
     /// Total lowered shape count exceeded [`LottieLimits::max_shapes`].
     ShapeLimitExceeded { max: usize },
-    /// Animated property keyframe count exceeded [`LottieLimits::max_keyframes`].
+    /// Animated property or document-wide keyframe count exceeded [`LottieLimits::max_keyframes`]
+    /// or [`LottieLimits::max_total_keyframes`].
     KeyframeLimitExceeded { max: usize },
-    /// Path vertex count exceeded [`LottieLimits::max_vertices`].
+    /// Path or document-wide vertex count exceeded [`LottieLimits::max_vertices`] or
+    /// [`LottieLimits::max_total_vertices`].
     VertexLimitExceeded { max: usize },
     /// Precomp expansion exceeded [`LottieLimits::max_precomp_depth`] or formed a cycle.
     PrecompDepthExceeded { max: usize },

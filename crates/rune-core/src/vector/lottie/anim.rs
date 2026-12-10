@@ -51,27 +51,76 @@ pub(super) struct LowerCtx<'a> {
     pub limits: &'a LottieLimits,
     pub layers_seen: usize,
     pub shapes_seen: usize,
+    pub keys_seen: usize,
+    pub vertices_seen: usize,
     warnings: Vec<LottieWarning>,
 }
 
 impl<'a> LowerCtx<'a> {
     pub(super) fn new(limits: &'a LottieLimits) -> Self {
-        Self { limits, layers_seen: 0, shapes_seen: 0, warnings: Vec::new() }
+        Self {
+            limits,
+            layers_seen: 0,
+            shapes_seen: 0,
+            keys_seen: 0,
+            vertices_seen: 0,
+            warnings: Vec::new(),
+        }
     }
 
     pub(super) fn count_layer(&mut self) -> Result<(), LottieError> {
-        self.layers_seen += 1;
-        if self.layers_seen > self.limits.max_layers {
+        let next = self
+            .layers_seen
+            .checked_add(1)
+            .ok_or(LottieError::LayerLimitExceeded { max: self.limits.max_layers })?;
+        if next > self.limits.max_layers {
             return Err(LottieError::LayerLimitExceeded { max: self.limits.max_layers });
         }
+        self.layers_seen = next;
         Ok(())
     }
 
     pub(super) fn count_shape(&mut self) -> Result<(), LottieError> {
-        self.shapes_seen += 1;
-        if self.shapes_seen > self.limits.max_shapes {
+        self.count_shapes(1)
+    }
+
+    pub(super) fn count_shapes(&mut self, n: usize) -> Result<(), LottieError> {
+        let next = self
+            .shapes_seen
+            .checked_add(n)
+            .ok_or(LottieError::ShapeLimitExceeded { max: self.limits.max_shapes })?;
+        if next > self.limits.max_shapes {
             return Err(LottieError::ShapeLimitExceeded { max: self.limits.max_shapes });
         }
+        self.shapes_seen = next;
+        Ok(())
+    }
+
+    pub(super) fn count_keyframes(&mut self, n: usize) -> Result<(), LottieError> {
+        let next = self
+            .keys_seen
+            .checked_add(n)
+            .ok_or(LottieError::KeyframeLimitExceeded { max: self.limits.max_total_keyframes })?;
+        if next > self.limits.max_total_keyframes {
+            return Err(LottieError::KeyframeLimitExceeded {
+                max: self.limits.max_total_keyframes,
+            });
+        }
+        self.keys_seen = next;
+        Ok(())
+    }
+
+    pub(super) fn count_vertices(&mut self, n: usize) -> Result<(), LottieError> {
+        let next = self
+            .vertices_seen
+            .checked_add(n)
+            .ok_or(LottieError::VertexLimitExceeded { max: self.limits.max_total_vertices })?;
+        if next > self.limits.max_total_vertices {
+            return Err(LottieError::VertexLimitExceeded {
+                max: self.limits.max_total_vertices,
+            });
+        }
+        self.vertices_seen = next;
         Ok(())
     }
 
@@ -86,6 +135,22 @@ impl<'a> LowerCtx<'a> {
     pub(super) fn into_warnings(self) -> Vec<LottieWarning> {
         self.warnings
     }
+}
+
+/// Counts flattened vertices owned by a single [`Path`].
+pub(super) fn path_vertex_count(path: &Path) -> usize {
+    path.subpaths.iter().map(|s| s.points.len()).fold(0usize, usize::saturating_add)
+}
+
+/// Counts flattened vertices owned across all keyframes (or constant pose) of a [`Track<Path>`].
+pub(super) fn path_track_vertex_count(track: &Track<Path>) -> usize {
+    if let Some(p) = track.as_constant() {
+        return path_vertex_count(p);
+    }
+    track
+        .iter_keys()
+        .map(|k| path_vertex_count(&k.value))
+        .fold(0usize, usize::saturating_add)
 }
 
 pub(super) fn check_expression(prop: &Map<String, Value>, ctx: &mut LowerCtx<'_>) {
@@ -235,6 +300,7 @@ pub(super) fn parse_scalar_track(
     if arr.len() > ctx.limits.max_keyframes {
         return Err(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_keyframes });
     }
+    ctx.count_keyframes(arr.len())?;
     let mut raw: Vec<RawKey<f32>> = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
@@ -299,7 +365,7 @@ pub(super) fn parse_vec2_track(
     if field_bool(prop, "s") && (prop.contains_key("x") || prop.contains_key("y")) {
         let tx = parse_scalar_track(prop.get("x"), default[0], scale, time, ctx)?;
         let ty = parse_scalar_track(prop.get("y"), default[1], scale, time, ctx)?;
-        return Ok(combine_pair_tracks(&tx, &ty, ctx.limits.max_keyframes));
+        return combine_pair_tracks(&tx, &ty, ctx);
     }
     let Some(k) = prop.get("k") else {
         return Ok(Track::constant(scaled_default));
@@ -314,6 +380,7 @@ pub(super) fn parse_vec2_track(
     if arr.len() > ctx.limits.max_keyframes {
         return Err(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_keyframes });
     }
+    ctx.count_keyframes(arr.len())?;
     let mut keys: Vec<(f64, [f32; 2], TrackEasing, [f32; 2], [f32; 2])> =
         Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
@@ -352,6 +419,7 @@ pub(super) fn parse_vec2_track(
             let (t1, p1, _, _, _) = keys[idx + 1];
             let span = t1 - t0;
             if span > EPS_T {
+                ctx.count_keyframes(SPATIAL_SUBDIVS - 1)?;
                 let c1 = [p0[0] + to[0], p0[1] + to[1]];
                 let c2 = [p1[0] + ti[0], p1[1] + ti[1]];
                 raw.push(RawKey { time: t0, value: p0, easing: TrackEasing::Linear });
@@ -404,6 +472,7 @@ pub(super) fn parse_color_track(
     if arr.len() > ctx.limits.max_keyframes {
         return Err(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_keyframes });
     }
+    ctx.count_keyframes(arr.len())?;
     let mut raw: Vec<RawKey<Color>> = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
@@ -448,7 +517,7 @@ pub(super) fn parse_path_track(
         return Ok(Track::constant(Path::new()));
     };
     if !is_animated_prop(prop) {
-        let p = parse_bezier_path(k, reverse, ctx.limits)?;
+        let p = parse_bezier_path(k, reverse, ctx)?;
         return Ok(Track::constant(p));
     }
     let Some(arr) = k.as_array() else {
@@ -457,6 +526,7 @@ pub(super) fn parse_path_track(
     if arr.len() > ctx.limits.max_keyframes {
         return Err(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_keyframes });
     }
+    ctx.count_keyframes(arr.len())?;
     let mut raw: Vec<RawKey<Path>> = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
@@ -468,7 +538,7 @@ pub(super) fn parse_path_track(
                 .and_then(|p| p.get("e"))
         });
         let path = match shape_val {
-            Some(v) => parse_bezier_path(v, reverse, ctx.limits)?,
+            Some(v) => parse_bezier_path(v, reverse, ctx)?,
             None => Path::new(),
         };
         raw.push(RawKey {
