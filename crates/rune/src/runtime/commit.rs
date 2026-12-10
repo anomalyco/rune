@@ -350,6 +350,7 @@ impl CommitState {
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
         self.memo.trim_unused(now_s);
         self.retained.trim_unused();
+        self.layout.trim_in_place(false);
         self.shrink_tables();
         self.sync_layout_gauge();
     }
@@ -358,6 +359,7 @@ impl CommitState {
         self.memo.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
+        self.layout.trim_in_place(true);
         self.shrink_tables();
         self.sync_layout_gauge();
     }
@@ -785,6 +787,10 @@ impl RuntimeCore {
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
         self.commit.memo.keep_since(self.commit.memo_since, self.memo_cold_clock());
+        if self.commit.layout.needs_compact() {
+            let nodes = &mut self.tree.nodes;
+            self.commit.layout.trim(false, None, |me, slot| if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; });
+        }
         if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();
         #[cfg(debug_assertions)]

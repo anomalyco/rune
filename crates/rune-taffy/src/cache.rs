@@ -1,32 +1,37 @@
-//! Compact layout cache (96 bytes inline vs 408 bytes in `taffy::Cache`) with the exact 9-slot
+//! Compact layout cache (64 bytes inline vs 408 bytes in `taffy::Cache`) with the exact 9-slot
 //! second-chance clock semantics of `taffy::Cache`.
 //!
-//! Stores the final-layout entry and the first two `ComputeSize` entries inline (since Flexbox
-//! measures a child at most twice per pass), and lazily allocates slots 2..9 or cold final-layout
-//! fields (`oof_candidates`, non-zero top/left overflow, `baselines.last`, collapsible margins)
-//! only when needed.
+//! Stores the final-layout entry and the first `ComputeSize` entry inline, and lazily allocates
+//! overflow slots `1..9` or cold final-layout fields (`oof_candidates`, non-zero top/left
+//! overflow, `baselines.last`, collapsible margins) in a shared [`CacheOverflowPool`] slab
+//! indexed by a `u32` handle (`NO_OVERFLOW` when absent).
 
 #![forbid(unsafe_code)]
 
 use taffy::geometry::{Point, Rect, Size};
 use taffy::style::AvailableSpace;
 use taffy::tree::{
-    Baselines, ClearState, CollapsibleMarginSet, LayoutInput, LayoutOutput, OofCandidates, RequestedAxis, RunMode,
-    SizingMode,
+    Baselines, ClearState, CollapsibleMarginSet, LayoutInput, LayoutOutput, NodeId, OofCandidates, RequestedAxis,
+    RunMode, SizingMode,
 };
 
 const CACHE_SIZE: usize = 9;
-const INLINE_MEASURES: usize = 2;
+const INLINE_MEASURES: usize = 1;
 const OVERFLOW_MEASURES: usize = CACHE_SIZE - INLINE_MEASURES;
 
+/// Sentinel slab index indicating a [`CompactCache`] has no overflow entry in a [`CacheOverflowPool`].
+pub const NO_OVERFLOW: u32 = u32::MAX;
+
 const MEASURE_MASK_BITS: u32 = (1 << CACHE_SIZE) - 1; // bits 0..9
+const INLINE_MEASURE_MASK: u32 = (1 << INLINE_MEASURES) - 1; // bit 0
+const OVERFLOW_MEASURE_MASK: u32 = MEASURE_MASK_BITS & !INLINE_MEASURE_MASK; // bits 1..9
 const FINAL_VALID_BIT: u32 = 1 << 9; // bit 9
 const VALID_BITS_MASK: u32 = MEASURE_MASK_BITS | FINAL_VALID_BIT; // bits 0..10
 const RECENT_SHIFT: u32 = 10; // bits 10..19
 const NEXT_SHIFT: u32 = 19; // bits 19..23 (0..9)
 const MODE_SHIFT: u32 = 23; // bits 23..26 (0..8)
 const M0_DEF_SHIFT: u32 = 26; // bits 26..28
-const M1_DEF_SHIFT: u32 = 28; // bits 28..30
+// bits 28..30 spare
 const FINAL_DEF_SHIFT: u32 = 30; // bits 30..32
 
 const INFINITY_BITS: u32 = f32::INFINITY.to_bits();
@@ -165,9 +170,9 @@ struct ColdFinalOutput {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct CacheOverflow {
+pub(crate) struct CacheOverflow {
     measures: [CompactMeasureEntry; OVERFLOW_MEASURES],
-    /// 2-bit `kd_def` for overflow slots `2..9` (14 bits used).
+    /// 2-bit `kd_def` for overflow slots `1..9` (all 16 bits used).
     kd_defs: u16,
     cold_final: Option<ColdFinalOutput>,
 }
@@ -182,17 +187,123 @@ impl Default for CacheOverflow {
     }
 }
 
-/// Compact per-node layout cache (96 bytes inline).
-#[derive(Debug, Clone, PartialEq)]
-pub struct CompactCache {
-    final_entry: CompactFinalEntry,
-    measures: [CompactMeasureEntry; INLINE_MEASURES],
-    overflow: Option<Box<CacheOverflow>>,
+/// Recycled slab of [`CacheOverflow`] entries shared across all slots in a [`crate::LayoutStore`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CacheOverflowPool {
+    pub(crate) entries: Vec<CacheOverflow>,
+    pub(crate) free: Vec<u32>,
 }
 
-const _: () = assert!(core::mem::size_of::<CompactCache>() <= 96);
+impl CacheOverflowPool {
+    /// Creates an empty pool with zero heap allocation.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    /// Number of currently allocated overflow entries in the slab.
+    #[inline]
+    pub fn live_count(&self) -> usize {
+        self.entries.len().saturating_sub(self.free.len())
+    }
+
+    /// Backing `Vec` capacity in overflow entries.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    #[inline]
+    pub(crate) fn alloc(&mut self) -> u32 {
+        if let Some(idx) = self.free.pop() {
+            self.entries[idx as usize] = CacheOverflow::default();
+            idx
+        } else {
+            let idx = self.entries.len() as u32;
+            debug_assert!(idx != NO_OVERFLOW);
+            self.entries.push(CacheOverflow::default());
+            idx
+        }
+    }
+
+    #[inline]
+    pub(crate) fn release(&mut self, handle: &mut u32) {
+        let idx = *handle;
+        if idx != NO_OVERFLOW {
+            *handle = NO_OVERFLOW;
+            let ov = &mut self.entries[idx as usize];
+            ov.kd_defs = 0;
+            ov.cold_final = None;
+            self.free.push(idx);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_and_release(&mut self) {
+        self.entries = Vec::new();
+        self.free = Vec::new();
+    }
+
+    /// Compacts sparse overflow entries in place, updating each live slot's handle without
+    /// altering any `SlotId` or discarding warm cache entries.
+    pub(crate) fn compact_handles<'a>(&mut self, handles: impl Iterator<Item = &'a mut u32>) {
+        let live = self.live_count();
+        if live == 0 {
+            if self.entries.capacity() > 0 || self.free.capacity() > 0 {
+                self.clear_and_release();
+            }
+            return;
+        }
+        let limit = live.saturating_mul(2).max(16);
+        if self.entries.capacity() <= limit {
+            let fcap = self.free.len().saturating_mul(2).max(16);
+            if self.free.capacity() > fcap {
+                self.free.shrink_to(fcap);
+            }
+            return;
+        }
+        let cap = live.saturating_add(live / 2).max(8);
+        let mut next = Vec::with_capacity(cap);
+        for handle in handles {
+            let old = *handle;
+            if old != NO_OVERFLOW {
+                let new_idx = next.len() as u32;
+                let entry = core::mem::take(&mut self.entries[old as usize]);
+                next.push(entry);
+                *handle = new_idx;
+            }
+        }
+        self.entries = next;
+        self.free = Vec::new();
+    }
+
+    /// Total retained heap bytes for the slab, its free list, and any `OofCandidates` buffers.
+    pub fn heap_bytes(&self) -> usize {
+        let entries_bytes = self.entries.capacity() * core::mem::size_of::<CacheOverflow>();
+        let free_bytes = self.free.capacity() * core::mem::size_of::<u32>();
+        let oof_bytes: usize = self
+            .entries
+            .iter()
+            .filter_map(|ov| ov.cold_final.as_ref())
+            .map(|c| core::mem::size_of_val(c.oof_candidates.as_slice()))
+            .sum();
+        entries_bytes + free_bytes + oof_bytes
+    }
+}
+
+/// Compact per-node layout cache (64 bytes inline: `final_entry` + `m0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompactCache {
+    final_entry: CompactFinalEntry,
+    m0: CompactMeasureEntry,
+}
+
+const _: () = assert!(core::mem::size_of::<CompactCache>() <= 64);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<CompactCache>() == 96);
+const _: () = assert!(core::mem::size_of::<CompactCache>() == 64);
 
 impl Default for CompactCache {
     fn default() -> Self {
@@ -204,39 +315,30 @@ impl CompactCache {
     pub const fn new() -> Self {
         Self {
             final_entry: CompactFinalEntry::ZERO,
-            measures: [CompactMeasureEntry::ZERO; INLINE_MEASURES],
-            overflow: None,
+            m0: CompactMeasureEntry::ZERO,
         }
     }
 
     #[inline(always)]
-    fn kd_def(&self, slot: usize) -> u8 {
-        match slot {
-            0 => ((self.final_entry.meta >> M0_DEF_SHIFT) & 0b11) as u8,
-            1 => ((self.final_entry.meta >> M1_DEF_SHIFT) & 0b11) as u8,
-            CACHE_SIZE => ((self.final_entry.meta >> FINAL_DEF_SHIFT) & 0b11) as u8,
-            _ => self
-                .overflow
-                .as_ref()
-                .map_or(0, |ov| ((ov.kd_defs >> ((slot - INLINE_MEASURES) * 2)) & 0b11) as u8),
-        }
+    fn m0_kd_def(&self) -> u8 {
+        ((self.final_entry.meta >> M0_DEF_SHIFT) & 0b11) as u8
     }
 
     #[inline(always)]
-    fn set_kd_def(&mut self, slot: usize, kd_def: u8) {
+    fn set_m0_kd_def(&mut self, kd_def: u8) {
         let bits = (kd_def & 0b11) as u32;
-        match slot {
-            0 => self.final_entry.meta = (self.final_entry.meta & !(0b11 << M0_DEF_SHIFT)) | (bits << M0_DEF_SHIFT),
-            1 => self.final_entry.meta = (self.final_entry.meta & !(0b11 << M1_DEF_SHIFT)) | (bits << M1_DEF_SHIFT),
-            CACHE_SIZE => {
-                self.final_entry.meta = (self.final_entry.meta & !(0b11 << FINAL_DEF_SHIFT)) | (bits << FINAL_DEF_SHIFT);
-            }
-            _ => {
-                let shift = (slot - INLINE_MEASURES) * 2;
-                let ov = self.overflow.get_or_insert_with(Default::default);
-                ov.kd_defs = (ov.kd_defs & !(0b11 << shift)) | ((bits as u16) << shift);
-            }
-        }
+        self.final_entry.meta = (self.final_entry.meta & !(0b11 << M0_DEF_SHIFT)) | (bits << M0_DEF_SHIFT);
+    }
+
+    #[inline(always)]
+    fn final_kd_def(&self) -> u8 {
+        ((self.final_entry.meta >> FINAL_DEF_SHIFT) & 0b11) as u8
+    }
+
+    #[inline(always)]
+    fn set_final_kd_def(&mut self, kd_def: u8) {
+        let bits = (kd_def & 0b11) as u32;
+        self.final_entry.meta = (self.final_entry.meta & !(0b11 << FINAL_DEF_SHIFT)) | (bits << FINAL_DEF_SHIFT);
     }
 
     #[inline(always)]
@@ -261,26 +363,8 @@ impl CompactCache {
             (self.final_entry.meta & !(0x7 << MODE_SHIFT)) | (((mode & 0x7) as u32) << MODE_SHIFT);
     }
 
-    #[inline(always)]
-    fn measure_slot(&self, index: usize) -> Option<&CompactMeasureEntry> {
-        if index < INLINE_MEASURES {
-            Some(&self.measures[index])
-        } else {
-            self.overflow.as_ref().map(|ov| &ov.measures[index - INLINE_MEASURES])
-        }
-    }
-
-    #[inline(always)]
-    fn measure_slot_mut(&mut self, index: usize) -> &mut CompactMeasureEntry {
-        if index < INLINE_MEASURES {
-            &mut self.measures[index]
-        } else {
-            &mut self.overflow.get_or_insert_with(Default::default).measures[index - INLINE_MEASURES]
-        }
-    }
-
     #[inline]
-    pub fn get(&mut self, input: &LayoutInput) -> Option<LayoutOutput> {
+    pub fn get(&mut self, overflow: u32, pool: &CacheOverflowPool, input: &LayoutInput) -> Option<LayoutOutput> {
         let meta = self.final_entry.meta;
         if (meta & VALID_BITS_MASK) == 0 || self.mode() != cache_mode(input) {
             return None;
@@ -293,12 +377,14 @@ impl CompactCache {
                 }
                 if self.final_entry.kd_available_space != key.kd_available_space
                     || self.final_entry.parent_size != key.parent_size
-                    || self.kd_def(CACHE_SIZE) != key.kd_def
+                    || self.final_kd_def() != key.kd_def
                 {
                     return None;
                 }
                 let by0 = self.final_entry.baseline_first;
-                let cold = self.overflow.as_ref().and_then(|ov| ov.cold_final.as_ref());
+                let cold = (overflow != NO_OVERFLOW)
+                    .then(|| pool.entries[overflow as usize].cold_final.as_ref())
+                    .flatten();
                 let (lt, baseline_last) = match cold {
                     Some(c) => (c.overflow_lt, c.baseline_last),
                     None => (Point::ZERO, None),
@@ -327,40 +413,31 @@ impl CompactCache {
                 if measure_mask == 0 {
                     return None;
                 }
-                if self.overflow.is_none() {
-                    if (measure_mask & 1) != 0 {
-                        let entry = &self.measures[0];
-                        if entry.kd_available_space == key.kd_available_space
-                            && self.kd_def(0) == key.kd_def
-                            && CacheKey::x_axis_parent_size(entry.parent_size)
-                                == CacheKey::x_axis_parent_size(key.parent_size)
-                            && CacheKey::size_is_valid_for(entry.parent_size, key.parent_size)
-                        {
-                            self.final_entry.meta |= 1 << RECENT_SHIFT;
-                            return Some(LayoutOutput::from_outer_size(entry.size));
-                        }
+                if (measure_mask & 1) != 0 {
+                    let entry = &self.m0;
+                    if entry.kd_available_space == key.kd_available_space
+                        && self.m0_kd_def() == key.kd_def
+                        && CacheKey::x_axis_parent_size(entry.parent_size)
+                            == CacheKey::x_axis_parent_size(key.parent_size)
+                        && CacheKey::size_is_valid_for(entry.parent_size, key.parent_size)
+                    {
+                        self.final_entry.meta |= 1 << RECENT_SHIFT;
+                        return Some(LayoutOutput::from_outer_size(entry.size));
                     }
-                    if (measure_mask & 2) != 0 {
-                        let entry = &self.measures[1];
-                        if entry.kd_available_space == key.kd_available_space
-                            && self.kd_def(1) == key.kd_def
-                            && CacheKey::x_axis_parent_size(entry.parent_size)
-                                == CacheKey::x_axis_parent_size(key.parent_size)
-                            && CacheKey::size_is_valid_for(entry.parent_size, key.parent_size)
-                        {
-                            self.final_entry.meta |= 2 << RECENT_SHIFT;
-                            return Some(LayoutOutput::from_outer_size(entry.size));
-                        }
-                    }
+                }
+                if overflow == NO_OVERFLOW {
                     return None;
                 }
-                for index in 0..CACHE_SIZE {
+                let ov = &pool.entries[overflow as usize];
+                for index in INLINE_MEASURES..CACHE_SIZE {
                     if (measure_mask & (1 << index)) == 0 {
                         continue;
                     }
-                    let Some(entry) = self.measure_slot(index) else { continue };
+                    let ov_idx = index - INLINE_MEASURES;
+                    let entry = &ov.measures[ov_idx];
+                    let kd_def = ((ov.kd_defs >> (ov_idx * 2)) & 0b11) as u8;
                     if entry.kd_available_space == key.kd_available_space
-                        && self.kd_def(index) == key.kd_def
+                        && kd_def == key.kd_def
                         && CacheKey::x_axis_parent_size(entry.parent_size)
                             == CacheKey::x_axis_parent_size(key.parent_size)
                         && CacheKey::size_is_valid_for(entry.parent_size, key.parent_size)
@@ -376,20 +453,26 @@ impl CompactCache {
         }
     }
 
-    pub fn store(&mut self, input: &LayoutInput, layout_output: LayoutOutput) {
+    pub fn store(
+        &mut self,
+        overflow: &mut u32,
+        pool: &mut CacheOverflowPool,
+        input: &LayoutInput,
+        layout_output: LayoutOutput,
+    ) {
         if input.run_mode == RunMode::PerformHiddenLayout {
             return;
         }
         let mode = cache_mode(input);
         if self.mode() != mode {
-            self.clear();
+            self.clear(overflow, pool);
             self.set_mode(mode);
         }
         let key = CacheKey::from_input(input);
         match input.run_mode {
             RunMode::PerformLayout => {
                 self.final_entry.meta |= FINAL_VALID_BIT;
-                self.set_kd_def(CACHE_SIZE, key.kd_def);
+                self.set_final_kd_def(key.kd_def);
                 let meta = self.final_entry.meta;
                 let r = layout_output.scrollable_overflow_rect;
                 self.final_entry = CompactFinalEntry {
@@ -411,7 +494,10 @@ impl CompactCache {
                     || layout_output.bottom_margin != CollapsibleMarginSet::ZERO
                     || !layout_output.oof_candidates.is_empty();
                 if needs_cold {
-                    self.overflow.get_or_insert_with(Default::default).cold_final = Some(ColdFinalOutput {
+                    if *overflow == NO_OVERFLOW {
+                        *overflow = pool.alloc();
+                    }
+                    pool.entries[*overflow as usize].cold_final = Some(ColdFinalOutput {
                         overflow_lt: Point { x: r.left, y: r.top },
                         baseline_last: layout_output.baselines.last,
                         top_margin: layout_output.top_margin,
@@ -419,8 +505,11 @@ impl CompactCache {
                         margins_can_collapse_through: layout_output.margins_can_collapse_through,
                         oof_candidates: layout_output.oof_candidates,
                     });
-                } else if let Some(ov) = &mut self.overflow {
-                    ov.cold_final = None;
+                } else if *overflow != NO_OVERFLOW {
+                    pool.entries[*overflow as usize].cold_final = None;
+                    if (self.final_entry.meta & OVERFLOW_MEASURE_MASK) == 0 {
+                        pool.release(overflow);
+                    }
                 }
             }
             RunMode::ComputeSize => {
@@ -432,19 +521,32 @@ impl CompactCache {
                 }
                 let measure_mask = self.final_entry.meta & MEASURE_MASK_BITS;
                 if measure_mask != 0 {
-                    let limit = if self.overflow.is_some() { CACHE_SIZE } else { INLINE_MEASURES };
-                    for index in 0..limit {
-                        if (measure_mask & (1 << index)) == 0 {
-                            continue;
-                        }
-                        if let Some(entry) = self.measure_slot(index)
-                            && entry.kd_available_space == key.kd_available_space
-                            && entry.parent_size == key.parent_size
-                            && self.kd_def(index) == key.kd_def
-                        {
-                            self.measure_slot_mut(index).size = layout_output.size;
-                            self.final_entry.meta |= 1 << (RECENT_SHIFT + index as u32);
-                            return;
+                    if (measure_mask & 1) != 0
+                        && self.m0.kd_available_space == key.kd_available_space
+                        && self.m0.parent_size == key.parent_size
+                        && self.m0_kd_def() == key.kd_def
+                    {
+                        self.m0.size = layout_output.size;
+                        self.final_entry.meta |= 1 << RECENT_SHIFT;
+                        return;
+                    }
+                    if *overflow != NO_OVERFLOW {
+                        let ov = &mut pool.entries[*overflow as usize];
+                        for index in INLINE_MEASURES..CACHE_SIZE {
+                            if (measure_mask & (1 << index)) == 0 {
+                                continue;
+                            }
+                            let ov_idx = index - INLINE_MEASURES;
+                            let entry = &mut ov.measures[ov_idx];
+                            let kd_def = ((ov.kd_defs >> (ov_idx * 2)) & 0b11) as u8;
+                            if entry.kd_available_space == key.kd_available_space
+                                && entry.parent_size == key.parent_size
+                                && kd_def == key.kd_def
+                            {
+                                entry.size = layout_output.size;
+                                self.final_entry.meta |= 1 << (RECENT_SHIFT + index as u32);
+                                return;
+                            }
                         }
                     }
                 }
@@ -458,12 +560,24 @@ impl CompactCache {
                 }
                 let entry_index = next as usize;
                 self.final_entry.meta |= (1 << entry_index) | (1 << (RECENT_SHIFT + entry_index as u32));
-                self.set_kd_def(entry_index, key.kd_def);
-                *self.measure_slot_mut(entry_index) = CompactMeasureEntry {
+                let new_entry = CompactMeasureEntry {
                     kd_available_space: key.kd_available_space,
                     parent_size: key.parent_size,
                     size: layout_output.size,
                 };
+                if entry_index == 0 {
+                    self.set_m0_kd_def(key.kd_def);
+                    self.m0 = new_entry;
+                } else {
+                    if *overflow == NO_OVERFLOW {
+                        *overflow = pool.alloc();
+                    }
+                    let ov = &mut pool.entries[*overflow as usize];
+                    let ov_idx = entry_index - INLINE_MEASURES;
+                    let shift = ov_idx * 2;
+                    ov.kd_defs = (ov.kd_defs & !(0b11u16 << shift)) | (((key.kd_def & 0b11) as u16) << shift);
+                    ov.measures[ov_idx] = new_entry;
+                }
                 next += 1;
                 if next == CACHE_SIZE as u8 {
                     next = 0;
@@ -475,17 +589,67 @@ impl CompactCache {
     }
 
     #[inline]
-    pub fn clear(&mut self) -> ClearState {
+    pub fn clear(&mut self, overflow: &mut u32, pool: &mut CacheOverflowPool) -> ClearState {
+        if *overflow != NO_OVERFLOW {
+            pool.release(overflow);
+        }
         if (self.final_entry.meta & VALID_BITS_MASK) == 0 {
             return ClearState::AlreadyEmpty;
         }
         // Keep `mode` bits intact (same as upstream `taffy::Cache::clear`), clear valid + recent + next + kd_def.
         self.final_entry.meta &= 0x7 << MODE_SHIFT;
-        if let Some(ov) = &mut self.overflow {
-            ov.kd_defs = 0;
-            ov.cold_final = None;
-        }
         ClearState::Cleared
+    }
+
+    /// Detaches an overflow slab entry during idle rest while keeping inline `m0` and any
+    /// non-cold `final_entry` (including `first_baseline`) intact.
+    #[inline]
+    pub(crate) fn strip_overflow(&mut self, overflow: &mut u32, pool: &CacheOverflowPool) {
+        let idx = *overflow;
+        if idx == NO_OVERFLOW {
+            return;
+        }
+        let has_cold_final = pool.entries[idx as usize].cold_final.is_some();
+        self.final_entry.meta &= !(OVERFLOW_MEASURE_MASK | (OVERFLOW_MEASURE_MASK << RECENT_SHIFT));
+        if has_cold_final {
+            self.final_entry.meta &= !FINAL_VALID_BIT;
+        }
+        let next = if (self.final_entry.meta & INLINE_MEASURE_MASK) != 0 { 1 } else { 0 };
+        self.set_next_measure_entry(next);
+        *overflow = NO_OVERFLOW;
+    }
+
+    /// Remaps `NodeId`s held in cached `OofCandidates` after slot compaction, invalidating
+    /// `FINAL_VALID_BIT` if any referenced candidate slot is no longer mounted.
+    pub(crate) fn remap_oof_candidates(
+        &mut self,
+        overflow: u32,
+        pool: &mut CacheOverflowPool,
+        remap_table: &[u32],
+        unmounted: u32,
+    ) {
+        if overflow == NO_OVERFLOW {
+            return;
+        }
+        let Some(cold) = pool.entries[overflow as usize].cold_final.as_mut() else {
+            return;
+        };
+        let mut all_valid = true;
+        for cand in cold.oof_candidates.as_mut_slice() {
+            let old_s = u64::from(cand.node) as usize;
+            if let Some(&new_s) = remap_table.get(old_s)
+                && new_s != unmounted
+            {
+                cand.node = NodeId::new(new_s as u64);
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+        if !all_valid {
+            self.final_entry.meta &= !FINAL_VALID_BIT;
+            pool.entries[overflow as usize].cold_final = None;
+        }
     }
 
     #[inline(always)]
@@ -502,15 +666,5 @@ impl CompactCache {
         }
         let b = self.final_entry.baseline_first;
         (!b.is_nan()).then_some(b)
-    }
-
-    pub fn heap_bytes(&self) -> usize {
-        self.overflow.as_ref().map_or(0, |ov| {
-            let oof_bytes = ov
-                .cold_final
-                .as_ref()
-                .map_or(0, |c| core::mem::size_of_val(c.oof_candidates.as_slice()));
-            core::mem::size_of::<CacheOverflow>() + oof_bytes
-        })
     }
 }
