@@ -190,6 +190,7 @@ impl CpuPainter {
     pub(crate) fn trim_unused(&mut self, resident: &mut HashMap<u64, u64>) {
         self.layer_cache.trim_unused(resident);
         self.image_stamps.trim_unused();
+        self.pool.trim_scratch();
     }
 
     /// Releases cached layer bitmaps on window rest: always drops entries not used by the last
@@ -203,6 +204,7 @@ impl CpuPainter {
     pub(crate) fn give_back(&mut self, all: bool, resident: &mut HashMap<u64, u64>) -> bool {
         let dropped_active = self.layer_cache.give_back(all, resident);
         self.image_stamps.give_back(all);
+        self.pool.give_back_scratch(all);
         if dropped_active {
             self.prev = None;
             self.image_stamps.clear_observed();
@@ -228,6 +230,11 @@ impl CpuPainter {
     #[cfg(test)]
     pub(crate) fn reset_image_stamp_stats(&mut self) {
         self.image_stamps.reset_stats();
+    }
+
+    #[cfg(test)]
+    pub(super) fn scratch_stats(&self) -> raster::ScratchPoolStats {
+        self.pool.scratch_pool().stats()
     }
 
     /// Fills the masks the text system queued (`fill_masks`) on this painter's threads.
@@ -722,4 +729,8 @@ impl raster::Exec for Threads<'_> {
     fn threads(&self) -> usize { self.extra + 1 }
 
     fn run(&self, job: &(dyn Fn() + Sync)) { self.pool.run(self.extra, job); }
+
+    fn run_indexed(&self, job: &(dyn Fn(usize) + Sync)) { self.pool.run_indexed(self.extra, job); }
+
+    fn scratch_pool(&self) -> Option<&raster::ScratchPool> { Some(self.pool.scratch_pool()) }
 }

@@ -1,0 +1,378 @@
+use super::lanes::{self, scalar};
+use super::{Src, q};
+use crate::render::cpu_boot::raster::{LCD_MEAN_ENTRIES, lcd_mean_exact};
+
+fn pattern_bytes(len: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        out.push((x >> 24) as u8);
+    }
+    out
+}
+
+fn channel_lut(e: f32) -> [f32; 256] {
+    std::array::from_fn(|c| if e == 1.0 { c as f32 / 255.0 } else { (c as f32 / 255.0).powf(e) })
+}
+
+fn lcd_mean_lut(e: f32) -> [f32; LCD_MEAN_ENTRIES] {
+    std::array::from_fn(|sum| lcd_mean_exact(sum, e))
+}
+
+#[test]
+fn integer_div255_and_inv255_match_float_blend_across_gamut_and_edge_alphas() {
+    let edge_alphas: &[u8] = &[0, 1, 2, 3, 63, 64, 127, 128, 129, 191, 192, 253, 254, 255];
+    let edge_srcs: &[u8] = &[0, 1, 2, 64, 127, 128, 253, 254, 255];
+    let inv255 = 1.0f32 / 255.0f32;
+    for a in 0u16..=255 {
+        let keep_div = 1.0f32 - a as f32 / 255.0;
+        let keep_mul = 1.0f32 - a as f32 * inv255;
+        let inv_a = 255 - a;
+        for d in 0u16..=255 {
+            let prod = d * inv_a;
+            let t = prod + 128;
+            let r_u16 = ((t + (t >> 8)) >> 8) as u8;
+            let ref_zero = q(d as f32 * keep_div);
+            assert_eq!(r_u16, ref_zero, "u16 div255 mismatch at a={a}, d={d}");
+            assert_eq!(q(d as f32 * keep_mul), ref_zero, "inv255 mul mismatch at a={a}, d={d}");
+            if edge_alphas.contains(&(a as u8)) {
+                for &s in edge_srcs {
+                    let expected = q(s as f32 + d as f32 * keep_div);
+                    assert_eq!(s.saturating_add(r_u16), expected, "sat add mismatch at s={s}, d={d}, a={a}");
+                    assert_eq!(q(s as f32 + d as f32 * keep_mul), expected, "mul mismatch at s={s}, d={d}, a={a}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn over_row_matches_scalar_oracle_across_alphas_widths_and_alignments() {
+    let alphas: &[u8] = &[0, 1, 127, 128, 254, 255];
+    let widths: &[usize] = &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64];
+    for &alpha in alphas {
+        let a = alpha as f32 / 255.0;
+        for &(r, g, b) in &[
+            (0.0, 0.0, 0.0),
+            (a, a * 0.5, a * 0.25),
+            (1.0 / 255.0, 127.0 / 255.0, 254.0 / 255.0),
+            (1.0, 1.0, 1.0),
+        ] {
+            let src = Src::new([r, g, b, a]);
+            for &w in widths {
+                for align in 0..4 {
+                    let mut raw_ref = pattern_bytes(align + w * 4 + 3, 0x101 + w as u32 + u32::from(alpha));
+                    let mut raw_got = raw_ref.clone();
+                    let range = align..align + w * 4;
+                    scalar::over_row(&mut raw_ref[range.clone()], &src);
+                    lanes::over_row(&mut raw_got[range.clone()], &src);
+                    assert_eq!(raw_got, raw_ref, "over_row mismatch alpha={alpha} w={w} align={align}");
+
+                    #[cfg(target_arch = "x86_64")]
+                    if w % 4 == 0 {
+                        let mut raw_sse = pattern_bytes(align + w * 4 + 3, 0x101 + w as u32 + u32::from(alpha));
+                        super::x86::over_row_sse2(&mut raw_sse[range.clone()], src.bgra_u8());
+                        assert_eq!(raw_sse, raw_ref, "over_row_sse2 mismatch alpha={alpha} w={w} align={align}");
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if w % 8 == 0 && std::arch::is_x86_feature_detected!("avx2") {
+                        let mut raw_avx = pattern_bytes(align + w * 4 + 3, 0x101 + w as u32 + u32::from(alpha));
+                        // SAFETY: AVX2 is verified above.
+                        #[allow(unsafe_code)]
+                        unsafe { super::x86::over_row_avx2(&mut raw_avx[range.clone()], src.bgra_u8()); }
+                        assert_eq!(raw_avx, raw_ref, "over_row_avx2 mismatch alpha={alpha} w={w} align={align}");
+                    }
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+                    if w % 4 == 0 {
+                        let mut raw_neon = pattern_bytes(align + w * 4 + 3, 0x101 + w as u32 + u32::from(alpha));
+                        super::neon::over_row_neon(&mut raw_neon[range.clone()], src.bgra_u8());
+                        assert_eq!(raw_neon, raw_ref, "over_row_neon mismatch alpha={alpha} w={w} align={align}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn over_bgra8_row_and_by_match_scalar_oracle_including_sparse_and_opaque() {
+    let widths: &[usize] = &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33];
+    let edge_alphas: &[u8] = &[0, 1, 127, 128, 254, 255];
+    let opacities: &[f32] = &[0.0, 1.0 / 255.0, 127.0 / 255.0, 128.0 / 255.0, 254.0 / 255.0, 1.0];
+    for &w in widths {
+        let mut src = pattern_bytes(w * 4, 0x202 + w as u32);
+        // Inject sparse all-zero blocks, all-opaque blocks, and edge alpha values.
+        for px in 0..w {
+            let off = px * 4;
+            if px < 8 && w >= 24 {
+                src[off..off + 4].fill(0);
+            } else if (8..16).contains(&px) && w >= 24 {
+                src[off + 3] = 255;
+            } else {
+                src[off + 3] = edge_alphas[px % edge_alphas.len()];
+                if src[off + 3] == 0 && px % 2 == 0 {
+                    src[off..off + 4].fill(0);
+                }
+            }
+        }
+        for align in 0..4 {
+            let range = align..align + w * 4;
+            let mut dst_ref = pattern_bytes(align + w * 4 + 3, 0x303 + w as u32);
+            let mut dst_got = dst_ref.clone();
+            let mut src_padded = vec![0xaa; align];
+            src_padded.extend_from_slice(&src);
+            src_padded.extend_from_slice(&[0xbb; 3]);
+
+            scalar::over_bgra8_row(&mut dst_ref[range.clone()], &src_padded[range.clone()]);
+            lanes::over_bgra8_row(&mut dst_got[range.clone()], &src_padded[range.clone()]);
+            assert_eq!(dst_got, dst_ref, "over_bgra8_row mismatch w={w} align={align}");
+
+            #[cfg(target_arch = "x86_64")]
+            if w % 4 == 0 {
+                let mut dst_sse = pattern_bytes(align + w * 4 + 3, 0x303 + w as u32);
+                super::x86::over_bgra8_row_sse2(&mut dst_sse[range.clone()], &src_padded[range.clone()]);
+                assert_eq!(dst_sse, dst_ref, "over_bgra8_row_sse2 mismatch w={w} align={align}");
+            }
+            #[cfg(target_arch = "x86_64")]
+            if w % 8 == 0 && std::arch::is_x86_feature_detected!("avx2") {
+                let mut dst_avx = pattern_bytes(align + w * 4 + 3, 0x303 + w as u32);
+                // SAFETY: AVX2 is verified above.
+                #[allow(unsafe_code)]
+                unsafe { super::x86::over_bgra8_row_avx2(&mut dst_avx[range.clone()], &src_padded[range.clone()]); }
+                assert_eq!(dst_avx, dst_ref, "over_bgra8_row_avx2 mismatch w={w} align={align}");
+            }
+
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            if w % 4 == 0 {
+                let mut dst_neon = pattern_bytes(align + w * 4 + 3, 0x303 + w as u32);
+                super::neon::over_bgra8_row_neon(&mut dst_neon[range.clone()], &src_padded[range.clone()]);
+                assert_eq!(dst_neon, dst_ref, "over_bgra8_row_neon mismatch w={w} align={align}");
+            }
+
+            for &op in opacities {
+                let mut by_ref = pattern_bytes(align + w * 4 + 3, 0x404 + w as u32);
+                let mut by_got = by_ref.clone();
+                scalar::over_bgra8_row_by(&mut by_ref[range.clone()], &src_padded[range.clone()], op);
+                lanes::over_bgra8_row_by(&mut by_got[range.clone()], &src_padded[range.clone()], op);
+                assert_eq!(by_got, by_ref, "over_bgra8_row_by mismatch w={w} align={align} op={op}");
+
+                #[cfg(target_arch = "x86_64")]
+                if w % 4 == 0 {
+                    let mut by_sse = pattern_bytes(align + w * 4 + 3, 0x404 + w as u32);
+                    super::x86::over_bgra8_row_by_sse2(&mut by_sse[range.clone()], &src_padded[range.clone()], op);
+                    assert_eq!(by_sse, by_ref, "over_bgra8_row_by_sse2 mismatch w={w} align={align} op={op}");
+                }
+                #[cfg(target_arch = "x86_64")]
+                if w % 8 == 0 && std::arch::is_x86_feature_detected!("avx2") {
+                    let mut by_avx = pattern_bytes(align + w * 4 + 3, 0x404 + w as u32);
+                    // SAFETY: AVX2 is verified above.
+                    #[allow(unsafe_code)]
+                    unsafe { super::x86::over_bgra8_row_by_avx2(&mut by_avx[range.clone()], &src_padded[range.clone()], op); }
+                    assert_eq!(by_avx, by_ref, "over_bgra8_row_by_avx2 mismatch w={w} align={align} op={op}");
+                }
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+                if w % 4 == 0 {
+                    let mut by_neon = pattern_bytes(align + w * 4 + 3, 0x404 + w as u32);
+                    super::neon::over_bgra8_row_by_neon(&mut by_neon[range.clone()], &src_padded[range.clone()], op);
+                    assert_eq!(by_neon, by_ref, "over_bgra8_row_by_neon mismatch w={w} align={align} op={op}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn composite_row_by_matches_scalar_oracle_across_gamut_and_widths() {
+    let widths: &[usize] = &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33];
+    let opacities: &[f32] = &[0.0, 1.0 / 255.0, 127.0 / 255.0, 0.5, 128.0 / 255.0, 254.0 / 255.0, 1.0];
+    let samples: &[[f32; 4]] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [0.5 / 255.0, 1.5 / 255.0, 2.5 / 255.0, 1.0 / 255.0],
+        [127.0 / 255.0, 127.5 / 255.0, 128.0 / 255.0, 127.0 / 255.0],
+        [128.0 / 255.0, 254.0 / 255.0, 255.0 / 255.0, 128.0 / 255.0],
+        [1.0, 0.5, 0.25, 1.0],
+        [-0.25, 1.25, 0.75, 254.0 / 255.0],
+    ];
+    for &w in widths {
+        let mut src = Vec::with_capacity(w);
+        for px in 0..w {
+            if px < 8 && w >= 16 {
+                src.push([0.0; 4]);
+            } else {
+                src.push(samples[px % samples.len()]);
+            }
+        }
+        for &op in opacities {
+            for align in 0..4 {
+                let range = align..align + w * 4;
+                let mut ref_buf = pattern_bytes(align + w * 4 + 3, 0x505 + w as u32);
+                let mut got_buf = ref_buf.clone();
+                scalar::composite_row_by(&mut ref_buf[range.clone()], &src, op);
+                lanes::composite_row_by(&mut got_buf[range.clone()], &src, op);
+                assert_eq!(got_buf, ref_buf, "composite_row_by mismatch w={w} align={align} op={op}");
+
+                #[cfg(target_arch = "x86_64")]
+                if w % 4 == 0 {
+                    let mut sse_buf = pattern_bytes(align + w * 4 + 3, 0x505 + w as u32);
+                    super::x86::composite_row_by_sse2(&mut sse_buf[range.clone()], &src, op);
+                    assert_eq!(sse_buf, ref_buf, "composite_row_by_sse2 mismatch w={w} align={align} op={op}");
+                }
+                #[cfg(target_arch = "x86_64")]
+                if w % 8 == 0 && std::arch::is_x86_feature_detected!("avx2") {
+                    let mut avx_buf = pattern_bytes(align + w * 4 + 3, 0x505 + w as u32);
+                    // SAFETY: AVX2 is verified above.
+                    #[allow(unsafe_code)]
+                    unsafe { super::x86::composite_row_by_avx2(&mut avx_buf[range.clone()], &src, op); }
+                    assert_eq!(avx_buf, ref_buf, "composite_row_by_avx2 mismatch w={w} align={align} op={op}");
+                }
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+                if w % 4 == 0 {
+                    let mut neon_buf = pattern_bytes(align + w * 4 + 3, 0x505 + w as u32);
+                    super::neon::composite_row_by_neon(&mut neon_buf[range.clone()], &src, op);
+                    assert_eq!(neon_buf, ref_buf, "composite_row_by_neon mismatch w={w} align={align} op={op}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn over_mask_row_matches_scalar_oracle_across_gammas_sparse_and_widths() {
+    let widths: &[usize] = &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33];
+    let gammas: &[f32] = &[0.0, 0.7, 1.0, 1.4, 2.2];
+    let fills: &[[f32; 4]] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0],
+        [0.45, 0.75, 0.95, 127.0 / 255.0],
+        [0.5, 0.25, 0.9, 128.0 / 255.0],
+        [0.9, 0.8, 0.7, 254.0 / 255.0],
+        [1.0, 0.6, 0.2, 1.0],
+    ];
+    for &e in gammas {
+        let lut = channel_lut(e);
+        for &fill in fills {
+            for &w in widths {
+                let mut mask = pattern_bytes(w, 0x606 + w as u32);
+                for (idx, m) in mask.iter_mut().enumerate() {
+                    if idx < 8 && w >= 16 {
+                        *m = 0;
+                    } else if idx % 3 == 0 {
+                        *m = 0;
+                    } else if idx % 5 == 0 {
+                        *m = 255;
+                    } else if idx % 7 == 0 {
+                        *m = 1;
+                    }
+                }
+                for align in 0..4 {
+                    let range = align..align + w * 4;
+                    let mut ref_buf = pattern_bytes(align + w * 4 + 3, 0x707 + w as u32);
+                    let mut got_buf = ref_buf.clone();
+                    let ref_drawn = scalar::over_mask_row(&mut ref_buf[range.clone()], &mask, fill, &lut);
+                    let got_drawn = lanes::over_mask_row(&mut got_buf[range.clone()], &mask, fill, &lut);
+                    assert_eq!(got_drawn, ref_drawn, "over_mask_row count mismatch e={e} w={w}");
+                    assert_eq!(got_buf, ref_buf, "over_mask_row pixels mismatch e={e} w={w} align={align}");
+
+                    #[cfg(target_arch = "x86_64")]
+                    if w % 4 == 0 {
+                        let mut sse_buf = pattern_bytes(align + w * 4 + 3, 0x707 + w as u32);
+                        let sse_drawn = super::x86::over_mask_row_sse2(&mut sse_buf[range.clone()], &mask, fill, &lut);
+                        assert_eq!(sse_drawn, ref_drawn);
+                        assert_eq!(sse_buf, ref_buf, "over_mask_row_sse2 mismatch e={e} w={w}");
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if w % 8 == 0 && std::arch::is_x86_feature_detected!("avx2") {
+                        let mut avx_buf = pattern_bytes(align + w * 4 + 3, 0x707 + w as u32);
+                        // SAFETY: AVX2 is verified above.
+                        #[allow(unsafe_code)]
+                        let avx_drawn = unsafe { super::x86::over_mask_row_avx2(&mut avx_buf[range.clone()], &mask, fill, &lut) };
+                        assert_eq!(avx_drawn, ref_drawn);
+                        assert_eq!(avx_buf, ref_buf, "over_mask_row_avx2 mismatch e={e} w={w}");
+                    }
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+                    if w % 4 == 0 {
+                        let mut neon_buf = pattern_bytes(align + w * 4 + 3, 0x707 + w as u32);
+                        let neon_drawn = super::neon::over_mask_row_neon(&mut neon_buf[range.clone()], &mask, fill, &lut);
+                        assert_eq!(neon_drawn, ref_drawn);
+                        assert_eq!(neon_buf, ref_buf, "over_mask_row_neon mismatch e={e} w={w}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn over_lcd_row_matches_scalar_oracle_across_epsilon_gammas_and_widths() {
+    let widths: &[usize] = &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33];
+    // Include high exponent (8.0) so small non-zero triplets fall below `LCD_MEAN_EPSILON`.
+    let gammas: &[f32] = &[0.5, 1.0, 1.4, 2.2, 8.0];
+    let fills: &[[f32; 4]] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0 / 255.0, 0.5, 1.0, 1.0 / 255.0],
+        [0.8, 0.5, 0.2, 127.0 / 255.0],
+        [0.2, 0.7, 0.9, 128.0 / 255.0],
+        [0.95, 0.9, 0.85, 254.0 / 255.0],
+        [1.0, 1.0, 1.0, 1.0],
+    ];
+    for &e in gammas {
+        let ch = channel_lut(e);
+        let mean = lcd_mean_lut(e);
+        for &fill in fills {
+            for &w in widths {
+                let mut mask = pattern_bytes(w * 3, 0x808 + w as u32);
+                for px in 0..w {
+                    let off = px * 3;
+                    if px < 8 && w >= 16 {
+                        mask[off..off + 3].fill(0);
+                    } else if px % 4 == 0 {
+                        mask[off..off + 3].fill(0);
+                    } else if px % 5 == 0 {
+                        // Tiny non-zero triplet that trips `mean < LCD_MEAN_EPSILON` at e=8.0.
+                        mask[off] = 1;
+                        mask[off + 1] = 0;
+                        mask[off + 2] = 0;
+                    } else if px % 7 == 0 {
+                        mask[off..off + 3].fill(255);
+                    }
+                }
+                for align in 0..4 {
+                    let range = align..align + w * 4;
+                    let mut ref_buf = pattern_bytes(align + w * 4 + 3, 0x909 + w as u32);
+                    let mut got_buf = ref_buf.clone();
+                    let ref_drawn = scalar::over_lcd_row(&mut ref_buf[range.clone()], &mask, fill, &ch, &mean);
+                    let got_drawn = lanes::over_lcd_row(&mut got_buf[range.clone()], &mask, fill, &ch, &mean);
+                    assert_eq!(got_drawn, ref_drawn, "over_lcd_row count mismatch e={e} w={w}");
+                    assert_eq!(got_buf, ref_buf, "over_lcd_row pixels mismatch e={e} w={w} align={align}");
+
+                    #[cfg(target_arch = "x86_64")]
+                    if w % 4 == 0 {
+                        let mut sse_buf = pattern_bytes(align + w * 4 + 3, 0x909 + w as u32);
+                        let sse_drawn = super::x86::over_lcd_row_sse2(&mut sse_buf[range.clone()], &mask, fill, &ch, &mean);
+                        assert_eq!(sse_drawn, ref_drawn);
+                        assert_eq!(sse_buf, ref_buf, "over_lcd_row_sse2 mismatch e={e} w={w}");
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if w % 8 == 0 && std::arch::is_x86_feature_detected!("avx2") {
+                        let mut avx_buf = pattern_bytes(align + w * 4 + 3, 0x909 + w as u32);
+                        // SAFETY: AVX2 is verified above.
+                        #[allow(unsafe_code)]
+                        let avx_drawn = unsafe { super::x86::over_lcd_row_avx2(&mut avx_buf[range.clone()], &mask, fill, &ch, &mean) };
+                        assert_eq!(avx_drawn, ref_drawn);
+                        assert_eq!(avx_buf, ref_buf, "over_lcd_row_avx2 mismatch e={e} w={w}");
+                    }
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+                    if w % 4 == 0 {
+                        let mut neon_buf = pattern_bytes(align + w * 4 + 3, 0x909 + w as u32);
+                        let neon_drawn = super::neon::over_lcd_row_neon(&mut neon_buf[range.clone()], &mask, fill, &ch, &mean);
+                        assert_eq!(neon_drawn, ref_drawn);
+                        assert_eq!(neon_buf, ref_buf, "over_lcd_row_neon mismatch e={e} w={w}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -9,6 +9,7 @@ mod fp16;
 mod glyph;
 mod image;
 mod layers;
+mod scratch;
 mod segments;
 mod shapes;
 mod surface;
@@ -18,11 +19,18 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glyph::Pow;
+use scratch::Scratch;
 use segments::{Occluder, Segment, centres, row_segments};
 use surface::Surface;
 
 pub(super) use exec::{Exec, Spawn};
 pub(super) use fp16::{f16, f16x4};
+pub(super) use glyph::LCD_MEAN_ENTRIES;
+#[cfg(test)]
+pub(super) use glyph::lcd_mean_exact;
+pub(super) use scratch::ScratchPool;
+#[cfg(test)]
+pub(super) use scratch::ScratchPoolStats;
 
 use super::bin::{Bins, Solid, TILE_H, TILE_W, interior, intersect};
 use super::backdrop;
@@ -60,50 +68,76 @@ pub(super) fn run_with_cache(
     // Each record's blur, or None when no tile painted this frame shows it.
     let mut blurred: Vec<Option<backdrop::Blurred>> = Vec::with_capacity(bins.blurs.len());
     // A backdrop blur splits the frame: what's under it is painted everywhere first.
-    let cuts: Vec<u32> = bins.blurs.iter().map(|(n, _)| *n).chain([u32::MAX]).collect();
     let mut from = 0;
-    for (phase, &until) in cuts.iter().enumerate() {
+    let scratch_pool = exec.scratch_pool();
+    for phase in 0..=bins.blurs.len() {
+        let until = bins.blurs.get(phase).map_or(u32::MAX, |(n, _)| *n);
         let next = AtomicUsize::new(0);
         let done = &blurred;
         let sums = Mutex::new(Report::default());
-        let worker = || {
+        let worker = |slot: usize| {
             let mut stats = Report::default();
-            let mut pow = Pow::default();
-            let mut layers: Vec<Scratch> = Vec::new();
-            let mut occ: Vec<Occluder> = Vec::new();
-            let mut painter = Painter { scene, bins, surface, stats: &mut stats, pow: &mut pow, layers: &mut layers, depth: 0, tile: [0; 4],
-                occ: &mut occ, occ_row_mask: Vec::new(), occ_cursor: 0, active_occ: Vec::new(),
-                n: 0, breaks: Vec::new(), segs: Vec::new(), blurred: done, turned: &turned, cached };
-            // A big sparse frame goes out a page-wide run of tiles at a time (16 tiles: 1,024
-            // pixels of each row, about a page), so threads fault in pages of their own rather
-            // than all queuing on the same ones (a fresh buffer: 12,969 to 9,992 µs); a small or
-            // instance-dense frame goes one tile at a time so skewed canvases stay balanced.
-            let chunk = if tiles.len() > 512 && bins.len() <= tiles.len().saturating_mul(64) { 16 } else { 1 };
-            loop {
-                let at = next.fetch_add(chunk, Ordering::Relaxed);
-                if at >= tiles.len() { break; }
-                for &t in &tiles[at..(at + chunk).min(tiles.len())] {
-                let t = t as usize;
-                let began = crate::time::now();
-                painter.tile = painter.tile_rect(t as u32 % bins.cols, t as u32 / bins.cols);
-                if phase == 0 && !bins.covered[t] {
-                    painter.surface.fill(painter.tile, clear);
-                    painter.stats.cleared += 1;
+            {
+                let mut guard = match scratch_pool {
+                    Some(bank) => bank.checkout(slot),
+                    None => ScratchPool::checkout_detached(),
+                };
+                let scratch = &mut *guard;
+                let mut painter = Painter {
+                    scene,
+                    bins,
+                    surface,
+                    stats: &mut stats,
+                    pow: &mut scratch.pow,
+                    layers: &mut scratch.layers,
+                    depth: 0,
+                    tile: [0; 4],
+                    occ: &mut scratch.occ,
+                    occ_row_mask: std::mem::take(&mut scratch.occ_row_mask),
+                    occ_cursor: 0,
+                    active_occ: std::mem::take(&mut scratch.active_occ),
+                    n: 0,
+                    breaks: std::mem::take(&mut scratch.breaks),
+                    segs: std::mem::take(&mut scratch.segs),
+                    blurred: done,
+                    turned: &turned,
+                    cached,
+                };
+                // A big sparse frame goes out a page-wide run of tiles at a time (16 tiles: 1,024
+                // pixels of each row, about a page), so threads fault in pages of their own rather
+                // than all queuing on the same ones (a fresh buffer: 12,969 to 9,992 µs); a small or
+                // instance-dense frame goes one tile at a time so skewed canvases stay balanced.
+                let chunk = if tiles.len() > 512 && bins.len() <= tiles.len().saturating_mul(64) { 16 } else { 1 };
+                loop {
+                    let at = next.fetch_add(chunk, Ordering::Relaxed);
+                    if at >= tiles.len() { break; }
+                    for &t in &tiles[at..(at + chunk).min(tiles.len())] {
+                        let t = t as usize;
+                        let began = crate::time::now();
+                        painter.tile = painter.tile_rect(t as u32 % bins.cols, t as u32 / bins.cols);
+                        if phase == 0 && !bins.covered[t] {
+                            painter.surface.fill(painter.tile, clear);
+                            painter.stats.cleared += 1;
+                        }
+                        let list = bins.tile(t);
+                        let (a, b) = (list.partition_point(|&n| n < from), list.partition_point(|&n| n < until));
+                        painter.occluders(&list[a..b]);
+                        for &n in &list[a..b] {
+                            let b = bins.bounds[n as usize];
+                            let tile = painter.tile;
+                            let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
+                            if r[2] > r[0] && r[3] > r[1] { painter.draw(n, r); }
+                        }
+                        painter.depth = 0;
+                        painter.stats.slowest_tile_ns = painter.stats.slowest_tile_ns.max(super::ns(began.elapsed()));
+                    }
                 }
-                let list = bins.tile(t);
-                let (a, b) = (list.partition_point(|&n| n < from), list.partition_point(|&n| n < until));
-                painter.occluders(&list[a..b]);
-                for &n in &list[a..b] {
-                    let b = bins.bounds[n as usize];
-                    let tile = painter.tile;
-                    let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
-                    if r[2] > r[0] && r[3] > r[1] { painter.draw(n, r); }
-                }
-                painter.depth = 0;
-                painter.stats.slowest_tile_ns = painter.stats.slowest_tile_ns.max(super::ns(began.elapsed()));
-                }
+                let Painter { occ_row_mask, active_occ, breaks, segs, .. } = painter;
+                scratch.occ_row_mask = occ_row_mask;
+                scratch.active_occ = active_occ;
+                scratch.breaks = breaks;
+                scratch.segs = segs;
             }
-            drop(painter);
             let mut s = sums.lock().unwrap_or_else(|e| e.into_inner());
             s.span_px += stats.span_px;
             s.shaded_px += stats.shaded_px;
@@ -111,7 +145,7 @@ pub(super) fn run_with_cache(
             s.cleared += stats.cleared;
             s.slowest_tile_ns = s.slowest_tile_ns.max(stats.slowest_tile_ns);
         };
-        exec.run(&worker);
+        exec.run_indexed(&worker);
         let s = sums.into_inner().unwrap_or_else(|e| e.into_inner());
         report.span_px += s.span_px;
         report.shaded_px += s.shaded_px;
@@ -136,15 +170,6 @@ pub(super) fn run_with_cache(
         from = until;
     }
     report
-}
-
-/// A layer's target over one tile: premultiplied RGBA as `Rgba16Float` holds it, cleared to
-/// zero, and how it blends what's drawn into it.
-struct Scratch {
-    px: Vec<[f32; 4]>,
-    additive: bool,
-    /// The plan it draws (`Bins::layers`).
-    plan: usize,
 }
 
 struct Painter<'p, 's> {

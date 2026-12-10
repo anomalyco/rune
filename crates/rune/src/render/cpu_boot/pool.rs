@@ -8,12 +8,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use super::raster::ScratchPool;
+
 #[cfg(test)]
 #[path = "pool_tests.rs"]
 mod tests;
 
-/// A job: run by every thread of the pool and by the caller.
-type Job = dyn Fn() + Sync;
+/// A job: run by every thread of the pool (`1..=workers`) and by the caller (`0`).
+type Job = dyn Fn(usize) + Sync;
 
 struct Shared {
     state: Mutex<State>,
@@ -42,6 +44,7 @@ unsafe impl Send for JobRef {}
 pub struct Pool {
     shared: Arc<Shared>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    scratch: ScratchPool,
 }
 
 struct Worker {
@@ -72,22 +75,40 @@ impl Pool {
             let Ok(handle) = spawn(format!("rune-cpu-paint-{k}"), worker) else { break };
             workers.push(handle);
         }
-        Pool { shared, workers }
+        let scratch = ScratchPool::new(workers.len() + 1);
+        Pool { shared, workers, scratch }
     }
 
     /// Threads a job runs on, the caller included.
     pub fn threads(&self) -> usize { self.workers.len() + 1 }
 
+    /// Reusable per-worker and caller rasterization scratch bank owned by this pool.
+    pub(super) fn scratch_pool(&self) -> &ScratchPool { &self.scratch }
+
+    /// Periodic soft trim of retained worker and caller scratch buffers.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+    pub(super) fn trim_scratch(&self) { self.scratch.trim_soft(); }
+
+    /// Releases retained worker and caller scratch buffers on window rest.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+    pub(super) fn give_back_scratch(&self, all: bool) { self.scratch.give_back(all); }
+
     /// Runs `job` on the caller and on `extra` workers (at most all of them), returning once all
     /// have finished it.
     pub fn run(&self, extra: usize, job: &(dyn Fn() + Sync + '_)) {
+        self.run_indexed(extra, &|_| job());
+    }
+
+    /// Runs `job` on the caller (slot `0`) and on `extra` workers (slots `1..=extra`), returning
+    /// once all have finished it.
+    pub(super) fn run_indexed(&self, extra: usize, job: &(dyn Fn(usize) + Sync + '_)) {
         let extra = extra.min(self.workers.len());
-        if extra == 0 { return job(); }
+        if extra == 0 { return job(0); }
         // SAFETY: only the trait-object lifetime is erased in raw-pointer land (without forging a
-        // `&'static` reference); `run` doesn't return or unwind before `running` is back to zero
-        // (`Join`), so no worker holds the pointer past this call.
+        // `&'static` reference); `run_indexed` doesn't return or unwind before `running` is back
+        // to zero (`Join`), so no worker holds the pointer past this call.
         let erased: *const Job = unsafe {
-            std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const Job>(std::ptr::from_ref(job))
+            std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const Job>(std::ptr::from_ref(job))
         };
         {
             let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -95,16 +116,16 @@ impl Pool {
                 // A job already in flight (this call is inside it): run this one in place, without
                 // the lock, which it may need to run the pool again.
                 drop(s);
-                return job();
+                return job(0);
             };
             self.shared.running.store(extra, Ordering::Release);
             *s = State::Working { round: round + 1, job: JobRef(erased), wanted: extra };
         }
-        // From here the workers may hold the pointer: however `run` leaves, panicking included,
-        // `Join` waits for them first.
+        // From here the workers may hold the pointer: however `run_indexed` leaves, panicking
+        // included, `Join` waits for them first.
         let _join = Join(&self.shared);
         self.shared.wake.notify_all();
-        job();
+        job(0);
     }
 }
 
@@ -140,10 +161,10 @@ fn work(shared: &Shared, k: usize) {
                 s = shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
             }
         };
-        // SAFETY: `run` keeps the job alive until `running` reaches zero, which this decrement
-        // can only do after the call returns.
+        // SAFETY: `run_indexed` keeps the job alive until `running` reaches zero, which this
+        // decrement can only do after the call returns.
         // A panic in a job is the caller's to see; the count must still go down.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*job.0)() })).ok();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*job.0)(k) })).ok();
         if shared.running.fetch_sub(1, Ordering::AcqRel) == 1 {
             let _guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             shared.done.notify_all();

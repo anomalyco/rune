@@ -389,3 +389,43 @@ fn raster_extra_threads_scales_with_dense_localized_damage() {
     assert_eq!(raster_extra_threads(8, &[0], &dense_bins), 0);
     assert_eq!(raster_extra_threads(1, &[0, 1, 2, 3], &dense_bins), 0);
 }
+
+#[test]
+fn cpu_painter_reuses_worker_and_caller_scratch_and_releases_on_give_back() {
+    let size = (512u32, 256u32); // 8x8 = 64 tiles -> wakes worker 1 on a 2-thread pool
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(2);
+    assert_eq!(painter.scratch_stats().slots, 2);
+    assert_eq!(painter.scratch_stats().populated, 0);
+
+    let mut buf = vec![0u8; size.0 as usize * size.1 as usize * 4];
+    for frame in 0..4u32 {
+        let shade = 0.2 + frame as f32 * 0.15;
+        let insts = [
+            rect([0.0, 0.0, 512.0, 256.0], [shade, 0.3, 0.5, 1.0]),
+            rect([16.0, 16.0, 480.0, 224.0], [0.8, 0.2, 0.4, 0.5]),
+        ];
+        let scene = Scene::new(&insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).expect("paint");
+        assert_eq!(buf, full_frame(&insts, size), "frame {frame} drifted from full_frame");
+    }
+    let warm = painter.scratch_stats();
+    assert!(warm.populated >= 1 && warm.populated <= 2);
+    assert!(warm.hits >= 3, "expected steady-state scratch reuse hits, got {warm:?}");
+    let misses_after_warm = warm.misses;
+
+    // One more full-frame repaint must hit existing worker/caller slots with zero new misses.
+    let insts = [rect([0.0, 0.0, 512.0, 256.0], [0.9, 0.6, 0.1, 1.0])];
+    let scene = Scene::new(&insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+    painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).expect("paint");
+    let after = painter.scratch_stats();
+    assert_eq!(after.misses, misses_after_warm, "steady repaint must not allocate new scratch slots");
+    assert!(after.hits > warm.hits);
+
+    // Hidden rest give_back(true) drops all retained worker & caller scratch buffers.
+    let mut resident = std::collections::HashMap::new();
+    painter.give_back(true, &mut resident);
+    let rested = painter.scratch_stats();
+    assert_eq!(rested.populated, 0);
+    assert_eq!(rested.retained_bytes, 0);
+}
