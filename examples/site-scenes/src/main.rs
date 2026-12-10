@@ -281,7 +281,8 @@ fn light(ctx: &mut Ctx, t: f32, build: impl FnOnce(&mut Paint, f32, f32)) -> Vec
     let k = S;
     // The key light sways slowly above and to the left; a faint blue fill from behind.
     let a = -2.25 + 0.12 * (t * 0.5).sin();
-    let key = Light::point((cx + 150.0 * a.cos()) * k, (cy + 130.0 * a.sin()) * k, 200.0 * k)
+    let (sin, cos) = a.sin_cos();
+    let key = Light::point((cx + 150.0 * cos) * k, (cy + 130.0 * sin) * k, 200.0 * k)
         .color(lin(oklch(0.97, 0.012, HUE)))
         .intensity(2.6)
         .radius(40.0 * k)

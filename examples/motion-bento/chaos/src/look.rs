@@ -21,8 +21,8 @@ impl Lch {
 
     /// OKLab (L, a, b): the space both builds interpolate colour in.
     pub fn lab(self) -> [f32; 3] {
-        let h = self.h.to_radians();
-        [self.l, self.c * h.cos(), self.c * h.sin()]
+        let (sin, cos) = self.h.to_radians().sin_cos();
+        [self.l, self.c * cos, self.c * sin]
     }
 
     /// Gamma-encoded sRGB, clamped to the gamut, with alpha.

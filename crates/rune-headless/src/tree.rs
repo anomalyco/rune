@@ -18,6 +18,7 @@ pub use builder::{
 use std::cell::{Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use rune::{El, Key, KeyEvent, Mods, Tx};
 
@@ -282,15 +283,19 @@ impl TreeState {
     /// Inserts `id` under `parent` (`None` for top level). Returns `false` if `id` already exists
     /// or `parent` is missing.
     pub fn insert(&mut self, parent: Option<&str>, id: String, branch: bool) -> bool {
-        if self.index.contains_key(&id) { return false; }
         let parent = match parent {
             Some(p) => match self.index.get(p) { Some(&p) => Some(p), None => return false },
             None => None,
         };
         let i = self.nodes.len();
+        // One probe: a vacant slot both proves `id` is new and records its index.
+        let Entry::Vacant(slot) = self.index.entry(id) else {
+            return false;
+        };
+        let id = slot.key().clone();
+        slot.insert(i);
         let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
         match parent { Some(p) => self.nodes[p].children.push(i), None => self.roots.push(i) }
-        self.index.insert(id.clone(), i);
         self.nodes.push(NodeMeta { id, parent, children: Vec::new(), depth, branch, open: false, selected: false });
         if let Some(f) = &mut self.filter {
             f.shown.push(Shown::Hidden);
