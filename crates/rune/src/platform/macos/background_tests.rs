@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Color, Env, Runtime, el};
+use crate::{Color, Env, MacColorSpace, Runtime, el};
 
 fn assert_srgb_close(actual: [f32; 4], expected: [f32; 4]) {
     for i in 0..4 {
@@ -21,8 +21,17 @@ fn opaque_input(clear_color: [f32; 4], srgb_blend: bool) -> WindowBackgroundInpu
         has_root: true,
         clear_color,
         srgb_blend,
+        color_space: MacColorSpace::Srgb,
         wide_color: false,
     }
+}
+
+fn srgb_bg(rgba: [f32; 4]) -> WindowBackground {
+    WindowBackground { rgba, space: BackgroundColorSpace::Srgb }
+}
+
+fn device_bg(rgba: [f32; 4]) -> WindowBackground {
+    WindowBackground { rgba, space: BackgroundColorSpace::DeviceRgb }
 }
 
 #[test]
@@ -97,26 +106,68 @@ fn sync_deduplicates_steady_state_frames_and_tracks_theme_switches() {
     // Before first tree build: emit nothing and do not poison cache.
     let mut unbuilt = opaque_input([0.0, 0.0, 0.0, 1.0], true);
     unbuilt.has_root = false;
-    assert_eq!(sync.next_opaque_srgb(unbuilt), None);
+    assert_eq!(sync.next_opaque(unbuilt), None);
 
     // First built dark frame writes once.
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark_srgb, true)), Some(dark_srgb));
+    assert_eq!(sync.next_opaque(opaque_input(dark_srgb, true)), Some(srgb_bg(dark_srgb)));
 
     // Steady-state unchanged frames produce zero writes.
     for _ in 0..100 {
-        assert_eq!(sync.next_opaque_srgb(opaque_input(dark_srgb, true)), None);
+        assert_eq!(sync.next_opaque(opaque_input(dark_srgb, true)), None);
     }
 
     // Switching srgb_blend with the same logical color resolves bit-identically -> zero writes.
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark_linear, false)), None);
+    assert_eq!(sync.next_opaque(opaque_input(dark_linear, false)), None);
 
     // Dark -> Light theme switch writes once, then settles.
-    assert_eq!(sync.next_opaque_srgb(opaque_input(light_srgb, true)), Some(light_srgb));
-    assert_eq!(sync.next_opaque_srgb(opaque_input(light_srgb, true)), None);
+    assert_eq!(sync.next_opaque(opaque_input(light_srgb, true)), Some(srgb_bg(light_srgb)));
+    assert_eq!(sync.next_opaque(opaque_input(light_srgb, true)), None);
 
     // Light -> Dark switch writes once, then settles.
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark_srgb, true)), Some(dark_srgb));
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark_srgb, true)), None);
+    assert_eq!(sync.next_opaque(opaque_input(dark_srgb, true)), Some(srgb_bg(dark_srgb)));
+    assert_eq!(sync.next_opaque(opaque_input(dark_srgb, true)), None);
+}
+
+#[test]
+fn sync_selects_device_rgb_for_unmanaged_sdr_and_invalidates_dedup_on_color_space_toggle() {
+    assert_eq!(BackgroundColorSpace::resolve(MacColorSpace::Srgb, false), BackgroundColorSpace::Srgb);
+    assert_eq!(
+        BackgroundColorSpace::resolve(MacColorSpace::Unmanaged, false),
+        BackgroundColorSpace::DeviceRgb,
+    );
+    assert_eq!(BackgroundColorSpace::resolve(MacColorSpace::Srgb, true), BackgroundColorSpace::Srgb);
+    assert_eq!(
+        BackgroundColorSpace::resolve(MacColorSpace::Unmanaged, true),
+        BackgroundColorSpace::Srgb,
+    );
+
+    let mut sync = WindowBackgroundSync::default();
+    let dark = [18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 1.0];
+
+    let srgb_in = opaque_input(dark, true);
+    let mut unmanaged_in = opaque_input(dark, true);
+    unmanaged_in.color_space = MacColorSpace::Unmanaged;
+
+    // Managed SDR selects `BackgroundColorSpace::Srgb` and deduplicates steady state.
+    let first = sync.next_opaque(srgb_in).expect("initial managed sRGB frame must apply");
+    assert_eq!(first.rgba, dark);
+    assert_eq!(first.space, BackgroundColorSpace::Srgb);
+    assert_eq!(sync.next_opaque(srgb_in), None);
+
+    // Switching managed -> unmanaged with the exact same RGBA invalidates `last_bg` and emits `DeviceRgb`.
+    assert_eq!(sync.next_opaque(unmanaged_in), Some(device_bg(dark)));
+    assert_eq!(sync.next_opaque(unmanaged_in), None);
+
+    // Switching unmanaged -> managed with the exact same RGBA invalidates `last_bg` and emits `Srgb`.
+    assert_eq!(sync.next_opaque(srgb_in), Some(srgb_bg(dark)));
+    assert_eq!(sync.next_opaque(srgb_in), None);
+
+    // Switching unmanaged SDR -> wide-color extended sRGB invalidates `last_bg` and emits `Srgb`.
+    assert_eq!(sync.next_opaque(unmanaged_in), Some(device_bg(dark)));
+    let mut wide_unmanaged = unmanaged_in;
+    wide_unmanaged.wide_color = true;
+    assert_eq!(sync.next_opaque(wide_unmanaged), Some(srgb_bg(dark)));
+    assert_eq!(sync.next_opaque(wide_unmanaged), None);
 }
 
 #[test]
@@ -125,53 +176,53 @@ fn sync_suppresses_and_resets_for_transparent_panel_and_native_materials_then_re
     let dark = [18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 1.0];
 
     // Start opaque dark.
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), Some(dark));
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), None);
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), Some(srgb_bg(dark)));
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), None);
 
     // Transition to transparent (options_transparent): must suppress and reset cache.
     let mut transp = opaque_input([0.0, 0.0, 0.0, 0.0], true);
     transp.options_transparent = true;
     transp.runtime_transparent = true;
-    assert_eq!(sync.next_opaque_srgb(transp), None);
+    assert_eq!(sync.next_opaque(transp), None);
 
     // Even if clear_color has alpha 1.0 while options_transparent is true (e.g. fallback),
     // transparent NSWindow must never be overwritten.
     let mut transp_fallback = opaque_input(dark, true);
     transp_fallback.options_transparent = true;
-    assert_eq!(sync.next_opaque_srgb(transp_fallback), None);
+    assert_eq!(sync.next_opaque(transp_fallback), None);
 
     // Returning to opaque with the exact same dark color MUST re-apply (overwriting winit's
     // `NSColor.windowBackgroundColor`).
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), Some(dark));
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), None);
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), Some(srgb_bg(dark)));
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), None);
 
     // Native SystemMaterial / glass / vibrancy active: suppresses and resets cache.
     let mut glass = opaque_input(dark, true);
     glass.has_native_materials = true;
-    assert_eq!(sync.next_opaque_srgb(glass), None);
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), Some(dark));
+    assert_eq!(sync.next_opaque(glass), None);
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), Some(srgb_bg(dark)));
 
     // Adopted NSPanel (overlay / launcher panel): suppresses and resets cache.
     let mut panel = opaque_input(dark, true);
     panel.is_panel = true;
-    assert_eq!(sync.next_opaque_srgb(panel), None);
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), Some(dark));
+    assert_eq!(sync.next_opaque(panel), None);
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), Some(srgb_bg(dark)));
 
     // Non-opaque clear_color alpha (< 1.0 or NaN): suppresses and resets cache.
-    assert_eq!(sync.next_opaque_srgb(opaque_input([0.0, 0.0, 0.0, 0.0], true)), None);
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), Some(dark));
-    assert_eq!(sync.next_opaque_srgb(opaque_input([0.0, 0.0, 0.0, f32::NAN], true)), None);
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), Some(dark));
+    assert_eq!(sync.next_opaque(opaque_input([0.0, 0.0, 0.0, 0.0], true)), None);
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), Some(srgb_bg(dark)));
+    assert_eq!(sync.next_opaque(opaque_input([0.0, 0.0, 0.0, f32::NAN], true)), None);
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), Some(srgb_bg(dark)));
 
     // Explicit reset (e.g. failed transparency reconfigure rollback) forces re-apply.
     sync.reset();
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), Some(dark));
-    assert_eq!(sync.next_opaque_srgb(opaque_input(dark, true)), None);
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), Some(srgb_bg(dark)));
+    assert_eq!(sync.next_opaque(opaque_input(dark, true)), None);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_target_seam_sets_srgb_nscolor_only_when_window_is_opaque() {
+fn macos_target_seam_sets_srgb_and_device_rgb_nscolor_only_when_window_is_opaque() {
     use std::cell::{Cell, RefCell};
     use objc2::rc::Retained;
     use objc2_app_kit::{NSColor, NSColorSpace};
@@ -202,7 +253,7 @@ fn macos_target_seam_sets_srgb_nscolor_only_when_window_is_opaque() {
     // Opaque window receives exact sRGB dark color in an sRGB color space
     // (AppKit uses extendedSRGBColorSpace on modern macOS SDKs).
     let dark = [18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 1.0];
-    assert!(native::apply_opaque_srgb_to(&win, dark));
+    assert!(native::apply_opaque_to(&win, srgb_bg(dark)));
     assert_eq!(win.calls.get(), 1);
     {
         let applied = win.color.borrow();
@@ -219,10 +270,23 @@ fn macos_target_seam_sets_srgb_nscolor_only_when_window_is_opaque() {
         assert!((applied.alphaComponent() - 1.0).abs() < 1e-6);
     }
 
+    // Unmanaged SDR (`BackgroundColorSpace::DeviceRgb`) uses `deviceRGBColorSpace`.
+    assert!(native::apply_opaque_to(&win, device_bg(dark)));
+    assert_eq!(win.calls.get(), 2);
+    {
+        let applied = win.color.borrow();
+        let applied = applied.as_deref().expect("unmanaged opaque window must receive NSColor");
+        assert_eq!(applied.colorSpace(), NSColorSpace::deviceRGBColorSpace());
+        assert!((applied.redComponent() - f64::from(dark[0])).abs() < 1e-6);
+        assert!((applied.greenComponent() - f64::from(dark[1])).abs() < 1e-6);
+        assert!((applied.blueComponent() - f64::from(dark[2])).abs() < 1e-6);
+        assert!((applied.alphaComponent() - 1.0).abs() < 1e-6);
+    }
+
     // Extended sRGB (wide color) preserves extendedSRGBColorSpace.
     let wide = [1.2, -0.05, 0.25, 1.0];
-    assert!(native::apply_opaque_srgb_to(&win, wide));
-    assert_eq!(win.calls.get(), 2);
+    assert!(native::apply_opaque_to(&win, srgb_bg(wide)));
+    assert_eq!(win.calls.get(), 3);
     {
         let applied = win.color.borrow();
         let applied = applied.as_deref().expect("wide-color opaque window must receive NSColor");
@@ -234,6 +298,7 @@ fn macos_target_seam_sets_srgb_nscolor_only_when_window_is_opaque() {
 
     // Non-opaque window skips `setBackgroundColor:` completely, preserving `clearColor()`.
     win.opaque.set(false);
-    assert!(!native::apply_opaque_srgb_to(&win, [1.0, 1.0, 1.0, 1.0]));
-    assert_eq!(win.calls.get(), 2);
+    assert!(!native::apply_opaque_to(&win, srgb_bg([1.0, 1.0, 1.0, 1.0])));
+    assert!(!native::apply_opaque_to(&win, device_bg([1.0, 1.0, 1.0, 1.0])));
+    assert_eq!(win.calls.get(), 3);
 }

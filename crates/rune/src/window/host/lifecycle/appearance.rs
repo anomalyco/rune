@@ -368,9 +368,10 @@ impl Host {
     }
 
     /// Synchronizes an opaque macOS `NSWindow.backgroundColor` with the runtime's root
-    /// `clear_color()` in exact sRGB. Steady-state frames with an unchanged clear color perform
-    /// zero Objective-C calls; transparent, panel, and native-material windows reset the cache and
-    /// preserve `NSColor::clearColor()`.
+    /// `clear_color()` in the window's active color space (managed sRGB / extended sRGB, or device
+    /// RGB for `MacColorSpace::Unmanaged` SDR). Steady-state frames with an unchanged clear color
+    /// and color space perform zero Objective-C calls; transparent, panel, and native-material
+    /// windows reset the cache and preserve `NSColor::clearColor()`.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn sync_macos_window_background(&mut self) {
         let Some(w) = self.win.as_mut() else {
@@ -385,10 +386,11 @@ impl Host {
             has_root: rt.tree.nodes.get(rt.tree.app_root()).is_some(),
             clear_color: rt.clear_color(),
             srgb_blend: rt.srgb_blend(),
+            color_space: self.macos_window.color_space,
             wide_color: crate::window::is_wide_color_config(&w.config),
         };
-        if let Some(srgb) = w.native.background_color.next_opaque_srgb(input)
-            && !crate::platform::macos::background::apply_window_background_srgb(&w.window, srgb)
+        if let Some(bg) = w.native.background_color.next_opaque(input)
+            && !crate::platform::macos::background::apply_window_background(&w.window, bg)
         {
             w.native.background_color.reset();
         }
