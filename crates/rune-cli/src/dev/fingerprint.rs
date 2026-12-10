@@ -62,7 +62,8 @@ fn clear_legacy_fingerprints(fp_root: &Path, app_package: &str) -> usize {
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(pkg) = strip_hex_hash_suffix(&name.to_string_lossy()) else {
+        let name = name.to_string_lossy();
+        let Some(pkg) = strip_hex_hash_suffix(&name) else {
             continue;
         };
         if !should_bust_crate(pkg, app_package) || !entry_is_dir(&entry) {
