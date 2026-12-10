@@ -336,6 +336,11 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
             let (ov_len, stream_len) = super::test_overflow_cache_counts();
             assert_eq!(ov_len, after_seed_overflow_entries, "growing streaming step {i} must not thrash OverflowCache");
             assert_eq!(stream_len, 1);
+        } else if i == 7 {
+            // Settled `digest: None` redraw after `prefix_overflows` skips OverflowCache::insert.
+            let ov_before = super::test_overflow_cache_counts().0;
+            assert!(super::code_overflows_at(src, None, font, width, inset, pad_x, scale));
+            assert_eq!(super::test_overflow_cache_counts().0, ov_before);
         }
     }
 

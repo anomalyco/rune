@@ -312,7 +312,8 @@ impl CachedStream {
         let matched = prefix[..n] == self.settled_head[..n]
             && prefix[self.settled_bytes - n..] == self.settled_tail[..n]
             && self.settled_hash.matches(prefix);
-        debug_assert_eq!(matched, self.continues_slow(code));
+        #[cfg(debug_assertions)]
+        assert_eq!(matched, self.continues_slow(code));
         matched
     }
 

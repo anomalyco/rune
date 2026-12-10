@@ -950,15 +950,24 @@ fn cached_stream_continues_handles_append_mid_edit_shrink_and_line_endings() {
 
     // Changing a settled line ending (`\n` -> `\r\n`), shrinking, or crossing UTF-8 boundaries rejects.
     let lf_to_crlf = grown.replacen('\n', "\r\n", 1);
+    assert!(lf_to_crlf.len() >= base.len());
     assert!(!cs.continues(&lf_to_crlf));
     assert!(!cs.continues(&base[..32]));
     assert!(!cs.continues(""));
-    let utf8_cross = format!("a{}", "é".repeat(base.len()));
+    let settled_len = base.len() + "let tail = 42;\n".len();
+    let utf8_cross = if settled_len % 2 == 0 {
+        format!("a{}", "é".repeat(settled_len))
+    } else {
+        "é".repeat(settled_len)
+    };
+    assert!(!utf8_cross.is_char_boundary(settled_len));
     assert!(!cs.continues(&utf8_cross));
 
-    // CRLF-settled streams continue on CRLF appends and reject LF conversion.
+    // CRLF-settled streams continue on CRLF appends and reject LF conversion even when long enough.
     let crlf = format!("{head}\r\n{mid}\r\n");
     let mut cs_crlf = CachedStream::from_code(lang, &crlf);
     assert!(cs_crlf.continues(&format!("{crlf}let x = 1;")));
-    assert!(!cs_crlf.continues(&crlf.replace("\r\n", "\n")));
+    let crlf_to_lf = format!("{}let x = 1;", crlf.replace("\r\n", "\n"));
+    assert!(crlf_to_lf.len() >= crlf.len());
+    assert!(!cs_crlf.continues(&crlf_to_lf));
 }

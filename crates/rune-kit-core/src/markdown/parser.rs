@@ -197,10 +197,6 @@ impl SkipMode {
 pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, bool) {
     #[cfg(test)]
     PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
-    parse_doc_tail_inner(src, dialect)
-}
-
-fn parse_doc_tail_inner(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, bool) {
     let mut b = Builder::new(dialect.autolink);
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     #[cfg(feature = "math")]
@@ -616,7 +612,7 @@ fn parse_doc_tail_inner(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, bool) 
 }
 
 /// Nesting ceiling below `MAX_ELEMENT_DEPTH` (511) and `MAX_UNGUARDED_LAYOUT_DEPTH` (770) where
-/// [`probe_doc_tail`] cannot hit quote/list flattening; deeper inputs use [`parse_doc_tail_inner`].
+/// [`probe_doc_tail`] cannot hit quote/list flattening; deeper inputs fall back to [`parse_doc_tail`].
 const PROBE_FAST_DEPTH_CAP: usize = 250;
 
 #[derive(Clone, Copy)]
@@ -639,12 +635,19 @@ impl Probe {
         let Some((kind, non_ws, _)) = self.inline.take() else { return };
         self.image_dests.clear();
         match kind {
-            ProbeInline::Cell => if let Some(ProbeFrame::Table(_, _, c)) = self.stack.last_mut() && (*c as usize) < MAX_TABLE_COLUMNS { *c += 1; },
+            ProbeInline::Cell => {
+                if let Some(ProbeFrame::Table(_, _, c)) = self.stack.last_mut()
+                    && (*c as usize) < MAX_TABLE_COLUMNS
+                {
+                    *c += 1;
+                }
+            }
             ProbeInline::Para if non_ws && self.stack.is_empty() => self.root_last = RootLast::Para,
             ProbeInline::Heading if non_ws && self.stack.is_empty() => self.root_last = RootLast::Other,
             _ => {}
         }
     }
+    fn begin(&mut self, kind: ProbeInline) { self.flush(); self.inline = Some((kind, false, 0)); }
     fn pop(&mut self) {
         self.flush();
         if let Some(frame) = self.stack.pop() && self.stack.is_empty() {
@@ -655,56 +658,40 @@ impl Probe {
             }
         }
     }
-    fn push_frame(&mut self, frame: ProbeFrame) -> bool { self.flush(); self.stack.push(frame); self.stack.len() >= PROBE_FAST_DEPTH_CAP }
+    fn pop_item(&mut self) { if matches!(self.stack.last(), Some(ProbeFrame::Item)) { self.pop(); } }
+    fn push_frame(&mut self, frame: ProbeFrame) { self.flush(); self.stack.push(frame); }
+    fn ensure_inline(&mut self) -> &mut (ProbeInline, bool, u32) {
+        self.inline.get_or_insert((ProbeInline::Para, false, 0))
+    }
     fn mark_non_ws(&mut self, s: &str) {
         if !self.in_code && self.stack.is_empty() {
-            let inl = self.inline.get_or_insert((ProbeInline::Para, false, 0));
+            let inl = self.ensure_inline();
             if !inl.1 && s.chars().any(|c| !c.is_whitespace()) { inl.1 = true; }
         }
     }
-    fn cell_full(&self) -> bool { matches!(self.stack.last(), Some(ProbeFrame::Table(_, _, c)) if *c as usize >= MAX_TABLE_COLUMNS) }
-}
-
-/// Counts columns of a pending GFM table header at `src` without allocating cells or parsing
-/// inline markup, matching [`pending_table`]'s column count (`0` when `src` is not a pending table).
-fn pending_table_cols(src: &str) -> usize {
-    let mut lines = src.trim_end().lines();
-    let Some(head) = lines.next().map(str::trim) else { return 0 };
-    let delim = lines.next().map(str::trim);
-    if lines.next().is_some() || !head.starts_with('|')
-        || delim.is_some_and(|d| !d.starts_with('|') || !d.bytes().all(|b| matches!(b, b'|' | b':' | b'-' | b' ')))
-    { return 0; }
-    let (inner, mut count, mut non_ws) = (&head[1..], 1usize, false);
-    let mut chars = inner.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if chars.peek() == Some(&'|') => { chars.next(); non_ws = true; }
-            '|' if count > MAX_TABLE_COLUMNS => break,
-            '|' => { count += 1; non_ws = false; }
-            c if !c.is_whitespace() => non_ws = true,
-            _ => {}
-        }
+    fn cell_full(&self) -> bool {
+        matches!(self.stack.last(), Some(ProbeFrame::Table(_, _, c)) if *c as usize >= MAX_TABLE_COLUMNS)
     }
-    if !non_ws && inner.trim_end().ends_with('|') { count -= 1; }
-    let cols = count.min(MAX_TABLE_COLUMNS);
-    if cols < 2 { 0 } else { cols }
 }
 
-fn fallback_probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize) {
-    let (doc, tail, has_ref_def) = parse_doc_tail_inner(src, dialect);
+fn fallback_probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, Option<ParsedDoc>) {
+    let (doc, tail, has_ref_def) = parse_doc_tail(src, dialect);
     let cols = match doc.0.last() { Some(Block::Table(t)) => t.align.len().max(t.head.len()), _ => 0 };
-    (tail, has_ref_def, cols)
+    (tail, has_ref_def, cols, Some(doc))
 }
 
-/// Zero-AST event walk returning `(tail, has_ref_def, last_table_cols)` matching [`parse_doc_tail`]
-/// without building `Block`s, `String`s, `SpanMap`s, or running autolink.
-pub(super) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize) {
+/// Zero-AST event walk returning `(tail, has_ref_def, last_table_cols, fallback_doc)` matching
+/// [`parse_doc_tail`] without building `Block`s, `String`s, or `SpanMap`s; returns `Some(doc)`
+/// only when a fallback full parse ran (math or deep nesting) so callers reuse it without reparsing.
+pub(super) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, Option<ParsedDoc>) {
     #[cfg(feature = "math")]
     if crate::math::may_have_inline_math(src) { return fallback_probe_doc_tail(src, dialect); }
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let parser = Parser::new_ext(src, opts);
     let has_ref_def = parser.reference_definitions().iter().next().is_some();
-    let mut p = Probe { stack: Vec::new(), inline: None, image_dests: Vec::new(), root_last: RootLast::Other, in_code: false };
+    let mut p = Probe {
+        stack: Vec::new(), inline: None, image_dests: Vec::new(), root_last: RootLast::Other, in_code: false,
+    };
     let (mut last_root_para_start, mut tail, mut skip_cell) = (None, Tail::None, false);
     for (ev, range) in super::interrupt::list_interrupts(src, parser.into_offset_iter()) {
         if skip_cell {
@@ -724,19 +711,25 @@ pub(super) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize)
         };
         match ev {
             Event::Start(tag) => match tag {
-                Tag::Paragraph => { p.flush(); if p.stack.is_empty() { last_root_para_start = Some(range.start); } p.inline = Some((ProbeInline::Para, false, 0)); }
-                Tag::Heading { .. } => { p.flush(); p.inline = Some((ProbeInline::Heading, false, 0)); }
-                Tag::CodeBlock(_) => { p.flush(); p.in_code = true; }
-                Tag::BlockQuote(_) | Tag::List(_) => if p.push_frame(ProbeFrame::Other) { return fallback_probe_doc_tail(src, dialect); },
-                Tag::Item => {
-                    if matches!(p.stack.last(), Some(ProbeFrame::Item)) { p.pop(); }
-                    if p.push_frame(ProbeFrame::Item) { return fallback_probe_doc_tail(src, dialect); }
+                Tag::Paragraph => {
+                    if p.stack.is_empty() { last_root_para_start = Some(range.start); }
+                    p.begin(ProbeInline::Para);
                 }
-                Tag::Table(aligns) => if p.push_frame(ProbeFrame::Table(aligns.len().min(MAX_TABLE_COLUMNS) as u16, 0, 0)) { return fallback_probe_doc_tail(src, dialect); },
-                Tag::TableCell => { p.flush(); if p.cell_full() { skip_cell = true; } else { p.inline = Some((ProbeInline::Cell, false, 0)); } }
-                Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } if p.stack.is_empty() => p.inline.get_or_insert((ProbeInline::Para, false, 0)).2 += 1,
-                Tag::Image { dest_url, .. } if p.stack.is_empty() => { p.inline.get_or_insert((ProbeInline::Para, false, 0)); p.image_dests.push(!dest_url.is_empty()); }
-                Tag::HtmlBlock if dialect.html_as_text => { p.flush(); p.inline = Some((ProbeInline::Para, false, 0)); }
+                Tag::Heading { .. } => p.begin(ProbeInline::Heading),
+                Tag::CodeBlock(_) => { p.flush(); p.in_code = true; }
+                Tag::BlockQuote(_) | Tag::List(_) => p.push_frame(ProbeFrame::Other),
+                Tag::Item => { p.pop_item(); p.push_frame(ProbeFrame::Item); }
+                Tag::Table(aligns) => p.push_frame(ProbeFrame::Table(aligns.len().min(MAX_TABLE_COLUMNS) as u16, 0, 0)),
+                Tag::TableCell if p.cell_full() => { p.flush(); skip_cell = true; }
+                Tag::TableCell => p.begin(ProbeInline::Cell),
+                Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } if p.stack.is_empty() => {
+                    p.ensure_inline().2 += 1;
+                }
+                Tag::Image { dest_url, .. } if p.stack.is_empty() => {
+                    p.ensure_inline();
+                    p.image_dests.push(!dest_url.is_empty());
+                }
+                Tag::HtmlBlock if dialect.html_as_text => p.begin(ProbeInline::Para),
                 Tag::HtmlBlock if p.stack.is_empty() && !p.in_code => p.flush(),
                 _ => {}
             },
@@ -744,26 +737,39 @@ pub(super) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize)
                 TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell => p.flush(),
                 TagEnd::HtmlBlock if dialect.html_as_text => p.flush(),
                 TagEnd::CodeBlock if p.in_code => { p.in_code = false; if p.stack.is_empty() { p.root_last = RootLast::Other; } }
-                TagEnd::TableHead => { p.flush(); if let Some(ProbeFrame::Table(_, h, c)) = p.stack.last_mut() { *h = *c; *c = 0; } }
-                TagEnd::TableRow => { p.flush(); if let Some(ProbeFrame::Table(_, _, c)) = p.stack.last_mut() { *c = 0; } }
-                TagEnd::Item => { p.flush(); if matches!(p.stack.last(), Some(ProbeFrame::Item)) { p.pop(); } }
-                TagEnd::List(_) => { if matches!(p.stack.last(), Some(ProbeFrame::Item)) { p.pop(); } p.pop(); }
+                TagEnd::TableHead => {
+                    p.flush();
+                    if let Some(ProbeFrame::Table(_, h, c)) = p.stack.last_mut() { *h = *c; *c = 0; }
+                }
+                TagEnd::TableRow => {
+                    p.flush();
+                    if let Some(ProbeFrame::Table(_, _, c)) = p.stack.last_mut() { *c = 0; }
+                }
+                TagEnd::Item => { p.flush(); p.pop_item(); }
+                TagEnd::List(_) => { p.pop_item(); p.pop(); }
                 TagEnd::BlockQuote(_) | TagEnd::Table => p.pop(),
                 TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link if p.stack.is_empty() => {
-                    let d = &mut p.inline.get_or_insert((ProbeInline::Para, false, 0)).2;
+                    let d = &mut p.ensure_inline().2;
                     *d = d.saturating_sub(1);
                 }
                 TagEnd::Image if p.stack.is_empty() => if let Some(non_empty) = p.image_dests.pop() {
-                    p.inline.get_or_insert((ProbeInline::Para, false, 0));
-                    if non_empty && matches!(p.inline, Some((ProbeInline::Para, _, 0))) { p.flush(); p.root_last = RootLast::Other; p.inline = Some((ProbeInline::Para, false, 0)); }
+                    p.ensure_inline();
+                    if non_empty && matches!(p.inline, Some((ProbeInline::Para, _, 0))) {
+                        p.flush();
+                        p.root_last = RootLast::Other;
+                        p.inline = Some((ProbeInline::Para, false, 0));
+                    }
                 },
                 _ => {}
             },
             Event::Text(t) => p.mark_non_ws(&t),
             Event::InlineHtml(t) | Event::Html(t) if dialect.html_as_text => p.mark_non_ws(&t),
-            Event::Code(_) if p.stack.is_empty() => p.inline.get_or_insert((ProbeInline::Para, false, 0)).1 = true,
+            Event::Code(_) if p.stack.is_empty() => p.ensure_inline().1 = true,
             Event::Rule => { p.flush(); if p.stack.is_empty() { p.root_last = RootLast::Other; } }
             _ => {}
+        }
+        if p.stack.len() >= PROBE_FAST_DEPTH_CAP {
+            return fallback_probe_doc_tail(src, dialect);
         }
     }
     p.flush();
@@ -771,10 +777,10 @@ pub(super) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize)
     while !p.stack.is_empty() { p.pop(); }
     let cols = match p.root_last {
         RootLast::Table(c) => c,
-        RootLast::Para => last_root_para_start.map_or(0, |s| pending_table_cols(&src[s..])),
+        RootLast::Para => last_root_para_start.map_or(0, |s| super::stream::pending_table_cols(&src[s..])),
         RootLast::Other => 0,
     };
-    (tail, has_ref_def, cols)
+    (tail, has_ref_def, cols, None)
 }
 
 #[cfg(test)]

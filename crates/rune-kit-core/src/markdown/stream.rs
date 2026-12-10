@@ -94,7 +94,7 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
     if !may_need_stream_patch(src) {
         return parse_doc_with_refs(src, dialect);
     }
-    let (tail, raw_has_ref_def, raw_table_cols) = probe_doc_tail(src, dialect);
+    let (tail, raw_has_ref_def, raw_table_cols, raw_doc) = probe_doc_tail(src, dialect);
     let end = held_table(src, tail, raw_table_cols > 0).unwrap_or(src.len());
     let (patch, patch_start) = match tail {
         Tail::Inline(start, scope) if start < end => {
@@ -105,6 +105,11 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
         _ => (None, None),
     };
     let Some(Patch { cut, closers, markers, code }) = patch else {
+        if end == src.len()
+            && let Some(raw) = raw_doc
+        {
+            return (raw, raw_has_ref_def, None);
+        }
         let (doc, has_ref, _) = parse_doc_with_refs(&src[..end], dialect);
         return (doc, raw_has_ref_def || has_ref, None);
     };
@@ -132,6 +137,8 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
     });
     if columns(&doc) >= raw_table_cols {
         (doc, raw_has_ref_def || pipe_has_ref, patch_start)
+    } else if let Some(raw) = raw_doc {
+        (raw, raw_has_ref_def, patch_start)
     } else {
         let (raw, has_ref, _) = parse_doc_with_refs(src, dialect);
         (raw, raw_has_ref_def || has_ref, patch_start)
@@ -144,6 +151,43 @@ fn columns(doc: &ParsedDoc) -> usize {
         Some(Block::Table(t)) => t.align.len().max(t.head.len()),
         _ => 0,
     }
+}
+
+/// Counts columns of a pending GFM table header at `src` without allocating cells or parsing
+/// inline markup, matching `parser::table::pending_table`'s column count (`0` when `src` is not a
+/// pending table).
+pub(super) fn pending_table_cols(src: &str) -> usize {
+    let mut lines = src.trim_end().lines();
+    let Some(head) = lines.next().map(str::trim) else { return 0 };
+    let delim = lines.next().map(str::trim);
+    let bad_delim = delim.is_some_and(|d| {
+        !d.starts_with('|') || !d.bytes().all(|b| matches!(b, b'|' | b':' | b'-' | b' '))
+    });
+    if lines.next().is_some() || !head.starts_with('|') || bad_delim {
+        return 0;
+    }
+    let (inner, mut count, mut non_ws) = (&head[1..], 1usize, false);
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                chars.next();
+                non_ws = true;
+            }
+            '|' if count > super::parser::MAX_TABLE_COLUMNS => break,
+            '|' => {
+                count += 1;
+                non_ws = false;
+            }
+            c if !c.is_whitespace() => non_ws = true,
+            _ => {}
+        }
+    }
+    if !non_ws && inner.trim_end().ends_with('|') {
+        count -= 1;
+    }
+    let cols = count.min(super::parser::MAX_TABLE_COLUMNS);
+    if cols < 2 { 0 } else { cols }
 }
 
 /// Where the trailing `|` lines start, when they may still become a table's header or row and
