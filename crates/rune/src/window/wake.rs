@@ -116,7 +116,7 @@ pub(crate) enum WakeEvent {
     #[cfg_attr(not(unix), allow(dead_code))]
     SaveDevStateAndExit,
     /// `--inspect-socket`: one or more JSON-RPC 2.0 requests are queued for the UI thread.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     #[cfg_attr(not(unix), allow(dead_code))]
     InspectSocket,
 }

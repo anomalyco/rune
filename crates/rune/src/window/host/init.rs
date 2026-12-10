@@ -24,7 +24,9 @@ use crate::windows::{WindowOptions, WindowSpec};
 #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 use super::PacingConfig;
 use super::app::{TypedWindowApp, WindowApp};
-use super::{Host, SpecGeometry, any_host, gpu_loss, setup_waker, window_script};
+use super::{Host, SpecGeometry, any_host, gpu_loss, setup_waker};
+#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+use super::window_script;
 
 pub(super) struct HostWaker {
     app_woken: WakeGate,
@@ -104,6 +106,7 @@ pub(super) struct HostInit {
     pub(super) args: Args,
     pub(super) keep_running: bool,
     pub(super) dynamic: bool,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub(super) inspect_socket: bool,
     pub(super) release_gpu: bool,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -163,6 +166,7 @@ impl Host {
             app.runtime.respect_user_font_smoothing = false;
         }
         let dynamic = cx.dynamic;
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         let inspect_socket = cx.inspect_socket;
         let (prepared, native_handle, slot, gpu_pool, wayland) =
             HostWaker::prepare(&key, handle, &mut app.overlays, cx, app.standard_menus, !(cfg!(target_os = "macos") && app.macos_window.launcher) && app.open && options.visible);
@@ -337,6 +341,7 @@ impl Host {
             args,
             keep_running,
             dynamic,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             inspect_socket,
             release_gpu,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -408,6 +413,7 @@ impl Host {
             mut args,
             keep_running,
             dynamic,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             inspect_socket,
             release_gpu,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -480,12 +486,16 @@ impl Host {
         let has_comp = app.has_compositor();
         let meter = SurfaceMeter::new(native_handle.key(), native_handle.native.stats.clone());
         // One window replays: the one `--window` names, else the first window the app opens.
-        let replays = args.window_script.is_some() && match args.window.as_deref() {
-            Some(key) => native_handle.key() == key,
-            None => window_script::claim_first(),
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        let window_script = {
+            let replays = args.window_script.is_some() && match args.window.as_deref() {
+                Some(key) => native_handle.key() == key,
+                None => window_script::claim_first(),
+            };
+            let script = replays.then(|| crate::tooling::read_window_script(&args).map(|events| window_script::WindowScript::new(events, crate::time::now()))).flatten();
+            if replays { println!("rune-script-window {}", native_handle.key()); }
+            script
         };
-        let window_script = replays.then(|| crate::tooling::read_window_script(&args).map(|events| window_script::WindowScript::new(events, crate::time::now()))).flatten();
-        if replays { println!("rune-script-window {}", native_handle.key()); }
         {
             let rt = app.rt_mut();
             crate::input::host_events::refresh_accessibility_preferences(rt);
@@ -522,9 +532,13 @@ impl Host {
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(waker.clone());
         let popup = crate::popup_menu::Presenter::new(waker.clone());
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        let inspect_active = inspect_socket || args.inspect_socket.is_some();
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        let inspect_active = false;
         let virtual_file_dialogs = crate::file_dialog::Presenter::virtual_dialogs_for(
             crate::tooling::dev_tooling_enabled(),
-            inspect_socket || args.inspect_socket.is_some(),
+            inspect_active,
         );
         let file_dialog = crate::file_dialog::Presenter::new(waker.clone())
             .with_virtual_dialogs(virtual_file_dialogs);
@@ -648,10 +662,15 @@ impl Host {
             frame_move: None,
             opacity: super::super::opacity::WindowOpacity::new(),
             opacity_zero_hittest: false,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             trace: None,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             trace_start: None,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             trace_frames: 0,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             window_script,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             inspect: Default::default(),
             meter,
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),

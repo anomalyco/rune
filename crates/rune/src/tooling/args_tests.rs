@@ -633,3 +633,58 @@ fn plan_flag_parsing_validation_and_gating() {
         assert!(Args::try_parse_from(vec_s(bad)).is_err(), "expected {bad:?} to fail validation");
     }
 }
+
+#[test]
+fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
+    let erased = include_str!("../window/spec/erased.rs").replace("\r\n", "\n");
+    assert!(
+        erased.contains(
+            "#[cfg(not(any(feature = \"tooling\", debug_assertions)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
+        ),
+        "Erased<S>::take_overlays must stub out without tooling so ErasedOverlay is never instantiated"
+    );
+    assert!(
+        erased.matches("headless_overlay_standalone").count() == 1
+            && erased.contains("DesktopOverlay::try_new"),
+        "ErasedOverlay headless/desktop methods must remain present under tooling"
+    );
+    let erased_overlay_pos = erased.find("impl ErasedWindow for ErasedOverlay").expect("ErasedOverlay impl");
+    let erased_overlay = &erased[erased_overlay_pos..];
+    assert!(
+        erased_overlay.matches("crate::tooling::WITHOUT_TOOLING").count() >= 3,
+        "ErasedOverlay::headless, into_headless, and desktop must stub out without tooling"
+    );
+
+    let host = include_str!("../window/host.rs").replace("\r\n", "\n");
+    for gated in [
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\npub(in crate::window) mod inspect;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\npub(in crate::window) mod window_script;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(in crate::window) trace: Option<crate::tooling::Trace>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,",
+    ] {
+        assert!(host.contains(gated), "missing release gate in window/host.rs: {gated}");
+    }
+
+    let startup = include_str!("../window/startup.rs").replace("\r\n", "\n");
+    assert!(
+        startup.contains(
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(super) inspect: Option<host::inspect::InspectBridge>,"
+        ),
+        "Windows::inspect must be gated out of non-tooling release builds"
+    );
+
+    let event_loop = include_str!("../window/event_loop.rs").replace("\r\n", "\n");
+    assert!(
+        event_loop.contains("if args.window_script.is_some() || args.trace.is_some()"),
+        "run_configured must reject --window-script and --trace when compiled without tooling"
+    );
+
+    let args = include_str!("args.rs").replace("\r\n", "\n");
+    assert!(
+        args.contains(
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n        if a.window_script.is_some()"
+        ),
+        "Args::try_parse_split must gate try_read_window_script out of non-tooling release builds"
+    );
+}

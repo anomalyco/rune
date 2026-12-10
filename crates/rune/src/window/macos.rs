@@ -667,7 +667,7 @@ mod live {
             let window_moving = self.host.window_motion_moving();
             let Some(l) = self.host.win.as_mut() else { return };
             let next_tick = l.next_tick(now).filter(|_| !self.hidden);
-            let trace_frames = self.host.trace.is_some() && self.host.args.frames.is_some();
+            let trace_frames = self.host.has_trace_frames();
             let rests = !self.hidden && !trace_frames;
             self.host.idle = Presented::settle_core(
                 &mut l.presented,
