@@ -194,8 +194,10 @@ pub(crate) struct Entry<T> {
     pub(crate) cost: u32,
     /// The [`shape_key`](super::shape_key) it lays out, or 0 for a run.
     shape: u64,
-    /// Low 31 bits: the `Tx::prepare_text` pass that made it, numbered from 1 (0 when a view
-    /// made it). Bit 31 (`UNCONSTRAINED_BIT`): set when broken with `max_width == None`.
+    /// Low 30 bits: the `Tx::prepare_text` pass that made it, numbered from 1 (0 when a view
+    /// made it). Bit 31 (`UNCONSTRAINED_BIT`): broken with `max_width == None` and not yet used
+    /// to satisfy a definite-width single-line hit. Bit 30 (`REPEAT_PROBE_BIT`): unconstrained
+    /// entry recreated by re-breaking an existing layout, kept cached across future commits.
     prepared: u32,
     /// For plain, start-aligned, LTR, single-line layouts with no hard breaks or indents:
     /// the line's full advance in device px; `NaN` when not reusable across wider `max_width`s.
@@ -208,8 +210,12 @@ const _: () = assert!(std::mem::size_of::<Entry<Rc<Layout<Ink>>>>() == 32);
 
 /// Bit 31 of `Entry::prepared`: marks an unconstrained (`max_width == None`) layout entry.
 const UNCONSTRAINED_BIT: u32 = 1 << 31;
-/// Low 31 bits of `Entry::prepared`: the `Tx::prepare_text` pass counter (`1..=PREPARED_MASK`).
-const PREPARED_MASK: u32 = !UNCONSTRAINED_BIT;
+/// Bit 30 of `Entry::prepared`: marks a repeat unconstrained probe kept alongside definite widths.
+const REPEAT_PROBE_BIT: u32 = 1 << 30;
+/// Flag bits preserved across `keep_prepared` pass updates.
+const ENTRY_FLAGS_MASK: u32 = UNCONSTRAINED_BIT | REPEAT_PROBE_BIT;
+/// Low 30 bits of `Entry::prepared`: the `Tx::prepare_text` pass counter (`1..=PREPARED_MASK`).
+const PREPARED_MASK: u32 = !ENTRY_FLAGS_MASK;
 
 /// Safety margin (device px) above a single line's full advance before reusing across widths,
 /// so boundary widths within 1/64 px still run Parley's exact line breaker.
@@ -235,9 +241,14 @@ impl<T> Entry<T> {
         if unconstrained {
             self.prepared |= UNCONSTRAINED_BIT;
         } else {
-            self.prepared &= PREPARED_MASK;
+            self.prepared &= !UNCONSTRAINED_BIT;
         }
         self
+    }
+
+    #[inline]
+    pub(crate) fn clear_unconstrained(&mut self) {
+        self.prepared &= !UNCONSTRAINED_BIT;
     }
 
     #[inline]
@@ -246,13 +257,23 @@ impl<T> Entry<T> {
     }
 
     #[inline]
-    fn prepared_pass(&self) -> u32 {
+    pub(crate) fn is_repeat_probe(&self) -> bool {
+        (self.prepared & REPEAT_PROBE_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_repeat_probe(&mut self) {
+        self.prepared |= REPEAT_PROBE_BIT;
+    }
+
+    #[inline]
+    pub(crate) fn prepared_pass(&self) -> u32 {
         self.prepared & PREPARED_MASK
     }
 
     #[inline]
-    fn set_prepared_pass(&mut self, pass: u32) {
-        self.prepared = (self.prepared & UNCONSTRAINED_BIT) | (pass & PREPARED_MASK);
+    pub(crate) fn set_prepared_pass(&mut self, pass: u32) {
+        self.prepared = (self.prepared & ENTRY_FLAGS_MASK) | (pass & PREPARED_MASK);
     }
 
     /// True when this entry is an unwrapped plain start-aligned LTR single line that still fits
@@ -266,13 +287,45 @@ impl<T> Entry<T> {
 
 impl Entry<Rc<Layout<Ink>>> {
     /// True when this cached layout can be removed and re-broken in place for commit `g` at
-    /// `max_width`: either it wasn't used in commit `g`, or it is an unconstrained
-    /// (`max_width == None`) probe transitioning to a definite width (`Some(_)`), and no caller
-    /// outside the cache holds a clone of its `Rc`.
+    /// `max_width`: never if another caller holds a clone or if it is a retained repeat probe;
+    /// in the same commit only when an unconstrained probe transitions to a definite width;
+    /// across commits whenever the new request is definite (or the old entry was unconstrained),
+    /// keeping a prior-commit definite layout intact when a repeat `MaxContent` probe arrives.
     #[inline]
     pub(crate) fn can_rebreak_in_place(&self, g: u32, max_width: Option<f32>) -> bool {
-        (self.used != g || (self.is_unconstrained() && max_width.is_some()))
-            && Rc::strong_count(&self.value) == 1
+        if Rc::strong_count(&self.value) != 1 || self.is_repeat_probe() {
+            return false;
+        }
+        if self.used == g {
+            self.is_unconstrained() && max_width.is_some()
+        } else {
+            max_width.is_some() || self.is_unconstrained()
+        }
+    }
+
+    /// Builds the replacement cache entry after re-breaking, preserving `moved_prepared` when
+    /// moved in place and marking recreated unconstrained probes with `REPEAT_PROBE_BIT`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn rebroken(
+        value: Rc<Layout<Ink>>,
+        used: u32,
+        text_len: usize,
+        shape: u64,
+        adv: f32,
+        max_width: Option<f32>,
+        moved_prepared: u32,
+    ) -> Self {
+        let mut entry = Entry::new(value, used, text_len, shape)
+            .with_single_line_adv(adv)
+            .with_unconstrained(max_width.is_none());
+        if moved_prepared != 0 {
+            entry.set_prepared_pass(moved_prepared);
+        }
+        if max_width.is_none() {
+            entry.set_repeat_probe();
+        }
+        entry
     }
 }
 

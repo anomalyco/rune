@@ -210,15 +210,16 @@ impl Node {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             Self::Leaf { runs, gens, .. } => {
-                runs.capacity() * std::mem::size_of::<Run>() + gens.heap_bytes()
+                runs.capacity().saturating_mul(std::mem::size_of::<Run>()).saturating_add(gens.heap_bytes())
             }
             Self::Internal { children, .. } => {
-                children.capacity() * std::mem::size_of::<Node>()
-                    + children.iter().map(Self::heap_bytes).sum::<usize>()
+                children.iter().fold(
+                    children.capacity().saturating_mul(std::mem::size_of::<Node>()),
+                    |acc, child| acc.saturating_add(child.heap_bytes()),
+                )
             }
         }
     }

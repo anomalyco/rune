@@ -745,26 +745,30 @@ impl Scene {
     /// Estimates heap bytes retained by this scene's node, rest, order, output, transition, and
     /// animation-store tables.
     pub fn estimated_bytes(&self) -> usize {
-        self.store.estimated_bytes()
-            + self.nodes.capacity() * size_of::<Node>()
-            + self.rests.capacity() * size_of::<Rest>()
-            + self.free.capacity() * size_of::<u32>()
-            + self.index.capacity() * (size_of::<(u64, u32)>() + 1)
-            + self.order.capacity() * size_of::<u32>()
-            + self.order_pos.capacity() * size_of::<u32>()
-            + self.dirty_slots.capacity() * size_of::<u32>()
-            + self.out.capacity() * size_of::<Presented>()
-            + self.paint_changed.capacity() * size_of::<NodeId>()
-            + self.late.capacity() * size_of::<Presented>()
-            + self.exiting.capacity() * size_of::<NodeId>()
-            + self.exited.capacity() * size_of::<NodeId>()
-            + self.to_remove.capacity() * size_of::<u32>()
-            + self.travelling.capacity() * size_of::<u32>()
-            + self.intents.capacity() * size_of::<(NodeId, u32, f32)>()
-            + self.handovers.capacity() * size_of::<Handover>()
-            + self.transition_motion.capacity() * (size_of::<(u64, (Anim, Anim))>() + 1)
-            + self.transition_opacity_motion.capacity() * (size_of::<(u64, (Anim, Anim))>() + 1)
-            + self.presence_opacity_tracks.capacity() * (size_of::<(u64, TrackId)>() + 1)
+        [
+            self.store.estimated_bytes(),
+            self.nodes.capacity().saturating_mul(size_of::<Node>()),
+            self.rests.capacity().saturating_mul(size_of::<Rest>()),
+            self.free.capacity().saturating_mul(size_of::<u32>()),
+            self.index.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.order.capacity().saturating_mul(size_of::<u32>()),
+            self.order_pos.capacity().saturating_mul(size_of::<u32>()),
+            self.dirty_slots.capacity().saturating_mul(size_of::<u32>()),
+            self.out.capacity().saturating_mul(size_of::<Presented>()),
+            self.paint_changed.capacity().saturating_mul(size_of::<NodeId>()),
+            self.late.capacity().saturating_mul(size_of::<Presented>()),
+            self.exiting.capacity().saturating_mul(size_of::<NodeId>()),
+            self.exited.capacity().saturating_mul(size_of::<NodeId>()),
+            self.to_remove.capacity().saturating_mul(size_of::<u32>()),
+            self.travelling.capacity().saturating_mul(size_of::<u32>()),
+            self.intents.capacity().saturating_mul(size_of::<(NodeId, u32, f32)>()),
+            self.handovers.capacity().saturating_mul(size_of::<Handover>()),
+            self.transition_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
+            self.transition_opacity_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
+            self.presence_opacity_tracks.capacity().saturating_mul(size_of::<(u64, TrackId)>() + 1),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
     }
 }
 

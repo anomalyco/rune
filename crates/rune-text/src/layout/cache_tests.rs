@@ -706,7 +706,8 @@ fn same_commit_max_content_to_definite_rebreaks_in_place_without_cloning() {
     // Same commit: Definite(140.0) moves the unheld MaxContent entry in place with 0 clones.
     let definite = text.layout_rich(sample, &[], style, 1.0, Some(140.0));
     assert_eq!(Rc::as_ptr(&definite), probe_ptr, "same-commit MaxContent -> Definite must reuse exact Rc<Layout>");
-    assert_ne!(text.layout_id(&definite), Some(probe_id), "in-place rebreak must stamp a fresh LayoutId");
+    let definite_id = text.layout_id(&definite).expect("fresh layout id");
+    assert_ne!(definite_id, probe_id, "in-place rebreak must stamp a fresh LayoutId");
     assert_eq!(text.cached_layout_count(), 1, "moving MaxContent probe must leave only one entry in layouts");
     assert_eq!(text.shaped, 1, "must shape only once");
     assert_eq!(text.rebroken, 1, "must rebreak once in place");
@@ -769,4 +770,86 @@ fn same_commit_two_definite_widths_keep_both_and_held_max_content_clones_safely(
     assert_eq!(held_sys.layout_id(&held), Some(held_id));
     assert!(wrapped.len() > 1);
     assert_eq!(held_sys.cached_layout_count(), 2);
+}
+
+#[test]
+fn cross_commit_remeasure_stabilizes_without_ping_pong_rebreaks() {
+    use std::rc::Rc;
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "A wrapping paragraph re-measured across consecutive commits during tab switches or scroll-back.";
+
+    // Commit g: cold MaxContent probe moves into Definite(140.0) in place (1 shape, 1 rebreak, 1 entry).
+    let probe = text.layout_rich(sample, &[], style, 1.0, None);
+    let ptr = Rc::as_ptr(&probe);
+    drop(probe);
+    let def0 = text.layout_rich(sample, &[], style, 1.0, Some(140.0));
+    assert_eq!(Rc::as_ptr(&def0), ptr);
+    assert_eq!((text.shaped, text.rebroken, text.cached_layout_count()), (1, 1, 1));
+    drop(def0);
+    text.end_commit();
+
+    // Commit g+1: repeat MaxContent probe clones instead of evicting Definite(140.0), so Definite(140.0) hits.
+    drop(text.layout_rich(sample, &[], style, 1.0, None));
+    assert_eq!(text.rebroken, 2, "repeat MaxContent re-breaks once from Definite without evicting it");
+    let def1 = text.layout_rich(sample, &[], style, 1.0, Some(140.0));
+    assert_eq!(Rc::as_ptr(&def1), ptr, "prior-commit Definite(140.0) stays cached and hits directly");
+    assert_eq!((text.shaped, text.rebroken, text.cached_layout_count()), (1, 2, 2));
+    drop(def1);
+    text.end_commit();
+
+    // Commit g+2+: both MaxContent and Definite(140.0) hit with 0 extra re-breaks and 0 reshapes!
+    for _ in 0..3 {
+        let p = text.layout_rich(sample, &[], style, 1.0, None);
+        let d = text.layout_rich(sample, &[], style, 1.0, Some(140.0));
+        assert_eq!(p.len(), 1);
+        assert_eq!(Rc::as_ptr(&d), ptr);
+        drop((p, d));
+        text.end_commit();
+    }
+    assert_eq!((text.shaped, text.rebroken), (1, 2), "g+2+ commits must incur zero extra re-breaks");
+}
+
+#[test]
+fn single_line_wide_hit_clears_unconstrained_and_keep_prepared_preserves_flags() {
+    use std::rc::Rc;
+
+    // 1. None -> Some(wide) (single-line fast path) -> Some(narrow) in the same commit must NOT move/restamp wide.
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "Short label that fits wide and wraps narrow";
+    let probe = text.layout_rich(sample, &[], style, 1.0, None);
+    let wide_ptr = Rc::as_ptr(&probe);
+    let wide_id = text.layout_id(&probe).expect("probe id");
+    drop(probe);
+
+    let wide = text.layout_rich(sample, &[], style, 1.0, Some(500.0));
+    assert_eq!(Rc::as_ptr(&wide), wide_ptr, "single-line fast path reuses probe Rc");
+    assert_eq!(text.layout_id(&wide), Some(wide_id));
+    drop(wide);
+
+    let narrow = text.layout_rich(sample, &[], style, 1.0, Some(80.0));
+    assert_ne!(Rc::as_ptr(&narrow), wide_ptr, "narrow wrap must not clobber entry that served Some(wide)");
+    assert!(narrow.len() > 1);
+    assert_eq!(text.cached_layout_count(), 2);
+
+    // 2. keep_prepared preserves UNCONSTRAINED_BIT and moving preserves prepared_pass().
+    let mut prep = TextSystem::default();
+    let before = prep.layout_keys();
+    let p = prep.layout_rich(sample, &[], style, 1.0, None);
+    let p_ptr = Rc::as_ptr(&p);
+    drop(p);
+    assert_eq!(prep.keep_prepared(&before, 1 << 20), 1);
+    let entry_before = prep.layouts.values().next().expect("prepared entry");
+    assert!(entry_before.is_unconstrained(), "keep_prepared must preserve UNCONSTRAINED_BIT");
+    let pass = entry_before.prepared_pass();
+    assert_ne!(pass, 0, "keep_prepared must record non-zero prepared pass");
+
+    // Moving the prepared unconstrained probe to Definite(80.0) in the same commit preserves prepared_pass().
+    let moved = prep.layout_rich(sample, &[], style, 1.0, Some(80.0));
+    assert_eq!(Rc::as_ptr(&moved), p_ptr, "prepared unconstrained probe still moves in place");
+    let entry_after = prep.layouts.values().next().expect("moved entry");
+    assert_eq!(entry_after.prepared_pass(), pass, "in-place move must preserve prepared_pass");
+    assert!(!entry_after.is_unconstrained());
 }

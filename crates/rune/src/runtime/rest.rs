@@ -488,6 +488,7 @@ impl RuntimeCore {
         self.commit.dirty = true;
         self.commit.relayout = true;
         self.tree.sync_nodes_gauge();
+        self.commit.sync_scene_gauge(&self.scene);
     }
 
     fn shrink_frame_tables(&mut self, idle_rest: bool) {

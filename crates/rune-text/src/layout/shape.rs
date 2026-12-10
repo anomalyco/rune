@@ -205,13 +205,14 @@ impl TextSystem {
         {
             if plain_single && entry.fits_single_line(max_width) {
                 entry.used = g;
+                if max_width.is_some() { entry.clear_unconstrained(); }
                 return entry.value.clone();
             }
             self.rebroken += 1;
             let _break_time = crate::profile::TextScope::enter();
             // One this commit hasn't used (or an unheld unconstrained probe moving to a definite
             // width) moves to the new width and re-breaks in place; otherwise shaped runs copy.
-            let (moves, mut l) = (entry.can_rebreak_in_place(g, max_width), entry.value.clone());
+            let (moves, old_prepared, mut l) = (entry.can_rebreak_in_place(g, max_width), entry.prepared_pass(), entry.value.clone());
             if moves { self.layouts.remove(&prev); self.glyph_cache.forget(&l); }
             let layout = Rc::make_mut(&mut l);
             break_lines(layout);
@@ -219,7 +220,7 @@ impl TextSystem {
             // Re-broken, in place or as a copy: whatever it draws now is its own.
             self.layout_ids.build(&l);
             let adv = super::cache::single_line_advance(&l, text, plain_single);
-            self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key).with_single_line_adv(adv).with_unconstrained(max_width.is_none()));
+            self.layouts.insert(key, Entry::rebroken(l.clone(), g, text.len(), shape_key, adv, max_width, if moves { old_prepared } else { 0 }));
             self.shapes.insert(shape_key, key);
             return l;
         }

@@ -267,6 +267,52 @@ impl Pins {
         let Pins::Pinned { rows, texts, providers, source } = self else { unreachable!() };
         (rows, texts, providers, source)
     }
+
+    /// Estimates heap bytes retained by pinned offscreen rows, selectable texts, and providers.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let Pins::Pinned { rows, texts, providers, .. } = self else { return 0 };
+        let rows_bytes = rows
+            .iter()
+            .fold(rows.capacity().saturating_mul(size_of::<String>()), |acc, s| {
+                acc.saturating_add(s.capacity())
+            });
+        let texts_bytes = texts
+            .iter()
+            .fold(texts.capacity().saturating_mul(size_of::<OffscreenText>()), |acc, t| {
+                acc.saturating_add(t.estimated_bytes())
+            });
+        let providers_bytes = providers.iter().fold(
+            providers.capacity().saturating_mul(size_of::<(String, SelectionCopy)>()),
+            |acc, (k, _)| acc.saturating_add(k.capacity()),
+        );
+        rows_bytes.saturating_add(texts_bytes).saturating_add(providers_bytes)
+    }
+}
+
+impl OffscreenText {
+    fn estimated_bytes(&self) -> usize {
+        [
+            self.list_path.capacity(),
+            self.row_key.capacity(),
+            self.rel_path.capacity(),
+            self.path.capacity(),
+            self.key.as_ref().map_or(0, String::capacity),
+            self.group_path.as_ref().map_or(0, String::capacity),
+            self.spec.content.len(),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
+}
+
+impl PinnedSelection {
+    /// Estimates heap bytes owned by this virtual list's offscreen selection pins and stored rows.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.pins
+            .estimated_bytes()
+            .saturating_add(self.stored.capacity().saturating_mul(size_of::<(usize, El)>() + 1))
+            .saturating_add(self.scope.group_path.as_ref().map_or(0, String::capacity))
+    }
 }
 
 #[cfg(test)]

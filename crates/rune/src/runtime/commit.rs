@@ -178,9 +178,7 @@ pub(crate) struct CommitState {
     pub(crate) defaults: cx::ViewDefaults,
     reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
-    layout_gauge: procwatch::Lease,
-    virtuals_gauge: procwatch::Lease,
-    scene_gauge: procwatch::Lease,
+    gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
@@ -228,14 +226,9 @@ impl CommitState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
-        static LAYOUT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.layout");
-        static VIRTUALS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.virtuals");
-        static SCENE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.scene");
         Self {
             layout: LayoutEngine::new(),
-            layout_gauge: procwatch::Lease::empty(&LAYOUT_GAUGE),
-            virtuals_gauge: procwatch::Lease::empty(&VIRTUALS_GAUGE),
-            scene_gauge: procwatch::Lease::empty(&SCENE_GAUGE),
+            gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
@@ -379,21 +372,29 @@ impl CommitState {
     /// Syncs `rune.runtime.layout` and `rune.runtime.virtuals` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
     #[inline]
     pub(in crate::runtime) fn sync_layout_gauge(&mut self) {
-        if procwatch::gauges_enabled() { self.layout_gauge.set(self.layout.storage_stats().total_retained_bytes + self.apply_scratch.estimated_bytes()); }
+        if procwatch::gauges_enabled() { self.gauges.set_layout(self.layout.storage_stats().total_retained_bytes.saturating_add(self.apply_scratch.estimated_bytes())); }
         self.sync_virtuals_gauge();
     }
 
     /// Syncs `rune.runtime.virtuals` across mounted and parked virtual-list tables.
     #[inline]
     pub(in crate::runtime) fn sync_virtuals_gauge(&mut self) {
-        if procwatch::gauges_enabled() { self.virtuals_gauge.set(parked_virtuals::virtuals_estimated_bytes(&self.virtuals, &self.recent_virtuals, &self.virtual_culled, &self.virtual_inputs)); }
+        if procwatch::gauges_enabled() { self.gauges.set_virtuals(parked_virtuals::virtuals_estimated_bytes(&self.virtuals, &self.recent_virtuals, &self.virtual_culled, &self.virtual_inputs)); }
     }
 
     /// Syncs `rune.runtime.scene` from `rune_motion::Scene::estimated_bytes`.
     #[inline]
     pub(in crate::runtime) fn sync_scene_gauge(&mut self, scene: &Scene) {
-        if procwatch::gauges_enabled() { self.scene_gauge.set(scene.estimated_bytes()); }
+        if procwatch::gauges_enabled() { self.gauges.set_scene(scene.estimated_bytes()); }
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn virtuals_gauge_bytes(&self) -> usize { self.gauges.virtuals_bytes() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn scene_gauge_bytes(&self) -> usize { self.gauges.scene_bytes() }
 
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set};

@@ -115,10 +115,15 @@ impl RecentVirtuals {
 
     /// Estimates heap bytes retained by parked virtual tables and probe tracking.
     pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
-        self.entries.capacity() * size_of::<ParkedVirtual>()
-            + self.entries.iter().map(|e| e.path.capacity() + virtual_list_estimated_bytes(&e.list)).sum::<usize>()
-            + self.probe_paths.capacity() * size_of::<String>()
-            + self.probe_paths.iter().map(String::capacity).sum::<usize>()
+        let entries_bytes = self.entries.iter().fold(
+            self.entries.capacity().saturating_mul(size_of::<ParkedVirtual>()),
+            |acc, e| acc.saturating_add(e.path.capacity()).saturating_add(e.list.estimated_bytes()),
+        );
+        let probes_bytes = self.probe_paths.iter().fold(
+            self.probe_paths.capacity().saturating_mul(size_of::<String>()),
+            |acc, p| acc.saturating_add(p.capacity()),
+        );
+        entries_bytes.saturating_add(probes_bytes)
     }
 
     fn remove_path(&mut self, path: &str) {
@@ -139,44 +144,52 @@ impl RecentVirtuals {
     }
 }
 
-/// Estimates heap bytes owned by one [`VirtualList`] across its key, lookup, measurement,
-/// mounted-window, and offscreen-selection tables.
-pub(super) fn virtual_list_estimated_bytes(v: &VirtualList) -> usize {
-    let n = v.keys.len();
-    let keys_bytes = v.keys.capacity() * size_of::<String>()
-        + v.keys.iter().map(String::capacity).sum::<usize>();
-    // Private per-row tables in `VirtualList` scale directly with `keys.len()`:
-    // `places.by_hash` (`HashMap<u64, usize>` at ~87.5% max load + 1 ctrl byte/bucket),
-    // `measured: Vec<Option<f32>>`, `born: Vec<u64>`, and `known: Vec<Option<f32>>` when present.
-    let private_per_row = if n == 0 {
-        0
-    } else {
-        let places_buckets = (n.saturating_mul(8) / 7 + 1).next_power_of_two().max(4);
-        places_buckets * (size_of::<(u64, usize)>() + 1)
-            + n * (size_of::<Option<f32>>() + size_of::<u64>())
-            + if v.has_known_heights() { n * size_of::<Option<f32>>() } else { 0 }
-    };
-    let entering_bytes = v.entering.capacity() * (size_of::<String>() + 1)
-        + v.entering.iter().map(String::capacity).sum::<usize>();
-    let shown_bytes = v.shown.capacity() * (size_of::<String>() + 1)
-        + v.shown.iter().map(String::capacity).sum::<usize>();
-    let drawn_bytes = v.drawn.capacity() * size_of::<String>()
-        + v.drawn.iter().map(String::capacity).sum::<usize>();
-    let strings_bytes = v.scroll_path.capacity()
-        + v.focused_row.as_ref().map_or(0, String::capacity)
-        + v.selected_row.as_ref().map_or(0, String::capacity)
-        + v.reveal_selected.as_ref().map_or(0, String::capacity)
-        + v.anchor.as_ref().map_or(0, |(k, _)| k.capacity());
-    let sticky_bytes = v.sticky_headers.as_ref().map_or(0, |h| h.len() * size_of::<usize>());
-    let stored_bytes = v.selection.stored.capacity() * (size_of::<(usize, crate::El)>() + 1);
-    keys_bytes
-        + private_per_row
-        + entering_bytes
-        + shown_bytes
-        + drawn_bytes
-        + strings_bytes
-        + sticky_bytes
-        + stored_bytes
+/// Per-`CommitState` `procwatch::Gauge::heap` leases for layout, virtual lists, and motion scene.
+pub(in crate::runtime) struct CommitGauges {
+    layout: procwatch::Lease,
+    virtuals: procwatch::Lease,
+    scene: procwatch::Lease,
+}
+
+impl CommitGauges {
+    #[inline]
+    pub(in crate::runtime) fn new() -> Self {
+        static LAYOUT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.layout");
+        static VIRTUALS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.virtuals");
+        static SCENE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.scene");
+        Self {
+            layout: procwatch::Lease::empty(&LAYOUT_GAUGE),
+            virtuals: procwatch::Lease::empty(&VIRTUALS_GAUGE),
+            scene: procwatch::Lease::empty(&SCENE_GAUGE),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_layout(&mut self, bytes: usize) {
+        self.layout.set(bytes);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_virtuals(&mut self, bytes: usize) {
+        self.virtuals.set(bytes);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_scene(&mut self, bytes: usize) {
+        self.scene.set(bytes);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn virtuals_bytes(&self) -> usize {
+        self.virtuals.bytes()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn scene_bytes(&self) -> usize {
+        self.scene.bytes()
+    }
 }
 
 /// Estimates total heap bytes held by `CommitState`'s live and parked virtual-list tables.
@@ -186,13 +199,23 @@ pub(super) fn virtuals_estimated_bytes(
     virtual_culled: &crate::runtime::HashSet<String>,
     virtual_inputs: &HashMap<String, Box<crate::el::InputSpec>>,
 ) -> usize {
-    let live = virtuals.capacity() * (size_of::<(String, VirtualList)>() + 1)
-        + virtuals.iter().map(|(k, v)| k.capacity() + virtual_list_estimated_bytes(v)).sum::<usize>();
-    let culled = virtual_culled.capacity() * (size_of::<String>() + 1)
-        + virtual_culled.iter().map(String::capacity).sum::<usize>();
-    let inputs = virtual_inputs.capacity() * (size_of::<(String, Box<crate::el::InputSpec>)>() + 1)
-        + virtual_inputs.keys().map(|k| k.capacity() + size_of::<crate::el::InputSpec>()).sum::<usize>();
-    live + recent_virtuals.estimated_bytes() + culled + inputs
+    let live = virtuals.iter().fold(
+        virtuals.capacity().saturating_mul(size_of::<(String, VirtualList)>() + 1),
+        |acc, (k, v)| acc.saturating_add(k.capacity()).saturating_add(v.estimated_bytes()),
+    );
+    let culled = virtual_culled.iter().fold(
+        virtual_culled.capacity().saturating_mul(size_of::<String>() + 1),
+        |acc, k| acc.saturating_add(k.capacity()),
+    );
+    let inputs = virtual_inputs.keys().fold(
+        virtual_inputs
+            .capacity()
+            .saturating_mul(size_of::<(String, Box<crate::el::InputSpec>)>() + 1),
+        |acc, k| acc.saturating_add(k.capacity()).saturating_add(size_of::<crate::el::InputSpec>()),
+    );
+    live.saturating_add(recent_virtuals.estimated_bytes())
+        .saturating_add(culled)
+        .saturating_add(inputs)
 }
 
 #[cfg(test)]
