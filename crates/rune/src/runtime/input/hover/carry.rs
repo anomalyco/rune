@@ -1,6 +1,6 @@
 //! Carries pre-commit hover flips across a tree-mutating commit so surviving elements start
 //! their hover visuals on the input frame instead of waiting for `finish_paint_frame`.
-use super::hold::hover_scale_anim;
+use super::hold::{FlipKind, hover_scale_anim, track_active_id};
 use super::*;
 
 #[derive(Clone, Copy)]

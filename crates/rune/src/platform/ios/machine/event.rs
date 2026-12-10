@@ -1,0 +1,149 @@
+//! Input events and declarative effects of the iOS host state machine.
+use crate::machine::Attempt;
+use crate::{KeyModifierState, Mods, SystemAccent, TouchPhase};
+
+use super::super::keys::{MappedKey, RawUiKey};
+use super::super::touch;
+
+/// Input events delivered by `RuneView`, `CADisplayLink`, `NSNotificationCenter`, timers,
+/// background wakers, and Swift/ObjC host hooks.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Event {
+    /// `didMoveToWindow` saw a non-nil `UIWindow`.
+    WindowAttached {
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        safe_area: [f32; 4],
+    },
+    /// `didMoveToWindow` saw `nil` (view left its window hierarchy).
+    WindowDetached,
+    /// `UIApplicationWillResignActiveNotification`.
+    ResignActive,
+    /// `UIApplicationDidBecomeActiveNotification`.
+    BecomeActive,
+    /// `UIApplicationWillEnterForegroundNotification` (or explicit host resume).
+    Foregrounded,
+    /// `UIApplicationDidEnterBackgroundNotification` (or explicit host pause).
+    /// Metal forbids acquiring drawables in the background.
+    Backgrounded,
+    /// `UIApplicationDidReceiveMemoryWarningNotification` (or `didReceiveMemoryWarning`).
+    MemoryWarning,
+    /// `UIApplicationWillTerminateNotification`.
+    WillTerminate,
+    /// `layoutSubviews` reported bounds and scale in points.
+    LayoutChanged {
+        viewport: (f32, f32),
+        scale: f32,
+    },
+    /// `safeAreaInsetsDidChange` reported insets already mapped to `[top, right, bottom, left]`.
+    SafeAreaChanged([f32; 4]),
+    /// Host or keyboard observer reported bottom keyboard overlap in points.
+    KeyboardInsetChanged(f32),
+    DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
+    /// `traitCollectionDidChange:` reported a resolved light/dark style.
+    TraitDarkChanged(bool),
+    /// `tintColorDidChange` or `traitCollectionDidChange:` resolved light/dark UIKit tint color.
+    TintChanged(SystemAccent),
+    /// `UIAccessibilityReduceMotionStatusDidChangeNotification` (or launch/foreground sync).
+    ReduceMotionChanged(bool),
+    /// `UIAccessibilityDarkerSystemColorsStatusDidChangeNotification` (or launch/foreground sync).
+    IncreasedContrastChanged(bool),
+    /// `UIAccessibilityReduceTransparencyStatusDidChangeNotification` (or launch/foreground sync).
+    ReducedTransparencyChanged(bool),
+    /// `UIContentSizeCategoryDidChangeNotification` or `traitCollectionDidChange:` Dynamic Type.
+    TextScaleChanged(f32),
+    /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
+    ScrollToTop,
+    /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
+    DisplayLinkTick { target_timestamp: Option<f64> },
+    /// Outcome of [`Effect::DrawFrame`].
+    FrameDone {
+        animating: bool,
+        wake_after_secs: Option<f64>,
+    },
+    /// Background thread or `AppHandle` woke the runtime.
+    Wake,
+    /// One-shot delayed timer scheduled by [`Effect::ScheduleWakeAfter`] fired.
+    WakeTimer(Attempt),
+    /// One `UITouch` event in view points.
+    Touch {
+        id: u64,
+        raw_phase: isize,
+        x: f32,
+        y: f32,
+        time_secs: f64,
+        telemetry: touch::RawUiTouchTelemetry,
+    },
+    /// Hardware keyboard press began (`pressesBegan:withEvent:`).
+    KeyDown(RawUiKey),
+    /// Hardware keyboard press changed (`pressesChanged:withEvent:`).
+    KeyChanged(RawUiKey),
+    /// Hardware keyboard press ended or cancelled (`pressesEnded/Cancelled:withEvent:`).
+    KeyUp(RawUiKey),
+    /// One-shot hardware key-repeat timer scheduled by [`Effect::ScheduleKeyRepeat`] fired.
+    KeyRepeatTimer(Attempt),
+    /// View is being torn down (`dealloc` or `rune_ios_view_destroy`).
+    Destroy,
+}
+
+/// Declarative side effects the UIKit host executes in response to [`step`](super::step).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Effect {
+    AttachSurface {
+        viewport: (f32, f32),
+        scale: f32,
+    },
+    ResizeSurface {
+        viewport: (f32, f32),
+        scale: f32,
+    },
+    DetachSurface,
+    SetDark(bool),
+    SetAccent(SystemAccent),
+    SetReduceMotion(bool),
+    SetIncreasedContrast(bool),
+    SetReducedTransparency(bool),
+    SetTextScale(f32),
+    SetSafeArea([f32; 4]),
+    SetKeyboardInset(f32),
+    SetDisplayFeatures(Vec<crate::DisplayFeature>),
+    SetVisible(bool),
+    SetActive(bool),
+    TrimMemory {
+        all: bool,
+        memory_warning: bool,
+    },
+    ScrollToTop,
+    WillTerminate,
+    Touch {
+        id: u64,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
+    },
+    StartDisplayLink,
+    StopDisplayLink,
+    ScheduleWakeAfter {
+        attempt: Attempt,
+        secs: f64,
+    },
+    Key {
+        key: MappedKey,
+        pressed: bool,
+        repeat: bool,
+    },
+    ModifiersChanged {
+        mods: Mods,
+        modifier_state: KeyModifierState,
+    },
+    ScheduleKeyRepeat {
+        attempt: Attempt,
+        secs: f64,
+    },
+    KeysLost,
+    DrawFrame { target_timestamp: Option<f64> },
+    Shutdown,
+}
