@@ -485,8 +485,8 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let has_wrap = n.vis.pixels_wrap.is_some();
         let pixels_tint = n.vis.pixels_tint;
-        let rect_px = if has_wrap {
-            [r[0], r[1], size[0], size[1]]
+        let (rect_px, crop) = if has_wrap {
+            ([r[0], r[1], size[0], size[1]], [0.0, 0.0, 1.0, 1.0])
         } else {
             let snap_u = if snaps && !has_cover {
                 (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0)
@@ -505,7 +505,7 @@ impl RuntimeCore {
             if crop[2] <= crop[0] || crop[3] <= crop[1] {
                 return;
             }
-            rect
+            (rect, crop)
         };
         if rect_px[2] <= 0.0 || rect_px[3] <= 0.0 {
             return;
@@ -527,6 +527,7 @@ impl RuntimeCore {
             rect: xywh_pt(rect_px, inv_s),
             size_px,
             rgba8,
+            crop,
             tint,
         });
         if wrap_alpha {
