@@ -57,14 +57,14 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
     validate_package_name(&pkg_name)?;
 
     if !opts.force {
-        match fs::read_dir(&target_dir) {
-            Ok(mut entries) if entries.next().is_some() => {
+        match fs::read_dir(&target_dir).map(|mut e| e.next().is_some()) {
+            Ok(true) => {
                 return Err(CliError::new(format!(
                     "destination {} already exists and is not empty (pass --force to overwrite)",
                     target_dir.display()
                 )));
             }
-            Ok(_) => {}
+            Ok(false) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => {
                 let shown = target_dir.display();
