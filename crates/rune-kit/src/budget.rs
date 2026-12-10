@@ -40,6 +40,7 @@ pub(crate) struct Budget<K, V> {
 }
 
 impl<K: Hash + Eq, V> Budget<K, V> {
+    #[cfg(test)]
     pub(crate) fn new(limit: usize) -> Self {
         Budget {
             map: HashMap::new(),

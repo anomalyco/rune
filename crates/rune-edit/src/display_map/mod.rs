@@ -71,7 +71,7 @@ impl PlainMapCache {
     /// The cached map, building it with `build` when the last transform change dropped it.
     #[inline]
     pub(crate) fn get_or_build(&self, build: impl FnOnce() -> DisplayMap) -> &DisplayMap {
-        &**self.0.get_or_init(|| std::sync::Arc::new(build()))
+        self.0.get_or_init(|| std::sync::Arc::new(build()))
     }
 
     /// Drops the cached map. Every text change and every change to `concealed` or

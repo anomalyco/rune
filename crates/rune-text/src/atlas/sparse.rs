@@ -72,7 +72,7 @@ impl SparseEntry {
     }
 
     #[inline]
-    fn slice<'a>(self, slab: &'a [u8]) -> &'a [u8] {
+    fn slice(self, slab: &[u8]) -> &[u8] {
         let start = self.off as usize;
         &slab[start..start + self.len()]
     }

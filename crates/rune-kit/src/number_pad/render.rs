@@ -211,10 +211,8 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
 fn collect_enabled_keys(grid: &[NavRow]) -> Vec<PadKey> {
     let mut out = Vec::with_capacity(16);
     for r in grid {
-        for cell in r {
-            if let Some((k, _)) = cell {
-                out.push(*k);
-            }
+        for (k, _) in r.iter().flatten() {
+            out.push(*k);
         }
     }
     out

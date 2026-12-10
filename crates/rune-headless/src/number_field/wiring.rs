@@ -241,7 +241,7 @@ impl NumberFieldWiring {
             let (lens, codec, ctrl, spec) =
                 (lens.clone(), Rc::clone(codec), self.controlled.clone(), self.spec);
             return base.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
-                let event = drag_to_scrub_event(&d, tx);
+                let event = drag_to_scrub_event(d, tx);
                 let effects = {
                     let nf = lens.call(s.reborrow());
                     if matches!(d.phase, Phase::Down)
@@ -263,7 +263,7 @@ impl NumberFieldWiring {
         }
         let (lens, spec, ctrl) = (lens.clone(), self.spec, self.controlled.clone());
         base.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
-            let event = drag_to_scrub_event(&d, tx);
+            let event = drag_to_scrub_event(d, tx);
             let effects = {
                 let nf = lens.call(s.reborrow());
                 if matches!(d.phase, Phase::Down)

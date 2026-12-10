@@ -666,7 +666,7 @@ mod tests {
         let w2 = (ndc_y + 1.0) / 4.0;
         let w0 = 1.0 - w1 - w2;
         let u = w0 * 0.0 + w1 * 2.0 + w2 * 0.0;
-        let v = w0 * 1.0 + w1 * 1.0 + w2 * -1.0;
+        let v = w0 * 1.0 + w1 * 1.0 - w2;
         (u, v)
     }
 

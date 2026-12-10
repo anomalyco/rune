@@ -445,9 +445,7 @@ fn virtual_row_heights_version_skips_offscreen_rescan_until_bumped() {
     // Mutate all row heights and bump version: triggers full rescan and updates layout height.
     rt.state.height_calls.set(0);
     rt.update(|s, _| {
-        for h in &mut s.heights {
-            *h = Some(40.0);
-        }
+        s.heights.fill(Some(40.0));
         s.version = Some(2);
     });
     step(&mut rt, 2);

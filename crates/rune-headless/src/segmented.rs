@@ -147,12 +147,10 @@ impl Segmented {
     }
 
     fn effective_axis(&self) -> RovingAxis {
-        self.group
-            .axis
-            .unwrap_or_else(|| match self.group.orientation {
-                Some(Orientation::Vertical) => RovingAxis::Vertical,
-                Some(Orientation::Horizontal) | None => RovingAxis::Horizontal,
-            })
+        self.group.axis.unwrap_or(match self.group.orientation {
+            Some(Orientation::Vertical) => RovingAxis::Vertical,
+            Some(Orientation::Horizontal) | None => RovingAxis::Horizontal,
+        })
     }
 
     fn build_radio(mut self) -> El {
