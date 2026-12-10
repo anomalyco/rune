@@ -107,14 +107,14 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(350);
-    // 120 entries * (361 * 40 + 1280) = 1,886,400 B (~1.80 MiB): exceeds 1.5 MiB while fitting
-    // comfortably inside the 2 MiB STALE_BYTES budget so dense inactive tabs return warm.
-    let entries: Vec<String> = (0..120).map(|i| format!("entry {i:04} {pad}")).collect();
+    // 56 entries * (361 * 40 + 1280) = 880,320 B (~860 KiB): exceeds 768 KiB while fitting
+    // comfortably inside the 1 MiB STALE_BYTES budget so dense inactive tabs return warm.
+    let entries: Vec<String> = (0..56).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
     }
     let cost_before: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost_before > (3 << 19), "test corpus should exceed 1.5 MiB: {cost_before}");
+    assert!(cost_before > (3 << 18), "test corpus should exceed 768 KiB: {cost_before}");
     assert!(cost_before < super::STALE_BYTES, "test corpus should fit inside STALE_BYTES: {cost_before}");
     text.end_commit();
 
@@ -123,7 +123,7 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
         text.layout_rich("active tab header", &[], style, 1.0, None);
         text.end_commit();
     }
-    assert_eq!(text.cached_layout_count(), 121, "all 120 inactive-tab layouts stay cached past 2 commits");
+    assert_eq!(text.cached_layout_count(), 57, "all 56 inactive-tab layouts stay cached past 2 commits");
 
     // Switching back to the inactive tab must hit every layout without reshaping.
     let shaped_before = text.shaped;
@@ -290,33 +290,69 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
 
 #[test]
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
-    use super::{STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
+    use super::{Entry, STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 2 << 20);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 512 << 10);
-    assert_eq!(STALE_ELISION_BYTES, 512 << 10);
-    assert_eq!(STALE_RUN_BYTES, 512 << 10);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 3584 << 10);
+    assert_eq!(STALE_BYTES, 1 << 20);
+    assert_eq!(STALE_PARAGRAPH_BYTES, 256 << 10);
+    assert_eq!(STALE_ELISION_BYTES, 256 << 10);
+    assert_eq!(STALE_RUN_BYTES, 256 << 10);
+    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 1792 << 10);
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let base = text.layout_rich("base", &[], style, 1.0, None);
-    // Insert > 2 MiB of elision entries (each drawn_len = 500 -> 500 * 40 + 1280 = 21,280 B; 100 = ~2.03 MiB).
-    for i in 0..100u64 {
+    let mut para_spec = crate::TextInput::plain("a\nb", &[], style);
+    para_spec.by_paragraph = true;
+    let crate::TextLayout::Paragraphs(para) =
+        text.layout_text(&para_spec, true, 1.0, Some(200.0), parley::Alignment::Start, None)
+    else {
+        unreachable!("by_paragraph yields TextLayout::Paragraphs");
+    };
+    let run = text.run_layout(&crate::Run::new("base"), style, 1.0);
+    let g = text.generation;
+
+    // Seed each cache above its stale cap (500 * 40 + 1280 = 21,280 B/entry):
+    // 70 layouts (~1.42 MiB > 1 MiB) and 30 entries each (~623 KiB > 256 KiB) in secondary caches.
+    for i in 0..70u64 {
+        text.layouts.insert(i + 1, Entry::new(base.clone(), g, 500, 0));
+    }
+    for i in 0..30u64 {
+        text.paragraphs.insert(i + 1, Entry::new(para.clone(), g, 500, 0));
         text.insert_elision(
             i + 1,
             0,
             500,
             super::CachedElision { layout: base.clone(), head: 4, tail: 0 },
         );
+        text.runs.insert(i + 1, Entry::new(run.clone(), g, 500, 0));
     }
     text.end_commit();
     text.end_commit();
     text.end_commit();
+
     assert!(
-        text.elisions.total_bytes() <= STALE_ELISION_BYTES as u64,
-        "elisions exceeded STALE_ELISION_BYTES: {}",
+        text.layouts.total_bytes() <= STALE_BYTES as u64
+            && text.layouts.total_bytes() > (STALE_BYTES * 9 / 10) as u64,
+        "layouts outside 1 MiB stale budget: {}",
+        text.layouts.total_bytes(),
+    );
+    assert!(
+        text.paragraphs.total_bytes() <= STALE_PARAGRAPH_BYTES as u64
+            && text.paragraphs.total_bytes() > (STALE_PARAGRAPH_BYTES * 8 / 10) as u64,
+        "paragraphs outside 256 KiB stale budget: {}",
+        text.paragraphs.total_bytes(),
+    );
+    assert!(
+        text.elisions.total_bytes() <= STALE_ELISION_BYTES as u64
+            && text.elisions.total_bytes() > (STALE_ELISION_BYTES * 8 / 10) as u64,
+        "elisions outside 256 KiB stale budget: {}",
         text.elisions.total_bytes(),
+    );
+    assert!(
+        text.runs.total_bytes() <= STALE_RUN_BYTES as u64
+            && text.runs.total_bytes() > (STALE_RUN_BYTES * 8 / 10) as u64,
+        "runs outside 256 KiB stale budget: {}",
+        text.runs.total_bytes(),
     );
 }
 

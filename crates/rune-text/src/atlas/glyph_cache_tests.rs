@@ -898,3 +898,89 @@ fn soft_trim_evicts_old_cache_only_entries_keeps_mounted_and_owned_and_shrinks_s
     }
     drop((mounted, owned_mounted, mounted_slack));
 }
+
+/// Active soft trim (`trim_with(false, ...)`) keeps mounted (`refs > 1`) entries warm for
+/// `< MOUNTED_COLD_FRAMES` (600) frames, evicts them once unpainted for `>= 600` frames while
+/// preserving visible painted entries, enforces `ACTIVE_SOFT_BYTES` (1.5 MiB) on >120-frame LRU
+/// entries, and keeps `rune.text.caches` gauge synced.
+#[test]
+fn active_soft_trim_evicts_cold_mounted_entries_and_enforces_active_soft_bytes() {
+    assert_eq!(MOUNTED_COLD_FRAMES, 600);
+    assert_eq!(ACTIVE_SOFT_BYTES, 1536 << 10);
+
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+    let style = TextStyle::new(13.0, 400.0);
+
+    ts.begin_frame();
+    let cold_mounted = ts.layout_rich("Mounted offscreen paragraph", &[], style, 2.0, None);
+    let visible = ts.layout_rich("Visible active paragraph", &[], style, 2.0, None);
+    assert_eq!(Rc::strong_count(&cold_mounted), 2);
+    let cold_key = Rc::as_ptr(&cold_mounted).addr();
+    let vis_key = Rc::as_ptr(&visible).addr();
+    let _ = cached(&mut ts, &cold_mounted, [0.0, 0.0], 1.0, false, all.clone());
+    let want_vis = cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(ts.glyph_cache.len(), 2);
+
+    // 599 unpainted frames (< 600): mounted offscreen entry stays warm during active trim.
+    for _ in 0..599 {
+        ts.begin_frame();
+    }
+    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()), want_vis);
+    ts.trim_unused();
+    assert_eq!(ts.glyph_cache.len(), 2, "mounted entry unpainted for 599 frames stays warm");
+
+    // 600 unpainted frames (>= 600): mounted offscreen entry evicts while visible stays cached.
+    ts.begin_frame();
+    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()), want_vis);
+    ts.trim_unused();
+    assert_eq!(ts.glyph_cache.len(), 1, "mounted entry unpainted for >= 600 frames must evict");
+    assert!(!ts.glyph_cache.entries.keys().any(|k| k.layout == cold_key));
+    assert!(ts.glyph_cache.entries.keys().any(|k| k.layout == vis_key));
+    assert_eq!(ts.glyph_cache.bytes(), ts.glyph_cache.entries.values().map(Entry::size).sum::<usize>());
+    if procwatch::gauges_enabled() {
+        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+    }
+
+    // Visible entry still replays with zero re-flattening; scrolling cold_mounted back re-flattens cleanly.
+    let flat_before = ts.glyph_cache.flattened;
+    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()), want_vis);
+    assert_eq!(ts.glyph_cache.flattened, flat_before);
+    let want_cold = direct(&mut ts, &cold_mounted, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(cached(&mut ts, &cold_mounted, [0.0, 0.0], 1.0, false, all.clone()), want_cold);
+    drop((cold_mounted, visible));
+
+    // Exceed ACTIVE_SOFT_BYTES with mounted entries aged 121..599 frames: LRU evicts down to 1.5 MiB.
+    let mut ts2 = TextSystem::default();
+    ts2.set_glyph_inks(Color::WHITE, &[]);
+    ts2.begin_frame();
+    let mut held = Vec::new();
+    for i in 0..120 {
+        let l = ts2.layout_rich(&format!("mounted {i} {}", PROSE.repeat(10)), &[], style, 2.0, Some(300.0));
+        let _ = cached(&mut ts2, &l, [0.0, 0.0], 1.0, false, all.clone());
+        held.push(l);
+        if ts2.glyph_cache.bytes() > ACTIVE_SOFT_BYTES + (256 << 10) {
+            break;
+        }
+    }
+    assert!(ts2.glyph_cache.bytes() > ACTIVE_SOFT_BYTES);
+    for _ in 0..121 {
+        ts2.begin_frame();
+    }
+    let hot = ts2.layout_rich("Current visible header", &[], style, 2.0, None);
+    let hot_key = Rc::as_ptr(&hot).addr();
+    let _ = cached(&mut ts2, &hot, [0.0, 0.0], 1.0, false, all);
+    ts2.trim_unused();
+    assert!(
+        ts2.glyph_cache.bytes() <= ACTIVE_SOFT_BYTES,
+        "active soft trim exceeded ACTIVE_SOFT_BYTES: {} > {ACTIVE_SOFT_BYTES}",
+        ts2.glyph_cache.bytes(),
+    );
+    assert!(ts2.glyph_cache.entries.keys().any(|k| k.layout == hot_key), "fresh entry must survive");
+    assert_eq!(ts2.glyph_cache.bytes(), ts2.glyph_cache.entries.values().map(Entry::size).sum::<usize>());
+    if procwatch::gauges_enabled() {
+        assert_eq!(ts2.glyph_cache.gauge_bytes(), ts2.glyph_cache.retained_bytes());
+    }
+    drop((held, hot));
+}

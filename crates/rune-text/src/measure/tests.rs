@@ -489,3 +489,53 @@ fn rest_drops_fallback_measurer_and_rebuilds_cleanly() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
+    assert_eq!(TRIM_EVERY, 256);
+    let style = TextStyle::new(14.0, 400.0);
+
+    std::thread::spawn(move || {
+        let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+        assert!(MEASURER.with_borrow(Option::is_none));
+
+        // 255 distinct short measurements fit well below STALE_BYTES so end_commit() alone keeps all 255.
+        for i in 0..255 {
+            let _ = measure(&format!("worker item {i}"), &[], style, None);
+        }
+        let (count_before, trim_calls_before) = MEASURER.with_borrow(|m| {
+            let m = m.as_ref().expect("measurer initialized");
+            (m.text.cached_layout_count(), m.trim_calls.get())
+        });
+        assert_eq!(count_before, 255, "all 255 worker layouts accumulate before the 256th call");
+        assert_eq!(trim_calls_before, 255);
+
+        // Call 256 runs end_commit() + trim_unused(), dropping prior commits' 191 layouts and
+        // keeping only the latest 64-call commit plus call 256 itself (65 total).
+        let _ = measure("worker item 255", &[], style, None);
+        let (count_after, trim_calls_after, shapes_valid) = MEASURER.with_borrow(|m| {
+            let m = m.as_ref().expect("measurer stays live across trim_unused");
+            (
+                m.text.cached_layout_count(),
+                m.trim_calls.get(),
+                m.text.shapes.values().all(|k| m.text.layouts.contains_key(k)),
+            )
+        });
+        assert_eq!(trim_calls_after, 0, "trim counter resets after periodic trim_unused");
+        assert_eq!(count_after, 65, "256th call trims prior worker commits down to latest window + current");
+        assert!(shapes_valid, "shapes map stays consistent with surviving layouts");
+
+        // Another 256 distinct measurements remain bounded to 65 at call 512.
+        for i in 256..512 {
+            let _ = measure(&format!("worker item {i}"), &[], style, None);
+        }
+        let (count_second, trim_calls_second) = MEASURER.with_borrow(|m| {
+            let m = m.as_ref().expect("measurer stays live");
+            (m.text.cached_layout_count(), m.trim_calls.get())
+        });
+        assert_eq!(trim_calls_second, 0);
+        assert_eq!(count_second, 65, "subsequent 256-call window stays bounded");
+    })
+    .join()
+    .unwrap();
+}

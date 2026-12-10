@@ -7,7 +7,7 @@
 //! (so worker threads that never build a [`TextSystem`] still inherit the app's `AppSpec::fonts`
 //! and follow `Tx::set_font_families`). Same shaper, same fonts, same numbers.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,14 +63,16 @@ fn next_fonts_generation() -> u64 {
     FONTS_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Layouts kept between evictions (each eviction keeps those used since the one before).
+/// Layouts kept between evictions (`end_commit`) and calls between worker `trim_unused` passes.
 const EVICT_EVERY: u32 = 64;
+const TRIM_EVERY: u16 = 256;
 
 struct Measurer {
     generation: u64,
     fonts_generation: u64,
     text: TextSystem,
     calls: u32,
+    trim_calls: Cell<u16>,
 }
 
 thread_local! {
@@ -778,15 +780,17 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
                     let mut text = TextSystem::new_local(&fonts, (&sans, &mono));
                     text.apply_emoji_family(emoji_family.as_deref());
                     text.apply_script_fallbacks(&script_fallbacks);
-                    *m = Some(Measurer { generation: epoch, fonts_generation, text, calls: 0 });
+                    *m = Some(Measurer { generation: epoch, fonts_generation, text, calls: 0, trim_calls: Cell::new(0) });
                 }
             }
         }
         let m = m.as_mut().expect("set above");
-        m.calls += 1;
-        if m.calls % EVICT_EVERY == 0 {
-            m.text.end_commit();
-        }
+        m.calls = m.calls.wrapping_add(1);
+        if m.calls.is_multiple_of(EVICT_EVERY) { m.text.end_commit(); }
+        let trim_next = m.trim_calls.get().wrapping_add(1);
+        let do_trim = trim_next >= TRIM_EVERY;
+        m.trim_calls.set(if do_trim { 0 } else { trim_next });
+        if do_trim { m.text.trim_unused(); }
         f(&mut m.text)
     })
 }
