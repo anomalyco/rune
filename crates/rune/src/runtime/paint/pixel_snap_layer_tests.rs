@@ -1,0 +1,121 @@
+use super::*;
+
+#[test]
+fn a_scaled_layer_eases_to_the_grid_from_its_last_move() {
+    let (id, frame) = (NodeId(1), 1.0 / 60.0);
+    let mut g = Glides::default();
+    let paint = |g: &mut Glides, t: f64, r: [f32; 4]| {
+        g.begin_frame(t, [800.0, 600.0]);
+        g.layer(id, (r, r, 1.0), [0.0; 2], 0, false);
+        (g.layers[&id].phase, g.now[0].to)
+    };
+    let (a, b) = ([10.3, 10.3, 50.3, 50.3], [12.6, 10.3, 52.6, 50.3]);
+    assert_eq!(paint(&mut g, 0.0, a), (LayerPhase::Rest { since: f64::NEG_INFINITY }, 1.0), "first seen still: snapped");
+    assert_eq!(paint(&mut g, frame, b), (LayerPhase::Moving { last: frame }, 0.0));
+    assert_eq!(g.layers[&id].outs[0], (LayerPose { rect: a, sc: 1.0 }, 1.0), "the rest it left, at the weight it drew");
+    let (phase, to) = paint(&mut g, 2.0 * frame, b);
+    assert_eq!(phase, LayerPhase::Rest { since: frame }, "at rest from the paint that drew it there");
+    assert!(to > 0.0 && to < 1.0, "easing in: {to}");
+    assert_eq!(paint(&mut g, frame + 2.0 * SETTLE, b).1, 1.0);
+    assert_eq!(g.layers[&id].outs[0].1, 0.0, "the old rest let go once settled");
+}
+
+#[test]
+fn a_node_at_rest_lets_go_of_its_glide_and_others_keep_theirs() {
+    let (a, b, size) = (NodeId(7), NodeId(8), [800.0, 600.0]);
+    let r = [10.3, 10.3, 50.3, 50.3];
+    let m = Motion { by: [4.0, 0.0, 4.0, 0.0], rest: [12.3, 10.3, 52.3, 50.3], k: 1.0 };
+    let still = snap(r, [0.0; 4], [0.0; 2], None, |_, c| c).0;
+    let mut g = Glides::default();
+    g.begin_frame(0.0, size);
+    assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+    assert!(g.glides.is_empty() && g.gliding == 0, "nothing glides: at rest records nothing");
+
+    g.begin_frame(1.0 / 60.0, size);
+    g.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None);
+    assert!(g.glides.contains_key(&a) && g.gliding & glide_bit(a) != 0);
+    assert_eq!(g.at_rest(b, r, [0.0; 2], None).0, still);
+    assert!(g.glides.contains_key(&a) && !g.glides.contains_key(&b), "another node at rest leaves a's glide");
+
+    g.begin_frame(2.0 / 60.0, size);
+    assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+    assert!(!g.glides.contains_key(&a), "a at rest lets go of its glide");
+
+    // Gliding again starts over from where it draws at rest, as a node that never glided.
+    let mut fresh = Glides::default();
+    fresh.begin_frame(3.0 / 60.0, size);
+    g.begin_frame(3.0 / 60.0, size);
+    assert_eq!(g.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None).0, fresh.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None).0);
+
+    // Unseen for KEEP frames, a glide goes and its bit with it.
+    for f in 0..KEEP { g.begin_frame(4.0 / 60.0 + f as f64 / 60.0, size); }
+    assert!(g.glides.is_empty() && g.gliding == 0);
+}
+
+#[test]
+fn zero_size_and_tiny_layers_compute_near_and_motion_from_scale() {
+    let (id, child, frame, size) = (NodeId(21), NodeId(22), 1.0 / 60.0, [800.0, 600.0]);
+    let mut g = Glides::default();
+
+    // 0x0 wrapper at rest with scale 0.5: near == 0, child snaps to scaled edges (not unscaled).
+    g.begin_frame(0.0, size);
+    let anchor = [100.0, 80.0, 100.0, 80.0];
+    let layer = g.layer(id, (anchor, anchor, 0.5), [0.0; 2], 0, false);
+    assert_eq!(g.now[(layer - 1) as usize].near, 0.0);
+    let child_unscaled = [140.3, 120.7, 240.3, 180.7];
+    let child_scaled = [120.15, 100.35, 170.15, 130.35];
+    let (out, _) = g.snapped(child, None, (child_scaled, child_unscaled), RigidSnap::default(), (layer, 0.5), None);
+    assert_eq!(out, [120.0, 100.0, 170.0, 130.0]);
+
+    // Changing scale on the 0x0 wrapper without moving its anchor counts as Moving, and its
+    // inverse `outs` map sends current scaled coords back to the previous rest.
+    g.begin_frame(frame, size);
+    let layer = g.layer(id, (anchor, anchor, 0.75), [0.0; 2], 0, false);
+    assert_eq!(g.layers[&id].phase, LayerPhase::Moving { last: frame });
+    assert_eq!(g.now[(layer - 1) as usize].to, 0.0);
+    let (map, w) = g.now[(layer - 1) as usize].outs[0];
+    assert_eq!(w, 1.0);
+    assert!((map[0] - (0.5 / 0.75)).abs() < 1e-6);
+    assert!(((130.0 * map[0] + map[1]) - 120.0).abs() < 1e-4);
+
+    // Scale collapsing to / leaving 0.0 on a 0x0 wrapper keeps near == 0 and marks Moving.
+    g.begin_frame(2.0 * frame, size);
+    let layer = g.layer(id, (anchor, anchor, 0.0), [0.0; 2], 0, false);
+    assert_eq!(g.now[(layer - 1) as usize].near, 0.0);
+    assert_eq!(g.now[(layer - 1) as usize].outs[0].1, 0.0);
+    g.begin_frame(2.0 * frame + 2.0 * SETTLE, size);
+    g.layer(id, (anchor, anchor, 0.0), [0.0; 2], 0, false);
+    assert_eq!(g.now[0].to, 1.0);
+    g.begin_frame(3.0 * frame + 2.0 * SETTLE, size);
+    g.layer(id, (anchor, anchor, 0.5), [0.0; 2], 0, false);
+    assert_eq!(g.now[0].to, 0.0);
+
+    // Tiny 0x1, 1x0, 1x1 wrappers (own edges move 0.25 px < 1 px) still yield near == 0.
+    for (k, (u, r)) in [
+        ([50.0, 50.0, 50.0, 51.0], [50.0, 50.25, 50.0, 50.75]),
+        ([50.0, 50.0, 51.0, 50.0], [50.25, 50.0, 50.75, 50.0]),
+        ([50.0, 50.0, 51.0, 51.0], [50.25, 50.25, 50.75, 50.75]),
+    ].into_iter().enumerate() {
+        g.begin_frame(10.0 + k as f64, size);
+        let li = g.layer(NodeId(30 + k as u64), (r, u, 0.5), [0.0; 2], 0, false);
+        assert_eq!(g.now[(li - 1) as usize].near, 0.0, "case {k}");
+    }
+
+    // Far-panned 0x0 wrapper with sc = 0.999 moves visible window points by > 5 px -> near == 0.
+    g.begin_frame(20.0, size);
+    let far_anchor = [-5000.0, 0.0, -5000.0, 0.0];
+    let li = g.layer(NodeId(40), (far_anchor, far_anchor, 0.999), [0.0; 2], 0, false);
+    assert_eq!(g.now[(li - 1) as usize].near, 0.0);
+
+    // Nested cancelling scale (sc == 1.0): shifted stays near == 0, unshifted yields near == 1.
+    g.begin_frame(21.0, size);
+    let l_shift = g.layer(NodeId(41), ([150.0, 100.0, 150.0, 100.0], [100.0, 100.0, 100.0, 100.0], 1.0), [0.0; 2], 0, false);
+    let l_ident = g.layer(NodeId(42), ([100.0, 100.0, 100.0, 100.0], [100.0, 100.0, 100.0, 100.0], 1.0), [0.0; 2], 0, false);
+    assert_eq!(g.now[(l_shift - 1) as usize].near, 0.0);
+    assert_eq!(g.now[(l_ident - 1) as usize].near, 1.0);
+
+    // Degenerate zero viewport still keeps near == 0 for non-unit scale.
+    g.begin_frame(22.0, [0.0, 0.0]);
+    let l_zero_vp = g.layer(NodeId(43), ([0.0; 4], [0.0; 4], 0.5), [0.0; 2], 0, false);
+    assert_eq!(g.now[(l_zero_vp - 1) as usize].near, 0.0);
+}

@@ -1,0 +1,173 @@
+//! The edge rounding pixel snapping draws with: a box's edges against the device grid (centred
+//! in its parent's where its rest is), a paint-only offset's whole-pixel delta, hairlines and
+//! border widths.
+use super::{Rest, quantize_px, round};
+
+/// Paint-only whole-pixel snap delta (device px) for a single `El::offset` / `El::live_offset`
+/// axis `v` (points) at `scale`: `round(v * scale) - v * scale`, or `0.0` for zero/non-finite.
+#[inline]
+pub(in crate::runtime) fn offset_delta_px(v: f32, scale: f32) -> f32 {
+    if v == 0.0 || !v.is_finite() || scale <= 0.0 || !scale.is_finite() {
+        0.0
+    } else {
+        round(v * scale) - v * scale
+    }
+}
+
+/// Applies a paint-only offset snap delta `d_rest` (device px) to exact unquantized edges
+/// `exact_edges` (points) before 1/64 px quantization, keeping `(y_base + off) * s + d_rest`
+/// free of `snap_rect(y_base + off)`'s ±0.5/64 quantization wobble across fractional offsets.
+#[inline]
+pub(in crate::runtime) fn offset_snap_rect(
+    exact_edges: [f32; 4],
+    d_rest: [f32; 2],
+    local_size: [f32; 2],
+    scale: f32,
+) -> [f32; 4] {
+    let mut px = [
+        quantize_px(exact_edges[0] * scale + d_rest[0]),
+        quantize_px(exact_edges[1] * scale + d_rest[1]),
+        quantize_px(exact_edges[2] * scale + d_rest[0]),
+        quantize_px(exact_edges[3] * scale + d_rest[1]),
+    ];
+    for (axis, target) in local_size.into_iter().enumerate() {
+        let target_px = quantize_px(target * scale);
+        if ((px[axis + 2] - px[axis]) - target_px).abs() < 1.0 / 32.0 {
+            px[axis + 2] = px[axis] + target_px;
+        }
+    }
+    px
+}
+
+/// `r` (device px edges, `x0, y0, x1, y1`) snapped, and its resting edges. `motion` is how far
+/// each edge is from where it comes to rest and `rigid` the translation that snaps as a whole
+/// (both device px). On an axis where its rest is centred in `parent`'s, its gaps to the
+/// parent's resting rounding match. Each edge's correction toward its resting rounding passes
+/// through `ease(edge, correction)`.
+#[inline]
+pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, mut ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
+    let mut out = r;
+    let mut rest = Rest { exact: [0.0; 4], at: [0.0; 4] };
+    // A scaled layer's edges and its scaled rigid translation each land a little off the 1/64 px
+    // grid, so their difference wobbles by up to 1/128 px frame to frame even while the content
+    // holds still against the scroll. Back on the grid it holds, and an edge resting on a half
+    // pixel rounds the same way every frame instead of flickering a pixel.
+    let grid = |v: f32| (v * 64.0).round() / 64.0;
+    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
+    for axis in 0..2 {
+        let (a, b) = (axis, axis + 2);
+        let (rest_a, rest_b) = (grid(r[a] - motion[a] - rigid[axis]), grid(r[b] - motion[b] - rigid[axis]));
+        (rest.exact[a], rest.exact[b]) = (rest_a, rest_b);
+        (rest.at[a], rest.at[b]) = (rest_a, rest_b);
+        if rest_b - rest_a < 0.5 {
+            continue;
+        }
+        let shift = round(rigid[axis]);
+        let (lo, hi) = parent.and_then(|p| resting(p, axis, (rest_a, rest_b))).unwrap_or_else(|| {
+            let lo = round(rest_a);
+            (lo, round(rest_b).max(lo + 1.0))
+        });
+        (rest.at[a], rest.at[b]) = (lo, hi);
+        for (k, rest, at) in [(a, rest_a, lo), (b, rest_b, hi)] {
+            // Built from the rounded edge, so a box at rest lands exactly on whole pixels.
+            let (c, eased) = (at - rest, ease(k, at - rest));
+            out[k] = if eased == c { at } else { rest + eased } + shift + motion[k];
+        }
+    }
+    (out, rest)
+}
+
+/// Scales a hairline box (`El::hairline`) by half on its thin axis around its midpoint, matching
+/// Chromium's `height: 1px; transform: scaleY(0.5)` (or vertical `scaleX(0.5)`): the 1 pt box
+/// snaps its origin `r[axis]` and pre-scale extent `round(extent).max(1.0)` to device pixels,
+/// then scales `[0, h]` by 0.5 around `0.5 * extent`:
+/// - At 1.0x (`extent = 1.0`, `h = 1.0`): `[lo, lo + 1.0]` at 0.50 alpha (exact 0.50 coverage in
+///   row `lo`; `KIND_RECT` evaluates `0.5 - sd`, which gives 0.75 on a 0.5 px thin rect).
+/// - At 1.5x (`extent = 1.5`, `h = 2.0`): `[lo + 0.375, lo + 1.375]` (0.625 in `lo`, 0.375 in `lo + 1`).
+/// - At 2.0x (`extent = 2.0`, `h = 2.0`): `[lo + 0.5, lo + 1.5]` (1.0 device px centred in 2 px).
+#[inline]
+pub(in crate::runtime) fn hairline(mut r: [f32; 4], exact: [f32; 4]) -> ([f32; 4], f32) {
+    let (ew, eh) = ((exact[2] - exact[0]).max(0.0), (exact[3] - exact[1]).max(0.0));
+    let axis = usize::from(eh <= ew);
+    let extent = quantize_px(if axis == 1 { eh } else { ew });
+    let h = round(extent).max(1.0);
+    let lo = r[axis];
+    if 0.5 * h < 1.0 {
+        r[axis] = lo;
+        r[axis + 2] = lo + 1.0;
+        return (r, 0.5 * h);
+    }
+    let pad = quantize_px(0.25 * extent);
+    r[axis] = lo + pad;
+    r[axis + 2] = lo + 0.5 * h + pad;
+    (r, 1.0)
+}
+
+/// A border's or outline's width, or an outline's offset, `w` device px, snapped as Chromium
+/// snaps CSS border and outline widths: under a pixel it draws one whole pixel, above that it
+/// floors to whole pixels. So 0.5 pt is one crisp pixel at 1×, 1.25× and 1.5×, and 1 pt is one
+/// pixel at 1.25× and 1.5×. Zero stays zero; the sign stays.
+pub(in crate::runtime) fn line_width(w: f32) -> f32 {
+    if w == 0.0 || !w.is_finite() {
+        return w;
+    }
+    // Scene values sit on a 1/64 px grid, so 2.99 px is 3.
+    (w.abs() + 1.0 / 64.0).floor().max(1.0).copysign(w)
+}
+
+/// Whether a box paints something its children's gaps show against. Elsewhere centring would
+/// cost a pixel of size for nothing.
+pub(in crate::runtime) fn frames(v: &crate::el::Visual) -> bool {
+    let border = v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some()
+        || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0));
+    v.fill.a > 0.0 || v.hover().a > 0.0 || v.press().a > 0.0
+        || v.group_fill.is_some_and(|c| c.a > 0.0) || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0)
+        || v.gradient.is_some() || v.radial.is_some() || border
+}
+
+/// The correction a box at rest last frame drew with, now that it starts to glide from `r`:
+/// its rounding here, eased toward its centred one over the first pixel it is off centre.
+pub(super) fn start(r: [f32; 4], rigid: [f32; 2], parent: Option<Rest>) -> [f32; 4] {
+    let mut now = [0.0; 4];
+    snap(r, [0.0; 4], rigid, None, |k, c| {
+        now[k] = c;
+        c
+    });
+    let Some(p) = parent else { return now };
+    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
+    for axis in 0..2 {
+        let (a, b) = (axis, axis + 2);
+        let (ra, rb) = (r[a] - rigid[axis], r[b] - rigid[axis]);
+        if rb - ra < 0.5 {
+            continue;
+        }
+        if let Some((lo, hi)) = centred(p, (a, b), (ra, rb), 1.0) {
+            let w = 1.0 - ((ra - p.exact[a]) - (p.exact[b] - rb)).abs();
+            now[a] += (lo - ra - now[a]) * w;
+            now[b] += (hi - rb - now[b]) * w;
+        }
+    }
+    now
+}
+
+/// Resting edges `lo..hi` on `axis` with equal whole-pixel gaps to `parent`'s resting
+/// rounding, if the rest `ra..rb` is centred in the parent's and the parent snaps on that axis.
+pub(super) fn resting(parent: Rest, axis: usize, (ra, rb): (f32, f32)) -> Option<(f32, f32)> {
+    let (a, b) = (axis, axis + 2);
+    if parent.at[a].fract() != 0.0 || parent.at[b].fract() != 0.0 {
+        return None;
+    }
+    // Scene rects sit on a 1/64 px grid, so a centred box can be off by twice that.
+    centred(parent, (a, b), (ra, rb), 1.0 / 16.0)
+}
+
+/// Edges `lo..hi` on the axis of edges `a` and `b` with equal whole-pixel gaps to `parent`'s
+/// drawn edges, if `ra..rb` is centred in its exact ones to within `slack` px.
+fn centred(parent: Rest, (a, b): (usize, usize), (ra, rb): (f32, f32), slack: f32) -> Option<(f32, f32)> {
+    let ([pa, pb], [qa, qb]) = ([parent.exact[a], parent.exact[b]], [parent.at[a], parent.at[b]]);
+    if ((ra - pa) - (pb - rb)).abs() >= slack {
+        return None;
+    }
+    let gap = round((qb - qa - (rb - ra)) / 2.0);
+    (qb - qa - 2.0 * gap >= 1.0).then_some((qa + gap, qb - gap))
+}

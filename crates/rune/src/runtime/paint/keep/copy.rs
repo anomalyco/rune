@@ -1,0 +1,117 @@
+//! Paint keep: copying a subtree from the last paint, as it was or shifted, and the records
+//! the next paint copies it from.
+use super::*;
+
+impl RuntimeCore {
+    /// Node `i` inherits `pinh`: copies its subtree from the last paint when that's what it would
+    /// paint, and returns how many nodes it holds.
+    pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pcold_buf: Option<&InhCold>, glyph_count: &mut usize) -> Option<usize> {
+        // Only a node that can be copied needs what it inherits.
+        if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep { return None; }
+        let (inh, inh_base) = scan::cached_inh_keys(&mut self.paint.keep.base_cache, &self.paint.inh_cold, &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pcold_buf);
+        self.paint.keep.recs[i].inh = inh;
+        let sr = &mut self.paint.keep.shift[i];
+        sr.inh_base = inh_base;
+        sr.origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
+        let atlas_stamp = self.keep_atlas_stamp();
+        if self.paint.keep.on && self.paint.keep.atlas_stamp != atlas_stamp { self.paint.keep.on = false; }
+        let k = &self.paint.keep;
+        if !k.on || !k.clean[i] { return None; }
+        let o = k.old[i] as usize;
+        let r = k.prev[o];
+        let end = k.end[i] as usize;
+        if !r.keep || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot) { return None; }
+        #[cfg(debug_assertions)]
+        let force_copy = k.force_copy;
+        let plan = if r.inh == inh {
+            None
+        } else {
+            let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+            Some(shift::plan(self, i, o, pinh, pcold, inh, inh_base)?)
+        };
+        if r.capture_slot != 0 {
+            let sr = self.paint.keep.prev_shift[o];
+            let shift_px = plan.map_or([0.0; 2], |p| [p.ddx_px, p.ddy_px]);
+            if !self.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) { return None; }
+        }
+        let r_imgs = r.images(&self.paint.keep.prev_rec_extras);
+        let needs_images = r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible);
+        let imgs = r_imgs[0] as usize..r_imgs[1] as usize;
+        #[cfg(debug_assertions)]
+        if !force_copy {
+            if needs_images && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) {
+                return None;
+            }
+            // Checked as one: what it holds paints as it does, inside it.
+            let (a, b) = self.paint.keep.verify_span;
+            if !(a..b).contains(&i) {
+                self.paint.keep.verify[i] = o as u32;
+                self.paint.keep.verify_shift[i] = plan;
+                self.paint.keep.verify_span = (i, end);
+                self.paint.keep.kept += end - i;
+            }
+            return None;
+        }
+        if needs_images && !self.images.hold_all(&self.paint.keep.prev_images[imgs]) {
+            return None;
+        }
+        match plan {
+            None => self.keep_copy(i, o, end, glyph_count),
+            Some(plan) => shift::copy_shifted(self, i, o, end, plan, glyph_count),
+        }
+        self.paint.keep.hi = self.paint.keep.hi.max(end);
+        Some(end - i)
+    }
+
+    pub(in crate::runtime::paint) fn begin_kept_copy(&mut self, o: usize) -> (PaintRec, KeepBases) {
+        let k = &mut self.paint.keep;
+        k.open.pop();
+        k.open_starts.pop();
+        (k.prev[o], [self.instances.len(), self.hit.hits.len(), self.hit.wheel_hits.len(), self.hit.overlay_hits.len(), self.hit.help_hits.len(), self.hit.drop_hits.len(), k.pages.len(), k.images.len()])
+    }
+
+    pub(in crate::runtime::paint) fn finish_kept_copy(&mut self, i: usize, o: usize, len: usize, r_inst0: u32, inst_at: usize, dot_shift: Option<[f32; 2]>) {
+        // Copying popped `i` from `k.open` and skipped `keep_close`, so fold its shift
+        // metadata (INNER_CLIP, bounds, cull, hits, visibility) into its freshly painted parent.
+        let k = &mut self.paint.keep;
+        if let Some(p) = self.tree.nodes[i].parent() {
+            let closed = k.recs[i];
+            k.recs[p].keep &= closed.keep;
+            shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
+        }
+        k.kept += len;
+        if let Some(delta) = dot_shift { self.keep_copy_dot_cycles(i, o, len, r_inst0, inst_at, delta); }
+    }
+
+    fn keep_copy(&mut self, i: usize, o: usize, end: usize, glyph_count: &mut usize) {
+        let len = end - i;
+        let (r, bases) = self.begin_kept_copy(o);
+        shift::copy_kept_visible(self, r, bases, glyph_count, None);
+        let paint = &mut self.paint;
+        paint.drawn[i..end].copy_from_slice(&paint.keep.drawn[o..o + len]);
+        paint.copy_kept_drawn_scale(i, o, len);
+        paint.copy_kept_seen(i, o, len);
+        paint.inh_scratch[i..end].copy_from_slice(&paint.keep.inh[o..o + len]);
+        if !paint.keep.inh_cold.is_empty() {
+            let mut last = (0u32, 0u32);
+            for d in 0..len {
+                let old = paint.inh_scratch[i + d].cold;
+                if old != 0 {
+                    let mapped = shift::remap_kept_inh_cold_one(&self.tree.nodes, &paint.inh_scratch, &mut paint.inh_cold, &paint.keep, (i, o, i + d), old, &mut last);
+                    paint.inh_scratch[i + d].cold = mapped;
+                }
+            }
+        }
+        if self.tree.has_sticky { self.scroll.sticky_frame[i..end].copy_from_slice(&paint.keep.sticky_frame[o..o + len]); }
+        // Records for the next paint, as if it had painted them here.
+        let k = &mut paint.keep;
+        k.shift[i..end].copy_from_slice(&k.prev_shift[o..o + len]);
+        let root_up = self.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32);
+        let root_starts = r.extra_starts(&k.prev_rec_extras);
+        for d in 0..len {
+            let p = k.prev[o + d];
+            k.recs[i + d] = p.rebase(r.inst[0], root_starts, bases, &k.prev_rec_extras, &mut k.rec_extras, o, i, if d == 0 { root_up } else { p.up }, p.inh);
+        }
+        self.finish_kept_copy(i, o, len, r.inst[0], bases[0], Some([0.0, 0.0]));
+    }
+}
