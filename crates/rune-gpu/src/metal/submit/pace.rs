@@ -91,6 +91,18 @@ impl std::fmt::Debug for PaceWake {
     }
 }
 
+impl std::fmt::Debug for ArmedPaceWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(_) => f.write_str("ArmedPaceWake::Plain"),
+            Self::Ticketed { ticket, .. } => f
+                .debug_struct("ArmedPaceWake::Ticketed")
+                .field("ticket", ticket)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 struct PaceWaitTarget {
     surface_id: u64,
     value: u64,
