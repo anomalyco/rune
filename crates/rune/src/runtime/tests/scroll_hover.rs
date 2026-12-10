@@ -1,5 +1,6 @@
 use super::*;
-use crate::runtime::scroll_nudge::NUDGE_HOLD;
+use crate::runtime::motion::props::P_HOVER_SCALE;
+use crate::runtime::scroll_nudge::{HAND_HOLD, NUDGE_HOLD};
 
 /// Forty 20-point rows in a 200-point viewport, each revealing an action on hover.
 fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -56,16 +57,28 @@ fn moving_the_pointer_during_a_glide_hovers_again() {
 }
 
 #[test]
-fn a_wheel_scroll_still_hovers_each_row_it_brings_under_the_pointer() {
+fn a_wheel_scroll_leaves_carried_row_and_holds_entry_until_settled() {
     let mut rt = hovering();
+    let r5 = rt.tree.nodes.iter().find(|n| n.named("r5")).unwrap().id;
+    let wheel_t = rt.clock;
     rt.wheel(100.0, 110.0, -40.0);
-    // Hover retargets from the frame's drawn rows and paints on the next.
     rt.frame(1.0 / 120.0);
-    rt.frame(1.0 / 120.0);
-    let offset = rt.scroll.scrolls.values().next().unwrap().offset as f32;
-    assert!(offset > 0.0);
-    let under = format!("a{}", ((offset + 110.0) / 20.0) as usize);
-    assert!(shown(&rt).contains(&under), "{under}: {:?}", shown(&rt));
+    assert_eq!(rt.scene.store().target(r5, P_HOVER), Some(0.0), "r5 starts leaving on the next frame");
+    assert!(rt.scene.store().is_animating(r5, P_HOVER), "r5 animates on its exit curve instead of snapping");
+    assert!(shown(&rt).iter().all(|k| k == "a5"), "no other row's action shows before hover resolves: {:?}", shown(&rt));
+
+    while rt.clock + 1.0 / 120.0 < wheel_t + HAND_HOLD - 1e-6 {
+        rt.frame(1.0 / 120.0);
+        assert!(shown(&rt).iter().all(|k| k == "a5"), "still waiting at {}: {:?}", rt.clock, shown(&rt));
+    }
+    let due = rt.wake_deadline().expect("hand-scroll settle wake armed");
+    assert!((due - (wheel_t + HAND_HOLD)).abs() < 1e-6, "wake due HAND_HOLD after wheel: {due}");
+    rt.frame((due - rt.clock).max(0.0));
+    assert!(shown(&rt).contains(&"a7".to_string()), "row 7 lights when hand hold resolves: {:?}", shown(&rt));
+    for _ in 0..3 { rt.frame(1.0 / 120.0); }
+    assert_eq!(shown(&rt), ["a7"]);
+    assert!(!rt.pointer.hover_hold().held());
+    assert_eq!(rt.wake_deadline(), None, "no lingering wake timer once hover resolves");
 }
 
 #[test]
@@ -148,12 +161,16 @@ fn gliding_pair() -> Runtime<bool> {
 }
 
 #[test]
-fn a_hand_scroll_anywhere_lets_go_of_the_hold() {
+fn a_wheel_over_another_viewport_keeps_an_app_glides_hold() {
     let mut rt = gliding_pair();
     rt.wheel(150.0, 110.0, -10.0);
     rt.frame(1.0 / 120.0);
     assert!(rt.scroll.scrolls.values().any(|s| s.glide().is_some()), "the viewport under the pointer still glides");
-    assert!(rt.pointer.hover_hold().released() && !rt.pointer.hover_hold().held(), "a wheel over the other viewport lets hover follow the pointer again");
+    assert!(rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released(), "a wheel over the other viewport keeps the app glide's hold");
+    let lit: Vec<String> = rt.elements().into_iter()
+        .filter(|e| e.key.as_ref().is_some_and(|k| k.starts_with("al")) && e.opacity > 0.0)
+        .filter_map(|e| e.key).collect();
+    assert_eq!(lit, ["al5"], "the gliding viewport's row stays lit");
 }
 
 #[test]
@@ -322,4 +339,200 @@ fn a_glide_to_an_offset_runs_no_hover_handler_under_a_still_pointer_until_it_lan
         assert_eq!(rt.state.enters, [5, 25], "{spring:?}");
         assert!(!rt.pointer.hover_hold().held());
     }
+}
+
+/// Forty rows with `hover_scale`, `hover_group`, `on_hover_change`, `on_hover`, and `on_press`.
+#[derive(Default)]
+struct GridState {
+    changes: Vec<(usize, bool)>,
+    enters: Vec<usize>,
+    clicks: Vec<usize>,
+}
+
+fn interactive_grid(_: &GridState, _: &mut Cx<GridState>) -> El {
+    let rows = col().key("rows").w_full().children((0..40).map(|k| {
+        crate::row()
+            .key(format!("r{k}"))
+            .w_full()
+            .h(20.0)
+            .hover_group()
+            .hover_scale(1.02)
+            .on_hover_change(move |s: &mut GridState, inside, _| s.changes.push((k, inside)))
+            .on_hover(move |s: &mut GridState| s.enters.push(k))
+            .on_press(move |s: &mut GridState| s.clicks.push(k))
+            .child(el().key(format!("a{k}")).size(10.0, 10.0).fill(Color::WHITE).group_opacity(0.0, 1.0))
+    }));
+    col().size(200.0, 200.0).child(
+        col().key("scroll").size(200.0, 200.0).scroll(crate::ScrollSpec { stick_bottom: false }).child(rows),
+    )
+}
+
+#[test]
+fn wheel_deltas_fire_hover_handlers_once_and_write_zero_intermediate_hover_scales() {
+    let mut rt = Runtime::new(GridState::default(), interactive_grid, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 110.0);
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.changes, [(5, true)]);
+    assert_eq!(rt.state.enters, [5]);
+
+    for _ in 0..10 {
+        rt.wheel(100.0, 110.0, -10.0);
+        rt.frame(1.0 / 120.0);
+    }
+    assert_eq!(rt.state.changes, [(5, true), (5, false)], "only initial leave fires mid-scroll");
+    assert_eq!(rt.state.enters, [5], "no passing row fires on_hover mid-scroll");
+    for k in 6..=10 {
+        let id = rt.tree.nodes.iter().find(|n| n.named(&format!("r{k}"))).unwrap().id;
+        assert!(!rt.scene.store().has(id, P_HOVER_SCALE), "row {k} must not allocate hover_scale mid-scroll");
+    }
+
+    let due = rt.wake_deadline().expect("hand-scroll settle wake armed");
+    rt.frame((due - rt.clock).max(0.0));
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.changes, [(5, true), (5, false), (10, true)]);
+    assert_eq!(rt.state.enters, [5, 10]);
+    for k in 6..10 {
+        let id = rt.tree.nodes.iter().find(|n| n.named(&format!("r{k}"))).unwrap().id;
+        assert!(!rt.scene.store().has(id, P_HOVER_SCALE), "skipped row {k} never wrote hover_scale");
+    }
+    let r10 = rt.tree.nodes.iter().find(|n| n.named("r10")).unwrap().id;
+    assert_eq!(rt.scene.store().target(r10, P_HOVER_SCALE), Some(1.02));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert!(!rt.pointer.hover_hold().held());
+    assert_eq!(rt.wake_deadline(), None, "zero lingering wake timers after settle");
+}
+
+#[test]
+fn small_wheel_keeping_same_row_wakes_once_at_hand_hold_without_drawing() {
+    let mut rt = hovering();
+    let wheel_t = rt.clock;
+    rt.wheel(100.0, 110.0, -5.0);
+    rt.frame(1.0 / 120.0);
+    assert!(!rt.animating, "nothing moved visually off the pointer, so no next frame is asked for");
+    let due = rt.wake_deadline().expect("hand hold arms one settle wake");
+    assert!((due - (wheel_t + HAND_HOLD)).abs() < 1e-6, "wake at wheel_t + HAND_HOLD: {due} vs {}", wheel_t + HAND_HOLD);
+    assert_eq!(shown(&rt), ["a5"]);
+
+    rt.frame((due - rt.clock).max(0.0));
+    assert!(!rt.animating);
+    assert_eq!(rt.wake_deadline(), None, "wake spent with no lingering timer");
+    assert!(!rt.pointer.hover_hold().held());
+    assert_eq!(shown(&rt), ["a5"], "row 5 remains hovered");
+}
+
+#[test]
+fn fling_and_trackpad_pan_hold_entries_through_coast_until_hand_hold() {
+    // 1. Fling coast holds new entries until HAND_HOLD after the last coasting step.
+    let mut rt = hovering();
+    rt.fling(100.0, 110.0, -1500.0);
+    let mut prev_offset = rt.scroll.scrolls.values().next().unwrap().offset;
+    let mut last_step_t = rt.clock;
+    let mut coasted = 0usize;
+    for _ in 0..480 {
+        rt.frame(1.0 / 120.0);
+        let cur = rt.scroll.scrolls.values().next().unwrap().offset;
+        if (cur - prev_offset).abs() > 1e-6 {
+            prev_offset = cur;
+            last_step_t = rt.clock;
+            coasted += 1;
+        }
+        let coasting = rt.scroll.scrolls.values().any(|s| s.coast().abs() > 1.0);
+        if coasting || rt.clock < last_step_t + HAND_HOLD - 1e-5 {
+            assert!(shown(&rt).iter().all(|k| k == "a5"), "no new row lights during coast/hold at {}: {:?}", rt.clock, shown(&rt));
+        } else if rt.clock >= last_step_t + HAND_HOLD + 1e-5 {
+            break;
+        }
+    }
+    assert!(coasted > 10, "fling coasted across frames");
+    let expected = format!("a{}", ((prev_offset as f32 + 110.0) / 20.0) as usize);
+    assert!(shown(&rt).contains(&expected), "row {expected} lights once HAND_HOLD elapses: {:?}", shown(&rt));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert_eq!(rt.wake_deadline(), None);
+
+    // 2. Synthesized trackpad pan + coast holds hover_change entries until coast + HAND_HOLD settles.
+    let mut tp = Runtime::new(GridState::default(), interactive_grid, (200.0, 200.0), Env::new(true, 1.0));
+    tp.set_trackpad_momentum(true);
+    tp.frame(0.0);
+    tp.pointer_move(100.0, 110.0);
+    tp.frame(1.0 / 60.0);
+    tp.frame(1.0 / 60.0);
+    assert_eq!(tp.state.changes, [(5, true)]);
+
+    for step in 0..4 {
+        let phase = if step == 0 { crate::GesturePhase::Began } else { crate::GesturePhase::Moved };
+        tp.wheel_event(crate::WheelEvent::new(0.0, -35.0).at(100.0, 110.0).phase(phase).precise(true));
+        tp.frame(1.0 / 60.0);
+        assert!(!tp.state.changes.iter().any(|&(k, inside)| inside && k != 5), "no entry during trackpad pan: {:?}", tp.state.changes);
+    }
+    tp.wheel_event(crate::WheelEvent::new(0.0, 0.0).at(100.0, 110.0).phase(crate::GesturePhase::Ended).precise(true));
+    for _ in 0..300 {
+        tp.frame(1.0 / 60.0);
+        if tp.pointer.touch_scroll().is_some() {
+            assert!(!tp.state.changes.iter().any(|&(k, inside)| inside && k != 5), "no entry during trackpad coast: {:?}", tp.state.changes);
+        } else {
+            break;
+        }
+    }
+    for _ in 0..30 { tp.frame(1.0 / 60.0); }
+    let final_off = tp.scroll.scrolls.values().next().unwrap().offset as f32;
+    let final_row = ((final_off + 110.0) / 20.0) as usize;
+    assert_eq!(tp.state.changes, [(5, true), (5, false), (final_row, true)]);
+    assert_eq!(tp.wake_deadline(), None);
+}
+
+#[test]
+fn pointer_move_mid_hand_scroll_releases_hold_immediately() {
+    let mut rt = hovering();
+    rt.wheel(100.0, 110.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().held());
+    assert!(shown(&rt).iter().all(|k| k == "a5"));
+
+    rt.pointer_move(100.0, 111.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().released(), "pointer move releases hand-scroll hold");
+    assert!(shown(&rt).contains(&"a7".to_string()), "row 7 lights immediately on move: {:?}", shown(&rt));
+
+    rt.wheel(100.0, 111.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert!(shown(&rt).contains(&"a9".to_string()), "while released, hover follows further wheel steps: {:?}", shown(&rt));
+
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert!(!rt.pointer.hover_hold().released() && !rt.pointer.hover_hold().held());
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn click_immediately_after_hand_scroll_hits_visible_element_under_pointer() {
+    let mut rt = Runtime::new(GridState::default(), interactive_grid, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 110.0);
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.changes, [(5, true)]);
+
+    rt.wheel(100.0, 110.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().held(), "still within hand-scroll hold before click");
+
+    // Click immediately while hover is held: must press row 7 visibly under (100, 110), never stale row 5.
+    rt.pointer_down(100.0, 110.0);
+    rt.pointer_up(100.0, 110.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.clicks, [7], "click hits visible row 7 under pointer");
+}
+
+#[test]
+fn pointer_leave_after_hand_scroll_clears_wake_timer() {
+    let mut rt = hovering();
+    rt.wheel(100.0, 110.0, -5.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.wake_deadline().is_some(), "hand hold armed wake");
+
+    rt.pointer_leave();
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.wake_deadline(), None, "leaving window clears pending hand-scroll wake");
 }

@@ -226,6 +226,7 @@ impl RuntimeCore {
     /// it charges to motion that was already running (`frame::clock::split`).
     pub(in crate::runtime) fn step_scroll_by(&mut self, dt: f32, catch_up: bool) -> bool {
         let slack_dt = std::mem::take(&mut self.motion.slack_dt);
+        let (now, track_hand) = (self.clock, self.tracks_hand_scroll_hover());
         let scale = f64::from(self.env.scale * self.zoom());
         // Motion reduced mid-ease: a wheel's ease lands where it was going, at once.
         let land_wheels = !self.wheel_glides();
@@ -306,6 +307,7 @@ impl RuntimeCore {
                     note_offset_source(st, before, crate::ScrollSource::Programmatic);
                 }
                 ScrollMode::Glide { direct, to, .. } => {
+                    let snap_hand = !direct && matches!(to, GlideTo::Snap(_)) && st.hand_at(now);
                     let before = st.offset;
                     moving |= scroll_bottom::glide(st, dt);
                     if direct {
@@ -319,6 +321,9 @@ impl RuntimeCore {
                         crate::ScrollSource::Programmatic
                     };
                     note_offset_source(st, before, source);
+                    if track_hand && snap_hand && dt > 0.0 && (st.offset - before).abs() > 1e-6 {
+                        st.hand_moved(now);
+                    }
                 }
                 ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
                     let before = st.offset;
@@ -334,6 +339,9 @@ impl RuntimeCore {
                         st.mode.to_momentum(v * decay)
                     };
                     note_offset_source(st, before, crate::ScrollSource::Momentum);
+                    if track_hand && dt > 0.0 && (st.offset.clamp(0.0, st.max) - before).abs() > 1e-6 {
+                        st.hand_moved(now);
+                    }
                     moving = true;
                 }
                 ScrollMode::Momentum { .. } => st.mode = st.mode.to_rest(),
@@ -364,6 +372,9 @@ impl RuntimeCore {
                     // An ease sent to a following viewport's end pins the frame it gets there, though
                     // the end growing under it restarts its segment every frame a reply grows.
                     let pins = sp.stick_bottom && curve.ends_at_end() && st.offset == st.max;
+                    if track_hand && dt > 0.0 && ((st.offset - before).abs() > 1e-6 || !(curve.done() || pins)) {
+                        st.hand_moved(now);
+                    }
                     if curve.done() || pins {
                         st.land(sp.stick_bottom);
                     } else {

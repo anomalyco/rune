@@ -10,6 +10,9 @@ use crate::machine::{Attempt, Effects, Seq};
 /// How long an instant scroll holds hover: the two frames at 60 Hz its frame countdown took.
 pub(in crate::runtime) const NUDGE_HOLD: f64 = 2.0 / 60.0;
 
+/// How long a hand's scroll holds hover after its last delta or motion step before hover resolves.
+pub(in crate::runtime) const HAND_HOLD: f64 = 0.1;
+
 /// A deadline comparison's slack, so a frame that lands on the due time ends the hold.
 const SLACK: f64 = 1e-6;
 
@@ -32,8 +35,8 @@ pub(in crate::runtime) enum Hold {
 }
 
 pub(in crate::runtime) enum Event {
-    /// An app's instant scroll landed at this clock time.
-    Arm { now: f64 },
+    /// A scroll landed at this clock time, holding hover for `hold` seconds.
+    Arm { now: f64, hold: f64 },
     /// A frame at `now`, carrying the `attempt` its arm asked for: the hold ends only if that
     /// is still the armed one.
     Due { attempt: Attempt, now: f64 },
@@ -47,8 +50,8 @@ pub(in crate::runtime) enum Effect {
 
 pub(in crate::runtime) fn step(seq: &mut Seq, state: &mut Hold, event: Event) -> Effects<Effect> {
     match event {
-        Event::Arm { now } => {
-            let (attempt, due) = (seq.next(), now + NUDGE_HOLD);
+        Event::Arm { now, hold } => {
+            let (attempt, due) = (seq.next(), now + hold);
             *state = Hold::Held { attempt, due };
             Effects::one(Effect::WakeAt(due))
         }
@@ -63,10 +66,16 @@ pub(in crate::runtime) fn step(seq: &mut Seq, state: &mut Hold, event: Event) ->
 }
 
 impl Nudge {
+    /// Arms or extends this hold at `now` for `hold` seconds, asking for the wake that brings
+    /// the frame the hold ends on.
+    pub(in crate::runtime) fn arm_for(&mut self, now: f64, hold: f64) -> Effects<Effect> {
+        step(&mut self.seq, &mut self.state, Event::Arm { now, hold })
+    }
+
     /// An instant scroll landed at `now` from the clock: hover holds, and this asks for the
     /// wake that brings the frame the hold ends on.
     pub(in crate::runtime) fn arm(&mut self, now: f64) -> Effects<Effect> {
-        step(&mut self.seq, &mut self.state, Event::Arm { now })
+        self.arm_for(now, NUDGE_HOLD)
     }
 
     /// A frame at `now`, the one its wake asked for: a hold that came due ends.
@@ -79,6 +88,11 @@ impl Nudge {
     /// Hover holds at `now`.
     pub(in crate::runtime) fn hold_at(&self, now: f64) -> bool {
         matches!(self.state, Hold::Held { due, .. } if now + SLACK < due)
+    }
+
+    /// Drops any pending hold (for example when the pointer leaves the window).
+    pub(in crate::runtime) fn clear(&mut self) {
+        self.state = Hold::Free;
     }
 
     /// The clock time a pending hold ends.

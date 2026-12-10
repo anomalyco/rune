@@ -508,12 +508,16 @@ impl requests::ScrollTables {
     #[inline]
     pub(super) fn wheel_lost(&mut self, pending: Option<Attempt>) {
         self.wheel_lock.lost(pending);
+        for st in self.scrolls.values_mut() { st.hand.clear(); }
     }
 
     /// Steps viewport `id`'s horizontal limit and momentum once `overflow` is known.
-    pub(super) fn step_x_state(&mut self, id: NodeId, overflow: f64, dt: f32, catch_up: bool, scale: f64, land_wheel: bool) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_x_state(&mut self, id: NodeId, overflow: f64, dt: f32, catch_up: bool, scale: f64, land_wheel: bool, now: f64, track_hand: bool) -> bool {
         let Some(st) = self.scrolls.get_mut(&id) else { return false };
         st.x.max = overflow.max(0.0);
+        let (was_wheel, before) = (matches!(st.x.motion, XMotion::Wheel(_)), st.x.offset);
+        let hand = track_hand && (was_wheel || matches!(st.x.motion, XMotion::Momentum(_)) || (matches!(st.x.motion, XMotion::Glide { snap: true, .. }) && st.hand_at(now)));
         let frame = mode::XFrame { spring: st.spring, dt, catch_up, scale, land_wheel };
         let max = st.x.max;
         let stepped = st.x.motion.step(&mut st.x.offset, max, frame);
@@ -525,6 +529,7 @@ impl requests::ScrollTables {
             st.x.offset = clamped;
             st.note_source(crate::ScrollSource::Programmatic);
         }
+        if hand && dt > 0.0 && ((st.x.offset - before).abs() > 1e-6 || (was_wheel && moving)) { st.hand_moved(now); }
         moving
     }
 }
@@ -690,19 +695,12 @@ impl RuntimeCore {
             self.tree.node_index.get(id).is_some_and(|&i| self.is_scroll_viewport(i, true))
         });
         let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else {
-            self.release_hover_hold();
-            self.dismiss_help_on_scroll();
+            self.wheel_input_begins();
             return;
         };
         self.interrupt_scroll_coast(Some((id, true)));
-        let glides = notch && self.wheel_glides();
-        let curve_cfg = self.scroll.wheel_curve();
-        let scale = f64::from(self.env.scale * self.zoom());
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else {
-            self.release_hover_hold();
-            self.dismiss_help_on_scroll();
-            return;
-        };
+        let (glides, curve_cfg, scale, now, track_hand) = (notch && self.wheel_glides(), self.scroll.wheel_curve(), f64::from(self.env.scale * self.zoom()), self.now_clock(), self.tracks_hand_scroll_hover());
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.wheel_input_begins(); return; };
         let before = st.x.offset;
         if glides {
             let easing = matches!(st.x.motion, XMotion::Wheel(_));
@@ -711,18 +709,16 @@ impl RuntimeCore {
             let (base, delta, max) = (curve.target(), st.x.toward(f64::from(dx)), st.x.max);
             let raw_to = (base + delta).clamp(0.0, max);
             let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| self.snap_step_target(vi, true, base, raw_to, max, delta.signum(), delta != 0.0));
-            let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.release_hover_hold(); self.dismiss_help_on_scroll(); return; };
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.wheel_input_begins(); return; };
             let moved = curve.retarget_with(to, scale, curve_cfg);
             if moved {
                 st.x.motion = XMotion::Wheel(curve);
                 st.moved();
+                if track_hand { st.hand_moved(now); }
             } else if easing {
-                // Sent back to where it is: it stays put.
                 st.x.motion = XMotion::Rest;
             }
-            // Release hover hold after entering XMotion::Wheel so layout_moving() is true.
-            self.release_hover_hold();
-            self.dismiss_help_on_scroll();
+            self.wheel_input_begins();
             if moved {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.pointer.scroll_cancels_press(&self.tree, id);
@@ -736,10 +732,10 @@ impl RuntimeCore {
         let moved = st.x.offset != before;
         if moved {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
+            if track_hand { st.hand_moved(now); }
         }
         self.note_wheel_direct_snap(id, true, before, delta, phased);
-        self.release_hover_hold();
-        self.dismiss_help_on_scroll();
+        self.wheel_input_begins();
         let new_offset = self
             .scroll
             .scrolls
@@ -762,11 +758,12 @@ impl RuntimeCore {
             self.fling(x, y, vy);
             return;
         }
-        self.release_hover_hold();
-        self.dismiss_help_on_scroll();
+        self.wheel_input_begins();
         let Some(id) = self.scroll_at_axis(x, y, true) else { return };
         if let Some(v) = self.scroll.scrolls.get(&id).map(|st| st.x.toward(f64::from(vx)) as f32) {
             if !self.start_snap_fling(id, true, v) && let Some(st) = self.scroll.scrolls.get_mut(&id) { st.x.motion = XMotion::Momentum(v); }
+            let (now, track_hand) = (self.now_clock(), self.tracks_hand_scroll_hover());
+            if vx != 0.0 && track_hand && let Some(st) = self.scroll.scrolls.get_mut(&id) { st.hand_moved(now); }
             log_event!(self, "fling-x {vx:.0}");
             if vx != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
         }
@@ -842,7 +839,8 @@ impl RuntimeCore {
         if let Some(active) = self.step_touch_scroll(id, overflow, dt, true) { return active; }
         let scale = f64::from(self.env.scale * self.zoom());
         let land_wheel = !self.wheel_glides();
-        self.scroll.step_x_state(id, overflow, dt, catch_up, scale, land_wheel)
+        let track_hand = self.tracks_hand_scroll_hover();
+        self.scroll.step_x_state(id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand)
     }
 
     /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
