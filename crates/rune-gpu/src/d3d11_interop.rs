@@ -267,17 +267,17 @@ pub fn create_d3d11_device_for_luid(
         let mut raw_factory = ptr::null_mut();
         create_factory(&IDXGIFactory4::IID, &mut raw_factory)
             .ok()
-            .map_err(|e| format!("DXGI: {}", e.message()))?;
+            .map_err(|e| win_err("DXGI", &e))?;
         if raw_factory.is_null() {
             return Err("DXGI: CreateDXGIFactory1 returned null".into());
         }
         let factory = IDXGIFactory4::from_raw(raw_factory);
         let factory2 = factory
             .cast::<IDXGIFactory2>()
-            .map_err(|e| format!("IDXGIFactory2: {}", e.message()))?;
+            .map_err(|e| win_err("IDXGIFactory2", &e))?;
         let adapter: IDXGIAdapter = factory
             .EnumAdapterByLuid(luid)
-            .map_err(|e| format!("Rune's GPU: {}", e.message()))?;
+            .map_err(|e| win_err("Rune's GPU", &e))?;
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let (mut raw_device, mut raw_context) = (ptr::null_mut(), ptr::null_mut());
         let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT.0;
@@ -297,7 +297,7 @@ pub fn create_d3d11_device_for_luid(
             &mut raw_context,
         )
         .ok()
-        .map_err(|e| format!("no D3D11 device: {}", e.message()))?;
+        .map_err(|e| win_err("no D3D11 device", &e))?;
         if raw_device.is_null() || raw_context.is_null() {
             if !raw_device.is_null() {
                 drop(ID3D11Device::from_raw(raw_device));
@@ -338,14 +338,14 @@ pub fn create_shared_fence(
     unsafe {
         let fence12: ID3D12Fence = d3d12
             .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
-            .map_err(|e| format!("fence: {}", e.message()))?;
+            .map_err(|e| win_err("fence", &e))?;
         let handle = d3d12
             .CreateSharedHandle(&fence12, None, GENERIC_ALL.0, None)
-            .map_err(|e| format!("share fence: {}", e.message()))?;
+            .map_err(|e| win_err("share fence", &e))?;
         let mut fence11: Option<ID3D11Fence> = None;
         let opened = d3d11.OpenSharedFence(handle, &mut fence11);
         CloseHandle(handle).ok();
-        opened.map_err(|e| format!("open fence: {}", e.message()))?;
+        opened.map_err(|e| win_err("open fence", &e))?;
         Ok(SharedFence { d3d12: fence12, d3d11: fence11.ok_or("open fence")? })
     }
 }
@@ -396,14 +396,14 @@ pub fn create_shared_render_target(
                 None,
                 &mut raw12,
             )
-            .map_err(|e| format!("shared render target: {}", e.message()))?;
+            .map_err(|e| win_err("shared render target", &e))?;
         let resource12 = raw12.ok_or("shared render target")?;
         let handle = d3d12
             .CreateSharedHandle(&resource12, None, GENERIC_ALL.0, None)
-            .map_err(|e| format!("share render target: {}", e.message()))?;
+            .map_err(|e| win_err("share render target", &e))?;
         let opened: windows::core::Result<ID3D11Texture2D> = d3d11.OpenSharedResource1(handle);
         CloseHandle(handle).ok();
-        let texture11 = opened.map_err(|e| format!("open shared render target: {}", e.message()))?;
+        let texture11 = opened.map_err(|e| win_err("open shared render target", &e))?;
         Ok(SharedRenderTarget { d3d12: resource12, d3d11: texture11, size, format })
     }
 }

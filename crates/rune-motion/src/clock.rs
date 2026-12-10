@@ -75,9 +75,7 @@ impl Clock {
     )]
     pub fn step(&mut self) -> f64 {
         let Source::Manual { hz } = self.source else {
-            panic!(
-                "Clock::step called on a display clock; use Clock::frame(host) for display clocks or ManualClock::new(hz) for manual stepping"
-            );
+            step_on_display_clock();
         };
         self.frame += 1;
         if !self.paused {
@@ -141,6 +139,16 @@ impl Clock {
             Source::Host { .. } => None,
         }
     }
+}
+
+/// The deprecated [`Clock::step`]'s panic on a display clock, out of line of the stepping path.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn step_on_display_clock() -> ! {
+    panic!(
+        "Clock::step called on a display clock; use Clock::frame(host) for display clocks or ManualClock::new(hz) for manual stepping"
+    );
 }
 
 /// A manually stepped animation clock for deterministic tests and offline renders.

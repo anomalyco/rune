@@ -216,11 +216,15 @@ pub fn resolve_linux_cache_dir(
     xdg_cache_home: Option<&str>,
     home: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_cache_home.and_then(validate_cache_dir) {
-        return Some(xdg.join(LINUX_CACHE_APP_DIR).join(LINUX_CACHE_SUBDIR));
+    // Push onto the validated owned `PathBuf` in place: each `join` would copy the whole path.
+    if let Some(mut xdg) = xdg_cache_home.and_then(validate_cache_dir) {
+        xdg.extend([LINUX_CACHE_APP_DIR, LINUX_CACHE_SUBDIR]);
+        return Some(xdg);
     }
-    home.and_then(validate_cache_dir)
-        .map(|h| h.join(".cache").join(LINUX_CACHE_APP_DIR).join(LINUX_CACHE_SUBDIR))
+    home.and_then(validate_cache_dir).map(|mut h| {
+        h.extend([".cache", LINUX_CACHE_APP_DIR, LINUX_CACHE_SUBDIR]);
+        h
+    })
 }
 
 /// Three-state override parsed from `RUNE_PIPELINE_CACHE`.
@@ -329,7 +333,7 @@ pub fn should_open_disk_cache(
 #[cfg(any(target_os = "linux", any(test, feature = "test-hooks")))]
 pub fn app_identity_from_exe_path(path: &Path) -> Option<String> {
     let bytes = path.as_os_str().as_encoded_bytes();
-    (!bytes.is_empty()).then(|| blake3::hash(bytes).to_hex().to_string())
+    (!bytes.is_empty()).then(|| blake3::hash(bytes).to_hex().as_str().to_owned())
 }
 
 pub use super::{choose_pipeline_cache, pipeline_cache_enabled};

@@ -108,7 +108,9 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     let k = lens(s);
-                    if let Some(h) = k.hover.clone() {
+                    // `pick` closes the menu, which clears `hover` anyway: move the name out
+                    // instead of cloning it.
+                    if let Some(h) = k.hover.take() {
                         k.pick(&h);
                         if let Some(i) = groups.iter().position(|g| g.name == h) {
                             tx.scroll_into_view(crate::side::section_key(i));
