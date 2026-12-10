@@ -262,6 +262,7 @@ impl Trace {
         let all = self.all;
         let traced = |e: &crate::runtime::ElementInfo| (all || e.key.is_some() || e.trace_name.is_some()) && !e.virtual_extent;
         let blank = rt.blank_leaves();
+        let cut_intents = rt.trace_cut_intents();
         for e in els.iter().filter(|e| traced(e)) {
             let id = self.id(&e.path);
             let name = e.trace_name.unwrap_or(&e.path);
@@ -288,7 +289,7 @@ impl Trace {
             // its content by growing; reveals fade words in.
             use rune_motion::{Intent as I, flags as F};
             let clipped = e.rect.iter().zip(e.visible.iter()).any(|(a, b)| (a - b).abs() > 0.5);
-            let mut intent = e.live_intent;
+            let mut intent = e.live_intent | cut_intents.get(e.path.as_str()).copied().unwrap_or(0);
             if settled {
                 intent |= I::POSITION | I::SIZE | I::TRANSITION | I::REVEAL;
             }
@@ -343,7 +344,15 @@ impl Trace {
             }
         }
         let gone: Vec<u32> = self.states.keys().copied().filter(|id| !seen.contains(id)).collect();
-        // A settle unmounts what it replaces at once: a cut (transition | opacity) at its last place.
+        // A settle, instant_changes, MotionIntent::CUT, or unseen removal unmounts at once: a cut at its last place.
+        let mut cut_gone: HashMap<u32, u32> = HashMap::new();
+        if !gone.is_empty() && !settled {
+            for (path, &bits) in rt.trace_gone_cuts() {
+                if let Some(&id) = self.ids.get(path.as_str()) {
+                    *cut_gone.entry(id).or_default() |= bits;
+                }
+            }
+        }
         let mut cuts = Vec::new();
         for id in &gone {
             self.described.remove(id);
@@ -351,11 +360,16 @@ impl Trace {
             if let Some(names) = self.effects.remove(id) {
                 for name in names { self.channels.remove(&name); }
             }
+            let cut_bits = if settled {
+                Some(rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY)
+            } else {
+                cut_gone.get(id).copied()
+            };
             if let Some((q, ..)) = self.states.remove(id)
-                && settled
+                && let Some(bits) = cut_bits
             {
                 let [x, y, w, h] = [q[0], q[1], q[2], q[3]].map(|v| v as f64 / 100.0);
-                cuts.push(json!([id, x, y, w, h, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY, 0]));
+                cuts.push(json!([id, x, y, w, h, bits, 0]));
             }
         }
         let mut handovers = Vec::new();

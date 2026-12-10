@@ -104,6 +104,22 @@ impl RuntimeCore {
         if unmount.len() > 1 {
             unmount.sort_unstable_by_key(|&(i, _)| i);
         }
+        if self.tracing() && !unmount.is_empty() {
+            let ids: HashSet<NodeId> = unmount.iter().map(|&(_, id)| id).collect();
+            let len = self.tree.nodes.len();
+            for (j, n) in self.tree.nodes.iter().enumerate() {
+                let (mut cur, mut steps) = (Some(j), 0usize);
+                while let Some(k) = cur {
+                    if ids.contains(&self.tree.nodes[k].id) {
+                        self.motion.landed.note_gone(n.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+                        break;
+                    }
+                    steps += 1;
+                    if steps >= len { break; }
+                    cur = self.tree.nodes[k].parent();
+                }
+            }
+        }
         for (_, id) in unmount {
             self.scene.unmount(id);
         }
@@ -158,7 +174,13 @@ impl RuntimeCore {
         }
         if !land.is_empty() {
             self.paint.fast.last_build_landed_entrance = true;
-            for id in land { self.scene.enter_now(id); }
+            let tracing = self.tracing();
+            for id in land {
+                if tracing {
+                    self.motion.landed.note_next_build(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+                }
+                self.scene.enter_now(id);
+            }
         }
     }
 

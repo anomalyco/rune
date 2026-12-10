@@ -609,6 +609,7 @@ impl RuntimeCore {
         // nodes would otherwise grow a fresh Vec, megabytes, on every frame a node exits.
         self.nodes_replaced();
         let mut old = std::mem::replace(&mut self.tree.nodes, std::mem::take(&mut self.tree.spare_nodes));
+        if self.tracing() { self.note_pruned_declared_cuts(&old); }
         self.tree.nodes.clear();
         self.tree.nodes.reserve(old.len());
         let mut remap = std::mem::take(&mut self.commit.apply_scratch.remap);

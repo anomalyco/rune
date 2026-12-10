@@ -16,6 +16,7 @@ pub(in crate::runtime) mod subtree;
 impl RuntimeCore {
     pub(in crate::runtime) fn build(&mut self) -> bool {
         let (_paint_time, _blend) = (crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint), crate::theme::scope(self.paint.srgb_blend));
+        self.motion.landed.flush_pending();
         let s = self.env.scale;
         let snap_px = |v: f32| grid(v, s) * s;
         let finish::PaintFrameInit {
