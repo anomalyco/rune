@@ -75,19 +75,19 @@ pub(super) mod scalar {
     use super::{LCD_MEAN_ENTRIES, LCD_MEAN_EPSILON, Src, q, steps};
 
     #[inline]
-    pub(super) fn over_px(p: &mut [u8], s: &Src) {
+    pub(in super::super) fn over_px(p: &mut [u8], s: &Src) {
         for (px, src) in p.iter_mut().zip(s.bgra) {
             *px = q(src + *px as f32 * s.keep);
         }
     }
 
     #[inline]
-    pub(super) fn over_rgba_px(p: &mut [u8], c: [f32; 4]) {
+    pub(in super::super) fn over_rgba_px(p: &mut [u8], c: [f32; 4]) {
         over_px(p, &Src::new(c));
     }
 
     #[inline]
-    pub(super) fn over_lcd_px(p: &mut [u8], c: [f32; 4], k: [f32; 3]) {
+    pub(in super::super) fn over_lcd_px(p: &mut [u8], c: [f32; 4], k: [f32; 3]) {
         let s = [steps(c[2]), steps(c[1]), steps(c[0]), steps(c[3])];
         let keep = [
             1.0 - steps(k[2]) / 255.0,
@@ -101,7 +101,7 @@ pub(super) mod scalar {
     }
 
     #[inline]
-    pub(super) fn over_bgra8_px(p: &mut [u8], s: [u8; 4]) {
+    pub(in super::super) fn over_bgra8_px(p: &mut [u8], s: [u8; 4]) {
         if u32::from_ne_bytes(s) == 0 {
             return;
         }
@@ -116,21 +116,21 @@ pub(super) mod scalar {
     }
 
     #[inline]
-    pub(super) fn over_row(row: &mut [u8], s: &Src) {
+    pub(in super::super) fn over_row(row: &mut [u8], s: &Src) {
         for p in row.as_chunks_mut::<4>().0 {
             over_px(p, s);
         }
     }
 
     #[inline]
-    pub(super) fn over_bgra8_row(dst: &mut [u8], src: &[u8]) {
+    pub(in super::super) fn over_bgra8_row(dst: &mut [u8], src: &[u8]) {
         for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
             over_bgra8_px(d, *s);
         }
     }
 
     #[inline]
-    pub(super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
+    pub(in super::super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
         let k = opacity / 255.0;
         for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
             if u32::from_ne_bytes(*s) == 0 {
@@ -141,14 +141,14 @@ pub(super) mod scalar {
     }
 
     #[inline]
-    pub(super) fn composite_row_by(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
+    pub(in super::super) fn composite_row_by(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
         for (p, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
             over_rgba_px(p, [s[0] * opacity, s[1] * opacity, s[2] * opacity, s[3] * opacity]);
         }
     }
 
     #[inline]
-    pub(super) fn over_mask_row(dst: &mut [u8], mask: &[u8], fill: [f32; 4], lut: &[f32; 256]) -> u64 {
+    pub(in super::super) fn over_mask_row(dst: &mut [u8], mask: &[u8], fill: [f32; 4], lut: &[f32; 256]) -> u64 {
         let mut drawn = 0u64;
         for (p, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
             if v == 0 {
@@ -166,7 +166,7 @@ pub(super) mod scalar {
     }
 
     #[inline]
-    pub(super) fn over_lcd_row(
+    pub(in super::super) fn over_lcd_row(
         dst: &mut [u8],
         mask_rgb: &[u8],
         fill: [f32; 4],

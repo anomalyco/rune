@@ -9,14 +9,14 @@ use crate::render::instance::shader_consts;
 use crate::render::variant::LCD_MEAN_EPSILON;
 
 /// Number of distinct sums for a raw `(r, g, b)` LCD subpixel byte triplet (`0..=765`).
-pub(super) const LCD_MEAN_ENTRIES: usize = 255 * 3 + 1;
+pub(in super::super) const LCD_MEAN_ENTRIES: usize = 255 * 3 + 1;
 
 /// Exact original LCD mean gamma expression for a raw `(r, g, b)` triplet sum `0..=765`.
 ///
 /// Preserves the exact two-step IEEE-754 division order (`/ OUTLINE_SUBPIXEL_STRIDE / 255.0`)
 /// before `powf(e)` so table lookups match the original per-pixel expression bit-for-bit.
 #[inline]
-pub(super) fn lcd_mean_exact(sum: usize, e: f32) -> f32 {
+pub(in super::super) fn lcd_mean_exact(sum: usize, e: f32) -> f32 {
     (sum as f32 / shader_consts::OUTLINE_SUBPIXEL_STRIDE / 255.0).powf(e)
 }
 
