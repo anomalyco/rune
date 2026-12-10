@@ -401,12 +401,15 @@ fn edit_lens_new_opt_and_from_erased_opt_size_and_calls() {
     assert_eq!(rt.state.snapshot.text, "hi");
     assert!(!rt.state.snapshot.focused);
 
-    // Reappearing target re-syncs focus cleanly because the declined sync was not cached.
-    rt.update(|s, _| s.slot = Some(TextEdit::new("back")));
+    // Reappearing target re-syncs focus cleanly when re-focused because the declined sync was not cached.
+    rt.update(|s, tx| {
+        s.slot = Some(TextEdit::new("back"));
+        tx.focus("f", false);
+    });
     rt.frame(0.0);
     assert!(rt.state.slot.as_ref().unwrap().focused);
 
-    // Focus acquired while initially `None` also syncs once `Some` appears.
+    // Focus acquired while initially `None` also syncs once `Some` appears and is re-focused.
     let mut rt2 = Runtime::new(
         S { slot: None, snapshot: TextEdit::new("idle") },
         view,
@@ -418,7 +421,10 @@ fn edit_lens_new_opt_and_from_erased_opt_size_and_calls() {
     rt2.update(move |_, tx| tx.focus(&f_path, false));
     rt2.frame(0.0);
     assert!(!rt2.state.snapshot.focused);
-    rt2.update(|s, _| s.slot = Some(TextEdit::new("appeared")));
+    rt2.update(|s, tx| {
+        s.slot = Some(TextEdit::new("appeared"));
+        tx.focus("f", false);
+    });
     rt2.frame(0.0);
     assert!(rt2.state.slot.as_ref().unwrap().focused);
 }

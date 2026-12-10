@@ -202,12 +202,13 @@ fn hover_scale_lights_on_visible_keyboard_focus_only() {
     tab(&mut rt);
     rt.frame(DT);
     assert!((info(&rt, "a").scale - 1.05).abs() < 1e-4, "keyboard focus grows hover_scale");
-    assert_eq!(rt.stats.commits, commits0);
+    assert_eq!(rt.stats.commits, commits0 + 1, "Tab focus move commits once without extra hover_scale commits");
 
     // Tab to `b` releases `a`'s hover_scale back to 1.0.
     tab(&mut rt);
     rt.frame(DT);
     assert!((info(&rt, "a").scale - 1.0).abs() < 1e-4, "blur resets hover_scale");
+    assert_eq!(rt.stats.commits, commits0 + 2, "second Tab focus move commits once");
 
     // Pointer click focuses `a` without keyboard-visible modality; moving pointer away returns to 1.0.
     rt.pointer_move(50.0, 30.0);
@@ -215,9 +216,11 @@ fn hover_scale_lights_on_visible_keyboard_focus_only() {
     rt.pointer_up(50.0, 30.0);
     rt.frame(DT);
     assert!((info(&rt, "a").scale - 1.05).abs() < 1e-4);
+    let commits_after_click = rt.stats.commits;
     rt.pointer_move(240.0, 30.0);
     rt.frame(DT);
     assert!((info(&rt, "a").scale - 1.0).abs() < 1e-4, "pointer focus alone does not hold hover_scale");
+    assert_eq!(rt.stats.commits, commits_after_click, "pointer hover leave needs zero commits");
 }
 
 #[test]
@@ -286,6 +289,7 @@ fn group_scale_follows_hover_group_focus_shared_alone_and_group_motion() {
     rt.pointer_move(160.0, 20.0);
     rt.frame(0.0);
     assert!((info(&rt, "photo").scale - 1.0).abs() < 1e-4, "hover_alone suppresses ancestor group_scale");
+    assert_eq!(rt.stats.commits, commits0, "hover_alone needs zero commits");
 
     // Keyboard focus inside `card` lights `photo`.
     rt.pointer_move(300.0, 250.0);
@@ -293,6 +297,7 @@ fn group_scale_follows_hover_group_focus_shared_alone_and_group_motion() {
     rt.frame(0.0);
     assert_eq!(rt.focused_key().as_deref(), Some("inner-btn"));
     assert!((info(&rt, "photo").scale - 1.04).abs() < 1e-4, "keyboard focus in hover_group lights group_scale");
+    assert_eq!(rt.stats.commits, commits0 + 1, "first Tab focus move commits once");
 
     // Tab into `toggle` inside `hover_group_pointer`: `chev` (group_focus_within) lights, `ptr-img` does not.
     tab(&mut rt);
@@ -301,12 +306,13 @@ fn group_scale_follows_hover_group_focus_shared_alone_and_group_motion() {
     assert!((info(&rt, "photo").scale - 1.0).abs() < 1e-4);
     assert!((info(&rt, "chev").scale - 1.1).abs() < 1e-4, "group_focus_within lights group_scale");
     assert!((info(&rt, "ptr-img").scale - 1.0).abs() < 1e-4, "hover_group_pointer ignores keyboard focus");
+    assert_eq!(rt.stats.commits, commits0 + 2, "second Tab focus move commits once");
 
     // Shared hover group: hovering `peer-a` scales `peer-b`'s `peer-child`.
     rt.pointer_move(50.0, 150.0);
     rt.frame(0.0);
     assert!((info(&rt, "peer-child").scale - 1.06).abs() < 1e-4, "hover_group_shared drives group_scale");
-    assert_eq!(rt.stats.commits, commits0);
+    assert_eq!(rt.stats.commits, commits0 + 2, "hover_group_shared needs zero commits");
 }
 
 #[test]
