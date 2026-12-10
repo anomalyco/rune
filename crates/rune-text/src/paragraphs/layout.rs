@@ -15,7 +15,49 @@ impl TextSystem {
         align: Alignment,
         prev: Option<&TextLayout>,
     ) -> TextLayout {
+        self.layout_text_with_proof(spec, SpanProof::UNCERTIFIED, input, scale, max_width, align, prev)
+    }
+
+    /// Like [`Self::layout_text`], binding `spec.spans` directly to `spans` and honoring its
+    /// internally-proven [`SpanProof`].
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn layout_text_certified(
+        &mut self,
+        spec: &TextInput<'_>,
+        spans: &CertifiedSpans,
+        input: bool,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        prev: Option<&TextLayout>,
+    ) -> TextLayout {
+        let same_slice = std::ptr::eq(spec.spans, spans.as_slice());
+        let bound = TextInput {
+            spans: spans.as_slice(),
+            shape_key: if same_slice { spec.shape_key } else { None },
+            ..*spec
+        };
+        self.layout_text_with_proof(&bound, spans.proof(), input, scale, max_width, align, prev)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn layout_text_with_proof(
+        &mut self,
+        spec: &TextInput<'_>,
+        proof: SpanProof,
+        input: bool,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        prev: Option<&TextLayout>,
+    ) -> TextLayout {
+        let effective_proof = if spec.spans.is_empty() { SpanProof::EMPTY } else { proof };
         if !spec.by_paragraph {
+            if effective_proof.is_paint_only() {
+                let paint_only = TextInput { spans: &[], ..*spec };
+                return TextLayout::Single(self.layout_for_spec(&paint_only, scale, max_width, align));
+            }
             return TextLayout::Single(self.layout_for_spec(spec, scale, max_width, align));
         }
         let forced = spec.paragraphs_flow();
@@ -26,12 +68,13 @@ impl TextSystem {
         if !spec.by_line && !has_custom_code && !(spec.content.is_empty() && !trimmed_ll.is_empty()) && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.line_widgets.is_empty() && !spec.content.contains('\n') {
             let flow = forced.or_else(|| flow_of(spec.content, &[])).unwrap_or(spec.plaintext_flow());
             let shape = spec.shape_key.map(|k| hash::directed(k, flow.base()));
-            let single = TextInput { shape_key: shape, pills: &[], span_boxes: &[], inline_boxes: &[], pretty: false, dir: TextDir::Fixed(flow), ..*spec };
+            let single_spans = if effective_proof.is_paint_only() { &[][..] } else { spec.spans };
+            let single = TextInput { spans: single_spans, shape_key: shape, pills: &[], span_boxes: &[], inline_boxes: &[], pretty: false, dir: TextDir::Fixed(flow), ..*spec };
             return TextLayout::Single(self.layout_input(&single, scale, max_width, align, Keep::Cached));
         }
         self.follow_language();
         self.follow_script_fonts();
-        let whole = spec.shape_key.unwrap_or_else(|| spec.fresh_shape_key(scale));
+        let whole = spec.shape_key.unwrap_or_else(|| spec.fresh_shape_key_with_proof(effective_proof, scale));
         // Lines with no strong character take the element's flow, so it keys the whole too.
         let whole = if forced.unwrap_or(spec.plaintext_flow()) == Flow::Rtl { whole ^ 0x3c6e_f372_fe94_f82b } else { whole };
         let blocks = spec.blocks;
@@ -42,7 +85,21 @@ impl TextSystem {
         let g = self.generation;
         if let Some(e) = self.paragraphs.get_mut(&key) {
             e.used = g;
-            return TextLayout::Paragraphs(e.value.clone());
+            let cached = &e.value;
+            let want_disjoint = if effective_proof.is_sorted_disjoint() {
+                true
+            } else if effective_proof != SpanProof::UNCERTIFIED {
+                false
+            } else {
+                span::is_slice_sorted_disjoint(spec.spans)
+            };
+            let want_proof = SpanProof::from_resolved(cached.span_proof.is_paint_only(), want_disjoint);
+            if cached.disjoint_spans == want_disjoint && cached.span_proof == want_proof {
+                return TextLayout::Paragraphs(cached.clone());
+            }
+            let updated = Rc::new(cached.with_span_proof(want_disjoint, want_proof));
+            e.value = updated.clone();
+            return TextLayout::Paragraphs(updated);
         }
         let same_ll = |p: &ParagraphLayout| crate::layout::indent::same_line_layouts(&p.line_layouts, trimmed_ll);
         // Measuring asks at more than one width: the last text's layout at this one, when it
@@ -59,7 +116,7 @@ impl TextSystem {
         // This text laid out at another width measuring asked for this commit: a paragraph
         // neither keeps is broken again from it rather than shaped twice.
         let other = self.last_paragraphs.clone().filter(|o| o.whole == whole && o.code_block == spec.code_block && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent || !same_ll(o)));
-        let built = Rc::new(self.lay_out_paragraphs(spec, input, scale, max_width, align, (whole, key), prev.as_deref(), other.as_deref()));
+        let built = Rc::new(self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev.as_deref(), other.as_deref()));
         self.last_paragraphs = Some(built.clone());
         let cost = built.cache_cost();
         self.paragraphs.insert(key, Entry::new(built.clone(), g, cost, whole));
@@ -70,7 +127,7 @@ impl TextSystem {
     /// before an edit and after it. A paragraph is the same when its words, the spans and pills
     /// over them that shape them, its block and its direction are.
     #[allow(clippy::too_many_arguments)]
-    fn lay_out_paragraphs(&mut self, spec: &TextInput<'_>, input: bool, scale: f32, max_width: Option<f32>, align: Alignment, (whole, cache_key): (u64, u64), prev: Option<&ParagraphLayout>, other: Option<&ParagraphLayout>) -> ParagraphLayout {
+    fn lay_out_paragraphs(&mut self, spec: &TextInput<'_>, proof: SpanProof, input: bool, scale: f32, max_width: Option<f32>, align: Alignment, (whole, cache_key): (u64, u64), prev: Option<&ParagraphLayout>, other: Option<&ParagraphLayout>) -> ParagraphLayout {
         let (content, style) = (spec.content, spec.style);
         let style_key = {
             let mut h = hash::KeyHasher::default();
@@ -80,11 +137,10 @@ impl TextSystem {
         // An edit without pills, boxes, indent or non-paragraph blocks keys only the paragraphs it
         // touched: those before it and after it keep their keys (`reuse_keys`), so a keystroke or
         // recolour costs no full scan and never re-defers already-shaped paragraphs.
-        let layout_spans: Vec<Span> = span::layout_spans(spec.spans).cloned().collect();
-        let layout_disjoint = layout_spans.len() <= 1 || layout_spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start);
+        let (layout_spans, layout_disjoint, disjoint_spans) = span::resolve_layout_spans(spec.spans, proof);
+        let span_proof = SpanProof::from_resolved(layout_spans.is_empty(), disjoint_spans);
         let trimmed_ll = crate::layout::indent::trim_line_layouts(spec.line_layouts);
         let no_pills_or_blocks = trimmed_ll.is_empty() && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.line_widgets.is_empty() && spec.no_wrap_ranges.is_empty() && spec.span_styles.is_empty() && spec.text_indent == 0.0 && spec.blocks.iter().all(|&b| b == Block::Paragraph);
-        let disjoint_spans = spec.spans.len() <= 1 || spec.spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start);
         let forced = spec.paragraphs_flow();
         let start_flow = forced.unwrap_or(spec.plaintext_flow());
         let reused = prev.filter(|_| no_pills_or_blocks).and_then(|p| reuse_keys(p, content, &layout_spans, layout_disjoint, style_key, start_flow, &mut self.last_diff));
@@ -343,7 +399,7 @@ impl TextSystem {
         }));
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         let stored_ll: Box<[LineLayout]> = if trimmed_ll.is_empty() { Box::default() } else { trimmed_ll.iter().map(|ll| ll.normalized()).collect() };
-        ParagraphLayout { paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, keyed, lazy }
+        ParagraphLayout { paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, span_proof, keyed, lazy }
     }
 }
 

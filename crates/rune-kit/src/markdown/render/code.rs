@@ -245,13 +245,26 @@ const SHELLS: [&str; 7] = ["bash", "sh", "shell", "zsh", "fish", "console", "ter
 /// Plain-text fence names, which [`MarkdownStyle::plain_code_text`] colours as a fence with none.
 const PLAIN_TEXT: [&str; 4] = ["text", "txt", "plain", "plaintext"];
 
-/// Code as rich text with `spans` and `highlights` (byte ranges of `code`). Text layout widens
-/// tabs in a monospace `style` to four-column stops itself; in any other family it draws a tab
-/// as one space, so each tab is padded with uncopied spaces to the next stop: lines line up and a
-/// copy still gets the tab.
-fn tabbed(code: &str, mut spans: Vec<Span>, mut highlights: Vec<TextHighlight>, style: TextStyle) -> El {
+/// Prepares `code`, `spans`, and `highlights` for rich rendering in `style`, returning
+/// `(shown_text, spans, highlights, uncopied_pad_ranges)`.
+///
+/// Monospace styles (or inputs without tabs) keep `spans` and its [`rune::text::SpanProof`]
+/// intact. Non-monospace styles containing tabs pad each tab with uncopied spaces to the next
+/// four-column stop and remap byte offsets via [`rune::text::CertifiedSpans::remap_ranges`],
+/// invalidating the pre-shift proof.
+fn prepare_code_spans<'a>(
+    code: &'a str,
+    mut spans: rune::text::CertifiedSpans,
+    mut highlights: Vec<TextHighlight>,
+    style: TextStyle,
+) -> (
+    std::borrow::Cow<'a, str>,
+    rune::text::CertifiedSpans,
+    Vec<TextHighlight>,
+    Vec<(usize, usize)>,
+) {
     if !code.contains('\t') || matches!(style.family, Family::Mono | Family::SystemMono) {
-        return rich(code.to_owned(), spans).text_highlights(highlights);
+        return (std::borrow::Cow::Borrowed(code), spans, highlights, Vec::new());
     }
     let mut shown = String::with_capacity(code.len() + code.len() / 8);
     // (source byte, shown byte, pad, padding so far including this tab's)
@@ -274,13 +287,29 @@ fn tabbed(code: &str, mut spans: Vec<Span>, mut highlights: Vec<TextHighlight>, 
         0 => b,
         n => b + tabs[n - 1].3 as u32,
     };
-    for sp in &mut spans {
-        (sp.start, sp.end) = (shift(sp.start), shift(sp.end));
-    }
+    spans.remap_ranges(|start, end| (shift(start), shift(end)));
     for hl in &mut highlights {
         (hl.start, hl.end) = (shift(hl.start), shift(hl.end));
     }
-    tabs.iter().fold(rich(shown, spans).text_highlights(highlights), |el, t| el.uncopied(t.1 + 1..t.1 + 1 + t.2))
+    let uncopied = tabs.into_iter().map(|t| (t.1 + 1, t.1 + 1 + t.2)).collect();
+    (std::borrow::Cow::Owned(shown), spans, highlights, uncopied)
+}
+
+/// Code as rich text with `spans` and `highlights` (byte ranges of `code`). Text layout widens
+/// tabs in a monospace `style` to four-column stops itself; in any other family it draws a tab
+/// as one space, so each tab is padded with uncopied spaces to the next stop: lines line up and a
+/// copy still gets the tab.
+fn tabbed(
+    code: &str,
+    spans: rune::text::CertifiedSpans,
+    highlights: Vec<TextHighlight>,
+    style: TextStyle,
+) -> El {
+    let (shown, spans, highlights, uncopied) = prepare_code_spans(code, spans, highlights, style);
+    uncopied.into_iter().fold(
+        rich(shown.into_owned(), spans.into_vec()).text_highlights(highlights),
+        |el, (start, end)| el.uncopied(start..end),
+    )
 }
 
 impl Renderer<'_> {
@@ -305,7 +334,11 @@ impl Renderer<'_> {
             None if plain => (s.code_block_fill, s.code_block_border, s.plain_code_text.or(s.code_text).unwrap_or(s.text)),
             None => (s.code_block_fill, s.code_block_border, s.code_text.unwrap_or(s.text)),
         };
-        let spans = if shell.is_some() { Vec::new() } else { self.syntax_spans(code, source) };
+        let spans = if shell.is_some() {
+            rune::text::CertifiedSpans::new()
+        } else {
+            self.certified_syntax_spans(code, source)
+        };
         let body = tabbed(code, spans, highlights, s.code_block).font(s.code_block).color(ink).by_line();
         // Under `scroll_wide`, unwrapped code sits inside `scroll_x()` with unconstrained width
         // (`max_width = None`), so `wrap_anywhere().wrap_greedy()` has zero effect while unwrapped
@@ -344,31 +377,46 @@ impl Renderer<'_> {
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
     }
 
-    /// Colour-only spans, so highlighting never moves a glyph: a block streaming in draws its
-    /// newest line plain and colours it in place once the line ends.
-    pub(in crate::markdown) fn syntax_spans(&self, code: &str, source: Option<&Source>) -> Vec<Span> {
-        let Some(src) = source.filter(|_| self.s.highlight) else { return Vec::new() };
+    /// Syntax [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`, classifying actual
+    /// emitted token spans under `self.s.syntax` (including any theme weights) and reusing the
+    /// streaming highlighter's settled frontier while an open fence grows.
+    pub(in crate::markdown) fn certified_syntax_spans(
+        &self,
+        code: &str,
+        source: Option<&Source>,
+    ) -> rune::text::CertifiedSpans {
+        let Some(src) = source.filter(|_| self.s.highlight) else {
+            return rune::text::CertifiedSpans::new();
+        };
         let lang = src.lang.as_deref();
         // The built-in highlighter leaves other languages plain (and all languages plain without
         // the `syntax` feature); skip the cache for those.
         #[cfg(feature = "syntax")]
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Vec::new();
+            return rune::text::CertifiedSpans::new();
         }
         #[cfg(not(feature = "syntax"))]
         if self.highlighter.is_builtin() {
-            return Vec::new();
+            return rune::text::CertifiedSpans::new();
         }
-        let Some(prefix) = code.get(..src.coloured) else { return Vec::new() };
-        if prefix.is_empty() {
-            return Vec::new();
-        }
-        let highlights = if self.streaming && src.open {
-            self.highlighter.highlight_streaming(lang, prefix)
-        } else {
-            self.highlighter.highlight(lang, prefix)
+        let Some(prefix) = code.get(..src.coloured) else {
+            return rune::text::CertifiedSpans::new();
         };
-        self.s.syntax.spans(&highlights, 0)
+        if prefix.is_empty() {
+            return rune::text::CertifiedSpans::new();
+        }
+        if self.streaming && src.open {
+            self.highlighter
+                .certified_spans_streaming(lang, prefix, &self.s.syntax, 0)
+        } else {
+            self.highlighter
+                .certified_spans(lang, prefix, &self.s.syntax, 0)
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::markdown) fn syntax_spans(&self, code: &str, source: Option<&Source>) -> Vec<Span> {
+        self.certified_syntax_spans(code, source).into_vec()
     }
 
     /// One row per line, so added and removed lines are tinted opaquely edge to edge and text
@@ -406,7 +454,7 @@ impl Renderer<'_> {
             let row_fill = tint.map(|t| crate::tokens::legible::opaque_over(t, base_fill));
             let color = crate::legible(color, row_fill.unwrap_or(base_fill), s.text_floor);
             let shown = if line.is_empty() { " " } else { line };
-            let mut line_text = tabbed(shown, Vec::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap().wrap_greedy();
+            let mut line_text = tabbed(shown, rune::text::CertifiedSpans::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap().wrap_greedy();
             if self.wrap_anywhere {
                 line_text = line_text.wrap_anywhere();
             }
@@ -518,7 +566,7 @@ impl Renderer<'_> {
                 })
                 .collect();
             let is_last = end >= full.len();
-            let mut chunk_text = tabbed(slice, Vec::new(), chunk_hl, s.code_block).font(s.code_block).color(ink).wrap().wrap_greedy();
+            let mut chunk_text = tabbed(slice, rune::text::CertifiedSpans::new(), chunk_hl, s.code_block).font(s.code_block).color(ink).wrap().wrap_greedy();
             if self.wrap_anywhere {
                 chunk_text = chunk_text.wrap_anywhere();
             }
@@ -640,5 +688,103 @@ mod tests {
         let s_norm = MarkdownStyle::from_kit(&Kit::neutral(true)).diff(add, del);
         let s_hc = MarkdownStyle::from_kit(&Kit::neutral(true).increased_contrast()).diff(add, del);
         assert_ne!(hasher.hash_one(&s_norm), hasher.hash_one(&s_hc));
+    }
+
+    #[test]
+    fn prepare_code_spans_preserves_proof_on_mono_tabs_and_invalidates_on_proportional_tab_shift() {
+        let c1 = hex("#c792ea").unwrap();
+        let c2 = hex("#82aaff").unwrap();
+        let code = "a\tbc\nxy";
+        let make_spans = || -> rune::text::CertifiedSpans {
+            [rune::Span::new(0, 1).color(c1), rune::Span::new(2, 4).color(c2)]
+                .into_iter()
+                .collect()
+        };
+
+        // Monospace style keeps raw `\t` bytes and preserves `paint_only && sorted_disjoint`.
+        let mono = rune::TextStyle::new(13.0, 400.0).mono();
+        let (shown_mono, spans_mono, _, uncopied_mono) =
+            super::prepare_code_spans(code, make_spans(), Vec::new(), mono);
+        assert_eq!(shown_mono.as_ref(), code);
+        assert!(uncopied_mono.is_empty());
+        assert!(spans_mono.is_paint_only_and_disjoint());
+
+        // Proportional style without tabs also preserves the proof.
+        let prop = rune::TextStyle::new(13.0, 400.0);
+        let (_, spans_no_tab, _, _) =
+            super::prepare_code_spans("a bc\nxy", make_spans(), Vec::new(), prop);
+        assert!(spans_no_tab.is_paint_only_and_disjoint());
+
+        // Proportional style with tabs pads to 4-column stops, shifts spans, and invalidates proof.
+        let (shown_prop, spans_prop, _, uncopied_prop) =
+            super::prepare_code_spans(code, make_spans(), Vec::new(), prop);
+        assert_eq!(shown_prop.as_ref(), "a\t  bc\nxy");
+        assert_eq!(uncopied_prop, vec![(2, 4)]);
+        assert_eq!(spans_prop.proof(), rune::text::SpanProof::UNCERTIFIED);
+        assert_eq!((spans_prop[0].start, spans_prop[0].end), (0, 1));
+        assert_eq!((spans_prop[1].start, spans_prop[1].end), (4, 6));
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn certified_syntax_spans_handles_weighted_heading_theme_and_reuses_streaming_frontier() {
+        use std::rc::Rc;
+
+        use crate::markdown::parser::parse_doc;
+        use crate::markdown::render::test_renderer;
+        use crate::syntax::{Syntax, SyntaxTheme};
+
+        let weighted = SyntaxTheme::neutral(true).with_weight(Syntax::Heading, 700.0);
+        let style = MarkdownStyle::neutral(true).syntax_theme(weighted);
+
+        // Closed Rust fence emits zero Heading tokens, staying paint-only and disjoint even under
+        // a theme that bolds `Syntax::Heading`.
+        let rust_doc = "```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```\n";
+        let (blocks, sources, tasks, _, _, _) = parse_doc(rust_doc, true);
+        let md = Markdown::new(rust_doc);
+        let renderer = test_renderer(&md, &style, Rc::new(sources.clone()), Rc::new(tasks));
+        let crate::markdown::Block::Code(ref rust_code) = blocks[0] else {
+            panic!("expected code block");
+        };
+        let rust_spans = renderer.certified_syntax_spans(rust_code, Some(&sources[0]));
+        assert!(!rust_spans.is_empty());
+        assert!(rust_spans.is_paint_only_and_disjoint());
+
+        // Closed Markdown fence with `# Heading` emits a weighted span, clearing `paint_only`.
+        let md_fence = "```markdown\n# Heading Title\nbody text\n```\n";
+        let (md_blocks, md_sources, md_tasks, _, _, _) = parse_doc(md_fence, true);
+        let md_cfg = Markdown::new(md_fence);
+        let md_renderer = test_renderer(&md_cfg, &style, Rc::new(md_sources.clone()), Rc::new(md_tasks));
+        let crate::markdown::Block::Code(ref inner_md) = md_blocks[0] else {
+            panic!("expected markdown code block");
+        };
+        let heading_spans = md_renderer.certified_syntax_spans(inner_md, Some(&md_sources[0]));
+        assert!(!heading_spans.is_empty());
+        assert!(!heading_spans.is_paint_only(), "weighted Markdown heading inside fence must clear paint_only");
+        assert!(heading_spans.is_sorted_disjoint());
+
+        // Open streaming Rust fence converts 0 spans on mid-line tokens when `coloured` is steady.
+        let open_mid_1 = "```rust\nlet first = 1;\nlet sec";
+        let (ob1, os1, ot1, _, _, _) = parse_doc(open_mid_1, true);
+        let omd1 = Markdown::new(open_mid_1).streaming(true);
+        let or1 = test_renderer(&omd1, &style, Rc::new(os1.clone()), Rc::new(ot1));
+        let crate::markdown::Block::Code(ref oc1) = ob1[0] else {
+            panic!("expected open code block");
+        };
+        let first_stream = or1.certified_syntax_spans(oc1, Some(&os1[0]));
+        assert!(first_stream.is_paint_only_and_disjoint());
+
+        rune::text::reset_span_proof_stats();
+        let open_mid_2 = "```rust\nlet first = 1;\nlet second = 2";
+        let (ob2, os2, ot2, _, _, _) = parse_doc(open_mid_2, true);
+        let omd2 = Markdown::new(open_mid_2).streaming(true);
+        let or2 = test_renderer(&omd2, &style, Rc::new(os2.clone()), Rc::new(ot2));
+        let crate::markdown::Block::Code(ref oc2) = ob2[0] else {
+            panic!("expected open code block");
+        };
+        let second_stream = or2.certified_syntax_spans(oc2, Some(&os2[0]));
+        let mid_stats = rune::text::reset_span_proof_stats();
+        assert_eq!(mid_stats.converted, 0, "mid-line streaming token with unchanged settled prefix must convert 0 spans");
+        assert_eq!(second_stream, first_stream);
     }
 }

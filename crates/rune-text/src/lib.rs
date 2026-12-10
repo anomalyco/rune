@@ -215,7 +215,10 @@ pub use layout::hash::mix_span_boxes;
 pub use layout::hash::mix_span_styles;
 #[doc(hidden)]
 pub use layout::hash::shape_key;
+#[doc(hidden)]
+pub use layout::hash::shape_key_certified;
 pub use layout::hash::text_hash;
+pub use layout::hash::text_hash_certified;
 #[doc(hidden)]
 pub use layout::id::LayoutId;
 #[doc(hidden)]
@@ -256,6 +259,7 @@ pub use layout::run::Run;
 pub use layout::run::RunLayout;
 #[doc(hidden)]
 pub use layout::span::BareIcon;
+pub use layout::span::CertifiedSpans;
 #[doc(hidden)]
 pub use layout::span::INLINE_BOX;
 pub use layout::span::Ink;
@@ -279,6 +283,8 @@ pub use layout::span::SpanBox;
 #[doc(hidden)]
 pub use layout::span::SpanBoxRun;
 pub use layout::span::SpanFamily;
+pub use layout::span::SpanProof;
+pub use layout::span::SpanProofStats;
 pub use layout::span::SpanStyle;
 pub use layout::span::DecorationLine;
 pub use layout::span::DecorationStyle;
@@ -293,7 +299,11 @@ pub use layout::span::push_feature;
 #[doc(hidden)]
 pub use layout::span::is_hidden_size;
 #[doc(hidden)]
+pub use layout::span::record_spans_converted;
+#[doc(hidden)]
 pub use layout::span::replaced_pill_index;
+pub use layout::span::reset_span_proof_stats;
+pub use layout::span::span_proof_stats;
 #[doc(hidden)]
 pub use layout::tabular::TabularGlyphs;
 #[doc(hidden)]

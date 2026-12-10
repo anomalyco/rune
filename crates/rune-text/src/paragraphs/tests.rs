@@ -773,6 +773,7 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
         newline: pl0.newline,
         blank_box: pl0.blank_box,
         disjoint_spans: pl0.disjoint_spans,
+        span_proof: pl0.span_proof,
         keyed: pl0.keyed.clone(),
         lazy: pl0.lazy.clone(),
     };

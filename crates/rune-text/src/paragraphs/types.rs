@@ -62,6 +62,14 @@ impl TextLayout {
             TextLayout::Paragraphs(p) => Some(p.whole),
         }
     }
+
+    /// Proven span classification recorded on this layout when laid out by paragraph.
+    pub fn span_proof(&self) -> Option<SpanProof> {
+        match self {
+            TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => None,
+            TextLayout::Paragraphs(p) => Some(p.span_proof),
+        }
+    }
 }
 
 /// A full-width block widget reserved after a visual line in a [`ParagraphLayout`], in device px.
@@ -107,6 +115,8 @@ pub struct ParagraphLayout {
     pub(crate) blank_box: [f32; 3],
     /// Whether `spec.spans` is sorted and non-overlapping, allowing binary-search slicing.
     pub(crate) disjoint_spans: bool,
+    /// Proven layout-impact and disjointness metadata for the `spans` slice this layout resolved.
+    pub(crate) span_proof: SpanProof,
     /// What the next edit's keys start from (`Keyed`): the text and layout spans it laid out,
     /// when it had no pills, boxes, indent or non-paragraph blocks, in the style and starting
     /// direction its keys were made in.
@@ -119,6 +129,12 @@ impl ParagraphLayout {
     /// Whether some of its paragraphs wait to be shaped.
     pub fn waiting(&self) -> bool {
         self.lazy.is_some()
+    }
+
+    /// Proven span classification resolved when this paragraph layout was constructed.
+    #[inline]
+    pub const fn span_proof(&self) -> SpanProof {
+        self.span_proof
     }
 
     /// Character advances for waiting start-aligned ASCII paragraphs (`a11y::text::lines`).
@@ -141,8 +157,13 @@ impl ParagraphLayout {
     }
 
     pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
-        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, keyed } = self;
-        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
+        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, span_proof, keyed } = self;
+        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: keyed.clone() }
+    }
+
+    pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {
+        let Self { paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
+        Self { paragraphs: paragraphs.clone(), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: *shaped_epoch, newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
     }
 
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
@@ -476,6 +497,14 @@ pub(super) fn move_line_columns(
 }
 
 impl TextFlow<'_> {
+    /// Proven span classification when backed by a [`ParagraphLayout`].
+    pub fn span_proof(self) -> Option<SpanProof> {
+        match self {
+            TextFlow::Paragraphs(p) => Some(p.span_proof),
+            TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
+        }
+    }
+
     /// First visual line's alphabetic baseline offset from the layout's top edge in device px
     /// (`parley::LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
     #[doc(hidden)]
