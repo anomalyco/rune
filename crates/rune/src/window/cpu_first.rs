@@ -58,10 +58,11 @@
 ///   When no Metal device exists (for example, macOS virtual machines without GPU passthrough)
 ///   and `WGPU_ADAPTER_NAME` is unset, or whenever [`CpuFirst::Only`] / `RUNE_CPU_FIRST=only` is
 ///   configured, windows open on `CpuPainter` (presenting BGRA frames through a `CALayer`
-///   `CGImage` sublayer at the backing scale) and stay there without GPU handover, pacing
-///   animated frames by timer backoff and painting degradable `NeedsGpu` features without their
-///   GPU-only modifier. [`CpuFirst::Off`] (or `RUNE_CPU_FIRST=0` / `off`) skips the CPU renderer
-///   and returns the GPU startup error if no Metal device exists.
+///   `CGImage` sublayer at the backing scale, with native `El::system_material` backdrop views on
+///   transparent windows and zero Metal initialization) and stay there without GPU handover,
+///   pacing animated frames by timer backoff and painting degradable `NeedsGpu` features without
+///   their GPU-only modifier. [`CpuFirst::Off`] (or `RUNE_CPU_FIRST=0` / `off`) skips the CPU
+///   renderer and returns the GPU startup error if no Metal device exists.
 /// - **iOS and headless**: ignored (windows open on the GPU as before).
 ///
 /// # First-frame GPU waits and diagnostics
@@ -256,6 +257,29 @@ impl CpuFirst {
         }
         match self {
             Self::Auto => !has_metal_device && matches!(policy, crate::gpu::fallback::Policy::Automatic),
+            Self::Only => true,
+            Self::Off => false,
+        }
+    }
+
+    /// Lazy variant of [`Self::macos_opens_on_cpu`] that avoids probing Metal (`MTLCopyAllDevices`)
+    /// whenever the decision is already fixed (`CpuFirst::Only`, `CpuFirst::Off`, `has_gpu`, or
+    /// `Policy::Pinned`), keeping `CpuFirst::Only` completely Metal-free.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn macos_opens_on_cpu_lazy(
+        self,
+        policy: crate::gpu::fallback::Policy,
+        has_gpu: bool,
+        has_metal_device: impl FnOnce() -> bool,
+    ) -> bool {
+        if has_gpu {
+            return false;
+        }
+        match self {
+            Self::Auto => {
+                matches!(policy, crate::gpu::fallback::Policy::Automatic) && !has_metal_device()
+            }
             Self::Only => true,
             Self::Off => false,
         }

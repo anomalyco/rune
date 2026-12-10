@@ -307,6 +307,8 @@ fn macos_core_animation_sink_presents_cgimage_resizes_and_cleans_up_without_meta
         assert_eq!(gravity.to_string(), "bottomLeft");
         let opaque: Bool = msg_send![layer, isOpaque];
         assert!(opaque.as_bool());
+        let z: f64 = msg_send![layer, zPosition];
+        assert_eq!(z, crate::system_material::CONTENT_LAYER_Z_POSITION);
         let superlayer: *const AnyObject = msg_send![layer, superlayer];
         assert_eq!(superlayer, Retained::as_ptr(&root));
     }
