@@ -78,7 +78,7 @@ pub fn is_valid_blake3_hex(digest: &str) -> bool {
 /// Converts arbitrary user/story text into a bounded lowercase ASCII kebab-case slug.
 pub fn sanitize_slug(raw: &str) -> String {
     const MAX_LEN: usize = 48;
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len().min(MAX_LEN));
     let mut prev_dash = true;
     for ch in raw.chars() {
         if out.len() >= MAX_LEN {
@@ -105,7 +105,7 @@ pub fn sanitize_slug(raw: &str) -> String {
 /// Sanitizes a file extension into lowercase ASCII alphanumerics (at most 12 chars).
 pub fn sanitize_ext(raw: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('.');
-    let mut out = String::new();
+    let mut out = String::with_capacity(trimmed.len().min(12));
     for ch in trimmed.chars() {
         if out.len() >= 12 {
             break;
@@ -121,32 +121,21 @@ pub fn sanitize_ext(raw: &str) -> String {
 /// (`con`, `prn`, `aux`, `nul`, `com1`..=`com9`, `lpt1`..=`lpt9`).
 pub fn is_windows_reserved_device_name(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or(seg);
-    let lower = stem.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "con"
-            | "prn"
-            | "aux"
-            | "nul"
-            | "com1"
-            | "com2"
-            | "com3"
-            | "com4"
-            | "com5"
-            | "com6"
-            | "com7"
-            | "com8"
-            | "com9"
-            | "lpt1"
-            | "lpt2"
-            | "lpt3"
-            | "lpt4"
-            | "lpt5"
-            | "lpt6"
-            | "lpt7"
-            | "lpt8"
-            | "lpt9"
-    )
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("con")
+                || stem.eq_ignore_ascii_case("prn")
+                || stem.eq_ignore_ascii_case("aux")
+                || stem.eq_ignore_ascii_case("nul")
+        }
+        4 => {
+            matches!(bytes[3], b'1'..=b'9')
+                && (bytes[..3].eq_ignore_ascii_case(b"com")
+                    || bytes[..3].eq_ignore_ascii_case(b"lpt"))
+        }
+        _ => false,
+    }
 }
 
 /// Validates a single relative path segment (rejects `.`, `..`, leading/trailing `.`, Windows
@@ -240,16 +229,21 @@ pub fn is_safe_relative_asset_path(path: &str) -> bool {
     {
         return false;
     }
-    let segments: Vec<&str> = rest.split('/').collect();
-    if segments.is_empty() || segments.len() > MAX_ASSET_DEPTH {
+    let mut segments = rest.split('/');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    if !is_safe_path_segment(first, false) {
         return false;
     }
-    if !is_safe_path_segment(segments[0], false) {
-        return false;
+    let mut count = 1usize;
+    for seg in segments {
+        count += 1;
+        if count > MAX_ASSET_DEPTH || !is_safe_path_segment(seg, true) {
+            return false;
+        }
     }
-    segments[1..]
-        .iter()
-        .all(|seg| is_safe_path_segment(seg, true))
+    true
 }
 
 /// Builds the canonical CSP, iframe sandbox, referrer policy, and recommended HTTP isolation

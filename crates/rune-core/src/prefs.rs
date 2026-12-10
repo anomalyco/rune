@@ -31,7 +31,7 @@ use std::{
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 mod store;
@@ -126,7 +126,7 @@ impl Prefs {
     /// The value under `key`, or `None` if it is unset or isn't a `T` (a setting written by
     /// another version of the app).
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        serde_json::from_value(self.values.get(key)?.clone()).ok()
+        T::deserialize(self.values.get(key)?).ok()
     }
 
     /// Sets `key` and saves. On an error the value is still set for this run.
@@ -234,11 +234,20 @@ fn rename_replace(tmp: &Path, path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn sanitize(app_id: &str) -> String {
-    let id: String = app_id.trim().chars()
-        .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
-        .collect();
-    let trimmed = id.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-    if trimmed.is_empty() { "app".into() } else { trimmed.to_owned() }
+    let src = app_id.trim();
+    let mut id = String::with_capacity(src.len());
+    for c in src.chars() {
+        if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            id.push('_');
+        } else {
+            id.push(c);
+        }
+    }
+    let new_len = id
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+        .len();
+    id.truncate(new_len);
+    if id.is_empty() { "app".into() } else { id }
 }
 
 /// The directory app folders live in, from an environment lookup.

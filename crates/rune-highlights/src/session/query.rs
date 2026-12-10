@@ -169,9 +169,13 @@ impl HighlightSession {
     /// UTF-16 code-unit length of `line` excluding its terminator.
     pub fn line_utf16_len(&mut self, line: usize) -> Option<usize> {
         match &mut self.engine {
-            Engine::Plain(doc) => {
-                doc.line_str(line).map(|s| s.chars().map(char::len_utf16).sum())
-            }
+            Engine::Plain(doc) => doc.line_str(line).map(|s| {
+                if s.is_ascii() {
+                    s.len()
+                } else {
+                    s.chars().map(char::len_utf16).sum()
+                }
+            }),
             Engine::Live { wasm, line_count, .. } => {
                 if line >= *line_count {
                     return None;
@@ -301,15 +305,41 @@ fn decode_line_tokens(
     wide: bool,
 ) {
     // Every non-ASCII UTF-8 scalar has len_utf8() > len_utf16(), so equality proves pure ASCII.
-    let ascii = line_text.len() == utf16_len;
-    let mut cursor = Utf16Cursor { src: line_text, byte: 0, unit: 0 };
+    let len = line_text.len();
     let mut start = 0usize;
+    if len == utf16_len {
+        if wide {
+            out.reserve(tok_bytes.len() / 8);
+            for chunk in tok_bytes.as_chunks::<8>().0 {
+                let end = (u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize)
+                    .min(len);
+                let ty = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                if ty != 0 && end > start && (ty as usize) < Token::COUNT {
+                    out.push((start..end, Token(ty as u8)));
+                }
+                start = end;
+            }
+        } else {
+            out.reserve(tok_bytes.len() / 4);
+            for chunk in tok_bytes.as_chunks::<4>().0 {
+                let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let end = ((word & 0x00ff_ffff) as usize).min(len);
+                let ty = word >> 24;
+                if ty != 0 && end > start && (ty as usize) < Token::COUNT {
+                    out.push((start..end, Token(ty as u8)));
+                }
+                start = end;
+            }
+        }
+        return;
+    }
+    let mut cursor = Utf16Cursor { src: line_text, byte: 0, unit: 0 };
     if wide {
         out.reserve(tok_bytes.len() / 8);
         for chunk in tok_bytes.as_chunks::<8>().0 {
             let end_u16 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
             let ty = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let end = if ascii { end_u16.min(line_text.len()) } else { cursor.byte_at(end_u16) };
+            let end = cursor.byte_at(end_u16);
             if ty != 0 && end > start && (ty as usize) < Token::COUNT {
                 out.push((start..end, Token(ty as u8)));
             }
@@ -321,7 +351,7 @@ fn decode_line_tokens(
             let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let end_u16 = (word & 0x00ff_ffff) as usize;
             let ty = word >> 24;
-            let end = if ascii { end_u16.min(line_text.len()) } else { cursor.byte_at(end_u16) };
+            let end = cursor.byte_at(end_u16);
             if ty != 0 && end > start && (ty as usize) < Token::COUNT {
                 out.push((start..end, Token(ty as u8)));
             }

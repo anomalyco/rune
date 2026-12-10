@@ -47,21 +47,23 @@ impl Gradient {
         if !angle.is_finite() {
             return Self { angle: 0.0, stops: Vec::new() };
         }
-        let mut normalized: Vec<(f32, Color)> = stops
-            .as_ref()
-            .iter()
-            .copied()
-            .filter(|(t, _)| t.is_finite())
-            .map(|(t, c)| (norm_zero(t.clamp(0.0, 1.0)), c))
-            .collect();
+        let raw = stops.as_ref();
+        let mut normalized = Vec::with_capacity(raw.len());
+        for &(t, c) in raw {
+            if t.is_finite() {
+                normalized.push((norm_zero(t.clamp(0.0, 1.0)), c));
+            }
+        }
         if normalized.is_empty() {
             return Self { angle: 0.0, stops: Vec::new() };
         }
+        // Keep stable sort: CSS hard stops sharing an equal position must preserve input order.
         normalized.sort_by(|a, b| a.0.total_cmp(&b.0));
         normalized.truncate(MAX_GRADIENT_STOPS);
         if normalized.len() == 1 {
             let c = normalized[0].1;
-            normalized = vec![(0.0, c), (1.0, c)];
+            normalized[0].0 = 0.0;
+            normalized.push((1.0, c));
         }
         Self { angle: norm_zero(angle), stops: normalized }
     }
