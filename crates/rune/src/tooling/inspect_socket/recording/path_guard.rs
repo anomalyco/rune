@@ -46,31 +46,17 @@ pub(crate) fn ffmpeg_local_output_arg(path: &Path) -> String {
 
 fn is_reserved_device_name(stem: &str) -> bool {
     let base = stem.split('.').next().unwrap_or(stem);
-    matches!(
-        base.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    if base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = base.as_bytes();
+    bytes.len() == 4
+        && matches!(bytes[3], b'1'..=b'9')
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
 }
 
 fn format_allowed_extensions(allowed_exts: &[&str]) -> String {
@@ -189,14 +175,14 @@ pub(crate) fn validate_output_path(
             format_allowed_extensions(allowed_exts)
         ));
     };
-    let lower = ext.to_ascii_lowercase();
-    if !allowed_exts.iter().any(|allowed| *allowed == lower) {
+    let Some(&canonical) = allowed_exts.iter().find(|allowed| ext.eq_ignore_ascii_case(allowed))
+    else {
         return Err(format!(
             "{method} \"path\" extension .{ext} is unsupported; use {}",
             format_allowed_extensions(allowed_exts)
         ));
-    }
-    Ok((path.to_path_buf(), lower))
+    };
+    Ok((path.to_path_buf(), canonical.to_owned()))
 }
 
 /// Validates a live recording output path against traversal, control characters, URL prefixes,

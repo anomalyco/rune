@@ -444,16 +444,29 @@ pub(crate) fn effective_domain<'a>(
 }
 
 pub(crate) fn normalize_text(raw: &str) -> String {
-    if raw.contains('\0') {
-        raw.replace('\0', "").trim().to_owned()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.as_bytes().contains(&0) {
+        trimmed.replace('\0', "").trim().to_owned()
     } else {
-        raw.trim().to_owned()
+        trimmed.to_owned()
     }
 }
 
 fn normalize_optional(raw: &str) -> Option<String> {
-    let cleaned = normalize_text(raw);
-    (!cleaned.is_empty()).then_some(cleaned)
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.as_bytes().contains(&0) {
+        let cleaned = trimmed.replace('\0', "");
+        let cleaned = cleaned.trim();
+        (!cleaned.is_empty()).then(|| cleaned.to_owned())
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 fn is_valid_png_header(bytes: &[u8]) -> bool {
