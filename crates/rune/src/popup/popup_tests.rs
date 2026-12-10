@@ -961,26 +961,16 @@ fn host_notifications_bounded_limits_focus_bubbling_and_default_fallback() {
     assert!(!default_host.is_native_supported());
     let outcome = default_host.open(&PopupSpec::new(sample_placement()));
     #[cfg(any(
-        target_os = "macos",
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     ))]
     assert_eq!(
         outcome,
         PopupOutcome::FallbackInWindow(PopupFallbackReason::ParentNotAvailable)
     );
     #[cfg(not(any(
-        target_os = "macos",
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     )))]
     assert_eq!(
         outcome,
