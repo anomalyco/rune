@@ -21,7 +21,7 @@ use crate::ui::{
 };
 
 /// One unwrapped left-to-right text run in `font` and `color`.
-fn nowrap_ltr(content: impl Into<String>, font: TextStyle, color: Color) -> El {
+fn nowrap_ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
     text(content)
         .font(font)
         .color(color)
@@ -30,7 +30,7 @@ fn nowrap_ltr(content: impl Into<String>, font: TextStyle, color: Color) -> El {
 }
 
 /// A left-to-right text run cut with "…" and free to shrink to zero width.
-fn truncate_ltr(content: impl Into<String>, font: TextStyle, color: Color) -> El {
+fn truncate_ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
     text(content)
         .font(font)
         .color(color)
