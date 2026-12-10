@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -70,18 +70,25 @@ windows-system-material = [
     "windows/Win32_System_WinRT_Composition",
     "windows/Win32_System_WinRT_Graphics_Direct2D",
 ]
-# Pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
-# WebM/Matroska, FLAC, AIFF, and WAV). Uncompressed WAV and raw PCM stay available when off.
+# Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
+# WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
+# windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
 audio-decode = ["rune-media/audio-decode"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
 # (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
 # saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
 macos-media = ["rune-media/macos-media"]
-# macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
-# decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
-# fail at once with a clear message.
+# Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
+# can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
+# default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
+# a clear message until enabled.
 ogg-audio = ["macos-media", "rune-media/ogg-audio"]
+# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor` in
+# `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
+# native targets so minimal windows omit `brotli-decompressor` (and its 122 KB static dictionary);
+# browser `wasm32` always enables WOFF2 decoding for fetched web fonts.
+woff2 = ["rune-text/woff2"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media

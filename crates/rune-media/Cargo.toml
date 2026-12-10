@@ -6,9 +6,10 @@ license.workspace = true
 description = "Video and audio playback, zero-copy native surfaces (IOSurface, D3D shared textures, Linux dmabufs), and audio recording for Rune."
 
 [features]
-default = ["audio-decode", "macos-media", "metal-backend", "ogg-audio", "web-video", "rune-gpu/default"]
-# Pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
-# WebM/Matroska, FLAC, AIFF, and WAV). Uncompressed WAV and raw PCM stay available when off.
+default = ["macos-media", "metal-backend", "web-video", "rune-gpu/default"]
+# Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
+# WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
+# windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
 audio-decode = [
     "dep:symphonia",
     "dep:opuscule",
@@ -30,9 +31,10 @@ audio-decode = [
 macos-media = ["dep:dispatch2", "dep:objc2-av-foundation", "dep:objc2-core-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
-# macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
-# decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
-# fail at once with a clear message.
+# Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
+# can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
+# default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
+# a clear message until enabled.
 ogg-audio = ["macos-media", "dep:symphonia", "dep:opuscule"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and upload decoded video frames into a pooled `Rgba8Unorm` GPU texture via
