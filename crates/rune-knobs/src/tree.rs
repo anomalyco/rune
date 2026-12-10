@@ -460,7 +460,7 @@ impl Knobs {
             Key::Tab => {
                 let heads: Vec<usize> = (0..rows.len()).filter(|&i| !matches!(rows[i], Node::Knob(..))).collect();
                 let at = here.unwrap_or(0);
-                let next = if ev.mods.shift { heads.iter().rev().find(|&&i| i < at).or(heads.last()) } else { heads.iter().find(|&&i| i > at).or(heads.first()) };
+                let next = if ev.mods.shift { heads.iter().rfind(|&&i| i < at).or(heads.last()) } else { heads.iter().find(|&&i| i > at).or(heads.first()) };
                 if let Some(&i) = next {
                     self.set_at(Some(rows[i]), groups);
                 }

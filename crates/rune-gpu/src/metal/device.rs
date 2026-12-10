@@ -183,7 +183,7 @@ impl Shared {
     pub(super) fn capture_error(&self, filter: wgpu::ErrorFilter, message: String) -> bool {
         let tid = std::thread::current().id();
         let mut scopes = self.scopes.lock();
-        let Some((_, _, _, slot)) = scopes.stack.iter_mut().rev().find(|(_, thread, kind, _)| *thread == tid && *kind == filter) else {
+        let Some((_, _, _, slot)) = scopes.stack.iter_mut().rfind(|(_, thread, kind, _)| *thread == tid && *kind == filter) else {
             return false;
         };
         if slot.is_none() { *slot = Some(error(filter, message)); }
@@ -197,7 +197,7 @@ impl Shared {
         let tid = std::thread::current().id();
         let mut scopes = self.scopes.lock();
         for filter in [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal] {
-            if let Some((_, _, _, slot)) = scopes.stack.iter_mut().rev().find(|(_, thread, kind, _)| *thread == tid && *kind == filter) {
+            if let Some((_, _, _, slot)) = scopes.stack.iter_mut().rfind(|(_, thread, kind, _)| *thread == tid && *kind == filter) {
                 if slot.is_none() { *slot = Some(error(filter, message)); }
                 return true;
             }
