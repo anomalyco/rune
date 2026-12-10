@@ -314,35 +314,26 @@ fn sample_index(at: Option<u32>) -> usize {
     at.map_or(MTLCounterDontSample, |i| i as usize)
 }
 
-/// Validates and attaches `timestamp_writes` onto `MTLRenderPassDescriptor`. Returns `false` if
-/// the pass should be invalidated (reporting `Validation` when a valid query set is misused).
-pub(super) fn attach_render_timestamps(
+/// Validates pass-boundary timestamp writes and delegates sample-buffer attachment to `attach`.
+/// Returns `false` if the pass should be invalidated.
+fn attach_pass_timestamps(
     shared: &Shared,
-    d: &MTLRenderPassDescriptor,
     keep: &mut Keep,
-    ts: Option<&wgpu::RenderPassTimestampWrites<'_>>,
+    query_set: &wgpu::QuerySet,
+    (beginning, end): (Option<u32>, Option<u32>),
+    caller: &str,
+    attach: impl FnOnce(&ProtocolObject<dyn MTLCounterSampleBuffer>, usize, usize),
 ) -> bool {
-    let Some(ts) = ts else { return true };
-    let Some(set) = ts.query_set.as_custom::<QuerySet>() else { return false };
-    if !set.raw.is_valid() {
-        return false;
-    }
+    let Some(set) = query_set.as_custom::<QuerySet>() else { return false };
+    if !set.raw.is_valid() { return false }
     let Some(kind) = set.kind else { return false };
-    let should_attach = match validate_pass_timestamp_writes(
-        kind,
-        set.count,
-        ts.beginning_of_pass_write_index,
-        ts.end_of_pass_write_index,
-        "CommandEncoder::begin_render_pass",
-    ) {
-        Ok(attach) => attach,
+    match validate_pass_timestamp_writes(kind, set.count, beginning, end, caller) {
+        Ok(false) => return true,
+        Ok(true) => {}
         Err(msg) => {
             shared.report(wgpu::ErrorFilter::Validation, msg);
             return false;
         }
-    };
-    if !should_attach {
-        return true;
     }
     if !shared.counter_caps.timestamp_stage {
         shared.report(
@@ -352,18 +343,33 @@ pub(super) fn attach_render_timestamps(
         return false;
     }
     let Some(sample_buf) = set.raw.timestamp() else { return false };
-    // SAFETY: attachment 0 exists on every `MTLRenderPassDescriptor`, and
-    // `validate_pass_timestamp_writes` verified each present index is `< set.count`.
-    unsafe {
-        let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-        attachment.setSampleBuffer(Some(sample_buf));
-        attachment.setStartOfVertexSampleIndex(sample_index(ts.beginning_of_pass_write_index));
-        attachment.setEndOfVertexSampleIndex(MTLCounterDontSample);
-        attachment.setStartOfFragmentSampleIndex(MTLCounterDontSample);
-        attachment.setEndOfFragmentSampleIndex(sample_index(ts.end_of_pass_write_index));
-    }
+    attach(sample_buf, sample_index(beginning), sample_index(end));
     keep.push(set.raw.clone());
     true
+}
+
+/// Validates and attaches `timestamp_writes` onto `MTLRenderPassDescriptor`. Returns `false` if
+/// the pass should be invalidated (reporting `Validation` when a valid query set is misused).
+pub(super) fn attach_render_timestamps(
+    shared: &Shared,
+    d: &MTLRenderPassDescriptor,
+    keep: &mut Keep,
+    ts: Option<&wgpu::RenderPassTimestampWrites<'_>>,
+) -> bool {
+    let Some(ts) = ts else { return true };
+    let indices = (ts.beginning_of_pass_write_index, ts.end_of_pass_write_index);
+    attach_pass_timestamps(shared, keep, ts.query_set, indices, "CommandEncoder::begin_render_pass", |sample_buf, start, end| {
+        // SAFETY: attachment 0 exists on every `MTLRenderPassDescriptor`, and
+        // `validate_pass_timestamp_writes` verified each present index is `< set.count`.
+        unsafe {
+            let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
+            attachment.setSampleBuffer(Some(sample_buf));
+            attachment.setStartOfVertexSampleIndex(start);
+            attachment.setEndOfVertexSampleIndex(MTLCounterDontSample);
+            attachment.setStartOfFragmentSampleIndex(MTLCounterDontSample);
+            attachment.setEndOfFragmentSampleIndex(end);
+        }
+    })
 }
 
 /// Validates and attaches `timestamp_writes` onto `MTLComputePassDescriptor`. Returns `false` if
@@ -375,45 +381,17 @@ pub(super) fn attach_compute_timestamps(
     ts: Option<&wgpu::ComputePassTimestampWrites<'_>>,
 ) -> bool {
     let Some(ts) = ts else { return true };
-    let Some(set) = ts.query_set.as_custom::<QuerySet>() else { return false };
-    if !set.raw.is_valid() {
-        return false;
-    }
-    let Some(kind) = set.kind else { return false };
-    let should_attach = match validate_pass_timestamp_writes(
-        kind,
-        set.count,
-        ts.beginning_of_pass_write_index,
-        ts.end_of_pass_write_index,
-        "CommandEncoder::begin_compute_pass",
-    ) {
-        Ok(attach) => attach,
-        Err(msg) => {
-            shared.report(wgpu::ErrorFilter::Validation, msg);
-            return false;
+    let indices = (ts.beginning_of_pass_write_index, ts.end_of_pass_write_index);
+    attach_pass_timestamps(shared, keep, ts.query_set, indices, "CommandEncoder::begin_compute_pass", |sample_buf, start, end| {
+        // SAFETY: attachment 0 exists on every `MTLComputePassDescriptor`, and
+        // `validate_pass_timestamp_writes` verified each present index is `< set.count`.
+        unsafe {
+            let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
+            attachment.setSampleBuffer(Some(sample_buf));
+            attachment.setStartOfEncoderSampleIndex(start);
+            attachment.setEndOfEncoderSampleIndex(end);
         }
-    };
-    if !should_attach {
-        return true;
-    }
-    if !shared.counter_caps.timestamp_stage {
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            super::unsupported_message(format_args!("pass timestamp writes")),
-        );
-        return false;
-    }
-    let Some(sample_buf) = set.raw.timestamp() else { return false };
-    // SAFETY: attachment 0 exists on every `MTLComputePassDescriptor`, and
-    // `validate_pass_timestamp_writes` verified each present index is `< set.count`.
-    unsafe {
-        let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-        attachment.setSampleBuffer(Some(sample_buf));
-        attachment.setStartOfEncoderSampleIndex(sample_index(ts.beginning_of_pass_write_index));
-        attachment.setEndOfEncoderSampleIndex(sample_index(ts.end_of_pass_write_index));
-    }
-    keep.push(set.raw.clone());
-    true
+    })
 }
 
 /// Validates and attaches `occlusion_query_set` as `visibilityResultBuffer` on
@@ -441,6 +419,28 @@ pub(super) fn attach_render_occlusion(
     Ok(Some(Box::new(OcclusionTracker::new(set.count))))
 }
 
+fn step_occlusion(
+    rec: &Mutex<Rec>,
+    enc: Option<&ProtocolObject<dyn MTLRenderCommandEncoder>>,
+    tracker: Option<&mut OcclusionTracker>,
+    mode: MTLVisibilityResultMode,
+    caller: &str,
+    step: impl FnOnce(&mut OcclusionTracker) -> Result<usize, String>,
+) {
+    let Some(enc) = enc else { return };
+    let result = match tracker {
+        Some(tracker) => step(tracker),
+        None => Err(format!("{caller}: render pass has no occlusion_query_set")),
+    };
+    match result {
+        Ok(offset) => enc.setVisibilityResultMode_offset(mode, offset),
+        Err(msg) => {
+            let shared = rec.lock().shared_arc();
+            shared.report(wgpu::ErrorFilter::Validation, msg);
+        }
+    }
+}
+
 /// Starts occlusion query `query_index` on `enc` using `MTLVisibilityResultMode::Boolean`
 /// (matching `wgpu-hal` and WebGPU's `0`/`1` boolean visibility contract).
 pub(super) fn begin_occlusion(
@@ -449,22 +449,7 @@ pub(super) fn begin_occlusion(
     tracker: Option<&mut OcclusionTracker>,
     query_index: u32,
 ) {
-    let Some(enc) = enc else { return };
-    let Some(tracker) = tracker else {
-        let shared = rec.lock().shared_arc();
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            "RenderPass::begin_occlusion_query: render pass has no occlusion_query_set".to_owned(),
-        );
-        return;
-    };
-    match tracker.begin(query_index) {
-        Ok(offset) => enc.setVisibilityResultMode_offset(MTLVisibilityResultMode::Boolean, offset),
-        Err(msg) => {
-            let shared = rec.lock().shared_arc();
-            shared.report(wgpu::ErrorFilter::Validation, msg);
-        }
-    }
+    step_occlusion(rec, enc, tracker, MTLVisibilityResultMode::Boolean, "RenderPass::begin_occlusion_query", |t| t.begin(query_index));
 }
 
 /// Ends the active occlusion query on `enc`.
@@ -473,22 +458,7 @@ pub(super) fn end_occlusion(
     enc: Option<&ProtocolObject<dyn MTLRenderCommandEncoder>>,
     tracker: Option<&mut OcclusionTracker>,
 ) {
-    let Some(enc) = enc else { return };
-    let Some(tracker) = tracker else {
-        let shared = rec.lock().shared_arc();
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            "RenderPass::end_occlusion_query: render pass has no occlusion_query_set".to_owned(),
-        );
-        return;
-    };
-    match tracker.end() {
-        Ok(offset) => enc.setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, offset),
-        Err(msg) => {
-            let shared = rec.lock().shared_arc();
-            shared.report(wgpu::ErrorFilter::Validation, msg);
-        }
-    }
+    step_occlusion(rec, enc, tracker, MTLVisibilityResultMode::Disabled, "RenderPass::end_occlusion_query", OcclusionTracker::end);
 }
 
 /// Disables any unclosed occlusion query before `endEncoding`, returning its query index so
@@ -502,6 +472,63 @@ pub(super) fn disable_active_occlusion(
     Some(index)
 }
 
+struct TimestampWriteSpec {
+    supported: fn(CounterCaps) -> bool,
+    unsupported: &'static str,
+    feature: wgpu::Features,
+    feature_name: &'static str,
+    caller: &'static str,
+}
+
+const ENCODER_TIMESTAMP: TimestampWriteSpec = TimestampWriteSpec {
+    supported: |c: CounterCaps| c.timestamp_stage,
+    unsupported: "timestamps between passes",
+    feature: wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+    feature_name: "TIMESTAMP_QUERY_INSIDE_ENCODERS",
+    caller: "CommandEncoder::write_timestamp",
+};
+const RENDER_PASS_TIMESTAMP: TimestampWriteSpec = TimestampWriteSpec {
+    supported: |c: CounterCaps| c.draw_boundary,
+    unsupported: "timestamps inside passes",
+    feature: wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+    feature_name: "TIMESTAMP_QUERY_INSIDE_PASSES",
+    caller: "RenderPass::write_timestamp",
+};
+const COMPUTE_PASS_TIMESTAMP: TimestampWriteSpec = TimestampWriteSpec {
+    supported: |c: CounterCaps| c.dispatch_boundary,
+    unsupported: "timestamps inside passes",
+    feature: wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+    feature_name: "TIMESTAMP_QUERY_INSIDE_PASSES",
+    caller: "ComputePass::write_timestamp",
+};
+
+/// Validates a `write_timestamp` call (between passes or inside a pass) against hardware counter
+/// caps, enabled `wgpu::Features`, and query-set bounds.
+fn validate_timestamp_write<'a>(
+    set: &'a DispatchQuerySet,
+    query_index: u32,
+    spec: &TimestampWriteSpec,
+    get_shared: impl FnOnce() -> Arc<Shared>,
+) -> Option<(Arc<Shared>, &'a Arc<QueryRaw>)> {
+    let set = set.as_custom::<QuerySet>()?;
+    if !set.raw.is_valid() { return None }
+    let shared = get_shared();
+    if !(spec.supported)(shared.counter_caps) {
+        super::unsupported_call!(shared, "{}", spec.unsupported);
+        return None;
+    }
+    if !shared.device_features.contains(spec.feature) {
+        shared.report(wgpu::ErrorFilter::Validation, format!("{} requires Features::{}", spec.caller, spec.feature_name));
+        return None;
+    }
+    let kind = set.kind?;
+    if let Err(msg) = validate_query_index(kind, QueryKind::Timestamp, set.count, query_index, spec.caller) {
+        shared.report(wgpu::ErrorFilter::Validation, msg);
+        return None;
+    }
+    Some((shared, &set.raw))
+}
+
 /// Encodes `CommandEncoder::write_timestamp` between passes.
 ///
 /// Uses `sampleCountersInBuffer:atSampleIndex:withBarrier:` on an open blit encoder when the
@@ -513,34 +540,8 @@ pub(super) fn encode_write_timestamp(
     set: &DispatchQuerySet,
     query_index: u32,
 ) {
-    let Some(set) = set.as_custom::<QuerySet>() else { return };
-    if !set.raw.is_valid() {
-        return;
-    }
-    let shared = encoder.shared_arc();
-    if !shared.counter_caps.timestamp_stage {
-        super::unsupported_call!(shared, "timestamps between passes");
-        return;
-    }
-    if !shared.device_features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            "CommandEncoder::write_timestamp requires Features::TIMESTAMP_QUERY_INSIDE_ENCODERS".to_owned(),
-        );
-        return;
-    }
-    let Some(kind) = set.kind else { return };
-    if let Err(msg) = validate_query_index(
-        kind,
-        QueryKind::Timestamp,
-        set.count,
-        query_index,
-        "CommandEncoder::write_timestamp",
-    ) {
-        shared.report(wgpu::ErrorFilter::Validation, msg);
-        return;
-    }
-    let raw_arc = set.raw.clone();
+    let Some((shared, raw_arc)) = validate_timestamp_write(set, query_index, &ENCODER_TIMESTAMP, || encoder.shared_arc()) else { return };
+    let raw_arc = raw_arc.clone();
     if shared.counter_caps.blit_boundary {
         encoder.with_rec(|rec| {
             let Some(sample_buf) = raw_arc.timestamp() else { return };
@@ -586,6 +587,20 @@ pub(super) fn encode_write_timestamp(
     });
 }
 
+fn encode_pass_timestamp(
+    rec: &Mutex<Rec>,
+    keep: &mut Keep,
+    set: &DispatchQuerySet,
+    query_index: u32,
+    spec: &TimestampWriteSpec,
+    sample: impl FnOnce(&ProtocolObject<dyn MTLCounterSampleBuffer>, usize),
+) {
+    let Some((_, raw)) = validate_timestamp_write(set, query_index, spec, || rec.lock().shared_arc()) else { return };
+    let Some(sample_buf) = raw.timestamp() else { return };
+    sample(sample_buf, query_index as usize);
+    keep.push(raw.clone());
+}
+
 /// Encodes `RenderPass::write_timestamp` on devices advertising `TIMESTAMP_QUERY_INSIDE_PASSES`
 /// (`AtDrawBoundary`), reporting a validation error otherwise.
 pub(super) fn encode_render_pass_timestamp(
@@ -596,40 +611,11 @@ pub(super) fn encode_render_pass_timestamp(
     query_index: u32,
 ) {
     let Some(enc) = enc else { return };
-    let Some(set) = set.as_custom::<QuerySet>() else { return };
-    if !set.raw.is_valid() {
-        return;
-    }
-    let shared = rec.lock().shared_arc();
-    if !shared.counter_caps.draw_boundary {
-        super::unsupported_call!(shared, "timestamps inside passes");
-        return;
-    }
-    if !shared.device_features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            "RenderPass::write_timestamp requires Features::TIMESTAMP_QUERY_INSIDE_PASSES".to_owned(),
-        );
-        return;
-    }
-    let Some(kind) = set.kind else { return };
-    if let Err(msg) = validate_query_index(
-        kind,
-        QueryKind::Timestamp,
-        set.count,
-        query_index,
-        "RenderPass::write_timestamp",
-    ) {
-        shared.report(wgpu::ErrorFilter::Validation, msg);
-        return;
-    }
-    let Some(sample_buf) = set.raw.timestamp() else { return };
-    // SAFETY: `validate_query_index` verified `query_index < set.count`, `sample_buf` is kept
-    // alive in `keep`, and `draw_boundary` verified `AtDrawBoundary` support.
-    unsafe {
-        enc.sampleCountersInBuffer_atSampleIndex_withBarrier(sample_buf, query_index as usize, true);
-    }
-    keep.push(set.raw.clone());
+    encode_pass_timestamp(rec, keep, set, query_index, &RENDER_PASS_TIMESTAMP, |sample_buf, idx| {
+        // SAFETY: `validate_query_index` verified `query_index < set.count`, `sample_buf` is kept
+        // alive in `keep`, and `draw_boundary` verified `AtDrawBoundary` support.
+        unsafe { enc.sampleCountersInBuffer_atSampleIndex_withBarrier(sample_buf, idx, true); }
+    });
 }
 
 /// Encodes `ComputePass::write_timestamp` on devices advertising `TIMESTAMP_QUERY_INSIDE_PASSES`
@@ -642,40 +628,11 @@ pub(super) fn encode_compute_pass_timestamp(
     query_index: u32,
 ) {
     let Some(enc) = enc else { return };
-    let Some(set) = set.as_custom::<QuerySet>() else { return };
-    if !set.raw.is_valid() {
-        return;
-    }
-    let shared = rec.lock().shared_arc();
-    if !shared.counter_caps.dispatch_boundary {
-        super::unsupported_call!(shared, "timestamps inside passes");
-        return;
-    }
-    if !shared.device_features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            "ComputePass::write_timestamp requires Features::TIMESTAMP_QUERY_INSIDE_PASSES".to_owned(),
-        );
-        return;
-    }
-    let Some(kind) = set.kind else { return };
-    if let Err(msg) = validate_query_index(
-        kind,
-        QueryKind::Timestamp,
-        set.count,
-        query_index,
-        "ComputePass::write_timestamp",
-    ) {
-        shared.report(wgpu::ErrorFilter::Validation, msg);
-        return;
-    }
-    let Some(sample_buf) = set.raw.timestamp() else { return };
-    // SAFETY: `validate_query_index` verified `query_index < set.count`, `sample_buf` is kept
-    // alive in `keep`, and `dispatch_boundary` verified `AtDispatchBoundary` support.
-    unsafe {
-        enc.sampleCountersInBuffer_atSampleIndex_withBarrier(sample_buf, query_index as usize, true);
-    }
-    keep.push(set.raw.clone());
+    encode_pass_timestamp(rec, keep, set, query_index, &COMPUTE_PASS_TIMESTAMP, |sample_buf, idx| {
+        // SAFETY: `validate_query_index` verified `query_index < set.count`, `sample_buf` is kept
+        // alive in `keep`, and `dispatch_boundary` verified `AtDispatchBoundary` support.
+        unsafe { enc.sampleCountersInBuffer_atSampleIndex_withBarrier(sample_buf, idx, true); }
+    });
 }
 
 /// Resolves validated `first..first + count` queries from `set` into `dst` at `offset` on `blit`.
