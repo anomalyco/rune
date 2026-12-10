@@ -312,7 +312,10 @@ impl InputLatency {
 
 /// A window's hook(s) and the count it numbers reports with.
 #[derive(Default)]
-pub struct FrameReports(Option<Reporter>);
+pub struct FrameReports(Option<Box<Reporter>>);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<FrameReports>() == 8);
 
 struct Reporter {
     hook: Option<OnFrameEncoded>,
@@ -373,16 +376,18 @@ impl FrameReports {
     ) -> Self {
         let active = hook.is_some() || track_seq || obs.is_some();
         let last_obs_epoch = obs.as_ref().map(|o| o.gate().state().1);
-        Self(active.then(|| Reporter {
-            hook,
-            obs,
-            obs_attempt: AttemptDemand::Unlatched,
-            last_obs_epoch,
-            window: window.map(Rc::from),
-            seq: 0,
-            refresh_hz: None,
-            input: InputLatency::default(),
-            pending_cache: None,
+        Self(active.then(|| {
+            Box::new(Reporter {
+                hook,
+                obs,
+                obs_attempt: AttemptDemand::Unlatched,
+                last_obs_epoch,
+                window: window.map(Rc::from),
+                seq: 0,
+                refresh_hz: None,
+                input: InputLatency::default(),
+                pending_cache: None,
+            })
         }))
     }
 
@@ -521,7 +526,7 @@ impl FrameReports {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wanted(&self) -> bool {
-        self.0.as_ref().is_some_and(Reporter::wanted)
+        self.0.as_deref().is_some_and(Reporter::wanted)
     }
 
     #[doc(hidden)]

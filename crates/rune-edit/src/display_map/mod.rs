@@ -5,6 +5,7 @@
 mod edit;
 pub(crate) use edit::{TransformShift, join_transform_shifts, normalize_transform_shifts, push_transform_shift};
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
 /// One model byte range whose drawn text differs from the underlying model bytes.
@@ -44,8 +45,12 @@ pub struct DisplayMap {
     model_len: usize,
     display_len: usize,
     spans: Vec<DisplaySpan>,
-    preedit_span: Option<usize>,
+    /// 1-based index of the active IME preedit span so `Option<NonZeroUsize>` packs into 8 B.
+    preedit_span: Option<NonZeroUsize>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<DisplayMap>() == 48);
 
 /// A [`DisplayMap`] built on first use and dropped whenever the field's text transforms
 /// change.
@@ -111,8 +116,17 @@ impl DisplayMap {
         if canon.is_empty() {
             return Self::identity(text.len());
         }
-        let pairs: Vec<(Range<usize>, usize)> = canon.into_iter().map(|r| (r, 0)).collect();
-        Self::from_replacements(text.len(), &pairs)
+        let model_len = text.len();
+        let mut spans = Vec::with_capacity(canon.len());
+        let mut model_pos = 0usize;
+        let mut disp_pos = 0usize;
+        for r in canon {
+            disp_pos += r.start - model_pos;
+            spans.push(DisplaySpan { model: r.start..r.end, display: disp_pos..disp_pos });
+            model_pos = r.end;
+        }
+        let display_len = disp_pos + (model_len - model_pos);
+        Self { model_len, display_len, spans, preedit_span: None }
     }
 
     /// General constructor taking `(model_range, display_byte_len)` replacements.
@@ -166,7 +180,8 @@ impl DisplayMap {
         let mut model_pos = 0usize;
         let mut disp_pos = 0usize;
         for (r, dlen, is_pre) in sorted {
-            let prev_is_pre = spans.len().checked_sub(1).is_some_and(|i| preedit_span == Some(i));
+            let prev_is_pre =
+                spans.len().checked_sub(1).is_some_and(|i| preedit_span == NonZeroUsize::new(i + 1));
             if !is_pre
                 && dlen == 0
                 && !prev_is_pre
@@ -192,7 +207,7 @@ impl DisplayMap {
                 let d_start = disp_pos;
                 let d_end = d_start + dlen;
                 if is_pre {
-                    preedit_span = Some(spans.len());
+                    preedit_span = NonZeroUsize::new(spans.len() + 1);
                 }
                 spans.push(DisplaySpan { model: trimmed_start..trimmed_end, display: d_start..d_end });
                 model_pos = trimmed_end;
@@ -203,7 +218,7 @@ impl DisplayMap {
             let d_start = disp_pos;
             let d_end = d_start + dlen;
             if is_pre {
-                preedit_span = Some(spans.len());
+                preedit_span = NonZeroUsize::new(spans.len() + 1);
             }
             spans.push(DisplaySpan { model: r.start..r.end, display: d_start..d_end });
             model_pos = r.end;
@@ -334,7 +349,7 @@ impl DisplayMap {
         }
         let idx = self.spans.partition_point(|s| s.display.end <= display_byte);
         let span = self.spans.get(idx)?;
-        if self.preedit_span != Some(idx)
+        if self.preedit_span != NonZeroUsize::new(idx + 1)
             && span.is_replacement()
             && span.display.start <= display_byte
             && display_byte < span.display.end
@@ -397,7 +412,11 @@ impl DisplayMap {
                 let de = ds + (seg_end - cur) as u32;
                 push_merged(&mut out, ds, de);
             }
-            if sp.is_replacement() && self.preedit_span != Some(idx) && sp.model.start < e && sp.model.end > s {
+            if sp.is_replacement()
+                && self.preedit_span != NonZeroUsize::new(idx + 1)
+                && sp.model.start < e
+                && sp.model.end > s
+            {
                 push_merged(&mut out, sp.display.start as u32, sp.display.end as u32);
             }
             if sp.model.end > cur {
