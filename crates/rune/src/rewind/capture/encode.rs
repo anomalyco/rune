@@ -223,6 +223,10 @@ fn enforce_hard_caps(cap: &mut Runecap) {
     if cap.timeline_elements.len() > MAX_CAPTURE_ELEMENTS as usize {
         cap.timeline_elements
             .truncate(MAX_CAPTURE_ELEMENTS as usize);
+        let elem_index = ElemIndex::build(&cap.timeline_elements);
+        for frame in &mut cap.timeline_frames {
+            frame.deltas.retain(|d| elem_index.get(d.id).is_some());
+        }
         cap.truncation.truncated = true;
         push_reason(
             &mut cap.truncation.reasons,
