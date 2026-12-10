@@ -54,6 +54,81 @@ fn retained_state_machine_requires_two_consecutive_matching_frames_before_alloca
     assert!(matches!(st, RetainedState::Cold));
 }
 
+#[test]
+fn apple_tbdr_bypasses_retained_damage_above_16_mib_and_keeps_smaller_windows() {
+    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 16 << 20);
+    let exact_cap = spec((2048, 2048), wgpu::TextureFormat::Bgra8Unorm, true);
+    let laptop = spec((2560, 1600), wgpu::TextureFormat::Bgra8Unorm, true);
+    let uhd_4k = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
+    let retina_5k = spec((5120, 2696), wgpu::TextureFormat::Bgra8Unorm, true);
+    let hdr_2k = spec((2048, 2048), wgpu::TextureFormat::Rgba16Float, true);
+
+    assert_eq!(exact_cap.logical_bytes(), APPLE_TBDR_RETAINED_MAX_BYTES);
+    assert!(!exact_cap.exceeds_apple_tbdr_cap());
+    assert!(!laptop.exceeds_apple_tbdr_cap());
+    assert!(uhd_4k.exceeds_apple_tbdr_cap());
+    assert!(retina_5k.exceeds_apple_tbdr_cap());
+    assert!(hdr_2k.exceeds_apple_tbdr_cap());
+
+    // Apple TBDR bypasses retained allocation on > 16 MiB targets across consecutive arms.
+    let mut st = RetainedState::Cold;
+    for target in [uhd_4k, retina_5k, hdr_2k] {
+        for _ in 0..3 {
+            let (effect, retired) = st.step_with_apple_tbdr(RetainedEvent::Arm(target), true);
+            assert_eq!(effect, RetainedEffect::None);
+            assert!(retired.is_none());
+            assert!(matches!(st, RetainedState::Cold));
+        }
+    }
+
+    // Smaller windows (<= 16 MiB) still walk Cold -> Priming -> Primed -> Allocate on Apple TBDR.
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(laptop), true).0, RetainedEffect::PrimeDirect);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw, true).0, RetainedEffect::None);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(laptop), true).0, RetainedEffect::Allocate);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(exact_cap), true).0, RetainedEffect::PrimeDirect);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw, true).0, RetainedEffect::None);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(exact_cap), true).0, RetainedEffect::Allocate);
+
+    // Non-Apple backends (DX12 / Vulkan) keep retained partial damage even at 5K.
+    let mut non_apple = RetainedState::Cold;
+    assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::Arm(retina_5k), false).0, RetainedEffect::PrimeDirect);
+    assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::FinishDraw, false).0, RetainedEffect::None);
+    assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::Arm(retina_5k), false).0, RetainedEffect::Allocate);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apple_tbdr_resize_above_16_mib_retires_existing_retained_texture_to_cold() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("apple-tbdr-retire-test"),
+        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let mut st = RetainedState::Cold;
+    st.install(Retained {
+        texture: tex,
+        view,
+        view_format: OFFSCREEN_FORMAT,
+        blit_bind: None,
+        hazards: RetainedHazards::default(),
+    });
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw, true).0, RetainedEffect::None);
+    assert!(st.is_current());
+
+    let retina_5k = spec((5120, 2696), wgpu::TextureFormat::Bgra8Unorm, true);
+    let (effect, retired) = st.step_with_apple_tbdr(RetainedEvent::Arm(retina_5k), true);
+    assert_eq!(effect, RetainedEffect::None);
+    assert!(retired.is_some(), "resizing onto a 5K Apple TBDR display must retire the smaller texture");
+    assert!(matches!(st, RetainedState::Cold));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn retained_behind_expires_to_cold_after_threshold_and_resets_on_recovery() {

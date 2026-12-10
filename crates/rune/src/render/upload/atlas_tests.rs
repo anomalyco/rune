@@ -527,3 +527,106 @@ fn scale_purge_reclaims_overflow_gpu_pages_and_invalidates_layer_render_sig() {
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
     assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
 }
+
+/// Emptied glyph atlas pages shrink back to `ATLAS_START_ROWS` on all backends (zero `COPY_SRC`),
+/// non-Apple `trim_unused` shrinks 4× oversized live pages GPU-to-GPU preserving exact texels,
+/// and emptied / 4× oversized Windfoil outline textures shrink back to `MIN_ROWS`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    let images = ImageAtlas::default();
+    outlined(&mut text.atlas);
+
+    // 1. Emptied page 0 shrinks back to ATLAS_START_ROWS on all backends with zero COPY_SRC.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert_eq!(renderer.atlas.height(), 1024);
+
+    text.release_masks_keeping_backing();
+    assert_eq!(text.atlas.page_rows(0), 0);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert_eq!(
+        renderer.atlas.height(),
+        ATLAS_START_ROWS,
+        "emptied page 0 must shrink back to ATLAS_START_ROWS",
+    );
+
+    // Placing a fresh icon after shrink lands exact texels on the rebound texture.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 48, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer.submit_uploads();
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after emptied page 0 shrink");
+    }
+
+    // 2. Non-Apple 4x hysteresis shrink on trim_unused preserves live texels GPU-to-GPU;
+    // Apple Silicon stays off COPY_SRC / zero-blit.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert_eq!(renderer.atlas.height(), 1024);
+
+    text.release_masks_keeping_backing();
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
+    assert!(text.atlas.page_rows(0) <= ATLAS_START_ROWS);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer.submit_uploads();
+    assert_eq!(renderer.atlas.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
+
+    renderer.trim_unused(&mut text.atlas.resident_caches, &images);
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(renderer.atlas.height(), 1024, "Apple Silicon keeps non-empty page off blit shrink");
+    } else {
+        assert_eq!(
+            renderer.atlas.height(),
+            ATLAS_START_ROWS,
+            "non-Apple trim_unused must shrink 4x oversized live glyph atlas page",
+        );
+        if gpu.backend() != wgpu::Backend::Noop {
+            assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after 4x hysteresis shrink");
+        }
+    }
+
+    // 3. Windfoil outline texture keeps Apple off COPY_SRC and shrinks when emptied or <= height/4.
+    let min_rows = crate::render::outlines::MIN_ROWS;
+    text.atlas.outlines = OutlineStore::from_texels(vec![[1, 2, 3, 4]; (WIDTH * 64) as usize]);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let outline_tex = renderer.uber.outlines().expect("Windfoil outline texture");
+    assert_eq!(outline_tex.height(), 64);
+    assert_eq!(
+        outline_tex.usage().contains(wgpu::TextureUsages::COPY_SRC),
+        !cfg!(target_vendor = "apple"),
+        "outline_texture must keep COPY_SRC off on Apple Silicon",
+    );
+
+    text.release_masks_keeping_backing();
+    assert_eq!(text.atlas.outlines.rows(), 0);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert_eq!(
+        renderer.uber.outlines().expect("Windfoil outline texture").height(),
+        min_rows,
+        "emptied OutlineStore must shrink GPU outline texture back to MIN_ROWS",
+    );
+
+    // 4x hysteresis shrink on OutlineStore (64 -> 16 rows) through give_back / prepare.
+    text.atlas.outlines = OutlineStore::from_texels(vec![[1, 2, 3, 4]; (WIDTH * 64) as usize]);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer.submit_uploads();
+    assert_eq!(renderer.uber.outlines().expect("Windfoil outline texture").height(), 64);
+    text.atlas.outlines = OutlineStore::from_texels(vec![[5, 6, 7, 8]; (WIDTH * 4) as usize]);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer.submit_uploads();
+    renderer.give_back(false, &mut text.atlas.resident_caches, &images);
+    assert_eq!(
+        renderer.uber.outlines().expect("Windfoil outline texture").height(),
+        min_rows,
+        "4x oversized OutlineStore must shrink GPU outline texture back to MIN_ROWS",
+    );
+}

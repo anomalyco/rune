@@ -627,6 +627,8 @@ impl Renderer {
             let dropped = self.backdrop_blur.take();
             drop(dropped);
         }
+        self.shrink_oversized_glyph_atlas();
+        self.shrink_idle_outlines();
         if !all {
             self.uploads.trim_oversized();
         }
@@ -718,6 +720,8 @@ impl Renderer {
             let dropped = self.backdrop_blur.take();
             drop(dropped);
         }
+        self.shrink_oversized_glyph_atlas();
+        self.shrink_idle_outlines();
         self.disarm_pose();
         self.uploads.trim_oversized();
         if self.uploads.trim_unused_shadow(rune_core::time::now()) { self.clear_damage_loop_units(); }
