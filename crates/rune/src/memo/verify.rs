@@ -209,20 +209,42 @@ pub(super) fn should_verify_hit() -> Option<bool> {
 pub(super) fn verify_memo_hit(
     reused: &El,
     built: &Built,
-    key: String,
+    key: &str,
     strict: bool,
     build: &mut dyn FnMut() -> El,
 ) {
     let fresh = {
         let _verify = Verification::enter();
-        build().key(key.clone())
+        build().key(key)
     };
     let memo_id = built
         .identity
         .as_ref()
-        .map_or(key.as_str(), |(id, _)| id.as_ref());
+        .map_or(key, |(id, _)| id.as_ref());
     if let Some(d) = diff::diff_el(reused, &fresh) {
         record_stale_reuse(memo_id, &d, strict);
+    }
+}
+
+/// Evaluates `build` in an isolated verification probe for a `cached()` digest hit and compares
+/// the rebuilt tree against `reused`, reporting any semantic mismatch.
+#[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
+pub(super) fn verify_cached_hit(
+    reused: &El,
+    h1: u64,
+    h2: u64,
+    strict: bool,
+    build: &mut dyn FnMut() -> El,
+) {
+    let fresh = {
+        let _verify = Verification::enter();
+        build()
+    };
+    if let Some(d) = diff::diff_el(reused, &fresh) {
+        let memo_id = format!("cached({h1:016x}:{h2:016x})");
+        record_stale_reuse(&memo_id, &d, strict);
     }
 }
 

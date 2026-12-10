@@ -1,0 +1,1 @@
+- Switched `memo`, `memo_with_hash`, `region`, and `region_with` keys to `IntoMemoKey` (`&str`, `String`, `&String`, `Cow<'_, str>`, `Rc<str>`, `Box<str>`, and borrowed refs) with `Option<Rc<str>>` storage in `ElKey` for zero-allocation cache hits, and moved `cached()` into a dedicated numeric `DigestKey` map without `core::fmt` key formatting.

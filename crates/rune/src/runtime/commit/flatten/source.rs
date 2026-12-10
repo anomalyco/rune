@@ -456,7 +456,7 @@ impl FlattenEl for El {
     #[inline(always)] fn style_mut_and_vis<'a>(&'a mut self, _: &'a mut ()) -> (&'a mut CompactStyle, &'a Visual) { (&mut self.style, &self.vis) }
     #[inline(always)] fn finish(self, _: ()) -> FinishedWork<Self::Style, Self::Cold, Self::Children> {
         let El { key, handlers, text, vis, cold, style, memo, children, .. } = self;
-        (key.into_string().map(String::into_boxed_str), handlers, text, vis, cold, style, (memo, children))
+        (key.into_boxed_str(), handlers, text, vis, cold, style, (memo, children))
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_empty() }
     #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_owned(cold, meta) }

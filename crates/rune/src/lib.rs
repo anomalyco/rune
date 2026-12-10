@@ -210,8 +210,8 @@ pub use login_item::{
     LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
 };
 pub use memo::{
-    RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey, RetainedRegion,
-    RetainedStats, memo, region, region_with,
+    IntoMemoKey, RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey,
+    RetainedRegion, RetainedStats, memo, region, region_with,
 };
 pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,

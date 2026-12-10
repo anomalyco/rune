@@ -108,11 +108,18 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
 
 #[inline]
 fn entry_cold_bytes(e: &super::Entry) -> u64 {
+    let (id_bytes, key_bytes) = match &e.id {
+        super::EntryKey::Named(id) => {
+            let kb = e.key.as_ref().map_or(0, |k| if std::rc::Rc::ptr_eq(id, k) { 0 } else { k.len() });
+            (id.len(), kb)
+        }
+        super::EntryKey::Digest(_) => (0, e.key.as_deref().map_or(0, str::len)),
+    };
     (e.built.own_bytes as u64)
         .saturating_add(std::mem::size_of::<super::Entry>() as u64)
-        .saturating_add(e.id.len() as u64)
-        .saturating_add(e.key.as_ref().map_or(0, String::capacity) as u64)
-        .saturating_add((e.nested.capacity() as u64).saturating_mul(std::mem::size_of::<std::rc::Rc<str>>() as u64))
+        .saturating_add(id_bytes as u64)
+        .saturating_add(key_bytes as u64)
+        .saturating_add((e.nested.capacity() as u64).saturating_mul(std::mem::size_of::<super::EntryKey>() as u64))
         .saturating_add(reads_heap_bytes(&e.reads))
 }
 
@@ -135,27 +142,32 @@ fn built_has_secure(built: &Built) -> bool {
 }
 
 impl MemoCache {
-    /// Drops `flattened` spans whose `Built::id` is no longer present in `self.entries`, reusing
-    /// `self.live_ids_scratch` instead of allocating a fresh `HashSet`.
+    /// Drops `flattened` spans whose `Built::id` is no longer present in `self.entries` or
+    /// `self.digest_entries`, reusing `self.live_ids_scratch` instead of allocating a fresh `HashSet`.
     pub(super) fn prune_flattened(&mut self) {
         if self.flattened.is_empty() && self.flattened_siblings.is_empty() {
             return;
         }
         self.live_ids_scratch.clear();
-        self.live_ids_scratch.extend(self.entries.values().map(|e| e.built.id));
+        self.live_ids_scratch.extend(
+            self.entries
+                .values()
+                .chain(self.digest_entries.values())
+                .map(|e| e.built.id),
+        );
         self.flattened.retain(|id, _| self.live_ids_scratch.contains(id));
         self.flattened_siblings.retain(|key, _| self.live_ids_scratch.contains(&key.built_id));
         self.live_ids_scratch.clear();
     }
 
     /// Recomputes both `rune.runtime.memo.live` and `rune.runtime.memo.cold` leases from
-    /// `self.entries` using `Built::own_bytes` + entry overhead.
+    /// `self.entries` and `self.digest_entries` using `Built::own_bytes` + entry overhead.
     pub(super) fn sync_gauges(&mut self) {
         if !procwatch::gauges_enabled() {
             return;
         }
         let (mut live, mut cold) = (0u64, 0u64);
-        for e in self.entries.values() {
+        for e in self.entries.values().chain(self.digest_entries.values()) {
             let b = entry_cold_bytes(e);
             if e.cold_since != 0 {
                 cold = cold.saturating_add(b);
@@ -166,14 +178,21 @@ impl MemoCache {
         self.gauges.set(live, cold);
     }
 
-    /// Inserts a live entry into `self.entries` and updates `rune.runtime.memo.{live,cold}`.
-    pub(super) fn insert_entry(&mut self, id: std::rc::Rc<str>, entry: super::Entry) {
+    /// Inserts a live entry into `self.entries` or `self.digest_entries` and updates
+    /// `rune.runtime.memo.{live,cold}`.
+    pub(super) fn insert_entry(&mut self, key: super::EntryKey, entry: super::Entry) {
         if !procwatch::gauges_enabled() {
-            self.entries.insert(id, entry);
+            match key {
+                super::EntryKey::Named(id) => { self.entries.insert(id, entry); }
+                super::EntryKey::Digest(dk) => { self.digest_entries.insert(dk, entry); }
+            }
             return;
         }
         let added = entry_cold_bytes(&entry);
-        let prev = self.entries.insert(id, entry);
+        let prev = match key {
+            super::EntryKey::Named(id) => self.entries.insert(id, entry),
+            super::EntryKey::Digest(dk) => self.digest_entries.insert(dk, entry),
+        };
         let mut live = self.gauges.live.bytes() as u64;
         let mut cold = self.gauges.cold.bytes() as u64;
         if let Some(old) = prev {
@@ -187,16 +206,24 @@ impl MemoCache {
         self.gauges.set(live.saturating_add(added), cold);
     }
 
+    pub(super) fn remove_entry(&mut self, id: &super::EntryKey) -> Option<super::Entry> {
+        match id {
+            super::EntryKey::Named(name) => self.entries.remove(name),
+            super::EntryKey::Digest(dk) => self.digest_entries.remove(dk),
+        }
+    }
+
     /// Immediately drops every entry not used by the last applied commit (`e.pass < last_since`).
     /// Live entries stay intact so hidden image-free `rest()` does not force a rebuild on show.
     pub(crate) fn flush_cold(&mut self) {
         let since = self.last_since;
-        if since == 0 || self.entries.is_empty() {
+        if since == 0 || (self.entries.is_empty() && self.digest_entries.is_empty()) {
             return;
         }
-        let before = self.entries.len();
+        let before = self.entries.len() + self.digest_entries.len();
         self.entries.retain(|_, e| e.pass >= since);
-        if self.entries.len() < before {
+        self.digest_entries.retain(|_, e| e.pass >= since);
+        if self.entries.len() + self.digest_entries.len() < before {
             self.prune_flattened();
         }
         self.sync_gauges();
@@ -249,12 +276,12 @@ impl MemoCache {
         self.last_since = since;
         self.keep_epoch = self.keep_epoch.wrapping_add(1).max(1);
         let epoch = self.keep_epoch;
-        let before = self.entries.len();
+        let before = self.entries.len() + self.digest_entries.len();
         let mut live_bytes = 0u64;
         let mut cold_count = 0usize;
         let mut cold_bytes = 0u64;
-        let mut oversized_ids: Option<std::collections::HashSet<std::rc::Rc<str>>> = None;
-        self.entries.retain(|_, e| {
+        let mut oversized_ids: Option<crate::runtime::HashSet<super::EntryKey>> = None;
+        let mut retain_entry = |e: &mut super::Entry| -> bool {
             if e.pass >= since {
                 e.cold_since = 0;
                 super::cold_age::clear(e);
@@ -285,7 +312,9 @@ impl MemoCache {
             cold_count += 1;
             cold_bytes = cold_bytes.saturating_add(bytes);
             true
-        });
+        };
+        self.entries.retain(|_, e| retain_entry(e));
+        self.digest_entries.retain(|_, e| retain_entry(e));
         // Cascade-evict any cold parent whose `nested` references a dropped oversized entry
         // (covers exact-boundary cases where a child's `Entry` overhead pushed it over cap
         // while `Built::max_subtree_bytes` alone was `<= max_cold_bytes`).
@@ -295,60 +324,82 @@ impl MemoCache {
                 self.cold_evict_scratch.extend(
                     self.entries
                         .values()
+                        .chain(self.digest_entries.values())
                         .filter(|e| e.cold_since != 0 && e.nested.iter().any(|nid| dropped.contains(nid)))
-                        .map(|e| (e.cold_since, e.pass, e.id.clone())),
+                        .map(|e| super::ColdEvictItem {
+                            cold_since: e.cold_since,
+                            pass: e.pass,
+                            depth: e.depth,
+                            sort_len: e.id.sort_len(),
+                            id: e.id.clone(),
+                        }),
                 );
                 if self.cold_evict_scratch.is_empty() {
                     break;
                 }
-                for (_, _, id) in self.cold_evict_scratch.drain(..) {
-                    if let Some(removed) = self.entries.remove(&id) {
+                let mut scratch = std::mem::take(&mut self.cold_evict_scratch);
+                for item in scratch.drain(..) {
+                    if let Some(removed) = self.remove_entry(&item.id) {
                         cold_count -= 1;
                         cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
-                        dropped.insert(id);
+                        dropped.insert(item.id);
                     }
                 }
+                self.cold_evict_scratch = scratch;
             }
             self.cold_evict_scratch.clear();
         }
         if cold_count > max_cold || cold_bytes > max_cold_bytes {
-            self.cold_evict_scratch.clear();
-            self.cold_evict_scratch.extend(
+            let mut scratch = std::mem::take(&mut self.cold_evict_scratch);
+            scratch.clear();
+            scratch.extend(
                 self.entries
                     .values()
+                    .chain(self.digest_entries.values())
                     .filter(|e| e.cold_since != 0)
-                    .map(|e| (e.cold_since, e.pass, e.id.clone())),
+                    .map(|e| super::ColdEvictItem {
+                        cold_since: e.cold_since,
+                        pass: e.pass,
+                        depth: e.depth,
+                        sort_len: e.id.sort_len(),
+                        id: e.id.clone(),
+                    }),
             );
-            // Break same-(cold_since, pass) ties by shorter id first so enclosing parent memos
-            // drop before their nested child memos ("parent" before "parent/child"), letting the
-            // children's `Rc<Built>` refcounts reach zero once evicted too.
+            // Break same-(cold_since, pass) ties by shallower nesting depth then shorter id first
+            // so enclosing parent memos drop before their nested child memos ("parent" before
+            // "parent/child"), letting children's `Rc<Built>` refcounts reach zero once evicted too.
             if cold_bytes <= max_cold_bytes {
                 let excess = cold_count - max_cold;
-                if excess < self.cold_evict_scratch.len() {
-                    self.cold_evict_scratch.select_nth_unstable_by_key(excess, |&(cs, p, ref id)| (cs, p, id.len()));
+                if excess < scratch.len() {
+                    scratch.select_nth_unstable_by_key(excess, |item| {
+                        (item.cold_since, item.pass, item.depth, item.sort_len)
+                    });
                 }
-                for (_, _, id) in self.cold_evict_scratch.drain(..excess) {
-                    if let Some(removed) = self.entries.remove(&id)
+                for item in scratch.drain(..excess) {
+                    if let Some(removed) = self.remove_entry(&item.id)
                         && procwatch::gauges_enabled()
                     {
                         cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
                     }
                 }
             } else {
-                self.cold_evict_scratch.sort_unstable_by_key(|&(cs, p, ref id)| (cs, p, id.len()));
-                for (_, _, id) in self.cold_evict_scratch.drain(..) {
+                scratch.sort_unstable_by_key(|item| {
+                    (item.cold_since, item.pass, item.depth, item.sort_len)
+                });
+                for item in scratch.drain(..) {
                     if cold_count <= max_cold && cold_bytes <= max_cold_bytes {
                         break;
                     }
-                    if let Some(removed) = self.entries.remove(&id) {
+                    if let Some(removed) = self.remove_entry(&item.id) {
                         cold_count -= 1;
                         cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
                     }
                 }
             }
-            self.cold_evict_scratch.clear();
+            scratch.clear();
+            self.cold_evict_scratch = scratch;
         }
-        if self.entries.len() < before {
+        if self.entries.len() + self.digest_entries.len() < before {
             self.prune_flattened();
         }
         if procwatch::gauges_enabled() {
@@ -383,6 +434,7 @@ impl MemoCache {
             if m.capacity() > cap { m.shrink_to(cap); }
         }
         shrink_map(&mut self.entries, 64);
+        shrink_map(&mut self.digest_entries, 64);
         shrink_map(&mut self.flattened, 64);
         shrink_map(&mut self.flattened_lists, 32);
         shrink_map(&mut self.flattened_siblings, 32);
@@ -415,11 +467,20 @@ impl MemoCache {
     #[cfg(test)]
     pub(crate) fn live_len(&self) -> usize {
         let since = self.last_since;
-        self.entries.values().filter(|e| e.pass >= since).count()
+        self.entries
+            .values()
+            .chain(self.digest_entries.values())
+            .filter(|e| e.pass >= since)
+            .count()
     }
 
     #[cfg(test)]
     pub(crate) fn cold_bytes(&self) -> u64 {
-        self.entries.values().filter(|e| e.cold_since != 0).map(entry_cold_bytes).sum()
+        self.entries
+            .values()
+            .chain(self.digest_entries.values())
+            .filter(|e| e.cold_since != 0)
+            .map(entry_cold_bytes)
+            .sum()
     }
 }

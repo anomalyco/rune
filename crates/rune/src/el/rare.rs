@@ -307,17 +307,17 @@ impl Empty for ElCold {
     };
 }
 
-/// An element's optional sibling key (`El::key`), carrying its caller source location in debug
-/// builds within the same three-word inline footprint (`24` bytes on 64-bit, `12` bytes on 32-bit)
-/// so `size_of::<El>() == 192` in both debug and release without allocating `ElCold`.
+/// An element's optional sibling key (`El::key`), stored as `Option<Rc<str>>` so memo/region
+/// reuse clones keys in O(1) with zero heap allocations, carrying its caller source location in
+/// debug builds within the same three-word inline footprint (`24` bytes on 64-bit, `12` bytes on
+/// 32-bit) so `size_of::<El>() == 192` in both debug and release without allocating `ElCold`.
 #[derive(Clone)]
 pub(crate) struct ElKey {
-    #[cfg(not(debug_assertions))]
-    text: Option<String>,
-    #[cfg(debug_assertions)]
-    text: Option<Box<str>>,
+    text: Option<Rc<str>>,
     #[cfg(debug_assertions)]
     source: Option<&'static std::panic::Location<'static>>,
+    #[cfg(not(debug_assertions))]
+    _pad: usize,
 }
 
 const _: () = assert!(std::mem::size_of::<ElKey>() == std::mem::size_of::<Option<String>>());
@@ -327,6 +327,8 @@ impl ElKey {
         text: None,
         #[cfg(debug_assertions)]
         source: None,
+        #[cfg(not(debug_assertions))]
+        _pad: 0,
     };
 
     #[inline(always)]
@@ -334,40 +336,42 @@ impl ElKey {
         self.text.as_deref()
     }
 
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn rc(&self) -> Option<&Rc<str>> {
+        self.text.as_ref()
+    }
+
     #[inline]
     pub(crate) fn to_string_opt(&self) -> Option<String> {
-        #[cfg(not(debug_assertions))]
-        { self.text.clone() }
-        #[cfg(debug_assertions)]
-        { self.text.as_deref().map(str::to_owned) }
+        self.text.as_deref().map(str::to_owned)
     }
 
     #[inline]
-    pub(crate) fn into_string(self) -> Option<String> {
-        #[cfg(not(debug_assertions))]
-        { self.text }
-        #[cfg(debug_assertions)]
-        { self.text.map(String::from) }
+    pub(crate) fn into_boxed_str(self) -> Option<Box<str>> {
+        self.text.as_deref().map(Box::<str>::from)
     }
 
-    /// Takes the key text while preserving any debug caller location on `self` (for `Built::new`).
+    /// Takes the shared key text while preserving any debug caller location on `self` (for `Built::new`).
     #[inline]
-    pub(crate) fn take_string(&mut self) -> Option<String> {
-        #[cfg(not(debug_assertions))]
-        { self.text.take() }
-        #[cfg(debug_assertions)]
-        { self.text.take().map(String::from) }
+    pub(crate) fn take_rc(&mut self) -> Option<Rc<str>> {
+        self.text.take()
     }
 
     /// Sets the key text and, in debug builds, records the caller location.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     pub(crate) fn set(&mut self, key: String) {
-        #[cfg(not(debug_assertions))]
-        { self.text = Some(key); }
+        self.set_rc(Rc::from(key));
+    }
+
+    /// Sets the shared key text and, in debug builds, records the caller location.
+    #[cfg_attr(debug_assertions, track_caller)]
+    #[inline]
+    pub(crate) fn set_rc(&mut self, key: Rc<str>) {
+        self.text = Some(key);
         #[cfg(debug_assertions)]
         {
-            self.text = Some(key.into_boxed_str());
             self.source = Some(std::panic::Location::caller());
         }
     }
@@ -375,19 +379,13 @@ impl ElKey {
     /// Sets the key text without altering any recorded debug caller location.
     #[inline]
     pub(crate) fn set_text(&mut self, key: String) {
-        #[cfg(not(debug_assertions))]
-        { self.text = Some(key); }
-        #[cfg(debug_assertions)]
-        { self.text = Some(key.into_boxed_str()); }
+        self.text = Some(Rc::from(key));
     }
 
-    /// Replaces the optional key text without altering any recorded debug caller location.
+    /// Replaces the optional shared key text without altering any recorded debug caller location.
     #[inline]
-    pub(crate) fn replace_text(&mut self, key: Option<String>) {
-        #[cfg(not(debug_assertions))]
-        { self.text = key; }
-        #[cfg(debug_assertions)]
-        { self.text = key.map(String::into_boxed_str); }
+    pub(crate) fn replace_rc(&mut self, key: Option<Rc<str>>) {
+        self.text = key;
     }
 
     #[cfg(debug_assertions)]
