@@ -660,9 +660,11 @@ impl FrameStats {
 
     #[inline]
     pub(crate) fn reset_layout_pass(&mut self) {
+        self.layout_total_nodes = 0;
         self.layout_solver_visits = 0;
         self.layout_placed_nodes = 0;
         self.layout_text_visited_nodes = 0;
+        self.layout_commit_kind = None;
     }
 }
 #[cfg(test)]

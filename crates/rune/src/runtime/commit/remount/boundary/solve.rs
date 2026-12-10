@@ -100,10 +100,15 @@ impl Measurement<'_> {
         }
 
         let start_text_epoch = emit_boundary.start_text_epoch;
-        for n in &nodes[(new_scroll_idx + 1)..new_scroll_end] {
-            if n.text().is_some() && n.text_layout().is_some() && n.text_epoch() != start_text_epoch
-            {
-                return Err((RemountBoundaryBlocker::SizingOrEpoch, Some(new_scroll_idx)));
+        for span in reused {
+            let start = span.new_start.max(new_scroll_idx + 1);
+            let end = (span.new_start + span.len).min(new_scroll_end);
+            if start < end {
+                for n in &nodes[start..end] {
+                    if n.text().is_some() && n.text_epoch() != start_text_epoch {
+                        return Err((RemountBoundaryBlocker::SizingOrEpoch, Some(new_scroll_idx)));
+                    }
+                }
             }
         }
 
@@ -114,6 +119,7 @@ impl Measurement<'_> {
             width: AvailableSpace::Definite(old_scroll_bl.w),
             height: AvailableSpace::Definite(old_scroll_bl.h),
         };
+        taffy.mark_dirty_and_ancestors(scroll_taffy, std::iter::empty());
         relayout::reset_taffy_visits(taffy);
         {
             let _layout_time =
