@@ -37,6 +37,7 @@ static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime
 ///
 /// Read-only: never initializes any process-wide runtime or `BootImage` cache eagerly, never
 /// boots a probe VM, and returns `0` when no runtime cache has been initialized yet.
+#[must_use]
 pub fn boot_image_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usize {
     let mut bytes = 0usize;
     if let Some(base) = PRELUDE_BASE.get() {
@@ -52,7 +53,7 @@ pub fn boot_image_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usiz
         }
     }
     if let Some(cache) = RUNTIME_CACHE.get()
-        && let Ok(map) = cache.try_lock()
+        && let Some(map) = crate::bridge::try_lock_unpoisoned(cache)
     {
         if seen_shared.insert(std::ptr::from_ref(cache).addr()) {
             let entry_bytes = std::mem::size_of::<((u64, u64), psychoscript::Runtime)>() + 1;
@@ -77,6 +78,7 @@ pub fn boot_image_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usiz
 /// [`Script::allocated_bytes_dedup`](crate::Script::allocated_bytes_dedup), and
 /// [`Script::host_retained_bytes_dedup`](crate::Script::host_retained_bytes_dedup) so shared
 /// `BootImage` and boot-program prototypes are counted once.
+#[must_use]
 pub fn boot_image_retained_bytes() -> usize {
     let mut seen_shared = HashSet::new();
     boot_image_retained_bytes_dedup(&mut seen_shared)

@@ -5,10 +5,21 @@ use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use super::{Session, UserDataTable};
 
 const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+
+/// Non-blocking `Mutex::try_lock` that recovers poisoned guards (matching `cached_runtime`)
+/// and returns `None` only on `WouldBlock`.
+pub(crate) fn try_lock_unpoisoned<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
 
 /// Approximate Rust-heap bytes retained by the process-wide `bridge` runtime cache
 /// (`RUNTIME_CACHE`) and compiled empty boot program (`EMPTY_PROGRAM_COMPILED`), deduplicating
@@ -19,7 +30,7 @@ const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
 pub(crate) fn cached_runtimes_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usize {
     let mut bytes = 0usize;
     if let Some(cache) = super::RUNTIME_CACHE.get()
-        && let Ok(map) = cache.try_lock()
+        && let Some(map) = try_lock_unpoisoned(cache)
     {
         if seen_shared.insert(std::ptr::from_ref(cache).addr()) {
             let entry_bytes = std::mem::size_of::<(super::LimitsKey, psychoscript::Runtime)>() + 1;

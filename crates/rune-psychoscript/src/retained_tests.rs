@@ -182,10 +182,11 @@ module.exports = {
     let _bridge_session =
         Session::start(psychoscript::Limits::default()).expect("start bridge session");
 
-    // Process-wide caches may be populated concurrently by sibling test threads; retry briefly
-    // if a parallel test inserts a new Runtime cache entry mid-pass.
-    let mut verified = false;
-    for _ in 0..8 {
+    // Process-wide caches may be populated or briefly locked concurrently by sibling test threads;
+    // retry with a yield on non-final attempts so transient `try_lock` contention never flakes,
+    // while running unconditional assertions on the final attempt so real regressions fail loudly.
+    const ATTEMPTS: usize = 8;
+    for attempt in 0..ATTEMPTS {
         let solo_before = boot_image_retained_bytes();
         assert!(
             solo_before > 0,
@@ -220,10 +221,24 @@ module.exports = {
         let live1_c = s1.allocated_bytes_dedup(&mut seen_c);
 
         let solo_after = boot_image_retained_bytes();
-        if solo_before != solo_after {
+        let total_a = boot_a + live1_a.total() + host1_a + live2_a.total() + host2_a;
+        let total_b = live1_b.total() + host1_b + live2_b.total() + host2_b + boot_b;
+        let total_c = host1_c + boot_c + host2_c + live2_c.total() + live1_c.total();
+
+        let contended = solo_before != solo_after
+            || boot_a != solo_before
+            || revisit_boot != 0
+            || total_a != total_b
+            || total_b != total_c;
+        if contended && attempt + 1 < ATTEMPTS {
+            std::thread::yield_now();
             continue;
         }
 
+        assert_eq!(
+            solo_before, solo_after,
+            "process-wide runtime cache changed mid-pass"
+        );
         assert_eq!(boot_a, solo_before);
         assert_eq!(
             revisit_boot, 0,
@@ -243,10 +258,6 @@ module.exports = {
             live1_a.protos_shared < live1_b.protos_shared,
             "live VM protos_shared must drop when boot_image_retained_bytes_dedup runs first (a={live1_a:?}, b={live1_b:?})"
         );
-
-        let total_a = boot_a + live1_a.total() + host1_a + live2_a.total() + host2_a;
-        let total_b = live1_b.total() + host1_b + live2_b.total() + host2_b + boot_b;
-        let total_c = host1_c + boot_c + host2_c + live2_c.total() + live1_c.total();
         assert_eq!(
             total_a, total_b,
             "combined boot + live + host total must be order-independent (A vs B)"
@@ -255,13 +266,8 @@ module.exports = {
             total_b, total_c,
             "combined boot + live + host total must be order-independent (B vs C)"
         );
-        verified = true;
         break;
     }
-    assert!(
-        verified,
-        "process-wide runtime cache did not stabilize across retry window"
-    );
 }
 
 #[test]

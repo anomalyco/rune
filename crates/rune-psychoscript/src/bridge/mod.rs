@@ -20,7 +20,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub use ctx::HostCtx;
 pub(crate) use ctx::clear_obj_entries_pool;
 use raw::RawCtx;
-pub(crate) use retained::cached_runtimes_retained_bytes_dedup;
+pub(crate) use retained::{cached_runtimes_retained_bytes_dedup, try_lock_unpoisoned};
 
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
 

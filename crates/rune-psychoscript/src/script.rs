@@ -297,9 +297,10 @@ impl Script {
 
     /// Shrinks host-side scratch tables, drops any idle prewarmed spare VM (unless a watched
     /// reload is currently compiling or ready to apply), releases remaining cached `.psbc`
-    /// `CompiledModule` slots, invokes [`psychoscript::LiveSession::trim_idle`] on the live VM,
-    /// clears thread-local render/object pools, and releases the calling thread's PsychoScript
-    /// compiler arena and JSON scratch via [`psychoscript::trim_thread_caches`].
+    /// `CompiledModule` slots, invokes [`psychoscript::LiveSession::trim_idle`] on the live VM
+    /// (which may run a JS mark-and-sweep cycle if allocations or unrooted handles occurred since
+    /// the last GC), clears thread-local render/object pools, and releases the calling thread's
+    /// PsychoScript compiler arena and JSON scratch via [`psychoscript::trim_thread_caches`].
     pub fn trim_idle(&self) {
         self.trim_with_gc(false);
     }
