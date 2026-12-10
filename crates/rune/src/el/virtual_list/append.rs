@@ -6,7 +6,7 @@ impl VirtualList {
     /// Attempts the `El::virtual_rows_append_only` fast path when `count > self.keys.len()` and
     /// `self.keys` is non-empty: checks the existing prefix with [`Self::mismatch_before_append`]
     /// (warning once in debug builds on a broken promise), reads only `self.keys.len()..count`,
-    /// and delegates to [`Self::append_keys`]. Returns `None` to fall back to the full path.
+    /// and delegates to [`Self::append_row_keys`]. Returns `None` to fall back to the full path.
     pub(crate) fn try_append_rows<'a>(
         &mut self,
         path: &str,
@@ -111,10 +111,7 @@ impl VirtualList {
         let prev_len = self.keys.len();
         let prev_rows = self.measured.len();
         let added = new.len();
-        assert!(
-            u32::try_from(prev_len.saturating_add(added)).is_ok(),
-            "VirtualList row count exceeds u32::MAX"
-        );
+        places::assert_row_count_fits_u32(prev_len.saturating_add(added));
         let partial_grid_row = self.grid_cols > 0 && prev_len % self.grid_cols != 0;
         let added_rows = if self.grid_cols > 0 {
             (prev_len + added).div_ceil(self.grid_cols).saturating_sub(prev_rows)

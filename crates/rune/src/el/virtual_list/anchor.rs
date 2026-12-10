@@ -9,7 +9,7 @@ use std::rc::Rc;
 #[cfg(test)]
 use super::RowKey;
 #[cfg(test)]
-use super::places::Places;
+use super::places::{Places, assert_row_count_fits_u32};
 use super::{
     OptExtent, SCENE_ORIGIN_SPAN, VIRTUAL_REBASE_THRESHOLD, VirtualList,
     extent_index::ExtentBuilder,
@@ -537,10 +537,7 @@ impl VirtualList {
         }
         let new_keys: Vec<RowKey> = new_keys.into_iter().map(RowKey::from).collect();
         if is_pure_append {
-            assert!(
-                u32::try_from(self.keys.len().saturating_add(added)).is_ok(),
-                "VirtualList row count exceeds u32::MAX"
-            );
+            assert_row_count_fits_u32(self.keys.len().saturating_add(added));
             self.places.reserve(added);
             self.keys.reserve(added);
             for key in new_keys {

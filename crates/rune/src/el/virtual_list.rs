@@ -23,10 +23,10 @@ pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x
 pub(crate) use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
 pub(crate) use mounted::{PinnedFill, SelectBudget};
-pub(crate) use reconcile::{ExactNeed, SyncContext};
-pub(crate) use row_key::RowKey;
 use opt_extent::OptExtent;
 use places::Places;
+pub(crate) use reconcile::{ExactNeed, SyncContext};
+pub(crate) use row_key::RowKey;
 
 /// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
 /// growth-row virtual lists rebase Taffy padding to window-local coordinates and cancel wide
@@ -43,7 +43,7 @@ pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
 
 #[derive(Debug, Default)]
 pub(crate) struct VirtualList {
-    /// Row keys in order; replace them with [`VirtualList::set_keys`].
+    /// Row keys in order; replace them with [`VirtualList::set_keys_deduping`].
     pub keys: Vec<RowKey>,
     places: Places,
     /// Each row's measured height, once it has been laid out, in `keys` order.
@@ -525,7 +525,11 @@ impl VirtualList {
     pub fn set_height(&mut self, key: &str, height: f32) {
         let Some(i) = self.index_of(key) else { return };
         self.set_measured_slot(i, Some(height));
-        self.extents.set_extent(i, f64::from(height));
+        if height.is_finite() {
+            self.extents.set_extent(i, f64::from(height));
+        } else {
+            self.sync_row_extent(i);
+        }
         self.finish_reconcile_if_clean();
     }
 

@@ -244,6 +244,35 @@ fn opt_extent_handles_none_zero_finite_and_non_finite_values() {
 }
 
 #[test]
+fn non_finite_set_height_and_set_row_height_keep_measured_and_extents_in_sync() {
+    let mut v = VirtualList::default();
+    v.set_estimate(20.0);
+    v.set_keys_deduping(vec!["a".into(), "b".into(), "c".into()], 1, None, false);
+    v.set_known_heights(false, |i| (i == 1).then_some(48.0));
+    v.set_row_estimates(false, |i| (i == 2).then_some(36.0));
+
+    v.set_height("a", 50.0);
+    v.set_row_height(1, 70.0);
+    v.set_height("c", 90.0);
+    assert_eq!(v.heights_cache.measured_count, 3);
+    assert_eq!(v.prefix(3), 50.0 + 70.0 + 90.0);
+
+    // Non-finite inputs clear measured and fall back to default / known / per-row estimate
+    // rather than storing 0.0 in extents while measured holds NONE.
+    v.set_height("a", f32::NAN);
+    v.set_row_height(1, f32::INFINITY);
+    v.set_height("c", f32::NEG_INFINITY);
+    assert_eq!(v.measured_height(0), None);
+    assert_eq!(v.measured_height(1), None);
+    assert_eq!(v.measured_height(2), None);
+    assert_eq!(v.heights_cache.measured_count, 0);
+    assert_eq!(v.height("a"), 20.0);
+    assert_eq!(v.height("b"), 48.0);
+    assert_eq!(v.height("c"), 36.0);
+    assert_eq!(v.prefix(3), 20.0 + 48.0 + 36.0);
+}
+
+#[test]
 fn virtual_list_estimated_bytes_accounts_exactly_for_inline_spilled_opt_extent_and_places() {
     let mut v = VirtualList { viewport: 400.0, ..Default::default() };
     v.set_estimate(24.0);

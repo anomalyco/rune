@@ -24,7 +24,6 @@ enum RowKeyRepr {
 #[derive(Clone)]
 pub(crate) struct RowKey(RowKeyRepr);
 
-#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<RowKey>() <= 24);
 
 impl RowKey {
@@ -67,7 +66,7 @@ impl RowKey {
     pub(crate) fn as_str(&self) -> &str {
         match &self.0 {
             RowKeyRepr::Inline { len, bytes } => {
-                match std::str::from_utf8(&bytes[..usize::from(*len)]) {
+                match std::str::from_utf8(&bytes[..usize::from(*len).min(INLINE_CAP)]) {
                     Ok(s) => s,
                     Err(_) => unreachable!("RowKey::Inline always stores valid UTF-8"),
                 }
@@ -97,7 +96,7 @@ impl RowKey {
     pub(crate) fn into_string(self) -> String {
         match self.0 {
             RowKeyRepr::Inline { len, bytes } => {
-                match std::str::from_utf8(&bytes[..usize::from(len)]) {
+                match std::str::from_utf8(&bytes[..usize::from(len).min(INLINE_CAP)]) {
                     Ok(s) => s.to_owned(),
                     Err(_) => unreachable!("RowKey::Inline always stores valid UTF-8"),
                 }

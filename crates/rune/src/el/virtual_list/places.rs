@@ -6,7 +6,7 @@ use super::RowKey;
 use crate::runtime::HashMap;
 
 #[inline]
-fn assert_row_count_fits_u32(len: usize) {
+pub(super) fn assert_row_count_fits_u32(len: usize) {
     assert!(u32::try_from(len).is_ok(), "VirtualList row count exceeds u32::MAX");
 }
 
