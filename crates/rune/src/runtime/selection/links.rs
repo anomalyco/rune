@@ -57,17 +57,17 @@ impl LinkHitCandidate<'_> {
 }
 
 /// Collects the shaped-byte, whole-line and paragraph-break candidates on `flow` whose
-/// `range_boxes(..., false)` output can contain window point `(x, y)`.
+/// `range_boxes(..., false)` (or pill chip, when `include_pill_chips`) output can contain `pt`.
 fn link_hit_candidates<'a>(
     flow: TextFlow<'a>,
     spec: &TextSpec,
     origin: [f32; 2],
     px: f32,
     s: f32,
-    x: f32,
-    y: f32,
+    pt: [f32; 2],
+    include_pill_chips: bool,
 ) -> Vec<LinkHitCandidate<'a>> {
-    let [ox, oy] = origin;
+    let ([ox, oy], [x, y]) = (origin, pt);
     let eps = (ox.abs().max(x.abs()) * 1e-5).max(1e-3);
     // `range_boxes` merges cluster intervals separated by <= 0.5 device px, so a point inside a
     // merged box is always within 0.5 device px of at least one constituent interval.
@@ -125,12 +125,20 @@ fn link_hit_candidates<'a>(
             if !plain {
                 for item in line.items() {
                     if let parley::PositionedLayoutItem::InlineBox(ib) = item
-                        && crate::text::replaced_pill_index(ib.id).is_some()
                         && ib.width > 0.0
                         && near_x(x_off + ib.x as f64, x_off + (ib.x + ib.width) as f64)
-                        && let Some(meta) = piece.layout.inline_boxes().find(|b| b.id == ib.id && b.baseline.is_some())
                     {
-                        out.push(LinkHitCandidate::ShapedByte(piece, meta.index));
+                        if crate::text::replaced_pill_index(ib.id).is_some()
+                            && let Some(meta) = piece.layout.inline_boxes().find(|b| b.id == ib.id && b.baseline.is_some())
+                        {
+                            out.push(LinkHitCandidate::ShapedByte(piece, meta.index));
+                        } else if include_pill_chips
+                            && crate::text::replaced_pill_index(ib.id & !1).is_some()
+                            && let Some(meta) = piece.layout.inline_boxes().find(|b| b.id == ib.id && b.baseline.is_none())
+                        {
+                            let at = if ib.id & 1 == 0 { meta.index } else { meta.index.saturating_sub(1) };
+                            out.push(LinkHitCandidate::ShapedByte(piece, at));
+                        }
                     }
                 }
             }
@@ -290,10 +298,17 @@ impl RuntimeCore {
         out
     }
 
-    /// Line boxes in window points `(x0, y0, x1, y1)` for each `(start, end)` byte span in `spans`
-    /// of node `n`, inside border box `rect` drawn at scale `z`.
+    #[cfg(test)]
     fn span_boxes(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (u32, u32)>) -> Vec<(usize, [f32; 4])> {
         self.span_boxes_indexed(n, rect, z, spans.into_iter().enumerate().map(|(k, (a, b))| (k, a, b)))
+    }
+
+    fn link_boxes_indexed(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (usize, u32, u32)>) -> Vec<(usize, [f32; 4])> {
+        if n.text_spec().is_some_and(|spec| spec.cold.pills.iter().any(|p| p.bare.is_none())) {
+            self.link_boxes_with_pills(n, rect, z, spans)
+        } else {
+            self.span_boxes_indexed(n, rect, z, spans)
+        }
     }
 
     /// Node `i`'s link line boxes in window points (x0, y0, x1, y1) for border box `rect`.
@@ -305,49 +320,7 @@ impl RuntimeCore {
         let n = &nodes[i];
         let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.links.is_empty() { return Vec::new(); }
-        self.span_boxes(n, rect, z, spec.cold.links.iter().map(|l| (l.start, l.end)))
-    }
-
-    /// Each inline icon of node `i` that has a name or a tooltip (`InlineIcon::label`,
-    /// `InlineIcon::help`): its pill's index and the icon's own square in window points
-    /// (x0, y0, x1, y1), for border box `rect`.
-    pub(crate) fn inline_icon_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
-        let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else { return Vec::new() };
-        let said = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_none() && (b.label.is_some() || b.help.is_some()));
-        if !spec.cold.pills.iter().any(said) { return Vec::new(); }
-        let flow = laid.view();
-        let s = self.env.scale;
-        let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let [ox, oy] = origin(n, spec, flow, rect, s, z);
-        let px = s / z.max(1e-4);
-        let (mut out, mut found) = (Vec::new(), Vec::new());
-        for piece in flow.pieces() {
-            let pills_here = piece.pills(&spec.cold.pills);
-            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
-            found.clear();
-            crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
-            for &(k, at, size) in &found {
-                if !said(&pills[k]) { continue; }
-                // Elided and per-paragraph layouts index their own pill slice; map back to spec.
-                let k = if let Some(e) = n.elided {
-                    let Some((orig, _)) = spec.cold.pills.iter().enumerate()
-                        .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
-                        .nth(k)
-                    else { continue };
-                    orig
-                } else if piece.is_whole() {
-                    k
-                } else {
-                    let start = piece.content(pills[k].start as usize) as u32;
-                    let Some(k) = spec.cold.pills.iter().position(|p| p.start == start && said(p)) else { continue };
-                    k
-                };
-                out.push((k, [ox + at[0] / px, oy + at[1] / px, ox + (at[0] + size[0]) / px, oy + (at[1] + size[1]) / px]));
-            }
-        }
-        out
+        self.link_boxes_indexed(n, rect, z, spec.cold.links.iter().enumerate().map(|(k, l)| (k, l.start, l.end)))
     }
 
     /// Like [`Self::link_boxes`], laying out only link `k` of node `i`.
@@ -355,7 +328,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some(l) = n.text_spec().and_then(|spec| spec.cold.links.get(k)) else { return Vec::new() };
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        self.span_boxes_indexed(n, rect, z, std::iter::once((k, l.start, l.end)))
+        self.link_boxes_indexed(n, rect, z, std::iter::once((k, l.start, l.end)))
     }
 
     /// Like [`Self::link_boxes`], laying out only links of node `i` that match `pred`.
@@ -366,17 +339,18 @@ impl RuntimeCore {
         let spans = spec.cold.links.iter().enumerate()
             .filter(|(_, l)| pred(l))
             .map(|(k, l)| (k, l.start, l.end));
-        self.span_boxes_indexed(n, rect, z, spans)
+        self.link_boxes_indexed(n, rect, z, spans)
     }
 
-    /// Index of the first `(start, end)` byte span on node `i` whose `range_boxes(..., false)`
-    /// line box (shifted left by `scroll_x` window points) contains window point `(x, y)`.
+    /// Index of the first `(start, end)` byte span on node `i` whose line box (or pill chip box
+    /// when `include_pill_chips`, shifted left by `scroll_x` window points) contains `(x, y)`.
     fn span_at(
         &self,
         i: usize,
         x: f32,
         y: f32,
         scroll_x: f32,
+        include_pill_chips: bool,
         spans: impl IntoIterator<Item = (u32, u32)>,
     ) -> Option<usize> {
         let n = &self.tree.nodes[i];
@@ -405,15 +379,18 @@ impl RuntimeCore {
         let orig = origin(n, spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let hit = |k: usize, start: u32, end: u32| {
-            self.span_boxes_indexed(n, rect, z, std::iter::once((k, start, end)))
-                .into_iter()
-                .any(|(_, r)| contains([r[0] - scroll_x, r[1], r[2] - scroll_x, r[3]], ux, uy))
+            let boxes = if include_pill_chips {
+                self.link_boxes_indexed(n, rect, z, std::iter::once((k, start, end)))
+            } else {
+                self.span_boxes_indexed(n, rect, z, std::iter::once((k, start, end)))
+            };
+            boxes.into_iter().any(|(_, r)| contains([r[0] - scroll_x, r[1], r[2] - scroll_x, r[3]], ux, uy))
         };
         let cx = ux + scroll_x;
         if !(px > 0.0 && px.is_finite() && orig[0].is_finite() && orig[1].is_finite() && cx.is_finite()) {
             return spans.into_iter().enumerate().find_map(|(k, (start, end))| hit(k, start, end).then_some(k));
         }
-        let candidates = link_hit_candidates(flow, spec, orig, px, s, cx, uy);
+        let candidates = link_hit_candidates(flow, spec, orig, px, s, [cx, uy], include_pill_chips);
         if candidates.is_empty() { return None; }
         let len = layout_len(n, spec);
         for (k, (start, end)) in spans.into_iter().enumerate() {
@@ -434,51 +411,8 @@ impl RuntimeCore {
         if self.node_disabled(i) { return None; }
         let spec = self.tree.nodes[i].text_spec()?;
         if spec.cold.links.is_empty() { return None; }
-        self.span_at(i, x, y, 0.0, spec.cold.links.iter().map(|l| (l.start, l.end)))
-    }
-
-    /// Index of the replaced pill (`El::pill_inline_image`) in text field `i` whose inline image
-    /// box contains window point `(x, y)` (shifted left by `scroll_x` window points), if any.
-    fn replaced_pill_at(&self, i: usize, x: f32, y: f32, scroll_x: f32) -> Option<usize> {
-        let n = &self.tree.nodes[i];
-        let spec = n.text_spec()?;
-        let is_replaced = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_some());
-        if !spec.cold.pills.iter().any(is_replaced) { return None; }
-        let laid = n.text_layout()?;
-        let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
-        if !ux.is_finite() || !uy.is_finite() { return None; }
-        let flow = laid.view();
-        let s = self.env.scale;
-        let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let [ox, oy] = origin(n, spec, flow, rect, s, z);
-        let px = s / z.max(1e-4);
-        if !(px > 0.0 && px.is_finite() && ox.is_finite() && oy.is_finite()) { return None; }
-        let py = (uy - oy) * px;
-        let margin = (spec.style.line_px() * s * 4.0).max(128.0);
-        let mut found = Vec::new();
-        for piece in flow.pieces_in(py - margin, py + margin) {
-            let pills_here = piece.pills(&spec.cold.pills);
-            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
-            found.clear();
-            crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
-            for &(k, at, size) in &found {
-                if !is_replaced(&pills[k]) { continue; }
-                let r = [ox + at[0] / px - scroll_x, oy + at[1] / px, ox + (at[0] + size[0]) / px - scroll_x, oy + (at[1] + size[1]) / px];
-                if contains(r, ux, uy) {
-                    if let Some(e) = n.elided {
-                        return spec.cold.pills.iter().enumerate()
-                            .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
-                            .nth(k)
-                            .map(|(orig, _)| orig);
-                    }
-                    if piece.is_whole() { return Some(k); }
-                    let start = piece.content(pills[k].start as usize) as u32;
-                    return spec.cold.pills.iter().position(|p| p.start == start && is_replaced(p));
-                }
-            }
-        }
-        None
+        let pills = spec.cold.pills.iter().any(|p| p.bare.is_none());
+        self.span_at(i, x, y, 0.0, pills, spec.cold.links.iter().map(|l| (l.start, l.end)))
     }
 
     /// The id of the `Mark::Pill` in text field `i` under window point `(x, y)`, if any.
@@ -495,7 +429,7 @@ impl RuntimeCore {
         {
             return Some(id.to_owned());
         }
-        self.span_at(i, x, y, scroll_x, pills.iter().map(|&(s, e, _)| (s, e)))
+        self.span_at(i, x, y, scroll_x, false, pills.iter().map(|&(s, e, _)| (s, e)))
             .map(|k| pills[k].2.to_owned())
     }
 
@@ -568,7 +502,12 @@ impl RuntimeCore {
                 } else { p }
             } else { continue };
             let (a, b) = drawn(&self.tree.nodes[i], l.start, l.end);
-            let pad = spec.spans.iter().find(|sp| sp.start < l.end && sp.end > l.start && sp.bg.is_some()).map_or(2.0, |sp| sp.bg_pad);
+            let is_pill = spec.cold.pills.iter().any(|p| p.bare.is_none() && p.start == l.start && p.end == l.end);
+            let pad = if is_pill {
+                -1.0
+            } else {
+                spec.spans.iter().find(|sp| sp.start < l.end && sp.end > l.start && sp.bg.is_some()).map_or(2.0, |sp| sp.bg_pad).max(0.0)
+            };
             fx.push((a, b, paint, pad, !spec.cold.rings.is_empty()));
         }
         LinkFx(fx)

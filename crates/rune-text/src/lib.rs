@@ -235,13 +235,7 @@ pub use layout::line_metrics::stream_height_lag;
 pub use layout::line_metrics::text_width;
 pub use layout::ltr_units::ltr_units;
 #[doc(hidden)]
-pub use layout::pill_chips::bare_icons;
-#[doc(hidden)]
-pub use layout::pill_chips::bare_icons_in_lines;
-#[doc(hidden)]
-pub use layout::pill_chips::pill_chips;
-#[doc(hidden)]
-pub use layout::pill_chips::PillIcon;
+pub use layout::pill_chips::{PillIcon, bare_icons, bare_icons_in_lines, pill_chip_boxes, pill_chips};
 pub use layout::pill_chips::pill_chips_with_images;
 #[doc(hidden)]
 pub use layout::pill_chips::pill_chips_with_images_in_lines;

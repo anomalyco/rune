@@ -68,7 +68,6 @@ impl LinkFx {
                 let l = layout.get(line);
                 let byte = l.as_ref().map_or(b, |l| (l.text_range().end as u32).min(b)).saturating_sub(1);
                 if p.bg.is_some() || p.ring.is_some() {
-                    let pad = bg_pad * s;
                     let (mut y0, mut y1) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
                     if let Some(l) = &l {
                         let span_y = match line_metrics.as_mut() {
@@ -80,13 +79,29 @@ impl LinkFx {
                             y1 = (origin[1] + ry1 + 1.0 * s).round();
                         }
                     }
-                    let rect = [x0 - pad, y0, w + 2.0 * pad, y1 - y0];
                     let ring = p.ring.map(|(c, rw)| (c, rw * s));
-                    if total_bg > 1 {
-                        let idx = bg_index.get_or_insert_with(|| BgIndex::build(out, (y1 - y0).max(24.0 * s)));
-                        idx.apply(out, rect, p, ring, has_rings, s, byte);
+                    if bg_pad < 0.0 {
+                        // Pill link: recolor its existing pill chip rect in place so its leading
+                        // image/icon room and capsule radius stay intact.
+                        if let Some(d) = out.iter_mut().find(|d| {
+                            d.rect[0] <= x0 + 1.5
+                                && d.rect[0] + d.rect[2] >= x0 + w - 1.5
+                                && d.rect[1] < y1
+                                && y0 < d.rect[1] + d.rect[3]
+                                && d.rect[3] > 2.0 * s
+                        }) {
+                            if let Some(c) = p.bg { d.color = c; }
+                            if ring.is_some() { d.ring = ring; }
+                        }
                     } else {
-                        apply_bg_single(out, rect, p, ring, has_rings, s, byte);
+                        let pad = bg_pad * s;
+                        let rect = [x0 - pad, y0, w + 2.0 * pad, y1 - y0];
+                        if total_bg > 1 {
+                            let idx = bg_index.get_or_insert_with(|| BgIndex::build(out, (y1 - y0).max(24.0 * s)));
+                            idx.apply(out, rect, p, ring, has_rings, s, byte);
+                        } else {
+                            apply_bg_single(out, rect, p, ring, has_rings, s, byte);
+                        }
                     }
                 }
                 if let (Some(c), Some(l)) = (p.underline, &l) {
@@ -506,6 +521,168 @@ impl BgIndex {
         if let Some(idx) = apply_bg_matches(out, &self.candidates, rect, p, ring, split, s, byte) {
             self.insert(idx, &out[idx]);
         }
+    }
+}
+
+impl RuntimeCore {
+    /// Like [`Self::span_boxes_indexed`], substituting the drawn pill chip rect(s) (including
+    /// leading image/icon and horizontal padding, excluding outer margin) for any span whose
+    /// `(start, end)` matches a non-bare [`PillChip`](crate::text::PillChip) on `n`.
+    pub(super) fn link_boxes_with_pills(
+        &self,
+        n: &Node,
+        rect: [f32; 4],
+        z: f32,
+        spans: impl IntoIterator<Item = (usize, u32, u32)>,
+    ) -> Vec<(usize, [f32; 4])> {
+        let Some(spec) = n.text_spec() else { return Vec::new() };
+        if spec.positioned().is_some() {
+            return self.span_boxes_indexed(n, rect, z, spans);
+        }
+        let Some(laid) = n.text_layout() else { return Vec::new() };
+        let flow = laid.view();
+        let s = self.env.scale;
+        let [ox, oy] = super::links::origin(n, spec, flow, rect, s, z);
+        let px = s / z.max(1e-4);
+        let mut out = Vec::new();
+        let mut regular = Vec::new();
+        let mut pill_spans = Vec::new();
+        for (k, start, end) in spans {
+            if let Some(orig_pi) = spec.cold.pills.iter().position(|p| p.bare.is_none() && p.start == start && p.end == end) {
+                pill_spans.push((k, orig_pi));
+            } else {
+                regular.push((k, start, end));
+            }
+        }
+        let had_regular = !regular.is_empty();
+        if had_regular {
+            out.extend(self.span_boxes_indexed(n, rect, z, regular));
+        }
+        if !pill_spans.is_empty() {
+            let mut found = Vec::new();
+            for piece in flow.pieces() {
+                let pills_here = piece.pills(&spec.cold.pills);
+                let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
+                let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
+                if pills.iter().all(|p| p.bare.is_some()) {
+                    continue;
+                }
+                found.clear();
+                crate::text::pill_chip_boxes(piece.layout, piece.line_range(), pills, spec.style.size, s, [piece.x, piece.y], &mut found);
+                for &(local_pi, r) in &found {
+                    let orig_pi = if let Some(e) = n.elided {
+                        let Some((idx, _)) = spec.cold.pills.iter().enumerate()
+                            .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
+                            .nth(local_pi)
+                        else { continue };
+                        idx
+                    } else if piece.is_whole() {
+                        local_pi
+                    } else {
+                        let Some((idx, _)) = spec.cold.pills.iter().enumerate()
+                            .filter(|(_, p)| piece.start <= p.start as usize && p.end as usize <= piece.end && p.start < p.end)
+                            .nth(local_pi)
+                        else { continue };
+                        idx
+                    };
+                    for &(k, want_pi) in &pill_spans {
+                        if want_pi == orig_pi {
+                            out.push((k, [ox + r[0] / px, oy + r[1] / px, ox + r[2] / px, oy + r[3] / px]));
+                        }
+                    }
+                }
+            }
+        }
+        if had_regular && !pill_spans.is_empty() {
+            out.sort_by_key(|&(k, _)| k);
+        }
+        out
+    }
+
+    /// Each inline icon of node `i` that has a name or a tooltip (`InlineIcon::label`,
+    /// `InlineIcon::help`): its pill's index and the icon's own square in window points
+    /// (x0, y0, x1, y1), for border box `rect`.
+    pub(crate) fn inline_icon_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
+        let n = &self.tree.nodes[i];
+        let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else { return Vec::new() };
+        let said = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_none() && (b.label.is_some() || b.help.is_some()));
+        if !spec.cold.pills.iter().any(said) { return Vec::new(); }
+        let flow = laid.view();
+        let s = self.env.scale;
+        let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+        let [ox, oy] = super::links::origin(n, spec, flow, rect, s, z);
+        let px = s / z.max(1e-4);
+        let (mut out, mut found) = (Vec::new(), Vec::new());
+        for piece in flow.pieces() {
+            let pills_here = piece.pills(&spec.cold.pills);
+            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
+            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
+            found.clear();
+            crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
+            for &(k, at, size) in &found {
+                if !said(&pills[k]) { continue; }
+                // Elided and per-paragraph layouts index their own pill slice; map back to spec.
+                let k = if let Some(e) = n.elided {
+                    let Some((orig, _)) = spec.cold.pills.iter().enumerate()
+                        .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
+                        .nth(k)
+                    else { continue };
+                    orig
+                } else if piece.is_whole() {
+                    k
+                } else {
+                    let start = piece.content(pills[k].start as usize) as u32;
+                    let Some(k) = spec.cold.pills.iter().position(|p| p.start == start && said(p)) else { continue };
+                    k
+                };
+                out.push((k, [ox + at[0] / px, oy + at[1] / px, ox + (at[0] + size[0]) / px, oy + (at[1] + size[1]) / px]));
+            }
+        }
+        out
+    }
+
+    /// Index of the replaced pill (`El::pill_inline_image`) in text field `i` whose inline image
+    /// box contains window point `(x, y)` (shifted left by `scroll_x` window points), if any.
+    pub(super) fn replaced_pill_at(&self, i: usize, x: f32, y: f32, scroll_x: f32) -> Option<usize> {
+        let n = &self.tree.nodes[i];
+        let spec = n.text_spec()?;
+        let is_replaced = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_some());
+        if !spec.cold.pills.iter().any(is_replaced) { return None; }
+        let laid = n.text_layout()?;
+        let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
+        if !ux.is_finite() || !uy.is_finite() { return None; }
+        let flow = laid.view();
+        let s = self.env.scale;
+        let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+        let [ox, oy] = super::links::origin(n, spec, flow, rect, s, z);
+        let px = s / z.max(1e-4);
+        if !(px > 0.0 && px.is_finite() && ox.is_finite() && oy.is_finite()) { return None; }
+        let py = (uy - oy) * px;
+        let margin = (spec.style.line_px() * s * 4.0).max(128.0);
+        let mut found = Vec::new();
+        for piece in flow.pieces_in(py - margin, py + margin) {
+            let pills_here = piece.pills(&spec.cold.pills);
+            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
+            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
+            found.clear();
+            crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
+            for &(k, at, size) in &found {
+                if !is_replaced(&pills[k]) { continue; }
+                let r = [ox + at[0] / px - scroll_x, oy + at[1] / px, ox + (at[0] + size[0]) / px - scroll_x, oy + (at[1] + size[1]) / px];
+                if contains(r, ux, uy) {
+                    if let Some(e) = n.elided {
+                        return spec.cold.pills.iter().enumerate()
+                            .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
+                            .nth(k)
+                            .map(|(orig, _)| orig);
+                    }
+                    if piece.is_whole() { return Some(k); }
+                    let start = piece.content(pills[k].start as usize) as u32;
+                    return spec.cold.pills.iter().position(|p| p.start == start && is_replaced(p));
+                }
+            }
+        }
+        None
     }
 }
 

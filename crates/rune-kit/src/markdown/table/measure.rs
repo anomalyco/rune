@@ -209,7 +209,8 @@ impl Renderer<'_> {
                 }
                 let resolved = self.resolve_links(inl);
                 let shortcuts = self.shortcut_hits(&resolved);
-                let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font);
+                let link_pills = self.resolve_link_pills(&resolved);
+                let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
                 let images = maps.get(j).map_or(&[][..], |m| &*m.1);
                 let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
                 if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
@@ -230,6 +231,7 @@ impl Renderer<'_> {
                 let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
                 let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
                 let (min, max) = self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
+                let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
                 // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
