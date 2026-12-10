@@ -2,10 +2,10 @@
 
 use super::*;
 
-fn push_clamped_no_wrap_ranges(
+fn for_each_valid_no_wrap_range(
     text: &str,
-    dst: &mut Vec<(u32, u32)>,
     ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+    mut push: impl FnMut((u32, u32)),
 ) -> bool {
     let len = text.len().min(u32::MAX as usize);
     let mut added = false;
@@ -13,12 +13,9 @@ fn push_clamped_no_wrap_ranges(
         let start = r.start.min(len);
         let end = r.end.min(len);
         if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
-            dst.push((start as u32, end as u32));
+            push((start as u32, end as u32));
             added = true;
         }
-    }
-    if added {
-        merge_no_wrap_ranges(dst);
     }
     added
 }
@@ -176,15 +173,20 @@ impl El {
             .get_mut_if_some()
             .and_then(|c| c.input.as_deref_mut())
         {
-            if push_clamped_no_wrap_ranges(&inp.edit.text, &mut inp.no_wrap_ranges, ranges) {
+            let dst = &mut inp.no_wrap_ranges;
+            if for_each_valid_no_wrap_range(&inp.edit.text, ranges, |r| dst.push(r)) {
+                merge_no_wrap_ranges(dst);
                 self.sync_input_rich();
             }
             return self;
         }
-        if let Some(t) = &mut self.text
-            && push_clamped_no_wrap_ranges(&t.content, &mut t.cold.no_wrap_ranges, ranges)
-        {
-            t.clear_shape();
+        if let Some(t) = &mut self.text {
+            let t: &mut TextSpec = &mut **t;
+            let cold = &mut t.cold;
+            if for_each_valid_no_wrap_range(&t.content, ranges, |r| cold.no_wrap_ranges.push(r)) {
+                merge_no_wrap_ranges(&mut cold.no_wrap_ranges);
+                t.clear_shape();
+            }
         }
         self
     }

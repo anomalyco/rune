@@ -13,7 +13,7 @@ macro_rules! taffy_enum {
             $(#[$emeta])*
             #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
             pub enum $Name {
-                $( $(#[$vmeta:meta])* $Variant, )+
+                $( $(#[$vmeta])* $Variant, )+
             }
 
             impl $Name {

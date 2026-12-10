@@ -302,7 +302,7 @@ impl El {
         ///     .tab_always(true)
         ///     .on_press(|s: &mut App| s.refreshes += 1);
         /// ```
-        [focus_default(tab_always, false)] tab_always(enabled: bool);
+        [focus_bool(tab_always)] tab_always(enabled: bool);
         /// Gives each selectable message/row inside a [`El::selection_group`] with
         /// [`El::caret_browsing`] its own `Tab` / `Shift+Tab` caret stop while keeping keyboard focus
         /// on the group host and preserving cross-row `Shift`-arrow / `Home` / `End` / `PageUp` /
@@ -331,7 +331,7 @@ impl El {
         ///     .child(text("First message").selectable(true))
         ///     .child(text("Second message").selectable(true));
         /// ```
-        [focus_default(caret_row_stops, false)] caret_row_stops(on: bool);
+        [focus_bool(caret_row_stops)] caret_row_stops(on: bool);
         /// Arrow keys rove among focusable descendants; Tab visits only the current/selected item.
         /// Groups with role `menu`, `listbox`, `list` or `tree` move on Up and Down only; other
         /// groups (segments, tabs, radios, toolbars) move on Left and Right as well. Home and End
@@ -370,7 +370,7 @@ impl El {
         ///     .child(row().child(el().size(80.0, 32.0).focusable(true)).child(el().size(80.0, 32.0).focusable(true)));
         /// ```
         [focus(directional)] directional_focus() => true;
-        [focus_default(selected, false)] focus_selected(selected: bool);
+        [focus_bool(selected)] focus_selected(selected: bool);
         /// On an [`El::virtualize`] stack with eager child rows, reveal its [`El::focus_selected`]
         /// child row when the selected key changes, even while another control owns keyboard focus.
         /// Frames dispatching `on_hover` do not scroll, so hover-driven selection does not move the
@@ -384,7 +384,7 @@ impl El {
         /// [`Tx::scroll_into_view_in`](crate::Tx::scroll_into_view_in) (or
         /// [`Tx::scroll_center`](crate::Tx::scroll_center) /
         /// [`Tx::scroll_key_to`](crate::Tx::scroll_key_to)).
-        [focus_default(reveal_selected, false)] reveal_selected(enabled: bool);
+        [focus_bool(reveal_selected)] reveal_selected(enabled: bool);
         /// On an [`El::virtual_rows`] list with [`El::reveal_selected`], the key of its selected row
         /// (the key `virtual_rows` gives it), or `None`: when it changes the list scrolls that row
         /// into view, built or not, as an eager list does its [`El::focus_selected`] row. Frames
@@ -408,7 +408,7 @@ impl El {
         /// focused instead of blurring it. Works on any element, not only popups: a list row, a
         /// button, a toolbar. The press still reaches `on_press` and the other handlers, and a
         /// scroll still cancels it as usual. Focusable descendants still take focus normally.
-        [focus_default(preserve_on_press.focus, false)] preserve_focus_on_press(enabled: bool);
+        [focus_bool(preserve_on_press.focus)] preserve_focus_on_press(enabled: bool);
         /// On a focus group: arrow keys and type-select also press the item they focus, so
         /// selection follows focus (a source list). Radio and tab items always do.
         [focus(follows)] focus_follows() => true;

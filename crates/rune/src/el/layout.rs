@@ -125,9 +125,9 @@ macro_rules! el_cold_setters {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().a11y.more().$field = $val; self }
     };
-    (@one $(#[$m:meta])* [a11y_more_bool($field:ident)] $f:ident ($a:ident : bool)) => {
+    (@one $(#[$m:meta])* [a11y_more_bool($field:ident)] $f:ident ($a:ident : $T:ty)) => {
         $(#[$m])* #[inline]
-        pub fn $f(mut self, $a: bool) -> Self {
+        pub fn $f(mut self, $a: $T) -> Self {
             if $a || self.cold.a11y.more.is_some() { self.cold_mut().a11y.more().$field = $a; }
             self
         }
@@ -149,6 +149,13 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [focus($($field:ident).+)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().focus.$($field).+ = $val; self }
+    };
+    (@one $(#[$m:meta])* [focus_bool($($field:ident).+)] $f:ident ($a:ident : $T:ty)) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $a: $T) -> Self {
+            if $a || !self.cold.focus.is_empty() { self.cold_mut().focus.$($field).+ = $a; }
+            self
+        }
     };
     (@one $(#[$m:meta])* [focus_default($($field:ident).+, $default:expr)] $f:ident ($a:ident : $T:ty)) => {
         $(#[$m])* #[inline]
@@ -570,7 +577,7 @@ pub struct PathBind {
 }
 
 #[allow(clippy::type_complexity)]
-fn chain_any_tx<T: 'static>(
+fn chain_any_tx<T: Copy + 'static>(
     slot: &mut Option<Rc<dyn Fn(T, &mut Tx)>>,
     f: impl Fn(T, &mut Tx) + 'static,
 ) {
