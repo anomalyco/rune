@@ -38,6 +38,11 @@ pub fn max_side() -> u32 {
 /// Rows a shelf page starts with (`ImagePage::new`).
 #[doc(hidden)]
 pub const IMAGE_PAGE_START_ROWS: u32 = 64;
+/// Unshown frames a live (`strong_count > 0`) slot on shelf page 0 stays resident before
+/// [`ImageAtlas::end_frame`] evicts it (scales with frame rate: ~3.6 s at 165 Hz, ~10 s at
+/// 60 Hz), stopping offscreen/closed-tab icons from fragmenting page 0 indefinitely while keeping
+/// brief flickers warm.
+pub(crate) const PAGE0_UNSHOWN_GRACE_FRAMES: u64 = 600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {
@@ -480,10 +485,12 @@ impl ImageAtlas {
         })
     }
 
-    /// Forgets dropped images everywhere, images on untouched pages above page 0, and oldest
+    /// Forgets dropped images everywhere, unshown slots on shelf page 0 past
+    /// `PAGE0_UNSHOWN_GRACE_FRAMES`, images on untouched pages above page 0, and oldest
     /// unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` / `IMAGE_ATLAS_MAX_PAGES`,
     /// freeing their shelf spans and emptying pages left with zero slots.
     pub fn end_frame(&mut self) {
+        let frame = self.frame;
         self.frame = self.frame.saturating_add(1);
         if !self.deferred_prev_frame.is_empty() {
             for (page, x, y, w) in self.deferred_prev_frame.drain(..) {
@@ -493,7 +500,13 @@ impl ImageAtlas {
         let first_kept = self.pages.first().is_some_and(ImagePage::is_shelf);
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
-            let keep = s.touched || (s.live.strong_count() > 0 && (pages[s.page].touched || (s.page == 0 && first_kept)));
+            let keep = s.touched
+                || (s.live.strong_count() > 0
+                    && if s.page == 0 {
+                        first_kept && frame.saturating_sub(s.last_frame) < PAGE0_UNSHOWN_GRACE_FRAMES
+                    } else {
+                        pages[s.page].touched
+                    });
             if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
             keep
         });
@@ -558,14 +571,14 @@ impl ImageAtlas {
 
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): evicts
     /// unshown slots, empties pages left with zero live slots and no deferred rects, shrinks
-    /// shelf pages that are at least 4x oversized relative to their live rows, flags sparse
-    /// high-`y` slots on tall shelf pages for next-frame downward relocation, forgets orphaned
-    /// animation starts without calling `StreamMotion::trim` on shared decoders, and shrinks
-    /// sparse table capacities.
+    /// shelf pages immediately when `>= 4×` oversized or after 2 consecutive sparse trims when
+    /// `>= 2×` oversized, flags sparse high-`y` slots on shelf pages (`>= 128` rows) for
+    /// next-frame downward relocation, forgets orphaned animation starts without calling
+    /// `StreamMotion::trim` on shared decoders, and shrinks sparse table capacities.
     ///
     /// Unlike [`Self::rest`], keeps currently `shown` slots intact (even if a transient `Pixels`
     /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
-    /// `deferred_this_frame` rects, and applies 4x hysteresis before shrinking live shelf pages.
+    /// `deferred_this_frame` rects, and applies hysteresis before shrinking live shelf pages.
     pub fn trim_unused(&mut self) {
         let mut unrecoverable: Vec<bool> = Vec::new();
         let Self { pages, slots, .. } = self;
@@ -597,7 +610,7 @@ impl ImageAtlas {
         for (i, page) in self.pages.iter_mut().enumerate() {
             if page.live_slots == 0 && !held(i) {
                 page.empty();
-            } else if !held(i) && !(page.data.is_empty() && has_dropped_owner(i)) {
+            } else if !held(i) && !(page.data.is_empty() && (has_dropped_owner(i) || page.has_pending_patch())) {
                 page.shrink_if_oversized();
             }
         }
@@ -687,8 +700,7 @@ impl ImageAtlas {
         }) {
             self.slots.drop_page(&mut self.pages, i);
             let page = &mut self.pages[i];
-            page.shelves.reset();
-            page.pending.clear();
+            page.reset_shelves();
             let (x, y) = page.allocate(w, h).unwrap();
             return Some((i, x, y));
         }

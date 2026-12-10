@@ -333,16 +333,18 @@ impl ImageAtlas {
             .is_some_and(|p| p.is_active() && p.data.is_empty() && !p.full_upload && p.resized)
     }
 
-    /// Flags high-`y` live slots on tall sparse shelf pages (`height >= 512`, live slot area
-    /// `< 25%` of `used_rows * width`) with `relocate = true` only when the slot actually fits in
-    /// a lower band below `height / 4`, so the next frame packs them down without re-flagging
-    /// unmovable slots every trim cycle.
+    /// Flags high-`y` live slots on sparse shelf pages (`height >= IMAGE_PAGE_START_ROWS * 2`,
+    /// live slot area `< 25%` of `used_rows * width`) whose bottom exceeds `target_packed_rows`
+    /// with `relocate = true` only when the slot actually fits in a lower band below
+    /// `(height / 2).min(slot.y)`, so the next frame packs them down without stranding slots when
+    /// band 0 is full or re-flagging unmovable slots every trim cycle.
     pub(super) fn flag_sparse_high_slots(&mut self, deferred: &[bool]) {
+        const MIN_SPARSE_HEIGHT: u32 = super::IMAGE_PAGE_START_ROWS * 2;
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
         let any_candidate = self.pages.iter().enumerate().any(|(i, page)| {
             i < super::IMAGE_ATLAS_MAX_PAGES
                 && page.is_shelf()
-                && page.height >= 512
+                && page.height >= MIN_SPARSE_HEIGHT
                 && page.live_slots > 0
                 && !held(i)
         });
@@ -360,15 +362,23 @@ impl ImageAtlas {
         for (i, page) in self.pages.iter().enumerate() {
             if i >= super::IMAGE_ATLAS_MAX_PAGES
                 || !page.is_shelf()
-                || page.height < 512
+                || page.height < MIN_SPARSE_HEIGHT
                 || page.live_slots == 0
+                || page.width == 0
                 || held(i)
             {
                 continue;
             }
-            let used_area = u64::from(page.shelves.used_rows()).saturating_mul(u64::from(page.width));
+            let width = u64::from(page.width);
+            let used_area = u64::from(page.shelves.used_rows()).saturating_mul(width);
             if used_area > 0 && live_area[i].saturating_mul(4) < used_area {
-                cutoffs[i] = page.height / 4;
+                let half_h = page.height / 2;
+                let est_rows = (live_area[i].saturating_mul(2) / width)
+                    .min(u64::from(half_h)) as u32;
+                let target_packed_rows = est_rows
+                    .next_power_of_two()
+                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
+                cutoffs[i] = target_packed_rows;
                 any_flagged = true;
             }
         }
@@ -382,7 +392,9 @@ impl ImageAtlas {
                 && slot.y > 0
                 && slot.y.saturating_add(slot.h) > cut
                 && slot.live.strong_count() > 0
-                && pages[slot.page].shelves.can_fit_below(slot.w, slot.h, cut.min(slot.y))
+                && pages[slot.page]
+                    .shelves
+                    .can_fit_below(slot.w, slot.h, (pages[slot.page].height / 2).min(slot.y))
             {
                 slot.relocate = true;
             }
