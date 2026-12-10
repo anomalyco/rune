@@ -37,10 +37,7 @@ pub(crate) enum State {
     Idle,
     /// One `xdg_activation_token_v1` request (`attempt`) has been committed on the Wayland wire
     /// and is waiting for `done` until `deadline`.
-    Pending {
-        attempt: Attempt,
-        deadline: Instant,
-    },
+    Pending { attempt: Attempt, deadline: Instant },
 }
 
 impl State {
@@ -81,19 +78,12 @@ pub(crate) enum Event {
         now: Instant,
     },
     /// Compositor answered `xdg_activation_token_v1.done { token }` for `attempt`.
-    TokenDone {
-        attempt: Attempt,
-        token: String,
-    },
+    TokenDone { attempt: Attempt, token: String },
     /// Token request for `attempt` failed to commit/flush, its seat vanished, or the Wayland
     /// connection hit a fatal error.
-    TokenFailed {
-        attempt: Attempt,
-    },
+    TokenFailed { attempt: Attempt },
     /// Event-loop turn reached `now`.
-    Tick {
-        now: Instant,
-    },
+    Tick { now: Instant },
     /// Window is closing, hiding, releasing, or entering terminal GPU loss.
     Cancel,
 }
@@ -120,28 +110,9 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
         (
             cur,
             Event::Activate {
-                token: Some(token),
-                ..
-            },
-        ) => {
-            *state = State::Idle;
-            let mut out = Effects::none();
-            if let State::Pending { attempt, .. } = cur {
-                out.push(Effect::DestroyToken { attempt });
-            }
-            if !token.is_empty() {
-                out.push(Effect::Activate { token });
-            } else {
-                out.push(Effect::RequestAttention);
-            }
-            out
-        }
-        (
-            cur,
-            Event::Activate {
-                token: None,
-                input: Some(input),
-                can_request_token: true,
+                token,
+                input,
+                can_request_token,
                 now,
             },
         ) => {
@@ -149,42 +120,24 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             if let State::Pending { attempt, .. } = cur {
                 out.push(Effect::DestroyToken { attempt });
             }
-            let attempt = seq.next();
-            *state = State::Pending {
-                attempt,
-                deadline: now + TOKEN_TIMEOUT,
-            };
-            out.push(Effect::RequestToken { attempt, input });
-            out
-        }
-        (
-            cur,
-            Event::Activate {
-                token: None,
-                ..
-            },
-        ) => {
             *state = State::Idle;
-            let mut out = Effects::none();
-            if let State::Pending { attempt, .. } = cur {
-                out.push(Effect::DestroyToken { attempt });
+            match (token, input) {
+                (Some(token), _) => out.push(activate_effect(token)),
+                (None, Some(input)) if can_request_token => {
+                    let attempt = seq.next();
+                    let deadline = now + TOKEN_TIMEOUT;
+                    *state = State::Pending { attempt, deadline };
+                    out.push(Effect::RequestToken { attempt, input });
+                }
+                (None, _) => out.push(Effect::RequestAttention),
             }
-            out.push(Effect::RequestAttention);
             out
         }
-        (
-            State::Pending { attempt: cur, .. },
-            Event::TokenDone { attempt, token },
-        ) if cur == attempt => {
+        (cur, Event::TokenDone { attempt, token }) if cur.attempt() == Some(attempt) => {
             *state = State::Idle;
-            let next = if !token.is_empty() {
-                Effect::Activate { token }
-            } else {
-                Effect::RequestAttention
-            };
-            Effects::two(Effect::DestroyToken { attempt }, next)
+            Effects::two(Effect::DestroyToken { attempt }, activate_effect(token))
         }
-        (State::Pending { attempt: cur, .. }, Event::TokenFailed { attempt }) if cur == attempt => {
+        (cur, Event::TokenFailed { attempt }) if cur.attempt() == Some(attempt) => {
             *state = State::Idle;
             Effects::two(Effect::DestroyToken { attempt }, Effect::RequestAttention)
         }
@@ -196,10 +149,21 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             *state = State::Idle;
             Effects::one(Effect::DestroyToken { attempt })
         }
-        (State::Idle, Event::TokenDone { .. } | Event::TokenFailed { .. } | Event::Tick { .. } | Event::Cancel)
-        | (State::Pending { .. }, Event::TokenDone { .. } | Event::TokenFailed { .. } | Event::Tick { .. }) => {
-            Effects::none()
-        }
+        // Every `Activate` already matched above.
+        (State::Idle, _)
+        | (
+            State::Pending { .. },
+            Event::TokenDone { .. } | Event::TokenFailed { .. } | Event::Tick { .. },
+        ) => Effects::none(),
+    }
+}
+
+/// Activates with a non-empty `token`, else falls back to requesting user attention.
+fn activate_effect(token: String) -> Effect {
+    if token.is_empty() {
+        Effect::RequestAttention
+    } else {
+        Effect::Activate { token }
     }
 }
 
