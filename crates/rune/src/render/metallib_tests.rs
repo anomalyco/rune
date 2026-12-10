@@ -208,13 +208,13 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
         "Metal device must enable PASSTHROUGH_SHADERS"
     );
 
-    let before = METALLIB_LOADS.with(std::cell::Cell::get);
+    let before = thread_loads();
     let _r_on = with_metallib_enabled(true, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
-    let after_on = METALLIB_LOADS.with(std::cell::Cell::get);
+    let after_on = thread_loads();
     assert_eq!(after_on, before + 1, "Renderer::new must load precompiled uber.metallib on macOS");
 
     let _r_off = with_metallib_enabled(false, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
-    let after_off = METALLIB_LOADS.with(std::cell::Cell::get);
+    let after_off = thread_loads();
     assert_eq!(after_off, after_on, "disabled metallib must fall back to WGSL");
 
     assert!(
@@ -256,9 +256,9 @@ fn native_backend_loads_its_metallib_and_falls_back_cleanly() {
     use super::super::{Gpu, OFFSCREEN_FORMAT, Renderer};
 
     let Some(gpu) = Gpu::test_on(crate::gpu::metal::instance()) else { return };
-    let before = METALLIB_LOADS.with(std::cell::Cell::get);
+    let before = thread_loads();
     let _on = with_metallib_enabled(true, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
-    assert_eq!(METALLIB_LOADS.with(std::cell::Cell::get), before + 1, "Renderer::new must load uber_native.metallib");
+    assert_eq!(thread_loads(), before + 1, "Renderer::new must load uber_native.metallib");
 
     assert!(try_uber_metallib(&gpu.device, UBER_METALLIB, UBER_WGSL_BLAKE3, |_| ()).is_none(),
         "wgpu-hal's vertex-pulling library must not load on Rune's backend");
@@ -288,7 +288,7 @@ fn pipeline_linkage_failure_retries_wgsl_without_uncaptured_error() {
 
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     let renderer = with_metallib_enabled(false, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
-    let before = METALLIB_LOADS.with(std::cell::Cell::get);
+    let before = thread_loads();
     let mut attempts = 0;
     let (_shader, _pipeline) = with_metallib_enabled(true, || {
         uber_shader_and_pipeline(&gpu.device, |shader| {
@@ -303,7 +303,7 @@ fn pipeline_linkage_failure_retries_wgsl_without_uncaptured_error() {
         .expect("WGSL fallback succeeds")
     });
     assert_eq!(attempts, 2, "a loaded library can still fail at pipeline creation");
-    assert_eq!(METALLIB_LOADS.with(std::cell::Cell::get), before,
+    assert_eq!(thread_loads(), before,
         "a failed pipeline must not retain the passthrough shader");
 }
 
