@@ -143,23 +143,17 @@ fn is_unpinned_env() -> bool {
 
 fn read_version(path: &Path) -> String {
     match Command::new(path).arg("--version").output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stdout = stdout.trim();
-            if !stdout.is_empty() {
-                stdout.lines().next().unwrap_or("").to_string()
-            } else {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let stderr = stderr.trim();
-                if !stderr.is_empty() {
-                    stderr.lines().next().unwrap_or("").to_string()
-                } else {
-                    format!("exit {}", out.status.code().unwrap_or(-1))
-                }
-            }
-        }
+        Ok(out) => first_line(&out.stdout)
+            .or_else(|| first_line(&out.stderr))
+            .unwrap_or_else(|| format!("exit {}", out.status.code().unwrap_or(-1))),
         Err(err) => format!("failed to execute: {err}"),
     }
+}
+
+/// The first line of `bytes` once trimmed, or `None` when nothing but whitespace is left.
+fn first_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.trim().lines().next().map(str::to_owned)
 }
 
 fn auto_candidate_paths() -> &'static [PathBuf] {

@@ -24,7 +24,7 @@ pub fn resolve_package_crate_key(
     let Some(target_pkg) = package else {
         return default_key.to_string();
     };
-    if manifest_package_name(snapshot, &format!("{default_key}/Cargo.toml")).as_deref()
+    if manifest_package_name(snapshot, &[default_key, "/Cargo.toml"].concat()).as_deref()
         == Some(target_pkg)
     {
         return default_key.to_string();
@@ -51,7 +51,7 @@ pub fn resolve_bin_entry_keys(
     bin: Option<&str>,
 ) -> Vec<String> {
     let prefix = crate_key.trim_end_matches('/');
-    let manifest_key = format!("{prefix}/Cargo.toml");
+    let manifest_key = [prefix, "/Cargo.toml"].concat();
     let doc = snapshot
         .get(&manifest_key)
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -81,7 +81,7 @@ pub fn resolve_bin_entry_keys(
             let explicit_path = tbl.get("path").and_then(Item::as_str);
             let key = if let Some(rel) = explicit_path {
                 let norm = glob::normalize_rel(rel);
-                let full = format!("{prefix}/{norm}");
+                let full = [prefix, "/", norm.as_str()].concat();
                 snapshot.contains_key(&full).then_some(full)
             } else if let Some(bin_name) = name {
                 infer_named_bin_key(prefix, snapshot, pkg_name, bin_name)
@@ -96,11 +96,11 @@ pub fn resolve_bin_entry_keys(
     }
 
     if autobins {
-        let main_key = format!("{prefix}/src/main.rs");
+        let main_key = [prefix, "/src/main.rs"].concat();
         if snapshot.contains_key(&main_key) && seen_keys.insert(main_key.clone()) {
             candidates.push((pkg_name, main_key));
         }
-        let bin_dir_prefix = format!("{prefix}/src/bin/");
+        let bin_dir_prefix = [prefix, "/src/bin/"].concat();
         for key in snapshot.keys() {
             let Some(rest) = key.strip_prefix(&bin_dir_prefix) else {
                 continue;
@@ -136,7 +136,7 @@ pub fn resolve_bin_entry_keys(
         return all;
     }
 
-    let fallback = format!("{prefix}/src/main.rs");
+    let fallback = [prefix, "/src/main.rs"].concat();
     if snapshot.contains_key(&fallback) {
         vec![fallback]
     } else {
@@ -234,10 +234,10 @@ fn infer_named_bin_key(
 ) -> Option<String> {
     let mut candidates = Vec::with_capacity(3);
     if pkg_name == Some(bin_name) {
-        candidates.push(format!("{prefix}/src/main.rs"));
+        candidates.push([prefix, "/src/main.rs"].concat());
     }
-    candidates.push(format!("{prefix}/src/bin/{bin_name}.rs"));
-    candidates.push(format!("{prefix}/src/bin/{bin_name}/main.rs"));
+    candidates.push([prefix, "/src/bin/", bin_name, ".rs"].concat());
+    candidates.push([prefix, "/src/bin/", bin_name, "/main.rs"].concat());
     candidates
         .into_iter()
         .find(|key| snapshot.contains_key(key))

@@ -254,6 +254,13 @@ fn mcp_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// [`mcp_error`] for a formatted message, kept out of line so the request path stays small.
+#[cold]
+#[inline(never)]
+fn mcp_error_fmt(id: Value, code: i64, message: std::fmt::Arguments<'_>) -> Value {
+    mcp_error(id, code, &message.to_string())
+}
+
 fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
@@ -429,7 +436,7 @@ pub fn handle_mcp_request(
                 return Some(mcp_error(id_val, -32602, message));
             };
             let Some(rpc_method) = map_mcp_tool_to_method(name) else {
-                return Some(mcp_error(id_val, -32602, &format!("unknown tool {name:?}")));
+                return Some(mcp_error_fmt(id_val, -32602, format_args!("unknown tool {name:?}")));
             };
             let args = match params.get("arguments") {
                 None | Some(Value::Null) => json!({}),
@@ -462,8 +469,7 @@ pub fn handle_mcp_request(
             Some(mcp_result(id_val, result))
         }
         other => {
-            let message = format!("unsupported MCP method {other:?}");
-            Some(mcp_error(id_val, -32601, &message))
+            Some(mcp_error_fmt(id_val, -32601, format_args!("unsupported MCP method {other:?}")))
         }
     }
 }
@@ -487,7 +493,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
-                let resp = mcp_error(Value::Null, -32700, &format!("parse error: {err}"));
+                let resp = mcp_error_fmt(Value::Null, -32700, format_args!("parse error: {err}"));
                 write_json_line(&mut writer, &resp).map_err(mcp_stdout_err)?;
                 continue;
             }

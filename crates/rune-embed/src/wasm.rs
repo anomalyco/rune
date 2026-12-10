@@ -43,7 +43,7 @@ impl JsEmbedHost {
             && !raw.trim().is_empty()
         {
             let parsed: JsMountOptions = serde_json::from_str(&raw)
-                .map_err(|e| JsValue::from_str(&format!("invalid mount options JSON: {e}")))?;
+                .map_err(|e| js_err(format_args!("invalid mount options JSON: {e}")))?;
             if let (Some(w), Some(h)) = (parsed.width, parsed.height) {
                 opts = opts.size(w, h);
             }
@@ -89,7 +89,7 @@ impl JsEmbedHost {
     /// Replaces the watched layout-rect node IDs from a JSON array of numbers (`[1, 2, 3]`).
     pub fn want_rects(&self, ids_json: &str) -> Result<(), JsValue> {
         let ids: Vec<NodeId> = serde_json::from_str(ids_json)
-            .map_err(|e| JsValue::from_str(&format!("invalid want_rects JSON: {e}")))?;
+            .map_err(|e| js_err(format_args!("invalid want_rects JSON: {e}")))?;
         self.handle.want_rects(ids);
         Ok(())
     }
@@ -122,6 +122,13 @@ impl JsEmbedHost {
 #[inline(never)]
 fn patch_err_to_js(e: PatchError) -> JsValue {
     JsValue::from_str(&e.to_string())
+}
+
+/// Builds a JS exception string from a formatted message, kept out of line like [`patch_err_to_js`].
+#[cold]
+#[inline(never)]
+fn js_err(message: std::fmt::Arguments<'_>) -> JsValue {
+    JsValue::from_str(&message.to_string())
 }
 
 impl Drop for JsEmbedHost {
