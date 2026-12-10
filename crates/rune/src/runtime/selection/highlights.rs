@@ -248,6 +248,8 @@ impl RuntimeCore {
                     target: [t[0], t[1], t[2] - t[0], t[3] - t[1]],
                     visible: [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)],
                     fill: h.bg,
+                    effective_fill: (h.bg.a > 0.0005).then_some(h.bg),
+                    disabled: false,
                     text_color: h.fg.or(text.text_color),
                     radius: 4.0,
                     focusable: false,

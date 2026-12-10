@@ -474,14 +474,29 @@ impl<'a> TextFlow<'a> {
         }
     }
 
+    /// 0-based visual line index offset for `piece` within this text flow.
+    #[doc(hidden)]
+    pub fn piece_line_offset(self, piece: &Piece<'_>) -> usize {
+        match self {
+            TextFlow::Paragraphs(pl) => pl.paragraph_line_offset(piece.index),
+            TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => 0,
+        }
+    }
+
     /// Boxes covering content bytes `a..b`, each with its line's baseline (see
     /// [`range_boxes`](crate::range_boxes)); a selected line break between paragraphs shows at the
     /// end of the line it ends, on the side its paragraph ends.
     pub fn range_boxes(self, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, f32)> {
+        self.range_boxes_with_lines(a, b, pill_boxes).into_iter().map(|(bb, base, _)| (bb, base)).collect()
+    }
+
+    /// Like [`Self::range_boxes`], returning `(box, baseline, visual_line_index)` per visual line.
+    #[doc(hidden)]
+    pub fn range_boxes_with_lines(self, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, f32, usize)> {
         let baseline = |l: &Layout<Ink>, i: usize| l.get(i).map_or(0.0, |line| line.metrics().baseline);
         let pl = match self {
-            TextFlow::Custom(c) => return c.range_boxes(a, b),
-            TextFlow::Single(l) => return range_boxes(l, a, b, pill_boxes).into_iter().map(|(bb, i)| (bb, baseline(l, i))).collect(),
+            TextFlow::Custom(c) => return c.range_boxes_with_lines(a, b),
+            TextFlow::Single(l) => return range_boxes(l, a, b, pill_boxes).into_iter().map(|(bb, i)| (bb, baseline(l, i), i)).collect(),
             TextFlow::Columns(cl) => {
                 if a >= b { return Vec::new(); }
                 let boxes = range_boxes(&cl.layout, a, b, pill_boxes);
@@ -489,11 +504,8 @@ impl<'a> TextFlow<'a> {
                 for (mut bb, i) in boxes {
                     let Some(col) = cl.column_for_line(i) else { continue };
                     let (x, y) = (f64::from(col.x), f64::from(col.y_offset));
-                    bb.x0 += x;
-                    bb.x1 += x;
-                    bb.y0 += y;
-                    bb.y1 += y;
-                    out.push((bb, baseline(&cl.layout, i) + col.y_offset));
+                    bb.x0 += x; bb.x1 += x; bb.y0 += y; bb.y1 += y;
+                    out.push((bb, baseline(&cl.layout, i) + col.y_offset, i));
                 }
                 return out;
             }
@@ -502,15 +514,14 @@ impl<'a> TextFlow<'a> {
         let mut out = Vec::new();
         if a >= b { return out; }
         for p in pl.paragraph_window(a, b) {
-            let y = p.y as f64;
+            let (y, base_line) = (p.y as f64, pl.paragraph_line_offset(p.index));
             let mut boxes = p.clip(a, b).map_or_else(Vec::new, |(sa, sb)| range_boxes(p.layout, sa, sb, pill_boxes));
             self.push_newline_box(pl, &p, a, b, &mut boxes);
             let blank = p.is_blank();
             out.extend(boxes.into_iter().map(|(mut bb, i)| {
-                bb.y0 += y;
-                bb.y1 += y;
+                bb.y0 += y; bb.y1 += y;
                 let base = if blank { pl.blank_box[0] } else { p.layout.get(i).map_or(pl.blank_box[0], |line| line.metrics().baseline) };
-                (bb, base + p.y)
+                (bb, base + p.y, base_line + i)
             }));
         }
         out
@@ -746,7 +757,7 @@ fn single_visual_line(
     (line.min(total - 1), total)
 }
 
-fn para_visual_lines(q: &Paragraph) -> usize {
+pub(super) fn para_visual_lines(q: &Paragraph) -> usize {
     if q.shaped {
         if q.start == q.end { 1 } else { q.layout.len().max(1) }
     } else {

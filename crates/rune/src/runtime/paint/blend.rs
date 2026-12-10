@@ -293,6 +293,27 @@ pub(crate) fn premul(c: Color, opacity: f32, srgb: bool) -> [f32; 4] {
     if srgb { c.premul_srgb(opacity) } else { c.premul(opacity) }
 }
 
+/// Converts a premultiplied `[r, g, b, a]` quad colour back to straight-alpha linear sRGB.
+#[inline]
+pub(in crate::runtime) fn unpremul_to_color(p: [f32; 4], srgb: bool) -> Color {
+    let a = p[3].clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let inv = 1.0 / a;
+    let (r, g, b) = (p[0] * inv, p[1] * inv, p[2] * inv);
+    if srgb {
+        Color {
+            r: crate::color::srgb_decode(r),
+            g: crate::color::srgb_decode(g),
+            b: crate::color::srgb_decode(b),
+            a,
+        }
+    } else {
+        Color { r, g, b, a }
+    }
+}
+
 /// The transfer curve maps linear 1 to encoded 1 exactly. The f32 power formula at that
 /// endpoint yields 0.99999994: half white would round to RGB 127 but alpha 128, darkening
 /// even white over white. Preserve the authored endpoint before the two painters take their

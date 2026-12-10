@@ -51,17 +51,27 @@ pub struct PaintedDeco {
     /// Optional analytic 1-quad line pattern (dotted/dashed/wavy) in device px.
     pub pattern: Option<DecoPattern>,
     pub byte: u32,
+    /// 0-based visual line index within the owning layout/piece (adjusted by paragraph offset for
+    /// multi-paragraph flows).
+    pub line_index: u32,
 }
 
 impl PaintedDeco {
     #[doc(hidden)]
     pub fn with_corners(deco: Deco, ring: Option<(Color, f32)>, corners: [f32; 4], byte: u32) -> Self {
-        Self { deco, ring, corners: Some(corners), pattern: None, byte }
+        Self { deco, ring, corners: Some(corners), pattern: None, byte, line_index: 0 }
     }
 
     #[doc(hidden)]
     pub fn with_pattern(deco: Deco, pattern: DecoPattern, byte: u32) -> Self {
-        Self { deco, ring: None, corners: None, pattern: Some(pattern), byte }
+        Self { deco, ring: None, corners: None, pattern: Some(pattern), byte, line_index: 0 }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_line(mut self, line_index: u32) -> Self {
+        self.line_index = line_index;
+        self
     }
 }
 
@@ -75,6 +85,12 @@ impl std::ops::DerefMut for PaintedDeco {
 
 pub(crate) trait Decoration {
     fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self;
+    fn new_on_line(deco: Deco, ring: Option<(Color, f32)>, byte: u32, line_index: u32) -> Self where Self: Sized {
+        let mut this = Self::new(deco, ring, byte);
+        this.set_line(line_index);
+        this
+    }
+    fn set_line(&mut self, _line_index: u32) {}
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>);
     fn extend_to(&mut self, _byte: u32) {}
 }
@@ -83,7 +99,8 @@ impl Decoration for Deco {
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (self, None) }
 }
 impl Decoration for PaintedDeco {
-    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, corners: None, pattern: None, byte } }
+    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, corners: None, pattern: None, byte, line_index: 0 } }
+    fn set_line(&mut self, line_index: u32) { self.line_index = line_index; }
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (&mut self.deco, self.ring) }
     fn extend_to(&mut self, byte: u32) { self.byte = self.byte.max(byte); }
 }
@@ -205,7 +222,7 @@ impl TextSystem {
                         painted.extend_to(byte);
                     } else {
                         last_bg = Some((out.len(), run_base));
-                        out.push(D::new(Deco { rect, color: bg, radius }, ring, byte));
+                        out.push(D::new_on_line(Deco { rect, color: bg, radius }, ring, byte, li as u32));
                     }
                 }
                 if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
@@ -213,7 +230,7 @@ impl TextSystem {
                     let end = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
                     let (l, r) = super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
                     let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                    out.push(D::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte));
+                    out.push(D::new_on_line(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte, li as u32));
                 }
             }
         }
@@ -319,9 +336,9 @@ impl TextSystem {
                 let x0 = origin[0] + bb.x0 as f32;
                 let y = (origin[1] + base - off).round();
                 let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
-                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte));
+                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32));
                 if gap > 0.0 {
-                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte));
+                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32));
                 }
             }
         }

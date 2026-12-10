@@ -685,6 +685,7 @@ impl RuntimeCore {
                 elements.push(ElementInfo {
                     backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
                     material_fallback: false,
+                    effective_fill: None,
                     border_color: None,
                     description: None,
                     inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None,

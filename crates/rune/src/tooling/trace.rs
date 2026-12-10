@@ -587,6 +587,9 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if e.item_selected {
                 v["itemSelected"] = true.into();
             }
+            if e.disabled {
+                v["disabled"] = true.into();
+            }
             if e.busy {
                 v["busy"] = true.into();
             }

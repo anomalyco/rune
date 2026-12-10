@@ -19,6 +19,10 @@ impl LinkFx {
         self.0.iter().find(|(a, b, p, _, _)| byte >= *a && byte < *b && p.color.is_some()).and_then(|(_, _, p, _, _)| p.color)
     }
 
+    pub(in crate::runtime) fn has_underline(&self, byte: u32) -> bool {
+        self.0.iter().any(|(a, b, p, _, _)| byte >= *a && byte < *b && p.underline.is_some_and(|c| c.a > 0.0))
+    }
+
     pub(in crate::runtime) fn decos_piece(&self, piece: &crate::text::Piece<'_>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         if self.is_empty() { return; }
         let lines = piece.line_range();
@@ -98,9 +102,9 @@ impl LinkFx {
                         let rect = [x0 - pad, y0, w + 2.0 * pad, y1 - y0];
                         if total_bg > 1 {
                             let idx = bg_index.get_or_insert_with(|| BgIndex::build(out, (y1 - y0).max(24.0 * s)));
-                            idx.apply(out, rect, p, ring, has_rings, s, byte);
+                            idx.apply(out, rect, p, ring, has_rings, s, byte, line as u32);
                         } else {
-                            apply_bg_single(out, rect, p, ring, has_rings, s, byte);
+                            apply_bg_single(out, rect, p, ring, has_rings, s, byte, line as u32);
                         }
                     }
                 }
@@ -131,7 +135,7 @@ impl LinkFx {
                         out[idx].color = c;
                     } else {
                         let idx = out.len();
-                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, corners: None, pattern: None, byte });
+                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, corners: None, pattern: None, byte, line_index: line as u32 });
                         if let Some(index) = ul_index.as_mut() {
                             index.insert(idx, &out[idx]);
                         }
@@ -372,6 +376,7 @@ fn apply_bg_matches(
     split: bool,
     s: f32,
     byte: u32,
+    line_index: u32,
 ) -> Option<usize> {
     let mut matched = false;
     for &idx in candidates {
@@ -386,11 +391,12 @@ fn apply_bg_matches(
         return None;
     }
     let idx = out.len();
-    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, corners: None, pattern: None, byte });
+    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, corners: None, pattern: None, byte, line_index });
     Some(idx)
 }
 
-fn apply_bg_single(out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, byte: u32) {
+#[allow(clippy::too_many_arguments)]
+fn apply_bg_single(out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, byte: u32, line_index: u32) {
     let (rx0, y0, rw, y1) = (rect[0], rect[1], rect[2], rect[1] + rect[3]);
     let rx1 = rx0 + rw;
     let mut contained = Vec::new();
@@ -416,7 +422,7 @@ fn apply_bg_single(out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, rin
     // pieces in place, but don't mistake an isolated inline-code background
     // for the whole link's hover background.
     let split = has_rings && has_ring && hits_left && hits_right;
-    apply_bg_matches(out, &contained, rect, p, ring, split, s, byte);
+    apply_bg_matches(out, &contained, rect, p, ring, split, s, byte, line_index);
 }
 
 struct BgIndex {
@@ -473,7 +479,7 @@ impl BgIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply(&mut self, out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, byte: u32) {
+    fn apply(&mut self, out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, byte: u32, line_index: u32) {
         let (rx0, y0, rw, y1) = (rect[0], rect[1], rect[2], rect[1] + rect[3]);
         let rx1 = rx0 + rw;
         let bands_range = (rx0.is_finite() && rw.is_finite())
@@ -518,7 +524,7 @@ impl BgIndex {
             self.candidates.dedup();
         }
         let split = has_rings && has_ring && hits_left && hits_right;
-        if let Some(idx) = apply_bg_matches(out, &self.candidates, rect, p, ring, split, s, byte) {
+        if let Some(idx) = apply_bg_matches(out, &self.candidates, rect, p, ring, split, s, byte, line_index) {
             self.insert(idx, &out[idx]);
         }
     }

@@ -11,6 +11,8 @@ mod text;
 #[cfg(test)]
 mod custom_text_tests;
 #[cfg(test)]
+mod provenance_tests;
+#[cfg(test)]
 mod tests;
 
 use super::*;
@@ -85,8 +87,13 @@ pub struct PaintCluster {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct PaintTextRun {
+    /// Owning element's index in [`Runtime::elements`](crate::Runtime::elements), when this run
+    /// belongs to a presented tree node.
+    pub element_index: Option<usize>,
     /// Explicit `El::key` of the owning element, when present.
     pub key: Option<Arc<str>>,
+    /// 0-based visual line index within the owning text element.
+    pub line_index: usize,
     /// Drawn display string for this layout piece (elided when truncated; masked when secure —
     /// never the raw secret). Shared across runs of the same piece via `Arc`.
     pub display: Arc<str>,
@@ -101,6 +108,15 @@ pub struct PaintTextRun {
     /// Resolved straight-alpha linear sRGB ink colour (including tinting and non-isolated
     /// opacity).
     pub color: Color,
+    /// Stroke style of an underline covering this run, if any (`Span::underline`,
+    /// `El::double_underline`, `El::text_decoration`, or active link underline).
+    pub underline: Option<crate::DecorationStyle>,
+    /// Stroke style of a strikethrough covering this run, if any (`El::strikethrough`,
+    /// `El::double_strikethrough`, or `El::text_decoration`).
+    pub strikethrough: Option<crate::DecorationStyle>,
+    /// Stroke style of an overline covering this run, if any (`El::overline` or
+    /// `El::text_decoration`).
+    pub overline: Option<crate::DecorationStyle>,
     /// Whether this run flows right-to-left.
     pub rtl: bool,
     /// Whether the owning text or input is redacted / secure (masked display text only).
@@ -131,22 +147,40 @@ pub enum PaintCommand {
     /// `role` identifies semantic intent: `"surface"`, `"selection"`, `"highlight"`,
     /// `"span_background"`, `"underline"`, `"strikethrough"`, `"overline"`, `"composition"`,
     /// `"spelling"`, `"block_background"`, `"line_fill"`, or `"tooltip"`.
+    #[non_exhaustive]
     Fill {
+        /// Owning element's index in [`Runtime::elements`](crate::Runtime::elements), or `None`
+        /// for synthetic commands such as tooltips.
+        element_index: Option<usize>,
         key: Option<Arc<str>>,
         role: &'static str,
         shape: RoundedBox,
         color: Color,
+        /// 0-based visual line index within the owning text element for text-line-bound fills
+        /// (`"underline"`, `"strikethrough"`, `"overline"`, `"highlight"`, `"selection"`,
+        /// `"span_background"`, `"spelling"`, `"composition"`), or `None` otherwise.
+        text_line_index: Option<usize>,
+        /// Stroke pattern for line-decoration fills (`"underline"`, `"strikethrough"`,
+        /// `"overline"`, `"spelling"`, `"composition"`), or `None` for area fills.
+        decoration_style: Option<crate::DecorationStyle>,
     },
     /// Draws a border ring with per-side widths `[top, right, bottom, left]` in logical view
     /// points and a single resolved straight-alpha colour.
+    #[non_exhaustive]
     Border {
+        /// Owning element's index in [`Runtime::elements`](crate::Runtime::elements), or `None`
+        /// for synthetic commands such as tooltips.
+        element_index: Option<usize>,
         shape: RoundedBox,
         widths: [f32; 4],
         color: Color,
         dash: Option<[f32; 2]>,
     },
     /// Draws an outer outline or keyboard focus ring around `shape`.
+    #[non_exhaustive]
     Outline {
+        /// Owning element's index in [`Runtime::elements`](crate::Runtime::elements).
+        element_index: Option<usize>,
         shape: RoundedBox,
         width: f32,
         offset: f32,
@@ -155,12 +189,18 @@ pub enum PaintCommand {
     /// Draws one shaped inline UTF-8 text run (including empty-field placeholders).
     Text(PaintTextRun),
     /// Draws a text caret rectangle in logical view points.
+    #[non_exhaustive]
     Caret {
+        /// Owning text element's index in [`Runtime::elements`](crate::Runtime::elements).
+        element_index: Option<usize>,
         rect: [f32; 4],
         color: Color,
     },
     /// Draws a vector SVG icon without rasterizing it into an atlas.
+    #[non_exhaustive]
     Icon {
+        /// Owning element's index in [`Runtime::elements`](crate::Runtime::elements).
+        element_index: Option<usize>,
         rect: [f32; 4],
         name: std::borrow::Cow<'static, str>,
         svg: std::borrow::Cow<'static, str>,
@@ -170,7 +210,10 @@ pub enum PaintCommand {
     },
     /// Draws an RGBA8 image buffer resolved directly from `Pixels` without populating
     /// `ImageAtlas`.
+    #[non_exhaustive]
     Image {
+        /// Owning element's index in [`Runtime::elements`](crate::Runtime::elements).
+        element_index: Option<usize>,
         rect: [f32; 4],
         size_px: [u32; 2],
         rgba8: Arc<[u8]>,
@@ -352,25 +395,7 @@ pub(super) fn turn_matrix_pt(angle: f32, pivot_px: [f32; 2], inv_s: f32) -> [f32
     [c, -sn, sn, c, px - c * px + sn * py, py - sn * px - c * py]
 }
 
-#[inline]
-pub(super) fn unpremul_to_color(p: [f32; 4], srgb: bool) -> Color {
-    let a = p[3].clamp(0.0, 1.0);
-    if a <= 0.0 {
-        return Color::TRANSPARENT;
-    }
-    let inv = 1.0 / a;
-    let (r, g, b) = (p[0] * inv, p[1] * inv, p[2] * inv);
-    if srgb {
-        Color {
-            r: crate::color::srgb_decode(r),
-            g: crate::color::srgb_decode(g),
-            b: crate::color::srgb_decode(b),
-            a,
-        }
-    } else {
-        Color { r, g, b, a }
-    }
-}
+pub(super) use crate::runtime::paint::blend::unpremul_to_color;
 
 #[inline]
 pub(super) fn scale_color_alpha(c: Color, alpha: f32) -> Color {
@@ -494,6 +519,42 @@ impl RuntimeCore {
         while let Some(scope) = rec.scopes.pop() {
             rec.pop_scope(scope);
         }
+        // Remap tree-node indices to presented `Runtime::elements()` indices when any tree node is
+        // unpresented (keeps `element_index` exact even if hidden/unpresented nodes precede it).
+        if guard.core.tree.nodes.iter().any(|n| guard.core.scene.presented(n.id).is_none()) {
+            let mut next_elem = 0usize;
+            let remap: Vec<Option<usize>> = guard
+                .core
+                .tree
+                .nodes
+                .iter()
+                .map(|n| {
+                    guard.core.scene.presented(n.id).map(|_| {
+                        let idx = next_elem;
+                        next_elem += 1;
+                        idx
+                    })
+                })
+                .collect();
+            let map_idx = |slot: &mut Option<usize>| {
+                *slot = slot.and_then(|i| remap.get(i).copied().flatten());
+            };
+            for cmd in &mut rec.commands {
+                match cmd {
+                    PaintCommand::Fill { element_index, .. }
+                    | PaintCommand::Border { element_index, .. }
+                    | PaintCommand::Outline { element_index, .. }
+                    | PaintCommand::Caret { element_index, .. }
+                    | PaintCommand::Icon { element_index, .. }
+                    | PaintCommand::Image { element_index, .. } => map_idx(element_index),
+                    PaintCommand::Text(run) => map_idx(&mut run.element_index),
+                    PaintCommand::PushTransform(_)
+                    | PaintCommand::PushClip(_)
+                    | PaintCommand::PushOpacityGroup(_)
+                    | PaintCommand::Pop => {}
+                }
+            }
+        }
         let snapshot = FrameSnapshot {
             viewport: [guard.core.viewport.0, guard.core.viewport.1],
             device_scale: guard.core.env.scale,
@@ -553,12 +614,26 @@ impl RuntimeCore {
             }
             let fc = scale_color_alpha(fill, alpha);
             if shape.rect[2] > 0.0 && shape.rect[3] > 0.0 && fc.a > 0.0005 {
-                rec.push(PaintCommand::Fill { key: None, role: "tooltip", shape, color: fc });
+                rec.push(PaintCommand::Fill {
+                    element_index: None,
+                    key: None,
+                    role: "tooltip",
+                    shape,
+                    color: fc,
+                    text_line_index: None,
+                    decoration_style: None,
+                });
             }
             if let Some((rw, rc)) = ring {
                 let bc = scale_color_alpha(rc, alpha);
                 if rw > 0.0 && bc.a > 0.0005 {
-                    rec.push(PaintCommand::Border { shape, widths: [rw; 4], color: bc, dash: None });
+                    rec.push(PaintCommand::Border {
+                        element_index: None,
+                        shape,
+                        widths: [rw; 4],
+                        color: bc,
+                        dash: None,
+                    });
                 }
             }
             if has_arrow || has_content {

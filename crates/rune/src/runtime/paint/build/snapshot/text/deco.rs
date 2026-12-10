@@ -17,6 +17,7 @@ fn inline_fit_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2]) -> [f32; 4] {
 #[allow(clippy::too_many_arguments)]
 fn emit_snapshot_inline_icon(
     rec: &mut SnapshotRecorder,
+    element_index: Option<usize>,
     icon: &'static crate::text::Icon,
     kind: crate::text::IconKind,
     rect_px: [f32; 4],
@@ -30,6 +31,7 @@ fn emit_snapshot_inline_icon(
         rec.push(PaintCommand::PushOpacityGroup(icon_o.clamp(0.0, 1.0)));
     }
     rec.push(PaintCommand::Icon {
+        element_index,
         rect: xywh_pt(rect_px, inv_s),
         name: std::borrow::Cow::Borrowed(icon.name),
         svg: std::borrow::Cow::Borrowed(icon.body),
@@ -45,6 +47,7 @@ fn emit_snapshot_inline_icon(
 #[allow(clippy::too_many_arguments)]
 fn emit_snapshot_inline_image(
     rec: &mut SnapshotRecorder,
+    element_index: Option<usize>,
     pixels: &crate::pixels::Pixels,
     at: [f32; 2],
     drawn: [f32; 2],
@@ -62,7 +65,7 @@ fn emit_snapshot_inline_image(
     if vis && let Some((size_px, rgba8)) = pixels_to_rgba_arc(pixels) {
         let wrap_a = o < 0.9999;
         if wrap_a { rec.push(PaintCommand::PushOpacityGroup(o)); }
-        rec.push(PaintCommand::Image { rect: xywh_pt(rect, inv_s), size_px, rgba8, tint: None });
+        rec.push(PaintCommand::Image { element_index, rect: xywh_pt(rect, inv_s), size_px, rgba8, tint: None });
         if wrap_a { rec.push(PaintCommand::Pop); }
     }
 }
@@ -109,10 +112,13 @@ impl RuntimeCore {
                     let c = scale_color_alpha(spec.rich_style().code_block_bg, o);
                     if c.a > 0.0005 && r_px[2] > 0.0 && r_px[3] > 0.0 {
                         rec.push(PaintCommand::Fill {
+                            element_index: Some(i),
                             key: key.clone(),
                             role: "block_background",
                             shape: rounded_box_pt(r_px, [6.0 * s * tk; 4], inv_s),
                             color: c,
+                            text_line_index: None,
+                            decoration_style: None,
                         });
                     }
 
@@ -127,10 +133,13 @@ impl RuntimeCore {
                     let c = scale_color_alpha(spec.rich_style().quote_bar, o);
                     if c.a > 0.0005 && r_px[2] > 0.0 && r_px[3] > 0.0 {
                         rec.push(PaintCommand::Fill {
+                            element_index: Some(i),
                             key: key.clone(),
                             role: "block_background",
                             shape: rounded_box_pt(r_px, [bar_w * 0.5; 4], inv_s),
                             color: c,
+                            text_line_index: None,
+                            decoration_style: None,
                         });
                     }
                 }
@@ -193,10 +202,13 @@ impl RuntimeCore {
                     if c.a > 0.0005 {
                         let r_px = [x0 - ox + glide[0], top + glide[1], box_w + 2.0 * ox, height];
                         rec.push(PaintCommand::Fill {
+                            element_index: Some(i),
                             key: key.clone(),
                             role: "line_fill",
                             shape: rounded_box_pt(r_px, [fill.radius * s * tk; 4], inv_s),
                             color: c,
+                            text_line_index: None,
+                            decoration_style: None,
                         });
                     }
                 }
@@ -223,8 +235,8 @@ impl RuntimeCore {
         link_fx: &selection::links::LinkFx,
     ) {
         let base_d_origin = if tk == 1.0 { base_rest } else { [0.0, 0.0] };
-        let mut roles: Vec<&'static str> = Vec::new();
-        if !self.collect_text_decorations(i, s, color, base_d_origin, rows, link_fx, Some(&mut roles)) {
+        let mut meta: Vec<(&'static str, Option<crate::DecorationStyle>)> = Vec::new();
+        if !self.collect_text_decorations(i, s, color, base_d_origin, rows, link_fx, Some(&mut meta)) {
             return;
         }
         let n = &self.tree.nodes[i];
@@ -255,18 +267,26 @@ impl RuntimeCore {
                 let shape = rounded_box_pt(rect, radii_px, inv_s);
                 let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, node_time));
                 let fc = scale_color_alpha(d.color, o * alpha);
+                let (role, decoration_style) = meta
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(("span_background", None));
                 if fc.a > 0.0005 {
                     rec.push(PaintCommand::Fill {
+                        element_index: Some(i),
                         key: key.clone(),
-                        role: roles.get(idx).copied().unwrap_or("span_background"),
+                        role,
                         shape,
                         color: fc,
+                        text_line_index: Some(d.line_index as usize),
+                        decoration_style,
                     });
                 }
                 if let Some((rc, rw)) = d.ring {
                     let bc = scale_color_alpha(rc, o * alpha);
                     if rw > 0.0 && bc.a > 0.0005 {
                         rec.push(PaintCommand::Border {
+                            element_index: Some(i),
                             shape,
                             widths: [rw * tk * inv_s; 4],
                             color: bc,
@@ -290,7 +310,7 @@ impl RuntimeCore {
             let kind = self.text.icon_kind(pi.icon);
             let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pi.start, node_time));
             if icon_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                emit_snapshot_inline_icon(rec, pi.icon, kind, [at[0], at[1], drawn, drawn], fg, icon_o, inv_s);
+                emit_snapshot_inline_icon(rec, Some(i), pi.icon, kind, [at[0], at[1], drawn, drawn], fg, icon_o, inv_s);
             }
         }
         self.paint.pill_icons_scratch.clear();
@@ -304,7 +324,7 @@ impl RuntimeCore {
             ];
             let drawn = px * tk;
             if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                emit_snapshot_inline_image(rec, &pixels, at, [drawn, drawn], o, inv_s, shown, shown_x);
+                emit_snapshot_inline_image(rec, Some(i), &pixels, at, [drawn, drawn], o, inv_s, shown, shown_x);
             }
         }
         self.paint.pill_images_scratch = pill_images;
@@ -325,7 +345,7 @@ impl RuntimeCore {
             }
             if let Some(pixels) = &b.image {
                 if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                    emit_snapshot_inline_image(rec, pixels, at, drawn, o, inv_s, shown, shown_x);
+                    emit_snapshot_inline_image(rec, Some(i), pixels, at, drawn, o, inv_s, shown, shown_x);
                 }
                 continue;
             }
@@ -335,7 +355,7 @@ impl RuntimeCore {
             let kind = self.text.icon_kind(icon);
             let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, node_time));
             if icon_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                emit_snapshot_inline_icon(rec, icon, kind, [at[0], at[1], drawn[0], drawn[0]], fg, icon_o, inv_s);
+                emit_snapshot_inline_icon(rec, Some(i), icon, kind, [at[0], at[1], drawn[0], drawn[0]], fg, icon_o, inv_s);
             }
         }
         self.paint.bare_all_scratch.clear();

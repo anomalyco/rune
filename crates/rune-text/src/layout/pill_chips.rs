@@ -298,7 +298,7 @@ fn pill_chips_into(
             let radius_pt = pill.radius.map_or(5.0, |r| if r.is_finite() && r > 0.0 { r } else { 0.0 });
             let ring = pill.ring.and_then(|(c, w)| (w > 0.0 && w.is_finite()).then_some((c, w * scale)));
             let radius = (radius_pt * scale).min(g.rect[2].min(g.rect[3]) * 0.5);
-            out.push(PaintedDeco::new(Deco { rect: g.rect, color: pill.bg.unwrap_or(bg), radius }, ring, g.byte));
+            out.push(PaintedDeco::new(Deco { rect: g.rect, color: pill.bg.unwrap_or(bg), radius }, ring, g.byte).with_line(li as u32));
             if has_lead && pill.has_lead_visual() {
                 let px = (g.chip_pm.icon * scale).round().max(1.0);
                 let ix = if g.rtl_lead { g.rect[0] + g.rect[2] - g.pad - px } else { g.rect[0] + g.pad };

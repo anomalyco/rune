@@ -75,13 +75,15 @@ impl RuntimeCore {
     }
 
     /// Populates `deco_scratch`, `pill_icons_scratch`, `pill_images_scratch`, and
-    /// `bare_all_scratch` for node `i`'s visible `rows`. When `roles` is `Some` (snapshot mode),
-    /// records a parallel semantic role tag per `deco_scratch` entry; passing `None` on live paint
-    /// incurs zero allocations. Returns `false` when node `i` has no laid-out text.
+    /// `bare_all_scratch` for node `i`'s visible `rows`. When `meta` is `Some` (snapshot mode),
+    /// records a parallel `(role, decoration_style)` pair per `deco_scratch` entry; passing `None`
+    /// on live paint incurs zero allocations. Returns `false` when node `i` has no laid-out text.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
     pub(in crate::runtime::paint) fn collect_text_decorations(
         &mut self, i: usize, s: f32, color: Color, base_d_origin: [f32; 2],
-        rows: &std::ops::Range<f32>, link_fx: &links::LinkFx, mut roles: Option<&mut Vec<&'static str>>,
+        rows: &std::ops::Range<f32>, link_fx: &links::LinkFx,
+        mut meta: Option<&mut Vec<(&'static str, Option<crate::DecorationStyle>)>>,
     ) -> bool {
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return false };
@@ -114,7 +116,7 @@ impl RuntimeCore {
                         layout, lines.clone(), pills, spec.style.size, s, d_origin, pill_bg,
                         &mut self.paint.deco_scratch, &mut self.paint.pill_icons_scratch, &mut self.paint.pill_images_scratch,
                     );
-                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "span_background"); }
+                    if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("span_background", None)); }
                 }
                 if has_span_boxes {
                     let span_boxes_here = piece.span_boxes(&spec.cold.span_boxes);
@@ -123,7 +125,7 @@ impl RuntimeCore {
                         layout, lines.clone(), drawn_boxes.as_deref().unwrap_or(&span_boxes_here),
                         spec.style.size, s, d_origin, &mut self.paint.deco_scratch,
                     );
-                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "span_background"); }
+                    if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("span_background", None)); }
                 }
                 if needs_span_decos || has_rings {
                     let before_spans = self.paint.deco_scratch.len();
@@ -135,16 +137,18 @@ impl RuntimeCore {
                         layout, lines.clone(), spans, drawn_rings.as_deref().unwrap_or(&spec.cold.rings),
                         spec.cold.span_radius, s, d_origin, &mut self.paint.deco_scratch,
                     );
-                    if let Some(r) = roles.as_mut() {
+                    if let Some(m) = meta.as_mut() {
                         for d in &self.paint.deco_scratch[before_spans..] {
                             let is_line = d.radius == 0.0 && d.corners.is_none() && d.ring.is_none();
-                            r.push(if is_line { "underline" } else { "span_background" });
+                            m.push(if is_line { ("underline", Some(crate::DecorationStyle::Solid)) } else { ("span_background", None) });
                         }
                     }
                 }
                 if !piece.is_whole() {
+                    let base_line = flow.piece_line_offset(&piece) as u32;
                     for d in &mut self.paint.deco_scratch[from..] {
                         d.byte = piece.content(d.byte as usize) as u32;
+                        d.line_index += base_line;
                     }
                     for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
                         pi.start = piece.content(pi.start as usize) as u32;
@@ -177,7 +181,7 @@ impl RuntimeCore {
                 flow, drawn.as_deref().unwrap_or(&spec.cold.highlights), drawn_len, s,
                 base_d_origin, rows.clone(), &mut self.paint.deco_scratch,
             );
-            if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "highlight"); }
+            if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("highlight", None)); }
         }
         if !link_fx.is_empty()
             || !spec.cold.strikes.is_empty()
@@ -198,7 +202,12 @@ impl RuntimeCore {
                 // Run link hover/focus/press updates before range line decorations so a hovered link
                 // only recolors resting `Span::underline` rects and never one half of a double line.
                 link_fx.decos_piece(&piece, drawn_len, s, d_origin, &mut self.paint.deco_scratch);
-                if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "underline"); }
+                if let Some(m) = meta.as_mut() {
+                    for d in &self.paint.deco_scratch[from..] {
+                        let is_line = d.radius == 0.0 && d.corners.is_none() && d.ring.is_none();
+                        m.push(if is_line { ("underline", Some(crate::DecorationStyle::Solid)) } else { ("span_background", None) });
+                    }
+                }
                 if !strikes.is_empty()
                     || !double_strikes.is_empty()
                     || !double_underlines.is_empty()
@@ -211,27 +220,27 @@ impl RuntimeCore {
                     if !double_underlines.is_empty() {
                         let drawn = n.elided.map(|e| e.double_underlines(&double_underlines));
                         self.text.double_underline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_underlines), color, s, d_origin, &mut self.paint.deco_scratch);
-                        if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "underline"); }
+                        if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("underline", Some(crate::DecorationStyle::Double))); }
                     }
                     if !strikes.is_empty() {
                         let drawn = n.elided.map(|e| e.strikes(&strikes));
                         self.text.strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&strikes), color, s, d_origin, &mut self.paint.deco_scratch);
-                        if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "strikethrough"); }
+                        if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("strikethrough", Some(crate::DecorationStyle::Solid))); }
                     }
                     if !double_strikes.is_empty() {
                         let drawn = n.elided.map(|e| e.double_strikes(&double_strikes));
                         self.text.double_strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_strikes), color, s, d_origin, &mut self.paint.deco_scratch);
-                        if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "strikethrough"); }
+                        if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("strikethrough", Some(crate::DecorationStyle::Double))); }
                     }
                     if !overlines.is_empty() {
                         let drawn = n.elided.map(|e| e.overlines(&overlines));
                         self.text.overline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&overlines), color, s, d_origin, &mut self.paint.deco_scratch);
-                        if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "overline"); }
+                        if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("overline", Some(crate::DecorationStyle::Solid))); }
                     }
                     if !styled_decos.is_empty() {
                         let drawn = n.elided.map(|e| e.text_decorations(&styled_decos));
                         let slice = drawn.as_deref().unwrap_or(&styled_decos);
-                        if let Some(r) = roles.as_mut() {
+                        if let Some(m) = meta.as_mut() {
                             for d in slice {
                                 self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, std::slice::from_ref(d), color, s, d_origin, &mut self.paint.deco_scratch);
                                 let role = match d.decoration_line() {
@@ -239,7 +248,7 @@ impl RuntimeCore {
                                     crate::text::DecorationLine::Strikethrough => "strikethrough",
                                     crate::text::DecorationLine::Overline => "overline",
                                 };
-                                r.resize(self.paint.deco_scratch.len(), role);
+                                m.resize(self.paint.deco_scratch.len(), (role, Some(d.decoration_style())));
                             }
                         } else {
                             self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, slice, color, s, d_origin, &mut self.paint.deco_scratch);
@@ -247,15 +256,16 @@ impl RuntimeCore {
                     }
                 }
                 if !piece.is_whole() {
+                    let base_line = flow.piece_line_offset(&piece) as u32;
                     for d in &mut self.paint.deco_scratch[from..] {
                         d.byte = piece.content(d.byte as usize) as u32;
+                        d.line_index += base_line;
                     }
                 }
             }
         }
         true
     }
-
     pub(super) fn paint_block_and_line_fills(&mut self, leaf: &TextLeaf) {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, still_origin, glide, clip, fade, ..
