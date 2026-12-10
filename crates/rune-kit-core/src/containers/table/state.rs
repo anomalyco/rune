@@ -235,7 +235,11 @@ impl TableState {
             i
         });
         let (a, b) = (anchor.min(i), anchor.max(i));
-        self.selected = (a..=b).map(|j| id_at(j).into_owned()).collect();
+        self.selected.clear();
+        self.selected.reserve(b - a + 1);
+        for j in a..=b {
+            self.selected.insert(id_at(j).into_owned());
+        }
         self.cursor = Some(id_at(i).into_owned());
         self.cursor_hint.set(i);
     }
@@ -252,7 +256,11 @@ impl TableState {
         };
         let (target, extend) = match action {
             NavAction::SelectAll => {
-                self.selected = (0..len).map(|i| id_at(i).into_owned()).collect();
+                self.selected.clear();
+                self.selected.reserve(len);
+                for i in 0..len {
+                    self.selected.insert(id_at(i).into_owned());
+                }
                 return KeyOutcome::Handled;
             }
             NavAction::Activate => {
@@ -278,16 +286,19 @@ impl TableState {
                 None => return KeyOutcome::Ignored,
             },
         };
-        let before = self.cursor.clone();
+        let target_id = id_at(target);
+        let moved = self.cursor.as_deref() != Some(target_id.as_ref());
         if extend && self.multi {
             self.extend(target, len, id_at);
+            tx.scroll_into_view_in(self.key.clone(), target_id.into_owned());
         } else {
             self.cursor_hint.set(target);
             self.anchor_hint.set(target);
-            self.select(id_at(target).into_owned());
+            let id = target_id.into_owned();
+            tx.scroll_into_view_in(self.key.clone(), id.clone());
+            self.select(id);
         }
-        tx.scroll_into_view_in(self.key.clone(), id_at(target).into_owned());
-        if self.cursor != before { KeyOutcome::Moved } else { KeyOutcome::Handled }
+        if moved { KeyOutcome::Moved } else { KeyOutcome::Handled }
     }
 
     pub(super) fn report_column_width(&mut self, id: &str, width: f32, live_only: bool, tx: &mut Tx) {

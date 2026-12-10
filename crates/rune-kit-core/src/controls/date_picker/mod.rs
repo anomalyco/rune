@@ -19,6 +19,10 @@ use crate::{DateValue, Kit, State, Weekday, glyphs};
 const CELL_W: f32 = 32.0;
 const CELL_H: f32 = 28.0;
 const CELL_GAP: f32 = 2.0;
+const DAY_LABELS: [&str; 32] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+    "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+];
 
 fn grid_w(k: &Kit) -> f32 {
     k.text_size(CELL_W) * 7.0 + CELL_GAP * 6.0
@@ -242,13 +246,12 @@ impl DatePicker {
                 if !d.widget_disabled {
                     cell = cell.focus_ring(2.0, 1.0, c.border_focus);
                 }
-                cell.child(
-                    text(format!("{}", d.day.date.day()))
-                        .font(font)
-                        .color(fg)
-                        .unselectable()
-                        .a11y_hidden(),
-                )
+                let day = d.day.date.day();
+                let label = match DAY_LABELS.get(usize::from(day)) {
+                    Some(&s) => text(s),
+                    None => text(day.to_string()),
+                };
+                cell.child(label.font(font).color(fg).unselectable().a11y_hidden())
             })
             .build()
     }

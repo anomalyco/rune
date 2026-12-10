@@ -372,9 +372,15 @@ impl CopyButton {
 
     /// Builds the configured button element using `k`'s tokens and active text scale.
     pub fn build(self, k: &Kit) -> El {
-        let rest_label = self.label.unwrap_or_else(|| rune::labels::label(rune::Label::Copy));
-        let copied_label = self.copied_label.unwrap_or_else(|| DEFAULT_COPIED_LABEL.to_owned());
-        let active_label = if self.copied { copied_label.clone() } else { rest_label };
+        let (active_label, announce_label) = if self.copied {
+            let copied = self.copied_label.unwrap_or_else(|| DEFAULT_COPIED_LABEL.to_owned());
+            let ann = self.announce.then(|| copied.clone());
+            (copied, ann)
+        } else {
+            let rest = self.label.unwrap_or_else(|| rune::labels::label(rune::Label::Copy));
+            let ann = self.announce.then(|| self.copied_label.unwrap_or_else(|| DEFAULT_COPIED_LABEL.to_owned()));
+            (rest, ann)
+        };
         let active_help = if self.copied { self.copied_help.or(self.help) } else { self.help };
 
         let rest_glyph = self.icon.unwrap_or(k.glyph.copy);
@@ -383,7 +389,6 @@ impl CopyButton {
 
         let payload = self.value;
         let duration = self.duration;
-        let announce = self.announce;
         let lens = self.lens;
         let on_copy = self.on_copy;
         let press = TxHandler::from_erased(move |mut state: StateAccess<'_>, tx: &mut Tx| {
@@ -393,8 +398,8 @@ impl CopyButton {
             {
                 copy_state.trigger_tx(duration, tx);
             }
-            if announce {
-                tx.announce(copied_label.clone(), LiveRegion::Polite);
+            if let Some(lbl) = &announce_label {
+                tx.announce(lbl.clone(), LiveRegion::Polite);
             }
             if let Some(cb) = &on_copy {
                 cb.call(state, tx);
