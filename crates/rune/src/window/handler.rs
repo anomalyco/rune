@@ -53,6 +53,126 @@ fn clear_pending_display_ticks() {
     PENDING_DISPLAY_TICKS.with(|q| q.borrow_mut().clear());
 }
 
+/// Latest coalesced pure-hover `CursorMoved` payload (verified mouse + arrival timestamp) waiting
+/// to flush before the next non-hover event or `about_to_wait`.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingHover<W, P, T> { slot: usize, window: W, position: P, arrived_at: T }
+
+/// Explicit state machine for per-turn pure-hover `CursorMoved` coalescing.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HoverCoalesceState<W, P, T> { #[default] Idle, Pending(PendingHover<W, P, T>) }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverCoalesceEvent<W, P, T> { PureHover(PendingHover<W, P, T>), Flush, Discard }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverCoalesceEffect<W, P, T> { Dispatch(PendingHover<W, P, T>) }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_hover_coalesce<W: PartialEq + Copy, P: Copy, T: Copy>(
+    state: &mut HoverCoalesceState<W, P, T>,
+    event: HoverCoalesceEvent<W, P, T>,
+) -> crate::machine::Effects<HoverCoalesceEffect<W, P, T>> {
+    use {HoverCoalesceEffect as Eff, HoverCoalesceEvent as Ev, HoverCoalesceState as St};
+    match (*state, event) {
+        (St::Idle, Ev::PureHover(next)) => { *state = St::Pending(next); crate::machine::Effects::none() }
+        (St::Pending(prev), Ev::PureHover(next)) if prev.slot == next.slot && prev.window == next.window => {
+            *state = St::Pending(next);
+            crate::machine::Effects::none()
+        }
+        (St::Pending(prev), Ev::PureHover(next)) => { *state = St::Pending(next); crate::machine::Effects::one(Eff::Dispatch(prev)) }
+        (St::Pending(prev), Ev::Flush) => { *state = St::Idle; crate::machine::Effects::one(Eff::Dispatch(prev)) }
+        (St::Idle, Ev::Flush) | (_, Ev::Discard) => { *state = St::Idle; crate::machine::Effects::none() }
+    }
+}
+
+/// Explicit state machine syncing `ActiveEventLoop::listen_device_events` with raw motion demand
+/// on macOS and Windows (X11 is left untouched because winit only applies `RAW_MOTION` on focus
+/// transitions, so toggling `Never -> WhenFocused` while focused would break pointer lock).
+#[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DeviceEventListenState { #[default] Unknown, Never, WhenFocused }
+
+#[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceEventListenEvent { Sync { wants_raw_motion: bool }, Reset }
+
+#[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceEventListenEffect { Set(winit::event_loop::DeviceEvents) }
+
+#[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+fn step_device_event_listen(
+    state: &mut DeviceEventListenState,
+    event: DeviceEventListenEvent,
+) -> crate::machine::Effects<DeviceEventListenEffect> {
+    use winit::event_loop::DeviceEvents;
+    use {DeviceEventListenEffect as Eff, DeviceEventListenEvent as Ev, DeviceEventListenState as St};
+    match (*state, event) {
+        (_, Ev::Reset) => { *state = St::Unknown; crate::machine::Effects::none() }
+        (St::WhenFocused, Ev::Sync { wants_raw_motion: true })
+        | (St::Never, Ev::Sync { wants_raw_motion: false }) => crate::machine::Effects::none(),
+        (_, Ev::Sync { wants_raw_motion: true }) => { *state = St::WhenFocused; crate::machine::Effects::one(Eff::Set(DeviceEvents::WhenFocused)) }
+        (_, Ev::Sync { wants_raw_motion: false }) => { *state = St::Never; crate::machine::Effects::one(Eff::Set(DeviceEvents::Never)) }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type WindowPendingHover = PendingHover<WindowId, winit::dpi::PhysicalPosition<f64>, Instant>;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static PENDING_HOVER: std::cell::Cell<HoverCoalesceState<WindowId, winit::dpi::PhysicalPosition<f64>, Instant>> =
+        const { std::cell::Cell::new(HoverCoalesceState::Idle) };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    static DEVICE_EVENT_LISTEN: std::cell::Cell<DeviceEventListenState> =
+        const { std::cell::Cell::new(DeviceEventListenState::Unknown) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_pending_hover(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    event: HoverCoalesceEvent<WindowId, winit::dpi::PhysicalPosition<f64>, Instant>,
+) {
+    let effects = PENDING_HOVER.with(|c| { let mut s = c.get(); let eff = step_hover_coalesce(&mut s, event); c.set(s); eff });
+    for HoverCoalesceEffect::Dispatch(pending) in effects {
+        if let Some(Some(host)) = hosts.get_mut(pending.slot)
+            && host.owns(pending.window)
+            && let Some(win_host) = host.as_inspect_host()
+        {
+            win_host.dispatch_coalesced_hover(pending.window, pending.position, pending.arrived_at);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_pending_hover() {
+    PENDING_HOVER.with(|c| { let mut s = c.get(); let _ = step_hover_coalesce(&mut s, HoverCoalesceEvent::Discard); c.set(s); });
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn sync_device_events(hosts: &[Option<Box<dyn AnyHost>>], event_loop: &ActiveEventLoop) {
+    let wants_raw_motion = hosts.iter().flatten().any(|h| {
+        h.as_inspect_host_ref().is_some_and(|host| !host.life.finished() && host.app.rt().wants_raw_pointer_motion())
+    });
+    let effects = DEVICE_EVENT_LISTEN.with(|c| {
+        let mut s = c.get();
+        let eff = step_device_event_listen(&mut s, DeviceEventListenEvent::Sync { wants_raw_motion });
+        c.set(s);
+        eff
+    });
+    for DeviceEventListenEffect::Set(mode) in effects { event_loop.listen_device_events(mode); }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn reset_device_events() {
+    DEVICE_EVENT_LISTEN.with(|c| { let mut s = c.get(); let _ = step_device_event_listen(&mut s, DeviceEventListenEvent::Reset); c.set(s); });
+}
+
 /// Startup spans for the launch's first `WakeEvent::GpuReady` wakes, in order
 /// (`startup.gpu.ready.<n>`); later ones aren't timed.
 #[cfg(not(target_arch = "wasm32"))]
@@ -83,6 +203,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
             let Some(factory) = this.factory.take() else { return };
+            clear_pending_hover();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            reset_device_events();
             crate::marks::mark("loop.resumed");
             #[cfg(all(feature = "accessibility", target_os = "macos"))]
             crate::a11y::install_macos_app_accessibility();
@@ -164,11 +287,18 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
             this.cleanup(event_loop);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if !event_loop.exiting() { sync_device_events(&this.hosts, event_loop); }
         });
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
+            if let WakeEvent::DisplayTick(slot) = event {
+                defer_display_tick(slot);
+                return;
+            }
+            step_pending_hover(&mut this.hosts, HoverCoalesceEvent::Flush);
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             if let WakeEvent::SaveDevState(ack) = event {
                 let entries = this.collect_dev_states();
@@ -180,7 +310,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 return;
             }
             let slot = match &event {
-                WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
+                WakeEvent::DisplayTick(_) => return,
+                WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
                     | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _) | WakeEvent::Opacity(i, _) | WakeEvent::BindOpacity(i, _)
                     | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i, _) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) | WakeEvent::EdrChanged(i) => *i,
                 WakeEvent::Reopen => {
@@ -274,10 +405,6 @@ impl ApplicationHandler<WakeEvent> for Windows {
             {
                 this.session_lock.poll(event_loop);
             }
-            if matches!(event, WakeEvent::DisplayTick(_)) {
-                defer_display_tick(slot);
-                return;
-            }
             if let Some(Some(host)) = this.hosts.get_mut(slot) {
                 // Startup spans: each of the first wakes the GPU thread sends (made, a quiet frame,
                 // the hand-over frame done), timed on the UI thread. The `gpu.window.*` marks that
@@ -300,6 +427,20 @@ impl ApplicationHandler<WakeEvent> for Windows {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
+            // Coalesce consecutive pure-hover `CursorMoved` events per turn; drags/hooks stay raw.
+            if let WindowEvent::CursorMoved { position, .. } = &event
+                && !crate::app_drag::is_globally_active()
+                && let Some(slot) = this.hosts.iter().position(|h| h.as_ref().is_some_and(|h| h.owns(id)))
+                && this.hosts[slot].as_ref().and_then(|h| h.as_inspect_host_ref()).is_some_and(Host::can_coalesce_hover)
+            {
+                let arrived_at = { let _s = crate::input::time::arrived(&event); crate::input::time::current().unwrap_or_else(crate::time::now) };
+                step_pending_hover(
+                    &mut this.hosts,
+                    HoverCoalesceEvent::PureHover(WindowPendingHover { slot, window: id, position: *position, arrived_at }),
+                );
+                return;
+            }
+            step_pending_hover(&mut this.hosts, HoverCoalesceEvent::Flush);
             // The last window's close ends a fast-exiting app: the window can go at once.
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(event, WindowEvent::CloseRequested) && crate::quit::fast_exit_hook().is_some()
@@ -389,6 +530,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
+            if !event_loop.exiting() { step_pending_hover(&mut this.hosts, HoverCoalesceEvent::Flush); } else { clear_pending_hover(); }
             // Windows, Linux: a later launch handed to this loop (`single_instance`) is served once
             // the app goes on with a window shown. One that came as the app ended (its last window
             // already closing, the quit not started) isn't: the process starts the app again for it.
@@ -514,12 +656,17 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 .chain(this.quit_cleanup.deadline())
                 .chain(inspect_deadline)
                 .min();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if !event_loop.exiting() { sync_device_events(&this.hosts, event_loop); }
             event_loop.set_control_flow(if animating { ControlFlow::Poll }
                 else { deadline.map_or(ControlFlow::Wait, |at| ControlFlow::WaitUntil(crate::time::for_winit(at))) });
         });
     }
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
         clear_pending_display_ticks();
+        clear_pending_hover();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        reset_device_events();
         // A panic caught at the macOS callback boundary skips quit hooks, close hooks and fast exit
         // (matching Windows and Linux where `exiting` does not run on panic), then unwinds from
         // `run_configured`. `exiting` itself stays unguarded because `applicationWillTerminate:`
@@ -629,9 +776,14 @@ impl ApplicationHandler<WakeEvent> for Windows {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
-    use super::PendingDisplayTicks;
+    use super::{
+        DeviceEventListenEffect, DeviceEventListenEvent, DeviceEventListenState,
+        HoverCoalesceEffect, HoverCoalesceEvent, HoverCoalesceState, PendingDisplayTicks,
+        PendingHover, step_device_event_listen, step_hover_coalesce,
+    };
 
     #[test]
     fn pending_display_ticks_deduplicate_per_slot_and_preserve_order() {
@@ -648,5 +800,83 @@ mod tests {
         q.push(3);
         q.clear();
         assert!(q.take().is_empty(), "clear discards pending ticks");
+    }
+
+    #[test]
+    fn hover_coalesce_overwrites_same_window_and_flushes_before_other_events() {
+        let mut state: HoverCoalesceState<u32, (i32, i32), u64> = HoverCoalesceState::default();
+        let hover = |slot, window, position, arrived_at| PendingHover { slot, window, position, arrived_at };
+
+        // Consecutive pure-hover moves on the same window overwrite in place, keeping latest arrival timestamp.
+        assert!(step_hover_coalesce(&mut state, HoverCoalesceEvent::PureHover(hover(0, 10, (1, 2), 100))).is_empty());
+        assert!(step_hover_coalesce(&mut state, HoverCoalesceEvent::PureHover(hover(0, 10, (3, 4), 101))).is_empty());
+        assert!(step_hover_coalesce(&mut state, HoverCoalesceEvent::PureHover(hover(0, 10, (5, 6), 102))).is_empty());
+
+        // Flushing before a click, wheel, leave, or about_to_wait dispatches only the latest move and timestamp.
+        let flushed: Vec<_> = step_hover_coalesce(&mut state, HoverCoalesceEvent::Flush).into_iter().collect();
+        assert_eq!(flushed, vec![HoverCoalesceEffect::Dispatch(hover(0, 10, (5, 6), 102))]);
+        assert_eq!(state, HoverCoalesceState::Idle);
+        assert!(step_hover_coalesce(&mut state, HoverCoalesceEvent::Flush).is_empty());
+
+        // Moving onto a second window flushes the first window's pending hover in order.
+        assert!(step_hover_coalesce(&mut state, HoverCoalesceEvent::PureHover(hover(0, 10, (7, 8), 200))).is_empty());
+        let switched: Vec<_> = step_hover_coalesce(&mut state, HoverCoalesceEvent::PureHover(hover(1, 20, (9, 10), 201)))
+            .into_iter()
+            .collect();
+        assert_eq!(switched, vec![HoverCoalesceEffect::Dispatch(hover(0, 10, (7, 8), 200))]);
+        assert_eq!(state, HoverCoalesceState::Pending(hover(1, 20, (9, 10), 201)));
+
+        // Discarding on exit drops pending hover without dispatching.
+        assert!(step_hover_coalesce(&mut state, HoverCoalesceEvent::Discard).is_empty());
+        assert_eq!(state, HoverCoalesceState::Idle);
+    }
+
+    #[test]
+    fn device_event_listen_transitions_only_when_raw_motion_demand_changes() {
+        use winit::event_loop::DeviceEvents;
+
+        let mut state = DeviceEventListenState::default();
+        let eff: Vec<_> = step_device_event_listen(
+            &mut state,
+            DeviceEventListenEvent::Sync { wants_raw_motion: false },
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(eff, vec![DeviceEventListenEffect::Set(DeviceEvents::Never)]);
+        assert!(
+            step_device_event_listen(
+                &mut state,
+                DeviceEventListenEvent::Sync { wants_raw_motion: false },
+            )
+            .is_empty(),
+            "steady false must not re-register OS raw input",
+        );
+
+        let eff: Vec<_> = step_device_event_listen(
+            &mut state,
+            DeviceEventListenEvent::Sync { wants_raw_motion: true },
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(eff, vec![DeviceEventListenEffect::Set(DeviceEvents::WhenFocused)]);
+        assert!(
+            step_device_event_listen(
+                &mut state,
+                DeviceEventListenEvent::Sync { wants_raw_motion: true },
+            )
+            .is_empty(),
+            "steady true must not re-register OS raw input",
+        );
+
+        let eff: Vec<_> = step_device_event_listen(
+            &mut state,
+            DeviceEventListenEvent::Sync { wants_raw_motion: false },
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(eff, vec![DeviceEventListenEffect::Set(DeviceEvents::Never)]);
+
+        assert!(step_device_event_listen(&mut state, DeviceEventListenEvent::Reset).is_empty());
+        assert_eq!(state, DeviceEventListenState::Unknown);
     }
 }

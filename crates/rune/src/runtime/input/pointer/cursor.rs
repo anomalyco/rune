@@ -269,6 +269,13 @@ impl RuntimeCore {
             || self.scroll.drag_edge.running()
     }
 
+    /// Whether any mouse button is currently held down anywhere in this window.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn any_button_down(&self) -> bool {
+        self.pointer.any_button_down()
+    }
+
     /// Whether any pointer hover, capture, drag-out, autoscroll, touch-hold or file drag is active.
     pub(in crate::runtime) fn has_pointer_activity(&self) -> bool {
         self.pointer.pos.is_some()

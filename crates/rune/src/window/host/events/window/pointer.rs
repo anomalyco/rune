@@ -172,9 +172,65 @@ impl Host {
         }
     }
 
+    /// Whether a `WindowEvent::CursorMoved` for this window is a pure hover move safe to coalesce
+    /// within the current event-loop turn. Never coalesces during active captures, held buttons,
+    /// drags, selections, pointer lock, touch, window scripts, `on_window_event` hooks, or
+    /// Windows promoted touch/pen messages.
+    pub(in crate::window) fn can_coalesce_hover(&self) -> bool {
+        if self.life.finished() || self.gpu_loss_failed() || self.win.is_none() || self.app.has_window_event() {
+            return false;
+        }
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        if self.window_script.is_some() { return false; }
+        let rt = self.app.rt();
+        if rt.has_active_pointer_interaction() || rt.any_button_down() || rt.diverts_pointer_input() || rt.touching() {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        if crate::platform::win32::touch_input::current_promoted_source()
+            != crate::platform::win32::touch_input::PromotedSource::Mouse
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Dispatches a stashed pure-hover mouse move with the arrival timestamp captured when the OS
+    /// delivered it, skipping Windows promoted-touch/pen checks because `can_coalesce_hover()`
+    /// already verified `PromotedSource::Mouse` at arrival time.
+    pub(in crate::window) fn dispatch_coalesced_hover(
+        &mut self,
+        id: WindowId,
+        position: winit::dpi::PhysicalPosition<f64>,
+        arrived_at: crate::time::Instant,
+    ) {
+        let _input = crate::input::time::scope(Some(arrived_at));
+        self.in_turn(|h| {
+            #[cfg(feature = "frame-profile")]
+            let logged = crate::frame::live_log::now();
+            let _stages = h.observability.scope_stages(None);
+            h.meter.waited();
+            if h.win.as_ref().is_none_or(|w| w.window.id() != id) || h.poll_gpu_loss() { return; }
+            #[cfg(target_os = "windows")]
+            h.sighted();
+            #[cfg(target_os = "macos")]
+            h.drain_macos_quick_look();
+            h.on_cursor_moved_inner(position, true);
+            h.publish();
+            #[cfg(target_os = "windows")]
+            h.sync_modal_tick();
+            #[cfg(feature = "frame-profile")]
+            crate::frame::live_log::input(logged);
+        });
+    }
+
     pub(super) fn on_cursor_moved(&mut self, position: winit::dpi::PhysicalPosition<f64>) {
+        self.on_cursor_moved_inner(position, false);
+    }
+
+    fn on_cursor_moved_inner(&mut self, position: winit::dpi::PhysicalPosition<f64>, verified_mouse: bool) {
         let Some(l) = self.win.as_mut() else { return };
-                let app = &mut *self.app;
+        let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
@@ -184,9 +240,13 @@ impl Host {
             }
         }
         #[cfg(target_os = "windows")]
-        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
-            crate::platform::win32::touch_input::current_promoted_telemetry(),
-        );
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(if verified_mouse {
+            None
+        } else {
+            crate::platform::win32::touch_input::current_promoted_telemetry()
+        });
+        #[cfg(not(target_os = "windows"))]
+        let _ = verified_mouse;
         let (redraw, drag_out) = cursor_moved_physical_core(
             app,
             &mut l.timer_frame,
@@ -217,6 +277,7 @@ impl Host {
     }
 
     pub(super) fn on_cursor_left(&mut self) {
+        super::super::clear_suppressed_scroll_hover(self.app.rt().residency_window_id());
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
@@ -673,6 +734,7 @@ enum ButtonTarget {
 }
 
 fn button_at(app: &mut dyn WindowApp, window: &Window, pressed: bool) -> ButtonTarget {
+    let suppressed = super::super::take_suppressed_scroll_hover(app.rt().residency_window_id());
     #[cfg(target_os = "windows")]
     if let Some((x, y)) = crate::platform::win32::press_point::current(window) {
         let Some(at) = app.map_physical_point(f64::from(x), f64::from(y)) else {
@@ -698,7 +760,13 @@ fn button_at(app: &mut dyn WindowApp, window: &Window, pressed: bool) -> ButtonT
         app.pointer_move(x, y);
         return ButtonTarget::At(x, y);
     }
-    if let Some((x, y)) = app.rt().pointer() { return ButtonTarget::At(x, y); }
+    if let Some((x, y)) = app.rt().pointer() {
+        if let Some((sx, sy)) = suppressed {
+            if (x, y) != (sx, sy) { app.pointer_move(sx, sy); }
+            return ButtonTarget::At(sx, sy);
+        }
+        return ButtonTarget::At(x, y);
+    }
     let Some((wx, wy)) = crate::input::drop_pointer::DropPointer::new().sample_window(window) else {
         return if pressed { ButtonTarget::OffPlane } else { ButtonTarget::ReleaseOffPlane };
     };

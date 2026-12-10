@@ -84,6 +84,49 @@ impl Rest {
             Rest::Rested | Rest::Idle => None,
         }
     }
+
+    /// Event-loop wake deadline for idle rest, omitted while an external pacer (display link or
+    /// swap-chain slot wait) is already waking the loop every frame, and quantized upward to
+    /// 1-second steps anchored at `soft_due` while unpaced (except when the remaining wait is at
+    /// most [`PRESSED_AFTER`], so low-memory rest never waits an extra second).
+    ///
+    /// While `paced` is true, active frames still step `RestEvent::Woke` each turn so
+    /// [`RestEffect::TrimUnused`] (`SUSTAINED_TRIM_AFTER`) continues firing on schedule, and the
+    /// remaining idle deadline arms automatically the turn pacing stops. While unpaced, 1-second
+    /// quantization keeps `ControlFlow::WaitUntil` constant across up to a full second of frames
+    /// instead of reprogramming the OS wait timer (`CFRunLoopTimerSetNextFireDate` / Win32 timer)
+    /// on every draw.
+    pub(crate) fn wake_deadline(self, paced: bool, now: Instant) -> Option<Instant> {
+        if paced {
+            return None;
+        }
+        match self {
+            Rest::Drawing { due, soft_due } => {
+                if due.saturating_duration_since(now) <= PRESSED_AFTER {
+                    Some(due)
+                } else {
+                    Some(quantize_due(due, soft_due))
+                }
+            }
+            Rest::Rested | Rest::Idle => None,
+        }
+    }
+}
+
+/// Rounds `due` upward to the next whole-second grid point anchored at `anchor`, preserving
+/// `due <= result < due + 1s`.
+fn quantize_due(due: Instant, anchor: Instant) -> Instant {
+    if due <= anchor {
+        let d = anchor.saturating_duration_since(due);
+        let floored = Duration::from_secs(d.as_secs());
+        anchor.checked_sub(floored).unwrap_or(due)
+    } else {
+        let d = due.saturating_duration_since(anchor);
+        let ceiled = Duration::from_secs(
+            d.as_secs().saturating_add(u64::from(d.subsec_nanos() != 0)),
+        );
+        anchor + ceiled
+    }
 }
 
 /// The one transition. A drawn frame sets the idle deadline afresh while keeping the sustained
@@ -306,5 +349,113 @@ mod tests {
         );
         assert_eq!(state, Rest::Idle);
         assert_eq!(state.deadline(), None);
+    }
+
+    #[test]
+    fn wake_deadline_suppressed_while_paced_and_restored_when_unpaced_with_sustained_trim() {
+        let t0 = crate::time::now();
+        let mut state = Rest::default();
+        assert_eq!(state.wake_deadline(false, t0), None);
+        assert_eq!(state.wake_deadline(true, t0), None);
+
+        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
+        assert_eq!(state.wake_deadline(true, t0), None, "paced window omits sliding rest timer");
+        assert_eq!(state.wake_deadline(false, t0), Some(t0 + REST_AFTER));
+
+        // 35 s of 120 Hz paced drawing keeps wake_deadline(true) == None while still firing
+        // TrimUnused at SUSTAINED_TRIM_AFTER via active Woke turns.
+        let frame_step = Duration::from_micros(8_333);
+        let mut elapsed = Duration::ZERO;
+        let mut trims = 0usize;
+        while elapsed < Duration::from_secs(35) {
+            elapsed += frame_step;
+            let now = t0 + elapsed;
+            let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
+            if !eff.is_empty() {
+                assert_eq!(eff, vec![RestEffect::TrimUnused]);
+                trims += 1;
+            }
+            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
+            assert_eq!(state.wake_deadline(true, now), None);
+        }
+        assert_eq!(trims, 1, "sustained TrimUnused still fires while paced");
+
+        // The instant pacing stops, wake_deadline(false) arms the remaining idle rest deadline.
+        let stop = t0 + elapsed;
+        let exact_due = state.deadline().expect("drawing deadline");
+        let armed = state.wake_deadline(false, stop).expect("unpaced wake deadline");
+        assert!(armed >= exact_due, "quantized deadline must never fire early");
+        assert!(
+            armed.saturating_duration_since(exact_due) < Duration::from_secs(1),
+            "quantized deadline must stay within 1 s of exact due",
+        );
+
+        // Waking at the armed deadline transitions directly to Idle in one wake.
+        assert_eq!(
+            step(&mut state, RestEvent::Woke { now: armed }).into_iter().collect::<Vec<_>>(),
+            vec![RestEffect::GiveBackUnused],
+        );
+        assert_eq!(state, Rest::Idle);
+        assert_eq!(state.wake_deadline(false, armed), None);
+        assert_eq!(state.wake_deadline(true, armed), None);
+    }
+
+    #[test]
+    fn unpaced_wake_deadline_quantizes_to_stable_one_second_steps_and_keeps_low_memory_exact() {
+        use super::PRESSED_AFTER;
+
+        let t0 = crate::time::now();
+        let mut state = Rest::default();
+        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
+
+        // Across 120 frames in (t0, t0 + 1s], wake_deadline(false) stays constant instead of
+        // reprogramming the OS wait timer every frame.
+        let mut distinct = Vec::new();
+        for frame in 1..=120u64 {
+            let now = t0 + Duration::from_millis(frame * 8);
+            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
+            let exact = state.deadline().expect("drawing deadline");
+            let wake = state.wake_deadline(false, now).expect("unpaced wake deadline");
+            assert!(wake >= exact);
+            assert!(wake.saturating_duration_since(exact) < Duration::from_secs(1));
+            if distinct.last() != Some(&wake) {
+                distinct.push(wake);
+            }
+        }
+        assert_eq!(
+            distinct.len(),
+            1,
+            "all frames within one second must share one WaitUntil deadline",
+        );
+
+        // Also exercise the due > soft_due branch (22 s of drawing pushes due past 30 s anchor).
+        let late = t0 + Duration::from_secs(22);
+        let mut late_distinct = Vec::new();
+        for frame in 1..=60u64 {
+            let now = late + Duration::from_millis(frame * 16);
+            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
+            let exact = state.deadline().expect("late drawing deadline");
+            let wake = state.wake_deadline(false, now).expect("late unpaced wake deadline");
+            assert!(wake >= exact);
+            assert!(wake.saturating_duration_since(exact) < Duration::from_secs(1));
+            if late_distinct.last() != Some(&wake) {
+                late_distinct.push(wake);
+            }
+        }
+        assert_eq!(
+            late_distinct.len(),
+            1,
+            "frames past soft_due within one second must also share one deadline",
+        );
+
+        // Under low-memory pressure (PRESSED_AFTER), wake_deadline skips upward quantization so
+        // memory reclamation never waits an extra second.
+        let pressed_at = late + Duration::from_millis(1234);
+        assert!(step(&mut state, RestEvent::Drew { now: pressed_at, low: true }).is_empty());
+        assert_eq!(
+            state.wake_deadline(false, pressed_at),
+            Some(pressed_at + PRESSED_AFTER),
+            "low-memory deadline must remain exact",
+        );
     }
 }
