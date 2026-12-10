@@ -13,6 +13,7 @@ use crate::el::Pin;
 use super::emit::{ListPlan, Plan};
 use super::*;
 
+mod overlay;
 mod solve;
 pub(super) use solve::dirty_boundary_ancestors_to_root;
 
@@ -57,13 +58,14 @@ impl RemountBoundaryBlocker {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct BoundaryCandidate {
     pub(super) old_scroll_idx: usize,
     pub(super) old_scroll_end: usize,
     pub(super) old_list_idx: usize,
     pub(super) start_text_epoch: u64,
     pub(super) scale_bits: u32,
+    pub(super) exterior_overlay_targets: Vec<overlay::ExteriorOverlayTarget>,
 }
 
 /// Linear exterior scanner and ancestor-dirtying stopper active during `EmitCtx::emit_range`.
@@ -78,6 +80,7 @@ pub(super) struct EmitBoundary {
     pub(super) blocker: Option<RemountBoundaryBlocker>,
     pub(super) any_kept_exterior_text: bool,
     pub(super) exterior_relayout_text: Vec<usize>,
+    pub(super) exterior_overlay_targets: Vec<overlay::ExteriorOverlayTarget>,
 }
 
 impl EmitBoundary {
@@ -93,6 +96,7 @@ impl EmitBoundary {
             blocker: None,
             any_kept_exterior_text: false,
             exterior_relayout_text: Vec::new(),
+            exterior_overlay_targets: c.exterior_overlay_targets,
         }
     }
 
@@ -122,11 +126,22 @@ impl EmitBoundary {
         if self.blocker.is_some() {
             return;
         }
-        self.record_exterior_node(n, new_idx);
+        self.record_exterior_node(old_idx, new_idx, n);
     }
 
-    fn record_exterior_node(&mut self, n: &Node, new_idx: usize) {
-        if n.has_portal_state() || n.ime_cursor() || n.is_secure() || node_has_boundary_hazard(n) {
+    fn record_exterior_node(&mut self, old_idx: usize, new_idx: usize, n: &Node) {
+        if n.has_portal_state()
+            && !overlay::match_moved_exterior_overlay_target(
+                &mut self.exterior_overlay_targets,
+                old_idx,
+                new_idx,
+                n,
+            )
+        {
+            self.set_blocker(RemountBoundaryBlocker::CrossBoundary);
+            return;
+        }
+        if n.ime_cursor() || n.is_secure() || node_has_boundary_hazard(n) {
             self.set_blocker(RemountBoundaryBlocker::CrossBoundary);
             return;
         }
@@ -590,6 +605,7 @@ impl Measurement<'_> {
         skipped_virtuals: &[String],
         skipped_items: &[String],
         skipped_indices: &[usize],
+        on_spine: &[bool],
         start_text_epoch: u64,
         env: RemountBoundaryEnv,
     ) -> Result<BoundaryCandidate, Option<RemountBoundaryBlocker>> {
@@ -727,6 +743,19 @@ impl Measurement<'_> {
             return Err(Some(RemountBoundaryBlocker::CrossBoundary));
         }
         validate_boundary_style_and_spine(self.layout, self.nodes, old_scroll_idx).map_err(Some)?;
+        let has_portal_warnings = self
+            .portal_warnings
+            .as_deref()
+            .is_some_and(|w| !w.warnings().is_empty());
+        let exterior_overlay_targets = overlay::validate_exterior_overlay_targets(
+            self.layout,
+            self.nodes,
+            on_spine,
+            old_scroll_idx,
+            old_scroll_end,
+            has_portal_warnings,
+        )
+        .map_err(Some)?;
 
         Ok(BoundaryCandidate {
             old_scroll_idx,
@@ -734,6 +763,7 @@ impl Measurement<'_> {
             old_list_idx: *old_list_idx,
             start_text_epoch,
             scale_bits: self.env.scale.to_bits(),
+            exterior_overlay_targets,
         })
     }
 }

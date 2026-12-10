@@ -12,6 +12,8 @@ mod boundary;
 #[cfg(test)]
 mod boundary_fallback_tests;
 #[cfg(test)]
+mod boundary_overlay_tests;
+#[cfg(test)]
 mod boundary_parity_tests;
 pub(super) mod eligibility;
 mod emit;
@@ -536,6 +538,7 @@ impl Measurement<'_> {
             &skipped_virtuals,
             &skipped_items,
             &skipped_indices,
+            &on_spine,
             start_text_epoch,
             boundary_env,
         ) {
