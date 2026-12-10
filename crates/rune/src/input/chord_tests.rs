@@ -468,3 +468,143 @@ fn chord_matches_folds_c0_ctrl_letters_and_preserves_modifiers() {
         KeyPlatform::Linux,
     ));
 }
+
+#[test]
+fn multi_scalar_non_ascii_text_uses_physical_fallback_and_preserves_guards() {
+    use crate::{Cx, Env, Key, KeyEvent, KeyModifierState, Mods, PhysicalKeyCode, Runtime, el::{El, el}};
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let logo = Mods { logo: true, ..Mods::default() };
+    let shift_ctrl = Mods { shift: true, ctrl: true, ..Mods::default() };
+
+    let shift_t = Chord::parse("shift+t").unwrap();
+    let shift_a = Chord::parse("shift+a").unwrap();
+    let shift_cyr_t = Chord::parse("shift+т").unwrap();
+    let shift_eacute = Chord::parse("shift+é").unwrap();
+    let bare_t = Chord::parse("t").unwrap();
+    let ctrl_t = Chord::parse("ctrl+t").unwrap();
+    let mod_t = Chord::parse("mod+t").unwrap();
+    let alt_t = Chord::parse("alt+t").unwrap();
+    let super_t = Chord::parse("super+t").unwrap();
+    let shift_hyper_t = Chord::parse("shift+hyper+t").unwrap();
+
+    // Positive: non-empty multi-scalar all-non-ASCII sequences (combining mark, Indic conjunct,
+    // Arabic ligature) on physical KeyT + Shift match "shift+t" on every platform.
+    let multi_non_ascii = [
+        "\u{0442}\u{0301}",         // Cyrillic т + combining acute
+        "\u{0915}\u{094d}\u{0937}", // Devanagari conjunct क्ष
+        "\u{0644}\u{0627}",         // Arabic lam-alef ligature لا
+    ];
+    for text in multi_non_ascii {
+        let ev = KeyEvent { key: Key::Text(text.into()), mods: shift };
+        for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
+            assert!(
+                shift_t.matches_with(&ev, None, Some(PhysicalKeyCode::KeyT), None, platform),
+                "{text:?} with KeyT should match shift+t on {platform:?}",
+            );
+            assert!(
+                shift_t.matches_with(&ev, Some('т'), Some(PhysicalKeyCode::KeyT), None, platform),
+                "{text:?} with non-ASCII base and KeyT should match shift+t on {platform:?}",
+            );
+            assert!(
+                shift_cyr_t.matches_with(&ev, Some('т'), Some(PhysicalKeyCode::KeyT), None, platform),
+                "{text:?} with base 'т' should match shift+т on {platform:?}",
+            );
+            assert!(
+                !shift_a.matches_with(&ev, None, Some(PhysicalKeyCode::KeyT), None, platform),
+                "{text:?} with KeyT must not match shift+a on {platform:?}",
+            );
+            assert!(
+                !shift_eacute.matches_with(&ev, None, Some(PhysicalKeyCode::KeyT), None, platform),
+                "{text:?} must not match non-ASCII chord via physical fallback on {platform:?}",
+            );
+            assert!(
+                !bare_t.matches_with(&ev, None, Some(PhysicalKeyCode::KeyT), None, platform),
+                "extra Shift must not match bare t on {platform:?}",
+            );
+            assert!(
+                !shift_t.matches_with(&ev, None, Some(PhysicalKeyCode::KeyA), None, platform),
+                "wrong physical key KeyA must not match shift+t on {platform:?}",
+            );
+            assert!(
+                !shift_t.matches_with(&ev, None, None, None, platform),
+                "missing physical key must not match shift+t on {platform:?}",
+            );
+        }
+    }
+
+    // Modifier checks: Ctrl, Alt, Super/Meta, Hyper, xkb_meta, missing Shift, extra Ctrl.
+    let conjunct = "\u{0915}\u{094d}\u{0937}";
+    let ev_plain = KeyEvent { key: Key::Text(conjunct.into()), mods: Mods::default() };
+    let ev_shift = KeyEvent { key: Key::Text(conjunct.into()), mods: shift };
+    let ev_ctrl = KeyEvent { key: Key::Text(conjunct.into()), mods: ctrl };
+    let ev_alt = KeyEvent { key: Key::Text(conjunct.into()), mods: alt };
+    let ev_logo = KeyEvent { key: Key::Text(conjunct.into()), mods: logo };
+    let ev_shift_ctrl = KeyEvent { key: Key::Text(conjunct.into()), mods: shift_ctrl };
+
+    for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
+        assert!(!shift_t.matches_with(&ev_plain, None, Some(PhysicalKeyCode::KeyT), None, platform));
+        assert!(!shift_t.matches_with(&ev_shift_ctrl, None, Some(PhysicalKeyCode::KeyT), None, platform));
+        assert!(ctrl_t.matches_with(&ev_ctrl, None, Some(PhysicalKeyCode::KeyT), None, platform));
+        assert!(!shift_t.matches_with(&ev_ctrl, None, Some(PhysicalKeyCode::KeyT), None, platform));
+        assert!(alt_t.matches_with(&ev_alt, None, Some(PhysicalKeyCode::KeyT), None, platform));
+        assert!(!shift_t.matches_with(&ev_alt, None, Some(PhysicalKeyCode::KeyT), None, platform));
+        assert!(super_t.matches_with(&ev_logo, None, Some(PhysicalKeyCode::KeyT), None, platform));
+        assert!(!shift_t.matches_with(&ev_logo, None, Some(PhysicalKeyCode::KeyT), None, platform));
+    }
+    assert!(mod_t.matches_with(&ev_ctrl, None, Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Linux));
+    assert!(mod_t.matches_with(&ev_ctrl, None, Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Windows));
+    assert!(!mod_t.matches_with(&ev_ctrl, None, Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Mac));
+    assert!(mod_t.matches_with(&ev_logo, None, Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Mac));
+    assert!(!mod_t.matches_with(&ev_logo, None, Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Linux));
+
+    let hyper_state = Some(KeyModifierState::default().with_hyper(true));
+    let xkb_meta_state = Some(KeyModifierState::default().with_xkb_meta(true));
+    assert!(shift_hyper_t.matches_with(&ev_shift, None, Some(PhysicalKeyCode::KeyT), hyper_state, KeyPlatform::Linux));
+    assert!(!shift_t.matches_with(&ev_shift, None, Some(PhysicalKeyCode::KeyT), hyper_state, KeyPlatform::Linux));
+    assert!(!shift_t.matches_with(&ev_shift, None, Some(PhysicalKeyCode::KeyT), xkb_meta_state, KeyPlatform::Linux));
+
+    // Negative: empty, multi-char ASCII, and mixed ASCII+non-ASCII text never trigger fallback.
+    for rejected in ["", "tt", "TT", "ab", "a\u{0301}", "\u{0301}a", "aé", "éa", "\u{0915}\u{094d}\u{0937}a", "\u{0644}\u{0627} "] {
+        let ev = KeyEvent { key: Key::Text(rejected.into()), mods: shift };
+        for base in [None, Some('t'), Some('т')] {
+            assert!(
+                !shift_t.matches_with(&ev, base, Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Linux),
+                "rejected {rejected:?} (base={base:?}) must not match shift+t",
+            );
+            assert!(
+                !shift_a.matches_with(&ev, base, Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Linux),
+                "rejected {rejected:?} (base={base:?}) must not match shift+a",
+            );
+        }
+    }
+
+    // Logical ASCII precedence: ASCII logical text or ASCII key_base never falls back to physical.
+    let ascii_a = KeyEvent { key: Key::Text("A".into()), mods: shift };
+    assert!(shift_a.matches_with(&ascii_a, None, Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Linux));
+    assert!(!shift_t.matches_with(&ascii_a, None, Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Linux));
+    assert!(shift_a.matches_with(&ev_shift, Some('a'), Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Linux));
+    assert!(!shift_t.matches_with(&ev_shift, Some('a'), Some(PhysicalKeyCode::KeyT), None, KeyPlatform::Linux));
+
+    // End-to-end Tx check: Runtime::key_with sets physical_key while Runtime::key leaves it None.
+    #[derive(Default)]
+    struct Seen {
+        hits: Vec<(bool, bool)>,
+    }
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El { el().size(40.0, 40.0) }
+    let mut rt = Runtime::new(Seen::default(), view, (40.0, 40.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, ev, tx| {
+        let chord_hit = Chord::parse("shift+t").unwrap().matches_tx_on(ev, tx, KeyPlatform::Linux);
+        let bind_hit = Keybind::new("shift+t").matches_tx_on(ev, tx, KeyPlatform::Linux);
+        s.hits.push((chord_hit, bind_hit));
+        true
+    });
+    rt.frame(0.0);
+
+    rt.key_with(ev_shift.clone(), PhysicalKeyCode::KeyT, None);
+    rt.key(ev_shift);
+    rt.frame(0.0);
+    assert_eq!(rt.state.hits, vec![(true, true), (false, false)]);
+}

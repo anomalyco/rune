@@ -311,3 +311,133 @@ fn chord_machine_attempt_fencing_and_exact_len_tracking() {
     assert_eq!(mismatch_changed, vec![ChordEffect::PendingChanged]);
     assert!(!machine.is_pending());
 }
+
+#[test]
+fn keymap_matches_multi_scalar_non_ascii_via_physical_fallback_and_ignores_ime_and_paste() {
+    use crate::{
+        ClipboardContent, Cx, El, Env, Ime, PhysicalKeyCode, Runtime, TextEdit, TextStyle, col, el,
+        text_input,
+    };
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    let shift_t = Chord::parse("shift+t").unwrap();
+    let ctx = KeyContext::new();
+    let km = Keymap::new()
+        .platform(KeyPlatform::Linux)
+        .bind("shift+t", "tool.text")
+        .bind("ctrl+k shift+t", "tool.text_chord");
+
+    fn stroke_with<'a>(
+        ev: &'a KeyEvent,
+        physical_key: Option<crate::PhysicalKeyCode>,
+        key_base: Option<char>,
+    ) -> StrokeRef<'a> {
+        StrokeRef {
+            ev,
+            key_base,
+            physical_key,
+            key_modifier_state: KeyModifierState::default(),
+            key_platform: Some(KeyPlatform::Linux),
+        }
+    }
+
+    // Positive: multi-scalar all-non-ASCII text matches via physical KeyT (single and multi-stroke).
+    let conjunct = KeyEvent { key: Key::Text("\u{0915}\u{094d}\u{0937}".into()), mods: shift };
+    let good = stroke_with(&conjunct, Some(PhysicalKeyCode::KeyT), None);
+    assert!(good.matches(&shift_t, KeyPlatform::Linux));
+    assert_eq!(
+        km.match_strokes(&[good], &ctx, &[&ctx]).exact,
+        vec![Some("tool.text".into())],
+    );
+
+    let combining = KeyEvent { key: Key::Text("\u{0442}\u{0301}".into()), mods: shift };
+    let ctrl_k = ctrl('k');
+    assert_eq!(
+        km.match_strokes(
+            &[stroke(&ctrl_k), stroke_with(&combining, Some(PhysicalKeyCode::KeyT), None)],
+            &ctx,
+            &[&ctx],
+        )
+        .exact,
+        vec![Some("tool.text_chord".into())],
+    );
+
+    // Negative: ASCII multi-char, mixed ASCII+non-ASCII, empty, wrong physical key, missing Shift,
+    // missing physical key, and ASCII logical base precedence.
+    for bad_ev in [
+        KeyEvent { key: Key::Text("tt".into()), mods: shift },
+        KeyEvent { key: Key::Text("a\u{0301}".into()), mods: shift },
+        KeyEvent { key: Key::Text("aé".into()), mods: shift },
+        KeyEvent { key: Key::Text(String::new()), mods: shift },
+        KeyEvent { key: Key::Text("\u{0915}\u{094d}\u{0937}".into()), mods: Mods::default() },
+    ] {
+        let s = stroke_with(&bad_ev, Some(PhysicalKeyCode::KeyT), None);
+        assert!(!s.matches(&shift_t, KeyPlatform::Linux), "must reject {:?}", bad_ev.key);
+        assert!(km.match_strokes(&[s], &ctx, &[&ctx]).exact.is_empty());
+    }
+    assert!(!stroke_with(&conjunct, Some(PhysicalKeyCode::KeyA), None).matches(&shift_t, KeyPlatform::Linux));
+    assert!(!stroke_with(&conjunct, None, None).matches(&shift_t, KeyPlatform::Linux));
+    assert!(!stroke_with(&conjunct, Some(PhysicalKeyCode::KeyT), Some('a')).matches(&shift_t, KeyPlatform::Linux));
+
+    // End-to-end Runtime: physical key press fires keymap action, while IME commit and paste do not.
+    #[derive(Default)]
+    struct AppState {
+        tool_hits: usize,
+        pasted: Vec<String>,
+        edit: TextEdit,
+    }
+    fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .size(240.0, 120.0)
+            .on_action_id("tool.text", |s: &mut AppState, _| {
+                s.tool_hits += 1;
+                true
+            })
+            .on_paste(|s: &mut AppState, text, _| s.pasted.push(text.to_owned()))
+            .child(el().key("canvas").size(200.0, 40.0).focusable(true).autofocus())
+            .child(
+                text_input(&s.edit, style)
+                    .single_line()
+                    .key("field")
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut AppState| &mut s.edit),
+            )
+    }
+
+    let rt_km = Keymap::new()
+        .platform(KeyPlatform::Linux)
+        .bind("shift+t", "tool.text");
+    let mut rt = Runtime::new(AppState::default(), view, (240.0, 120.0), Env::new(true, 1.0))
+        .with_keymap(rt_km);
+    rt.frame(0.0);
+
+    // Hardware key press on KeyT with multi-scalar non-ASCII text triggers the bound tool action.
+    rt.key_with(conjunct.clone(), PhysicalKeyCode::KeyT, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.tool_hits, 1);
+
+    // Bare key event with no physical key does not trigger the tool action.
+    rt.key(conjunct);
+    rt.frame(0.0);
+    assert_eq!(rt.state.tool_hits, 1);
+
+    // Paste delivers multi-scalar non-ASCII text to on_paste without firing the keymap action.
+    rt.update(|_, tx| tx.request_paste());
+    let reqs = rt.take_paste_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(rt.complete_paste(reqs[0].id, Some(ClipboardContent::new("\u{0915}\u{094d}\u{0937}"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.tool_hits, 1);
+    assert_eq!(rt.state.pasted, vec!["\u{0915}\u{094d}\u{0937}"]);
+
+    // IME commit inserts into a focused text field without firing the keymap action.
+    let (fx, fy) = rt.find("field").unwrap();
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    rt.ime(Ime::Commit("\u{0915}\u{094d}\u{0937}".into()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.tool_hits, 1);
+    assert_eq!(rt.state.edit.text, "\u{0915}\u{094d}\u{0937}");
+}
