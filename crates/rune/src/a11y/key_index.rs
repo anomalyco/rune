@@ -170,7 +170,7 @@ impl<'a> Relations<'a> {
             .and_then(|m| m.active.as_deref())
             .and_then(|_| rels.active_descendant(view, i))
             .and_then(NodeIx::from_usize);
-        let portal_owned = if n.owns_portal() && !n.is_secure() {
+        let portal_owned: Box<[u32]> = if n.owns_portal() && !n.is_secure() {
             rels.portal_owned(view, i)
                 .into_iter()
                 .filter_map(|idx| u32::try_from(idx).ok())
