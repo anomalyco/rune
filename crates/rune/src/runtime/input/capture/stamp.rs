@@ -60,6 +60,19 @@ impl InteractionStamp {
     const fn flag(self, bit: u32) -> bool {
         (self.flags.get() & bit) != 0
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn captured_hash(&self) -> Option<u64> {
+        self.flag(FLAG_HAS_CAPTURED).then_some(self.captured_hash)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn hover_captured_hash(&self) -> Option<u64> {
+        self.flag(FLAG_HAS_HOVER_CAPTURED)
+            .then_some(self.hover_captured_hash)
+    }
 }
 
 impl crate::runtime::RuntimeCore {
