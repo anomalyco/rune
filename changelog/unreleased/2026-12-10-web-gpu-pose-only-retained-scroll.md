@@ -1,0 +1,1 @@
+- Wire `rune-present` (`InlinePresenter`) and the 16-byte GPU pose-only retained scroll fast path into `platform/web` for WebGPU and WebGL2, including surface-reconfigure invalidation, device/context-loss retirement, CPU-canvas fallback continuity, and presenter wake deadlines.
