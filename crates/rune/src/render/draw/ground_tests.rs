@@ -249,8 +249,8 @@ fn cleared_ground_range_enforces_exact_match_and_fail_closed_guards() {
         );
     }
 
-    // Valid sRGB-twin swapchain view (`Bgra8Unorm` view on `Bgra8UnormSrgb` texture) still skips.
-    let twin_target = PassTarget {
+    // sRGB-suffix texture/pass mismatches fail closed (`wgpu::TextureView` does not expose view format).
+    let srgb_tex_as_unorm = PassTarget {
         renderer_format: F::Bgra8Unorm,
         pass_format: F::Bgra8Unorm,
         tex_format: F::Bgra8UnormSrgb,
@@ -258,7 +258,16 @@ fn cleared_ground_range_enforces_exact_match_and_fail_closed_guards() {
         tex_size: vp,
         plain_tex: true,
     };
-    assert_eq!(cleared_ground_range(srgb_ground, true, twin_target, false, true, &clear_srgb, 0..5), 1..5);
+    assert_eq!(cleared_ground_range(srgb_ground, true, srgb_tex_as_unorm, false, true, &clear_srgb, 0..5), 0..5);
+    let unorm_tex_as_srgb = PassTarget {
+        renderer_format: F::Bgra8UnormSrgb,
+        pass_format: F::Bgra8UnormSrgb,
+        tex_format: F::Bgra8Unorm,
+        viewport: vp,
+        tex_size: vp,
+        plain_tex: true,
+    };
+    assert_eq!(cleared_ground_range(lin_ground, false, unorm_tex_as_srgb, false, true, &clear_lin, 0..5), 0..5);
 
     // Active native surfaces, non-"vs" entry, sub-ranges starting > 0, empty range, or missing ground never skip.
     assert_eq!(cleared_ground_range(srgb_ground, true, base_target, true, true, &clear_srgb, 0..5), 0..5);
@@ -354,6 +363,7 @@ mod gpu_tests {
             (F::Bgra8Unorm, true),
             (F::Bgra8UnormSrgb, false),
             (F::Rgba16Float, false),
+            (F::Rgb10a2Unorm, false),
         ] {
             let mut rt = Runtime::new((), view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
             rt.set_srgb_blend(srgb_blend);
@@ -419,7 +429,7 @@ mod gpu_tests {
         let size = (32u32, 24u32);
         let mut atlas = crate::text::Atlas::new();
 
-        // 1. Raw target-byte parity at 8-bit UNORM, 8-bit sRGB, and Rgba16Float quantization boundaries.
+        // 1. Raw target-byte parity at 8-bit UNORM, 8-bit sRGB, 10-bit UNORM, and Rgba16Float quantization boundaries.
         let unorm_fills: &[[f32; 4]] = &[
             [0.0, 1.0 / 255.0, 254.0 / 255.0, 1.0],
             [0.5, 127.0 / 255.0, 128.0 / 255.0, 1.0],
@@ -429,6 +439,11 @@ mod gpu_tests {
             [0.0, 0.0031308, 0.212, 1.0],
             [0.216, 0.75, 0.99, 1.0],
             [0.001, 0.18, 0.92, 1.0],
+        ];
+        let rgb10_fills: &[[f32; 4]] = &[
+            [0.0, 1.0 / 1023.0, 1022.0 / 1023.0, 1.0],
+            [0.5, 511.0 / 1023.0, 512.0 / 1023.0, 1.0],
+            [511.49 / 1023.0, 511.51 / 1023.0, 0.51 / 1023.0, 1.0],
         ];
         let f16_fills: &[[f32; 4]] = &[
             [1.25, -0.0625, 0.5, 1.0],
@@ -440,6 +455,7 @@ mod gpu_tests {
             (F::Bgra8Unorm, unorm_fills),
             (F::Rgba8UnormSrgb, srgb_fills),
             (F::Bgra8UnormSrgb, srgb_fills),
+            (F::Rgb10a2Unorm, rgb10_fills),
             (F::Rgba16Float, f16_fills),
         ] {
             let mut renderer = Renderer::new(&gpu.device, format);
@@ -510,12 +526,12 @@ mod gpu_tests {
         let bgra_target = Offscreen::with_format(&gpu.device, size.0, size.1, F::Bgra8Unorm);
         assert_eq!(r.cleared_range(&bgra_target.view, &wgpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT, 0..2), 0..2);
 
-        // 4. Valid sRGB-twin swapchain view (`Bgra8Unorm` view over `Bgra8UnormSrgb` texture) still skips.
+        // 4. Default `Bgra8UnormSrgb` view (and sRGB-twin texture/pass mismatch) passed as `Bgra8Unorm` fails closed.
         let mut r_bgra = Renderer::new(&gpu.device, F::Bgra8Unorm);
         r_bgra.set_glyph_pack_telemetry(true);
         r_bgra.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &pair, size);
-        let twin_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ground-srgb-twin"),
+        let srgb_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ground-srgb-mismatch"),
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
@@ -524,15 +540,21 @@ mod gpu_tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[F::Bgra8Unorm],
         });
-        let twin_view = twin_tex.create_view(&wgpu::TextureViewDescriptor {
+        let default_srgb_view = srgb_tex.create_view(&Default::default());
+        assert_eq!(
+            r_bgra.cleared_range(&default_srgb_view, &wgpu::LoadOp::Clear(wgpu_color(bg)), F::Bgra8Unorm, 0..2),
+            0..2,
+            "default Bgra8UnormSrgb view passed as Bgra8Unorm must not skip",
+        );
+        let twin_view = srgb_tex.create_view(&wgpu::TextureViewDescriptor {
             format: Some(F::Bgra8Unorm),
             ..Default::default()
         });
-        assert_eq!(r_bgra.cleared_range(&twin_view, &wgpu::LoadOp::Clear(wgpu_color(bg)), F::Bgra8Unorm, 0..2), 1..2);
+        assert_eq!(r_bgra.cleared_range(&twin_view, &wgpu::LoadOp::Clear(wgpu_color(bg)), F::Bgra8Unorm, 0..2), 0..2);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         r_bgra.draw(&mut enc, &twin_view, bg);
         r_bgra.submit(&gpu.queue, enc);
-        assert_eq!(r_bgra.take_glyph_pack_stats().emitted_instances, 1);
+        assert_eq!(r_bgra.take_glyph_pack_stats().emitted_instances, 2);
     }
 
     #[test]

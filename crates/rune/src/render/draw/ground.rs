@@ -160,13 +160,15 @@ fn cleared_ground_range(
     let (wgpu::LoadOp::Clear(clear), Some(ground)) = (load, ground) else {
         return range;
     };
+    // `wgpu::TextureView` does not expose its view format, so require exact texture-to-pass format
+    // equality (blocking mismatched `*Srgb` default views while matching standard swapchains/targets).
     let target_ok = target.plain_tex
         && target.viewport.0 > 0
         && target.viewport.1 > 0
         && target.viewport == ground.viewport
         && target.tex_size == target.viewport
         && target.pass_format == target.renderer_format
-        && target.tex_format.remove_srgb_suffix() == target.pass_format.remove_srgb_suffix();
+        && target.tex_format == target.pass_format;
     if !target_ok
         || ground.srgb_blend != srgb_blend
         || !format_matches_blend(target.pass_format, srgb_blend)
