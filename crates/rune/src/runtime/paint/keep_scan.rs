@@ -737,7 +737,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(ps: &mut state::PaintState, li
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
     shrink_map(&mut ps.edge_top, 32);
     shrink_vec(&mut ps.seen, nf); shrink_vec(&mut ps.turn_scratch, 16); shrink_vec(&mut ps.unturned_drawn, 16);
-    shrink_vec(&mut ps.self_origin_delta, 16); shrink_vec(&mut ps.offset_snap_now, 16); shrink_vec(&mut ps.row_lifts, 16);
+    shrink_vec(&mut ps.self_origin_delta, 16); shrink_vec(&mut ps.offset_snap_now, 16); shrink_vec(&mut ps.row_lifts, 16); shrink_vec(&mut ps.flight_rests, 16);
     shrink_vec(&mut ps.layer_paint_order, 32); shrink_vec(&mut ps.lifted_anchors, 16); shrink_vec(&mut ps.dissolve_scratch, 32);
     shrink_clear(&mut ps.glyph_scratch, 64); shrink_clear(&mut ps.deco_scratch, 32); shrink_clear(&mut ps.piece_spans_scratch, 32);
     shrink_clear(&mut ps.pill_icons_scratch, 16); shrink_clear(&mut ps.pill_images_scratch, 16);

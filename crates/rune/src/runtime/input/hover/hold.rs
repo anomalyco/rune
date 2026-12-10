@@ -28,6 +28,8 @@ pub(in crate::runtime) struct HoverHold {
     pub(super) active_alone: Option<NodeId>,
     /// `active_alone` candidate precomputed alongside `flips` during `refresh_hover_for_build`.
     pub(super) pending_alone: Option<NodeId>,
+    /// Pre-commit hover flips carried across a tree-mutating commit (`carry.rs`).
+    pub(super) carried: super::carry::CarriedInteraction,
     #[cfg(test)]
     pub(in crate::runtime) interaction_passes: usize,
 }
@@ -64,6 +66,15 @@ impl HoverHold {
     /// Layout settled: a released hold may hold again.
     pub(super) fn settled(&mut self) {
         if self.hold == Hold::Released { self.hold = Hold::Free; }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_carried(&self) -> bool { self.carried.ready }
+
+    pub(in crate::runtime) fn rest(&mut self) {
+        use crate::runtime::rest::shrink_vec;
+        shrink_vec(&mut self.shared_hovered, 8);
+        shrink_vec(&mut self.carried.flips, 8);
     }
 }
 
@@ -130,7 +141,7 @@ pub(super) fn scroll_hand_carries(s: &ScrollState, now: f64) -> bool {
 
 /// Viewport `s` moves content under a still pointer at `now`: a glide, a hand scroll, an app's
 /// instant scrolls frame after frame (a glide it steps itself), or slack letting rows down.
-pub(super) fn scroll_carries(s: &ScrollState, now: f64) -> bool {
+fn scroll_carries(s: &ScrollState, now: f64) -> bool {
     s.glide().is_some() || s.x.carried() || s.hold_at(now) || s.slack.moving() || scroll_hand_carries(s, now)
 }
 
@@ -159,7 +170,7 @@ pub(super) fn track_active_id(active: &mut Vec<NodeId>, id: NodeId) {
 }
 
 #[inline]
-fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
+pub(super) fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
     match curves {
         Some((enter, exit)) => if active { enter } else { exit },
         None => if active { crate::tok::motion::INSTANT.into() } else { crate::tok::motion::INSTANT_EXIT.into() },
@@ -243,7 +254,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn hover_scale_enabled(&self, i: usize) -> bool {
+    pub(super) fn hover_scale_enabled(&self, i: usize) -> bool {
         self.allowed(i) && !(self.tree.has_disabled && self.node_disabled(i))
     }
 
@@ -349,5 +360,81 @@ impl RuntimeCore {
                 && (self.tree.has_hover_share
                     || self.kbd.focus.keyboard()
                     || self.group_above(i).is_some_and(|g| paint_seen[g])))
+    }
+
+    /// A matched flight drawn under the pointer that also lands under it brings its element
+    /// to the pointer rather than sweeping unrelated content past it.
+    fn flies_to_pointer(&self, k: usize) -> bool {
+        if self.pointer.left() || self.motion.flying.is_empty() || self.paint.flight_rests.is_empty() {
+            return false;
+        }
+        let Some((x, y)) = self.pointer.pos else { return false };
+        let id = self.tree.nodes[k].id;
+        if !self.motion.flying.iter().any(|f| f.0 == id) {
+            return false;
+        }
+        let Some(&(_, rest)) = self.paint.flight_rests.iter().find(|&&(fid, _)| fid == id) else {
+            return false;
+        };
+        let Some(&d) = self.paint.drawn.get(k) else { return false };
+        x >= d[0] && x < d[0] + d[2] && y >= d[1] && y < d[1] + d[3]
+            && x >= rest[0] && x < rest[2] && y >= rest[1] && y < rest[3]
+    }
+
+    /// Whether `k`'s `prop::FRAME` spring moves `child` (or `k` itself, when `child` is `None`).
+    fn frame_carries(&self, k: usize, child: Option<usize>) -> bool {
+        let store = self.scene.store();
+        let n = &self.tree.nodes[k];
+        let id = n.id;
+        if !store.is_animating(id, prop::FRAME) { return false; }
+        let Some(c) = child else { return true };
+        let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
+            || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
+            || (crate::runtime::paint::build::pose::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
+            || n.vis.has_affine() || presented_rotate_y(&self.scene, n) != 0.0 || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
+        if scaled_or_turned { return true; }
+        let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };
+        let ride_y = self.scene.ride_vertical(self.tree.nodes[c].id);
+        let y_moves = if ride_y >= 1.0 {
+            store.is_lane_animating(id, prop::FRAME, 3)
+        } else if ride_y > 0.0 {
+            store.is_lane_animating(id, prop::FRAME, 1) || store.is_lane_animating(id, prop::FRAME, 3)
+        } else {
+            store.is_lane_animating(id, prop::FRAME, 1)
+        };
+        store.is_lane_animating(id, prop::FRAME, x_lane) || y_moves
+    }
+
+    /// Element `i` is carried by moving layout.
+    pub(super) fn layout_carries(&self, i: usize) -> bool {
+        let store = self.scene.store();
+        let mut at = Some(i);
+        let mut child = None;
+        while let Some(k) = at {
+            let id = self.tree.nodes[k].id;
+            let moves = self.frame_carries(k, child)
+                || store.is_animating(id, prop::OFFSET)
+                || store.is_animating(id, prop::TRAVEL);
+            if (moves && !self.flies_to_pointer(k))
+                || (!self.motion.stacks.is_empty() && self.motion.stacks.get(&id).is_some_and(|s| s.moving))
+                || (!self.motion.grows.is_empty() && self.motion.grows.get(&id).is_some_and(|g| g.moving()))
+                || (!self.scroll.scrolls.is_empty() && self.scroll.scrolls.get(&id).is_some_and(|s| scroll_carries(s, self.clock)))
+            {
+                return true;
+            }
+            child = Some(k);
+            at = self.tree.nodes[k].parent();
+        }
+        false
+    }
+
+    /// Any layout moving at all: the running stacks, growths, glides, flights and spring tracks.
+    pub(in crate::runtime::input) fn layout_moving(&self) -> bool {
+        let layout = [prop::FRAME.id, prop::OFFSET.id, prop::TRAVEL.id];
+        !self.motion.flying.is_empty()
+            || self.motion.stacks.values().any(|s| s.moving)
+            || self.motion.grows.values().any(|g| g.moving())
+            || self.scroll.scrolls.values().any(|s| scroll_carries(s, self.clock))
+            || (self.scene.store().active_len() > 0 && self.scene.store().active().any(|(_, p)| layout.contains(&p)))
     }
 }

@@ -236,7 +236,8 @@ pub(in crate::runtime) fn flight_rest_delta(
 }
 
 /// Screen-space edges of a lifted matched flight, blending straight from its take-off rect at
-/// `travel = 0` to its resting rect under `dest` at `travel = 1`.
+/// `travel = 0` to its resting rect under `dest` at `travel = 1`. When `rests` is `Some`,
+/// records the flight's resting landing edges in screen points.
 #[inline(always)]
 pub(super) fn flight_frame(
     scene: &Scene,
@@ -245,6 +246,7 @@ pub(super) fn flight_frame(
     own_sc: f32,
     row_h: f32,
     dest: FlightDest,
+    rests: Option<&mut Vec<(NodeId, [f32; 4])>>,
 ) -> [f32; 4] {
     let mut cur = p.rect.edges();
     if row_h >= 0.0 {
@@ -253,6 +255,16 @@ pub(super) fn flight_frame(
     cur[1] += dest.root_dy;
     cur[3] += dest.root_dy;
     let delta = flight_rest_delta(scene, n, p.rect, own_sc, row_h, dest.held, dest.dxy, dest.anc_off, dest.root_dy);
+    if let Some(rests) = rests
+        && let Some(end) = scene.path_end(n.id)
+    {
+        let own_off = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let mut e = end.translated(own_off).edges();
+        if row_h >= 0.0 {
+            e[3] = e[1] + row_h;
+        }
+        rests.push((n.id, [e[0] + delta[0], e[1] + dest.root_dy + delta[1], e[2] + delta[2], e[3] + dest.root_dy + delta[3]]));
+    }
     if delta == [0.0; 4] {
         return cur;
     }

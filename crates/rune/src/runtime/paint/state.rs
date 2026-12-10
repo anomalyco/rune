@@ -97,6 +97,8 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) offset_snap_now: Vec<Option<[f32; 2]>>,
     /// Growth rows whose contents draw lifted this frame (`GrowTrack::hide_above`): index, points.
     pub(super) row_lifts: Vec<(usize, f32)>,
+    /// Screen-space landing edges (`[x0, y0, x1, y1]` in points) for active matched flights painted this frame.
+    pub(in crate::runtime) flight_rests: Vec<(NodeId, [f32; 4])>,
     /// Only nonempty when retained exit nodes or matched flights make storage order differ
     /// from paint order.
     pub(super) layer_paint_order: Vec<usize>,
@@ -245,6 +247,7 @@ impl PaintState {
             self_origin_delta: Vec::new(),
             offset_snap_now: Vec::new(),
             row_lifts: Vec::new(),
+            flight_rests: Vec::new(),
             layer_paint_order: Vec::new(),
             layer_order_gen: 0,
             lifted_anchors: Vec::new(),
@@ -319,7 +322,7 @@ impl PaintState {
         vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen)
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
             + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs) + vb(&self.backdrop_filters)
-            + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts)
+            + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts) + vb(&self.flight_rests)
             + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
             + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks) + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
             + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch) + vb(&self.piece_spans_scratch)
@@ -366,6 +369,7 @@ impl PaintState {
         self.self_origin_delta = Vec::new();
         self.offset_snap_now = Vec::new();
         self.row_lifts = Vec::new();
+        self.flight_rests = Vec::new();
         self.layer_paint_order = Vec::new();
         self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
         self.lifted_anchors = Vec::new();

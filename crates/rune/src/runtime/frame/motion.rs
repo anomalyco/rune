@@ -106,6 +106,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn step_motion(&mut self, app: &mut dyn AppDriver, dt: f64, instant_scroll: bool) -> bool {
+        if self.pointer.hover_hold.has_carried() { self.land_carried_interaction(); }
         self.motion.loops_stepped();
         let manual = app.playground_mut().map_or(0.0, crate::runtime::driver::PlaygroundDriver::take_step);
         let step = if manual > 0.0 { manual } else { dt * self.time_scale as f64 };

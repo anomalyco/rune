@@ -796,6 +796,7 @@ impl RuntimeCore {
 
     /// A frame's commit for `why` (`CommitWhy` bits).
     pub(in crate::runtime) fn commit_for(&mut self, app: &mut dyn AppDriver, tx: &Tx, why: u16) {
+        self.carry_interaction();
         self.commit.begin_watch(why);
         self.commit(app, tx);
         self.commit.end_watch();
