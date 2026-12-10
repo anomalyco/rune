@@ -537,6 +537,9 @@ impl Host {
         let inspect_active = inspect_socket || args.inspect_socket.is_some();
         #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
         let inspect_active = false;
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        let inspect_background_lock =
+            inspect_active && args.inspect_background && crate::tooling::dev_tooling_enabled();
         let virtual_file_dialogs = crate::file_dialog::Presenter::virtual_dialogs_for(
             crate::tooling::dev_tooling_enabled(),
             inspect_active,
@@ -673,7 +676,7 @@ impl Host {
             window_script,
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             inspect: crate::tooling::inspect_socket::HostInspectState {
-                background_lock: inspect_active && args.inspect_background && crate::tooling::dev_tooling_enabled(),
+                background_lock: inspect_background_lock,
                 ..Default::default()
             },
             meter,

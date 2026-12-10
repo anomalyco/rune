@@ -246,10 +246,14 @@ impl InspectBridge {
             );
             return;
         }
+        #[cfg(target_os = "macos")]
+        let released_background_lock = self.background_locked || host.inspect.background_lock;
         self.background_locked = false;
         host.inspect.background_lock = false;
         #[cfg(target_os = "macos")]
-        crate::platform::macos::set_dock_icon(true);
+        if released_background_lock {
+            crate::platform::macos::set_dock_icon(true);
+        }
         if let Some(w) = &mut host.win {
             w.show(true);
         }
@@ -587,9 +591,14 @@ impl InspectBridge {
                 .unwrap_or(now);
 
             let Some(host) = find_host_by_key_mut(hosts, &rec.recorder.window) else {
-                rec.recorder.shutdown();
+                rec.recorder.stop_detached();
                 continue;
             };
+            if !host.can_offscreen_render() && host.win.is_none() {
+                rec.capture_in_flight.store(false, Ordering::Release);
+                rec.recorder.repeat_last_frame();
+                continue;
+            }
             if rec.capture_in_flight.swap(true, Ordering::AcqRel) {
                 rec.recorder.repeat_last_frame();
                 continue;
@@ -610,10 +619,16 @@ impl InspectBridge {
                 }),
             );
             if host.is_occluded_for_inspect() && host.can_offscreen_render() {
-                let _rendered = render_inspect_offscreen_frame(host, &mut self.offscreen, now);
+                if !render_inspect_offscreen_frame(host, &mut self.offscreen, now) {
+                    rec.capture_in_flight.store(false, Ordering::Release);
+                    rec.recorder.repeat_last_frame();
+                }
             } else if let Some(w) = &host.win {
                 w.request_redraw();
                 arm_snap_fallback_in(&mut self.snap_fallbacks, &rec.recorder.window, now);
+            } else {
+                rec.capture_in_flight.store(false, Ordering::Release);
+                rec.recorder.repeat_last_frame();
             }
         }
     }

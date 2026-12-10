@@ -219,12 +219,22 @@ fn recording_path_validation_rejects_traversal_and_enforces_caps() {
         assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS, "bad={bad}");
     }
 
-    // GIF ffmpeg args include palette filter and dash-prefixed output safety.
-    let gif_args =
-        ffmpeg_args_for_recording(Path::new("-clip.gif"), RecordFormat::Gif, (320, 200), 15.0, false)
-            .expect("gif args");
-    assert!(gif_args.iter().any(|a| a.contains("palettegen")));
-    assert_eq!(gif_args.last().map(String::as_str), Some("./-clip.gif"));
+    // All recording formats pass -n (never -y) so ffmpeg never overwrites existing files.
+    for (file, fmt) in [
+        ("clip.mp4", RecordFormat::Mp4),
+        ("clip.mov", RecordFormat::Mov),
+        ("clip.webm", RecordFormat::Webm),
+        ("-clip.gif", RecordFormat::Gif),
+    ] {
+        let args = ffmpeg_args_for_recording(Path::new(file), fmt, (320, 200), 15.0, false)
+            .unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(args.iter().any(|a| a == "-n"), "{file}: expected -n in {args:?}");
+        assert!(!args.iter().any(|a| a == "-y"), "{file}: unexpected -y in {args:?}");
+        if fmt == RecordFormat::Gif {
+            assert!(args.iter().any(|a| a.contains("palettegen")));
+            assert_eq!(args.last().map(String::as_str), Some("./-clip.gif"));
+        }
+    }
 
     // RGBA frame fit handles resize without panicking.
     let src = vec![255u8; 4 * 4 * 4];
@@ -404,4 +414,101 @@ fn inspect_background_cli_env_relaunch_and_macos_launch_policy() {
     assert!(!bg.accessory_policy);
     assert!(!bg.takes_activation());
     assert!(!bg.activate_ignoring_other_apps());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recording_output_target_rejects_existing_outside_and_symlinked_parents() {
+    use super::recording::check_output_target;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "rune-inspect-rec-sec-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create test temp root");
+    let _cleanup = Cleanup(root.clone());
+
+    // Fresh paths inside temp_dir (including missing nested subdirectories) are allowed.
+    check_output_target(&root.join("fresh.mp4")).expect("fresh temp path allowed");
+    check_output_target(&root.join("nested/sub/fresh.webm"))
+        .expect("fresh nested temp path allowed");
+
+    // Existing file must never be overwritten.
+    let existing = root.join("existing.mp4");
+    std::fs::write(&existing, b"keep").expect("write existing file");
+    let err = check_output_target(&existing).expect_err("existing file must be rejected");
+    assert!(
+        err.contains("existing file"),
+        "unexpected existing-file error: {err}"
+    );
+
+    // Existing directory must be rejected.
+    let real_dir = root.join("real_dir");
+    std::fs::create_dir_all(&real_dir).expect("create real_dir");
+    assert!(
+        check_output_target(&real_dir).is_err(),
+        "directory target must be rejected"
+    );
+
+    // Paths outside both cwd and temp_dir must be rejected.
+    #[cfg(unix)]
+    let outside = Path::new("/usr/rune-inspect-outside-test.mp4");
+    #[cfg(windows)]
+    let outside = Path::new(r"C:\Windows\rune-inspect-outside-test.mp4");
+    #[cfg(any(unix, windows))]
+    {
+        let err = check_output_target(outside).expect_err("outside cwd/temp path must be rejected");
+        assert!(
+            err.contains("current working directory or temp directory"),
+            "unexpected outside-path error: {err}"
+        );
+    }
+
+    // Any symlinked ancestor (direct parent or higher) must be rejected.
+    let sym_dir = root.join("sym_dir");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).expect("create symlinked parent");
+        let err = check_output_target(&sym_dir.join("clip.mp4"))
+            .expect_err("direct symlinked parent must be rejected");
+        assert!(err.contains("symlink"), "unexpected symlink error: {err}");
+        let err2 = check_output_target(&sym_dir.join("missing_child/clip.mp4"))
+            .expect_err("ancestor symlink above missing subdir must be rejected");
+        assert!(err2.contains("symlink"), "unexpected ancestor symlink error: {err2}");
+
+        let dangling_leaf = root.join("dangling.mp4");
+        std::os::unix::fs::symlink(root.join("nonexistent.mp4"), &dangling_leaf)
+            .expect("create dangling leaf symlink");
+        let err3 = check_output_target(&dangling_leaf)
+            .expect_err("dangling leaf symlink must be rejected");
+        assert!(err3.contains("symlink"), "unexpected leaf symlink error: {err3}");
+        let _ = std::fs::remove_file(&dangling_leaf);
+        let _ = std::fs::remove_file(&sym_dir);
+    }
+    #[cfg(windows)]
+    {
+        let linked = std::os::windows::fs::symlink_dir(&real_dir, &sym_dir).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&sym_dir)
+                .arg(&real_dir)
+                .status()
+                .is_ok_and(|s| s.success());
+        assert!(linked, "failed to create Windows symlink or directory junction for test");
+        let err = check_output_target(&sym_dir.join("clip.mp4"))
+            .expect_err("direct symlink/junction parent must be rejected");
+        assert!(err.contains("symlink"), "unexpected symlink error: {err}");
+        let err2 = check_output_target(&sym_dir.join("missing_child/clip.mp4"))
+            .expect_err("ancestor symlink/junction above missing subdir must be rejected");
+        assert!(err2.contains("symlink"), "unexpected ancestor symlink error: {err2}");
+        let _ = std::fs::remove_dir(&sym_dir);
+    }
 }

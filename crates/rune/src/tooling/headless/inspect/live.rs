@@ -311,7 +311,7 @@ impl HeadlessInspectBridge {
                 .checked_add(rec.recorder.frame_interval)
                 .unwrap_or(now);
             let Some(idx) = find_window_index(pool, &rec.recorder.window) else {
-                rec.recorder.shutdown();
+                rec.recorder.stop_detached();
                 continue;
             };
             if !pool.windows[idx].visible() {

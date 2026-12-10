@@ -779,5 +779,7 @@ mod native {
 pub(crate) use native::{
     CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle, SnapWriteJob, SnapWriter,
 };
+#[cfg(any(unix, windows))]
+pub(super) use native::serve_client;
 #[cfg(windows)]
-pub(super) use native::{serve_client, write_json_line};
+pub(super) use native::write_json_line;

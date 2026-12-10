@@ -100,12 +100,24 @@ pub(crate) fn validate_recording_path(raw: &str) -> Result<(PathBuf, RecordForma
         ));
     }
     let path = Path::new(raw);
+    let mut has_prefix = false;
+    let mut has_root = false;
     for comp in path.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(format!(
-                "record.start \"path\" must not contain parent-directory (..) traversal: {raw:?}"
-            ));
+        match comp {
+            Component::ParentDir => {
+                return Err(format!(
+                    "record.start \"path\" must not contain parent-directory (..) traversal: {raw:?}"
+                ));
+            }
+            Component::Prefix(_) => has_prefix = true,
+            Component::RootDir => has_root = true,
+            _ => {}
         }
+    }
+    if has_prefix && !has_root {
+        return Err(format!(
+            "record.start \"path\" must not be a drive-relative path: {raw:?}"
+        ));
     }
     if raw.ends_with('/') || raw.ends_with('\\') {
         return Err(format!(
@@ -142,7 +154,18 @@ pub(crate) fn ffmpeg_args_for_recording(
 ) -> Result<Vec<String>, String> {
     match format {
         RecordFormat::Mp4 | RecordFormat::Mov | RecordFormat::Webm => {
-            crate::tooling::record::ffmpeg_args(path, size, fps, seekable)
+            let mut args = crate::tooling::record::ffmpeg_args(path, size, fps, seekable)?;
+            let mut replaced = false;
+            for arg in &mut args {
+                if arg == "-y" {
+                    *arg = "-n".to_owned();
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                args.insert(0, "-n".to_owned());
+            }
+            Ok(args)
         }
         RecordFormat::Gif => {
             let mut args: Vec<String> = [
@@ -150,7 +173,7 @@ pub(crate) fn ffmpeg_args_for_recording(
                 "-loglevel",
                 "error",
                 "-nostdin",
-                "-y",
+                "-n",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -274,11 +297,12 @@ pub(crate) fn fit_rgba_frame(
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 mod native {
+    use std::collections::VecDeque;
     use std::io::Write;
-    use std::path::Path;
+    use std::path::{Component, Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -307,12 +331,56 @@ mod native {
     enum RecordMsg {
         Frame(FramePixels),
         RepeatLast,
-        Stop(Option<ReplyHandle>),
+    }
+
+    struct RecordQueue {
+        frames: VecDeque<RecordMsg>,
+        stop_requested: bool,
+        stop_reply: Option<ReplyHandle>,
+        worker_done: bool,
+    }
+
+    struct RecordShared {
+        queue: Mutex<RecordQueue>,
+        cvar: Condvar,
+    }
+
+    fn lock_queue(m: &Mutex<RecordQueue>) -> MutexGuard<'_, RecordQueue> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marks the worker finished and answers any racing `record.stop` reply on early exit/panic.
+    struct WorkerDoneGuard {
+        window: String,
+        shared: Arc<RecordShared>,
+        stopped: Arc<AtomicBool>,
+        disarmed: bool,
+    }
+
+    impl Drop for WorkerDoneGuard {
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            self.stopped.store(true, Ordering::Release);
+            let pending_reply = {
+                let mut q = lock_queue(&self.shared.queue);
+                q.worker_done = true;
+                q.stop_reply.take()
+            };
+            if let Some(reply) = pending_reply {
+                reply.send_err(
+                    ERR_RECORDING,
+                    "recording worker stopped before record.stop completed",
+                    Some(json!({ "window": self.window })),
+                );
+            }
+        }
     }
 
     /// Off-UI-thread live recording handle owned per active recording session.
     pub(crate) struct LiveRecorder {
-        tx: Option<mpsc::SyncSender<RecordMsg>>,
+        shared: Arc<RecordShared>,
         thread: Option<JoinHandle<()>>,
         stopped: Arc<AtomicBool>,
         dropped_frames: Arc<AtomicU64>,
@@ -320,27 +388,149 @@ mod native {
         pub(crate) frame_interval: Duration,
     }
 
-    /// Rejects writing over an existing symlink or directory (executed off the UI thread).
-    fn check_output_target(path: &Path) -> Result<(), String> {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "record.start refuses to overwrite symlink {}",
-                        path.display()
-                    ));
-                }
-                if meta.is_dir() {
-                    return Err(format!(
-                        "record.start output path {} is a directory",
-                        path.display()
-                    ));
-                }
-                Ok(())
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(format!("failed to inspect {}: {err}", path.display())),
+    fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+        if meta.file_type().is_symlink() {
+            return true;
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Validates that `path` has no symlink components anywhere along its existing ancestor chain,
+    /// does not already exist (refusing to overwrite existing files, symlinks, or directories),
+    /// and resolves strictly inside either `std::env::current_dir()` or `std::env::temp_dir()`.
+    pub(crate) fn check_output_target(path: &Path) -> Result<(), String> {
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!(
+                "record.start \"path\" must not contain parent-directory (..) traversal: {}",
+                path.display()
+            ));
+        }
+        let raw_cwd = std::env::current_dir().ok();
+        let canon_cwd = raw_cwd.as_ref().and_then(|d| std::fs::canonicalize(d).ok());
+        let raw_temp = std::env::temp_dir();
+        let canon_temp = std::fs::canonicalize(&raw_temp).ok();
+        if canon_cwd.is_none() && canon_temp.is_none() {
+            return Err("record.start could not determine allowed output directories".into());
+        }
+
+        // Start component walks after OS-managed allowed root prefixes (e.g. macOS `/var` ->
+        // `/private/var` inside `temp_dir()`) while checking every component inside those roots
+        // and every component of paths outside them with `symlink_metadata`.
+        let (base, tail): (PathBuf, PathBuf) = if path.is_relative() && !path.has_root() {
+            let Some(base) = canon_cwd.clone() else {
+                return Err("record.start could not resolve current working directory".into());
+            };
+            (base, path.to_path_buf())
+        } else {
+            let mut matched: Option<(usize, PathBuf, PathBuf)> = None;
+            let candidates = [
+                canon_cwd.as_deref().map(|c| (c, c)),
+                canon_temp.as_deref().map(|c| (c, c)),
+                raw_cwd.as_deref().zip(canon_cwd.as_deref()),
+                canon_temp.as_deref().map(|c| (raw_temp.as_path(), c)),
+            ];
+            for (prefix, canon_base) in candidates.into_iter().flatten() {
+                if let Ok(rest) = path.strip_prefix(prefix) {
+                    let depth = prefix.components().count();
+                    if matched.as_ref().is_none_or(|(best, _, _)| depth > *best) {
+                        matched = Some((depth, canon_base.to_path_buf(), rest.to_path_buf()));
+                    }
+                }
+            }
+            match matched {
+                Some((_, canon_base, rest)) => (canon_base, rest),
+                None => (PathBuf::new(), path.to_path_buf()),
+            }
+        };
+
+        let components: Vec<Component<'_>> = tail
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
+        if components.is_empty() {
+            return Err(format!(
+                "record.start output path {} must name a file inside the allowed directory",
+                path.display()
+            ));
+        }
+
+        let mut cur = base.clone();
+        let mut deepest_existing = (!base.as_os_str().is_empty()).then_some(base);
+        let last_idx = components.len() - 1;
+        for (idx, comp) in components.iter().enumerate() {
+            cur.push(comp.as_os_str());
+            if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+                deepest_existing = Some(cur.clone());
+                continue;
+            }
+            let is_leaf = idx == last_idx;
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(format!(
+                            "record.start refuses symlink path component {}",
+                            cur.display()
+                        ));
+                    }
+                    if is_leaf {
+                        if meta.is_dir() {
+                            return Err(format!(
+                                "record.start output path {} is a directory",
+                                path.display()
+                            ));
+                        }
+                        return Err(format!(
+                            "record.start refuses to overwrite existing file {}",
+                            path.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "record.start parent {} is not a directory",
+                            cur.display()
+                        ));
+                    }
+                    deepest_existing = Some(cur.clone());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(format!("failed to inspect {}: {err}", cur.display())),
+            }
+        }
+
+        let Some(existing_dir) = deepest_existing else {
+            return Err(format!(
+                "record.start output path {} has no existing parent directory",
+                path.display()
+            ));
+        };
+        let canon_parent = std::fs::canonicalize(&existing_dir).map_err(|err| {
+            format!(
+                "failed to canonicalize parent {}: {err}",
+                existing_dir.display()
+            )
+        })?;
+        let inside_cwd = canon_cwd
+            .as_deref()
+            .is_some_and(|root| canon_parent.starts_with(root));
+        let inside_temp = canon_temp
+            .as_deref()
+            .is_some_and(|root| canon_parent.starts_with(root));
+        if !inside_cwd && !inside_temp {
+            return Err(format!(
+                "record.start output path {} must be inside the current working directory or temp directory",
+                path.display()
+            ));
+        }
+        Ok(())
     }
 
     impl LiveRecorder {
@@ -373,21 +563,39 @@ mod native {
                 return None;
             }
             let frame_interval = Duration::from_secs_f64(1.0 / config.fps);
-            let (tx, rx) = mpsc::sync_channel::<RecordMsg>(RECORD_QUEUE_DEPTH);
+            let shared = Arc::new(RecordShared {
+                queue: Mutex::new(RecordQueue {
+                    frames: VecDeque::with_capacity(RECORD_QUEUE_DEPTH),
+                    stop_requested: false,
+                    stop_reply: None,
+                    worker_done: false,
+                }),
+                cvar: Condvar::new(),
+            });
             let stopped = Arc::new(AtomicBool::new(false));
             let dropped_frames = Arc::new(AtomicU64::new(0));
+            let start_slot = Arc::new(Mutex::new(Some(start_reply)));
+            let worker_shared = Arc::clone(&shared);
             let worker_stopped = Arc::clone(&stopped);
             let worker_dropped = Arc::clone(&dropped_frames);
+            let worker_start = Arc::clone(&start_slot);
             let worker_window = window.clone();
 
             let thread = match std::thread::Builder::new()
                 .name("rune-inspect-rec".into())
                 .spawn(move || {
+                    let Some(start_reply) = worker_start
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        return;
+                    };
                     run_worker(
                         worker_window,
                         (width, height),
                         config,
-                        rx,
+                        worker_shared,
                         start_reply,
                         worker_stopped,
                         worker_dropped,
@@ -395,13 +603,23 @@ mod native {
                 }) {
                 Ok(t) => t,
                 Err(err) => {
-                    eprintln!("rune: failed to start recording worker thread: {err}");
+                    if let Some(reply) = start_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        reply.send_err(
+                            ERR_RECORDING,
+                            format!("failed to start recording worker thread: {err}"),
+                            Some(json!({ "window": window })),
+                        );
+                    }
                     return None;
                 }
             };
 
             Some(Self {
-                tx: Some(tx),
+                shared,
                 thread: Some(thread),
                 stopped,
                 dropped_frames,
@@ -418,8 +636,11 @@ mod native {
 
         /// Clones a non-blocking frame sink suitable for `frame_captures` callbacks.
         pub(crate) fn frame_sender(&self) -> Option<RecordFrameSink> {
-            self.tx.as_ref().map(|tx| RecordFrameSink {
-                tx: tx.clone(),
+            if self.is_stopped() {
+                return None;
+            }
+            Some(RecordFrameSink {
+                shared: Arc::clone(&self.shared),
                 stopped: Arc::clone(&self.stopped),
                 dropped_frames: Arc::clone(&self.dropped_frames),
             })
@@ -430,47 +651,61 @@ mod native {
             if self.is_stopped() {
                 return;
             }
-            if let Some(tx) = &self.tx
-                && tx.try_send(RecordMsg::RepeatLast).is_err()
-            {
-                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            let mut q = lock_queue(&self.shared.queue);
+            if q.stop_requested || q.worker_done {
+                return;
             }
+            if q.frames.len() >= RECORD_QUEUE_DEPTH {
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            q.frames.push_back(RecordMsg::RepeatLast);
+            self.shared.cvar.notify_one();
         }
 
         /// Signals the worker to stop cleanly and deliver the final [`RecordStopSummary`] via
-        /// `reply`. Does not block the UI thread; the detached worker finishes and replies.
+        /// `reply`. Never blocks the UI thread; the detached worker finishes and replies.
         pub(crate) fn stop_async(mut self, reply: ReplyHandle) {
-            if let Some(tx) = self.tx.take() {
-                match tx.send(RecordMsg::Stop(Some(reply))) {
-                    Ok(()) => {
-                        // Detach the thread handle so `ffmpeg` finalization never stalls the UI
-                        // thread; the worker sends the reply once `ffmpeg` exits.
-                        drop(self.thread.take());
-                    }
-                    Err(mpsc::SendError(RecordMsg::Stop(Some(reply)))) => {
-                        reply.send_err(
-                            ERR_RECORDING,
-                            "recording worker stopped before record.stop completed",
-                            Some(json!({ "window": self.window })),
-                        );
-                    }
-                    Err(_) => {}
+            self.stopped.store(true, Ordering::Release);
+            // Detach immediately so `Drop` never joins the worker on the UI thread.
+            drop(self.thread.take());
+            let early_err = {
+                let mut q = lock_queue(&self.shared.queue);
+                if q.worker_done {
+                    Some((reply, "recording worker stopped before record.stop completed"))
+                } else if q.stop_requested {
+                    Some((reply, "recording is already stopping"))
+                } else {
+                    q.stop_requested = true;
+                    q.stop_reply = Some(reply);
+                    self.shared.cvar.notify_one();
+                    None
                 }
-            } else {
-                reply.send_err(
-                    ERR_RECORDING,
-                    "recording is already stopping",
-                    Some(json!({ "window": self.window })),
-                );
+            };
+            if let Some((reply, msg)) = early_err {
+                reply.send_err(ERR_RECORDING, msg, Some(json!({ "window": self.window })));
             }
+        }
+
+        /// Signals the worker to stop and detaches its handle without blocking the UI thread
+        /// (used when a recorded window closes).
+        pub(crate) fn stop_detached(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            {
+                let mut q = lock_queue(&self.shared.queue);
+                q.stop_requested = true;
+                self.shared.cvar.notify_one();
+            }
+            drop(self.thread.take());
         }
 
         /// Stops and joins the worker synchronously (used on server shutdown / app exit).
         pub(crate) fn shutdown(&mut self) {
             self.stopped.store(true, Ordering::Release);
-            if let Some(tx) = self.tx.take() {
-                drop(tx.try_send(RecordMsg::Stop(None)));
-                drop(tx);
+            {
+                let mut q = lock_queue(&self.shared.queue);
+                q.stop_requested = true;
+                self.shared.cvar.notify_one();
             }
             if let Some(thread) = self.thread.take() {
                 drop(thread.join());
@@ -480,14 +715,14 @@ mod native {
 
     impl Drop for LiveRecorder {
         fn drop(&mut self) {
-            self.shutdown();
+            self.stop_detached();
         }
     }
 
     /// Lightweight handle cloned into `frame_captures` callbacks to push RGBA frames off-thread.
     #[derive(Clone)]
     pub(crate) struct RecordFrameSink {
-        tx: mpsc::SyncSender<RecordMsg>,
+        shared: Arc<RecordShared>,
         stopped: Arc<AtomicBool>,
         dropped_frames: Arc<AtomicU64>,
     }
@@ -497,9 +732,16 @@ mod native {
             if self.stopped.load(Ordering::Acquire) {
                 return;
             }
-            if self.tx.try_send(RecordMsg::Frame(pixels)).is_err() {
-                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            let mut q = lock_queue(&self.shared.queue);
+            if q.stop_requested || q.worker_done {
+                return;
             }
+            if q.frames.len() >= RECORD_QUEUE_DEPTH {
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            q.frames.push_back(RecordMsg::Frame(pixels));
+            self.shared.cvar.notify_one();
         }
     }
 
@@ -507,26 +749,34 @@ mod native {
         window: String,
         size: (u32, u32),
         config: RecordConfig,
-        rx: mpsc::Receiver<RecordMsg>,
+        shared: Arc<RecordShared>,
         start_reply: ReplyHandle,
         stopped: Arc<AtomicBool>,
         dropped_frames: Arc<AtomicU64>,
     ) {
+        let mut done_guard = WorkerDoneGuard {
+            window: window.clone(),
+            shared: Arc::clone(&shared),
+            stopped: Arc::clone(&stopped),
+            disarmed: false,
+        };
         if let Err(err) = check_output_target(&config.path) {
-            stopped.store(true, Ordering::Release);
             start_reply.send_err(ERR_RECORDING, err, Some(json!({ "window": window })));
             return;
         }
-        if let Some(dir) = config.path.parent().filter(|d| !d.as_os_str().is_empty())
-            && let Err(err) = std::fs::create_dir_all(dir)
-        {
-            stopped.store(true, Ordering::Release);
-            start_reply.send_err(
-                ERR_RECORDING,
-                format!("failed to create directory {}: {err}", dir.display()),
-                Some(json!({ "window": window })),
-            );
-            return;
+        if let Some(dir) = config.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Err(err) = std::fs::create_dir_all(dir) {
+                start_reply.send_err(
+                    ERR_RECORDING,
+                    format!("failed to create directory {}: {err}", dir.display()),
+                    Some(json!({ "window": window })),
+                );
+                return;
+            }
+            if let Err(err) = check_output_target(&config.path) {
+                start_reply.send_err(ERR_RECORDING, err, Some(json!({ "window": window })));
+                return;
+            }
         }
         let args = match ffmpeg_args_for_recording(
             &config.path,
@@ -537,7 +787,6 @@ mod native {
         ) {
             Ok(a) => a,
             Err(err) => {
-                stopped.store(true, Ordering::Release);
                 start_reply.send_err(ERR_RECORDING, err, Some(json!({ "window": window })));
                 return;
             }
@@ -551,7 +800,6 @@ mod native {
         {
             Ok(c) => c,
             Err(err) => {
-                stopped.store(true, Ordering::Release);
                 let msg = match err.kind() {
                     std::io::ErrorKind::NotFound => {
                         "record.start requires ffmpeg on PATH".to_owned()
@@ -563,7 +811,6 @@ mod native {
             }
         };
         let Some(mut stdin) = child.stdin.take() else {
-            stopped.store(true, Ordering::Release);
             drop(ChildGuard(child));
             start_reply.send_err(
                 ERR_RECORDING,
@@ -593,14 +840,27 @@ mod native {
         let mut repeated_frames: u64 = 0;
         let mut cap_reason: Option<RecordCapReason> = None;
         let mut pipe_err: Option<String> = None;
-        let mut stop_reply: Option<ReplyHandle> = None;
 
-        while let Ok(msg) = rx.recv() {
-            match msg {
-                RecordMsg::Stop(reply) => {
-                    stop_reply = reply;
-                    break;
+        loop {
+            let next_msg = {
+                let mut q = lock_queue(&shared.queue);
+                loop {
+                    if q.stop_requested && q.stop_reply.is_none() {
+                        break None;
+                    }
+                    if let Some(msg) = q.frames.pop_front() {
+                        break Some(msg);
+                    }
+                    if q.stop_requested {
+                        break None;
+                    }
+                    q = shared.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
+            };
+            let Some(msg) = next_msg else {
+                break;
+            };
+            match msg {
                 RecordMsg::Frame(px) => {
                     if cap_reason.is_some() || pipe_err.is_some() {
                         continue;
@@ -659,6 +919,13 @@ mod native {
             cap_reason = Some(RecordCapReason::MaxBytes);
         }
 
+        let stop_reply = {
+            let mut q = lock_queue(&shared.queue);
+            q.worker_done = true;
+            q.stop_reply.take()
+        };
+        done_guard.disarmed = true;
+
         if let Some(reply) = stop_reply {
             match (pipe_err, status_res) {
                 (Some(err), _) => {
@@ -704,3 +971,5 @@ mod native {
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_imports))]
 #[cfg_attr(target_os = "android", allow(unused_imports))]
 pub(crate) use native::{LiveRecorder, RecordFrameSink};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use native::check_output_target;
