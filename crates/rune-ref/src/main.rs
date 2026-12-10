@@ -47,28 +47,26 @@ fn takes_value(arg: &str) -> bool {
     )
 }
 
-fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+/// Where `flag` stands in `args`, skipping each value-taking flag's value: the one walk both
+/// `flag_value` and `has_flag` share.
+fn flag_index(args: &[String], flag: &str) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == flag {
-            return args.get(i + 1).map(String::as_str);
+            return Some(i);
         }
         i += if takes_value(arg) { 2 } else { 1 };
     }
     None
 }
 
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.get(flag_index(args, flag)? + 1).map(String::as_str)
+}
+
 fn has_flag(args: &[String], flag: &str) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == flag {
-            return true;
-        }
-        i += if takes_value(arg) { 2 } else { 1 };
-    }
-    false
+    flag_index(args, flag).is_some()
 }
 
 fn parse_blame(xy: &str) -> Result<(u32, u32), Box<dyn std::error::Error>> {
