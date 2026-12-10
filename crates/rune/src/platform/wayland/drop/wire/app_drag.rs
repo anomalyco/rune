@@ -5,8 +5,7 @@
 //! controller's active private MIME are accepted directly without `wl_data_offer.receive`, and
 //! any unexpected external `wl_data_source.send` immediately closes the pipe descriptor with EOF.
 
-use std::collections::HashMap;
-
+use rustc_hash::FxHashMap;
 use wayland_backend::client::ObjectId;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_data_source::{self, WlDataSource};
@@ -31,7 +30,7 @@ pub(super) struct AppDragSource(AppDragId);
 #[derive(Default)]
 pub(super) struct AppDragWire {
     state: AdState,
-    sources: HashMap<AppDragId, WlDataSource>,
+    sources: FxHashMap<AppDragId, WlDataSource>,
     steps: AppDragStepMap,
     /// Most recent `AppDragId` for which `start_drag` was attempted on this display so a cancelled
     /// or serial-less drag never retries on subsequent turns.

@@ -253,7 +253,7 @@ pub fn commit_codec(
     }
     let changed = (state.committed_text != next).then(|| next.clone());
     let approx = project_f64(codec, next.as_deref());
-    state.committed_text = next.clone();
+    state.committed_text.clone_from(&next);
     state.value = approx;
     draft::step(&mut state.draft, DraftEvent::Settled);
     CodecCommitOutcome { changed_text: changed, committed_text: Some(next), approx_value: approx }
@@ -295,7 +295,7 @@ pub fn step_codec_by(
     }
     let changed = (state.committed_text != next).then(|| next.clone());
     let approx = project_f64(codec, next.as_deref());
-    state.committed_text = next.clone();
+    state.committed_text.clone_from(&next);
     state.value = approx;
     draft::step(&mut state.draft, DraftEvent::Settled);
     (changed, next, approx)
@@ -318,7 +318,7 @@ pub fn set_codec_numeric(
     let next_opt = Some(next);
     let changed = (state.committed_text != next_opt).then(|| next_opt.clone());
     let approx = project_f64(codec, next_opt.as_deref());
-    state.committed_text = next_opt.clone();
+    state.committed_text.clone_from(&next_opt);
     state.value = approx;
     draft::step(&mut state.draft, DraftEvent::Settled);
     Some((changed, next_opt, approx))

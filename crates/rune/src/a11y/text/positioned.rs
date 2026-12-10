@@ -205,7 +205,7 @@ fn build_word_starts(text: &str, chunks: &[PositionedA11yChunk]) -> WordStarts {
             let chunk_idx = i + k;
             let chunk_text = text.get(chunk.range.clone()).unwrap_or_default();
             let (vis_text, vis_lengths) = strip_trailing_break(chunk_text, &chunk.lengths);
-            let mut ws = rune_text::segmenter::word_starts_for_lengths(vis_text, vis_lengths);
+            let ws = rune_text::segmenter::word_starts_for_lengths(vis_text, vis_lengths);
             let start_word = if chunk_idx == 0 {
                 false
             } else if !chunk.continues_line {
@@ -213,11 +213,13 @@ fn build_word_starts(text: &str, chunks: &[PositionedA11yChunk]) -> WordStarts {
             } else {
                 is_continuation_word_start(text, line_start, chunk.range.start, line_vis_end)
             };
-            if start_word && !ws.first().is_some_and(|&w| w == 0) {
-                ws.insert(0, 0);
+            // Streams the leading word start and the in-range starts straight into `data`: no
+            // `insert(0, ..)` shift of `ws` and no separate `retain` pass before the copy.
+            let len = chunk.lengths.len();
+            if start_word && ws.first() != Some(&0) && len > 0 {
+                data.push(0);
             }
-            ws.retain(|&w| (w as usize) < chunk.lengths.len());
-            data.extend_from_slice(&ws);
+            data.extend(ws.iter().copied().filter(|&w| (w as usize) < len));
             offsets.push(data.len() as u32);
         }
         i = end;

@@ -530,9 +530,9 @@ impl RuntimeCore {
         let top64 = f64::from(top);
         let row_entry = |j: usize| -> RowSample {
             let n = &self.tree.nodes[j];
-            let row_h = self.paint.row_h[j];
+            let row_h = self.paint.row_h_at(j);
             let h_settled = row_h < 0.0 || (row_h - n.local.h).abs() <= 1e-4;
-            let row_dy = f64::from(self.paint.row_dy[j]);
+            let row_dy = f64::from(self.paint.row_dy_at(j));
             let settled = row_dy.abs() <= 1e-4 && h_settled;
             let (row_top, row_bottom) = if use_local {
                 let y = base_y64 + f64::from(n.local.y);

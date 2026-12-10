@@ -161,7 +161,7 @@ impl RuntimeCore {
         let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
             self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
         } else { self.drawn_edges(i) };
-        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], edges.map(|v| v * s), k, s).map(|v| v / s);
+        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.tree.tables.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
         let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s), false);
         let shown = intersect(r, c);
         contains(shown, x, y) && slant_contains(r, self.tree.nodes[i].vis.slant, x, y)
@@ -192,7 +192,7 @@ impl RuntimeCore {
         let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
             self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
         } else { self.drawn_edges(i) };
-        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], edges.map(|v| v * s), k, s).map(|v| v / s);
+        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.tree.tables.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
         let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s), false);
         let shown = intersect(r, c);
         if !(shown[0] < shown[2] && shown[1] < shown[3]) {
@@ -208,7 +208,7 @@ impl RuntimeCore {
         (self.tree.built
             && self.paint.drawn.len() == n
             && self.paint.inh_scratch.len() == n
-            && self.paint.drawn_scale.len() == n)
+            && (self.paint.drawn_scale.is_empty() || self.paint.drawn_scale.len() == n))
             .then_some(crate::runtime::focus::ModalGeomStamp {
                 nodes_gen: self.tree.nodes_gen(),
                 node_count: n,

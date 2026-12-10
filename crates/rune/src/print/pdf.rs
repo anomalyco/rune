@@ -56,7 +56,8 @@ pub(crate) fn encode_pages(
 
     // 2: Pages
     offsets[2] = out.len();
-    let mut kids = String::new();
+    // Each kid is "N 0 R" plus a separating space.
+    let mut kids = String::with_capacity(page_count * 8);
     for i in 0..page_count {
         let page_obj = 4 + i * 3;
         if i > 0 {

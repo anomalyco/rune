@@ -227,6 +227,7 @@ impl RuntimeCore {
             let _ = self.paint.draw_text_flights(
                 self.motion.flights_mut(),
                 &self.tree.nodes,
+                &self.tree.tables,
                 &self.scene,
                 &mut self.text,
                 &mut self.images,

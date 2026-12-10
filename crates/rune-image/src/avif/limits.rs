@@ -386,13 +386,18 @@ fn resolve_extents<'a>(extents: &[Extent], mdats: &[Mdat<'a>], max_len: usize) -
     if extents.len() == 1 {
         return Ok(Cow::Borrowed(slice_of(&extents[0])?));
     }
-    let mut out = Vec::new();
+    // Validate every extent and the joined length first, in the same order as the copy, so the
+    // output is allocated once at its exact size instead of doubling per extent.
+    let mut total = 0usize;
     for ext in extents {
-        let chunk = slice_of(ext)?;
-        if out.len().saturating_add(chunk.len()) > max_len {
+        total = total.saturating_add(slice_of(ext)?.len());
+        if total > max_len {
             return Err(too_large());
         }
-        out.extend_from_slice(chunk);
+    }
+    let mut out = Vec::with_capacity(total);
+    for ext in extents {
+        out.extend_from_slice(slice_of(ext)?);
     }
     Ok(Cow::Owned(out))
 }

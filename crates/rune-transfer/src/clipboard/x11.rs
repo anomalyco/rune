@@ -49,21 +49,26 @@ impl AtomCache {
         if atom == 0 || self.core_atoms.contains(&atom) {
             return;
         }
-        if self.atom_to_name.get(&atom).is_some_and(|n| n.as_ref() == name.as_str())
-            && self.name_to_atom.get(name.as_str()) == Some(&atom)
+        // One SipHash probe of the foreign name serves the no-op, pinned-core and rebind checks.
+        let prev_atom = self.name_to_atom.get(name.as_str()).copied();
+        if prev_atom == Some(atom)
+            && self.atom_to_name.get(&atom).is_some_and(|n| n.as_ref() == name.as_str())
         {
             return;
         }
-        if self.name_to_atom.get(name.as_str()).is_some_and(|a| self.core_atoms.contains(a)) {
+        if prev_atom.is_some_and(|a| self.core_atoms.contains(&a)) {
             return;
         }
-        if let Some(prev_atom) = self.name_to_atom.remove(name.as_str()) {
+        if let Some(prev_atom) = prev_atom {
+            self.name_to_atom.remove(name.as_str());
             self.atom_to_name.remove(&prev_atom);
             self.dynamic.retain(|(_, a)| *a != prev_atom);
         }
         if let Some(prev_name) = self.atom_to_name.remove(&atom) {
             self.name_to_atom.remove(&prev_name);
-            self.dynamic.retain(|(n, _)| n != &prev_name);
+            // `dynamic` mirrors both maps pair for pair, so `prev_name`'s entry is the one holding
+            // `atom`: compare the `u32` rather than every cached name's bytes.
+            self.dynamic.retain(|&(_, a)| a != atom);
         }
         while self.dynamic.len() >= MAX_DYNAMIC_ATOMS {
             if let Some((ev_name, ev_atom)) = self.dynamic.pop_front() {

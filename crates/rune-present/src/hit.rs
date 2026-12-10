@@ -113,6 +113,15 @@ impl RingSlot {
     }
 
     #[inline]
+    fn trust(&self) -> HitTimestampTrust {
+        if self.is_confirmed() {
+            HitTimestampTrust::Confirmed
+        } else {
+            HitTimestampTrust::Predicted
+        }
+    }
+
+    #[inline]
     fn timing(&self) -> FrameTiming {
         FrameTiming {
             sample_time_s: self.frame.timing.sample_time_s,
@@ -205,28 +214,34 @@ impl PresentedFrameRing {
         self.slots.back().map(|s| &s.frame)
     }
 
-    pub fn get(&self, frame_id: FrameId) -> Option<&Arc<PresentedFrame>> {
+    /// Newest retained slot for `frame_id`.
+    fn slot(&self, frame_id: FrameId) -> Option<&RingSlot> {
         self.slots
             .iter()
             .rev()
             .find(|s| s.frame.frame_id == frame_id)
-            .map(|s| &s.frame)
+    }
+
+    /// Newest retained slot for `frame_id` while it is still [`FrameStatus::Submitted`].
+    fn submitted_slot_mut(&mut self, frame_id: FrameId) -> Option<&mut RingSlot> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .rev()
+            .find(|s| s.frame.frame_id == frame_id)?;
+        (slot.status == FrameStatus::Submitted).then_some(slot)
+    }
+
+    pub fn get(&self, frame_id: FrameId) -> Option<&Arc<PresentedFrame>> {
+        self.slot(frame_id).map(|s| &s.frame)
     }
 
     pub fn status_of(&self, frame_id: FrameId) -> Option<FrameStatus> {
-        self.slots
-            .iter()
-            .rev()
-            .find(|s| s.frame.frame_id == frame_id)
-            .map(|s| s.status)
+        self.slot(frame_id).map(|s| s.status)
     }
 
     pub fn timing_of(&self, frame_id: FrameId) -> Option<FrameTiming> {
-        self.slots
-            .iter()
-            .rev()
-            .find(|s| s.frame.frame_id == frame_id)
-            .map(RingSlot::timing)
+        self.slot(frame_id).map(RingSlot::timing)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -236,12 +251,8 @@ impl PresentedFrameRing {
 
     /// Pushes a newly submitted frame, evicting the oldest entry if at capacity.
     pub fn push(&mut self, frame: Arc<PresentedFrame>) -> Option<Arc<PresentedFrame>> {
-        if frame.surface_gen > self.current_surface_gen {
-            self.current_surface_gen = frame.surface_gen;
-        }
-        if frame.device_gen > self.current_device_gen {
-            self.current_device_gen = frame.device_gen;
-        }
+        self.current_surface_gen = self.current_surface_gen.max(frame.surface_gen);
+        self.current_device_gen = self.current_device_gen.max(frame.device_gen);
         let evicted = if self.slots.len() >= self.capacity {
             self.evicted_any = true;
             self.slots.pop_front().map(|s| s.frame)
@@ -259,16 +270,11 @@ impl PresentedFrameRing {
         if !target_present_s.is_finite() {
             return false;
         }
-        for slot in self.slots.iter_mut().rev() {
-            if slot.frame.frame_id == frame_id {
-                if slot.status == FrameStatus::Submitted {
-                    slot.target_present_s = target_present_s;
-                    return true;
-                }
-                return false;
-            }
-        }
-        false
+        let Some(slot) = self.submitted_slot_mut(frame_id) else {
+            return false;
+        };
+        slot.target_present_s = target_present_s;
+        true
     }
 
     /// Upgrades an unconfirmed submitted frame to [`FrameStatus::Confirmed`] using actual scanout
@@ -278,38 +284,26 @@ impl PresentedFrameRing {
         if !actual_present_s.is_finite() {
             return false;
         }
-        for slot in self.slots.iter_mut().rev() {
-            if slot.frame.frame_id == frame_id {
-                if slot.status != FrameStatus::Submitted {
-                    return false;
-                }
-                slot.status = FrameStatus::Confirmed;
-                slot.confirmed_present_s = Some(actual_present_s);
-                return true;
-            }
-        }
-        false
+        let Some(slot) = self.submitted_slot_mut(frame_id) else {
+            return false;
+        };
+        slot.status = FrameStatus::Confirmed;
+        slot.confirmed_present_s = Some(actual_present_s);
+        true
     }
 
     /// Marks an unconfirmed submitted frame as [`FrameStatus::Discarded`] so it is never hit.
     pub fn discard(&mut self, frame_id: FrameId) -> bool {
-        for slot in self.slots.iter_mut().rev() {
-            if slot.frame.frame_id == frame_id {
-                if slot.status == FrameStatus::Submitted {
-                    slot.status = FrameStatus::Discarded;
-                    return true;
-                }
-                return false;
-            }
-        }
-        false
+        let Some(slot) = self.submitted_slot_mut(frame_id) else {
+            return false;
+        };
+        slot.status = FrameStatus::Discarded;
+        true
     }
 
     /// Updates active surface generation and drops stale-surface frames from the ring.
     pub fn invalidate_surface(&mut self, surface_gen: SurfaceGeneration) {
-        if surface_gen > self.current_surface_gen {
-            self.current_surface_gen = surface_gen;
-        }
+        self.current_surface_gen = self.current_surface_gen.max(surface_gen);
         let target = self.current_surface_gen;
         self.slots.retain(|slot| slot.frame.surface_gen == target);
         self.update_gauge();
@@ -317,9 +311,7 @@ impl PresentedFrameRing {
 
     /// Updates active device generation and drops stale-device frames from the ring.
     pub fn invalidate_device(&mut self, device_gen: DeviceGeneration) {
-        if device_gen > self.current_device_gen {
-            self.current_device_gen = device_gen;
-        }
+        self.current_device_gen = self.current_device_gen.max(device_gen);
         let target = self.current_device_gen;
         self.slots.retain(|slot| slot.frame.device_gen == target);
         self.update_gauge();
@@ -371,6 +363,13 @@ impl PresentedFrameRing {
         &self,
         query: &HitQuery,
     ) -> Result<(Arc<PresentedFrame>, HitTimestampTrust), HitRejectReason> {
+        self.check_query(query)?;
+        let slot = self.select_slot(query)?;
+        Ok((Arc::clone(&slot.frame), slot.trust()))
+    }
+
+    /// Rejects non-finite queries and queries expecting a stale device or surface generation.
+    fn check_query(&self, query: &HitQuery) -> Result<(), HitRejectReason> {
         if !query.point.x.is_finite()
             || !query.point.y.is_finite()
             || !query.event_time_s.is_finite()
@@ -393,84 +392,48 @@ impl PresentedFrameRing {
                 actual: self.current_surface_gen,
             });
         }
-        let slot = self.select_slot(query)?;
-        let trust = if slot.is_confirmed() {
-            HitTimestampTrust::Confirmed
-        } else {
-            HitTimestampTrust::Predicted
-        };
-        Ok((Arc::clone(&slot.frame), trust))
+        Ok(())
     }
 
     pub fn hit_test(&self, query: &HitQuery, targets: &TargetRegistry) -> HitOutcome {
-        if !query.point.x.is_finite()
-            || !query.point.y.is_finite()
-            || !query.event_time_s.is_finite()
-        {
-            return HitOutcome::Rejected(HitRejectReason::InvalidInput);
-        }
-        if let Some(expected) = query.expected_device_gen
-            && expected != self.current_device_gen
-        {
-            return HitOutcome::Rejected(HitRejectReason::StaleDeviceGeneration {
-                expected,
-                actual: self.current_device_gen,
-            });
-        }
-        if let Some(expected) = query.expected_surface_gen
-            && expected != self.current_surface_gen
-        {
-            return HitOutcome::Rejected(HitRejectReason::StaleSurfaceGeneration {
-                expected,
-                actual: self.current_surface_gen,
-            });
-        }
-        if query.staleness == HitStalenessPolicy::RejectStaleTargets {
-            if let Some((target, expected)) = query.expected_target
-                && let Err(reason) = targets.check_target(target, expected)
-            {
-                return HitOutcome::Rejected(reason);
+        self.try_hit_test(query, targets)
+            .unwrap_or_else(HitOutcome::Rejected)
+    }
+
+    fn try_hit_test(
+        &self,
+        query: &HitQuery,
+        targets: &TargetRegistry,
+    ) -> Result<HitOutcome, HitRejectReason> {
+        self.check_query(query)?;
+        let reject_stale = query.staleness == HitStalenessPolicy::RejectStaleTargets;
+        if reject_stale {
+            if let Some((target, expected)) = query.expected_target {
+                targets.check_target(target, expected)?;
             }
             if let PointerQueryKind::CapturedMove { capture } = query.kind {
-                if let Err(reason) = targets.check_layer(capture.layer, capture.layer_generation) {
-                    return HitOutcome::Rejected(reason);
-                }
-                if let Err(reason) = targets.check_target(capture.target, capture.target_generation)
-                {
-                    return HitOutcome::Rejected(reason);
-                }
+                targets.check_layer(capture.layer, capture.layer_generation)?;
+                targets.check_target(capture.target, capture.target_generation)?;
             }
         }
 
-        let slot = match self.select_slot(query) {
-            Ok(s) => s,
-            Err(reason) => return HitOutcome::Rejected(reason),
-        };
-
+        let slot = self.select_slot(query)?;
         if let PointerQueryKind::CapturedMove { capture } = query.kind {
-            return self.resolve_captured_move(slot, query, capture);
+            return Ok(self.resolve_captured_move(slot, query, capture));
         }
 
         let frame = &slot.frame;
-        let trust = if slot.is_confirmed() {
-            HitTimestampTrust::Confirmed
-        } else {
-            HitTimestampTrust::Predicted
-        };
+        let trust = slot.trust();
 
         for entry in &frame.hit_order {
             if !entry.clipped_rect.contains(query.point) {
                 continue;
             }
-            if query.staleness == HitStalenessPolicy::RejectStaleTargets {
-                if let Err(reason) = targets.check_layer(entry.layer, entry.layer_generation) {
-                    return HitOutcome::Rejected(reason);
-                }
-                if let Err(reason) = targets.check_target(entry.target, entry.target_generation) {
-                    return HitOutcome::Rejected(reason);
-                }
+            if reject_stale {
+                targets.check_layer(entry.layer, entry.layer_generation)?;
+                targets.check_target(entry.target, entry.target_generation)?;
             }
-            return HitOutcome::Hit(HitResult {
+            return Ok(HitOutcome::Hit(HitResult {
                 target: entry.target,
                 target_generation: entry.target_generation,
                 layer: entry.layer,
@@ -486,13 +449,13 @@ impl PresentedFrameRing {
                     query.point.y - entry.local_origin.y,
                 ),
                 trust,
-            });
+            }));
         }
 
-        HitOutcome::Miss {
+        Ok(HitOutcome::Miss {
             frame_id: frame.frame_id,
             trust,
-        }
+        })
     }
 
     fn resolve_captured_move(
@@ -503,11 +466,7 @@ impl PresentedFrameRing {
     ) -> HitOutcome {
         let frame = &slot.frame;
         let base_confirmed = slot.is_confirmed();
-        let base_trust = if base_confirmed {
-            HitTimestampTrust::Confirmed
-        } else {
-            HitTimestampTrust::Predicted
-        };
+        let base_trust = slot.trust();
 
         let base_origin = if let Some(entry) = frame
             .hit_order
@@ -615,12 +574,7 @@ impl PresentedFrameRing {
 
     fn select_slot(&self, query: &HitQuery) -> Result<&RingSlot, HitRejectReason> {
         if let Some(frame_id) = query.frame_hint {
-            let Some(slot) = self
-                .slots
-                .iter()
-                .rev()
-                .find(|s| s.frame.frame_id == frame_id)
-            else {
+            let Some(slot) = self.slot(frame_id) else {
                 return Err(HitRejectReason::FrameNotFound { frame_id });
             };
             if slot.is_discarded() {
@@ -664,10 +618,7 @@ impl PresentedFrameRing {
                 continue;
             }
             let t = slot.display_time_s();
-            oldest_time = Some(match oldest_time {
-                Some(prev) => prev.min(t),
-                None => t,
-            });
+            oldest_time = Some(oldest_time.map_or(t, |prev| prev.min(t)));
             if t > query.event_time_s {
                 continue;
             }

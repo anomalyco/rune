@@ -31,7 +31,6 @@ pub use block_hash::{
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
-#[cfg(test)]
 pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
 
@@ -572,7 +571,7 @@ impl Renderer {
         glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure(device, instances.len());
         if buffer_reallocated {
-            self.uploads.forget_instances();
+            self.forget_instances();
         }
         let mode = (
             self.srgb_blend,
@@ -593,7 +592,7 @@ impl Renderer {
             atlas_rebound,
             atlas_gen_before,
         );
-        let write_out = self.write_instances(&staging, instances, is_ui, &prefix_env);
+        let write_out = self.write_instances(device, &staging, instances, is_ui, &prefix_env, !arming_pose);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         if self
             .uploads

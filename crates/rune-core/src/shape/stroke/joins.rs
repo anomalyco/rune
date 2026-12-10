@@ -3,9 +3,10 @@
 
 use std::f64::consts::{PI, TAU};
 
-use crate::shape::{FillRule, LineCap, triangulate_compound};
+use crate::shape::LineCap;
 
-use super::{ExpandedTriangles, GEOM_EPS, LineJoin, PieceContours};
+use super::dash::DashScratch;
+use super::{GEOM_EPS, LineJoin};
 
 /// Maximum chord sagitta error (in the caller's coordinate unit) when tessellating round arcs.
 const ARC_TOLERANCE: f64 = 0.15;
@@ -128,7 +129,7 @@ pub(super) fn push_ccw_arc(out: &mut Vec<[f64; 2]>, center: [f64; 2], u: [f64; 2
 }
 
 /// Polygonal step count for an arc of radius `r` and angle `sweep` within [`ARC_TOLERANCE`].
-fn arc_steps(r: f64, sweep: f64) -> usize {
+pub(super) fn arc_steps(r: f64, sweep: f64) -> usize {
     if !r.is_finite() || r <= 0.0 || !sweep.is_finite() || sweep <= 1e-4 {
         return 1;
     }
@@ -139,58 +140,203 @@ fn arc_steps(r: f64, sweep: f64) -> usize {
     tol_steps.clamp(min_steps, max_steps.max(min_steps).min(MAX_CIRCLE_STEPS))
 }
 
-/// Clusters dash pieces whose AABBs overlap and triangulates each cluster independently under
-/// [`FillRule::NonZero`] so disjoint dashes avoid cross-piece intersection sweeps while touching
-/// or overlapping dashes union with zero double-blending.
-pub(super) fn triangulate_clustered(pieces: Vec<PieceContours>) -> ExpandedTriangles {
-    let count = pieces.len();
-    if count == 1 {
-        return triangulate_compound(&pieces[0].0, FillRule::NonZero);
+/// Returns the `f32` unit-in-the-last-place (ULP) spacing at `max_abs`, used to pad dash
+/// clustering so pieces separated by less than `2 * coord_ulp` union together before snapped-world
+/// triangulation.
+#[inline]
+pub(super) fn f32_ulp_at(max_abs: f64) -> f64 {
+    if !max_abs.is_finite() || max_abs <= 0.0 {
+        return 0.0;
     }
+    let m = (max_abs as f32).abs();
+    if !m.is_finite() {
+        return f64::INFINITY;
+    }
+    let next = m.next_up();
+    if next.is_finite() { f64::from(next) - f64::from(m) } else { f64::INFINITY }
+}
 
-    let mut parent: Vec<usize> = (0..count).collect();
-    let mut order: Vec<usize> = (0..count).collect();
-    // Unique indices break equal-`min_x` ties exactly as the stable sort did.
-    order.sort_unstable_by(|&a, &b| pieces[a].1[0].total_cmp(&pieces[b].1[0]).then(a.cmp(&b)));
-    let pad_of = |b: [f64; 4]| (b[2] - b[0]).max(b[3] - b[1]).max(1.0) * 1e-5;
+/// Collapses strictly collinear forward interior vertices in-place while preserving open
+/// endpoints, genuine corners, and 180° reversals.
+///
+/// An interior vertex `b` between `a` and `c` is dropped only when `u0 = unit(b - a)` and
+/// `u1 = unit(c - b)` satisfy `|cross(u0, u1)| <= GEOM_EPS`, `dot(u0, u1) > 0.0`, and `b`'s
+/// perpendicular distance from the merged segment `a -> c` is `<= 1e-6` px.
+pub(super) fn collapse_collinear_vertices(clean: &mut Vec<[f64; 2]>, closed: bool) {
+    if clean.len() < 3 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 0..clean.len() {
+        let c = clean[read];
+        if write >= 2 && is_collinear_forward_interior(clean[write - 2], clean[write - 1], c) {
+            clean[write - 1] = c;
+            continue;
+        }
+        clean[write] = c;
+        write += 1;
+    }
+    clean.truncate(write);
 
-    for idx_a in 0..count {
-        let i = order[idx_a];
-        let bi = pieces[i].1;
-        let pad_i = pad_of(bi);
-        for &j in &order[idx_a + 1..] {
-            let bj = pieces[j].1;
-            let pad = pad_i.max(pad_of(bj));
-            if bj[0] > bi[2] + pad {
+    if closed {
+        while clean.len() >= 3 {
+            let n = clean.len();
+            if is_collinear_forward_interior(clean[n - 2], clean[n - 1], clean[0]) {
+                clean.pop();
+            } else if is_collinear_forward_interior(clean[n - 1], clean[0], clean[1]) {
+                clean.remove(0);
+            } else {
                 break;
             }
-            if bj[1] <= bi[3] + pad && bi[1] <= bj[3] + pad {
-                uf_union(&mut parent, i, j);
+        }
+    }
+}
+
+#[inline]
+fn is_collinear_forward_interior(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let d0 = [b[0] - a[0], b[1] - a[1]];
+    let d1 = [c[0] - b[0], c[1] - b[1]];
+    let l0 = d0[0].hypot(d0[1]);
+    let l1 = d1[0].hypot(d1[1]);
+    if l0 <= GEOM_EPS || l1 <= GEOM_EPS {
+        return false;
+    }
+    let u0 = [d0[0] / l0, d0[1] / l0];
+    let u1 = [d1[0] / l1, d1[1] / l1];
+    let cross = (u0[0] * u1[1] - u0[1] * u1[0]).abs();
+    let dot = u0[0] * u1[0] + u0[1] * u1[1];
+    if cross > GEOM_EPS || dot <= 0.0 {
+        return false;
+    }
+    let ac = [c[0] - a[0], c[1] - a[1]];
+    let ac_len = ac[0].hypot(ac[1]);
+    if ac_len <= GEOM_EPS {
+        return false;
+    }
+    let perp = ((b[0] - a[0]) * ac[1] - (b[1] - a[1]) * ac[0]).abs() / ac_len;
+    perp <= 1e-6
+}
+
+/// Traces closed oriented boundary loops from `tris`'s AA-flagged outer/hole edges using
+/// quantized world vertices recentered around `snap_anchor`.
+pub(super) fn extract_snapped_boundary_loops(
+    world_verts: &[[f32; 2]],
+    tris: &[([usize; 3], u32)],
+    snap_anchor: [f64; 2],
+) -> Vec<Vec<[f32; 2]>> {
+    let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); world_verts.len()];
+    let mut edge_count = 0usize;
+    for &([a, b, c], mask) in tris {
+        if (mask & 0b001) != 0 {
+            out_edges[a].push(b);
+            edge_count += 1;
+        }
+        if (mask & 0b010) != 0 {
+            out_edges[b].push(c);
+            edge_count += 1;
+        }
+        if (mask & 0b100) != 0 {
+            out_edges[c].push(a);
+            edge_count += 1;
+        }
+    }
+    if edge_count < 3 {
+        return Vec::new();
+    }
+    let mut loops = Vec::new();
+    let mut step_guard = edge_count;
+    for start in 0..out_edges.len() {
+        while let Some(mut cur) = out_edges[start].pop() {
+            let mut ring = Vec::new();
+            let mut prev = start;
+            let push_pt = |ring: &mut Vec<[f32; 2]>, idx: usize| {
+                let p = world_verts[idx];
+                let pt = [
+                    (f64::from(p[0]) - snap_anchor[0]) as f32,
+                    (f64::from(p[1]) - snap_anchor[1]) as f32,
+                ];
+                if pt[0].is_finite() && pt[1].is_finite() {
+                    ring.push(pt);
+                }
+            };
+            push_pt(&mut ring, prev);
+            while cur != start && step_guard > 0 {
+                step_guard -= 1;
+                push_pt(&mut ring, cur);
+                prev = cur;
+                let Some(next) = out_edges[prev].pop() else {
+                    break;
+                };
+                cur = next;
+            }
+            if cur == start && ring.len() >= 3 {
+                loops.push(ring);
+            }
+        }
+    }
+    loops
+}
+
+/// Clusters piece indices whose conservative AABBs overlap (within `extra_pad`, including
+/// `2.0 * coord_ulp` for world-space `f32` vertex rounding) via X-sweep + union-find into CSR
+/// ranges (`dash.group_ranges` slicing `dash.group_members`), reusing TLS scratch with zero
+/// per-group `Vec` allocations so disjoint dash pieces expand directly while touching or
+/// potentially post-snap-overlapping dashes union together under `FillRule::NonZero`.
+pub(super) fn cluster_aabbs_into(dash: &mut DashScratch, extra_pad: f64) {
+    let boxes = &dash.boxes;
+    let count = boxes.len();
+    dash.parent.clear();
+    dash.parent.extend(0..count);
+    dash.order.clear();
+    dash.order.extend(0..count);
+    // Unique indices break equal-`min_x` ties deterministically.
+    dash.order.sort_unstable_by(|&a, &b| boxes[a][0].total_cmp(&boxes[b][0]).then(a.cmp(&b)));
+    let pad_of = |b: [f64; 4]| (b[2] - b[0]).max(b[3] - b[1]).max(1.0) * 1e-5 + extra_pad;
+    let max_pad = boxes.iter().fold(extra_pad, |acc, &b| acc.max(pad_of(b)));
+
+    for idx_a in 0..count {
+        let i = dash.order[idx_a];
+        let bi = boxes[i];
+        let pad_i = pad_of(bi);
+        for &j in &dash.order[idx_a + 1..] {
+            let bj = boxes[j];
+            if bj[0] > bi[2] + max_pad {
+                break;
+            }
+            let pad = pad_i.max(pad_of(bj));
+            if bj[0] <= bi[2] + pad && bj[1] <= bi[3] + pad && bi[1] <= bj[3] + pad {
+                uf_union(&mut dash.parent, i, j);
             }
         }
     }
 
-    let mut groups: Vec<Vec<Vec<[f32; 2]>>> = vec![Vec::new(); count];
-    for (i, (contours, _)) in pieces.into_iter().enumerate() {
-        let root = uf_find(&mut parent, i);
-        groups[root].extend(contours);
+    dash.group_counts.clear();
+    dash.group_counts.resize(count, 0);
+    for i in 0..count {
+        let root = uf_find(&mut dash.parent, i);
+        dash.parent[i] = root;
+        dash.group_counts[root] += 1;
     }
 
-    let mut all_verts = Vec::new();
-    let mut all_tris = Vec::new();
-    for group in groups {
-        if group.is_empty() {
-            continue;
+    dash.group_ranges.clear();
+    let mut offset = 0u32;
+    for c in &mut dash.group_counts {
+        let len = *c;
+        *c = offset;
+        if len > 0 {
+            dash.group_ranges.push((offset, len));
+            offset += len;
         }
-        let (verts, tris) = triangulate_compound(&group, FillRule::NonZero);
-        if tris.is_empty() {
-            continue;
-        }
-        let base = all_verts.len();
-        all_verts.extend(verts);
-        all_tris.extend(tris.into_iter().map(|([a, b, c], aa)| ([a + base, b + base, c + base], aa)));
     }
-    (all_verts, all_tris)
+
+    dash.group_members.clear();
+    dash.group_members.resize(count, 0);
+    for i in 0..count {
+        let root = dash.parent[i];
+        let pos = dash.group_counts[root] as usize;
+        dash.group_members[pos] = i;
+        dash.group_counts[root] += 1;
+    }
 }
 
 fn uf_find(parent: &mut [usize], mut x: usize) -> usize {

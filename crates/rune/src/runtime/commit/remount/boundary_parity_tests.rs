@@ -73,8 +73,8 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: parent mismatch at node {i} ({p:?})"
         );
         assert_eq!(
-            (a.hidden, a.inert, a.flow, a.pin()),
-            (b.hidden, b.inert, b.flow, b.pin()),
+            (a.hidden(), a.inert(), a.flow(), a.pin()),
+            (b.hidden(), b.inert(), b.flow(), b.pin()),
             "{label}: flags mismatch at node {i} ({p:?})"
         );
         assert_eq!(
@@ -88,8 +88,8 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: target mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            a.inset.map(f32::to_bits),
-            b.inset.map(f32::to_bits),
+            cand_core.tree.tables.node_inset(a).map(f32::to_bits),
+            ref_core.tree.tables.node_inset(b).map(f32::to_bits),
             "{label}: inset mismatch at {i} ({p:?})"
         );
         assert_eq!(
@@ -123,8 +123,8 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             b.text_spec(),
         ) {
             assert_eq!(
-                (a.text_epoch(), a.elided.is_some(), a.text_cut(scale)),
-                (b.text_epoch(), b.elided.is_some(), b.text_cut(scale)),
+                (a.text_epoch(), a.elided.is_some(), a.text_cut(&cand_core.tree.tables, scale)),
+                (b.text_epoch(), b.elided.is_some(), b.text_cut(&ref_core.tree.tables, scale)),
                 "{label}: text state mismatch at {i} ({p:?})"
             );
             let (va, vb) = (la.view(), lb.view());
@@ -142,14 +142,14 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 "{label}: text metrics mismatch at {i} ({p:?})"
             );
             let (ea, oa) = text_layout::text_extent(
-                a,
+                cand_core.tree.tables.node_inset(a),
                 sa,
                 va,
                 [a.target[0], a.target[1], a.local.w, a.local.h],
                 scale,
             );
             let (eb, ob) = text_layout::text_extent(
-                b,
+                ref_core.tree.tables.node_inset(b),
                 sb,
                 vb,
                 [b.target[0], b.target[1], b.local.w, b.local.h],

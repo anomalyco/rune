@@ -29,6 +29,9 @@ pub(in crate::runtime) struct CyclePaint {
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
     track_slots: Vec<fast::OpacityTrackSlot>,
     scrolls: Vec<scroll::ScrollSlot>,
+    /// Precomputed at slot record time: true if any recorded `El::cycle` slot (or its descendants)
+    /// carries a `key` or `trace_name`, so `loop_step` avoids per-step tree scans with `Rewind`.
+    pub(super) has_keyed_cycle: bool,
     mixed: bool,
     pub(super) retained_conflict: bool,
     pub(super) retained_capture_counts: [usize; 5],
@@ -165,6 +168,7 @@ struct Slot {
     /// Descendants `(node, opacity_scale, hit_scale)` whose inherited opacity scales with this
     /// cycle (`paint_opacity` stays untouched inside the cycle's isolated layer).
     descendants: Vec<(usize, f32, f32)>,
+    has_rewind_target: bool,
 }
 
 enum SlotKind {
@@ -370,6 +374,7 @@ impl CyclePaint {
         self.open_track = None;
         self.missed = None;
         self.opened = (usize::MAX, 0);
+        self.has_keyed_cycle = false;
         self.mixed = false;
         self.retained_conflict = false;
         self.retained_capture_counts = [0; 5];
@@ -387,7 +392,9 @@ impl CyclePaint {
         curve: crate::Cycle,
         (ink, scale, opacity_scale, paint_scale): ([f32; 4], f32, f32, f32),
         rect: [f32; 4],
+        has_rewind_target: bool,
     ) {
+        self.has_keyed_cycle |= has_rewind_target;
         self.slots.push(Slot {
             node,
             curve,
@@ -397,6 +404,7 @@ impl CyclePaint {
             paint_scale: Some(paint_scale),
             kind: SlotKind::Rect { at, ink, rect },
             descendants: Vec::new(),
+            has_rewind_target,
         });
     }
 
@@ -424,7 +432,11 @@ impl CyclePaint {
     /// Drops a leaf slot recorded for `node` when post-primitive effects (such as non-unit
     /// brightness) altered its emitted colours after recording.
     pub(in crate::runtime::paint) fn drop_slot_for(&mut self, node: usize) {
-        if self.slots.last().is_some_and(|s| s.node == node) { self.slots.pop(); }
+        if self.slots.last().is_some_and(|s| s.node == node)
+            && self.slots.pop().is_some_and(|s| s.has_rewind_target)
+        {
+            self.has_keyed_cycle = self.slots.iter().any(|s| s.has_rewind_target);
+        }
         if self.dot_cycles.last().is_some_and(|s| s.node == node) { self.dot_cycles.pop(); }
         if self.track_slots.last().is_some_and(|s| s.node == node) { self.track_slots.pop(); }
     }

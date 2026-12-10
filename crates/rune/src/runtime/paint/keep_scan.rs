@@ -369,7 +369,7 @@ fn own_key_with(
     i: usize,
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
-    bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
+    bits(&mut h, &[rt.paint.row_dy_at(i), rt.paint.row_h_at(i), rt.paint.row_mask_at(i)]);
     if rt.tree.nodes[i].virtual_list() {
         h.write_u64(rt.virtual_growth_origin(i).to_bits());
     }
@@ -400,7 +400,7 @@ pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64
 
 #[inline]
 fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, ranged: &[bool]) -> bool {
-    if ranged[i] || rt.paint.row_mask[i] >= 0.0 || ctx.collapsed_caret == Some(i) {
+    if ranged[i] || rt.paint.row_mask_at(i) >= 0.0 || ctx.collapsed_caret == Some(i) {
         return false;
     }
     if ctx.has_reveals || ctx.has_loops || ctx.has_static_scales || ctx.has_retreating_shadows {
@@ -506,7 +506,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
 pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, ranged: &[bool]) -> bool {
     if ranged[i]
         || (rt.paint.keep.has_lifted && rt.paint.keep.lifted_excl[i])
-        || rt.paint.row_mask[i] >= 0.0
+        || rt.paint.row_mask_at(i) >= 0.0
         || rt.caret_browse_collapsed_on(i).is_some()
     {
         return false;
@@ -712,7 +712,7 @@ impl RuntimeCore {
         if !self.keep_check_instances_match(o, k.end[r] as usize - r, was.inst[0], &self.instances[range(now.inst)], prev.instances) { differ.push("instances"); }
         self.check_kept_hits(now, was, &mut differ, |a, b| a == b);
         let len = k.end[r] as usize - r;
-        if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || self.paint.drawn_scale[r..r + len] != k.drawn_scale[o..o + len] || self.paint.seen[r..r + len] != k.seen[o..o + len] { differ.push("drawn rects"); }
+        if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || !self.paint.kept_drawn_scale_eq(r, o, len) || !self.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }
         if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_cold)) { differ.push("inherited state"); }
         if self.tree.has_sticky && self.scroll.sticky_frame[r..r + len] != k.sticky_frame[o..o + len] { differ.push("sticky frames"); }
         if self.hit.overlay_hits[range(now.overlay(&k.rec_extras))] != *prev.overlay { differ.push("overlay hits"); }

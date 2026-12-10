@@ -73,9 +73,10 @@ jobs:
 
   # A lexical coding-convention check (seconds, no Rust toolchain), not a proof of alias safety:
   # no raw-pointer cast of, or reference through, an lParam in the production files of
-  # crates/rune/src/platform/win32/ and crates/rune/src/window/win32/. Each run first checks the
-  # rule against built-in detections and permitted forms. The script's header says what it
-  # enforces, what it can't see, and how test-only files are handled.
+  # crates/rune/src/platform/win32/, crates/rune/src/window/win32/ and
+  # crates/rune/src/platform/ime/. Each run first checks the rule against built-in detections
+  # and permitted forms. The script's header says what it enforces, what it can't see, and how
+  # test-only files are handled.
   win32-lparam-casts:
     runs-on: ubuntu-latest
     timeout-minutes: 5

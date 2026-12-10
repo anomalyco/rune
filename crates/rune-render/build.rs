@@ -42,6 +42,7 @@ fn main() {
     let backdrop_composite_wgsl = read("src/shaders/backdrop_composite.wgsl");
     let surface_alpha_wgsl = read("src/shaders/surface_alpha.wgsl");
     let image_fast_wgsl = read("src/shaders/image_fast.wgsl");
+    let glyph_compact_wgsl = read("src/shaders/glyph_compact.wgsl");
 
     let classic = format!("{clip_wgsl}\n{shader_wgsl}");
     assert!(
@@ -197,6 +198,7 @@ fn main() {
     let backdrop_composite_embed = embed(&backdrop_composite_wgsl);
     let surface_alpha_embed = embed(&surface_alpha_wgsl);
     let image_fast_embed = embed(&image_fast_wgsl);
+    let glyph_compact_embed = embed(&glyph_compact_wgsl);
     let glyph_branch = if is_wasm {
         wgsl_minify::minify(GLYPH_BRANCH)
     } else {
@@ -229,6 +231,7 @@ fn main() {
     write("backdrop_composite.wgsl", &backdrop_composite_embed);
     write("surface_alpha.wgsl", &surface_alpha_embed);
     write("image_fast.wgsl", &image_fast_embed);
+    write("glyph_compact.wgsl", &glyph_compact_embed);
     write(
         "uber_wgsl.rs",
         &format!(
@@ -249,6 +252,8 @@ fn main() {
          /// Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on Vulkan and test targets.\n\
          #[cfg(any(target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const IMAGE_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/image_fast.wgsl\"));\n\
+         /// Specialized 24 B compact gray-glyph shader (`glyph_compact.wgsl`), embedded on all targets.\n\
+         pub(crate) const GLYPH_COMPACT: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact.wgsl\"));\n\
          /// Anchor inside [`SHADER`] replaced by [`OUTLINE_BRANCH`] when assembling Windfoil.\n\
          pub(crate) const GLYPH_BRANCH: &str = {glyph_branch:?};\n\
          pub(crate) const OUTLINE_BRANCH: &str = {outline_branch:?};\n\

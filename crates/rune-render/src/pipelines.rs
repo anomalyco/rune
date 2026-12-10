@@ -214,6 +214,9 @@ impl Renderer {
             images: Vec::new(),
             image_batches: Vec::new(),
             instances,
+            compact_glyphs: Default::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            compact_glyphs_enabled: true,
             count: 0,
             layers: Default::default(),
             srgb_blend: default_srgb_blend(format),
@@ -505,11 +508,21 @@ impl Renderer {
         if let Some(s) = &mut self.surfaces { s.add_format(device, format); }
     }
 
-    fn ensure_extra_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn ensure_extra_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        for_main_pass: bool,
+    ) {
         if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
             let p = self.cached_uber_pipeline(device, format, self.vertex_entry, Blend::SourceOver);
             self.extra.push((format, p));
+            if for_main_pass {
+                self.ensure_compact_glyph_extra_format(device, format);
+            }
             cache::flush_pipeline_cache_async(device);
+        } else if for_main_pass && format != self.format {
+            self.ensure_compact_glyph_extra_format(device, format);
         }
     }
 
@@ -517,7 +530,7 @@ impl Renderer {
     /// as an explicit main-pass target: used by `prepare_layers` immediately before
     /// `prepare_backdrops` decides whether any active backdrop effect renders inside a layer.
     pub fn add_layer_target_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        self.ensure_extra_pipeline(device, format);
+        self.ensure_extra_pipeline(device, format, false);
         self.register_dependent_format(device, format, false);
     }
 
@@ -533,7 +546,7 @@ impl Renderer {
         if self.layer_format() != old_layer_fmt {
             self.invalidate_layer_format(old_layer_fmt);
         }
-        self.ensure_extra_pipeline(device, format);
+        self.ensure_extra_pipeline(device, format, true);
         self.register_dependent_format(device, format, true);
     }
 
@@ -594,8 +607,10 @@ impl Renderer {
         let old_layer_fmt = self.layer_format();
         self.layers.note_explicit_format(self.format);
         self.layers.note_explicit_format(format);
+        let old_format = self.format;
         let old = std::mem::replace(&mut self.pipeline, next);
-        self.extra.push((self.format, old));
+        self.extra.push((old_format, old));
+        self.promote_compact_glyph_format(device, old_format, format);
         // The pinned pipelines go with the frame pipeline: kept for the old format, made on their thread for a new one.
         if let Some(pinned) = self.pinned.take() { self.pinned_extra.push((self.format, pinned)); }
         self.format = format;

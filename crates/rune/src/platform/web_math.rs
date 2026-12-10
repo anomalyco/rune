@@ -13,6 +13,7 @@ pub(crate) mod in_canvas;
 pub(crate) mod islands;
 pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
+pub(crate) mod present;
 pub(crate) mod startup;
 pub(crate) mod viewport_keyboard;
 

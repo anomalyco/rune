@@ -1,0 +1,1 @@
+- Fix `can_pose_only_frame()` on focused windows to check active caret blink (`is_pulsing()` or a due hard-blink toggle) instead of window blink eligibility, and track scroll hover-hold wakes in a dedicated `scroll_hold_wake` slot that slides forward on admitted `PoseOnly` wheel deltas without clobbering unrelated loop or image wakes.

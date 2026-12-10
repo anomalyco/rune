@@ -25,6 +25,7 @@ use super::machine::{
 use super::measure::{MeasuredGroup, MeasuredItem, SortableMeasure, for_list};
 use super::virtual_rows::{VirtualBuildArgs, VirtualOptions, VirtualSpec, build_virtual_list};
 use crate::Kit;
+use crate::overlays::combobox::builder_setters;
 
 enum ScrollConfig {
     /// Default: non-virtual lists are unclipped; virtual lists auto-enable a built-in vertical
@@ -116,27 +117,24 @@ impl<S: 'static> SortableList<S> {
         }
     }
 
-    /// Accessible label for the list container.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Switches container and item roles together between `"list"`/`"listitem"` (default `false`)
-    /// and `"tree"`/`"treeitem"` (`true`). Pair with [`SortableItem::level`],
-    /// [`SortableItem::expanded`], and optional [`SortableItem::position_in_set`].
-    pub fn tree(mut self, tree: bool) -> Self {
-        self.tree = tree;
-        self
+    builder_setters! {
+        /// Accessible label for the list container.
+        [some_into] label(label: impl Into<String>) => label;
+        /// Switches container and item roles together between `"list"`/`"listitem"` (default `false`)
+        /// and `"tree"`/`"treeitem"` (`true`). Pair with [`SortableItem::level`],
+        /// [`SortableItem::expanded`], and optional [`SortableItem::position_in_set`].
+        [set] tree(tree: bool) => tree;
+        /// Disables automatic scroll anchoring on the virtual rows body (when using
+        /// [`Self::virtual_rows`]) and on the built-in vertical scroll viewport (when enabled),
+        /// forwarding [`El::no_scroll_anchor`].
+        [flag] no_scroll_anchor() => no_scroll_anchor;
     }
 
     /// Populates a flat (ungrouped) sortable list.
     pub fn items(mut self, items: impl IntoIterator<Item = SortableItem>) -> Self {
         match &mut self.content {
             ListContent::Flat(v) => v.extend(items),
-            ListContent::Grouped(_) | ListContent::Virtual(_) => {
-                self.content = ListContent::Flat(items.into_iter().collect());
-            }
+            _ => self.content = ListContent::Flat(items.into_iter().collect()),
         }
         self
     }
@@ -150,9 +148,7 @@ impl<S: 'static> SortableList<S> {
     pub fn groups(mut self, groups: impl IntoIterator<Item = SortableGroup>) -> Self {
         match &mut self.content {
             ListContent::Grouped(v) => v.extend(groups),
-            ListContent::Flat(_) | ListContent::Virtual(_) => {
-                self.content = ListContent::Grouped(groups.into_iter().collect());
-            }
+            _ => self.content = ListContent::Grouped(groups.into_iter().collect()),
         }
         self
     }
@@ -160,14 +156,6 @@ impl<S: 'static> SortableList<S> {
     /// Appends one group to a grouped sortable list.
     pub fn group(self, group: SortableGroup) -> Self {
         self.groups(std::iter::once(group))
-    }
-
-    /// Disables automatic scroll anchoring on the virtual rows body (when using
-    /// [`Self::virtual_rows`]) and on the built-in vertical scroll viewport (when enabled),
-    /// forwarding [`El::no_scroll_anchor`].
-    pub fn no_scroll_anchor(mut self) -> Self {
-        self.no_scroll_anchor = true;
-        self
     }
 
     /// Observes layout geometry `[x, y, width, height]` of the virtual rows body element
@@ -200,16 +188,11 @@ impl<S: 'static> SortableList<S> {
         self
     }
 
-    /// Vertical gap between items in points (default `4.0`).
-    pub fn gap(mut self, points: f32) -> Self {
-        self.gap = points.max(0.0);
-        self
-    }
-
-    /// Vertical gap between groups in points (default `12.0`).
-    pub fn group_gap(mut self, points: f32) -> Self {
-        self.group_gap = points.max(0.0);
-        self
+    builder_setters! {
+        /// Vertical gap between items in points (default `4.0`).
+        [max0] gap(points: f32) => gap;
+        /// Vertical gap between groups in points (default `12.0`).
+        [max0] group_gap(points: f32) => group_gap;
     }
 
     /// Wraps the list in a built-in vertical scroll viewport wired for edge auto-scroll.
@@ -228,52 +211,31 @@ impl<S: 'static> SortableList<S> {
         self
     }
 
-    /// Targets an enclosing app-owned scroll viewport keyed `viewport_key` for edge auto-scroll.
-    /// Wrap that scroll viewport with [`watch_scroll_viewport`](super::watch_scroll_viewport).
-    pub fn scroll_viewport_key(mut self, viewport_key: impl Into<String>) -> Self {
-        self.external_scroll_key = Some(viewport_key.into());
-        self
-    }
-
-    /// Configures keyboard reorder mode (default [`SortableKeyboardMode::Standard`]).
-    pub fn keyboard_mode(mut self, mode: SortableKeyboardMode) -> Self {
-        self.keyboard_mode = mode;
-        self
-    }
-
-    /// Configures how pointer-dragged items are presented (default
-    /// [`SortableDragPresentation::Lift`]).
-    pub fn drag_presentation(mut self, presentation: SortableDragPresentation) -> Self {
-        self.presentation = presentation;
-        self
-    }
-
-    /// Sets the default drop-onto-item behaviour for items in this list (default `false`).
-    ///
-    /// When `true`, pointer-dragging onto the middle 50% band of any non-dragged item targets it
-    /// for [`Self::on_drop_onto`] (highlighting the row, hiding the insertion bar, and holding
-    /// sibling `Lift` shifts at `0`), while the top and bottom 25% bands reorder before or after
-    /// it. Override per row with [`SortableItem::allow_drop_onto`]. Pointer-only: keyboard lift
-    /// and `Alt+Arrow` reordering remain unchanged.
-    pub fn allow_drop_onto(mut self, allow: bool) -> Self {
-        self.allow_drop_onto = allow;
-        self
-    }
-
-    /// Evaluates `f(state, dragged_ids, target_id)` live during target resolution (`Phase::Move`
-    /// and `Phase::Up` refresh) in both eager and virtual modes to allow or reject dropping onto
-    /// `target_id`. Enables drop-onto checks automatically while honoring per-item
-    /// `SortableItem::allow_drop_onto(false)` opt-outs.
-    pub fn can_drop_onto(mut self, f: impl Fn(&S, &[String], &str) -> bool + 'static) -> Self {
-        self.can_drop_onto = Some(Rc::new(f));
-        self
-    }
-
-    /// Overrides the spring used for sibling displacement and drop settling in
-    /// [`SortableDragPresentation::Lift`] (defaults to `kit.motion.control`).
-    pub fn motion(mut self, spring: Spring) -> Self {
-        self.motion = Some(spring);
-        self
+    builder_setters! {
+        /// Targets an enclosing app-owned scroll viewport keyed `viewport_key` for edge auto-scroll.
+        /// Wrap that scroll viewport with [`watch_scroll_viewport`](super::watch_scroll_viewport).
+        [some_into] scroll_viewport_key(viewport_key: impl Into<String>) => external_scroll_key;
+        /// Configures keyboard reorder mode (default [`SortableKeyboardMode::Standard`]).
+        [set] keyboard_mode(mode: SortableKeyboardMode) => keyboard_mode;
+        /// Configures how pointer-dragged items are presented (default
+        /// [`SortableDragPresentation::Lift`]).
+        [set] drag_presentation(presentation: SortableDragPresentation) => presentation;
+        /// Sets the default drop-onto-item behaviour for items in this list (default `false`).
+        ///
+        /// When `true`, pointer-dragging onto the middle 50% band of any non-dragged item targets it
+        /// for [`Self::on_drop_onto`] (highlighting the row, hiding the insertion bar, and holding
+        /// sibling `Lift` shifts at `0`), while the top and bottom 25% bands reorder before or after
+        /// it. Override per row with [`SortableItem::allow_drop_onto`]. Pointer-only: keyboard lift
+        /// and `Alt+Arrow` reordering remain unchanged.
+        [set] allow_drop_onto(allow: bool) => allow_drop_onto;
+        /// Evaluates `f(state, dragged_ids, target_id)` live during target resolution (`Phase::Move`
+        /// and `Phase::Up` refresh) in both eager and virtual modes to allow or reject dropping onto
+        /// `target_id`. Enables drop-onto checks automatically while honoring per-item
+        /// `SortableItem::allow_drop_onto(false)` opt-outs.
+        [rc] can_drop_onto(f: impl Fn(&S, &[String], &str) -> bool + 'static) => can_drop_onto;
+        /// Overrides the spring used for sibling displacement and drop settling in
+        /// [`SortableDragPresentation::Lift`] (defaults to `kit.motion.control`).
+        [some] motion(spring: Spring) => motion;
     }
 
     /// Binds the app's [`SortableState`].
@@ -295,12 +257,6 @@ impl<S: 'static> SortableList<S> {
         self.on_move_tx(move |s, mv, _| f(s, mv))
     }
 
-    /// Like [`Self::on_move`], passing [`Tx`] so the caller can control motion or side effects.
-    pub fn on_move_tx(mut self, f: impl Fn(&mut S, SortableMove, &mut Tx) + 'static) -> Self {
-        self.on_move = Some(Rc::new(f));
-        self
-    }
-
     /// Called when any single- or multi-item reorder commits a non-no-op move.
     ///
     /// When registered, this receives both single-item and multi-item moves (superseding
@@ -309,25 +265,12 @@ impl<S: 'static> SortableList<S> {
         self.on_move_multi_tx(move |s, mv, _| f(s, mv))
     }
 
-    /// Like [`Self::on_move_multi`], passing [`Tx`].
-    pub fn on_move_multi_tx(mut self, f: impl Fn(&mut S, SortableMultiMove, &mut Tx) + 'static) -> Self {
-        self.on_move_multi = Some(Rc::new(f));
-        self
-    }
-
     /// Called when a single- or multi-item pointer drag is released on the middle band of an item
     /// with drop-onto enabled (via [`Self::allow_drop_onto`], [`Self::can_drop_onto`], or [`SortableItem::allow_drop_onto`]).
     ///
     /// Does not invoke [`Self::on_move`] or [`Self::on_move_multi`].
     pub fn on_drop_onto(self, f: impl Fn(&mut S, SortableDropOnto) + 'static) -> Self {
         self.on_drop_onto_tx(move |s, onto, _| f(s, onto))
-    }
-
-    /// Like [`Self::on_drop_onto`], passing [`Tx`] so the caller can control motion or side
-    /// effects.
-    pub fn on_drop_onto_tx(mut self, f: impl Fn(&mut S, SortableDropOnto, &mut Tx) + 'static) -> Self {
-        self.on_drop_onto = Some(Rc::new(f));
-        self
     }
 
     /// Called once when a pointer press crosses drag slop and enters
@@ -339,21 +282,23 @@ impl<S: 'static> SortableList<S> {
         self.on_drag_start_tx(move |s, _| f(s))
     }
 
-    /// Like [`Self::on_drag_start`], passing [`Tx`].
-    pub fn on_drag_start_tx(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.on_drag_start = Some(Rc::new(f));
-        self
-    }
-
-    /// Translates or renames built-in visible and accessible strings (reorder actions, empty-group
-    /// placeholder, and screen-reader live-region announcements).
-    ///
-    /// Returning `None` or a blank string keeps the default text, falling back to
-    /// [`rune::Label::MoveUp`] / [`rune::Label::MoveDown`] for reorder actions and English
-    /// otherwise.
-    pub fn labels(mut self, f: impl Fn(SortableLabel<'_>) -> Option<String> + 'static) -> Self {
-        self.labels = Some(Rc::new(f));
-        self
+    builder_setters! {
+        /// Like [`Self::on_move`], passing [`Tx`] so the caller can control motion or side effects.
+        [rc] on_move_tx(f: impl Fn(&mut S, SortableMove, &mut Tx) + 'static) => on_move;
+        /// Like [`Self::on_move_multi`], passing [`Tx`].
+        [rc] on_move_multi_tx(f: impl Fn(&mut S, SortableMultiMove, &mut Tx) + 'static) => on_move_multi;
+        /// Like [`Self::on_drop_onto`], passing [`Tx`] so the caller can control motion or side
+        /// effects.
+        [rc] on_drop_onto_tx(f: impl Fn(&mut S, SortableDropOnto, &mut Tx) + 'static) => on_drop_onto;
+        /// Like [`Self::on_drag_start`], passing [`Tx`].
+        [rc] on_drag_start_tx(f: impl Fn(&mut S, &mut Tx) + 'static) => on_drag_start;
+        /// Translates or renames built-in visible and accessible strings (reorder actions, empty-group
+        /// placeholder, and screen-reader live-region announcements).
+        ///
+        /// Returning `None` or a blank string keeps the default text, falling back to
+        /// [`rune::Label::MoveUp`] / [`rune::Label::MoveDown`] for reorder actions and English
+        /// otherwise.
+        [rc] labels(f: impl Fn(SortableLabel<'_>) -> Option<String> + 'static) => labels;
     }
 
     fn resolve_scroll(&self, is_virtual: bool) -> Option<ScrollSpec> {
@@ -383,11 +328,8 @@ impl<S: 'static> SortableList<S> {
         let effective_scroll = self.resolve_scroll(is_virtual);
         let measure = for_list(&self.key);
         let list_spring = self.motion.unwrap_or(k.motion.control);
-        let active_scroll_key = if effective_scroll.is_some() {
-            Some(scroll_viewport_key(&self.key))
-        } else {
-            self.external_scroll_key.clone()
-        };
+        let active_scroll_key =
+            effective_scroll.map(|_| scroll_viewport_key(&self.key)).or_else(|| self.external_scroll_key.clone());
         measure.set_host_is_scrolled(effective_scroll.is_none() && self.external_scroll_key.is_some());
 
         let scroll_opts = ScrollWrapOptions {
@@ -498,12 +440,8 @@ impl<S: 'static> SortableList<S> {
         ctx: &BuildCtx<'_>,
         ghost_content: &mut Option<El>,
     ) -> (El, MeasuredGroup) {
-        let k = ctx.k;
-        let gid = group.id;
-        let glabel = group.label;
-        let collapsed = group.collapsed;
-        let header_rect = Live::new([0.0; 4]);
-        let body_rect = Live::new([0.0; 4]);
+        let (k, gid, glabel, collapsed) = (ctx.k, group.id, group.label, group.collapsed);
+        let (header_rect, body_rect) = (Live::new([0.0; 4]), Live::new([0.0; 4]));
 
         let target_on_header = !self.snapshot.is_target_noop()
             && self.snapshot.target().is_some_and(|t| t.on_header && t.group.as_deref() == Some(gid.as_str()));

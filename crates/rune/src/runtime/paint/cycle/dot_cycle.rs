@@ -340,7 +340,7 @@ impl RuntimeCore {
         let Some(spec) = self.tree.nodes[p.i].vis.cold.get().and_then(|c| c.dot_cycle.as_deref()).copied() else { return };
         if !(spec.view.is_finite() && spec.view > 0.0 && p.w > 0.0 && p.h > 0.0 && spec.color.a > 0.0) { return; }
         let n = &self.tree.nodes[p.i];
-        let (node_id, continuous, mirror_x) = (n.id, n.vis_flags.continuous_corners(), n.flow == crate::el::Flow::Rtl);
+        let (node_id, continuous, mirror_x) = (n.id, n.vis_flags.continuous_corners(), n.flow() == crate::el::Flow::Rtl);
         let node_time_scale = self.scene.store().node_time_scale(node_id);
         let wakes = !self.reduced_motion && p.loop_vis && p.base_opacity >= 1.0 / 255.0 && spec.has_animated_dots();
         let visible_edges = intersect(p.r, intersect(p.content_clip, p.vp));

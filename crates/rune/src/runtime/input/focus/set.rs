@@ -23,7 +23,7 @@ impl RuntimeCore {
     fn focused_native_view_id(&self) -> Option<crate::NativeViewId> {
         let i = self.focused_index()?;
         let n = &self.tree.nodes[i];
-        if n.inert || n.focus.disabled || n.focus.opt_out {
+        if n.inert() || n.focus.disabled || n.focus.opt_out {
             return None;
         }
         // During `sync_requested_focus` `tree.nodes` is temporarily swapped before

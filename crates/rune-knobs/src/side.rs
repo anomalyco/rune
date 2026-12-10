@@ -31,8 +31,9 @@ pub(crate) fn section_key(i: usize) -> String {
 fn node_key(n: Node, groups: &[Group]) -> String {
     match n {
         Node::Page(p) => format!("knobs-page-{}", groups.iter().position(|g| g.page() == p).unwrap_or(0)),
-        Node::Group(g) => format!("{}/head", section_key(g)),
-        Node::Knob(g, i) => format!("{}/body/knobs-card/knobs-knob-{i}", section_key(g)),
+        // One formatted key each, not `section_key` built and then copied into a second string.
+        Node::Group(g) => format!("knobs-sec-{g}/head"),
+        Node::Knob(g, i) => format!("knobs-sec-{g}/body/knobs-card/knobs-knob-{i}"),
     }
 }
 

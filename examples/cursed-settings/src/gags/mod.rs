@@ -717,8 +717,9 @@ fn flush_pose(u: f32, rest: Rect, cc: [f32; 2], drain: [f32; 2], rm: bool) -> Po
     let r0 = (cc[1] - drain[1]).abs();
     let ang = -PI * 0.5 + k * TAU * 1.1;
     let r = r0 * (1.0 - k);
-    let x = drain[0] + r * ang.cos();
-    let y = drain[1] + r * ang.sin();
+    let (sin, cos) = ang.sin_cos();
+    let x = drain[0] + r * cos;
+    let y = drain[1] + r * sin;
     Pose {
         x: x - cc[0],
         y: y - cc[1],

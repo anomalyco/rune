@@ -1,9 +1,9 @@
 //! Active font coverage checks and on-demand system fallback loading (`TextSystem::load_fallbacks`).
 
-use parley::{FontContext, FontFamilyName};
 use parley::fontique::{
     Attributes, Blob, CharmapIndex, Collection, FamilyId, QueryFamily, QueryStatus,
 };
+use parley::{FontContext, FontFamilyName};
 
 use crate::{TextSystem, family_list, fonts::fallback, named_list};
 
@@ -11,9 +11,16 @@ use crate::{TextSystem, family_list, fonts::fallback, named_list};
 use super::SYMBOL_FAMILIES;
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
 use super::windows_fast_path::{MsyhWeights, SegoeStyles, SpanStyleLookup};
-use super::{
-    emoji_family_list, is_cjk, needs_no_font, reader_has_color_table,
-};
+use super::{emoji_family_list, is_cjk, needs_no_font, reader_has_color_table};
+
+/// Appends each of `ids` not already in `out`, preserving order.
+fn push_unique(out: &mut Vec<FamilyId>, ids: impl IntoIterator<Item = FamilyId>) {
+    for id in ids {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+}
 
 /// Resolves `names` to deduplicated `FamilyId`s in `collection`, preserving order.
 pub(super) fn push_family_ids<'a>(
@@ -24,20 +31,8 @@ pub(super) fn push_family_ids<'a>(
 ) {
     for family in names {
         match family {
-            FontFamilyName::Named(name) => {
-                if let Some(id) = aliases.resolve_id(collection, &name)
-                    && !out.contains(&id)
-                {
-                    out.push(id);
-                }
-            }
-            FontFamilyName::Generic(generic) => {
-                for id in collection.generic_families(generic) {
-                    if !out.contains(&id) {
-                        out.push(id);
-                    }
-                }
-            }
+            FontFamilyName::Named(name) => push_named_ids(collection, aliases, [&*name], out),
+            FontFamilyName::Generic(g) => push_unique(out, collection.generic_families(g)),
         }
     }
 }
@@ -49,13 +44,8 @@ pub(super) fn push_named_ids<'a>(
     names: impl IntoIterator<Item = &'a str>,
     out: &mut Vec<FamilyId>,
 ) {
-    for name in names {
-        if let Some(id) = aliases.resolve_id(collection, name)
-            && !out.contains(&id)
-        {
-            out.push(id);
-        }
-    }
+    let resolve = |name| aliases.resolve_id(collection, name);
+    push_unique(out, names.into_iter().filter_map(resolve));
 }
 
 /// Lazy per-family charmap cache for a stack of resolved `FamilyId`s.
@@ -108,6 +98,12 @@ impl FamilyCoverage {
     }
 }
 
+/// `list` without the loaded colour emoji family (`emoji`) or any other `Emoji` family.
+fn non_emoji(list: &[&'static str], emoji: Option<&str>) -> impl Iterator<Item = &'static str> {
+    let keep = move |f: &&'static str| emoji != Some(*f) && !f.contains("Emoji");
+    list.iter().copied().filter(keep)
+}
+
 fn faces_cover(faces: &[(Blob<u8>, CharmapIndex)], ch: char) -> bool {
     faces
         .iter()
@@ -139,43 +135,26 @@ impl TextSystem {
     /// (or the mono-span stack when `mono_span` is true), in shaping order and excluding
     /// `symbol_families`, `math`, and `mono_scripts`.
     fn selected_color_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
+        use rune_core::tok::Family;
         let mut candidates = Vec::new();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let collection = &mut self.font_cx.collection;
         let aliases = &self.family_aliases;
-        let push_named_only = |collection: &mut Collection, list: Vec<FontFamilyName<'_>>, out: &mut Vec<FamilyId>| {
-            for entry in list {
-                if let FontFamilyName::Named(name) = entry
-                    && let Some(id) = aliases.resolve_id(collection, &name)
-                    && !out.contains(&id)
-                {
-                    out.push(id);
-                }
-            }
+        let mut push_named_only = |list: Vec<FontFamilyName<'_>>| {
+            let names = list.iter().filter_map(|entry| match entry {
+                FontFamilyName::Named(name) => Some(&**name),
+                FontFamilyName::Generic(_) => None,
+            });
+            push_named_ids(collection, aliases, names, &mut candidates);
         };
-        if mono_span {
-            push_named_only(collection, family_list(&self.mono, system, self.sans.as_str()), &mut candidates);
-        } else {
-            match family {
-                rune_core::tok::Family::Sans => {
-                    push_named_only(collection, family_list(&self.sans, system, self.sans.as_str()), &mut candidates);
-                }
-                rune_core::tok::Family::Mono | rune_core::tok::Family::SystemMono => {
-                    push_named_only(collection, family_list(&self.mono, system, self.sans.as_str()), &mut candidates);
-                }
-                rune_core::tok::Family::Named(list) => {
-                    push_named_only(collection, named_list(list, system), &mut candidates);
-                    push_named_only(collection, family_list(&self.sans, system, self.sans.as_str()), &mut candidates);
-                }
-            }
+        let mono = mono_span || matches!(family, Family::Mono | Family::SystemMono);
+        if !mono_span && let Family::Named(list) = family {
+            push_named_only(named_list(list, system));
         }
-        let mut color = Vec::new();
-        for id in candidates {
-            if self.is_color_family(id) {
-                color.push(id);
-            }
-        }
-        color
+        let primary = if mono { &self.mono } else { &self.sans };
+        push_named_only(family_list(primary, system, &self.sans));
+        candidates.retain(|&id| self.is_color_family(id));
+        candidates
     }
 
     /// `FamilyId`s resolved from the app's opt-in `preferred_emoji` setting, lazily loading any
@@ -230,22 +209,15 @@ impl TextSystem {
             push_family_ids(collection, aliases, family_list(primary, system, self.sans.as_str()), ids);
             push_named_ids(collection, aliases, extra.iter().copied(), ids);
             if include_symbols {
-                push_named_ids(
-                    collection,
-                    aliases,
-                    self.symbol_families.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji")),
-                    ids,
-                );
+                let symbols = non_emoji(&self.symbol_families, self.emoji);
+                push_named_ids(collection, aliases, symbols, ids);
             }
             if let Some(math) = self.math.as_deref() {
                 push_named_ids(collection, aliases, math.iter().copied(), ids);
             }
         };
-        if mono_span {
-            push_tail(collection, &self.mono, mono_scripts, &mut ids);
-            return ids;
-        }
         match family {
+            _ if mono_span => push_tail(collection, &self.mono, mono_scripts, &mut ids),
             rune_core::tok::Family::Sans => push_tail(collection, &self.sans, &[], &mut ids),
             rune_core::tok::Family::Mono => push_tail(collection, &self.mono, mono_scripts, &mut ids),
             rune_core::tok::Family::Named(list) => {
@@ -345,6 +317,8 @@ impl TextSystem {
             .then(|| FamilyCoverage::from_ids(self.active_family_ids(style.family, true), attributes));
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         let win_fast_enabled = self.windows_fast_path_dir().is_some();
+        #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
+        let win_fast_enabled = false;
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         let mut span_lookup = win_fast_enabled.then(|| SpanStyleLookup::new(style, spans));
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
@@ -359,21 +333,16 @@ impl TextSystem {
                 && !l.all_segoe.difference(self.fallbacks.windows_fast.segoe.known()).is_empty()
         });
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
-        let (mut primary_no_sym_cov, mut mono_no_sym_cov): (Option<FamilyCoverage>, Option<FamilyCoverage>) =
-            (None, None);
+        let mut no_sym_covs: [Option<FamilyCoverage>; 2] = [None, None]; // [primary, mono-span]
         let mut cjk_app_cov: Option<FamilyCoverage> = None;
         let mut cjk_loaded_cov: Option<FamilyCoverage> = None;
         let mut preferred_emoji_cov: Option<FamilyCoverage> = None;
-        let mut selected_color_primary: Option<FamilyCoverage> = None;
-        let mut selected_color_mono: Option<FamilyCoverage> = None;
-        let mut keyboard_cov: Option<FamilyCoverage> = None;
-        #[cfg(target_vendor = "apple")]
-        let mut keyboard_apple_cov: Option<FamilyCoverage> = None;
+        let mut color_covs: [Option<FamilyCoverage>; 2] = [None, None]; // [primary, mono-span]
+        let mut keyboard_covs: [Option<FamilyCoverage>; 2] = [None, None]; // [default, Apple UI]
         let mut span_covs: Vec<(std::ops::Range<usize>, FamilyCoverage)> = span_styles
             .iter()
             .filter_map(|s| {
-                let fam = s.span_family()?;
-                let ids = self.span_family_ids(fam);
+                let ids = self.span_family_ids(s.span_family()?);
                 Some((s.range(), FamilyCoverage::from_ids(ids, attributes)))
             })
             .collect();
@@ -396,6 +365,11 @@ impl TextSystem {
                 route_cursor += 1;
             }
             let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
+            let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
+            let run_cov = match mono_cov.as_mut() {
+                Some(cov) if in_mono => cov,
+                _ => &mut primary_cov,
+            };
             let mut has_span_family = false;
             if !matches!(route, Some(fallback::Route::Emoji | fallback::Route::Keyboard)) {
                 if let Some((_, cov)) = span_covs.iter_mut().find(|(r, _)| r.start <= idx && idx < r.end) {
@@ -427,16 +401,7 @@ impl TextSystem {
                 continue;
             }
             if is_cjk(ch) {
-                let run_covered = if has_span_family {
-                    false
-                } else {
-                    let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
-                    match (in_mono, mono_cov.as_mut()) {
-                        (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
-                        _ => primary_cov.covers(&mut self.font_cx, ch),
-                    }
-                };
-                if run_covered {
+                if !has_span_family && run_cov.covers(&mut self.font_cx, ch) {
                     continue;
                 }
                 // Check non-system CJK fallbacks actually registered in `cjk_families` (bundled
@@ -511,25 +476,16 @@ impl TextSystem {
                 }
                 if self.preferred_emoji.is_some() {
                     let pref_cov = preferred_emoji_cov.get_or_insert_with(|| {
-                        let ids = self.preferred_emoji_family_ids();
-                        FamilyCoverage::from_ids(ids, attributes)
+                        FamilyCoverage::from_ids(self.preferred_emoji_family_ids(), attributes)
                     });
                     if pref_cov.covers(&mut self.font_cx, ch) {
                         continue;
                     }
                 }
-                let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
-                let color_cov = if in_mono {
-                    selected_color_mono.get_or_insert_with(|| {
-                        let ids = self.selected_color_family_ids(style.family, true);
-                        FamilyCoverage::from_ids(ids, attributes)
-                    })
-                } else {
-                    selected_color_primary.get_or_insert_with(|| {
-                        let ids = self.selected_color_family_ids(style.family, false);
-                        FamilyCoverage::from_ids(ids, attributes)
-                    })
-                };
+                let color_cov = color_covs[usize::from(in_mono)].get_or_insert_with(|| {
+                    let ids = self.selected_color_family_ids(style.family, in_mono);
+                    FamilyCoverage::from_ids(ids, attributes)
+                });
                 if color_cov.covers(&mut self.font_cx, ch) {
                     continue;
                 }
@@ -553,22 +509,16 @@ impl TextSystem {
             }
             let covered = if route == Some(fallback::Route::Keyboard) {
                 #[cfg(target_vendor = "apple")]
-                let cov = if !self.fallbacks.symbols && super::keyboard::prefers_apple_ui_symbol(ch) {
-                    keyboard_apple_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(true), attributes))
-                } else {
-                    keyboard_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes))
-                };
+                let apple_ui =
+                    !self.fallbacks.symbols && super::keyboard::prefers_apple_ui_symbol(ch);
                 #[cfg(not(target_vendor = "apple"))]
-                let cov = keyboard_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes));
+                let apple_ui = false;
+                let cov = keyboard_covs[usize::from(apple_ui)].get_or_insert_with(|| {
+                    FamilyCoverage::from_ids(self.keyboard_coverage_ids(apple_ui), attributes)
+                });
                 cov.covers(&mut self.font_cx, ch)
-            } else if has_span_family {
-                false
             } else {
-                let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
-                match (in_mono, mono_cov.as_mut()) {
-                    (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
-                    _ => primary_cov.covers(&mut self.font_cx, ch),
-                }
+                !has_span_family && run_cov.covers(&mut self.font_cx, ch)
             };
             if covered {
                 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
@@ -581,23 +531,13 @@ impl TextSystem {
                     if !self.fallbacks.windows_fast.segoe.known().contains(segoe)
                         && !segoe_upgrade.contains(segoe)
                     {
-                        let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
                         let primary_only = if route == Some(fallback::Route::Keyboard) {
                             false
-                        } else if in_mono && style.family != rune_core::tok::Family::Mono {
-                            let cov = mono_no_sym_cov.get_or_insert_with(|| {
-                                FamilyCoverage::from_ids(
-                                    self.active_family_ids_inner(style.family, true, false),
-                                    attributes,
-                                )
-                            });
-                            cov.covers(&mut self.font_cx, ch)
                         } else {
-                            let cov = primary_no_sym_cov.get_or_insert_with(|| {
-                                FamilyCoverage::from_ids(
-                                    self.active_family_ids_inner(style.family, false, false),
-                                    attributes,
-                                )
+                            let mono = in_mono && style.family != rune_core::tok::Family::Mono;
+                            let cov = no_sym_covs[usize::from(mono)].get_or_insert_with(|| {
+                                let ids = self.active_family_ids_inner(style.family, mono, false);
+                                FamilyCoverage::from_ids(ids, attributes)
                             });
                             cov.covers(&mut self.font_cx, ch)
                         };
@@ -616,11 +556,7 @@ impl TextSystem {
                     missing_segoe.insert(SegoeStyles::for_style(w, it));
                 }
             }
-            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
-            let collect_non_win_symbol_math = !win_fast_enabled;
-            #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
-            let collect_non_win_symbol_math = true;
-            if collect_non_win_symbol_math
+            if !win_fast_enabled
                 && self.math.is_none()
                 && fallback::needs_symbols(ch)
                 && !symbol_math_chars.contains(&ch)
@@ -710,7 +646,7 @@ impl TextSystem {
                     symbols_ready = self.load_symbol_families_maybe_async(false);
                 }
                 if symbols_ready {
-                    let non_emoji = SYMBOL_FAMILIES.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"));
+                    let non_emoji = non_emoji(SYMBOL_FAMILIES, self.emoji);
                     let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
                     let kc = kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes));
                     missing.retain(|&ch| {
@@ -734,7 +670,7 @@ impl TextSystem {
                 }
             }
             if symbols_ready && self.math.is_none() && !symbol_math_chars.is_empty() {
-                let non_emoji: Vec<&'static str> = self.symbol_families.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji")).collect();
+                let non_emoji = non_emoji(&self.symbol_families, self.emoji);
                 let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
                 let any_uncovered = symbol_math_chars.iter().any(|&ch| {
                     !sym_cov.covers(&mut self.font_cx, ch)

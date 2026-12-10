@@ -7,7 +7,7 @@ impl tracks::MotionState {
     pub(crate) fn record_rewind(&self, clock: f64, viewport: (f32, f32), nodes: &[Node], paint: &paint_state::PaintState) {
         let Some(rewind) = &self.rewind else { return };
         let mut tape = rewind.lock();
-        if tape.paused { return; }
+        if tape.is_paused() { return; }
         tape.begin(clock, viewport);
         if paint.drawn.len() == nodes.len() && paint.inh_scratch.len() == nodes.len() {
             for (i, n) in nodes.iter().enumerate() {
@@ -24,7 +24,33 @@ impl tracks::MotionState {
                 });
             }
         }
-        tape.end();
+        tape.end_for(self.rewind_writer_id());
+    }
+
+    /// Whether the attached `Rewind` tape (if any) can append an unchanged frame for this
+    /// window's writer ID and viewport without running a full sample pass.
+    #[inline]
+    pub(crate) fn rewind_can_record_unchanged(&self, viewport: (f32, f32)) -> bool {
+        self.rewind
+            .as_ref()
+            .is_none_or(|r| r.can_record_unchanged(self.rewind_writer_id(), viewport))
+    }
+
+    /// Records an unchanged frame in O(1) when the attached `Rewind` tape is already synced,
+    /// falling back to a full sample pass if another handle resumed or reset it concurrently.
+    #[inline]
+    pub(crate) fn record_rewind_unchanged(
+        &self,
+        clock: f64,
+        viewport: (f32, f32),
+        nodes: &[Node],
+        paint: &paint_state::PaintState,
+    ) {
+        let Some(rewind) = &self.rewind else { return };
+        if rewind.record_unchanged(self.rewind_writer_id(), clock, viewport) {
+            return;
+        }
+        self.record_rewind(clock, viewport, nodes, paint);
     }
 
     /// The recorder attached with `Tx::record_rewind`, if any.

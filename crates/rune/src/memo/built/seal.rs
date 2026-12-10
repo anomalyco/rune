@@ -1,0 +1,490 @@
+//! Single-pass memo subtree sealing: text-shape prekeying, exact-fit container shrinking,
+//! bitpacked subtree flag collection, duplicate sibling-key detection, and retained heap byte
+//! accounting in one DFS traversal.
+
+use super::own_has_pixels;
+use crate::El;
+
+/// Estimated heap allocation per boxed/`Rc` UI closure (`RcBox` header + typical captures).
+pub(in crate::memo) const CLOSURE_BOX_BYTES: usize = 64;
+
+#[inline]
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+#[inline]
+pub(super) fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
+    if opt.is_some() { std::mem::size_of::<T>() } else { 0 }
+}
+
+/// Bitpacked subtree flags collected in one pass by [`seal_memo_el`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct SealFlags(u16);
+
+impl SealFlags {
+    pub(super) const EMPTY: Self = Self(0);
+    pub(super) const FOCUSED_INPUT: Self = Self(1 << 0);
+    pub(super) const DUPLICATE_KEYS: Self = Self(1 << 1);
+    pub(super) const HAS_PORTAL: Self = Self(1 << 2);
+    pub(super) const HAS_OVERLAY_TARGET: Self = Self(1 << 3);
+    pub(super) const NOT_REUSABLE: Self = Self(1 << 4);
+    pub(super) const HAS_PATH_BIND: Self = Self(1 << 5);
+    pub(super) const HAS_PIXELS: Self = Self(1 << 6);
+    pub(super) const HAS_SURFACE: Self = Self(1 << 7);
+    pub(super) const HAS_RETAINED: Self = Self(1 << 8);
+
+    /// Flags that propagate out of an inline `El::portal` entry's content subtree.
+    /// (`DUPLICATE_KEYS`, `HAS_PORTAL`, `HAS_OVERLAY_TARGET`, and `NOT_REUSABLE` do not:
+    /// `scan_portal_flags` and `key_diagnostics::clean_with` do not descend into portal
+    /// entries, and the portal host itself already sets `HAS_PORTAL` and `NOT_REUSABLE`.)
+    const PORTAL_PROPAGATE: Self = Self(
+        Self::FOCUSED_INPUT.0
+            | Self::HAS_PATH_BIND.0
+            | Self::HAS_PIXELS.0
+            | Self::HAS_SURFACE.0
+            | Self::HAS_RETAINED.0,
+    );
+
+    #[inline(always)]
+    pub(super) const fn has(self, flag: Self) -> bool {
+        (self.0 & flag.0) != 0
+    }
+
+    #[inline(always)]
+    pub(super) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline(always)]
+    const fn intersect(self, mask: Self) -> Self {
+        Self(self.0 & mask.0)
+    }
+
+    #[inline(always)]
+    fn insert_if(&mut self, flag: Self, on: bool) {
+        if on {
+            self.0 |= flag.0;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct SubtreeSeal {
+    pub(super) flags: SealFlags,
+    pub(super) own_bytes: usize,
+    pub(super) max_sub: usize,
+}
+
+fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
+    let link_closures = usize::from(tr.on_link.is_some())
+        + usize::from(tr.on_link_secondary.is_some())
+        + usize::from(tr.on_link_hover.is_some());
+    tr.retained_bytes()
+        .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
+}
+
+fn handlers_heap_bytes(h: &crate::el::Handlers) -> usize {
+    let mut bytes = std::mem::size_of_val(h)
+        .saturating_add(opt_box_bytes(&h.keymap))
+        .saturating_add(opt_box_bytes(&h.drop))
+        .saturating_add(opt_box_bytes(&h.app_drag))
+        .saturating_add(opt_box_bytes(&h.app_drop));
+    let mut closures = usize::from(h.on_a11y_action.is_some())
+        + usize::from(h.on_paste.is_some())
+        + usize::from(h.on_window_focus.is_some())
+        + usize::from(h.on_spellcheck.is_some())
+        + usize::from(h.on_spellcheck_languages.is_some())
+        + usize::from(h.on_escape.is_some())
+        + usize::from(h.key_layer.is_some())
+        + usize::from(h.key_layer_up.is_some())
+        + usize::from(h.menu_bar_key.is_some())
+        + usize::from(h.on_press.is_some())
+        + usize::from(h.on_double_press.is_some())
+        + usize::from(h.on_secondary_press.is_some())
+        + usize::from(h.on_middle_press.is_some())
+        + usize::from(h.on_any_press.is_some())
+        + usize::from(h.on_hover.is_some())
+        + usize::from(h.on_hover_change.is_some())
+        + usize::from(h.on_focus_change.is_some())
+        + usize::from(h.on_focus_within_change.is_some())
+        + usize::from(h.on_pointer_move.is_some())
+        + usize::from(h.pointer_lock.is_some())
+        + usize::from(h.on_drag.is_some())
+        + usize::from(h.drag_out.is_some())
+        + usize::from(h.on_drag_start.is_some())
+        + usize::from(h.on_drag_end.is_some())
+        + usize::from(h.on_at_bottom.is_some())
+        + usize::from(h.on_scroll_snap.is_some())
+        + usize::from(h.on_growth_settled.is_some())
+        + usize::from(h.on_anim_complete.is_some())
+        + usize::from(h.on_far_from_bottom.is_some())
+        + usize::from(h.on_visible_rows.is_some())
+        + usize::from(h.on_layout.is_some())
+        + usize::from(h.on_screen_layout.is_some())
+        + usize::from(h.on_drawn_layout.is_some())
+        + usize::from(h.on_visible.is_some())
+        + usize::from(h.on_mount.is_some())
+        + usize::from(h.on_scroll_offset.is_some())
+        + usize::from(h.selection_copy.is_some())
+        + usize::from(h.selection_copy_html.is_some())
+        + usize::from(h.virtual_document_copy.is_some())
+        + usize::from(h.on_selection_change.is_some());
+    if let Some(m) = &h.modal {
+        closures += usize::from(m.dismiss.is_some());
+        if let Some(scope) = &m.scope {
+            bytes = bytes.saturating_add(scope.capacity());
+        }
+    }
+    if let Some(acts) = h.custom_a11y_actions.as_deref() {
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(acts))
+            .saturating_add(vec_cap_bytes(acts));
+        for a in acts {
+            bytes = bytes
+                .saturating_add(a.id.capacity())
+                .saturating_add(a.label.capacity());
+        }
+        closures += acts.len();
+    }
+    if let Some(g) = h.gestures.as_deref() {
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(g))
+            .saturating_add(opt_box_bytes(&g.gesture_arena));
+        closures += usize::from(g.wheel.is_some())
+            + usize::from(g.magnify.is_some())
+            + usize::from(g.rotate.is_some())
+            + usize::from(g.smart_magnify.is_some())
+            + usize::from(g.button.is_some())
+            + usize::from(g.touch.is_some())
+            + if g.gesture_arena.is_some() { 2 } else { 0 };
+    }
+    if let Some(ed) = h.edge_drags.as_deref() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(ed));
+        closures += ed.0.iter().filter(|e| e.is_some()).count();
+    }
+    if let Some(lp) = h.long_press.as_deref() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(lp));
+        closures += usize::from(lp.on_press.is_some()) + usize::from(lp.on_drag.is_some());
+    }
+    if let Some(io) = h.on_intersection.as_deref() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(io));
+        closures += 1;
+    }
+    bytes.saturating_add(closures.saturating_mul(CLOSURE_BOX_BYTES))
+}
+
+fn cold_heap_bytes(c: &crate::el::ElCold) -> usize {
+    let mut bytes = std::mem::size_of_val(c)
+        .saturating_add(vec_cap_bytes(&c.live))
+        .saturating_add(vec_cap_bytes(&c.help_icons))
+        .saturating_add(vec_cap_bytes(&c.data))
+        .saturating_add(opt_box_bytes(&c.looping))
+        .saturating_add(opt_box_bytes(&c.frame_motion))
+        .saturating_add(opt_box_bytes(&c.opacity_motion))
+        .saturating_add(opt_box_bytes(&c.transition))
+        .saturating_add(opt_box_bytes(&c.transition_motion))
+        .saturating_add(opt_box_bytes(&c.transition_opacity_motion))
+        .saturating_add(opt_box_bytes(&c.matched_motion))
+        .saturating_add(opt_box_bytes(&c.scroll_snap))
+        .saturating_add(opt_box_bytes(&c.sticky))
+        .saturating_add(opt_box_bytes(&c.growth))
+        .saturating_add(opt_box_bytes(&c.retained_layer));
+    if let Some(f) = c.focus.get() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(f));
+    }
+    if let Some(lbl) = &c.label {
+        bytes = bytes.saturating_add(lbl.len());
+    }
+    if let Some(boundary) = &c.above_boundary {
+        bytes = bytes.saturating_add(boundary.capacity());
+    }
+    if let Some(ws) = c.wheel_scrolls.as_deref() {
+        bytes = bytes.saturating_add(ws.len());
+    }
+    if let Some(rs) = c.virtual_rows.as_deref() {
+        // `RowSource` owns two boxed closures (`key` + `build`).
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(rs))
+            .saturating_add(2 * CLOSURE_BOX_BYTES);
+    }
+    let cold_closures = usize::from(c.on_path.is_some())
+        + usize::from(c.virtual_row_heights.is_some())
+        + usize::from(c.virtual_row_estimates.is_some())
+        + usize::from(c.virtual_row_set_pos.is_some())
+        + usize::from(c.virtual_items.is_some());
+    bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
+    if let Some(sh) = c.virtual_sticky_headers.as_deref() {
+        bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
+    }
+    if let Some(help) = &c.help {
+        bytes = bytes.saturating_add(help.capacity());
+    }
+    if let Some(target) = &c.help_cut_target {
+        bytes = bytes.saturating_add(target.capacity());
+    }
+    if let Some(anchor) = &c.help_anchor {
+        bytes = bytes.saturating_add(anchor.capacity());
+    }
+    if let Some(inp) = c.input.as_deref() {
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(inp))
+            .saturating_add(inp.edit.text.capacity())
+            .saturating_add(inp.placeholder.capacity());
+    }
+    if let Some(p) = c.portal.as_deref() {
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(p))
+            .saturating_add(vec_cap_bytes(&p.portals));
+    }
+    bytes
+}
+
+/// Read-only portal content flag scan used only when `el.cold` is pointer-shared with an inner
+/// `Built::root` and must not be cloned via `Cold::get_mut_if_some`.
+fn scan_portal_content_flags(el: &El) -> SealFlags {
+    let mut flags = SealFlags::EMPTY;
+    if own_has_pixels(el) {
+        flags.insert_if(SealFlags::HAS_PIXELS, true);
+    }
+    if el.vis.cold.get().is_some_and(|v| v.surface.is_some()) {
+        flags.insert_if(SealFlags::HAS_SURFACE, true);
+    }
+    if let Some(c) = el.cold.get() {
+        if c.input.as_ref().is_some_and(|i| i.edit.focused) {
+            flags.insert_if(SealFlags::FOCUSED_INPUT, true);
+        }
+        if c.on_path.is_some() {
+            flags.insert_if(SealFlags::HAS_PATH_BIND, true);
+        }
+        if c.retained.is_some() {
+            flags.insert_if(SealFlags::HAS_RETAINED, true);
+        }
+        if let Some(p) = c.portal.as_deref() {
+            for entry in &p.portals {
+                flags = flags.union(scan_portal_content_flags(&entry.content));
+            }
+        }
+    }
+    if let Some(m) = el.memo_children() {
+        flags.insert_if(SealFlags::FOCUSED_INPUT, m.focused_input);
+        flags.insert_if(SealFlags::HAS_PATH_BIND, m.has_path_bind);
+        flags.insert_if(SealFlags::HAS_PIXELS, m.has_pixels);
+        flags.insert_if(SealFlags::HAS_SURFACE, m.has_surface);
+        flags.insert_if(SealFlags::HAS_RETAINED, m.has_retained);
+    }
+    for child in &el.children {
+        flags = flags.union(scan_portal_content_flags(child));
+    }
+    flags
+}
+
+/// Single-pass subtree sealing for [`Built::new`](super::Built::new): prekeys plain text shapes
+/// at `scale`, shrinks immutable `Vec` / `String` doubling slack on uniquely owned containers,
+/// checks duplicate sibling keys, computes every cached subtree flag, and accumulates
+/// `(own_heap_bytes, max_nested_subtree_bytes)` in one DFS walk.
+///
+/// Excludes `size_of::<El>()` for `el` itself (counted by the enclosing `Box<[El]>` / `Vec<El>`
+/// or `Built`) and skips root allocations shared by pointer identity with an inner memo
+/// placeholder (`shared_root` or `el.memo`) so totals across `MemoCache::entries` never
+/// double-count; nested `Built::max_subtree_bytes` propagates upward so enclosing cold parents
+/// of an oversized memo drop alongside it.
+pub(super) fn seal_memo_el(
+    el: &mut El,
+    scale: f32,
+    shared_root: Option<&El>,
+    hashes: &mut Vec<u64>,
+) -> SubtreeSeal {
+    // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
+    if el.cold.input.is_none()
+        && let Some(t) = el.text.as_ref()
+        && !t.redacted
+        && !t.has_display_projection()
+        && t.cold.rings.is_empty()
+        && t.shape().is_none_or(|s| s.0 != scale.to_bits())
+        && let Some(t) = el.text.as_mut()
+    {
+        t.key_shape(scale);
+    }
+
+    // Tighten immutable doubling slack on uniquely owned text and child containers before
+    // recording retained heap bytes.
+    if let Some(t) = el.text.as_mut()
+        && t.strong_count() == 1
+    {
+        let shrink_content = t.content.capacity() > t.content.len();
+        let shrink_spans = t.spans.capacity() > t.spans.len();
+        if shrink_content || shrink_spans {
+            let inner: &mut crate::el::TextSpec = t;
+            if shrink_content {
+                inner.content.shrink_to_fit();
+            }
+            if shrink_spans {
+                inner.spans.shrink_to_fit();
+            }
+        }
+    }
+    if el.children.capacity() > el.children.len() {
+        el.children.shrink_to_fit();
+    }
+
+    let mut flags = SealFlags::EMPTY;
+    let mut portal_bytes = 0usize;
+    let mut max_sub = el.memo.as_ref().map_or(0, |b| b.max_subtree_bytes);
+    let cold_shared = shared_root
+        .or_else(|| el.memo.as_deref().map(|b| &b.root))
+        .is_some_and(|r| crate::cold::Cold::ptr_eq(&el.cold, &r.cold));
+    let has_portal_entries = el
+        .cold
+        .get()
+        .is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()));
+    if has_portal_entries {
+        if !cold_shared {
+            if let Some(c) = el.cold.get_mut_if_some()
+                && let Some(p) = c.portal.as_deref_mut()
+            {
+                if p.portals.capacity() > p.portals.len() {
+                    p.portals.shrink_to_fit();
+                }
+                for entry in &mut p.portals {
+                    let ps = seal_memo_el(&mut entry.content, scale, None, hashes);
+                    flags = flags.union(ps.flags.intersect(SealFlags::PORTAL_PROPAGATE));
+                    portal_bytes = portal_bytes.saturating_add(ps.own_bytes);
+                    max_sub = max_sub.max(ps.max_sub);
+                }
+            }
+        } else if let Some(c) = el.cold.get()
+            && let Some(p) = c.portal.as_deref()
+        {
+            for entry in &p.portals {
+                flags = flags.union(scan_portal_content_flags(&entry.content));
+            }
+        }
+    }
+
+    let mut bytes = vec_cap_bytes(&el.children);
+    let shared = shared_root.or_else(|| el.memo.as_deref().map(|b| &b.root));
+    if let Some(k) = el.key.as_deref() {
+        bytes = bytes.saturating_add(k.len());
+    }
+    if let Some(m) = el.memo_children() {
+        flags.insert_if(SealFlags::FOCUSED_INPUT, m.focused_input);
+        flags.insert_if(SealFlags::DUPLICATE_KEYS, m.duplicate_keys);
+        flags.insert_if(SealFlags::HAS_PORTAL, m.has_portal);
+        flags.insert_if(SealFlags::HAS_OVERLAY_TARGET, m.has_overlay_target);
+        flags.insert_if(SealFlags::NOT_REUSABLE, !m.reusable || m.duplicate_keys);
+        flags.insert_if(SealFlags::HAS_PATH_BIND, m.has_path_bind);
+        flags.insert_if(SealFlags::HAS_PIXELS, m.has_pixels);
+        flags.insert_if(SealFlags::HAS_SURFACE, m.has_surface);
+        flags.insert_if(SealFlags::HAS_RETAINED, m.has_retained);
+    }
+    if let Some(t) = el.text.as_deref() {
+        if t.redacted {
+            flags.insert_if(SealFlags::NOT_REUSABLE, true);
+        }
+        if let Some(tc) = t.cold.get()
+            && tc.pills.iter().any(crate::text::PillChip::has_image)
+        {
+            flags.insert_if(SealFlags::HAS_PIXELS, true);
+        }
+        let text_shared = shared.is_some_and(|r| {
+            matches!((&el.text, &r.text), (Some(a), Some(b)) if crate::cold::SharedBox::ptr_eq(a, b))
+        });
+        if !text_shared {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<crate::el::TextSpec>())
+                .saturating_add(t.content.capacity())
+                .saturating_add(vec_cap_bytes(&t.spans));
+            if let Some(tc) = t.cold.get() {
+                bytes = bytes.saturating_add(std::mem::size_of_val(tc));
+                if let Some(prefix) = &tc.copy_prefix {
+                    bytes = bytes.saturating_add(prefix.len());
+                }
+                if let Some(tr) = tc.rare.get() {
+                    bytes = bytes.saturating_add(text_rare_heap_bytes(tr));
+                }
+            }
+        }
+    }
+    if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.vis.box_paint, &r.vis.box_paint))
+        && let Some(vb) = el.vis.box_paint.get()
+    {
+        bytes = bytes.saturating_add(std::mem::size_of_val(vb));
+    }
+    if let Some(vc) = el.vis.cold.get() {
+        if vc.pixels.is_some() || vc.image_menu.is_some() {
+            flags.insert_if(SealFlags::HAS_PIXELS, true);
+        }
+        if vc.surface.is_some() {
+            flags.insert_if(SealFlags::HAS_SURFACE, true);
+        }
+        if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.vis.cold, &r.vis.cold)) {
+            bytes = bytes.saturating_add(std::mem::size_of_val(vc));
+        }
+    }
+    if let Some(h) = el.handlers.get() {
+        if h.modal.is_some() {
+            flags.insert_if(SealFlags::NOT_REUSABLE, true);
+        }
+        if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.handlers, &r.handlers)) {
+            bytes = bytes.saturating_add(handlers_heap_bytes(h));
+        }
+    }
+    if let Some(c) = el.cold.get() {
+        let indexed = c.virtual_rows.is_some();
+        let cold_reusable = (c.virtual_estimate.is_none() || indexed)
+            && c.virtual_items.is_none()
+            && c.retained.is_none()
+            && (c.growth.is_none() || indexed)
+            && c.aspect_fit <= 0.0
+            && c.above.is_none()
+            && c.portal.is_none()
+            && !c.a11y.secure
+            && c.input.as_ref().is_none_or(|i| !i.edit.is_secure());
+        if !cold_reusable {
+            flags.insert_if(SealFlags::NOT_REUSABLE, true);
+        }
+        if c.on_path.is_some() {
+            flags.insert_if(SealFlags::HAS_PATH_BIND, true);
+        }
+        if c.retained.is_some() {
+            flags.insert_if(SealFlags::HAS_RETAINED, true);
+        }
+        if let Some(inp) = c.input.as_deref() {
+            if inp.edit.focused {
+                flags.insert_if(SealFlags::FOCUSED_INPUT, true);
+            }
+            if inp.has_pixel_closures() {
+                flags.insert_if(SealFlags::HAS_PIXELS, true);
+            }
+        }
+        if let Some(p) = c.portal.as_deref() {
+            flags.insert_if(SealFlags::HAS_PORTAL, !p.portals.is_empty());
+            flags.insert_if(SealFlags::HAS_OVERLAY_TARGET, p.overlay_target.is_some());
+        }
+        if !cold_shared {
+            bytes = bytes
+                .saturating_add(cold_heap_bytes(c))
+                .saturating_add(portal_bytes);
+        }
+    }
+
+    if !flags.has(SealFlags::DUPLICATE_KEYS)
+        && el.cold.get().is_none_or(|c| c.virtual_estimate.is_none())
+        && !(el.memo_children().is_some() && el.children.is_empty())
+    {
+        let shared_kids: &[El] = el.memo_children().map_or(&[], |m| &m.children);
+        if !crate::input::key_diagnostics::unique(shared_kids, &el.children, hashes) {
+            flags.insert_if(SealFlags::DUPLICATE_KEYS, true);
+        }
+    }
+
+    for child in &mut el.children {
+        let cs = seal_memo_el(child, scale, None, hashes);
+        flags = flags.union(cs.flags);
+        bytes = bytes.saturating_add(cs.own_bytes);
+        max_sub = max_sub.max(cs.max_sub);
+    }
+
+    SubtreeSeal { flags, own_bytes: bytes, max_sub }
+}

@@ -44,11 +44,6 @@ pub(super) fn decimal_digits_u64(v: u64) -> usize {
 }
 
 #[inline]
-fn decimal_digits_i32(v: i32) -> usize {
-    decimal_digits_u64(u64::from(v.unsigned_abs())) + usize::from(v < 0)
-}
-
-#[inline]
 fn is_plain_json_str(s: &str) -> bool {
     s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
 }
@@ -74,13 +69,11 @@ pub(super) trait JsonSink {
 
     #[inline]
     fn write_opt_str_json(&mut self, s: Option<&str>) -> Result<(), CaptureError> {
-        match s {
-            Some(text) => self.write_str_json(text),
-            None => {
-                self.push_bytes(b"null");
-                Ok(())
-            }
-        }
+        let Some(text) = s else {
+            self.push_bytes(b"null");
+            return Ok(());
+        };
+        self.write_str_json(text)
     }
 
     #[inline]
@@ -168,7 +161,8 @@ impl JsonSink for ByteCounter {
 
     #[inline]
     fn write_i32(&mut self, v: i32) {
-        self.len = self.len.saturating_add(decimal_digits_i32(v));
+        let digits = decimal_digits_u64(u64::from(v.unsigned_abs()));
+        self.len = self.len.saturating_add(digits + usize::from(v < 0));
     }
 
     #[inline]
@@ -259,6 +253,16 @@ impl JsonSink for BufSink<'_> {
     }
 }
 
+/// Writes `values` comma-separated (without brackets).
+fn write_i32_list<S: JsonSink>(s: &mut S, values: impl IntoIterator<Item = i32>) {
+    for (i, val) in values.into_iter().enumerate() {
+        if i > 0 {
+            s.push_byte(b',');
+        }
+        s.write_i32(val);
+    }
+}
+
 fn write_flags<S: JsonSink>(s: &mut S, f: &SemanticFlags) {
     s.kv_u32(b"{\"b\":", semantic_flags_bits(f));
     if let Some(exp) = f.expanded {
@@ -286,12 +290,7 @@ pub(super) fn write_semantic_node<S: JsonSink>(
         s.kv_u32(b",\"p\":", parent);
     }
     s.push_bytes(b",\"r\":[");
-    for (i, &val) in n.rect_q.iter().enumerate() {
-        if i > 0 {
-            s.push_byte(b',');
-        }
-        s.write_i32(val);
-    }
+    write_i32_list(s, n.rect_q.iter().copied());
     s.kv_str(b"],\"role\":", &n.role)?;
     s.push_byte(b'}');
     Ok(())
@@ -319,17 +318,16 @@ pub(super) fn write_semantic_delta<S: JsonSink>(
     d: &SemanticDelta,
 ) -> Result<(), CaptureError> {
     s.push_bytes(b"{\"added\":");
-    write_array(s, &d.added, false, write_semantic_node)?;
-    if s.is_overflowed() {
+    if write_array(s, &d.added, false, write_semantic_node)? {
         return Ok(());
     }
     s.kv_u64(b",\"baseRevision\":", d.base_revision);
     s.push_bytes(b",\"removed\":");
-    write_array(s, &d.removed, false, |sink, &id| {
+    let overflowed = write_array(s, &d.removed, false, |sink, &id| {
         sink.write_u32(id);
         Ok(())
     })?;
-    if s.is_overflowed() {
+    if overflowed {
         return Ok(());
     }
     s.kv_u64(b",\"revision\":", d.revision);
@@ -357,14 +355,10 @@ pub(super) fn write_observed_event<S: JsonSink>(
         ObservedEventKind::ScaleFactorChanged { scale_q } => ("scale", u64::from(scale_q), 0),
         ObservedEventKind::CloseRequested => ("close_req", 0, 0),
     };
-    s.push_byte(b'[');
-    s.write_u32(ev.frame_index);
-    s.push_byte(b',');
-    s.write_str_json(k)?;
-    s.push_byte(b',');
-    s.write_u64(a);
-    s.push_byte(b',');
-    s.write_u64(b);
+    s.kv_u32(b"[", ev.frame_index);
+    s.kv_str(b",", k)?;
+    s.kv_u64(b",", a);
+    s.kv_u64(b",", b);
     s.push_byte(b']');
     Ok(())
 }
@@ -373,8 +367,7 @@ pub(super) fn write_frame_interval<S: JsonSink>(
     s: &mut S,
     iv: &FrameIntervalSample,
 ) -> Result<(), CaptureError> {
-    s.push_byte(b'[');
-    s.write_u64(iv.frame_index);
+    s.kv_u64(b"[", iv.frame_index);
     s.push_byte(b',');
     s.write_f32_json(iv.dt_ms)?;
     s.push_byte(b']');
@@ -407,12 +400,7 @@ pub(super) fn write_timeline_element<S: JsonSink>(
     }
     if let Some(q) = el.initial_q {
         s.push_bytes(b",\"q\":[");
-        for (i, &val) in q.iter().enumerate() {
-            if i > 0 {
-                s.push_byte(b',');
-            }
-            s.write_i32(val);
-        }
+        write_i32_list(s, q);
         s.push_byte(b']');
     }
     s.push_byte(b'}');
@@ -430,23 +418,12 @@ pub(super) fn write_timeline_frame<S: JsonSink>(
         if i > 0 {
             s.push_byte(b',');
         }
-        s.push_byte(b'[');
-        s.write_u32(d.id);
-        s.push_byte(b',');
-        s.write_u64(u64::from(d.mask));
-        s.push_byte(b',');
-        s.push_byte(if d.jump { b'1' } else { b'0' });
-        s.push_bytes(b",[");
-        let mut first = true;
-        for (bit, &val) in d.values.iter().enumerate() {
-            if d.mask & (1 << bit) != 0 {
-                if !first {
-                    s.push_byte(b',');
-                }
-                first = false;
-                s.write_i32(val);
-            }
-        }
+        s.kv_u32(b"[", d.id);
+        s.kv_u64(b",", u64::from(d.mask));
+        s.push_bytes(if d.jump { b",1,[" } else { b",0,[" });
+        let bits = d.values.iter().enumerate();
+        let masked = bits.filter(|&(bit, _)| d.mask & (1 << bit) != 0);
+        write_i32_list(s, masked.map(|(_, &val)| val));
         s.push_bytes(b"]]");
         if s.is_overflowed() {
             return Ok(());
@@ -468,12 +445,13 @@ fn write_unsupported<S: JsonSink>(s: &mut S, u: &UnsupportedFeature) -> Result<(
     Ok(())
 }
 
+/// Writes `items` as a JSON array (`[]` when `skip`); returns `true` once the sink overflows.
 fn write_array<S: JsonSink, T>(
     s: &mut S,
     items: &[T],
     skip: bool,
     mut write_item: impl FnMut(&mut S, &T) -> Result<(), CaptureError>,
-) -> Result<(), CaptureError> {
+) -> Result<bool, CaptureError> {
     s.push_byte(b'[');
     if !skip {
         for (i, item) in items.iter().enumerate() {
@@ -482,12 +460,12 @@ fn write_array<S: JsonSink, T>(
             }
             write_item(s, item)?;
             if s.is_overflowed() {
-                return Ok(());
+                return Ok(true);
             }
         }
     }
     s.push_byte(b']');
-    Ok(())
+    Ok(s.is_overflowed())
 }
 
 pub(super) fn write_runecap_json<S: JsonSink>(
@@ -540,13 +518,8 @@ pub(super) fn write_runecap_json<S: JsonSink>(
     s.kv_bool(b"},\"exactReplaySupported\":", cap.exact_replay_supported);
 
     s.push_bytes(b",\"frameIntervals\":");
-    write_array(
-        s,
-        &cap.frame_intervals,
-        skip.has(SkipMask::FRAME_INTERVALS),
-        write_frame_interval,
-    )?;
-    if s.is_overflowed() {
+    let skipped = skip.has(SkipMask::FRAME_INTERVALS);
+    if write_array(s, &cap.frame_intervals, skipped, write_frame_interval)? {
         return Ok(());
     }
 
@@ -570,42 +543,28 @@ pub(super) fn write_runecap_json<S: JsonSink>(
     s.write_opt_str_json(id.window_label.as_deref())?;
 
     s.push_bytes(b"},\"observedEvents\":");
-    write_array(
-        s,
-        &cap.observed_events,
-        skip.has(SkipMask::OBSERVED_EVENTS),
-        write_observed_event,
-    )?;
-    if s.is_overflowed() {
+    let skipped = skip.has(SkipMask::OBSERVED_EVENTS);
+    if write_array(s, &cap.observed_events, skipped, write_observed_event)? {
         return Ok(());
     }
 
     s.push_bytes(b",\"perfObservations\":");
-    write_array(
-        s,
-        &cap.perf_observations,
-        skip.has(SkipMask::PERF_OBSERVATIONS),
-        write_perf_observation,
-    )?;
-    if s.is_overflowed() {
+    let skipped = skip.has(SkipMask::PERF_OBSERVATIONS);
+    if write_array(s, &cap.perf_observations, skipped, write_perf_observation)? {
         return Ok(());
     }
 
     let p = &cap.privacy;
-    s.kv_bool(
-        b",\"privacy\":{\"dynamicKeysExcluded\":",
-        p.dynamic_keys_excluded,
-    );
+    s.push_bytes(b",\"privacy\":{");
+    s.kv_bool(b"\"dynamicKeysExcluded\":", p.dynamic_keys_excluded);
     s.kv_bool(
         b",\"externalEffectsExcluded\":",
         p.external_effects_excluded,
     );
     s.kv_bool(b",\"imeTextEventsExcluded\":", p.ime_text_events_excluded);
     s.kv_str(b",\"mode\":", &p.mode)?;
-    s.kv_u64(
-        b",\"omitted\":{\"externalPayloads\":",
-        p.omitted.external_payloads,
-    );
+    s.push_bytes(b",\"omitted\":{");
+    s.kv_u64(b"\"externalPayloads\":", p.omitted.external_payloads);
     s.kv_u64(b",\"imeTextEvents\":", p.omitted.ime_text_events);
     s.kv_u64(b",\"keyEvents\":", p.omitted.key_events);
     s.kv_u64(b",\"secureEvents\":", p.omitted.secure_events);
@@ -617,25 +576,15 @@ pub(super) fn write_runecap_json<S: JsonSink>(
     s.kv_u64(b"},\"schemaVersion\":", u64::from(cap.schema_version));
 
     s.push_bytes(b",\"semantic\":{\"nodes\":");
-    write_array(
-        s,
-        &cap.semantic.nodes,
-        skip.has(SkipMask::SEMANTIC_NODES),
-        write_semantic_node,
-    )?;
-    if s.is_overflowed() {
+    let skipped = skip.has(SkipMask::SEMANTIC_NODES);
+    if write_array(s, &cap.semantic.nodes, skipped, write_semantic_node)? {
         return Ok(());
     }
     s.kv_u64(b",\"revision\":", cap.semantic.revision);
 
     s.push_bytes(b"},\"semanticDeltas\":");
-    write_array(
-        s,
-        &cap.semantic_deltas,
-        skip.has(SkipMask::SEMANTIC_DELTAS),
-        write_semantic_delta,
-    )?;
-    if s.is_overflowed() {
+    let skipped = skip.has(SkipMask::SEMANTIC_DELTAS);
+    if write_array(s, &cap.semantic_deltas, skipped, write_semantic_delta)? {
         return Ok(());
     }
 
@@ -656,24 +605,14 @@ pub(super) fn write_runecap_json<S: JsonSink>(
     }
 
     s.push_bytes(b",\"timelineElements\":");
-    write_array(
-        s,
-        &cap.timeline_elements,
-        skip.has(SkipMask::TIMELINE_ELEMENTS),
-        write_timeline_element,
-    )?;
-    if s.is_overflowed() {
+    let skipped = skip.has(SkipMask::TIMELINE_ELEMENTS);
+    if write_array(s, &cap.timeline_elements, skipped, write_timeline_element)? {
         return Ok(());
     }
 
     s.push_bytes(b",\"timelineFrames\":");
-    write_array(
-        s,
-        &cap.timeline_frames,
-        skip.has(SkipMask::TIMELINE_FRAMES),
-        write_timeline_frame,
-    )?;
-    if s.is_overflowed() {
+    let skipped = skip.has(SkipMask::TIMELINE_FRAMES);
+    if write_array(s, &cap.timeline_frames, skipped, write_timeline_frame)? {
         return Ok(());
     }
 

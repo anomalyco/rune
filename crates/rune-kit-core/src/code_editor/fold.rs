@@ -4,6 +4,7 @@
 //! [`LineNumberGutter`](super::LineNumberGutter).
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -30,11 +31,7 @@ pub(super) type FoldToggleFn = Rc<dyn Fn(StateAccess<'_>, usize, &mut Tx)>;
 pub fn source_line_starts(source: &str) -> Vec<usize> {
     let mut starts = Vec::with_capacity(1 + source.bytes().filter(|&b| b == b'\n').count());
     starts.push(0);
-    for (idx, b) in source.bytes().enumerate() {
-        if b == b'\n' {
-            starts.push(idx + 1);
-        }
-    }
+    starts.extend(source.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(idx, _)| idx + 1));
     starts
 }
 
@@ -47,16 +44,13 @@ pub(super) fn resolve_line_starts(source: &str, explicit: Option<&[usize]>) -> V
         return source_line_starts(source);
     };
     let base = raw[0];
-    let len = source.len();
-    let mut out = Vec::with_capacity(raw.len());
     let mut prev = 0usize;
-    for &offset in raw {
-        let rel = source.floor_char_boundary(offset.saturating_sub(base).min(len));
-        let mono = rel.max(prev);
-        out.push(mono);
-        prev = mono;
-    }
-    out
+    raw.iter()
+        .map(|&offset| {
+            prev = source.floor_char_boundary(offset.saturating_sub(base).min(source.len())).max(prev);
+            prev
+        })
+        .collect()
 }
 
 /// Returns the byte offset marking the end of `line`'s content in `source` (excluding its
@@ -67,11 +61,7 @@ pub(super) fn line_content_end(source: &str, starts: &[usize], line: usize) -> u
     }
     let idx = line.min(starts.len() - 1);
     let start = starts[idx].min(source.len());
-    let raw_end = if idx + 1 < starts.len() {
-        starts[idx + 1].min(source.len())
-    } else {
-        source.len()
-    };
+    let raw_end = if idx + 1 < starts.len() { starts[idx + 1].min(source.len()) } else { source.len() };
     let bytes = source.as_bytes();
     let mut end = raw_end;
     if end > start && bytes[end - 1] == b'\n' {
@@ -118,11 +108,7 @@ impl FoldRange {
 
     /// Number of body lines currently hidden by this range alone (`0` when expanded or empty).
     pub const fn hidden_line_count(self) -> usize {
-        if self.collapsed {
-            self.end_line.saturating_sub(self.start_line)
-        } else {
-            0
-        }
+        if self.collapsed { self.end_line.saturating_sub(self.start_line) } else { 0 }
     }
 
     /// Returns `true` when `line` lies inside the collapsible body `(start_line + 1)..=end_line`.
@@ -141,11 +127,9 @@ impl FoldRange {
 /// Returns `true` if at least one matching fold range was toggled.
 pub fn toggle_fold(ranges: &mut [FoldRange], start_line: usize) -> bool {
     let mut toggled = false;
-    for r in ranges {
-        if r.start_line == start_line {
-            r.collapsed = !r.collapsed;
-            toggled = true;
-        }
+    for r in ranges.iter_mut().filter(|r| r.start_line == start_line) {
+        r.collapsed = !r.collapsed;
+        toggled = true;
     }
     toggled
 }
@@ -180,45 +164,21 @@ impl FoldMap {
         let max_line = line_count - 1;
         let mut ranges: Vec<FoldRange> = raw
             .iter()
-            .filter_map(|&r| {
-                if r.start_line >= max_line {
-                    return None;
-                }
-                let end_line = r.end_line.min(max_line);
-                (end_line > r.start_line).then_some(FoldRange {
-                    start_line: r.start_line,
-                    end_line,
-                    collapsed: r.collapsed,
-                })
-            })
+            .filter(|r| r.start_line < max_line)
+            .map(|&r| FoldRange { end_line: r.end_line.min(max_line), ..r })
+            .filter(|r| r.end_line > r.start_line)
             .collect();
-
-        ranges.sort_unstable_by(|a, b| {
-            a.start_line
-                .cmp(&b.start_line)
-                .then_with(|| b.end_line.cmp(&a.end_line))
-                .then_with(|| b.collapsed.cmp(&a.collapsed))
-        });
+        ranges.sort_unstable_by_key(|r| (r.start_line, Reverse(r.end_line), Reverse(r.collapsed)));
         ranges.dedup_by_key(|r| r.start_line);
 
-        let mut map = Self {
-            line_count,
-            ranges,
-            hidden: Vec::new(),
-            hidden_total: 0,
-        };
+        let mut map = Self { line_count, ranges, hidden: Vec::new(), hidden_total: 0 };
         map.rebuild_hidden();
         map
     }
 
     /// Creates an empty [`FoldMap`] with no folds for `line_count` logical lines.
     pub const fn empty(line_count: usize) -> Self {
-        Self {
-            line_count,
-            ranges: Vec::new(),
-            hidden: Vec::new(),
-            hidden_total: 0,
-        }
+        Self { line_count, ranges: Vec::new(), hidden: Vec::new(), hidden_total: 0 }
     }
 
     fn rebuild_hidden(&mut self) {
@@ -281,10 +241,11 @@ impl FoldMap {
 
     /// Looks up the sanitized fold range starting at 0-based `start_line`, if any.
     pub fn fold_at(&self, start_line: usize) -> Option<FoldRange> {
-        self.ranges
-            .binary_search_by_key(&start_line, |r| r.start_line)
-            .ok()
-            .map(|idx| self.ranges[idx])
+        self.index_of(start_line).map(|idx| self.ranges[idx])
+    }
+
+    fn index_of(&self, start_line: usize) -> Option<usize> {
+        self.ranges.binary_search_by_key(&start_line, |r| r.start_line).ok()
     }
 
     /// Returns `true` when a fold starts at `start_line` and is currently collapsed.
@@ -302,24 +263,16 @@ impl FoldMap {
     ///
     /// Returns `true` if a fold starts at `start_line`.
     pub fn toggle(&mut self, start_line: usize) -> bool {
-        let Ok(idx) = self.ranges.binary_search_by_key(&start_line, |r| r.start_line) else {
-            return false;
-        };
-        self.ranges[idx].collapsed = !self.ranges[idx].collapsed;
-        self.rebuild_hidden();
-        true
+        self.fold_at(start_line).is_some_and(|r| self.set_collapsed(start_line, !r.collapsed))
     }
 
     /// Sets the collapsed state of the fold starting at `start_line`.
     ///
     /// Returns `true` if the fold existed and its state changed.
     pub fn set_collapsed(&mut self, start_line: usize, collapsed: bool) -> bool {
-        let Ok(idx) = self.ranges.binary_search_by_key(&start_line, |r| r.start_line) else {
+        let Some(idx) = self.index_of(start_line).filter(|&idx| self.ranges[idx].collapsed != collapsed) else {
             return false;
         };
-        if self.ranges[idx].collapsed == collapsed {
-            return false;
-        }
         self.ranges[idx].collapsed = collapsed;
         self.rebuild_hidden();
         true
@@ -327,19 +280,17 @@ impl FoldMap {
 
     /// Collapses every fold range in this map.
     pub fn collapse_all(&mut self) {
-        for r in &mut self.ranges {
-            r.collapsed = true;
-        }
-        self.rebuild_hidden();
+        self.set_all(true);
     }
 
     /// Expands every fold range in this map.
     pub fn expand_all(&mut self) {
-        for r in &mut self.ranges {
-            r.collapsed = false;
-        }
-        self.hidden.clear();
-        self.hidden_total = 0;
+        self.set_all(false);
+    }
+
+    fn set_all(&mut self, collapsed: bool) {
+        self.ranges.iter_mut().for_each(|r| r.collapsed = collapsed);
+        self.rebuild_hidden();
     }
 
     /// Maps a 0-based authored `source_line` to its 0-based visible line index.
@@ -406,11 +357,7 @@ impl FoldMap {
     /// Computes canonical sorted, disjoint UTF-8 byte ranges to pass to
     /// [`El::conceal`](rune::El::conceal) so every collapsed body line—including the line break
     /// preceding each hidden span—takes zero height without leaving a phantom trailing blank line.
-    pub fn concealed_byte_ranges(
-        &self,
-        source: &str,
-        line_starts: Option<&[usize]>,
-    ) -> Vec<Range<usize>> {
+    pub fn concealed_byte_ranges(&self, source: &str, line_starts: Option<&[usize]>) -> Vec<Range<usize>> {
         if self.hidden.is_empty() || source.is_empty() {
             return Vec::new();
         }
@@ -418,11 +365,7 @@ impl FoldMap {
         self.concealed_byte_ranges_with_starts(source, &starts)
     }
 
-    pub(super) fn concealed_byte_ranges_with_starts(
-        &self,
-        source: &str,
-        starts: &[usize],
-    ) -> Vec<Range<usize>> {
+    pub(super) fn concealed_byte_ranges_with_starts(&self, source: &str, starts: &[usize]) -> Vec<Range<usize>> {
         if self.hidden.is_empty() || starts.len() < 2 {
             return Vec::new();
         }
@@ -460,12 +403,7 @@ impl FoldMap {
     /// Maps an authored UTF-8 `byte` offset in `source` to its displayed UTF-8 byte offset.
     ///
     /// Offsets inside a collapsed fold body snap to the end of the enclosing visible header line.
-    pub fn source_to_display_byte(
-        &self,
-        source: &str,
-        line_starts: Option<&[usize]>,
-        byte: usize,
-    ) -> usize {
+    pub fn source_to_display_byte(&self, source: &str, line_starts: Option<&[usize]>, byte: usize) -> usize {
         let clamped = source.floor_char_boundary(byte.min(source.len()));
         if !self.has_collapsed() {
             return clamped;
@@ -479,12 +417,7 @@ impl FoldMap {
     ///
     /// At a collapsed fold boundary (`header_end`), returns the end of the visible header line
     /// rather than jumping across the concealed body.
-    pub fn display_to_source_byte(
-        &self,
-        source: &str,
-        line_starts: Option<&[usize]>,
-        display_byte: usize,
-    ) -> usize {
+    pub fn display_to_source_byte(&self, source: &str, line_starts: Option<&[usize]>, display_byte: usize) -> usize {
         if !self.has_collapsed() {
             return source.floor_char_boundary(display_byte.min(source.len()));
         }
@@ -529,11 +462,7 @@ pub(super) fn map_source_to_display_byte(concealed: &[Range<usize>], source_byte
     source_byte.saturating_sub(hidden)
 }
 
-pub(super) fn map_display_to_source_byte(
-    concealed: &[Range<usize>],
-    display_byte: usize,
-    source_len: usize,
-) -> usize {
+pub(super) fn map_display_to_source_byte(concealed: &[Range<usize>], display_byte: usize, source_len: usize) -> usize {
     let mut hidden = 0usize;
     for c in concealed {
         if display_byte.saturating_add(hidden) <= c.start {
@@ -567,17 +496,15 @@ pub(super) fn build_fold_controls(
     let glyph_size = (style.size * 0.65).clamp(8.0, 12.0);
     let mut out = Vec::with_capacity(markers.len());
     for &m in markers {
-        let glyph = if m.collapsed { k.glyph.triangle_right } else { k.glyph.triangle_down };
-        let tint = if m.collapsed { k.c.text_base } else { k.c.icon_weaker };
-        let label = if m.collapsed {
-            format!("Expand fold at line {}", m.line_number)
+        let (glyph, tint, verb) = if m.collapsed {
+            (k.glyph.triangle_right, k.c.text_base, "Expand")
         } else {
-            format!("Collapse fold at line {}", m.line_number)
+            (k.glyph.triangle_down, k.c.icon_weaker, "Collapse")
         };
         let mut btn = el()
             .key(format!("fold-{}", m.start_line))
             .role("button")
-            .label(label)
+            .label(format!("{verb} fold at line {}", m.line_number))
             .expanded(!m.collapsed)
             .pin(None, Some(pad_y + m.y), Some(4.0), None)
             .size(FOLD_LANE_WIDTH, line_px)
@@ -598,9 +525,7 @@ pub(super) fn build_fold_controls(
 }
 
 /// Wraps a typed fold toggle handler into a type-erased [`FoldToggleFn`].
-pub(super) fn erase_fold_toggle<S: 'static>(
-    f: impl Fn(&mut S, usize, &mut Tx) + 'static,
-) -> FoldToggleFn {
+pub(super) fn erase_fold_toggle<S: 'static>(f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> FoldToggleFn {
     Rc::new(move |s: StateAccess<'_>, line, tx| {
         if let Some(state) = s.cast::<S>() {
             f(state, line, tx);

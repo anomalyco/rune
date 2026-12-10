@@ -245,7 +245,7 @@ impl RuntimeCore {
         for k in self.scroll.requests.keeps() {
             let Some(i) = self.live_index(&k.path) else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| self.tree.nodes[s].path == k.viewport) else { continue };
-            if self.paint.drawn_scale[s] <= 1e-4 { continue; }
+            if self.paint.drawn_scale_at(s) <= 1e-4 { continue; }
             let delta = keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s) - k.was;
             if delta.abs() < 1.0 / 64.0 { continue; }
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
@@ -275,7 +275,7 @@ impl RuntimeCore {
                 let dy = (rect[1] - self.tree.nodes[i].target[1]) * scale;
                 (self.paint.drawn[i][1] + dy, (rect[3] - rect[1]).max(0.0) * scale)
             };
-            let scale = self.paint.drawn_scale[s];
+            let scale = self.paint.drawn_scale_at(s);
             if scale <= 1e-4 { continue; }
             let Some(cover) = self.stuck_cover_for(&r.viewport, r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue };
             let scale_f64 = f64::from(scale);

@@ -121,13 +121,14 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     fn shrink_instance_buffer_if_oversized(&mut self, used_bytes: u64) -> bool {
         let Some(device) = self.live_device_for_trim() else { return false };
-        let shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
-        if shrunk {
-            self.uploads.forget_instances();
+        let wide_shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
+        let compact_shrunk = self.shrink_compact_glyphs_if_oversized(&device);
+        if wide_shrunk || compact_shrunk {
+            self.forget_instances();
             self.clear_damage_loop_units();
             self.disarm_pose();
         }
-        shrunk
+        wide_shrunk || compact_shrunk
     }
 
     /// Drops every uploaded image page's GPU texture and any layer bind groups referencing them,
@@ -138,6 +139,9 @@ impl Renderer {
     pub fn clear_images(&mut self) -> bool {
         let had = self.images.iter().any(Option::is_some);
         self.count = 0;
+        if self.compact_glyphs.reset_to_inactive() {
+            self.forget_instances();
+        }
         self.image_batches.clear();
         self.effects.clear();
         let shrunk = self.shrink_instance_buffer_if_oversized(0);
@@ -163,6 +167,8 @@ impl Renderer {
     /// texture was dropped.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prune_images(&mut self, images: &ImageAtlas) -> bool {
+        // Trim quiet CPU compact-glyph delta shadows independently of live GPU device availability.
+        self.trim_compact_glyph_cpu_shadow(Some(rune_core::time::now()));
         let used_bytes = u64::from(self.count).saturating_mul(std::mem::size_of::<Instance>() as u64);
         let shrunk = self.shrink_instance_buffer_if_oversized(used_bytes);
         let mut dropped = false;

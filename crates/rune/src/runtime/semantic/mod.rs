@@ -51,6 +51,16 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn node_tables(self) -> &'a crate::runtime::types::NodeTables {
+        &self.core.tree.tables
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_inset(self, n: &Node) -> [f32; 4] {
+        self.core.tree.tables.node_inset(n)
+    }
+
+    #[inline(always)]
     pub(crate) fn drawn(self) -> &'a [[f32; 4]] {
         &self.core.paint.drawn
     }

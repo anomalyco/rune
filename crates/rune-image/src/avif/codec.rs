@@ -301,7 +301,7 @@ fn plane_u16(pic: &Dav1dPicture, plane: usize, w: usize, h: usize, chroma: Chrom
     let samples = stride.checked_mul(ph).ok_or_else(too_large)?;
     let byte_len = samples.checked_mul(size_of::<u16>()).ok_or_else(too_large)?;
     let raw_ptr = ptr.as_ptr().cast::<u8>();
-    if (raw_ptr as usize).is_multiple_of(align_of::<u16>()) {
+    if raw_ptr.addr().is_multiple_of(align_of::<u16>()) {
         // SAFETY: `raw_ptr` is 2-byte aligned and `rav1d` allocates at least `stride_bytes * ph`
         // readable bytes for the lifetime of `pic`.
         let slice = unsafe { std::slice::from_raw_parts(raw_ptr.cast::<u16>(), samples) };

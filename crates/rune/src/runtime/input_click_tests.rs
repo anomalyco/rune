@@ -115,9 +115,10 @@ fn point_in_cluster(rt: &Runtime<Form>, key: &str, byte: usize, frac: f32) -> (f
     let cur = Cursor::from_byte_index(l, byte, Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let r = rect_of(rt, key);
+    let ins = rt.tree.tables.node_inset(n);
     (
-        r[0] + n.inset[0] + (x0 + adv * frac) / s,
-        r[1] + n.inset[1] + (piece.y + ((bb.y0 + bb.y1) * 0.5) as f32) / s,
+        r[0] + ins[0] + (x0 + adv * frac) / s,
+        r[1] + ins[1] + (piece.y + ((bb.y0 + bb.y1) * 0.5) as f32) / s,
     )
 }
 
@@ -390,7 +391,8 @@ fn right_half_of_char_and_pill_trailing_padding_select_the_hit_word_and_pill() {
         })
         .expect("pill trailing inline box");
     let r = rect_of(&rt, "pills");
-    let trail_pt = (r[0] + n.inset[0] + (trail.x + trail.width * 0.5) / s, r[1] + r[3] * 0.5);
+    let ins = rt.tree.tables.node_inset(n);
+    let trail_pt = (r[0] + ins[0] + (trail.x + trail.width * 0.5) / s, r[1] + r[3] * 0.5);
 
     // Single click on trailing pill padding puts caret at pill end (5); double-click selects the pill (0..5).
     click(&mut rt, trail_pt);
@@ -628,7 +630,7 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
         let flow = n.text_layout().unwrap().view();
         let s = rt.env.scale;
         let rect = rt.drawn_box(i);
-        let [ox, oy] = links::origin(n, spec, flow, rect, s, 1.0);
+        let [ox, oy] = links::origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
         let bb = flow.caret(byte, parley::Affinity::Downstream, 1.5 * s);
         (ox + bb.x0 as f32 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
     };

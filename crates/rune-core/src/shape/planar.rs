@@ -5,7 +5,7 @@
 //! perturbation, and extracts non-crossing outer (positive area) and hole (negative area) boundary
 //! loops whose left side is filled under the requested [`FillRule`].
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use super::FillRule;
 
@@ -249,19 +249,27 @@ fn point_seg_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     dx * dx + dy * dy
 }
 
-/// Spatial hash table that merges vertices within `eps`.
+/// Sentinel index for empty intrusive hash chains in [`VertexPool`].
+const EMPTY_LINK: u32 = u32::MAX;
+
+/// Spatial hash table that merges vertices within `eps` using an intrusive linked list to avoid
+/// per-bucket `Vec` heap allocations.
 struct VertexPool {
     verts: Vec<[f64; 2]>,
-    grid: FxHashMap<(i64, i64), Vec<usize>>,
+    next: Vec<u32>,
+    grid: FxHashMap<(i64, i64), u32>,
     cell: f64,
     eps2: f64,
 }
 
 impl VertexPool {
-    fn new(eps: f64) -> Self {
+    fn new(eps: f64, est_verts: usize) -> Self {
+        let mut grid = FxHashMap::default();
+        grid.reserve(est_verts);
         Self {
-            verts: Vec::new(),
-            grid: FxHashMap::default(),
+            verts: Vec::with_capacity(est_verts),
+            next: Vec::with_capacity(est_verts),
+            grid,
             cell: (eps * 2.0).max(1e-12),
             eps2: eps * eps,
         }
@@ -273,15 +281,16 @@ impl VertexPool {
         let mut best: Option<(usize, f64)> = None;
         for dx in -1..=1 {
             for dy in -1..=1 {
-                if let Some(bucket) = self.grid.get(&(gx + dx, gy + dy)) {
-                    for &idx in bucket {
-                        let q = self.verts[idx];
-                        let (rx, ry) = (p[0] - q[0], p[1] - q[1]);
-                        let d2 = rx * rx + ry * ry;
-                        if d2 <= self.eps2 && best.is_none_or(|(_, bd)| d2 < bd) {
-                            best = Some((idx, d2));
-                        }
+                let mut cur = self.grid.get(&(gx + dx, gy + dy)).copied().unwrap_or(EMPTY_LINK);
+                while cur != EMPTY_LINK {
+                    let idx = cur as usize;
+                    let q = self.verts[idx];
+                    let (rx, ry) = (p[0] - q[0], p[1] - q[1]);
+                    let d2 = rx * rx + ry * ry;
+                    if d2 <= self.eps2 && best.is_none_or(|(_, bd)| d2 < bd) {
+                        best = Some((idx, d2));
                     }
+                    cur = self.next[idx];
                 }
             }
         }
@@ -290,9 +299,23 @@ impl VertexPool {
         }
         let idx = self.verts.len();
         self.verts.push(p);
-        self.grid.entry((gx, gy)).or_default().push(idx);
+        let prev = self.grid.insert((gx, gy), idx as u32).unwrap_or(EMPTY_LINK);
+        self.next.push(prev);
         idx
     }
+}
+
+/// Non-horizontal arrangement edge cached for the Y-sweep winding pass (`O(E log E + E·A)` where
+/// `A` is the active Y-band depth; `O(E²)` worst-case).
+#[derive(Clone, Copy)]
+struct SweepEdge {
+    idx: usize,
+    y_lo: f64,
+    y_hi: f64,
+    x_max: f64,
+    ea: [f64; 2],
+    eb: [f64; 2],
+    ek: i32,
 }
 
 /// Extracts non-crossing filled outer and hole boundary loops via planar arrangement.
@@ -302,7 +325,7 @@ pub(super) fn extract_boundary_loops(
     eps: f64,
 ) -> Loops {
     let segs = build_segs(contours);
-    let mut splits: Vec<Vec<f64>> = vec![Vec::new(); segs.len()];
+    let mut splits: Vec<(usize, f64)> = Vec::new();
 
     // Step 1: X-sweep AABB intersection and collinear-overlap splitting.
     let mut order: Vec<usize> = (0..segs.len()).collect();
@@ -340,10 +363,10 @@ pub(super) fn extract_boundary_loops(
                 let t2 = (diff[0] * d1[1] - diff[1] * d1[0]) / denom;
                 if t1 >= -dt1 && t1 <= 1.0 + dt1 && t2 >= -dt2 && t2 <= 1.0 + dt2 {
                     if t1 > dt1 && t1 < 1.0 - dt1 {
-                        splits[i].push(t1);
+                        splits.push((i, t1));
                     }
                     if t2 > dt2 && t2 < 1.0 - dt2 {
-                        splits[j].push(t2);
+                        splits.push((j, t2));
                     }
                 }
             } else {
@@ -351,7 +374,7 @@ pub(super) fn extract_boundary_loops(
                     if point_seg_dist2(p, si.a, si.b) <= eps * eps {
                         let t = ((p[0] - si.a[0]) * d1[0] + (p[1] - si.a[1]) * d1[1]) / (l1 * l1);
                         if t > dt1 && t < 1.0 - dt1 {
-                            splits[i].push(t);
+                            splits.push((i, t));
                         }
                     }
                 }
@@ -359,7 +382,7 @@ pub(super) fn extract_boundary_loops(
                     if point_seg_dist2(p, sj.a, sj.b) <= eps * eps {
                         let t = ((p[0] - sj.a[0]) * d2[0] + (p[1] - sj.a[1]) * d2[1]) / (l2 * l2);
                         if t > dt2 && t < 1.0 - dt2 {
-                            splits[j].push(t);
+                            splits.push((j, t));
                         }
                     }
                 }
@@ -367,22 +390,32 @@ pub(super) fn extract_boundary_loops(
         }
     }
 
+    splits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
     // Step 2: Subdivide segments, snap vertices, and aggregate net winding multiplicity per edge.
-    let mut pool = VertexPool::new(eps);
+    let mut pool = VertexPool::new(eps, segs.len().saturating_add(splits.len() / 2));
     let mut edge_mult: FxHashMap<(usize, usize), i32> = FxHashMap::default();
+    edge_mult.reserve(segs.len().saturating_add(splits.len()));
+    let mut split_cursor = 0usize;
 
     for (i, seg) in segs.iter().enumerate() {
+        while split_cursor < splits.len() && splits[split_cursor].0 < i {
+            split_cursor += 1;
+        }
+        let split_start = split_cursor;
+        while split_cursor < splits.len() && splits[split_cursor].0 == i {
+            split_cursor += 1;
+        }
         let len = (seg.b[0] - seg.a[0]).hypot(seg.b[1] - seg.a[1]);
         if len <= eps {
             continue;
         }
-        let ts = &mut splits[i];
-        ts.sort_unstable_by(f64::total_cmp);
+
         let dt = (eps / len).min(0.49);
 
         let mut prev_t = 0.0;
         let mut prev_v = pool.intern(seg.a);
-        for &t in ts.iter() {
+        for &(_, t) in &splits[split_start..split_cursor] {
             if t <= prev_t + dt || t >= 1.0 - dt {
                 continue;
             }
@@ -415,32 +448,57 @@ pub(super) fn extract_boundary_loops(
         return Loops { vertices: verts, outers: Vec::new(), holes: Vec::new() };
     }
 
-    // Step 3: Exact midpoint winding numbers on the left and right of each elementary edge.
-    let mut dir_edges: Vec<(usize, usize)> = Vec::new();
+    // Step 3: Exact midpoint winding numbers via Y-sweep over non-horizontal edges.
+    let mut sweep_edges: Vec<SweepEdge> = Vec::with_capacity(edges.len());
+    let mut queries: Vec<(f64, usize)> = Vec::with_capacity(edges.len());
     for (idx, &(u, v, k)) in edges.iter().enumerate() {
         let a = verts[u];
         let b = verts[v];
-        let m = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        queries.push(((a[1] + b[1]) * 0.5, idx));
+        if a[1] != b[1] {
+            sweep_edges.push(SweepEdge {
+                idx,
+                y_lo: a[1].min(b[1]),
+                y_hi: a[1].max(b[1]),
+                x_max: a[0].max(b[0]),
+                ea: a,
+                eb: b,
+                ek: k,
+            });
+        }
+    }
+    sweep_edges.sort_unstable_by(|a, b| a.y_lo.total_cmp(&b.y_lo));
+    queries.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut active: Vec<SweepEdge> = Vec::new();
+    let mut next_add = 0usize;
+    let mut dir_edges: Vec<(usize, usize)> = Vec::with_capacity(edges.len());
+    for (my, idx) in queries {
+        while next_add < sweep_edges.len() && sweep_edges[next_add].y_lo <= my {
+            let se = sweep_edges[next_add];
+            next_add += 1;
+            if se.y_hi > my {
+                active.push(se);
+            }
+        }
+        active.retain(|se| se.y_hi > my);
+
+        let (u, v, k) = edges[idx];
+        let a = verts[u];
+        let b = verts[v];
+        let m = [(a[0] + b[0]) * 0.5, my];
 
         let mut w_other = 0i32;
-        for (j, &(eu, ev, ek)) in edges.iter().enumerate() {
-            if j == idx {
+        for se in &active {
+            if se.idx == idx || se.x_max < m[0] {
                 continue;
             }
-            let ea = verts[eu];
-            let eb = verts[ev];
-            if (ea[1] > m[1] && eb[1] > m[1]) || (ea[1] <= m[1] && eb[1] <= m[1]) {
-                continue;
-            }
-            if ea[0].max(eb[0]) < m[0] {
-                continue;
-            }
-            if ea[1] <= m[1] && eb[1] > m[1] {
-                if cross2(ea, eb, m) > 0.0 {
-                    w_other += ek;
+            if se.ea[1] <= my {
+                if cross2(se.ea, se.eb, m) > 0.0 {
+                    w_other += se.ek;
                 }
-            } else if eb[1] <= m[1] && ea[1] > m[1] && cross2(ea, eb, m) < 0.0 {
-                w_other -= ek;
+            } else if cross2(se.ea, se.eb, m) < 0.0 {
+                w_other -= se.ek;
             }
         }
 
@@ -497,20 +555,46 @@ fn add_directed_edge(map: &mut FxHashMap<(usize, usize), i32>, u: usize, v: usiz
 /// possible (smallest sweep across the filled interior wedge), then extracts every cycle.
 fn trace_cycles(verts: &[[f64; 2]], dir_edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
     let e_count = dir_edges.len();
-    let mut incident: FxHashMap<usize, Vec<(bool, usize, f64)>> = FxHashMap::default();
+    let v_count = verts.len();
+    let mut deg = vec![0u32; v_count];
+    for &(u, v) in dir_edges {
+        deg[u] += 1;
+        deg[v] += 1;
+    }
+    let mut offs = Vec::with_capacity(v_count + 1);
+    let mut total = 0u32;
+    for &d in &deg {
+        offs.push(total);
+        total += d;
+    }
+    offs.push(total);
+
+    let mut cursor = offs[..v_count].to_vec();
+    let mut entries = vec![(false, 0usize, 0.0f64); total as usize];
     for (ei, &(u, v)) in dir_edges.iter().enumerate() {
         let pu = verts[u];
         let pv = verts[v];
         // Incoming at v: ray points back toward u.
         let ang_in = (pu[1] - pv[1]).atan2(pu[0] - pv[0]);
-        incident.entry(v).or_default().push((false, ei, ang_in));
+        let iv = cursor[v] as usize;
+        entries[iv] = (false, ei, ang_in);
+        cursor[v] += 1;
         // Outgoing at u: ray points forward toward v.
         let ang_out = (pv[1] - pu[1]).atan2(pv[0] - pu[0]);
-        incident.entry(u).or_default().push((true, ei, ang_out));
+        let iu = cursor[u] as usize;
+        entries[iu] = (true, ei, ang_out);
+        cursor[u] += 1;
     }
 
     let mut next_edge: Vec<Option<usize>> = vec![None; e_count];
-    for (_, mut list) in incident {
+    let mut taken_out: Vec<bool> = Vec::new();
+    for v in 0..v_count {
+        let start = offs[v] as usize;
+        let end = offs[v + 1] as usize;
+        let list = &mut entries[start..end];
+        if list.is_empty() {
+            continue;
+        }
         if list.len() == 2 {
             let (in_e, out_e) = if !list[0].0 && list[1].0 {
                 (Some(list[0].1), Some(list[1].1))
@@ -530,15 +614,18 @@ fn trace_cycles(verts: &[[f64; 2]], dir_edges: &[(usize, usize)]) -> Vec<Vec<usi
             b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
         });
         let m = list.len();
-        let mut taken_out: FxHashSet<usize> = FxHashSet::default();
+        taken_out.clear();
+        taken_out.resize(m, false);
         for idx in 0..m {
             if list[idx].0 {
                 continue;
             }
             let in_e = list[idx].1;
             for step in 1..m {
-                let cand = list[(idx + step) % m];
-                if cand.0 && taken_out.insert(cand.1) {
+                let pos = (idx + step) % m;
+                let cand = list[pos];
+                if cand.0 && !taken_out[pos] {
+                    taken_out[pos] = true;
                     next_edge[in_e] = Some(cand.1);
                     break;
                 }

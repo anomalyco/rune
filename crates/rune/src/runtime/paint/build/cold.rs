@@ -245,7 +245,7 @@ impl RuntimeCore {
         }
         self.paint.inh_scratch[i] = pinh;
         self.paint.drawn[i] = [0.0; 4];
-        self.paint.seen[i] = false;
+        self.paint.seen.set(i, false);
         self.keep_painted(i, false, None);
     }
 
@@ -296,11 +296,8 @@ impl RuntimeCore {
             p.rect.y - own_off.y + pinh.dy,
             p.rect.x - own_off.x + pinh.dx,
         );
-        let h = if self.paint.row_h[i] >= 0.0 {
-            self.paint.row_h[i]
-        } else {
-            p.rect.h
-        };
+        let row_h = self.paint.row_h_at(i);
+        let h = if row_h >= 0.0 { row_h } else { p.rect.h };
         let rect = [top, top + h, left, left + p.rect.w];
         let mut stuck_xy = [0.0f32; 2];
 

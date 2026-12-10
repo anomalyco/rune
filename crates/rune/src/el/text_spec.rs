@@ -745,17 +745,17 @@ impl TextSpec {
             .saturating_add(self.content.capacity())
             .saturating_add(vec_cap_bytes(&self.spans));
         if let Some(tc) = self.cold.get()
-            && (self.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(tc) as usize))
+            && (self.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(tc).addr()))
         {
             bytes = bytes.saturating_add(rc_hdr).saturating_add(std::mem::size_of::<TextCold>());
             if let Some(prefix) = &tc.copy_prefix
                 && (std::rc::Rc::strong_count(prefix) == 1
-                    || seen.insert(std::rc::Rc::as_ptr(prefix) as *const u8 as usize))
+                    || seen.insert(std::rc::Rc::as_ptr(prefix).cast::<()>().addr()))
             {
                 bytes = bytes.saturating_add(rc_hdr).saturating_add(prefix.len());
             }
             if let Some(tr) = tc.rare.get()
-                && (tc.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(tr) as usize))
+                && (tc.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(tr).addr()))
             {
                 bytes = bytes.saturating_add(rc_hdr).saturating_add(tr.retained_bytes());
             }

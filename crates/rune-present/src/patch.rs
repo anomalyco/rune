@@ -13,10 +13,7 @@ use super::types::{
 
 #[inline]
 fn is_instant_spring(spring: Option<Spring>) -> bool {
-    match spring {
-        None => true,
-        Some(s) => s == Spring::NONE,
-    }
+    spring.is_none_or(|s| s == Spring::NONE)
 }
 
 /// How an app-committed scroll offset merges with in-flight presenter scroll deltas.
@@ -63,13 +60,7 @@ impl ScrollCommitCorrection {
     /// Builds an unconditional authoritative jump canceling active momentum and rebasing delta.
     #[inline]
     pub fn authoritative_jump(committed_offset: Vec2, acked_seq: u64) -> Self {
-        Self {
-            committed_offset,
-            acked_presenter_delta: [0.0, 0.0],
-            scroll_epoch: 0,
-            acked_seq,
-            mode: ScrollCommitMode::AuthoritativeJump,
-        }
+        Self::authoritative_jump_in_epoch(committed_offset, 0, acked_seq)
     }
 
     /// Builds an epoch-fenced authoritative jump rejected if `scroll_epoch` predates the live epoch.
@@ -372,13 +363,9 @@ impl PatchBatch {
     /// When `op` is [`StructuralOp::Remove`], superseded pending properties for that removed layer
     /// in the current segment are discarded because the layer is about to disappear.
     pub fn push_structural(&mut self, op: StructuralOp) {
-        if let StructuralOp::Remove { id } = &op {
-            let removed_id = *id;
+        if let StructuralOp::Remove { id: removed_id } = op {
             for slot in &mut self.pending {
-                if let Some(prop) = slot
-                    && prop.layer_id() == removed_id
-                {
-                    *slot = None;
+                if slot.take_if(|p| p.layer_id() == removed_id).is_some() {
                     self.coalesced = self.coalesced.saturating_add(1);
                 }
             }
@@ -399,31 +386,25 @@ impl PatchBatch {
         if let Some(&idx) = self.index.get(&key)
             && let Some(existing) = self.pending.get_mut(idx).and_then(Option::as_mut)
         {
-            match (*existing, prop) {
+            let merged = match (*existing, prop) {
                 (
                     PropertyUpdate::SetTranslation { spring: old_sp, .. },
                     PropertyUpdate::SetTranslation { spring: new_sp, .. },
-                ) if is_instant_spring(old_sp) && !is_instant_spring(new_sp) => {
-                    // Preserve instant FLIP origin ahead of a subsequent spring animation.
-                }
-                (
+                )
+                | (
                     PropertyUpdate::SetOpacity { spring: old_sp, .. },
                     PropertyUpdate::SetOpacity { spring: new_sp, .. },
                 ) if is_instant_spring(old_sp) && !is_instant_spring(new_sp) => {
-                    // Preserve instant fade-in origin ahead of a subsequent spring animation.
+                    // Preserve an instant FLIP / fade-in origin ahead of a spring animation.
+                    None
                 }
                 (
                     PropertyUpdate::ScrollDelta { id, delta: a },
                     PropertyUpdate::ScrollDelta { delta: b, .. },
                 ) => {
-                    let sa = sanitize_vec2(a);
-                    let sb = sanitize_vec2(b);
-                    *existing = PropertyUpdate::ScrollDelta {
-                        id,
-                        delta: Vec2::new(sa.x + sb.x, sa.y + sb.y),
-                    };
-                    self.coalesced = self.coalesced.saturating_add(1);
-                    return;
+                    let (sa, sb) = (sanitize_vec2(a), sanitize_vec2(b));
+                    let delta = Vec2::new(sa.x + sb.x, sa.y + sb.y);
+                    Some(PropertyUpdate::ScrollDelta { id, delta })
                 }
                 (
                     PropertyUpdate::SetOpacity {
@@ -436,16 +417,12 @@ impl PatchBatch {
                         spring,
                         force_isolated: new_iso,
                     },
-                ) => {
-                    *existing = PropertyUpdate::SetOpacity {
-                        id,
-                        target,
-                        spring,
-                        force_isolated: new_iso.or(old_iso),
-                    };
-                    self.coalesced = self.coalesced.saturating_add(1);
-                    return;
-                }
+                ) => Some(PropertyUpdate::SetOpacity {
+                    id,
+                    target,
+                    spring,
+                    force_isolated: new_iso.or(old_iso),
+                }),
                 (
                     PropertyUpdate::ScrollCommit {
                         correction: old, ..
@@ -454,23 +431,22 @@ impl PatchBatch {
                         correction: new, ..
                     },
                 ) => {
-                    if old.mode == ScrollCommitMode::Reconcile
+                    // Coalesce within one reconcile epoch; keep authoritative jumps ordered.
+                    let same = old.mode == ScrollCommitMode::Reconcile
                         && new.mode == ScrollCommitMode::Reconcile
-                        && old.scroll_epoch == new.scroll_epoch
-                    {
-                        if new.acked_seq >= old.acked_seq {
-                            *existing = prop;
-                        }
-                        self.coalesced = self.coalesced.saturating_add(1);
-                        return;
-                    }
-                    // Preserve ordering across authoritative jumps or epoch changes.
+                        && old.scroll_epoch == new.scroll_epoch;
+                    same.then_some(if new.acked_seq >= old.acked_seq {
+                        prop
+                    } else {
+                        *existing
+                    })
                 }
-                _ => {
-                    *existing = prop;
-                    self.coalesced = self.coalesced.saturating_add(1);
-                    return;
-                }
+                _ => Some(prop),
+            };
+            if let Some(merged) = merged {
+                *existing = merged;
+                self.coalesced = self.coalesced.saturating_add(1);
+                return;
             }
         }
 
@@ -481,40 +457,18 @@ impl PatchBatch {
     }
 
     fn clear_barrier_slots(&mut self, layer_id: RetainedLayerId, slot: PropSlot) {
-        match slot {
-            PropSlot::PopulatedRange => {
-                self.index.remove(&(layer_id, PropSlot::ScrollDelta));
-                self.index.remove(&(layer_id, PropSlot::ScrollMotion));
-                self.index.remove(&(layer_id, PropSlot::ScrollCommit));
-            }
-            PropSlot::Pinned => {
-                self.index.remove(&(layer_id, PropSlot::Translation));
-                self.index.remove(&(layer_id, PropSlot::ScrollDelta));
-                self.index.remove(&(layer_id, PropSlot::ScrollMotion));
-                self.index.remove(&(layer_id, PropSlot::ScrollCommit));
-            }
-            PropSlot::Translation => {
-                self.index.remove(&(layer_id, PropSlot::Pinned));
-            }
-            PropSlot::ScrollCommit => {
-                self.index.remove(&(layer_id, PropSlot::ScrollDelta));
-                self.index.remove(&(layer_id, PropSlot::ScrollMotion));
-                self.index.remove(&(layer_id, PropSlot::PopulatedRange));
-                self.index.remove(&(layer_id, PropSlot::Pinned));
-            }
-            PropSlot::ScrollDelta => {
-                self.index.remove(&(layer_id, PropSlot::ScrollMotion));
-                self.index.remove(&(layer_id, PropSlot::ScrollCommit));
-                self.index.remove(&(layer_id, PropSlot::PopulatedRange));
-                self.index.remove(&(layer_id, PropSlot::Pinned));
-            }
-            PropSlot::ScrollMotion => {
-                self.index.remove(&(layer_id, PropSlot::ScrollDelta));
-                self.index.remove(&(layer_id, PropSlot::ScrollCommit));
-                self.index.remove(&(layer_id, PropSlot::PopulatedRange));
-                self.index.remove(&(layer_id, PropSlot::Pinned));
-            }
-            PropSlot::Opacity | PropSlot::Clip => {}
+        use PropSlot::*;
+        let barriers: &[PropSlot] = match slot {
+            PopulatedRange => &[ScrollDelta, ScrollMotion, ScrollCommit],
+            Pinned => &[Translation, ScrollDelta, ScrollMotion, ScrollCommit],
+            Translation => &[Pinned],
+            ScrollCommit => &[ScrollDelta, ScrollMotion, PopulatedRange, Pinned],
+            ScrollDelta => &[ScrollMotion, ScrollCommit, PopulatedRange, Pinned],
+            ScrollMotion => &[ScrollDelta, ScrollCommit, PopulatedRange, Pinned],
+            Opacity | Clip => &[],
+        };
+        for &barrier in barriers {
+            self.index.remove(&(layer_id, barrier));
         }
     }
 
@@ -550,13 +504,9 @@ impl PatchBatch {
     ) -> ScenePatch {
         self.flush_pending();
         ScenePatch {
-            seq,
-            end_seq: seq,
-            scene_gen,
-            surface_gen,
-            device_gen,
             ops: self.ops,
             coalesced_count: self.coalesced,
+            ..ScenePatch::new(seq, scene_gen, surface_gen, device_gen)
         }
     }
 }

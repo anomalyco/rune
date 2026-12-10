@@ -16,6 +16,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustc_hash::FxHashMap;
+
 #[cfg(any(test, all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell")))]
 mod hunspell;
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
@@ -64,8 +66,9 @@ static CHOSEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// Each checked text's misspelled words, by the text's hash, for one generation.
-    static CHECKED: RefCell<(u64, HashMap<u64, Ranges>)> = RefCell::new((0, HashMap::new()));
+    /// Each checked text's misspelled words, by the text's hash, for one generation. The keys are
+    /// already `FxHasher` digests, so re-hashing them with SipHash buys nothing.
+    static CHECKED: RefCell<(u64, FxHashMap<u64, Ranges>)> = RefCell::new((0, FxHashMap::default()));
     /// Each checked word's misspelled parts, for one generation (`Words`): a key typed into a
     /// long draft checks the one word it changed, not the draft.
     static WORDS: RefCell<Words> = RefCell::new(Words::default());
@@ -356,10 +359,19 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
             }
         }
         let mut whole = true;
+        // One `known` probe per word: gather its parts while checking every word has an answer.
+        let mut parts: Vec<(u32, u32)> = Vec::new();
         for &(_, line, k) in &open {
-            if words(line).all(|(_, s)| w.known.contains_key(s)) {
-                let parts: Box<[(u32, u32)]> = words(line).flat_map(|(o, s)| w.known.get(s).into_iter().flatten().map(move |&(a, b)| (o as u32 + a, o as u32 + b))).collect();
-                w.lines.insert(k, parts);
+            parts.clear();
+            let complete = words(line).all(|(o, s)| match w.known.get(s) {
+                Some(found) => {
+                    parts.extend(found.iter().map(|&(a, b)| (o as u32 + a, o as u32 + b)));
+                    true
+                }
+                None => false,
+            });
+            if complete {
+                w.lines.insert(k, Box::from(parts.as_slice()));
             } else {
                 whole = false;
             }
@@ -405,10 +417,12 @@ fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Parts)> {
 #[derive(Default)]
 struct Words {
     generation: u64,
-    /// Each checked word's misspelled parts, as byte ranges in the word.
+    /// Each checked word's misspelled parts, as byte ranges in the word. Keyed by text a user
+    /// typed or pasted, so it keeps SipHash.
     known: HashMap<Box<str>, Parts>,
-    /// Each line's misspelled words once all its words are checked, by the line's hash.
-    lines: HashMap<u64, Parts>,
+    /// Each line's misspelled words once all its words are checked, by the line's `FxHasher`
+    /// digest (bounded by `MAX_WORDS`).
+    lines: FxHashMap<u64, Parts>,
     /// Words on the checker thread.
     asked: std::collections::HashSet<Box<str>>,
 }

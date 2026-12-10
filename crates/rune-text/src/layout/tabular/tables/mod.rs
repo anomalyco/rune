@@ -97,7 +97,7 @@ pub(super) fn verify_run_tables(
     }
 
     // For GPOS, use the exact final shaped digit glyphs as `cur_digit`.
-    state.cur_digit = state.observed_digits.clone();
+    state.cur_digit.clone_from(&state.observed_digits);
 
     if font.table_data(Tag::new(b"GPOS")).is_some() {
         let Ok(gpos) = font.gpos() else { return false };

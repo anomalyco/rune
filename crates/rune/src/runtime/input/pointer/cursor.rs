@@ -562,7 +562,7 @@ impl RuntimeCore {
         {
             return None;
         }
-        Some(if n.flow == crate::el::Flow::Rtl && n.vis.mirror_rtl {
+        Some(if n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl {
             match c {
                 crate::el::Cursor::ResizeNwse => crate::el::Cursor::ResizeNesw,
                 crate::el::Cursor::ResizeNesw => crate::el::Cursor::ResizeNwse,

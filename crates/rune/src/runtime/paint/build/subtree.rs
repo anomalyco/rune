@@ -93,27 +93,39 @@ fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
     (pinh, pcold)
 }
 
-pub(super) type SavedNodeScratch = (usize, Inh, [f32; 4], f32, bool);
+pub(super) struct SavedNodeScratch {
+    nodes: Vec<(usize, Inh, [f32; 4], f32, bool)>,
+    drawn_scale_was_empty: bool,
+}
 
 pub(super) fn save_node_scratch(
     paint: &mut paint_state::PaintState,
     order: &[usize],
     clear_drawn: bool,
-) -> Vec<SavedNodeScratch> {
-    let mut saved = Vec::with_capacity(order.len());
+) -> SavedNodeScratch {
+    let drawn_scale_was_empty = paint.drawn_scale.is_empty();
+    let mut nodes = Vec::with_capacity(order.len());
     for &idx in order {
-        saved.push((idx, paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale[idx], paint.seen[idx]));
+        nodes.push((idx, paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale_at(idx), paint.seen[idx]));
         if clear_drawn {
             paint.drawn[idx] = [0.0; 4];
         }
     }
-    saved
+    SavedNodeScratch { nodes, drawn_scale_was_empty }
 }
 
-pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &[SavedNodeScratch]) {
-    for &(idx, inh, drawn, drawn_scale, seen) in saved {
-        (paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale[idx], paint.seen[idx]) =
-            (inh, drawn, drawn_scale, seen);
+pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &SavedNodeScratch) {
+    let n_nodes = paint.drawn.len();
+    for &(idx, inh, drawn, drawn_scale, seen) in &saved.nodes {
+        paint.inh_scratch[idx] = inh;
+        paint.drawn[idx] = drawn;
+        if !saved.drawn_scale_was_empty {
+            paint.set_drawn_scale(idx, drawn_scale, n_nodes);
+        }
+        paint.seen.set(idx, seen);
+    }
+    if saved.drawn_scale_was_empty {
+        paint.drawn_scale.clear();
     }
 }
 

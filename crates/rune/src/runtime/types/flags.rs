@@ -1,11 +1,11 @@
 //! Bit-packed boolean and small-enum flags on [`super::Node`].
 //!
-//! Packs 26 single-byte fields into one `u32` (all 32 bits used) so `Node` stays packed in
-//! 192 bytes (three 64-byte cache lines) without extra heap indirection.
+//! Packs single-byte booleans and tiny enums into one `u32` so `Node` stays packed at
+//! 160 bytes without extra heap indirection.
 
 use super::RowLayout;
-use crate::el::{Pin, WindowDrag};
-use crate::{ImePurpose, OptionAsAlt, ResizeEdge};
+use crate::OptionAsAlt;
+use crate::el::{Flow, Pin};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct NodeFlags(u32);
@@ -28,17 +28,21 @@ impl NodeFlags {
     pub(in crate::runtime) const VIRTUAL_LIST: u32 = 1 << 13;
     pub(in crate::runtime) const VIRTUAL_ITEMS: u32 = 1 << 14;
     pub(in crate::runtime) const SELECTION_GROUP: u32 = 1 << 15;
-
-    const WINDOW_DRAG_SHIFT: u32 = 16;
-    const WINDOW_DRAG_MASK: u32 = 0b1111 << Self::WINDOW_DRAG_SHIFT;
+    /// Inside an `El::hidden(true)` subtree (this element or an ancestor).
+    pub(in crate::runtime) const HIDDEN: u32 = 1 << 16;
+    /// Inside an `El::inert` subtree (this element or an ancestor, including hidden subtrees).
+    pub(in crate::runtime) const INERT: u32 = 1 << 17;
+    /// Resolved layout direction is `Flow::Rtl` when set (`Flow::Ltr` when clear).
+    const FLOW_RTL: u32 = 1 << 18;
 
     pub(in crate::runtime) const IME_CURSOR: u32 = 1 << 20;
 
     const OPT_ALT_SHIFT: u32 = 21;
     const OPT_ALT_MASK: u32 = 0b11 << Self::OPT_ALT_SHIFT;
 
-    const IME_PURPOSE_SHIFT: u32 = 23;
-    const IME_PURPOSE_MASK: u32 = 0b11 << Self::IME_PURPOSE_SHIFT;
+    /// Inside an `El::selection_enabled(false)` subtree (unless a descendant
+    /// `El::selection_enabled(true)` reopens selection): its texts don't select.
+    pub(in crate::runtime) const SELECTION_OFF: u32 = 1 << 23;
 
     pub(in crate::runtime) const IN_FLOW: u32 = 1 << 25;
     pub(in crate::runtime) const COLLAPSING: u32 = 1 << 26;
@@ -61,6 +65,9 @@ impl NodeFlags {
         | Self::PIN_PHYSICAL
         | Self::SCALE_TRACK
         | Self::GROUP_FADE
+        | Self::HIDDEN
+        | Self::FLOW_RTL
+        | Self::SELECTION_OFF
         | Self::IN_FLOW
         | Self::FREEZE_WHILE_SELECTED
         | Self::IN_SECURE;
@@ -124,38 +131,13 @@ impl NodeFlags {
     }
 
     #[inline(always)]
-    pub(in crate::runtime) const fn window_drag(self) -> WindowDrag {
-        match (self.0 & Self::WINDOW_DRAG_MASK) >> Self::WINDOW_DRAG_SHIFT {
-            1 => WindowDrag::Drag,
-            2 => WindowDrag::NoDrag,
-            3 => WindowDrag::Resize(ResizeEdge::North),
-            4 => WindowDrag::Resize(ResizeEdge::South),
-            5 => WindowDrag::Resize(ResizeEdge::East),
-            6 => WindowDrag::Resize(ResizeEdge::West),
-            7 => WindowDrag::Resize(ResizeEdge::NorthEast),
-            8 => WindowDrag::Resize(ResizeEdge::NorthWest),
-            9 => WindowDrag::Resize(ResizeEdge::SouthEast),
-            10 => WindowDrag::Resize(ResizeEdge::SouthWest),
-            _ => WindowDrag::None,
-        }
+    pub(in crate::runtime) const fn flow(self) -> Flow {
+        if self.has(Self::FLOW_RTL) { Flow::Rtl } else { Flow::Ltr }
     }
 
     #[inline(always)]
-    pub(in crate::runtime) fn set_window_drag(&mut self, drag: WindowDrag) {
-        let bits = match drag {
-            WindowDrag::None => 0,
-            WindowDrag::Drag => 1,
-            WindowDrag::NoDrag => 2,
-            WindowDrag::Resize(ResizeEdge::North) => 3,
-            WindowDrag::Resize(ResizeEdge::South) => 4,
-            WindowDrag::Resize(ResizeEdge::East) => 5,
-            WindowDrag::Resize(ResizeEdge::West) => 6,
-            WindowDrag::Resize(ResizeEdge::NorthEast) => 7,
-            WindowDrag::Resize(ResizeEdge::NorthWest) => 8,
-            WindowDrag::Resize(ResizeEdge::SouthEast) => 9,
-            WindowDrag::Resize(ResizeEdge::SouthWest) => 10,
-        };
-        self.0 = (self.0 & !Self::WINDOW_DRAG_MASK) | (bits << Self::WINDOW_DRAG_SHIFT);
+    pub(in crate::runtime) fn set_flow(&mut self, flow: Flow) {
+        self.set(Self::FLOW_RTL, matches!(flow, Flow::Rtl));
     }
 
     #[inline(always)]
@@ -177,24 +159,5 @@ impl NodeFlags {
             OptionAsAlt::Both => 3,
         };
         self.0 = (self.0 & !Self::OPT_ALT_MASK) | (bits << Self::OPT_ALT_SHIFT);
-    }
-
-    #[inline(always)]
-    pub(in crate::runtime) const fn ime_purpose(self) -> ImePurpose {
-        match (self.0 & Self::IME_PURPOSE_MASK) >> Self::IME_PURPOSE_SHIFT {
-            1 => ImePurpose::Password,
-            2 => ImePurpose::Terminal,
-            _ => ImePurpose::Normal,
-        }
-    }
-
-    #[inline(always)]
-    pub(in crate::runtime) fn set_ime_purpose(&mut self, purpose: ImePurpose) {
-        let bits = match purpose {
-            ImePurpose::Normal => 0,
-            ImePurpose::Password => 1,
-            ImePurpose::Terminal => 2,
-        };
-        self.0 = (self.0 & !Self::IME_PURPOSE_MASK) | (bits << Self::IME_PURPOSE_SHIFT);
     }
 }

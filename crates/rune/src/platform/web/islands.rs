@@ -486,7 +486,7 @@ impl IslandManager {
             let (font_running, font_window) = (Rc::downgrade(&slot.running), slot.window.clone());
             let _font_watch = super::page_fonts::FontWatch::start(move || {
                 if let Some(rc) = font_running.upgrade() && let Ok(mut guard) = rc.try_borrow_mut() && let Some(r) = &mut *guard {
-                    r.full_redraw = true;
+                    r.frame_touch.mark_full();
                     r.app.rt_mut().invalidate();
                 }
                 font_window.request_redraw();
@@ -494,7 +494,7 @@ impl IslandManager {
             *slot.running.borrow_mut() = Some(Running {
                 draw: Draw::Gpu(side), app, shared: slot.shared.clone(),
                 clock: crate::frame::clock::FrameClock::new(now),
-                suspended: false, full_redraw: true, embedded: true, document: false,
+                suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
                 window_key, owns_gpu_device, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
@@ -534,7 +534,7 @@ impl IslandManager {
             }
             if slot.control.take_redraw_requested() {
                 if let Some(r) = &mut *slot.running.borrow_mut() {
-                    r.full_redraw = true;
+                    r.frame_touch.mark_full();
                 }
                 slot.window.request_redraw();
             }
@@ -557,7 +557,7 @@ impl IslandManager {
                         r.app.drain_updates()
                     };
                     if had_updates || requests.woken {
-                        r.full_redraw = true;
+                        r.frame_touch.mark_full();
                         if !had_updates {
                             r.app.rt_mut().invalidate();
                         }
@@ -594,7 +594,7 @@ impl IslandManager {
                 && r.app.state_group() == Some(group_id)
                 && r.app.sync_shared_state()
             {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
                 if web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended) {
                     r.app.covered_wake();
                     r.commit_requests(&slot.window);
@@ -632,24 +632,23 @@ impl IslandManager {
         let _input = crate::input::time::arrived(&event);
         if _input.is_some() { r.frame_reports.note_input_now(); }
         if r.window_input(&event, &slot.window) {
-            r.full_redraw = true;
             slot.window.request_redraw();
             return true;
         }
         match event {
             WindowEvent::Resized(size) => {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
                 r.resize_surface(&slot.window, size, slot.window.scale_factor() as f32);
                 slot.resize_redraw.resized();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
                 if let Some(side) = r.draw.gpu_mut() { side.damage.reset(); }
                 r.resize_surface(&slot.window, slot.window.inner_size(), scale_factor as f32);
                 slot.resize_redraw.resized();
             }
             WindowEvent::ThemeChanged(theme) => {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
                 r.app.rt_mut().set_system_dark(theme == winit::window::Theme::Dark);
                 slot.window.request_redraw();
             }
@@ -686,7 +685,7 @@ impl IslandManager {
     pub(super) fn wake_live(&mut self) {
         for slot in &self.slots {
             if let Some(r) = &mut *slot.running.borrow_mut() && r.app.rt().live_pending() {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
                 slot.window.request_redraw();
             }
         }
@@ -698,12 +697,12 @@ impl IslandManager {
                 && let Some(side) = r.draw.gpu_mut()
             {
                 if side.renderer.poll_breaker_checks(&side.gpu.device) {
-                    r.full_redraw = true;
+                    r.frame_touch.mark_full();
                     slot.window.request_redraw();
                 }
                 let completed = side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost());
                 if r.app.rt_mut().resolve_subtree_captures(completed) {
-                    r.full_redraw = true;
+                    r.frame_touch.mark_full();
                     slot.window.request_redraw();
                 }
             }
@@ -719,7 +718,7 @@ impl IslandManager {
             let Some(r) = &*running else { continue };
             let rt = r.app.rt();
             let Some(wall_start) = rt.wall_start else { continue };
-            let Some(deadline) = rt.wake_deadline() else { continue };
+            let Some(deadline) = r.merged_wake_deadline() else { continue };
             let covered = web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended);
             if !covered && deadline <= wall_start.elapsed().as_secs_f64() {
                 slot.window.request_redraw();
@@ -746,7 +745,7 @@ impl IslandManager {
             let Some(r) = &mut *running else { continue };
             let rt = r.app.rt();
             let Some(wall_start) = rt.wall_start else { continue };
-            let Some(deadline) = rt.wake_deadline() else { continue };
+            let Some(deadline) = r.merged_wake_deadline() else { continue };
             let covered = web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended);
             let target = if covered {
                 web_math::web_hidden_timer_target(deadline, rt.polled_at())

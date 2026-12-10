@@ -46,7 +46,7 @@ impl<T> SharedSlice<T> {
 
     #[inline]
     pub(crate) fn data_ptr(&self) -> Option<usize> {
-        Some(Arc::as_ptr(self.0.as_ref()?).cast::<()>() as usize)
+        Some(Arc::as_ptr(self.0.as_ref()?).cast::<()>().addr())
     }
 
     #[inline]

@@ -135,7 +135,7 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
     w.clip_y.map(f32::to_bits).hash(&mut h);
     w.hash_clip(&mut h);
     view.scale().to_bits().hash(&mut h);
-    view.drawn_scale().get(i).map(|v| v.to_bits()).hash(&mut h);
+    view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h);
     view.input_scroll(&n.path).map(f32::to_bits).hash(&mut h);
     if let Some(input) = n.input.as_deref() {
         let e = &input.edit;

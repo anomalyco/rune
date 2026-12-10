@@ -422,8 +422,8 @@ pub(super) fn sync_scroll_viewports(
             mode: if sp.stick_bottom { ScrollMode::following() } else { ScrollMode::rest() },
             ..ScrollState::default()
         });
-        e.x.flow = n.flow;
-        if n.hidden {
+        e.x.flow = n.flow();
+        if n.hidden() {
             e.halt();
             e.spring = None;
             e.x.motion = XMotion::Rest;

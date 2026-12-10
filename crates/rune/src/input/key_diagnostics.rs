@@ -1,10 +1,11 @@
 //! Sibling key checks and repair. They run on the view before virtualization, so offscreen
 //! siblings are checked too; a `virtualize` list's own rows are checked as it windows them.
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 
 use crate::El;
+use crate::runtime::{HashMap, HashSet};
 
 /// Environment variable that turns duplicate sibling keys into a panic when set to `"1"`,
 /// `"true"`, `"yes"`, or `"on"`.
@@ -243,7 +244,7 @@ impl KeyDiagnostics {
 /// Whether no two of these siblings share a key. A hash collision can say false for unique
 /// keys, which only sends the caller to the exact check. Allocates nothing once `hashes` has
 /// grown to the widest parent.
-fn unique(shared: &[El], own: &[El], hashes: &mut Vec<u64>) -> bool {
+pub(crate) fn unique(shared: &[El], own: &[El], hashes: &mut Vec<u64>) -> bool {
     let keys = shared.iter().chain(own).filter_map(|c| c.key.as_deref());
     let n = keys.clone().count();
     if n < 2 {
@@ -293,6 +294,7 @@ pub(crate) fn clean(root: &El) -> bool {
 }
 
 /// Whether a memo's children, as built, hold duplicate keys anywhere below the memo's root.
+#[cfg(test)]
 pub(crate) fn memo_children_have_duplicates(root: &El, children: &[El]) -> bool {
     let mut hashes = Vec::new();
     (root.cold.virtual_estimate.is_none() && !unique(children, &[], &mut hashes))
@@ -305,7 +307,7 @@ fn find(root: &El, path: &str) -> Vec<DuplicateKey> {
     fn walk(el: &El, path: &str, hashes: &mut Vec<u64>, out: &mut Vec<DuplicateKey>) {
         let shared = el.memo_children().is_some_and(|m| m.duplicate_keys);
         if checks_siblings(el) || (shared && el.cold.virtual_estimate.is_none()) {
-            let mut seen: HashMap<&str, &El> = HashMap::new();
+            let mut seen: HashMap<&str, &El> = HashMap::default();
             let mut sibling_count = 0usize;
             let start = out.len();
             for child in el.all_children() {
@@ -313,19 +315,23 @@ fn find(root: &El, path: &str) -> Vec<DuplicateKey> {
                 let Some(key) = child.key.as_deref() else {
                     continue;
                 };
-                if let Some(first) = seen.get(key) {
-                    out.push(DuplicateKey {
-                        key: key.to_owned(),
-                        parent_path: path.to_owned(),
-                        sibling_count: 0,
-                        message: format!(
-                            "duplicate sibling key {key:?} under {path:?}: first at {}, again at {}; give siblings unique keys",
-                            first.key_location(), child.key_location(),
-                        ),
-                    });
-                } else {
-                    seen.insert(key, child);
-                }
+                // Single probe per keyed sibling (`entry` instead of `get` + `insert`).
+                let first = match seen.entry(key) {
+                    Entry::Occupied(e) => *e.get(),
+                    Entry::Vacant(e) => {
+                        e.insert(child);
+                        continue;
+                    }
+                };
+                out.push(DuplicateKey {
+                    key: key.to_owned(),
+                    parent_path: path.to_owned(),
+                    sibling_count: 0,
+                    message: format!(
+                        "duplicate sibling key {key:?} under {path:?}: first at {}, again at {}; give siblings unique keys",
+                        first.key_location(), child.key_location(),
+                    ),
+                });
             }
             for dup in &mut out[start..] {
                 dup.sibling_count = sibling_count;
@@ -366,17 +372,21 @@ pub(crate) fn rename_duplicates<'a>(
 ) -> Vec<(usize, String)> {
     let mut keys: Vec<&mut String> = keys.collect();
     // Unique keys, the usual case, are found so by borrowing them: no copy of each.
-    let mut seen: crate::runtime::HashSet<&str> =
-        crate::runtime::HashSet::with_capacity_and_hasher(keys.len(), Default::default());
+    let mut seen: HashSet<&str> = HashSet::with_capacity_and_hasher(keys.len(), Default::default());
     if keys.iter().all(|k| seen.insert(k.as_str())) {
         return Vec::new();
     }
     drop(seen);
-    let mut taken: HashSet<String> = keys.iter().map(|k| k.to_string()).collect();
-    let mut kept: HashSet<String> = HashSet::new();
+    // Fx-hashed (app-authored sibling keys are trusted); `as_str().to_owned()` skips the
+    // `Display`-formatting `to_string` path, and `kept` is pre-sized to the key count.
+    let mut taken: HashSet<String> =
+        HashSet::with_capacity_and_hasher(keys.len(), Default::default());
+    taken.extend(keys.iter().map(|k| k.as_str().to_owned()));
+    let mut kept: HashSet<String> =
+        HashSet::with_capacity_and_hasher(keys.len(), Default::default());
     let mut renamed = Vec::new();
     for (i, key) in keys.iter_mut().enumerate() {
-        if kept.insert(key.to_string()) {
+        if kept.insert(key.as_str().to_owned()) {
             continue;
         }
         let name = (1..)
@@ -448,7 +458,8 @@ pub(crate) fn warn_once(found: &[DuplicateKey]) {
     }
     WARNED.with_borrow_mut(|warned| {
         for d in found {
-            if warned.insert(d.key.clone()) {
+            // Already-warned keys (the common repeat) are found by borrowing: no `String` clone.
+            if !warned.contains(d.key.as_str()) && warned.insert(d.key.clone()) {
                 eprintln!(
                     "rune: {}; the later one is renamed {:?}",
                     d.message,
@@ -501,7 +512,7 @@ mod tests {
             let mut root = el().key(key);
             let duplicate_keys = memo_children_have_duplicates(&root, &children);
             let children = std::rc::Rc::new(crate::memo::Shared {
-                children,
+                children: children.into_boxed_slice(),
                 focused_input: false,
                 duplicate_keys,
                 has_virtual: false,

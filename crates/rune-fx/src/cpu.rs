@@ -534,9 +534,11 @@ pub(crate) fn embers(p: &FireParams, rect: Rect, radius: f32, t: f32, seed: u32,
         let fq = 3.0 + 4.0 * u01(hk + 6);
         let ph = TAU * u01(hk + 7);
         let drift = (u01(hk + 8) - 0.5) * 14.0;
-        let grow = 1.0 - (-age * 3.0).exp();
-        let x = x0 + drift * age + sway * (age * fq + ph).sin() * grow;
-        let vx = drift + sway * ((age * fq + ph).cos() * fq * grow + (age * fq + ph).sin() * 3.0 * (-age * 3.0).exp());
+        let settle = (-age * 3.0).exp();
+        let grow = 1.0 - settle;
+        let (sin, cos) = (age * fq + ph).sin_cos();
+        let x = x0 + drift * age + sway * sin * grow;
+        let vx = drift + sway * (cos * fq * grow + sin * 3.0 * settle);
         let sz = p.ember_size * (0.5 + 0.8 * u01(hk + 9)) * (1.0 - 0.4 * a);
         let attack = (age / 0.05).clamp(0.0, 1.0);
         let temp = (-age / (life * 0.42)).exp() * (1.0 - a * a) * (0.8 + 0.3 * u01(hk + 10)) * attack;

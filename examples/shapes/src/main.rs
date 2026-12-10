@@ -118,7 +118,8 @@ fn curves() -> Shape {
         .map(|i| {
             let a = i as f32 * std::f32::consts::PI / 5.0 - std::f32::consts::FRAC_PI_2;
             let r = if i % 2 == 0 { 40.0 } else { 16.0 };
-            [340.0 + a.cos() * r, 46.0 + a.sin() * r]
+            let (sin, cos) = a.sin_cos();
+            [340.0 + cos * r, 46.0 + sin * r]
         })
         .collect();
     Shape::new()
@@ -136,7 +137,8 @@ fn push_circle(mut path: Path, cx: f32, cy: f32, r: f32, steps: usize, reverse: 
     for i in 0..steps {
         let k = if reverse { steps - i } else { i };
         let a = (k % steps) as f32 * std::f32::consts::TAU / steps as f32;
-        let p = [cx + a.cos() * r, cy + a.sin() * r];
+        let (sin, cos) = a.sin_cos();
+        let p = [cx + cos * r, cy + sin * r];
         path = if i == 0 { path.move_to(p) } else { path.line_to(p) };
     }
     path.close()
@@ -148,7 +150,8 @@ fn pentagram(cx: f32, cy: f32, r: f32) -> Path {
     let mut p = Path::new();
     for (i, &k) in order.iter().enumerate() {
         let a = k as f32 * std::f32::consts::TAU / 5.0 - std::f32::consts::FRAC_PI_2;
-        let pt = [cx + a.cos() * r, cy + a.sin() * r];
+        let (sin, cos) = a.sin_cos();
+        let pt = [cx + cos * r, cy + sin * r];
         p = if i == 0 { p.move_to(pt) } else { p.line_to(pt) };
     }
     p.close()

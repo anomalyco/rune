@@ -110,7 +110,7 @@ fn substring_box<S: 'static>(rt: &Runtime<S>, key: &str, needle: &str) -> [f32; 
     let z = core.paint.drawn_scale.get(idx).copied().unwrap_or(1.0).max(1e-4);
     let px = s / z;
     let rect = core.drawn_box(idx);
-    let [ox, oy] = super::super::links::origin(node, spec, flow, rect, s, z);
+    let [ox, oy] = super::super::links::origin(core.tree.tables.node_inset(node), spec, flow, rect, s, z);
     let (bb, _) = flow
         .range_boxes(start, end, false)
         .into_iter()

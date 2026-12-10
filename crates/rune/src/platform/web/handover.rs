@@ -88,6 +88,7 @@ impl Browser {
                 crate::marks::mark("web.gpu.lost");
                 side.gpu.device.destroy();
                 drop(side);
+                r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
                 r.in_canvas.release_gpu();
                 return false;
@@ -176,6 +177,7 @@ impl Browser {
         let window = self.window.clone();
         if let Some(r) = &mut *self.running.borrow_mut() {
             r.last_presented = None;
+            r.shutdown_retained_present();
             r.draw.enter_terminal_failed();
             r.app.release_compositor_gpu();
             r.in_canvas.release_gpu();

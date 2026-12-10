@@ -16,7 +16,7 @@ fn masks(edge: StreamEdge) -> (Vec<f32>, Vec<f32>) {
     let at = |rt: &Runtime<(bool, StreamEdge)>, k: &str| rt.tree.nodes.iter().position(|n| n.named(k)).unwrap();
     (0..60).map(|_| {
         rt.frame(1.0 / 120.0);
-        (rt.paint.row_mask[at(&rt, "reply")], rt.paint.row_mask[at(&rt, "fold")])
+        (rt.paint.row_mask_at(at(&rt, "reply")), rt.paint.row_mask_at(at(&rt, "fold")))
     }).unzip()
 }
 

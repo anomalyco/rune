@@ -22,19 +22,26 @@ impl PreviewManifest {
             + self.notes.iter().map(|n| n.len() + 8).sum::<usize>()
     }
 
+    fn render_json(&self) -> PrettyJson {
+        let mut j = PrettyJson {
+            buf: Vec::with_capacity(self.estimate_json_cap()),
+            depth: 0,
+            need_comma: false,
+            err: None,
+        };
+        j.write_manifest(self);
+        j
+    }
+
     /// Serializes the manifest to a deterministic `serde_json::Value`.
     pub fn to_json_value(&self) -> Value {
-        let mut j = PrettyJson::with_capacity(self.estimate_json_cap());
-        j.write_manifest(self);
-        serde_json::from_slice(&j.buf).unwrap_or(Value::Null)
+        serde_json::from_slice(&self.render_json().buf).unwrap_or(Value::Null)
     }
 
     /// Serializes the manifest as deterministic pretty-printed JSON with a trailing newline.
     pub fn to_json_pretty(&self) -> Result<String, String> {
         self.validate()?;
-        let mut j = PrettyJson::with_capacity(self.estimate_json_cap());
-        j.write_manifest(self);
-        j.finish()
+        self.render_json().finish()
     }
 
     /// Parses and validates `manifest.json` text under [`MAX_MANIFEST_BYTES`].
@@ -48,72 +55,28 @@ impl PreviewManifest {
         let val: Value =
             serde_json::from_str(raw).map_err(|e| format!("invalid preview manifest JSON: {e}"))?;
         let obj = as_object(&val, "manifest")?;
-        let format = req_str(obj, "format")?;
-        let schema_version = req_u32(obj, "schema_version")?;
-        let scenario = scenario_from_json(req_obj(obj, "scenario")?)?;
-        let viewport_widths = req_array(obj, "viewport_widths")?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
+        let manifest = Self {
+            format: req_str(obj, "format")?,
+            schema_version: req_u32(obj, "schema_version")?,
+            scenario: scenario_from_json(req_obj(obj, "scenario")?)?,
+            viewport_widths: vec_of(obj, "viewport_widths", |i, v| {
                 let n = v
                     .as_u64()
                     .ok_or_else(|| format!("viewport_widths[{i}] must be a u32"))?;
                 u32::try_from(n).map_err(|_| format!("viewport_widths[{i}] out of u32 range"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let viewports = req_array(obj, "viewports")?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| viewport_from_json(as_object(v, &format!("viewports[{i}]"))?))
-            .collect::<Result<Vec<_>, _>>()?;
-        let actions = req_array(obj, "actions")?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| action_from_json(as_object(v, &format!("actions[{i}]"))?))
-            .collect::<Result<Vec<_>, _>>()?;
-        let diff = diff_from_json(req_obj(obj, "diff")?)?;
-        let handoff = req_array(obj, "handoff")?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| handoff_from_json(as_object(v, &format!("handoff[{i}]"))?))
-            .collect::<Result<Vec<_>, _>>()?;
-        let capabilities = capabilities_from_json(req_obj(obj, "capabilities")?)?;
-        let interactive = match obj.get("interactive") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(interactive_from_json(as_object(v, "interactive")?)?),
-        };
-        let security = security_from_json(req_obj(obj, "security")?)?;
-        let chrome_css = req_str(obj, "chrome_css")?;
-        let assets = req_array(obj, "assets")?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| asset_from_json(as_object(v, &format!("assets[{i}]"))?))
-            .collect::<Result<Vec<_>, _>>()?;
-        let notes = req_array(obj, "notes")?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("notes[{i}] must be a string"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let manifest = Self {
-            format,
-            schema_version,
-            scenario,
-            viewport_widths,
-            viewports,
-            actions,
-            diff,
-            handoff,
-            capabilities,
-            interactive,
-            security,
-            chrome_css,
-            assets,
-            notes,
+            })?,
+            viewports: obj_vec(obj, "", "viewports", viewport_from_json)?,
+            actions: obj_vec(obj, "", "actions", action_from_json)?,
+            diff: diff_from_json(req_obj(obj, "diff")?)?,
+            handoff: obj_vec(obj, "", "handoff", handoff_from_json)?,
+            capabilities: capabilities_from_json(req_obj(obj, "capabilities")?)?,
+            interactive: opt(obj, "interactive", "", Some)?
+                .map(|v| interactive_from_json(as_object(v, "interactive")?))
+                .transpose()?,
+            security: security_from_json(req_obj(obj, "security")?)?,
+            chrome_css: req_str(obj, "chrome_css")?,
+            assets: obj_vec(obj, "", "assets", asset_from_json)?,
+            notes: str_vec(obj, "notes")?,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -132,43 +95,79 @@ fn req_obj<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Map<String,
     as_object(val, key)
 }
 
-fn req_array<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Vec<Value>, String> {
+/// Parses every element of the array at `key` with `parse(index, element)`.
+fn vec_of<T>(
+    obj: &Map<String, Value>,
+    key: &str,
+    parse: impl Fn(usize, &Value) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    let arr = req(obj, key, "array", Value::as_array)?;
+    arr.iter().enumerate().map(|(i, v)| parse(i, v)).collect()
+}
+
+/// Parses the object array at `key`, labelling element errors `{prefix}{key}[i]`.
+fn obj_vec<T>(
+    obj: &Map<String, Value>,
+    prefix: &str,
+    key: &str,
+    parse: impl Fn(&Map<String, Value>) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    vec_of(obj, key, |i, v| {
+        parse(as_object(v, &format!("{prefix}{key}[{i}]"))?)
+    })
+}
+
+fn str_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    vec_of(obj, key, |i, v| {
+        v.as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{key}[{i}] must be a string"))
+    })
+}
+
+fn req<'a, T>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    kind: &str,
+    get: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<T, String> {
     obj.get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("missing or non-array field '{key}'"))
+        .and_then(get)
+        .ok_or_else(|| format!("missing or non-{kind} field '{key}'"))
 }
 
 fn req_str(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("missing or non-string field '{key}'"))
+    req(obj, key, "string", |v| v.as_str().map(str::to_owned))
 }
 
-fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+fn opt<'a, T>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    kind: &str,
+    get: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<Option<T>, String> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(format!("field '{key}' must be a string or null")),
+        Some(v) => get(v)
+            .map(Some)
+            .ok_or_else(|| format!("field '{key}' must be {kind} or null")),
     }
 }
 
+fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    opt(obj, key, "a string", |v| v.as_str().map(str::to_owned))
+}
+
 fn req_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, String> {
-    obj.get(key)
-        .and_then(Value::as_bool)
-        .ok_or_else(|| format!("missing or non-boolean field '{key}'"))
+    req(obj, key, "boolean", Value::as_bool)
 }
 
 fn req_u64(obj: &Map<String, Value>, key: &str) -> Result<u64, String> {
-    obj.get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("missing or non-unsigned-integer field '{key}'"))
+    req(obj, key, "unsigned-integer", Value::as_u64)
 }
 
 fn req_i64(obj: &Map<String, Value>, key: &str) -> Result<i64, String> {
-    obj.get(key)
-        .and_then(Value::as_i64)
-        .ok_or_else(|| format!("missing or non-integer field '{key}'"))
+    req(obj, key, "integer", Value::as_i64)
 }
 
 fn req_u32(obj: &Map<String, Value>, key: &str) -> Result<u32, String> {
@@ -182,33 +181,17 @@ fn req_usize(obj: &Map<String, Value>, key: &str) -> Result<usize, String> {
 }
 
 fn opt_usize(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| format!("field '{key}' must be an unsigned integer or null"))?;
-            usize::try_from(n)
-                .map(Some)
-                .map_err(|_| format!("field '{key}' out of usize range: {n}"))
-        }
-    }
+    opt(obj, key, "an unsigned integer", Value::as_u64)?
+        .map(|n| usize::try_from(n).map_err(|_| format!("field '{key}' out of usize range: {n}")))
+        .transpose()
 }
 
 fn req_f64(obj: &Map<String, Value>, key: &str) -> Result<f64, String> {
-    obj.get(key)
-        .and_then(Value::as_f64)
-        .ok_or_else(|| format!("missing or non-numeric field '{key}'"))
+    req(obj, key, "numeric", Value::as_f64)
 }
 
 fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_f64()
-            .map(Some)
-            .ok_or_else(|| format!("field '{key}' must be a number or null")),
-    }
+    opt(obj, key, "a number", Value::as_f64)
 }
 
 fn scenario_from_json(obj: &Map<String, Value>) -> Result<ScenarioMetadata, String> {
@@ -262,15 +245,7 @@ fn action_from_json(obj: &Map<String, Value>) -> Result<ActionStep, String> {
 }
 
 fn vp_diff_from_json(obj: &Map<String, Value>) -> Result<ViewportDiffStats, String> {
-    let sample_changes = req_array(obj, "sample_changes")?
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            v.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| format!("sample_changes[{i}] must be a string"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let sample_changes = str_vec(obj, "sample_changes")?;
     Ok(ViewportDiffStats {
         width_px: req_u32(obj, "width_px")?,
         head_nodes: req_usize(obj, "head_nodes")?,
@@ -293,11 +268,7 @@ fn vp_diff_from_json(obj: &Map<String, Value>) -> Result<ViewportDiffStats, Stri
 }
 
 fn diff_from_json(obj: &Map<String, Value>) -> Result<BundleDiffSummary, String> {
-    let viewports = req_array(obj, "viewports")?
-        .iter()
-        .enumerate()
-        .map(|(i, v)| vp_diff_from_json(as_object(v, &format!("diff.viewports[{i}]"))?))
-        .collect::<Result<Vec<_>, _>>()?;
+    let viewports = obj_vec(obj, "diff.", "viewports", vp_diff_from_json)?;
     Ok(BundleDiffSummary {
         has_baseline: req_bool(obj, "has_baseline")?,
         identical_viewports: req_usize(obj, "identical_viewports")?,
@@ -351,14 +322,9 @@ fn interactive_from_json(obj: &Map<String, Value>) -> Result<InteractiveSpec, St
 }
 
 fn security_from_json(obj: &Map<String, Value>) -> Result<SecurityPolicy, String> {
-    let recommended_headers = req_array(obj, "recommended_headers")?
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let h = as_object(v, &format!("security.recommended_headers[{i}]"))?;
-            Ok((req_str(h, "name")?, req_str(h, "value")?))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let recommended_headers = obj_vec(obj, "security.", "recommended_headers", |h| {
+        Ok((req_str(h, "name")?, req_str(h, "value")?))
+    })?;
     Ok(SecurityPolicy {
         meta_csp: req_str(obj, "meta_csp")?,
         frame_csp: req_str(obj, "frame_csp")?,
@@ -387,15 +353,6 @@ struct PrettyJson {
 }
 
 impl PrettyJson {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-            depth: 0,
-            need_comma: false,
-            err: None,
-        }
-    }
-
     fn finish(mut self) -> Result<String, String> {
         if let Some(e) = self.err {
             return Err(format!("failed to serialize preview manifest: {e}"));
@@ -407,19 +364,15 @@ impl PrettyJson {
 
     fn newline_indent(&mut self) {
         self.buf.push(b'\n');
-        for _ in 0..self.depth {
-            self.buf.extend_from_slice(b"  ");
-        }
+        self.buf.resize(self.buf.len() + 2 * self.depth, b' ');
     }
 
     fn obj(&mut self, f: impl FnOnce(&mut Self)) {
         self.buf.push(b'{');
         self.depth += 1;
-        let prev = self.need_comma;
-        self.need_comma = false;
+        let prev = std::mem::replace(&mut self.need_comma, false);
         f(self);
-        let had = self.need_comma;
-        self.need_comma = prev;
+        let had = std::mem::replace(&mut self.need_comma, prev);
         self.depth -= 1;
         if had {
             self.newline_indent();
@@ -447,10 +400,9 @@ impl PrettyJson {
     }
 
     fn field(&mut self, key: &str) {
-        if self.need_comma {
+        if std::mem::replace(&mut self.need_comma, true) {
             self.buf.push(b',');
         }
-        self.need_comma = true;
         self.newline_indent();
         self.buf.push(b'"');
         self.buf.extend_from_slice(key.as_bytes());
@@ -468,12 +420,10 @@ impl PrettyJson {
     }
 
     fn write_f64(&mut self, v: f64) {
-        if v.is_finite() {
-            if let Err(e) = serde_json::to_writer(&mut self.buf, &v) {
-                self.err.get_or_insert(e);
-            }
-        } else {
+        if !v.is_finite() {
             self.buf.extend_from_slice(b"null");
+        } else if let Err(e) = serde_json::to_writer(&mut self.buf, &v) {
+            self.err.get_or_insert(e);
         }
     }
 
@@ -481,43 +431,32 @@ impl PrettyJson {
         self.field(k);
         self.write_str(v);
     }
-    fn opt_str_f(&mut self, k: &str, v: Option<&str>) {
+    fn opt_f<T>(&mut self, k: &str, v: Option<T>, write: impl FnOnce(&mut Self, T)) {
         self.field(k);
         match v {
-            Some(s) => self.write_str(s),
+            Some(v) => write(self, v),
             None => self.buf.extend_from_slice(b"null"),
         }
+    }
+    fn opt_str_f(&mut self, k: &str, v: Option<&str>) {
+        self.opt_f(k, v, Self::write_str);
     }
     fn int_f(&mut self, k: &str, v: impl Display) {
         self.field(k);
         self.write_int(v);
     }
     fn opt_usize_f(&mut self, k: &str, v: Option<usize>) {
-        self.field(k);
-        match v {
-            Some(n) => self.write_int(n),
-            None => self.buf.extend_from_slice(b"null"),
-        }
+        self.opt_f(k, v, Self::write_int);
     }
     fn bool_f(&mut self, k: &str, v: bool) {
-        self.field(k);
-        self.buf
-            .extend_from_slice(if v { b"true" } else { b"false" });
+        self.int_f(k, v); // `bool` displays as JSON `true` / `false`.
     }
     fn f64_f(&mut self, k: &str, v: f64) {
         self.field(k);
         self.write_f64(v);
     }
     fn opt_f64_f(&mut self, k: &str, v: Option<f64>) {
-        self.field(k);
-        match v {
-            Some(x) => self.write_f64(x),
-            None => self.buf.extend_from_slice(b"null"),
-        }
-    }
-    fn null_f(&mut self, k: &str) {
-        self.field(k);
-        self.buf.extend_from_slice(b"null");
+        self.opt_f(k, v, Self::write_f64);
     }
     fn obj_f(&mut self, k: &str, f: impl FnOnce(&mut Self)) {
         self.field(k);
@@ -574,8 +513,8 @@ impl PrettyJson {
                     j.opt_f64_f("visual_displacement_px", h.visual_displacement_px);
                 });
             });
-            match &m.interactive {
-                Some(s) => j.obj_f("interactive", |j| {
+            j.opt_f("interactive", m.interactive.as_ref(), |j, s| {
+                j.obj(|j| {
                     j.str_f("entry_js", &s.entry_js);
                     j.str_f("loader_js", &s.loader_js);
                     j.str_f("mount_id", &s.mount_id);
@@ -585,9 +524,8 @@ impl PrettyJson {
                     j.bool_f("supports_webgl2", s.supports_webgl2);
                     j.int_f("total_bytes", s.total_bytes);
                     j.str_f("wasm_asset", &s.wasm_asset);
-                }),
-                None => j.null_f("interactive"),
-            }
+                });
+            });
             j.arr_f("notes", &m.notes, |j, s| j.write_str(s));
             j.obj_f("scenario", |j| write_scenario(j, &m.scenario));
             j.int_f("schema_version", m.schema_version);

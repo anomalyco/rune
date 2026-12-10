@@ -179,6 +179,8 @@ impl RuntimeCore {
             || self.reduced_motion || self.time_scale <= 0.0
             || !self.live_visible() || !self.rests_except_loop() || self.tracing()
             || self.scene.store().running()
+            || !self.motion.rewind_can_record_unchanged(self.viewport)
+            || self.motion.rewind().is_some_and(|r| !r.is_paused() && keep.has_keyed_cycle)
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
@@ -191,6 +193,7 @@ impl RuntimeCore {
         self.paint.fast.invalidate_upload_prefix();
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
+        self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
@@ -301,6 +304,19 @@ impl RuntimeCore {
         if !self.animating && !due { return Err("no loop due"); }
         if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && self.ambient.is_none()) { return Err("a slot moved"); }
         if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
+        if let Some(rewind) = self.motion.rewind() {
+            if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
+                return Err("rewind: needs sync");
+            }
+            // Marquee `apply_slides` translates instances without updating `paint.drawn`;
+            // refuse even while paused so a concurrent/subsequent resume never reads stale rects.
+            if !self.paint.keep.cycles.slides.is_empty() {
+                return Err("rewind: slide");
+            }
+            if !rewind.is_paused() && self.paint.keep.cycles.has_keyed_cycle {
+                return Err("rewind: keyed cycle");
+            }
+        }
         let mut t = self.t + dt * f64::from(self.time_scale);
         if !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
             let elapsed = animation_time - (deadline - wall).max(0.0) * f64::from(self.time_scale);
@@ -349,6 +365,7 @@ impl RuntimeCore {
             self.apply_scroll_steps(&scroll_steps, &mut patched);
         }
         self.rearm_loop_wake(icon_wake);
+        self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
         patched.sort_unstable();
         patched.dedup();
         if !patched.is_empty() {

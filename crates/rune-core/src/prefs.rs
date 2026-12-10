@@ -132,7 +132,12 @@ impl Prefs {
     /// Sets `key` and saves. On an error the value is still set for this run.
     pub fn set<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), PrefsError> {
         let value = serde_json::to_value(value).map_err(|e| PrefsError::Serialize(e.to_string()))?;
-        self.values.insert(key.to_owned(), value);
+        // Overwriting an existing key reuses its owned `String` instead of allocating a new one.
+        if let Some(slot) = self.values.get_mut(key) {
+            *slot = value;
+        } else {
+            self.values.insert(key.to_owned(), value);
+        }
         self.save()
     }
 

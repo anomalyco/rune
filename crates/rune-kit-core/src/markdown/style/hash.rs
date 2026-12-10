@@ -1,7 +1,5 @@
 //! [`std::hash::Hash`] implementation for [`MarkdownStyle`].
 
-use rune::Icon;
-
 use super::*;
 
 #[inline]
@@ -129,7 +127,7 @@ impl std::hash::Hash for MarkdownStyle {
             .hash(state);
         crate::tokens::kit::hash_anim_pair(hover_motion, state);
         let TaskPaint { fill_on, border_on, border_off, fill_off, hover, focus_ring, mark, check, radius, motion, hover_motion: task_hover_motion, size, left, top, active } = task;
-        (fill_on, border_on, border_off, fill_off, hover, focus_ring, mark, check as *const Icon as usize, f32_bits(radius), f32_bits(motion.duration), f32_bits(motion.bounce)).hash(state);
+        (fill_on, border_on, border_off, fill_off, hover, focus_ring, mark, std::ptr::from_ref(check).addr(), f32_bits(radius), f32_bits(motion.duration), f32_bits(motion.bounce)).hash(state);
         crate::tokens::kit::hash_anim_pair(task_hover_motion, state);
         (f32_bits(size), left.map(f32_bits), top.map(f32_bits)).hash(state);
         active.map(|a| (a.mark, a.ink, a.fill, a.border)).hash(state);

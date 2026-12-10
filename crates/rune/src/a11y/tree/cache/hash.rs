@@ -192,7 +192,7 @@ pub(super) fn step_child_inh(
     if up.flags.has(InhFlags::ANC_FOCUS_DISABLED) || pn.focus.disabled {
         raw |= InhFlags::ANC_FOCUS_DISABLED;
     }
-    if up.flags.has(InhFlags::ANC_INVISIBLE) || pn.inert || pn.hidden || pn.vis.opacity <= 0.0 {
+    if up.flags.has(InhFlags::ANC_INVISIBLE) || pn.inert() || pn.hidden() || pn.vis.opacity <= 0.0 {
         raw |= InhFlags::ANC_INVISIBLE;
     }
     if up.flags.has(InhFlags::ANC_EXITING) || view.is_exiting(pn.id) {
@@ -250,13 +250,13 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
     let Some(n) = view.nodes().get(i) else { return };
     (
         [n.local.w.to_bits(), n.local.h.to_bits()],
-        n.inset.map(f32::to_bits),
+        view.node_inset(n).map(f32::to_bits),
     )
         .hash(h);
     if let Some(d) = view.drawn().get(i) {
         d.map(f32::to_bits).hash(h);
     }
-    view.drawn_scale().get(i).copied().map(f32::to_bits).hash(h);
+    view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(h);
 }
 
 #[inline]
@@ -334,9 +334,9 @@ pub(super) fn node_geom_hash(
         modal_mask.is_none_or(|m| m.visible(i)),
         view.allowed(i),
         modal_mask.is_some() && view.is_scoped_modal(i),
-        n.text_cut(view.scale()),
+        n.text_cut(view.node_tables(), view.scale()),
         n.target == [0.0; 4],
-        n.hidden,
+        n.hidden(),
     ])
     .hash(&mut h);
     h.finish()

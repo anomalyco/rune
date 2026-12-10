@@ -106,9 +106,14 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
                 };
                 let others = all_gaps.iter().filter(|&&(j, _)| j != i).map(|&(_, g)| g);
                 let mut runs = vec![r.curve.clone()];
+                // Cut into a scratch list swapped back each time, so the outer list keeps its
+                // allocation across every rect the curve crosses instead of a fresh one per cut.
+                let mut cut: Vec<Vec<[f32; 2]>> = Vec::new();
                 for rect in gap.iter().copied().chain(titles.iter().copied()).chain(others) {
                     if hits_curve(rect) {
-                        runs = runs.iter().flat_map(|run| outside(run, rect)).collect();
+                        cut.extend(runs.iter().flat_map(|run| outside(run, rect)));
+                        std::mem::swap(&mut runs, &mut cut);
+                        cut.clear();
                     }
                 }
                 connector(c, &runs, [(r.tip_start, r.dir_start), (r.tip_end, r.dir_end)], e, paint);

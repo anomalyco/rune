@@ -41,7 +41,7 @@ impl RuntimeCore {
             return StepOut::Mounted(focus_node, to, parley::Affinity::Downstream);
         }
         let anchor_first = self.tree_order(anchor_end) < self.tree_order(EndRef::Mounted(focus_node));
-        let forward = right == (self.tree.nodes[host].flow == crate::el::Flow::Ltr);
+        let forward = right == (self.tree.nodes[host].flow() == crate::el::Flow::Ltr);
         let pick_focus = forward == anchor_first;
         if pick_focus {
             StepOut::Mounted(focus_node, focus_byte, parley::Affinity::Downstream)
@@ -269,7 +269,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let content = self.content_of(i);
         if let Some(pt) = n.text_spec().and_then(crate::el::TextSpec::positioned) {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(n, pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
             let gx = (tf.sx > 1e-6).then(|| (goal_x - tf.ox) / tf.sx);
             if let Some((next_byte, _)) = pt.move_line_strict(focus_byte, down, gx) {
                 return StepOut::Mounted(i, next_byte, parley::Affinity::Downstream);

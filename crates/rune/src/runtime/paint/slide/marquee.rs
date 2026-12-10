@@ -309,7 +309,7 @@ impl paint_state::PaintState {
                 return Err("a marquee over unsupported layer or surface");
             }
             if m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || self.is_lifted_anchor(j)
-                || m.vis.clip.is_some() || m.scroll.is_some() || self.row_h[j] >= 0.0 || self.row_mask[j] >= 0.0
+                || m.vis.clip.is_some() || m.scroll.is_some() || self.row_h_at(j) >= 0.0 || self.row_mask_at(j) >= 0.0
                 || (j != i && (m.looping.is_some() || motion.has_loop(m.id)))
                 || m.cold.get().is_some_and(|nc| !nc.live.is_empty() || nc.help_open)
                 || m.elided.is_some() || motion.reveal_fading(m.id)

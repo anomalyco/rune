@@ -30,6 +30,18 @@ impl RuntimeCore {
         families
     }
 
+    /// Registers static embedded font bytes (`&'static [u8]`) into the process-wide font
+    /// collection at runtime with zero heap copy for raw SFNT (TTF, OTF, TTC, or variable font)
+    /// slices, returning the registered family names in registration order, as
+    /// [`Tx::add_static_font`](crate::Tx::add_static_font) does from a handler.
+    pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Vec<String> {
+        let (families, added) = crate::text::full_faces::add_static_font_checked(bytes);
+        if added {
+            self.follow_font_families();
+        }
+        families
+    }
+
     /// Sets or clears the opt-in preferred emoji font family across every runtime on this thread
     /// (and windows opened later), as `Tx::set_emoji_family` does from a handler. Passing `None`
     /// or an empty string restores default system emoji fallback. Asking for the value already

@@ -38,7 +38,7 @@ impl RuntimeCore {
                 key_repeat: one.key_repeat,
                 key_inferred: one.key_inferred,
                 key_fallback: one.key_fallback,
-                key_rtl: self.tree.nodes.get(j).is_some_and(|n| n.flow == crate::el::Flow::Rtl),
+                key_rtl: self.tree.nodes.get(j).is_some_and(|n| n.flow() == crate::el::Flow::Rtl),
                 by_keys: one.by_keys,
                 mods: one.mods,
                 key_modifier_state: one.key_modifier_state,

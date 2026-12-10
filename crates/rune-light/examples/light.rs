@@ -333,8 +333,8 @@ fn bench(ctx: &mut Ctx, out: &Path) {
             let t = f as f32 / 60.0;
             let lights: Vec<Light> = (0..*nl)
                 .map(|k| {
-                    let a = t * 0.8 + k as f32 * 1.7;
-                    let l = Light::point((640.0 + 420.0 * a.cos()) * sc(), (400.0 + 260.0 * a.sin()) * sc(), 60.0 * sc())
+                    let (sin, cos) = (t * 0.8 + k as f32 * 1.7).sin_cos();
+                    let l = Light::point((640.0 + 420.0 * cos) * sc(), (400.0 + 260.0 * sin) * sc(), 60.0 * sc())
                         .intensity(1.5)
                         .radius(10.0 * sc())
                         .range(1200.0 * sc());

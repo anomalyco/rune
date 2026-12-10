@@ -736,6 +736,14 @@ impl Renderer {
         if let Some(cq) = self.clear_quad.get() {
             ib.add_pinned(cq.size(), cq.size(), 1);
         }
+        // Compact vertex + style uniform buffers live under `ResourceOwner::InstanceBuffers`
+        // alongside `self.globals` and Windfoil fill uniforms (split into `InstanceBuffers` vs
+        // `UniformBuffers` in `GpuResourceKind`).
+        if let Some(cg) = self.compact_glyphs.active() {
+            let (vb_alloc, vb_used, sb_alloc, sb_used) = cg.buffer_residency();
+            ib.add_pinned(vb_alloc, vb_used, 1);
+            ib.add_pinned(sb_alloc, sb_used, 1);
+        }
         if let variant::Uber::Windfoil { fill, .. } = &self.uber {
             let (bytes, allocs) = fill.buffer_residency();
             ib.add_pinned(bytes, bytes, allocs);

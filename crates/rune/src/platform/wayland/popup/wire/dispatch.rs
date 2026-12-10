@@ -13,7 +13,7 @@ use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
@@ -104,6 +104,15 @@ fn push_event_into(
     }
 }
 
+/// Releases a v3+ input proxy with its destructor request, else destroys it client-side.
+fn release_input<P: Proxy>(conn: &Connection, proxy: &P, release: impl FnOnce(&P)) {
+    if proxy.version() >= 3 {
+        release(proxy);
+    } else {
+        conn.backend().destroy_object(&proxy.id()).ok();
+    }
+}
+
 impl QueueState {
     pub(super) fn new() -> Self {
         Self {
@@ -124,7 +133,12 @@ impl QueueState {
     }
 
     pub(super) fn push_event(&mut self, host_id: u64, event: WirePopupEvent) {
-        push_event_into(&mut self.events_by_host, &mut self.dirty_hosts, host_id, event);
+        push_event_into(
+            &mut self.events_by_host,
+            &mut self.dirty_hosts,
+            host_id,
+            event,
+        );
     }
 
     /// Collects and clears wakers for hosts that received new events since the last drain.
@@ -228,7 +242,6 @@ impl QueueState {
         want_attached: bool,
     ) {
         self.input_attached = want_attached && !self.tearing_down;
-        let backend = conn.backend();
         let seat_names: Vec<u32> = self.seats.keys().copied().collect();
         for seat_name in seat_names {
             let mut drop_ptr = false;
@@ -239,11 +252,7 @@ impl QueueState {
                     entry.pointer = Some(entry.seat.get_pointer(qh, seat_name));
                     self.needs_flush = true;
                 } else if !need_ptr && let Some(ptr) = entry.pointer.take() {
-                    if ptr.version() >= 3 {
-                        ptr.release();
-                    } else {
-                        backend.destroy_object(&ptr.id()).ok();
-                    }
+                    release_input(conn, &ptr, WlPointer::release);
                     drop_ptr = true;
                     self.needs_flush = true;
                 }
@@ -253,11 +262,7 @@ impl QueueState {
                     entry.keyboard = Some(entry.seat.get_keyboard(qh, seat_name));
                     self.needs_flush = true;
                 } else if !need_kb && let Some(kb) = entry.keyboard.take() {
-                    if kb.version() >= 3 {
-                        kb.release();
-                    } else {
-                        backend.destroy_object(&kb.id()).ok();
-                    }
+                    release_input(conn, &kb, WlKeyboard::release);
                     entry.input.keymap.clear();
                     drop_kb = true;
                     self.needs_flush = true;
@@ -295,18 +300,10 @@ impl QueueState {
         };
         let backend = conn.backend();
         if let Some(ptr) = entry.pointer {
-            if ptr.version() >= 3 {
-                ptr.release();
-            } else {
-                backend.destroy_object(&ptr.id()).ok();
-            }
+            release_input(conn, &ptr, WlPointer::release);
         }
         if let Some(kb) = entry.keyboard {
-            if kb.version() >= 3 {
-                kb.release();
-            } else {
-                backend.destroy_object(&kb.id()).ok();
-            }
+            release_input(conn, &kb, WlKeyboard::release);
         }
         if entry.seat.version() >= 5 {
             entry.seat.release();
@@ -409,65 +406,13 @@ impl Dispatch<WlCallback, (WirePopupKey, u64)> for QueueState {
     }
 }
 
-impl Dispatch<WlCompositor, ()> for QueueState {
-    fn event(
-        _: &mut Self,
-        _: &WlCompositor,
-        _: <WlCompositor as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlRegion, ()> for QueueState {
-    fn event(
-        _: &mut Self,
-        _: &WlRegion,
-        _: <WlRegion as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WpViewporter, ()> for QueueState {
-    fn event(
-        _: &mut Self,
-        _: &WpViewporter,
-        _: <WpViewporter as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WpViewport, ()> for QueueState {
-    fn event(
-        _: &mut Self,
-        _: &WpViewport,
-        _: <WpViewport as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WpFractionalScaleManagerV1, ()> for QueueState {
-    fn event(
-        _: &mut Self,
-        _: &WpFractionalScaleManagerV1,
-        _: <WpFractionalScaleManagerV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+// Proxies whose events (if any) carry nothing the popup wire needs.
+delegate_noop!(QueueState: ignore WlCompositor);
+delegate_noop!(QueueState: ignore WlRegion);
+delegate_noop!(QueueState: ignore WpViewporter);
+delegate_noop!(QueueState: ignore WpViewport);
+delegate_noop!(QueueState: ignore WpFractionalScaleManagerV1);
+delegate_noop!(QueueState: ignore XdgPositioner);
 
 impl Dispatch<WpFractionalScaleV1, WirePopupKey> for QueueState {
     fn event(
@@ -564,18 +509,6 @@ impl Dispatch<XdgWmBase, ()> for QueueState {
     }
 }
 
-impl Dispatch<XdgPositioner, ()> for QueueState {
-    fn event(
-        _: &mut Self,
-        _: &XdgPositioner,
-        _: <XdgPositioner as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 impl Dispatch<XdgSurface, WirePopupKey> for QueueState {
     fn event(
         state: &mut Self,
@@ -595,32 +528,25 @@ impl Dispatch<XdgSurface, WirePopupKey> for QueueState {
             if staged.phase == WirePopupPhase::Done {
                 return;
             }
-            let (raw_x, raw_y, w, h) = match std::mem::take(&mut staged.pending) {
+            // A zero (or absent) configured size falls back to the requested size.
+            let (raw_x, raw_y, width, height) = match std::mem::take(&mut staged.pending) {
                 StagedGeometry::Pending {
                     x,
                     y,
                     width,
                     height,
-                } => (
-                    x,
-                    y,
-                    if width > 0 {
-                        width
-                    } else {
-                        staged.requested_width.max(1)
-                    },
-                    if height > 0 {
-                        height
-                    } else {
-                        staged.requested_height.max(1)
-                    },
-                ),
-                StagedGeometry::None => (
-                    0,
-                    0,
-                    staged.requested_width.max(1),
-                    staged.requested_height.max(1),
-                ),
+                } => (x, y, width, height),
+                StagedGeometry::None => (0, 0, 0, 0),
+            };
+            let w = if width > 0 {
+                width
+            } else {
+                staged.requested_width.max(1)
+            };
+            let h = if height > 0 {
+                height
+            } else {
+                staged.requested_height.max(1)
             };
             let (cx, cy) = staged
                 .parent_geometry

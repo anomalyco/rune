@@ -276,43 +276,40 @@ impl El {
     /// A strikethrough line across bytes `start..end` in `color` (`None`: the span's or text's
     /// colour). Wrapped lines each get their own segment. On a [`text_input`], byte offsets are
     /// relative to `edit.text` and shift across any active IME preedit, as [`El::spans`] do.
-    pub fn strike(mut self, start: usize, end: usize, color: Option<Color>) -> Self {
-        if start >= end {
-            return self;
-        }
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decoration_strikes.push((start as u32, end as u32, color));
-            self.sync_input_rich();
-        } else if let Some(t) = &mut self.text {
-            t.cold.strikes.push((start as u32, end as u32, color));
-        }
-        self
+    pub fn strike(self, start: usize, end: usize, color: Option<Color>) -> Self {
+        self.strikes([(start, end, color)])
     }
     /// Strikethrough lines `(start, end, color)` for multiple byte ranges (see [`El::strike`]).
     #[inline]
     pub fn strikes(self, strikes: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
         let mut iter = strikes.into_iter();
-        self.strikes_inner(&mut iter)
+        self.line_ranges(&mut iter, |i| &mut i.decoration_strikes, |r| &mut r.strikes)
     }
 
-    fn strikes_inner(
+    /// Appends the non-empty `(start, end, color)` byte ranges to a [`text_input`]'s `input`
+    /// list (re-syncing its rich layout when any were added) or a static text's `text` list.
+    fn line_ranges(
         mut self,
-        strikes: &mut dyn Iterator<Item = (usize, usize, Option<Color>)>,
+        ranges: &mut dyn Iterator<Item = (usize, usize, Option<Color>)>,
+        input: fn(&mut crate::el::InputSpec) -> &mut Vec<(u32, u32, Option<Color>)>,
+        text: fn(&mut crate::el::TextRare) -> &mut Vec<(u32, u32, Option<Color>)>,
     ) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            let before = inp.decoration_strikes.len();
-            inp.decoration_strikes.extend(
-                strikes.filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
-            );
-            if inp.decoration_strikes.len() != before {
+        let ranges = ranges
+            .filter(|&(s, e, _)| s < e)
+            .map(|(s, e, c)| (s as u32, e as u32, c));
+        if let Some(inp) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
+            let list = input(inp);
+            let before = list.len();
+            list.extend(ranges);
+            if list.len() != before {
                 self.sync_input_rich();
             }
         } else if let Some(t) = &mut self.text {
-            for (start, end, color) in strikes {
-                if start < end {
-                    t.cold.strikes.push((start as u32, end as u32, color));
-                }
-            }
+            ranges.for_each(|range| text(&mut t.cold).push(range));
         }
         self
     }
@@ -326,36 +323,17 @@ impl El {
     /// # use rune::{Color, text};
     /// let el = text("OVER plain").overline(0, 4, Some(Color::WHITE));
     /// ```
-    pub fn overline(mut self, start: usize, end: usize, color: Option<Color>) -> Self {
-        if start >= end {
-            return self;
-        }
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decoration_overlines.push((start as u32, end as u32, color));
-            self.sync_input_rich();
-        } else if let Some(t) = &mut self.text {
-            t.cold.overlines.push((start as u32, end as u32, color));
-        }
-        self
+    pub fn overline(self, start: usize, end: usize, color: Option<Color>) -> Self {
+        self.overlines([(start, end, color)])
     }
     /// Overlines `(start, end, color)` for multiple byte ranges (see [`El::overline`]).
-    pub fn overlines(mut self, overlines: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            let before = inp.decoration_overlines.len();
-            inp.decoration_overlines.extend(
-                overlines.into_iter().filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
-            );
-            if inp.decoration_overlines.len() != before {
-                self.sync_input_rich();
-            }
-        } else if let Some(t) = &mut self.text {
-            for (start, end, color) in overlines {
-                if start < end {
-                    t.cold.overlines.push((start as u32, end as u32, color));
-                }
-            }
-        }
-        self
+    pub fn overlines(self, overlines: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
+        let mut iter = overlines.into_iter();
+        self.line_ranges(
+            &mut iter,
+            |i| &mut i.decoration_overlines,
+            |r| &mut r.overlines,
+        )
     }
     /// A double underline beneath bytes `start..end` in `color` (`None`: the span's or text's
     /// colour), matching CSS `text-decoration: underline double`. Paints two parallel whole-pixel
@@ -363,37 +341,18 @@ impl El {
     /// lines each get their own pair. Ranges follow [`El::text_case`], [`El::isolate`] and
     /// elision, and clear when text is concealed on secure fields. On a [`text_input`], byte
     /// offsets are relative to `edit.text` and shift across any active IME preedit.
-    pub fn double_underline(mut self, start: usize, end: usize, color: Option<Color>) -> Self {
-        if start >= end {
-            return self;
-        }
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decoration_double_underlines.push((start as u32, end as u32, color));
-            self.sync_input_rich();
-        } else if let Some(t) = &mut self.text {
-            t.cold.double_underlines.push((start as u32, end as u32, color));
-        }
-        self
+    pub fn double_underline(self, start: usize, end: usize, color: Option<Color>) -> Self {
+        self.double_underlines([(start, end, color)])
     }
     /// Double underlines `(start, end, color)` for multiple byte ranges (see
     /// [`El::double_underline`]).
-    pub fn double_underlines(mut self, underlines: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            let before = inp.decoration_double_underlines.len();
-            inp.decoration_double_underlines.extend(
-                underlines.into_iter().filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
-            );
-            if inp.decoration_double_underlines.len() != before {
-                self.sync_input_rich();
-            }
-        } else if let Some(t) = &mut self.text {
-            for (start, end, color) in underlines {
-                if start < end {
-                    t.cold.double_underlines.push((start as u32, end as u32, color));
-                }
-            }
-        }
-        self
+    pub fn double_underlines(self, underlines: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
+        let mut iter = underlines.into_iter();
+        self.line_ranges(
+            &mut iter,
+            |i| &mut i.decoration_double_underlines,
+            |r| &mut r.double_underlines,
+        )
     }
     /// A double strikethrough across bytes `start..end` in `color` (`None`: the span's or text's
     /// colour), matching CSS `text-decoration: line-through double`. Paints two parallel
@@ -402,37 +361,18 @@ impl El {
     /// plain-text copy stays untouched. Ranges follow [`El::text_case`], [`El::isolate`] and
     /// elision, and clear when text is concealed on secure fields. On a [`text_input`], byte
     /// offsets are relative to `edit.text` and shift across any active IME preedit.
-    pub fn double_strike(mut self, start: usize, end: usize, color: Option<Color>) -> Self {
-        if start >= end {
-            return self;
-        }
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decoration_double_strikes.push((start as u32, end as u32, color));
-            self.sync_input_rich();
-        } else if let Some(t) = &mut self.text {
-            t.cold.double_strikes.push((start as u32, end as u32, color));
-        }
-        self
+    pub fn double_strike(self, start: usize, end: usize, color: Option<Color>) -> Self {
+        self.double_strikes([(start, end, color)])
     }
     /// Double strikethroughs `(start, end, color)` for multiple byte ranges (see
     /// [`El::double_strike`]).
-    pub fn double_strikes(mut self, strikes: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            let before = inp.decoration_double_strikes.len();
-            inp.decoration_double_strikes.extend(
-                strikes.into_iter().filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
-            );
-            if inp.decoration_double_strikes.len() != before {
-                self.sync_input_rich();
-            }
-        } else if let Some(t) = &mut self.text {
-            for (start, end, color) in strikes {
-                if start < end {
-                    t.cold.double_strikes.push((start as u32, end as u32, color));
-                }
-            }
-        }
-        self
+    pub fn double_strikes(self, strikes: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
+        let mut iter = strikes.into_iter();
+        self.line_ranges(
+            &mut iter,
+            |i| &mut i.decoration_double_strikes,
+            |r| &mut r.double_strikes,
+        )
     }
     /// A paint-only styled line decoration ([`TextDecoration`](crate::TextDecoration): underline,
     /// overline, or strikethrough in solid, double, dotted, dashed, or wavy style, with optional

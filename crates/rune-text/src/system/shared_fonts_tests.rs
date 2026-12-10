@@ -305,6 +305,7 @@ fn shared_async_fallbacks_bump_text_epoch_on_every_window_without_duplicating_fa
 #[test]
 fn shared_runtime_add_font_swaps_once_and_invalidates_every_window() {
     let shared = SharedDefaultFonts::new();
+    let registry = crate::fonts::full_faces::TestFaceRegistry::new();
     let mut w1 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
     let mut w2 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
 
@@ -313,24 +314,43 @@ fn shared_runtime_add_font_swaps_once_and_invalidates_every_window() {
     let e1 = w1.text_epoch();
     let e2 = w2.text_epoch();
 
-    let registered = crate::add_font(bytes);
+    let registered = registry.add_font(bytes);
     assert_eq!(registered, vec![unique_name.to_owned()]);
-    assert!(w1.full_faces_behind());
-    assert!(w2.full_faces_behind());
+    assert!(registry.behind(&w1));
+    assert!(registry.behind(&w2));
 
-    assert!(w1.follow_full_faces());
+    assert!(registry.follow(&mut w1));
     assert!(w1.text_epoch() > e1);
-    assert!(!w1.full_faces_behind());
+    assert!(!registry.behind(&w1));
 
-    assert!(w2.follow_full_faces());
+    assert!(registry.follow(&mut w2));
     assert!(w2.text_epoch() > e2);
-    assert!(!w2.full_faces_behind());
+    assert!(!registry.behind(&w2));
+
+    // A third window opened from the same shared store after w1 swapped must also adopt
+    // `own_families` without re-swapping or duplicating faces.
+    let mut w3 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    assert!(registry.behind(&w3));
+    assert!(registry.follow(&mut w3));
+    assert!(!registry.behind(&w3));
 
     let id = w2.font_cx.collection.family_id(unique_name).expect("runtime font visible in w2");
     assert_eq!(
-        w2.font_cx.collection.family(id).unwrap().fonts().len(),
+        w3.font_cx.collection.family(id).unwrap().fonts().len(),
         1,
         "shared runtime font swap must not duplicate faces across windows"
+    );
+    assert!(
+        w1.fallbacks.own_families.contains(&id),
+        "window performing shared swap must record family in fallbacks.own_families"
+    );
+    assert!(
+        w2.fallbacks.own_families.contains(&id),
+        "sibling window following shared swap must also record family in fallbacks.own_families"
+    );
+    assert!(
+        w3.fallbacks.own_families.contains(&id),
+        "newly opened window following shared swap must also record family in fallbacks.own_families"
     );
 }
 

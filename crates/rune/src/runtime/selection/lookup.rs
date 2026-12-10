@@ -239,7 +239,7 @@ impl RuntimeCore {
         if !(px > 0.0 && px.is_finite()) {
             return None;
         }
-        let [mut ox, oy] = links::origin(n, spec, flow, rect, s, z);
+        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         if let Some(inp) = n.input.as_deref() {
             if inp.edit.is_secure() || inp.edit.text.is_empty() {
                 return None;
@@ -315,7 +315,7 @@ impl RuntimeCore {
         uy: f32,
         z: f32,
     ) -> Option<LookupWord> {
-        let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+        let tf = super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
         let [sx, sy] = tf.to_source(ux, uy)?;
         let (caret, cluster) = pt.hit(sx, sy);
         let text = pt.text();

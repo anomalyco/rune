@@ -11,7 +11,7 @@ use crate::clock::FrameIndex;
 // Frame keys and ticket ids are internal, trusted keys: Fx hashing.
 use rune_core::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 struct CachedEntry {
     frame: VideoFrame,
@@ -85,36 +85,39 @@ impl RingInner {
             dropped.push(frame);
             return InsertOutcome::RejectedOverBudget;
         }
-        if let Some(old) = self.entries.remove(&key) {
-            self.resident_memory = self.resident_memory.saturating_sub(old.memory);
-            dropped.push(old.frame);
-        }
-        let evicted = self.evict_for_incoming(key, mem, dropped);
+        dropped.extend(self.take_entry(&key));
+        let evicted = self.evict_while(Some(key), dropped, |s| {
+            s.entries.len() >= s.budget.max_frames
+                || !s.budget.allows_memory(s.resident_memory.saturating_add(mem))
+        });
         let seq = self.bump_lru();
         self.entries.insert(key, CachedEntry { frame, memory: mem, last_used: seq });
         self.resident_memory = self.resident_memory.saturating_add(mem);
         InsertOutcome::Cached { evicted }
     }
 
-    fn evict_for_incoming(
+    /// Removes the cached frame at `key`, releasing its resident memory.
+    fn take_entry(&mut self, key: &FrameKey) -> Option<VideoFrame> {
+        let old = self.entries.remove(key)?;
+        self.resident_memory = self.resident_memory.saturating_sub(old.memory);
+        Some(old.frame)
+    }
+
+    /// Evicts the lowest-value frames other than `protect` into `dropped` while `over_budget`
+    /// holds. Returns the number of evicted frames.
+    fn evict_while(
         &mut self,
-        incoming_key: FrameKey,
-        incoming_mem: FrameMemory,
+        protect: Option<FrameKey>,
         dropped: &mut Vec<VideoFrame>,
+        over_budget: impl Fn(&Self) -> bool,
     ) -> usize {
         let mut evicted = 0usize;
-        while !self.entries.is_empty()
-            && (self.entries.len() >= self.budget.max_frames
-                || !self
-                    .budget
-                    .allows_memory(self.resident_memory.saturating_add(incoming_mem)))
-        {
-            let Some(victim) = self.select_victim(Some(incoming_key)) else {
+        while !self.entries.is_empty() && over_budget(self) {
+            let Some(victim) = self.select_victim(protect) else {
                 break;
             };
-            if let Some(old) = self.entries.remove(&victim) {
-                self.resident_memory = self.resident_memory.saturating_sub(old.memory);
-                dropped.push(old.frame);
+            if let Some(frame) = self.take_entry(&victim) {
+                dropped.push(frame);
                 evicted += 1;
                 self.evictions = self.evictions.saturating_add(1);
             }
@@ -122,23 +125,38 @@ impl RingInner {
         evicted
     }
 
-    fn enforce_budget_locked(&mut self, dropped: &mut Vec<VideoFrame>) -> usize {
-        let mut evicted = 0usize;
-        while !self.entries.is_empty()
-            && (self.entries.len() > self.budget.max_frames
-                || !self.budget.allows_memory(self.resident_memory))
-        {
-            let Some(victim) = self.select_victim(None) else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&victim) {
-                self.resident_memory = self.resident_memory.saturating_sub(old.memory);
-                dropped.push(old.frame);
-                evicted += 1;
-                self.evictions = self.evictions.saturating_add(1);
-            }
-        }
-        evicted
+    /// Promotes the cached frame at `key` to most recently used, counting a hit.
+    fn hit(&mut self, key: FrameKey) -> Option<VideoFrame> {
+        let seq = self.lru_seq.saturating_add(1);
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = seq;
+        let frame = entry.frame.clone();
+        self.lru_seq = seq;
+        self.hits = self.hits.saturating_add(1);
+        Some(frame)
+    }
+
+    /// Cancels every in-flight ticket matching `pred`. Returns the number newly cancelled.
+    fn cancel_where(&mut self, pred: impl Fn(&Self, &InFlightRecord) -> bool) -> usize {
+        let this: &Self = self;
+        let count = this
+            .in_flight
+            .values()
+            .filter(|&rec| pred(this, rec) && rec.cancel.cancel())
+            .count();
+        self.cancellations = self.cancellations.saturating_add(count as u64);
+        count
+    }
+
+    /// Bumps the generation, focuses `playhead` and `window`, and cancels in-flight tickets
+    /// outside the new focus set. Returns the number newly cancelled.
+    fn set_focus(&mut self, playhead: Option<FrameKey>, window: &[FrameKey]) -> usize {
+        self.generation = self.generation.saturating_add(1);
+        self.focus_playhead = playhead;
+        self.focus_window.clear();
+        self.focus_window.extend(playhead);
+        self.focus_window.extend(window.iter().copied());
+        self.cancel_where(|s, rec| !s.focus_window.contains(&rec.key))
     }
 
     /// Selects the lowest-value cached frame to evict:
@@ -190,6 +208,11 @@ impl RingInner {
         }
         false
     }
+}
+
+/// Locks `inner`, recovering the cache from a poisoned lock.
+fn lock(inner: &Mutex<RingInner>) -> MutexGuard<'_, RingInner> {
+    inner.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// RAII permit representing one admitted in-flight decode slot in a [`FrameRingCache`].
@@ -270,8 +293,7 @@ impl Drop for DecodeTicket {
             return;
         }
         self.active = false;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        drop(inner.release_ticket(self.id));
+        drop(lock(&self.inner).release_ticket(self.id));
     }
 }
 
@@ -309,93 +331,77 @@ impl FrameRingCache {
         Self { inner: Arc::new(Mutex::new(RingInner::new(budget))) }
     }
 
+    /// Runs `f` under the lock, then drops the frames it collected **outside** the lock.
+    fn with_dropped<R>(&self, f: impl FnOnce(&mut RingInner, &mut Vec<VideoFrame>) -> R) -> R {
+        let mut dropped = Vec::new();
+        let out = f(&mut lock(&self.inner), &mut dropped);
+        drop(dropped);
+        out
+    }
+
     /// Current [`FrameBudget`].
     #[must_use]
     pub fn budget(&self) -> FrameBudget {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).budget
+        lock(&self.inner).budget
     }
 
     /// Replaces the cache's [`FrameBudget`] and immediately evicts any entries exceeding the new
     /// frame or byte caps. Returns the number of evicted frames.
     pub fn set_budget(&self, budget: FrameBudget) -> usize {
-        let mut dropped = Vec::new();
-        let evicted = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_dropped(|inner, dropped| {
             inner.budget = budget;
-            inner.enforce_budget_locked(&mut dropped)
-        };
-        drop(dropped);
-        evicted
+            inner.evict_while(None, dropped, |s| {
+                s.entries.len() > s.budget.max_frames || !s.budget.allows_memory(s.resident_memory)
+            })
+        })
     }
 
     /// Current monotonic scrub/seek generation.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).generation
+        lock(&self.inner).generation
     }
 
     /// Looks up `key`, promoting it to most-recently-used on hit and updating hit/miss counters.
     #[must_use]
     pub fn get(&self, key: FrameKey) -> Option<VideoFrame> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = inner.lru_seq.saturating_add(1);
-        if let Some(entry) = inner.entries.get_mut(&key) {
-            entry.last_used = seq;
-            let frame = entry.frame.clone();
-            inner.lru_seq = seq;
-            inner.hits = inner.hits.saturating_add(1);
-            Some(frame)
-        } else {
+        let mut inner = lock(&self.inner);
+        let frame = inner.hit(key);
+        if frame.is_none() {
             inner.misses = inner.misses.saturating_add(1);
-            None
         }
+        frame
     }
 
     /// Looks up `key` without modifying LRU recency or hit/miss statistics.
     #[must_use]
     pub fn peek(&self, key: FrameKey) -> Option<VideoFrame> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entries.get(&key).map(|e| e.frame.clone())
+        lock(&self.inner).entries.get(&key).map(|e| e.frame.clone())
     }
 
     /// Returns `true` if `key` is currently resident in the cache.
     #[must_use]
     pub fn contains(&self, key: FrameKey) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .contains_key(&key)
+        lock(&self.inner).entries.contains_key(&key)
     }
 
     /// Inserts or replaces `frame` at `key`, evicting out-of-focus / least-recently-used frames as
     /// needed to keep resident counts and bytes strictly within [`Self::budget`].
     #[must_use]
     pub fn insert(&self, key: FrameKey, frame: VideoFrame) -> InsertOutcome {
-        let mut dropped = Vec::new();
-        let outcome = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.insert_locked(key, frame, &mut dropped)
-        };
-        drop(dropped);
-        outcome
+        self.with_dropped(|inner, dropped| inner.insert_locked(key, frame, dropped))
     }
 
     /// Removes and returns the cached frame at `key`, if present.
     #[must_use]
     pub fn remove(&self, key: FrameKey) -> Option<VideoFrame> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let old = inner.entries.remove(&key)?;
-        inner.resident_memory = inner.resident_memory.saturating_sub(old.memory);
-        Some(old.frame)
+        lock(&self.inner).take_entry(&key)
     }
 
     /// Removes all cached frames and cancels all active in-flight decode tickets belonging to
     /// `stream_id`. Returns the number of cached frames evicted.
     pub fn evict_stream(&self, stream_id: u64) -> usize {
-        let mut dropped = Vec::new();
-        let evicted = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_dropped(|inner, dropped| {
             let keys: Vec<FrameKey> = inner
                 .entries
                 .keys()
@@ -403,45 +409,26 @@ impl FrameRingCache {
                 .filter(|k| k.stream_id == stream_id)
                 .collect();
             for k in &keys {
-                if let Some(old) = inner.entries.remove(k) {
-                    inner.resident_memory = inner.resident_memory.saturating_sub(old.memory);
-                    dropped.push(old.frame);
+                if let Some(frame) = inner.take_entry(k) {
+                    dropped.push(frame);
                     inner.evictions = inner.evictions.saturating_add(1);
                 }
             }
-            let mut cancelled = 0u64;
-            for rec in inner.in_flight.values() {
-                if rec.key.stream_id == stream_id && rec.cancel.cancel() {
-                    cancelled += 1;
-                }
-            }
-            inner.cancellations = inner.cancellations.saturating_add(cancelled);
+            inner.cancel_where(|_, rec| rec.key.stream_id == stream_id);
             keys.len()
-        };
-        drop(dropped);
-        evicted
+        })
     }
 
     /// Drops all cached frames and cancels every active in-flight decode ticket. Returns the
     /// number of cached frames removed.
     pub fn clear(&self) -> usize {
-        let mut dropped = Vec::new();
-        let removed = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_dropped(|inner, dropped| {
             let count = inner.entries.len();
             dropped.extend(inner.entries.drain().map(|(_, e)| e.frame));
             inner.resident_memory = FrameMemory::ZERO;
-            let mut cancelled = 0u64;
-            for rec in inner.in_flight.values() {
-                if rec.cancel.cancel() {
-                    cancelled += 1;
-                }
-            }
-            inner.cancellations = inner.cancellations.saturating_add(cancelled);
+            inner.cancel_where(|_, _| true);
             count
-        };
-        drop(dropped);
-        removed
+        })
     }
 
     /// Updates the active scrub playhead and desired neighbor window, bumping the seek generation
@@ -453,22 +440,7 @@ impl FrameRingCache {
         playhead: Option<FrameKey>,
         desired_window: &[FrameKey],
     ) -> usize {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.generation = inner.generation.saturating_add(1);
-        inner.focus_playhead = playhead;
-        inner.focus_window.clear();
-        if let Some(p) = playhead {
-            inner.focus_window.insert(p);
-        }
-        inner.focus_window.extend(desired_window.iter().copied());
-        let mut cancelled = 0usize;
-        for rec in inner.in_flight.values() {
-            if !inner.focus_window.contains(&rec.key) && rec.cancel.cancel() {
-                cancelled += 1;
-            }
-        }
-        inner.cancellations = inner.cancellations.saturating_add(cancelled as u64);
-        cancelled
+        lock(&self.inner).set_focus(playhead, desired_window)
     }
 
     /// Attempts to admit an in-flight decode job for `key` with `priority` and `estimated`
@@ -488,13 +460,8 @@ impl FrameRingCache {
         priority: DecodePriority,
         estimated: FrameMemory,
     ) -> AcquireOutcome {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = inner.lru_seq.saturating_add(1);
-        if let Some(entry) = inner.entries.get_mut(&key) {
-            entry.last_used = seq;
-            let frame = entry.frame.clone();
-            inner.lru_seq = seq;
-            inner.hits = inner.hits.saturating_add(1);
+        let mut inner = lock(&self.inner);
+        if let Some(frame) = inner.hit(key) {
             return AcquireOutcome::AlreadyCached(frame);
         }
         if inner
@@ -566,49 +533,29 @@ impl FrameRingCache {
     #[must_use]
     pub fn complete_decode(&self, mut ticket: DecodeTicket, frame: VideoFrame) -> CompleteOutcome {
         ticket.active = false;
-        let mut dropped = Vec::new();
-        let outcome = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_dropped(|inner, dropped| {
             let record = inner.release_ticket(ticket.id);
             if ticket.is_cancelled() || record.is_none() {
                 inner.discarded_stale = inner.discarded_stale.saturating_add(1);
                 dropped.push(frame);
                 CompleteOutcome::DiscardedCancelled
             } else {
-                match inner.insert_locked(ticket.key, frame, &mut dropped) {
+                match inner.insert_locked(ticket.key, frame, dropped) {
                     InsertOutcome::Cached { evicted } => CompleteOutcome::Cached { evicted },
                     InsertOutcome::RejectedOverBudget => CompleteOutcome::RejectedOverBudget,
                 }
             }
-        };
-        drop(dropped);
-        outcome
+        })
     }
 
     /// Cancels all active in-flight decode tickets targeting `key`. Returns the number cancelled.
     pub fn cancel_key(&self, key: FrameKey) -> usize {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut count = 0usize;
-        for rec in inner.in_flight.values() {
-            if rec.key == key && rec.cancel.cancel() {
-                count += 1;
-            }
-        }
-        inner.cancellations = inner.cancellations.saturating_add(count as u64);
-        count
+        lock(&self.inner).cancel_where(|_, rec| rec.key == key)
     }
 
     /// Cancels all active in-flight decode tickets. Returns the number newly cancelled.
     pub fn cancel_all_in_flight(&self) -> usize {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut count = 0usize;
-        for rec in inner.in_flight.values() {
-            if rec.cancel.cancel() {
-                count += 1;
-            }
-        }
-        inner.cancellations = inner.cancellations.saturating_add(count as u64);
-        count
+        lock(&self.inner).cancel_where(|_, _| true)
     }
 
     /// Computes a prioritized multi-shot [`WarmupPlan`] around `playhead`, updates the cache's
@@ -627,23 +574,8 @@ impl FrameRingCache {
         let desired_keys: Vec<FrameKey> = plan.desired_frames.iter().map(|r| r.key).collect();
         let playhead_key = plan.playhead.map(|r| r.key);
 
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.generation = inner.generation.saturating_add(1);
-        inner.focus_playhead = playhead_key;
-        inner.focus_window.clear();
-        if let Some(p) = playhead_key {
-            inner.focus_window.insert(p);
-        }
-        inner.focus_window.extend(desired_keys.iter().copied());
-
-        let mut cancelled = 0usize;
-        for rec in inner.in_flight.values() {
-            if !inner.focus_window.contains(&rec.key) && rec.cancel.cancel() {
-                cancelled += 1;
-            }
-        }
-        inner.cancellations = inner.cancellations.saturating_add(cancelled as u64);
-        plan.cancelled_tickets = cancelled;
+        let mut inner = lock(&self.inner);
+        plan.cancelled_tickets = inner.set_focus(playhead_key, &desired_keys);
 
         let active_in_flight: HashSet<FrameKey> = inner
             .in_flight
@@ -675,7 +607,7 @@ impl FrameRingCache {
     /// Returns a consistent snapshot of residency, in-flight reservations, and hit/eviction stats.
     #[must_use]
     pub fn stats(&self) -> CacheStats {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = lock(&self.inner);
         let active_in_flight = inner
             .in_flight
             .values()

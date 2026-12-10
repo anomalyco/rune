@@ -120,13 +120,13 @@ impl ModuleLoader {
     /// Shared `Compiled` bundle sources/slots are accounted once by `Script` via `seen_shared`.
     pub(crate) fn retained_bytes(self: &Rc<Self>, seen_shared: &mut HashSet<usize>) -> usize {
         const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
-        if !seen_shared.insert(Rc::as_ptr(self) as usize) {
+        if !seen_shared.insert(Rc::as_ptr(self).addr()) {
             return 0;
         }
         let mut bytes = RC_HEADER
             .saturating_add(std::mem::size_of::<Self>())
             .saturating_add(self.compiled.entry.capacity());
-        if seen_shared.insert(Rc::as_ptr(&self.builtins) as usize) {
+        if seen_shared.insert(Rc::as_ptr(&self.builtins).addr()) {
             bytes = bytes.saturating_add(
                 RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, ValHandle>>>(),
             );

@@ -6,7 +6,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 
 - **64-bit `#[cfg(target_pointer_width = "64")] const _` size locks:**
   - `El == 192 B` (`crates/rune/src/el.rs`)
-  - `Node == 192 B` (`crates/rune/src/runtime/types.rs`)
+  - `Node == 160 B` (`crates/rune/src/runtime/types.rs`)
   - `NodeCold <= 160 B` (`crates/rune/src/runtime/types/node_cold.rs`)
   - `TextSpec == 112 B` and `TextCold <= 96 B` (`crates/rune/src/el/text_spec.rs`)
   - `Entry<Rc<Layout<Ink>>> == 32 B` (`crates/rune-text/src/layout/cache.rs`)

@@ -291,7 +291,7 @@ impl RuntimeCore {
             && (captured.is_none_or(|p| holds(&n.path, p)) || (prev != 1.0 && pointer_inside));
         let active = on && !self.reduced_motion;
         let target = if active { scale } else { 1.0 };
-        let anim = hover_scale_anim(n.hover_motion(), active);
+        let anim = hover_scale_anim(n.hover_motion(&self.tree.tables), active);
         let now = (!on && !enabled) || (!active && self.reduced_motion);
         Some(Flip { i, id: n.id, on: active, target, anim, changed: prev != target, now, kind: FlipKind::HoverScale })
     }
@@ -318,8 +318,8 @@ impl RuntimeCore {
         let target = if active { scale } else { 1.0 };
         let prev = self.scene.store().target(n.id, P_GROUP_SCALE).unwrap_or(1.0);
         let curves = vc.group_motion.as_deref().copied()
-            .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion()))
-            .or_else(|| n.hover_motion());
+            .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion(&self.tree.tables)))
+            .or_else(|| n.hover_motion(&self.tree.tables));
         let anim = hover_scale_anim(curves, active);
         let now = (!on && !enabled) || (!active && self.reduced_motion);
         Some(Flip { i, id: n.id, on: active, target, anim, changed: prev != target, now, kind: FlipKind::GroupScale })
@@ -357,7 +357,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    pub(super) fn include_offscreen_group_candidate(&self, i: usize, paint_seen: &[bool]) -> bool {
+    pub(super) fn include_offscreen_group_candidate(&self, i: usize, paint_seen: &crate::runtime::paint::state::BitVec) -> bool {
         let Some(c) = self.tree.nodes[i].vis.cold.get() else { return false };
         c.group_motion.is_some()
             || c.hover_share.is_some()

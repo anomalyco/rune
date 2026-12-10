@@ -54,16 +54,15 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
                 "script event [{index}] \"t\" must be in 0..=86400 seconds; got {t_secs}"
             ));
         }
-        let kind = infer_action_kind(obj);
         let target = ["target", "key", "focus_key", "path", "selector", "window"]
             .into_iter()
             .find_map(|k| obj.get(k).and_then(Value::as_str))
             .map(bound_field);
-        let detail = summarize_action_detail(obj).map(|s| bound_field(&s));
+        let detail = summarize_action_detail(obj).map(bound_owned);
         steps.push(ActionStep {
             index,
             t_secs,
-            kind: bound_field(&kind),
+            kind: bound_field(infer_action_kind(obj)),
             target,
             detail,
         });
@@ -71,12 +70,13 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
     Ok(steps)
 }
 
-fn infer_action_kind(obj: &serde_json::Map<String, Value>) -> String {
+/// Borrowed from the event or a static name; [`bound_field`] makes the one owned copy.
+fn infer_action_kind(obj: &serde_json::Map<String, Value>) -> &str {
     for key in ["type", "kind", "action", "event"] {
         if let Some(val) = obj.get(key).and_then(Value::as_str)
             && !val.trim().is_empty()
         {
-            return val.trim().to_owned();
+            return val.trim();
         }
     }
     for known in [
@@ -104,19 +104,19 @@ fn infer_action_kind(obj: &serde_json::Map<String, Value>) -> String {
         "open_url",
     ] {
         if obj.contains_key(known) {
-            return known.to_owned();
+            return known;
         }
     }
     if obj.contains_key("focus") {
-        return "focus".to_owned();
+        return "focus";
     }
     if obj.contains_key("key") || (obj.contains_key("x") && obj.contains_key("y")) {
-        return "tap".to_owned();
+        return "tap";
     }
     if obj.contains_key("window") {
-        return "window".to_owned();
+        return "window";
     }
-    "tap".to_owned()
+    "tap"
 }
 
 fn summarize_action_detail(obj: &serde_json::Map<String, Value>) -> Option<String> {
@@ -166,18 +166,37 @@ fn summarize_action_detail(obj: &serde_json::Map<String, Value>) -> Option<Strin
     None
 }
 
+/// `raw` without NUL bytes, cut to at most `MAX_TEXT_FIELD_BYTES` on a char boundary.
 fn bound_field(raw: &str) -> String {
-    let cleaned = raw.replace('\0', "");
-    if cleaned.len() <= MAX_TEXT_FIELD_BYTES {
-        return cleaned;
+    if fits(raw) {
+        return raw.to_owned();
     }
-    let mut end = 0;
-    for (idx, ch) in cleaned.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > MAX_TEXT_FIELD_BYTES {
-            break;
+    bound_slow(raw.replace('\0', ""))
+}
+
+/// [`bound_field`] for a string already owned: kept as is when it fits, with no copy.
+fn bound_owned(raw: String) -> String {
+    if fits(&raw) {
+        return raw;
+    }
+    bound_slow(raw.replace('\0', ""))
+}
+
+#[inline]
+fn fits(raw: &str) -> bool {
+    raw.len() <= MAX_TEXT_FIELD_BYTES && !raw.as_bytes().contains(&0)
+}
+
+/// Cut in place to the last char boundary at or before `MAX_TEXT_FIELD_BYTES`.
+#[cold]
+#[inline(never)]
+fn bound_slow(mut cleaned: String) -> String {
+    if cleaned.len() > MAX_TEXT_FIELD_BYTES {
+        let mut end = MAX_TEXT_FIELD_BYTES;
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
         }
-        end = next;
+        cleaned.truncate(end);
     }
-    cleaned[..end].to_owned()
+    cleaned
 }

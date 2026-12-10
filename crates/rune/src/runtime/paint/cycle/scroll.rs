@@ -150,7 +150,7 @@ impl RuntimeCore {
     /// `LineLayout { nowrap: true }` descendants (rejected during `record_scroll_slots`).
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
         let view = self.tree.nodes[v].target;
-        let flow = self.tree.nodes[v].flow;
+        let flow = self.tree.nodes[v].flow();
         let content_w = self.scroll_children(v)
             .map(|c| {
                 let r = self.tree.nodes[c].target;

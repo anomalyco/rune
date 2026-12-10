@@ -21,7 +21,7 @@ pub(super) fn step_static_scale(
 }
 
 #[inline(always)]
-pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &Node, raw_edges: [f32; 4]) {
+pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &Node, inset: [f32; 4], raw_edges: [f32; 4]) {
     let up = n.parent().map_or(sticky::UNBOUNDED, |pr| sticky_frame[pr]);
     // Content scrolls without end on a viewport's scrolling axes; non-scrolling axes
     // bound sticky children to this node's content box.
@@ -30,12 +30,12 @@ pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &N
     let v = if sc_y {
         [raw_edges[1], raw_edges[3], f32::NEG_INFINITY, f32::INFINITY]
     } else {
-        [up[0], up[1], raw_edges[1] + n.inset[1], raw_edges[3] - n.inset[3]]
+        [up[0], up[1], raw_edges[1] + inset[1], raw_edges[3] - inset[3]]
     };
     let x = if sc_x {
         [raw_edges[0], raw_edges[2], f32::NEG_INFINITY, f32::INFINITY]
     } else {
-        [up[4], up[5], raw_edges[0] + n.inset[0], raw_edges[2] - n.inset[2]]
+        [up[4], up[5], raw_edges[0] + inset[0], raw_edges[2] - inset[2]]
     };
     sticky_frame[i] = [v[0], v[1], v[2], v[3], x[0], x[1], x[2], x[3]];
 }

@@ -197,12 +197,11 @@ fn run_sample(
 
     for f in 0..frames {
         let t = (f + 1) as f32 / frames as f32;
+        let (sin, cos) = (t * std::f32::consts::TAU).sin_cos();
         if case == "pan" {
-            let angle = t * std::f32::consts::TAU;
-            pan.set([angle.cos() * 24.0, angle.sin() * 18.0]);
+            pan.set([cos * 24.0, sin * 18.0]);
         } else {
-            let angle = t * std::f32::consts::TAU;
-            pan.set([angle.cos() * 12.0, angle.sin() * 10.0]);
+            pan.set([cos * 12.0, sin * 10.0]);
             zoom.set(1.0 + 0.25 * t);
         }
         rune::take_frame_phases();

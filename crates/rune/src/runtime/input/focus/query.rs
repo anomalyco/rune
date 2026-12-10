@@ -75,7 +75,7 @@ impl focus_machine::KeyboardState {
     /// Input may reach node `i`: it's outside any `El::inert` subtree and not behind a modal.
     #[inline]
     pub(in crate::runtime) fn allowed(&self, nodes: &[Node], i: usize) -> bool {
-        nodes.get(i).is_some_and(|n| !n.inert) && self.modal_member(i)
+        nodes.get(i).is_some_and(|n| !n.inert()) && self.modal_member(i)
     }
 }
 
@@ -277,7 +277,7 @@ impl RuntimeCore {
     /// without the active modal's membership check).
     pub(in crate::runtime::input) fn can_focus_unblocked(&self, i: usize) -> bool {
         self.locally_focusable(&self.tree.nodes[i])
-            && !self.tree.nodes[i].inert
+            && !self.tree.nodes[i].inert()
             && node_sized(&self.tree.nodes, i)
             && !self.subtree_exiting(i)
             && node_visible(&self.tree.nodes, i)
