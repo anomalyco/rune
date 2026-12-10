@@ -1,0 +1,245 @@
+//! The measuring entry points: sizes, visual lines, content widths, and advances of text, on
+//! this thread's text system (`with_text`).
+
+use rune_core::tok::TextStyle;
+
+use super::with_text;
+use crate::{InlineBox, InlineBoxRun, RichLayoutOptions, Span, SpanStyle};
+
+/// The size in points of `text` (with `spans`, as `rune::rich` takes them) set in `style`,
+/// wrapped at `max_width` points when given, as the runtime will lay it out. Widths round up
+/// to a 64th of a point, as Chromium keeps a text run's width; heights are the lines' own, as a text lays out unless it asks for
+/// `El::rounded_lines`. `max_width: Some(0.0)` gives the widest unbreakable run (CSS min-content).
+///
+/// The first call on a thread loads the fonts (a few milliseconds); later calls cost a hash
+/// lookup when the same text was measured recently, or one shaping pass when not.
+pub fn measure(text: &str, spans: &[Span], style: TextStyle, max_width: Option<f32>) -> (f32, f32) {
+    measure_with(text, spans, style, max_width, RichLayoutOptions::default())
+}
+
+/// Visual lines of `text` laid out in `style` at `max_width` points: each line's UTF-8 byte
+/// range (without trailing line-break characters) and its baseline offset from the top in points.
+#[doc(hidden)]
+pub fn measure_lines(
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+) -> Vec<(std::ops::Range<usize>, f32)> {
+    measure_lines_with(text, style, max_width, RichLayoutOptions::default())
+}
+
+/// Like [`measure_lines`], laid out with [`RichLayoutOptions`] (such as
+/// [`RichLayoutOptions::wrap_anywhere`]).
+#[doc(hidden)]
+pub fn measure_lines_with(
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> Vec<(std::ops::Range<usize>, f32)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    with_text(|t| {
+        if t.has_measurer() {
+            let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
+            if let Some(m) = t.try_measure_custom(
+                text, style, width, wrap, options.alignment(),
+                options.line_height_mode_value(), true, options.mono_tab_columns_value(), 1.0,
+            ) {
+                let bytes = text.as_bytes();
+                return m.lines.into_iter().map(|line| {
+                    let mut r = line.bytes;
+                    while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b'\n' | b'\r')) {
+                        r.end -= 1;
+                    }
+                    (r, line.baseline)
+                }).collect();
+            }
+        }
+        let l = t.layout_rich_with(text, &[], style, 1.0, max_width, options);
+        l.lines()
+            .map(|line| {
+                let mut r = line.text_range();
+                let bytes = text.as_bytes();
+                while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b'\n' | b'\r')) {
+                    r.end -= 1;
+                }
+                (r, line.metrics().baseline)
+            })
+            .collect()
+    })
+}
+
+/// [`measure`] laid out with [`RichLayoutOptions`], so text that an `El` draws with
+/// `wrap_anywhere` measures to the lines it will actually take:
+/// `measure_with(text, &[], style, Some(w), RichLayoutOptions::new().wrap_anywhere())`.
+pub fn measure_with(
+    text: &str,
+    spans: &[Span],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> (f32, f32) {
+    measure_styled(text, spans, &[], style, max_width, options)
+}
+
+/// Like [`measure_with`], applying per-range [`SpanStyle`] font family and OpenType feature
+/// overrides (matching `El::span_family` / `El::span_features` / `El::span_style`).
+fn custom_width_wrap(max_width: Option<f32>, wrap_anywhere: bool) -> (crate::TextWidth, crate::PlainWrap) {
+    match max_width {
+        None => (crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap),
+        Some(w) if w <= 0.0 => (
+            crate::TextWidth::MinContent,
+            if wrap_anywhere { crate::PlainWrap::Anywhere } else { crate::PlainWrap::Word },
+        ),
+        Some(w) => (
+            crate::TextWidth::AtMost(w),
+            if wrap_anywhere { crate::PlainWrap::Anywhere } else { crate::PlainWrap::Word },
+        ),
+    }
+}
+
+pub fn measure_styled(
+    text: &str,
+    spans: &[Span],
+    span_styles: &[SpanStyle],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> (f32, f32) {
+    with_text(|t| {
+        if t.has_measurer() && spans.is_empty() && span_styles.is_empty() {
+            let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
+            if let Some(m) = t.try_measure_custom(
+                text, style, width, wrap, options.alignment(),
+                options.line_height_mode_value(), true, options.mono_tab_columns_value(), 1.0,
+            ) {
+                let w = if max_width.is_some() { m.width() } else { m.full_width() };
+                return (crate::text_width(w), m.spec_height_px(style, 1.0, true, options.line_height_mode_value()));
+            }
+        }
+        let l = t.layout_rich_styled(text, spans, span_styles, style, 1.0, max_width, options);
+        // Spaces hanging past a wrapped line's end take no room, as the runtime measures them.
+        let w = if max_width.is_some() { l.width() } else { l.full_width() };
+        (crate::text_width(w), crate::line_metrics::spec_height_with_mode(&l, style, 1.0, true, options.line_height_mode_value()))
+    })
+}
+
+/// Like [`measure`], reserving fixed-size in-flow [`InlineBox`] slots at UTF-8 byte offsets
+/// `boxes`, matching `El::inline`.
+///
+/// ```
+/// use rune_core::tok::TextStyle;
+/// use rune_text::{InlineAlign, InlineBox, measure_inline};
+///
+/// let style = TextStyle::new(14.0, 400.0);
+/// let slot = InlineBox::new(40.0, 16.0).align(InlineAlign::TextCenter);
+/// let (w, h) = measure_inline("Open  and edit it.", &[], &[(5, slot)], style, Some(240.0));
+/// assert!(w > 40.0 && h >= 16.0);
+/// ```
+pub fn measure_inline(
+    text: &str,
+    spans: &[Span],
+    boxes: &[(usize, InlineBox)],
+    style: TextStyle,
+    max_width: Option<f32>,
+) -> (f32, f32) {
+    measure_inline_with(text, spans, boxes, style, max_width, RichLayoutOptions::default())
+}
+
+/// Like [`measure_inline`], laid out with [`RichLayoutOptions`] (alignment, `wrap_anywhere`,
+/// base direction).
+///
+/// ```
+/// use rune_core::tok::TextStyle;
+/// use rune_text::{InlineBox, RichLayoutOptions, measure_inline_with};
+///
+/// let style = TextStyle::new(14.0, 400.0);
+/// let slot = InlineBox::new(32.0, 16.0);
+/// let (w, h) = measure_inline_with(
+///     "Open  now",
+///     &[],
+///     &[(5, slot)],
+///     style,
+///     Some(120.0),
+///     RichLayoutOptions::new().wrap_anywhere(),
+/// );
+/// assert!(w > 0.0 && h >= 16.0);
+/// ```
+pub fn measure_inline_with(
+    text: &str,
+    spans: &[Span],
+    boxes: &[(usize, InlineBox)],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> (f32, f32) {
+    if boxes.is_empty() {
+        return measure_with(text, spans, style, max_width, options);
+    }
+    let runs: Vec<InlineBoxRun> = boxes
+        .iter()
+        .map(|&(at, slot)| InlineBoxRun {
+            at: at.min(u32::MAX as usize) as u32,
+            slot,
+            child: 0,
+        })
+        .collect();
+    with_text(|t| {
+        let l = t.layout_inline_with(text, spans, &runs, style, 1.0, max_width, options);
+        let w = if max_width.is_some() { l.width() } else { l.full_width() };
+        (crate::text_width(w), crate::line_metrics::spec_height_with_mode(&l, style, 1.0, true, options.line_height_mode_value()))
+    })
+}
+
+/// CSS's min-content and max-content widths of `text` (with `spans`) in `style`, in points and
+/// unrounded, as a browser's automatic table layout reads a cell: its widest unbreakable run,
+/// and its width on one line, neither counting the spaces that end a line.
+pub fn content_widths(text: &str, spans: &[Span], style: TextStyle) -> (f32, f32) {
+    with_text(|t| t.content_widths(text, spans, style))
+}
+
+/// Like [`content_widths`], laid out with [`RichLayoutOptions`] (for example `wrap_anywhere`,
+/// `direction`, or `mono_tab_columns`).
+pub fn content_widths_with(text: &str, spans: &[Span], style: TextStyle, options: RichLayoutOptions) -> (f32, f32) {
+    with_text(|t| t.content_widths_with(text, spans, style, options))
+}
+
+/// Like [`content_widths_with`], applying per-range [`SpanStyle`] overrides.
+pub fn content_widths_styled(
+    text: &str,
+    spans: &[Span],
+    span_styles: &[SpanStyle],
+    style: TextStyle,
+    options: RichLayoutOptions,
+) -> (f32, f32) {
+    with_text(|t| t.content_widths_styled(text, spans, span_styles, style, options))
+}
+
+/// The advance in points of `text` set on one line in `style`, unrounded: how much wider a row
+/// of `El::advance_in` cells gets for it, to within a device pixel.
+pub fn advance(text: &str, style: TextStyle) -> f32 {
+    with_text(|t| {
+        if let Some(m) = t.try_measure_custom(
+            text, style, crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap,
+            parley::Alignment::Start, crate::LineHeightMode::Relative, true,
+            crate::DEFAULT_MONO_TAB_COLUMNS, 1.0,
+        ) {
+            return m.full_width();
+        }
+        t.layout_rich(text, &[], style, 1.0, None).full_width()
+    })
+}
+
+/// Where each line of `text` starts (byte offsets), set in the sans family at `size` points and
+/// `weight` and wrapped at `width` points, as the runtime lays it out: for a page's harness to
+/// compare with the browser's own lines (`platform/web.rs`, `__runeLines`).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[doc(hidden)]
+pub fn line_starts(text: &str, size: f32, weight: f32, width: f32) -> Vec<usize> {
+    with_text(|t| {
+        let l = t.layout_rich_with(text, &[], TextStyle::new(size, weight), 1.0, Some(width), RichLayoutOptions::default());
+        l.lines().map(|line| line.text_range().start).collect()
+    })
+}
