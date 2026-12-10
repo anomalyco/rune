@@ -312,9 +312,14 @@ impl Tx {
     /// `Assertive` strictly ahead of `Polite`, so a later `Polite` update never overwrites or
     /// downgrades an undelivered `Assertive` alert. Saying the same words again says them again.
     /// With no assistive technology listening it costs only the queued string.
+    #[inline]
     pub fn announce(&mut self, text: impl Into<String>, how: crate::LiveRegion) {
         if how == crate::LiveRegion::Off { return; }
-        let text = text.into();
+        self.announce_text(text.into(), how);
+    }
+
+    /// The non-generic body of [`Tx::announce`], shared by every `text` type.
+    fn announce_text(&mut self, text: String, how: crate::LiveRegion) {
         if text.trim().is_empty() { return; }
         self.cold_mut().announcements.push((text, how));
     }

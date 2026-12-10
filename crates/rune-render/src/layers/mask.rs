@@ -311,7 +311,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
 
 /// Complete WGSL source (`clip.wgsl` + [`WGSL`]) compiled for linear-mask layer composites.
 pub fn source() -> String {
-    format!("{}\n{WGSL}", super::super::uber_wgsl::CLIP)
+    [super::super::uber_wgsl::CLIP, "\n", WGSL].concat()
 }
 
 fn make_uniform_slab(

@@ -67,7 +67,7 @@ pub fn jimenez_down13(taps: [[f32; 4]; 13]) -> [f32; 4] {
 pub const BLUR_WGSL: &str = super::uber_wgsl::BACKDROP_BLUR;
 
 /// The composite's shader: the clip helpers, then `backdrop_composite.wgsl`.
-pub fn composite_wgsl() -> String { format!("{CLIP_WGSL}\n{}", super::uber_wgsl::BACKDROP_COMPOSITE) }
+pub fn composite_wgsl() -> String { [CLIP_WGSL, "\n", super::uber_wgsl::BACKDROP_COMPOSITE].concat() }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
