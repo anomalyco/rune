@@ -162,21 +162,39 @@ impl CachedQuads<'_> {
     }
 }
 
-type StyleMap = HashMap<([u32; 4], u32), u16>;
-type PackedSides = (QuadStyle, Box<[QuadStyle]>, Box<[[f32; 4]]>);
+pub(super) type StyleMap = HashMap<([u32; 4], u32), u16>;
+
+/// Half of `f32::EPSILON` (`2^-24`), bounding `0.5 * ULP(v) <= |v| * 2^-24` for normal `f32`.
+const HALF_F32_EPS: f64 = (f32::EPSILON as f64) * 0.5;
+/// Pen coordinate ceiling for exact `min_half_dist` analysis (`32_768 * 256 = 2^23`, keeping
+/// `x * 256.0` exact in `f32`'s 24-bit significand and `q0 * 256` far from `i64` overflow).
+const MAX_PEN_COORD: f32 = 32_768.0;
+
+#[inline]
+fn shrink_side<T>(v: &mut Vec<T>) {
+    if v.is_empty() {
+        if v.capacity() > 16 {
+            *v = Vec::new();
+        }
+    } else if v.capacity() > v.len().saturating_mul(2).max(16) {
+        v.shrink_to(v.len().max(8));
+    }
+}
 
 fn intern_style(
     style: QuadStyle,
     bits: ([u32; 4], u32),
     extra: &mut Vec<QuadStyle>,
-    map: &mut Option<StyleMap>,
+    map: &mut StyleMap,
+    map_active: &mut bool,
 ) -> Option<u16> {
-    if let Some(idx) = match map.as_ref() {
-        Some(m) => m.get(&bits).copied(),
-        None => extra
+    if let Some(idx) = if *map_active {
+        map.get(&bits).copied()
+    } else {
+        extra
             .iter()
             .position(|s| s.bits() == bits)
-            .map(|p| (p + 1) as u16),
+            .map(|p| (p + 1) as u16)
     } {
         return Some(idx);
     }
@@ -185,30 +203,35 @@ fn intern_style(
     }
     extra.push(style);
     let idx = extra.len() as u16;
-    if let Some(m) = map.as_mut() {
-        m.insert(bits, idx);
+    if *map_active {
+        map.insert(bits, idx);
     } else if extra.len() >= STYLE_MAP_THRESHOLD {
-        *map = Some(
-            extra
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (s.bits(), (i + 1) as u16))
-                .collect(),
-        );
+        map.clear();
+        map.reserve(extra.len());
+        for (i, s) in extra.iter().enumerate() {
+            map.insert(s.bits(), (i + 1) as u16);
+        }
+        *map_active = true;
     }
     Some(idx)
 }
 
-/// Packs `src` into 24 B `GlyphQuad`s and copies `src_pages`, returning inline `base_style` plus
-/// exact-sized side slices. Returns `None` if `src` exceeds 16,383 extra styles or `u32::MAX` UVs.
+/// Packs `src` into 24 B `GlyphQuad`s and copies `src_pages`, reusing `insts`, `pages`, `styles`,
+/// `uvs`, and `style_map` storage in place. Returns `None` if `src` exceeds 16,383 extra styles or
+/// `u32::MAX` UVs.
 pub(super) fn fill_bufs(
     insts: &mut Vec<GlyphQuad>,
     pages: &mut Vec<(u16, u32)>,
+    styles: &mut Vec<QuadStyle>,
+    uvs: &mut Vec<[f32; 4]>,
+    style_map: &mut StyleMap,
     src: &[Instance],
     src_pages: &[(u16, u32)],
-) -> Option<PackedSides> {
+) -> Option<QuadStyle> {
     insts.clear();
     pages.clear();
+    styles.clear();
+    uvs.clear();
     if insts.capacity() > src.len().saturating_mul(2).max(16) {
         insts.shrink_to(src.len().max(8));
     }
@@ -216,14 +239,16 @@ pub(super) fn fill_bufs(
         pages.shrink_to(src_pages.len().max(4));
     }
     let Some(first) = src.first() else {
+        shrink_side(styles);
+        shrink_side(uvs);
         pages.extend_from_slice(src_pages);
-        return Some((QuadStyle::default(), Box::default(), Box::default()));
+        return Some(QuadStyle::default());
     };
 
     let base_style = QuadStyle::of(first);
     let base_bits = base_style.bits();
     let (mut last_bits, mut last_idx) = (base_bits, 0u16);
-    let (mut styles, mut map, mut uvs) = (Vec::new(), None, Vec::new());
+    let mut map_active = false;
 
     insts.reserve(src.len());
     for inst in src {
@@ -235,8 +260,13 @@ pub(super) fn fill_bufs(
             (last_bits, last_idx) = (base_bits, 0);
             0
         } else {
-            let Some(idx) = intern_style(style, bits, &mut styles, &mut map) else {
+            let Some(idx) = intern_style(style, bits, styles, style_map, &mut map_active) else {
                 insts.clear();
+                styles.clear();
+                uvs.clear();
+                if map_active {
+                    style_map.clear();
+                }
                 return None;
             };
             (last_bits, last_idx) = (bits, idx);
@@ -247,6 +277,11 @@ pub(super) fn fill_bufs(
             None => {
                 let Ok(idx) = u32::try_from(uvs.len()) else {
                     insts.clear();
+                    styles.clear();
+                    uvs.clear();
+                    if map_active {
+                        style_map.clear();
+                    }
                     return None;
                 };
                 uvs.push(inst.uv);
@@ -255,26 +290,299 @@ pub(super) fn fill_bufs(
         };
         insts.push(GlyphQuad::pack(inst, style_idx, uv_or_idx, extra_uv));
     }
+    if map_active {
+        style_map.clear();
+    }
+    shrink_side(styles);
+    shrink_side(uvs);
     pages.extend_from_slice(src_pages);
-    Some((
-        base_style,
-        styles.into_boxed_slice(),
-        uvs.into_boxed_slice(),
-    ))
+    Some(base_style)
+}
+
+/// Whether `text`'s active smoothing pipeline places glyphs on Skia/DirectWrite/Windfoil quarter-px
+/// pens (`Some(true)`), CoreGraphics `quantisation_steps(ppem)` (`Some(false)`), or an unknown
+/// future mode (`None`, failing closed to the exact dyadic check).
+#[inline]
+pub(in crate::runtime::paint) fn quarter_pens_mode(
+    text: &mut crate::text::TextSystem,
+) -> Option<bool> {
+    use crate::text::FontSmoothing;
+    match text.smoothing {
+        FontSmoothing::Windfoil
+        | FontSmoothing::WindfoilChromium
+        | FontSmoothing::Slug
+        | FontSmoothing::HintedGpu
+        | FontSmoothing::Hinted
+        | FontSmoothing::WindfoilRgb => Some(true),
+        FontSmoothing::DirectWrite | FontSmoothing::ClearType => Some(text.direct_write()),
+        FontSmoothing::On | FontSmoothing::Off => Some(false),
+        _ => None,
+    }
+}
+
+/// Ceiling division `ceil(a / b)` for positive `b` (avoids unstable signed `i64::div_ceil`).
+#[inline]
+const fn div_ceil_i64(a: i64, b: i64) -> i64 {
+    let d = a / b;
+    let r = a % b;
+    if r > 0 { d + 1 } else { d }
+}
+
+/// CoreGraphics horizontal subpixel step count, matching `rune_text`'s `quantisation_steps(ppem)`.
+#[inline]
+fn coretext_quantisation_steps(ppem: f32) -> f32 {
+    if ppem > 0.0 {
+        (1.0 + (100.0 / 3.0 / ppem).floor()).min(5.0)
+    } else {
+        5.0
+    }
+}
+
+/// Device-pixel clearance of `sum` (`origin_y + baseline`) from the nearest `.5` rounding
+/// boundary, net of `sum`'s `f32` addition rounding error (leaving only the `|d|` term for lookup).
+#[inline]
+fn y_half_dist(sum: f32) -> f64 {
+    if !sum.is_finite() || sum.abs() > MAX_PEN_COORD {
+        return 0.0;
+    }
+    let sf = f64::from(sum);
+    let dist = 0.5 - (sf - sf.round()).abs();
+    let ulp_old = (sf.abs() * 2.0 + 1.0) * HALF_F32_EPS;
+    (dist - ulp_old).max(0.0)
+}
+
+/// Device-pixel clearance of `((origin_x + rel) + gx)` from the nearest phase/pixel discontinuity
+/// of `rune_text`'s `place()` (4-phase Skia/Windfoil, CoreGraphics `quantisation_steps`, and on
+/// `wasm32` also `push_platform_glyph`'s `(x * 4.0).round()`), net of `old` `f32` addition error.
+#[inline]
+fn x_half_dist(origin_x: f32, rel: f32, gx: f32, ppem: f32, quarter_pens: bool) -> f64 {
+    let t = origin_x + rel;
+    let x = t + gx;
+    if !t.is_finite() || !x.is_finite() || t.abs() > MAX_PEN_COORD || x.abs() > MAX_PEN_COORD {
+        return 0.0;
+    }
+    let dist = if quarter_pens {
+        // `windows::glyph_x(x)`: `(((x * 256).round() / 256 + 0.125) * 4).floor()` jumps at
+        // `x = (64*m + 31.5) / 256`, i.e. `x * 4 + 0.5 / 64 = m + 0.5`.
+        let u = f64::from(x) * 4.0 + (0.5 / 64.0);
+        (0.5 - (u - u.round()).abs()) * 0.25
+    } else {
+        // `coretext_match::glyph_x(x, ppem)`: `q = ((x * 256).round() / 256 * steps).floor()`.
+        let steps = coretext_quantisation_steps(ppem);
+        let s = steps as i64;
+        let n0 = (x * 256.0).round();
+        let q0 = ((n0 / 256.0) * steps).floor() as i64;
+        let n_lo = div_ceil_i64(q0 * 256, s);
+        let n_hi_plus_1 = div_ceil_i64((q0 + 1) * 256, s);
+        // Guard `s ∈ {3, 5}` non-integer boundaries where `|n * s| >= 2^24` rounds in `f32`.
+        let n_lo_safe = if (s == 3 || s == 5) && q0.rem_euclid(s) != 0 {
+            n_lo + 1
+        } else {
+            n_lo
+        };
+        let n_hi_safe = if (s == 3 || s == 5) && (q0 + 1).rem_euclid(s) != 0 {
+            n_hi_plus_1 - 1
+        } else {
+            n_hi_plus_1
+        };
+        let x256 = f64::from(x) * 256.0;
+        let lo_d = x256 - (n_lo_safe as f64 - 0.5);
+        let hi_d = (n_hi_safe as f64 - 0.5) - x256;
+        lo_d.min(hi_d).max(0.0) / 256.0
+    };
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let dist = {
+        // Browser `platform_face` glyphs place via `(at[0] * 4.0).round()`.
+        let up = f64::from(x) * 4.0;
+        dist.min((0.5 - (up - up.round()).abs()) * 0.25)
+    };
+    let ulp_old = (f64::from(t.abs()) * 2.0 + f64::from(x.abs()) * 2.0 + 2.0) * HALF_F32_EPS;
+    (dist - ulp_old).max(0.0)
+}
+
+/// Computes `(lead, min_half_dist, dyadic_pens)` across visual lines `lo..hi` of `layout` at
+/// `origin`:
+/// - `lead`: minimum `[x, y]` origin needed to keep every glyph pen in `lo..hi` non-negative;
+/// - `min_half_dist`: minimum `[x, y]` device-pixel clearance from any subpixel or half-integer
+///   rounding boundary (or `[0.0, 0.0]` when `tk != 1.0`, `raster != 1.0`, `quarter_pens` is
+///   unknown, or no visible glyphs exist);
+/// - `dyadic_pens`: whether every emitted pen on `[x, y]` sits strictly on the exact `1/256`
+///   dyadic grid within safe magnitude so exact `1/256`-grid integer shifts have zero `f32`
+///   addition rounding even if a pen lands on `.5`.
+pub(in crate::runtime::paint) fn band_pen_metrics(
+    layout: &parley::Layout<crate::text::Ink>,
+    (lo, hi): (usize, usize),
+    origin: [f32; 2],
+    tk: f32,
+    raster: f32,
+    quarter_pens: Option<bool>,
+) -> ([f32; 2], [f32; 2], [bool; 2]) {
+    let (mut min_x, mut min_y) = (0.0f32, 0.0f32);
+    let track_dist = tk == 1.0 && raster == 1.0 && quarter_pens.is_some();
+    let quarters = quarter_pens.unwrap_or(false);
+    let (mut dist_x, mut dist_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut dyadic_x, mut dyadic_y) = (track_dist, track_dist);
+    let mut any_glyph = false;
+    for li in lo..hi {
+        let Some(line) = layout.get(li) else {
+            continue;
+        };
+        for item in line.items() {
+            let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
+                continue;
+            };
+            let ppem = gr.run().font_size();
+            if crate::text::is_hidden_size(ppem) {
+                continue;
+            }
+            let base = gr.baseline();
+            min_y = min_y.min(base - 0.5);
+            let mut run_has_glyph = false;
+            let mut rel = gr.offset();
+            let baseline = (origin[1] + base).round();
+            let ct_steps = if quarters {
+                0.0
+            } else {
+                coretext_quantisation_steps(ppem)
+            };
+            if dyadic_x && ct_steps >= 5.0 {
+                dyadic_x = false;
+            }
+            let max_dx_pen = if ct_steps == 3.0 { 4_096.0 } else { 16_384.0 };
+            for g in gr.glyphs() {
+                min_x = min_x.min(rel + g.x);
+                min_y = min_y.min(base + g.y - 0.5);
+                if track_dist {
+                    run_has_glyph = true;
+                    any_glyph = true;
+                    if dist_x > 0.0 {
+                        dist_x = dist_x.min(x_half_dist(origin[0], rel, g.x, ppem, quarters));
+                    }
+                    if dyadic_x
+                        && ((rel * 256.0).fract() != 0.0
+                            || (g.x * 256.0).fract() != 0.0
+                            || rel.abs() >= max_dx_pen
+                            || g.x.abs() >= max_dx_pen)
+                    {
+                        dyadic_x = false;
+                    }
+                    if g.y != 0.0 && g.y.fract() != 0.0 {
+                        if dist_y > 0.0 {
+                            dist_y = dist_y.min(y_half_dist(baseline + g.y));
+                        }
+                        if dyadic_y && ((g.y * 256.0).fract() != 0.0 || g.y.abs() >= 16_384.0) {
+                            dyadic_y = false;
+                        }
+                    }
+                }
+                rel += g.advance;
+            }
+            if track_dist && run_has_glyph {
+                if dist_y > 0.0 {
+                    dist_y = dist_y.min(y_half_dist(origin[1] + base));
+                }
+                if dyadic_y && ((base * 256.0).fract() != 0.0 || base.abs() >= 16_384.0) {
+                    dyadic_y = false;
+                }
+            }
+        }
+    }
+    let lead = [
+        if min_x < 0.0 {
+            -min_x + 1.0 / 256.0
+        } else {
+            0.0
+        },
+        (-min_y).max(0.0),
+    ];
+    let min_half_dist = if track_dist && any_glyph && dist_x.is_finite() && dist_y.is_finite() {
+        [dist_x as f32, dist_y as f32]
+    } else {
+        [0.0, 0.0]
+    };
+    let dyadic_pens = [dyadic_x && any_glyph, dyadic_y && any_glyph];
+    (lead, min_half_dist, dyadic_pens)
+}
+
+#[derive(Clone, Copy)]
+enum AxisDelta {
+    /// Proven strictly clear of every rounding/subpixel boundary via `min_half_dist`.
+    Proven(f32),
+    /// Exact `1/256`-grid integer shift across dyadic pens where a `.5` tie may still flip across
+    /// `0.0`, so `translation_delta` enforces the full zero-crossing bearing guard.
+    Dyadic(f32),
 }
 
 #[inline]
-fn valid_axis_delta(old: f32, new: f32) -> Option<f32> {
+fn valid_axis_delta(
+    old: f32,
+    new: f32,
+    min_half_dist: f32,
+    dyadic_pens: bool,
+) -> Option<AxisDelta> {
     const MAX_COORD: f32 = 16_384.0;
-    let d = new - old;
-    let ok = d.is_finite()
-        && d != 0.0
-        && d == d.trunc()
-        && old + d == new
-        && (new * 256.0).fract() == 0.0
-        && new.abs() < MAX_COORD
-        && old.abs() < MAX_COORD;
-    ok.then_some(d)
+    const MIN_GUARD: f64 = 1e-6;
+    if !old.is_finite() || !new.is_finite() || old.abs() >= MAX_COORD || new.abs() >= MAX_COORD {
+        return None;
+    }
+    let diff = f64::from(new) - f64::from(old);
+    if min_half_dist > 0.0 {
+        let d = diff.round();
+        if !(d == 0.0 && old == 0.0 && new == 0.0) {
+            let eps = (diff - d).abs();
+            // Guard against `new` ULP growth (`<= 2 * |d| * 2^-24 = |d| * f32::EPSILON`) plus
+            // `f64 -> f32` rounding of `min_half_dist`.
+            let ulp_guard = d.abs() * f64::from(f32::EPSILON) + MIN_GUARD;
+            if eps + ulp_guard < f64::from(min_half_dist) {
+                let d_f32 = if d == 0.0 { 0.0 } else { d as f32 };
+                return Some(AxisDelta::Proven(d_f32));
+            }
+        }
+    }
+    // Exact dyadic fallback only when every pen AND both endpoints sit on the `1/256` grid with
+    // zero precision loss in `new - old` (so crossing `f32` ULP boundaries introduces 0 error).
+    if dyadic_pens {
+        let d_raw = new - old;
+        let ok = d_raw.is_finite()
+            && d_raw != 0.0
+            && d_raw == d_raw.trunc()
+            && old + d_raw == new
+            && diff == f64::from(d_raw)
+            && (old * 256.0).fract() == 0.0
+            && (new * 256.0).fract() == 0.0;
+        if ok {
+            return Some(AxisDelta::Dyadic(d_raw));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(super) fn valid_axis_delta_for_test(
+    old: f32,
+    new: f32,
+    min_half_dist: f32,
+    dyadic_pens: bool,
+) -> Option<f32> {
+    valid_axis_delta(old, new, min_half_dist, dyadic_pens).map(|d| match d {
+        AxisDelta::Proven(v) | AxisDelta::Dyadic(v) => v,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn x_half_dist_for_test(
+    origin_x: f32,
+    rel: f32,
+    gx: f32,
+    ppem: f32,
+    quarter_pens: bool,
+) -> f64 {
+    x_half_dist(origin_x, rel, gx, ppem, quarter_pens)
+}
+
+#[cfg(test)]
+pub(super) fn y_half_dist_for_test(sum: f32) -> f64 {
+    y_half_dist(sum)
 }
 
 pub(super) fn translation_delta(
@@ -297,34 +605,70 @@ pub(super) fn translation_delta(
     let dx = if same_x {
         0.0
     } else {
-        let d = valid_axis_delta(meta.origin[0], origin[0])?;
-        let ltr =
-            meta.ltr_unindented && meta.origin[0] >= meta.lead[0] && origin[0] >= meta.lead[0];
-        let safe = ltr
-            || (meta.bounds[0] > m && meta.bounds[0] + d > m)
-            || (meta.bounds[2] < -m && meta.bounds[2] + d < -m);
-        safe.then_some(d)?
+        match valid_axis_delta(
+            meta.origin[0],
+            origin[0],
+            meta.min_half_dist[0],
+            meta.dyadic_pens[0],
+        )? {
+            AxisDelta::Proven(d) => d,
+            AxisDelta::Dyadic(d) => {
+                let ltr = meta.ltr_unindented
+                    && meta.origin[0] >= meta.lead[0]
+                    && origin[0] >= meta.lead[0];
+                let safe = ltr
+                    || (meta.bounds[0] > m && meta.bounds[0] + d > m)
+                    || (meta.bounds[2] < -m && meta.bounds[2] + d < -m);
+                safe.then_some(d)?
+            }
+        }
     };
     let dy = if same_y {
         0.0
     } else {
-        let d = valid_axis_delta(meta.origin[1], origin[1])?;
-        let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
-        let safe_fast = lead
-            || (meta.bounds[1] > m && meta.bounds[1] + d > m)
-            || (meta.bounds[3] < -m && meta.bounds[3] + d < -m);
-        if !safe_fast
-            && instances.iter().any(|q| {
-                let (y0, y1) = (q.rect[1], q.rect[1] + q.rect[3]);
-                y0.min(y0 + d) <= m
-                    && y1.max(y1 + d) >= -m
-                    && y1 + d + 1.0 >= clip[1]
-                    && y0 + d - 1.0 <= clip[3]
-            })
-        {
-            return None;
+        match valid_axis_delta(
+            meta.origin[1],
+            origin[1],
+            meta.min_half_dist[1],
+            meta.dyadic_pens[1],
+        )? {
+            AxisDelta::Proven(d) => {
+                let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
+                let safe_fast = lead
+                    || (meta.bounds[1] > m && meta.bounds[1] + d > m)
+                    || (meta.bounds[3] < -m && meta.bounds[3] + d < -m);
+                // Proven clearance guarantees no `.5` tie flips sign across `Y = 0`; only a
+                // visible glyph with `a.top == 0` landing on exact `y0 == ±0.0` could flip sign.
+                if !safe_fast
+                    && instances.iter().any(|q| {
+                        let y0 = q.rect[1] + d;
+                        let y1 = y0 + q.rect[3];
+                        y0 == 0.0 && y1 + 1.0 >= clip[1] && y0 - 1.0 <= clip[3]
+                    })
+                {
+                    return None;
+                }
+                d
+            }
+            AxisDelta::Dyadic(d) => {
+                let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
+                let safe_fast = lead
+                    || (meta.bounds[1] > m && meta.bounds[1] + d > m)
+                    || (meta.bounds[3] < -m && meta.bounds[3] + d < -m);
+                if !safe_fast
+                    && instances.iter().any(|q| {
+                        let (y0, y1) = (q.rect[1], q.rect[1] + q.rect[3]);
+                        y0.min(y0 + d) <= m
+                            && y1.max(y1 + d) >= -m
+                            && y1 + d + 1.0 >= clip[1]
+                            && y0 + d - 1.0 <= clip[3]
+                    })
+                {
+                    return None;
+                }
+                d
+            }
         }
-        d
     };
     Some([dx, dy])
 }
