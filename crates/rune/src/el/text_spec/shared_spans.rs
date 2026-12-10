@@ -1,8 +1,8 @@
-//! Zero-copy span-slice storage ([`SharedSpans`]) for [`super::TextSpec::spans`].
+//! Zero-copy span-slice storage ([`SharedSpans`]) for `TextSpec::spans`.
 //!
 //! Matches `Vec<Span>`'s stack size (`24` bytes on 64-bit, `12` bytes on 32-bit/`wasm32`),
-//! keeping [`super::TextSpec`] at its locked 112-byte size while allowing syntax-highlighted code
-//! and markdown blocks to share `Rc<[Span]>` zero-copy across view rebuilds and element clones.
+//! keeping `TextSpec` at its locked 112-byte size while allowing syntax-highlighted code and
+//! markdown blocks to share `Rc<[Span]>` zero-copy across view rebuilds and element clones.
 
 use std::borrow::Borrow;
 use std::fmt;
@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use crate::text::Span;
 
-/// Compact span storage for [`super::TextSpec::spans`].
+/// Compact span storage for `TextSpec::spans`.
 pub enum SharedSpans {
     /// No styled spans (zero heap allocation).
     Empty,
@@ -75,6 +75,10 @@ impl SharedSpans {
     pub fn clear(&mut self) { *self = Self::Empty; }
 
     /// Appends a single span, materializing an owned slice.
+    ///
+    /// Note: each call converts to a `Vec<Span>` and re-boxes (`O(n)`). When building multiple
+    /// spans, collect into a `Vec<Span>` and pass it to [`Self::from_vec`], or batch via
+    /// [`Extend::extend`].
     pub fn push(&mut self, span: Span) {
         let mut vec = std::mem::take(self).into_vec();
         vec.push(span);
@@ -258,6 +262,20 @@ impl FromIterator<Span> for SharedSpans {
     }
 }
 
+impl Extend<Span> for SharedSpans {
+    fn extend<T: IntoIterator<Item = Span>>(&mut self, iter: T) {
+        let mut iter = iter.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let mut vec = std::mem::take(self).into_vec();
+        vec.reserve(1 + iter.size_hint().0);
+        vec.push(first);
+        vec.extend(iter);
+        *self = Self::from_vec(vec);
+    }
+}
+
 impl<'a> IntoIterator for &'a SharedSpans {
     type Item = &'a Span;
     type IntoIter = std::slice::Iter<'a, Span>;
@@ -272,9 +290,9 @@ impl<'a> IntoIterator for &'a mut SharedSpans {
     fn into_iter(self) -> Self::IntoIter { self.as_mut_slice().iter_mut() }
 }
 
-/// Whether `spans` is already sorted, non-empty, and pairwise disjoint (matching [`crate::rich`]).
+/// Whether every span in `spans` is non-empty (`start < end`) and pairwise sorted and disjoint.
 #[inline]
 pub(crate) fn spans_already_flat(spans: &[Span]) -> bool {
-    spans.len() <= 1
-        || spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start)
+    spans.iter().all(|s| s.start < s.end)
+        && spans.windows(2).all(|w| w[0].end <= w[1].start)
 }

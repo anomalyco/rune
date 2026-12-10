@@ -338,7 +338,12 @@ impl Renderer<'_> {
         };
         let needs_tab_pad = code.contains('\t') && !matches!(s.code_block.family, Family::Mono | Family::SystemMono);
         let body = if shell.is_none() && !needs_tab_pad && let Some(shared) = self.shared_syntax_spans(code, source) {
-            El::rich_shared(code, shared).text_highlights(highlights)
+            match shared {
+                rune::SharedSpans::Empty => rich(code, Vec::new()),
+                rune::SharedSpans::Shared(rc) => El::rich_shared(code, rc),
+                other => rich(code, other.into_vec()),
+            }
+            .text_highlights(highlights)
         } else {
             let spans = if shell.is_some() {
                 rune::text::CertifiedSpans::new()
@@ -387,9 +392,9 @@ impl Renderer<'_> {
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
     }
 
-    /// Cached shared `Rc<[Span]>` for settled code fences (returns `None` while an open streaming
-    /// fence is still growing so streaming fences keep reusing the incremental lexer frontier).
-    fn shared_syntax_spans(&self, code: &str, source: Option<&Source>) -> Option<std::rc::Rc<[Span]>> {
+    /// Cached shared spans for settled code fences (returns `None` while an open streaming fence
+    /// is still growing so streaming fences keep reusing the incremental lexer frontier).
+    fn shared_syntax_spans(&self, code: &str, source: Option<&Source>) -> Option<rune::SharedSpans> {
         let src = source.filter(|_| self.s.highlight)?;
         if self.streaming && src.open {
             return None;
@@ -397,17 +402,19 @@ impl Renderer<'_> {
         let lang = src.lang.as_deref();
         #[cfg(feature = "syntax")]
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Some(std::rc::Rc::from([]));
+            return Some(rune::SharedSpans::EMPTY);
         }
         #[cfg(not(feature = "syntax"))]
         if self.highlighter.is_builtin() {
-            return Some(std::rc::Rc::from([]));
+            return Some(rune::SharedSpans::EMPTY);
         }
         let prefix = code.get(..src.coloured)?;
         if prefix.is_empty() {
-            return Some(std::rc::Rc::from([]));
+            return Some(rune::SharedSpans::EMPTY);
         }
-        Some(self.highlighter.shared_spans(lang, prefix, &self.s.syntax, 0))
+        Some(rune::SharedSpans::from_shared(
+            self.highlighter.shared_spans(lang, prefix, &self.s.syntax, 0),
+        ))
     }
 
     /// Syntax [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`, classifying actual

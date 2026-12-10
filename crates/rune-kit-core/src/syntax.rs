@@ -424,7 +424,10 @@ impl Highlighter {
         }
         let highlights = self.highlight(lang, code);
         let spans: Rc<[rune::Span]> = theme.spans(&highlights, offset).into();
-        let bytes = code.len() + spans.len() * size_of::<rune::Span>() + 96;
+        let bytes = code.len()
+            + lang.map_or(0, str::len)
+            + spans.len() * size_of::<rune::Span>()
+            + 96;
         SHARED_SPAN_CACHE.with_borrow_mut(|c| {
             c.insert(
                 key,
@@ -592,6 +595,11 @@ pub(crate) fn hash_of(v: impl Hash) -> u64 {
 #[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_stats() -> (usize, usize) {
     CACHE.with_borrow(|c| (c.keys().count(), c.bytes()))
+}
+
+#[cfg(all(test, feature = "syntax"))]
+pub(crate) fn shared_span_cache_stats() -> (usize, usize, usize) {
+    SHARED_SPAN_CACHE.with_borrow(|c| (c.keys().count(), c.bytes(), c.gauge_bytes()))
 }
 
 #[cfg(all(test, feature = "syntax"))]

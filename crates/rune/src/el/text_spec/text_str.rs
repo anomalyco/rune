@@ -1,8 +1,8 @@
-//! Zero-allocation string storage ([`TextStr`]) for [`super::TextSpec::content`].
+//! Zero-allocation string storage ([`TextStr`]) for `TextSpec::content`.
 //!
 //! Matches `String`'s stack size (`24` bytes on 64-bit, `12` bytes on 32-bit/`wasm32`), keeping
-//! [`super::TextSpec`] at its locked 112-byte size while eliminating per-build heap allocations
-//! for `'static` slices, shared `Rc<str>` handles, and short inline strings.
+//! `TextSpec` at its locked 112-byte size while eliminating per-build heap allocations for
+//! `'static` slices, shared `Rc<str>` handles, and short inline strings.
 
 use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
@@ -19,7 +19,9 @@ const INLINE_CAP: usize = 22;
 const INLINE_CAP: usize = 10;
 
 /// Opaque inline UTF-8 storage carried by [`TextStr::Inline`].
-#[derive(Clone, Copy)]
+///
+/// Intentionally not `Copy` so `.secure()` zeroization never leaves implicit stack duplicates.
+#[derive(Clone)]
 pub struct InlineTextStr {
     len: u8,
     buf: [u8; INLINE_CAP],
@@ -55,7 +57,7 @@ impl fmt::Debug for InlineTextStr {
     }
 }
 
-/// Compact string storage for [`super::TextSpec::content`].
+/// Compact string storage for `TextSpec::content`.
 ///
 /// Exact same stack footprint as `String` (`24` bytes on 64-bit, `12` bytes on 32-bit/`wasm32`),
 /// while avoiding heap allocation for `'static` slices ([`TextStr::Static`]), shared `Rc<str>`
@@ -65,6 +67,10 @@ pub enum TextStr {
     /// Zero-allocation `'static` string slice.
     Static(&'static str),
     /// Zero-allocation, O(1)-clone reference-counted string.
+    ///
+    /// Shared `Rc<str>` allocations are immutable and cannot be volatile-zeroized in place under
+    /// `#![forbid(unsafe_code)]`; do not pass secret text as `Rc<str>` to `El::secure` (pass an
+    /// owned `String` instead).
     Shared(Rc<str>),
     /// Exact-fit heap-owned string slice.
     Owned(Box<str>),
@@ -87,10 +93,14 @@ impl TextStr {
         Self::Static(s)
     }
 
-    /// Wraps a shared `Rc<str>` with zero heap allocation and O(1) clones.
+    /// Wraps a shared `Rc<str>` with zero heap allocation and O(1) clones (`EMPTY` when empty).
+    ///
+    /// Because `Rc<str>` is shared and immutable (and cannot be volatile-zeroized in place under
+    /// `#![forbid(unsafe_code)]`), do not pass secret text as `Rc<str>` to `El::secure`; pass an
+    /// owned `String` instead.
     #[inline]
     pub fn from_shared(s: Rc<str>) -> Self {
-        Self::Shared(s)
+        if s.is_empty() { Self::EMPTY } else { Self::Shared(s) }
     }
 
     /// Allocates a dedicated heap-owned copy (empty strings stay [`Self::EMPTY`]).
@@ -165,25 +175,30 @@ impl TextStr {
     }
 
     /// Ensures non-empty content lives in a uniquely owned heap buffer so `.secure()` wiping
-    /// zeroizes and releases a dedicated allocation.
+    /// zeroizes and releases a dedicated allocation. Wipes any `Inline` bytes in place before
+    /// overwriting `*self` so no secret bytes survive in enum padding.
     pub(crate) fn materialize_owned(&mut self) {
         if matches!(self, Self::Owned(_)) {
             return;
         }
-        let s = self.as_str();
-        let next = if s.is_empty() { Self::EMPTY } else { Self::Owned(Box::from(s)) };
-        let old = std::mem::replace(self, next);
-        if let Self::Inline(mut inline) = old {
+        let next = {
+            let s = self.as_str();
+            if s.is_empty() { Self::EMPTY } else { Self::Owned(Box::from(s)) }
+        };
+        if let Self::Inline(inline) = self {
             inline.wipe();
         }
+        *self = next;
     }
 
-    /// Volatile-zeroizes any uniquely owned buffer and resets to [`Self::EMPTY`].
+    /// Volatile-zeroizes any uniquely owned buffer (wiping `Inline` bytes in place before
+    /// overwriting `*self`) and resets to [`Self::EMPTY`].
     pub(crate) fn wipe(&mut self) {
-        match std::mem::replace(self, Self::EMPTY) {
-            Self::Owned(b) => drop(crate::edit::Wiped(String::from(b))),
-            Self::Inline(mut inline) => inline.wipe(),
-            Self::Static(_) | Self::Shared(_) => {}
+        if let Self::Inline(inline) = self {
+            inline.wipe();
+        }
+        if let Self::Owned(b) = std::mem::replace(self, Self::EMPTY) {
+            drop(crate::edit::Wiped(String::from(b)));
         }
     }
 
@@ -221,7 +236,7 @@ impl Clone for TextStr {
             Self::Static(s) => Self::Static(s),
             Self::Shared(rc) => Self::Shared(Rc::clone(rc)),
             Self::Owned(b) => Self::Owned(b.clone()),
-            Self::Inline(inline) => Self::Inline(*inline),
+            Self::Inline(inline) => Self::Inline(inline.clone()),
         }
     }
 }
@@ -350,7 +365,18 @@ impl From<&mut str> for TextStr {
 impl From<String> for TextStr {
     #[inline]
     fn from(s: String) -> Self {
-        if s.is_empty() { Self::EMPTY } else { Self::Owned(s.into_boxed_str()) }
+        if s.is_empty() {
+            if s.capacity() > 0 {
+                drop(crate::edit::Wiped(s));
+            }
+            Self::EMPTY
+        } else if s.capacity() > s.len() {
+            let boxed: Box<str> = Box::from(s.as_str());
+            drop(crate::edit::Wiped(s));
+            Self::Owned(boxed)
+        } else {
+            Self::Owned(s.into_boxed_str())
+        }
     }
 }
 impl From<&String> for TextStr {
@@ -363,11 +389,11 @@ impl From<Box<str>> for TextStr {
 }
 impl From<Rc<str>> for TextStr {
     #[inline]
-    fn from(s: Rc<str>) -> Self { Self::Shared(s) }
+    fn from(s: Rc<str>) -> Self { Self::from_shared(s) }
 }
 impl From<&Rc<str>> for TextStr {
     #[inline]
-    fn from(s: &Rc<str>) -> Self { Self::Shared(Rc::clone(s)) }
+    fn from(s: &Rc<str>) -> Self { Self::from_shared(Rc::clone(s)) }
 }
 impl From<Cow<'_, str>> for TextStr {
     #[inline]
@@ -430,11 +456,11 @@ impl IntoTextStr for Box<str> {
 }
 impl IntoTextStr for Rc<str> {
     #[inline]
-    fn into_text_str(self) -> TextStr { TextStr::Shared(self) }
+    fn into_text_str(self) -> TextStr { TextStr::from_shared(self) }
 }
 impl IntoTextStr for &Rc<str> {
     #[inline]
-    fn into_text_str(self) -> TextStr { TextStr::Shared(Rc::clone(self)) }
+    fn into_text_str(self) -> TextStr { TextStr::from_shared(Rc::clone(self)) }
 }
 impl IntoTextStr for Cow<'_, str> {
     #[inline]
