@@ -5,12 +5,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use rune::{Direction, El, col, el, row, text};
-use rune_perf::live::CacheCounts;
 
 use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, StageSlice};
 use crate::ui::donut::resolve_stage_slices;
 use crate::ui::format::{
-    format_1, format_2, format_cache_pct, format_span_us, stage_pretty_label, stage_to_group_key,
+    format_1, format_1_key, format_2, format_2_key, format_cache_pct, format_cache_pct_key,
+    format_span_us, stage_pretty_label, stage_to_group_key,
 };
 use crate::ui::sections::right_cell;
 use crate::ui::snapshot::VerdictKind;
@@ -18,34 +18,6 @@ use crate::ui::theme::{PerfTheme, typo};
 use crate::ui::{
     PanelViewCtx, PerfAction, PerfSpanEntry, chart_el, ghost_button, h_rule, hash_spans, sep_dot,
 };
-
-#[inline]
-fn tenths_bucket(v: f64) -> i64 {
-    if !v.is_finite() {
-        return i64::MIN;
-    }
-    let q = (v * 10.0).round_ties_even() as i64;
-    if q == 0 { 0 } else { q }
-}
-
-#[inline]
-fn hundredths_bucket(v: f64) -> i64 {
-    if !v.is_finite() {
-        return i64::MIN;
-    }
-    let q = (v * 100.0).round_ties_even() as i64;
-    if q == 0 { 0 } else { q }
-}
-
-#[inline]
-fn cache_pct_bucket(counts: CacheCounts) -> Option<(u16, bool)> {
-    let total = counts.total();
-    let rate = counts.hit_rate().filter(|r| r.is_finite())?;
-    let pct = (rate * 100.0).clamp(0.0, 100.0);
-    let tenths = (pct * 10.0).round_ties_even() as u16;
-    let cold = total >= 50 && pct < 85.0;
-    Some((tenths, cold))
-}
 
 fn hash_stage_slices(
     slices: &[StageSlice],
@@ -55,13 +27,13 @@ fn hash_stage_slices(
 ) -> u64 {
     let mut h = DefaultHasher::new();
     slices.len().hash(&mut h);
-    center_ms.map(tenths_bucket).hash(&mut h);
-    hundredths_bucket(denom).hash(&mut h);
+    format_1_key(center_ms).hash(&mut h);
+    format_2_key(Some(denom)).hash(&mut h);
     active_culprit.hash(&mut h);
     for sl in slices {
         sl.key.hash(&mut h);
         sl.ramp.hash(&mut h);
-        hundredths_bucket(sl.ms).hash(&mut h);
+        format_2_key(Some(sl.ms)).hash(&mut h);
         let pct = if denom > 0.0 {
             ((sl.ms / denom) * 100.0).round() as u32
         } else {
@@ -195,9 +167,9 @@ pub(crate) fn render_stage_section<S: 'static>(
     let spans_ver = has_host_spans.then(|| (max_host_spans, hash_spans(ctx.attribution.spans), *theme));
     let caches_ver = show_caches.then(|| {
         (
-            cache_pct_bucket(w.caches.memo),
-            cache_pct_bucket(w.caches.paint),
-            cache_pct_bucket(w.caches.app),
+            format_cache_pct_key(w.caches.memo),
+            format_cache_pct_key(w.caches.paint),
+            format_cache_pct_key(w.caches.app),
             *theme,
         )
     });

@@ -60,7 +60,7 @@ const FONT_NAMES: [&str; 20] = [
 
 const MAIN_REGULAR_IDX: usize = 8;
 
-struct FontStore {
+pub(super) struct FontStore {
     pack: Vec<u8>,
     ranges: [Option<(usize, usize)>; 20],
     _lease: procwatch::Lease,
@@ -75,7 +75,7 @@ fn font_index(name: &str) -> Option<usize> {
 }
 
 fn load_font_store() -> Option<FontStore> {
-    let pack = miniz_oxide::inflate::decompress_to_vec_with_limit(
+    let mut pack = miniz_oxide::inflate::decompress_to_vec_with_limit(
         KATEX_FONTS_PACK_DEFLATE,
         MAX_FONT_PACK_BYTES,
     )
@@ -108,6 +108,7 @@ fn load_font_store() -> Option<FontStore> {
         }
         pos = data_end;
     }
+    pack.shrink_to_fit();
     let lease = super::cache::MATH_GAUGE.track(pack.capacity());
     Some(FontStore {
         pack,
@@ -128,19 +129,21 @@ fn font_store() -> Option<Arc<FontStore>> {
     Some(Arc::clone(guard.get_or_insert_with(|| loaded)))
 }
 
+/// Detaches the cached inflated KaTeX font pack under `FONTS`'s lock and returns it so the
+/// caller can drop the backing buffer and `MATH_GAUGE` lease outside any mutex.
+pub(super) fn take_font_store() -> Option<Arc<FontStore>> {
+    FONTS.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// Drops the cached inflated KaTeX font pack, returning its heap bytes and `MATH_GAUGE` lease.
 /// Re-inflates lazily on the next math rasterisation.
 pub(super) fn clear_font_store() {
-    let dropped = {
-        let mut guard = FONTS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.take()
-    };
-    drop(dropped);
+    drop(take_font_store());
 }
 
 /// Serializes math unit tests that assert on process-wide `FONTS` load/clear state.
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-pub(super) static FONT_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static FONT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(super) fn font_store_bytes() -> usize {

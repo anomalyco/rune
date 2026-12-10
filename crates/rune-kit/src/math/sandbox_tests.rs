@@ -340,3 +340,68 @@ fn worker_hibernate_and_respawn_never_drops_enqueued_jobs() {
     assert!(settled, "race worker must cleanly hibernate after burst");
     assert_eq!(raster::font_store_bytes(), 0);
 }
+
+#[test]
+fn pending_rest_is_preserved_when_job_queue_is_full() {
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    static FULL_DONE: Mutex<usize> = Mutex::new(0);
+    static FULL_CV: Condvar = Condvar::new();
+    static FULL_SLOT: Mutex<WorkerSlot> = Mutex::new(WorkerSlot::new(IdlePolicy {
+        instance_idle: Duration::from_secs(30),
+        worker_idle: Duration::from_secs(60),
+    }));
+
+    fn on_done(_key: MathKey, _rendered: Option<Rasterized>) {
+        let mut count = FULL_DONE.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        FULL_CV.notify_all();
+    }
+
+    {
+        let mut guard = FULL_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        guard.on_finish = Some(on_done);
+    }
+
+    // Saturate the bounded channel with lightweight invalid/short inputs, then request rest while
+    // `try_send(WorkerMsg::Rest)` may hit `Full`: `RestFlag::Pending` must hibernate the worker
+    // immediately after the queued jobs drain (without waiting 30 s / 60 s).
+    let mut accepted = 0usize;
+    for i in 0..(MAX_QUEUED_JOBS + 4) {
+        let src = format!("x_{i}");
+        let key = MathKey::new(&src, 14.0, Color::WHITE, 1.0);
+        if enqueue_with(
+            &FULL_SLOT,
+            Job { key, em_pt: 14.0, ink: Color::WHITE, scale: 1.0 },
+        ) {
+            accepted += 1;
+        }
+    }
+    assert!(accepted >= MAX_QUEUED_JOBS);
+    request_rest_with(&FULL_SLOT);
+
+    {
+        let mut guard = FULL_DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = rune::time::now() + Duration::from_secs(10);
+        while *guard < accepted {
+            let rem = deadline.saturating_duration_since(rune::time::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (g, _) = FULL_CV
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+        assert_eq!(*guard, accepted, "all queued jobs must finish before rest hibernation");
+    }
+
+    let hibernated = wait_until(Duration::from_secs(3), || {
+        let g = FULL_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(g.state, WorkerState::Stopped) && g.sandbox_bytes == 0
+    });
+    assert!(
+        hibernated,
+        "pending rest sent while queue was full must hibernate worker as soon as queue drains"
+    );
+    assert_eq!(raster::font_store_bytes(), 0);
+}

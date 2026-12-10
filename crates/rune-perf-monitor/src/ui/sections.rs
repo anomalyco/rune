@@ -5,7 +5,10 @@ use rune::{Direction, El, col, el, row, text};
 
 use crate::Capture;
 use crate::ui::charts::{ChartOpts, PerfChartKind};
-use crate::ui::format::{format_1, format_activity, format_alloc_mean, format_bin_short};
+use crate::ui::format::{
+    format_1, format_1_key, format_activity, format_alloc_mean, format_alloc_mean_key,
+    format_bin_short,
+};
 use crate::ui::ring::DEFAULT_BUDGET_MS;
 use crate::ui::snapshot::{BinMetrics, VerdictKind};
 use crate::ui::theme::typo;
@@ -18,26 +21,6 @@ fn bin_key(bin: Option<BinMetrics>) -> Option<(u64, bool)> {
     let b = bin.filter(|b| b.lower_ms.is_finite())?;
     let lower = if b.lower_ms == 0.0 { 0.0 } else { b.lower_ms };
     Some((lower.to_bits(), b.upper_exclusive_ms.is_none()))
-}
-
-#[inline]
-fn input_ms_bucket(v: Option<f64>) -> Option<i64> {
-    let v = v.filter(|x| x.is_finite())?;
-    let q = (v * 10.0).round_ties_even() as i64;
-    Some(if q == 0 { 0 } else { q })
-}
-
-#[inline]
-fn alloc_mean_bucket(mean_bytes: Option<f64>) -> (u8, u64) {
-    let Some(bytes) = mean_bytes.filter(|v| v.is_finite() && *v >= 0.0) else {
-        return (0, 0);
-    };
-    let kb = bytes / 1024.0;
-    if kb >= 1024.0 {
-        (2, ((kb / 1024.0) * 10.0).round_ties_even() as u64)
-    } else {
-        (1, kb.round() as u64)
-    }
 }
 
 pub(crate) fn right_cell(w: f32, child: El) -> El {
@@ -177,14 +160,18 @@ pub(crate) fn render_frame_section<S: 'static>(
     let budget_f = budget as f32;
     let kpi_ver = (
         bin_key(l.p995),
-        f32_canon_bits(budget_f),
+        budget.to_bits(),
         show_p50_p95,
         show_p50_p95.then(|| bin_key(l.p50)),
         show_p50_p95.then(|| bin_key(l.p95)),
         show_p99,
         show_p99.then(|| bin_key(l.p99)),
         show_input
-            .then(|| input_ms_bucket(w.latest_input_ms))
+            .then(|| {
+                w.latest_input_ms
+                    .filter(|v| v.is_finite())
+                    .map(|v| format_1_key(Some(v)))
+            })
             .flatten(),
         *theme,
     );
@@ -310,7 +297,7 @@ pub(crate) fn render_frame_section<S: 'static>(
         ctx.live_bars,
         static_rev,
         f32_canon_bits(ceil),
-        f32_canon_bits(budget_f),
+        budget.to_bits(),
         f32_canon_bits(ctx.budget_ms),
         exact_plot_h as i32,
         *theme,
@@ -322,7 +309,7 @@ pub(crate) fn render_frame_section<S: 'static>(
         ah as i32,
         *theme,
     );
-    let alloc_mean_ver = (alloc_mean_bucket(w.mean_alloc_bytes), *theme);
+    let alloc_mean_ver = (format_alloc_mean_key(w.mean_alloc_bytes), *theme);
     let charts_ver = (hist_ver, alloc_ver, alloc_mean_ver, f32_canon_bits(axis_w));
     let hist_and_alloc = rune::memo(format!("{key_prefix}-fplots"), charts_ver, || {
         let hist_row = rune::memo(format!("{key_prefix}-hist-row"), hist_ver, || {

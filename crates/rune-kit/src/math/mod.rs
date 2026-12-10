@@ -447,6 +447,19 @@ pub(crate) fn view(
         .child(scroller.child(img))
 }
 
+/// Serializes tests that inspect process-wide math `FONTS` / `WORKER` state.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn font_test_lock() -> &'static Mutex<()> {
+    &raster::FONT_TEST_LOCK
+}
+
+/// Drains and hibernates the global math worker and clears `FONTS` before releasing `font_test_lock`.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn hibernate_worker_for_test() {
+    sandbox::hibernate_for_test();
+    raster::clear_font_store();
+}
+
 /// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {

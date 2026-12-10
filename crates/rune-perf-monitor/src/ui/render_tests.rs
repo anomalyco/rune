@@ -794,62 +794,25 @@ fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
     let gen_cell = obs.drawn_gen();
     let start_gen = gen_cell.get();
 
-    // 18 frames at 6 ms intervals (~165 Hz over 102 ms):
-    // bumps immediately at t=0, then at t=36 ms and t=72 ms (3 bumps total), while keeping all 18 bars.
+    // 18 frames at 6 ms intervals (~165 Hz over 102 ms): bumps at t=0, 36, 72 ms (3 total), keeping all 18 bars.
     for i in 0..18u64 {
-        obs.observe_encoded_parts_for_test(
-            at_ms(base, i * 6),
-            i + 1,
-            FrameOutcome::Drawn,
-            Some(2.0),
-            Some(0.5),
-            None,
-            None,
-        );
+        obs.observe_encoded_parts_for_test(at_ms(base, i * 6), i + 1, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
     }
     assert_eq!(panel.live_ring_bars().len(), 18);
-    assert_eq!(
-        gen_cell.get() - start_gen,
-        3,
-        "165 Hz burst over 102 ms must pace passive drawn_gen bumps to ~30 Hz (33 ms)"
-    );
+    assert_eq!(gen_cell.get() - start_gen, 3, "165 Hz burst must pace drawn_gen bumps to ~30 Hz (33 ms)");
 
     // Ceiling step-up bumps drawn_gen immediately even inside the 33 ms pacing window (32 ms after t=72 ms).
     let before_spike = gen_cell.get();
-    obs.observe_encoded_parts_for_test(
-        at_ms(base, 104),
-        19,
-        FrameOutcome::Drawn,
-        Some(24.0),
-        Some(2.0),
-        None,
-        None,
-    );
+    obs.observe_encoded_parts_for_test(at_ms(base, 104), 19, FrameOutcome::Drawn, Some(24.0), Some(2.0), None, None);
     assert!(panel.ceil_ms() > 8.0);
-    assert_eq!(
-        gen_cell.get(),
-        before_spike + 1,
-        "ceiling step-up must bypass 33 ms pacing immediately"
-    );
+    assert_eq!(gen_cell.get(), before_spike + 1, "ceiling step-up must bypass 33 ms pacing");
 
     // Trailing frame inside the 33 ms window buffers in Pending, then flushes on Publish.
-    obs.observe_encoded_parts_for_test(
-        at_ms(base, 110),
-        20,
-        FrameOutcome::Drawn,
-        Some(2.0),
-        Some(0.5),
-        None,
-        None,
-    );
+    obs.observe_encoded_parts_for_test(at_ms(base, 110), 20, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
     assert_eq!(gen_cell.get(), before_spike + 1);
     let pub_out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
     assert!(pub_out.changed);
-    assert_eq!(
-        gen_cell.get(),
-        before_spike + 2,
-        "snapshot publish must flush buffered trailing bars"
-    );
+    assert_eq!(gen_cell.get(), before_spike + 2, "snapshot publish must flush buffered trailing bars");
 
     // Control::Clear resets pacing and bumps drawn_gen immediately.
     panel.control(Control::Clear, at_ms(base, 410), &feed);
@@ -947,4 +910,65 @@ fn steady_1hz_ticks_keep_memos_valid_and_chart_trays_layer_free() {
         assert!(rt.stale_memo_reuses().is_empty());
         rt.state.panel.close();
     }
+}
+
+#[test]
+fn memo_format_keys_match_binary64_tie_rounding_and_seeded_sparklines() {
+    use super::format::{
+        format_1_key, format_2_key, format_alloc_mean_key, format_bytes_mb_key,
+        format_cache_pct_key,
+    };
+
+    let samples = [
+        None, Some(f64::NAN), Some(-0.0), Some(0.0), Some(0.04), Some(0.05),
+        Some(0.15), Some(0.24), Some(0.25), Some(0.35), Some(0.015), Some(1.25), Some(f64::MAX),
+    ];
+    for a in samples {
+        for b in samples {
+            assert_eq!(format_1(a) == format_1(b), format_1_key(a) == format_1_key(b), "{a:?} vs {b:?}");
+            assert_eq!(format_2(a) == format_2(b), format_2_key(a) == format_2_key(b), "{a:?} vs {b:?}");
+            assert_eq!(format_alloc_mean(a) == format_alloc_mean(b), format_alloc_mean_key(a) == format_alloc_mean_key(b), "{a:?} vs {b:?}");
+        }
+    }
+    assert_ne!(format_bytes_mb_key(None), format_bytes_mb_key(Some(0)));
+    assert_eq!(format_bytes_mb_key(Some(140 << 20)), format_bytes_mb_key(Some((140 << 20) + 128)));
+    assert_eq!(format_cache_pct(CacheCounts::new(90, 10)).1, format_cache_pct_key(CacheCounts::new(90, 10)).1);
+
+    // Step seeded snapshots across 0.04 -> 0.05, 0.15 -> 0.24, and an earlier-sample sparkline edit
+    // under strict memo verification so any key/string mismatch would panic immediately.
+    let mk_snap = |input_ms: f64, stage_ms: f64, early_mb: u64| {
+        let mut s = PanelSnapshot::default();
+        s.window.latest_input_ms = Some(input_ms);
+        s.window.latency.mean_ms = Some(stage_ms);
+        s.window.mean_stages = Some(StageBreakdown {
+            group_ms: [
+                ("host", stage_ms), ("view", 0.0), ("layout", 0.0), ("text", 0.0),
+                ("paint", 0.0), ("encodeSubmit", 0.0), ("pacing", 0.0), ("other", 0.0),
+            ],
+        });
+        s.process.status = ProcessStatus::Available;
+        s.process.samples = vec![
+            MemoryPoint { at_ms: 0.0, resident_bytes: Some(early_mb << 20), heap_live_bytes: Some(64 << 20), ..MemoryPoint::default() },
+            MemoryPoint { at_ms: 1_000.0, resident_bytes: Some(140 << 20), heap_live_bytes: Some(64 << 20), ..MemoryPoint::default() },
+        ];
+        std::rc::Rc::new(s)
+    };
+
+    let mut panel = PerfPanelState::default().with_layout(PerfLayout::BottomFull);
+    panel.install_seeded(mk_snap(0.04, 0.04, 120));
+    let mut rt = Runtime::new(
+        ParityHarness { panel, rtl: false, auto_compact: true, viewport_override: None, close_hint: None },
+        parity_view,
+        (1_100.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
+    rt.frame(0.0);
+    for (in_ms, stg_ms, early_mb) in [(0.05, 0.05, 120), (0.15, 0.15, 120), (0.24, 0.24, 150)] {
+        rt.state.panel.install_seeded(mk_snap(in_ms, stg_ms, early_mb));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.stale_memo_reuses().is_empty());
+    }
+    rt.state.panel.close();
 }

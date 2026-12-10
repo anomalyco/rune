@@ -60,6 +60,8 @@ pub(super) struct Sandbox {
     engine: Engine,
     module: Module,
     slot: Option<(Store<HostState>, Instance)>,
+    /// Estimated heap footprint of the compiled `wasmi` `Engine`/`Module`, approximated from the
+    /// inflated `.wasm` byte length (~810 KiB); `wasmi` does not expose exact internal IR bytes.
     module_bytes: usize,
     lease: procwatch::Lease,
 }
@@ -313,11 +315,18 @@ enum WorkerMsg {
     Rest,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestFlag {
+    None,
+    Pending,
+}
+
 enum WorkerState {
     Stopped,
     Running {
         worker_id: u64,
         tx: mpsc::SyncSender<WorkerMsg>,
+        rest: RestFlag,
     },
 }
 
@@ -365,15 +374,22 @@ fn spawn_and_send(guard: &mut WorkerSlot, slot: &'static Mutex<WorkerSlot>, job:
     if spawned.is_err() {
         return false;
     }
-    guard.state = WorkerState::Running { worker_id, tx };
+    guard.state = WorkerState::Running {
+        worker_id,
+        tx,
+        rest: RestFlag::None,
+    };
     true
 }
 
 fn enqueue_with(slot: &'static Mutex<WorkerSlot>, job: Job) -> bool {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    match &guard.state {
-        WorkerState::Running { tx, .. } => match tx.try_send(WorkerMsg::Job(job)) {
-            Ok(()) => true,
+    match &mut guard.state {
+        WorkerState::Running { tx, rest, .. } => match tx.try_send(WorkerMsg::Job(job)) {
+            Ok(()) => {
+                *rest = RestFlag::None;
+                true
+            }
             Err(mpsc::TrySendError::Full(_)) => false,
             Err(mpsc::TrySendError::Disconnected(WorkerMsg::Job(j))) => {
                 guard.state = WorkerState::Stopped;
@@ -386,10 +402,25 @@ fn enqueue_with(slot: &'static Mutex<WorkerSlot>, job: Job) -> bool {
 }
 
 fn request_rest_with(slot: &'static Mutex<WorkerSlot>) {
-    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if let WorkerState::Running { tx, .. } = &guard.state {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let WorkerState::Running { tx, rest, .. } = &mut guard.state {
+        // Record pending rest even when the bounded job channel is full so hibernation still runs
+        // once queued jobs drain.
+        *rest = RestFlag::Pending;
         tx.try_send(WorkerMsg::Rest).ok();
     }
+}
+
+fn has_pending_rest(slot: &'static Mutex<WorkerSlot>, worker_id: u64) -> bool {
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(
+        guard.state,
+        WorkerState::Running {
+            worker_id: id,
+            rest: RestFlag::Pending,
+            ..
+        } if id == worker_id
+    )
 }
 
 #[cfg(test)]
@@ -400,6 +431,14 @@ fn record_sandbox_bytes(slot: &'static Mutex<WorkerSlot>, worker_id: u64, bytes:
     }
 }
 
+#[cfg(test)]
+fn clear_sandbox_bytes_after_drop(slot: &'static Mutex<WorkerSlot>, worker_id: u64) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.next_id == worker_id && matches!(guard.state, WorkerState::Stopped) {
+        guard.sandbox_bytes = 0;
+    }
+}
+
 fn run_job(
     slot: &'static Mutex<WorkerSlot>,
     worker_id: u64,
@@ -407,14 +446,30 @@ fn run_job(
     job: Job,
     on_finish: fn(MathKey, Option<Rasterized>),
 ) {
-    let res = sandbox
-        .as_mut()
-        .and_then(|sb| sb.render_one(&job.key.src, job.em_pt, job.ink, job.scale));
+    let Job {
+        key,
+        em_pt,
+        ink,
+        scale,
+    } = job;
+    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sandbox
+            .as_mut()
+            .and_then(|sb| sb.render_one(&key.src, em_pt, ink, scale))
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            if let Some(sb) = sandbox.as_mut() {
+                sb.release_instance();
+            }
+            None
+        }
+    };
     #[cfg(test)]
     record_sandbox_bytes(slot, worker_id, sandbox.as_ref().map_or(0, Sandbox::live_bytes));
     #[cfg(not(test))]
     let _ = (slot, worker_id);
-    on_finish(job.key, res);
+    on_finish(key, res);
 }
 
 fn worker_loop(
@@ -434,7 +489,11 @@ fn worker_loop(
         let event = match rx.recv_timeout(wait) {
             Ok(WorkerMsg::Job(job)) => {
                 run_job(slot, worker_id, &mut sandbox, job, on_finish);
-                IdleEvent::JobHandled
+                if has_pending_rest(slot, worker_id) {
+                    IdleEvent::Rest
+                } else {
+                    IdleEvent::JobHandled
+                }
             }
             Ok(WorkerMsg::Rest) => IdleEvent::Rest,
             Err(mpsc::RecvTimeoutError::Timeout) => IdleEvent::Timeout,
@@ -460,9 +519,11 @@ fn worker_loop(
                         wait = dur;
                     }
                     IdleEffect::TryHibernate => {
-                        let raced_job = {
+                        let (raced_job, dropped_sandbox, dropped_fonts) = {
                             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
                             let mut found = None;
+                            let mut sb_drop = None;
+                            let mut font_drop = None;
                             loop {
                                 match rx.try_recv() {
                                     Ok(WorkerMsg::Job(job)) => {
@@ -474,48 +535,58 @@ fn worker_loop(
                                         mpsc::TryRecvError::Empty
                                         | mpsc::TryRecvError::Disconnected,
                                     ) => {
-                                        drop(sandbox.take());
-                                        raster::clear_font_store();
+                                        sb_drop = sandbox.take();
                                         if matches!(
                                             guard.state,
                                             WorkerState::Running { worker_id: id, .. } if id == worker_id
                                         ) {
+                                            font_drop = raster::take_font_store();
                                             guard.state = WorkerState::Stopped;
-                                            #[cfg(test)]
-                                            {
-                                                guard.sandbox_bytes = 0;
-                                            }
                                         }
                                         break;
                                     }
                                 }
                             }
-                            found
+                            (found, sb_drop, font_drop)
                         };
+                        // Drop `Sandbox` (`wasmi::Engine`/`Module`) and `FontStore` outside the
+                        // worker mutex so UI-thread `enqueue` never stalls on teardown.
+                        drop(dropped_sandbox);
+                        drop(dropped_fonts);
                         match raced_job {
                             Some(job) => {
                                 run_job(slot, worker_id, &mut sandbox, job, on_finish);
-                                pending = Some(IdleEvent::JobHandled);
+                                pending = Some(if has_pending_rest(slot, worker_id) {
+                                    IdleEvent::Rest
+                                } else {
+                                    IdleEvent::JobHandled
+                                });
                             }
                             None => {
+                                #[cfg(test)]
+                                clear_sandbox_bytes_after_drop(slot, worker_id);
                                 pending = Some(IdleEvent::HibernateCommitted);
                             }
                         }
                     }
                     IdleEffect::DropAndExit => {
-                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                        drop(sandbox.take());
-                        if matches!(
-                            guard.state,
-                            WorkerState::Running { worker_id: id, .. } if id == worker_id
-                        ) {
-                            raster::clear_font_store();
-                            guard.state = WorkerState::Stopped;
-                            #[cfg(test)]
-                            {
-                                guard.sandbox_bytes = 0;
+                        let (dropped_sandbox, dropped_fonts) = {
+                            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                            let sb_drop = sandbox.take();
+                            let mut font_drop = None;
+                            if matches!(
+                                guard.state,
+                                WorkerState::Running { worker_id: id, .. } if id == worker_id
+                            ) {
+                                font_drop = raster::take_font_store();
+                                guard.state = WorkerState::Stopped;
                             }
-                        }
+                            (sb_drop, font_drop)
+                        };
+                        drop(dropped_sandbox);
+                        drop(dropped_fonts);
+                        #[cfg(test)]
+                        clear_sandbox_bytes_after_drop(slot, worker_id);
                     }
                 }
             }
@@ -529,6 +600,22 @@ pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool 
 
 pub(super) fn request_rest() {
     request_rest_with(&WORKER);
+}
+
+#[cfg(test)]
+pub(super) fn hibernate_for_test() {
+    request_rest_with(&WORKER);
+    let deadline = rune::time::now() + Duration::from_secs(5);
+    while rune::time::now() < deadline {
+        let done = {
+            let guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(guard.state, WorkerState::Stopped) && guard.sandbox_bytes == 0
+        };
+        if done {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[cfg(test)]

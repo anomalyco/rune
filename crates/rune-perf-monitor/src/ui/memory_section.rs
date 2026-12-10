@@ -5,7 +5,8 @@ use rune::{Direction, El, Side, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind};
 use crate::ui::format::{
-    format_bytes_gauge, format_bytes_mb, format_rest_drop_mb, format_signed_rate,
+    format_bytes_gauge, format_bytes_mb, format_bytes_mb_key, format_rest_drop_mb,
+    format_signed_rate,
 };
 use crate::ui::snapshot::{
     MemoryBreakdown, PrimaryMemory, PrimaryMemoryKind, ProcessStatus, is_heap_exceeding_primary,
@@ -274,17 +275,7 @@ use crate::ui::{
     PanelViewCtx, PerfByteGauge, chart_el, chart_tray, f32_canon_bits, h_rule, hash_gauges, sep_dot,
 };
 
-#[inline]
-fn bytes_mb_bucket(bytes: Option<u64>) -> Option<(bool, u64)> {
-    let b = bytes?;
-    let mb = (b as f64) / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        let gb = mb / 1024.0;
-        Some((true, (gb * 100.0).round_ties_even() as u64))
-    } else {
-        Some((false, mb.round() as u64))
-    }
-}
+
 
 pub(crate) fn render_memory_section<S: 'static>(
     ctx: &PanelViewCtx<'_, S>,
@@ -421,9 +412,9 @@ pub(crate) fn render_memory_section<S: 'static>(
 
         let hero_ver = (
             pm.kind,
-            bytes_mb_bucket(pm.bytes),
+            format_bytes_mb_key(pm.bytes),
             show_hero_peak,
-            show_hero_peak.then(|| bytes_mb_bucket(pm.peak_bytes)),
+            show_hero_peak.then(|| format_bytes_mb_key(pm.peak_bytes)),
             *theme,
         );
         let latest_spark = p.latest().map(|s| {
@@ -437,7 +428,9 @@ pub(crate) fn render_memory_section<S: 'static>(
                 s.heap_live_bytes,
             )
         });
+        let static_pub = if ctx.live_bars { 0 } else { ctx.pub_rev };
         let spark_ver = (
+            static_pub,
             p.revision,
             p.samples.len(),
             latest_spark,
@@ -452,8 +445,8 @@ pub(crate) fn render_memory_section<S: 'static>(
                     pm.kind,
                     b.heap_pct,
                     b.overhead_pct,
-                    bytes_mb_bucket(Some(b.heap_bytes)),
-                    bytes_mb_bucket(Some(b.non_heap_bytes)),
+                    format_bytes_mb_key(Some(b.heap_bytes)),
+                    format_bytes_mb_key(Some(b.non_heap_bytes)),
                     f32_canon_bits(b.heap_frac.clamp(0.0, 1.0)),
                     *theme,
                 )
@@ -465,21 +458,21 @@ pub(crate) fn render_memory_section<S: 'static>(
             (
                 pm.kind,
                 pm.secondary_label,
-                bytes_mb_bucket(pm.bytes),
-                bytes_mb_bucket(pm.peak_bytes),
-                bytes_mb_bucket(pm.rss_bytes),
-                bytes_mb_bucket(pm.shared_bytes),
+                format_bytes_mb_key(pm.bytes),
+                format_bytes_mb_key(pm.peak_bytes),
+                format_bytes_mb_key(pm.rss_bytes),
+                format_bytes_mb_key(pm.shared_bytes),
             ),
             (
-                bytes_mb_bucket(pm.commit_bytes),
-                bytes_mb_bucket(pm.secondary_bytes),
-                bytes_mb_bucket(heap_u64),
+                format_bytes_mb_key(pm.commit_bytes),
+                format_bytes_mb_key(pm.secondary_bytes),
+                format_bytes_mb_key(heap_u64),
                 is_heap_exceeding_primary(&pm),
                 bd.map(|b| {
                     (
                         b.heap_pct,
                         b.overhead_pct,
-                        bytes_mb_bucket(Some(b.non_heap_bytes)),
+                        format_bytes_mb_key(Some(b.non_heap_bytes)),
                     )
                 }),
             ),

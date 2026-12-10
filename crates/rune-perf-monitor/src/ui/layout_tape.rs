@@ -467,7 +467,9 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                     s.anonymous_resident_bytes,
                 )
             });
+            let static_pub = if ctx.live_bars { 0 } else { ctx.pub_rev };
             let spark_ver = (
+                static_pub,
                 p.revision,
                 p.status,
                 p.samples.len(),
