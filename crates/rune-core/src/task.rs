@@ -84,14 +84,18 @@ impl Tidy {
         self.on_work_with(now, IDLE, IDLE_MIN_GAP)
     }
 
-    pub(crate) fn wait(self, now: crate::time::Instant, has_hook: bool) -> Option<Duration> {
+    pub(crate) fn due(self, has_hook: bool) -> Option<crate::time::Instant> {
         if !has_hook {
             return None;
         }
         match self {
             Self::Idle { .. } => None,
-            Self::Pending { due, .. } => Some(due.saturating_duration_since(now)),
+            Self::Pending { due, .. } => Some(due),
         }
+    }
+
+    pub(crate) fn wait(self, now: crate::time::Instant, has_hook: bool) -> Option<Duration> {
+        self.due(has_hook).map(|due| due.saturating_duration_since(now))
     }
 
     pub(crate) fn take_due(&mut self, now: crate::time::Instant, has_hook: bool) -> bool {
@@ -129,8 +133,11 @@ mod pool;
 mod queue;
 pub use queue::{Queue, queue};
 
-/// Sets how many idle worker threads the shared native task pool keeps alive indefinitely
-/// (`App::task_pool_keep_threads`). Ignored on the web.
+/// Sets an explicit idle-worker floor for the shared native task pool
+/// (`App::task_pool_keep_threads`), overriding the default policy (up to 2 warm workers that
+/// hibernate after 60 s with zero tasks). Passing `0` retires every worker after 10 s; passing
+/// `keep > 0` (including `2`) disables hibernation and keeps up to `keep` workers alive
+/// indefinitely. Ignored on the web.
 #[doc(hidden)]
 pub fn set_keep_threads(keep: usize) {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

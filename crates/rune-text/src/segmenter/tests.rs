@@ -1,5 +1,6 @@
-//! Unit tests for platform segmenter helpers (cross-platform) and macOS `libicucore`
-//! delegation (`#[cfg(target_os = "macos")]`).
+//! Unit tests for platform segmenter helpers and Windows lazy-loader state machine
+//! (cross-platform), macOS `libicucore` delegation (`#[cfg(target_os = "macos")]`), and Windows
+//! `icu.dll` delegation (`#[cfg(target_os = "windows")]`).
 
 use super::*;
 
@@ -209,6 +210,432 @@ fn word_ends_cross_platform_tailoring() {
     );
     let emoji = "😀😀 hi";
     assert_eq!(slices(emoji, &word_ends(emoji)), vec!["😀", "😀", " ", "hi"]);
+}
+
+#[test]
+fn mixed_script_digits_preserve_wb8_boundaries() {
+    let mut calls = 0usize;
+    for sample in ["1๑2", "1๑๒2", "a1๑2b", "1.๑", "a\u{0E31}b"] {
+        assert!(
+            complex_script_runs(sample).is_empty(),
+            "non-dictionary digits/marks must not start a complex run in {sample:?}",
+        );
+        let ends = words_with_complex_segmenter(sample, |_, _, _| {
+            calls += 1;
+            true
+        });
+        assert_eq!(slices(sample, &ends), vec![sample]);
+    }
+    assert_eq!(calls, 0);
+
+    // Thai letters flanking Thai digits keep the digits as one Numeric word between dictionary runs.
+    let mixed = "ภาษา๑๒๓ไทย";
+    let runs: Vec<(&str, &str)> = complex_script_runs(mixed)
+        .into_iter()
+        .map(|(s, e, lang)| (&mixed[s..e], lang))
+        .collect();
+    assert_eq!(runs, vec![("ภาษา", "th"), ("ไทย", "th")]);
+    let ends = words_with_complex_segmenter(mixed, |_, _, _| true);
+    assert_eq!(slices(mixed, &ends), vec!["ภาษา", "๑๒๓", "ไทย"]);
+}
+
+#[test]
+fn win32_complex_lang_mapping_and_metadata() {
+    use win32_state::ComplexLang;
+
+    let all = [
+        ("th", ComplexLang::Th),
+        ("lo", ComplexLang::Lo),
+        ("km", ComplexLang::Km),
+        ("my", ComplexLang::My),
+        ("ja", ComplexLang::Ja),
+    ];
+    assert_eq!(all.len(), ComplexLang::COUNT);
+    for (idx, (code, expected)) in all.into_iter().enumerate() {
+        assert_eq!(ComplexLang::from_language(code), Some(expected));
+        assert_eq!(expected as usize, idx);
+        assert_eq!(expected.locale().to_str().unwrap(), code);
+        assert!(!expected.sample().is_empty());
+        assert!(expected.task_name().starts_with("icu-warm-"));
+    }
+    for unknown in ["", "en", "fr", "zh", "ko", "TH"] {
+        assert_eq!(ComplexLang::from_language(unknown), None);
+    }
+}
+
+#[test]
+fn win32_lang_state_machine_transitions() {
+    use win32_state::{LangLoadEffect, LangLoadEvent, LangLoadState, step_lang_load};
+
+    // Unloaded -> Warming on first encounter, claiming exactly one background warm.
+    let mut s = LangLoadState::Unloaded;
+    assert_eq!(
+        step_lang_load(&mut s, LangLoadEvent::Encountered),
+        LangLoadEffect::SpawnWarmAndFallback,
+    );
+    assert_eq!(s, LangLoadState::Warming);
+
+    // Subsequent encounters while Warming stay Warming and fall back without spawning again.
+    assert_eq!(
+        step_lang_load(&mut s, LangLoadEvent::Encountered),
+        LangLoadEffect::Fallback,
+    );
+    assert_eq!(s, LangLoadState::Warming);
+
+    // Spawn failure rolls Warming back to Unloaded so a later encounter can retry.
+    assert_eq!(
+        step_lang_load(&mut s, LangLoadEvent::SpawnFailed),
+        LangLoadEffect::Fallback,
+    );
+    assert_eq!(s, LangLoadState::Unloaded);
+
+    // Retry claim -> WarmSucceeded -> Ready -> steady-state UseIcu.
+    assert_eq!(
+        step_lang_load(&mut s, LangLoadEvent::Encountered),
+        LangLoadEffect::SpawnWarmAndFallback,
+    );
+    assert_eq!(
+        step_lang_load(&mut s, LangLoadEvent::WarmSucceeded),
+        LangLoadEffect::UseIcu,
+    );
+    assert_eq!(s, LangLoadState::Ready);
+    assert_eq!(
+        step_lang_load(&mut s, LangLoadEvent::Encountered),
+        LangLoadEffect::UseIcu,
+    );
+    assert_eq!(s, LangLoadState::Ready);
+
+    // Unexpected events in Ready leave Ready intact.
+    assert_eq!(
+        step_lang_load(&mut s, LangLoadEvent::SpawnFailed),
+        LangLoadEffect::UseIcu,
+    );
+    assert_eq!(s, LangLoadState::Ready);
+    assert_eq!(
+        step_lang_load(&mut s, LangLoadEvent::WarmFailed),
+        LangLoadEffect::UseIcu,
+    );
+    assert_eq!(s, LangLoadState::Ready);
+
+    // Warming -> WarmFailed -> Unavailable (terminal fallback).
+    let mut u = LangLoadState::Unloaded;
+    assert_eq!(
+        step_lang_load(&mut u, LangLoadEvent::Encountered),
+        LangLoadEffect::SpawnWarmAndFallback,
+    );
+    assert_eq!(
+        step_lang_load(&mut u, LangLoadEvent::WarmFailed),
+        LangLoadEffect::Fallback,
+    );
+    assert_eq!(u, LangLoadState::Unavailable);
+    assert_eq!(
+        step_lang_load(&mut u, LangLoadEvent::Encountered),
+        LangLoadEffect::Fallback,
+    );
+    assert_eq!(u, LangLoadState::Unavailable);
+    assert_eq!(
+        step_lang_load(&mut u, LangLoadEvent::WarmSucceeded),
+        LangLoadEffect::Fallback,
+    );
+    assert_eq!(u, LangLoadState::Unavailable);
+
+    // Stale events in Unloaded stay Unloaded.
+    let mut idle = LangLoadState::Unloaded;
+    for ev in [
+        LangLoadEvent::SpawnFailed,
+        LangLoadEvent::WarmSucceeded,
+        LangLoadEvent::WarmFailed,
+    ] {
+        assert_eq!(step_lang_load(&mut idle, ev), LangLoadEffect::Fallback);
+        assert_eq!(idle, LangLoadState::Unloaded);
+    }
+}
+
+#[test]
+fn win32_lang_load_table_is_per_language_and_claims_once() {
+    use win32_state::{ComplexLang, LangLoadEffect, LangLoadEvent, LangLoadState, LangLoadTable};
+
+    let table = LangLoadTable::new();
+    let all = [
+        ComplexLang::Th,
+        ComplexLang::Lo,
+        ComplexLang::Km,
+        ComplexLang::My,
+        ComplexLang::Ja,
+    ];
+    for lang in all {
+        assert_eq!(table.state(lang), LangLoadState::Unloaded);
+    }
+
+    // Encountering Japanese only warms `Ja`; the other 4 languages stay Unloaded.
+    assert_eq!(
+        table.transition(ComplexLang::Ja, LangLoadEvent::Encountered),
+        LangLoadEffect::SpawnWarmAndFallback,
+    );
+    assert_eq!(table.state(ComplexLang::Ja), LangLoadState::Warming);
+    for other in [ComplexLang::Th, ComplexLang::Lo, ComplexLang::Km, ComplexLang::My] {
+        assert_eq!(table.state(other), LangLoadState::Unloaded);
+    }
+
+    // Second encounter while Warming falls back without re-claiming.
+    assert_eq!(
+        table.transition(ComplexLang::Ja, LangLoadEvent::Encountered),
+        LangLoadEffect::Fallback,
+    );
+
+    // Completing `Ja` switches only `Ja` to Ready.
+    assert_eq!(
+        table.transition(ComplexLang::Ja, LangLoadEvent::WarmSucceeded),
+        LangLoadEffect::UseIcu,
+    );
+    assert_eq!(table.state(ComplexLang::Ja), LangLoadState::Ready);
+    assert_eq!(
+        table.transition(ComplexLang::Ja, LangLoadEvent::Encountered),
+        LangLoadEffect::UseIcu,
+    );
+    for other in [ComplexLang::Th, ComplexLang::Lo, ComplexLang::Km, ComplexLang::My] {
+        assert_eq!(table.state(other), LangLoadState::Unloaded);
+    }
+
+    // Spawn failure on Thai rolls back to Unloaded, retry claims again, then WarmFailed marks
+    // Unavailable without disturbing `Ja` or untouched languages.
+    assert_eq!(
+        table.transition(ComplexLang::Th, LangLoadEvent::Encountered),
+        LangLoadEffect::SpawnWarmAndFallback,
+    );
+    assert_eq!(
+        table.transition(ComplexLang::Th, LangLoadEvent::SpawnFailed),
+        LangLoadEffect::Fallback,
+    );
+    assert_eq!(table.state(ComplexLang::Th), LangLoadState::Unloaded);
+    assert_eq!(
+        table.transition(ComplexLang::Th, LangLoadEvent::Encountered),
+        LangLoadEffect::SpawnWarmAndFallback,
+    );
+    assert_eq!(
+        table.transition(ComplexLang::Th, LangLoadEvent::WarmFailed),
+        LangLoadEffect::Fallback,
+    );
+    assert_eq!(table.state(ComplexLang::Th), LangLoadState::Unavailable);
+    assert_eq!(table.state(ComplexLang::Ja), LangLoadState::Ready);
+    for other in [ComplexLang::Lo, ComplexLang::Km, ComplexLang::My] {
+        assert_eq!(table.state(other), LangLoadState::Unloaded);
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn win32_lang_load_table_concurrent_encounter_claims_single_warm() {
+    use std::sync::{Arc, Barrier};
+    use win32_state::{ComplexLang, LangLoadEffect, LangLoadEvent, LangLoadState, LangLoadTable};
+
+    let table = Arc::new(LangLoadTable::new());
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let t = Arc::clone(&table);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            t.transition(ComplexLang::Km, LangLoadEvent::Encountered)
+        }));
+    }
+    let mut claimed = 0usize;
+    let mut fallbacks = 0usize;
+    for h in handles {
+        match h.join().unwrap() {
+            LangLoadEffect::SpawnWarmAndFallback => claimed += 1,
+            LangLoadEffect::Fallback => fallbacks += 1,
+            LangLoadEffect::UseIcu => panic!("unwarmed slot cannot transition to UseIcu"),
+        }
+    }
+    assert_eq!(claimed, 1, "exactly one caller must win the Unloaded -> Warming claim");
+    assert_eq!(fallbacks, threads - 1);
+    assert_eq!(table.state(ComplexLang::Km), LangLoadState::Warming);
+}
+
+#[test]
+fn win32_lang_load_table_defers_warm_until_first_frame_presented() {
+    use win32_state::{ComplexLang, LangLoadEffect, LangLoadEvent, LangLoadState, LangLoadTable};
+
+    // Pure ASCII/Latin launch: first_frame_presented() drains an empty bitmask (0 warms).
+    let ascii_only = LangLoadTable::new();
+    assert_eq!(ascii_only.pending_mask(), 0);
+    assert_eq!(ascii_only.mark_first_frame_presented(), 0);
+    assert_eq!(ascii_only.mark_first_frame_presented(), 0);
+
+    // Complex-script encounters before presentation record pending bits while leaving every slot
+    // Unloaded so cold launch never touches the Windows DLL loader lock.
+    let table = LangLoadTable::new();
+    assert_eq!(table.encounter(ComplexLang::Ja), LangLoadEffect::Fallback);
+    assert_eq!(table.encounter(ComplexLang::Ja), LangLoadEffect::Fallback);
+    assert_eq!(table.encounter(ComplexLang::Th), LangLoadEffect::Fallback);
+    assert_eq!(table.state(ComplexLang::Ja), LangLoadState::Unloaded);
+    assert_eq!(table.state(ComplexLang::Th), LangLoadState::Unloaded);
+    assert_eq!(
+        table.pending_mask(),
+        ComplexLang::Ja.bit() | ComplexLang::Th.bit(),
+    );
+
+    // Presentation opens the gate and drains only the languages seen during frame 1.
+    let pending = table.mark_first_frame_presented();
+    assert_eq!(pending, ComplexLang::Ja.bit() | ComplexLang::Th.bit());
+    assert_eq!(table.pending_mask(), 0);
+    assert_eq!(table.mark_first_frame_presented(), 0);
+
+    // Post-presentation encounters now claim Warming on demand per language.
+    assert_eq!(
+        table.encounter(ComplexLang::Ja),
+        LangLoadEffect::SpawnWarmAndFallback,
+    );
+    assert_eq!(table.state(ComplexLang::Ja), LangLoadState::Warming);
+    assert_eq!(table.state(ComplexLang::Lo), LangLoadState::Unloaded);
+
+    assert_eq!(
+        table.transition(ComplexLang::Ja, LangLoadEvent::WarmSucceeded),
+        LangLoadEffect::UseIcu,
+    );
+    assert_eq!(table.encounter(ComplexLang::Ja), LangLoadEffect::UseIcu);
+}
+
+#[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+mod win32_live {
+    use super::*;
+    use std::time::Duration;
+    use win32_state::{ComplexLang, LangLoadState};
+
+    fn wait_settled(lang: ComplexLang) -> LangLoadState {
+        let deadline = rune_core::time::now() + Duration::from_secs(5);
+        loop {
+            let state = super::super::win32::lang_state_for_test(lang);
+            if state != LangLoadState::Warming || rune_core::time::now() >= deadline {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn assert_dictionary_segments(text: &str, label: &str) {
+        let ends = words(text);
+        let parts = slices(text, &ends);
+        assert_eq!(ends.last(), Some(&text.len()), "{label}: must end at text.len()");
+        assert!(
+            parts.len() > 1,
+            "{label}: expected multi-word dictionary split, got single segment {parts:?}"
+        );
+        assert!(
+            parts.len() < text.chars().count(),
+            "{label}: expected dictionary grouping (fewer than {} chars), got {parts:?}",
+            text.chars().count()
+        );
+    }
+
+    #[test]
+    fn empty_and_ascii_fast_path() {
+        assert!(words("").is_empty());
+        assert!(word_ends("").is_empty());
+        let text = "can't foo.bar 1.5 v1.2.3 snake_case_name()";
+        assert_eq!(
+            slices(text, &word_ends(text)),
+            vec!["can't", " ", "foo", ".", "bar", " ", "1.5", " ", "v1.2.3", " ", "snake_case_name", "(", ")"]
+        );
+    }
+
+    #[test]
+    fn install_is_lazy_and_idempotent() {
+        super::super::install();
+        super::super::install();
+        super::super::first_frame_presented();
+    }
+
+    #[test]
+    fn dictionary_words_filters_uax14_no_break_cases() {
+        // Open the cold-launch gate, trigger warming for Thai and Khmer, and wait for both slots
+        // to settle so UAX #14 filtering is exercised against live icu.dll boundaries when Ready.
+        super::super::first_frame_presented();
+        let mut out = Vec::new();
+        super::super::win32::dictionary_words("ภาษาไทย", "th", &mut out);
+        super::super::win32::dictionary_words("ភាសាខ្មែរ", "km", &mut out);
+        let th_state = wait_settled(ComplexLang::Th);
+        let km_state = wait_settled(ComplexLang::Km);
+        assert!(
+            matches!(th_state, LangLoadState::Ready | LangLoadState::Unavailable),
+            "expected Thai slot to settle, got {th_state:?}",
+        );
+        assert!(
+            matches!(km_state, LangLoadState::Ready | LangLoadState::Unavailable),
+            "expected Khmer slot to settle, got {km_state:?}",
+        );
+
+        out.clear();
+        super::super::win32::dictionary_words("\u{0E31}\u{0308}", "th", &mut out);
+        assert!(out.is_empty(), "marks-only Thai run must not break: {out:?}");
+
+        super::super::win32::dictionary_words("\u{17D6}\u{17D6}", "km", &mut out);
+        assert!(out.is_empty(), "Khmer non-starter pair must not break: {out:?}");
+
+        super::super::win32::dictionary_words("", "ja", &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn lazy_warm_and_dictionary_word_boundaries() {
+        // Trigger lazy background warm for Japanese and Thai without stalling the caller, then
+        // open the cold-launch gate (flushing any pre-presentation pending bits if not yet open).
+        let ja_sample = "私は日本語を話します";
+        let th_sample = "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย";
+        let initial_ja = words(ja_sample);
+        let initial_th = words(th_sample);
+        assert_eq!(initial_ja.last(), Some(&ja_sample.len()));
+        assert_eq!(initial_th.last(), Some(&th_sample.len()));
+        super::super::first_frame_presented();
+
+        let ja_state = wait_settled(ComplexLang::Ja);
+        let th_state = wait_settled(ComplexLang::Th);
+        assert!(
+            matches!(ja_state, LangLoadState::Ready | LangLoadState::Unavailable),
+            "expected Japanese slot to settle, got {ja_state:?}"
+        );
+        assert!(
+            matches!(th_state, LangLoadState::Ready | LangLoadState::Unavailable),
+            "expected Thai slot to settle, got {th_state:?}"
+        );
+
+        if ja_state == LangLoadState::Ready {
+            let jp_single = "xx 日本語 yy";
+            assert_eq!(slices(jp_single, &words(jp_single)), vec!["xx", " ", "日本語", " ", "yy"]);
+            assert_dictionary_segments(ja_sample, "Japanese");
+
+            // Exercise the uncached ubrk_open/ubrk_close fallback path directly.
+            let uncached = super::super::win32::word_bounds_uncached_for_test(
+                ja_sample,
+                ComplexLang::Ja,
+            )
+            .expect("uncached Japanese segmentation should succeed when icu.dll is ready");
+            assert!(!uncached.is_empty());
+        }
+
+        if th_state == LangLoadState::Ready {
+            assert_dictionary_segments(th_sample, "Thai");
+
+            // Exercise thread-local iterator reuse across varying lengths and surrogate pairs.
+            let long = th_sample.repeat(8);
+            let long_ends = words(&long);
+            assert_eq!(long_ends.last(), Some(&long.len()));
+            assert_eq!(slices(&long, &long_ends).concat(), long);
+
+            let short = "ภาษาไทย";
+            let short_ends = words(short);
+            assert_eq!(slices(short, &short_ends).concat(), short);
+
+            let mixed = "😀日本語𠮷ภาษาไทย🇯🇵";
+            let mixed_ends = words(mixed);
+            let mixed_parts = slices(mixed, &mixed_ends);
+            assert_eq!(mixed_parts.first(), Some(&"😀"));
+            assert_eq!(mixed_parts.concat(), mixed);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
