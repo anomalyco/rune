@@ -151,7 +151,13 @@ impl LottieImageAsset {
     /// Returns `None` for inline `data:` URIs or any path containing traversal (`..`), absolute
     /// prefixes, backslashes, drive colons, or control characters.
     pub fn relative_path(&self) -> Option<String> {
-        if self.path.trim().starts_with("data:") {
+        if self
+            .path
+            .trim()
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+        {
             return None;
         }
         let dir = self.dir.trim().trim_start_matches("./");
@@ -381,7 +387,12 @@ impl DotLottieArchive {
                     return Some(bytes);
                 }
                 if !asset.path.is_empty()
-                    && !asset.path.trim().starts_with("data:")
+                    && !asset
+                        .path
+                        .trim()
+                        .as_bytes()
+                        .get(..5)
+                        .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
                     && let Ok(Some(bytes)) = self.image_bytes(&asset.path)
                 {
                     return Some(bytes);
@@ -560,7 +571,7 @@ pub(super) fn decode_data_uri_image(
     max_bytes: usize,
 ) -> Result<Option<(String, Arc<[u8]>)>, LottieError> {
     let trimmed = uri.trim();
-    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+    if !trimmed.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"data:")) {
         return Ok(None);
     }
     let rest = &trimmed[5..];

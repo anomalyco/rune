@@ -46,6 +46,9 @@ impl LottieUrlPolicy {
     /// Default hardened policy: allows relative paths, local files on native, and `https://` to
     /// public hosts; blocks `http://`, private/loopback/metadata hosts, dangerous schemes,
     /// credentials in URLs, and path traversal.
+    ///
+    /// Because local files and relative paths are enabled on native targets, callers accepting
+    /// untrusted remote URLs should use [`Self::https_only`] instead.
     #[must_use]
     pub fn strict() -> Self {
         Self {
@@ -58,8 +61,8 @@ impl LottieUrlPolicy {
         }
     }
 
-    /// Remote HTTPS-only policy: rejects `file://`, relative paths, cleartext `http://`, and
-    /// private/loopback/metadata hosts.
+    /// Recommended policy for untrusted remote URLs: allows only `https://` to public hosts and
+    /// rejects `file://`, relative paths, cleartext `http://`, and private/loopback/metadata hosts.
     #[must_use]
     pub fn https_only() -> Self {
         Self {
@@ -450,12 +453,19 @@ fn is_private_v4(v4: Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || v4.is_multicast()
         || v4.is_documentation()
+        // "This network" (0.0.0.0/8)
+        || o[0] == 0
         // Shared Address Space / CGNAT (100.64.0.0/10)
         || (o[0] == 100 && (o[1] & 0xc0) == 64)
         // Benchmarking (198.18.0.0/15)
         || (o[0] == 198 && (o[1] & 0xfe) == 18)
         // Reserved / future use (240.0.0.0/4)
         || o[0] >= 240
+}
+
+#[inline]
+fn ipv4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new((hi >> 8) as u8, (hi & 0xff) as u8, (lo >> 8) as u8, (lo & 0xff) as u8)
 }
 
 fn is_private_v6(v6: Ipv6Addr) -> bool {
@@ -468,15 +478,22 @@ fn is_private_v6(v6: Ipv6Addr) -> bool {
     let segs = v6.segments();
     // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`).
     if segs[..6] == [0; 6] {
-        let v4 = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        return is_private_v4(v4);
+        return is_private_v4(ipv4_from_u16_pair(segs[6], segs[7]));
+    }
+    // NAT64 well-known prefix (`64:ff9b::/96`).
+    if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return is_private_v4(ipv4_from_u16_pair(segs[6], segs[7]));
+    }
+    // 6to4 prefix (`2002::/16`).
+    if segs[0] == 0x2002 {
+        return is_private_v4(ipv4_from_u16_pair(segs[1], segs[2]));
     }
     let s0 = segs[0];
-    // Unique Local Addresses (fc00::/7), link-local (fe80::/10), site-local (fec0::/10).
-    (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80 || (s0 & 0xffc0) == 0xfec0
+    // Unique Local Addresses (fc00::/7), link-local (fe80::/10), site-local (fec0::/10),
+    // Teredo tunneling (2001::/32), and documentation (2001:db8::/32).
+    (s0 & 0xfe00) == 0xfc00
+        || (s0 & 0xffc0) == 0xfe80
+        || (s0 & 0xffc0) == 0xfec0
+        || (s0 == 0x2001 && segs[1] == 0x0000)
+        || (s0 == 0x2001 && segs[1] == 0x0db8)
 }

@@ -510,9 +510,11 @@ impl LottieCache {
     ///
     /// Enforces scheme and SSRF validation before reading any file or issuing any request. On
     /// native, local paths and `file://` URLs load off the UI thread while remote `https://` URLs
-    /// require [`Self::load_url_with_fetcher`] or [`Self::load_async`]. On web (`wasm32`),
-    /// validated URLs fetch via Rune's size-capped, timeout-guarded browser `fetch` pipeline and
-    /// abort automatically when all handles drop.
+    /// require [`Self::load_url_with_fetcher`] or [`Self::load_async`]. When `url` comes from
+    /// untrusted remote input, configure or pass [`LottieUrlPolicy::https_only`] so local files and
+    /// relative paths are disallowed. On web (`wasm32`), validated URLs fetch via Rune's
+    /// size-capped, timeout-guarded browser `fetch` pipeline and abort automatically when all
+    /// handles drop.
     pub fn url(&self, url: &str) -> Lottie {
         self.url_with_policy(url, None, &self.config.url_policy)
     }
@@ -551,7 +553,11 @@ impl LottieCache {
 
     /// Validates `url` against `policy` (blocking disallowed schemes, credentials, and
     /// private/loopback/metadata SSRF hosts before `fetcher` is ever invoked), then runs
-    /// `fetcher` off the UI thread, caches the parsed animation, and wakes the app.
+    /// `fetcher(validated_url, max_archive_bytes)` off the UI thread, re-checks the returned byte
+    /// length against `max_archive_bytes`, caches the parsed animation, and wakes the app.
+    ///
+    /// Pass [`LottieUrlPolicy::https_only`] when `url` comes from untrusted remote input so local
+    /// `file://` and relative paths are rejected.
     pub fn load_url_with_fetcher<F>(
         &self,
         url: &str,
@@ -560,7 +566,7 @@ impl LottieCache {
         fetcher: F,
     ) -> Lottie
     where
-        F: FnOnce(&str) -> Result<Arc<[u8]>, LottieError> + Send + 'static,
+        F: FnOnce(&str, usize) -> Result<Arc<[u8]>, LottieError> + Send + 'static,
     {
         let id = url_cache_id(url, animation_id, &self.config.limits, self.config.image_limits);
         let target = match policy.validate(url) {

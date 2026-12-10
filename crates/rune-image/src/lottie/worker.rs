@@ -16,7 +16,7 @@ use super::cache::CacheInner;
 use super::handle::{LoadedLottie, Lottie, State};
 
 type AssetResolver = Box<dyn FnMut(&LottieImageAsset) -> Option<Arc<[u8]>> + Send>;
-type UrlFetcher = Box<dyn FnOnce(&str) -> Result<Arc<[u8]>, LottieError> + Send>;
+type UrlFetcher = Box<dyn FnOnce(&str, usize) -> Result<Arc<[u8]>, LottieError> + Send>;
 type ByteLoader = Box<dyn FnOnce() -> Result<Arc<[u8]>, LottieError> + Send>;
 
 pub(crate) enum LoadInput {
@@ -105,7 +105,7 @@ impl LoadSpec {
                 "{url}: only web fetches remote URLs automatically; on native use LottieCache::load_url_with_fetcher or load_async"
             ))),
             LoadInput::FetchedUrl(url, fetcher) => {
-                let bytes = match fetcher(&url) {
+                let bytes = match fetcher(&url, limits.max_archive_bytes) {
                     Ok(b) => b,
                     Err(e) => return Some(Err(e)),
                 };

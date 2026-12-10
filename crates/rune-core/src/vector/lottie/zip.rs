@@ -10,11 +10,11 @@
 //! - Compression ratio ceiling (`max_compression_ratio`) enforced on both declared and actual
 //!   inflated byte counts
 //! - Strict UTF-8 relative path validation rejecting `..`, `.`, leading `/`, backslashes `\`,
-//!   drive/scheme colons `:`, NUL/control characters, duplicate paths, symlinks, encrypted
-//!   entries, and Local-vs-Central-Directory header mismatches
+//!   drive/scheme colons `:`, NUL/control characters, duplicate paths, Unix/Darwin symlinks,
+//!   encrypted entries, overlapping entry ranges, and Local-vs-Central-Directory header mismatches
 //! - Exact CRC-32 verification for every extracted entry
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::deflate::{MIN_RATIO_CHECK_BYTES, crc32, inflate_raw_bounded};
@@ -186,10 +186,20 @@ pub(super) fn read_zip_archive(
         .filter(|&end| end <= eocd_pos)
         .ok_or_else(|| LottieError::InvalidArchive("central directory out of bounds".into()))?;
 
-    let mut files: HashMap<String, Arc<[u8]>> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
+    struct PendingEntry<'a> {
+        clean_path: String,
+        method: u16,
+        expected_crc: u32,
+        comp_size: usize,
+        uncomp_size: usize,
+        data_slice: &'a [u8],
+    }
+
+    let mut pending: Vec<PendingEntry<'_>> = Vec::with_capacity(entry_count);
+    let mut seen_paths: HashSet<String> = HashSet::with_capacity(entry_count);
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(entry_count);
     let mut pos = cd_start;
-    let mut total_decompressed: usize = 0;
+    let mut total_declared: usize = 0;
 
     for _ in 0..entry_count {
         if pos.checked_add(46).is_none_or(|end| end > cd_end) {
@@ -222,8 +232,9 @@ pub(super) fn read_zip_archive(
                 "unsupported zip compression method: {method}"
             )));
         }
-        // Reject Unix symlinks (S_IFLNK = 0o120000 in upper 16 bits of external attributes).
-        if (version_made >> 8) == 3 && ((ext_attr >> 16) & 0o17_0000) == 0o12_0000 {
+        // Reject Unix (3) and Darwin/macOS (19) symlinks (S_IFLNK = 0o120000 in upper 16 bits of
+        // external attributes).
+        if matches!(version_made >> 8, 3 | 19) && ((ext_attr >> 16) & 0o17_0000) == 0o12_0000 {
             return Err(LottieError::ArchivePathTraversal(
                 "symbolic link entries are forbidden in .lottie archives".into(),
             ));
@@ -255,95 +266,46 @@ pub(super) fn read_zip_archive(
                 max: limits.max_entry_bytes,
             });
         }
-        let next_total_declared = total_decompressed
+        total_declared = total_declared
             .checked_add(uncomp_size)
             .ok_or(LottieError::ArchiveSizeLimitExceeded {
                 bytes: usize::MAX,
                 max: limits.max_total_decompressed_bytes,
             })?;
-        if next_total_declared > limits.max_total_decompressed_bytes {
+        if total_declared > limits.max_total_decompressed_bytes {
             return Err(LottieError::ArchiveSizeLimitExceeded {
-                bytes: next_total_declared,
+                bytes: total_declared,
                 max: limits.max_total_decompressed_bytes,
             });
         }
         check_ratio(comp_size, uncomp_size, limits.max_compression_ratio)?;
 
+        let (data_slice, data_end) = validate_lfh_and_slice(
+            bytes,
+            lfh_offset,
+            cd_start,
+            raw_name_bytes,
+            method,
+            expected_crc,
+            comp_u32,
+            uncomp_u32,
+        )?;
+        intervals.push((lfh_offset, data_end));
+
         if let Some(clean_path) = normalized {
-            if files.contains_key(&clean_path) {
+            if !seen_paths.insert(clean_path.clone()) {
                 return Err(LottieError::InvalidArchive(format!(
                     "duplicate zip archive entry: {clean_path}"
                 )));
             }
-
-            let data_slice = validate_lfh_and_slice(
-                bytes,
-                lfh_offset,
-                cd_start,
-                raw_name_bytes,
+            pending.push(PendingEntry {
+                clean_path,
                 method,
                 expected_crc,
-                comp_u32,
-                uncomp_u32,
-            )?;
-
-            let remaining_budget = limits
-                .max_total_decompressed_bytes
-                .saturating_sub(total_decompressed);
-            let entry_cap = limits.max_entry_bytes.min(remaining_budget);
-
-            let inflated = match method {
-                METHOD_STORE => {
-                    if comp_size != uncomp_size {
-                        return Err(LottieError::InvalidArchive(
-                            "stored zip entry size mismatch".into(),
-                        ));
-                    }
-                    if data_slice.len() > entry_cap {
-                        return Err(LottieError::ArchiveSizeLimitExceeded {
-                            bytes: data_slice.len(),
-                            max: entry_cap,
-                        });
-                    }
-                    data_slice.to_vec()
-                }
-                METHOD_DEFLATE => {
-                    let ratio_cap = if limits.max_compression_ratio > 0 {
-                        comp_size
-                            .saturating_mul(limits.max_compression_ratio)
-                            .max(MIN_RATIO_CHECK_BYTES)
-                    } else {
-                        usize::MAX
-                    };
-                    let hard_cap = entry_cap.min(ratio_cap);
-                    let out = inflate_raw_bounded(data_slice, hard_cap, comp_size, limits)?;
-                    if out.len() != uncomp_size {
-                        return Err(LottieError::InvalidArchive(format!(
-                            "zip entry {clean_path} decompressed size mismatch"
-                        )));
-                    }
-                    out
-                }
-                _ => unreachable!(),
-            };
-
-            check_ratio(comp_size, inflated.len(), limits.max_compression_ratio)?;
-            if crc32(&inflated) != expected_crc {
-                return Err(LottieError::InvalidArchive(format!(
-                    "CRC-32 mismatch for zip entry: {clean_path}"
-                )));
-            }
-
-            total_decompressed = total_decompressed
-                .checked_add(inflated.len())
-                .filter(|&n| n <= limits.max_total_decompressed_bytes)
-                .ok_or(LottieError::ArchiveSizeLimitExceeded {
-                    bytes: usize::MAX,
-                    max: limits.max_total_decompressed_bytes,
-                })?;
-
-            order.push(clean_path.clone());
-            files.insert(clean_path, Arc::from(inflated));
+                comp_size,
+                uncomp_size,
+                data_slice,
+            });
         }
 
         pos = next_pos;
@@ -353,6 +315,91 @@ pub(super) fn read_zip_archive(
         return Err(LottieError::InvalidArchive(
             "central directory length mismatch".into(),
         ));
+    }
+
+    // Reject Fifield-style overlapping-entry ZIP bombs before inflating any entry payload.
+    intervals.sort_unstable();
+    for pair in intervals.windows(2) {
+        let prev_end = pair[0].1;
+        let start = pair[1].0;
+        if prev_end > start {
+            return Err(LottieError::InvalidArchive(
+                "overlapping zip archive entries are forbidden".into(),
+            ));
+        }
+    }
+
+    let mut files: HashMap<String, Arc<[u8]>> = HashMap::with_capacity(pending.len());
+    let mut order: Vec<String> = Vec::with_capacity(pending.len());
+    let mut total_decompressed: usize = 0;
+
+    for entry in pending {
+        let PendingEntry {
+            clean_path,
+            method,
+            expected_crc,
+            comp_size,
+            uncomp_size,
+            data_slice,
+        } = entry;
+
+        let remaining_budget = limits
+            .max_total_decompressed_bytes
+            .saturating_sub(total_decompressed);
+        let entry_cap = limits.max_entry_bytes.min(remaining_budget);
+
+        let inflated = match method {
+            METHOD_STORE => {
+                if comp_size != uncomp_size {
+                    return Err(LottieError::InvalidArchive(
+                        "stored zip entry size mismatch".into(),
+                    ));
+                }
+                if data_slice.len() > entry_cap {
+                    return Err(LottieError::ArchiveSizeLimitExceeded {
+                        bytes: data_slice.len(),
+                        max: entry_cap,
+                    });
+                }
+                data_slice.to_vec()
+            }
+            METHOD_DEFLATE => {
+                let ratio_cap = if limits.max_compression_ratio > 0 {
+                    comp_size
+                        .saturating_mul(limits.max_compression_ratio)
+                        .max(MIN_RATIO_CHECK_BYTES)
+                } else {
+                    usize::MAX
+                };
+                let hard_cap = entry_cap.min(ratio_cap);
+                let out = inflate_raw_bounded(data_slice, hard_cap, comp_size, limits)?;
+                if out.len() != uncomp_size {
+                    return Err(LottieError::InvalidArchive(format!(
+                        "zip entry {clean_path} decompressed size mismatch"
+                    )));
+                }
+                out
+            }
+            _ => unreachable!(),
+        };
+
+        check_ratio(comp_size, inflated.len(), limits.max_compression_ratio)?;
+        if crc32(&inflated) != expected_crc {
+            return Err(LottieError::InvalidArchive(format!(
+                "CRC-32 mismatch for zip entry: {clean_path}"
+            )));
+        }
+
+        total_decompressed = total_decompressed
+            .checked_add(inflated.len())
+            .filter(|&n| n <= limits.max_total_decompressed_bytes)
+            .ok_or(LottieError::ArchiveSizeLimitExceeded {
+                bytes: usize::MAX,
+                max: limits.max_total_decompressed_bytes,
+            })?;
+
+        order.push(clean_path.clone());
+        files.insert(clean_path, Arc::from(inflated));
     }
 
     Ok(ZipEntries {
@@ -372,7 +419,7 @@ fn validate_lfh_and_slice<'a>(
     cd_crc: u32,
     cd_comp: u32,
     cd_uncomp: u32,
-) -> Result<&'a [u8], LottieError> {
+) -> Result<(&'a [u8], usize), LottieError> {
     if lfh_offset.checked_add(30).is_none_or(|end| end > cd_start) {
         return Err(LottieError::InvalidArchive("local file header out of bounds".into()));
     }
@@ -419,7 +466,7 @@ fn validate_lfh_and_slice<'a>(
         .checked_add(cd_comp as usize)
         .filter(|&end| end <= cd_start)
         .ok_or_else(|| LottieError::InvalidArchive("zip entry payload out of bounds".into()))?;
-    Ok(&bytes[data_start..data_end])
+    Ok((&bytes[data_start..data_end], data_end))
 }
 
 fn find_eocd(bytes: &[u8]) -> Result<usize, LottieError> {

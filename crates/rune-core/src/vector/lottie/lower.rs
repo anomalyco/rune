@@ -128,8 +128,9 @@ where
                     .filter(|&v| v > 0)
                     .map_or(0, |v| v.min(i64::from(u32::MAX)) as u32);
                 let embedded_flag = field_bool(obj, "e");
+                let trimmed = p.trim();
                 let is_data_uri =
-                    p.trim().len() >= 5 && p.trim()[..5].eq_ignore_ascii_case("data:");
+                    trimmed.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"data:"));
                 let mut entry = LottieImageAsset {
                     id: id.to_owned(),
                     width: w,

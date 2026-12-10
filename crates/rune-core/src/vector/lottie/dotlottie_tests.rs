@@ -532,18 +532,23 @@ fn security_path_traversal_symlink_mismatch_and_corruption_rejected() {
         );
     }
 
-    // Unix symlink external attribute (S_IFLNK = 0o120000 << 16, version_made_by Unix = 3 << 8).
-    let mut symlink_entry = ZipSpec::stored("animations/a.json", b"/etc/passwd");
-    symlink_entry.version_made = (3 << 8) | 20;
-    symlink_entry.ext_attr = 0o12_0777 << 16;
-    let symlink_zip = build_zip(&[
-        ZipSpec::stored("manifest.json", manifest.as_bytes()),
-        symlink_entry,
-    ]);
-    assert!(matches!(
-        DotLottieArchive::open(&symlink_zip),
-        Err(LottieError::ArchivePathTraversal(_))
-    ));
+    // Unix (3) and Darwin/macOS (19) symlink external attributes (S_IFLNK = 0o120000 << 16).
+    for host_os in [3u16, 19u16] {
+        let mut symlink_entry = ZipSpec::stored("animations/a.json", b"/etc/passwd");
+        symlink_entry.version_made = (host_os << 8) | 20;
+        symlink_entry.ext_attr = 0o12_0777 << 16;
+        let symlink_zip = build_zip(&[
+            ZipSpec::stored("manifest.json", manifest.as_bytes()),
+            symlink_entry,
+        ]);
+        assert!(
+            matches!(
+                DotLottieArchive::open(&symlink_zip),
+                Err(LottieError::ArchivePathTraversal(_))
+            ),
+            "must reject symlink with host OS {host_os}"
+        );
+    }
 
     // Local vs Central Directory filename smuggling mismatch.
     let mut smuggled = ZipSpec::stored("animations/a.json", ANIM_A_JSON.as_bytes());
@@ -597,5 +602,137 @@ fn security_path_traversal_symlink_mismatch_and_corruption_rejected() {
     assert!(matches!(
         DotLottieArchive::open(&no_manifest),
         Err(LottieError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn multibyte_utf8_asset_path_does_not_panic() {
+    // Multi-byte UTF-8 asset string `"ééé"` (6 bytes, byte 5 falls inside the 3rd char) must never
+    // panic when checking for a `data:` prefix during JSON lowering or data-URI decoding.
+    assert_eq!(
+        super::dotlottie::decode_data_uri_image("ééé", 1024).expect("no error"),
+        None
+    );
+    assert_eq!(
+        super::dotlottie::decode_data_uri_image("  ééé,payload", 1024).expect("no error"),
+        None
+    );
+
+    let png_b64 = base64_encode(TINY_PNG);
+    let json = format!(
+        r##"{{
+          "v": "5.12.2",
+          "nm": "Utf8 Assets",
+          "fr": 60,
+          "ip": 0,
+          "op": 10,
+          "w": 32,
+          "h": 32,
+          "assets": [
+            {{ "id": "utf8_0", "w": 1, "h": 1, "u": "", "p": "ééé", "e": 0 }},
+            {{ "id": "utf8_1", "w": 1, "h": 1, "u": "", "p": "ééé,abc", "e": 1 }},
+            {{ "id": "upper_data", "w": 1, "h": 1, "u": "", "p": "DATA:image/png;base64,{png_b64}", "e": 1 }}
+          ],
+          "layers": []
+        }}"##
+    );
+    let anim = LottieAnimation::from_bytes(json.as_bytes()).expect("parse utf-8 asset paths");
+    assert_eq!(anim.image_assets().len(), 3);
+
+    let utf8_0 = anim.image_asset("utf8_0").expect("utf8_0");
+    assert!(!utf8_0.embedded);
+    assert!(utf8_0.bytes.is_none());
+    assert_eq!(utf8_0.relative_path().as_deref(), Some("ééé"));
+
+    let utf8_1 = anim.image_asset("utf8_1").expect("utf8_1");
+    assert!(utf8_1.embedded);
+    assert!(utf8_1.bytes.is_none());
+
+    let upper = anim.image_asset("upper_data").expect("upper_data");
+    assert!(upper.embedded);
+    assert_eq!(upper.relative_path(), None);
+    assert_eq!(upper.mime.as_deref(), Some("image/png"));
+    assert_eq!(upper.bytes.as_deref(), Some(TINY_PNG));
+}
+
+#[test]
+fn security_overlapping_zip_entries_rejected() {
+    let manifest = r##"{"version":"2","animations":[{"id":"a"}]}"##;
+    let inner_name = b"a/inner.json";
+    let inner_data = ANIM_A_JSON.as_bytes();
+    let inner_crc = crc32(inner_data);
+
+    let write_lfh = |buf: &mut Vec<u8>, name: &[u8], data: &[u8], crc: u32| -> u32 {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(data);
+        off
+    };
+
+    // Build a complete valid LFH + stored payload for `a/inner.json` and embed it inside
+    // `a/outer.bin`'s stored payload so both entries validate individually but overlap in bytes.
+    let mut inner_record = Vec::new();
+    let _ = write_lfh(&mut inner_record, inner_name, inner_data, inner_crc);
+
+    let mut out = Vec::new();
+    let manifest_bytes = manifest.as_bytes();
+    let manifest_crc = crc32(manifest_bytes);
+    let manifest_off = write_lfh(&mut out, b"manifest.json", manifest_bytes, manifest_crc);
+
+    let outer_name = b"a/outer.bin";
+    let outer_crc = crc32(&inner_record);
+    let outer_off = write_lfh(&mut out, outer_name, &inner_record, outer_crc);
+    let inner_off = outer_off + 30 + (outer_name.len() as u32);
+
+    let cd_offset = out.len() as u32;
+    let write_cd = |buf: &mut Vec<u8>, name: &[u8], data_len: u32, crc: u32, lfh_off: u32| {
+        buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&lfh_off.to_le_bytes());
+        buf.extend_from_slice(name);
+    };
+
+    write_cd(&mut out, b"manifest.json", manifest_bytes.len() as u32, manifest_crc, manifest_off);
+    write_cd(&mut out, outer_name, inner_record.len() as u32, outer_crc, outer_off);
+    write_cd(&mut out, inner_name, inner_data.len() as u32, inner_crc, inner_off);
+    let cd_size = (out.len() as u32) - cd_offset;
+
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    assert!(matches!(
+        DotLottieArchive::open(&out),
+        Err(LottieError::InvalidArchive(_))
     ));
 }

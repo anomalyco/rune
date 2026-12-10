@@ -432,6 +432,8 @@ fn file_and_url_loading_and_ssrf_scheme_security_policy() {
         "https://127.1/a.lottie",
         "https://2130706433/a.lottie",
         "https://0x7f000001/a.lottie",
+        "https://0.0.0.0/a.lottie",
+        "https://0.1.2.3/a.lottie",
         "https://10.0.0.1/a.lottie",
         "https://172.16.0.1/a.lottie",
         "https://192.168.1.1/a.lottie",
@@ -440,6 +442,13 @@ fn file_and_url_loading_and_ssrf_scheme_security_policy() {
         "https://[::1]/a.lottie",
         "https://[::ffff:127.0.0.1]/a.lottie",
         "https://[::ffff:169.254.169.254]/a.lottie",
+        "https://[64:ff9b::127.0.0.1]/a.lottie",
+        "https://[64:ff9b::169.254.169.254]/a.lottie",
+        "https://[2002:7f00:0001::1]/a.lottie",
+        "https://[2002:a9fe:a9fe::1]/a.lottie",
+        "https://[2001::1]/a.lottie",
+        "https://[2001::4136:e378:8000:63bf:5601:5601]/a.lottie",
+        "https://[2001:db8::1]/a.lottie",
         "https://[fe80::1]/a.lottie",
         "https://[fc00::1]/a.lottie",
         "https://metadata.google.internal/a.lottie",
@@ -453,7 +462,7 @@ fn file_and_url_loading_and_ssrf_scheme_security_policy() {
     for bad in blocked_urls {
         let called = Arc::new(AtomicBool::new(false));
         let called_cb = Arc::clone(&called);
-        let h = cache.load_url_with_fetcher(bad, None, &strict, move |_| {
+        let h = cache.load_url_with_fetcher(bad, None, &strict, move |_, _| {
             called_cb.store(true, Ordering::SeqCst);
             Ok(Arc::from(MOVING_RECT_JSON.as_bytes()))
         });
@@ -465,28 +474,32 @@ fn file_and_url_loading_and_ssrf_scheme_security_policy() {
         assert!(!called.load(Ordering::SeqCst), "fetcher must not run for blocked URL {bad:?}");
     }
 
-    // Valid public HTTPS URL passes policy and invokes fetcher once.
+    // Valid public HTTPS URL passes policy and invokes fetcher once with max_archive_bytes.
     let fetch_hits = Arc::new(AtomicUsize::new(0));
     let fh1 = Arc::clone(&fetch_hits);
+    let seen_max_bytes = Arc::new(AtomicUsize::new(0));
+    let smb1 = Arc::clone(&seen_max_bytes);
     let ok_policy = LottieUrlPolicy::https_only().with_allowed_hosts(["cdn.example.com"]);
     let remote = cache.load_url_with_fetcher(
         "https://cdn.example.com/anim/hero.json",
         None,
         &ok_policy,
-        move |_| {
+        move |_, max_bytes| {
             fh1.fetch_add(1, Ordering::SeqCst);
+            smb1.store(max_bytes, Ordering::SeqCst);
             Ok(Arc::from(MOVING_RECT_JSON.as_bytes()))
         },
     );
     assert_eq!(remote.wait().expect("remote fetch").name(), Some("Moving Rect"));
     assert_eq!(fetch_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(seen_max_bytes.load(Ordering::SeqCst), DotLottieLimits::default().max_archive_bytes);
 
     // Host outside allowlist is rejected.
     let wrong_host = cache.load_url_with_fetcher(
         "https://other.example.com/hero.json",
         None,
         &ok_policy,
-        |_| Ok(Arc::from(MOVING_RECT_JSON.as_bytes())),
+        |_, _| Ok(Arc::from(MOVING_RECT_JSON.as_bytes())),
     );
     assert!(matches!(wrong_host.error(), Some(LottieError::UrlRejected(_))));
 
@@ -496,7 +509,7 @@ fn file_and_url_loading_and_ssrf_scheme_security_policy() {
         "http://127.0.0.1:8080/dev.json",
         None,
         &dev_policy,
-        |_| Ok(Arc::from(MOVING_RECT_JSON.as_bytes())),
+        |_, _| Ok(Arc::from(MOVING_RECT_JSON.as_bytes())),
     );
     assert_eq!(local_dev.wait().expect("local dev").name(), Some("Moving Rect"));
 
