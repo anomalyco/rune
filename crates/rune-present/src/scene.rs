@@ -186,7 +186,8 @@ impl CommittedScene {
         // discarding earlier occurrences of an ID whose later entry fails eligibility.
         let mut accepted: Vec<Option<RetainedLayerDesc>> =
             Vec::with_capacity(snapshot.layers.len());
-        let mut seen: FxHashMap<RetainedLayerId, usize> = FxHashMap::default();
+        let mut seen: FxHashMap<RetainedLayerId, usize> =
+            FxHashMap::with_capacity_and_hasher(snapshot.layers.len(), Default::default());
         for desc in snapshot.layers {
             if let Some(prev_slot) = seen.remove(&desc.id) {
                 accepted[prev_slot] = None;
@@ -558,9 +559,9 @@ impl CommittedScene {
         let mut samples = Vec::with_capacity(self.layers.len());
         let mut damage = Vec::new();
         let mut prefetch_hints: Vec<PrefetchHint> = Vec::new();
-        let mut scroll_reports = Vec::new();
-        let mut scroll_clamps = 0u64;
-        let mut frame_fences = Vec::new();
+        let (mut scroll_reports, mut scroll_clamps) = (Vec::new(), 0u64);
+        let fence_cap: usize = self.layers.iter().map(|l| l.resource_fences.len()).sum();
+        let mut frame_fences = Vec::with_capacity(fence_cap);
         let mut any_motion = false;
 
         self.scratch_visuals.clear();
@@ -641,7 +642,7 @@ impl CommittedScene {
             let visible_bounds = screen_bounds.intersect(layer.clip_rect);
 
             let visual = PrevLayerVisual {
-                order,
+                order: order as u32,
                 generation: layer.generation,
                 content_rev: layer.content_rev,
                 screen_bounds,

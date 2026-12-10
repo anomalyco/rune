@@ -195,7 +195,9 @@ fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         write_us_as_ms(out, u64::from(item.max_us))?;
         out.write_all(b", \"breachTotalMs\": ")?;
         write_us_as_ms(out, item.breach_total_us)?;
-        write!(out, ", \"count\": {} }}", item.count)?;
+        out.write_all(b", \"count\": ")?;
+        write_u64(out, u64::from(item.count))?;
+        out.write_all(b" }")?;
     }
     if !exp.top_host_spans.is_empty() {
         out.write_all(b"\n    ")?;
@@ -209,7 +211,9 @@ fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         write_us_as_ms(out, sys.total_us)?;
         out.write_all(b", \"maxMs\": ")?;
         write_us_as_ms(out, u64::from(sys.max_us))?;
-        write!(out, ", \"count\": {} }}", sys.count)?;
+        out.write_all(b", \"count\": ")?;
+        write_u64(out, u64::from(sys.count))?;
+        out.write_all(b" }")?;
     }
     if !exp.top_systems.is_empty() {
         out.write_all(b"\n    ")?;
@@ -290,7 +294,9 @@ fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     out.write_all(b"[")?;
     for (i, f) in exp.spikes.iter().enumerate() {
         out.write_all(if i == 0 { b"\n    " } else { b",\n    " })?;
-        write!(out, "{{ \"seq\": {}, \"atMs\": ", f.seq)?;
+        out.write_all(b"{ \"seq\": ")?;
+        write_u64(out, f.seq)?;
+        out.write_all(b", \"atMs\": ")?;
         write_us_as_ms(out, f.at_us)?;
         out.write_all(b", \"workMs\": ")?;
         write_opt_us_as_ms(out, f.work_us.map(u64::from))?;
@@ -298,7 +304,9 @@ fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         write_us_as_ms(out, u64::from(f.pacing_us))?;
         out.write_all(b", \"inputToFrameMs\": ")?;
         write_opt_us_as_ms(out, f.input_to_frame_us.map(u64::from))?;
-        write!(out, ", \"pollCount\": {}, \"allocBytes\": ", f.poll_count)?;
+        out.write_all(b", \"pollCount\": ")?;
+        write_u64(out, u64::from(f.poll_count))?;
+        out.write_all(b", \"allocBytes\": ")?;
         write_opt_u64(out, f.has_alloc().then_some(f.ui_alloc_bytes))?;
         out.write_all(b", \"allocCount\": ")?;
         write_opt_u32(out, f.has_alloc().then_some(f.ui_alloc_count))?;
@@ -378,7 +386,8 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         for (i, &(name, bytes)) in exp.memory_breakdown.iter().enumerate() {
             out.write_all(if i == 0 { b" " } else { b", " })?;
             write_json_str(out, name)?;
-            write!(out, ": {bytes}")?;
+            out.write_all(b": ")?;
+            write_u64(out, bytes)?;
         }
         out.write_all(b" }")?;
     }
@@ -391,20 +400,14 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     for (i, row) in exp.memory_rows.iter().enumerate() {
         out.write_all(if i == 0 { b"\n      [" } else { b",\n      [" })?;
         write_signed_us_as_ms(out, row.at_us_signed)?;
-        out.write_all(b",")?;
-        write_opt_u64(out, row.rss)?;
-        out.write_all(b",")?;
-        write_opt_u64(out, row.footprint)?;
-        out.write_all(b",")?;
-        write_opt_u64(out, row.commit)?;
+        write_comma_opt_u64(out, row.rss)?;
+        write_comma_opt_u64(out, row.footprint)?;
+        write_comma_opt_u64(out, row.commit)?;
         out.write_all(b",")?;
         write_opt_i64(out, row.heap_live)?;
-        out.write_all(b",")?;
-        write_opt_u64(out, row.rss_peak)?;
-        out.write_all(b",")?;
-        write_opt_u64(out, row.footprint_peak)?;
-        out.write_all(b",")?;
-        write_opt_u64(out, row.anon_rss)?;
+        write_comma_opt_u64(out, row.rss_peak)?;
+        write_comma_opt_u64(out, row.footprint_peak)?;
+        write_comma_opt_u64(out, row.anon_rss)?;
         out.write_all(b"]")?;
     }
     if !exp.memory_rows.is_empty() {
@@ -470,14 +473,17 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         let d_seq = i128::from(f.seq) - i128::from(seq_base);
         let d_at = i128::from(f.at_us) - i128::from(at_base_us);
         out.write_all(if i == 0 { b"\n      [" } else { b",\n      [" })?;
-        write!(out, "{d_seq},{d_at},{},", outcome_index(f.outcome))?;
-        write_opt_u32(out, f.work_us)?;
-        write!(out, ",{},", f.pacing_us)?;
-        write_opt_u32(out, f.input_to_frame_us)?;
-        write!(out, ",{},{},", f.poll_count, f.flags)?;
-        write_opt_u64(out, f.has_alloc().then_some(f.ui_alloc_bytes))?;
+        write_i128(out, d_seq)?;
         out.write_all(b",")?;
-        write_opt_u32(out, f.has_alloc().then_some(f.ui_alloc_count))?;
+        write_i128(out, d_at)?;
+        write_comma_u64(out, outcome_index(f.outcome) as u64)?;
+        write_comma_opt_u64(out, f.work_us.map(u64::from))?;
+        write_comma_u64(out, u64::from(f.pacing_us))?;
+        write_comma_opt_u64(out, f.input_to_frame_us.map(u64::from))?;
+        write_comma_u64(out, u64::from(f.poll_count))?;
+        write_comma_u64(out, u64::from(f.flags))?;
+        write_comma_opt_u64(out, f.has_alloc().then_some(f.ui_alloc_bytes))?;
+        write_comma_opt_u64(out, f.has_alloc().then_some(u64::from(f.ui_alloc_count)))?;
         out.write_all(b",")?;
         if f.stage_valid() {
             out.write_all(b"[")?;
@@ -490,7 +496,8 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
                     out.write_all(b",")?;
                 }
                 first = false;
-                write!(out, "{idx},{us}")?;
+                write_u64(out, idx as u64)?;
+                write_comma_u64(out, u64::from(us))?;
             }
             out.write_all(b"]")?;
         } else {
@@ -503,23 +510,22 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
                 if j > 0 {
                     out.write_all(b",")?;
                 }
-                write!(out, "{},{},{}", entry.stage_idx, entry.span_id, entry.us)?;
+                write_u64(out, u64::from(entry.stage_idx))?;
+                write_comma_u64(out, u64::from(entry.span_id))?;
+                write_comma_u64(out, u64::from(entry.us))?;
             }
             out.write_all(b"]")?;
         } else {
             out.write_all(b"null")?;
         }
-        out.write_all(b",")?;
-        write_opt_u32(out, f.host_valid().then_some(f.omitted_host_us))?;
-        out.write_all(b",")?;
-        write_opt_u32(
+        write_comma_opt_u64(out, f.host_valid().then_some(u64::from(f.omitted_host_us)))?;
+        write_comma_opt_u64(
             out,
-            (f.stage_valid() && f.host_valid()).then_some(f.runtime_uninstrumented_us),
+            (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us)),
         )?;
         out.write_all(b",")?;
         write_opt_str(out, f.top_system)?;
-        out.write_all(b",")?;
-        write_opt_u32(out, f.top_system.map(|_| f.top_system_us))?;
+        write_comma_opt_u64(out, f.top_system.map(|_| u64::from(f.top_system_us)))?;
         out.write_all(b"]")?;
     }
     if !exp.frames.is_empty() {
@@ -610,38 +616,108 @@ fn write_opt_f64(out: &mut impl Write, v: Option<f64>) -> io::Result<()> {
     }
 }
 
+#[inline]
+fn fmt_u64_tail(buf: &mut [u8], mut pos: usize, mut n: u64) -> usize {
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return pos;
+        }
+    }
+}
+
+#[inline]
+fn write_u64(out: &mut impl Write, n: u64) -> io::Result<()> {
+    let mut buf = [0u8; 20];
+    let pos = fmt_u64_tail(&mut buf, buf.len(), n);
+    out.write_all(&buf[pos..])
+}
+
+#[inline]
+fn write_comma_u64(out: &mut impl Write, n: u64) -> io::Result<()> {
+    let mut buf = [0u8; 21];
+    let pos = fmt_u64_tail(&mut buf, buf.len(), n);
+    buf[pos - 1] = b',';
+    out.write_all(&buf[pos - 1..])
+}
+
+#[inline]
+fn write_i128(out: &mut impl Write, n: i128) -> io::Result<()> {
+    let mut buf = [0u8; 40];
+    let mut v = n.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    out.write_all(&buf[i..])
+}
+
 fn write_opt_u32(out: &mut impl Write, v: Option<u32>) -> io::Result<()> {
     match v {
-        Some(n) => write!(out, "{n}"),
+        Some(n) => write_u64(out, u64::from(n)),
         None => out.write_all(b"null"),
     }
 }
 
 fn write_opt_u64(out: &mut impl Write, v: Option<u64>) -> io::Result<()> {
     match v {
-        Some(n) => write!(out, "{n}"),
+        Some(n) => write_u64(out, n),
         None => out.write_all(b"null"),
+    }
+}
+
+#[inline]
+fn write_comma_opt_u64(out: &mut impl Write, v: Option<u64>) -> io::Result<()> {
+    match v {
+        Some(n) => write_comma_u64(out, n),
+        None => out.write_all(b",null"),
     }
 }
 
 fn write_opt_i64(out: &mut impl Write, v: Option<i64>) -> io::Result<()> {
     match v {
-        Some(n) => write!(out, "{n}"),
+        Some(n) => write_i128(out, i128::from(n)),
         None => out.write_all(b"null"),
     }
 }
 
 fn write_us_as_ms(out: &mut impl Write, us: u64) -> io::Result<()> {
-    let (whole, frac) = (us / 1_000, us % 1_000);
-    if frac == 0 {
-        write!(out, "{whole}")
-    } else if frac % 100 == 0 {
-        write!(out, "{whole}.{}", frac / 100)
-    } else if frac % 10 == 0 {
-        write!(out, "{whole}.{:02}", frac / 10)
-    } else {
-        write!(out, "{whole}.{frac:03}")
+    let mut buf = [0u8; 24];
+    let (whole, frac) = (us / 1_000, (us % 1_000) as u16);
+    let mut pos = buf.len();
+    if frac != 0 {
+        let digits = [
+            (frac / 100) as u8,
+            ((frac / 10) % 10) as u8,
+            (frac % 10) as u8,
+        ];
+        let keep = if digits[2] != 0 {
+            3
+        } else if digits[1] != 0 {
+            2
+        } else {
+            1
+        };
+        for &d in digits[..keep].iter().rev() {
+            pos -= 1;
+            buf[pos] = b'0' + d;
+        }
+        pos -= 1;
+        buf[pos] = b'.';
     }
+    pos = fmt_u64_tail(&mut buf, pos, whole);
+    out.write_all(&buf[pos..])
 }
 
 fn write_signed_us_as_ms(out: &mut impl Write, us: i128) -> io::Result<()> {

@@ -178,21 +178,23 @@ pub(crate) fn tape_stage_summary(win: &WindowMetrics) -> TapeStageSummary {
 }
 
 fn annulus_closed(cx: f32, cy: f32, r_in: f32, r_out: f32) -> Vec<[f32; 2]> {
-    let ring: Vec<_> = (0..RING_FULL_STEPS)
-        .map(|i| {
-            let (s, c) = ((i as f32 / RING_FULL_STEPS as f32) * TAU - FRAC_PI_2).sin_cos();
-            (
-                [cx + r_in * c, cy + r_in * s],
-                [cx + r_out * c, cy + r_out * s],
-            )
-        })
-        .collect();
+    let pt = |i: usize| {
+        let (s, c) = ((i as f32 / RING_FULL_STEPS as f32) * TAU - FRAC_PI_2).sin_cos();
+        (
+            [cx + r_in * c, cy + r_in * s],
+            [cx + r_out * c, cy + r_out * s],
+        )
+    };
     let mut pts = Vec::with_capacity(RING_FULL_STEPS * 6);
-    for i in 0..RING_FULL_STEPS {
-        let (i0, o0) = ring[i];
-        let (i1, o1) = ring[(i + 1) % RING_FULL_STEPS];
+    let first = pt(0);
+    let (mut i0, mut o0) = first;
+    for i in 1..RING_FULL_STEPS {
+        let (i1, o1) = pt(i);
         pts.extend_from_slice(&[i0, o0, o1, i0, o1, i1]);
+        (i0, o0) = (i1, o1);
     }
+    let (i1, o1) = first;
+    pts.extend_from_slice(&[i0, o0, o1, i0, o1, i1]);
     pts
 }
 
