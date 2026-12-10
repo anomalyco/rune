@@ -108,7 +108,7 @@ pub(super) struct OpenCycle {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize, mask_start: usize, motion_blur_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize,
     rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -563,6 +563,18 @@ impl paint_state::PaintState {
                 if self.layer_motion_blurs.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_motion_blurs.pop(); }
                 return true;
             }
+            if instances[start].params[3] == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM {
+                instances.pop(); if marks.len() > start { marks.pop(); }
+                if self.layer_scroll_fade_blurs.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_scroll_fade_blurs.pop(); }
+                return true;
+            }
+        }
+        if instances[start].params[3] == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM
+            && let Some(draw) = self.layer_scroll_fade_blurs.iter_mut().rev().find(|d| d.layer_instance as usize == start)
+            && !draw.exempt_ranges.is_empty()
+        {
+            draw.refresh_hash();
+            instances[start].uv = crate::render::pack_u64_f32(draw.state_hash);
         }
         let lone_unscaled = ((is_cycle || is_track) && primitives == 1).then(|| instances[start + 1]);
         crate::render::end_layer(instances, surfaces, marks, start, surface_start);
@@ -600,7 +612,7 @@ impl paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start
         {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
@@ -736,7 +748,7 @@ impl RuntimeCore {
             icon_start: self.paint.keep.cycles.icons.len(),
             surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(),
-            shader_start: self.paint.element_shaders.len(), mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(),
+            shader_start: self.paint.element_shaders.len(), mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(), scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(),
             rect: info.rect,
             disqualified: None,
         });

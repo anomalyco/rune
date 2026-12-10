@@ -110,6 +110,7 @@ impl<S: 'static> Runtime<S> {
     /// Shutter motion-blur draws emitted for the current frame's `instances`.
     #[inline(always)]
     pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] { self.core().layer_motion_blurs() }
+    pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { self.core().layer_scroll_fade_blurs() }
 
     /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
     /// live-subscription counters.

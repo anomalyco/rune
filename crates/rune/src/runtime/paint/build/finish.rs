@@ -97,6 +97,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) in_open_layer: bool,
     pub(super) own_faded: bool,
     pub(super) loop_drawn: bool,
+    pub(super) layers: &'a mut Vec<(usize, usize, usize)>,
 }
 
 impl RuntimeCore {
@@ -134,7 +135,7 @@ impl RuntimeCore {
         self.paint.scale_frame = None;
         self.paint.videos_active = false;
         self.paint.shader_clocks_active = false;
-        self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear();
+        self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.open_sfb_exempt.clear();
         self.paint.has_compositor_markers = false;
         self.paint.animated_icons = false;
         self.paint.animated_icons_shown = false;
@@ -235,7 +236,7 @@ impl RuntimeCore {
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, exact_anchor, blur, m, visible, isolate, in_cache,
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
-            own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded, loop_drawn,
+            own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded, loop_drawn, layers,
         } = d;
             let eff_brightness = {
                 let n = &self.tree.nodes[i];
@@ -331,7 +332,8 @@ impl RuntimeCore {
                 if !skip_retained_root_scroll_clip {
                     clip = axes.intersect(clip, rs);
                 }
-                let (own, origin) = self.scroll_edge_fade(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3]);
+                let allow_sfb = !skip_paint && !in_cache && !self.paint.is_snapshot() && effective_opacity > 0.001 && o > 0.001;
+                let (own, origin) = self.resolve_scroll_fade_with_blur(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3], clip, rounded, allow_sfb, layers);
                 own_child_fade = own;
                 inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
                 if loop_drawn {

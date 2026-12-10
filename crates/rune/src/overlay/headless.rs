@@ -701,6 +701,7 @@ pub(crate) fn draw_ui_faded(
         renderer.set_element_shaders(&[]);
         renderer.set_layer_masks(&[]);
         renderer.set_layer_motion_blurs(&[]);
+        renderer.set_layer_scroll_fade_blurs(&[]);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &[], size);
         renderer.draw(encoder, target, clear);
         return;
@@ -731,6 +732,12 @@ pub(crate) fn draw_ui_faded(
     } else {
         let shifted: Vec<_> = rt.layer_motion_blurs().iter().cloned().map(|mut m| { m.layer_instance = m.layer_instance.saturating_add(1); m }).collect();
         renderer.set_layer_motion_blurs(&shifted);
+    }
+    if rt.layer_scroll_fade_blurs().is_empty() {
+        renderer.set_layer_scroll_fade_blurs(&[]);
+    } else {
+        let shifted: Vec<_> = rt.layer_scroll_fade_blurs().iter().cloned().map(|mut m| { m.shift_instances_from(0, 1); m }).collect();
+        renderer.set_layer_scroll_fade_blurs(&shifted);
     }
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &wrapped, size);
     renderer.draw(encoder, target, clear);

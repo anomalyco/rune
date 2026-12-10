@@ -78,6 +78,7 @@ impl NeedsGpuLogMask {
             NeedsGpu::ElementShader => 1 << 10,
             NeedsGpu::LayerMask => 1 << 11,
             NeedsGpu::LayerMotionBlur => 1 << 12,
+            NeedsGpu::ScrollFadeBlur => 1 << 13,
             NeedsGpu::TurnedLayer => 1 << 4,
             NeedsGpu::BackdropBlur => 1 << 5,
             NeedsGpu::Effect => 1 << 6,

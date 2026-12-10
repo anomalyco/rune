@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::{
-    ElementShaderDraw, Gpu, Instance, LayerMaskDraw, LayerMotionBlurDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR,
+    ElementShaderDraw, Gpu, Instance, LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR,
     Renderer,
 };
 
@@ -25,6 +25,7 @@ pub(crate) struct SubtreeCapture {
     pub(crate) element_shaders: Vec<ElementShaderDraw>,
     pub(crate) layer_masks: Vec<LayerMaskDraw>,
     pub(crate) layer_motion_blurs: Vec<LayerMotionBlurDraw>,
+    pub(crate) layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
 }
 
 /// A completed or immediately failed subtree capture paired with its runtime-owned request ID.
@@ -241,6 +242,7 @@ impl Renderer {
         self.set_element_shaders(&capture.element_shaders);
         self.set_layer_masks(&capture.layer_masks);
         self.set_layer_motion_blurs(&capture.layer_motion_blurs);
+        self.set_layer_scroll_fade_blurs(&capture.layer_scroll_fade_blurs);
         self.uploads.forget_instances();
         self.upload_images(device, queue, images);
         let byte_source = capture.srgb_blend

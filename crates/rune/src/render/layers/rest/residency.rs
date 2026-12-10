@@ -41,6 +41,7 @@ impl Renderer {
             add_evictable(t, true);
         }
         for t in &self.layers.spare { add_evictable(t, false); }
+        self.layers.scroll_fade_blur.collect_residency(layers_out, blur_out);
     }
 
     /// Populates per-kind GPU texture and buffer bytes across live, retained, and spare layer

@@ -41,6 +41,9 @@ pub(crate) struct PaintState {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
+    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
+    /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
+    pub(super) open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
     pub(super) animated_icons: bool,
     /// A painted animated SVG icon is active (moving or waiting on a flat hold), even while the
@@ -212,6 +215,8 @@ impl PaintState {
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(),
+            open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
             node_animated_icon: false,
@@ -313,6 +318,8 @@ impl PaintState {
         self.element_shaders = Vec::new();
         self.layer_masks = Vec::new();
         self.layer_motion_blurs = Vec::new();
+        self.layer_scroll_fade_blurs = Vec::new();
+        self.open_sfb_exempt = Vec::new();
         self.row_dy = Vec::new();
         self.row_h = Vec::new();
         self.row_mask = Vec::new();
@@ -547,6 +554,7 @@ impl PaintState {
     #[inline]
     pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { &self.layer_masks }
     pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] { &self.layer_motion_blurs }
+    pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { &self.layer_scroll_fade_blurs }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[cfg(target_os = "windows")]

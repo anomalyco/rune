@@ -3,6 +3,7 @@
 use super::*;
 
 mod motion_blur;
+mod scroll_fade_blur;
 
 #[derive(Clone, Copy)]
 pub(super) struct LayerScope {
@@ -24,16 +25,16 @@ pub(super) struct LayerScope {
 /// What closing a paint layer writes: the frame's instance, surface and mark streams, the text
 /// system a cached layer rasterizes with, and the build loop's open layers and cache.
 pub(super) struct LayerSink<'a> {
-    nodes: &'a [Node],
-    instances: &'a mut Vec<Instance>,
-    surfaces: &'a mut [crate::native_surface::SurfaceDraw],
-    marks: &'a mut Vec<u32>,
-    track_marks: bool,
-    text: &'a mut TextSystem,
-    commit_gen: u64,
-    layers: &'a mut Vec<(usize, usize, usize)>,
-    active_cache: &'a mut Option<ActiveCache>,
-    glyph_count: &'a mut usize,
+    pub(super) nodes: &'a [Node],
+    pub(super) instances: &'a mut Vec<Instance>,
+    pub(super) surfaces: &'a mut [crate::native_surface::SurfaceDraw],
+    pub(super) marks: &'a mut Vec<u32>,
+    pub(super) track_marks: bool,
+    pub(super) text: &'a mut TextSystem,
+    pub(super) commit_gen: u64,
+    pub(super) layers: &'a mut Vec<(usize, usize, usize)>,
+    pub(super) active_cache: &'a mut Option<ActiveCache>,
+    pub(super) glyph_count: &'a mut usize,
 }
 
 /// Everything `RuntimeCore::open_node_layers` reads and updates when opening one node's paint
@@ -93,7 +94,7 @@ impl paint_state::PaintState {
         // Matched flights paint last (see `update_layer_paint_order`).
         ((flying || tree.has_sticky || tree.has_raise || tree.has_paint_order || tree.has_retained_layer || !self.lifted_anchors.is_empty()) && !self.layer_paint_order.is_empty()) || self.layer_paint_order.windows(2).any(|pair| {
             let n = &tree.nodes[pair[0]];
-            tree.nodes[pair[1]].parent() == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.affine.is_some() || vc.mask.is_some() || vc.rotate_y != 0.0) || n.group_fade() || n.collapsing()
+            tree.nodes[pair[1]].parent() == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.scroll_edges.fade_style.has_blur() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.affine.is_some() || vc.mask.is_some() || vc.rotate_y != 0.0) || n.group_fade() || n.collapsing()
                 || n.vis.layer_opacity < 1.0 || fades(n.looping.as_deref().copied())
                 || presented_rotate_y(scene, n) != 0.0
                 || scene.presented(n.id).is_some_and(|p| (p.opacity > 0.0 && p.opacity < 1.0) || p.blur > 0.0 || p.transform.rotate.abs() > 1e-6))
@@ -121,7 +122,7 @@ impl paint_state::PaintState {
     /// Ends the layer opened at instance `start`: rasterized into its `El::cache` when it is the
     /// open cache's, else closed in the stream.
     #[inline(always)]
-    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
+    pub(super) fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
         if sink.active_cache.is_some_and(|ac| ac.instance_start == start) {
             let ac = sink.active_cache.take().unwrap();
             self.close_cached_layer(
@@ -277,6 +278,7 @@ impl RuntimeCore {
         glyph_count: &mut usize,
     ) {
         if self.paint.is_snapshot() { self.snapshot_close_layers(to_parent); return; }
+        if !self.paint.open_sfb_exempt.is_empty() { self.close_sfb_exempt_to_parent(to_parent); }
         if self.retained_capture_exits(to_parent) {
             let depth = self.retained_capture_layer_depth();
             let mut inner_sink = LayerSink {

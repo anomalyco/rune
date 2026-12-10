@@ -533,7 +533,7 @@ pub(in crate::render) struct MotionBlurPipelines {
     stride: u32,
     capacity: usize,
     uniforms: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    pub(in crate::render::layers) bind_group: wgpu::BindGroup,
 }
 
 impl MotionBlurPipelines {
@@ -643,12 +643,12 @@ impl MotionBlurPipelines {
     }
 
     #[inline]
-    fn get(&self, format: wgpu::TextureFormat, blend: BlendMode) -> Option<&wgpu::RenderPipeline> {
+    pub(in crate::render::layers) fn get(&self, format: wgpu::TextureFormat, blend: BlendMode) -> Option<&wgpu::RenderPipeline> {
         self.entries.iter().find(|(f, b, _)| *f == format && *b == blend).map(|(_, _, p)| p)
     }
 
     #[inline]
-    fn dynamic_offset(&self, mb_idx: usize) -> u32 {
+    pub(in crate::render::layers) fn dynamic_offset(&self, mb_idx: usize) -> u32 {
         (mb_idx as u32) * self.stride
     }
 }

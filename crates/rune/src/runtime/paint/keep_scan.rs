@@ -466,7 +466,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && vc.effect.is_none()
             && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none()
             && vc.web_image.is_none()
-    });
+    }) && !n.scroll_edges.fade_style.has_blur();
     let text_cold_ok = n.text().and_then(|t| t.cold.get()).is_none_or(|tc| {
         tc.advance_in.is_none()
             && !tc.pills.iter().any(crate::text::PillChip::has_image)
@@ -733,7 +733,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
     let nf = (live_nodes.saturating_mul(2)).max(64);
     shrink_vec(&mut ps.inh_scratch, nf); shrink_vec(&mut ps.inh_cold, 32); shrink_vec(&mut ps.drawn, nf);
-    shrink_vec(&mut ps.element_shaders, 16); shrink_vec(&mut ps.layer_masks, 16); shrink_vec(&mut ps.layer_motion_blurs, 16);
+    shrink_vec(&mut ps.element_shaders, 16); shrink_vec(&mut ps.layer_masks, 16); shrink_vec(&mut ps.layer_motion_blurs, 16); shrink_vec(&mut ps.layer_scroll_fade_blurs, 16); shrink_vec(&mut ps.open_sfb_exempt, 8);
     for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] { shrink_vec(v, nf); }
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
     shrink_map(&mut ps.edge_top, 32);

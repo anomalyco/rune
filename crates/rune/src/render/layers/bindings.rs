@@ -214,7 +214,7 @@ impl Layers {
     /// still-valid pages, so dropped or recreated GPU image textures are freed promptly.
     pub(in crate::render) fn prune_stale_image_bindings(&mut self) {
         let pb = &mut self.page_bindings;
-        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()) {
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.images, &mut t.bound_images, &pb.image_versions, None, &mut pb.image_bits);
         }
     }
@@ -223,7 +223,7 @@ impl Layers {
     /// touching still-valid pages, so truncated or grown glyph atlas textures are freed promptly.
     pub(in crate::render) fn prune_stale_glyph_bindings(&mut self) {
         let pb = &mut self.page_bindings;
-        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()) {
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.glyphs, &mut t.bound_glyphs, &pb.glyph_versions, None, &mut pb.glyph_bits);
         }
     }
@@ -231,7 +231,7 @@ impl Layers {
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::render) fn clear_images(&mut self) {
         self.page_bindings.image_versions.clear();
-        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()) {
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             t.clear_bound_images();
         }
     }
@@ -273,7 +273,7 @@ impl Layers {
                         cursor = cursor.max((c.begin as usize + 1).min(range_end));
                         child += 1;
                     }
-                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::Skip => {
+                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::Skip => {
                         // Isolated/cached child composites its own texture; skipped child draws nothing.
                         cursor = cursor.max((c.end as usize + 1).min(range_end));
                         child = pb.skip_to[child];
@@ -352,6 +352,48 @@ impl Layers {
                 }
             }
         }
+        for active in &mut self.scroll_fade_blur.active {
+            for st in active.strips.iter_mut().flatten() {
+                st.src.needed_images.clear();
+                st.src.needed_glyphs.clear();
+            }
+            let Some(first_edge) = active.strips.iter().position(|s| s.as_ref().is_some_and(|st| !st.skip_render)) else { continue };
+            let l = &self.plan[active.layer_index];
+            let range_end = (l.end as usize).min(instances.len());
+            let mut cursor = (l.begin as usize + 1).min(range_end);
+            let mut child = active.layer_index + 1;
+            let subtree_end = pb.skip_to[active.layer_index];
+            let (first_img, first_gly) = {
+                let t = &mut active.strips[first_edge].as_mut().unwrap().src;
+                while child < subtree_end {
+                    let c = &self.plan[child];
+                    let c_begin = (c.begin as usize).min(range_end);
+                    if cursor < c_begin {
+                        record_slice(&instances[cursor..c_begin], &mut t.needed_images, &mut t.needed_glyphs, &mut pb.image_bits, &mut pb.glyph_bits);
+                    }
+                    let disp = self.planner.dispositions.get(child).copied().unwrap_or(Disposition::Skip);
+                    if disp == Disposition::Inline {
+                        cursor = cursor.max((c.begin as usize + 1).min(range_end));
+                        child += 1;
+                    } else {
+                        cursor = cursor.max((c.end as usize + 1).min(range_end));
+                        child = pb.skip_to[child];
+                    }
+                }
+                if cursor < range_end {
+                    record_slice(&instances[cursor..range_end], &mut t.needed_images, &mut t.needed_glyphs, &mut pb.image_bits, &mut pb.glyph_bits);
+                }
+                pb.image_bits.clear_listed(&t.needed_images);
+                pb.glyph_bits.clear_listed(&t.needed_glyphs);
+                (t.needed_images.clone(), t.needed_glyphs.clone())
+            };
+            for (ei, slot) in active.strips.iter_mut().enumerate() {
+                if ei != first_edge && let Some(st) = slot.as_mut().filter(|st| !st.skip_render) {
+                    st.src.needed_images.extend_from_slice(&first_img);
+                    st.src.needed_glyphs.extend_from_slice(&first_gly);
+                }
+            }
+        }
     }
 }
 
@@ -388,11 +430,12 @@ impl Renderer {
         self.layers.bindings += 1;
         let generation = self.layers.bindings;
         let (layout, globals, outlines, atlas, sampler) = (&self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler);
-        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(self.layers.tiled.all_targets_mut()) {
+        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(self.layers.tiled.all_targets_mut()).chain(self.layers.scroll_fade_blur.all_targets_mut()) {
             rebind_target(device, layout, globals, outlines, atlas, sampler, t, generation);
             #[cfg(test)]
             { self.layers.binds += 1; }
         }
+        self.layers.scroll_fade_blur.invalidate_render_reuse();
     }
 
     /// Binds `t` to the atlas and outline texture this frame draws with, if it was made or parked
@@ -421,7 +464,7 @@ impl Renderer {
         let outlines = self.uber.outlines();
         #[cfg(test)]
         let mut page_binds = 0u64;
-        for t in layers.targets.iter_mut().flatten().chain(layers.tiled.active_targets_mut()) {
+        for t in layers.targets.iter_mut().flatten().chain(layers.tiled.active_targets_mut()).chain(layers.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.images, &mut t.bound_images, &pb.image_versions, Some(&t.needed_images), &mut pb.image_bits);
             for &page in &t.needed_images {
                 if t.images.get(page).is_some_and(Option::is_some) { continue; }

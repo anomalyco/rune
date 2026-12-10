@@ -9,6 +9,7 @@ mod bindings;
 mod encode;
 pub(crate) mod mask;
 pub(crate) mod motion_blur;
+pub(crate) mod scroll_fade_blur;
 mod plan;
 mod rest;
 mod scan;
@@ -100,6 +101,9 @@ mod mask_tests;
 #[path = "layers/motion_blur_tests.rs"]
 mod motion_blur_tests;
 #[cfg(test)]
+#[path = "layers/scroll_fade_blur_tests.rs"]
+mod scroll_fade_blur_tests;
+#[cfg(test)]
 #[path = "../runtime/layer_tests.rs"]
 mod tests;
 #[cfg(test)]
@@ -135,12 +139,14 @@ pub(super) struct Layers {
     pub(super) pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>, pub(super) blend_pipelines: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     pub(in crate::render) affine: Option<affine::AffinePipelines>, pub(in crate::render) mask: Option<mask::MaskPipelines>,
     pub(in crate::render) motion_blur: Option<motion_blur::MotionBlurPipelines>,
+    pub(super) scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState,
     pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
     pub(super) element_shaders: Option<element_shader::Cache>,
     pub(super) sync_element_shaders: bool,
     pub(super) pending_shaders: Vec<element_shader::ElementShaderDraw>, pub(super) pending_masks: Vec<mask::LayerMaskDraw>,
     pub(super) pending_motion_blurs: Vec<motion_blur::LayerMotionBlurDraw>,
+    pub(super) pending_scroll_fade_blurs: Vec<scroll_fade_blur::LayerScrollFadeBlurDraw>,
     pub(super) viewport: (u32, u32),
     page_bindings: PageBindings,
     allocations: u64,
@@ -189,7 +195,7 @@ pub(super) struct Layers {
 impl Layers {
     #[inline]
     pub(super) fn has_targets(&self) -> bool {
-        !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets()
+        !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets()
     }
 
     #[inline]
@@ -223,6 +229,7 @@ impl Layers {
     pub(super) fn in_place(&self) -> bool {
         self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
             Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
+            Some(Disposition::ScrollFadeBlur { .. }) => false,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
                 l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none() && l.motion_blur.is_none()
             }
@@ -276,6 +283,7 @@ impl Default for Layers {
             affine: None,
             mask: None,
             motion_blur: None,
+            scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState::default(),
             additive: None,
             blur: None,
             element_shaders: None,
@@ -283,6 +291,7 @@ impl Default for Layers {
             pending_shaders: Vec::new(),
             pending_masks: Vec::new(),
             pending_motion_blurs: Vec::new(),
+            pending_scroll_fade_blurs: Vec::new(),
             viewport: (0, 0),
             page_bindings: PageBindings::default(),
             allocations: 0,
@@ -422,6 +431,7 @@ impl Renderer {
         if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { self.layers.pending_shaders.sort_by_key(|s| s.layer_instance); }
         if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_masks.sort_by_key(|m| m.layer_instance); }
         if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_motion_blurs.sort_by_key(|m| m.layer_instance); }
+        if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_scroll_fade_blurs.sort_by_key(|m| m.layer_instance); }
         if use_scoped {
             #[cfg(test)]
             { self.layers.scoped_scans += 1; }
@@ -457,6 +467,7 @@ impl Renderer {
         if self.layers.plan.is_empty() {
             // No layers to plan: what closed at the last frame's end is all this frame keeps or
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
+            self.layers.scroll_fade_blur.release_targets();
             self.layers.trim_retained(0);
         } else {
             let mut tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
@@ -485,6 +496,7 @@ impl Renderer {
             self.paint_layers(device, &staging);
             self.upload_layer_masks(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
+            self.prepare_scroll_fade_blurs(device, &staging, instances);
             self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
             self.layers.drop_tiled_for_monolithic(spare_cap);
             self.layers.trim_combined_retained();
@@ -521,8 +533,9 @@ impl Renderer {
         if !self.layers.tiled.active.is_empty() {
             self.rebind_tiled_composites(device);
         }
+        self.rebind_scroll_fade_blur_composites(device);
         let layer_fmt = self.layer_format();
-        if self.layers.targets.iter().any(Option::is_some) || !self.layers.tiled.active.is_empty() {
+        if self.layers.targets.iter().any(Option::is_some) || !self.layers.tiled.active.is_empty() || self.layers.scroll_fade_blur.has_targets() {
             self.add_layer_target_format(device, layer_fmt);
             self.add_layer_format(device, self.format);
             for index in 0..self.extra.len() { self.add_layer_format(device, self.extra[index].0); }
@@ -629,7 +642,7 @@ impl Renderer {
         for index in 0..self.layers.plan.len() {
             let l = self.layers.plan[index];
             match self.layers.planner.dispositions[index] {
-                Disposition::Skip | Disposition::Inline | Disposition::Tiled { .. } => {}
+                Disposition::Skip | Disposition::Inline | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => {}
                 Disposition::Cached { rect, cache } => {
                     let t = self.layers.targets[index].as_mut().expect("a claimed cache has its target");
                     t.cache = cache;
@@ -751,9 +764,9 @@ impl Renderer {
         for l in &mut self.layers.plan {
             if !add { l.blend = Blend::SourceOver; }
             if !blur { l.blur = 0.0; }
-            if !isolate { l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.blend_mode = BlendMode::Normal; }
+            if !isolate { l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.blend_mode = BlendMode::Normal; }
         }
-        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); }
+        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); self.ensure_scroll_fade_blur_pipelines(device, add && plus_lighter); }
         isolate
     }
 
@@ -761,7 +774,7 @@ impl Renderer {
     fn isolates(&self, index: usize) -> bool {
         let l = &self.layers.plan[index];
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub(super) fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -785,6 +798,7 @@ impl Renderer {
         if let Some(a) = &mut self.layers.affine { a.ensure_for_format(device, format); }
         if let Some(m) = &mut self.layers.mask { m.ensure_for_format(device, format); }
         if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
+        if let Some(sfb) = &mut self.layers.scroll_fade_blur.pipelines { sfb.ensure_for_format(device, format); }
         self.ensure_blend_modes_for_format(device, format);
     }
 
@@ -859,7 +873,7 @@ pub(super) fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool
                 if !hidden {
                     let sigma = layer_blur::sigma(i.params[2]);
                     let cache = i.params[3] == 1.0;
-                    let shader = i.params[3] == LAYER_SHADER_PARAM || i.params[3] == LAYER_MASK_PARAM || i.params[3] == LAYER_MOTION_BLUR_PARAM;
+                    let shader = i.params[3] == LAYER_SHADER_PARAM || i.params[3] == LAYER_MASK_PARAM || i.params[3] == LAYER_MOTION_BLUR_PARAM || i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM;
                     let turn = i.layer_transform().is_some();
                     let hole = if cache { [0.0; 4] } else { i.radii };
                     plus_lighter |= additive;
