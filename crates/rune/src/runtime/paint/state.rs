@@ -121,6 +121,7 @@ pub(crate) struct PaintState {
     pub(super) dissolve_scratch: Vec<bool>,
     pub(in crate::runtime) glyph_scratch: Vec<GlyphQuad>,
     pub(super) deco_scratch: Vec<PaintedDeco>,
+    pub(super) piece_spans_scratch: Vec<crate::text::Span>,
     pub(super) pill_icons_scratch: Vec<crate::text::PillIcon>,
     pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2])>,
     pub(super) bare_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
@@ -259,6 +260,7 @@ impl PaintState {
             dissolve_scratch: Vec::new(),
             glyph_scratch: Vec::new(),
             deco_scratch: Vec::new(),
+            piece_spans_scratch: Vec::new(),
             pill_icons_scratch: Vec::new(),
             pill_images_scratch: Vec::new(),
             bare_scratch: Vec::new(),
@@ -320,7 +322,7 @@ impl PaintState {
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts)
             + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
             + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks) + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
-            + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch)
+            + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch) + vb(&self.piece_spans_scratch)
             + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch) + vb(&self.bare_scratch) + vb(&self.bare_all_scratch)
             + vb(&self.pages_scratch) + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.layer_scratch)
             + vb(&self.cache_live_scratch) + vb(&self.cache_check_scratch) + vb(&self.cache_paint_scratch) + vb(&self.cache_inside_scratch)
@@ -377,6 +379,7 @@ impl PaintState {
         self.dissolve_scratch = Vec::new();
         self.glyph_scratch = Vec::new();
         self.deco_scratch = Vec::new();
+        self.piece_spans_scratch = Vec::new();
         self.pill_icons_scratch = Vec::new();
         self.pill_images_scratch = Vec::new();
         self.bare_scratch = Vec::new();

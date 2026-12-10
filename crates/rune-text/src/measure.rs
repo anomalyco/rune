@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::fonts::script_fonts::ScriptFallbackMap;
 use super::{InlineBox, InlineBoxRun, RichLayoutOptions, Span, SpanStyle, TextSystem};
 
-mod ink;
+pub(crate) mod ink;
 mod middle;
 pub use ink::{TextInk, ink};
 pub use middle::{MiddleFit, MiddleTruncate, fit_middle};

@@ -136,7 +136,9 @@ impl TextSystem {
         self.ink_spans = Vec::new();
         self.coords_scratch = Vec::new();
         self.family_stacks.clear();
+        self.feature_cache.clear();
         self.paths = Default::default();
+        crate::outline::trim_thread_scratch(true);
         self.apple.release();
         self.windows.trim(true);
         self.trim_masks(true);

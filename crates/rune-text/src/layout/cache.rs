@@ -622,6 +622,7 @@ impl TextSystem {
         self.atlas.trim_unused();
         self.trim_masks(idle_rest);
         self.paths.trim();
+        crate::outline::trim_thread_scratch(idle_rest);
         self.windows.trim(idle_rest);
         self.apple.trim();
         if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
@@ -651,6 +652,7 @@ impl TextSystem {
             self.glyph_cache.trim_with(false, |ptr| cache_only.contains(&ptr));
         }
         if idle_rest {
+            self.feature_cache.clear();
             self.color_faces.clear();
             if !self.isolated {
                 crate::fonts::system_fonts::blobs::trim_idle();

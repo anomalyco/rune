@@ -271,23 +271,13 @@ impl TextSystem {
         // explicit optical size `o` picks the entry instead, as Core Text tracks `o`-point text
         // scaled to the set size; spans scale the lookup with their size. Each style range gets
         // its predicted first font's spacing; runs in another font are checked after shaping.
-        let trak_tag = parley::setting::Tag::new(b"trak");
-        let mut features: Vec<parley::FontFeature> = parley::FontFeature::parse_css_list(style.features).flatten().collect();
-        let has_element_features = !element_features.is_empty();
-        if has_element_features {
-            for &(tag, value) in element_features {
-                let ptag = parley::setting::Tag::new(&tag);
-                if let Some(existing) = features.iter_mut().find(|f| f.tag == ptag) {
-                    existing.value = value;
-                } else {
-                    features.push(parley::FontFeature::new(ptag, value));
-                }
-            }
-        }
-        let tracked = features.iter().rev().find(|f| f.tag == trak_tag).is_none_or(|f| f.value != 0);
-        let listed = features.len();
-        features.retain(|f| f.tag != trak_tag);
-        let stripped = features.len() != listed || has_element_features;
+        let resolved_features = self.feature_cache.resolve(style.features, element_features);
+        let (features, ligated_features, tracked, stripped) = (
+            resolved_features.features(),
+            resolved_features.ligated(),
+            resolved_features.tracked(),
+            resolved_features.stripped(),
+        );
         let optical = match style.optical_size {
             OpticalSize::Fixed(o) if o.is_finite() && o > 0.0 && style.size > 0.0 => Some(o),
             _ => None,
@@ -390,15 +380,14 @@ impl TextSystem {
             Vec::new()
         };
         // Code never takes ligatures (`->` stays two characters); later features override earlier.
-        let off = [b"liga", b"clig", b"calt", b"dlig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 0));
         let has_resolved = !flat_styles.is_empty() || !script_runs.is_empty() || self.script_fallbacks.contains_key(b"Zmth");
         let unligated: std::borrow::Cow<'_, [parley::FontFeature]> = if !features.is_empty() && (mono_style || has_mono_span || has_resolved) {
-            std::borrow::Cow::Owned(features.iter().chain(&off).copied().collect())
+            std::borrow::Cow::Owned(features.iter().chain(&super::span::LIGATURES_OFF).copied().collect())
         } else {
-            std::borrow::Cow::Borrowed(&off)
+            std::borrow::Cow::Borrowed(&super::span::LIGATURES_OFF[..])
         };
         let resolved_styles = if has_resolved {
-            self.resolve_span_and_script_styles(text, spans, &flat_styles, &script_runs, style, &features, &unligated, None, mono_style, &mono_spans)
+            self.resolve_span_and_script_styles(text, spans, &flat_styles, &script_runs, style, features, &unligated, None, mono_style, &mono_spans)
         } else { Default::default() };
         let (sans_stack, mono_stack) = self.resolve_base_family_stacks(style.family, has_mono_span);
         let sans = sans_stack.as_slice();
@@ -501,13 +490,13 @@ impl TextSystem {
             if mono_style {
                 b.push_default(StyleProperty::FontFeatures(unligated.as_ref().into()));
             } else if style.tracking == 0.0 && corrected {
-                let ligatures = [b"liga", b"clig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 1));
-                let list = ligatures.iter().chain(&features).copied().collect();
-                b.push_default(StyleProperty::FontFeatures(parley::FontFeatures::List(std::borrow::Cow::Owned(list))));
-            } else if stripped {
-                b.push_default(StyleProperty::FontFeatures(features.as_slice().into()));
-            } else if !style.features.is_empty() {
-                b.push_default(StyleProperty::FontFeatures(style.features.into()));
+                let feats: std::borrow::Cow<'_, [parley::FontFeature]> = match ligated_features {
+                    Some(slice) => std::borrow::Cow::Borrowed(slice),
+                    None => std::borrow::Cow::Owned(super::span::LIGATURES_ON.iter().chain(features.iter()).copied().collect()),
+                };
+                b.push_default(StyleProperty::FontFeatures(parley::FontFeatures::List(feats)));
+            } else if stripped || !style.features.is_empty() {
+                b.push_default(StyleProperty::FontFeatures(features.into()));
             }
             match variations(style, style.size, &base_axes) {
                 (Some(one), _) => b.push_default(parley::FontVariations::List(std::borrow::Cow::Borrowed(&[one]))),

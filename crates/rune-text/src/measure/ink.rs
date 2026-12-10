@@ -151,6 +151,22 @@ thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
+/// Drops this thread's cached [`ink`] measurements on idle rest so cold strings and hash buckets
+/// do not stay resident indefinitely.
+pub(crate) fn clear_cache() {
+    CACHE.try_with(|cell| {
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            let epoch = c.epoch;
+            *c = Cache { epoch, ..Cache::default() };
+        }
+    }).ok();
+}
+
+#[cfg(test)]
+pub(crate) fn cache_len_for_test() -> usize {
+    CACHE.with_borrow(|c| c.entries.len() + usize::from(c.last.is_some()))
+}
+
 /// Where `text` set in `style` puts its ink, or None when it draws nothing (spaces, empty).
 /// Cached per text and style for the thread; the first call for each costs one shaping pass and
 /// a raster of each glyph at 8× size.

@@ -375,3 +375,38 @@ fn trim_masks_retires_unreferenced_font_blobs_and_preserves_live_ones() {
     ts.trim_masks(true);
     assert!(ts.masks.fonts.is_empty(), "all unreferenced font blobs retire once atlas & outlines clear");
 }
+
+#[test]
+fn trim_masks_prunes_evicted_icon_keys_and_preserves_live_ones() {
+    let mut ts = TextSystem::default();
+    let _ = slots(&mut ts);
+    assert_eq!(ts.atlas.icons.len(), ASKS.len());
+    assert_eq!(ts.masks.icons.len(), ASKS.len());
+
+    // Simulate an in-flight background save (`Saving::Writing`) while evicting two of the three
+    // atlas icon entries: pruning must drop only evicted keys even when `masks.fonts` is empty.
+    ts.masks.saving = Saving::Writing { done: Arc::new(AtomicBool::new(false)), placed: 1 };
+    let live_key = *ts.atlas.icons.keys().next().expect("at least one live icon key");
+    ts.atlas.icons.retain(|k, _| *k == live_key);
+    assert_eq!(ts.atlas.icons.len(), 1);
+
+    ts.trim_masks(false);
+    assert_eq!(ts.masks.icons.len(), 1, "evicted icon keys must be pruned from masks.icons");
+    assert!(ts.masks.icons.contains_key(&live_key), "live atlas icon key must be preserved");
+
+    // Inflate `masks.icons` capacity with stale keys and verify `trim_masks` shrinks it back down.
+    let dummy_stable = StableKey::icon(&ICON, 16, 0);
+    for i in 0..128u32 {
+        let stale = super::super::IconKey {
+            icon: IconCacheKey::Static(0x1000 + i as usize),
+            size: 16 + i,
+            stroke_scale: 0,
+        };
+        ts.masks.icons.insert(stale, dummy_stable);
+    }
+    assert!(ts.masks.icons.capacity() >= 128);
+    ts.atlas.icons.clear();
+    ts.trim_masks(true);
+    assert!(ts.masks.icons.is_empty());
+    assert!(ts.masks.icons.capacity() <= 32, "masks.icons capacity must shrink after pruning");
+}
