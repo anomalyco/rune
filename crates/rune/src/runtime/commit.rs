@@ -314,6 +314,7 @@ impl CommitState {
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
         self.memo.trim_unused(now_s);
         self.retained.trim_unused();
+        self.recent_virtuals.trim_unused(now_s);
         self.layout.trim_in_place(false);
         self.shrink_tables();
         self.sync_layout_gauge();
@@ -543,7 +544,9 @@ impl RuntimeCore {
         }
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
-        self.commit.memo.keep_since(self.commit.memo_since, self.memo_cold_clock());
+        let cold_now_s = self.memo_cold_clock();
+        self.commit.memo.keep_since(self.commit.memo_since, cold_now_s);
+        self.commit.recent_virtuals.stamp_pending(cold_now_s);
         if self.commit.layout.needs_compact() {
             let nodes = &mut self.tree.nodes;
             self.commit.layout.trim(false, None, |me, slot| {

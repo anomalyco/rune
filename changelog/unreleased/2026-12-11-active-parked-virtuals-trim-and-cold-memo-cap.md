@@ -1,0 +1,1 @@
+- `rune`: expire parked `RecentVirtuals` tables aged `>= 15 s` and shrink slack capacity on active `TrimUnused` sweeps while keeping mounted virtual lists intact, and lower per-window cold-memo `COLD_MAX_BYTES` from `6 MiB` to `3 MiB`.

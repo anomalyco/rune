@@ -595,7 +595,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
 
     assert_eq!(COLD_GRACE_COMMITS, 16);
     assert_eq!(COLD_MAX_ENTRIES, 256);
-    assert_eq!(COLD_MAX_BYTES, 6 << 20);
+    assert_eq!(COLD_MAX_BYTES, 3 << 20);
 
     let enter_cache = |cache: MemoCache| {
         enter(
@@ -732,4 +732,76 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         std::mem::size_of::<crate::el::Handlers>() + CLOSURE_BOX_BYTES,
         "wrapper-owned handler override must be charged once on the wrapper",
     );
+}
+
+#[test]
+fn default_cold_max_bytes_enforces_three_mib_ceiling() {
+    use super::retention::COLD_MAX_BYTES;
+
+    assert_eq!(COLD_MAX_BYTES, 3 << 20);
+
+    let enter_cache = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            None,
+            LayoutRects::default(),
+        )
+    };
+
+    // Four 900 KiB cold memos (~3.52 MiB total) exceed the 3 MiB default cap (even though they
+    // would have fit under the old 6 MiB cap): oldest evicts so cold bytes stay <= COLD_MAX_BYTES.
+    let chunk = 900 * 1024;
+    let mut cache = MemoCache::default();
+    for id in ["c0", "c1", "c2", "c3"] {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo(id, 0u32, || text("x".repeat(chunk))));
+        cache = g.finish().0;
+        cache.keep_since(since, f64::NAN);
+    }
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("live", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    assert!(
+        cache.cold_bytes() <= COLD_MAX_BYTES,
+        "default cold cap must hold cold bytes ({}) <= 3 MiB ({COLD_MAX_BYTES})",
+        cache.cold_bytes(),
+    );
+    assert!(!cache.entries.contains_key("c0"), "oldest 900 KiB cold memo evicted past 3 MiB");
+    assert!(cache.entries.contains_key("c1"), "three newest 900 KiB memos (~2.64 MiB) fit");
+    assert!(cache.entries.contains_key("c2"));
+    assert!(cache.entries.contains_key("c3"));
+    assert!(cache.entries.contains_key("live"));
+
+    // A single entry exceeding 3 MiB stays live while mounted and drops immediately on unmount.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("oversized", 0u32, || text("y".repeat(3 << 20))));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    assert!(cache.entries.contains_key("oversized"), "live entry over 3 MiB stays cached");
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("live", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    assert!(
+        !cache.entries.contains_key("oversized"),
+        "cold entry over 3 MiB drops immediately on unmount",
+    );
+    assert!(cache.cold_bytes() <= COLD_MAX_BYTES);
 }
