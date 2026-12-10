@@ -763,6 +763,11 @@ impl Adapter {
         !matches!(self.state, State::Inactive { .. })
     }
 
+    /// Returns whether this adapter is waiting for a full initial tree (`State::Placeholder`).
+    pub fn is_placeholder(&self) -> bool {
+        matches!(self.state, State::Placeholder { .. })
+    }
+
     /// If the adapter is `Placeholder` or `Active` with no live UI Automation clients listening,
     /// at least `min_idle` elapsed since the most recent `WM_GETOBJECT` activation or probe, and
     /// no external COM reference or uncached provider remains live, resets to `Inactive` and

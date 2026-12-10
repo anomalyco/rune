@@ -68,10 +68,6 @@ pub(super) fn spoken_slice_with<'a>(spec: &'a TextSpec, input: Option<&'a crate:
 /// past it marks its selection on itself, publishes only its drawn visual lines under an
 /// intermediate container, and lets the vendored adapters answer its ranges and boxes on demand.
 const RUN_MAX_BYTES: usize = 64 * 1024;
-/// Vertical safety margin (in points) around `w.clip_y` when clipping read-only selectable
-/// `Role::TextRun`s so screen readers and magnifiers reading near the viewport edge see adjacent
-/// lines without materializing hundreds of far-offscreen runs.
-const READONLY_RUN_CLIP_MARGIN: f32 = 64.0;
 /// Whether a field without runs marks its selection on itself, in its value's UTF-8 bytes. The
 /// vendored Windows, macOS, and Linux AT-SPI (`accesskit_atspi_common`) adapters read that on
 /// demand without materializing per-character `TextRun` nodes for long buffers.
@@ -89,69 +85,6 @@ impl Walk {
     }
 }
 
-/// Computes which visual runs of a read-only `spec.selectable` node (`n.input.is_none()`) lie
-/// inside the active vertical clip band `w.clip_y` (± [`READONLY_RUN_CLIP_MARGIN`]) or carry an
-/// active caret-browsing selection endpoint. Returns `None` (emit every run, zero allocation)
-/// for editable inputs, explicit `.by_line()` logs, single-line nodes, or when every run already
-/// intersects the clip band.
-fn readonly_run_keep(view: SemanticView<'_>, i: usize, lines: &[Line], w: &Walk) -> Option<Vec<bool>> {
-    let n = &view.nodes()[i];
-    if n.input.is_some() || lines.len() <= 1 || n.text_spec().is_some_and(|s| s.by_line) {
-        return None;
-    }
-    let has_band = w.clip_y[1] > w.clip_y[0];
-    let band_top = w.clip_y[0] - READONLY_RUN_CLIP_MARGIN;
-    let band_bot = w.clip_y[1] + READONLY_RUN_CLIP_MARGIN;
-    let in_band = |l: &Line| -> bool {
-        if !has_band {
-            return false;
-        }
-        let y0 = l.rect[1];
-        let y1 = y0 + l.rect[3].max(0.0);
-        y1 >= band_top && y0 <= band_bot
-    };
-    if has_band && lines.iter().all(in_band) {
-        return None;
-    }
-    let mut keep = Vec::with_capacity(lines.len());
-    for l in lines {
-        keep.push(in_band(l));
-    }
-    if let Some((_, ai, a_byte, fi, f_byte)) = view.caret_browse_endpoints() {
-        let a_run = (ai == i).then(|| runs::position(lines, a_byte).map(|(k, _)| k)).flatten();
-        let f_run = (fi == i).then(|| runs::position(lines, f_byte).map(|(k, _)| k)).flatten();
-        if let Some(k) = a_run {
-            keep[k] = true;
-        }
-        if let Some(k) = f_run {
-            keep[k] = true;
-        }
-        if let (Some(ka), Some(kf)) = (a_run, f_run)
-            && ka.abs_diff(kf) <= 64
-        {
-            for slot in &mut keep[ka.min(kf)..=ka.max(kf)] {
-                *slot = true;
-            }
-        }
-    }
-    // Keep complete visual lines together across BiDi continuation runs so `previous_on_line` and
-    // `next_on_line` never dangle mid-line.
-    for k in 1..lines.len() {
-        if lines[k].continues_line && keep[k - 1] {
-            keep[k] = true;
-        }
-    }
-    for k in (0..lines.len().saturating_sub(1)).rev() {
-        if lines[k + 1].continues_line && keep[k + 1] {
-            keep[k] = true;
-        }
-    }
-    if keep.iter().all(|&k| k) {
-        return None;
-    }
-    Some(keep)
-}
-
 /// Node `i`'s text as AccessKit sees it: the lines of a field or selectable text, and the
 /// links and named inline icons of any text, pushed after it as its children.
 pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut Vec<(AkId, AkNode)>) {
@@ -167,7 +100,6 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
     let long_field = uses_long_field(view, i);
     let found = (!long_field && runs).then(|| node_lines(view, i)).flatten();
     if let Some((content, lines)) = found {
-        let keep = readonly_run_keep(view, i, &lines, w);
         let make_run = |k: usize, l: &Line| -> (AkId, AkNode, AkRect) {
             let id = line_id(n.id, k);
             let bounds = AkRect {
@@ -177,12 +109,10 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
             let mut run = AkNode::new(Role::TextRun);
             run.set_value(l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default()));
             run.set_text_direction(if l.rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
-            if l.continues_line && k > 0 && keep.as_ref().is_none_or(|v| v[k - 1]) {
+            if l.continues_line && k > 0 {
                 run.set_previous_on_line(line_id(n.id, k - 1));
             }
-            if lines.get(k + 1).is_some_and(|next| next.continues_line)
-                && keep.as_ref().is_none_or(|v| v[k + 1])
-            {
+            if lines.get(k + 1).is_some_and(|next| next.continues_line) {
                 run.set_next_on_line(line_id(n.id, k + 1));
             }
             let mut positions = l.positions.clone();
@@ -196,9 +126,6 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
         };
         if !spec.cold.blocks.iter().any(|b| b.is_heading()) {
             for (k, l) in lines.iter().enumerate() {
-                if keep.as_ref().is_some_and(|v| !v[k]) {
-                    continue;
-                }
                 let (id, run, _) = make_run(k, l);
                 out[me].1.push_child(id);
                 out.push((id, run));
@@ -249,10 +176,6 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
                         para_idx += 1;
                     }
                     byte_at += 1;
-                }
-                if keep.as_ref().is_some_and(|v| !v[k]) {
-                    flush_heading(&mut open, &mut heading_idx, &mut out[me].1, &mut extras);
-                    continue;
                 }
                 let (id, run, bounds) = make_run(k, l);
                 let run_text = l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default());

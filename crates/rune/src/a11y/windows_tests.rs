@@ -696,7 +696,7 @@ fn windows_idle_deactivation_releases_runtime_tree_outside_locks_and_reactivates
         before,
         |a| a.try_deactivate_idle_at(before, IDLE_DEACTIVATE_GRACE, false),
         &sample,
-        &mut |events| drop(events),
+        drop,
     ));
     assert!(shared.state.borrow().adapter.is_active());
 
@@ -708,7 +708,7 @@ fn windows_idle_deactivation_releases_runtime_tree_outside_locks_and_reactivates
         t1,
         |a| a.try_deactivate_idle_at(t1, IDLE_DEACTIVATE_GRACE, true),
         &sample,
-        &mut |events| drop(events),
+        drop,
     ));
     assert!(shared.state.borrow().adapter.is_active());
     assert_eq!(shared.state.borrow().idle_probe.deadline(), None);
@@ -736,7 +736,7 @@ fn windows_idle_deactivation_releases_runtime_tree_outside_locks_and_reactivates
             })
         },
         &sample,
-        &mut |events| drop(events),
+        drop,
     ));
     assert!(disconnected_unlocked);
     assert!(!shared.state.borrow().adapter.is_active());
@@ -751,4 +751,127 @@ fn windows_idle_deactivation_releases_runtime_tree_outside_locks_and_reactivates
     assert!(shared.state.borrow().adapter.is_active());
     assert!(rt.core().host.a11y().is_some());
     assert!(adapter_is_host_focused(&shared));
+}
+
+#[test]
+fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
+    let hwnd: isize = 0x5051;
+    let sample = |h: isize| NativeFocus::from_handles(h, hwnd, hwnd);
+    let mut rt = form_rt();
+    let (shared, mut link) = make_shared(hwnd, sample(hwnd));
+
+    let _ = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
+    let t0 = crate::time::now();
+    {
+        let mut s = shared.state.borrow_mut();
+        let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: t0 });
+        assert!(s.adapter.is_active() && !s.adapter.is_placeholder());
+    }
+
+    // Idle deactivation runs disconnect() with RefCell unlocked; simulate a nested WM_GETOBJECT
+    // arriving during UiaDisconnectProvider that transitions Inactive -> Placeholder and upgrades
+    // Inbox from Deactivate -> Reactivate.
+    let t1 = t0 + IDLE_DEACTIVATE_GRACE + Duration::from_secs(1);
+    let mut reentered = false;
+    assert!(try_deactivate_idle_with(
+        &shared,
+        hwnd,
+        t1,
+        |a| {
+            a.try_deactivate_idle_at(t1, IDLE_DEACTIVATE_GRACE, false).map(|disconnect| {
+                let shared_ref = &shared;
+                let flag = &mut reentered;
+                move || {
+                    disconnect();
+                    let res = {
+                        let mut s = shared_ref.state.borrow_mut();
+                        let s = &mut *s;
+                        let r = s.adapter.handle_wm_getobject(
+                            WPARAM(0),
+                            LPARAM(OBJID_CLIENT as isize),
+                            &mut s.activation,
+                        );
+                        if r.is_some() {
+                            let _ = step_idle_probe(
+                                &mut s.idle_probe,
+                                IdleProbeEvent::GetObject { now: t1 },
+                            );
+                        }
+                        r
+                    };
+                    assert!(res.is_some());
+                    drop(res);
+                    *flag = true;
+                }
+            })
+        },
+        &sample,
+        drop,
+    ));
+    assert!(reentered);
+    assert!(shared.state.borrow().adapter.is_placeholder());
+
+    // Before receive_core processes Asked::Reactivate, an unrelated frame produces no delta from
+    // AccessibilityLink::update_paced, and even a direct delta (tree: None) passed to update_with
+    // must not panic or transition the fresh Placeholder.
+    rt.update(|s, _| s.presses += 1);
+    rt.frame(1.0 / 60.0);
+    let mut throttle = crate::a11y::throttle::State::default();
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t1).is_none(),
+        "pending Asked::Reactivate must suppress incremental delta emission",
+    );
+    let delta = accesskit::TreeUpdate {
+        nodes: Vec::new(),
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: accesskit::NodeId(0),
+    };
+    let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
+    update_with(&shared, hwnd, delta, &sample, &mut ignore);
+    assert!(
+        shared.state.borrow().adapter.is_placeholder(),
+        "delta update must not corrupt a fresh Placeholder",
+    );
+
+    // Once receive_core runs via link.service, Asked::Reactivate rebuilds a full tree (tree: Some)
+    // and transitions Placeholder -> Active cleanly.
+    let full = link.service(&mut rt, "Form").expect("reactivation full tree");
+    assert!(full.tree.is_some(), "reactivation must emit a full TreeInfo");
+    update_with(&shared, hwnd, full, &sample, &mut ignore);
+    assert!(shared.state.borrow().adapter.is_active());
+    assert!(!shared.state.borrow().adapter.is_placeholder());
+    assert!(adapter_is_host_focused(&shared));
+}
+
+#[test]
+fn vendored_accesskit_windows_idle_deactivation_and_shrink_are_in_patch() {
+    let adapter_rs =
+        include_str!("../../../../vendor/accesskit_windows/src/adapter.rs").replace("\r\n", "\n");
+    let context_rs =
+        include_str!("../../../../vendor/accesskit_windows/src/context.rs").replace("\r\n", "\n");
+    let patch =
+        include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+
+    for needle in ["try_deactivate_idle", "is_placeholder"] {
+        assert!(
+            adapter_rs.contains(needle),
+            "vendor/accesskit_windows/src/adapter.rs must implement `{needle}`",
+        );
+        assert!(
+            patch.contains(needle),
+            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves idle deactivation",
+        );
+    }
+
+    for needle in ["try_take_if_unreferenced", "SHRINK_MIN_CAP"] {
+        assert!(
+            context_rs.contains(needle),
+            "vendor/accesskit_windows/src/context.rs must implement `{needle}`",
+        );
+        assert!(
+            patch.contains(needle),
+            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves refcount gating and 2x shrink",
+        );
+    }
 }

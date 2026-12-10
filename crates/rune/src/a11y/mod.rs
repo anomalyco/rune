@@ -509,15 +509,27 @@ impl AccessibilityLink {
         queued
     }
 
+    /// True while an unprocessed deactivation or reactivation waits in `inbox`, so `update` and
+    /// `update_paced` do not emit an incremental delta (`tree: None`) to a deactivated or freshly
+    /// re-created `Placeholder` adapter before `receive` runs.
+    fn has_pending_reset(&self) -> bool {
+        self.shared
+            .inbox
+            .lock()
+            .is_ok_and(|i| matches!(i.asked, Asked::Deactivate | Asked::Reactivate))
+    }
+
     pub(super) fn update(&mut self, rt: &mut crate::runtime::RuntimeCore) -> Option<TreeUpdate> {
         self.adopt(rt);
+        if self.has_pending_reset() {
+            return None;
+        }
         let started = log().then(crate::time::now);
         let (update, revision) = tree::update_with_revision(&mut rt.semantic_host())?;
         self.record_published_revision(revision);
         if let Some(t) = started { eprintln!("rune: a11y update ({revision}): {} nodes in {:.0} us", update.nodes.len(), t.elapsed().as_secs_f64() * 1e6); }
         Some(update)
     }
-
 
     /// Paced variant of [`Self::update`] for desktop window turns: during active scroll or drag,
     /// non-urgent updates wait up to [`throttle::SYNC_INTERVAL`] (80 ms), while urgent changes
@@ -531,7 +543,7 @@ impl AccessibilityLink {
         now: crate::time::Instant,
     ) -> Option<TreeUpdate> {
         self.adopt(rt);
-        if !rt.a11y_active() {
+        if !rt.a11y_active() || self.has_pending_reset() {
             throttle.reset();
             return None;
         }
@@ -660,10 +672,10 @@ impl Adapter {
         let throttle = self.throttle.deadline();
         #[cfg(all(feature = "accessibility", target_os = "windows"))]
         {
-            return match (throttle, self.inner.idle_deadline()) {
+            match (throttle, self.inner.idle_deadline()) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
-            };
+            }
         }
         #[cfg(not(all(feature = "accessibility", target_os = "windows")))]
         throttle

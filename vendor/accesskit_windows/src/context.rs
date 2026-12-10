@@ -184,6 +184,13 @@ impl Context {
         if Arc::weak_count(self) != cached_weak {
             return None;
         }
+        // Re-check strong_count AFTER proving zero external COM refs and zero external
+        // Weak<Context> handles exist, closing the MTA TOCTOU window where another thread
+        // upgraded Weak<Context> and then dropped its PlatformNode/PlatformTextRange before
+        // our weak_count check ran.
+        if Arc::strong_count(self) != 1 {
+            return None;
+        }
         self.mark_disconnected();
         let mut nodes = Vec::with_capacity(cached_weak);
         if let Some(root) = placeholder_root.take() {

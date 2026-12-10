@@ -296,7 +296,14 @@ fn update_with(
     shared.reconcile_pending.set(false);
     apply_focus_event(shared, hwnd, FocusEvent::Reconcile(sample(hwnd)), sample, raise);
     // Raised after the borrow ends: raising may bring a nested WM_GETOBJECT or focus message.
-    let events = shared.state.try_borrow_mut().ok().and_then(|mut s| s.adapter.update_if_active(|| update));
+    // Refuse to feed an incremental delta (`tree: None`) to a fresh `Placeholder` (for example,
+    // after a re-entrant `WM_GETOBJECT` during idle disconnect before `Asked::Reactivate` runs).
+    let events = shared.state.try_borrow_mut().ok().and_then(|mut s| {
+        if update.tree.is_none() && s.adapter.is_placeholder() {
+            return None;
+        }
+        s.adapter.update_if_active(|| update)
+    });
     if let Some(events) = events { raise(events); }
     flush_pending_focus(shared, hwnd, sample, raise);
 }
@@ -307,7 +314,7 @@ fn try_deactivate_idle_with<F, D>(
     now: crate::time::Instant,
     probe: F,
     sample: &impl Fn(isize) -> NativeFocus,
-    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+    mut raise: impl FnMut(accesskit_windows::QueuedEvents),
 ) -> bool
 where
     F: FnOnce(&mut accesskit_windows::Adapter) -> Option<D>,
@@ -347,7 +354,7 @@ where
     inbox.push(Inbox::deactivate);
     // All `RefCell` and `Context` locks are released before calling `UiaDisconnectProvider`.
     disconnect();
-    flush_pending_focus(shared, hwnd, sample, raise);
+    flush_pending_focus(shared, hwnd, sample, &mut raise);
     true
 }
 
@@ -454,7 +461,7 @@ impl Adapter {
             now,
             |adapter| adapter.try_deactivate_idle(IDLE_DEACTIVATE_GRACE),
             &sample_focus,
-            &mut raise_events,
+            raise_events,
         )
     }
 }
