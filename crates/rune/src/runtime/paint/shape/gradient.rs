@@ -1,6 +1,7 @@
 //! Gradient fill emission for vector shapes: linear strip slicing, radial polar-ring clipping,
 //! and analytic `KIND_RADIAL` fast paths for axis-aligned `Op::RectGradient`.
 
+use std::cell::{RefCell, RefMut};
 use std::f32::consts::{PI, TAU};
 
 use super::*;
@@ -11,12 +12,99 @@ const MAX_RADIAL_RINGS: usize = 40;
 const MIN_RADIAL_SECTORS: usize = 16;
 const MAX_RADIAL_SECTORS: usize = 40;
 const AREA_EPS: f32 = 1e-4;
+const INLINE_CLIP_VERTS: usize = 8;
+const MAX_RETAINED_PTS: usize = 2048;
+const MAX_RETAINED_STEPS: usize = 128;
+const MAX_RETAINED_CUTS: usize = 512;
+const MAX_CACHED_BANDS: usize = 512;
+const _: () = assert!(INLINE_CLIP_VERTS <= u8::MAX as usize);
 
 #[derive(Clone, Copy)]
 struct ClipVert {
     p: [f32; 2],
     t: f32,
     edge_aa: bool,
+}
+
+/// Fixed-capacity stack clip buffer with safe heap spill beyond [`INLINE_CLIP_VERTS`].
+enum ClipPoly {
+    Inline { len: u8, data: [ClipVert; INLINE_CLIP_VERTS] },
+    Heap(Vec<ClipVert>),
+}
+
+impl ClipPoly {
+    #[inline]
+    fn new() -> Self { Self::Inline { len: 0, data: [ClipVert { p: [0.0; 2], t: 0.0, edge_aa: false }; INLINE_CLIP_VERTS] } }
+    #[inline]
+    fn clear(&mut self) { match self { Self::Inline { len, .. } => *len = 0, Self::Heap(v) => v.clear() } }
+    #[inline]
+    fn as_slice(&self) -> &[ClipVert] { match self { Self::Inline { len, data } => &data[..usize::from(*len)], Self::Heap(v) => v.as_slice() } }
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [ClipVert] { match self { Self::Inline { len, data } => &mut data[..usize::from(*len)], Self::Heap(v) => v.as_mut_slice() } }
+    #[inline]
+    fn push(&mut self, v: ClipVert) {
+        match self {
+            Self::Inline { len, data } if usize::from(*len) < INLINE_CLIP_VERTS => { data[usize::from(*len)] = v; *len += 1; }
+            Self::Inline { len, data } => {
+                let mut vec = Vec::with_capacity(INLINE_CLIP_VERTS * 2);
+                vec.extend_from_slice(&data[..usize::from(*len)]);
+                vec.push(v);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(v),
+        }
+    }
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        match self {
+            Self::Inline { len, .. } if new_len < usize::from(*len) => *len = new_len as u8,
+            Self::Inline { .. } => {}
+            Self::Heap(vec) => vec.truncate(new_len),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BandFill { Uncomputed, Transparent, Visible([f32; 4]) }
+
+struct GradientScratch {
+    pts_px: Vec<[f32; 2]>,
+    t_vals: Vec<f32>,
+    raw_steps: Vec<usize>,
+    cuts: Vec<f32>,
+    band_fills: Vec<BandFill>,
+}
+
+impl GradientScratch {
+    const fn new() -> Self {
+        Self { pts_px: Vec::new(), t_vals: Vec::new(), raw_steps: Vec::new(), cuts: Vec::new(), band_fills: Vec::new() }
+    }
+    fn trim_retained(&mut self) {
+        trim_vec(&mut self.pts_px, MAX_RETAINED_PTS);
+        trim_vec(&mut self.t_vals, MAX_RETAINED_PTS);
+        trim_vec(&mut self.raw_steps, MAX_RETAINED_STEPS);
+        trim_vec(&mut self.cuts, MAX_RETAINED_CUTS);
+        trim_vec(&mut self.band_fills, MAX_CACHED_BANDS);
+    }
+}
+
+#[inline]
+fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+    v.clear();
+    if v.capacity() > max_cap { *v = Vec::new(); }
+}
+
+thread_local! {
+    static GRADIENT_SCRATCH: RefCell<GradientScratch> = const { RefCell::new(GradientScratch::new()) };
+}
+
+fn with_gradient_scratch<R>(f: impl FnOnce(&mut GradientScratch) -> R) -> R {
+    struct ScratchGuard<'a>(RefMut<'a, GradientScratch>);
+    impl Drop for ScratchGuard<'_> { fn drop(&mut self) { self.0.trim_retained(); } }
+    GRADIENT_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(guard) => { let mut scoped = ScratchGuard(guard); f(&mut scoped.0) }
+        Err(_) => f(&mut GradientScratch::new()),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -96,16 +184,7 @@ fn sample_premul(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn emit_tri(
-    out: &mut Vec<Instance>,
-    a: [f32; 2],
-    b: [f32; 2],
-    c: [f32; 2],
-    aa: u32,
-    fill: [f32; 4],
-    clip: [f32; 4],
-    fade: [f32; 4],
-) {
+fn emit_tri(out: &mut Vec<Instance>, a: [f32; 2], b: [f32; 2], c: [f32; 2], aa: u32, fill: [f32; 4], clip: [f32; 4], packed_fade: [u32; 4]) {
     if fill[3] <= 0.0005 {
         return;
     }
@@ -123,23 +202,16 @@ fn emit_tri(
         params: [aa as f32, KIND_TRIANGLE, 0.0, 1.0],
         uv: [c[0], c[1], 0.0, 0.0],
         clip,
-        fade: crate::render::pack_fade(fade, clip, clip),
+        fade: packed_fade,
     });
 }
 
-fn emit_solid_mesh(
-    out: &mut Vec<Instance>,
-    pts_px: &[[f32; 2]],
-    tris: &[([usize; 3], u32)],
-    fill: [f32; 4],
-    clip: [f32; 4],
-    fade: [f32; 4],
-) {
+fn emit_solid_mesh(out: &mut Vec<Instance>, pts_px: &[[f32; 2]], tris: &[([usize; 3], u32)], fill: [f32; 4], clip: [f32; 4], packed_fade: [u32; 4]) {
     if fill[3] <= 0.0005 {
         return;
     }
     for &([ia, ib, ic], aa) in tris {
-        emit_tri(out, pts_px[ia], pts_px[ib], pts_px[ic], aa, fill, clip, fade);
+        emit_tri(out, pts_px[ia], pts_px[ib], pts_px[ic], aa, fill, clip, packed_fade);
     }
 }
 
@@ -228,56 +300,62 @@ pub(super) fn push_gradient_triangles(
     if stops.iter().all(|(_, c)| c[3] <= 0.0005) {
         return;
     }
-    let pts_px: Vec<[f32; 2]> = verts.iter().map(|&p| at(p)).collect();
-    let uniform = stops.windows(2).all(|w| max_channel_diff(w[0].1, w[1].1) <= 1e-4);
-    if uniform {
-        emit_solid_mesh(out, &pts_px, tris, stops[0].1, clip, fade);
-        return;
-    }
-    match gradient.kind() {
-        GradientKind::Linear { start, end } => {
-            let p0 = at(start);
-            let p1 = at(end);
-            push_linear(out, &pts_px, tris, p0, p1, stops, clip, fade);
+    let packed_fade = crate::render::pack_fade(fade, clip, clip);
+    with_gradient_scratch(|scratch| {
+        scratch.pts_px.clear();
+        scratch.pts_px.reserve(verts.len());
+        scratch.pts_px.extend(verts.iter().map(|&p| at(p)));
+        let uniform = stops.windows(2).all(|w| max_channel_diff(w[0].1, w[1].1) <= 1e-4);
+        if uniform {
+            emit_solid_mesh(out, &scratch.pts_px, tris, stops[0].1, clip, packed_fade);
+            return;
         }
-        GradientKind::LinearAngle { angle } => {
-            let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-            for &v in verts {
-                let p = at_upright(v);
-                if p[0].is_finite() && p[1].is_finite() {
-                    x0 = x0.min(p[0]);
-                    y0 = y0.min(p[1]);
-                    x1 = x1.max(p[0]);
-                    y1 = y1.max(p[1]);
+        match gradient.kind() {
+            GradientKind::Linear { start, end } => {
+                let p0 = at(start);
+                let p1 = at(end);
+                push_linear(out, scratch, tris, p0, p1, stops, clip, packed_fade);
+            }
+            GradientKind::LinearAngle { angle } => {
+                let (mut x0, mut y0, mut x1, mut y1) =
+                    (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for &v in verts {
+                    let p = at_upright(v);
+                    if p[0].is_finite() && p[1].is_finite() {
+                        x0 = x0.min(p[0]);
+                        y0 = y0.min(p[1]);
+                        x1 = x1.max(p[0]);
+                        y1 = y1.max(p[1]);
+                    }
                 }
+                if !x0.is_finite() {
+                    return;
+                }
+                let (bw, bh) = ((x1 - x0).max(0.0), (y1 - y0).max(0.0));
+                let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                let (sin, cos) = angle.sin_cos();
+                let (dx, dy) = (sin, -cos);
+                let half_span = (dx.abs() * bw + dy.abs() * bh) * 0.5;
+                let mut p0 = [cx - dx * half_span, cy - dy * half_span];
+                let mut p1 = [cx + dx * half_span, cy + dy * half_span];
+                if let Some((turn_angle, pivot)) = direct_turn {
+                    let (ts, tc) = turn_angle.sin_cos();
+                    p0 = rot_px(p0, pivot, ts, tc);
+                    p1 = rot_px(p1, pivot, ts, tc);
+                }
+                push_linear(out, scratch, tris, p0, p1, stops, clip, packed_fade);
             }
-            if !x0.is_finite() {
-                return;
+            GradientKind::Radial { center, radius, rotation } => {
+                let (rs, rc) = rotation.sin_cos();
+                let center_px = at(center);
+                let u_end = at([center[0] + radius[0] * rc, center[1] + radius[0] * rs]);
+                let v_end = at([center[0] - radius[1] * rs, center[1] + radius[1] * rc]);
+                let u_px = [u_end[0] - center_px[0], u_end[1] - center_px[1]];
+                let v_px = [v_end[0] - center_px[0], v_end[1] - center_px[1]];
+                push_radial(out, scratch, tris, center_px, u_px, v_px, stops, clip, packed_fade);
             }
-            let (bw, bh) = ((x1 - x0).max(0.0), (y1 - y0).max(0.0));
-            let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
-            let (sin, cos) = angle.sin_cos();
-            let (dx, dy) = (sin, -cos);
-            let half_span = (dx.abs() * bw + dy.abs() * bh) * 0.5;
-            let mut p0 = [cx - dx * half_span, cy - dy * half_span];
-            let mut p1 = [cx + dx * half_span, cy + dy * half_span];
-            if let Some((turn_angle, pivot)) = direct_turn {
-                let (ts, tc) = turn_angle.sin_cos();
-                p0 = rot_px(p0, pivot, ts, tc);
-                p1 = rot_px(p1, pivot, ts, tc);
-            }
-            push_linear(out, &pts_px, tris, p0, p1, stops, clip, fade);
         }
-        GradientKind::Radial { center, radius, rotation } => {
-            let (rs, rc) = rotation.sin_cos();
-            let center_px = at(center);
-            let u_end = at([center[0] + radius[0] * rc, center[1] + radius[0] * rs]);
-            let v_end = at([center[0] - radius[1] * rs, center[1] + radius[1] * rc]);
-            let u_px = [u_end[0] - center_px[0], u_end[1] - center_px[1]];
-            let v_px = [v_end[0] - center_px[0], v_end[1] - center_px[1]];
-            push_radial(out, &pts_px, tris, center_px, u_px, v_px, stops, clip, fade);
-        }
-    }
+    });
 }
 
 #[inline]
@@ -286,8 +364,9 @@ fn rot_px(p: [f32; 2], pivot: [f32; 2], sin: f32, cos: f32) -> [f32; 2] {
     [pivot[0] + cos * dx - sin * dy, pivot[1] + sin * dx + cos * dy]
 }
 
-fn build_cuts(stops: &[(f32, [f32; 4])], span_px: f32, max_cuts: usize, min_band_px: f32, color_res: f32) -> Vec<f32> {
-    let mut raw_steps = Vec::with_capacity(stops.len());
+fn build_cuts_into(stops: &[(f32, [f32; 4])], span_px: f32, max_cuts: usize, min_band_px: f32, color_res: f32, raw_steps: &mut Vec<usize>, cuts: &mut Vec<f32>) {
+    raw_steps.clear();
+    raw_steps.reserve(stops.len().saturating_sub(1));
     let mut total_steps = 0usize;
     for w in stops.windows(2) {
         let (t0, c0) = w[0];
@@ -309,9 +388,10 @@ fn build_cuts(stops: &[(f32, [f32; 4])], span_px: f32, max_cuts: usize, min_band
         raw_steps.push(steps);
     }
     let scale = if total_steps > max_cuts { max_cuts as f32 / total_steps as f32 } else { 1.0 };
-    let mut cuts = Vec::with_capacity(total_steps.min(max_cuts) + stops.len() + 2);
+    cuts.clear();
+    cuts.reserve(total_steps.min(max_cuts) + stops.len() + 2);
     cuts.push(stops[0].0);
-    for (w, &steps) in stops.windows(2).zip(&raw_steps) {
+    for (w, &steps) in stops.windows(2).zip(raw_steps.iter()) {
         let (t0, t1) = (w[0].0, w[1].0);
         if steps == 0 {
             continue;
@@ -328,7 +408,6 @@ fn build_cuts(stops: &[(f32, [f32; 4])], span_px: f32, max_cuts: usize, min_band
     if cuts.last().is_none_or(|&prev| last_t > prev + 1e-6) {
         cuts.push(last_t);
     }
-    cuts
 }
 
 /// Canonical linear interpolation along edge `a..b` at `t = cut`, always orienting `lo.t < hi.t`
@@ -341,7 +420,7 @@ fn lerp_t_edge(a: ClipVert, b: ClipVert, cut: f32) -> [f32; 2] {
     [lo.p[0] + (hi.p[0] - lo.p[0]) * u, lo.p[1] + (hi.p[1] - lo.p[1]) * u]
 }
 
-fn clip_poly_t(input: &[ClipVert], out: &mut Vec<ClipVert>, cut: f32, keep_ge: bool) {
+fn clip_poly_t(input: &[ClipVert], out: &mut ClipPoly, cut: f32, keep_ge: bool) {
     out.clear();
     let n = input.len();
     if n < 3 {
@@ -368,26 +447,21 @@ fn clip_poly_t(input: &[ClipVert], out: &mut Vec<ClipVert>, cut: f32, keep_ge: b
     // Remove consecutive coincident vertices, dropping the predecessor so the survivor keeps the
     // outgoing edge's AA flag.
     let mut write = 0usize;
-    let len = out.len();
+    let slice = out.as_mut_slice();
+    let len = slice.len();
     for read in 0..len {
-        let next = out[(read + 1) % len];
-        let cur = out[read];
+        let next = slice[(read + 1) % len];
+        let cur = slice[read];
         if (cur.p[0] - next.p[0]).abs() <= 1e-5 && (cur.p[1] - next.p[1]).abs() <= 1e-5 {
             continue;
         }
-        out[write] = cur;
+        slice[write] = cur;
         write += 1;
     }
     out.truncate(write);
 }
 
-fn emit_clip_fan(
-    out: &mut Vec<Instance>,
-    poly: &[ClipVert],
-    fill: [f32; 4],
-    clip: [f32; 4],
-    fade: [f32; 4],
-) {
+fn emit_clip_fan(out: &mut Vec<Instance>, poly: &[ClipVert], fill: [f32; 4], clip: [f32; 4], packed_fade: [u32; 4]) {
     if poly.len() < 3 || fill[3] <= 0.0005 {
         return;
     }
@@ -396,41 +470,58 @@ fn emit_clip_fan(
         let aa = ((j == 1 && poly[0].edge_aa) as u32)
             | ((poly[j].edge_aa as u32) << 1)
             | (((j + 1 == last && poly[last].edge_aa) as u32) << 2);
-        emit_tri(out, poly[0].p, poly[j].p, poly[j + 1].p, aa, fill, clip, fade);
+        emit_tri(out, poly[0].p, poly[j].p, poly[j + 1].p, aa, fill, clip, packed_fade);
     }
 }
 
+#[inline]
+fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, band_fills: &mut [BandFill]) -> Option<[f32; 4]> {
+    if let Some(slot) = band_fills.get_mut(k) {
+        return match *slot {
+            BandFill::Visible(fill) => Some(fill),
+            BandFill::Transparent => None,
+            BandFill::Uncomputed => {
+                let fill = sample_premul(stops, (lo + hi) * 0.5);
+                if fill[3] <= 0.0005 { *slot = BandFill::Transparent; None } else { *slot = BandFill::Visible(fill); Some(fill) }
+            }
+        };
+    }
+    let fill = sample_premul(stops, (lo + hi) * 0.5);
+    if fill[3] <= 0.0005 { None } else { Some(fill) }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn push_linear(
-    out: &mut Vec<Instance>,
-    pts_px: &[[f32; 2]],
-    tris: &[([usize; 3], u32)],
-    p0: [f32; 2],
-    p1: [f32; 2],
-    stops: &[(f32, [f32; 4])],
-    clip: [f32; 4],
-    fade: [f32; 4],
-) {
+fn push_linear(out: &mut Vec<Instance>, scratch: &mut GradientScratch, tris: &[([usize; 3], u32)], p0: [f32; 2], p1: [f32; 2], stops: &[(f32, [f32; 4])], clip: [f32; 4], packed_fade: [u32; 4]) {
+    let pts_px = scratch.pts_px.as_slice();
     let axis = [p1[0] - p0[0], p1[1] - p0[1]];
     let len_sq = axis[0] * axis[0] + axis[1] * axis[1];
     if !len_sq.is_finite() || len_sq <= 1e-8 {
-        emit_solid_mesh(out, pts_px, tris, stops[stops.len() - 1].1, clip, fade);
+        emit_solid_mesh(out, pts_px, tris, stops[stops.len() - 1].1, clip, packed_fade);
         return;
     }
     let len_px = len_sq.sqrt();
     let inv_len_sq = 1.0 / len_sq;
-    let t_vals: Vec<f32> = pts_px
-        .iter()
-        .map(|&p| ((p[0] - p0[0]) * axis[0] + (p[1] - p0[1]) * axis[1]) * inv_len_sq)
-        .collect();
-    let cuts = build_cuts(stops, len_px, MAX_LINEAR_CUTS, 2.0, 96.0);
+    scratch.t_vals.clear();
+    scratch.t_vals.reserve(pts_px.len());
+    scratch.t_vals.extend(
+        pts_px.iter().map(|&p| ((p[0] - p0[0]) * axis[0] + (p[1] - p0[1]) * axis[1]) * inv_len_sq),
+    );
+    build_cuts_into(stops, len_px, MAX_LINEAR_CUTS, 2.0, 96.0, &mut scratch.raw_steps, &mut scratch.cuts);
+    let t_vals = scratch.t_vals.as_slice();
+    let cuts = scratch.cuts.as_slice();
     let t_first = cuts[0];
     let t_last = cuts[cuts.len() - 1];
     let first_fill = stops[0].1;
     let last_fill = stops[stops.len() - 1].1;
+    let first_transparent = first_fill[3] <= 0.0005;
+    let last_transparent = last_fill[3] <= 0.0005;
+    let band_count = cuts.len().saturating_sub(1);
+    let band_fills = &mut scratch.band_fills;
+    band_fills.clear();
+    let cache_bands = if tris.len() > 1 { band_count.min(MAX_CACHED_BANDS) } else { 0 };
 
-    let mut buf_a = Vec::with_capacity(8);
-    let mut buf_b = Vec::with_capacity(8);
+    let mut buf_a = ClipPoly::new();
+    let mut buf_b = ClipPoly::new();
 
     for &([ia, ib, ic], aa) in tris {
         let (a, b, c) = (pts_px[ia], pts_px[ib], pts_px[ic]);
@@ -441,11 +532,11 @@ fn push_linear(
         let t_min = ta.min(tb).min(tc);
         let t_max = ta.max(tb).max(tc);
         if t_max <= t_first {
-            emit_tri(out, a, b, c, aa, first_fill, clip, fade);
+            emit_tri(out, a, b, c, aa, first_fill, clip, packed_fade);
             continue;
         }
         if t_min >= t_last {
-            emit_tri(out, a, b, c, aa, last_fill, clip, fade);
+            emit_tri(out, a, b, c, aa, last_fill, clip, packed_fade);
             continue;
         }
         let base = [
@@ -453,12 +544,15 @@ fn push_linear(
             ClipVert { p: b, t: tb, edge_aa: (aa & 2) != 0 },
             ClipVert { p: c, t: tc, edge_aa: (aa & 4) != 0 },
         ];
-        if t_min < t_first {
+        if t_min < t_first && !first_transparent {
             clip_poly_t(&base, &mut buf_a, t_first, false);
-            emit_clip_fan(out, &buf_a, first_fill, clip, fade);
+            emit_clip_fan(out, buf_a.as_slice(), first_fill, clip, packed_fade);
+        }
+        if cache_bands > 0 && band_fills.is_empty() {
+            band_fills.resize(cache_bands, BandFill::Uncomputed);
         }
         let start_seg = cuts.partition_point(|&v| v <= t_min).saturating_sub(1);
-        for k in start_seg..cuts.len().saturating_sub(1) {
+        for k in start_seg..band_count {
             let lo = cuts[k];
             let hi = cuts[k + 1];
             if lo >= t_max {
@@ -467,20 +561,19 @@ fn push_linear(
             if hi <= t_min {
                 continue;
             }
-            let fill = sample_premul(stops, (lo + hi) * 0.5);
-            if fill[3] <= 0.0005 {
+            let Some(fill) = sample_linear_band(stops, lo, hi, k, band_fills) else {
                 continue;
-            }
+            };
             clip_poly_t(&base, &mut buf_a, lo, true);
-            if buf_a.len() < 3 {
+            if buf_a.as_slice().len() < 3 {
                 continue;
             }
-            clip_poly_t(&buf_a, &mut buf_b, hi, false);
-            emit_clip_fan(out, &buf_b, fill, clip, fade);
+            clip_poly_t(buf_a.as_slice(), &mut buf_b, hi, false);
+            emit_clip_fan(out, buf_b.as_slice(), fill, clip, packed_fade);
         }
-        if t_max > t_last {
+        if t_max > t_last && !last_transparent {
             clip_poly_t(&base, &mut buf_a, t_last, true);
-            emit_clip_fan(out, &buf_a, last_fill, clip, fade);
+            emit_clip_fan(out, buf_a.as_slice(), last_fill, clip, packed_fade);
         }
     }
 }
@@ -565,20 +658,11 @@ fn origin_dist_to_tri(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_radial(
-    out: &mut Vec<Instance>,
-    pts_px: &[[f32; 2]],
-    tris: &[([usize; 3], u32)],
-    center_px: [f32; 2],
-    u_px: [f32; 2],
-    v_px: [f32; 2],
-    stops: &[(f32, [f32; 4])],
-    clip: [f32; 4],
-    fade: [f32; 4],
-) {
+fn push_radial(out: &mut Vec<Instance>, scratch: &mut GradientScratch, tris: &[([usize; 3], u32)], center_px: [f32; 2], u_px: [f32; 2], v_px: [f32; 2], stops: &[(f32, [f32; 4])], clip: [f32; 4], packed_fade: [u32; 4]) {
+    let pts_px = scratch.pts_px.as_slice();
     let det = u_px[0] * v_px[1] - u_px[1] * v_px[0];
     if !det.is_finite() || det.abs() <= 1e-6 {
-        emit_solid_mesh(out, pts_px, tris, stops[stops.len() - 1].1, clip, fade);
+        emit_solid_mesh(out, pts_px, tris, stops[stops.len() - 1].1, clip, packed_fade);
         return;
     }
     let inv_det = 1.0 / det;
@@ -598,14 +682,15 @@ fn push_radial(
     let sectors = ((radius_px * 0.4).ceil() as usize).clamp(MIN_RADIAL_SECTORS, MAX_RADIAL_SECTORS);
     let inv_cos_half = 1.0 / (PI / sectors as f32).cos();
 
-    let mut cuts = build_cuts(stops, radius_px, MAX_RADIAL_RINGS, 3.0, 48.0);
-    if cuts[0] > 1e-6 {
-        cuts.insert(0, 0.0);
+    build_cuts_into(stops, radius_px, MAX_RADIAL_RINGS, 3.0, 48.0, &mut scratch.raw_steps, &mut scratch.cuts);
+    if scratch.cuts[0] > 1e-6 {
+        scratch.cuts.insert(0, 0.0);
     }
-    let inner_end = cuts[cuts.len() - 1];
+    let inner_end = scratch.cuts[scratch.cuts.len() - 1];
     if max_r > inner_end {
-        cuts.push((max_r * inv_cos_half) * 1.02 + 1.0);
+        scratch.cuts.push((max_r * inv_cos_half) * 1.02 + 1.0);
     }
+    let cuts = scratch.cuts.as_slice();
 
     let dirs: Vec<[f32; 2]> = (0..sectors)
         .map(|j| {
@@ -641,7 +726,7 @@ fn push_radial(
         let tri_r_min = origin_dist_to_tri(qa, qb, qc);
         if tri_r_min >= inner_end {
             let tri_aa = (aa_ab as u32) | ((aa_bc as u32) << 1) | ((aa_ca as u32) << 2);
-            emit_tri(out, a, b, c, tri_aa, last_fill, clip, fade);
+            emit_tri(out, a, b, c, tri_aa, last_fill, clip, packed_fade);
             continue;
         }
         let tri_r_max = qa[0].hypot(qa[1]).max(qb[0].hypot(qb[1])).max(qc[0].hypot(qc[1]));
@@ -699,7 +784,7 @@ fn push_radial(
                     let tri_aa = ((k == 1 && buf_a[0].edge_aa) as u32)
                         | ((buf_a[k].edge_aa as u32) << 1)
                         | (((k + 1 == last && buf_a[last].edge_aa) as u32) << 2);
-                    emit_tri(out, buf_a[0].p, buf_a[k].p, buf_a[k + 1].p, tri_aa, fill, clip, fade);
+                    emit_tri(out, buf_a[0].p, buf_a[k].p, buf_a[k + 1].p, tri_aa, fill, clip, packed_fade);
                 }
             }
         }
@@ -709,3 +794,7 @@ fn push_radial(
 #[cfg(test)]
 #[path = "gradient_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gradient_parity_tests.rs"]
+mod parity_tests;
