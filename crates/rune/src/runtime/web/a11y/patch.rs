@@ -6,6 +6,8 @@
 //! the entire scene.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+use std::borrow::Cow;
+
 use serde_json::{Value, json};
 
 use super::{A11yItem, round1};
@@ -17,24 +19,39 @@ pub(super) fn clean_zero(v: f32) -> f32 {
 }
 
 /// HTML tag `bridge.js` creates for `item`.
-pub(crate) fn item_tag(item: &A11yItem) -> String {
+pub(crate) fn item_tag(item: &A11yItem) -> Cow<'static, str> {
     match item.kind {
-        "group" | "textbox" => item.tag.unwrap_or("div").to_owned(),
-        "heading" => format!("h{}", item.level.unwrap_or(2)),
-        "button" => "button".to_owned(),
-        "link" => "a".to_owned(),
-        "image" | "progressbar" | "scroll_x" => "div".to_owned(),
-        _ => "p".to_owned(),
+        "group" | "textbox" => Cow::Borrowed(item.tag.unwrap_or("div")),
+        "heading" => match item.level.unwrap_or(2) {
+            1 => Cow::Borrowed("h1"),
+            2 => Cow::Borrowed("h2"),
+            3 => Cow::Borrowed("h3"),
+            4 => Cow::Borrowed("h4"),
+            5 => Cow::Borrowed("h5"),
+            6 => Cow::Borrowed("h6"),
+            n => Cow::Owned(format!("h{n}")),
+        },
+        "button" => Cow::Borrowed("button"),
+        "link" => Cow::Borrowed("a"),
+        "image" | "progressbar" | "scroll_x" => Cow::Borrowed("div"),
+        _ => Cow::Borrowed("p"),
     }
 }
 
 /// Stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`, suffixed with
 /// `\x1f${item.ca}` for custom accessibility action buttons).
 pub(crate) fn item_key(item: &A11yItem) -> String {
-    match item.custom_action.as_deref() {
-        Some(ca) => format!("{}:{}\x1f{ca}", item_tag(item), item.path),
-        None => format!("{}:{}", item_tag(item), item.path),
+    let tag = item_tag(item);
+    let extra = item.custom_action.as_ref().map_or(0, |ca| 1 + ca.len());
+    let mut out = String::with_capacity(tag.len() + 1 + item.path.len() + extra);
+    out.push_str(&tag);
+    out.push(':');
+    out.push_str(&item.path);
+    if let Some(ca) = item.custom_action.as_deref() {
+        out.push('\x1f');
+        out.push_str(ca);
     }
+    out
 }
 
 /// An [`A11yItem`] as it was last sent, in the coordinates a patch carries: `rect` and `scroll`
