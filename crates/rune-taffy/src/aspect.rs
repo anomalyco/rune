@@ -8,13 +8,13 @@
 
 #![forbid(unsafe_code)]
 
-use taffy::geometry::{Point, Rect, Size};
-use taffy::geometry::Line;
+use taffy::geometry::{Line, Size};
 use taffy::style::{
-    AlignContent, AlignItems, AlignSelf, AvailableSpace, BlockContainerStyle, BoxGenerationMode, BoxSizing, Contain,
-    CoreStyle, Dimension, Direction, ExpandedDimension, ExpandedLengthPercentageAuto, FlexDirection, FlexWrap,
-    FlexboxContainerStyle, GridAutoFlow, GridContainerStyle, GridItemStyle, GridPlacement, JustifyContent,
-    LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position, TextAlign,
+    AlignContent, AlignItems, AlignSelf, AvailableSpace, BlockContainerStyle, BoxGenerationMode,
+    BoxSizing, CoreStyle, Dimension, Direction, ExpandedDimension, ExpandedLengthPercentageAuto,
+    FlexDirection, FlexWrap, FlexboxContainerStyle, GridAutoFlow, GridContainerStyle,
+    GridItemStyle, GridPlacement, JustifyContent, LengthPercentage, LengthPercentageAuto, Overflow,
+    TextAlign,
 };
 use taffy::tree::{LayoutInput, LayoutOutput, NodeId, SizingMode};
 use taffy::util::{MaybeMath, MaybeResolve, ResolveOrZero};
@@ -99,8 +99,14 @@ fn with_main<T>(mut s: Size<T>, dir: FlexDirection, val: T) -> Size<T> {
 fn apply_aspect(s: Size<Option<f32>>, ratio: Option<f32>) -> Size<Option<f32>> {
     match ratio {
         Some(r) => match (s.width, s.height) {
-            (Some(w), None) => Size { width: Some(w), height: Some(w / r) },
-            (None, Some(h)) => Size { width: Some(h * r), height: Some(h) },
+            (Some(w), None) => Size {
+                width: Some(w),
+                height: Some(w / r),
+            },
+            (None, Some(h)) => Size {
+                width: Some(h * r),
+                height: Some(h),
+            },
             _ => s,
         },
         None => s,
@@ -108,7 +114,7 @@ fn apply_aspect(s: Size<Option<f32>>, ratio: Option<f32>) -> Size<Option<f32>> {
 }
 
 #[inline(always)]
-fn round_dim(d: Dimension) -> Dimension {
+pub(crate) fn round_dim(d: Dimension) -> Dimension {
     match d.expand() {
         ExpandedDimension::Length(h) => Dimension::length((h + 0.5).floor()),
         _ => d,
@@ -116,7 +122,7 @@ fn round_dim(d: Dimension) -> Dimension {
 }
 
 #[inline(always)]
-fn round_lpa(d: LengthPercentageAuto) -> LengthPercentageAuto {
+pub(crate) fn round_lpa(d: LengthPercentageAuto) -> LengthPercentageAuto {
     match d.expand() {
         ExpandedLengthPercentageAuto::Length(h) => LengthPercentageAuto::length((h + 0.5).floor()),
         _ => d,
@@ -128,6 +134,16 @@ fn padding_border_sum(style: &CompactStyle, parent_width: Option<f32>) -> Size<f
     let padding = style.padding().resolve_or_zero(parent_width, no_calc);
     let border = style.border().resolve_or_zero(parent_width, no_calc);
     (padding + border).sum_axes()
+}
+
+#[inline]
+fn border_box_floor(style: &CompactStyle, parent_width: Option<f32>, is_width: bool) -> f32 {
+    if style.box_sizing() == BoxSizing::BorderBox {
+        let pb = padding_border_sum(style, parent_width);
+        if is_width { pb.width } else { pb.height }
+    } else {
+        0.0
+    }
 }
 
 /// Resolves `aspect_ratio` for a standalone leaf or container under `SizingMode::InherentSize`.
@@ -149,40 +165,54 @@ pub(crate) fn container_aspect_override(
     let eff_w = known_dimensions.width.or(res_w);
     let eff_h = known_dimensions.height.or(res_h);
 
-    match (eff_w, eff_h) {
-        (Some(_), Some(_)) => Some(AspectOverride { size: raw_size, aspect_ratio: None }),
-        (None, None) => None,
-        (Some(_), None) => {
-            let w = res_w?;
-            let min_w = style.min_size().width.maybe_resolve(parent_size.width, no_calc);
-            let max_w = style.max_size().width.maybe_resolve(parent_size.width, no_calc);
-            let floor_w = if style.box_sizing() == BoxSizing::BorderBox {
-                padding_border_sum(style, parent_size.width).width
-            } else {
-                0.0
-            };
-            let cw = w.maybe_clamp(min_w, max_w).max(floor_w);
-            Some(AspectOverride {
-                size: Size { width: raw_size.width, height: Dimension::length(cw / ratio) },
+    let w_def = match (eff_w, eff_h) {
+        (Some(_), Some(_)) => {
+            return Some(AspectOverride {
+                size: raw_size,
                 aspect_ratio: None,
-            })
+            });
         }
-        (None, Some(_)) => {
-            let h = res_h?;
-            let min_h = style.min_size().height.maybe_resolve(parent_size.height, no_calc);
-            let max_h = style.max_size().height.maybe_resolve(parent_size.height, no_calc);
-            let floor_h = if style.box_sizing() == BoxSizing::BorderBox {
-                padding_border_sum(style, parent_size.width).height
-            } else {
-                0.0
-            };
-            let ch = h.maybe_clamp(min_h, max_h).max(floor_h);
-            Some(AspectOverride {
-                size: Size { width: Dimension::length(ch * ratio), height: raw_size.height },
-                aspect_ratio: None,
-            })
+        (None, None) => return None,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+    };
+    let (val, min_v, max_v, parent_axis) = if w_def {
+        (
+            res_w?,
+            style.min_size().width,
+            style.max_size().width,
+            parent_size.width,
+        )
+    } else {
+        (
+            res_h?,
+            style.min_size().height,
+            style.max_size().height,
+            parent_size.height,
+        )
+    };
+    let floor = border_box_floor(style, parent_size.width, w_def);
+    let clamped = val
+        .maybe_clamp(
+            min_v.maybe_resolve(parent_axis, no_calc),
+            max_v.maybe_resolve(parent_axis, no_calc),
+        )
+        .max(floor);
+    let size = if w_def {
+        Size {
+            width: raw_size.width,
+            height: Dimension::length(clamped / ratio),
         }
-    }
+    } else {
+        Size {
+            width: Dimension::length(clamped * ratio),
+            height: raw_size.height,
+        }
+    };
+    Some(AspectOverride {
+        size,
+        aspect_ratio: None,
+    })
 }
 
 /// Computes a flex container's `(dir, node_inner_size, percent_resolution_size)`, mirroring
@@ -198,17 +228,26 @@ fn flex_parent_resolution(
     let padding = style.padding().resolve_or_zero(parent_size.width, no_calc);
     let border = style.border().resolve_or_zero(parent_size.width, no_calc);
     let padding_border_sum = padding.sum_axes() + border.sum_axes();
-    let box_sizing_adjustment =
-        if style.box_sizing() == BoxSizing::ContentBox { padding_border_sum } else { Size::ZERO };
+    let box_sizing_adjustment = if style.box_sizing() == BoxSizing::ContentBox {
+        padding_border_sum
+    } else {
+        Size::ZERO
+    };
 
     let ov = container_aspect_override(style, parent_size, ctx.known_dimensions, ctx.sizing_mode);
     let eff_size = ov.map_or_else(|| style.size(), |o| o.size);
     let eff_ratio = ov.map_or_else(|| style.aspect_ratio(), |o| o.aspect_ratio);
 
-    let min_size = apply_aspect(style.min_size().maybe_resolve(parent_size, no_calc), eff_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let max_size = apply_aspect(style.max_size().maybe_resolve(parent_size, no_calc), eff_ratio)
-        .maybe_add(box_sizing_adjustment);
+    let min_size = apply_aspect(
+        style.min_size().maybe_resolve(parent_size, no_calc),
+        eff_ratio,
+    )
+    .maybe_add(box_sizing_adjustment);
+    let max_size = apply_aspect(
+        style.max_size().maybe_resolve(parent_size, no_calc),
+        eff_ratio,
+    )
+    .maybe_add(box_sizing_adjustment);
     let clamped_style_size = if ctx.sizing_mode == SizingMode::InherentSize {
         apply_aspect(eff_size.maybe_resolve(parent_size, no_calc), eff_ratio)
             .maybe_add(box_sizing_adjustment)
@@ -220,9 +259,9 @@ fn flex_parent_resolution(
         (Some(min), Some(max)) if max <= min => Some(min),
         _ => None,
     });
-    let node_outer_size = ctx
-        .known_dimensions
-        .or(min_max_definite_size.or(clamped_style_size).maybe_max(padding_border_sum));
+    let node_outer_size = ctx.known_dimensions.or(min_max_definite_size
+        .or(clamped_style_size)
+        .maybe_max(padding_border_sum));
 
     let scrollbar_gutter = style.overflow().transpose().map(|overflow| match overflow {
         Overflow::Scroll => style.scrollbar_width(),
@@ -258,10 +297,13 @@ pub(crate) fn flex_child_aspect_override(
     round_height: bool,
 ) -> Option<FlexAspectOverride> {
     let ratio = child_style.aspect_ratio()?;
-    if child_style.position().is_out_of_flow() || child_style.box_generation_mode() == BoxGenerationMode::None {
+    if child_style.position().is_out_of_flow()
+        || child_style.box_generation_mode() == BoxGenerationMode::None
+    {
         return None;
     }
-    let (dir, node_inner_size, percent_resolution_size) = flex_parent_resolution(parent_style, parent_ctx);
+    let (dir, node_inner_size, percent_resolution_size) =
+        flex_parent_resolution(parent_style, parent_ctx);
     let row = is_row(dir);
 
     let mut raw_size = child_style.size();
@@ -275,8 +317,10 @@ pub(crate) fn flex_child_aspect_override(
         raw_fb = round_dim(raw_fb);
     }
 
-    let res_main = main_of(raw_size, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
-    let res_cross = cross_of(raw_size, dir).maybe_resolve(cross_of(percent_resolution_size, dir), no_calc);
+    let res_main =
+        main_of(raw_size, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
+    let res_cross =
+        cross_of(raw_size, dir).maybe_resolve(cross_of(percent_resolution_size, dir), no_calc);
 
     match (res_main, res_cross) {
         (Some(_), Some(_)) => Some(FlexAspectOverride {
@@ -287,28 +331,42 @@ pub(crate) fn flex_child_aspect_override(
         }),
         (None, None) => None,
         (None, Some(cross_val)) => {
-            let min_cross = cross_of(raw_min, dir).maybe_resolve(cross_of(percent_resolution_size, dir), no_calc);
-            let max_cross = cross_of(raw_max, dir).maybe_resolve(cross_of(percent_resolution_size, dir), no_calc);
-            let floor_cross = if child_style.box_sizing() == BoxSizing::BorderBox {
-                cross_of(padding_border_sum(child_style, node_inner_size.width), dir)
-            } else {
-                0.0
-            };
+            let min_cross = cross_of(raw_min, dir)
+                .maybe_resolve(cross_of(percent_resolution_size, dir), no_calc);
+            let max_cross = cross_of(raw_max, dir)
+                .maybe_resolve(cross_of(percent_resolution_size, dir), no_calc);
+            let floor_cross = border_box_floor(child_style, node_inner_size.width, !row);
             let clamped_cross = cross_val.maybe_clamp(min_cross, max_cross).max(floor_cross);
-            let mut transferred_main = if row { clamped_cross * ratio } else { clamped_cross / ratio };
+            let mut transferred_main = if row {
+                clamped_cross * ratio
+            } else {
+                clamped_cross / ratio
+            };
 
             let fb_resolved = raw_fb.maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
             let fb_exp = raw_fb.expand();
-            let fb_is_definite = fb_resolved.is_some() || matches!(fb_exp, ExpandedDimension::Stretch);
-            let max_main = main_of(raw_max, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
+            let fb_is_definite =
+                fb_resolved.is_some() || matches!(fb_exp, ExpandedDimension::Stretch);
+            let max_main =
+                main_of(raw_max, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
 
             if fb_is_definite {
                 let mut min_size = raw_min;
-                let overflow_main = if row { child_style.overflow().x } else { child_style.overflow().y };
-                if main_of(raw_min, dir).is_auto() && matches!(overflow_main, Overflow::Visible | Overflow::Clip) {
+                let overflow_main = if row {
+                    child_style.overflow().x
+                } else {
+                    child_style.overflow().y
+                };
+                if main_of(raw_min, dir).is_auto()
+                    && matches!(overflow_main, Overflow::Visible | Overflow::Clip)
+                {
                     let auto_min = transferred_main.maybe_min(max_main);
                     let d = LengthPercentageAuto::length(auto_min);
-                    let d = if round_height && !row { round_lpa(d) } else { d };
+                    let d = if round_height && !row {
+                        round_lpa(d)
+                    } else {
+                        d
+                    };
                     set_main(&mut min_size, dir, d);
                 }
                 return Some(FlexAspectOverride {
@@ -320,12 +378,17 @@ pub(crate) fn flex_child_aspect_override(
             }
 
             if child_style.flex_grow() == 0.0 && child_style.flex_shrink() == 0.0 {
-                let min_main = main_of(raw_min, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
+                let min_main = main_of(raw_min, dir)
+                    .maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
                 transferred_main = transferred_main.maybe_clamp(min_main, max_main);
             }
             let mut size = raw_size;
             let main_dim = Dimension::length(transferred_main);
-            let main_dim = if round_height && !row { round_dim(main_dim) } else { main_dim };
+            let main_dim = if round_height && !row {
+                round_dim(main_dim)
+            } else {
+                main_dim
+            };
             set_main(&mut size, dir, main_dim);
 
             // An unresolvable percentage flex-basis (or `content`) behaves as `content` per
@@ -346,13 +409,11 @@ pub(crate) fn flex_child_aspect_override(
             if child_style.flex_grow() != 0.0 || child_style.flex_shrink() != 0.0 {
                 return None;
             }
-            let min_main = main_of(raw_min, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
-            let max_main = main_of(raw_max, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
-            let floor_main = if child_style.box_sizing() == BoxSizing::BorderBox {
-                main_of(padding_border_sum(child_style, node_inner_size.width), dir)
-            } else {
-                0.0
-            };
+            let min_main =
+                main_of(raw_min, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
+            let max_main =
+                main_of(raw_max, dir).maybe_resolve(main_of(percent_resolution_size, dir), no_calc);
+            let floor_main = border_box_floor(child_style, node_inner_size.width, row);
             let clamped_main = main_val.maybe_clamp(min_main, max_main).max(floor_main);
             if (clamped_main - main_val).abs() == 0.0 {
                 return None;
@@ -361,7 +422,11 @@ pub(crate) fn flex_child_aspect_override(
             // `align-self: stretch` items across their flex line.
             let mut size = raw_size;
             let main_dim = Dimension::length(clamped_main);
-            let main_dim = if round_height && !row { round_dim(main_dim) } else { main_dim };
+            let main_dim = if round_height && !row {
+                round_dim(main_dim)
+            } else {
+                main_dim
+            };
             set_main(&mut size, dir, main_dim);
             Some(FlexAspectOverride {
                 size,
@@ -373,6 +438,82 @@ pub(crate) fn flex_child_aspect_override(
     }
 }
 
+macro_rules! forward_style_methods {
+    ($trait:path => $( $name:ident -> $ret:ty; )*) => {
+        $(
+            #[inline(always)]
+            fn $name(&self) -> $ret {
+                <crate::style::CompactStyle as $trait>::$name(self.style)
+            }
+        )*
+    };
+}
+pub(crate) use forward_style_methods;
+
+macro_rules! forward_grid_gats {
+    ($target:ty => $( $gat:ident ),* $(,)?) => {
+        $(
+            type $gat<'a>
+                = <$target as ::taffy::style::GridContainerStyle>::$gat<'a>
+            where
+                Self: 'a;
+        )*
+    };
+}
+pub(crate) use forward_grid_gats;
+
+macro_rules! impl_core_style_passthrough {
+    (
+        $ty:ty,
+        $this:ident => {
+            size: $size:expr,
+            min_size: $min_size:expr,
+            max_size: $max_size:expr $(,)?
+        }
+    ) => {
+        impl ::taffy::style::CoreStyle for $ty {
+            type CustomIdent =
+                <crate::style::CompactStyle as ::taffy::style::CoreStyle>::CustomIdent;
+            crate::aspect::forward_style_methods!(::taffy::style::CoreStyle =>
+                box_generation_mode -> ::taffy::style::BoxGenerationMode;
+                is_block -> bool;
+                is_compressible_replaced -> bool;
+                is_replaced -> bool;
+                box_sizing -> ::taffy::style::BoxSizing;
+                direction -> ::taffy::style::Direction;
+                overflow -> ::taffy::geometry::Point<::taffy::style::Overflow>;
+                scrollbar_width -> f32;
+                position -> ::taffy::style::Position;
+                inset -> ::taffy::geometry::Rect<::taffy::style::LengthPercentageAuto>;
+                margin -> ::taffy::geometry::Rect<::taffy::style::LengthPercentageAuto>;
+                padding -> ::taffy::geometry::Rect<::taffy::style::LengthPercentage>;
+                border -> ::taffy::geometry::Rect<::taffy::style::LengthPercentage>;
+                contain -> ::taffy::style::Contain;
+            );
+            #[inline(always)]
+            fn size(&$this) -> ::taffy::geometry::Size<::taffy::style::Dimension> {
+                $size
+            }
+            #[inline(always)]
+            fn min_size(&$this) -> ::taffy::geometry::Size<::taffy::style::LengthPercentageAuto> {
+                $min_size
+            }
+            #[inline(always)]
+            fn max_size(&$this) -> ::taffy::geometry::Size<::taffy::style::LengthPercentageAuto> {
+                $max_size
+            }
+            #[inline(always)]
+            fn aspect_ratio(&self) -> Option<f32> {
+                match self.aspect {
+                    Some(a) => a.aspect_ratio,
+                    None => self.style.aspect_ratio(),
+                }
+            }
+        }
+    };
+}
+pub(crate) use impl_core_style_passthrough;
+
 /// Thin style wrapper overriding `size` and `aspect_ratio` for leaves and containers.
 #[derive(Clone, Copy)]
 pub(crate) struct AspectStyle<'a> {
@@ -380,132 +521,52 @@ pub(crate) struct AspectStyle<'a> {
     pub(crate) aspect: Option<AspectOverride>,
 }
 
-impl CoreStyle for AspectStyle<'_> {
-    type CustomIdent = <CompactStyle as CoreStyle>::CustomIdent;
-    #[inline(always)]
-    fn box_generation_mode(&self) -> BoxGenerationMode { self.style.box_generation_mode() }
-    #[inline(always)]
-    fn is_block(&self) -> bool { self.style.is_block() }
-    #[inline(always)]
-    fn is_compressible_replaced(&self) -> bool { self.style.is_compressible_replaced() }
-    #[inline(always)]
-    fn is_replaced(&self) -> bool { self.style.is_replaced() }
-    #[inline(always)]
-    fn box_sizing(&self) -> BoxSizing { self.style.box_sizing() }
-    #[inline(always)]
-    fn direction(&self) -> Direction { self.style.direction() }
-    #[inline(always)]
-    fn overflow(&self) -> Point<Overflow> { self.style.overflow() }
-    #[inline(always)]
-    fn scrollbar_width(&self) -> f32 { self.style.scrollbar_width() }
-    #[inline(always)]
-    fn position(&self) -> Position { self.style.position() }
-    #[inline(always)]
-    fn inset(&self) -> Rect<LengthPercentageAuto> { self.style.inset() }
-    #[inline(always)]
-    fn size(&self) -> Size<Dimension> {
-        match self.aspect {
-            Some(a) => a.size,
-            None => self.style.size(),
-        }
-    }
-    #[inline(always)]
-    fn min_size(&self) -> Size<LengthPercentageAuto> { self.style.min_size() }
-    #[inline(always)]
-    fn max_size(&self) -> Size<LengthPercentageAuto> { self.style.max_size() }
-    #[inline(always)]
-    fn aspect_ratio(&self) -> Option<f32> {
-        match self.aspect {
-            Some(a) => a.aspect_ratio,
-            None => self.style.aspect_ratio(),
-        }
-    }
-    #[inline(always)]
-    fn margin(&self) -> Rect<LengthPercentageAuto> { self.style.margin() }
-    #[inline(always)]
-    fn padding(&self) -> Rect<LengthPercentage> { self.style.padding() }
-    #[inline(always)]
-    fn border(&self) -> Rect<LengthPercentage> { self.style.border() }
-    #[inline(always)]
-    fn contain(&self) -> Contain { self.style.contain() }
-}
+impl_core_style_passthrough!(AspectStyle<'_>, self => {
+    size: match self.aspect { Some(a) => a.size, None => self.style.size() },
+    min_size: self.style.min_size(),
+    max_size: self.style.max_size(),
+});
 
 impl FlexboxContainerStyle for AspectStyle<'_> {
-    #[inline(always)]
-    fn flex_direction(&self) -> FlexDirection { self.style.flex_direction() }
-    #[inline(always)]
-    fn flex_wrap(&self) -> FlexWrap { self.style.flex_wrap() }
-    #[inline(always)]
-    fn gap(&self) -> Size<LengthPercentage> { FlexboxContainerStyle::gap(self.style) }
-    #[inline(always)]
-    fn align_content(&self) -> AlignContent { FlexboxContainerStyle::align_content(self.style) }
-    #[inline(always)]
-    fn align_items(&self) -> AlignItems { FlexboxContainerStyle::align_items(self.style) }
-    #[inline(always)]
-    fn justify_content(&self) -> JustifyContent { FlexboxContainerStyle::justify_content(self.style) }
+    forward_style_methods!(FlexboxContainerStyle =>
+        flex_direction -> FlexDirection;
+        flex_wrap -> FlexWrap;
+        gap -> Size<LengthPercentage>;
+        align_content -> AlignContent;
+        align_items -> AlignItems;
+        justify_content -> JustifyContent;
+    );
 }
 
 impl BlockContainerStyle for AspectStyle<'_> {
-    #[inline(always)]
-    fn text_align(&self) -> TextAlign { self.style.text_align() }
-    #[inline(always)]
-    fn align_content(&self) -> AlignContent { BlockContainerStyle::align_content(self.style) }
-    #[inline(always)]
-    fn justify_items(&self) -> AlignItems { BlockContainerStyle::justify_items(self.style) }
+    forward_style_methods!(BlockContainerStyle =>
+        text_align -> TextAlign;
+        align_content -> AlignContent;
+        justify_items -> AlignItems;
+    );
 }
 
 impl GridContainerStyle for AspectStyle<'_> {
-    type Repetition<'a>
-        = <CompactStyle as GridContainerStyle>::Repetition<'a>
-    where
-        Self: 'a;
-    type TemplateTrackList<'a>
-        = <CompactStyle as GridContainerStyle>::TemplateTrackList<'a>
-    where
-        Self: 'a;
-    type AutoTrackList<'a>
-        = <CompactStyle as GridContainerStyle>::AutoTrackList<'a>
-    where
-        Self: 'a;
-    type TemplateLineNames<'a>
-        = <CompactStyle as GridContainerStyle>::TemplateLineNames<'a>
-    where
-        Self: 'a;
-    type GridTemplateAreas<'a>
-        = <CompactStyle as GridContainerStyle>::GridTemplateAreas<'a>
-    where
-        Self: 'a;
-
-    #[inline(always)]
-    fn grid_template_rows(&self) -> Option<Self::TemplateTrackList<'_>> { self.style.grid_template_rows() }
-    #[inline(always)]
-    fn grid_template_columns(&self) -> Option<Self::TemplateTrackList<'_>> { self.style.grid_template_columns() }
-    #[inline(always)]
-    fn grid_auto_rows(&self) -> Self::AutoTrackList<'_> { self.style.grid_auto_rows() }
-    #[inline(always)]
-    fn grid_auto_columns(&self) -> Self::AutoTrackList<'_> { self.style.grid_auto_columns() }
-    #[inline(always)]
-    fn grid_auto_flow(&self) -> GridAutoFlow { self.style.grid_auto_flow() }
-    #[inline(always)]
-    fn gap(&self) -> Size<LengthPercentage> { GridContainerStyle::gap(self.style) }
-    #[inline(always)]
-    fn align_content(&self) -> AlignContent { GridContainerStyle::align_content(self.style) }
-    #[inline(always)]
-    fn justify_content(&self) -> JustifyContent { GridContainerStyle::justify_content(self.style) }
-    #[inline(always)]
-    fn align_items(&self) -> AlignItems { GridContainerStyle::align_items(self.style) }
-    #[inline(always)]
-    fn justify_items(&self) -> AlignItems { GridContainerStyle::justify_items(self.style) }
-    #[inline(always)]
-    fn grid_template_areas(&self) -> Option<Self::GridTemplateAreas<'_>> { self.style.grid_template_areas() }
-    #[inline(always)]
-    fn grid_template_area_row_count(&self) -> u16 { self.style.grid_template_area_row_count() }
-    #[inline(always)]
-    fn grid_template_area_column_count(&self) -> u16 { self.style.grid_template_area_column_count() }
-    #[inline(always)]
-    fn grid_template_column_names(&self) -> Option<Self::TemplateLineNames<'_>> { self.style.grid_template_column_names() }
-    #[inline(always)]
-    fn grid_template_row_names(&self) -> Option<Self::TemplateLineNames<'_>> { self.style.grid_template_row_names() }
+    forward_grid_gats!(
+        CompactStyle => Repetition, TemplateTrackList, AutoTrackList, TemplateLineNames, GridTemplateAreas
+    );
+    forward_style_methods!(GridContainerStyle =>
+        grid_template_rows -> Option<Self::TemplateTrackList<'_>>;
+        grid_template_columns -> Option<Self::TemplateTrackList<'_>>;
+        grid_auto_rows -> Self::AutoTrackList<'_>;
+        grid_auto_columns -> Self::AutoTrackList<'_>;
+        grid_auto_flow -> GridAutoFlow;
+        gap -> Size<LengthPercentage>;
+        align_content -> AlignContent;
+        justify_content -> JustifyContent;
+        align_items -> AlignItems;
+        justify_items -> AlignItems;
+        grid_template_areas -> Option<Self::GridTemplateAreas<'_>>;
+        grid_template_area_row_count -> u16;
+        grid_template_area_column_count -> u16;
+        grid_template_column_names -> Option<Self::TemplateLineNames<'_>>;
+        grid_template_row_names -> Option<Self::TemplateLineNames<'_>>;
+    );
 }
 
 /// Overridden grid-item fields for a grid child with `aspect_ratio`.
@@ -522,7 +583,9 @@ pub(crate) struct GridAspectOverride {
 #[inline]
 pub(crate) fn grid_child_aspect_override(child_style: &CompactStyle) -> Option<GridAspectOverride> {
     let ratio = child_style.aspect_ratio()?;
-    if child_style.position().is_out_of_flow() || child_style.box_generation_mode() == BoxGenerationMode::None {
+    if child_style.position().is_out_of_flow()
+        || child_style.box_generation_mode() == BoxGenerationMode::None
+    {
         return None;
     }
     let raw_size = child_style.size();
@@ -530,139 +593,103 @@ pub(crate) fn grid_child_aspect_override(child_style: &CompactStyle) -> Option<G
     let raw_max = child_style.max_size();
     let w_exp = raw_size.width.expand();
     let h_exp = raw_size.height.expand();
-    let w_def = matches!(w_exp, ExpandedDimension::Length(_) | ExpandedDimension::Percent(_));
-    let h_def = matches!(h_exp, ExpandedDimension::Length(_) | ExpandedDimension::Percent(_));
+    let w_def = matches!(
+        w_exp,
+        ExpandedDimension::Length(_) | ExpandedDimension::Percent(_)
+    );
+    let h_def = matches!(
+        h_exp,
+        ExpandedDimension::Length(_) | ExpandedDimension::Percent(_)
+    );
 
-    match (w_def, h_def) {
-        (true, true) => Some(GridAspectOverride {
-            size: raw_size,
+    let def_is_width = match (w_def, h_def) {
+        (true, true) => {
+            return Some(GridAspectOverride {
+                size: raw_size,
+                min_size: raw_min,
+                max_size: raw_max,
+                aspect_ratio: None,
+            });
+        }
+        (false, false) => return None,
+        (true, false) => true,
+        (false, true) => false,
+    };
+    let pb = border_box_floor(child_style, None, def_is_width);
+    let (def_exp, def_min, def_max) = if def_is_width {
+        (w_exp, raw_min.width, raw_max.width)
+    } else {
+        (h_exp, raw_min.height, raw_max.height)
+    };
+    let transfer = |v: f32| if def_is_width { v / ratio } else { v * ratio };
+    let min_v = def_min.maybe_resolve(None, no_calc);
+    let max_v = def_max.maybe_resolve(None, no_calc);
+    if let ExpandedDimension::Length(len) = def_exp
+        && (def_min.is_auto() || min_v.is_some())
+        && (def_max.is_auto() || max_v.is_some())
+    {
+        let clamped = len.maybe_clamp(min_v, max_v).max(pb);
+        let mut size = raw_size;
+        let other = Dimension::length(transfer(clamped));
+        if def_is_width {
+            size.height = other;
+        } else {
+            size.width = other;
+        }
+        return Some(GridAspectOverride {
+            size,
             min_size: raw_min,
             max_size: raw_max,
             aspect_ratio: None,
-        }),
-        (false, false) => None,
-        (true, false) => {
-            let pb_w = if child_style.box_sizing() == BoxSizing::BorderBox {
-                padding_border_sum(child_style, None).width
-            } else {
-                0.0
-            };
-            let min_w = raw_min.width.maybe_resolve(None, no_calc);
-            let max_w = raw_max.width.maybe_resolve(None, no_calc);
-            if let ExpandedDimension::Length(w) = w_exp
-                && (raw_min.width.is_auto() || min_w.is_some())
-                && (raw_max.width.is_auto() || max_w.is_some())
-            {
-                let cw = w.maybe_clamp(min_w, max_w).max(pb_w);
-                return Some(GridAspectOverride {
-                    size: Size { width: raw_size.width, height: Dimension::length(cw / ratio) },
-                    min_size: raw_min,
-                    max_size: raw_max,
-                    aspect_ratio: None,
-                });
-            }
-            // Percentage width with length limits: transfer the clamped cross limit into the auto
-            // axis so Taffy's `GridItem::minimum_contribution` and `known_dimensions` clamp height
-            // even when `max_size.height` is auto or larger than `max_w / ratio`.
-            let mut min_size = raw_min;
-            let mut max_size = raw_max;
-            let mut changed = false;
-            if let Some(mw) = max_w {
-                let effective_max_w = mw.maybe_max(min_w).max(pb_w);
-                let transferred_max_h = effective_max_w / ratio;
-                match raw_max.height.expand() {
-                    ExpandedLengthPercentageAuto::Auto => {
-                        max_size.height = LengthPercentageAuto::length(transferred_max_h);
-                        changed = true;
-                    }
-                    ExpandedLengthPercentageAuto::Length(existing) if transferred_max_h < existing => {
-                        max_size.height = LengthPercentageAuto::length(transferred_max_h);
-                        changed = true;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(mw) = min_w {
-                let transferred_min_h = mw.max(pb_w) / ratio;
-                match raw_min.height.expand() {
-                    ExpandedLengthPercentageAuto::Auto => {
-                        min_size.height = LengthPercentageAuto::length(transferred_min_h);
-                        changed = true;
-                    }
-                    ExpandedLengthPercentageAuto::Length(existing) if transferred_min_h > existing => {
-                        min_size.height = LengthPercentageAuto::length(transferred_min_h);
-                        changed = true;
-                    }
-                    _ => {}
-                }
-            }
-            changed.then_some(GridAspectOverride {
-                size: raw_size,
-                min_size,
-                max_size,
-                aspect_ratio: Some(ratio),
-            })
-        }
-        (false, true) => {
-            let pb_h = if child_style.box_sizing() == BoxSizing::BorderBox {
-                padding_border_sum(child_style, None).height
-            } else {
-                0.0
-            };
-            let min_h = raw_min.height.maybe_resolve(None, no_calc);
-            let max_h = raw_max.height.maybe_resolve(None, no_calc);
-            if let ExpandedDimension::Length(h) = h_exp
-                && (raw_min.height.is_auto() || min_h.is_some())
-                && (raw_max.height.is_auto() || max_h.is_some())
-            {
-                let ch = h.maybe_clamp(min_h, max_h).max(pb_h);
-                return Some(GridAspectOverride {
-                    size: Size { width: Dimension::length(ch * ratio), height: raw_size.height },
-                    min_size: raw_min,
-                    max_size: raw_max,
-                    aspect_ratio: None,
-                });
-            }
-            let mut min_size = raw_min;
-            let mut max_size = raw_max;
-            let mut changed = false;
-            if let Some(mh) = max_h {
-                let effective_max_h = mh.maybe_max(min_h).max(pb_h);
-                let transferred_max_w = effective_max_h * ratio;
-                match raw_max.width.expand() {
-                    ExpandedLengthPercentageAuto::Auto => {
-                        max_size.width = LengthPercentageAuto::length(transferred_max_w);
-                        changed = true;
-                    }
-                    ExpandedLengthPercentageAuto::Length(existing) if transferred_max_w < existing => {
-                        max_size.width = LengthPercentageAuto::length(transferred_max_w);
-                        changed = true;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(mh) = min_h {
-                let transferred_min_w = mh.max(pb_h) * ratio;
-                match raw_min.width.expand() {
-                    ExpandedLengthPercentageAuto::Auto => {
-                        min_size.width = LengthPercentageAuto::length(transferred_min_w);
-                        changed = true;
-                    }
-                    ExpandedLengthPercentageAuto::Length(existing) if transferred_min_w > existing => {
-                        min_size.width = LengthPercentageAuto::length(transferred_min_w);
-                        changed = true;
-                    }
-                    _ => {}
-                }
-            }
-            changed.then_some(GridAspectOverride {
-                size: raw_size,
-                min_size,
-                max_size,
-                aspect_ratio: Some(ratio),
-            })
-        }
+        });
     }
+    // Percentage axis with length limits: transfer the clamped cross limit into the auto axis so
+    // Taffy's `GridItem::minimum_contribution` and `known_dimensions` clamp the auto axis even
+    // when its explicit max is auto or larger than the transferred bound.
+    let mut min_size = raw_min;
+    let mut max_size = raw_max;
+    let mut changed = false;
+    if let Some(m) = max_v {
+        let target = if def_is_width {
+            &mut max_size.height
+        } else {
+            &mut max_size.width
+        };
+        changed |= tighten_lpa(target, transfer(m.maybe_max(min_v).max(pb)), true);
+    }
+    if let Some(m) = min_v {
+        let target = if def_is_width {
+            &mut min_size.height
+        } else {
+            &mut min_size.width
+        };
+        changed |= tighten_lpa(target, transfer(m.max(pb)), false);
+    }
+    changed.then_some(GridAspectOverride {
+        size: raw_size,
+        min_size,
+        max_size,
+        aspect_ratio: Some(ratio),
+    })
+}
+
+#[inline]
+fn tighten_lpa(target: &mut LengthPercentageAuto, transferred: f32, is_max: bool) -> bool {
+    let replace = match target.expand() {
+        ExpandedLengthPercentageAuto::Auto => true,
+        ExpandedLengthPercentageAuto::Length(existing) => {
+            if is_max {
+                transferred < existing
+            } else {
+                transferred > existing
+            }
+        }
+        _ => false,
+    };
+    if replace {
+        *target = LengthPercentageAuto::length(transferred);
+    }
+    replace
 }
 
 /// Thin style wrapper overriding grid-item sizing fields for grid children with `aspect_ratio`.
@@ -672,75 +699,19 @@ pub(crate) struct GridChildStyle<'a> {
     pub(crate) aspect: Option<GridAspectOverride>,
 }
 
-impl CoreStyle for GridChildStyle<'_> {
-    type CustomIdent = <CompactStyle as CoreStyle>::CustomIdent;
-    #[inline(always)]
-    fn box_generation_mode(&self) -> BoxGenerationMode { self.style.box_generation_mode() }
-    #[inline(always)]
-    fn is_block(&self) -> bool { self.style.is_block() }
-    #[inline(always)]
-    fn is_compressible_replaced(&self) -> bool { self.style.is_compressible_replaced() }
-    #[inline(always)]
-    fn is_replaced(&self) -> bool { self.style.is_replaced() }
-    #[inline(always)]
-    fn box_sizing(&self) -> BoxSizing { self.style.box_sizing() }
-    #[inline(always)]
-    fn direction(&self) -> Direction { self.style.direction() }
-    #[inline(always)]
-    fn overflow(&self) -> Point<Overflow> { self.style.overflow() }
-    #[inline(always)]
-    fn scrollbar_width(&self) -> f32 { self.style.scrollbar_width() }
-    #[inline(always)]
-    fn position(&self) -> Position { self.style.position() }
-    #[inline(always)]
-    fn inset(&self) -> Rect<LengthPercentageAuto> { self.style.inset() }
-    #[inline(always)]
-    fn size(&self) -> Size<Dimension> {
-        match self.aspect {
-            Some(a) => a.size,
-            None => self.style.size(),
-        }
-    }
-    #[inline(always)]
-    fn min_size(&self) -> Size<LengthPercentageAuto> {
-        match self.aspect {
-            Some(a) => a.min_size,
-            None => self.style.min_size(),
-        }
-    }
-    #[inline(always)]
-    fn max_size(&self) -> Size<LengthPercentageAuto> {
-        match self.aspect {
-            Some(a) => a.max_size,
-            None => self.style.max_size(),
-        }
-    }
-    #[inline(always)]
-    fn aspect_ratio(&self) -> Option<f32> {
-        match self.aspect {
-            Some(a) => a.aspect_ratio,
-            None => self.style.aspect_ratio(),
-        }
-    }
-    #[inline(always)]
-    fn margin(&self) -> Rect<LengthPercentageAuto> { self.style.margin() }
-    #[inline(always)]
-    fn padding(&self) -> Rect<LengthPercentage> { self.style.padding() }
-    #[inline(always)]
-    fn border(&self) -> Rect<LengthPercentage> { self.style.border() }
-    #[inline(always)]
-    fn contain(&self) -> Contain { self.style.contain() }
-}
+impl_core_style_passthrough!(GridChildStyle<'_>, self => {
+    size: match self.aspect { Some(a) => a.size, None => self.style.size() },
+    min_size: match self.aspect { Some(a) => a.min_size, None => self.style.min_size() },
+    max_size: match self.aspect { Some(a) => a.max_size, None => self.style.max_size() },
+});
 
 impl GridItemStyle for GridChildStyle<'_> {
-    #[inline(always)]
-    fn grid_row(&self) -> Line<GridPlacement<Self::CustomIdent>> { OofItemStyle::grid_row(self.style) }
-    #[inline(always)]
-    fn grid_column(&self) -> Line<GridPlacement<Self::CustomIdent>> { OofItemStyle::grid_column(self.style) }
-    #[inline(always)]
-    fn align_self(&self) -> Option<AlignSelf> { GridItemStyle::align_self(self.style) }
-    #[inline(always)]
-    fn justify_self(&self) -> Option<AlignSelf> { GridItemStyle::justify_self(self.style) }
+    forward_style_methods!(GridItemStyle =>
+        grid_row -> Line<GridPlacement<Self::CustomIdent>>;
+        grid_column -> Line<GridPlacement<Self::CustomIdent>>;
+        align_self -> Option<AlignSelf>;
+        justify_self -> Option<AlignSelf>;
+    );
 }
 
 /// Runs `taffy::compute_leaf_layout`, clamping a single definite axis against `min_size`/`max_size`
@@ -756,10 +727,17 @@ pub fn compute_leaf_layout<M>(
 where
     M: FnOnce(Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>,
 {
-    let Some(aspect) = container_aspect_override(style, inputs.parent_size, inputs.known_dimensions, inputs.sizing_mode)
-    else {
+    let Some(aspect) = container_aspect_override(
+        style,
+        inputs.parent_size,
+        inputs.known_dimensions,
+        inputs.sizing_mode,
+    ) else {
         return taffy::compute_leaf_layout(inputs, style, no_calc, measure_function);
     };
-    let wrapped = AspectStyle { style, aspect: Some(aspect) };
+    let wrapped = AspectStyle {
+        style,
+        aspect: Some(aspect),
+    };
     taffy::compute_leaf_layout(inputs, &wrapped, no_calc, measure_function)
 }
