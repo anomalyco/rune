@@ -31,12 +31,12 @@ impl LightRenderer {
         {
             let data = slice.get_mapped_range().ok()?;
             let src: &[u64] = bytemuck::cast_slice(&data);
-            if src.len() < ticks.len() {
+            if src.len() < QUERIES as usize {
                 drop(data);
                 read.unmap();
                 return None;
             }
-            ticks.copy_from_slice(&src[..ticks.len()]);
+            ticks.copy_from_slice(&src[..QUERIES as usize]);
         }
         read.unmap();
         let ms = |a: u32, b: u32| ticks[b as usize].saturating_sub(ticks[a as usize]) as f64 * self.period as f64 / 1e6;

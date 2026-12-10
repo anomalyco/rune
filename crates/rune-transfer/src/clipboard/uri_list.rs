@@ -192,12 +192,11 @@ fn bytes_to_path(bytes: Cow<'_, [u8]>) -> Option<PathBuf> {
             Some(PathBuf::from(slice))
         }
         Cow::Owned(vec) => {
-            let text = String::from_utf8(vec).ok()?;
+            let mut text = String::from_utf8(vec).ok()?;
             if is_drive(text.as_bytes()) {
-                Some(PathBuf::from(&text[1..]))
-            } else {
-                Some(PathBuf::from(text))
+                text.remove(0);
             }
+            Some(PathBuf::from(text))
         }
     }
 }

@@ -557,10 +557,10 @@ impl<'a> Ctx<'a> {
             }
         }
 
-        let mut lanes: Vec<f32> = path[1..path.len() - 1].iter().map(|p| p[0]).collect();
-        lanes.sort_unstable_by(|x, y| ((x - a[0]).abs() + (x - b[0]).abs()).total_cmp(&((y - a[0]).abs() + (y - b[0]).abs())).then_with(|| x.total_cmp(y)));
-        lanes.dedup_by(|x, y| (*x - *y).abs() < 1.0);
-        for x in lanes {
+        let mut lanes: Vec<(usize, f32)> = path[1..path.len() - 1].iter().enumerate().map(|(ord, p)| (ord, p[0])).collect();
+        lanes.sort_unstable_by(|x, y| ((x.1 - a[0]).abs() + (x.1 - b[0]).abs()).total_cmp(&((y.1 - a[0]).abs() + (y.1 - b[0]).abs())).then_with(|| x.0.cmp(&y.0)));
+        lanes.dedup_by(|x, y| (x.1 - y.1).abs() < 1.0);
+        for (_, x) in lanes {
             if (x - a[0]).abs() < 0.5 || (x - b[0]).abs() < 0.5 {
                 continue;
             }
@@ -613,17 +613,18 @@ impl<'a> Ctx<'a> {
                 xb.push(b);
             }
         }
-        let mut pairs: Vec<(f32, f32)> = Vec::with_capacity(xa.len() * xb.len());
+        let mut pairs: Vec<(usize, f32, f32)> = Vec::with_capacity(xa.len() * xb.len());
         for &a in &xa {
             for &b in &xb {
-                pairs.push((a, b));
+                let ord = pairs.len();
+                pairs.push((ord, a, b));
             }
         }
-        let cost = |&(a, b): &(f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
-        let best = |mut pairs: Vec<(f32, f32)>| {
-            pairs.sort_unstable_by(|p, q| cost(p).total_cmp(&cost(q)).then_with(|| p.0.total_cmp(&q.0)).then_with(|| p.1.total_cmp(&q.1)));
-            pairs.dedup_by(|p, q| (p.0 - q.0).abs() < 0.5 && (p.1 - q.1).abs() < 0.5);
-            pairs.into_iter().take(TRIES).find_map(|(x0, x1)| {
+        let cost = |&(_, a, b): &(usize, f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
+        let best = |mut pairs: Vec<(usize, f32, f32)>| {
+            pairs.sort_unstable_by(|p, q| cost(p).total_cmp(&cost(q)).then_with(|| p.0.cmp(&q.0)));
+            pairs.dedup_by(|p, q| (p.1 - q.1).abs() < 0.5 && (p.2 - q.2).abs() < 0.5);
+            pairs.into_iter().take(TRIES).find_map(|(_, x0, x1)| {
                 let (a, b) = (self.port_within(from, x0, s0), self.port_within(to, x1, -s1));
                 self.clear(i, a, b, (from, to)).then_some([a, b])
             })
@@ -633,7 +634,7 @@ impl<'a> Ctx<'a> {
         let slot = self.slot(i);
         if slot != [None, None] {
             for pair in &mut pairs {
-                *pair = (slot[0].unwrap_or(pair.0), slot[1].unwrap_or(pair.1));
+                (pair.1, pair.2) = (slot[0].unwrap_or(pair.1), slot[1].unwrap_or(pair.2));
             }
             return best(pairs);
         }
