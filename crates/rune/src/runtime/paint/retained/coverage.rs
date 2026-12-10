@@ -354,7 +354,7 @@ impl RuntimeCore {
                 if let Some(last_q) = p.paragraphs[..from]
                     .iter()
                     .rev()
-                    .find(|q| !q.shaped || q.start < q.end)
+                    .find(|q| !q.is_shaped() || q.start < q.end)
                 {
                     let first_y = p.paragraphs.first().map_or(last_q.y, |q| q.y);
                     let y0 = leaf.rest_origin[1] + first_y * tk - ink_pad_px;
@@ -364,7 +364,7 @@ impl RuntimeCore {
                 }
                 if let Some(first_q) = p.paragraphs[to..]
                     .iter()
-                    .find(|q| !q.shaped || q.start < q.end)
+                    .find(|q| !q.is_shaped() || q.start < q.end)
                 {
                     let last_q = p.paragraphs.last().unwrap_or(first_q);
                     let y0 = leaf.rest_origin[1] + first_q.y * tk - ink_pad_px;
@@ -373,7 +373,7 @@ impl RuntimeCore {
                     note([box_x0, y0, box_x1, y1]);
                 }
                 for q in &p.paragraphs[from..to.max(from)] {
-                    if !q.shaped {
+                    if !q.is_shaped() {
                         let y0 = leaf.rest_origin[1] + q.y * tk - ink_pad_px;
                         let y1 =
                             (leaf.rest_origin[1] + (q.y + q.height.max(1.0)) * tk + ink_pad_px)

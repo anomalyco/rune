@@ -352,7 +352,7 @@ pub fn resolved_family_of(layout: &TextLayout) -> Option<String> {
         TextLayout::Paragraphs(p) => p
             .paragraphs
             .iter()
-            .filter(|para| para.shaped)
+            .filter(|para| para.is_shaped())
             .find_map(|para| layout_resolved_family(&para.layout)),
     }
 }

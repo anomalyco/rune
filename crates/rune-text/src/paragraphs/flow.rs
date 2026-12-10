@@ -42,7 +42,7 @@ impl<'a> TextFlow<'a> {
         match self {
             TextFlow::Single(l) => Flow::of_layout(l),
             TextFlow::Columns(c) => Flow::of_layout(&c.layout),
-            TextFlow::Paragraphs(p) => p.paragraphs.first().map_or(Flow::Ltr, |q| q.flow),
+            TextFlow::Paragraphs(p) => p.paragraphs.first().map_or(Flow::Ltr, Paragraph::flow),
             TextFlow::Custom(_) => Flow::Ltr,
         }
     }
@@ -137,7 +137,7 @@ impl<'a> TextFlow<'a> {
                 Piece::of_column(ci, c, &c.columns[ci])
             }
             TextFlow::Paragraphs(p) => {
-                let k = p.paragraphs.partition_point(|q| q.end < at).min(p.paragraphs.len() - 1);
+                let k = p.paragraphs.partition_point(|q| q.end_byte() < at).min(p.paragraphs.len() - 1);
                 Piece::of_paragraph(k, &p.paragraphs[k], p.disjoint_spans, p.nowrap_rtl_width())
             }
         }
@@ -663,13 +663,13 @@ impl<'a> TextFlow<'a> {
                 span
             }
             TextFlow::Paragraphs(pl) => {
-                let lo = pl.paragraphs.partition_point(|q| q.end < start || (q.end == start && q.start < q.end));
-                let hi = pl.paragraphs.partition_point(|q| q.start < end);
+                let lo = pl.paragraphs.partition_point(|q| q.end_byte() < start || (q.end_byte() == start && q.start < q.end));
+                let hi = pl.paragraphs.partition_point(|q| q.start_byte() < end);
                 if lo >= hi {
                     return None;
                 }
                 let para_span = |k: usize, q: &Paragraph| -> (f32, f32) {
-                    if !q.shaped || q.start == q.end {
+                    if !q.is_shaped() || q.start == q.end {
                         return (q.y, q.y + q.height);
                     }
                     let piece = Piece::of_paragraph(k, q, pl.disjoint_spans, pl.nowrap_rtl_width());
@@ -749,7 +749,7 @@ fn single_visual_line(
 }
 
 pub(super) fn para_visual_lines(q: &Paragraph) -> usize {
-    if q.shaped {
+    if q.is_shaped() {
         if q.start == q.end { 1 } else { q.layout.len().max(1) }
     } else {
         (q.lines as usize).max(1)
@@ -766,13 +766,13 @@ fn para_local_line(
         return 0;
     }
     let q = &pl.paragraphs[p.index];
-    if !q.shaped {
+    if !q.is_shaped() {
         if q.lines <= 1 {
             return 0;
         }
         let Some(lazy) = pl.lazy.as_deref() else { return 0 };
-        let end = at.clamp(q.start, q.end).min(lazy.content.len());
-        let start = q.start.min(end);
+        let end = at.clamp(q.start_byte(), q.end_byte()).min(lazy.content.len());
+        let start = q.start_byte().min(end);
         return count_newlines(&lazy.content.as_bytes()[start..end])
             .min((q.lines as usize).saturating_sub(1));
     }

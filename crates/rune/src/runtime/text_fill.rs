@@ -23,7 +23,7 @@ impl types::TreeState {
             if !p.waiting() { return false; }
             if n.input.is_some() { return true; }
             let reach = (r1 - r0).max(0.0) + 1.0;
-            p.paragraphs.iter().any(|q| !q.shaped && q.y + q.height >= r0 - reach && q.y <= r1 + reach)
+            p.paragraphs.iter().any(|q| !q.is_shaped() && q.y + q.height >= r0 - reach && q.y <= r1 + reach)
         })
     }
 }
@@ -86,7 +86,7 @@ impl RuntimeCore {
         let rest_y = y_top - if gliding && cover.is_none() && still { r[1] - r[1].round() } else { 0.0 };
         let rows = visible_text_rows(spec, rest_y, shown, tk, raster, s);
         let rows = (rows.start, rows.end);
-        if !p.paragraphs.iter().any(|q| !q.shaped && q.y + q.height >= rows.0 && q.y <= rows.1) { return; }
+        if !p.paragraphs.iter().any(|q| !q.is_shaped() && q.y + q.height >= rows.0 && q.y <= rows.1) { return; }
         let unwrapped = !spec.wrap;
         let p = p.clone();
         if let Some((built, moved)) = self.text.fill_paragraphs(&p, std::time::Duration::MAX, rows, 0.0) {
@@ -121,7 +121,7 @@ impl RuntimeCore {
             if is_input {
                 more |= built.waiting();
             } else {
-                more |= built.paragraphs.iter().any(|q| !q.shaped && q.y + q.height >= rows.0 - eff_reach && q.y <= rows.1 + eff_reach);
+                more |= built.paragraphs.iter().any(|q| !q.is_shaped() && q.y + q.height >= rows.0 - eff_reach && q.y <= rows.1 + eff_reach);
             }
             let n = &mut self.tree.nodes[i];
             n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));

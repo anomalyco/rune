@@ -177,12 +177,12 @@ fn as_paragraphs(tl: &TextLayout) -> &Rc<ParagraphLayout> {
 fn assert_waiting_runs_span_free(pl: &ParagraphLayout, spans: &[Span]) {
     let layout_spans: Vec<&Span> = span::layout_spans(spans).collect();
     for p in &pl.paragraphs {
-        if !p.shaped {
+        if !p.is_shaped() {
             assert!(
-                !layout_spans.iter().any(|s| (s.start as usize) < p.end && p.start < s.end as usize && {
+                !layout_spans.iter().any(|s| (s.start as usize) < p.end_byte() && p.start_byte() < s.end as usize && {
                     // Any overlap with a non-newline byte inside the waiting run is forbidden.
-                    let lo = (s.start as usize).max(p.start);
-                    let hi = (s.end as usize).min(p.end);
+                    let lo = (s.start as usize).max(p.start_byte());
+                    let hi = (s.end as usize).min(p.end_byte());
                     pl.lazy.as_ref().unwrap().content.as_bytes()[lo..hi].iter().any(|&b| b != b'\n' && b != b'\r')
                 }),
                 "waiting paragraph {}..{} overlaps a layout span",
@@ -215,7 +215,7 @@ fn by_line_defers_plain_ascii_paragraphs_when_head_has_underline() {
     assert!(spanned_pl.waiting(), "decorated head line must not disable deferral for plain lines below it");
     assert_eq!(spanned_ts.shaped, baseline_shaped, "initial shaped count matches unspanned baseline");
     assert_waiting_runs_span_free(spanned_pl, &spans);
-    assert!(spanned_pl.paragraphs[0].shaped, "decorated head paragraph shapes eagerly");
+    assert!(spanned_pl.paragraphs[0].is_shaped(), "decorated head paragraph shapes eagerly");
     assert_eq!(spanned_pl.height, plain_pl.height, "total height matches unspanned layout");
 
     // Filling every waiting paragraph moves no line heights and matches the baseline line geometry.
@@ -273,12 +273,12 @@ fn interior_disjoint_overlapping_multiline_and_input_spans_keep_waiting_runs_spa
     assert_waiting_runs_span_free(pl, &disjoint);
     for idx in [120usize, 200, 280, 281, 282] {
         let (s, e) = starts[idx];
-        let p = pl.paragraphs.iter().find(|p| p.start == s && p.end == e).unwrap_or_else(|| panic!("line {idx} should be its own eager paragraph"));
-        assert!(p.shaped, "spanned line {idx} must shape eagerly");
+        let p = pl.paragraphs.iter().find(|p| p.start_byte() == s && p.end_byte() == e).unwrap_or_else(|| panic!("line {idx} should be its own eager paragraph"));
+        assert!(p.is_shaped(), "spanned line {idx} must shape eagerly");
     }
     // Colour-only line 160 stays inside a waiting run rather than forcing eager shaping.
     let (s160, e160) = starts[160];
-    assert!(pl.paragraphs.iter().any(|p| !p.shaped && p.start <= s160 && e160 <= p.end), "colour-only interior line remains deferred");
+    assert!(pl.paragraphs.iter().any(|p| !p.is_shaped() && p.start_byte() <= s160 && e160 <= p.end_byte()), "colour-only interior line remains deferred");
     let expected_height = pl.height;
     let (filled, moved) = ts
         .fill_paragraphs(pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
@@ -300,8 +300,8 @@ fn interior_disjoint_overlapping_multiline_and_input_spans_keep_waiting_runs_spa
     assert_waiting_runs_span_free(pl_ov, &overlapping);
     for idx in [140usize, 250] {
         let (s, e) = starts[idx];
-        let p = pl_ov.paragraphs.iter().find(|p| p.start == s && p.end == e).expect("eager paragraph");
-        assert!(p.shaped);
+        let p = pl_ov.paragraphs.iter().find(|p| p.start_byte() == s && p.end_byte() == e).expect("eager paragraph");
+        assert!(p.is_shaped());
     }
     let (_, moved_ov) = ts_ov
         .fill_paragraphs(pl_ov, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
@@ -712,9 +712,11 @@ fn layout_text_and_fill_paragraphs_share_unified_cache_cost() {
     let cost_after_layout = ts.paragraphs.get(&cache_key).expect("cached after layout").cost;
 
     let expected_cost = |pl: &ParagraphLayout| {
-        let shaped_bytes: usize = pl.paragraphs.iter().filter(|p| p.shaped).map(|p| p.end - p.start).sum();
-        let shaped_n = pl.paragraphs.iter().filter(|p| p.shaped).count();
-        let units = shaped_bytes + shaped_n.saturating_sub(1) * 32 + pl.paragraphs.len() * size_of::<Paragraph>() / 64;
+        let shaped_bytes: usize = pl.paragraphs.iter().filter(|p| p.is_shaped()).map(|p| p.end_byte() - p.start_byte()).sum();
+        let shaped_n = pl.paragraphs.iter().filter(|p| p.is_shaped()).count();
+        let extra_bytes: usize = pl.paragraphs.iter().map(Paragraph::extra_bytes).sum();
+        let meta_bytes = pl.paragraphs.len() * size_of::<Paragraph>() + extra_bytes;
+        let units = shaped_bytes + shaped_n.saturating_sub(1) * 32 + meta_bytes.div_ceil(64);
         Entry::new((), 0, units, 0).cost
     };
     let want_before_fill = expected_cost(pl1);
@@ -752,8 +754,8 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
     let indent_pt = 24.0;
     let indent_px = line_break::indent_px(indent_pt, scale);
     let mut indented_paras = pl0.paragraphs.clone();
-    indented_paras[0].shaped = false;
-    indented_paras[0].run = false;
+    indented_paras[0].set_shaped(false);
+    indented_paras[0].set_run(false);
     let indented_waiting = ParagraphLayout {
         paragraphs: indented_paras,
         line_widgets: Vec::new(),
@@ -782,7 +784,7 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
         .expect("fill indented waiting layout");
     assert_eq!(indented_filled.text_indent, indent_pt, "fill_paragraphs must preserve text_indent");
     assert_eq!(indented_filled.text_indent_px, indent_px, "fill_paragraphs must preserve text_indent_px");
-    assert!(indented_filled.paragraphs[0].shaped, "paragraph 0 should be shaped");
+    assert!(indented_filled.paragraphs[0].is_shaped(), "paragraph 0 should be shaped");
     assert!(
         (indented_filled.paragraphs[0].layout.get(0).unwrap().metrics().indent - indent_px).abs() < 0.5,
         "paragraph 0 line 0 must keep text_indent_px={indent_px}, got {}",

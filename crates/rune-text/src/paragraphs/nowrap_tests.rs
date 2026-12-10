@@ -245,7 +245,7 @@ fn lazy_paragraph_fill_preserves_element_features() {
         let pl0 = as_paragraphs(&initial);
         assert!(pl0.waiting(), "max_w={max_w:?}: 200-line input should defer interior ASCII lines");
         assert!(
-            !pl0.paragraphs.iter().any(|p| p.shaped && p.start == line100_start),
+            !pl0.paragraphs.iter().any(|p| p.is_shaped() && p.start_byte() == line100_start),
             "max_w={max_w:?}: line 100 must begin unshaped so fill_paragraphs shapes it lazily",
         );
 
@@ -289,9 +289,15 @@ fn lazy_paragraph_fill_preserves_element_features() {
 
 #[test]
 fn paragraph_line_offset_and_visual_line_match_cumulative_counts() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        std::mem::size_of::<Paragraph>(),
+        64,
+        "Paragraph must stay packed to one 64-byte cache line",
+    );
     assert!(
-        std::mem::size_of::<Paragraph>() <= 88,
-        "line_offset must pack into Paragraph's existing alignment padding (size={})",
+        std::mem::size_of::<Paragraph>() <= 64,
+        "Paragraph must stay <= 64 bytes on all pointer widths (size={})",
         std::mem::size_of::<Paragraph>(),
     );
 
@@ -305,7 +311,7 @@ fn paragraph_line_offset_and_visual_line_match_cumulative_counts() {
     let mut expected = 0usize;
     for (k, q) in pl.paragraphs.iter().enumerate() {
         assert_eq!(pl.paragraph_line_offset(k), expected, "paragraph {k} line_offset mismatch");
-        let (vl, total) = flow.visual_line(q.start, Affinity::Downstream);
+        let (vl, total) = flow.visual_line(q.start_byte(), Affinity::Downstream);
         assert_eq!(vl, expected, "visual_line at paragraph {k} start");
         assert_eq!(total, pl.paragraph_line_offset(pl.paragraphs.len()));
         expected += flow::para_visual_lines(q);
@@ -336,4 +342,208 @@ fn paragraph_line_offset_and_visual_line_match_cumulative_counts() {
         assert_eq!(filled.paragraph_line_offset(k), k);
     }
     assert_eq!(TextFlow::Paragraphs(&filled).visual_line(line100_at, Affinity::Downstream), (100, 200));
+}
+
+#[test]
+fn packed_paragraph_flags_extra_isolates_and_pad_parity() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Paragraph>(), 64);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(std::mem::size_of::<Paragraph>(), 56);
+    assert!(std::mem::size_of::<Paragraph>() <= 64);
+
+    // Exhaustive round-trip of all 8 packed `(flow, shaped, run)` bitflag combinations.
+    let empty_layout = Rc::new(Layout::<Ink>::default());
+    for flow in [Flow::Ltr, Flow::Rtl] {
+        for shaped in [false, true] {
+            for run in [false, true] {
+                let mut p = Paragraph {
+                    key: 0,
+                    layout: empty_layout.clone(),
+                    extra: Paragraph::pack_extra(Box::default(), [0.0, 0.0]),
+                    start: Paragraph::sat_u32(12),
+                    end: Paragraph::sat_u32(34),
+                    y: 0.0,
+                    y_frac: 0.0,
+                    height: 20.0,
+                    widths: [0.0, 0.0],
+                    lines: 1,
+                    line_offset: 0,
+                    flags: Paragraph::pack_flags(flow, shaped, run),
+                };
+                assert!(p.extra.is_none(), "plain paragraph must not heap-allocate ParagraphExtra");
+                assert_eq!(p.flow(), flow);
+                assert_eq!(p.is_shaped(), shaped);
+                assert_eq!(p.is_run(), run);
+                assert_eq!(p.start_byte(), 12);
+                assert_eq!(p.end_byte(), 34);
+                assert!(p.isolates().is_empty());
+                assert_eq!(p.pad(), [0.0, 0.0]);
+
+                p.set_shaped(!shaped);
+                assert_eq!((p.flow(), p.is_shaped(), p.is_run()), (flow, !shaped, run));
+                p.set_run(!run);
+                assert_eq!((p.flow(), p.is_shaped(), p.is_run()), (flow, !shaped, !run));
+            }
+        }
+    }
+
+    // Real paragraphs: plain stays extra=None; pill isolates & indented blocks populate extra cleanly.
+    let style = TextStyle::new(14.0, 400.0);
+    let content = "hello @file.rs\nquoted line\nمرحبا";
+    let pill_start = content.find("@file.rs").unwrap() as u32;
+    let pill_end = pill_start + "@file.rs".len() as u32;
+    let pills = [PillChip {
+        start: pill_start,
+        end: pill_end,
+        icon: None,
+        icon_anim_rate: None,
+        icon_playback: None,
+        image: None,
+        bg: Some(Color::BLACK),
+        fg: None,
+        ring: None,
+        radius: None,
+        pad_x: None,
+        margin_x: None,
+        bare: None,
+    }];
+    let blocks = [Block::Paragraph, Block::Quote, Block::Paragraph];
+    let mut ts = mono_ts();
+    let spec = TextInput {
+        pills: &pills,
+        blocks: &blocks,
+        ..nowrap_input(content, &[], style, false, TextDir::Plaintext(None))
+    };
+    let tl = ts.layout_text(&spec, true, 1.0, Some(320.0), Alignment::Start, None);
+    let pl = as_paragraphs(&tl);
+    assert_eq!(pl.paragraphs.len(), 3);
+
+    // Paragraph 0: pill isolate present, pad zero, LTR, shaped.
+    let p0 = &pl.paragraphs[0];
+    assert!(p0.extra.is_some());
+    assert_eq!(p0.isolates(), &[(pill_start, pill_end)]);
+    assert_eq!(p0.pad(), [0.0, 0.0]);
+    assert_eq!((p0.flow(), p0.is_shaped(), p0.is_run()), (Flow::Ltr, true, false));
+
+    // Paragraph 1: Block::Quote non-zero left pad, empty isolates, LTR, shaped.
+    let p1 = &pl.paragraphs[1];
+    assert!(p1.extra.is_some());
+    assert!(p1.isolates().is_empty());
+    assert!(p1.pad()[0] > 0.0);
+    assert_eq!(p1.pad()[1], 0.0);
+    assert_eq!((p1.flow(), p1.is_shaped(), p1.is_run()), (Flow::Ltr, true, false));
+
+    // Paragraph 2: plain RTL paragraph has extra=None (zero heap alloc), flow=Rtl, shaped.
+    let p2 = &pl.paragraphs[2];
+    assert!(p2.extra.is_none());
+    assert!(p2.isolates().is_empty());
+    assert_eq!(p2.pad(), [0.0, 0.0]);
+    assert_eq!((p2.flow(), p2.is_shaped(), p2.is_run()), (Flow::Rtl, true, false));
+}
+
+#[test]
+fn parley_engine_shaped_cluster_is_16_bytes_and_handles_combining_clusters() {
+    use std::sync::Arc;
+    use parley::fontique::{Blob, Synthesis};
+    use parley_engine::itemize::{Item, Segment};
+    use parley_engine::shape::{CharCluster, ShapedCluster};
+    use parley_engine::{
+        Analysis, AnalysisOptions, Analyzer, FontData, FontInstance, FontInstanceRef, FontSelector,
+        ShapeOptions, ShapedText, Shaper,
+    };
+
+    assert_eq!(std::mem::size_of::<ShapedCluster>(), 16);
+
+    struct SingleFont(FontInstance);
+    impl FontSelector for SingleFont {
+        fn select_font(
+            &mut self,
+            _segment: &Segment,
+            _options: &ShapeOptions<'_>,
+            _cluster: &mut CharCluster,
+        ) -> Option<FontInstanceRef<'_>> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    let font = FontInstance {
+        font: FontData::new(Blob::new(Arc::new(INTER)), 0),
+        synthesis: Synthesis::default(),
+    };
+    let mut analyzer = Analyzer::new();
+    let mut analysis = Analysis::new();
+    let mut shaper = Shaper::default();
+    let mut shaped = ShapedText::new();
+
+    // Exercise combining-mark sequences crossing 0, 255, 256, 511, and >511 (600) marks.
+    // Trailing U+0323 (ccc=220) after U+0301 (ccc=230) triggers canonical mark reordering in
+    // HarfRust, merging the mark sequence into a single shaped cluster that our packer must
+    // represent losslessly up to 511 chars and split contiguously past 511.
+    for mark_count in [0usize, 1, 254, 255, 256, 510, 511, 600] {
+        let mut text = String::with_capacity(1 + mark_count * 2 + 2);
+        text.push('x');
+        if mark_count > 0 {
+            for _ in 0..mark_count - 1 {
+                text.push('\u{0301}');
+            }
+            text.push('\u{0323}');
+        }
+        let total_chars = text.chars().count();
+        analyzer.analyze(&text, &AnalysisOptions::default(), &mut analysis);
+        let styles = vec![0u16; total_chars];
+        let items = [Item {
+            char_end: u32::try_from(total_chars).expect("test text fits in u32"),
+            options: ShapeOptions {
+                font_size: 16.0,
+                language: None,
+                features: &[],
+                variations: &[],
+            },
+        }];
+        shaper.shape_text(
+            &text,
+            &analysis,
+            &styles,
+            items,
+            SingleFont(font.clone()),
+            &mut shaped,
+        );
+
+        assert_eq!(shaped.runs().len(), 1, "mark_count={mark_count}: single Latin run");
+        let clusters = shaped.shaped_clusters();
+        assert!(!clusters.is_empty(), "mark_count={mark_count}: clusters non-empty");
+        let mut cursor = 0u32;
+        for (idx, c) in clusters.iter().enumerate() {
+            let r = c.chars_range();
+            assert_eq!(r.start, cursor, "mark_count={mark_count}: contiguous start");
+            assert_eq!(c.char_len(), r.end - r.start, "mark_count={mark_count}: char_len matches range");
+            assert!(c.char_len() <= 511, "mark_count={mark_count}: cluster len <= 511, got {}", c.char_len());
+            // Continuation chunks split from a >511-char cluster carry zero glyphs and zero advance.
+            if idx > 0 && clusters[idx - 1].char_len() == 511 && !c.is_grapheme_start() {
+                assert_eq!(c.glyph_len(), 0, "mark_count={mark_count}: continuation chunk has 0 glyphs");
+                assert_eq!(c.advance, 0.0, "mark_count={mark_count}: continuation chunk has 0 advance");
+            }
+            cursor = r.end;
+        }
+        assert_eq!(cursor as usize, total_chars, "mark_count={mark_count}: full coverage");
+
+        // Verify forward AND backward Atom/Grapheme traversal match exactly over wide/split clusters.
+        let slice = shaped.run_slice(0);
+        let fwd_atoms: Vec<_> = slice.atoms_start().map(|a| a.char_range()).collect();
+        let mut rev_atoms: Vec<_> = slice.atoms_end().rev().map(|a| a.char_range()).collect();
+        rev_atoms.reverse();
+        assert_eq!(fwd_atoms.last().map_or(0, |r| r.end) as usize, total_chars, "mark_count={mark_count}: atoms cover text");
+        assert_eq!(fwd_atoms, rev_atoms, "mark_count={mark_count}: forward/backward atoms match");
+
+        let fwd_graphemes: Vec<_> = slice.graphemes_start().map(|g| g.char_range()).collect();
+        let mut rev_graphemes = Vec::new();
+        let mut g_cur = slice.graphemes_end();
+        while let Some(g) = g_cur.prev() {
+            rev_graphemes.push(g.char_range());
+        }
+        rev_graphemes.reverse();
+        assert_eq!(fwd_graphemes.last().map_or(0, |r| r.end) as usize, total_chars, "mark_count={mark_count}: graphemes cover text");
+        assert_eq!(fwd_graphemes, rev_graphemes, "mark_count={mark_count}: forward/backward graphemes match");
+    }
 }
