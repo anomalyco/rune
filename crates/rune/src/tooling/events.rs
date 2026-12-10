@@ -109,50 +109,18 @@ impl Kind {
     #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
     pub(crate) fn stamps_input_time(&self) -> bool {
         match self {
-            Kind::Move
-            | Kind::PointerLeave
-            | Kind::PointerMotion(..)
-            | Kind::Down
-            | Kind::Up
-            | Kind::SecondaryDown
-            | Kind::SecondaryUp
-            | Kind::Key(..)
-            | Kind::PhysicalKey(..)
-            | Kind::KeyUp(_)
-            | Kind::Paste(_)
-            | Kind::Ime(_)
-            | Kind::Wheel(..)
-            | Kind::Fling(..)
-            | Kind::Files(_)
-            | Kind::WheelEvent(_)
-            | Kind::Magnify(_)
-            | Kind::Rotate(_)
-            | Kind::SmartMagnify
-            | Kind::ButtonDown(_)
-            | Kind::ButtonUp(_) => true,
+            Kind::Move | Kind::PointerLeave | Kind::PointerMotion(..) | Kind::Down | Kind::Up
+            | Kind::SecondaryDown | Kind::SecondaryUp | Kind::Key(..) | Kind::PhysicalKey(..)
+            | Kind::KeyUp(_) | Kind::Paste(_) | Kind::Ime(_) | Kind::Wheel(..) | Kind::Fling(..)
+            | Kind::Files(_) | Kind::WheelEvent(_) | Kind::Magnify(_) | Kind::Rotate(_)
+            | Kind::SmartMagnify | Kind::ButtonDown(_) | Kind::ButtonUp(_) => true,
             Kind::Physical(ev) => !matches!(ev, crate::PhysicalInput::FocusLost),
-            Kind::Mark(_)
-            | Kind::SelectWindow(_)
-            | Kind::AwaitKey { .. }
-            | Kind::Focus(_)
-            | Kind::FocusKey { .. }
-            | Kind::Reopen
-            | Kind::Power(_)
-            | Kind::ClipboardChange
-            | Kind::CloseRequest
-            | Kind::QuitRequest(_)
-            | Kind::OpenUrl(_)
-            | Kind::OpenFiles(_)
-            | Kind::Service { .. }
-            | Kind::Prefer(_)
-            | Kind::TextScale(_)
-            | Kind::Menu(_)
-            | Kind::PopupMenu(_)
-            | Kind::FileDialog(_)
-            | Kind::FileDialogFiles(_)
-            | Kind::UserPresence(_)
-            | Kind::Shortcut(_)
-            | Kind::Resize(..) => false,
+            Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Focus(_)
+            | Kind::FocusKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange
+            | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_)
+            | Kind::Service { .. } | Kind::Prefer(_) | Kind::TextScale(_) | Kind::Menu(_)
+            | Kind::PopupMenu(_) | Kind::FileDialog(_) | Kind::FileDialogFiles(_)
+            | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => false,
         }
     }
 }
@@ -210,8 +178,7 @@ impl SyntheticDragOut {
     pub(crate) fn drop_at(mut self, rt: &mut crate::runtime::RuntimeCore, window_key: &str, at: (f32, f32)) {
         if point_outside_viewport(rt, at) {
             self.leave_if_hovered(rt, window_key);
-            self.end_sink.borrow_mut().push((self.source_path, crate::DragOutcome::NotAccepted));
-            return;
+            return self.finish_without_drop(None, crate::DragOutcome::NotAccepted);
         }
         let (allowed, mods, paths, text) = (self.item.operations(), crate::Mods::default(), self.item.paths(), self.item.plain_text());
         let delivered = match (!paths.is_empty(), text) {
@@ -220,19 +187,13 @@ impl SyntheticDragOut {
             (false, Some(t)) => { rt.drop_text_with(t, Some(at), mods, allowed, None); true }
             (false, None) => false,
         };
-        self.hovered_window = None;
-        self.hovered_at = None;
-        let outcome = if delivered {
-            match allowed.resolve(mods) {
-                Some(crate::DragOperation::Move) => crate::DragOutcome::Moved,
-                Some(crate::DragOperation::Link) => crate::DragOutcome::Linked,
-                Some(_) => crate::DragOutcome::Copied,
-                None => crate::DragOutcome::NotAccepted,
-            }
-        } else {
-            crate::DragOutcome::NotAccepted
+        let outcome = match delivered.then(|| allowed.resolve(mods)).flatten() {
+            Some(crate::DragOperation::Move) => crate::DragOutcome::Moved,
+            Some(crate::DragOperation::Link) => crate::DragOutcome::Linked,
+            Some(_) => crate::DragOutcome::Copied,
+            None => crate::DragOutcome::NotAccepted,
         };
-        self.end_sink.borrow_mut().push((self.source_path, outcome));
+        self.finish_without_drop(None, outcome);
     }
 
     pub(crate) fn finish_without_drop(mut self, leave_rt: Option<&mut crate::runtime::RuntimeCore>, outcome: crate::DragOutcome) {
@@ -306,16 +267,8 @@ pub(crate) fn dispatch_inspect_runtime_event(
     if active_drag_out.is_some() {
         match &ev.kind {
             Kind::Move => { if let Some(d) = active_drag_out.as_mut() { d.hover(rt, window_key, at); } return Ok(()); }
-            Kind::PointerLeave => {
-                if let Some(d) = active_drag_out.as_mut() { d.leave_if_hovered(rt, window_key); }
-                rt.pointer_leave();
-                return Ok(());
-            }
-            Kind::Up => {
-                if let Some(d) = active_drag_out.take() { d.drop_at(rt, window_key, at); }
-                *drag_target = None;
-                return Ok(());
-            }
+            Kind::PointerLeave => { if let Some(d) = active_drag_out.as_mut() { d.leave_if_hovered(rt, window_key); } rt.pointer_leave(); return Ok(()); }
+            Kind::Up => { if let Some(d) = active_drag_out.take() { d.drop_at(rt, window_key, at); } *drag_target = None; return Ok(()); }
             Kind::Key(k, _) if k.key == Key::Escape => {
                 if let Some(d) = active_drag_out.take() {
                     let leave = (d.hovered_window() == Some(window_key)).then_some(rt);
@@ -354,21 +307,9 @@ pub(crate) fn dispatch_inspect_one_event(
     mut on_dismiss: impl FnMut(InspectDismiss),
 ) -> Result<(), String> {
     match &ev.kind {
-        Kind::FileDialog(path) => {
-            rt.resolve_file_dialog(path.clone()).map_err(|e| format!("event {idx}: file dialog: {e}"))?;
-            on_dismiss(InspectDismiss::FileDialog);
-            Ok(())
-        }
-        Kind::FileDialogFiles(paths) => {
-            rt.resolve_file_dialog_files(Some(paths.clone())).map_err(|e| format!("event {idx}: file dialog: {e}"))?;
-            on_dismiss(InspectDismiss::FileDialog);
-            Ok(())
-        }
-        Kind::PopupMenu(picked) => {
-            rt.resolve_popup(driver, picked.as_deref()).map_err(|e| format!("event {idx}: pop-up menu: {e}"))?;
-            on_dismiss(InspectDismiss::PopupMenu);
-            Ok(())
-        }
+        Kind::FileDialog(path) => { rt.resolve_file_dialog(path.clone()).map_err(|e| format!("event {idx}: file dialog: {e}"))?; on_dismiss(InspectDismiss::FileDialog); Ok(()) }
+        Kind::FileDialogFiles(paths) => { rt.resolve_file_dialog_files(Some(paths.clone())).map_err(|e| format!("event {idx}: file dialog: {e}"))?; on_dismiss(InspectDismiss::FileDialog); Ok(()) }
+        Kind::PopupMenu(picked) => { rt.resolve_popup(driver, picked.as_deref()).map_err(|e| format!("event {idx}: pop-up menu: {e}"))?; on_dismiss(InspectDismiss::PopupMenu); Ok(()) }
         Kind::Menu(item) => fire_menu(item).map_err(|e| format!("event {idx}: menu: {e}")),
         _ => dispatch_inspect_runtime_event(rt, driver, idx, ev, window_key, last_down, drag_target, active_drag_out),
     }
@@ -399,14 +340,8 @@ pub(crate) trait InspectWindowSet {
 /// scheduling its `Cancelled` end callback on the source window's next frame.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn cancel_batch_app_drag(prior: Option<crate::app_drag::AppDragId>) {
-    if crate::app_drag::global_id() != prior
-        && let Some(active) = crate::app_drag::take_global()
-    {
-        crate::app_drag::push_pending_end(
-            active.source_window,
-            active.id,
-            crate::app_drag::PayloadDragOutcome::Cancelled,
-        );
+    if crate::app_drag::global_id() != prior && let Some(active) = crate::app_drag::take_global() {
+        crate::app_drag::push_pending_end(active.source_window, active.id, crate::app_drag::PayloadDragOutcome::Cancelled);
     }
 }
 
@@ -468,6 +403,27 @@ pub(crate) fn dispatch_inspect_window_batch<W: InspectWindowSet>(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+struct SingleInspectWindow<'a, 'b, F, D> {
+    rt: &'a mut crate::runtime::RuntimeCore,
+    driver: &'a mut (dyn crate::runtime::AppDriver + 'b),
+    window_key: &'a str,
+    last_down: &'a mut (f32, f32),
+    drag_target: &'a mut Option<(f32, f32)>,
+    fire_menu: F,
+    on_dismiss: D,
+}
+
+impl<F: FnMut(&str) -> Result<(), crate::MenuError>, D: FnMut(InspectDismiss)> InspectWindowSet for SingleInspectWindow<'_, '_, F, D> {
+    fn find_window(&self, key: &str) -> Option<usize> { (key == self.window_key).then_some(0) }
+    fn window_key(&self, _: usize) -> &str { self.window_key }
+    fn available_keys(&self) -> Vec<String> { vec![self.window_key.to_owned()] }
+    fn with_window_rt<R>(&mut self, _: usize, f: impl FnOnce(&mut crate::runtime::RuntimeCore) -> R) -> R { f(self.rt) }
+    fn dispatch_one(&mut self, _: usize, event_idx: usize, ev: &Ev, active_drag_out: &mut Option<SyntheticDragOut>) -> Result<(), String> {
+        dispatch_inspect_one_event(self.rt, self.driver, event_idx, ev, self.window_key, self.last_down, self.drag_target, active_drag_out, &mut self.fire_menu, &mut self.on_dismiss)
+    }
+}
+
 /// Single-window `--inspect-socket` event batch dispatcher.
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
@@ -478,37 +434,11 @@ pub(crate) fn dispatch_inspect_events(
     window_key: &str,
     last_down: &mut (f32, f32),
     drag_target: &mut Option<(f32, f32)>,
-    mut fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
-    mut on_dismiss: impl FnMut(InspectDismiss),
+    fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
+    on_dismiss: impl FnMut(InspectDismiss),
 ) -> Result<usize, String> {
-    let prior_app_drag = crate::app_drag::global_id();
-    let (mut dispatched, mut active_drag_out, mut res) = (0usize, None, Ok(()));
-    for (idx, ev) in events.iter().enumerate() {
-        match &ev.kind {
-            Kind::Mark(_) | Kind::AwaitKey { .. } => continue,
-            Kind::SelectWindow(target) => {
-                if target != window_key {
-                    res = Err(format!("event {idx}: window {target:?} not found (open: {window_key})"));
-                    break;
-                }
-                continue;
-            }
-            _ => {}
-        }
-        if let Err(err) = dispatch_inspect_one_event(rt, driver, idx, ev, window_key, last_down, drag_target, &mut active_drag_out, &mut fire_menu, &mut on_dismiss) {
-            res = Err(err);
-            break;
-        }
-        dispatched += 1;
-    }
-    if let Some(drag) = active_drag_out.take() {
-        let leave = (drag.hovered_window() == Some(window_key)).then_some(rt);
-        drag.finish_without_drop(leave, crate::DragOutcome::Cancelled);
-    }
-    if res.is_err() {
-        cancel_batch_app_drag(prior_app_drag);
-    }
-    res.map(|()| dispatched)
+    let mut single = SingleInspectWindow { rt, driver, window_key, last_down, drag_target, fire_menu, on_dismiss };
+    dispatch_inspect_window_batch(&mut single, 0, events).map(|o| o.dispatched).map_err(|(err, _)| err)
 }
 
 /// Shared script input translation for both headless (`headless.rs`) and virtual-desktop
@@ -541,15 +471,10 @@ pub(crate) fn script_input_at(
     match kind {
         Kind::Focus(focused) => { core.window_focus(app, *focused); }
         Kind::FocusKey { key, ring } => core.script_focus_key(key.clone(), *ring),
-        Kind::Move => {
-            if point_outside_viewport(core, (x, y))
-                && !core.pointer_captured()
-                && !crate::app_drag::is_globally_active()
-            {
-                core.pointer_leave();
-            } else {
-                core.pointer_move(app, x, y);
-            }
+        Kind::Move => if point_outside_viewport(core, (x, y)) && !core.pointer_captured() && !crate::app_drag::is_globally_active() {
+            core.pointer_leave();
+        } else {
+            core.pointer_move(app, x, y);
         }
         Kind::PointerLeave => core.pointer_leave(),
         Kind::PointerMotion(dx, dy) => core.pointer_motion(*dx, *dy),
@@ -566,12 +491,8 @@ pub(crate) fn script_input_at(
         Kind::Fling(vx, vy) => { let z = core.zoom(); fling(core, (x, y), *vx / z, *vy / z); }
         Kind::Files(step) => file_input(core, step, (x, y)),
         Kind::WheelEvent(ev) => {
-            let z = core.zoom();
-            let mut ev = ev.at(x, y);
-            ev.dx /= z;
-            ev.dy /= z;
-            ev.unrouted_dy = ev.unrouted_dy.map(|dy| dy / z);
-            ev.time = ev.time.or(seed_time);
+            let (z, mut ev) = (core.zoom(), ev.at(x, y));
+            ev.dx /= z; ev.dy /= z; ev.unrouted_dy = ev.unrouted_dy.map(|dy| dy / z); ev.time = ev.time.or(seed_time);
             core.wheel_event(ev);
         }
         Kind::Magnify(ev) => core.magnify_event(ev.at(x, y)),
@@ -607,14 +528,7 @@ pub(crate) fn script_point(
         Pos::Rel(_, _) if e.kind.at_pointer() => rt.pointer().unwrap_or((0.0, 0.0)),
         Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
         Pos::Toward(key, f) => {
-            let target = match *drag_target {
-                Some(target) => target,
-                None => {
-                    let measured = rt.find_shown(key)?;
-                    *drag_target = Some(measured);
-                    measured
-                }
-            };
+            let target = match *drag_target { Some(t) => t, None => *drag_target.insert(rt.find_shown(key)?) };
             (last_down.0 + (target.0 - last_down.0) * *f, last_down.1 + (target.1 - last_down.1) * *f)
         }
     })
@@ -627,14 +541,16 @@ pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
     try_read_window_script(args).unwrap_or_else(|e| die(&e))
 }
 
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+fn read_json_file(path: &std::path::Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Fallible counterpart of [`read_window_script`].
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 pub(crate) fn try_read_window_script(args: &Args) -> Result<Option<Vec<Ev>>, String> {
-    args.window_script.as_ref().map(|path| {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let value: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        try_load_script(&value)
-    }).transpose()
+    args.window_script.as_deref().map(|p| try_load_script(&read_json_file(p)?)).transpose()
 }
 
 /// The canvas input of a script (`canvas_input.rs`) at window point (x, y); false for any
@@ -722,11 +638,7 @@ impl Ev {
             Kind::OpenUrl(url) => ScriptEvent::OpenUrl(url.clone()),
             Kind::OpenFiles(paths) => ScriptEvent::OpenFiles(paths.clone()),
             Kind::Service { message, input } => ScriptEvent::Service { message: message.clone(), input: input.clone() },
-            Kind::Prefer(p) => ScriptEvent::Prefer {
-                reduce_motion: p.reduce_motion,
-                reduce_transparency: p.reduce_transparency,
-                increase_contrast: p.increase_contrast,
-            },
+            Kind::Prefer(p) => ScriptEvent::Prefer { reduce_motion: p.reduce_motion, reduce_transparency: p.reduce_transparency, increase_contrast: p.increase_contrast },
             Kind::TextScale(scale) => ScriptEvent::TextScale(*scale),
             Kind::Menu(item) => ScriptEvent::Menu(item.clone()),
             Kind::PopupMenu(picked) => ScriptEvent::PopupMenu(picked.clone()),
@@ -771,10 +683,7 @@ impl Ev {
 
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
 pub(crate) fn try_read_script(args: &Args) -> Result<Option<Value>, String> {
-    args.script.as_ref().map(|path| {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
-    }).transpose()
+    args.script.as_deref().map(read_json_file).transpose()
 }
 
 #[cfg(test)]
@@ -797,19 +706,12 @@ pub(crate) fn file_input(core: &mut crate::runtime::RuntimeCore, step: &FileStep
 }
 
 /// Forwards a scripted input event into `--keys` / `--pointer` [`crate::input::keycaps::Overlay`].
-pub(super) fn feed_keycap_overlay(
-    ov: &mut crate::input::keycaps::Overlay,
-    e: &Ev,
-    x: f32,
-    y: f32,
-) {
+pub(super) fn feed_keycap_overlay(ov: &mut crate::input::keycaps::Overlay, e: &Ev, x: f32, y: f32) {
     match &e.kind {
         Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(e.t, key),
         Kind::Shortcut(chord) => ov.chord(e.t, chord),
         &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
-            if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) {
-                ov.chord(e.t, &chord);
-            }
+            if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord); }
         }
         Kind::Down => ov.press(e.t, x, y),
         _ => {}
