@@ -41,12 +41,7 @@ pub(super) type Q5 = [i32; 5];
 #[inline]
 pub fn shot_from_q5(q: Q5) -> Shot {
     Shot {
-        rect: [
-            q[0] as f32 / 100.0,
-            q[1] as f32 / 100.0,
-            q[2] as f32 / 100.0,
-            q[3] as f32 / 100.0,
-        ],
+        rect: [q[0], q[1], q[2], q[3]].map(|v| v as f32 / 100.0),
         opacity: q[4] as f32 / 1000.0,
     }
 }
@@ -54,13 +49,8 @@ pub fn shot_from_q5(q: Q5) -> Shot {
 /// Converts a [`SemanticNode`]'s quantized rect and opacity into a [`Shot`].
 #[inline]
 pub fn shot_from_semantic(node: &SemanticNode) -> Shot {
-    shot_from_q5([
-        node.rect_q[0],
-        node.rect_q[1],
-        node.rect_q[2],
-        node.rect_q[3],
-        node.opacity_q,
-    ])
+    let [x, y, w, h] = node.rect_q;
+    shot_from_q5([x, y, w, h, node.opacity_q])
 }
 
 /// One element reconstructed at a single frame (or freeze-time semantic snapshot).
@@ -71,13 +61,18 @@ pub struct ElementState {
     pub shot: Shot,
 }
 
+/// `#<id> <name>` label, or `#<id> <anonymous>` without a non-empty name.
+fn display_label(id: u32, static_name: Option<&str>) -> String {
+    match static_name {
+        Some(name) if !name.is_empty() => format!("#{id} {name}"),
+        _ => format!("#{id} <anonymous>"),
+    }
+}
+
 impl ElementState {
     /// Human-readable label showing the capture-local ID and optional static/allowlisted name.
     pub fn display_name(&self) -> String {
-        match &self.static_name {
-            Some(name) if !name.is_empty() => format!("#{} {name}", self.id),
-            _ => format!("#{} <anonymous>", self.id),
-        }
+        display_label(self.id, self.static_name.as_deref())
     }
 }
 
@@ -127,10 +122,7 @@ pub struct ElementDelta {
 impl ElementDelta {
     /// Human-readable label showing ID and optional static/allowlisted name.
     pub fn display_name(&self) -> String {
-        match &self.static_name {
-            Some(name) if !name.is_empty() => format!("#{} {name}", self.id),
-            _ => format!("#{} <anonymous>", self.id),
-        }
+        display_label(self.id, self.static_name.as_deref())
     }
 
     /// Compact delta summary string (e.g. `dx +12.0 dy -4.5`, `appears`, `disappears`).
@@ -140,32 +132,23 @@ impl ElementDelta {
             DeltaKind::Disappeared => "disappears".to_owned(),
             _ => {
                 let mut out = String::new();
-                let sep = |buf: &mut String| {
-                    if buf.is_empty() {
-                        buf.reserve(48);
-                    } else {
-                        buf.push_str("  ");
+                let fields = [
+                    ("dx", self.dx, 0.005, 1),
+                    ("dy", self.dy, 0.005, 1),
+                    ("dw", self.dw, 0.005, 1),
+                    ("dh", self.dh, 0.005, 1),
+                    ("op", self.d_opacity, 0.0005, 2),
+                ];
+                for (label, value, min, decimals) in fields {
+                    if value.abs() < min {
+                        continue;
                     }
-                };
-                if self.dx.abs() >= 0.005 {
-                    sep(&mut out);
-                    write!(out, "dx {:+.1}", self.dx).ok();
-                }
-                if self.dy.abs() >= 0.005 {
-                    sep(&mut out);
-                    write!(out, "dy {:+.1}", self.dy).ok();
-                }
-                if self.dw.abs() >= 0.005 {
-                    sep(&mut out);
-                    write!(out, "dw {:+.1}", self.dw).ok();
-                }
-                if self.dh.abs() >= 0.005 {
-                    sep(&mut out);
-                    write!(out, "dh {:+.1}", self.dh).ok();
-                }
-                if self.d_opacity.abs() >= 0.0005 {
-                    sep(&mut out);
-                    write!(out, "op {:+.2}", self.d_opacity).ok();
+                    if out.is_empty() {
+                        out.reserve(48);
+                    } else {
+                        out.push_str("  ");
+                    }
+                    write!(out, "{label} {value:+.decimals$}").ok();
                 }
                 if out.is_empty() {
                     "unchanged".to_owned()
@@ -274,15 +257,13 @@ impl CaptureAnalysis {
     /// Decodes an untrusted `.runecap` v1 byte slice with the canonical 16 MiB cap and builds
     /// the offline analysis index.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CaptureError> {
-        let cap = decode_runecap(bytes)?;
-        Ok(Self::from_runecap(cap))
+        decode_runecap(bytes).map(Self::from_runecap)
     }
 
     /// Decodes an untrusted `.runecap` v1 byte slice with an explicit caller byte ceiling and
     /// builds the offline analysis index.
     pub fn from_bytes_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Self, CaptureError> {
-        let cap = decode_runecap_with_limit(bytes, max_bytes)?;
-        Ok(Self::from_runecap(cap))
+        decode_runecap_with_limit(bytes, max_bytes).map(Self::from_runecap)
     }
 
     /// Analyzes an already-decoded [`Runecap`] v1 bundle with byte-bounded checkpoints.
@@ -417,10 +398,7 @@ impl CaptureAnalysis {
     /// Whether any element in `local_frame` had `delta.jump == true`.
     #[inline]
     pub fn frame_has_jump(&self, local_frame: usize) -> bool {
-        self.frame_has_jump
-            .get(local_frame)
-            .copied()
-            .unwrap_or(false)
+        self.frame_has_jump.get(local_frame) == Some(&true)
     }
 
     /// Returns suspicious findings matching a specific retained frame index.
@@ -434,34 +412,16 @@ impl CaptureAnalysis {
     /// Finds the next retained suspicious frame from `current_local` in direction `dir` (`-1` or
     /// `+1`), wrapping cleanly around the suspicious list if needed.
     pub fn next_suspicious_retained(&self, current_local: usize, dir: isize) -> Option<usize> {
+        let frames = self
+            .suspicious_frames
+            .iter()
+            .filter_map(|s| s.retained_frame);
         if dir >= 0 {
-            let mut first: Option<usize> = None;
-            let mut after: Option<usize> = None;
-            for f in self
-                .suspicious_frames
-                .iter()
-                .filter_map(|s| s.retained_frame)
-            {
-                first = Some(first.map_or(f, |cur| cur.min(f)));
-                if f > current_local {
-                    after = Some(after.map_or(f, |cur| cur.min(f)));
-                }
-            }
-            after.or(first)
+            let after = frames.clone().filter(|&f| f > current_local).min();
+            after.or_else(|| frames.min())
         } else {
-            let mut last: Option<usize> = None;
-            let mut before: Option<usize> = None;
-            for f in self
-                .suspicious_frames
-                .iter()
-                .filter_map(|s| s.retained_frame)
-            {
-                last = Some(last.map_or(f, |cur| cur.max(f)));
-                if f < current_local {
-                    before = Some(before.map_or(f, |cur| cur.max(f)));
-                }
-            }
-            before.or(last)
+            let before = frames.clone().filter(|&f| f < current_local).max();
+            before.or_else(|| frames.max())
         }
     }
 
@@ -524,15 +484,10 @@ impl CaptureAnalysis {
 
         let mut deltas = Vec::with_capacity(touched.len());
         for (id, (before_q, jump)) in touched {
+            let name = self.element_name(id).map(str::to_owned);
             let before = before_q.map(shot_from_q5);
             let after = state.get(&id).copied().map(shot_from_q5);
-            deltas.push(build_element_delta(
-                id,
-                self.element_name(id).map(str::to_owned),
-                before,
-                after,
-                jump,
-            ));
+            deltas.push(build_element_delta(id, name, before, after, jump));
         }
 
         // Total order with unique element IDs from `touched` — zero ties possible.
@@ -575,10 +530,7 @@ impl CaptureAnalysis {
         for k in start..end {
             let frame = &self.runecap.timeline_frames[k];
             let mut jumped = false;
-            for d in &frame.deltas {
-                if d.id != id {
-                    continue;
-                }
+            for d in frame.deltas.iter().filter(|d| d.id == id) {
                 apply_single_delta(&mut current, d.mask, d.values);
                 jumped |= d.jump;
             }
@@ -645,27 +597,19 @@ impl CaptureAnalysis {
             .iter()
             .filter_map(|el| {
                 let [x, y, w, h] = el.shot.rect;
-                let w_eff = w.max(0.0);
-                let h_eff = h.max(0.0);
-                let slop_x = if w_eff < MIN_HIT_SLOP_PT * 2.0 {
-                    MIN_HIT_SLOP_PT
-                } else {
-                    0.0
-                };
-                let slop_y = if h_eff < MIN_HIT_SLOP_PT * 2.0 {
-                    MIN_HIT_SLOP_PT
-                } else {
-                    0.0
-                };
-                if vx >= x - slop_x
+                let (w_eff, h_eff) = (w.max(0.0), h.max(0.0));
+                let [slop_x, slop_y] = [w_eff, h_eff].map(|extent| {
+                    if extent < MIN_HIT_SLOP_PT * 2.0 {
+                        MIN_HIT_SLOP_PT
+                    } else {
+                        0.0
+                    }
+                });
+                let hit = vx >= x - slop_x
                     && vx <= x + w_eff + slop_x
                     && vy >= y - slop_y
-                    && vy <= y + h_eff + slop_y
-                {
-                    Some((w_eff * h_eff, el.id))
-                } else {
-                    None
-                }
+                    && vy <= y + h_eff + slop_y;
+                hit.then_some((w_eff * h_eff, el.id))
             })
             .collect();
         // Equal keys carry identical `(area, id)` tuples, so unstable sort is order-identical.
@@ -674,23 +618,18 @@ impl CaptureAnalysis {
     }
 
     fn reconstruct_before(&self, local_frame: usize) -> BTreeMap<u32, Q5> {
-        let mut state = self.seed_from_checkpoint(local_frame);
-        let start = self.checkpoint_frame_for(local_frame);
-        for k in start..local_frame.min(self.runecap.timeline_frames.len()) {
-            for d in &self.runecap.timeline_frames[k].deltas {
-                apply_delta(&mut state, d.id, d.mask, d.values);
-            }
-        }
-        state
+        self.replay_from_checkpoint(local_frame, local_frame)
     }
 
     fn reconstruct_after(&self, local_frame: usize) -> BTreeMap<u32, Q5> {
+        self.replay_from_checkpoint(local_frame, local_frame.saturating_add(1))
+    }
+
+    /// Seeds from `local_frame`'s checkpoint and replays every retained frame before `end`.
+    fn replay_from_checkpoint(&self, local_frame: usize, end: usize) -> BTreeMap<u32, Q5> {
         let mut state = self.seed_from_checkpoint(local_frame);
         let start = self.checkpoint_frame_for(local_frame);
-        let end = local_frame
-            .saturating_add(1)
-            .min(self.runecap.timeline_frames.len());
-        for k in start..end {
+        for k in start..end.min(self.runecap.timeline_frames.len()) {
             for d in &self.runecap.timeline_frames[k].deltas {
                 apply_delta(&mut state, d.id, d.mask, d.values);
             }
@@ -699,13 +638,9 @@ impl CaptureAnalysis {
     }
 
     fn checkpoint_index_for(&self, local_frame: usize) -> usize {
-        match self
-            .checkpoints
+        self.checkpoints
             .binary_search_by_key(&local_frame, |(f, _)| *f)
-        {
-            Ok(idx) => idx,
-            Err(idx) => idx.saturating_sub(1),
-        }
+            .unwrap_or_else(|idx| idx.saturating_sub(1))
     }
 
     fn checkpoint_frame_for(&self, local_frame: usize) -> usize {
@@ -734,13 +669,10 @@ impl CaptureAnalysis {
     }
 
     fn seed_from_checkpoint(&self, local_frame: usize) -> BTreeMap<u32, Q5> {
-        let mut state = BTreeMap::new();
-        if let Some((_, entries)) = self.checkpoints.get(self.checkpoint_index_for(local_frame)) {
-            for &(id, q) in entries {
-                state.insert(id, q);
-            }
-        }
-        state
+        self.checkpoints
+            .get(self.checkpoint_index_for(local_frame))
+            .map(|(_, entries)| entries.iter().copied().collect())
+            .unwrap_or_default()
     }
 }
 
