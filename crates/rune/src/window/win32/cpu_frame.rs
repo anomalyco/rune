@@ -221,9 +221,15 @@ impl Cpu {
 
 /// Whether a presented Win32 CPU frame counts as a visible draw for `RestEvent::Drew`.
 /// Excludes hidden launcher ticks, hidden/unopened/finished life states, occluded (`Covered`)
-/// windows (such as `CoveredDraw` or covered handover frames), and minimized windows.
-pub(super) fn win32_cpu_rest_visible(life: Life, minimized: bool, hidden: bool) -> bool {
-    !hidden && !minimized && life.uncovered()
+/// windows (such as `CoveredDraw` or covered handover frames), minimized windows, and
+/// DWM-cloaked (`concealed`) windows.
+pub(super) fn win32_cpu_rest_visible(
+    life: Life,
+    minimized: bool,
+    hidden: bool,
+    concealed: bool,
+) -> bool {
+    !hidden && !minimized && !concealed && life.uncovered()
 }
 
 /// Notifies `rest_state` with `RestEvent::Drew` when a `copy_last` blit succeeded on a visible
@@ -232,11 +238,12 @@ pub(super) fn note_copy_last_rest(
     rest_state: &mut Rest,
     life: Life,
     minimized: bool,
+    concealed: bool,
     blitted: bool,
     now: Instant,
     low: bool,
 ) -> bool {
-    let visible = win32_cpu_rest_visible(life, minimized, false);
+    let visible = win32_cpu_rest_visible(life, minimized, false, concealed);
     note_cpu_frame_rest(rest_state, !visible, blitted, now, low)
 }
 
@@ -494,6 +501,7 @@ impl CpuFrameBackend for Win32CpuFrame {
                             &mut host.rest,
                             host.life,
                             minimized,
+                            host.native_handle.is_concealed(),
                             true,
                             crate::time::now(),
                             rest::low_memory(),
@@ -794,7 +802,13 @@ impl CpuFrameBackend for Win32CpuFrame {
             }
         }
         self.present_failed = present_failed;
-        state.presented = sent && win32_cpu_rest_visible(host.life, minimized, state.hidden);
+        state.presented = sent
+            && win32_cpu_rest_visible(
+                host.life,
+                minimized,
+                state.hidden,
+                host.native_handle.is_concealed(),
+            );
         false
     }
 

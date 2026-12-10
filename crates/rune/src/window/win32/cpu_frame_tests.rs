@@ -233,17 +233,18 @@ fn copy_last_emits_rest_drew_only_on_successful_visible_blit() {
         sight: Sight::Seen.step(Cover::Windows, true),
     };
 
-    // Failed blit, minimized, hidden, or occluded windows never emit `RestEvent::Drew`.
-    assert!(!note_copy_last_rest(&mut rest, visible, false, false, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, visible, true, true, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, Life::Hidden { at: 1 }, false, true, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, Life::Unopened, false, true, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, Life::Finished, false, true, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, occluded, false, true, t0, false));
+    // Failed blit, minimized, concealed, hidden, or occluded windows never emit `RestEvent::Drew`.
+    assert!(!note_copy_last_rest(&mut rest, visible, false, false, false, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, visible, true, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, visible, false, true, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, Life::Hidden { at: 1 }, false, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, Life::Unopened, false, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, Life::Finished, false, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, occluded, false, false, true, t0, false));
     assert_eq!(rest, Rest::Rested);
 
     // Successful visible `copy_last` blit before `Gate::Skip` arms `Rest::Drawing`.
-    assert!(note_copy_last_rest(&mut rest, visible, false, true, t0, false));
+    assert!(note_copy_last_rest(&mut rest, visible, false, false, true, t0, false));
     assert_eq!(
         rest,
         Rest::Drawing {
@@ -263,12 +264,20 @@ fn win32_cpu_rest_visible_gates_hidden_minimized_and_occluded() {
         sight: Sight::Seen.step(Cover::System, true),
     };
 
-    assert!(win32_cpu_rest_visible(seen, false, false));
-    assert!(!win32_cpu_rest_visible(seen, true, false));
-    assert!(!win32_cpu_rest_visible(seen, false, true));
-    assert!(!win32_cpu_rest_visible(covered_win, false, false));
-    assert!(!win32_cpu_rest_visible(covered_sys, false, false));
-    assert!(!win32_cpu_rest_visible(Life::Hidden { at: 1 }, false, false));
-    assert!(!win32_cpu_rest_visible(Life::Unopened, false, false));
-    assert!(!win32_cpu_rest_visible(Life::Finished, false, false));
+    assert!(win32_cpu_rest_visible(seen, false, false, false));
+    assert!(!win32_cpu_rest_visible(seen, true, false, false));
+    assert!(!win32_cpu_rest_visible(seen, false, true, false));
+    assert!(!win32_cpu_rest_visible(covered_win, false, false, false));
+    assert!(!win32_cpu_rest_visible(covered_sys, false, false, false));
+    assert!(!win32_cpu_rest_visible(Life::Hidden { at: 1 }, false, false, false));
+    assert!(!win32_cpu_rest_visible(Life::Unopened, false, false, false));
+    assert!(!win32_cpu_rest_visible(Life::Finished, false, false, false));
+}
+
+#[test]
+fn win32_cpu_rest_visible_rejects_concealed_window() {
+    let seen = Life::Shown { sight: Sight::Seen };
+
+    assert!(win32_cpu_rest_visible(seen, false, false, false));
+    assert!(!win32_cpu_rest_visible(seen, false, false, true));
 }
