@@ -216,14 +216,18 @@ impl Gradient {
         radius: impl Into<RadialRadius>,
         stops: impl AsRef<[(f32, Color)]>,
     ) -> Gradient {
-        let [rx, ry] = radius.into().0;
+        Self::radial_inner(center, radius.into().0, stops.as_ref())
+    }
+
+    /// Non-generic body of [`Self::radial`], shared by every radius and stop-slice type.
+    fn radial_inner(center: [f32; 2], [rx, ry]: [f32; 2], stops: &[(f32, Color)]) -> Gradient {
         let valid = center[0].is_finite()
             && center[1].is_finite()
             && rx.is_finite()
             && ry.is_finite()
             && rx > 0.0
             && ry > 0.0;
-        let stops = if valid { normalize_stops(stops.as_ref()) } else { Stops::Empty };
+        let stops = if valid { normalize_stops(stops) } else { Stops::Empty };
         Gradient {
             kind: GradientKind::Radial { center, radius: [rx, ry], rotation: 0.0 },
             stops,
