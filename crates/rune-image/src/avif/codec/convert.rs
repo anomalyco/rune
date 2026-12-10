@@ -4,7 +4,7 @@ use rav1d::include::dav1d::headers::{DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN, Dav1dM
 use rav1d::include::dav1d::picture::Dav1dPicture;
 use yuv::{YuvPlanarImage, YuvRange};
 
-use super::checked_rgba_bytes_with;
+use super::super::checked_rgba_bytes_with;
 use super::super::limits::too_large;
 use super::picture::{
     Chroma, Matrix, picture_chroma, picture_matrix, picture_range, plane_u8, plane_u16, seq_hdr,
