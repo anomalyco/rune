@@ -11,7 +11,7 @@ use crate::TextSystem;
 
 use super::super::blobs;
 use super::super::worker::OnDemandWorker;
-use super::{FallbackResult, FallbackSlot, SlotLoadState};
+use super::{CjkResult, FallbackResult, FallbackSlot, SlotLoadState};
 
 static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -119,13 +119,13 @@ fn empty_non_deferred_async_result_does_not_trigger_spurious_relayout() {
     ts.set_async_fallback_waker(Some(Arc::new(|| {})));
     let epoch_before = ts.shaped_epoch;
 
-    ts.fallbacks.async_load.push_for_test(FallbackResult::Cjk {
+    ts.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
         entries: Vec::new(),
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         msyh_entries: Vec::new(),
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         msyh_weights: super::super::windows_fast_path::MsyhWeights::NONE,
-    });
+    })));
     assert!(ts.async_fallbacks_ready());
     assert!(!ts.follow_async_fallbacks(), "empty CJK result adds no faces and needs no relayout");
     assert_eq!(ts.shaped_epoch, epoch_before);

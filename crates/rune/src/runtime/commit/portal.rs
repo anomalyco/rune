@@ -17,6 +17,7 @@ use rune_motion::Spring;
 use super::path::{portal_prefix, push_portal_root, push_segment};
 use super::*;
 use crate::el::portal::{overlay_target_gen, portal_gen, scan_portal_flags};
+use crate::el::portal::PortalFlags;
 use crate::el::{ElFlags, EscapeBand, Flow, OverlayTarget, PortalMeta, PortalSlot};
 
 /// Maximum retained portal warning strings / deduplication keys per window.
@@ -138,24 +139,24 @@ fn collect_portals(
     {
         let saved = std::mem::take(path_buf);
         push_portal_root(path_buf, &meta.owner_path, meta.slot, el.key.as_deref());
-        let base_in_secure = meta.owner_in_secure || ctx.in_secure;
-        let base_hidden = meta.owner_hidden || ctx.hidden;
+        let base_in_secure = meta.owner_in_secure() || ctx.in_secure;
+        let base_hidden = meta.owner_hidden() || ctx.hidden;
         let b = AuthorCtx {
             hidden: base_hidden,
-            inert: base_hidden || meta.owner_inert || ctx.inert,
+            inert: base_hidden || meta.owner_inert() || ctx.inert,
             disabled: ctx.disabled,
-            selection_off: meta.owner_selection_off || ctx.selection_off,
-            freeze_while_selected: !base_in_secure && (meta.owner_freeze_while_selected || ctx.freeze_while_selected),
+            selection_off: meta.owner_selection_off() || ctx.selection_off,
+            freeze_while_selected: !base_in_secure && (meta.owner_freeze_while_selected() || ctx.freeze_while_selected),
             in_secure: base_in_secure,
             group: ctx.group.clone(),
-            flow: if meta.owner_directed {
+            flow: if meta.owner_directed() {
                 meta.owner_flow
             } else {
                 ctx.flow
             },
-            directed: meta.owner_directed || ctx.directed,
-            instant_changes: meta.owner_instant_changes || ctx.instant_changes,
-            instant_entrances: meta.owner_instant_entrances || ctx.instant_entrances,
+            directed: meta.owner_directed() || ctx.directed,
+            instant_changes: meta.owner_instant_changes() || ctx.instant_changes,
+            instant_entrances: meta.owner_instant_entrances() || ctx.instant_entrances,
             trace_namespace: meta.owner_trace_namespace.or(ctx.trace_namespace),
             motion: meta.owner_motion.or(ctx.motion),
         };
@@ -394,20 +395,22 @@ fn finalize_portal_content(
     if ctx.hidden {
         content.style.set_hidden(true);
     }
+    let mut meta_flags = 0u16;
+    if fallback { meta_flags |= PortalFlags::FALLBACK; }
+    if ctx.hidden { meta_flags |= PortalFlags::OWNER_HIDDEN; }
+    if ctx.inert { meta_flags |= PortalFlags::OWNER_INERT; }
+    if ctx.selection_off { meta_flags |= PortalFlags::OWNER_SELECTION_OFF; }
+    if ctx.freeze_while_selected { meta_flags |= PortalFlags::OWNER_FREEZE_WHILE_SELECTED; }
+    if ctx.in_secure { meta_flags |= PortalFlags::OWNER_IN_SECURE; }
+    if ctx.directed { meta_flags |= PortalFlags::OWNER_DIRECTED; }
+    if ctx.instant_changes { meta_flags |= PortalFlags::OWNER_INSTANT_CHANGES; }
+    if ctx.instant_entrances { meta_flags |= PortalFlags::OWNER_INSTANT_ENTRANCES; }
     content.cold_mut().portal_mut().meta = Some(PortalMeta {
         target,
         owner_path: Rc::clone(&owner_path),
         slot,
-        fallback,
-        owner_hidden: ctx.hidden,
-        owner_inert: ctx.inert,
-        owner_selection_off: ctx.selection_off,
-        owner_freeze_while_selected: ctx.freeze_while_selected,
-        owner_in_secure: ctx.in_secure,
+        flags: PortalFlags::from_bits(meta_flags),
         owner_flow: ctx.flow,
-        owner_directed: ctx.directed,
-        owner_instant_changes: ctx.instant_changes,
-        owner_instant_entrances: ctx.instant_entrances,
         owner_trace_namespace: ctx.trace_namespace,
         owner_motion: ctx.motion,
         target_escape_band,

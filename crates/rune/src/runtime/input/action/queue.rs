@@ -204,7 +204,7 @@ impl Action {
             | Action::Key { .. }
             | Action::KeyUp(_)
             | Action::Keymap(_)
-            | Action::Wheel { .. }
+            | Action::Wheel(_)
             | Action::ScrimWheelDismiss(_)
             | Action::WheelRepost(_)
             | Action::Gesture(..)
@@ -421,7 +421,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         | Action::Keymap(crate::runtime::input::keymap::KeymapAction::Replay { .. }) => "on_key",
         Action::Keymap(crate::runtime::input::keymap::KeymapAction::Dispatch(_)) => "on_action",
         Action::KeyUp(_) => "on_key_up",
-        Action::Wheel { .. }
+        Action::Wheel(_)
         | Action::WheelRepost(_)
         | Action::Gesture(_, gesture_dispatch::Gesture::TouchWheel(_)) => "on_wheel",
         Action::Gesture(_, gesture_dispatch::Gesture::Magnify(_)) => "on_magnify",
@@ -432,9 +432,14 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::GestureArena(..) => "on_gesture_arena",
         Action::A11y(_, crate::a11y::actions::A11yAct::Delegate(_)) => "on_a11y_action",
         Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)) => "a11y_action",
-        Action::AppDrag(
-            app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave,
-        ) => "on_payload_hover",
+        Action::AppDrag(ev)
+            if matches!(
+                **ev,
+                app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave
+            ) =>
+        {
+            "on_payload_hover"
+        }
         _ => return None,
     })
 }
@@ -467,7 +472,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::EdgeDrag(path, _)
         | Action::Visible(path, _)
         | Action::Intersection(path, _) => Some(path),
-        Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
+        Action::Wheel(w) => w.chain.as_deref().and_then(|c| c.first()).map(String::as_str),
         Action::Gesture(chain, _) => chain.first().map(String::as_str),
         Action::AnimComplete { path, .. } => path.as_deref(),
         Action::Touch(ev) => ev.path(),
@@ -545,7 +550,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::Key { .. }
         | Action::KeyUp(_)
         | Action::Keymap(_)
-        | Action::Wheel { .. }
+        | Action::Wheel(_)
         | Action::WheelRepost(_)
         | Action::Gesture(..)
         | Action::Touch(..)

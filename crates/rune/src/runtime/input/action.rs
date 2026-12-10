@@ -54,7 +54,7 @@ pub(in crate::runtime) enum Action {
     SecondaryPress(String, PointerEvent),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.
-    SecondaryRepost { modal: String, outer: Option<String>, down: (f32, f32), up: (f32, f32) },
+    SecondaryRepost { inner: Box<SecondaryRepost> },
     Drag(String, Drag, crate::PointerButton),
     /// A held press's drag hearing the pointer again (`Tx::drag_repeat_after`).
     DragRepeat(String, Drag, crate::PointerButton),
@@ -67,7 +67,7 @@ pub(in crate::runtime) enum Action {
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
     Files(drop_dispatch::FileEvent),
     /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
-    AppDrag(app_drag::AppDragAction),
+    AppDrag(Box<app_drag::AppDragAction>),
     /// `stage`: a playground step pressed it, for the stage (`Play::press`).
     Key { ev: KeyEvent, repeat: bool, stage: bool },
     KeyUp(KeyEvent),
@@ -75,13 +75,13 @@ pub(in crate::runtime) enum Action {
     /// A wheel delta at window point (x, y) for the `on_wheel` handlers at the pointer,
     /// innermost first, with the gesture's own axis policy: whether the platform reported its
     /// phases (`runtime/input/gesture.rs`).
-    Wheel { gesture: crate::machine::Attempt, chain: Option<Vec<String>>, ev: crate::WheelEvent, phased: bool },
+    Wheel(Box<WheelAction>),
     /// A non-modal scrim's `El::wheel_dismiss_below` dismissal on an outside wheel.
     ScrimWheelDismiss(String),
     /// An outside wheel that dismissed a modal (`El::modal_wheel_outside`) or non-modal scrim
     /// (`El::wheel_dismiss_below`) and waits for the dismissal to commit and rebuild hit-testing
     /// before routing to what lies under it.
-    WheelRepost(WheelRepost),
+    WheelRepost(Box<WheelRepost>),
     Gesture(Vec<String>, gesture_dispatch::Gesture),
     Touch(touch_input::RawTouchAction),
     GestureArena(super::arena::GestureArenaAction),
@@ -135,6 +135,27 @@ pub(in crate::runtime) enum Action {
     /// What assistive technology asked of an element (`a11y/actions.rs`).
     A11y(String, crate::a11y::actions::A11yAct),
 }
+
+/// Boxed payload for [`Action::SecondaryRepost`].
+pub(in crate::runtime) struct SecondaryRepost {
+    pub(in crate::runtime) modal: String,
+    pub(in crate::runtime) outer: Option<String>,
+    pub(in crate::runtime) down: (f32, f32),
+    pub(in crate::runtime) up: (f32, f32),
+}
+
+/// Boxed payload for [`Action::Wheel`].
+pub(in crate::runtime) struct WheelAction {
+    pub(in crate::runtime) gesture: crate::machine::Attempt,
+    pub(in crate::runtime) chain: Option<Vec<String>>,
+    pub(in crate::runtime) ev: crate::WheelEvent,
+    pub(in crate::runtime) phased: bool,
+}
+
+// `Drag` / `DragRepeat` still sit inline (200 B); `Files`, `AppDrag`, `Wheel`, `WheelRepost`,
+// and `SecondaryRepost` are boxed/packed so `Action` never regresses above 208 B.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Action>() <= 208);
 
 /// What an outside wheel dismissed before [`WheelRepost`] routes to what lies beneath.
 pub(in crate::runtime) enum WheelRepostTarget {
@@ -449,7 +470,8 @@ impl RuntimeCore {
                     self.open_image_menu_at(app, &path, point.window_x, point.window_y)
                 }
             }
-            Action::SecondaryRepost { modal, outer, down, up } => {
+            Action::SecondaryRepost { inner } => {
+                let SecondaryRepost { modal, outer, down, up } = *inner;
                 self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, one)
             }
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
@@ -509,7 +531,7 @@ impl RuntimeCore {
                 true
             }
             Action::Files(event) => self.run_files(app, event, one),
-            Action::AppDrag(event) => self.run_app_drag(app, event, one),
+            Action::AppDrag(event) => self.run_app_drag(app, *event, one),
             Action::Key { ev, repeat, stage } => {
                 if self.kbd.held_gate(None, Some(&ev.key), repeat) {
                     self.kbd.note_key_consumed(false);
@@ -522,8 +544,11 @@ impl RuntimeCore {
             }
             Action::KeyUp(ev) => self.route_key_up(app, &ev, one),
             Action::Keymap(act) => self.run_keymap_action(app, act, one),
-            Action::Wheel { gesture, chain, ev, phased } => self.run_wheel(app, gesture, chain, ev, phased, one),
-            Action::WheelRepost(repost) => self.run_wheel_repost(app, repost, one),
+            Action::Wheel(wheel) => {
+                let WheelAction { gesture, chain, ev, phased } = *wheel;
+                self.run_wheel(app, gesture, chain, ev, phased, one)
+            }
+            Action::WheelRepost(repost) => self.run_wheel_repost(app, *repost, one),
             Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),
             Action::Touch(ev) => self.run_raw_touch(app, ev, one),
             Action::GestureArena(ev) => self.run_gesture_arena(app, ev, one),

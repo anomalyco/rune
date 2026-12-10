@@ -427,9 +427,9 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     };
     let animated_changes = el_ref.cold.animated_changes;
     let instant_changes = flags.has(ElFlags::INSTANT_CHANGES)
-        || ((portal_meta.is_some_and(|m| m.owner_instant_changes) || parent.is_some_and(|p| t.nodes[p].instant_changes())) && !animated_changes);
+        || ((portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_changes) || parent.is_some_and(|p| t.nodes[p].instant_changes())) && !animated_changes);
     let instant_entrances = el_ref.cold.instant_entrances
-        || portal_meta.is_some_and(|m| m.owner_instant_entrances)
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_entrances)
         || parent.is_some_and(|p| t.nodes[p].instant_entrances());
     let trace_namespace = el_ref.cold.trace_namespace
         .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace))
@@ -440,31 +440,31 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         })
     });
     let parent_flow = match portal_meta {
-        Some(m) if m.owner_directed => m.owner_flow,
+        Some(m) if m.owner_directed() => m.owner_flow,
         _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow),
     };
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
     let directed = flags.dir().is_some()
-        || portal_meta.is_some_and(|m| m.owner_directed)
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_directed)
         || parent.is_some_and(|p| t.nodes[p].directed());
     let hidden = el_ref.style.is_hidden()
-        || portal_meta.is_some_and(|m| m.owner_hidden)
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_hidden)
         || parent.is_some_and(|p| t.nodes[p].hidden);
     let inert = hidden
         || flags.has(ElFlags::INERT)
-        || portal_meta.is_some_and(|m| m.owner_inert)
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_inert)
         || parent.is_some_and(|p| t.nodes[p].inert);
     let selection_off = crate::el::selection_off(
         el_ref.cold.selection_enabled,
-        portal_meta.is_some_and(|m| m.owner_selection_off) || parent.is_some_and(|p| t.nodes[p].selection_off),
+        portal_meta.is_some_and(crate::el::PortalMeta::owner_selection_off) || parent.is_some_and(|p| t.nodes[p].selection_off),
     );
     let in_secure = el_ref.cold.a11y.secure
-        || portal_meta.is_some_and(|m| m.owner_in_secure)
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_in_secure)
         || parent.is_some_and(|p| t.nodes[p].in_secure());
     let freeze_while_selected = !in_secure
         && crate::el::freeze_selected(
             el_ref.cold.freeze_while_selected,
-            portal_meta.is_some_and(|m| m.owner_freeze_while_selected) || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
+            portal_meta.is_some_and(crate::el::PortalMeta::owner_freeze_while_selected) || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
         );
     let mirror = dir_effect == crate::el::DirEffect::Mirror;
     let pin = crate::el::Pin::of(el_ref);

@@ -119,12 +119,12 @@ impl RuntimeCore {
             return Some(start);
         }
         let phased = self.scroll.wheel_phased();
-        self.frame.queue.push(Action::Wheel {
+        self.frame.queue.push(Action::Wheel(Box::new(crate::runtime::input::action::WheelAction {
             gesture,
             chain,
             ev,
             phased,
-        });
+        })));
         None
     }
 

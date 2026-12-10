@@ -227,6 +227,32 @@ pub(crate) struct PortalEntry {
     pub(crate) content: El,
 }
 
+/// Bit-packed ownership and inheritance flags stored on [`PortalMeta`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PortalFlags(u16);
+
+impl PortalFlags {
+    pub(crate) const FALLBACK: u16 = 1 << 0;
+    pub(crate) const OWNER_HIDDEN: u16 = 1 << 1;
+    pub(crate) const OWNER_INERT: u16 = 1 << 2;
+    pub(crate) const OWNER_SELECTION_OFF: u16 = 1 << 3;
+    pub(crate) const OWNER_FREEZE_WHILE_SELECTED: u16 = 1 << 4;
+    pub(crate) const OWNER_IN_SECURE: u16 = 1 << 5;
+    pub(crate) const OWNER_DIRECTED: u16 = 1 << 6;
+    pub(crate) const OWNER_INSTANT_CHANGES: u16 = 1 << 7;
+    pub(crate) const OWNER_INSTANT_ENTRANCES: u16 = 1 << 8;
+
+    #[inline]
+    pub(crate) const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    #[inline]
+    pub(crate) const fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
 /// Split-tree ownership metadata stamped on a relocated portal root during commit.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PortalMeta {
@@ -237,28 +263,10 @@ pub(crate) struct PortalMeta {
     pub(crate) owner_path: Rc<str>,
     /// Key-addressed or unkeyed-ordinal slot under `owner_path`.
     pub(crate) slot: PortalSlot,
-    /// `true` when no live non-cyclic [`OverlayTarget`] matched and the portal fell back to the
-    /// window's root layer instead of dropping content or focus.
-    #[allow(dead_code)]
-    pub(crate) fallback: bool,
-    /// Inherited `El::hidden(true)` flag at the logical owner call site.
-    pub(crate) owner_hidden: bool,
-    /// Inherited `El::inert` flag at the logical owner call site.
-    pub(crate) owner_inert: bool,
-    /// Inherited `El::selection_enabled(false)` state at the logical owner call site.
-    pub(crate) owner_selection_off: bool,
-    /// Inherited `El::freeze_while_selected(true)` state at the logical owner call site.
-    pub(crate) owner_freeze_while_selected: bool,
-    /// Inherited `El::secure()` state at the logical owner call site.
-    pub(crate) owner_in_secure: bool,
+    /// Packed fallback and logical-owner inherited boolean flags.
+    pub(crate) flags: PortalFlags,
     /// Inherited layout direction at the logical owner call site.
     pub(crate) owner_flow: Flow,
-    /// Whether an explicit `El::dir` was active at the logical owner call site.
-    pub(crate) owner_directed: bool,
-    /// Inherited `El::instant_changes` flag at the logical owner call site.
-    pub(crate) owner_instant_changes: bool,
-    /// Inherited `El::instant_entrances` flag at the logical owner call site.
-    pub(crate) owner_instant_entrances: bool,
     /// Inherited `El::trace_namespace` at the logical owner call site.
     pub(crate) owner_trace_namespace: Option<(&'static str, &'static str)>,
     /// Inherited explicit `El::motion` spring at the logical owner call site, if any.
@@ -266,6 +274,59 @@ pub(crate) struct PortalMeta {
     /// Default [`EscapeBand`] inherited from the resolved [`El::overlay_target`] host, if any.
     pub(crate) target_escape_band: Option<EscapeBand>,
 }
+
+impl PortalMeta {
+    /// `true` when no live non-cyclic [`OverlayTarget`] matched and the portal fell back to the
+    /// window's root layer instead of dropping content or focus.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn fallback(&self) -> bool {
+        self.flags.has(PortalFlags::FALLBACK)
+    }
+
+    #[inline]
+    pub(crate) const fn owner_hidden(&self) -> bool {
+        self.flags.has(PortalFlags::OWNER_HIDDEN)
+    }
+
+    #[inline]
+    pub(crate) const fn owner_inert(&self) -> bool {
+        self.flags.has(PortalFlags::OWNER_INERT)
+    }
+
+    #[inline]
+    pub(crate) const fn owner_selection_off(&self) -> bool {
+        self.flags.has(PortalFlags::OWNER_SELECTION_OFF)
+    }
+
+    #[inline]
+    pub(crate) const fn owner_freeze_while_selected(&self) -> bool {
+        self.flags.has(PortalFlags::OWNER_FREEZE_WHILE_SELECTED)
+    }
+
+    #[inline]
+    pub(crate) const fn owner_in_secure(&self) -> bool {
+        self.flags.has(PortalFlags::OWNER_IN_SECURE)
+    }
+
+    #[inline]
+    pub(crate) const fn owner_directed(&self) -> bool {
+        self.flags.has(PortalFlags::OWNER_DIRECTED)
+    }
+
+    #[inline]
+    pub(crate) const fn owner_instant_changes(&self) -> bool {
+        self.flags.has(PortalFlags::OWNER_INSTANT_CHANGES)
+    }
+
+    #[inline]
+    pub(crate) const fn owner_instant_entrances(&self) -> bool {
+        self.flags.has(PortalFlags::OWNER_INSTANT_ENTRANCES)
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PortalMeta>() <= 128);
 
 /// Boxed portal state on [`crate::el::ElCold`] so non-portal elements pay zero allocations and
 /// `size_of::<El>()` stays pinned at 192 bytes.

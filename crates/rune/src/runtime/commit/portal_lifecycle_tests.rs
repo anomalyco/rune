@@ -583,7 +583,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
         rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()]
             .portal_meta()
             .unwrap()
-            .fallback
+            .fallback()
     );
     assert_a11y_single_parent_invariant(&rt.accessibility_tree());
 
@@ -606,7 +606,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
         !rt.core().tree.nodes[pop_idx]
             .portal_meta()
             .unwrap()
-            .fallback
+            .fallback()
     );
 
     rt.update(|s, tx| {
@@ -639,7 +639,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
         rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()]
             .portal_meta()
             .unwrap()
-            .fallback
+            .fallback()
     );
     assert_a11y_single_parent_invariant(&rt.accessibility_tree());
 

@@ -10,8 +10,11 @@ use super::{RecorderState, Recording, backend};
 use rune_core::machine::{Attempt, Effects, Seq};
 use std::path::PathBuf;
 
-/// A recording from a [`FakeMicrophone`](super::FakeMicrophone).
-pub(super) struct FakeSession {
+/// A recording from a [`FakeMicrophone`](super::FakeMicrophone), boxed so [`Event`] and
+/// [`Phase`] stay compact on the common `Tick` / `Metered` / `Pause` / `Resume` / `Stop` path.
+pub(super) struct FakeSession(Box<FakeSessionInner>);
+
+struct FakeSessionInner {
     input: Input,
     path: PathBuf,
     meter: Meter,
@@ -82,6 +85,12 @@ pub(super) enum Event {
     Cancel,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<FakeSession>() == 8);
+    assert!(std::mem::size_of::<Event>() <= 48);
+};
+
 pub(super) enum Effect {
     /// Publish a silent level.
     Silence,
@@ -115,35 +124,37 @@ pub(super) fn frames_at(seconds: f64, rate: u32) -> u64 {
 
 impl FakeSession {
     pub(super) fn new(input: Input, path: PathBuf, unplug: Option<f64>) -> Self {
-        Self { input, path, meter: Meter::default(), metered: 0, unplug }
+        Self(Box::new(FakeSessionInner { input, path, meter: Meter::default(), metered: 0, unplug }))
     }
 
     /// When the input goes away, if `elapsed` has reached it.
     fn unplugged(&self, elapsed: f64) -> Option<f64> {
-        self.unplug.filter(|t| elapsed + CLOCK_SLACK >= *t)
+        self.0.unplug.filter(|t| elapsed + CLOCK_SLACK >= *t)
     }
 
     /// Writes the first `seconds` of the input, stopping where it was unplugged.
     pub(super) fn write(self, seconds: f64) -> Result<Recording, String> {
-        let seconds = self.unplug.map_or(seconds, |t| seconds.min(t));
-        let frames = frames_at(seconds, self.input.rate);
-        fake::write_wav(&self.path, &self.input, frames)?;
-        Ok(Recording { path: self.path, duration: frames as f64 / self.input.rate as f64 })
+        let inner = *self.0;
+        let seconds = inner.unplug.map_or(seconds, |t| seconds.min(t));
+        let frames = frames_at(seconds, inner.input.rate);
+        fake::write_wav(&inner.path, &inner.input, frames)?;
+        Ok(Recording { path: inner.path, duration: frames as f64 / inner.input.rate as f64 })
     }
 
     /// Folds the samples up to `elapsed` into the meter, in 10 ms blocks.
     fn meter_to(&mut self, elapsed: f64) -> Level {
-        let rate = self.input.rate;
+        let inner = &mut *self.0;
+        let rate = inner.input.rate;
         let target = frames_at(elapsed, rate);
         let block = (rate / 100).max(1) as u64;
         // Only the last few seconds still show in the meter.
-        self.metered = self.metered.max(target.saturating_sub(10 * rate as u64) / block * block);
-        while self.metered + block <= target {
-            let input = &self.input;
-            self.meter.push_samples((self.metered..self.metered + block).map(|i| input.sample(i)), rate);
-            self.metered += block;
+        inner.metered = inner.metered.max(target.saturating_sub(10 * rate as u64) / block * block);
+        while inner.metered + block <= target {
+            let input = &inner.input;
+            inner.meter.push_samples((inner.metered..inner.metered + block).map(|i| input.sample(i)), rate);
+            inner.metered += block;
         }
-        self.meter.level()
+        inner.meter.level()
     }
 }
 
@@ -310,7 +321,7 @@ impl Control {
                 (Phase::Idle, Effects::two(Silence, CancelDevice(session)))
             }
             (Phase::Recording { source: Source::Fake(fake), .. } | Phase::Paused { source: Source::Fake(fake), .. }, Event::Cancel) => {
-                (Phase::Idle, Effects::two(Silence, RemoveFile(fake.path)))
+                (Phase::Idle, Effects::two(Silence, RemoveFile(fake.0.path)))
             }
             (Phase::Interrupted { saved, .. }, Event::Cancel) => (Phase::Idle, Effects::two(Silence, RemoveFile(saved.path))),
 
