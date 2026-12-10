@@ -708,13 +708,9 @@ impl RuntimeCore {
                     if unscaled { 1.0 } else { sc },
                 );
                 clip = axes.intersect(clip, rs);
-                let (own, origin, blur_spec) = self.scroll_edge_fade_with_blur(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3]);
+                let allow_sfb = !skip_paint && !in_cache && effective_opacity > 0.001 && o > 0.001;
+                let (own, origin) = self.resolve_scroll_fade_with_blur(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3], clip, rounded, allow_sfb, &mut layers);
                 inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
-                if let Some((blur_edges, blur_fade, blur_origin)) = blur_spec
-                    && !skip_paint && !in_cache && effective_opacity > 0.001 && o > 0.001
-                {
-                    self.maybe_open_scroll_fade_blur_layer(i, clip, rounded, blur_edges, blur_fade, blur_origin, &mut layers);
-                }
             } else if n.collapsing() {
                 clip = intersect(r, clip);
             }

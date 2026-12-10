@@ -491,20 +491,27 @@ impl Renderer {
                 self.layers.planner.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            let mut strips: [Option<StripTarget>; 4] = [None, None, None, None];
-            let mut any_fit = false;
-            for edge in 0..4 {
-                let Some(geom) = layout.strips[edge] else { continue };
+            let dims_fit = layout.strips.iter().flatten().all(|geom| {
                 let cap_wh = [geom.cap_rect[2] - geom.cap_rect[0], geom.cap_rect[3] - geom.cap_rect[1]];
                 let tmp_wh = [geom.tmp_rect[2] - geom.tmp_rect[0], geom.tmp_rect[3] - geom.tmp_rect[1]];
                 let (cap_bucket, cw, ch) = bucket_of([0.0, 0.0, cap_wh[0], cap_wh[1]]);
                 let (tmp_bucket, tw, th) = bucket_of([0.0, 0.0, tmp_wh[0], tmp_wh[1]]);
-                if cw == 0 || ch == 0 || tw == 0 || th == 0
-                    || cap_bucket[0] > max_dim || cap_bucket[1] > max_dim
-                    || tmp_bucket[0] > max_dim || tmp_bucket[1] > max_dim
-                {
-                    continue;
-                }
+                cw > 0 && ch > 0 && tw > 0 && th > 0
+                    && cap_bucket[0] <= max_dim && cap_bucket[1] <= max_dim
+                    && tmp_bucket[0] <= max_dim && tmp_bucket[1] <= max_dim
+            });
+            if !dims_fit {
+                self.layers.planner.dispositions[index] = Disposition::Inline;
+                continue;
+            }
+            let mut strips: [Option<StripTarget>; 4] = [None, None, None, None];
+            let mut all_fit = true;
+            for edge in 0..4 {
+                let Some(geom) = layout.strips[edge] else { continue };
+                let cap_wh = [geom.cap_rect[2] - geom.cap_rect[0], geom.cap_rect[3] - geom.cap_rect[1]];
+                let tmp_wh = [geom.tmp_rect[2] - geom.tmp_rect[0], geom.tmp_rect[3] - geom.tmp_rect[1]];
+                let (cap_bucket, _, _) = bucket_of([0.0, 0.0, cap_wh[0], cap_wh[1]]);
+                let (tmp_bucket, _, _) = bucket_of([0.0, 0.0, tmp_wh[0], tmp_wh[1]]);
                 let reused = old_strips.iter().position(|st| {
                     strip_bucket_fits(&st.src.texture, cap_bucket, layer_fmt)
                         && strip_bucket_fits(&st.tmp, tmp_bucket, layer_fmt)
@@ -518,7 +525,10 @@ impl Renderer {
                     }
                     None => match self.make_strip_target(device, cap_bucket, tmp_bucket, geom) {
                         Some(st) => st,
-                        None => continue,
+                        None => {
+                            all_fit = false;
+                            break;
+                        }
                     },
                 };
                 let sig = self.compute_strip_render_sig(index, &geom, &draw.exempt_ranges, instances);
@@ -602,9 +612,9 @@ impl Renderer {
                     }
                 }
                 strips[edge] = Some(st);
-                any_fit = true;
             }
-            if !any_fit {
+            if !all_fit {
+                old_strips.extend(strips.into_iter().flatten());
                 self.layers.planner.dispositions[index] = Disposition::Inline;
                 continue;
             }

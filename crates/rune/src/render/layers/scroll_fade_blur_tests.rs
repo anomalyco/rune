@@ -7,7 +7,7 @@ use super::scroll_fade_blur::{
 };
 use crate::color::srgb_decode;
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
-use crate::render::{Gpu, Instance, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_u64_f32};
+use crate::render::{Gpu, Instance, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_u64_f32, unpack_fade};
 use crate::runtime::Node;
 use crate::{Color, Cx, El, Env, Runtime, ScrollFade, ScrollSpec, Tx, col, el, row};
 
@@ -251,8 +251,15 @@ fn scroll_fade_blur_cpu_fallback_hit_testing_and_captures() {
     rt_blur.frame(1.0 / 60.0);
 
     // Hit testing and layout are completely unchanged by `ScrollFade::blur`.
-    assert_eq!(rt_plain.core().hit.hits, rt_blur.core().hit.hits, "hit table must be unchanged");
-    assert_eq!(rt_plain.elements().len(), rt_blur.elements().len());
+    let plain_layout: Vec<_> = rt_plain.elements().into_iter().map(|e| (e.path, e.rect)).collect();
+    let blur_layout: Vec<_> = rt_blur.elements().into_iter().map(|e| (e.path, e.rect)).collect();
+    assert_eq!(plain_layout, blur_layout, "element paths and rects must be unchanged");
+    for (x, y) in [(100.0, 16.0), (100.0, 40.0), (100.0, 120.0), (100.0, 192.0)] {
+        let plain_pick = rt_plain.element_at(x, y);
+        let blur_pick = rt_blur.element_at(x, y);
+        assert!(blur_pick.is_some(), "expected element at ({x}, {y})");
+        assert_eq!(plain_pick, blur_pick, "element_at({x}, {y}) must be unchanged");
+    }
 
     // CPU fallback reports degradable `NeedsGpu::ScrollFadeBlur` and paints degraded cleanly.
     assert!(NeedsGpu::ScrollFadeBlur.is_degradable());
@@ -313,45 +320,109 @@ fn scroll_fade_blur_nested_sticky_header_exempt_range() {
 }
 
 #[test]
+fn scroll_fade_blur_cached_and_snapshot_preserve_alpha_fade() {
+    fn cached_view(_: &(), _: &mut Cx<()>) -> El {
+        el().key("cached").size(200.0, 200.0).cache().child(
+            col()
+                .key("vp")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec::default())
+                .scroll_fade(ScrollFade::strength(48.0).blur(7.7))
+                .children((0..15).map(|i| {
+                    el().key(format!("row-{i}"))
+                        .w_full()
+                        .h(30.0)
+                        .fill(srgb_color(0.8, 0.2, 0.2))
+                })),
+        )
+    }
+    let mut rt_cached = Runtime::new((), cached_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_cached.frame(0.0);
+    rt_cached.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 80.0));
+    rt_cached.frame(1.0 / 60.0);
+    assert!(rt_cached.core().layer_scroll_fade_blurs().is_empty(), "cached scroll view skips blur layer");
+    assert!(!rt_cached.core().instances.iter().any(|i| i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM));
+    assert!(
+        rt_cached.core().instances.iter().any(|i| approx(unpack_fade(i.fade).0[1], 48.0, 0.5)),
+        "cached scroll view must retain top alpha fade when blur layer is skipped"
+    );
+
+    fn snapshot_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .scroll_fade(ScrollFade::strength(48.0).blur(7.7))
+            .children((0..15).map(|i| {
+                el().key(format!("row-{i}"))
+                    .w_full()
+                    .h(30.0)
+                    .fill(srgb_color(0.8, 0.2, 0.2))
+            }))
+    }
+    let mut rt_snap = Runtime::new((), snapshot_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_snap.frame(0.0);
+    rt_snap.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 80.0));
+    let snap = rt_snap.frame_snapshot(1.0 / 60.0).snapshot;
+    assert!(
+        snap.diagnostics.iter().any(|d| d.feature == "soft_clip" && d.element_key.as_deref() == Some("vp")),
+        "frame snapshot must preserve soft_clip fade when blur layer is skipped: {:?}",
+        snap.diagnostics
+    );
+}
+
+#[test]
 fn scroll_fade_blur_gpu_progressive_isolation_zero_alpha_zone_sticky_and_lifecycle() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let (w, h) = (200u32, 300u32);
-    let bg = srgb_color(0.1, 0.2, 0.35);
-    let stripe_a = srgb_color(1.0, 0.0, 0.0);
-    let stripe_b = srgb_color(0.0, 1.0, 0.0);
-    let sticky_col = srgb_color(0.0, 0.0, 1.0);
-
-    let make_view = |blur_sigma: f32, with_sticky: bool| {
-        move |_: &(), _: &mut Cx<()>| {
-            let mut fade = ScrollFade::strength(48.0)
-                .stops(&[(0.25, 0.0), (0.5, 0.26), (0.75, 0.74)])
-                .with_end(ScrollFade::strength(16.0));
-            if blur_sigma > 0.0 {
-                fade = fade.blur(blur_sigma);
-            }
-            let mut vp = col()
-                .key("vp")
-                .size(w as f32, h as f32)
-                .scroll(ScrollSpec::default())
-                .scroll_fade(fade);
-            if with_sticky {
-                vp = vp.child(el().key("hdr").size(40.0, 24.0).fill(sticky_col).sticky_top(0.0));
-            }
-            vp = vp.children((0..25).map(|i| {
-                row()
-                    .key(format!("row-{i}"))
-                    .size(w as f32, 32.0)
-                    .child(el().size(100.0, 32.0).fill(stripe_a))
-                    .child(el().size(100.0, 32.0).fill(stripe_b))
-            }));
-            el().size(w as f32, h as f32).fill(bg).child(vp)
+    const W: u32 = 200;
+    const H: u32 = 300;
+    struct ViewState {
+        blur_sigma: f32,
+        with_sticky: bool,
+    }
+    fn view(s: &ViewState, _: &mut Cx<ViewState>) -> El {
+        let bg = srgb_color(0.1, 0.2, 0.35);
+        let stripe_a = srgb_color(1.0, 0.0, 0.0);
+        let stripe_b = srgb_color(0.0, 1.0, 0.0);
+        let sticky_col = srgb_color(0.0, 0.0, 1.0);
+        let mut fade = ScrollFade::strength(48.0)
+            .stops(&[(0.25, 0.0), (0.5, 0.26), (0.75, 0.74)])
+            .with_end(ScrollFade::strength(16.0));
+        if s.blur_sigma > 0.0 {
+            fade = fade.blur(s.blur_sigma);
         }
-    };
+        let mut vp = col()
+            .key("vp")
+            .size(W as f32, H as f32)
+            .scroll(ScrollSpec::default())
+            .scroll_fade(fade);
+        if s.with_sticky {
+            vp = vp.child(el().key("hdr").size(40.0, 24.0).fill(sticky_col).sticky_top(0.0));
+        }
+        vp = vp.children((0..25).map(|i| {
+            row()
+                .key(format!("row-{i}"))
+                .size(W as f32, 32.0)
+                .child(el().size(100.0, 32.0).fill(stripe_a))
+                .child(el().size(100.0, 32.0).fill(stripe_b))
+        }));
+        el().size(W as f32, H as f32).fill(bg).child(vp)
+    }
 
-    let mut rt_blur = Runtime::new((), make_view(7.7, true), (w as f32, h as f32), Env::new(true, 1.0));
-    let mut rt_plain = Runtime::new((), make_view(0.0, true), (w as f32, h as f32), Env::new(true, 1.0));
+    let mut rt_blur = Runtime::new(
+        ViewState { blur_sigma: 7.7, with_sticky: true },
+        view,
+        (W as f32, H as f32),
+        Env::new(true, 1.0),
+    );
+    let mut rt_plain = Runtime::new(
+        ViewState { blur_sigma: 0.0, with_sticky: true },
+        view,
+        (W as f32, H as f32),
+        Env::new(true, 1.0),
+    );
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = Offscreen::new(&gpu.device, w, h);
+    let target = Offscreen::new(&gpu.device, W, H);
 
     // 1. At scroll 0: ZERO targets, ZERO bytes, ZERO extra passes.
     rt_blur.frame(0.0);
@@ -373,7 +444,7 @@ fn scroll_fade_blur_gpu_progressive_isolation_zero_alpha_zone_sticky_and_lifecyc
     let stats_scrolled = renderer.layer_stats();
     assert_eq!(stats_scrolled.targets, 1, "one active blurred edge -> 1 strip target");
     assert_eq!(stats_scrolled.extra_passes, 2, "Pass 0 capture + Pass 1 fade-axis blur");
-    let full_vp_bytes = u64::from(w.div_ceil(64) * 64) * u64::from(h.div_ceil(64) * 64) * 4 * 2;
+    let full_vp_bytes = u64::from(W.div_ceil(64) * 64) * u64::from(H.div_ceil(64) * 64) * 4 * 2;
     assert!(
         stats_scrolled.bytes < full_vp_bytes,
         "strip textures ({}) must be strictly smaller than full-viewport target pair ({full_vp_bytes})",
@@ -390,21 +461,21 @@ fn scroll_fade_blur_gpu_progressive_isolation_zero_alpha_zone_sticky_and_lifecyc
     let img_plain = target.read(&gpu.device);
 
     // 4a. Zero-alpha stop zone (`0..0.25` -> y = 0..11, outside sticky badge x >= 50) stays 100% clear!
-    let bg_ref = pixel_at(&img_plain, w, 150, 4);
-    let zero_zone = pixel_at(&img_blur, w, 150, 4);
+    let bg_ref = pixel_at(&img_plain, W, 150, 4);
+    let zero_zone = pixel_at(&img_blur, W, 150, 4);
     assert_eq!(zero_zone, bg_ref, "0..0.25 zero-alpha zone must have zero bleed from blurred rows below");
 
     // 4b. Sticky badge (`x=0..40, y=0..24`) stays 100% sharp blue and unfaded!
-    let sticky_px = pixel_at(&img_blur, w, 20, 12);
-    let sticky_plain = pixel_at(&img_plain, w, 20, 12);
+    let sticky_px = pixel_at(&img_blur, W, 20, 12);
+    let sticky_plain = pixel_at(&img_plain, W, 20, 12);
     assert_eq!(sticky_px, sticky_plain, "sticky header must stay sharp and unfaded over blurred strip");
     assert!(sticky_px[2] > 230 && sticky_px[0] < 20, "sticky header pixel is crisp blue: {sticky_px:?}");
 
     // 4c. Contrast boundary at x = 100 inside the mid-fade strip (y = 26):
-    let plain_left = pixel_at(&img_plain, w, 99, 26);
-    let blur_left = pixel_at(&img_blur, w, 99, 26);
-    let plain_right = pixel_at(&img_plain, w, 100, 26);
-    let blur_right = pixel_at(&img_blur, w, 100, 26);
+    let plain_left = pixel_at(&img_plain, W, 99, 26);
+    let blur_left = pixel_at(&img_blur, W, 99, 26);
+    let plain_right = pixel_at(&img_plain, W, 100, 26);
+    let blur_right = pixel_at(&img_blur, W, 100, 26);
     assert!(
         blur_left[1] > plain_left[1] + 5,
         "blurred strip left of seam should gain green from blur: blur={blur_left:?} plain={plain_left:?}"
@@ -415,10 +486,10 @@ fn scroll_fade_blur_gpu_progressive_isolation_zero_alpha_zone_sticky_and_lifecyc
     );
 
     // 4d. Interior below the fade strip (`y = 120 >= 48`) stays 100% sharp!
-    let int_left = pixel_at(&img_blur, w, 98, 120);
-    let int_right = pixel_at(&img_blur, w, 101, 120);
-    assert_eq!(int_left, pixel_at(&img_plain, w, 98, 120), "interior left of seam must stay sharp");
-    assert_eq!(int_right, pixel_at(&img_plain, w, 101, 120), "interior right of seam must stay sharp");
+    let int_left = pixel_at(&img_blur, W, 98, 120);
+    let int_right = pixel_at(&img_blur, W, 101, 120);
+    assert_eq!(int_left, pixel_at(&img_plain, W, 98, 120), "interior left of seam must stay sharp");
+    assert_eq!(int_right, pixel_at(&img_plain, W, 101, 120), "interior right of seam must stay sharp");
 
     // 5. Scrolling back to 0 immediately releases strip targets!
     rt_blur.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 0.0));
@@ -432,34 +503,34 @@ fn scroll_fade_blur_gpu_progressive_isolation_zero_alpha_zone_sticky_and_lifecyc
 #[test]
 fn scroll_fade_blur_gpu_horizontal_scroll_x() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let (w, h) = (240u32, 120u32);
-    let bg = srgb_color(0.05, 0.05, 0.08);
-    let top_col = srgb_color(1.0, 0.0, 0.0);
-    let bot_col = srgb_color(0.0, 1.0, 0.0);
-
-    let view = |with_blur: &bool, _: &mut Cx<bool>| {
+    const W: u32 = 240;
+    const H: u32 = 120;
+    fn view(with_blur: &bool, _: &mut Cx<bool>) -> El {
+        let bg = srgb_color(0.05, 0.05, 0.08);
+        let top_col = srgb_color(1.0, 0.0, 0.0);
+        let bot_col = srgb_color(0.0, 1.0, 0.0);
         let mut fade = ScrollFade::strength(48.0).with_end(ScrollFade::strength(16.0));
         if *with_blur {
             fade = fade.blur(7.7);
         }
-        el().size(w as f32, h as f32).fill(bg).child(
+        el().size(W as f32, H as f32).fill(bg).child(
             row()
                 .key("hscroll")
-                .size(w as f32, h as f32)
+                .size(W as f32, H as f32)
                 .scroll_x()
                 .scroll_fade(fade)
                 .children((0..20).map(|i| {
                     col()
                         .key(format!("col-{i}"))
-                        .size(40.0, h as f32)
+                        .size(40.0, H as f32)
                         .child(el().size(40.0, 60.0).fill(top_col))
                         .child(el().size(40.0, 60.0).fill(bot_col))
                 })),
         )
-    };
+    }
 
-    let mut rt_blur = Runtime::new(true, view, (w as f32, h as f32), Env::new(true, 1.0));
-    let mut rt_plain = Runtime::new(false, view, (w as f32, h as f32), Env::new(true, 1.0));
+    let mut rt_blur = Runtime::new(true, view, (W as f32, H as f32), Env::new(true, 1.0));
+    let mut rt_plain = Runtime::new(false, view, (W as f32, H as f32), Env::new(true, 1.0));
     rt_blur.frame(0.0);
     rt_plain.frame(0.0);
     rt_blur.update(|_, tx| tx.scroll_to_instant("hscroll", 120.0, 0.0));
@@ -467,7 +538,7 @@ fn scroll_fade_blur_gpu_horizontal_scroll_x() {
     rt_blur.frame(1.0 / 60.0);
     rt_plain.frame(1.0 / 60.0);
 
-    let target = Offscreen::new(&gpu.device, w, h);
+    let target = Offscreen::new(&gpu.device, W, H);
     let mut ren_b = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     ren_b.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt_blur);
     let img_b = target.read(&gpu.device);
@@ -477,12 +548,12 @@ fn scroll_fade_blur_gpu_horizontal_scroll_x() {
     let img_p = target.read(&gpu.device);
 
     // At x = 22 (inside left 48px strip), red/green horizontal seam at y = 60 blurs vertically.
-    let blur_above = pixel_at(&img_b, w, 22, 59);
-    let plain_above = pixel_at(&img_p, w, 22, 59);
+    let blur_above = pixel_at(&img_b, W, 22, 59);
+    let plain_above = pixel_at(&img_p, W, 22, 59);
     assert!(
         blur_above[1] > plain_above[1] + 5,
         "horizontal scroll left strip should blur across y=60 seam: blur={blur_above:?} plain={plain_above:?}"
     );
     // Interior (`x = 120 >= 48`) stays sharp.
-    assert_eq!(pixel_at(&img_b, w, 120, 58), pixel_at(&img_p, w, 120, 58));
+    assert_eq!(pixel_at(&img_b, W, 120, 58), pixel_at(&img_p, W, 120, 58));
 }

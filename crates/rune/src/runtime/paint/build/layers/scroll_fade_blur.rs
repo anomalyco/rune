@@ -4,10 +4,46 @@
 use super::super::*;
 
 impl RuntimeCore {
-    /// Opens a `LAYER_SCROLL_FADE_BLUR_PARAM` scope around viewport `i`'s scrolled children when
-    /// at least one edge has active progressive blur this frame.
+    /// Resolves viewport `i`'s scroll-edge fade and, when `allow_layer` is true and progressive
+    /// blur is active, opens its `LAYER_SCROLL_FADE_BLUR_PARAM` scope.
+    ///
+    /// Whenever the blur layer is not opened (inside `El::cache`, frame snapshots, skipped/hidden
+    /// subtrees, empty clips, or `LayerScrollFadeBlurDraw::new` returning `None`), restores the
+    /// alpha fade ramps onto `(own, origin)` so blurred edges never drop to a hard clip.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::paint::build) fn maybe_open_scroll_fade_blur_layer(
+    pub(in crate::runtime::paint::build) fn resolve_scroll_fade_with_blur(
+        &mut self,
+        i: usize,
+        f: [f32; 4],
+        r: [f32; 4],
+        k: f32,
+        bottom: f32,
+        clip: [f32; 4],
+        rounded: Option<([f32; 4], [f32; 4])>,
+        allow_layer: bool,
+        layers: &mut Vec<(usize, usize, usize)>,
+    ) -> ([f32; 4], [f32; 4]) {
+        if !allow_layer {
+            return self.scroll_edge_fade(i, f, r, k, bottom);
+        }
+        let (mut own, mut origin, blur_spec) = self.scroll_edge_fade_with_blur(i, f, r, k, bottom);
+        if let Some((blur_edges, blur_fade, blur_origin)) = blur_spec
+            && !self.maybe_open_scroll_fade_blur_layer(i, clip, rounded, blur_edges, blur_fade, blur_origin, layers)
+        {
+            for edge in 0..4 {
+                if blur_fade[edge] != 0.0 {
+                    own[edge] = blur_fade[edge];
+                    origin[edge] = blur_origin[edge];
+                }
+            }
+        }
+        (own, origin)
+    }
+
+    /// Opens a `LAYER_SCROLL_FADE_BLUR_PARAM` scope around viewport `i`'s scrolled children when
+    /// at least one edge has active progressive blur this frame. Returns `true` if opened.
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_open_scroll_fade_blur_layer(
         &mut self,
         i: usize,
         clip: [f32; 4],
@@ -16,13 +52,13 @@ impl RuntimeCore {
         blur_fade: [f32; 4],
         blur_origin: [f32; 4],
         layers: &mut Vec<(usize, usize, usize)>,
-    ) {
+    ) -> bool {
         if !(clip[2] > clip[0] && clip[3] > clip[1]) {
-            return;
+            return false;
         }
         let start_idx = self.instances.len();
         let Some(draw) = crate::render::LayerScrollFadeBlurDraw::new(start_idx as u32, clip, blur_edges) else {
-            return;
+            return false;
         };
         let rect = [clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]];
         let mut marker = Instance::begin_layer(rect, clip, Default::default());
@@ -35,6 +71,7 @@ impl RuntimeCore {
         layers.push((i, start_idx, self.surfaces.len()));
         self.instances.push(marker);
         self.paint.layer_scroll_fade_blurs.push(draw);
+        true
     }
 
     /// Closes any open nested sticky exemption ranges whose owning sticky node is no longer an
