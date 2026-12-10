@@ -6,7 +6,8 @@ use rune::runtime::Runtime;
 use crate::knobs::{Scene, specs};
 use crate::{Lab, ui};
 
-use super::{LabGfx, LitRun, LitRunKind, apply_opacity, interleaved_lit_bounds, push_lit_run};
+use super::lit::interleaved_lit_bounds;
+use super::{LabGfx, LitRun, LitRunKind, apply_opacity, push_lit_run};
 
 fn draw_on(gfx: &mut LabGfx, rt: &mut Runtime<Lab>, gpu: &Gpu, ui_ren: &mut Renderer, off: &Offscreen, dt: f64) {
     rt.frame(dt);
