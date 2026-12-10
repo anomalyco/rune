@@ -345,5 +345,5 @@ pub(super) fn toggle_file(st: &mut DiffState, f: usize, sticky: bool, tx: &mut T
 
 /// An annotation's widget, keyed by its id so it keeps its state as rows come and go.
 pub(super) fn note(el: El, a: &Annotation) -> El {
-    col().key(format!("a.{}", a.id)).w_full().child(el)
+    col().key(["a.", a.id.as_str()].concat()).w_full().child(el)
 }

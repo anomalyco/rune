@@ -595,7 +595,7 @@ pub fn aria_cell(
 
 /// Decorates a column-edge resize handle with `role="separator"` and `"Resize {column_label}"`.
 pub fn aria_resize_handle(el: El, column_label: &str) -> El {
-    el.role("separator").label(format!("Resize {column_label}"))
+    el.role("separator").label(["Resize ", column_label].concat())
 }
 
 #[cfg(test)]

@@ -115,7 +115,7 @@ fn under_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn first_segment(rest: &str) -> &str {
-    rest.split('/').next().unwrap_or(rest)
+    rest.split_once('/').map_or(rest, |(head, _)| head)
 }
 
 fn parse_prefixed_index(seg: &str, ch: char) -> Option<usize> {
@@ -126,7 +126,7 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
     match node {
         SrcNode::Leaf => None,
         SrcNode::Quote(children) => {
-            let body_prefix = format!("{prefix}/#1");
+            let body_prefix = [prefix, "/#1"].concat();
             let mut touched: Option<usize> = None;
             for t in sel.texts().iter().filter(|t| t.is_selected()) {
                 let rest = under_prefix(t.path(), &body_prefix)?;

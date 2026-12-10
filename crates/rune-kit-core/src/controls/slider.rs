@@ -91,7 +91,7 @@ impl SliderChrome {
         match (self.label, self.hide_label) {
             (Some(l), false) => {
                 let mut field = col()
-                    .key(format!("{key}-field"))
+                    .key([key, "-field"].concat())
                     .gap(4.0)
                     .items_start()
                     .child(slider_label(l, disabled, k))

@@ -366,18 +366,11 @@ impl ColumnPlan {
         }
 
         let mut mounted = Vec::with_capacity((win_end - win_start) + extra.len());
-        let mut ei = 0usize;
-        while ei < extra.len() && extra[ei] < win_start {
-            mounted.push((extra[ei], false));
-            ei += 1;
-        }
-        for idx in win_start..win_end {
-            mounted.push((idx, true));
-        }
-        while ei < extra.len() {
-            mounted.push((extra[ei], false));
-            ei += 1;
-        }
+        let split = extra.iter().position(|&e| e >= win_start).unwrap_or(extra.len());
+        let (before, after) = extra.split_at(split);
+        mounted.extend(before.iter().map(|&e| (e, false)));
+        mounted.extend((win_start..win_end).map(|idx| (idx, true)));
+        mounted.extend(after.iter().map(|&e| (e, false)));
 
         let mut cur_x = frozen_w;
         let mut spacer_n = 0usize;

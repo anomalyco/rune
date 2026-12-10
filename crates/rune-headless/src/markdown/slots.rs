@@ -339,7 +339,7 @@ impl MarkdownSlots {
                 let ctx = DiagramBlockCtx { kind, code, source: source.clone() };
                 match &self.diagram_slot {
                     Some(slot) => slot(&ctx),
-                    None => el().role("figure").label(format!("{kind} diagram")),
+                    None => el().role("figure").label([kind.as_str(), " diagram"].concat()),
                 }
             }
             MarkdownBlock::MathBlock { tex, source } => {
@@ -449,7 +449,8 @@ impl MarkdownSlots {
                     | MarkdownBlock::Heading { inlines, .. } => {
                         MarkdownInline::plain_text(inlines)
                     }
-                    _ => format!("Task {}", item_index + 1),
+                    // Blank, so the `filter` below falls through to the one `Task N` label.
+                    _ => String::new(),
                 })
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("Task {}", item_index + 1));
