@@ -542,7 +542,7 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     let commits_before = rt.stats.commits;
     let page0_height = rt.core().images.pages[0].height;
     let memo_before = rt.core().commit.memo_len();
-    assert!(memo_before >= 400, "cold memos stay warm within COLD_GRACE_COMMITS before trim");
+    assert!((200..=256).contains(&memo_before), "cold memos stay warm up to COLD_MAX_ENTRIES within COLD_GRACE_COMMITS before trim: {memo_before}");
     rt.core_mut().images.clear_page_uploads(0);
 
     rt.core_mut().trim_unused();

@@ -25,7 +25,7 @@ use super::{
 pub(super) const MAX_VERIFIED_ENTRIES: usize = 16;
 
 /// Commits an entry may stay unused before active sweeping drops it during sustained drawing.
-const STALE_COMMITS: u64 = 2048;
+const STALE_COMMITS: u64 = 1024;
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;
 
