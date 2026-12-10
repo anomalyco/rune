@@ -20,6 +20,15 @@ use super::{
 /// `replaceRegion`.
 pub const GPU_IMAGE_COPY_ON_GROW: bool = !cfg!(target_vendor = "apple");
 
+/// Panics with a shader build `error`: the cold, outlined tail of the infallible wrappers
+/// ([`Renderer::set_format`]) over their `try_*` forms.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn shader_panic(error: ShaderError) -> ! {
+    panic!("{error}")
+}
+
 /// Default blend mode for a target format: sRGB-encoded blending for 8-bit non-sRGB targets
 /// (`Rgba8Unorm` / `OFFSCREEN_FORMAT` and `Bgra8Unorm`), and linear light for `*Srgb` targets
 /// (`OFFSCREEN_FORMAT_LINEAR`, `Bgra8UnormSrgb`) and floating-point HDR targets (`Rgba16Float`).
@@ -31,7 +40,10 @@ pub fn default_srgb_blend(format: wgpu::TextureFormat) -> bool {
 impl Renderer {
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fn new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> WarmRenderer {
-        Self::try_new_warm(device, format).unwrap_or_else(|error| panic!("{error}"))
+        match Self::try_new_warm(device, format) {
+            Ok(warm) => warm,
+            Err(error) => shader_panic(error),
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -556,7 +568,9 @@ impl Renderer {
     /// [`Self::layer_format`] is unchanged; otherwise they are dropped and a new `prepare` is
     /// required before the next draw.
     pub fn set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        self.try_set_format(device, format).unwrap_or_else(|error| panic!("{error}"));
+        if let Err(error) = self.try_set_format(device, format) {
+            shader_panic(error);
+        }
     }
 
     /// Like [`Self::set_format`], returning an error and leaving the renderer unchanged if the

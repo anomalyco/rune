@@ -372,7 +372,7 @@ pub(crate) fn pinned_card_controls<S: 'static>(
     icon_size: f32,
 ) -> El {
     let mut controls = row()
-        .key(format!("{edge_key}-controls"))
+        .key([edge_key, "-controls"].concat())
         .pin(pin.0, pin.1, pin.2, pin.3)
         .gap(2.0)
         .items_center()
@@ -391,7 +391,7 @@ pub(crate) fn pinned_card_controls<S: 'static>(
             (true, false) => FRAC_PI_2,
         };
         let mut chev_glyph = el()
-            .key(format!("{edge_key}-toggle-glyph"))
+            .key([edge_key, "-toggle-glyph"].concat())
             .size(icon_size, icon_size)
             .origin(0.5, 0.5)
             .rotate(angle)
@@ -401,7 +401,7 @@ pub(crate) fn pinned_card_controls<S: 'static>(
             chev_glyph = chev_glyph.mirror_in_rtl();
         }
         let toggle_btn = icon_button(
-            &format!("{edge_key}-toggle"),
+            &[edge_key, "-toggle"].concat(),
             ctx,
             if compact {
                 "Expand performance panel"
@@ -427,11 +427,11 @@ pub(crate) fn pinned_card_controls<S: 'static>(
         .size(12.0, 12.0)
         .shape(close_shape(12.0, ctx.theme.icon_weak));
     let close_help = match ctx.close_shortcut_hint {
-        Some(hint) => format!("Hide performance monitor ({hint})"),
+        Some(hint) => ["Hide performance monitor (", hint, ")"].concat(),
         None => "Hide performance monitor".to_owned(),
     };
     let close_btn = icon_button(
-        &format!("{edge_key}-close"),
+        &[edge_key, "-close"].concat(),
         ctx,
         "Close performance monitor",
         close_help,
@@ -541,12 +541,12 @@ pub(crate) fn slot_action_link<S: 'static>(
         )
     };
     let mut r = row()
-        .key(format!("{key_prefix}-actions"))
+        .key([key_prefix, "-actions"].concat())
         .gap(4.0)
         .items_center()
         .shrink_by(0.0)
         .child(ghost_button(
-            &format!("{key_prefix}-flip"),
+            &[key_prefix, "-flip"].concat(),
             ctx,
             label,
             a11y,

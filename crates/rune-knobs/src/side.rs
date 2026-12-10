@@ -262,7 +262,7 @@ fn about(k: &Knobs, groups: &[Group], st: Style) -> El {
                 _ => None,
             };
             match opt.and_then(|j| Some((d.labels.get(j)?, d.hint(j)))) {
-                Some((label, hint)) if !hint.is_empty() => c.child(text(format!("{label}: {hint}")).key("knobs-about-option").font(ABOUT).color(st.fg2).truncate_fade()),
+                Some((label, hint)) if !hint.is_empty() => c.child(text([*label, ": ", hint].concat()).key("knobs-about-option").font(ABOUT).color(st.fg2).truncate_fade()),
                 _ => c,
             }
         }

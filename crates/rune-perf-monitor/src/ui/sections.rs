@@ -107,7 +107,7 @@ pub(crate) fn render_frame_section<S: 'static>(
         .shrink()
         .min_w(0.0)
         .child(led_dot(
-            &format!("{key_prefix}-led"),
+            &[key_prefix, "-led"].concat(),
             theme,
             l.verdict,
             w.activity,
@@ -119,7 +119,7 @@ pub(crate) fn render_frame_section<S: 'static>(
         ));
     if show_act {
         hdr_left = hdr_left
-            .child(sep_dot(&format!("{key_prefix}-s0"), theme))
+            .child(sep_dot(&[key_prefix, "-s0"].concat(), theme))
             .child(ltr(
                 format_activity(w.activity, false),
                 typo::META,
@@ -128,7 +128,7 @@ pub(crate) fn render_frame_section<S: 'static>(
     }
     if show_status {
         hdr_left = hdr_left
-            .child(sep_dot(&format!("{key_prefix}-s1"), theme))
+            .child(sep_dot(&[key_prefix, "-s1"].concat(), theme))
             .child(ltr(status_text.clone(), typo::MICRO, status_color));
     }
 
@@ -152,7 +152,7 @@ pub(crate) fn render_frame_section<S: 'static>(
     };
 
     let header = row()
-        .key(format!("{key_prefix}-hdr"))
+        .key([key_prefix, "-hdr"].concat())
         .w_full()
         .h(18.0)
         .items_center()
@@ -180,9 +180,9 @@ pub(crate) fn render_frame_section<S: 'static>(
             .flatten(),
         *theme,
     );
-    let kpi = rune::memo(format!("{key_prefix}-kpi"), kpi_ver, || {
+    let kpi = rune::memo([key_prefix, "-kpi"].concat(), kpi_ver, || {
         let mut kpi = row()
-            .key(format!("{key_prefix}-kpi"))
+            .key([key_prefix, "-kpi"].concat())
             .w_full()
             .h(18.0)
             .gap(5.0)
@@ -200,7 +200,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             ))
             .child(ltr("p99.5", typo::MICRO, theme.text_faint));
         let pair = |kpi: El, sep: &str, label: &str, value: El| {
-            kpi.child(sep_dot(&format!("{key_prefix}-{sep}"), theme))
+            kpi.child(sep_dot(&[key_prefix, "-", sep].concat(), theme))
                 .child(ltr(label, typo::MICRO, theme.text_faint))
                 .child(value)
         };
@@ -267,8 +267,8 @@ pub(crate) fn render_frame_section<S: 'static>(
     );
     let alloc_mean_ver = (format_alloc_mean_key(w.mean_alloc_bytes), *theme);
     let charts_ver = (hist_ver, alloc_ver, alloc_mean_ver, f32_canon_bits(axis_w));
-    let hist_and_alloc = rune::memo(format!("{key_prefix}-fplots"), charts_ver, || {
-        let hist_row = rune::memo(format!("{key_prefix}-hist-row"), hist_ver, || {
+    let hist_and_alloc = rune::memo([key_prefix, "-fplots"].concat(), charts_ver, || {
+        let hist_row = rune::memo([key_prefix, "-hist-row"].concat(), hist_ver, || {
             let top_label = (ceil.round() as i64).to_string();
             let budget_label = if !budget_has_frac {
                 budget_int.to_string()
@@ -276,7 +276,7 @@ pub(crate) fn render_frame_section<S: 'static>(
                 format!("{budget_f:.1}")
             };
             let mut axis = el()
-                .key(format!("{key_prefix}-axis"))
+                .key([key_prefix, "-axis"].concat())
                 .w(axis_w)
                 .h(tray_h)
                 .shrink_by(0.0)
@@ -296,12 +296,12 @@ pub(crate) fn render_frame_section<S: 'static>(
                 ..ChartOpts::default()
             };
             let hist_tray = chart_tray(
-                &format!("{key_prefix}-hist-tray"),
+                &[key_prefix, "-hist-tray"].concat(),
                 theme,
                 6.0,
                 3.0,
                 chart_el(
-                    &format!("{key_prefix}-hist"),
+                    &[key_prefix, "-hist"].concat(),
                     ctx,
                     PerfChartKind::Histogram,
                     hist_opts,
@@ -317,7 +317,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             ));
 
             row()
-                .key(format!("{key_prefix}-hist-row"))
+                .key([key_prefix, "-hist-row"].concat())
                 .w_full()
                 .h(tray_h)
                 .gap(5.0)
@@ -327,14 +327,14 @@ pub(crate) fn render_frame_section<S: 'static>(
                 .child(hist_tray)
         });
 
-        let alloc_tray = rune::memo(format!("{key_prefix}-atray"), alloc_ver, || {
+        let alloc_tray = rune::memo([key_prefix, "-atray"].concat(), alloc_ver, || {
             chart_tray(
-                &format!("{key_prefix}-alloc-tray"),
+                &[key_prefix, "-alloc-tray"].concat(),
                 theme,
                 4.0,
                 2.0,
                 chart_el(
-                    &format!("{key_prefix}-alloc"),
+                    &[key_prefix, "-alloc"].concat(),
                     ctx,
                     PerfChartKind::Alloc,
                     ChartOpts::default(),
@@ -347,7 +347,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             .help("Per-frame UI thread allocations")
         });
 
-        let alloc_mean = rune::memo(format!("{key_prefix}-amean"), alloc_mean_ver, || {
+        let alloc_mean = rune::memo([key_prefix, "-amean"].concat(), alloc_mean_ver, || {
             ltr(
                 format_alloc_mean(w.mean_alloc_bytes),
                 typo::AXIS,
@@ -356,7 +356,7 @@ pub(crate) fn render_frame_section<S: 'static>(
         });
 
         let alloc_row = row()
-            .key(format!("{key_prefix}-alloc-row"))
+            .key([key_prefix, "-alloc-row"].concat())
             .w_full()
             .h(ah + 4.0)
             .gap(5.0)
@@ -367,7 +367,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             .child(alloc_mean);
 
         col()
-            .key(format!("{key_prefix}-fplots"))
+            .key([key_prefix, "-fplots"].concat())
             .w_full()
             .gap(5.0)
             .shrink_by(0.0)
@@ -376,7 +376,7 @@ pub(crate) fn render_frame_section<S: 'static>(
     });
 
     let mut section = col()
-        .key(format!("{key_prefix}-frame"))
+        .key([key_prefix, "-frame"].concat())
         .w_full()
         .h_full()
         .gap(5.0)
@@ -385,7 +385,7 @@ pub(crate) fn render_frame_section<S: 'static>(
 
     if stacked {
         let mut ctl_row = row()
-            .key(format!("{key_prefix}-ctl-row"))
+            .key([key_prefix, "-ctl-row"].concat())
             .w_full()
             .h(18.0)
             .items_center()
