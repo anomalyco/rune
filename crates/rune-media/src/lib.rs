@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod clock;
 pub mod frame;
+pub mod grade;
 mod lock;
 pub mod native_surface;
 pub mod recorder;
@@ -118,6 +119,12 @@ pub use frame::VideoFrame;
 pub use frame::VideoFrameBuilder;
 pub use frame::WarmupPlan;
 pub use frame::WeakVideoFrame;
+pub use grade::{
+    AscCdl, BuiltInPass, CustomPass, FilmGrain, GradeChain, GradeConfig, GradeError, GradeInput,
+    GradeOutput, GradePassReport, GradeRunner, GradeStage, GradingSpace, Lut3d, LutError,
+    LutInterpolation, LutStage, PipelineCacheStats, PipelineKey, PreviewBlur, PrimaryGrade,
+    RgbaImageF32, TargetPool, TargetPoolStats, WipeComposite, WipeMode,
+};
 pub use native_surface::NativeSurface;
 pub use native_surface::SurfaceFit;
 pub use native_surface::SurfacePlace;
