@@ -229,7 +229,7 @@ pub(crate) enum Event {
     Shutdown,
 }
 
-/// Ordered side effects returned by [`step`] for the X11 wire driver to execute.
+/// Ordered side effects returned by [`step`](super::step) for the X11 wire driver to execute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
     SendEnter {

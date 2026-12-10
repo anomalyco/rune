@@ -2,7 +2,6 @@
 //! fling distance) and the scroll-state helpers that apply a snapped offset.
 
 use super::*;
-use crate::el::Flow;
 
 /// Computes `(port_start, port_end)` in scroll-offset coordinates along one axis, collapsing to
 /// their midpoint when `scroll_padding` exceeds the viewport extent.

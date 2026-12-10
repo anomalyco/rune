@@ -7,14 +7,14 @@
 //! `scroll_snap_type` bypass this module completely via an empty `NodeLists::scroll_snaps`.
 
 use super::*;
-use crate::el::{ScrollSnapAlign, ScrollSnapSpec, ScrollSnapStop, ScrollSnapType};
+use crate::el::{Flow, ScrollSnapAlign, ScrollSnapSpec, ScrollSnapStop, ScrollSnapType};
 use crate::runtime::scroll_touch::{TouchHold, TouchScroll};
 
 mod geometry;
 mod settle;
 mod state;
 
-pub(in crate::runtime) use geometry::*;
+pub(super) use geometry::*;
 pub(in crate::runtime) use state::*;
 
 /// Chromium's proximity threshold ratio (`kProximityRatio = 1/3`), capped at `MAX_PROXIMITY`.
