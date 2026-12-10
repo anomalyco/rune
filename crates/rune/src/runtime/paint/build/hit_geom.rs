@@ -14,7 +14,7 @@ impl RuntimeCore {
             return false;
         }
         if !same_f32_4(self.paint.drawn[i], prev.drawn[i])
-            || self.paint.drawn_scale[i].to_bits() != prev.drawn_scale[i].to_bits()
+            || self.paint.drawn_scale_at(i).to_bits() != prev.drawn_scale_at(i).to_bits()
         {
             return false;
         }
@@ -40,7 +40,7 @@ impl RuntimeCore {
                 }
             } else if node.text_spec().is_some_and(|t| !t.cold.links.is_empty())
                 && (!same_f32_4(self.paint.drawn[i], prev.drawn[i])
-                    || self.paint.drawn_scale[i].to_bits() != prev.drawn_scale[i].to_bits())
+                    || self.paint.drawn_scale_at(i).to_bits() != prev.drawn_scale_at(i).to_bits())
             {
                 return true;
             }
@@ -206,8 +206,8 @@ impl RuntimeCore {
                 || meta_volatile
                 || self.paint.drawn.len() != n
                 || prev.drawn.len() != n
-                || self.paint.drawn_scale.len() != n
-                || prev.drawn_scale.len() != n
+                || (!self.paint.drawn_scale.is_empty() && self.paint.drawn_scale.len() != n)
+                || (!prev.drawn_scale.is_empty() && prev.drawn_scale.len() != n)
                 || self.paint.inh_scratch.len() != n
                 || prev.inh.len() != n;
             if base_changed {

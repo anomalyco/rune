@@ -220,11 +220,12 @@ impl RuntimeCore {
         }
 
         let key = n.key.as_deref();
-        let has_mask_clip = (!p.mask.is_none() || self.paint.row_mask[i] >= 0.0)
+        let has_row_mask = self.paint.row_mask_at(i) >= 0.0;
+        let has_mask_clip = (!p.mask.is_none() || has_row_mask)
             && *clip != pinh.paint_clip
             && is_finite_clip(*clip);
         let has_soft_clip = (!p.mask.is_none() && p.mask.feather.0.iter().any(|&f| f != 0.0))
-            || (self.paint.row_mask[i] >= 0.0 && self.growth_feather(i) != 0.0);
+            || (has_row_mask && self.growth_feather(i) != 0.0);
         let backdrop_blur = n.vis.backdrop_blur > 0.0
             && !self.host.system_reduced_transparency
             && !skip_paint

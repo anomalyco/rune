@@ -33,7 +33,7 @@ impl tracks::MotionState {
         &mut self,
         nodes: &[Node],
         old_nodes: &[Node],
-        seen: &[bool],
+        seen: &crate::runtime::paint::state::BitVec,
         scene: &Scene,
         animated: bool,
         reduced_motion: bool,
@@ -80,7 +80,7 @@ impl tracks::MotionState {
     }
 
     /// Whether old node `o`, or anything under it, drew in the last build.
-    fn drew(old_nodes: &[Node], seen: &[bool], o: usize) -> bool {
+    fn drew(old_nodes: &[Node], seen: &crate::runtime::paint::state::BitVec, o: usize) -> bool {
         seen.len() == old_nodes.len() && (o..subtree_end(old_nodes, o)).any(|j| seen[j])
     }
 }

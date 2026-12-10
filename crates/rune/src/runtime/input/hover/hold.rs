@@ -352,7 +352,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    pub(super) fn include_offscreen_group_candidate(&self, i: usize, paint_seen: &[bool]) -> bool {
+    pub(super) fn include_offscreen_group_candidate(&self, i: usize, paint_seen: &crate::runtime::paint::state::BitVec) -> bool {
         let Some(c) = self.tree.nodes[i].vis.cold.get() else { return false };
         c.group_motion.is_some()
             || c.hover_share.is_some()

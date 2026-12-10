@@ -295,7 +295,7 @@ impl RuntimeCore {
             let masked = n.clip_axes().unwrap_or(crate::el::ClipAxes::Both).mask_fade(clip);
             inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh.scale * self.env.scale).clamp(-65504.0, 65504.0)));
         }
-        if self.paint.row_mask[i] >= 0.0 {
+        if self.paint.row_mask_at(i) >= 0.0 {
             inherit_fade(&mut widths, &mut origins, active_clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
         }
         // An isolation layer already consumed the parent's paint fade. Its descendants
@@ -345,7 +345,7 @@ impl RuntimeCore {
         let Some(p) = next.and_then(|j| self.scene.presented(self.tree.nodes[j].id).map(|p| (j, p))) else { return 1.0 };
         let (j, p) = p;
         let own = self.scene.get(self.tree.nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-        let top = p.rect.y - own.y + dy + self.paint.row_dy[j] - self.paint.row_dy[i];
+        let top = p.rect.y - own.y + dy + self.paint.row_dy_at(j) - self.paint.row_dy_at(i);
         ((top - drawn - lead) / span.max(1e-3)).clamp(0.0, 1.0)
     }
 
@@ -378,7 +378,8 @@ impl RuntimeCore {
             // A section nested inside a growth row must stop at that row's presented
             // bottom, not its descendants' final layout height. Only sticky nodes
             // need this ancestor walk; ordinary painting keeps its existing fast path.
-            if !horizontal && self.paint.row_h[a] >= 0.0 {
+            let row_h = self.paint.row_h_at(a);
+            if !horizontal && row_h >= 0.0 {
                 // A closing fold lays its contents out at their final (short) height while
                 // its row still presents the old height. The nearest row owns that missing
                 // space: bound its sticky descendants by the presented bottom, otherwise
@@ -389,7 +390,7 @@ impl RuntimeCore {
                         && let Some(p) = n.parent()
                     {
                         let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
-                        let remaining = (self.paint.row_h[a] - (nd.target[3] - nd.target[1])).max(0.0);
+                        let remaining = (row_h - (nd.target[3] - nd.target[1])).max(0.0);
                         frame[3] += lost.min(remaining);
                     }
                     // A stack owns its section bounds too; never borrow an outer fold's
@@ -407,7 +408,7 @@ impl RuntimeCore {
         if !horizontal && self.scroll.hold_of(&n.path).is_some() && let Some(p) = n.parent() {
             let r = std::iter::successors(Some(p), |&a| self.tree.nodes[a].parent())
                 .take_while(|&a| Some(a) != viewport)
-                .find(|&a| self.paint.row_h[a] >= 0.0)
+                .find(|&a| self.paint.row_h_at(a) >= 0.0)
                 .unwrap_or(p);
             let content_bottom = |a: usize| self.tree.nodes[a].target[3] - self.tree.tables.node_inset(&self.tree.nodes[a])[3];
             frame[2] = f32::NEG_INFINITY;

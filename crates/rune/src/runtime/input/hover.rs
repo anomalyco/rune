@@ -312,8 +312,8 @@ impl RuntimeCore {
             out.extend(0..n_nodes as u32);
             return;
         }
-        for (i, &seen) in paint_seen.iter().enumerate() {
-            if seen { out.push(i as u32); }
+        for i in paint_seen.iter_ones() {
+            out.push(i as u32);
         }
         let sorted_len = out.len();
         let mut add_chain = |mut cur: Option<usize>| {
