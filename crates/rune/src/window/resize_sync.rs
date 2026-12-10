@@ -211,7 +211,7 @@ pub(crate) fn wait_for_fence_value(
         }
         let remaining = timeout_ms.saturating_sub(elapsed_ms());
         if remaining == 0 {
-            return Err(format!("D3D11 present fence wait timed out or failed ({WAIT_TIMEOUT_CODE:#x})"));
+            return Err(fence_wait_err(WAIT_TIMEOUT_CODE));
         }
         match wait_event(remaining) {
             FenceWaitOutcome::Signaled => {
@@ -222,13 +222,22 @@ pub(crate) fn wait_for_fence_value(
                 if let Some(done) = check(completed()) {
                     return done;
                 }
-                return Err(format!("D3D11 present fence wait timed out or failed ({WAIT_TIMEOUT_CODE:#x})"));
+                return Err(fence_wait_err(WAIT_TIMEOUT_CODE));
             }
             FenceWaitOutcome::Failed(code) => {
-                return Err(format!("D3D11 present fence wait timed out or failed ({code:#x})"));
+                return Err(fence_wait_err(code));
             }
         }
     }
+}
+
+/// [`wait_for_fence_value`]'s timeout or failure message, outlined so each closure-generic copy of
+/// the wait loop doesn't carry its own formatting code.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn fence_wait_err(code: u32) -> String {
+    format!("D3D11 present fence wait timed out or failed ({code:#x})")
 }
 
 /// Win32 `WM_SYSCOMMAND` low-4-bit mask documented on Microsoft Learn: bits `0..=3` carry

@@ -15,7 +15,7 @@ use crate::tooling::inspect_socket::transport::{
 };
 use crate::tooling::{
     Ev, Kind, LivePrefs, SyntheticDragOut, cancel_batch_app_drag, dispatch_inspect_runtime_event,
-    leave_window_on_inspect_switch, step_resize,
+    inspect_event_err, leave_window_on_inspect_switch, step_resize,
 };
 
 use super::super::windows::{HostedWindow, WindowPool, fire_in_pool};
@@ -287,12 +287,12 @@ fn dispatch_headless_input_inner(
             }
             Kind::Shortcut(shortcut) => {
                 fire_in_pool(pool, |w| w.shortcuts_core.fire(shortcut))
-                    .map_err(|e| format!("event {idx}: shortcut: {e}"))?;
+                    .map_err(|e| inspect_event_err(idx, "shortcut", &e))?;
                 pool.windows[cur_idx].inspect.redraw = true;
             }
             Kind::Menu(item) => {
                 fire_in_pool(pool, |w| w.menus.fire(item))
-                    .map_err(|e| format!("event {idx}: menu: {e}"))?;
+                    .map_err(|e| inspect_event_err(idx, "menu", &e))?;
                 pool.windows[cur_idx].inspect.redraw = true;
             }
             Kind::PopupMenu(picked) => {
@@ -304,7 +304,7 @@ fn dispatch_headless_input_inner(
                 pool.windows[i]
                     .app
                     .resolve_popup(picked.as_deref())
-                    .map_err(|e| format!("event {idx}: pop-up menu: {e}"))?;
+                    .map_err(|e| inspect_event_err(idx, "pop-up menu", &e))?;
                 pool.windows[i].inspect.redraw = true;
             }
             Kind::FileDialog(path) => {
@@ -317,7 +317,7 @@ fn dispatch_headless_input_inner(
                     .app
                     .rt_mut()
                     .resolve_file_dialog(path.clone())
-                    .map_err(|e| format!("event {idx}: file dialog: {e}"))?;
+                    .map_err(|e| inspect_event_err(idx, "file dialog", &e))?;
                 pool.windows[i].inspect.redraw = true;
             }
             Kind::FileDialogFiles(paths) => {
@@ -330,7 +330,7 @@ fn dispatch_headless_input_inner(
                     .app
                     .rt_mut()
                     .resolve_file_dialog_files(Some(paths.clone()))
-                    .map_err(|e| format!("event {idx}: file dialog: {e}"))?;
+                    .map_err(|e| inspect_event_err(idx, "file dialog", &e))?;
                 pool.windows[i].inspect.redraw = true;
             }
             Kind::UserPresence(res) => {
@@ -343,7 +343,7 @@ fn dispatch_headless_input_inner(
                     .app
                     .rt_mut()
                     .resolve_user_presence(res.clone())
-                    .map_err(|e| format!("event {idx}: user presence: {e}"))?;
+                    .map_err(|e| inspect_event_err(idx, "user presence", &e))?;
                 pool.windows[i].inspect.redraw = true;
             }
             &Kind::Resize(dw, dh) => {

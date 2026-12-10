@@ -70,9 +70,11 @@ fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut()
             print_el(&fresh, "", &mut b);
             if let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i)) {
                 REGION_WARNINGS.with_borrow_mut(|w| {
-                    if w.iter().any(|x: &String| x.starts_with(&format!("rune: region {check:?} "))) { return; }
+                    // One prefix for the whole scan, not one `format!` per earlier warning.
+                    let prefix = format!("rune: region {check:?} ");
+                    if w.iter().any(|x: &String| x.starts_with(&prefix)) { return; }
                     let warning = format!(
-                        "rune: region {check:?} was reused, but building it again gives something else at element {i}: \
+                        "{prefix}was reused, but building it again gives something else at element {i}: \
                          reused {:?}, built {:?}. It reads state that isn't Tracked.",
                         a.get(i).map_or("(none)", String::as_str), b.get(i).map_or("(none)", String::as_str));
                     eprintln!("{warning}");
@@ -101,7 +103,7 @@ pub fn region_warnings() -> Vec<String> {
 /// without its handlers. What a region's debug check compares.
 #[cfg(debug_assertions)]
 pub(crate) fn print_el(el: &El, parent: &str, out: &mut Vec<String>) {
-    let path = format!("{parent}/{}", el.key.as_deref().unwrap_or("#"));
+    let path = [parent, "/", el.key.as_deref().unwrap_or("#")].concat();
     let text = el.text.as_ref().map(|t| {
         let content = if t.redacted { "[redacted]" } else { t.display_str(el.cold.get().and_then(|c| c.input.as_deref())) };
         format!("{content:?} {:?} {}/{} {} spans", t.color, t.style.size, t.style.weight, t.spans.len())

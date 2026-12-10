@@ -224,7 +224,7 @@ async fn write_scoped_with<O: SecretOps>(
     let label = if account.is_empty() {
         Cow::Borrowed(service)
     } else {
-        Cow::Owned(format!("{account} @ {service}"))
+        Cow::Owned([account, " @ ", service].concat())
     };
     let payload = SecretPayload::new(secret.to_vec());
     let (made, prompt) = ops.create_item(&collection, service, account, &label, &payload).await?;

@@ -12,13 +12,12 @@ pub(crate) fn list<S: 'static>(app: &mut crate::App<S>, args: &Args) -> Result<b
             .map_or_else(|| serde_json::json!([]), |playground| crate::playground::manifest(playground, &app.spec));
         if let Some(path) = path {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                std::fs::create_dir_all(parent).map_err(|e| path_err(parent, &e))?;
             }
-            let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let file = std::fs::File::create(path).map_err(|e| path_err(path, &e))?;
             let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, &stories)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            writer.flush().map_err(|e| format!("{}: {e}", path.display()))?;
+            serde_json::to_writer_pretty(&mut writer, &stories).map_err(|e| path_err(path, &e))?;
+            writer.flush().map_err(|e| path_err(path, &e))?;
         } else {
             let stdout = std::io::stdout();
             let mut writer = std::io::BufWriter::new(stdout.lock());
@@ -33,4 +32,11 @@ pub(crate) fn list<S: 'static>(app: &mut crate::App<S>, args: &Args) -> Result<b
         return Ok(true);
     }
     Ok(false)
+}
+
+/// `path: e`, built off the hot path only when a write fails.
+#[cold]
+#[inline(never)]
+fn path_err(path: &std::path::Path, e: &dyn std::fmt::Display) -> String {
+    format!("{}: {e}", path.display())
 }
