@@ -192,14 +192,17 @@ pub(crate) fn sanitize_channel_name(raw: Option<&str>) -> String {
     let Some(raw) = raw else {
         return DEFAULT_CHANNEL_NAME.to_owned();
     };
-    let cleaned: String = raw
+    // One allocation: drop controls and leading whitespace while collecting, then trim the end
+    // and cap the scalar count in place (the same result as `filter → trim → take`).
+    let mut cleaned: String = raw
         .chars()
         .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(MAX_CHANNEL_NAME_LEN)
+        .skip_while(|c| c.is_whitespace())
         .collect();
+    cleaned.truncate(cleaned.trim_end().len());
+    if let Some((cut, _)) = cleaned.char_indices().nth(MAX_CHANNEL_NAME_LEN) {
+        cleaned.truncate(cut);
+    }
     if cleaned.is_empty() { DEFAULT_CHANNEL_NAME.to_owned() } else { cleaned }
 }
 

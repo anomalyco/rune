@@ -19,6 +19,7 @@ use rune::{
     App, AppSpec, Cx, Drag, El, Key, KeyEvent, MediaKey, MediaSource, Phase, Player, PlayerState,
     PointerEvent, SurfaceFit, ThumbnailPrecision, Thumbnails, Tx, Waker, col, el, row, text,
 };
+use std::borrow::Cow;
 use std::time::Duration;
 
 const WIDTH: f32 = 480.0;
@@ -353,19 +354,20 @@ fn filmstrip_row(s: &Viewer, strip: &Thumbnails, t: &tok::Theme) -> El {
 
 fn view(s: &Viewer, _: &mut Cx<Viewer>) -> El {
     let t = tok::theme(true);
-    let base_label = match s.clip.state() {
-        PlayerState::Loading => "Loading".to_string(),
-        PlayerState::Playing => "Playing, tap to pause".to_string(),
-        PlayerState::Ready => "Paused, tap to play".to_string(),
-        PlayerState::Ended => "Ended, tap to replay".to_string(),
-        PlayerState::Failed(e) => e,
-        _ => String::new(),
+    // Static labels stay borrowed; only the error text and the formatted branches own a buffer.
+    let base_label: Cow<'static, str> = match s.clip.state() {
+        PlayerState::Loading => Cow::Borrowed("Loading"),
+        PlayerState::Playing => Cow::Borrowed("Playing, tap to pause"),
+        PlayerState::Ready => Cow::Borrowed("Paused, tap to play"),
+        PlayerState::Ended => Cow::Borrowed("Ended, tap to replay"),
+        PlayerState::Failed(e) => Cow::Owned(e),
+        _ => Cow::Borrowed(""),
     };
-    let label = if s.clip.is_seeking() {
-        format!("{base_label} · Seeking")
+    let label: Cow<'static, str> = if s.clip.is_seeking() {
+        Cow::Owned(format!("{base_label} · Seeking"))
     } else if let Some(dur) = s.clip.duration().filter(|d| *d > 0.0) {
         let shown = s.scrub_target.unwrap_or_else(|| s.clip.time());
-        format!("{base_label} · {shown:.2} / {dur:.2} s")
+        Cow::Owned(format!("{base_label} · {shown:.2} / {dur:.2} s"))
     } else {
         base_label
     };

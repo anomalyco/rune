@@ -481,7 +481,7 @@ fn class_fonts(paint: &DiagramStyle) -> (TextStyle, TextStyle, TextStyle) {
 /// A box of a stereotype, a name and two sections of rows (class members, requirement fields).
 pub(crate) fn class_box(stereo: Option<&str>, name: &str, fields: &[String], methods: &[String], cluster: Option<usize>, style: NodeStyle, paint: &DiagramStyle) -> DrawNode {
     let (head_font, mem_font, stereo_font) = class_fonts(paint);
-    let stereo = stereo.map(|s| measure_wrap(&format!("«{s}»"), stereo_font, 240.0));
+    let stereo = stereo.map(|s| measure_wrap(&["«", s, "»"].concat(), stereo_font, 240.0));
     let name = measure_wrap(name, head_font, 240.0);
     let fields: Vec<Measured> = fields.iter().map(|f| measure_wrap(f, mem_font, 240.0)).collect();
     let methods: Vec<Measured> = methods.iter().map(|m| measure_wrap(m, mem_font, 240.0)).collect();

@@ -427,7 +427,8 @@ impl TreeStore {
                 if node.props.text.as_deref() == Some(text.as_str()) {
                     return Ok(false);
                 }
-                node.props.text = Some(text.clone());
+                // Reuse the old text's buffer when it has room.
+                node.props.text.get_or_insert_default().clone_from(text);
                 self.bump_ancestors(*id);
                 Ok(true)
             }
@@ -449,7 +450,7 @@ impl TreeStore {
                     .get_mut(id)
                     .is_some_and(|field| field.sync_value(value, *ack_seq, *selection));
                 if accepted && let Some(node) = self.nodes.get_mut(id) {
-                    node.props.value = Some(value.clone());
+                    node.props.value.get_or_insert_default().clone_from(value);
                     node.props.ack_seq = *ack_seq;
                 }
                 if changed {

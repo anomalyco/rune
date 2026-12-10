@@ -660,17 +660,16 @@ mod spec {
             let (w, h, intrinsic, rgba) = svg_rgba_with_size(&bytes, raster_px).map_err(DecodeFailure::from)?;
             return Ok((w, h, Some(intrinsic), rgba));
         }
-        let error = |e: image::ImageError| DecodeFailure::from(ImageError(format!("{}: {e}", file.display())));
         let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format().map_err(|e| DecodeFailure::from(ImageError(format!("{}: {e}", file.display()))))?;
+            .with_guessed_format().map_err(|e| path_error(file, &e))?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_ICON_SIDE);
         limits.max_image_height = Some(MAX_ICON_SIDE);
         limits.max_alloc = Some(MAX_ICON_FILE_BYTES);
         reader.limits(limits);
-        let img = reader.decode().map_err(error)?.into_rgba8();
+        let img = reader.decode().map_err(|e| path_error(file, &e))?.into_rgba8();
         if img.width() > MAX_ICON_SIDE || img.height() > MAX_ICON_SIDE {
-            return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", file.display()))));
+            return Err(too_large_icon(file));
         }
         Ok((img.width(), img.height(), None, img.into_raw()))
     }
@@ -704,6 +703,20 @@ mod spec {
         }
     }
 
+    /// `<path>: <e>` as a decode failure, built out of line since only failed loads reach it.
+    #[cold]
+    #[inline(never)]
+    fn path_error(path: &Path, e: &dyn std::fmt::Display) -> DecodeFailure {
+        DecodeFailure::from(ImageError(format!("{}: {e}", path.display())))
+    }
+
+    /// `<path> is too large for an icon` as a decode failure.
+    #[cold]
+    #[inline(never)]
+    fn too_large_icon(path: &Path) -> DecodeFailure {
+        DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))
+    }
+
     fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, DecodeFailure> {
         let map_io = |e: std::io::Error| {
             let msg = format!("{}: {e}", path.display());
@@ -711,14 +724,14 @@ mod spec {
         };
         let meta = std::fs::metadata(path).map_err(map_io)?;
         if !meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-        if meta.len() > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))); }
+        if meta.len() > max_bytes { return Err(too_large_icon(path)); }
         let file = std::fs::File::open(path).map_err(map_io)?;
         let handle_meta = file.metadata().map_err(map_io)?;
         if !handle_meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
         let cap = handle_meta.len().min(max_bytes) as usize;
         let mut out = Vec::with_capacity(cap.min(64 * 1024));
         file.take(max_bytes + 1).read_to_end(&mut out).map_err(map_io)?;
-        if out.len() as u64 > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))); }
+        if out.len() as u64 > max_bytes { return Err(too_large_icon(path)); }
         Ok(out)
     }
 
