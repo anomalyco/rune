@@ -642,7 +642,7 @@ impl Browser {
             crate::marks::mark("web.gpu.asked");
         }
         crate::marks::mark("web.gpu.answered");
-        let why = prev.unwrap_or_else(|| "navigator.gpu unavailable".into());
+        let why = prev.as_deref().unwrap_or("navigator.gpu unavailable");
         *self.pending.borrow_mut() = Some(Err(format!(
             "WebGPU adapter unavailable (HTTPS and WebGPU are required): {why}"
         )));

@@ -80,10 +80,17 @@ fn store_into(slot: &AtomicU32, scale: f32) -> bool {
 }
 
 fn redraw_windows() {
-    let live: Vec<_> = {
+    let live = {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        windows.retain(|w| w.strong_count() > 0);
-        windows.iter().filter_map(Weak::upgrade).collect()
+        let mut live = Vec::with_capacity(windows.len());
+        windows.retain(|w| match w.upgrade() {
+            Some(win) => {
+                live.push(win);
+                true
+            }
+            None => false,
+        });
+        live
     };
     for window in live {
         window.request_redraw();

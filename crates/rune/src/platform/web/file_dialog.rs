@@ -34,12 +34,24 @@ pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
         return;
     }
     let Some((id, kind, multiple, options)) = rt.take_file_dialog() else { return };
-    let filters: Vec<_> = options
-        .filters
-        .iter()
-        .map(|(name, extensions)| serde_json::json!({ "name": name, "extensions": extensions }))
-        .collect();
-    let filters_json = serde_json::to_string(&filters).unwrap_or_else(|_| "[]".into());
+    let filters_json: std::borrow::Cow<'static, str> = if options.filters.is_empty() {
+        std::borrow::Cow::Borrowed("[]")
+    } else {
+        let mut buf = Vec::with_capacity(options.filters.len() * 48);
+        buf.push(b'[');
+        for (i, (name, extensions)) in options.filters.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            buf.extend_from_slice(br#"{"name":"#);
+            serde_json::to_writer(&mut buf, name).ok();
+            buf.extend_from_slice(br#","extensions":"#);
+            serde_json::to_writer(&mut buf, extensions).ok();
+            buf.push(b'}');
+        }
+        buf.push(b']');
+        std::borrow::Cow::Owned(String::from_utf8(buf).unwrap_or_else(|_| "[]".into()))
+    };
     let kind_str = match kind {
         FileDialogKind::Open => "open",
         FileDialogKind::Save => "save",

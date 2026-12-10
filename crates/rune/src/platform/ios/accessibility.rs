@@ -343,6 +343,9 @@ impl IosAccessibilityHost {
         let descs = self.adapter.elements();
         let arr = NSMutableArray::<AnyObject>::arrayWithCapacity(descs.len());
         self.live_ids.clear();
+        self.live_ids.reserve(descs.len());
+        self.elements_by_node
+            .reserve(descs.len().saturating_sub(self.elements_by_node.len()));
         for desc in descs {
             self.live_ids.insert(desc.node_id.0);
             if !self.elements_by_node.contains_key(&desc.node_id.0)

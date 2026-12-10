@@ -260,20 +260,25 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>) -> Option<objc
     use winit::platform::macos::MonitorHandleExtMacOS;
     let mtm = MainThreadMarker::new()?;
     let screens = NSScreen::screens(mtm);
-    let pointer = NSEvent::mouseLocation();
-    screens.iter().find(|screen| match &options.display {
-        DisplayTarget::UnderPointer => contains_pointer(screen, pointer),
-        DisplayTarget::Id(_) | DisplayTarget::Native(_) => {
-            let native = screen_id(screen);
-            match options.display {
-                DisplayTarget::Id(ref id) => id.monitor().is_some_and(|m| native == m.native_id()),
-                DisplayTarget::Native(crate::NativeDisplayId::MacOS(id)) => native == id,
-                _ => false,
-            }
+    let found = match &options.display {
+        DisplayTarget::Primary => None,
+        DisplayTarget::UnderPointer => {
+            let pointer = NSEvent::mouseLocation();
+            screens
+                .iter()
+                .find(|screen| contains_pointer(screen, pointer))
+                .or_else(|| previous.and_then(|prev| screens.iter().find(|s| screen_id(s) == prev)))
         }
-        DisplayTarget::Primary => false,
-    }).or_else(|| screens.iter().find(|s| options.display == DisplayTarget::UnderPointer && previous == Some(screen_id(s))))
-        .or_else(|| screens.iter().next())
+        DisplayTarget::Id(id) => id.monitor().and_then(|m| {
+            let want = m.native_id();
+            screens.iter().find(|screen| screen_id(screen) == want)
+        }),
+        DisplayTarget::Native(crate::NativeDisplayId::MacOS(want)) => {
+            screens.iter().find(|screen| screen_id(screen) == *want)
+        }
+        DisplayTarget::Native(_) => None,
+    };
+    found.or_else(|| screens.iter().next())
 }
 
 pub(crate) fn overlay_screen_area(options: &OverlayOptions) -> Option<(f32, f32)> {

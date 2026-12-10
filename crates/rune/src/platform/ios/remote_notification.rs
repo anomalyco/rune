@@ -22,7 +22,7 @@ pub(crate) fn normalize_error_message(raw: Option<&str>) -> String {
 
 /// Normalizes serialized JSON bytes into a UTF-8 JSON object string, falling back to `"{}"` when
 /// empty or invalid UTF-8.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn normalize_payload_json(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return EMPTY_PAYLOAD_JSON.to_owned();
@@ -31,6 +31,15 @@ pub(crate) fn normalize_payload_json(bytes: &[u8]) -> String {
         Ok(text) if !text.is_empty() => text.to_owned(),
         _ => EMPTY_PAYLOAD_JSON.to_owned(),
     }
+}
+
+/// Owned counterpart of [`normalize_payload_json`] that reuses the backing UTF-8 buffer directly.
+#[cfg(target_os = "ios")]
+fn normalize_payload_json_owned(bytes: Vec<u8>) -> String {
+    if bytes.is_empty() {
+        return EMPTY_PAYLOAD_JSON.to_owned();
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| EMPTY_PAYLOAD_JSON.to_owned())
 }
 
 #[cfg(target_os = "ios")]
@@ -54,7 +63,7 @@ mod native {
     };
     use crate::platform::main_queue;
 
-    use super::{EMPTY_PAYLOAD_JSON, normalize_error_message, normalize_payload_json};
+    use super::{EMPTY_PAYLOAD_JSON, normalize_error_message, normalize_payload_json_owned};
 
     /// Recursion cap for the fallback Foundation-to-JSON converter when `userInfo` contains values
     /// `NSJSONSerialization` rejects (such as `NSDate` or `NSData`).
@@ -133,6 +142,9 @@ mod native {
 
     /// Converts an Objective-C object to its `[obj description]` string.
     fn object_description(obj: &AnyObject) -> String {
+        if let Some(s) = obj.downcast_ref::<NSString>() {
+            return s.to_string();
+        }
         obj.downcast_ref::<NSObject>()
             .and_then(|ns_obj| ns_obj.description().downcast::<NSString>().ok())
             .map(|s| s.to_string())
@@ -188,7 +200,7 @@ mod native {
         }
         if let Some(dict) = obj.downcast_ref::<NSDictionary>() {
             let keys = dict.allKeys();
-            let mut map = serde_json::Map::new();
+            let mut map = serde_json::Map::with_capacity(keys.count().min(256));
             for idx in 0..keys.count() {
                 let key = keys.objectAtIndex(idx);
                 let key_str = object_description(&key);
@@ -225,7 +237,7 @@ mod native {
                 .flatten()
         };
         if let Some(data) = serialized {
-            return normalize_payload_json(&data.to_vec());
+            return normalize_payload_json_owned(data.to_vec());
         }
         match ns_object_to_json_value(user_info, 0) {
             serde_json::Value::Object(map) => serde_json::Value::Object(map).to_string(),
