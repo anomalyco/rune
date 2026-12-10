@@ -165,9 +165,9 @@ impl LottieImageAsset {
         let joined = if dir.is_empty() {
             file.to_owned()
         } else if dir.ends_with('/') {
-            format!("{dir}{file}")
+            [dir, file].concat()
         } else {
-            format!("{dir}/{file}")
+            [dir, "/", file].concat()
         };
         validate_relative_path(&joined).ok()
     }
@@ -281,18 +281,16 @@ impl DotLottieArchive {
     /// Returns the raw UTF-8 JSON bytes for animation `id`.
     pub fn animation_json(&self, id: &str) -> Result<&[u8], LottieError> {
         let clean_id = validate_animation_id(id)?;
-        let candidates = match self.manifest.version {
-            DotLottieVersion::V2 => [
-                format!("a/{clean_id}.json"),
-                format!("animations/{clean_id}.json"),
-            ],
-            DotLottieVersion::V1 => [
-                format!("animations/{clean_id}.json"),
-                format!("a/{clean_id}.json"),
-            ],
+        let dirs = match self.manifest.version {
+            DotLottieVersion::V2 => ["a/", "animations/"],
+            DotLottieVersion::V1 => ["animations/", "a/"],
         };
-        for path in &candidates {
-            if let Some(data) = self.entries.files.get(path) {
+        // One buffer for both candidates, sized for the longer directory.
+        let mut path = String::with_capacity("animations/".len() + clean_id.len() + ".json".len());
+        for dir in dirs {
+            path.clear();
+            path.extend([dir, clean_id, ".json"]);
+            if let Some(data) = self.entries.files.get(&path) {
                 return Ok(data);
             }
         }
@@ -322,8 +320,10 @@ impl DotLottieArchive {
             DotLottieVersion::V2 => ["i/", "images/"],
             DotLottieVersion::V1 => ["images/", "i/"],
         };
+        let mut candidate = String::with_capacity("images/".len() + file_name.len());
         for prefix in prefixes {
-            let candidate = format!("{prefix}{file_name}");
+            candidate.clear();
+            candidate.extend([prefix, file_name]);
             if let Some(bytes) = self.entries.files.get(&candidate) {
                 return Ok(Some(Arc::clone(bytes)));
             }

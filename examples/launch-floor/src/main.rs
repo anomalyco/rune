@@ -161,15 +161,22 @@ fn report() {
     for (name, at) in &marks {
         writeln!(out, "launch-mark {name} {} at={}", micros(*at), epoch_ms(*at)).ok();
     }
-    let list = |items: Vec<String>| items.join(",");
-    let json = format!(
-        "{{\"scene\":\"{}\",\"first_views\":{},\"marks\":{{{}}},\"metrics\":{{{}}},\"notes\":{{{}}}}}",
-        if reads_scene() { "reads" } else if shell_scene() { "shell" } else { "bare" },
-        FIRST_VIEWS.load(Ordering::Relaxed),
-        list(marks.iter().map(|(name, at)| format!("\"{name}\":{}", micros(*at))).collect()),
-        list(rune::marks::metrics().iter().map(|(name, total)| format!("\"{name}\":{total}")).collect()),
-        list(rune::marks::notes().iter().map(|(key, value)| format!("\"{key}\":\"{value}\"")).collect()),
-    );
+    // Written straight into one buffer: no `String` per entry and no `Vec<String>` per list to join.
+    let scene = if reads_scene() { "reads" } else if shell_scene() { "shell" } else { "bare" };
+    let mut json = String::with_capacity(marks.len() * 40 + 256);
+    write!(json, "{{\"scene\":\"{scene}\",\"first_views\":{},\"marks\":{{", FIRST_VIEWS.load(Ordering::Relaxed)).ok();
+    for (i, (name, at)) in marks.iter().enumerate() {
+        write!(json, "{}\"{name}\":{}", if i == 0 { "" } else { "," }, micros(*at)).ok();
+    }
+    json.push_str("},\"metrics\":{");
+    for (i, (name, total)) in rune::marks::metrics().iter().enumerate() {
+        write!(json, "{}\"{name}\":{total}", if i == 0 { "" } else { "," }).ok();
+    }
+    json.push_str("},\"notes\":{");
+    for (i, (key, value)) in rune::marks::notes().iter().enumerate() {
+        write!(json, "{}\"{key}\":\"{value}\"", if i == 0 { "" } else { "," }).ok();
+    }
+    json.push_str("}}");
     writeln!(out, "launch-floor {json}").ok();
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(out.as_bytes()).ok();
@@ -177,7 +184,8 @@ fn report() {
     if let Some(path) = rune::env::var_os("LAUNCH_FLOOR_TRACE")
         && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path)
     {
-        file.write_all(format!("{json}\n").as_bytes()).ok();
+        json.push('\n');
+        file.write_all(json.as_bytes()).ok();
     }
 }
 

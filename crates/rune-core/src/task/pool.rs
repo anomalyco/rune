@@ -643,7 +643,12 @@ pub(super) fn keep() -> usize {
 #[allow(unsafe_code)]
 fn describe(name: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
-    let wide: Vec<u16> = format!("rune-task: {name}").encode_utf16().chain([0]).collect();
+    const PREFIX: &str = "rune-task: ";
+    // UTF-16 never has more units than UTF-8 has bytes: one exact-bound buffer, no temporary String.
+    let mut wide: Vec<u16> = Vec::with_capacity(PREFIX.len() + name.len() + 1);
+    wide.extend(PREFIX.encode_utf16());
+    wide.extend(name.encode_utf16());
+    wide.push(0);
     // SAFETY: the pseudo-handle names this thread; the string is NUL-terminated and outlives the call.
     unsafe { SetThreadDescription(GetCurrentThread(), wide.as_ptr()) };
 }

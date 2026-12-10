@@ -317,7 +317,17 @@ fn circle(c: [f32; 3]) -> El {
 }
 
 fn hx(h: u32) -> Color {
-    rune::color::hex(&format!("#{h:06x}")).unwrap_or(Color::BLACK)
+    rgb(h).unwrap_or(Color::BLACK)
+}
+
+/// `0xrrggbb` (sRGB) to linear [`Color`], as `rune::color::hex("#rrggbb")` reads it, without
+/// formatting a string to parse back; None past 24 bits, where that string would not parse.
+pub(crate) fn rgb(h: u32) -> Option<Color> {
+    if h > 0xff_ffff {
+        return None;
+    }
+    let c = |shift: u32| rune::color::srgb_decode(((h >> shift) & 0xff) as f32 / 255.0);
+    Some(Color { r: c(16), g: c(8), b: c(0), a: 1.0 })
 }
 
 /// Placeholder text lines (skeleton bars).

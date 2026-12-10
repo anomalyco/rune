@@ -65,7 +65,7 @@ impl CanvasItems {
             let count = next.len();
             *self.visible.borrow_mut() = next;
             self.ver.set(self.ver.get() + 1);
-            let budget = self.budget.get().map_or("all".to_owned(), |n| format!("{n}/frame"));
+            let budget = self.budget.get().map_or_else(|| "all".to_owned(), |n| format!("{n}/frame"));
             self.stats.set(format!(
                 "2,500 nodes · {count} in window · budget {budget} · cam ({:.0}, {:.0}) @ {:.0}%",
                 -self.cam_x.get(),

@@ -287,8 +287,14 @@ fn muted(k: &Kit, key: &str, s: &str) -> El {
     text(s).key(key).font(k.ty.ui).color(k.c.text_muted)
 }
 
+/// `0xrrggbb` (sRGB) to linear, as `rune::color::hex("#rrggbb")` reads it, without formatting a
+/// string to parse back; black past 24 bits, where that string would not parse.
 fn hx(h: u32) -> Color {
-    rune::color::hex(&format!("#{h:06x}")).unwrap_or(Color::BLACK)
+    if h > 0xff_ffff {
+        return Color::BLACK;
+    }
+    let c = |shift: u32| rune::color::srgb_decode(((h >> shift) & 0xff) as f32 / 255.0);
+    Color { r: c(16), g: c(8), b: c(0), a: 1.0 }
 }
 
 // ---------------------------------------------------------------- pages

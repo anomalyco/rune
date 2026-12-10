@@ -72,6 +72,19 @@ pub(super) fn panic_cycle(id: u64, label: Option<&str>) -> ! {
     panic!("Selector cycle detected: {chain}");
 }
 
+/// Non-generic so every `Inner<T>` shares one copy of the message and formatting code.
+#[cold]
+#[inline(never)]
+fn panic_output_rev_exhausted() -> ! {
+    panic!("Selector output revision counter exhausted")
+}
+
+#[cold]
+#[inline(never)]
+fn panic_not_computed() -> ! {
+    panic!("Selector::read/revalidate requires Selector::computed*; use get / get_or_compute on Selector::new()")
+}
+
 pub(super) struct Entry<T> {
     pub(super) key: u64,
     pub(super) reads: Reads,
@@ -205,7 +218,7 @@ impl<T> SelectorInner<T> {
     #[inline]
     pub(super) fn advance_output_rev(&self) {
         let Some(next_rev) = self.output_rev.get().checked_add(1) else {
-            panic!("Selector output revision counter exhausted");
+            panic_output_rev_exhausted();
         };
         self.output_rev.set(next_rev);
     }
@@ -297,9 +310,7 @@ impl<T> SelectorInner<T> {
 
     pub(super) fn eval_computed(&self) -> (Rc<T>, bool) {
         let Source::Computed { compute, eq } = &self.source else {
-            panic!(
-                "Selector::read/revalidate requires Selector::computed*; use get / get_or_compute on Selector::new()"
-            );
+            panic_not_computed();
         };
         self.eval_with(0, compute.as_ref(), *eq)
     }

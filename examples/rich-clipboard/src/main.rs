@@ -234,7 +234,7 @@ fn hit_status(s: &State) -> String {
     };
     let src = if target == "field" { s.field.text.as_str() } else { SAMPLE_TEXT };
     let tail = src.get(offset..).unwrap_or("");
-    let next = tail.chars().next().map_or("<end>".to_owned(), |c| format!("{c:?}"));
+    let next = tail.chars().next().map_or_else(|| "<end>".to_owned(), |c| format!("{c:?}"));
     format!("Hit offset ({target}): byte {offset} / {} (next {next})", src.len())
 }
 
