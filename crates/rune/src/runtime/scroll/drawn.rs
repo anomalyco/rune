@@ -705,7 +705,7 @@ impl SnapPhase {
                     // Keep the last settled baseline while pinned growth animates, returning a
                     // transient phase compensated by the surviving row's rigid `row_dy`.
                     let (mut lp, mut lq, mut li) = (phase_px, quant_px, shift_int);
-                    let mut used_dy = 0.0f64;
+                    #[cfg(debug_assertions)] let mut used_dy = 0.0f64;
                     if !cur_rows.is_empty() || tail_h_settled {
                         let ctx = ReflowContext {
                             prev_drawn, drawn: drawn64, prev_exact: prev.exact, exact: exact64, scale: s64,
@@ -714,7 +714,7 @@ impl SnapPhase {
                             prev.tail, &prev.rows, prev.rows_shift, tail, tail_h_settled, tail_row_dy,
                             cur_rows, true, tracks_row_dy, ctx, matched, prev_map,
                         );
-                        used_dy = row_dy;
+                        #[cfg(debug_assertions)] { used_dy = row_dy; }
                         apply_reflow(r, drawn64 - row_dy, exact64 - row_dy, s64, &mut lp, &mut lq, &mut li);
                     }
                     let out = pair_phase_triple(lp, lq, li);

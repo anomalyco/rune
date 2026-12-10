@@ -36,3 +36,32 @@ impl CommitState {
         self.watch.meter.frame_ends(scrolling, self.view_commits != view_commits0, instant);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(_: &(), _: &mut crate::Cx<()>) -> crate::El {
+        crate::el().key("root").size(80.0, 60.0)
+    }
+
+    #[test]
+    fn view_commits_tracks_rebuilds_and_matches_present_view_commits() {
+        let mut rt = crate::Runtime::new((), view, (80.0, 60.0), Env::default());
+        assert_eq!(rt.core().commit.view_commits(), 0);
+        assert_eq!(rt.present_view_commits(), 0);
+
+        rt.frame(0.0);
+        assert_eq!(rt.core().commit.view_commits(), 1);
+        assert_eq!(rt.present_view_commits(), rt.core().commit.view_commits());
+
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().commit.view_commits(), 1);
+        assert_eq!(rt.present_view_commits(), 1);
+
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().commit.view_commits(), 2);
+        assert_eq!(rt.present_view_commits(), rt.core().commit.view_commits());
+    }
+}
