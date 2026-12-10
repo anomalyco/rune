@@ -379,9 +379,10 @@ impl<'s> Collector<'s> {
         for spec in specs {
             let local = export_name_str(&spec.local);
             let exported = export_name_str(&spec.exported);
-            let rhs = tmp
-                .as_deref()
-                .map_or_else(|| local.into_owned(), |t| esm_member(t, &local));
+            let rhs = match tmp.as_deref() {
+                Some(t) => esm_member(t, &local),
+                None => local.into_owned(),
+            };
             out.push_str(&format!(" exports{} = {rhs};", prop_access(&exported)));
         }
         self.replace_span(span, out);
