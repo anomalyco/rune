@@ -22,7 +22,10 @@ struct KeyId {
 
 impl KeyId {
     fn new(physical: Option<PhysicalKeyCode>, logical: Option<&crate::Key>) -> Self {
-        Self { physical, logical: logical.cloned() }
+        Self {
+            physical,
+            logical: logical.cloned(),
+        }
     }
 
     fn matches(&self, physical: Option<PhysicalKeyCode>, logical: Option<&crate::Key>) -> bool {
@@ -75,7 +78,15 @@ impl KeyReleases {
         logical: Option<&crate::Key>,
         focus: impl FnOnce() -> Option<String>,
     ) {
-        self.down_with_modals(composing, ime_consumed, repeat, physical, logical, focus, Vec::new);
+        self.down_with_modals(
+            composing,
+            ime_consumed,
+            repeat,
+            physical,
+            logical,
+            focus,
+            Vec::new,
+        );
     }
 
     /// Records a non-modifier key press; `focus` and `modals` capture its press-time origin.
@@ -93,9 +104,17 @@ impl KeyReleases {
         if ime_consumed {
             self.held.retain(|h| !h.key.matches(physical, logical));
             self.ime_unkeyed = false;
-            if let Some(existing) = self.ime_keys.iter_mut().find(|k| k.matches(physical, logical)) {
-                if existing.physical.is_none() { existing.physical = physical; }
-                if existing.logical.is_none() { existing.logical = logical.cloned(); }
+            if let Some(existing) = self
+                .ime_keys
+                .iter_mut()
+                .find(|k| k.matches(physical, logical))
+            {
+                if existing.physical.is_none() {
+                    existing.physical = physical;
+                }
+                if existing.logical.is_none() {
+                    existing.logical = logical.cloned();
+                }
             } else if physical.is_some() || logical.is_some() {
                 self.ime_keys.push(KeyId::new(physical, logical));
             } else {
@@ -117,13 +136,23 @@ impl KeyReleases {
             }
             let focus = focus();
             let modals = modals();
-            if let Some(existing) = self.held.iter_mut().find(|h| h.key.matches(physical, logical)) {
-                if existing.key.physical.is_none() { existing.key.physical = physical; }
+            if let Some(existing) = self
+                .held
+                .iter_mut()
+                .find(|h| h.key.matches(physical, logical))
+            {
+                if existing.key.physical.is_none() {
+                    existing.key.physical = physical;
+                }
                 existing.key.logical = logical.cloned();
                 existing.focus = focus;
                 existing.modals = modals;
             } else {
-                self.held.push(HeldKey { key: KeyId::new(physical, logical), focus, modals });
+                self.held.push(HeldKey {
+                    key: KeyId::new(physical, logical),
+                    focus,
+                    modals,
+                });
             }
         }
     }
@@ -150,11 +179,19 @@ impl KeyReleases {
         physical: Option<PhysicalKeyCode>,
         logical: Option<&crate::Key>,
     ) {
-        if let Some(i) = self.ime_keys.iter().rposition(|k| k.matches(physical, logical)) {
+        if let Some(i) = self
+            .ime_keys
+            .iter()
+            .rposition(|k| k.matches(physical, logical))
+        {
             self.ime_keys.remove(i);
             return;
         }
-        if let Some(i) = self.held.iter().rposition(|h| h.key.matches(physical, logical)) {
+        if let Some(i) = self
+            .held
+            .iter()
+            .rposition(|h| h.key.matches(physical, logical))
+        {
             self.held.remove(i);
             return;
         }
@@ -175,7 +212,11 @@ impl KeyReleases {
         physical: Option<PhysicalKeyCode>,
         logical: Option<&crate::Key>,
     ) -> bool {
-        if let Some(i) = self.ime_keys.iter().rposition(|k| k.matches(physical, logical)) {
+        if let Some(i) = self
+            .ime_keys
+            .iter()
+            .rposition(|k| k.matches(physical, logical))
+        {
             self.ime_keys.remove(i);
             return true;
         }
@@ -197,7 +238,8 @@ impl KeyReleases {
         physical: Option<PhysicalKeyCode>,
         logical: Option<&crate::Key>,
     ) -> Option<String> {
-        self.route_origin(physical, logical).and_then(|(focus, _)| focus)
+        self.route_origin(physical, logical)
+            .and_then(|(focus, _)| focus)
     }
 
     /// Removes the matching held key and returns its press-time focus path and active modal layers.
@@ -206,13 +248,18 @@ impl KeyReleases {
         physical: Option<PhysicalKeyCode>,
         logical: Option<&crate::Key>,
     ) -> Option<(Option<String>, Vec<PressModal>)> {
-        let i = self.held.iter().rposition(|h| h.key.matches(physical, logical))?;
+        let i = self
+            .held
+            .iter()
+            .rposition(|h| h.key.matches(physical, logical))?;
         let entry = self.held.remove(i);
         Some((entry.focus, entry.modals))
     }
 
     /// The window gets no more keys: nothing is held, and the input method takes nothing.
-    pub(in crate::runtime) fn lost(&mut self) { *self = Self::default(); }
+    pub(in crate::runtime) fn lost(&mut self) {
+        *self = Self::default();
+    }
 }
 
 impl RuntimeCore {
@@ -226,16 +273,28 @@ impl RuntimeCore {
     /// is there to hear it, and a frame is needed. A host with physical keys passes the release's
     /// logical key to `physical_then` instead, so the focused `on_physical_input` hears it first.
     pub(crate) fn key_up(&mut self, app: &mut dyn AppDriver, ev: KeyEvent) -> bool {
-        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return false; }
-        if !self.wants_key_up() && !app.has_on_key_up_capture() { return false; }
-        if self.frame.queue.is_empty() && !self.commit.dirty && self.eat_ime_key_up(app, None, &ev.key) { return false; }
+        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
+            return false;
+        }
+        if !self.wants_key_up() && !app.has_on_key_up_capture() {
+            return false;
+        }
+        if self.frame.queue.is_empty()
+            && !self.commit.dirty
+            && self.eat_ime_key_up(app, None, &ev.key)
+        {
+            return false;
+        }
         self.frame.queue.push(Action::KeyUp(ev));
         true
     }
 
     /// Some element or app capture hook hears key releases, so a host maps them to logical keys.
     pub(crate) fn wants_key_up(&self) -> bool {
-        self.tree.has_key_up || self.kbd.has_on_key_up_capture || !self.frame.queue.is_empty() || self.commit.dirty
+        self.tree.has_key_up
+            || self.kbd.has_on_key_up_capture
+            || !self.frame.queue.is_empty()
+            || self.commit.dirty
     }
 
     /// Records a key press for [`Self::route_key_up`]: whether it belongs to an open IME
@@ -263,29 +322,51 @@ impl RuntimeCore {
             physical,
             logical,
             || focus.owned(),
-            || modal_scope.as_ref().map_or_else(Vec::new, |scope| {
-                scope.layers.iter().filter_map(|l| {
-                    let path = nodes.get(l.index)?.path.clone();
-                    let confined = l.host.is_none()
-                        || focused.is_some_and(|f| l.own.get(f).copied().unwrap_or(false));
-                    let blocked_host = (!confined)
-                        .then(|| l.host.and_then(|h| nodes.get(h).map(|n| n.path.to_string())))
-                        .flatten();
-                    Some(PressModal { path: path.to_string(), blocked_host, confined })
-                }).collect()
-            }),
+            || {
+                modal_scope.as_ref().map_or_else(Vec::new, |scope| {
+                    scope
+                        .layers
+                        .iter()
+                        .filter_map(|l| {
+                            let path = nodes.get(l.index)?.path.clone();
+                            let confined = l.host.is_none()
+                                || focused.is_some_and(|f| l.own.get(f).copied().unwrap_or(false));
+                            let blocked_host = (!confined)
+                                .then(|| {
+                                    l.host
+                                        .and_then(|h| nodes.get(h).map(|n| n.path.to_string()))
+                                })
+                                .flatten();
+                            Some(PressModal {
+                                path: path.to_string(),
+                                blocked_host,
+                                confined,
+                            })
+                        })
+                        .collect()
+                })
+            },
         );
     }
 
     /// Whether node `i` is outside `El::inert` and was not blocked by any modal layer already
     /// active when the held key went down.
     fn allowed_at_press(&self, i: usize, press_modals: &[PressModal]) -> bool {
-        if self.tree.nodes.get(i).is_none_or(|n| n.inert) { return false; }
-        if self.modal_member(i) { return true; }
-        let Some(scope) = self.kbd.modal_scope.as_ref() else { return true; };
+        if self.tree.nodes.get(i).is_none_or(|n| n.inert) {
+            return false;
+        }
+        if self.modal_member(i) {
+            return true;
+        }
+        let Some(scope) = self.kbd.modal_scope.as_ref() else {
+            return true;
+        };
         press_modals.iter().all(|pm| {
             let layer = scope.layers.iter().find(|l| {
-                self.tree.nodes.get(l.index).is_some_and(|n| n.path == pm.path)
+                self.tree
+                    .nodes
+                    .get(l.index)
+                    .is_some_and(|n| n.path == pm.path)
             });
             let in_subtree = |root: usize| self.node_holds(root, i);
             if pm.confined {
@@ -293,14 +374,23 @@ impl RuntimeCore {
                     l.own.get(i).copied().unwrap_or(false)
                 } else if let Some(m) = self.live_index(&pm.path) {
                     // Underlying modal shadowed by a newer stacked modal: remain inside `m`.
-                    self.tree.nodes[m].handlers.get().is_some_and(|h| h.modal.is_some()) && in_subtree(m)
+                    self.tree.nodes[m]
+                        .handlers
+                        .get()
+                        .is_some_and(|h| h.modal.is_some())
+                        && in_subtree(m)
                 } else {
                     false
                 }
             } else if let Some(l) = layer {
-                !l.host_nodes.as_ref().is_some_and(|hn| hn.get(i).copied().unwrap_or(false))
+                !l.host_nodes
+                    .as_ref()
+                    .is_some_and(|hn| hn.get(i).copied().unwrap_or(false))
             } else if let Some(m) = self.live_index(&pm.path)
-                && self.tree.nodes[m].handlers.get().is_some_and(|h| h.modal.is_some())
+                && self.tree.nodes[m]
+                    .handlers
+                    .get()
+                    .is_some_and(|h| h.modal.is_some())
                 && let Some(h) = pm.blocked_host.as_deref().and_then(|p| self.live_index(p))
             {
                 !in_subtree(h) || in_subtree(m)
@@ -319,7 +409,9 @@ impl RuntimeCore {
         logical: &crate::Key,
     ) -> bool {
         let composing = self.composing(app);
-        self.kbd.key_releases.eat(composing, physical, Some(logical))
+        self.kbd
+            .key_releases
+            .eat(composing, physical, Some(logical))
     }
 
     /// A key release goes to `App::on_key_up_capture` (regardless of modal scope), then to the
@@ -328,63 +420,117 @@ impl RuntimeCore {
     /// since the key went down, the element that had focus on the press (and its ancestors inside
     /// its press-time modal scope) hears the release first; an unfocused key pressed before a
     /// modal opened falls back to outer pre-modal handlers after the modal declines.
-    pub(in crate::runtime) fn route_key_up(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return false; }
-        if self.eat_ime_key_up(app, tx.physical_key, &ev.key) { return false; }
+    pub(in crate::runtime) fn route_key_up(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        tx: &mut Tx,
+    ) -> bool {
+        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
+            return false;
+        }
+        if self.eat_ime_key_up(app, tx.physical_key, &ev.key) {
+            return false;
+        }
         self.refresh_tx_focus(tx);
-        let (pressed_path, press_modals) = match self.kbd.key_releases.route_origin(tx.physical_key, Some(&ev.key)) {
+        let (pressed_path, press_modals) = match self
+            .kbd
+            .key_releases
+            .route_origin(tx.physical_key, Some(&ev.key))
+        {
             Some((focus, modals)) => (focus, Some(modals)),
             None => (None, None),
         };
         let pressed = pressed_path.as_deref().and_then(|p| {
             self.live_index(p).or_else(|| {
-                let modals = press_modals.as_deref().filter(|_| self.kbd.modal_scope.is_some())?;
-                std::iter::successors(p.rsplit_once('/').map(|(h, _)| h), |s| s.rsplit_once('/').map(|(h, _)| h))
-                    .find_map(|anc| self.live_index(anc).filter(|&i| self.allowed_at_press(i, modals)))
+                let modals = press_modals
+                    .as_deref()
+                    .filter(|_| self.kbd.modal_scope.is_some())?;
+                std::iter::successors(p.rsplit_once('/').map(|(h, _)| h), |s| {
+                    s.rsplit_once('/').map(|(h, _)| h)
+                })
+                .find_map(|anc| {
+                    self.live_index(anc)
+                        .filter(|&i| self.allowed_at_press(i, modals))
+                })
             })
         });
         let focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
-        let secure = [pressed, focused].into_iter().flatten()
-            .any(|i| self.tree.nodes[i].input.as_ref().is_some_and(|input| input.edit.is_secure()));
+        let secure = [pressed, focused].into_iter().flatten().any(|i| {
+            self.tree.nodes[i]
+                .input
+                .as_ref()
+                .is_some_and(|input| input.edit.is_secure())
+        });
         if app.has_on_key_up_capture()
             && !app.playground_typing()
             && Tx::took(app.on_key_up_capture(ev, tx), tx)
         {
-            if secure { log_event!(self, "key-up [redacted]") } else { log_event!(self, "key-up {:?}", ev.key) }
+            if secure {
+                log_event!(self, "key-up [redacted]")
+            } else {
+                log_event!(self, "key-up {:?}", ev.key)
+            }
             return true;
         }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
-        if let Some(l) = active_layer && layer_scope.is_none() && self.take_key_layer_up(app, l, ev, tx, secure) { return true; }
+        if let Some(l) = active_layer
+            && layer_scope.is_none()
+            && self.take_key_layer_up(app, l, ev, tx, secure)
+        {
+            return true;
+        }
         let mut chain = Vec::new();
         for i in focus::ancestor_indices(&self.tree.nodes, pressed) {
             let allowed = match press_modals.as_deref() {
                 Some(modals) => self.allowed_at_press(i, modals),
                 None => self.allowed(i),
             };
-            if !allowed || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) { break; }
-            if !chain.contains(&i) { chain.push(i); }
+            if !allowed || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) {
+                break;
+            }
+            if !chain.contains(&i) {
+                chain.push(i);
+            }
         }
         for i in focus::ancestor_indices(&self.tree.nodes, focused) {
-            if !self.allowed(i) || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) { break; }
-            if !chain.contains(&i) { chain.push(i); }
+            if !self.allowed(i) || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) {
+                break;
+            }
+            if !chain.contains(&i) {
+                chain.push(i);
+            }
         }
         // Nothing is focused, or focus rests on the open modal itself (where it lands on open):
         // every element that hears releases is offered this one, the deepest first, confined to
         // the modal, not only a handler on the root.
-        let at_rest = chain.is_empty() || (focused.is_some_and(|f| self.is_active_modal(f)) && pressed.is_none_or(|p| Some(p) == focused));
+        let at_rest = chain.is_empty()
+            || (focused.is_some_and(|f| self.is_active_modal(f))
+                && pressed.is_none_or(|p| Some(p) == focused));
         if at_rest {
-            let keep = |i: usize| {
-                !chain.contains(&i)
+            let prefix_len = chain.len();
+            let push_if = |chain: &mut Vec<usize>, i: usize| {
+                if !chain[..prefix_len].contains(&i)
                     && self.allowed(i)
                     && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
                     && self.tree.nodes[i].focus.key_up.is_some()
+                {
+                    chain.push(i);
+                }
             };
-            let rest: Vec<usize> = match self.tree.fresh_input_indices() {
-                Some(indices) => indices.key_up_nodes.iter().rev().copied().filter(|&i| keep(i)).collect(),
-                None => (0..self.tree.nodes.len()).rev().filter(|&i| keep(i)).collect(),
-            };
-            chain.extend(rest);
+            match self.tree.fresh_input_indices() {
+                Some(indices) => {
+                    for &i in indices.key_up_nodes.iter().rev() {
+                        push_if(&mut chain, i);
+                    }
+                }
+                None => {
+                    for i in (0..self.tree.nodes.len()).rev() {
+                        push_if(&mut chain, i);
+                    }
+                }
+            }
         } else if pressed.is_some() && focused.is_some() && pressed != focused {
             // Keep shared ancestors (such as the root) after both focused elements.
             let shared: Vec<usize> = focus::ancestor_indices(&self.tree.nodes, focused).collect();
@@ -396,23 +542,42 @@ impl RuntimeCore {
             && let Some(modals) = press_modals.as_deref()
             && self.kbd.modal_scope.is_some()
         {
-            let keep = |i: usize| {
-                !chain.contains(&i)
+            let prefix_len = chain.len();
+            let push_if = |chain: &mut Vec<usize>, i: usize| {
+                if !chain[..prefix_len].contains(&i)
                     && !self.allowed(i)
                     && self.allowed_at_press(i, modals)
                     && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
                     && self.tree.nodes[i].focus.key_up.is_some()
+                {
+                    chain.push(i);
+                }
             };
-            let outer: Vec<usize> = match self.tree.fresh_input_indices() {
-                Some(indices) => indices.key_up_nodes.iter().rev().copied().filter(|&i| keep(i)).collect(),
-                None => (0..self.tree.nodes.len()).rev().filter(|&i| keep(i)).collect(),
-            };
-            chain.extend(outer);
+            match self.tree.fresh_input_indices() {
+                Some(indices) => {
+                    for &i in indices.key_up_nodes.iter().rev() {
+                        push_if(&mut chain, i);
+                    }
+                }
+                None => {
+                    for i in (0..self.tree.nodes.len()).rev() {
+                        push_if(&mut chain, i);
+                    }
+                }
+            }
         }
         for i in chain {
-            if let Some(f) = self.tree.nodes[i].focus.key_up.clone() && Tx::took(f(app.states(), ev, tx), tx) {
-                if self.is_node_local_only(i) { tx.local_only = true; }
-                if secure { log_event!(self, "key-up [redacted]") } else { log_event!(self, "key-up {:?}", ev.key) }
+            if let Some(f) = self.tree.nodes[i].focus.key_up.clone()
+                && Tx::took(f(app.states(), ev, tx), tx)
+            {
+                if self.is_node_local_only(i) {
+                    tx.local_only = true;
+                }
+                if secure {
+                    log_event!(self, "key-up [redacted]")
+                } else {
+                    log_event!(self, "key-up {:?}", ev.key)
+                }
                 return true;
             }
         }
