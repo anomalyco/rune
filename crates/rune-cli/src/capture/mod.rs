@@ -118,11 +118,22 @@ fn check_count(
     let by_size = payload_len / min_bytes_each.max(1);
     let bound = (hard_cap as usize).min(by_size);
     if (count as usize) > bound {
-        return Err(format!(
-            ".runecap header {field}={count} exceeds bound {bound}"
-        ));
+        return Err(count_over_bound(field, count, bound));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn count_over_bound(field: &str, count: u32, bound: usize) -> String {
+    format!(".runecap header {field}={count} exceeds bound {bound}")
+}
+
+/// `.runecap <name> mismatch: ...`, built off the decode success path.
+#[cold]
+#[inline(never)]
+fn count_mismatch(name: &str, expected: u32, actual: usize) -> String {
+    format!(".runecap {name} mismatch: header declares {expected}, payload has {actual}")
 }
 
 /// Validates a `.runecap` 68-byte binary header before allocating any payload buffer.
@@ -239,9 +250,7 @@ pub fn decode_bytes(bytes: &[u8], max_bytes: usize) -> Result<DecodedRunecap, St
 
     let check_len = |actual: usize, expected: u32, name: &str| -> Result<(), String> {
         if actual != expected as usize {
-            return Err(format!(
-                ".runecap {name} mismatch: header declares {expected}, payload has {actual}"
-            ));
+            return Err(count_mismatch(name, expected, actual));
         }
         Ok(())
     };

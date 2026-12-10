@@ -92,22 +92,22 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
     let Some(rest) = (normalized.len() >= 9
         && normalized.as_bytes()[..9].eq_ignore_ascii_case(br"\\.\pipe\"))
     .then(|| &normalized[9..]) else {
-        return Err(format!(
-            "Windows inspect transport requires a local named pipe path starting with \\\\.\\pipe\\ (got {raw:?})"
+        return Err(pipe_err(
+            "Windows inspect transport requires a local named pipe path starting with \\\\.\\pipe\\",
+            raw,
         ));
     };
     if rest.is_empty() || rest.starts_with('\\') || rest.ends_with('\\') {
-        return Err(format!(
-            "Windows pipe name after \\\\.\\pipe\\ must be non-empty without leading/trailing backslashes (got {raw:?})"
+        return Err(pipe_err(
+            "Windows pipe name after \\\\.\\pipe\\ must be non-empty without leading/trailing backslashes",
+            raw,
         ));
     }
     if rest
         .split('\\')
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
-        return Err(format!(
-            "Windows pipe path contains invalid relative or empty segment (got {raw:?})"
-        ));
+        return Err(pipe_err("Windows pipe path contains invalid relative or empty segment", raw));
     }
     let mut canonical = String::with_capacity(9 + rest.len());
     canonical.push_str(r"\\.\pipe\");
@@ -119,6 +119,13 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(canonical)
+}
+
+/// `<what> (got <raw:?>)`, built off the pipe-name validation success path.
+#[cold]
+#[inline(never)]
+fn pipe_err(what: &str, raw: &str) -> String {
+    format!("{what} (got {raw:?})")
 }
 
 fn rune_input_event_item_schema() -> Value {

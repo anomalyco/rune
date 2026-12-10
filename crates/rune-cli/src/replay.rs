@@ -77,11 +77,7 @@ pub fn evaluate_plan(
         "effects.clock_dt_s must be an array of finite non-negative seconds".to_owned()
     })?;
     if clock.len() != steps.len() {
-        return Err(format!(
-            "effects.clock_dt_s length ({}) must equal steps length ({})",
-            clock.len(),
-            steps.len()
-        ));
+        return Err(len_err("effects.clock_dt_s", clock.len(), "must equal", "steps", steps.len()));
     }
     for (idx, v) in clock.iter().enumerate() {
         if !v.as_f64().is_some_and(|d| d.is_finite() && d >= 0.0) {
@@ -113,11 +109,7 @@ pub fn evaluate_plan(
         "replay plan requires an \"expectedRevisions\" array to compare against".to_owned()
     })?;
     if expected.len() != steps.len() {
-        return Err(format!(
-            "expectedRevisions length ({}) must equal steps length ({})",
-            expected.len(),
-            steps.len()
-        ));
+        return Err(len_err("expectedRevisions", expected.len(), "must equal", "steps", steps.len()));
     }
     for (idx, (exp_item, act_item)) in expected.iter().zip(actual.iter()).enumerate() {
         if let Some(diff) = first_semantic_diff(exp_item, act_item) {
@@ -128,15 +120,24 @@ pub fn evaluate_plan(
         }
     }
     if expected.len() != actual.len() {
-        return Err(format!(
-            "expectedRevisions length ({}) differs from actualRevisions length ({})",
+        return Err(len_err(
+            "expectedRevisions",
             expected.len(),
-            actual.len()
+            "differs from",
+            "actualRevisions",
+            actual.len(),
         ));
     }
     Ok(PlanCheckOutcome::Matched {
         revisions_checked: expected.len(),
     })
+}
+
+/// `<lhs> length (<a>) <rel> <rhs> length (<b>)`, built off the plan-check success path.
+#[cold]
+#[inline(never)]
+fn len_err(lhs: &str, a: usize, rel: &str, rhs: &str, b: usize) -> String {
+    format!("{lhs} length ({a}) {rel} {rhs} length ({b})")
 }
 
 /// `label` is only formatted on the error paths, so the success path never renders the path.

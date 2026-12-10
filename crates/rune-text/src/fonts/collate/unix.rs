@@ -138,11 +138,13 @@ unsafe fn load_sym<F: Copy>(handle: *mut c_void, name: &CStr) -> Option<F> {
 }
 
 fn load_icu_syms(handle: *mut c_void, suffix: Option<u32>) -> Option<Icu> {
+    // Exact upper bound: `_` + up to 10 `u32` digits + the trailing NUL, so no regrowth.
     let resolve = |base: &str| -> Vec<u8> {
-        let mut s = match suffix {
-            Some(ver) => format!("{base}_{ver}"),
-            None => base.to_owned(),
-        };
+        let mut s = String::with_capacity(base.len() + 12);
+        s.push_str(base);
+        if let Some(ver) = suffix {
+            write!(s, "_{ver}").ok();
+        }
         s.push('\0');
         s.into_bytes()
     };

@@ -87,11 +87,17 @@ pub fn flatten_visible<'a>(
 ) -> Vec<VisibleTreeRow> {
     let mut out = Vec::new();
     let mut stack: Vec<(usize, u32, usize, usize)> = Vec::new();
+    // Pushes the shown siblings straight onto `stack` (no per-group scratch `Vec`), then reverses
+    // them in place so the first sibling pops first, and fills in their 1-based positions.
     let push_siblings = |stack: &mut Vec<(usize, u32, usize, usize)>, ids: &[usize], depth: u32| {
-        let shown: Vec<usize> = ids.iter().copied().filter(|&id| is_shown(id)).collect();
-        let set_size = shown.len();
-        for (pos, id) in shown.into_iter().enumerate().rev() {
-            stack.push((id, depth, pos + 1, set_size));
+        let base = stack.len();
+        stack.extend(ids.iter().copied().filter(|&id| is_shown(id)).map(|id| (id, depth, 0, 0)));
+        let group = &mut stack[base..];
+        let set_size = group.len();
+        group.reverse();
+        for (k, entry) in group.iter_mut().enumerate() {
+            entry.2 = set_size - k;
+            entry.3 = set_size;
         }
     };
     push_siblings(&mut stack, roots, 0);

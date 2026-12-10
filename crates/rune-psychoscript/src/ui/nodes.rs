@@ -222,15 +222,13 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
         if let Some(n) = first.as_f64() {
             return Ok(props::format_num(n));
         }
-        let what = props::with_value(ctx, first, props::name);
-        return Err(format!("ui.text needs a string, got {what}"));
+        return Err(text_needs_string(props::with_value(ctx, first, props::name)));
     }
     if let Some(n) = first.as_f64() {
         return Ok(props::format_num(n));
     }
     if !first.is_str() {
-        let what = props::with_value(ctx, first, props::name);
-        return Err(format!("ui.text needs a string, got {what}"));
+        return Err(text_needs_string(props::with_value(ctx, first, props::name)));
     }
     ctx.with_str(first, |template| {
         let count = args.len() - values_start;
@@ -253,7 +251,7 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
                 .and_then(|k| values_start.checked_add(k))
                 .filter(|&at| at < args.len());
             let Some(at) = at else {
-                return Err(format!("ui.text: {{{written}}} has no value"));
+                return Err(placeholder_err(written, &"has no value"));
             };
             props::with_value(ctx, args.get(at), |val| match val {
                 Value::Str(s) => {
@@ -264,9 +262,9 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
                     props::push_num(&mut out, n);
                     Ok(())
                 }
-                other => Err(format!(
-                    "ui.text: {{{written}}} must be a string or a number, got {}",
-                    props::name(other)
+                other => Err(placeholder_err(
+                    written,
+                    &format_args!("must be a string or a number, got {}", props::name(other)),
                 )),
             })?;
             rest = &after[digits + 1..];
@@ -275,6 +273,19 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
         Ok(out)
     })
     .unwrap_or_else(|| Err("ui.text needs a string, got null".into()))
+}
+
+#[cold]
+#[inline(never)]
+fn text_needs_string(what: &str) -> String {
+    format!("ui.text needs a string, got {what}")
+}
+
+/// `ui.text: {N} <why>`, built off the hot interpolation loop.
+#[cold]
+#[inline(never)]
+fn placeholder_err(written: &str, why: &dyn std::fmt::Display) -> String {
+    format!("ui.text: {{{written}}} {why}")
 }
 
 /// Whether `v` is a props object (plain object, not an array, not nullish).
@@ -591,10 +602,13 @@ pub(crate) fn take_node_or_fragment_opt(
             _ => col().children(els),
         }));
     }
-    Err(format!(
-        "{what} must return a ui node, not a {}",
-        ctx.type_name(out)
-    ))
+    Err(not_a_node(what, ctx.type_name(out)))
+}
+
+#[cold]
+#[inline(never)]
+fn not_a_node(what: &str, got: &str) -> String {
+    format!("{what} must return a ui node, not a {got}")
 }
 
 /// Takes a rendered root or memo result: `null`/`undefined` becomes an empty element, a UI node
