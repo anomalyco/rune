@@ -89,9 +89,11 @@ pub use damaged::MAX_RECTS;
 pub use damaged::restore_via_copy as damage_restore_via_copy;
 pub use damaged::supports_clear;
 pub use draw::{
-    COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES,
-    GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket, GlyphPackRejectReasons,
-    GlyphPackStats, LogicalGlyphStats, WIDE_INSTANCE_BYTES, classify_logical_instances,
+    COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
+    COMPACT_STYLE_BLOCK_BYTES, COMPACT_STYLE_ENTRY_BYTES, CompactGlyphInstance, CompactGlyphRun,
+    CompactGlyphStyle, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
+    GlyphPackRejectReasons, GlyphPackStats, LogicalGlyphStats, MIN_COMPACT_GLYPH_RUN,
+    WIDE_INSTANCE_BYTES, classify_logical_instances,
 };
 pub use effect_warm::PrewarmEffects;
 pub use element_shader::{
@@ -386,6 +388,9 @@ macro_rules! def_renderer {
             $vis images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
+            $vis compact_glyphs: Option<Box<draw::compact_glyph::CompactGlyphGpu>>,
+            #[cfg(any(test, feature = "test-hooks"))]
+            $vis compact_glyphs_enabled: bool,
             $vis count: u32,
             $vis ground: Option<draw::ground::GroundFill>,
             $vis layers: layers::Layers,
@@ -435,6 +440,17 @@ impl Renderer {
     #[inline]
     pub fn set_prefer_backdrop_blit(&mut self, prefer: bool) {
         self.prefer_backdrop_blit = prefer;
+    }
+
+    /// Test-only: enables or disables routing eligible gray-glyph runs through the `24 B` compact
+    /// GPU stream (default `true`), for 0-LSB pixel-parity comparison against the `128 B` wide path.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_compact_glyphs_enabled(&mut self, enabled: bool) {
+        if self.compact_glyphs_enabled != enabled {
+            self.compact_glyphs_enabled = enabled;
+            self.uploads.forget_instances();
+            self.forget_compact_glyphs();
+        }
     }
 
     #[doc(hidden)]

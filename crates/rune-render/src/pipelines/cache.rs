@@ -148,6 +148,8 @@ struct Store {
     damage_clear: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     surface_alpha_base: BoundedList<bool, SurfaceAlphaBase>,
     surface_alpha: BoundedList<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
+    compact_glyph_base: BoundedList<UberKey, CompactGlyphBase>,
+    compact_glyph_pipelines: BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
     element_shader_base: Option<ElementShaderBase>,
     element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, wgpu::RenderPipeline, MAX_SHADER_PIPELINES>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -239,6 +241,8 @@ cached_pipelines! {
     damage_clear: get_damage_clear / put_damage_clear (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     surface_alpha_base: get_surface_alpha_base / put_surface_alpha_base (precompiled: bool) -> SurfaceAlphaBase;
     surface_alpha: get_surface_alpha / put_surface_alpha (format: wgpu::TextureFormat, precompiled: bool) -> wgpu::RenderPipeline;
+    compact_glyph_base: get_compact_glyph_base / put_compact_glyph_base (uber: UberKey) -> CompactGlyphBase;
+    compact_glyph_pipelines: get_compact_glyph_pipeline / put_compact_glyph_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     =>
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> wgpu::ShaderModule;
@@ -411,6 +415,7 @@ impl DevicePipelineCache {
             for (_, sh) in s.lcd_shaders.entries.drain(..) { push(&mut dropped, sh); }
             for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { push(&mut dropped, sh); } }
             for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { push(&mut dropped, sh); } }
+            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(m) = b.module.take() { dropped.push(m); } }
             if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
             if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
             if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped.push(m); }

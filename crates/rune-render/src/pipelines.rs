@@ -214,6 +214,9 @@ impl Renderer {
             images: Vec::new(),
             image_batches: Vec::new(),
             instances,
+            compact_glyphs: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            compact_glyphs_enabled: true,
             count: 0,
             layers: Default::default(),
             srgb_blend: default_srgb_blend(format),
@@ -509,6 +512,7 @@ impl Renderer {
         if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
             let p = self.cached_uber_pipeline(device, format, self.vertex_entry, Blend::SourceOver);
             self.extra.push((format, p));
+            self.ensure_compact_glyph_format(device, format, false);
             cache::flush_pipeline_cache_async(device);
         }
     }
@@ -594,8 +598,11 @@ impl Renderer {
         let old_layer_fmt = self.layer_format();
         self.layers.note_explicit_format(self.format);
         self.layers.note_explicit_format(format);
+        let old_format = self.format;
         let old = std::mem::replace(&mut self.pipeline, next);
-        self.extra.push((self.format, old));
+        self.extra.push((old_format, old));
+        self.ensure_compact_glyph_format(device, old_format, false);
+        self.ensure_compact_glyph_format(device, format, true);
         // The pinned pipelines go with the frame pipeline: kept for the old format, made on their thread for a new one.
         if let Some(pinned) = self.pinned.take() { self.pinned_extra.push((self.format, pinned)); }
         self.format = format;

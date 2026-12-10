@@ -121,13 +121,15 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     fn shrink_instance_buffer_if_oversized(&mut self, used_bytes: u64) -> bool {
         let Some(device) = self.live_device_for_trim() else { return false };
-        let shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
-        if shrunk {
+        let wide_shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
+        let compact_shrunk = self.shrink_compact_glyphs_if_oversized(&device);
+        if wide_shrunk || compact_shrunk {
             self.uploads.forget_instances();
+            self.forget_compact_glyphs();
             self.clear_damage_loop_units();
             self.disarm_pose();
         }
-        shrunk
+        wide_shrunk || compact_shrunk
     }
 
     /// Drops every uploaded image page's GPU texture and any layer bind groups referencing them,
@@ -138,6 +140,13 @@ impl Renderer {
     pub fn clear_images(&mut self) -> bool {
         let had = self.images.iter().any(Option::is_some);
         self.count = 0;
+        if self
+            .compact_glyphs
+            .take()
+            .is_some_and(|cg| !cg.wide_skipped.is_empty())
+        {
+            self.uploads.forget_instances();
+        }
         self.image_batches.clear();
         self.effects.clear();
         let shrunk = self.shrink_instance_buffer_if_oversized(0);

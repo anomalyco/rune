@@ -30,10 +30,10 @@ const _: () = {
 /// (`fill`, `clip`, `fade`, `gamma`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlyphStyleKey {
-    fill: [u32; 4],
-    clip: [u32; 4],
-    fade: [u32; 4],
-    gamma: u32,
+    pub(crate) fill: [u32; 4],
+    pub(crate) clip: [u32; 4],
+    pub(crate) fade: [u32; 4],
+    pub(crate) gamma: u32,
 }
 
 impl GlyphStyleKey {

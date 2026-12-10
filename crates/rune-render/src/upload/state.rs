@@ -70,6 +70,8 @@ pub struct Uploads {
     pub lists: Vec<Instance>,
     /// Reused span scratch when promoting 1:1 `Kind::Image` instances on GPU upload.
     pub promoted: Vec<Instance>,
+    /// Reused dirty wide-span scratch collected before filtering out compact gray-glyph runs.
+    pub dirty_spans: Vec<(std::ops::Range<usize>, image_fast::SpanImageScan)>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
     pub occlusion: occlude::Occlusion,
     /// Opt-in emitted-draw and upload telemetry for the compact gray-glyph measurement gate.
@@ -116,6 +118,7 @@ impl Default for Uploads {
             atlas_rect: Vec::new(),
             lists: Vec::new(),
             promoted: Vec::new(),
+            dirty_spans: Vec::new(),
             occlusion: occlude::Occlusion::default(),
             glyph_pack: draw::GlyphPackRecorder::default(),
             gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
@@ -198,6 +201,7 @@ impl Uploads {
         self.atlas_rect = Vec::new();
         self.lists = Vec::new();
         self.promoted = Vec::new();
+        self.dirty_spans = Vec::new();
         self.occlusion.give_back();
         self.sync_gauge();
     }
@@ -210,6 +214,7 @@ impl Uploads {
             self.lists = Vec::new();
         }
         self.promoted = Vec::new();
+        self.dirty_spans = Vec::new();
         self.occlusion.trim_unused();
         self.sync_gauge();
     }

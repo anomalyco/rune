@@ -367,12 +367,20 @@ impl Renderer {
 
         let ib = out.kind_mut(GpuResourceKind::InstanceBuffers);
         ib.add(self.instances.buffer().size(), 1);
+        if let Some(cg) = &self.compact_glyphs {
+            let (vb_alloc, _, _, _) = cg.buffer_residency();
+            ib.add(vb_alloc, 1);
+        }
         if let Some(cq) = self.clear_quad.get() {
             ib.add(cq.size(), 1);
         }
 
-        out.kind_mut(GpuResourceKind::UniformBuffers)
-            .add(self.globals.size(), 1);
+        let ub = out.kind_mut(GpuResourceKind::UniformBuffers);
+        ub.add(self.globals.size(), 1);
+        if let Some(cg) = &self.compact_glyphs {
+            let (_, _, sb_alloc, _) = cg.buffer_residency();
+            ub.add(sb_alloc, 1);
+        }
 
         out
     }

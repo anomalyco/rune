@@ -22,6 +22,11 @@ pub fn windfoil() -> &'static str {
         .as_str()
 }
 
+/// Specialized 24 B compact gray-glyph WGSL (`src/shaders/glyph_compact.wgsl`).
+pub fn glyph_compact() -> &'static str {
+    GLYPH_COMPACT
+}
+
 /// Build-time digest covering Rune's built-in WGSL shaders so persisted Vulkan pipeline caches
 /// rotate automatically when any built-in shader changes.
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -31,6 +36,7 @@ pub fn vulkan_shader_fingerprint() -> String {
         WINDFOIL_BLAKE3,
         CLASSIC_BLAKE3,
         IMAGE_FAST,
+        GLYPH_COMPACT,
         LAYER_BLUR,
         BACKDROP_BLUR,
         BACKDROP_COMPOSITE,
