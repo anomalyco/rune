@@ -398,7 +398,6 @@ impl RuntimeCore {
 
     /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
     /// wheel or presenter frame fell back to `FrameDecision::Full` at `WindowFrame::gate`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn record_pose_gate_rejection(
         &mut self,
         wheel_only: bool,

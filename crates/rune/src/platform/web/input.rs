@@ -374,8 +374,8 @@ impl Running {
         self.cursor.apply(window, crate::el::Cursor::Default, false);
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
         self.commit_dom_frame(window, false);
-        self.app.rt_mut().drop_images();
-        self.app.rt_mut().rest();
+        self.disarm_gpu_pose(); self.clear_retained_present_pending();
+        self.app.rt_mut().drop_images(); self.app.rt_mut().rest();
     }
 
     /// Handles one DOM event. Returns whether a frame must be drawn: a page's scroll only draws
@@ -391,7 +391,7 @@ impl Running {
                 flag("capsLock"), flag("numLock"), flag("scrollLock"), flag("altGraph"), flag("hyper"),
             );
             let redraw = self.app.sync_modifiers(&mut self.input.mods, next);
-            if redraw { self.full_redraw = true; }
+            if redraw { self.frame_touch.mark_full(); }
             return redraw;
         }
         if event["kind"].as_str() == Some("pointer_cancel") {
@@ -399,7 +399,7 @@ impl Running {
             if !crate::input::host_events::pointer_cancel(self.app.rt_mut(), &mut self.input.control_click, lost_capture) {
                 return false;
             }
-            self.full_redraw = true;
+            self.frame_touch.mark_full();
             self.cursor.apply(window, crate::el::Cursor::Default, false);
             self.commit_dom_frame(window, false);
             return true;
@@ -417,7 +417,7 @@ impl Running {
                 return false;
             }
             Some("a11y_flush") => { self.run_a11y_schedule(crate::runtime::web_a11y::schedule::ScheduleEvent::ConsumerDemand); return false; }
-            Some("file_dialog") => { let ok = super::file_dialog::handle_event(self.app.rt_mut(), event); if ok { self.full_redraw = true; } return ok; }
+            Some("file_dialog") => { let ok = super::file_dialog::handle_event(self.app.rt_mut(), event); if ok { self.frame_touch.mark_full(); } return ok; }
             Some("gesture_start") => {
                 let point = event["x"].as_f64().zip(event["y"].as_f64())
                     .and_then(|(x, y)| self.app.map_window_point(x as f32, y as f32));
@@ -428,7 +428,7 @@ impl Running {
             Some("touch_hold_confirm") => {
                 let attempt = crate::machine::Attempt(event["attempt"].as_u64().unwrap_or(0) as u32);
                 if !self.app.confirm_touch_hold(attempt) { return false; }
-                self.full_redraw = true;
+                self.frame_touch.mark_full();
                 self.commit_dom_frame(window, false);
                 return true;
             }
@@ -441,13 +441,13 @@ impl Running {
                     crate::input::time::record_last(now);
                     self.frame_reports.note_input_dispatch(now);
                 }
-                self.full_redraw = true;
+                self.frame_touch.mark_full();
                 self.commit_dom_frame(window, false);
                 return true;
             }
             _ => {}
         }
-        self.full_redraw = true;
+        if event["kind"].as_str() != Some("wheel_page") { self.frame_touch.mark_full(); }
         let (mut activate, mut a11y_press, mut flush_a11y) = (false, false, false);
         let is_key = event["kind"].as_str() == Some("key");
         // What a person typed, scrolled, hovered, pasted or activated through the page's own
@@ -610,6 +610,7 @@ impl Running {
                 let input = crate::input::host_events::wheel_page_input(self.app.rt(), dx_pages, dy_pages, mods, shift);
                 let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
+                if redraw { self.frame_touch.mark_wheel(); }
                 return redraw;
             }
             // The pointer is over mirrored text or a link, which takes it from the canvas.

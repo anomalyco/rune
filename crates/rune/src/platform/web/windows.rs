@@ -341,7 +341,7 @@ impl Running {
         }
         if added_overlay || res.changed {
             self.last_presented = None;
-            self.full_redraw = true;
+            self.frame_touch.mark_full();
         }
         (added_overlay || res.changed, res.should_quit)
     }
@@ -390,13 +390,13 @@ impl Running {
                     return Some(out.redraw);
                 }
                 if out.redraw {
-                    self.full_redraw = true;
+                    self.frame_touch.mark_full();
                 }
                 None
             }
             WindowEvent::CursorLeft { .. } if !self.app.rt().touching() => {
                 if self.in_canvas.manager.pointer_leave() {
-                    self.full_redraw = true;
+                    self.frame_touch.mark_full();
                 }
                 None
             }
@@ -440,7 +440,7 @@ impl Running {
                     return Some(out.redraw || drained);
                 }
                 if out.redraw || drained {
-                    self.full_redraw = true;
+                    self.frame_touch.mark_full();
                 }
                 None
             }
@@ -494,13 +494,13 @@ impl Running {
         if kind == "focus" {
             let focused = event["focused"].as_bool().unwrap_or(false);
             if !self.in_canvas.manager.set_host_focused(focused) {
-                self.full_redraw = true;
+                self.frame_touch.mark_full();
                 return Some(true);
             }
             return None;
         }
         if kind == "leave" && self.in_canvas.manager.pointer_leave() {
-            self.full_redraw = true;
+            self.frame_touch.mark_full();
         }
         self.in_canvas.manager.focused_slot()?;
         let mut activate_field = false;
@@ -570,7 +570,7 @@ impl Running {
         if let Some((rt, _)) = self.in_canvas.manager.focused_rt() {
             self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());
         }
-        self.full_redraw = true;
+        self.frame_touch.mark_full();
         Some(true)
     }
 

@@ -163,7 +163,7 @@ impl ApplicationHandler<Wake> for Browser {
                         && r.app.state_group() == Some(group_id)
                         && r.app.sync_shared_state()
                     {
-                        r.full_redraw = true;
+                        r.frame_touch.mark_full();
                         true
                     } else {
                         false
@@ -220,7 +220,7 @@ impl ApplicationHandler<Wake> for Browser {
                     {
                         let completed = side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost());
                         if r.app.rt_mut().resolve_subtree_captures(completed) {
-                            r.full_redraw = true;
+                            r.frame_touch.mark_full();
                             true
                         } else {
                             false
@@ -237,7 +237,7 @@ impl ApplicationHandler<Wake> for Browser {
                 let needs_redraw = {
                     let mut running = self.running.borrow_mut();
                     if let Some(r) = &mut *running && (r.app.rt().live_pending() || r.in_canvas.has_live_pending()) {
-                        r.full_redraw = true;
+                        r.frame_touch.mark_full();
                         true
                     } else {
                         false
@@ -260,7 +260,7 @@ impl ApplicationHandler<Wake> for Browser {
         {
             let mut running = self.running.borrow_mut();
             if let Some(r) = &mut *running {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
                 r.shortcuts.drain();
                 r.clipboard.receive_core(r.app.rt_mut());
                 r.frame_capture.receive_core(r.app.rt_mut());
@@ -317,24 +317,24 @@ impl ApplicationHandler<Wake> for Browser {
         let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
         let _input = crate::input::time::arrived(&event);
         if _input.is_some() { r.frame_reports.note_input_now(); }
-        if r.window_input(&event, window) { r.full_redraw = true; window.request_redraw(); return; }
+        if r.window_input(&event, window) { window.request_redraw(); return; }
         match event {
             // Reconfiguring the surface clears the canvas. These arrive from winit's
             // ResizeObserver, after this frame's rAF and before it paints, so a requested redraw
             // would land a frame late over a blank canvas. winit holds its canvas borrowed while
             // it delivers them, so the frame is drawn in the microtask right after.
             WindowEvent::Resized(size) => {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
                 r.resize_surface(window, size, window.scale_factor() as f32);
                 self.resize_redraw.resized();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
                 if let Some(side) = r.draw.gpu_mut() { side.damage.reset(); }
                 r.resize_surface(window, window.inner_size(), scale_factor as f32);
                 self.resize_redraw.resized();
             }
-            WindowEvent::ThemeChanged(theme) => { let dark = theme == winit::window::Theme::Dark; r.full_redraw = true; r.app.rt_mut().set_system_dark(dark); r.in_canvas.manager.set_system_dark(dark); window.request_redraw(); }
+            WindowEvent::ThemeChanged(theme) => { let dark = theme == winit::window::Theme::Dark; r.frame_touch.mark_full(); r.app.rt_mut().set_system_dark(dark); r.in_canvas.manager.set_system_dark(dark); window.request_redraw(); }
             _ => {}
         }
     }
@@ -359,10 +359,7 @@ impl ApplicationHandler<Wake> for Browser {
             {
                 let rt = r.app.rt();
                 let covered = web_math::web_wake_covered(!self.shared.is_visible(), r.suspended);
-                let merged_deadline = match (rt.wake_deadline(), r.in_canvas.earliest_deadline()) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                let merged_deadline = r.merged_wake_deadline();
                 match merged_deadline {
                     Some(deadline) if !covered && deadline <= rt.wall_start.unwrap().elapsed().as_secs_f64() => {
                         needs_redraw = true;

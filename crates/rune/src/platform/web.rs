@@ -30,8 +30,10 @@ mod page_fonts;
 mod pipelines;
 pub(crate) mod platform;
 mod pointer_telemetry;
+mod present;
 mod readback;
 mod recovery;
+mod surface;
 mod web_images;
 mod windows;
 pub(crate) use rune_text::segmenter;
@@ -304,9 +306,8 @@ struct Running {
     shared: Arc<SharedCore>,
     clock: crate::frame::clock::FrameClock,
     suspended: bool,
-    /// An input or app event can share a redraw with the animation timer. In that case the
-    /// timer must not consume the redraw as a stand-alone paint.
-    full_redraw: bool,
+    /// External host activity since the previous frame (`Untouched`, `WheelOnly`, or `Full`).
+    frame_touch: web_math::present::WebFrameTouch,
     embedded: bool,
     document: bool,
     /// The first frame is on screen.
@@ -351,6 +352,7 @@ impl Running {
     /// Ends the app: listeners off the page, then the GPU device, which the WebGPU backend
     /// doesn't destroy on drop.
     fn close(mut self) {
+        self.shutdown_retained_present();
         self.in_canvas.shutdown();
         self.shared.set_visible(false);
         let device = self.owns_gpu_device.then(|| self.draw.gpu().map(|side| side.gpu.device.clone())).flatten();
@@ -638,7 +640,7 @@ impl Browser {
             initial_overlays,
         );
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture, in_canvas,
-            clock: crate::frame::clock::FrameClock::new(now), suspended: false, full_redraw: true, embedded: self.embedded,
+            clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
             late_fonts, fonts: page_fonts, cursor, #[cfg(debug_assertions)] _dev_state, _font_watch, _menus: menus, shortcuts });
         if !queued_shared.is_empty() {

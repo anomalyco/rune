@@ -80,6 +80,7 @@ impl Browser {
         }
         side.gpu.device.destroy();
         drop(side);
+        r.note_retained_present_device_lost();
         r.app.release_compositor_gpu();
         r.in_canvas.release_gpu();
         let rt = r.app.rt_mut();
@@ -404,6 +405,7 @@ impl Browser {
             if let Some(r) = &mut *self.running.borrow_mut() {
                 r.last_presented = None;
                 if r.draw.release_gpu_on_exhausted_fatal() {
+                    r.note_retained_present_device_lost();
                     r.app.release_compositor_gpu();
                     r.in_canvas.release_gpu();
                 }
