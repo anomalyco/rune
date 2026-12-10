@@ -295,6 +295,7 @@ impl RuntimeCore {
                 && let Some(layout_id) = self.text.layout_id(l)
             {
                 use std::hash::{Hash, Hasher};
+                // Relies on every `set_glide` caller resetting glide to `[0.0; 2]` on exit (`still` requires zero glide).
                 let emit_key = self.text.emit_key();
                 let band_key = (vis_lines.start, vis_lines.end);
                 let mut h = rune_motion::Fx::default();

@@ -101,3 +101,23 @@ fn trim_thread_scratch_shrinks_fill_scratch_and_clears_hinters_and_ink_on_idle()
     assert_eq!(hinters_len_for_test(), 0);
     assert_eq!(crate::measure::ink::cache_len_for_test(), 0);
 }
+#[test]
+fn release_hidden_clears_thread_scratch_and_feature_cache() {
+    fill::inflate_scratch_for_test(2048);
+    let f = font();
+    assert!(skrifa_hinted(&f, 9003, 0, &[], glyph('c'), 16.0, HintKind::Vertical).is_some());
+    assert!(crate::ink("C", crate::TextStyle::new(14.0, 400.0)).is_some());
+
+    let mut ts = crate::TextSystem::default();
+    let style = crate::TextStyle { features: "'tnum' 1", ..crate::TextStyle::new(14.0, 400.0) };
+    let _ = ts.layout_rich("1234", &[], style, 1.0, None);
+    assert_eq!(ts.feature_cache.len(), 1);
+    assert!(hinters_len_for_test() > 0);
+    assert!(crate::measure::ink::cache_len_for_test() > 0);
+
+    ts.release_hidden();
+    assert_eq!(ts.feature_cache.len(), 0, "release_hidden must clear feature_cache");
+    assert_eq!(fill::scratch_capacities_for_test(), [0; 11], "release_hidden must shrink fill scratch");
+    assert_eq!(hinters_len_for_test(), 0, "release_hidden must clear HINTERS");
+    assert_eq!(crate::measure::ink::cache_len_for_test(), 0, "release_hidden must clear ink cache");
+}

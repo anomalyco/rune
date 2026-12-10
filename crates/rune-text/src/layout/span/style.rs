@@ -513,7 +513,9 @@ pub(crate) const LIGATURES_OFF: [parley::FontFeature; 4] = [
 ];
 
 const TRAK_TAG: parley::setting::Tag = parley::setting::Tag::new(b"trak");
-const FEATURE_CACHE_MAX: usize = 32;
+const FEATURE_CACHE_MAX_ENTRIES: usize = 32;
+const FEATURE_CACHE_MAX_FEATURES: usize = 16;
+const FEATURE_CACHE_MAX_BYTES: usize = 4096;
 
 /// Parsed CSS `TextStyle::features` entry with `trak` stripped and optional pre-prefixed
 /// `LIGATURES_ON` slice for zero-alloc shaping under `trak` tracking correction.
@@ -523,6 +525,17 @@ pub(crate) struct ParsedStyleFeatures {
     ligated: Option<std::rc::Rc<[parley::FontFeature]>>,
     tracked: bool,
     stripped: bool,
+}
+
+impl ParsedStyleFeatures {
+    fn heap_bytes(&self) -> usize {
+        let slices = self
+            .features
+            .len()
+            .saturating_add(self.ligated.as_ref().map_or(0, |l| l.len()))
+            .saturating_mul(std::mem::size_of::<parley::FontFeature>());
+        slices.saturating_add(std::mem::size_of::<(&'static str, Self)>())
+    }
 }
 
 /// Resolved OpenType features for a single `TextSystem::layout_input_mode` shaping call.
@@ -578,17 +591,24 @@ impl ResolvedFeatures {
 #[derive(Default)]
 pub(crate) struct FeatureCache {
     entries: Vec<(&'static str, ParsedStyleFeatures)>,
+    bytes: usize,
 }
 
 impl FeatureCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.entries.shrink_to(0);
+        self.bytes = 0;
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
     }
 
     fn get_or_parse(&mut self, css: &'static str) -> ParsedStyleFeatures {
@@ -597,12 +617,14 @@ impl FeatureCache {
         }) {
             return parsed.clone();
         }
+        // Match Parley's `FontFeatures::Source` stop-at-first-error boundary on malformed CSS.
         let mut features: Vec<parley::FontFeature> =
-            parley::FontFeature::parse_css_list(css).flatten().collect();
+            parley::FontFeature::parse_css_list(css).map_while(Result::ok).collect();
         let tracked = features.iter().rev().find(|f| f.tag == TRAK_TAG).is_none_or(|f| f.value != 0);
         let listed = features.len();
         features.retain(|f| f.tag != TRAK_TAG);
         let stripped = features.len() != listed;
+        let feature_count = features.len();
         let ligated = (!features.is_empty()).then(|| {
             let mut v = Vec::with_capacity(LIGATURES_ON.len() + features.len());
             v.extend_from_slice(&LIGATURES_ON);
@@ -615,10 +637,20 @@ impl FeatureCache {
             tracked,
             stripped,
         };
-        if self.entries.len() >= FEATURE_CACHE_MAX {
-            self.entries.remove(0);
+        let cost = parsed.heap_bytes();
+        if feature_count <= FEATURE_CACHE_MAX_FEATURES && cost <= FEATURE_CACHE_MAX_BYTES {
+            while self.entries.len() >= FEATURE_CACHE_MAX_ENTRIES
+                || self.bytes.saturating_add(cost) > FEATURE_CACHE_MAX_BYTES
+            {
+                if self.entries.is_empty() {
+                    break;
+                }
+                let evicted = self.entries.remove(0);
+                self.bytes = self.bytes.saturating_sub(evicted.1.heap_bytes());
+            }
+            self.bytes = self.bytes.saturating_add(cost);
+            self.entries.push((css, parsed.clone()));
         }
-        self.entries.push((css, parsed.clone()));
         parsed
     }
 

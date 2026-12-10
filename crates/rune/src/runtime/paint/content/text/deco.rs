@@ -108,11 +108,7 @@ impl RuntimeCore {
                 // Elided text draws its decorations and pills over the drawn string's offsets.
                 let pills_here = has_pills.then(|| piece.pills(&spec.cold.pills));
                 let drawn_pills = pills_here.as_deref().and_then(|ph| n.elided.map(|e| e.pills(ph)));
-                let pills = if let Some(d) = drawn_pills.as_deref() {
-                    d
-                } else {
-                    pills_here.as_deref().unwrap_or(&[])
-                };
+                let pills = drawn_pills.as_deref().or(pills_here.as_deref()).unwrap_or(&[]);
                 if !pills.is_empty() {
                     crate::text::pill_chips_with_images_in_lines(
                         layout, lines.clone(), pills, spec.style.size, s, d_origin, pill_bg,
