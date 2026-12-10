@@ -72,6 +72,8 @@ pub struct HitEntry {
     pub local_origin: Vec2,
     pub target_generation: TargetGeneration,
     pub layer_generation: TargetGeneration,
+    /// Zero-based index of this target inside its layer's ascending `hit_regions` list.
+    pub local_idx: u32,
     pub hit_test_invisible: bool,
 }
 

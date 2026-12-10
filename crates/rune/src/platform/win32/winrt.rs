@@ -217,6 +217,48 @@ pub(crate) fn new_ui_settings() -> windows::core::Result<windows::UI::ViewManage
     windows::UI::ViewManagement::UISettings::new()
 }
 
+/// Process-wide shared `Windows.UI.ViewManagement.UISettings` proxy kept alive for the lifetime
+/// of the process so accent, scroll-bar, and text-scale subscriptions share one COM proxy.
+#[cfg(target_os = "windows")]
+static SHARED_UI_SETTINGS: OnceLock<Option<windows::UI::ViewManagement::UISettings>> =
+    OnceLock::new();
+
+#[cfg(target_os = "windows")]
+static UI_SETTINGS_WATCH_STARTED: OnceLock<()> = OnceLock::new();
+
+/// Returns the shared `Windows.UI.ViewManagement.UISettings` proxy, anchoring WinRT and
+/// activating it once on first call.
+#[cfg(target_os = "windows")]
+pub(crate) fn shared_ui_settings() -> Option<&'static windows::UI::ViewManagement::UISettings> {
+    SHARED_UI_SETTINGS
+        .get_or_init(|| new_ui_settings().ok())
+        .as_ref()
+}
+
+/// Returns the shared `UISettings` proxy only if already initialized, avoiding synchronous WinRT
+/// activation on the UI thread during cold launch.
+#[cfg(target_os = "windows")]
+pub(crate) fn shared_ui_settings_if_ready() -> Option<&'static windows::UI::ViewManagement::UISettings> {
+    SHARED_UI_SETTINGS.get().and_then(Option::as_ref)
+}
+
+/// Starts the single process-wide background WinRT `UISettings` subscription on the shared task
+/// pool, attaching `ColorValuesChanged`, `AutoHideScrollBarsChanged`, and
+/// `TextScaleFactorChanged` to [`shared_ui_settings`].
+#[cfg(target_os = "windows")]
+pub(crate) fn ensure_ui_settings_watch() {
+    UI_SETTINGS_WATCH_STARTED.get_or_init(|| {
+        let _ = rune_core::task::spawn("rune-ui-settings", || {
+            let Some(settings) = shared_ui_settings() else {
+                return;
+            };
+            crate::platform::accent::attach_ui_settings(settings);
+            crate::platform::scroll_bars::attach_windows_ui_settings(settings);
+            crate::platform::text_scale::attach_windows_ui_settings(settings);
+        });
+    });
+}
+
 #[cfg(test)]
 #[path = "winrt_tests.rs"]
 mod tests;

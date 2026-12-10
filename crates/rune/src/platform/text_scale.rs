@@ -422,8 +422,13 @@ fn platform_cached() -> f32 { DEFAULT }
 // ── Windows ───────────────────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
+pub(crate) fn attach_windows_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
+    win::attach_ui_settings(settings);
+}
+
+#[cfg(target_os = "windows")]
 mod win {
-    use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU32, Ordering}};
+    use std::sync::{Arc, Mutex, Weak, atomic::{AtomicU32, Ordering}};
     use winit::window::Window;
 
     use super::{DEFAULT, from_f64, from_windows_percent};
@@ -431,10 +436,6 @@ mod win {
     /// Cached scale factor stored as `f32::to_bits()`; `0` means not yet sampled.
     static CACHED: AtomicU32 = AtomicU32::new(0);
     static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
-    static WATCH_STARTED: OnceLock<()> = OnceLock::new();
-    /// Keeps the WinRT `UISettings` instance alive for the lifetime of the process so its
-    /// `TextScaleFactorChanged` subscription stays registered.
-    static UI_SETTINGS: OnceLock<windows::UI::ViewManagement::UISettings> = OnceLock::new();
 
     fn store(scale: f32) -> bool {
         let bits = scale.to_bits();
@@ -473,30 +474,26 @@ mod win {
     /// Reads `Windows.UI.ViewManagement.UISettings::TextScaleFactor` directly.
     #[cfg(test)]
     pub(super) fn read_ui_settings() -> Option<f32> {
-        let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
+        let settings = crate::platform::win32::winrt::shared_ui_settings()?;
         settings.TextScaleFactor().ok().and_then(from_f64)
     }
 
     pub(super) fn follow(window: &Arc<Window>) {
+        let weak = Arc::downgrade(window);
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         windows.retain(|w| w.strong_count() > 0);
-        windows.push(Arc::downgrade(window));
+        if !windows.iter().any(|w| w.ptr_eq(&weak)) {
+            windows.push(weak);
+        }
         drop(windows);
-        // Subscribe off the UI thread so cold launch never waits on WinRT activation.
-        WATCH_STARTED.get_or_init(|| {
-            std::thread::Builder::new()
-                .name("rune-text-scale".into())
-                .spawn(subscribe_ui_settings)
-                .ok();
-        });
+        crate::platform::win32::winrt::ensure_ui_settings_watch();
     }
 
-    fn subscribe_ui_settings() {
+    pub(super) fn attach_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
         use windows::Foundation::TypedEventHandler;
         use windows::UI::ViewManagement::UISettings;
         use windows::core::IInspectable;
 
-        let Ok(settings) = crate::platform::win32::winrt::new_ui_settings() else { return };
         if let Ok(factor) = settings.TextScaleFactor()
             && let Some(scale) = from_f64(factor)
             && store(scale)
@@ -513,9 +510,7 @@ mod win {
             }
             Ok(())
         });
-        if settings.TextScaleFactorChanged(&handler).is_ok() {
-            UI_SETTINGS.set(settings).ok();
-        }
+        let _ = settings.TextScaleFactorChanged(&handler);
     }
 }
 

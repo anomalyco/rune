@@ -313,7 +313,7 @@ pub(crate) fn build_hit_order(
             sample.screen_bounds.x - sample.snapped_scroll_offset.x,
             sample.screen_bounds.y - sample.snapped_scroll_offset.y,
         );
-        for region in layer.hit_regions.iter().rev() {
+        for (local_idx, region) in layer.hit_regions.iter().enumerate().rev() {
             if !region.pointer_events || (sample.opacity <= 0.0 && !region.hit_test_invisible) {
                 continue;
             }
@@ -333,6 +333,7 @@ pub(crate) fn build_hit_order(
                 local_origin: screen_rect.origin(),
                 target_generation: region.generation,
                 layer_generation: layer.generation,
+                local_idx: local_idx as u32,
                 hit_test_invisible: region.hit_test_invisible,
             });
         }

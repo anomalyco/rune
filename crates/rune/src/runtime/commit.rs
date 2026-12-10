@@ -161,6 +161,9 @@ pub(crate) struct CommitState {
     state_unchanged: bool,
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
     commit_why: u16,
+    /// Accumulated [`CommitWhy`] bits since the last desktop accessibility sync. Kept separate from
+    /// `commit_why` so `frame-profile` drains never erase the cause before `a11y_turn`.
+    a11y_commit_why: u16,
     /// Commit kind applied on this frame, drained by the trace writer (`"animate"`, `"unprompted"`, etc.).
     last_commit_kind: Option<&'static str>,
     pub(crate) commits: u64,
@@ -248,6 +251,7 @@ impl CommitState {
             state_unchanged: false,
             reuse: Default::default(),
             commit_why: 0,
+            a11y_commit_why: 0,
             last_commit_kind: None,
             watch: Default::default(),
             key_diagnostics: Default::default(),
@@ -317,22 +321,6 @@ impl CommitState {
     #[inline]
     pub(in crate::runtime) fn set_state_unchanged(&mut self, unchanged: bool) {
         self.state_unchanged = unchanged;
-    }
-
-    #[inline]
-    pub(crate) fn take_commit_why(&mut self) -> u16 {
-        std::mem::take(&mut self.commit_why)
-    }
-
-    #[inline]
-    pub(crate) fn clear_commit_why(&mut self) {
-        self.commit_why = 0;
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn commit_why(&self) -> u16 {
-        self.commit_why
     }
 
     #[inline]

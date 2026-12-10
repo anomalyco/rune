@@ -6,6 +6,7 @@ impl CommitState {
     #[inline]
     pub(super) fn begin_watch(&mut self, why: u16) {
         self.commit_why |= why;
+        self.a11y_commit_why |= why;
         if crate::tooling::interaction::on() { self.watch.interaction.committed(why); }
         self.watch.cause = why;
     }
@@ -13,6 +14,38 @@ impl CommitState {
     #[inline]
     pub(super) fn end_watch(&mut self) {
         self.watch.cause = 0;
+    }
+
+    #[inline]
+    pub(crate) fn take_commit_why(&mut self) -> u16 {
+        std::mem::take(&mut self.commit_why)
+    }
+
+    #[inline]
+    pub(crate) fn clear_commit_why(&mut self) {
+        self.commit_why = 0;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn commit_why(&self) -> u16 {
+        self.commit_why
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn a11y_commit_why(&self) -> u16 {
+        self.a11y_commit_why
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn note_a11y_commit_why(&mut self, why: u16) {
+        self.a11y_commit_why |= why;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_a11y_commit_why(&mut self) {
+        self.a11y_commit_why = 0;
     }
 
     /// A committing measure pass ran the app's view (as opposed to a pure relayout or

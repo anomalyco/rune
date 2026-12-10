@@ -27,7 +27,7 @@ pub(crate) use android::android_accent_from_argb;
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(crate) use linux::{PortalAccent, parse_portal_accent};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::is_immersive_color_set_area;
+pub(crate) use windows::{attach_ui_settings, is_immersive_color_set_area};
 
 use crate::Color;
 

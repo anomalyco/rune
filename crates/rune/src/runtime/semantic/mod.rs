@@ -169,6 +169,33 @@ impl<'a> SemanticView<'a> {
         self.core.animating
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn anim_sources(self) -> u16 {
+        self.core.motion.anim_sources()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn a11y_commit_why(self) -> u16 {
+        self.core.commit.a11y_commit_why()
+    }
+
+    #[inline(always)]
+    pub(crate) fn modal_signature(self) -> u64 {
+        let Some(scope) = self.core.kbd.modal_scope.as_ref() else {
+            return 0;
+        };
+        let nodes = &self.core.tree.nodes;
+        let mut h = scope.layers.len() as u64;
+        for layer in &scope.layers {
+            if let Some(n) = nodes.get(layer.index) {
+                h = (h.rotate_left(5) ^ n.id.0).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+        }
+        h
+    }
+
     #[inline(always)]
     pub(crate) fn viewport(self) -> (f32, f32) {
         self.core.viewport
@@ -441,6 +468,11 @@ impl<'a> SemanticHost<'a> {
     #[inline(always)]
     pub(crate) fn mark_dirty(&mut self) {
         self.core.commit.dirty = true;
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_a11y_commit_why(&mut self) {
+        self.core.commit.clear_a11y_commit_why();
     }
 
     #[inline(always)]

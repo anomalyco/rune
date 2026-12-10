@@ -3,106 +3,16 @@
 //! presented retained layers resolved from the exact `PresentedFrame` shown to the user at
 //! `present_event_time_s()`, yielding to higher-z normal UI, popovers, portals, and modals.
 
-#[cfg(target_os = "windows")]
-use std::borrow::Cow;
-use std::ops::ControlFlow;
-
 use rune_motion::{NodeId, Vec2};
 use rustc_hash::FxHashMap;
 
+use super::grid::{GridKind, RevCursor};
+use super::presented_cursor::{HitRun, resolve_content_idx, valid_run_entries};
 use crate::present::{
     HitEntry, HitQuery, PresentBridge, PresentRect, PresentedFrame, RetainedLayerId,
     TargetGeneration, TargetRegistry,
 };
 use crate::runtime::{HashSet, RuntimeCore};
-
-/// Contiguous slice of `PresentedFrame::hit_order` belonging to one live retained layer.
-#[derive(Clone, Copy)]
-struct HitRun {
-    content_idx: usize,
-    hit_slot: usize,
-    prefix_targets: usize,
-    start: usize,
-    end: usize,
-}
-
-/// Computes cumulative target counts across `bridge.contents` (`prefix[i] = sum_{j < i} len_j`)
-/// plus the total retained target count, in `O(L)` time.
-fn content_target_prefixes(bridge: &PresentBridge) -> (Vec<usize>, usize) {
-    let mut prefix = Vec::with_capacity(bridge.contents.len());
-    let mut total = 0usize;
-    for c in &bridge.contents {
-        prefix.push(total);
-        total = total.saturating_add(c.targets.len());
-    }
-    (prefix, total)
-}
-
-/// Looks up `layer` inside `bridge.contents` in `O(1)` when `index_map` is populated (`L > 16`)
-/// or via a tiny linear scan when `L <= 16`.
-#[inline]
-fn resolve_content_idx(
-    bridge: &PresentBridge,
-    index_map: Option<&FxHashMap<RetainedLayerId, usize>>,
-    layer: RetainedLayerId,
-) -> Option<usize> {
-    if let Some(map) = index_map {
-        map.get(&layer).copied()
-    } else {
-        bridge.contents.iter().position(|c| c.layer_id == layer)
-    }
-}
-
-/// Groups contiguous per-layer runs in `frame.hit_order` sorted descending by clamped `hit_slot`
-/// (preserving front-to-back `hit_order` precedence within equal slots), enabling `O(B + H)` merge
-/// walks across base `hits` and retained `hit_order`.
-fn build_hit_runs(
-    bridge: &PresentBridge,
-    frame: &PresentedFrame,
-    base_len: usize,
-) -> (Vec<HitRun>, usize) {
-    let (prefix, total_targets) = content_target_prefixes(bridge);
-    let index_map = (bridge.contents.len() > 16).then(|| {
-        bridge
-            .contents
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| (c.layer_id, idx))
-            .collect::<FxHashMap<_, _>>()
-    });
-    let mut runs = Vec::with_capacity(bridge.contents.len());
-    let entries = &frame.hit_order;
-    let mut i = 0usize;
-    let mut needs_sort = false;
-    let mut prev_slot = usize::MAX;
-    while i < entries.len() {
-        let layer = entries[i].layer;
-        let start = i;
-        i += 1;
-        while i < entries.len() && entries[i].layer == layer {
-            i += 1;
-        }
-        let Some(content_idx) = resolve_content_idx(bridge, index_map.as_ref(), layer) else {
-            continue;
-        };
-        let hit_slot = bridge.contents[content_idx].hit_slot.min(base_len);
-        if hit_slot > prev_slot {
-            needs_sort = true;
-        }
-        prev_slot = hit_slot;
-        runs.push(HitRun {
-            content_idx,
-            hit_slot,
-            prefix_targets: prefix[content_idx],
-            start,
-            end: i,
-        });
-    }
-    if needs_sort {
-        runs.sort_by_key(|r| std::cmp::Reverse(r.hit_slot));
-    }
-    (runs, total_targets)
-}
 
 /// Collects visible, unoccluded retained layers matching `slot_of` sorted descending by clamped
 /// base slot for `O(B + L)` wheel/help merge walks.
@@ -377,204 +287,111 @@ impl RuntimeCore {
         });
     }
 
-    /// Returns merged `(NodeId, rect)` hits in ascending painter order for Windows
-    /// `titlebar::window_drag_hits` (`Cow::Borrowed` with zero allocation when no retained layers
-    /// are active), in `O(B + H)` time, keeping retained controls above a titlebar drag region in
-    /// `HTCLIENT`.
+    /// Streams merged `(idx, NodeId, rect)` hits in ascending then descending painter order for
+    /// Windows `titlebar::window_drag_hits` without cloning a merged `Vec`, selecting the
+    /// `PresentedFrame` once across both passes and reusing the cached retained run table.
     #[cfg(target_os = "windows")]
-    pub(in crate::runtime::input) fn window_drag_source_hits(
+    pub(in crate::runtime::input) fn visit_window_drag_source_hits<S>(
         &self,
-    ) -> Cow<'_, [(NodeId, [f32; 4])]> {
+        mut state: S,
+        mut scan_fwd: impl FnMut(&mut S, usize, NodeId, [f32; 4]),
+        mut prepare_rev: impl FnMut(&mut S, usize) -> Option<usize>,
+        mut scan_rev: impl FnMut(&mut S, usize, NodeId, [f32; 4]),
+    ) -> S {
         let slice = self.hit.hits();
-        if !self.paint.has_active_retained_layers() {
-            return Cow::Borrowed(slice);
-        }
-        let Some(bridge) = self.paint.present.as_deref() else {
-            return Cow::Borrowed(slice);
+        let selected = self
+            .paint
+            .has_active_retained_layers()
+            .then(|| self.paint.present.as_deref())
+            .flatten()
+            .and_then(|b| {
+                b.select_frame_for_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()))
+                    .ok()
+                    .map(|sel| (b, sel))
+            });
+        let Some((bridge, (frame, _, targets))) = selected else {
+            for (idx, &(id, r)) in slice.iter().enumerate() { scan_fwd(&mut state, idx, id, r); }
+            let Some(min_idx) = prepare_rev(&mut state, slice.len()) else { return state };
+            for (idx, &(id, r)) in slice.iter().enumerate().skip(min_idx).rev() { scan_rev(&mut state, idx, id, r); }
+            return state;
         };
-        let query = HitQuery::hover(Vec2::ZERO, self.present_event_time_s());
-        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else {
-            return Cow::Borrowed(slice);
-        };
-        let reg = targets.as_ref();
         let base_len = slice.len();
-        let (runs, _) = build_hit_runs(bridge, &frame, base_len);
-        let mut merged = Vec::with_capacity(base_len + frame.hit_order.len());
-        let mut ri = runs.len();
+        self.ensure_presented_runs(bridge, &frame, base_len);
+        let borrow = self.hit.grids.borrow();
+        let runs = borrow.as_deref().map_or(&[][..], |g| g.presented_runs.runs.as_slice());
+        let reg = targets.as_ref();
+        let (mut total, mut ri) = (0usize, runs.len());
         for base_idx in 0..=base_len {
             while ri > 0 && runs[ri - 1].hit_slot == base_idx {
                 ri -= 1;
-                let run = runs[ri];
-                let entries = &frame.hit_order[run.start..run.end];
-                if let Some(first) = entries.first()
-                    && reg
-                        .check_layer(first.layer, first.layer_generation)
-                        .is_err()
-                {
-                    continue;
-                }
+                let Some(entries) = valid_run_entries(&frame, runs[ri], reg) else { continue };
                 for entry in entries.iter().rev() {
-                    if reg
-                        .check_target(entry.target, entry.target_generation)
-                        .is_ok()
-                    {
-                        merged.push((NodeId(entry.target.0), entry.clipped_rect.edges()));
+                    if reg.check_target(entry.target, entry.target_generation).is_ok() {
+                        scan_fwd(&mut state, total, NodeId(entry.target.0), entry.clipped_rect.edges());
+                        total += 1;
                     }
                 }
             }
-            if let Some(&entry) = slice.get(base_idx) {
-                merged.push(entry);
+            if let Some(&(id, r)) = slice.get(base_idx) {
+                scan_fwd(&mut state, total, id, r);
+                total += 1;
             }
         }
-        Cow::Owned(merged)
-    }
-
-    /// Walks merged normal UI hits and retained `PresentedFrame::hit_order` entries at `(x, y)` in
-    /// exact reverse (front-to-back) global painter z-order in `O(B + H)` time, honoring
-    /// fail-closed `overlay_occluders`, validating live target/layer generations, and passing each
-    /// entry's exact unified global hit index to `f`.
-    pub(in crate::runtime::input::hit) fn find_hit_with_presented<T>(
-        &self,
-        x: f32,
-        y: f32,
-        mut f: impl FnMut(usize, NodeId, [f32; 4]) -> Option<T>,
-    ) -> Option<T> {
-        let slice = &self.hit.hits;
-        let base_len = slice.len();
-        let Some(bridge) = self.paint.present.as_deref() else {
-            return slice.iter().enumerate().rev().find_map(|(k, &(id, r))| f(k, id, r));
-        };
-        let point = Vec2::new(x, y);
-        let query = HitQuery::hover(point, self.present_event_time_s());
-        let selected = bridge.select_frame_for_query(&query).ok();
-        let (runs, total_targets) = match selected.as_ref() {
-            Some((frame, _, _)) => build_hit_runs(bridge, frame, base_len),
-            None => (Vec::new(), content_target_prefixes(bridge).1),
-        };
-        let mut ri = 0usize;
-        let mut c_end = bridge.contents.len();
-        let mut rem_targets = total_targets;
-
+        let Some(min_idx) = prepare_rev(&mut state, total) else { return state };
+        let (mut idx, mut ri) = (total, 0usize);
         for base_idx in (0..=base_len).rev() {
-            if let Some((ref frame, _, ref targets)) = selected {
-                let reg = targets.as_ref();
-                while ri < runs.len() && runs[ri].hit_slot == base_idx {
-                    let run = runs[ri];
-                    ri += 1;
-                    let content = &bridge.contents[run.content_idx];
-                    if content.is_occluded_at(point) {
-                        continue;
-                    }
-                    let entries = &frame.hit_order[run.start..run.end];
-                    if entries.first().is_some_and(|e| reg.check_layer(e.layer, e.layer_generation).is_err()) {
-                        continue;
-                    }
-                    let mut local_cursor = content.targets.len();
-                    for entry in entries {
-                        let local_idx = content.targets[..local_cursor]
-                            .iter()
-                            .rposition(|t| t.target == entry.target)
-                            .map_or(0, |idx| { local_cursor = idx; idx });
-                        if !entry.clipped_rect.contains(point)
-                            || reg.check_target(entry.target, entry.target_generation).is_err()
-                        {
-                            continue;
-                        }
-                        let unified_k = run.hit_slot + run.prefix_targets + local_idx;
-                        if let Some(out) = f(unified_k, NodeId(entry.target.0), entry.clipped_rect.edges()) {
-                            return Some(out);
-                        }
+            while ri < runs.len() && runs[ri].hit_slot == base_idx {
+                let run = runs[ri];
+                ri += 1;
+                let Some(entries) = valid_run_entries(&frame, run, reg) else { continue };
+                for entry in entries {
+                    if reg.check_target(entry.target, entry.target_generation).is_ok() {
+                        idx -= 1;
+                        if idx < min_idx { return state; }
+                        scan_rev(&mut state, idx, NodeId(entry.target.0), entry.clipped_rect.edges());
                     }
                 }
             }
             if base_idx > 0 {
-                let k = base_idx - 1;
-                while c_end > 0 && bridge.contents[c_end - 1].hit_slot.min(base_len) > k {
-                    c_end -= 1;
-                    rem_targets = rem_targets.saturating_sub(bridge.contents[c_end].targets.len());
-                }
-                let (id, r) = slice[k];
-                if let Some(out) = f(k + rem_targets, id, r) {
-                    return Some(out);
-                }
+                idx -= 1;
+                if idx < min_idx { return state; }
+                let (id, r) = slice[base_idx - 1];
+                scan_rev(&mut state, idx, id, r);
             }
         }
-        None
+        state
     }
 
-    /// Visits merged normal UI hits and retained `PresentedFrame::hit_order` entries at `(x, y)`
-    /// in exact reverse (front-to-back) global painter z-order until `Break`.
-    pub(in crate::runtime::input::hit) fn for_each_hit_rev_with_presented(
-        &self,
-        x: f32,
-        y: f32,
-        mut f: impl FnMut(NodeId, [f32; 4]) -> ControlFlow<()>,
-    ) {
-        let _ = self.find_hit_with_presented(x, y, |_, id, r| match f(id, r) {
-            ControlFlow::Continue(()) => None,
-            ControlFlow::Break(()) => Some(()),
-        });
-    }
-
-    /// Visits merged normal UI hits and retained `PresentedFrame::hit_order` entries at `(x, y)`
-    /// in ascending (back-to-front) global painter z-order in `O(B + H)` time.
-    pub(in crate::runtime::input::hit) fn for_each_hit_with_presented(
-        &self,
-        x: f32,
-        y: f32,
-        mut f: impl FnMut(NodeId, [f32; 4]),
-    ) {
-        let slice = &self.hit.hits;
-        let base_len = slice.len();
-        let Some(bridge) = self.paint.present.as_deref() else {
-            for &(id, r) in slice {
-                f(id, r);
-            }
-            return;
+    /// Zero-allocation point query at window points `(x, y)` answering whether Windows
+    /// `WM_NCHITTEST` lands on an uncovered bare `.window_drag()` region (`HTCAPTION`), using
+    /// `SpatialGrid` and the cached retained run table instead of cloning hit lists.
+    #[cfg(target_os = "windows")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn window_drag_hit_at(&self, x: f32, y: f32) -> bool {
+        if self.has_window_modal() { return false; }
+        let zoom = self.zoom();
+        if !(zoom > 0.0 && zoom.is_finite()) { return false; }
+        let (vx, vy) = (x / zoom, y / zoom);
+        let Some((hit_k, hit_i)) = self.find_hit_index_at(vx, vy, |unified_k, id, r| {
+            let &i = self.tree.node_index.get(&id)?;
+            if self.subtree_exiting(i) || !self.allowed(i) { return None; }
+            let rect = self.to_window(self.hit_screen_rect(id, r));
+            (rect[2] > rect[0] && rect[3] > rect[1] && crate::overlay::options::contains(rect, x, y))
+                .then_some((unified_k, i))
+        }) else {
+            return false;
         };
-        let point = Vec2::new(x, y);
-        let query = HitQuery::hover(point, self.present_event_time_s());
-        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else {
-            for &(id, r) in slice {
-                f(id, r);
+        if !self.win32_bare_drag_region(hit_i) { return false; }
+        if !self.hit.has_help_hits() && !self.has_retained_help_hits() { return true; }
+        let covered_by_help = self.top_help_at(vx, vy, |hid, hr, link| {
+            let Some(&j) = self.tree.node_index.get(&hid) else { return false };
+            if self.subtree_exiting(j) || !self.allowed(j) || self.win32_bare_drag_region(j) || self.help_text(j, link).is_none() {
+                return false;
             }
-            return;
-        };
-        let reg = targets.as_ref();
-        let (runs, _) = build_hit_runs(bridge, &frame, base_len);
-        let mut ri = runs.len();
-
-        for base_idx in 0..=base_len {
-            while ri > 0 && runs[ri - 1].hit_slot == base_idx {
-                ri -= 1;
-                let run = runs[ri];
-                let content = &bridge.contents[run.content_idx];
-                if content.is_occluded_at(point) {
-                    continue;
-                }
-                let entries = &frame.hit_order[run.start..run.end];
-                if let Some(first) = entries.first()
-                    && reg
-                        .check_layer(first.layer, first.layer_generation)
-                        .is_err()
-                {
-                    continue;
-                }
-                for entry in entries.iter().rev() {
-                    if !entry.clipped_rect.contains(point)
-                        || reg
-                            .check_target(entry.target, entry.target_generation)
-                            .is_err()
-                    {
-                        continue;
-                    }
-                    f(NodeId(entry.target.0), entry.clipped_rect.edges());
-                }
-            }
-            if let Some(&(id, r)) = slice.get(base_idx) {
-                f(id, r);
-            }
-        }
+            let rect = self.to_window(self.hit_screen_rect(hid, hr));
+            rect[2] > rect[0] && rect[3] > rect[1] && crate::overlay::options::contains(rect, x, y)
+        }).is_some_and(|(_, seq, _)| seq > hit_k);
+        !covered_by_help
     }
 
     /// Walks merged base `wheel_hits` and retained `wheel_targets` at `(x, y)` in reverse painter
@@ -647,10 +464,14 @@ impl RuntimeCore {
                 .map(|&(id, _, seq, link)| (id, seq, link));
         };
         let base_hits_len = self.hit.hits.len();
-        let (prefix_targets, _) = content_target_prefixes(bridge);
         let point = Vec2::new(x, y);
-        let query = HitQuery::hover(point, self.present_event_time_s());
-        let selected = bridge.select_frame_for_query(&query).ok();
+        let has_retained_help = bridge.contents.iter().any(|c| !c.help_targets.is_empty());
+        let selected = has_retained_help
+            .then(|| bridge.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())).ok())
+            .flatten();
+        if let Some((ref frame, _, _)) = selected {
+            self.ensure_presented_runs(bridge, frame, base_hits_len);
+        }
         let layer_slots = selected
             .as_ref()
             .map_or_else(Vec::new, |(frame, _, targets)| {
@@ -658,6 +479,12 @@ impl RuntimeCore {
                     (!c.help_targets.is_empty()).then_some(c.help_slot)
                 })
             });
+        let borrow = self.hit.grids.borrow();
+        let prefix_targets: &[usize] = if selected.is_some() {
+            borrow.as_deref().map_or(&[], |g| g.presented_runs.prefix_targets.as_slice())
+        } else {
+            &[]
+        };
         let mut li = 0usize;
 
         for base_idx in (0..=base_len).rev() {
@@ -665,7 +492,10 @@ impl RuntimeCore {
                 let (_, ci, clip, origin) = layer_slots[li];
                 li += 1;
                 let content = &bridge.contents[ci];
-                let layer_hit_base = content.hit_slot.min(base_hits_len) + prefix_targets[ci];
+                let prefix = prefix_targets.get(ci).copied().unwrap_or_else(|| {
+                    bridge.contents[..ci].iter().map(|c| c.targets.len()).sum()
+                });
+                let layer_hit_base = content.hit_slot.min(base_hits_len) + prefix;
                 for &(nid, local, local_seq, link) in content.help_targets.iter().rev() {
                     let world =
                         PresentRect::new(origin.x + local.x, origin.y + local.y, local.w, local.h);
@@ -696,8 +526,8 @@ impl RuntimeCore {
     }
 
     /// Merges interactive `hits`, retained `PresentedFrame::hit_order`, and `drop_hits` at `(x, y)`
-    /// in exact reverse (front-to-back) global painter order in `O(B + D + H)` time for
-    /// `collect_hits_at(true, true)`.
+    /// in exact reverse (front-to-back) global painter order using `SpatialGrid` for both base
+    /// streams and the cached retained run table.
     pub(in crate::runtime::input::hit) fn collect_hits_both_with_presented(
         &self, x: f32, y: f32, mut resolve: impl FnMut(NodeId) -> Option<usize>, out: &mut Vec<usize>,
     ) {
@@ -706,31 +536,44 @@ impl RuntimeCore {
             if self.hit_contains(id, r, x, y) && let Some(i) = resolve(id) && seen.insert(i) { out.push(i); }
         };
         let (hits, drops) = (&self.hit.hits, &self.hit.drop_hits);
-        let (base_len, mut di, point) = (hits.len(), drops.len(), Vec2::new(x, y));
+        let (base_len, point) = (hits.len(), Vec2::new(x, y));
         let bridge = self.paint.present.as_deref();
         let selected = bridge.and_then(|b| b.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())).ok());
-        let runs = match (bridge, selected.as_ref()) {
-            (Some(b), Some((frame, _, _))) => build_hit_runs(b, frame, base_len).0,
-            _ => Vec::new(),
+        let (use_h, use_d) = (self.should_use_grid(base_len, x, y), self.should_use_grid(drops.len(), x, y));
+        if use_h { self.ensure_grid(GridKind::Hits, hits, |&e| e); }
+        if use_d { self.ensure_grid(GridKind::Drops, drops, |&(id, r, _)| (id, r)); }
+        if let (Some(b), Some((frame, _, _))) = (bridge, selected.as_ref()) {
+            self.ensure_presented_runs(b, frame, base_len);
+        }
+        let borrow = self.hit.grids.borrow();
+        let runs: &[HitRun] = match (&selected, borrow.as_deref()) {
+            (Some(_), Some(g)) => g.presented_runs.runs.as_slice(),
+            _ => &[],
         };
-        let mut ri = 0usize;
+        let mut hc = if use_h && let Some(s) = borrow.as_deref().and_then(|g| g.hits.query_slices(x, y)) {
+            RevCursor::Grid(s)
+        } else {
+            RevCursor::Full(base_len)
+        };
+        let mut dc = if use_d && let Some(s) = borrow.as_deref().and_then(|g| g.drops.query_slices(x, y)) {
+            RevCursor::Grid(s)
+        } else {
+            RevCursor::Full(drops.len())
+        };
+        let (mut next_h, mut next_d, mut ri) = (hc.next(), dc.next(), 0usize);
 
-        for base_idx in (0..=base_len).rev() {
-            // Any drop targets emitted at `seq > base_idx` sit above `hits[..base_idx]` and above
-            // retained layers spliced at `base_idx`.
-            while di > 0 && drops[di - 1].2 > base_idx {
-                di -= 1;
-                let (id, r, _) = drops[di];
-                push(id, r);
-            }
-            if let (Some(bridge), Some((frame, _, targets))) = (bridge, &selected) {
-                let reg = targets.as_ref();
-                while ri < runs.len() && runs[ri].hit_slot == base_idx {
-                    let run = runs[ri];
-                    ri += 1;
-                    if bridge.contents[run.content_idx].is_occluded_at(point) { continue; }
-                    let entries = &frame.hit_order[run.start..run.end];
-                    if entries.first().is_some_and(|e| reg.check_layer(e.layer, e.layer_generation).is_err()) { continue; }
+        loop {
+            let key_h = next_h.map(|h| (h + 1, 0u8));
+            let key_d = next_d.map(|d| (drops[d].2, 1u8));
+            let key_r = runs.get(ri).map(|r| (r.hit_slot, 2u8));
+            if key_h.is_none() && key_d.is_none() && key_r.is_none() { break; }
+            if key_r >= key_d && key_r >= key_h {
+                let run = runs[ri];
+                ri += 1;
+                if let (Some(b), Some((frame, _, targets))) = (bridge, &selected) {
+                    if b.contents[run.content_idx].is_occluded_at(point) { continue; }
+                    let reg = targets.as_ref();
+                    let Some(entries) = valid_run_entries(frame, run, reg) else { continue };
                     for entry in entries {
                         if entry.clipped_rect.contains(point)
                             && reg.check_target(entry.target, entry.target_generation).is_ok()
@@ -739,21 +582,15 @@ impl RuntimeCore {
                         }
                     }
                 }
-            }
-            while di > 0 && drops[di - 1].2 == base_idx {
-                di -= 1;
-                let (id, r, _) = drops[di];
+            } else if let Some(d) = next_d && key_d >= key_h {
+                next_d = dc.next();
+                let (id, r, _) = drops[d];
+                push(id, r);
+            } else if let Some(h) = next_h {
+                next_h = hc.next();
+                let (id, r) = hits[h];
                 push(id, r);
             }
-            if base_idx > 0 {
-                let (id, r) = hits[base_idx - 1];
-                push(id, r);
-            }
-        }
-        while di > 0 {
-            di -= 1;
-            let (id, r, _) = drops[di];
-            push(id, r);
         }
     }
 
@@ -824,18 +661,14 @@ impl RuntimeCore {
             return;
         };
         let reg = targets.as_ref();
-        let (runs, _) = build_hit_runs(bridge, &frame, base_len);
+        self.ensure_presented_runs(bridge, &frame, base_len);
+        let borrow = self.hit.grids.borrow();
+        let runs = borrow.as_deref().map_or(&[][..], |g| g.presented_runs.runs.as_slice());
         let mut ri = runs.len();
         for base_idx in 0..=base_len {
             while ri > 0 && runs[ri - 1].hit_slot == base_idx {
                 ri -= 1;
-                let run = runs[ri];
-                let entries = &frame.hit_order[run.start..run.end];
-                if let Some(first) = entries.first()
-                    && reg.check_layer(first.layer, first.layer_generation).is_err()
-                {
-                    continue;
-                }
+                let Some(entries) = valid_run_entries(&frame, runs[ri], reg) else { continue };
                 for entry in entries.iter().rev() {
                     if reg.check_target(entry.target, entry.target_generation).is_ok() {
                         f(NodeId(entry.target.0));
