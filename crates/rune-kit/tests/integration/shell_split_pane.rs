@@ -751,7 +751,7 @@ fn overlay_drawer_supports_rtl_vertical_keyless_and_nested_drag_cursor() {
     assert!((rt.state.ratio - 0.50).abs() < 1e-3, "RTL drag right widens trailing drawer: {}", rt.state.ratio);
 
     // Vertical: collapses when height < breakpoint, anchoring `second` to the bottom edge.
-    let mut rt = mount_overlay(OverlayApp {
+    let rt = mount_overlay(OverlayApp {
         axis: SplitAxis::Vertical,
         width: 500.0,
         height: 601.0,

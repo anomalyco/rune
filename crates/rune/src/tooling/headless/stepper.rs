@@ -463,7 +463,7 @@ impl<S: 'static> HeadlessStepper<S> {
 
     fn drain_shared_updates(&mut self) {
         for update in self.shared.take_updates() {
-            drop(self.rt.update_if(update));
+            let _ = self.rt.update_if(update);
         }
     }
 
@@ -480,7 +480,7 @@ impl<S: 'static> HeadlessStepper<S> {
 
     fn step_runtime_and_settle(&mut self, dt: f64, is_first_frame: bool) -> (u32, bool) {
         self.drain_shared_updates();
-        drop(self.rt.frame(dt));
+        let _ = self.rt.frame(dt);
         {
             let (core, mut driver) = self.rt.split_mut();
             core.open_popup_headless(&mut driver);
@@ -501,16 +501,16 @@ impl<S: 'static> HeadlessStepper<S> {
                 let wait = deadline.map_or(SETTLE_POLL_STEP, |d| {
                     d.saturating_duration_since(crate::time::now()).min(SETTLE_POLL_STEP)
                 });
-                drop(self.wake.wait_timeout(wait));
+                let _ = self.wake.wait_timeout(wait);
                 self.drain_shared_updates();
                 let ready_before = self.settle_ready.as_mut().is_none_or(|(_, pred)| pred(&self.rt.state));
-                drop(self.rt.frame(0.0));
+                let _ = self.rt.frame(0.0);
                 settle_passes = settle_passes.saturating_add(self.run_settle_layout());
                 if ready_before { break; }
                 let ready_after = self.settle_ready.as_mut().is_none_or(|(_, pred)| pred(&self.rt.state));
                 if ready_after {
                     self.drain_shared_updates();
-                    drop(self.rt.frame(0.0));
+                    let _ = self.rt.frame(0.0);
                     settle_passes = settle_passes.saturating_add(self.run_settle_layout());
                     break;
                 }
@@ -531,7 +531,7 @@ impl<S: 'static> HeadlessStepper<S> {
             drop(self.execute_rendered_frame(dt, frame_index, time_s, is_first_frame)?);
             return Ok(());
         }
-        drop(self.step_runtime_and_settle(dt, is_first_frame));
+        let _ = self.step_runtime_and_settle(dt, is_first_frame);
         self.frame_index = frame_index;
         self.time_s = time_s;
         self.virtual_clock_s += dt;
@@ -604,7 +604,7 @@ impl<S: 'static> HeadlessStepper<S> {
         {
             let _encode = StageGuard::enter(FrameStage::Encode);
             if let Some(comp) = self.comp.as_deref_mut() {
-                drop(crate::frame::compositor::render(
+                let _ = crate::frame::compositor::render(
                     Some(comp),
                     &mut self.rt,
                     crate::frame::compositor::CompositorArgs {
@@ -618,7 +618,7 @@ impl<S: 'static> HeadlessStepper<S> {
                         update_ms,
                         ui: &mut self.renderer,
                     },
-                ));
+                );
             } else {
                 let rt_core = self.rt.core_mut();
                 let clear = rt_core.clear_color();
@@ -709,7 +709,7 @@ impl<S: 'static> HeadlessStepper<S> {
         frame_scope.end();
         let cache_counts = self.rt.core().cache_counts();
         self.reports.set_cache_counts(cache_counts);
-        drop(self.reports.drawn(encoded_stamp, None, frame_start, update_ms));
+        let _ = self.reports.drawn(encoded_stamp, None, frame_start, update_ms);
         self.reports.end_attempt(saved_attempt);
 
         let (layout_ms, paint_ms) = {

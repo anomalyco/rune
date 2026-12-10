@@ -564,14 +564,14 @@ fn rejects_nested_repeater_and_paint_geom_amplification() {
     ));
 
     let mut items = Vec::with_capacity(160);
-    for _ in 0..80 {
-        items.push(
-            r#"{"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[4,4]},"r":{"a":0,"k":0}}"#,
-        );
-    }
-    for _ in 0..80 {
-        items.push(r#"{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}"#);
-    }
+    items.extend(std::iter::repeat_n(
+        r#"{"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[4,4]},"r":{"a":0,"k":0}}"#,
+        80,
+    ));
+    items.extend(std::iter::repeat_n(
+        r#"{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}"#,
+        80,
+    ));
     let paint_geom_bomb = format!(
         r#"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[{}]}}]}}"#,
         items.join(","),

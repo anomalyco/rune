@@ -50,6 +50,7 @@ fn display_id_from_raw_is_constructible_from_external_tests() {
     assert_eq!(a.native_id(), None);
     assert_ne!(DisplayTarget::Id(a.clone()), DisplayTarget::Id(b.clone()));
 
+    #[allow(clippy::mutable_key_type)]
     let mut overlays = BTreeMap::new();
     overlays.insert(a.clone(), "primary-overlay");
     overlays.insert(b.clone(), "secondary-overlay");

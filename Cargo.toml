@@ -379,9 +379,28 @@ await_holding_refcell_ref = "deny"
 dbg_macro = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
-expect_used = "warn"
+expect_used = "allow" # explicit .expect(...) documents checked invariants across examples, benches, and helpers
 let_underscore_must_use = "deny"
 todo = "warn"
 undocumented_unsafe_blocks = "deny"
-unwrap_used = "warn"
+unwrap_used = "allow" # noisy restriction lint across examples, benches, test helpers, and validated internal invariants
 # shared-lints end
+assertions_on_constants = "allow" # tests use compile-time invariant checks and `assert!(false, ...)`
+chunks_exact_to_as_chunks = "allow" # pixel and buffer loops use `chunks_exact(N)` consistently for fixed and runtime strides
+cloned_ref_to_slice_refs = "allow" # single-element `&[v.clone()]` slice literals read more directly in tests
+collapsible_if = "allow" # nested `if` / `if let` blocks are often split intentionally for readability
+collapsible_match = "allow" # explicit `if` inside `match` arms avoids overly dense match guards
+enum_variant_names = "allow" # shared prefixes/postfixes clarify domain enum variants
+field_reassign_with_default = "allow" # mutating selected fields on `Default::default()` is clearer in builders and tests
+large_enum_variant = "allow" # scene, command, and CLI enums intentionally keep variants unboxed for locality
+len_zero = "allow" # explicit `len() > 0` / `len() >= 1` is clearer in numeric assertions and tests
+manual_is_multiple_of = "allow" # `x % n == 0` is idiomatic and immediately clear
+manual_range_contains = "allow" # explicit `lo <= x && x <= hi` bounds read more directly in math and layout code
+needless_borrows_for_generic_args = "allow" # `&expr` for `impl Into` / `AsRef` generic args is benign style noise
+needless_range_loop = "allow" # parallel-index loops over geometry and frame buffers are clearer by index
+ptr_arg = "allow" # internal helpers sometimes take `&mut Vec<T>` or `&String` directly
+result_large_err = "allow" # pairs with `large_enum_variant` for rich internal error payloads
+single_range_in_vec_init = "allow" # intentional single-range `[a..b]` / `vec![a..b]` fixtures in text and diff tests
+too_many_arguments = "allow" # graphics, shader, and layout helpers pass many geometric and style parameters
+type_complexity = "allow" # UI callbacks, animation tracks, and Lottie parsers use nested generic types
+wrong_self_convention = "allow" # internal `to_*` / `from_*` / `into_*` helpers intentionally borrow `self`

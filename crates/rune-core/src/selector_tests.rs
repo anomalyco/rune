@@ -521,6 +521,7 @@ fn adhoc_selector_reading_computed_detects_cycle_and_recovers() {
 
 #[test]
 fn const_cold_construction_size_clone_and_inspection() {
+    #[allow(clippy::declare_interior_mutable_const)]
     const EMPTY: Selector<u32> = Selector::new();
     thread_local! {
         static TLS_CACHE: Selector<String> = const { Selector::new() };

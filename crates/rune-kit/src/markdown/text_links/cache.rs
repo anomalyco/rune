@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::Hash;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::rc::{Rc, Weak};
 
 use crate::budget::Budget;
@@ -222,7 +222,7 @@ pub(super) fn store_row(key: (u64, u64), res: Option<RowRes>) -> Option<RowRes> 
 }
 
 fn edits_slice_bytes(list: &[Edits]) -> usize {
-    list.len() * size_of::<Edits>() + list.iter().map(|c| c.len() * size_of::<Edit>()).sum::<usize>()
+    size_of_val(list) + list.iter().map(|c| c.len() * size_of::<Edit>()).sum::<usize>()
 }
 
 fn inline_bytes(inl: &Inline) -> usize {

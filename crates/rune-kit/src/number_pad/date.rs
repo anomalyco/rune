@@ -368,7 +368,7 @@ fn date_prefix_feasible(
             return true;
         }
 
-        if y_lo + 1 <= y_hi - 1 {
+        if y_lo < y_hi - 1 {
             let max_d = if month == 2 && has_leap_year_in_range(y_lo + 1, y_hi - 1) {
                 29
             } else {
