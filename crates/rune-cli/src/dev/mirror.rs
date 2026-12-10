@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
 use crate::CliError;
+use crate::args::error_fmt;
 use crate::config::{canonical_or_self, find_workspace_root, parse_toml};
 use crate::glob;
 use crate::watch::{Snapshot, walk_files};
@@ -87,13 +88,13 @@ pub fn discover_layout(manifest_path: &Path) -> Result<ProjectLayout, CliError> 
         let text = match fs::read_to_string(&pkg_manifest) {
             Ok(text) => text,
             Err(err) if is_missing_or_dir(&err, &pkg_manifest) => {
-                return Err(CliError::new(format!(
+                return Err(error_fmt(format_args!(
                     "path dependency {} has no Cargo.toml",
                     pkg.display()
                 )));
             }
             Err(err) => {
-                return Err(CliError::new(format!(
+                return Err(error_fmt(format_args!(
                     "failed to read {}: {err}",
                     pkg_manifest.display()
                 )));
@@ -231,7 +232,7 @@ pub fn sync_generated_lockfile(
         Ok(bytes) => bytes,
         Err(err) if is_missing_or_dir(&err, &mirror_lock) => return Ok(false),
         Err(err) => {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "failed to read generated {}: {err}",
                 mirror_lock.display()
             )));
@@ -246,7 +247,7 @@ pub fn sync_generated_lockfile(
 pub fn prune_workspace_manifest(ws_toml: &str, staged_dirs: &[String]) -> Result<String, CliError> {
     let mut doc = ws_toml
         .parse::<DocumentMut>()
-        .map_err(|err| CliError::new(format!("invalid workspace Cargo.toml: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("invalid workspace Cargo.toml: {err}")))?;
 
     let Some(ws) = doc.get_mut("workspace").and_then(Item::as_table_like_mut) else {
         return Ok(ws_toml.to_string());
@@ -299,7 +300,7 @@ pub fn sync_mirror(
     snapshot: &Snapshot,
 ) -> Result<(), CliError> {
     fs::create_dir_all(mirror_dir).map_err(|err| {
-        CliError::new(format!(
+        error_fmt(format_args!(
             "failed to create mirror {}: {err}",
             mirror_dir.display()
         ))
@@ -323,7 +324,7 @@ pub fn sync_mirror(
         let dest = join_posix(mirror_dir, key);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                CliError::new(format!(
+                error_fmt(format_args!(
                     "failed to create {}: {err}",
                     parent.display()
                 ))
@@ -337,7 +338,7 @@ pub fn sync_mirror(
 
     let keys: Vec<&String> = snapshot.keys().collect();
     let json = serde_json::to_vec(&keys)
-        .map_err(|err| CliError::new(format!("failed to serialize mirror index: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("failed to serialize mirror index: {err}")))?;
     atomic_write(&inputs_manifest, &json)?;
     Ok(())
 }
@@ -352,7 +353,7 @@ fn is_missing_or_dir(err: &io::Error, path: &Path) -> bool {
 pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), CliError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|err| {
-            CliError::new(format!(
+            error_fmt(format_args!(
                 "failed to create {}: {err}",
                 parent.display()
             ))
@@ -363,10 +364,10 @@ pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), CliError> {
         dest.file_name().and_then(|s| s.to_str()).unwrap_or("file")
     ));
     fs::write(&tmp, bytes)
-        .map_err(|err| CliError::new(format!("failed to write {}: {err}", tmp.display())))?;
+        .map_err(|err| error_fmt(format_args!("failed to write {}: {err}", tmp.display())))?;
     fs::rename(&tmp, dest).map_err(|err| {
         fs::remove_file(&tmp).ok();
-        CliError::new(format!(
+        error_fmt(format_args!(
             "failed to replace {}: {err}",
             dest.display()
         ))

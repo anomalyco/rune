@@ -14,7 +14,8 @@ use serde_json::json;
 
 use crate::CliError;
 use crate::args::{
-    CaptureCommand, CaptureViewArgs, Command as CliCommand, split_flag, value_or_next,
+    CaptureCommand, CaptureViewArgs, Command as CliCommand, error_fmt, split_flag, usage_fmt,
+    value_or_next,
 };
 use crate::config::strip_windows_verbatim;
 
@@ -57,7 +58,7 @@ pub fn parse_view(args: &[String]) -> Result<CliCommand, CliError> {
                 "--dry-run" => dry_run = no_value(flag, inline).map(|()| true)?,
                 "--json" => json = no_value(flag, inline).map(|()| true)?,
                 other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
+                    return Err(usage_fmt(format_args!(
                         "unknown flag for `rune capture view`: {other}"
                     )));
                 }
@@ -80,7 +81,7 @@ pub fn parse_view(args: &[String]) -> Result<CliCommand, CliError> {
 
 fn set_path(path: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
     if path.is_some() {
-        return Err(CliError::usage(format!(
+        return Err(usage_fmt(format_args!(
             "unexpected extra argument for `rune capture view`: {raw}"
         )));
     }
@@ -90,7 +91,7 @@ fn set_path(path: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
 
 fn no_value(flag: &str, inline: Option<&str>) -> Result<(), CliError> {
     match inline {
-        Some(_) => Err(CliError::usage(format!("`{flag}` does not take a value"))),
+        Some(_) => Err(usage_fmt(format_args!("`{flag}` does not take a value"))),
         None => Ok(()),
     }
 }
@@ -103,14 +104,14 @@ fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
         return Ok(path.to_path_buf());
     }
     let cwd = env::current_dir()
-        .map_err(|e| CliError::new(format!("failed to resolve current directory: {e}")))?;
+        .map_err(|e| error_fmt(format_args!("failed to resolve current directory: {e}")))?;
     Ok(cwd.join(path))
 }
 
 #[cold]
 #[inline(never)]
 fn launch_plan_err(e: &dyn fmt::Display) -> CliError {
-    CliError::new(format!("failed to serialize launch plan: {e}"))
+    error_fmt(format_args!("failed to serialize launch plan: {e}"))
 }
 
 /// Executes `rune capture view`: validates the untrusted `.runecap` file first, resolves the
@@ -160,7 +161,7 @@ pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
         cmd.current_dir(dir);
     }
     let status = cmd.status().map_err(|e| {
-        CliError::new(format!(
+        error_fmt(format_args!(
             "failed to launch capture viewer ({}): {e}",
             plan.program.display()
         ))
@@ -208,7 +209,7 @@ pub fn resolve_launch_plan(
         Some(m) => {
             let resolved = absolutize_path(m)?;
             if resolved.is_dir() {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "`--manifest-path` must point to a Cargo.toml file, not a directory: {}",
                     resolved.display()
                 )));
@@ -226,7 +227,7 @@ pub fn resolve_launch_plan(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| {
-            CliError::new(format!(
+            error_fmt(format_args!(
                 "could not determine workspace directory for manifest {}",
                 manifest.display()
             ))
