@@ -443,9 +443,15 @@ impl El {
     }
     /// [`El::accepts_files`] for files with one of these extensions, compared without case.
     pub fn accepts_extensions(self, extensions: &[&str]) -> Self {
-        let extensions: Vec<String> = extensions.iter().map(|e| e.trim_start_matches('.').to_ascii_lowercase()).collect();
-        self.accepts_files(move |path| path.extension().and_then(|e| e.to_str())
-            .is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e))))
+        let extensions: Box<[Box<str>]> = extensions
+            .iter()
+            .map(|e| Box::<str>::from(e.trim_start_matches('.')))
+            .collect();
+        self.accepts_files(move |path| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        })
     }
     /// Decide whether this element takes a file drag as a whole, with read access to app state
     /// `&S` and every dragged path together. When `accepts` returns `false`, the whole drag is

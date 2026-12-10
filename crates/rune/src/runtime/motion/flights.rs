@@ -94,12 +94,17 @@ impl tracks::MotionState {
         root_dy: f32,
         scale: f32,
     ) {
-        let mut by_id: HashMap<Rc<str>, (usize, bool)> = HashMap::with_capacity_and_hasher(arrivals.len(), Default::default());
+        let mut by_id: HashMap<&str, (usize, bool, &Rc<str>)> =
+            HashMap::with_capacity_and_hasher(arrivals.len(), Default::default());
         for (key, i, arriving) in arrivals {
-            if by_id.insert(key.clone(), (*i, *arriving)).is_some() { self.warn_duplicate_match(commit, key); }
+            if by_id.insert(&**key, (*i, *arriving, key)).is_some() {
+                self.warn_duplicate_match(commit, key);
+            }
         }
-        let mut current: Vec<(Rc<str>, NodeId)> = by_id.iter().map(|(key, &(i, _))| (key.clone(), nodes[i].id)).collect();
-        current.sort_unstable_by_key(|(key, _)| by_id[key].0);
+        let mut ordered: Vec<(usize, &Rc<str>)> = by_id.values().map(|&(i, _, key)| (i, key)).collect();
+        ordered.sort_unstable_by_key(|&(i, _)| i);
+        let current: Vec<(Rc<str>, NodeId)> =
+            ordered.into_iter().map(|(i, key)| (Rc::clone(key), nodes[i].id)).collect();
         let old = std::mem::replace(&mut self.matched, current);
         // Under Reduce Motion the old one exits and the new one enters, each by its own
         // transition (a crossfade in place) and with the parents it leaves or enters with.
@@ -108,7 +113,7 @@ impl tracks::MotionState {
         let mut built_index: Option<HashMap<NodeId, usize>> = None;
         // Descendants first: matching an element unmounts its old subtree, matched ones included.
         for (key, from) in old.into_iter().rev() {
-            let Some(&(i, true)) = by_id.get(&key) else { continue };
+            let Some(&(i, true, _)) = by_id.get(&*key) else { continue };
             let to = nodes[i].id;
             let is_exiting = matches!(scene.phase(from), Some(PresencePhase::Exiting { .. }));
             if from == to || tree.node_index.contains_key(&from) || !scene.contains(from) || is_exiting { continue; }
@@ -483,7 +488,10 @@ impl tracks::MotionState {
         let message = || format!("duplicate matched id {key:?}: the last element in tree order is matched; give each element its own id");
         commit.push_key_warning(message);
         #[cfg(debug_assertions)]
-        if self.matched_warned.insert(key.clone()) { eprintln!("rune: {}", message()); }
+        if !self.matched_warned.contains(key) {
+            self.matched_warned.insert(key.clone());
+            eprintln!("rune: {}", message());
+        }
     }
 }
 

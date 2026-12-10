@@ -146,12 +146,11 @@ impl LeafGens {
         if self_len == 0 {
             *self = match other {
                 Self::Uniform(g) => Self::Uniform(g),
-                Self::Mixed(v) => {
-                    let mut out = Self::Mixed(if skip_first {
-                        v.into_iter().skip(1).collect()
-                    } else {
-                        v
-                    });
+                Self::Mixed(mut v) => {
+                    if skip_first && !v.is_empty() {
+                        v.drain(..1);
+                    }
+                    let mut out = Self::Mixed(v);
                     out.collapse();
                     out
                 }

@@ -76,6 +76,9 @@ pub(in crate::runtime) struct VelocityTrack {
     dir: i8,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VelocityTrack>() == 200);
+
 impl VelocityTrack {
     const EMPTY: Self = Self {
         t: [0.0; SAMPLES],

@@ -9,6 +9,8 @@
 //! All parked tables are flushed immediately on `CommitState::rest()` and
 //! `CommitState::clear_memo()`.
 
+use std::collections::VecDeque;
+
 use crate::el::virtual_list::{VirtualList, VirtualParkEnv};
 use crate::runtime::HashMap;
 
@@ -27,7 +29,7 @@ struct ParkedVirtual {
 /// plus temporary non-committing probe paths rolled back in `CommitState::discard_measured`.
 #[derive(Default)]
 pub(crate) struct RecentVirtuals {
-    entries: Vec<ParkedVirtual>,
+    entries: VecDeque<ParkedVirtual>,
     total_keys: usize,
     probe_paths: Vec<String>,
 }
@@ -51,11 +53,12 @@ impl RecentVirtuals {
             && (self.entries.len() >= RECENT_VIRTUALS_CAP
                 || self.total_keys.saturating_add(keys_len) > RECENT_VIRTUALS_MAX_KEYS)
         {
-            let evicted = self.entries.remove(0);
-            self.total_keys = self.total_keys.saturating_sub(evicted.list.keys.len());
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_keys = self.total_keys.saturating_sub(evicted.list.keys.len());
+            }
         }
         self.total_keys += keys_len;
-        self.entries.push(ParkedVirtual { path, list });
+        self.entries.push_back(ParkedVirtual { path, list });
     }
 
     /// Pops a parked table for `path` and marks it `restored_pending` for the active commit,
@@ -68,7 +71,7 @@ impl RecentVirtuals {
         env: VirtualParkEnv,
     ) -> Option<VirtualList> {
         let idx = self.entries.iter().position(|e| e.path == path)?;
-        let mut entry = self.entries.remove(idx);
+        let mut entry = self.entries.remove(idx)?;
         self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
         entry.list.mark_restored(horizontal, env);
         Some(entry.list)
@@ -127,8 +130,9 @@ impl RecentVirtuals {
     }
 
     fn remove_path(&mut self, path: &str) {
-        if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
-            let old = self.entries.remove(idx);
+        if let Some(idx) = self.entries.iter().position(|e| e.path == path)
+            && let Some(old) = self.entries.remove(idx)
+        {
             self.total_keys = self.total_keys.saturating_sub(old.list.keys.len());
         }
     }

@@ -212,20 +212,18 @@ pub(crate) fn normalize_margin(raw: [f32; 4]) -> [f32; 4] {
 }
 
 pub(crate) fn normalize_thresholds(raw: &[f32]) -> Vec<f32> {
-    let mut out: Vec<f32> = raw
-        .iter()
-        .copied()
-        .filter(|t| t.is_finite())
-        .map(|t| {
+    let mut out: Vec<f32> = Vec::with_capacity(raw.len().max(1));
+    for &t in raw {
+        if t.is_finite() {
             let c = t.clamp(0.0, 1.0);
-            if c == 0.0 { 0.0 } else { c }
-        })
-        .collect();
+            out.push(if c == 0.0 { 0.0 } else { c });
+        }
+    }
     if out.is_empty() {
         out.push(0.0);
         return out;
     }
-    out.sort_by(f32::total_cmp);
+    out.sort_unstable_by(f32::total_cmp);
     out.dedup_by(|a, b| a.to_bits() == b.to_bits());
     out
 }

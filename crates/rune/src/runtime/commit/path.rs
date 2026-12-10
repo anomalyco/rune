@@ -229,7 +229,9 @@ pub(in crate::runtime) fn keyed_scope(path: &str) -> String {
     let mut out = String::new();
     for seg in path.split('/') {
         let Some(k) = decode_key_segment(seg) else { continue };
-        if !out.is_empty() {
+        if out.is_empty() {
+            out.reserve(path.len());
+        } else {
             out.push('/');
         }
         out.push_str(&k);
