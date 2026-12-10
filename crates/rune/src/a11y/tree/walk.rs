@@ -5,14 +5,22 @@ use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 use super::super::key_index::Relations;
 use super::super::node::{self, A11yModalMask};
 use super::super::{roles, text};
-use super::{ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, WalkView, element_id, hash_str, link_id, live_muted, mix, rect, round, scroll};
+use super::{
+    ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, WalkView, element_id, hash_str, link_id,
+    live_muted, mix, rect, round, scroll,
+};
 use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;
 
 /// Own-node text/label hash folded bottom-up by `node::content_prints`.
 #[inline]
 pub(in crate::a11y) fn own_content_print(n: &Node) -> u64 {
-    if n.a11y.hidden || n.hidden || n.role() == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
+    if n.a11y.hidden
+        || n.hidden
+        || n.role() == "list-marker"
+        || n.vis.opacity <= 0.01
+        || n.is_secure()
+    {
         0
     } else if let Some(l) = n.label.as_deref() {
         hash_str(l)
@@ -26,7 +34,7 @@ pub(in crate::a11y) fn own_content_print(n: &Node) -> u64 {
 /// Associative `size_of_set` merge for ordered-set containers: keeps the last item achieving the
 /// minimum hierarchical `level` (`u32::MAX` when unset).
 #[inline]
-pub(super) fn merge_set_size(dst: &mut Option<(usize, u32)>, incoming: (usize, u32)) {
+pub(super) fn merge_set_size<T: Copy>(dst: &mut Option<(T, u32)>, incoming: (T, u32)) {
     if dst.is_none_or(|(_, cur)| incoming.1 <= cur) {
         *dst = Some(incoming);
     }
@@ -71,30 +79,71 @@ fn repeats_control(
     spoken: &mut rustc_hash::FxHashMap<usize, Option<String>>,
     rels: &Relations<'_>,
 ) -> bool {
-    let Some(c) = slot.element.filter(|_| roles::leaf_control(slot.role)) else { return false };
+    let Some(c) = slot.element.filter(|_| roles::leaf_control(slot.role)) else {
+        return false;
+    };
     let n = &view.nodes()[i];
-    if n.is_secure() || n.input.is_some() || view.can_focus(i) || n.handlers.get().is_some_and(|h| h.has_primary())
-        || n.a11y.more.as_deref().is_some_and(|m| m.proxy.focused || m.proxy.actions.is_some_and(|bits| bits.contains(&true)))
-    { return false; }
-    let Some(name) = spoken.entry(c).or_insert_with(|| control_words(view, c, slot.role, rels)).as_deref() else { return false };
+    if n.is_secure()
+        || n.input.is_some()
+        || view.can_focus(i)
+        || n.handlers.get().is_some_and(|h| h.has_primary())
+        || n.a11y.more.as_deref().is_some_and(|m| {
+            m.proxy.focused || m.proxy.actions.is_some_and(|bits| bits.contains(&true))
+        })
+    {
+        return false;
+    }
+    let Some(name) = spoken
+        .entry(c)
+        .or_insert_with(|| control_words(view, c, slot.role, rels))
+        .as_deref()
+    else {
+        return false;
+    };
     match n.text_spec() {
         Some(t) => {
             let spoken_txt = text::spoken_text(t);
             let words = spoken_txt.trim();
-            let named_icon = t.cold.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.replace.is_none() && b.label.is_some()));
+            let named_icon = t.cold.pills.iter().any(|p| {
+                p.bare
+                    .as_deref()
+                    .is_some_and(|b| b.replace.is_none() && b.label.is_some())
+            });
             !words.is_empty() && t.cold.links.is_empty() && !named_icon && name.contains(words)
         }
-        None => n.label.as_deref().is_none_or(|l| l.trim().is_empty() || name.contains(l.trim())) && n.vis.grid.is_none(),
+        None => {
+            n.label
+                .as_deref()
+                .is_none_or(|l| l.trim().is_empty() || name.contains(l.trim()))
+                && n.vis.grid.is_none()
+        }
     }
 }
 
 /// What control `c` says as its name, when the tree doesn't need its content to say it
 /// (AccessKit names an unlabelled button from the texts inside it, so those stay).
-fn control_words(view: SemanticView<'_>, c: usize, role: Role, rels: &Relations<'_>) -> Option<String> {
+fn control_words(
+    view: SemanticView<'_>,
+    c: usize,
+    role: Role,
+    rels: &Relations<'_>,
+) -> Option<String> {
     let n = &view.nodes()[c];
-    if n.is_secure() { return None; }
-    n.label.as_deref().filter(|l| !l.trim().is_empty()).map(str::to_owned)
-        .or_else(|| n.a11y.more.as_deref().and_then(|m| m.labelled_by.as_deref()).and_then(|k| rels.keyed(view, c, k)).map(|j| node::words(view, j)))
+    if n.is_secure() {
+        return None;
+    }
+    n.label
+        .as_deref()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            n.a11y
+                .more
+                .as_deref()
+                .and_then(|m| m.labelled_by.as_deref())
+                .and_then(|k| rels.keyed(view, c, k))
+                .map(|j| node::words(view, j))
+        })
         .or_else(|| roles::named_from_content(role).then(|| node::words(view, c)))
         .filter(|w| !w.trim().is_empty())
         .or_else(|| {
@@ -119,23 +168,43 @@ pub(super) fn visit_node(
     w.in_sticky = w.in_sticky || view.has_anchor(i) || (ctx.has_sticky && view.has_sticky_at(i));
     w.secure = w.secure || n.is_secure();
     if !w.gone {
-        w.gone = n.is_moved_stub() || n.a11y.hidden || n.hidden || n.vis.opacity <= 0.01 || view.is_exiting(n.id)
+        w.gone = n.is_moved_stub()
+            || n.a11y.hidden
+            || n.hidden
+            || n.vis.opacity <= 0.01
+            || view.is_exiting(n.id)
             || !view.scene_contains(n.id)
             || crate::runtime::is_elided_inline_child(nodes, i);
     }
     if !w.gone && !w.modal_gone {
         w.modal_gone = ctx.modal_mask.is_some_and(|m| !m.visible(i));
     }
-    if w.modal_gone && !w.gone && let Some(sig) = node::live_sig(view, i, content_print, ctx.rels) {
+    if w.modal_gone
+        && !w.gone
+        && let Some(sig) = node::live_sig(view, i, content_print, ctx.rels)
+    {
         out.modal_hidden_live.push((element_id(n.id).0, sig));
     }
-    let resolved_role = if w.gone || w.modal_gone { None } else { node::role(view, i) };
-    let Some(resolved_role) = resolved_role.filter(|_| !repeats_control(view, i, &out.slots[w.slot], out.spoken, ctx.rels)) else {
-        return VisitResult { emitted: false, set_size_for_parent: None, proxy_focus: None };
+    let resolved_role = if w.gone || w.modal_gone {
+        None
+    } else {
+        node::role(view, i)
+    };
+    let Some(resolved_role) = resolved_role
+        .filter(|_| !repeats_control(view, i, &out.slots[w.slot], out.spoken, ctx.rels))
+    else {
+        return VisitResult {
+            emitted: false,
+            set_size_for_parent: None,
+            proxy_focus: None,
+        };
     };
     let id = element_id(n.id);
     let live_sig = node::live_sig(view, i, content_print, ctx.rels);
-    let mut print = mix(node::print(view, i, resolved_role, w, ctx.rels), content_print);
+    let mut print = mix(
+        node::print(view, i, resolved_role, w, ctx.rels),
+        content_print,
+    );
     let parent_slot_idx = w.slot;
     let parent_slot = &out.slots[parent_slot_idx];
     let parent_role = parent_slot.role;
@@ -151,7 +220,9 @@ pub(super) fn visit_node(
             print = mix(print, list.keys.len() as u64 + 1);
         }
     }
-    let virtual_pos = is_set_item.then(|| virtual_set_pos(view, i, parent_role)).flatten();
+    let virtual_pos = is_set_item
+        .then(|| virtual_set_pos(view, i, parent_role))
+        .flatten();
     if let Some((pos, _, _)) = virtual_pos
         && n.a11y.more.as_ref().and_then(|m| m.set).is_none()
     {
@@ -178,12 +249,21 @@ pub(super) fn visit_node(
         out.scrollers.push((i, *w));
     } else if w.in_sticky {
         let d = view.drawn()[i];
-        out.sticky_nodes.push((i, [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]]));
+        out.sticky_nodes.push((
+            i,
+            [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]],
+        ));
     }
     if text::uses_long_field(view, i) {
-        out.long_fields.push((i, *w, text::lines_box_print(view, i, w)));
+        out.long_fields
+            .push((i, *w, text::lines_box_print(view, i, w)));
     }
-    let explicit_size = n.a11y.more.as_ref().and_then(|m| m.set).map(|(_, size)| size);
+    let explicit_size = n
+        .a11y
+        .more
+        .as_ref()
+        .and_then(|m| m.set)
+        .map(|(_, size)| size);
     let callback_size = virtual_pos
         .filter(|&(_, _, from_cb)| from_cb && parent_element == n.parent())
         .and_then(|(_, size, _)| size);
@@ -202,31 +282,73 @@ pub(super) fn visit_node(
         node_proxy_focus = Some(id);
     }
     if ctx.focused == Some(i) {
-        *out.focus = view.link_focus().filter(|&k| n.text().is_some_and(|t| k < t.cold.links.len()))
+        *out.focus = view
+            .link_focus()
+            .filter(|&k| n.text().is_some_and(|t| k < t.cold.links.len()))
             .map_or(id, |k| link_id(n.id, k));
     }
-    out.slots.push(Slot { id, element: Some(i), walk: *w, role: resolved_role, print, live_sig, set_size: None });
+    out.slots.push(Slot {
+        id,
+        element: Some(i),
+        walk: *w,
+        role: resolved_role,
+        print,
+        live_sig,
+        set_size: None,
+    });
     w.slot = out.slots.len() - 1;
-    VisitResult { emitted: true, set_size_for_parent, proxy_focus: node_proxy_focus }
+    VisitResult {
+        emitted: true,
+        set_size_for_parent,
+        proxy_focus: node_proxy_focus,
+    }
 }
 
 /// Root slot's base fingerprint from viewport, scale, tooltip, window title, and announcer.
 pub(super) fn root_print(view: SemanticView<'_>) -> u64 {
-    let tip = view.help_tooltip().map_or(0, |(t, r)| mix(hash_str(t), r.iter().fold(0, |h, v| mix(h, v.to_bits() as u64))));
+    let tip = view.help_tooltip().map_or(0, |(t, r)| {
+        mix(
+            hash_str(t),
+            r.iter().fold(0, |h, v| mix(h, v.to_bits() as u64)),
+        )
+    });
     let title = view.window_title().map_or(0, hash_str);
     let said = u64::from(view.announcement().said());
     let vp = view.viewport();
-    [vp.0.to_bits() as u64, vp.1.to_bits() as u64, view.scale().to_bits() as u64, tip, title, said]
-        .into_iter().fold(0, mix)
+    [
+        vp.0.to_bits() as u64,
+        vp.1.to_bits() as u64,
+        view.scale().to_bits() as u64,
+        tip,
+        title,
+        said,
+    ]
+    .into_iter()
+    .fold(0, mix)
 }
 
 /// One pass over the elements: which are nodes, where they sit, and their fingerprints.
-pub(super) fn walk(view: SemanticView<'_>, modal_mask: Option<&A11yModalMask>, rels: &Relations<'_>) -> Found {
+pub(super) fn walk(
+    view: SemanticView<'_>,
+    modal_mask: Option<&A11yModalMask>,
+    rels: &Relations<'_>,
+) -> Found {
     let nodes = view.nodes();
     let n_nodes = nodes.len();
     let mut slots = Vec::with_capacity(n_nodes / 2 + 2);
-    let root_walk = Walk { clip_y: [0.0, view.viewport().1], ..Walk::default() };
-    slots.push(Slot { id: ROOT, element: None, walk: root_walk, role: Role::Window, print: 0, live_sig: None, set_size: None });
+    let root_walk = Walk {
+        clip_y: [0.0, view.viewport().1],
+        ..Walk::default()
+    };
+    slots.push(Slot {
+        id: ROOT,
+        element: None,
+        walk: root_walk,
+        role: Role::Window,
+        print: 0,
+        live_sig: None,
+        set_size: None,
+    });
     let mut kids = Vec::with_capacity(n_nodes / 2 + 2);
     let mut walk_buf = vec![root_walk; n_nodes];
     let mut scrollers = Vec::new();
@@ -235,7 +357,12 @@ pub(super) fn walk(view: SemanticView<'_>, modal_mask: Option<&A11yModalMask>, r
     let mut modal_hidden_live = Vec::new();
     let mut focus = ROOT;
     let mut proxy_focus = None;
-    let ctx = WalkCtx { modal_mask, rels, focused: view.focused_index(), has_sticky: view.has_sticky() };
+    let ctx = WalkCtx {
+        modal_mask,
+        rels,
+        focused: view.focused_index(),
+        has_sticky: view.has_sticky(),
+    };
     let content = node::content_prints(view);
     let mut spoken = rustc_hash::FxHashMap::default();
     let mut out = WalkOut {
@@ -254,8 +381,13 @@ pub(super) fn walk(view: SemanticView<'_>, modal_mask: Option<&A11yModalMask>, r
     for i in 0..n_nodes {
         let n = &nodes[i];
         let up = n.parent().map_or(root_walk, |p| walk_buf[p]);
-        let mut w = Walk { gone: up.gone || up.secure, ..up };
-        if let Some(p) = n.parent() { scroll::enter(view, p, &mut w); }
+        let mut w = Walk {
+            gone: up.gone || up.secure,
+            ..up
+        };
+        if let Some(p) = n.parent() {
+            scroll::enter(view, p, &mut w);
+        }
         let content_print = content.get(i).copied().unwrap_or(0);
         visit_node(view, i, &mut w, content_print, &ctx, &mut out);
         walk_buf[i] = w;
@@ -263,11 +395,25 @@ pub(super) fn walk(view: SemanticView<'_>, modal_mask: Option<&A11yModalMask>, r
     slots[0].print = root_print(view);
     // Each node's children and set size are part of what it shows.
     let mut kid_prints = vec![0u64; slots.len()];
-    for &(parent, id) in &kids { kid_prints[parent] = mix(kid_prints[parent], id.0); }
-    for (k, s) in slots.iter_mut().enumerate() {
-        s.print = mix(mix(s.print, kid_prints[k]), s.set_size.map_or(0, |(n, _)| n as u64 + 1));
+    for &(parent, id) in &kids {
+        kid_prints[parent] = mix(kid_prints[parent], id.0);
     }
-    Found { slots, kids, focus: proxy_focus.unwrap_or(focus), proxy_focus, scrollers, sticky_nodes, long_fields, modal_hidden_live }
+    for (k, s) in slots.iter_mut().enumerate() {
+        s.print = mix(
+            mix(s.print, kid_prints[k]),
+            s.set_size.map_or(0, |(n, _)| n as u64 + 1),
+        );
+    }
+    Found {
+        slots,
+        kids,
+        focus: proxy_focus.unwrap_or(focus),
+        proxy_focus,
+        scrollers,
+        sticky_nodes,
+        long_fields,
+        modal_hidden_live,
+    }
 }
 
 /// The nodes of `found` whose `changed` flag is set, built, with their lines and links:
@@ -294,19 +440,32 @@ pub(super) fn build(
     if changed_count > 0 {
         for &(parent, id) in found.kids {
             let b = slot_bucket[parent];
-            if b != u32::MAX { children[b as usize].push(id); }
+            if b != u32::MAX {
+                children[b as usize].push(id);
+            }
         }
     }
     let mut out = Vec::with_capacity(changed_count);
     for (k, s) in found.slots.iter().enumerate().filter(|(k, _)| changed[*k]) {
         let bucket = slot_bucket[k] as usize;
-        let slot_print = if live_muted(view, s.id) { mix(s.print, 1) } else { s.print };
+        let slot_print = if live_muted(view, s.id) {
+            mix(s.print, 1)
+        } else {
+            s.print
+        };
         let Some(i) = s.element else {
             let mut root = AkNode::new(Role::Window);
             root.set_transform(Affine::scale(f64::from(view.scale())));
-            root.set_bounds(AkRect { x0: 0.0, y0: 0.0, x1: round(f64::from(vp.0)), y1: round(f64::from(vp.1)) });
+            root.set_bounds(AkRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: round(f64::from(vp.0)),
+                y1: round(f64::from(vp.1)),
+            });
             let title = view.window_title().unwrap_or(fallback_name);
-            if !title.is_empty() { root.set_label(title); }
+            if !title.is_empty() {
+                root.set_label(title);
+            }
             let mut kids = std::mem::take(&mut children[bucket]);
             // Rune draws `El::help` tooltips itself off macOS: the one showing is the root's child.
             if let Some((tip, r)) = view.help_tooltip() {
@@ -320,12 +479,25 @@ pub(super) fn build(
             // that appeared.
             let mut ann_node = AkNode::new(Role::Status);
             let (words, how) = view.announcement().words().unwrap_or_default();
-            if !words.is_empty() && !hold_words { ann_node.set_label(words); }
-            ann_node.set_live(if how == crate::LiveRegion::Assertive { accesskit::Live::Assertive } else { accesskit::Live::Polite });
-            ann_node.set_bounds(AkRect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 });
+            if !words.is_empty() && !hold_words {
+                ann_node.set_label(words);
+            }
+            ann_node.set_live(if how == crate::LiveRegion::Assertive {
+                accesskit::Live::Assertive
+            } else {
+                accesskit::Live::Polite
+            });
+            ann_node.set_bounds(AkRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 1.0,
+            });
             kids.push(ANNOUNCER);
             out.push((ANNOUNCER, ann_node, s.print));
-            if let Some((size, _)) = s.set_size { root.set_size_of_set(size); }
+            if let Some((size, _)) = s.set_size {
+                root.set_size_of_set(size);
+            }
             root.set_children(kids);
             out.push((ROOT, root, s.print));
             continue;
@@ -338,7 +510,11 @@ pub(super) fn build(
         if s.role == Role::ListItem
             && parent_role == Role::List
             && parent_slot.element.is_some_and(|p| {
-                nodes[p].a11y.more.as_deref().is_some_and(|m| m.list_start.is_some())
+                nodes[p]
+                    .a11y
+                    .more
+                    .as_deref()
+                    .is_some_and(|m| m.list_start.is_some())
             })
         {
             built.set_list_style(accesskit::ListStyle::Numeric);
@@ -352,8 +528,12 @@ pub(super) fn build(
             }
         }
         // An app's own place in the set or table wins over the virtual list's index.
-        let virtual_pos = is_set_item.then(|| virtual_set_pos(view, i, parent_role)).flatten();
-        if let Some((pos, _, _)) = virtual_pos && built.position_in_set().is_none() {
+        let virtual_pos = is_set_item
+            .then(|| virtual_set_pos(view, i, parent_role))
+            .flatten();
+        if let Some((pos, _, _)) = virtual_pos
+            && built.position_in_set().is_none()
+        {
             built.set_position_in_set(pos.saturating_sub(1));
         }
         if s.role == Role::Row
@@ -375,7 +555,9 @@ pub(super) fn build(
         ) {
             built.set_size_of_set(size);
         }
-        if let Some((size, _)) = s.set_size { built.set_size_of_set(size); }
+        if let Some((size, _)) = s.set_size {
+            built.set_size_of_set(size);
+        }
         // Its text's lines and links come first, then its element children.
         let mut text_out = vec![(s.id, built)];
         text::text_nodes(view, i, &s.walk, &mut text_out);
@@ -407,7 +589,11 @@ fn virtual_container_set_size(
     if !roles::ordered_set(role) || list.set_pos.is_some() {
         return None;
     }
-    Some(list.eager_set_items.as_ref().map_or(list.keys.len(), |e| e.total(true)))
+    Some(
+        list.eager_set_items
+            .as_ref()
+            .map_or(list.keys.len(), |e| e.total(true)),
+    )
 }
 
 /// Resolved 1-based `(position, optional_size, from_callback)` for direct virtual row `i`,
@@ -449,13 +635,22 @@ fn item_set_size(
         return None;
     }
     let n = &view.nodes()[i];
-    let explicit = n.a11y.more.as_ref().and_then(|m| m.set).map(|(_, size)| size);
+    let explicit = n
+        .a11y
+        .more
+        .as_ref()
+        .and_then(|m| m.set)
+        .map(|(_, size)| size);
     let (virtual_len, from_callback) = virtual_size.unwrap_or((None, false));
     if n.a11y.level.is_some() {
         return explicit.or_else(|| from_callback.then_some(virtual_len).flatten());
     }
     if roles::ordered_set(parent_role) {
-        return if explicit.is_some() || parent_element == n.parent() { None } else { virtual_len };
+        return if explicit.is_some() || parent_element == n.parent() {
+            None
+        } else {
+            virtual_len
+        };
     }
     explicit.or(virtual_len)
 }

@@ -20,7 +20,36 @@ use crate::runtime::semantic::SemanticView;
 /// `selector` and each suffix of it after a `/`: the literal `Node::key` values that
 /// [`crate::flight::selects`] can match for `selector`.
 fn tails(selector: &str) -> impl Iterator<Item = &str> {
-    std::iter::once(selector).chain(selector.match_indices('/').map(|(at, _)| &selector[at + 1..]))
+    std::iter::once(selector).chain(
+        selector
+            .match_indices('/')
+            .map(|(at, _)| &selector[at + 1..]),
+    )
+}
+
+/// Niche-packed `u32` node index or count (`val + 1`, covering `0..u32::MAX as usize`) so
+/// `Option<NodeIx>` occupies 4 bytes instead of 16 bytes on 64-bit targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub(in crate::a11y) struct NodeIx(std::num::NonZeroU32);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Option<NodeIx>>() == 4);
+
+impl NodeIx {
+    #[inline]
+    pub(in crate::a11y) fn from_usize(v: usize) -> Option<Self> {
+        u32::try_from(v)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .and_then(std::num::NonZeroU32::new)
+            .map(Self)
+    }
+
+    #[inline]
+    pub(in crate::a11y) const fn get(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
 }
 
 /// Pre-resolved targets for one node's keyed relations (`labelled_by`, `described_by`,
@@ -29,18 +58,23 @@ fn tails(selector: &str) -> impl Iterator<Item = &str> {
 /// full `KeyIndex`.
 #[derive(Clone, Default)]
 pub(super) struct ResolvedRels {
-    labelled_by: Option<usize>,
-    described_by: Option<usize>,
-    controls: Option<usize>,
-    owns: Option<usize>,
-    active_descendant: Option<usize>,
-    portal_owned: Box<[usize]>,
+    portal_owned: Box<[u32]>,
+    labelled_by: Option<NodeIx>,
+    described_by: Option<NodeIx>,
+    controls: Option<NodeIx>,
+    owns: Option<NodeIx>,
+    active_descendant: Option<NodeIx>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ResolvedRels>() <= 40);
 
 impl ResolvedRels {
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
-        self.portal_owned.len().saturating_mul(std::mem::size_of::<usize>())
+        self.portal_owned
+            .len()
+            .saturating_mul(std::mem::size_of::<u32>())
     }
 }
 
@@ -72,7 +106,10 @@ impl<'a> Relations<'a> {
 
     /// Context that computes neither [`KeyIndex`] nor [`A11yModalMask`] unless a relation is
     /// actually queried.
-    #[cfg_attr(not(any(debug_assertions, target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(debug_assertions, target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
     #[inline]
     pub(super) fn lazy() -> Self {
         Self {
@@ -95,7 +132,11 @@ impl<'a> Relations<'a> {
 
     /// Resolves and snapshots any keyed or portal relations declared on node `i`, returning
     /// `None` when the node declares no relations (avoiding `KeyIndex` construction).
-    pub(super) fn resolve_node(view: SemanticView<'_>, i: usize, rels: &Self) -> Option<ResolvedRels> {
+    pub(super) fn resolve_node(
+        view: SemanticView<'_>,
+        i: usize,
+        rels: &Self,
+    ) -> Option<ResolvedRels> {
         let n = view.nodes().get(i)?;
         let more = n.a11y.more.as_deref();
         let has_rel = n.owns_portal()
@@ -111,21 +152,29 @@ impl<'a> Relations<'a> {
         }
         let labelled_by = more
             .and_then(|m| m.labelled_by.as_deref())
-            .and_then(|k| rels.keyed(view, i, k));
+            .and_then(|k| rels.keyed(view, i, k))
+            .and_then(NodeIx::from_usize);
         let described_by = more
             .and_then(|m| m.described_by.as_deref())
-            .and_then(|k| rels.keyed(view, i, k));
+            .and_then(|k| rels.keyed(view, i, k))
+            .and_then(NodeIx::from_usize);
         let controls = more
             .and_then(|m| m.controls.as_deref())
-            .and_then(|k| rels.related_target(view, i, k));
+            .and_then(|k| rels.related_target(view, i, k))
+            .and_then(NodeIx::from_usize);
         let owns = more
             .and_then(|m| m.owns.as_deref())
-            .and_then(|k| rels.related_target(view, i, k));
+            .and_then(|k| rels.related_target(view, i, k))
+            .and_then(NodeIx::from_usize);
         let active_descendant = more
             .and_then(|m| m.active.as_deref())
-            .and_then(|_| rels.active_descendant(view, i));
+            .and_then(|_| rels.active_descendant(view, i))
+            .and_then(NodeIx::from_usize);
         let portal_owned = if n.owns_portal() && !n.is_secure() {
-            rels.portal_owned(view, i).into_boxed_slice()
+            rels.portal_owned(view, i)
+                .into_iter()
+                .filter_map(|idx| u32::try_from(idx).ok())
+                .collect()
         } else {
             Box::new([])
         };
@@ -170,10 +219,15 @@ impl<'a> Relations<'a> {
     /// descendants instead of emitting a dangling id.
     pub(super) fn portal_owned(&self, view: SemanticView<'_>, i: usize) -> Vec<usize> {
         if let Some(map) = self.precomputed {
-            return map.get(&i).map(|r| r.portal_owned.to_vec()).unwrap_or_default();
+            return map
+                .get(&i)
+                .map(|r| r.portal_owned.iter().map(|&idx| idx as usize).collect())
+                .unwrap_or_default();
         }
         let nodes = view.nodes();
-        let Some(owner_node) = nodes.get(i) else { return Vec::new() };
+        let Some(owner_node) = nodes.get(i) else {
+            return Vec::new();
+        };
         if !owner_node.owns_portal() {
             return Vec::new();
         }
@@ -235,8 +289,12 @@ impl<'a> Relations<'a> {
         if let Some(map) = self.precomputed {
             let r = map.get(&i)?;
             let m = view.nodes().get(i)?.a11y.more.as_deref()?;
-            if m.labelled_by.as_deref() == Some(key) { return r.labelled_by; }
-            if m.described_by.as_deref() == Some(key) { return r.described_by; }
+            if m.labelled_by.as_deref() == Some(key) {
+                return r.labelled_by.map(NodeIx::get);
+            }
+            if m.described_by.as_deref() == Some(key) {
+                return r.described_by.map(NodeIx::get);
+            }
             return None;
         }
         let index = self.get_index(view);
@@ -257,11 +315,19 @@ impl<'a> Relations<'a> {
     /// Indexed equivalent of [`node::active_descendant`]: `i`'s own subtree first, falling back to
     /// `live_named(key)`.
     pub(super) fn active_descendant(&self, view: SemanticView<'_>, i: usize) -> Option<usize> {
-        let Some(key) = view.nodes()[i].a11y.more.as_deref().and_then(|m| m.active.as_deref()) else {
+        let Some(key) = view.nodes()[i]
+            .a11y
+            .more
+            .as_deref()
+            .and_then(|m| m.active.as_deref())
+        else {
             return text::caret_active_descendant(view, i);
         };
         if let Some(map) = self.precomputed {
-            return map.get(&i).and_then(|r| r.active_descendant);
+            return map
+                .get(&i)
+                .and_then(|r| r.active_descendant)
+                .map(NodeIx::get);
         }
         let index = self.get_index(view);
         let end = index.ends[i];
@@ -273,15 +339,24 @@ impl<'a> Relations<'a> {
     /// Indexed equivalent of [`node::related_target`]: nearest scope starting at `i`'s own subtree
     /// then enclosing ancestors, falling back to `live_named(key)`, requiring the resolved node to
     /// be live, distinct from `i`, and in the accessibility tree.
-    pub(super) fn related_target(&self, view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
+    pub(super) fn related_target(
+        &self,
+        view: SemanticView<'_>,
+        i: usize,
+        key: &str,
+    ) -> Option<usize> {
         if key.is_empty() {
             return None;
         }
         if let Some(map) = self.precomputed {
             let r = map.get(&i)?;
             let m = view.nodes().get(i)?.a11y.more.as_deref()?;
-            if m.controls.as_deref() == Some(key) { return r.controls; }
-            if m.owns.as_deref() == Some(key) { return r.owns; }
+            if m.controls.as_deref() == Some(key) {
+                return r.controls.map(NodeIx::get);
+            }
+            if m.owns.as_deref() == Some(key) {
+                return r.owns.map(NodeIx::get);
+            }
             return None;
         }
         let index = self.get_index(view);
@@ -290,13 +365,17 @@ impl<'a> Relations<'a> {
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
             let end = index.ends[s];
-            if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| j != i && self.in_tree(view, j)) {
+            if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| {
+                j != i && self.in_tree(view, j)
+            }) {
                 return Some(j);
             }
             skip = Some((s + 1, end));
             scope = nodes[s].parent();
         }
-        index.live_named(view, key).filter(|&j| j != i && self.in_tree(view, j))
+        index
+            .live_named(view, key)
+            .filter(|&j| j != i && self.in_tree(view, j))
     }
 
     #[cfg(test)]
@@ -332,12 +411,16 @@ impl KeyIndex {
         let mut ends: Vec<usize> = (1..=n_nodes).collect();
         let mut open: Vec<usize> = Vec::new();
         let has_exiting = view.has_exiting();
-        let mut exiting = if has_exiting { vec![false; n_nodes] } else { Vec::new() };
+        let mut exiting = if has_exiting {
+            vec![false; n_nodes]
+        } else {
+            Vec::new()
+        };
         let mut unmounted = vec![false; n_nodes];
         let mut by_key: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
         for (i, n) in nodes.iter().enumerate() {
-            let is_exit = has_exiting
-                && (view.is_exiting(n.id) || n.parent().is_some_and(|p| exiting[p]));
+            let is_exit =
+                has_exiting && (view.is_exiting(n.id) || n.parent().is_some_and(|p| exiting[p]));
             if is_exit {
                 exiting[i] = true;
             }
@@ -374,8 +457,13 @@ impl KeyIndex {
     fn build_paths(view: SemanticView<'_>) -> FxHashMap<u64, Vec<usize>> {
         let nodes = view.nodes();
         let has_exiting = view.has_exiting();
-        let mut exiting = if has_exiting { vec![false; nodes.len()] } else { Vec::new() };
-        let mut by_path: FxHashMap<u64, Vec<usize>> = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+        let mut exiting = if has_exiting {
+            vec![false; nodes.len()]
+        } else {
+            Vec::new()
+        };
+        let mut by_path: FxHashMap<u64, Vec<usize>> =
+            FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
         for (i, n) in nodes.iter().enumerate() {
             if has_exiting && (view.is_exiting(n.id) || n.parent().is_some_and(|p| exiting[p])) {
                 exiting[i] = true;
@@ -406,20 +494,28 @@ impl KeyIndex {
         // indexed in `by_key`).
         if !selector.is_empty() && !selector.contains('/') && !selector.starts_with('#') {
             let slice = self.by_key.get(&hash_str(selector))?;
-            return first_in_slice(slice, start, end, skip, |j| nodes[j].named(selector) && pred(j));
+            return first_in_slice(slice, start, end, skip, |j| {
+                nodes[j].named(selector) && pred(j)
+            });
         }
         let mut best: Option<usize> = None;
         for tail in tails(selector) {
-            let Some(slice) = self.by_key.get(&hash_str(tail)) else { continue };
+            let Some(slice) = self.by_key.get(&hash_str(tail)) else {
+                continue;
+            };
             let limit = best.unwrap_or(end);
-            if let Some(j) = first_in_slice(slice, start, limit, skip, |j| nodes[j].named(selector) && pred(j)) {
+            if let Some(j) = first_in_slice(slice, start, limit, skip, |j| {
+                nodes[j].named(selector) && pred(j)
+            }) {
                 best = Some(j);
             }
         }
         let by_path = self.by_path.get_or_init(|| Self::build_paths(view));
         if let Some(slice) = by_path.get(&hash_str(selector)) {
             let limit = best.unwrap_or(end);
-            if let Some(j) = first_in_slice(slice, start, limit, skip, |j| nodes[j].named(selector) && pred(j)) {
+            if let Some(j) = first_in_slice(slice, start, limit, skip, |j| {
+                nodes[j].named(selector) && pred(j)
+            }) {
                 best = Some(j);
             }
         }
@@ -433,7 +529,10 @@ impl KeyIndex {
         }
         // Slash selectors with an unkeyed (`#n`), escaped (`#!...`), or empty segment can match
         // via `n.path.strip_suffix(key)` even when `n.named(key)` is false; delegate and cache.
-        let needs_slow = key.contains('/') && key.split('/').any(|seg| seg.is_empty() || seg.starts_with('#'));
+        let needs_slow = key.contains('/')
+            && key
+                .split('/')
+                .any(|seg| seg.is_empty() || seg.starts_with('#'));
         if needs_slow {
             if let Some(&cached) = self.slash_live.borrow().get(key) {
                 return cached;
@@ -442,7 +541,9 @@ impl KeyIndex {
             self.slash_live.borrow_mut().insert(key.to_owned(), found);
             return found;
         }
-        self.first_named_in(view, key, 0, view.nodes().len(), None, |j| !self.unmounted[j])
+        self.first_named_in(view, key, 0, view.nodes().len(), None, |j| {
+            !self.unmounted[j]
+        })
     }
 }
 
@@ -472,7 +573,10 @@ fn first_in_slice(
         }
         None
     };
-    if let Some((sk0, sk1)) = skip && sk0 < end && sk1 > start {
+    if let Some((sk0, sk1)) = skip
+        && sk0 < end
+        && sk1 > start
+    {
         scan(start, sk0.min(end), &mut pred).or_else(|| scan(sk1.max(start), end, &mut pred))
     } else {
         scan(start, end, &mut pred)
