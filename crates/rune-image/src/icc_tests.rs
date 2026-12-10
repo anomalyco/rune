@@ -230,7 +230,7 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     let p3_png = encode_png_rgba(8, 1, &p3_raw, Some(display_p3_icc()));
     let decoded = decode(&p3_png).unwrap();
     assert_eq!(decoded.gamut, ColorGamut::DisplayP3, "Display P3 PNG must preserve ColorGamut::DisplayP3");
-    assert_eq!(decoded.mips[0].pixels, p3_raw, "Display P3 opaque mip 0 must keep native P3 bytes unclipped");
+    assert_eq!(decoded.mips[0].pixels.as_ref(), p3_raw, "Display P3 opaque mip 0 must keep native P3 bytes unclipped");
     assert_eq!(decoded_to_rgba(&decoded), Some((8, 1, expected_raw.clone())), "to_rgba() must return clamped sRGB");
     with_decoded_copy_pixels(&decoded, |cp| match cp {
         CopyPixels::Straight { width, height, bytes } => {
@@ -252,7 +252,7 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     let cicp_p3_png = inject_png_cicp(&untagged_png, [12, 13, 0, 1]);
     let cicp_dec = decode(&cicp_p3_png).unwrap();
     assert_eq!(cicp_dec.gamut, ColorGamut::DisplayP3);
-    assert_eq!(cicp_dec.mips[0].pixels, p3_raw);
+    assert_eq!(cicp_dec.mips[0].pixels.as_ref(), p3_raw);
     assert_eq!(decoded_to_rgba(&cicp_dec), Some((8, 1, expected_raw.clone())));
     assert_eq!(png_rgba8(&cicp_p3_png).unwrap().into_raw(), expected_raw);
 
@@ -264,7 +264,7 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     icns.extend_from_slice(&p3_png);
     let icns_dec = decode(&icns).unwrap();
     assert_eq!(icns_dec.gamut, ColorGamut::DisplayP3);
-    assert_eq!(icns_dec.mips[0].pixels, p3_raw);
+    assert_eq!(icns_dec.mips[0].pixels.as_ref(), p3_raw);
     assert_eq!(decoded_to_rgba(&icns_dec), Some((8, 1, expected_raw)));
 
     // Adobe RGB PNG still converts to sRGB on decode and reports ColorGamut::Srgb.
@@ -272,7 +272,7 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     let adobe_png = encode_png_rgba(2, 1, &adobe_raw, Some(adobe_rgb_icc()));
     let adobe_decoded = decode(&adobe_png).unwrap();
     assert_eq!(adobe_decoded.gamut, ColorGamut::Srgb);
-    assert_eq!(adobe_decoded.mips[0].pixels, vec![224, 121, 53, 255, 2, 2, 2, 255]);
+    assert_eq!(adobe_decoded.mips[0].pixels.as_ref(), vec![224, 121, 53, 255, 2, 2, 2, 255]);
     assert_eq!(png_rgba8(&adobe_png).unwrap().into_raw(), vec![224, 121, 53, 255, 2, 2, 2, 255]);
 }
 
@@ -316,14 +316,14 @@ fn display_p3_preserves_alpha_through_premultiplication_scaling_and_readback() {
     let scaled = decode_scaled(&big_p3_png, 2).unwrap();
     assert_eq!(scaled.gamut, ColorGamut::DisplayP3);
     assert_eq!((scaled.mips[0].width, scaled.mips[0].height), (2, 2));
-    assert_eq!(scaled.mips[0].pixels, [200u8, 120, 60, 255].repeat(2 * 2));
+    assert_eq!(scaled.mips[0].pixels.as_ref(), [200u8, 120, 60, 255].repeat(2 * 2));
     assert_eq!(decoded_to_rgba(&scaled).unwrap().2, [213u8, 115, 42, 255].repeat(2 * 2));
 
     // Scaled Adobe RGB PNG still converts to sRGB before linear-light downsampling.
     let big_adobe_png = encode_png_rgba(8, 8, &solid_8x8, Some(adobe_rgb_icc()));
     let scaled_adobe = decode_scaled(&big_adobe_png, 2).unwrap();
     assert_eq!(scaled_adobe.gamut, ColorGamut::Srgb);
-    assert_eq!(scaled_adobe.mips[0].pixels, [224u8, 121, 53, 255].repeat(2 * 2));
+    assert_eq!(scaled_adobe.mips[0].pixels.as_ref(), [224u8, 121, 53, 255].repeat(2 * 2));
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn non_rgb_oversized_empty_and_corrupt_profiles_fall_back_safely() {
     let gray_png = encode_png_rgba(2, 1, &src, Some(gray_icc));
     let dec_gray = decode(&gray_png).unwrap();
     assert_eq!(dec_gray.gamut, ColorGamut::Srgb);
-    assert_eq!(dec_gray.mips[0].pixels, src);
+    assert_eq!(dec_gray.mips[0].pixels.as_ref(), src);
 
     // CMYK colour space header ('CMYK' at offset 16..20) -> safe no-op.
     let mut cmyk_icc = display_p3_icc();
@@ -391,7 +391,7 @@ fn non_rgb_oversized_empty_and_corrupt_profiles_fall_back_safely() {
     let broken_png = encode_png_rgba(2, 1, &src, Some(b"not a valid icc profile at all".to_vec()));
     let dec_broken = decode(&broken_png).unwrap();
     assert_eq!(dec_broken.gamut, ColorGamut::Srgb);
-    assert_eq!(dec_broken.mips[0].pixels, src);
+    assert_eq!(dec_broken.mips[0].pixels.as_ref(), src);
 
     // Empty and short slices passed directly to apply_rgba do not panic.
     let transform = Transform::to_srgb(&base).unwrap();
@@ -569,14 +569,14 @@ fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let dec = decode(&p3_gif).unwrap();
     assert_eq!(dec.gamut, ColorGamut::DisplayP3);
     assert_eq!(
-        dec.mips[0].pixels,
+        dec.mips[0].pixels.as_ref(),
         vec![200, 120, 60, 255, 0, 200, 0, 255, 128, 128, 128, 255, 250, 250, 250, 255],
     );
     let motion = dec.motion.as_ref().expect("2-frame GIF decoded as animation");
     let frames = motion.eager_frames().expect("eager GIF motion");
     assert_eq!(frames.len(), 1);
     assert_eq!(
-        frames[0][0].pixels,
+        frames[0][0].pixels.as_ref(),
         vec![30, 200, 220, 255, 200, 60, 120, 255, 60, 120, 200, 255, 128, 128, 128, 255],
     );
     assert_eq!(
@@ -590,7 +590,7 @@ fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     assert!(still_dec.motion.is_none());
     assert_eq!(still_dec.gamut, ColorGamut::DisplayP3);
     assert_eq!(
-        still_dec.mips[0].pixels,
+        still_dec.mips[0].pixels.as_ref(),
         vec![200, 120, 60, 255, 0, 200, 0, 255, 128, 128, 128, 255, 250, 250, 250, 255],
     );
 
@@ -673,7 +673,7 @@ fn webp_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let still_dec = decode(&still).unwrap();
     assert!(still_dec.motion.is_none());
     assert_eq!(still_dec.gamut, ColorGamut::DisplayP3);
-    assert_eq!(still_dec.mips[0].pixels, f0);
+    assert_eq!(still_dec.mips[0].pixels.as_ref(), f0);
     assert_eq!(
         decoded_to_rgba(&still_dec).unwrap().2,
         vec![213, 115, 42, 255, 0, 204, 0, 255, 128, 128, 128, 255, 250, 250, 250, 255],
@@ -686,11 +686,11 @@ fn webp_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let p3_anim = build_animated_webp(4, 1, &f0, &f1, Some(&display_p3_icc()));
     let dec = decode(&p3_anim).unwrap();
     assert_eq!(dec.gamut, ColorGamut::DisplayP3);
-    assert_eq!(dec.mips[0].pixels, f0);
+    assert_eq!(dec.mips[0].pixels.as_ref(), f0);
     let motion = dec.motion.as_ref().expect("2-frame WebP decoded as animation");
     let frames = motion.eager_frames().expect("eager WebP motion");
     assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0][0].pixels, f1);
+    assert_eq!(frames[0][0].pixels.as_ref(), f1);
 
     // Animated Adobe RGB WebP converts to sRGB.
     let adobe_anim = build_animated_webp(4, 1, &f0, &f1, Some(&adobe_rgb_icc()));

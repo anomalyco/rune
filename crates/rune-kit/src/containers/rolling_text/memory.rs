@@ -179,10 +179,14 @@ pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Plan {
         change(&previous, &mut next, text, font, o)
     };
     next.seen = true;
-    next.text = text.to_owned();
+    next.text.clear();
+    next.text.push_str(text);
     next.font = Some(font);
     // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
-    next.cols = plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }).collect();
+    next.cols.clear();
+    next.cols.extend(
+        plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }),
+    );
     *mem = next;
     *bytes += mem.bytes(key);
     store.evict(key);
@@ -229,7 +233,7 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
         literals.push(ids);
     }
     next.literals = literals;
-    next.numbers = split.numbers.clone();
+    next.numbers = split.numbers;
 
     // Where each column lands, near enough to slide from: the columns themselves take their
     // slice of the whole label shaped once (`El::advance_in`), kerning included.
@@ -245,7 +249,7 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
     let prev: HashMap<&str, &Col> = previous.cols.iter().map(|c| (c.token.as_str(), c)).collect();
     let by_identity: HashMap<String, &Col> = previous.cols.iter().filter(|c| c.kind == Kind::Symbol).map(|c| (c.identity.clone(), c)).collect();
     let fresh_label = !previous.seen;
-    let trends: Vec<i32> = split.numbers.iter().enumerate().map(|(n, m)| previous.numbers.get(n).map_or(0, |p| p.trend(m)) * if o.flip { -1 } else { 1 }).collect();
+    let trends: Vec<i32> = next.numbers.iter().enumerate().map(|(n, m)| previous.numbers.get(n).map_or(0, |p| p.trend(m)) * if o.flip { -1 } else { 1 }).collect();
     let sweep = matches!(o.cascade, Cascade::Start | Cascade::End);
     let moving: Vec<bool> = toks.iter().map(|t| match prev.get(t.key.as_str()) {
         None => true,

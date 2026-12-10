@@ -47,7 +47,7 @@ impl SortableState {
             from_group.as_deref(),
             labels,
         );
-        self.last_announcement = Some(msg.clone());
+        self.set_announcement(&msg);
         let mut effects = Effects::one(SortableEffect::Announce(msg));
         if let Some(reveal) = reveal_for_target(&next, layout) {
             effects.push(SortableEffect::ScrollIntoView(reveal));
@@ -94,7 +94,7 @@ impl SortableState {
             group.as_deref(),
             labels,
         );
-        self.last_announcement = Some(msg.clone());
+        self.set_announcement(&msg);
         let mut effects = Effects::one(SortableEffect::Commit(mv));
         effects.push(SortableEffect::Focus(item_id.clone()));
         effects.push(SortableEffect::ScrollIntoView(SortableReveal::Item(item_id)));
@@ -135,7 +135,7 @@ impl SortableState {
                 from_group.as_deref(),
                 labels,
             );
-            self.last_announcement = Some(msg.clone());
+            self.set_announcement(&msg);
             return Effects::one(SortableEffect::Announce(msg));
         }
 
@@ -146,7 +146,7 @@ impl SortableState {
             from_group.as_deref(),
             labels,
         );
-        self.last_announcement = Some(msg.clone());
+        self.set_announcement(&msg);
         let mut effects = Effects::one(SortableEffect::Commit(mv));
         effects.push(SortableEffect::Focus(item_id.clone()));
         effects.push(SortableEffect::ScrollIntoView(SortableReveal::Item(item_id)));
@@ -161,7 +161,7 @@ impl SortableState {
         match prev {
             SortablePhase::KeyboardLifted { item_label, .. } => {
                 let msg = format_cancel_announcement(&item_label, labels);
-                self.last_announcement = Some(msg.clone());
+                self.set_announcement(&msg);
                 Effects::one(SortableEffect::Announce(msg))
             }
             SortablePhase::Pressed { .. } | SortablePhase::PointerDragging { .. } | SortablePhase::Idle => {

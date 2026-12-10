@@ -88,7 +88,7 @@ impl DragSource for LayoutDragSource<'_> {
 }
 
 /// App-owned sortable list state (`SortableState::new()`), driven by an explicit state machine.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct SortableState {
     pub(super) phase: SortablePhase,
     pub(super) guard: ReleaseGuard,
@@ -102,6 +102,56 @@ pub struct SortableState {
     pub(super) dragged_ids: Vec<String>,
     pub(super) target_noop: bool,
     pub(super) drop_onto: Option<DropOntoTarget>,
+}
+
+impl Clone for SortableState {
+    fn clone(&self) -> Self {
+        Self {
+            phase: self.phase.clone(),
+            guard: self.guard,
+            auto_scroll: self.auto_scroll,
+            cancel_x: self.cancel_x,
+            last_announcement: self.last_announcement.clone(),
+            start_scroll_offset: self.start_scroll_offset,
+            current_scroll_offset: self.current_scroll_offset,
+            dragged_rect: self.dragged_rect,
+            auto_scroll_clock: self.auto_scroll_clock,
+            dragged_ids: self.dragged_ids.clone(),
+            target_noop: self.target_noop,
+            drop_onto: self.drop_onto.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.phase.clone_from(&source.phase);
+        self.guard = source.guard;
+        self.auto_scroll = source.auto_scroll;
+        self.cancel_x = source.cancel_x;
+        match (&mut self.last_announcement, &source.last_announcement) {
+            (Some(dst), Some(src)) => {
+                dst.clone_from(src);
+                if dst.capacity() > 1024 && dst.len() < 256 {
+                    dst.shrink_to(1024);
+                }
+            }
+            (_, Some(src)) => self.last_announcement = Some(src.clone()),
+            (dst, None) => *dst = None,
+        }
+        self.start_scroll_offset = source.start_scroll_offset;
+        self.current_scroll_offset = source.current_scroll_offset;
+        self.dragged_rect = source.dragged_rect;
+        self.auto_scroll_clock = source.auto_scroll_clock;
+        self.dragged_ids.clone_from(&source.dragged_ids);
+        self.target_noop = source.target_noop;
+        match (&mut self.drop_onto, &source.drop_onto) {
+            (Some(dst), Some(src)) => {
+                dst.target_id.clone_from(&src.target_id);
+                dst.target_group.clone_from(&src.target_group);
+            }
+            (_, Some(src)) => self.drop_onto = Some(src.clone()),
+            (dst, None) => *dst = None,
+        }
+    }
 }
 
 impl Default for SortableState {
@@ -338,6 +388,15 @@ impl SortableState {
         self.last_announcement.as_deref()
     }
 
+    pub(super) fn set_announcement(&mut self, msg: &str) {
+        let buf = self.last_announcement.get_or_insert_with(String::new);
+        buf.clear();
+        buf.push_str(msg);
+        if buf.capacity() > 1024 && buf.len() < 256 {
+            buf.shrink_to(1024);
+        }
+    }
+
     /// Cancels any active pointer drag or keyboard lift.
     pub fn cancel(&mut self) -> Effects<SortableEffect> {
         self.step(SortableEvent::Cancel, &SortableLayout::default())
@@ -474,7 +533,7 @@ impl SortableState {
                 self.target_noop = true;
                 let target = SortableTarget { group: group.clone(), index, gap: index, on_header: false };
                 let msg = format_lift_announcement(&item_label, &target, layout, group.as_deref(), labels);
-                self.last_announcement = Some(msg.clone());
+                self.set_announcement(&msg);
                 self.phase =
                     SortablePhase::KeyboardLifted { item_id, item_label, from_group: group, from_index: index, target };
                 Effects::one(SortableEffect::Announce(msg))

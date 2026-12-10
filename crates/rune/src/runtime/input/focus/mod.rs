@@ -217,7 +217,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             if spec.is_input_plain_content() {
                 // Copy instead of moving so `input.edit`'s old buffer is wiped by `TextEdit::drop`
                 // below while keeping the shaped layout valid; `redacted = true` wipes this copy on drop.
-                spec.content = input.edit.text.clone();
+                spec.content.clone_from(&input.edit.text);
                 spec.set_input_plain_content(false);
             }
             spec.redacted = true;
@@ -249,7 +249,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         } else if !input.edit.is_direct_display()
             && let Some(spec) = text_spec.filter(|t| t.is_input_plain_content())
         {
-            spec.content = text.clone();
+            spec.content.clone_from(&text);
             spec.set_input_plain_content(false);
         }
         input.edit.text = text;
