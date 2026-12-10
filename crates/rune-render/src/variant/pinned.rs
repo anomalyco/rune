@@ -28,7 +28,7 @@ use super::super::Kind;
 #[cfg(not(target_arch = "wasm32"))]
 use super::coord::{PinnedCoordinator, SharedJob};
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
-use super::coord::{PinnedKey, PinnedWork, SubmitOutcome};
+use super::coord::{PinnedKey, PinnedWork, PublishOutcome, SubmitOutcome};
 #[cfg(any(target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 use super::DXBC_PINNED;
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
@@ -285,14 +285,16 @@ impl Renderer {
                                 };
                                 make_pinned(&device_w, &layout_w, format, cancel)
                             }),
-                            publish: Box::new(move |pinned| {
-                                if pinned.is_empty() {
-                                    return None;
+                            publish: Box::new(move |pinned| match weak_cache.upgrade() {
+                                Some(c) if pinned.is_empty() => {
+                                    if c.is_evicted() {
+                                        PublishOutcome::Rejected(pinned)
+                                    } else {
+                                        PublishOutcome::Published(None)
+                                    }
                                 }
-                                match weak_cache.upgrade() {
-                                    Some(c) => c.put_pinned_returning_displaced(format, true, pinned),
-                                    None => Some(pinned),
-                                }
+                                Some(c) => c.put_pinned_returning_displaced(format, true, pinned),
+                                None => PublishOutcome::Rejected(pinned),
                             }),
                             post_publish: Box::new(|| {}),
                         }
@@ -352,14 +354,16 @@ impl Renderer {
                             build: Box::new(move |cancel| {
                                 make_pinned_vulkan(&device_w, &layout_w, format, cancel)
                             }),
-                            publish: Box::new(move |pinned| {
-                                if pinned.is_empty() {
-                                    return None;
+                            publish: Box::new(move |pinned| match weak_cache.upgrade() {
+                                Some(c) if pinned.is_empty() => {
+                                    if c.is_evicted() {
+                                        PublishOutcome::Rejected(pinned)
+                                    } else {
+                                        PublishOutcome::Published(None)
+                                    }
                                 }
-                                match weak_cache.upgrade() {
-                                    Some(c) => c.put_pinned_returning_displaced(format, false, pinned),
-                                    None => Some(pinned),
-                                }
+                                Some(c) => c.put_pinned_returning_displaced(format, false, pinned),
+                                None => PublishOutcome::Rejected(pinned),
                             }),
                             post_publish: Box::new(move || {
                                 super::super::pipelines::cache::flush_pipeline_cache_async(

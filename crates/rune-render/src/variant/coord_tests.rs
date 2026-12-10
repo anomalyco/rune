@@ -1,12 +1,12 @@
 use std::sync::{
-    Arc, Barrier, Mutex,
+    Arc, Barrier, Mutex, Weak,
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread::ThreadId;
 
 use super::super::pinned::compile_slots;
-use super::{PinnedCoordinator, PinnedKey, PinnedWork, SubmitOutcome};
+use super::{PinnedCoordinator, PinnedKey, PinnedWork, PublishOutcome, SubmitOutcome};
 
 #[test]
 fn concurrent_renderers_same_key_compile_once_on_one_worker_and_share_result() {
@@ -46,7 +46,7 @@ fn concurrent_renderers_same_key_compile_once_on_one_worker_and_share_result() {
             }),
             publish: Box::new(move |value| {
                 c_pub.lock().unwrap_or_else(|e| e.into_inner()).push((key, value));
-                None
+                PublishOutcome::Published(None)
             }),
             post_publish: Box::new(move || {
                 fc.fetch_add(1, Ordering::AcqRel);
@@ -160,7 +160,9 @@ fn concurrent_submit_barrier_race_compiles_once_without_deadlock() {
                         compile_slots(4, cancel, Some)
                     }),
                     publish: Box::new(move |value| {
-                        cache_write.lock().unwrap_or_else(|e| e.into_inner()).replace(value)
+                        PublishOutcome::Published(
+                            cache_write.lock().unwrap_or_else(|e| e.into_inner()).replace(value),
+                        )
                     }),
                     post_publish: Box::new(|| {}),
                 },
@@ -207,7 +209,7 @@ fn dropping_first_waiter_keeps_shared_build_running_for_second_waiter() {
                 cancel_seen.store(cancel.load(Ordering::Acquire), Ordering::Release);
                 compile_slots(3, cancel, Some)
             }),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(|| {}),
         },
     ) else {
@@ -277,7 +279,7 @@ fn dropping_all_waiters_cancels_shared_build_and_joins_worker() {
                     Some(index)
                 })
             }),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(move || {
                 flush_w.store(true, Ordering::Release);
             }),
@@ -335,7 +337,7 @@ fn distinct_formats_serialize_onto_single_worker_thread() {
                 a_now.fetch_sub(1, Ordering::AcqRel);
                 Some(vec![Some(1)])
             }),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(|| {}),
         },
     ) else {
@@ -357,7 +359,7 @@ fn distinct_formats_serialize_onto_single_worker_thread() {
                 b_now.fetch_sub(1, Ordering::AcqRel);
                 Some(vec![Some(2)])
             }),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(|| {}),
         },
     ) else {
@@ -403,7 +405,7 @@ fn cancelling_queued_job_drops_work_without_running_on_worker() {
                 release_rx.recv().ok();
                 Some(vec![Some(1)])
             }),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(|| {}),
         },
     ) else {
@@ -426,7 +428,7 @@ fn cancelling_queued_job_drops_work_without_running_on_worker() {
                     ran_flag.store(true, Ordering::Release);
                     Some(vec![Some(2)])
                 }),
-                publish: Box::new(|_| None),
+                publish: Box::new(|_| PublishOutcome::Published(None)),
                 post_publish: Box::new(|| {}),
             }
         },
@@ -465,7 +467,7 @@ fn shared_worker_panic_aborts_active_and_queued_waiters_without_hanging() {
                 release_rx.recv().ok();
                 panic!("simulated shared pinned-pipeline panic");
             }),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(|| {}),
         },
     ) else {
@@ -485,7 +487,7 @@ fn shared_worker_panic_aborts_active_and_queued_waiters_without_hanging() {
         || None,
         || PinnedWork {
             build: Box::new(|_| Some(vec![Some(9)])),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(|| {}),
         },
     ) else {
@@ -530,7 +532,7 @@ fn shutdown_cancels_active_and_queued_jobs_and_rejects_new_submissions() {
                 }
                 None
             }),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(|| {}),
         },
     ) else {
@@ -547,7 +549,7 @@ fn shutdown_cancels_active_and_queued_jobs_and_rejects_new_submissions() {
                 ran_b_w.store(true, Ordering::Release);
                 Some(vec![Some(2)])
             }),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(|| {}),
         },
     ) else {
@@ -569,4 +571,167 @@ fn shutdown_cancels_active_and_queued_jobs_and_rejects_new_submissions() {
         ),
         "submissions after shutdown must return Unavailable",
     );
+}
+
+#[test]
+fn eviction_during_publish_rejects_write_aborts_waiters_and_drops_handles_outside_lock() {
+    #[derive(Clone)]
+    struct TrackedHandle {
+        id: usize,
+        coord: Weak<PinnedCoordinator<TrackedHandle>>,
+        dropped_under_lock: Arc<AtomicBool>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedHandle {
+        fn drop(&mut self) {
+            if self.coord.upgrade().is_some_and(|c| c.state.try_lock().is_err()) {
+                self.dropped_under_lock.store(true, Ordering::Release);
+            }
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let coord = Arc::new(PinnedCoordinator::<TrackedHandle>::new());
+    let key = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+
+    let evicted = Arc::new(AtomicBool::new(false));
+    let dropped_under_lock = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let post_publish_called = Arc::new(AtomicBool::new(false));
+
+    let (built_tx, built_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    // 1. Race window between `DevicePipelineCache::evict` storing `evicted = true` and calling
+    // `pinned_coordinator.mark_shutdown()`: worker finishes building, enters `publish` while
+    // `shutdown` and `cancel` are still false, and cache rejects publication due to eviction.
+    let evicted_p = Arc::clone(&evicted);
+    let coord_w = Arc::downgrade(&coord);
+    let under_lock_b = Arc::clone(&dropped_under_lock);
+    let drops_b = Arc::clone(&drops);
+    let post_p = Arc::clone(&post_publish_called);
+
+    let SubmitOutcome::InFlight(j1) = coord.submit(
+        key,
+        || None,
+        move || PinnedWork {
+            build: Box::new(move |_cancel| {
+                let handle = TrackedHandle {
+                    id: 42,
+                    coord: coord_w,
+                    dropped_under_lock: under_lock_b,
+                    drops: drops_b,
+                };
+                built_tx.send(()).ok();
+                release_rx.recv().ok();
+                Some(handle)
+            }),
+            publish: Box::new(move |value| {
+                if evicted_p.load(Ordering::Acquire) {
+                    PublishOutcome::Rejected(value)
+                } else {
+                    PublishOutcome::Published(None)
+                }
+            }),
+            post_publish: Box::new(move || {
+                post_p.store(true, Ordering::Release);
+            }),
+        },
+    ) else {
+        panic!("expected InFlight");
+    };
+    built_rx.recv().expect("worker finished build");
+
+    let SubmitOutcome::InFlight(j2) = coord.submit(
+        key,
+        || None,
+        || panic!("second waiter must attach to active build"),
+    ) else {
+        panic!("expected shared InFlight");
+    };
+
+    // Flip `evicted = true` BEFORE `mark_shutdown()`, then let the worker proceed into `publish`.
+    evicted.store(true, Ordering::Release);
+    release_tx.send(()).ok();
+
+    assert!(j1.wait().is_none(), "waiter 1 must never receive evicted pipelines as success");
+    assert!(j2.wait().is_none(), "waiter 2 must never receive evicted pipelines as success");
+    coord.detach_waiter(&j1, false);
+    coord.detach_waiter(&j2, false);
+    coord.mark_shutdown();
+    coord.join_if_idle();
+
+    assert!(
+        !post_publish_called.load(Ordering::Acquire),
+        "rejected publish must skip post_publish (disk cache flush)",
+    );
+    assert!(
+        !dropped_under_lock.load(Ordering::Acquire),
+        "uninserted handles must drop outside coordinator state lock",
+    );
+    assert_eq!(
+        drops.load(Ordering::Acquire),
+        2,
+        "both the worker's handle and rejected clone must be dropped cleanly",
+    );
+    assert!(coord.is_idle());
+
+    // 2. Contrast with normal displacement (`PublishOutcome::Published(Some(old))`): old handle
+    // drops outside the lock, `post_publish` runs, and waiters receive the new handle as success.
+    let coord2 = Arc::new(PinnedCoordinator::<TrackedHandle>::new());
+    let under_lock2 = Arc::new(AtomicBool::new(false));
+    let drops2 = Arc::new(AtomicUsize::new(0));
+    let post_pub2 = Arc::new(AtomicBool::new(false));
+
+    let prior = TrackedHandle {
+        id: 1,
+        coord: Arc::downgrade(&coord2),
+        dropped_under_lock: Arc::clone(&under_lock2),
+        drops: Arc::clone(&drops2),
+    };
+    let cache = Arc::new(Mutex::new(Some(prior)));
+    let cache_p = Arc::clone(&cache);
+    let coord2_w = Arc::downgrade(&coord2);
+    let under_lock2_b = Arc::clone(&under_lock2);
+    let drops2_b = Arc::clone(&drops2);
+    let post_pub2_p = Arc::clone(&post_pub2);
+
+    let SubmitOutcome::InFlight(j3) = coord2.submit(
+        key,
+        || None,
+        move || PinnedWork {
+            build: Box::new(move |_cancel| {
+                Some(TrackedHandle {
+                    id: 2,
+                    coord: coord2_w,
+                    dropped_under_lock: under_lock2_b,
+                    drops: drops2_b,
+                })
+            }),
+            publish: Box::new(move |value| {
+                PublishOutcome::Published(
+                    cache_p.lock().unwrap_or_else(|e| e.into_inner()).replace(value),
+                )
+            }),
+            post_publish: Box::new(move || {
+                post_pub2_p.store(true, Ordering::Release);
+            }),
+        },
+    ) else {
+        panic!("expected InFlight for displaced publish");
+    };
+
+    let got = j3.wait().expect("displaced publish must still succeed for waiters");
+    assert_eq!(got.id, 2);
+    coord2.detach_waiter(&j3, false);
+    coord2.join_if_idle();
+
+    assert!(post_pub2.load(Ordering::Acquire), "successful displaced publish must run post_publish");
+    assert!(
+        !under_lock2.load(Ordering::Acquire),
+        "displaced handle must drop outside coordinator state lock",
+    );
+    assert_eq!(drops2.load(Ordering::Acquire), 1, "displaced prior handle must drop once");
+    assert!(coord2.is_idle());
 }

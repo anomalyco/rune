@@ -197,7 +197,7 @@ fn scatter_dxbc_slots_places_triangle_by_slot_not_raw_kind() {
 
 #[test]
 fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
-    use super::super::coord::{PinnedCoordinator, PinnedKey, PinnedWork, SubmitOutcome};
+    use super::super::coord::{PinnedCoordinator, PinnedKey, PinnedWork, PublishOutcome, SubmitOutcome};
 
     struct ExitMark(Arc<AtomicBool>);
     impl Drop for ExitMark {
@@ -224,7 +224,7 @@ fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
                 }
                 None
             }),
-            publish: Box::new(|_| None),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
             post_publish: Box::new(|| {}),
         },
     ) else {

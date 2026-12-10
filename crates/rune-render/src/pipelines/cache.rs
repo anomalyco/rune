@@ -350,6 +350,9 @@ impl DevicePipelineCache {
     /// Marks this device's cache evicted, removes it from the registry, and drops all cached GPU
     /// handles outside any lock. Safe to call repeatedly or from a device-lost callback.
     pub fn evict(&self) {
+        // Publish `evicted` before shutting down `pinned_coordinator`: any in-flight worker racing
+        // in between sees `put_pinned_returning_displaced` return `PublishOutcome::Rejected` and
+        // aborts without returning evicted pipelines to waiters.
         #[cfg(not(target_arch = "wasm32"))]
         self.evicted.store(true, Ordering::Release);
         #[cfg(not(target_arch = "wasm32"))]
@@ -410,21 +413,26 @@ impl DevicePipelineCache {
         Arc::clone(&self.pinned_coordinator)
     }
 
-    /// Inserts compiled pinned pipelines into the device cache and returns any displaced or
-    /// uninserted (post-eviction) vector so callers holding an outer coordinator lock drop GPU
-    /// handles outside all locks.
+    /// Inserts compiled pinned pipelines into the device cache while distinguishing concurrent
+    /// eviction (`PublishOutcome::Rejected`) from a successful write (`PublishOutcome::Published`),
+    /// returning any displaced or uninserted vector so callers holding an outer coordinator lock
+    /// drop GPU handles outside all locks.
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pub(crate) fn put_pinned_returning_displaced(
         &self,
         format: wgpu::TextureFormat,
         precompiled: bool,
         value: Vec<Option<wgpu::RenderPipeline>>,
-    ) -> Option<Vec<Option<wgpu::RenderPipeline>>> {
+    ) -> crate::variant::coord::PublishOutcome<Vec<Option<wgpu::RenderPipeline>>> {
         let mut value = Some(value);
-        let displaced = self.write(|s| {
+        match self.write(|s| {
             s.pinned.insert((format, precompiled), value.take().expect("value taken once"))
-        });
-        displaced.flatten().or(value)
+        }) {
+            Some(displaced) => crate::variant::coord::PublishOutcome::Published(displaced),
+            None => crate::variant::coord::PublishOutcome::Rejected(
+                value.expect("value untouched when write rejected by eviction"),
+            ),
+        }
     }
 
     /// Refills the cached uber shader on an existing `CachedUber` entry, dropping any displaced

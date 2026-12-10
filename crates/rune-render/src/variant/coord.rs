@@ -40,6 +40,28 @@ pub(crate) struct PinnedKey {
     pub(crate) precompiled: bool,
 }
 
+/// Outcome of [`PinnedWork::publish`], distinguishing a successful cache write from a write
+/// rejected by concurrent cache eviction or teardown so evicted pipelines are never returned to
+/// waiters as success and always drop outside all locks.
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        target_os = "android",
+        target_os = "linux",
+        test
+    )),
+    allow(dead_code)
+)]
+pub(crate) enum PublishOutcome<T> {
+    /// Cache write succeeded (or the compiled set was empty on a live cache); carries any
+    /// displaced prior entry for the coordinator to drop outside all locks.
+    Published(Option<T>),
+    /// Cache write was rejected (e.g., concurrent `DevicePipelineCache::evict` or dropped cache);
+    /// carries the uninserted value to drop outside all locks. The coordinator aborts the job and
+    /// skips `post_publish`.
+    Rejected(T),
+}
+
 /// Work closures for one pinned-pipeline build job on the shared worker.
 #[cfg_attr(
     not(any(
@@ -54,9 +76,10 @@ pub(crate) struct PinnedWork<T> {
     /// Compiles the pinned pipelines outside all locks, aborting early when `cancel` becomes true.
     pub(crate) build: Box<dyn FnOnce(&AtomicBool) -> Option<T> + Send + 'static>,
     /// Inserts the finished pipelines into `DevicePipelineCache::store` while `PinnedCoordinator`
-    /// holds its state lock, returning any displaced or uninserted value so the coordinator drops
-    /// GPU handles outside all locks.
-    pub(crate) publish: Box<dyn FnOnce(T) -> Option<T> + Send + 'static>,
+    /// holds its state lock, distinguishing a successful write (`PublishOutcome::Published`) from
+    /// a write rejected by concurrent eviction (`PublishOutcome::Rejected`) so the coordinator
+    /// drops GPU handles outside all locks and never reports evicted pipelines as success.
+    pub(crate) publish: Box<dyn FnOnce(T) -> PublishOutcome<T> + Send + 'static>,
     /// Runs outside all locks after a successful uncancelled `publish` (e.g. Vulkan disk-cache flush).
     pub(crate) post_publish: Box<dyn FnOnce() + Send + 'static>,
 }
@@ -622,21 +645,24 @@ impl<T: Clone + Send + 'static> PinnedCoordinator<T> {
             let PinnedWork { build, publish, post_publish } = work;
             let built = build(&job.cancel);
 
-            let (result, displaced) = {
+            let (result, drop_a, drop_b) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let still_wanted = !st.shutdown && !job.cancel.load(Ordering::Acquire);
-                let (res, disp) = match built {
-                    Some(v) if still_wanted => {
-                        let disp = publish(v.clone());
-                        (Some(v), disp)
-                    }
-                    Some(v) => (None, Some(v)),
-                    None => (None, None),
+                let (res, drop_a, drop_b) = match built {
+                    Some(v) if still_wanted => match publish(v.clone()) {
+                        PublishOutcome::Published(displaced) => (Some(v), displaced, None),
+                        PublishOutcome::Rejected(uninserted) => {
+                            job.cancel.store(true, Ordering::Release);
+                            (None, Some(v), Some(uninserted))
+                        }
+                    },
+                    Some(v) => (None, Some(v), None),
+                    None => (None, None, None),
                 };
                 st.current = None;
-                (res, disp)
+                (res, drop_a, drop_b)
             };
-            drop(displaced);
+            drop((drop_a, drop_b));
 
             if result.is_some() && !job.cancel.load(Ordering::Acquire) {
                 post_publish();
