@@ -286,7 +286,7 @@ impl PaintState {
     /// Copies `keep.drawn_scale[o..o + len]` into `self.drawn_scale[i..i + len]` while keeping
     /// `self.drawn_scale` empty whenever all copied and current scales are `1.0`.
     #[inline]
-    pub(super) fn copy_kept_drawn_scale(&mut self, i: usize, o: usize, len: usize) {
+    pub(in crate::runtime::paint) fn copy_kept_drawn_scale(&mut self, i: usize, o: usize, len: usize) {
         if len == 0 {
             return;
         }
@@ -309,7 +309,7 @@ impl PaintState {
 
     /// Copies `keep.seen[o..o + len]` into `self.seen[i..i + len]`.
     #[inline]
-    pub(super) fn copy_kept_seen(&mut self, i: usize, o: usize, len: usize) {
+    pub(in crate::runtime::paint) fn copy_kept_seen(&mut self, i: usize, o: usize, len: usize) {
         self.seen.copy_range_from(i, &self.keep.seen, o, len);
     }
 
@@ -317,7 +317,7 @@ impl PaintState {
     /// treating empty lazy buffers as all `1.0`.
     #[cfg(debug_assertions)]
     #[inline]
-    pub(super) fn kept_drawn_scale_eq(&self, r: usize, o: usize, len: usize) -> bool {
+    pub(in crate::runtime::paint) fn kept_drawn_scale_eq(&self, r: usize, o: usize, len: usize) -> bool {
         let cur = &self.drawn_scale;
         let prev = &self.keep.drawn_scale;
         match (cur.is_empty(), prev.is_empty()) {
@@ -331,7 +331,7 @@ impl PaintState {
     /// Debug self-check: compares `self.seen[r..r + len]` with `keep.seen[o..o + len]`.
     #[cfg(debug_assertions)]
     #[inline]
-    pub(super) fn kept_seen_eq(&self, r: usize, o: usize, len: usize) -> bool {
+    pub(in crate::runtime::paint) fn kept_seen_eq(&self, r: usize, o: usize, len: usize) -> bool {
         self.seen.range_eq(r, &self.keep.seen, o, len)
     }
 }
