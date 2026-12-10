@@ -166,10 +166,12 @@ fn single_pass_seal_shrinks_doubling_slack_and_prekeys_text_shapes() {
     let mut t_el = text(padded_content).key("lbl");
     {
         let spec = t_el.text.as_mut().expect("text spec");
-        spec.spans.reserve(16);
-        spec.spans.push(Span { start: 0, end: 2, ..Span::default() });
-        assert!(spec.content.capacity() >= 256);
-        assert!(spec.spans.capacity() >= 16);
+        let mut padded_spans = Vec::with_capacity(16);
+        padded_spans.push(Span { start: 0, end: 2, ..Span::default() });
+        spec.spans = padded_spans.into();
+        // TextStr and SharedSpans freeze exact-fit slices on construction with zero doubling slack.
+        assert_eq!(spec.content.capacity(), spec.content.len());
+        assert_eq!(spec.spans.capacity(), spec.spans.len());
     }
 
     let mut nested = col().key("nested");

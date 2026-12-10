@@ -641,6 +641,8 @@ fn with_ok<T>(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 fn expect_err<T>(what: &str, v: Value<'_>) -> Result<T, String> {
     Err(format!("{what}, got {}", name(v)))
 }

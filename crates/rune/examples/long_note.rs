@@ -271,7 +271,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let samples: usize = value("--samples").map_or(60, |s| s.parse().expect("--samples N"));
-    let sizes: Vec<usize> = value("--sizes").map_or(vec![5, 50, 200], |s| s.split(',').map(|n| n.parse().expect("--sizes 5,50")).collect());
+    let sizes: Vec<usize> = value("--sizes").map_or_else(|| vec![5, 50, 200], |s| s.split(',').map(|n| n.parse().expect("--sizes 5,50")).collect());
     let only = value("--only");
     let run = |case: &str| only.as_deref().is_none_or(|o| o.split(',').any(|o| o == case));
     if cfg!(debug_assertions) { eprintln!("long_note: debug build; time a --profile perf build"); }

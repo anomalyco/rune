@@ -94,6 +94,7 @@ impl state::PaintState {
                 h.finish()
             };
             let emit_before = text.emit_key();
+            let missed_before = text.atlas.missed();
             if let Some(d) = row.drawn.borrow().as_ref()
                 && d.key == key(emit_before)
                 && let Some(dy) = drawn_dy(d, ry0)
@@ -171,7 +172,11 @@ impl state::PaintState {
             }
             let has_shape = instances.len() > shape_start;
             let has_radial = has_shape && instances[shape_start..].iter().any(|i| i.params[1] == KIND_RADIAL);
-            if text.text_epoch() != laid_epoch {
+            if text.text_epoch() != laid_epoch
+                || text.emit_key() != emit_before
+                || text.atlas.missed() != missed_before
+                || text.atlas.page_count() >= 8
+            {
                 pages = None;
             }
             *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow {

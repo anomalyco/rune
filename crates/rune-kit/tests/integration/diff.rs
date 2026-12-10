@@ -35,7 +35,7 @@ fn dump(files: &[FileDiff]) -> String {
                     LineKind::Removed => '-',
                     LineKind::Context => ' ',
                 };
-                let n = |n: Option<u32>| n.map_or(String::from("."), |n| n.to_string());
+                let n = |n: Option<u32>| n.map_or_else(|| String::from("."), |n| n.to_string());
                 let mut text = l.text.clone();
                 for r in l.changes.iter().rev() {
                     text.insert(r.end, ']');

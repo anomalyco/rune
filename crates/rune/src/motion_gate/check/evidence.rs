@@ -1,5 +1,7 @@
 //! Evidence for a finding: a dump of the tracks around it and a contact strip of its frames.
 
+use std::fmt::Write as _;
+
 use super::paint::{self, CHANNELS, Paint};
 use super::Recording;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
@@ -10,10 +12,10 @@ fn paint_line(p: &Paint) -> String {
     for ch in CHANNELS {
         let v = paint::value(p, ch.name);
         let quiet = matches!(v.as_str(), "none" | "0.0" | "#00000000") || v.ends_with("00") && v.len() == 9;
-        if !quiet { out += &format!(" {}={v}", ch.name); }
+        if !quiet { write!(out, " {}={v}", ch.name).ok(); }
     }
-    out += &format!(" z={}", p.rank);
-    if p.intent != 0 { out += &format!(" intent={:#x}", p.intent); }
+    write!(out, " z={}", p.rank).ok();
+    if p.intent != 0 { write!(out, " intent={:#x}", p.intent).ok(); }
     if p.instant { out += " instant"; }
     out
 }
@@ -24,12 +26,12 @@ fn paint_line(p: &Paint) -> String {
 pub fn dump(rec: &Recording, filter: &str, from: usize, to: usize) -> String {
     let mut out = String::new();
     for t in rec.tracks.iter().filter(|t| t.path.contains(filter)) {
-        out += &format!("{}\n", t.path);
+        writeln!(out, "{}", t.path).ok();
         for (j, (k, s)) in t.frames.iter().enumerate().filter(|(_, f)| f.0 >= from && f.0 < to) {
-            out += &format!("  {k:4} [{:7.1} {:7.1} {:6.1} {:6.1}] vis [{:6.1} {:6.1} {:6.1} {:6.1}] op {:.3} sc {:.3} {:02b}{}{}\n",
+            writeln!(out, "  {k:4} [{:7.1} {:7.1} {:6.1} {:6.1}] vis [{:6.1} {:6.1} {:6.1} {:6.1}] op {:.3} sc {:.3} {:02b}{}{}",
                 s.rect[0], s.rect[1], s.rect[2], s.rect[3], s.vis[0], s.vis[1], s.vis[2], s.vis[3], s.op, s.scale, s.flags,
                 if rec.instant.get(*k) == Some(&true) { " INSTANT" } else { "" },
-                t.paint.get(j).and_then(Option::as_ref).map_or(String::new(), paint_line));
+                t.paint.get(j).and_then(Option::as_ref).map_or_else(String::new, paint_line)).ok();
         }
     }
     out

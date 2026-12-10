@@ -1,7 +1,7 @@
 //! Reusable Frame, Stages (+ host spans), and Memory (+ byte gauges) sections shared by
 //! [`super::layout_full`]'s `BottomFull` and `RightFull` instrument decks.
 
-use rune::{Direction, El, col, el, row, text};
+use rune::{Color, Direction, El, TextStyle, col, el, row, text};
 
 use crate::Capture;
 use crate::ui::charts::{ChartOpts, PerfChartKind};
@@ -21,6 +21,21 @@ fn bin_key(bin: Option<BinMetrics>) -> Option<(u64, bool)> {
     let b = bin.filter(|b| b.lower_ms.is_finite())?;
     let lower = if b.lower_ms == 0.0 { 0.0 } else { b.lower_ms };
     Some((lower.to_bits(), b.upper_exclusive_ms.is_none()))
+}
+
+/// No-wrap left-to-right text in `font` and `color`.
+fn ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
+    text(content)
+        .font(font)
+        .color(color)
+        .nowrap()
+        .dir(Direction::Ltr)
+}
+
+/// Right-aligned axis label pinned `top` px below the axis column's top edge.
+fn axis_tick(axis_w: f32, top: f32, label: impl rune::IntoTextStr, color: Color) -> El {
+    el().pin(None, Some(top), Some(0.0), None)
+        .child(right_cell(axis_w, ltr(label, typo::AXIS, color)))
 }
 
 pub(crate) fn right_cell(w: f32, child: El) -> El {
@@ -80,7 +95,11 @@ pub(crate) fn render_frame_section<S: 'static>(
             VerdictKind::Calm | VerdictKind::Breach => "Within budget".to_owned(),
         },
     };
-    let status_muted = l.breaches > 0 || w.capture != Capture::Live;
+    let status_color = if l.breaches > 0 || w.capture != Capture::Live {
+        theme.text_muted
+    } else {
+        theme.text_faint
+    };
 
     let mut hdr_left = row()
         .gap(5.0)
@@ -93,38 +112,24 @@ pub(crate) fn render_frame_section<S: 'static>(
             l.verdict,
             w.activity,
         ))
-        .child(
-            text(if narrow_title { "Frame" } else { "Frame time" })
-                .font(typo::SECTION_TITLE)
-                .color(theme.text_muted)
-                .nowrap()
-                .dir(Direction::Ltr),
-        );
+        .child(ltr(
+            if narrow_title { "Frame" } else { "Frame time" },
+            typo::SECTION_TITLE,
+            theme.text_muted,
+        ));
     if show_act {
         hdr_left = hdr_left
             .child(sep_dot(&format!("{key_prefix}-s0"), theme))
-            .child(
-                text(format_activity(w.activity, false))
-                    .font(typo::META)
-                    .color(theme.text_muted)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            );
+            .child(ltr(
+                format_activity(w.activity, false),
+                typo::META,
+                theme.text_muted,
+            ));
     }
     if show_status {
         hdr_left = hdr_left
             .child(sep_dot(&format!("{key_prefix}-s1"), theme))
-            .child(
-                text(status_text.clone())
-                    .font(typo::MICRO)
-                    .color(if status_muted {
-                        theme.text_muted
-                    } else {
-                        theme.text_faint
-                    })
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            );
+            .child(ltr(status_text.clone(), typo::MICRO, status_color));
     }
 
     let hdr_right = if stacked {
@@ -184,89 +189,38 @@ pub(crate) fn render_frame_section<S: 'static>(
             .items_center()
             .shrink_by(0.0)
             .clip_soft(0.0)
-            .child(
-                text(format!("{} ms", format_bin_short(l.p995, budget)))
-                    .font(typo::KPI_HERO)
-                    .color(theme.text_chrome)
-                    .nowrap()
-                    .dir(Direction::Ltr),
+            .child(ltr(
+                format!("{} ms", format_bin_short(l.p995, budget)),
+                typo::KPI_HERO,
+                theme.text_chrome,
+            ))
+            .child(ltr("p99.5", typo::MICRO, theme.text_faint));
+        let pair = |kpi: El, sep: &str, label: &str, value: El| {
+            kpi.child(sep_dot(&format!("{key_prefix}-{sep}"), theme))
+                .child(ltr(label, typo::MICRO, theme.text_faint))
+                .child(value)
+        };
+        let pct = |bin| {
+            ltr(
+                format_bin_short(bin, budget),
+                typo::META_MED,
+                theme.text_chrome,
             )
-            .child(
-                text("p99.5")
-                    .font(typo::MICRO)
-                    .color(theme.text_faint)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            );
-
+        };
         if show_p50_p95 {
-            kpi = kpi
-                .child(sep_dot(&format!("{key_prefix}-ks1"), theme))
-                .child(
-                    text("p50")
-                        .font(typo::MICRO)
-                        .color(theme.text_faint)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                )
-                .child(
-                    text(format_bin_short(l.p50, budget))
-                        .font(typo::META_MED)
-                        .color(theme.text_chrome)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                )
-                .child(sep_dot(&format!("{key_prefix}-ks2"), theme))
-                .child(
-                    text("p95")
-                        .font(typo::MICRO)
-                        .color(theme.text_faint)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                )
-                .child(
-                    text(format_bin_short(l.p95, budget))
-                        .font(typo::META_MED)
-                        .color(theme.text_chrome)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                );
+            kpi = pair(kpi, "ks1", "p50", pct(l.p50));
+            kpi = pair(kpi, "ks2", "p95", pct(l.p95));
         }
         if show_p99 {
-            kpi = kpi
-                .child(sep_dot(&format!("{key_prefix}-ks3"), theme))
-                .child(
-                    text("p99")
-                        .font(typo::MICRO)
-                        .color(theme.text_faint)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                )
-                .child(
-                    text(format_bin_short(l.p99, budget))
-                        .font(typo::META_MED)
-                        .color(theme.text_chrome)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                );
+            kpi = pair(kpi, "ks3", "p99", pct(l.p99));
         }
         if show_input && let Some(in_ms) = w.latest_input_ms.filter(|v| v.is_finite()) {
-            kpi = kpi
-                .child(sep_dot(&format!("{key_prefix}-ks4"), theme))
-                .child(
-                    text("Input")
-                        .font(typo::MICRO)
-                        .color(theme.text_faint)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                )
-                .child(
-                    text(format!("{} ms", format_1(Some(in_ms))))
-                        .font(typo::META)
-                        .color(theme.text_muted)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                );
+            let input = ltr(
+                format!("{} ms", format_1(Some(in_ms))),
+                typo::META,
+                theme.text_muted,
+            );
+            kpi = pair(kpi, "ks4", "Input", input);
         }
         kpi
     });
@@ -324,40 +278,17 @@ pub(crate) fn render_frame_section<S: 'static>(
                 .w(axis_w)
                 .h(tray_h)
                 .shrink_by(0.0)
-                .child(
-                    el().pin(None, Some(3.0), Some(0.0), None).child(right_cell(
-                        axis_w,
-                        text(top_label)
-                            .font(typo::AXIS)
-                            .color(theme.text_faint)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    )),
-                );
+                .child(axis_tick(axis_w, 3.0, top_label, theme.text_faint));
             if show_budget_tick {
-                axis = axis.child(
-                    el().pin(None, Some(budget_top), Some(0.0), None)
-                        .child(right_cell(
-                            axis_w,
-                            text(budget_label)
-                                .font(typo::AXIS)
-                                .color(theme.text_muted)
-                                .nowrap()
-                                .dir(Direction::Ltr),
-                        )),
-                );
+                axis = axis.child(axis_tick(
+                    axis_w,
+                    budget_top,
+                    budget_label,
+                    theme.text_muted,
+                ));
             }
-            axis = axis.child(
-                el().pin(None, Some((tray_h - 11.0).max(14.0)), Some(0.0), None)
-                    .child(right_cell(
-                        axis_w,
-                        text("0")
-                            .font(typo::AXIS)
-                            .color(theme.text_faint)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    )),
-            );
+            let zero_top = (tray_h - 11.0).max(14.0);
+            axis = axis.child(axis_tick(axis_w, zero_top, "0", theme.text_faint));
             let hist_opts = ChartOpts {
                 ceil_ms: Some(ceil),
                 ..ChartOpts::default()
@@ -415,11 +346,11 @@ pub(crate) fn render_frame_section<S: 'static>(
         });
 
         let alloc_mean = rune::memo(format!("{key_prefix}-amean"), alloc_mean_ver, || {
-            text(format_alloc_mean(w.mean_alloc_bytes))
-                .font(typo::AXIS)
-                .color(theme.text_faint)
-                .nowrap()
-                .dir(Direction::Ltr)
+            ltr(
+                format_alloc_mean(w.mean_alloc_bytes),
+                typo::AXIS,
+                theme.text_faint,
+            )
         });
 
         let alloc_row = row()
@@ -466,17 +397,7 @@ pub(crate) fn render_frame_section<S: 'static>(
                 tight_stacked_ctl,
             ));
         if show_stacked_status {
-            ctl_row = ctl_row.child(
-                text(status_text)
-                    .font(typo::MICRO)
-                    .color(if status_muted {
-                        theme.text_muted
-                    } else {
-                        theme.text_faint
-                    })
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            );
+            ctl_row = ctl_row.child(ltr(status_text, typo::MICRO, status_color));
         }
         section = section.child(ctl_row);
     }

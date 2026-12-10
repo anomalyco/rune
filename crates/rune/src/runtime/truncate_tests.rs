@@ -43,7 +43,7 @@ fn drawn(rt: &Runtime<S>) -> (String, Option<Elision>) {
     let content = &n.text().unwrap().content;
     match n.elided {
         Some(e) => ([&content[..e.head], "…", &content[e.tail..]].concat(), Some(e)),
-        None => (content.clone(), None),
+        None => (content.to_string(), None),
     }
 }
 

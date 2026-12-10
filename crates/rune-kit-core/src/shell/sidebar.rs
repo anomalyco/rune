@@ -375,8 +375,12 @@ pub struct SidebarRow {
 
 impl SidebarRow {
     pub fn new(label: impl Into<String>) -> SidebarRow {
+        SidebarRow::with_label(label.into())
+    }
+    /// Non-generic body of [`SidebarRow::new`].
+    fn with_label(label: String) -> SidebarRow {
         SidebarRow {
-            label: label.into(),
+            label,
             icon: None,
             avatar: None,
             subtitle: None,

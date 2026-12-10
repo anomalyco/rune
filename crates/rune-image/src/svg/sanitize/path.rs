@@ -18,25 +18,11 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> SanitizeResult<
             limits.max_path_bytes
         )));
     }
-    for b in d.bytes() {
-        let ok = is_command(b)
-            || matches!(
-                b,
-                b'0'..=b'9'
-                    | b'e'
-                    | b'E'
-                    | b'.'
-                    | b'+'
-                    | b'-'
-                    | b','
-                    | b' '
-                    | b'\t'
-                    | b'\r'
-                    | b'\n'
-            );
-        if !ok {
-            return Err(invalid_err("invalid character in SVG path d attribute"));
-        }
+    if !d
+        .bytes()
+        .all(|b| is_command(b) || b"0123456789eE.+-, \t\r\n".contains(&b))
+    {
+        return Err(invalid_err("invalid character in SVG path d attribute"));
     }
 
     let mut p = PathParser {
@@ -79,24 +65,24 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> SanitizeResult<
         }
 
         let first_comma = !explicit;
-        match active {
+        let rel = active.is_ascii_lowercase();
+        cmd = Some(active);
+        last_quad_ctrl = match active {
             b'Z' | b'z' => {
                 cur = sub;
-                last_quad_ctrl = None;
-                cmd = Some(active);
+                None
             }
             b'M' | b'm' => {
                 let (x, y) = p.read_pair(first_comma)?;
-                cur = p.step_point(cur, x, y, active == b'm')?;
+                cur = p.step_point(cur, x, y, rel)?;
                 sub = cur;
-                last_quad_ctrl = None;
-                cmd = Some(if active == b'M' { b'L' } else { b'l' });
+                cmd = Some(if rel { b'l' } else { b'L' });
+                None
             }
             b'L' | b'l' => {
                 let (x, y) = p.read_pair(first_comma)?;
-                cur = p.step_point(cur, x, y, active == b'l')?;
-                last_quad_ctrl = None;
-                cmd = Some(active);
+                cur = p.step_point(cur, x, y, rel)?;
+                None
             }
             b'T' | b't' => {
                 let cp = match last_quad_ctrl {
@@ -109,57 +95,34 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> SanitizeResult<
                     None => cur,
                 };
                 let (x, y) = p.read_pair(first_comma)?;
-                cur = p.step_point(cur, x, y, active == b't')?;
-                last_quad_ctrl = Some(cp);
-                cmd = Some(active);
+                cur = p.step_point(cur, x, y, rel)?;
+                Some(cp)
             }
             b'H' | b'h' => {
                 let x = p.read_coord(first_comma)?;
-                let nx = if active == b'h' { cur.0 + x } else { x };
-                p.check_coord(nx)?;
-                cur.0 = nx;
-                last_quad_ctrl = None;
-                cmd = Some(active);
+                cur.0 = if rel { cur.0 + x } else { x };
+                p.check_coord(cur.0)?;
+                None
             }
             b'V' | b'v' => {
                 let y = p.read_coord(first_comma)?;
-                let ny = if active == b'v' { cur.1 + y } else { y };
-                p.check_coord(ny)?;
-                cur.1 = ny;
-                last_quad_ctrl = None;
-                cmd = Some(active);
+                cur.1 = if rel { cur.1 + y } else { y };
+                p.check_coord(cur.1)?;
+                None
             }
-            b'S' | b's' => {
-                let rel = active == b's';
-                let (x1, y1) = p.read_pair(first_comma)?;
-                let _ = p.step_point(cur, x1, y1, rel)?;
-                let (x, y) = p.read_pair(true)?;
-                cur = p.step_point(cur, x, y, rel)?;
-                last_quad_ctrl = None;
-                cmd = Some(active);
-            }
-            b'Q' | b'q' => {
-                let rel = active == b'q';
+            b'S' | b's' | b'Q' | b'q' | b'C' | b'c' => {
+                // Control points: one for S/Q, two for C; only Q's feeds a following T.
                 let (x1, y1) = p.read_pair(first_comma)?;
                 let cp = p.step_point(cur, x1, y1, rel)?;
+                if matches!(active, b'C' | b'c') {
+                    let (x2, y2) = p.read_pair(true)?;
+                    p.step_point(cur, x2, y2, rel)?;
+                }
                 let (x, y) = p.read_pair(true)?;
                 cur = p.step_point(cur, x, y, rel)?;
-                last_quad_ctrl = Some(cp);
-                cmd = Some(active);
-            }
-            b'C' | b'c' => {
-                let rel = active == b'c';
-                let (x1, y1) = p.read_pair(first_comma)?;
-                let _ = p.step_point(cur, x1, y1, rel)?;
-                let (x2, y2) = p.read_pair(true)?;
-                let _ = p.step_point(cur, x2, y2, rel)?;
-                let (x, y) = p.read_pair(true)?;
-                cur = p.step_point(cur, x, y, rel)?;
-                last_quad_ctrl = None;
-                cmd = Some(active);
+                matches!(active, b'Q' | b'q').then_some(cp)
             }
             b'A' | b'a' => {
-                let rel = active == b'a';
                 let _rx = p.read_coord(first_comma)?;
                 let _ry = p.read_coord(true)?;
                 let rot = p.read_number(true)?;
@@ -170,11 +133,10 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> SanitizeResult<
                 p.read_flag()?;
                 let (x, y) = p.read_pair(true)?;
                 cur = p.step_point(cur, x, y, rel)?;
-                last_quad_ctrl = None;
-                cmd = Some(active);
+                None
             }
             _ => return Err(invalid_err("invalid command in SVG path d attribute")),
-        }
+        };
     }
 
     if segments == 0 {
@@ -195,6 +157,15 @@ impl PathParser<'_> {
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
+    }
+
+    /// Advances past ASCII digits, returning whether any were consumed.
+    fn skip_digits(&mut self) -> bool {
+        let start = self.pos;
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            self.pos += 1;
+        }
+        self.pos > start
     }
 
     fn skip_sep(&mut self, allow_comma: bool) {
@@ -222,20 +193,11 @@ impl PathParser<'_> {
         if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
             self.pos += 1;
         }
-        let int_start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+        let has_int = self.skip_digits();
+        let has_frac = self.bytes.get(self.pos) == Some(&b'.') && {
             self.pos += 1;
-        }
-        let has_int = self.pos > int_start;
-        let mut has_frac = false;
-        if self.bytes.get(self.pos) == Some(&b'.') {
-            self.pos += 1;
-            let frac_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
-            }
-            has_frac = self.pos > frac_start;
-        }
+            self.skip_digits()
+        };
         if !has_int && !has_frac {
             return Err(invalid_err("malformed number in SVG path d attribute"));
         }
@@ -244,11 +206,7 @@ impl PathParser<'_> {
             if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            let exp_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
-            }
-            if self.pos == exp_start {
+            if !self.skip_digits() {
                 return Err(invalid_err("malformed exponent in SVG path d attribute"));
             }
         }
@@ -295,28 +253,7 @@ impl PathParser<'_> {
 }
 
 fn is_command(b: u8) -> bool {
-    matches!(
-        b,
-        b'M' | b'm'
-            | b'L'
-            | b'l'
-            | b'H'
-            | b'h'
-            | b'V'
-            | b'v'
-            | b'C'
-            | b'c'
-            | b'S'
-            | b's'
-            | b'Q'
-            | b'q'
-            | b'T'
-            | b't'
-            | b'A'
-            | b'a'
-            | b'Z'
-            | b'z'
-    )
+    b"MmLlHhVvCcSsQqTtAaZz".contains(&b)
 }
 
 #[cold]

@@ -2,7 +2,7 @@
 //! would rasterise for each, cut to its clip's reach. An opaque box that covers a whole tile
 //! starts that tile over: nothing before it there can show.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,7 +49,8 @@ pub(super) struct Bins {
     /// Each layer scope as the renderer plans it (`layers.rs`), and which plan each scope's
     /// `KIND_LAYER` and `KIND_LAYER_END` belong to.
     pub layers: Vec<Layer>,
-    pub scope: HashMap<u32, u32>,
+    /// Trusted internal instance index → plan index, probed per layer marker each frame (Fx hash).
+    pub scope: FxHashMap<u32, u32>,
 }
 
 /// Reusable temporary buffers for [`Bins::refill`].
@@ -169,9 +170,9 @@ pub(in crate::render) fn turn_rect(r: [f32; 4], cs: [f32; 2], p: [f32; 2]) -> [f
 /// `frame`), and what it adds to its parent is its target turned.
 #[cfg(test)]
 #[inline(never)]
-pub(in crate::render) fn plan_layers(instances: &[Instance], viewport: (u32, u32)) -> (Vec<Layer>, HashMap<u32, u32>) {
+pub(in crate::render) fn plan_layers(instances: &[Instance], viewport: (u32, u32)) -> (Vec<Layer>, FxHashMap<u32, u32>) {
     let mut plans = Vec::new();
-    let mut scope = HashMap::new();
+    let mut scope = FxHashMap::default();
     let mut open = Vec::new();
     plan_layers_into(instances, viewport, &mut plans, &mut scope, &mut open);
     (plans, scope)
@@ -183,7 +184,7 @@ fn plan_layers_into(
     instances: &[Instance],
     viewport: (u32, u32),
     plans: &mut Vec<Layer>,
-    scope: &mut HashMap<u32, u32>,
+    scope: &mut FxHashMap<u32, u32>,
     open: &mut Vec<OpenLayer>,
 ) {
     let mut marks = Vec::new();
@@ -195,7 +196,7 @@ fn plan_layers_inner(
     instances: &[Instance],
     viewport: (u32, u32),
     plans: &mut Vec<Layer>,
-    scope: &mut HashMap<u32, u32>,
+    scope: &mut FxHashMap<u32, u32>,
     open: &mut Vec<OpenLayer>,
     marks: &mut Vec<(u32, u32)>,
 ) {

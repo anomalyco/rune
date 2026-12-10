@@ -152,3 +152,53 @@ module.exports = {{
         );
     }
 }
+
+/// `Data::to_val` pre-sizes JS objects and arrays via `object_with_capacity` /
+/// `array_with_capacity`, preserves nested round-trip parity past `INLINE_VALS`, and reclaims
+/// per-element temporary `ValBuf` slots.
+#[test]
+fn data_to_val_presized_object_and_array_parity_and_bounded_slots() {
+    use std::collections::BTreeMap;
+
+    let rows: Vec<Data> = (0..64)
+        .map(|i| {
+            let mut m = BTreeMap::new();
+            m.insert("id".to_owned(), Data::Integer(i));
+            m.insert("name".to_owned(), Data::String(format!("row-{i}")));
+            m.insert("active".to_owned(), Data::Bool(i % 2 == 0));
+            m.insert("ratio".to_owned(), Data::Number(i as f64 + 0.25));
+            m.insert(
+                "tags".to_owned(),
+                Data::List(vec![
+                    Data::String(format!("a-{i}")),
+                    Data::String(format!("b-{i}")),
+                ]),
+            );
+            Data::Map(m)
+        })
+        .collect();
+    let mut root_map = BTreeMap::new();
+    root_map.insert("emptyList".to_owned(), Data::List(Vec::new()));
+    root_map.insert("emptyMap".to_owned(), Data::Map(BTreeMap::new()));
+    root_map.insert("bytes".to_owned(), Data::bytes(vec![1, 2, 3, 4]));
+    root_map.insert("rows".to_owned(), Data::List(rows));
+    let expected = Data::Map(root_map);
+
+    let script = Script::new(
+        "data_to_val_parity",
+        Sources::single("module.exports = {};"),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let round_tripped = script
+        .with_ctx(|ctx| {
+            assert_eq!(Data::from_val(ctx, crate::bridge::Val::token(1)), Data::Nil);
+            let mark = ctx.slot_mark();
+            let val = expected.to_val(ctx);
+            // Only the returned root object occupies a `ValBuf` slot; nested child slots were freed.
+            assert_eq!(ctx.slot_mark(), mark + 1);
+            Data::from_val(ctx, val)
+        })
+        .expect("with_ctx");
+    assert_eq!(round_tripped, expected);
+}

@@ -108,7 +108,7 @@ fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::No
                 && text_node.as_deref().is_some_and(|tn| tn.spec.is_input_plain_content())
                 && let Some(tn) = text_node.as_deref_mut()
             {
-                tn.spec.content = std::mem::take(&mut inp.edit.text);
+                tn.spec.content = std::mem::take(&mut inp.edit.text).into();
                 tn.spec.set_input_plain_content(false);
             }
             r.live.clear();

@@ -613,7 +613,7 @@ fn main() {
     probe::init(mode == "heap");
     let repeat: usize = value("--repeat").map_or(1, |s| s.parse().expect("--repeat N"));
     let kb: usize = value("--kb").map_or(50, |s| s.parse().expect("--kb 50"));
-    let cases: Vec<String> = value("--case").map_or(CASES.iter().map(|c| c.to_string()).collect(), |c| c.split(',').map(String::from).collect());
+    let cases: Vec<String> = value("--case").map_or_else(|| CASES.iter().map(|c| c.to_string()).collect(), |c| c.split(',').map(String::from).collect());
     if cfg!(debug_assertions) { eprintln!("layout_text_cost: debug build; time a --profile perf build"); }
     let sampler = (mode == "sample").then(|| probe::Sampler::start(200));
     let mut meta = Vec::new();

@@ -462,7 +462,7 @@ fn capture_view_cargo_plan_pins_trusted_manifest_dir_and_absolutizes_capture() {
     let expected_manifest = crate::config::strip_windows_verbatim(
         trusted_manifest
             .canonicalize()
-            .unwrap_or(trusted_manifest.clone()),
+            .unwrap_or_else(|_| trusted_manifest.clone()),
     );
     let expected_dir = expected_manifest.parent().unwrap().to_path_buf();
 

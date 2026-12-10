@@ -753,7 +753,7 @@ second line");
     let readout_text = |rt: &Runtime<SelState>| -> String {
         rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("readout"))
             .and_then(|n| n.text_spec())
-            .map(|t| t.content.clone())
+            .map(|t| t.content.to_string())
             .unwrap()
     };
 

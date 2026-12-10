@@ -2,7 +2,7 @@
 //! (`Δmax_y` and `Δoffset_y` have opposite signs) or reverses direction within 0.5 s without user
 //! scroll input.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use super::{Finding, Recording, rule, short, user_input_between};
 
@@ -32,7 +32,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
     let hz = if rec.hz > 0.0 { rec.hz } else { 60.0 };
     let flip_win = (FLIP_WINDOW_S * hz).round().max(1.0) as usize;
 
-    let mut by_path: HashMap<&str, Vec<(usize, &ScrollSample)>> = HashMap::new();
+    let mut by_path: FxHashMap<&str, Vec<(usize, &ScrollSample)>> = FxHashMap::default();
     for (k, frame_samples) in rec.scroll_tracks.iter().enumerate() {
         for s in frame_samples {
             by_path.entry(s.path.as_str()).or_default().push((k, s));

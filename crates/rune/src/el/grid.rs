@@ -92,14 +92,14 @@ pub(crate) struct LaidRow {
 impl GridRow {
     /// A row whose narrow cells read `text` (a space for each empty or pinned cell), styled by
     /// `spans` (colour, weight, italic, single underline) over `style`.
-    pub fn new(text: impl Into<String>, spans: Vec<Span>, style: TextStyle) -> GridRow {
+    pub fn new(text: impl super::IntoTextStr, spans: Vec<Span>, style: TextStyle) -> GridRow {
         let line = super::rich(text, spans).font(style).truncate_fade_width(0.0);
         GridRow { line: spec_of(line, false), cells: Vec::new(), fills: Vec::new(), over: None, laid: RefCell::new(None), drawn: RefCell::new(None), wraps: false, byte_order: false }
     }
 
     /// A cell drawn on its own at column `col`, `width` columns wide: a wide or fallback glyph
     /// that mustn't move the columns after it. The line holds a space for each of its columns.
-    pub fn cell(mut self, col: u16, width: u16, text: impl Into<String>, style: TextStyle, color: Color) -> GridRow {
+    pub fn cell(mut self, col: u16, width: u16, text: impl super::IntoTextStr, style: TextStyle, color: Color) -> GridRow {
         let bo = self.byte_order;
         self.cells.push(GridCell { col, width: width.max(1), spec: spec_of(super::text(text).font(style).color(color), bo) });
         self

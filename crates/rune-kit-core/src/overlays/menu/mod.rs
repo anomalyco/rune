@@ -211,8 +211,12 @@ struct MenuStyle {
 
 impl Menu {
     pub fn new(key: impl Into<String>) -> Menu {
+        Menu::with_key(key.into())
+    }
+    /// Non-generic body of [`Menu::new`].
+    fn with_key(key: String) -> Menu {
         Menu {
-            key: key.into(),
+            key,
             label: None,
             trigger: None,
             entries: Vec::new(),

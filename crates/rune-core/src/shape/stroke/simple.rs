@@ -101,8 +101,7 @@ fn ring_has_fold_back(verts: &[[f32; 2]], ring: &[usize]) -> bool {
         let vc = verts[ring[(i + 2) % n]];
         let v1 = [f64::from(va[0]) - f64::from(vb[0]), f64::from(va[1]) - f64::from(vb[1])];
         let v2 = [f64::from(vc[0]) - f64::from(vb[0]), f64::from(vc[1]) - f64::from(vb[1])];
-        let l1 = v1[0].hypot(v1[1]);
-        let l2 = v2[0].hypot(v2[1]);
+        let (l1, l2) = (v1[0].hypot(v1[1]), v2[0].hypot(v2[1]));
         if l1 <= 1e-12 || l2 <= 1e-12 {
             return true;
         }
@@ -124,35 +123,26 @@ pub(super) fn boundary_is_simple(
     bnd_b: &[usize],
     scratch: &mut SimpleScratch,
 ) -> bool {
-    if bnd_a.len() < 3 || (!bnd_b.is_empty() && bnd_b.len() < 3) {
-        return false;
-    }
     let total = bnd_a.len().saturating_add(bnd_b.len());
-    if total >= u32::MAX as usize {
+    if bnd_a.len() < 3 || (!bnd_b.is_empty() && bnd_b.len() < 3) || total >= u32::MAX as usize {
         return false;
     }
 
+    // Areas are finite when compared, so each `>` / `<` exactly negates the rejecting `<=` / `>=`.
     let area_a = indexed_area2(verts, bnd_a);
-    if !area_a.is_finite() {
-        return false;
-    }
-    if bnd_b.is_empty() {
-        if area_a <= MIN_AREA2 {
-            return false;
+    let areas_ok = match bnd_b {
+        [] => area_a > MIN_AREA2,
+        _ => {
+            let area_b = indexed_area2(verts, bnd_b);
+            area_b.is_finite()
+                && area_a * area_b < 0.0
+                && area_a.abs() > MIN_AREA2
+                && area_b.abs() > MIN_AREA2
+                && area_a + area_b > MIN_AREA2
         }
-    } else {
-        let area_b = indexed_area2(verts, bnd_b);
-        if !area_b.is_finite()
-            || area_a * area_b >= 0.0
-            || area_a.abs() <= MIN_AREA2
-            || area_b.abs() <= MIN_AREA2
-            || area_a + area_b <= MIN_AREA2
-        {
-            return false;
-        }
-    }
-
-    if ring_has_fold_back(verts, bnd_a) || (!bnd_b.is_empty() && ring_has_fold_back(verts, bnd_b)) {
+    };
+    let folds = |ring: &[usize]| !ring.is_empty() && ring_has_fold_back(verts, ring);
+    if !area_a.is_finite() || !areas_ok || folds(bnd_a) || folds(bnd_b) {
         return false;
     }
 
@@ -167,117 +157,62 @@ pub(super) fn boundary_is_simple(
     }
 
     if total <= DIRECT_PAIR_MAX_V {
-        for i in 0..segs.len() {
-            let si = segs[i];
-            for sj in &segs[i + 1..] {
-                if sj.max_x + TOUCH_EPS < si.min_x
-                    || si.max_x + TOUCH_EPS < sj.min_x
-                    || sj.max_y + TOUCH_EPS < si.min_y
-                    || si.max_y + TOUCH_EPS < sj.min_y
-                    || are_adjacent(si, *sj)
-                {
-                    continue;
-                }
-                if segments_touch_or_cross(si.a, si.b, sj.a, sj.b) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        let crosses =
+            |(i, &si): (usize, &BndSeg)| segs[i + 1..].iter().any(|&sj| pair_touches(si, sj));
+        return !segs.iter().enumerate().any(crosses);
     }
 
     let [min_x, max_x, min_y, max_y] = bounds;
     let v_f64 = total as f64;
-    let bbox_w = (max_x - min_x).max(1e-6);
-    let bbox_h = (max_y - min_y).max(1e-6);
-    let cell_x = ((sums[0] / v_f64) * 1.5).max(bbox_w / v_f64).max(1e-6);
-    let cell_y = ((sums[1] / v_f64) * 1.5).max(bbox_h / v_f64).max(1e-6);
-    let (inv_cx, inv_cy) = (1.0 / cell_x, 1.0 / cell_y);
+    let cell_x = ((sums[0] / v_f64) * 1.5).max((max_x - min_x).max(1e-6) / v_f64).max(1e-6);
+    let cell_y = ((sums[1] / v_f64) * 1.5).max((max_y - min_y).max(1e-6) / v_f64).max(1e-6);
+    let (origin, size, inv) = ([min_x, min_y], [cell_x, cell_y], [1.0 / cell_x, 1.0 / cell_y]);
+    // The grid cell along `axis` of `v` nudged by `eps` (`v - o + -e` is exactly `v - o - e`).
+    let cell = |v: f64, axis: usize, eps: f64| ((v - origin[axis] + eps) * inv[axis]).floor();
 
     let table_len = total.saturating_mul(4).clamp(64, 1 << 22).next_power_of_two();
-    let mask = table_len - 1;
     heads.clear();
     heads.resize(table_len, EMPTY_LINK);
     entries.clear();
     let max_entries = total.saturating_mul(12).saturating_add(256).min((u32::MAX - 1) as usize);
     let max_checks = total.saturating_mul(64).saturating_add(512);
-    let mut checks = 0usize;
-    let segs: &[BndSeg] = segs;
+    let (segs, mask) = (&segs[..], table_len - 1);
+    let mut grid = Grid { segs, heads, entries, mask, max_entries, max_checks, checks: 0 };
 
     for (i, &si) in segs.iter().enumerate() {
-        let fx0 = ((si.min_x - min_x - TOUCH_EPS) * inv_cx).floor();
-        let fx1 = ((si.max_x - min_x + TOUCH_EPS) * inv_cx).floor();
-        let fy0 = ((si.min_y - min_y - TOUCH_EPS) * inv_cy).floor();
-        let fy1 = ((si.max_y - min_y + TOUCH_EPS) * inv_cy).floor();
-        if !fx0.is_finite()
-            || !fx1.is_finite()
-            || !fy0.is_finite()
-            || !fy1.is_finite()
-            || fx0.abs() > MAX_GRID_COORD
-            || fx1.abs() > MAX_GRID_COORD
-            || fy0.abs() > MAX_GRID_COORD
-            || fy1.abs() > MAX_GRID_COORD
-        {
+        let (x, y, e) = ((si.min_x, si.max_x), (si.min_y, si.max_y), TOUCH_EPS);
+        let cells = [cell(x.0, 0, -e), cell(x.1, 0, e), cell(y.0, 1, -e), cell(y.1, 1, e)];
+        if cells.iter().any(|c| !c.is_finite() || c.abs() > MAX_GRID_COORD) {
             return false;
         }
-        let (x0, x1, y0, y1) = (fx0 as i32, fx1 as i32, fy0 as i32, fy1 as i32);
+        let [x0, x1, y0, y1] = cells.map(|c| c as i32);
         let nx = i64::from(x1) - i64::from(x0) + 1;
         let ny = i64::from(y1) - i64::from(y0) + 1;
-        let dx = si.b[0] - si.a[0];
-        let dy = si.b[1] - si.a[1];
-
-        if nx <= 1 || ny <= 1 || nx.saturating_mul(ny) <= 16 || (dx.abs() <= 1e-18 && dy.abs() <= 1e-18) {
-            let remaining = (max_entries - entries.len()) as i64;
-            if nx.saturating_mul(ny) > remaining {
+        let d = [si.b[0] - si.a[0], si.b[1] - si.a[1]];
+        let rows = ny <= nx && d[1].abs() > 1e-18;
+        let point = d[0].abs() <= 1e-18 && d[1].abs() <= 1e-18;
+        let rect = nx <= 1 || ny <= 1 || nx.saturating_mul(ny) <= 16 || point;
+        if rect || !(rows || d[0].abs() > 1e-18) {
+            if !grid.visit_rect(i, si, [x0, x1, y0, y1], nx.saturating_mul(ny)) {
                 return false;
             }
-            for gy in y0..=y1 {
-                for gx in x0..=x1 {
-                    if !visit_cell(segs, heads, entries, mask, max_entries, max_checks, &mut checks, i, si, gx, gy) {
-                        return false;
-                    }
-                }
-            }
-        } else if ny <= nx && dy.abs() > 1e-18 {
-            for gy in y0..=y1 {
-                let slab_lo = min_y + f64::from(gy) * cell_y - TOUCH_EPS;
-                let slab_hi = min_y + f64::from(gy + 1) * cell_y + TOUCH_EPS;
-                let t0 = ((slab_lo - si.a[1]) / dy).clamp(0.0, 1.0);
-                let t1 = ((slab_hi - si.a[1]) / dy).clamp(0.0, 1.0);
-                let (xa, xb) = (si.a[0] + dx * t0, si.a[0] + dx * t1);
-                let gx0 = (((xa.min(xb) - min_x - TOUCH_EPS) * inv_cx).floor() as i32).max(x0);
-                let gx1 = (((xa.max(xb) - min_x + TOUCH_EPS) * inv_cx).floor() as i32).min(x1);
-                for gx in gx0..=gx1 {
-                    if !visit_cell(segs, heads, entries, mask, max_entries, max_checks, &mut checks, i, si, gx, gy) {
-                        return false;
-                    }
-                }
-            }
-        } else if dx.abs() > 1e-18 {
-            for gx in x0..=x1 {
-                let slab_lo = min_x + f64::from(gx) * cell_x - TOUCH_EPS;
-                let slab_hi = min_x + f64::from(gx + 1) * cell_x + TOUCH_EPS;
-                let t0 = ((slab_lo - si.a[0]) / dx).clamp(0.0, 1.0);
-                let t1 = ((slab_hi - si.a[0]) / dx).clamp(0.0, 1.0);
-                let (ya, yb) = (si.a[1] + dy * t0, si.a[1] + dy * t1);
-                let gy0 = (((ya.min(yb) - min_y - TOUCH_EPS) * inv_cy).floor() as i32).max(y0);
-                let gy1 = (((ya.max(yb) - min_y + TOUCH_EPS) * inv_cy).floor() as i32).min(y1);
-                for gy in gy0..=gy1 {
-                    if !visit_cell(segs, heads, entries, mask, max_entries, max_checks, &mut checks, i, si, gx, gy) {
-                        return false;
-                    }
-                }
-            }
-        } else {
-            let remaining = (max_entries - entries.len()) as i64;
-            if nx.saturating_mul(ny) > remaining {
-                return false;
-            }
-            for gy in y0..=y1 {
-                for gx in x0..=x1 {
-                    if !visit_cell(segs, heads, entries, mask, max_entries, max_checks, &mut checks, i, si, gx, gy) {
-                        return false;
-                    }
+            continue;
+        }
+        // One slab per cell row (`k = 1`) or column (`k = 0`), visiting just the cells it spans (`j`).
+        let (k, j) = if rows { (1, 0) } else { (0, 1) };
+        let (lo, hi) = ([x0, y0], [x1, y1]);
+        for s in lo[k]..=hi[k] {
+            let slab_lo = origin[k] + f64::from(s) * size[k] - TOUCH_EPS;
+            let slab_hi = origin[k] + f64::from(s + 1) * size[k] + TOUCH_EPS;
+            let t0 = ((slab_lo - si.a[k]) / d[k]).clamp(0.0, 1.0);
+            let t1 = ((slab_hi - si.a[k]) / d[k]).clamp(0.0, 1.0);
+            let (pa, pb) = (si.a[j] + d[j] * t0, si.a[j] + d[j] * t1);
+            let p0 = (cell(pa.min(pb), j, -TOUCH_EPS) as i32).max(lo[j]);
+            let p1 = (cell(pa.max(pb), j, TOUCH_EPS) as i32).min(hi[j]);
+            for p in p0..=p1 {
+                let (gx, gy) = if rows { (p, s) } else { (s, p) };
+                if !grid.visit(i, si, gx, gy) {
+                    return false;
                 }
             }
         }
@@ -297,53 +232,66 @@ fn are_adjacent(a: BndSeg, b: BndSeg) -> bool {
         && ((a.edge + 1) % a.contour_len == b.edge || (b.edge + 1) % b.contour_len == a.edge)
 }
 
-fn visit_cell(
-    segs: &[BndSeg],
-    heads: &mut [u32],
-    entries: &mut Vec<GridEntry>,
+/// Whether `a` and `b` touch or cross, skipping the test when their boxes are more than
+/// `TOUCH_EPS` apart or they are consecutive edges of one contour.
+#[inline]
+fn pair_touches(a: BndSeg, b: BndSeg) -> bool {
+    let apart = b.max_x + TOUCH_EPS < a.min_x
+        || a.max_x + TOUCH_EPS < b.min_x
+        || b.max_y + TOUCH_EPS < a.min_y
+        || a.max_y + TOUCH_EPS < b.min_y;
+    !(apart || are_adjacent(a, b)) && segments_touch_or_cross(a.a, a.b, b.a, b.b)
+}
+
+/// The spatial hash of segments by grid cell, with its fail-closed entry and probe budgets.
+struct Grid<'a> {
+    segs: &'a [BndSeg],
+    heads: &'a mut [u32],
+    entries: &'a mut Vec<GridEntry>,
     mask: usize,
     max_entries: usize,
     max_checks: usize,
-    checks: &mut usize,
-    i: usize,
-    si: BndSeg,
-    gx: i32,
-    gy: i32,
-) -> bool {
-    if entries.len() >= max_entries {
-        return false;
+    checks: usize,
+}
+
+impl Grid<'_> {
+    /// Visits every cell of `[x0, x1, y0, y1]` row by row, unless its `cells` overrun the budget.
+    fn visit_rect(&mut self, i: usize, si: BndSeg, [x0, x1, y0, y1]: [i32; 4], cells: i64) -> bool {
+        let remaining = (self.max_entries - self.entries.len()) as i64;
+        cells <= remaining && (y0..=y1).all(|gy| (x0..=x1).all(|gx| self.visit(i, si, gx, gy)))
     }
-    let slot = cell_hash(gx, gy, mask);
-    let mut cur = heads[slot];
-    let mut bucket_len = 0usize;
-    while cur != EMPTY_LINK {
-        *checks += 1;
-        if *checks > max_checks {
+
+    /// Tests segment `i` against cell `(gx, gy)`'s segments and files it there: `false` fails closed.
+    fn visit(&mut self, i: usize, si: BndSeg, gx: i32, gy: i32) -> bool {
+        if self.entries.len() >= self.max_entries {
             return false;
         }
-        let e = entries[cur as usize];
-        if e.gx == gx && e.gy == gy {
-            bucket_len += 1;
-            if bucket_len >= MAX_CELL_BUCKET {
+        let slot = cell_hash(gx, gy, self.mask);
+        let mut cur = self.heads[slot];
+        let mut bucket_len = 0usize;
+        while cur != EMPTY_LINK {
+            self.checks += 1;
+            if self.checks > self.max_checks {
                 return false;
             }
-            let sj = segs[e.seg as usize];
-            if !(sj.max_x + TOUCH_EPS < si.min_x
-                || si.max_x + TOUCH_EPS < sj.min_x
-                || sj.max_y + TOUCH_EPS < si.min_y
-                || si.max_y + TOUCH_EPS < sj.min_y
-                || are_adjacent(si, sj))
-                && segments_touch_or_cross(si.a, si.b, sj.a, sj.b)
-            {
-                return false;
+            let e = self.entries[cur as usize];
+            if e.gx == gx && e.gy == gy {
+                bucket_len += 1;
+                if bucket_len >= MAX_CELL_BUCKET {
+                    return false;
+                }
+                let sj = self.segs[e.seg as usize];
+                if pair_touches(si, sj) {
+                    return false;
+                }
             }
+            cur = e.next;
         }
-        cur = e.next;
+        let new_idx = self.entries.len() as u32;
+        self.entries.push(GridEntry { gx, gy, seg: i as u32, next: self.heads[slot] });
+        self.heads[slot] = new_idx;
+        true
     }
-    let new_idx = entries.len() as u32;
-    entries.push(GridEntry { gx, gy, seg: i as u32, next: heads[slot] });
-    heads[slot] = new_idx;
-    true
 }
 
 fn push_ring_segs(
@@ -368,25 +316,15 @@ fn push_ring_segs(
         bounds[3] = bounds[3].max(max_y);
         sums[0] += max_x - min_x;
         sums[1] += max_y - min_y;
-        out.push(BndSeg {
-            min_x,
-            max_x,
-            min_y,
-            max_y,
-            a,
-            b,
-            contour,
-            edge: ei as u32,
-            contour_len: n as u32,
-        });
+        let (edge, contour_len) = (ei as u32, n as u32);
+        out.push(BndSeg { min_x, max_x, min_y, max_y, a, b, contour, edge, contour_len });
     }
 }
 
 fn segments_touch_or_cross(a1: [f64; 2], b1: [f64; 2], a2: [f64; 2], b2: [f64; 2]) -> bool {
     let d1 = [b1[0] - a1[0], b1[1] - a1[1]];
     let d2 = [b2[0] - a2[0], b2[1] - a2[1]];
-    let l1 = d1[0].hypot(d1[1]);
-    let l2 = d2[0].hypot(d2[1]);
+    let (l1, l2) = (d1[0].hypot(d1[1]), d2[0].hypot(d2[1]));
     let local_eps = (l1.min(l2) * 1e-4).clamp(1e-12, TOUCH_EPS);
     let local_eps2 = local_eps * local_eps;
     if l1 > 1e-12 && l2 > 1e-12 {
@@ -395,8 +333,7 @@ fn segments_touch_or_cross(a1: [f64; 2], b1: [f64; 2], a2: [f64; 2], b2: [f64; 2
             let diff = [a2[0] - a1[0], a2[1] - a1[1]];
             let t1 = (diff[0] * d2[1] - diff[1] * d2[0]) / denom;
             let t2 = (diff[0] * d1[1] - diff[1] * d1[0]) / denom;
-            let dt1 = local_eps / l1;
-            let dt2 = local_eps / l2;
+            let (dt1, dt2) = (local_eps / l1, local_eps / l2);
             if t1 >= -dt1 && t1 <= 1.0 + dt1 && t2 >= -dt2 && t2 <= 1.0 + dt2 {
                 return true;
             }

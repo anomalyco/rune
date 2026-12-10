@@ -33,6 +33,8 @@ use yuv::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 use super::limits::too_large;
 use crate::{ImageError, ImageLimits};
 
+#[cold]
+#[inline(never)]
 fn invalid(msg: &str) -> ImageError { ImageError(format!("AVIF: {msg}")) }
 
 /// Decodes an AVIF still to straight-alpha RGBA8 under `limits`.

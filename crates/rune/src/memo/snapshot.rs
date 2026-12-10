@@ -2,10 +2,12 @@
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
-type Snapshots = HashMap<TypeId, HashMap<Rc<str>, Rc<dyn Any>>>;
+use rustc_hash::FxHashMap;
+
+// `TypeId` and component-chosen history keys are trusted internal keys, so Fx skips SipHash.
+type Snapshots = FxHashMap<TypeId, FxHashMap<Rc<str>, Rc<dyn Any>>>;
 
 thread_local! {
     static SCOPES: RefCell<Vec<Snapshots>> = const { RefCell::new(Vec::new()) };
@@ -43,7 +45,7 @@ pub(crate) struct Guard;
 
 /// One scope surrounds every measurement pass, not each invocation of the view.
 pub(crate) fn enter() -> Guard {
-    SCOPES.with_borrow_mut(|scopes| scopes.push(HashMap::new()));
+    SCOPES.with_borrow_mut(|scopes| scopes.push(FxHashMap::default()));
     Guard
 }
 
