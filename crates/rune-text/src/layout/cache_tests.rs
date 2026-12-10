@@ -103,18 +103,18 @@ fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
 }
 
 #[test]
-fn stale_cache_retains_warm_tab_within_budget_across_commits_and_trims_on_rest() {
+fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(440);
-    // 80 entries * (451 * 64 + 2048) = 2,472,960 B (~2.36 MiB): fits comfortably inside the
-    // 3 MiB STALE_BYTES cap while keeping a warm inactive tab cached across commits.
-    let entries: Vec<String> = (0..80).map(|i| format!("entry {i:04} {pad}")).collect();
+    // 120 entries * (451 * 64 + 2048) = 3,709,440 B (~3.54 MiB): exceeds 3 MiB while fitting
+    // comfortably inside the 5 MiB STALE_BYTES budget so dense inactive tabs return warm.
+    let entries: Vec<String> = (0..120).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
     }
     let cost_before: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost_before > (2 << 20), "test corpus should exceed 2 MiB: {cost_before}");
+    assert!(cost_before > (3 << 20), "test corpus should exceed 3 MiB: {cost_before}");
     assert!(cost_before < super::STALE_BYTES, "test corpus should fit inside STALE_BYTES: {cost_before}");
     text.end_commit();
 
@@ -123,7 +123,7 @@ fn stale_cache_retains_warm_tab_within_budget_across_commits_and_trims_on_rest()
         text.layout_rich("active tab header", &[], style, 1.0, None);
         text.end_commit();
     }
-    assert_eq!(text.cached_layout_count(), 81, "all 80 inactive-tab layouts stay cached past 2 commits");
+    assert_eq!(text.cached_layout_count(), 121, "all 120 inactive-tab layouts stay cached past 2 commits");
 
     // Switching back to the inactive tab must hit every layout without reshaping.
     let shaped_before = text.shaped;
@@ -292,11 +292,11 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 3 << 20);
+    assert_eq!(STALE_BYTES, 5 << 20);
     assert_eq!(STALE_PARAGRAPH_BYTES, 1 << 20);
     assert_eq!(STALE_ELISION_BYTES, 512 << 10);
     assert_eq!(STALE_RUN_BYTES, 512 << 10);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 5 << 20);
+    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 7 << 20);
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
@@ -622,23 +622,67 @@ fn fonts_gauge_reports_heap_metadata_without_double_counting_shared_collections(
 }
 
 #[test]
-fn end_commit_resets_layout_cx_after_large_paragraph_only() {
+fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_rebreaks() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
+    // (a) A >16 KiB multi-paragraph document of short lines never shapes >16 KiB at once -> 0 resets.
     super::take_layout_cx_resets();
-    let _ = text.layout_rich("Short label below reset threshold", &[], style, 1.0, Some(400.0));
-    text.end_commit();
-    assert_eq!(super::take_layout_cx_resets(), 0, "small layouts must not reset layout_cx");
+    let doc: String = (0..400).map(|i| format!("Short editor line {i:03} with ordinary words.\n")).collect();
+    assert!(doc.len() > super::LAYOUT_CX_RESET_TEXT_BYTES);
+    let mut doc_spec = crate::TextInput::plain(&doc, &[], style);
+    doc_spec.by_paragraph = true;
+    let _ = text.layout_text(&doc_spec, true, 1.0, Some(600.0), parley::Alignment::Start, None);
+    for _ in 0..6 {
+        text.end_commit();
+    }
+    assert_eq!(super::take_layout_cx_resets(), 0, "multi-paragraph short lines must not reset layout_cx");
 
+    // (b) Streaming consecutive >16 KiB shapes across commits must not churn layout_cx mid-stream.
+    let mut stream = "lorem ipsum dolor sit amet ".repeat(650);
+    assert!(stream.len() > super::LAYOUT_CX_RESET_TEXT_BYTES);
+    for i in 0..6 {
+        stream.push_str(&format!(" delta{i}"));
+        let _ = text.layout_rich(&stream, &[], style, 1.0, Some(600.0));
+        text.end_commit();
+        assert_eq!(super::take_layout_cx_resets(), 0, "active streaming commit {i} must not reset layout_cx");
+    }
+
+    // After 3 quiet commits it still stays warm; the 4th quiet commit resets layout_cx once.
+    for quiet in 1..=3 {
+        let _ = text.layout_rich("small label", &[], style, 1.0, Some(400.0));
+        text.end_commit();
+        assert_eq!(super::take_layout_cx_resets(), 0, "quiet commit {quiet} must wait for hysteresis");
+    }
+    let _ = text.layout_rich("small label", &[], style, 1.0, Some(400.0));
+    text.end_commit();
+    assert_eq!(super::take_layout_cx_resets(), 1, "4th quiet commit must reset oversized layout_cx");
+
+    // (c) Width-only rebreak of a cached >16 KiB layout must NOT trigger another reset.
     let huge = "lorem ipsum dolor sit amet ".repeat(700);
-    assert!(huge.len() > (16 << 10));
     let _ = text.layout_rich(&huge, &[], style, 1.0, Some(600.0));
     text.end_commit();
-    assert_eq!(super::take_layout_cx_resets(), 1, "oversized paragraph must reset layout_cx on end_commit");
+    for _ in 0..4 {
+        text.end_commit();
+    }
+    assert_eq!(super::take_layout_cx_resets(), 1, "initial oversized shape resets once after 4 quiet commits");
 
-    // Subsequent normal commits reuse the fresh LayoutContext without resetting again.
-    let _ = text.layout_rich("Another small label", &[], style, 1.0, Some(400.0));
+    let shaped_before = text.shaped;
+    let _ = text.layout_rich(&huge, &[], style, 1.0, Some(420.0));
+    assert_eq!(text.shaped, shaped_before, "width change should re-break without reshaping");
+    for _ in 0..5 {
+        text.end_commit();
+    }
+    assert_eq!(super::take_layout_cx_resets(), 0, "width-only rebreak must not reset layout_cx");
+
+    // (d) Uncached Keep::Owned >16 KiB shape + 4 quiet commits DOES reset layout_cx.
+    let owned_spec = crate::TextInput::plain(&huge, &[], style);
+    let _ = text.layout_input(&owned_spec, 1.0, Some(500.0), parley::Alignment::Start, super::Keep::Owned);
     text.end_commit();
-    assert_eq!(super::take_layout_cx_resets(), 0, "normal commit after reset must not reset again");
+    for _ in 0..3 {
+        text.end_commit();
+    }
+    assert_eq!(super::take_layout_cx_resets(), 0, "Keep::Owned still respects 4-commit quiet hysteresis");
+    text.end_commit();
+    assert_eq!(super::take_layout_cx_resets(), 1, "uncached Keep::Owned >16 KiB shape resets after 4 quiet commits");
 }

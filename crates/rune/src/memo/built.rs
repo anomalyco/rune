@@ -187,7 +187,7 @@ fn el_has_retained(el: &El) -> bool {
 }
 
 /// Estimated heap allocation per boxed/`Rc` UI closure (`RcBox` header + typical captures).
-const CLOSURE_BOX_BYTES: usize = 64;
+pub(super) const CLOSURE_BOX_BYTES: usize = 64;
 
 #[inline]
 fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
@@ -332,7 +332,8 @@ fn handlers_heap_bytes(h: &crate::el::Handlers) -> usize {
             + usize::from(g.rotate.is_some())
             + usize::from(g.smart_magnify.is_some())
             + usize::from(g.button.is_some())
-            + usize::from(g.touch.is_some());
+            + usize::from(g.touch.is_some())
+            + if g.gesture_arena.is_some() { 2 } else { 0 };
     }
     if let Some(ed) = h.edge_drags.as_deref() {
         bytes = bytes.saturating_add(std::mem::size_of_val(ed));
@@ -351,16 +352,21 @@ fn handlers_heap_bytes(h: &crate::el::Handlers) -> usize {
 
 /// Returns `(own_heap_bytes, max_nested_subtree_bytes)` for `el` and its non-memoized descendants.
 /// Excludes `size_of::<El>()` for `el` itself (already counted by the enclosing `Vec<El>` or
-/// `Built`) and does not add nested `el.memo` subtrees into `own_heap_bytes` so totals across
-/// `MemoCache::entries` never double-count; nested `Built::max_subtree_bytes` propagates upward
-/// so enclosing cold parents of an oversized memo drop alongside it.
-fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
+/// `Built`) and skips root allocations shared by pointer identity with an inner memo placeholder
+/// (`shared_root` or `el.memo`) so totals across `MemoCache::entries` never double-count; nested
+/// `Built::max_subtree_bytes` propagates upward so enclosing cold parents of an oversized memo
+/// drop alongside it.
+fn own_el_heap_and_max_subtree(el: &El, shared_root: Option<&El>) -> (usize, usize) {
     let mut bytes = vec_cap_bytes(&el.children);
     let mut max_sub = el.memo.as_ref().map_or(0, |b| b.max_subtree_bytes);
+    let shared = shared_root.or_else(|| el.memo.as_deref().map(|b| &b.root));
     if let Some(k) = el.key.as_deref() {
         bytes = bytes.saturating_add(k.len());
     }
-    if let Some(t) = el.text.as_deref() {
+    let text_shared = shared.is_some_and(|r| {
+        matches!((&el.text, &r.text), (Some(a), Some(b)) if crate::cold::SharedBox::ptr_eq(a, b))
+    });
+    if !text_shared && let Some(t) = el.text.as_deref() {
         bytes = bytes
             .saturating_add(std::mem::size_of::<crate::el::TextSpec>())
             .saturating_add(t.content.capacity())
@@ -375,16 +381,24 @@ fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
             }
         }
     }
-    if let Some(vb) = el.vis.box_paint.get() {
+    if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.vis.box_paint, &r.vis.box_paint))
+        && let Some(vb) = el.vis.box_paint.get()
+    {
         bytes = bytes.saturating_add(std::mem::size_of_val(vb));
     }
-    if let Some(vc) = el.vis.cold.get() {
+    if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.vis.cold, &r.vis.cold))
+        && let Some(vc) = el.vis.cold.get()
+    {
         bytes = bytes.saturating_add(std::mem::size_of_val(vc));
     }
-    if let Some(h) = el.handlers.get() {
+    if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.handlers, &r.handlers))
+        && let Some(h) = el.handlers.get()
+    {
         bytes = bytes.saturating_add(handlers_heap_bytes(h));
     }
-    if let Some(c) = el.cold.get() {
+    if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.cold, &r.cold))
+        && let Some(c) = el.cold.get()
+    {
         bytes = bytes
             .saturating_add(std::mem::size_of_val(c))
             .saturating_add(vec_cap_bytes(&c.live))
@@ -448,14 +462,14 @@ fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
                 .saturating_add(std::mem::size_of_val(p))
                 .saturating_add(vec_cap_bytes(&p.portals));
             for entry in &p.portals {
-                let (pb, pm) = own_el_heap_and_max_subtree(&entry.content);
+                let (pb, pm) = own_el_heap_and_max_subtree(&entry.content, None);
                 bytes = bytes.saturating_add(pb);
                 max_sub = max_sub.max(pm);
             }
         }
     }
     for child in &el.children {
-        let (cb, cm) = own_el_heap_and_max_subtree(child);
+        let (cb, cm) = own_el_heap_and_max_subtree(child, None);
         bytes = bytes.saturating_add(cb);
         max_sub = max_sub.max(cm);
     }
@@ -509,11 +523,14 @@ impl Built {
     pub(super) fn new(mut el: El, scale: f32, region: bool, identity: Option<(Rc<str>, u64)>) -> (Rc<Built>, Option<String>) {
         let key = el.key.take_string();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
-        let (shared, shared_bytes, child_max_sub) = if el.children.is_empty() && let Some(built) = el.memo.take() {
+        let (shared, shared_bytes, child_max_sub, wrapped_built) = if el.children.is_empty() && let Some(built) = el.memo.take() {
             prekey_text_shapes(&mut el, scale);
-            // Shares an inner memo's `Rc<Shared>`; keep `shared_bytes = 0` to avoid double-counting
-            // while propagating `max_subtree_bytes` so the wrapper drops if the inner memo is oversized.
-            (built.children.clone(), 0, built.max_subtree_bytes)
+            // Shares an inner memo's `Rc<Shared>` (and any unmodified root allocations); keep
+            // `shared_bytes = 0` to avoid double-counting while propagating `max_subtree_bytes`
+            // so the wrapper drops if the inner memo is oversized.
+            let max_sub = built.max_subtree_bytes;
+            let kids = built.children.clone();
+            (kids, 0, max_sub, Some(built))
         } else {
             el.expand_memo();
             prekey_text_shapes(&mut el, scale);
@@ -528,7 +545,7 @@ impl Built {
             let has_surface = children.iter().any(el_has_surface);
             let has_retained = children.iter().any(el_has_retained);
             let (kids_bytes, kids_max_sub) = children.iter().fold((0usize, 0usize), |(sum, mx), c| {
-                let (cb, cm) = own_el_heap_and_max_subtree(c);
+                let (cb, cm) = own_el_heap_and_max_subtree(c, None);
                 (sum.saturating_add(cb), mx.max(cm))
             });
             let own_bytes = std::mem::size_of::<Shared>()
@@ -541,6 +558,7 @@ impl Built {
                 }),
                 own_bytes,
                 kids_max_sub,
+                None,
             )
         };
         el.flags.set(ElFlags::HAS_VIRTUAL, el.cold.virtual_estimate.is_some() || el.cold.virtual_items.is_some());
@@ -554,7 +572,7 @@ impl Built {
             || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_surface(&e.content))));
         let has_retained = shared.has_retained || own_has_retained(&el)
             || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_retained(&e.content))));
-        let (root_bytes, root_max_sub) = own_el_heap_and_max_subtree(&el);
+        let (root_bytes, root_max_sub) = own_el_heap_and_max_subtree(&el, wrapped_built.as_deref().map(|b| &b.root));
         let own_bytes = std::mem::size_of::<Built>()
             .saturating_add(root_bytes)
             .saturating_add(shared_bytes);

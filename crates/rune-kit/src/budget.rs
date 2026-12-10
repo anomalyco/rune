@@ -17,10 +17,10 @@ struct Slot<V> {
 }
 
 /// Commits an entry may stay unused before periodic active eviction drops it during sustained
-/// drawing (where full idle `rest` hooks do not fire). 256 commits keeps active and recently
-/// visited tabs warm across back-and-forth switches while shedding long-abandoned tabs promptly;
-/// sweeps also only run past half budget.
-const STALE_COMMITS: u64 = 256;
+/// drawing (where full idle `rest` hooks do not fire). 1,024 commits (~6 s at 165 Hz) keeps
+/// memoized rows, paused streams, and recent tabs warm while reclaiming abandoned tabs twice as
+/// fast; sweeps also only run past half budget.
+const STALE_COMMITS: u64 = 1024;
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;
 
@@ -30,19 +30,46 @@ pub(crate) struct Budget<K, V> {
     limit: usize,
     clock: u64,
     last_sweep: u64,
+    /// Commit generation where `evict` already exhausted every non-live entry while still above
+    /// target, so later inserts in the same commit skip repeated O(N) fruitless scans.
+    evict_exhausted_commit: u64,
     per_runtime: bool,
     gauge: Option<procwatch::Lease>,
+    #[cfg(test)]
+    evict_scans: usize,
 }
 
 impl<K: Hash + Eq, V> Budget<K, V> {
     pub(crate) fn new(limit: usize) -> Self {
-        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0, per_runtime: false, gauge: None }
+        Budget {
+            map: HashMap::new(),
+            bytes: 0,
+            limit,
+            clock: 0,
+            last_sweep: 0,
+            evict_exhausted_commit: 0,
+            per_runtime: false,
+            gauge: None,
+            #[cfg(test)]
+            evict_scans: 0,
+        }
     }
 
     /// Creates an ungauged budget stamped with the active runtime's own commit generation
     /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
     pub(crate) fn per_runtime(limit: usize) -> Self {
-        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0, per_runtime: true, gauge: None }
+        Budget {
+            map: HashMap::new(),
+            bytes: 0,
+            limit,
+            clock: 0,
+            last_sweep: 0,
+            evict_exhausted_commit: 0,
+            per_runtime: true,
+            gauge: None,
+            #[cfg(test)]
+            evict_scans: 0,
+        }
     }
 
     pub(crate) fn with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
@@ -52,8 +79,11 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             limit,
             clock: 0,
             last_sweep: 0,
+            evict_exhausted_commit: 0,
             per_runtime: false,
             gauge: Some(procwatch::Lease::empty(gauge)),
+            #[cfg(test)]
+            evict_scans: 0,
         }
     }
 
@@ -66,8 +96,11 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             limit,
             clock: 0,
             last_sweep: 0,
+            evict_exhausted_commit: 0,
             per_runtime: true,
             gauge: Some(procwatch::Lease::empty(gauge)),
+            #[cfg(test)]
+            evict_scans: 0,
         }
     }
 
@@ -163,6 +196,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     }
 
     fn finish_rest(&mut self) {
+        self.evict_exhausted_commit = 0;
         self.bytes = self.map.values().map(|s| s.bytes).sum();
         let cap = (self.map.len().saturating_mul(2)).max(8);
         if self.map.capacity() > cap {
@@ -185,7 +219,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             self.bytes -= old.bytes;
         }
         self.bytes += bytes;
-        if self.bytes > self.limit {
+        if self.bytes > self.limit && (now == 0 || self.evict_exhausted_commit != now) {
             evicted |= self.evict(now);
         }
         self.sync_gauge();
@@ -224,6 +258,10 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     /// Drops the least recently used entries the last two commits didn't use, down to three
     /// quarters of the budget so the next few inserts don't evict again.
     fn evict(&mut self, now: u64) -> bool {
+        #[cfg(test)]
+        {
+            self.evict_scans += 1;
+        }
         // Outside any commit (a test, a tool) nothing counts as on screen.
         let kept = |s: &Slot<V>| now > 0 && s.commit + 1 >= now;
         let mut old: Vec<(u64, usize)> = self.map.values().filter(|s| !kept(s)).map(|s| (s.used, s.bytes)).collect();
@@ -238,6 +276,11 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             }
             bytes -= b;
             last = Some(used);
+        }
+        if now > 0 && bytes > target {
+            // Every non-live entry was evicted (or none existed) and the cache still exceeds
+            // target; later inserts in the same commit cannot make any remaining slot evictable.
+            self.evict_exhausted_commit = now;
         }
         let Some(last) = last else { return false };
         let before = self.map.len();
@@ -348,5 +391,30 @@ mod tests {
             check_global(50);
         }
         check_global(0);
+    }
+
+    #[test]
+    fn same_commit_overflow_skips_repeated_fruitless_evict_scans() {
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        let mut commit = || {
+            rt.invalidate();
+            rt.frame(0.01);
+        };
+        commit();
+
+        let mut b = Budget::new(1024);
+        // Insert 500 entries (50 KiB >> 1 KiB limit) in the same commit.
+        for i in 0..500u32 {
+            b.insert(i, (), 100);
+        }
+        assert_eq!(b.map.len(), 500, "entries used in the current commit stay live");
+        assert_eq!(b.evict_scans, 1, "fruitless same-commit evict scan must run at most once");
+
+        // Advance two commits so those 500 entries become evictable; next insert evicts cleanly.
+        commit();
+        commit();
+        assert!(b.insert(999, (), 100));
+        assert_eq!(b.evict_scans, 2, "eviction resumes on a later commit");
+        assert!(b.bytes() <= 1024, "stale entries evicted under budget: {}", b.bytes());
     }
 }

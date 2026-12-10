@@ -689,6 +689,9 @@ impl TextSystem {
         // Reuse one `Layout<Ink>` across the initial pass and up-to-3 retry passes so Parley's
         // internal glyph, cluster, run, line, and style buffers grow in place instead of being
         // discarded and reallocated on every correction pass.
+        if keep != Keep::Secret && text.len() > super::cache::LAYOUT_CX_RESET_TEXT_BYTES {
+            self.layout_cx_scratch.step(super::cache::LayoutCxScratchEvent::OversizedShape);
+        }
         let mut layout = Layout::default();
         build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &[], &[], &[]);
         // On Windows, system faces as DirectWrite picks them for each run's weight, as Chromium.

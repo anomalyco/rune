@@ -590,11 +590,12 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
 
 #[test]
 fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
+    use super::built::CLOSURE_BOX_BYTES;
     use super::retention::{COLD_GRACE_COMMITS, COLD_MAX_BYTES, COLD_MAX_ENTRIES};
 
-    assert_eq!(COLD_GRACE_COMMITS, 10);
+    assert_eq!(COLD_GRACE_COMMITS, 16);
     assert_eq!(COLD_MAX_ENTRIES, 256);
-    assert_eq!(COLD_MAX_BYTES, 4 << 20);
+    assert_eq!(COLD_MAX_BYTES, 6 << 20);
 
     let enter_cache = |cache: MemoCache| {
         enter(
@@ -635,7 +636,12 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             .on_double_press(|_: &mut ()| {})
             .on_hover(|_: &mut ()| {})
     });
-    assert!(with_handlers > plain_el, "Handlers + closure boxes must count ({with_handlers} > {plain_el})");
+    let expected_handlers = (std::mem::size_of::<crate::el::Handlers>() + 3 * CLOSURE_BOX_BYTES) as u64;
+    assert_eq!(
+        with_handlers - plain_el,
+        expected_handlers,
+        "Handlers struct + 3 closure boxes must be accounted exactly",
+    );
 
     let plain_text = measure_cold(|| text("hello world"));
     let rich_text = measure_cold(|| {
@@ -646,7 +652,14 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         }
         t
     });
-    assert!(rich_text > plain_text, "TextRare highlights/line_fills must count ({rich_text} > {plain_text})");
+    let min_rich_delta = (std::mem::size_of::<crate::el::TextCold>()
+        + std::mem::size_of::<crate::el::TextRare>()
+        + 32 * (std::mem::size_of::<crate::text::TextHighlight>() + std::mem::size_of::<crate::LineFill>())) as u64;
+    assert!(
+        rich_text - plain_text >= min_rich_delta,
+        "TextRare highlights + line_fills vec capacity must count ({} >= {min_rich_delta})",
+        rich_text - plain_text,
+    );
 
     let with_virtual_rows = measure_cold(|| {
         col().virtual_rows(
@@ -656,7 +669,14 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             |_: &(), _| el(),
         )
     });
-    assert!(with_virtual_rows > plain_el, "ElCold virtual_rows closures must count ({with_virtual_rows} > {plain_el})");
+    let expected_virtual_rows = (std::mem::size_of::<crate::el::ElCold>()
+        + std::mem::size_of::<crate::el::virtual_rows::RowSource>()
+        + 2 * CLOSURE_BOX_BYTES) as u64;
+    assert_eq!(
+        with_virtual_rows - plain_el,
+        expected_virtual_rows,
+        "ElCold + RowSource + 2 virtual_rows closures must be accounted exactly",
+    );
 
     let with_reads = measure_cold(|| {
         for i in 0..16 {
@@ -664,5 +684,52 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         }
         el()
     });
-    assert!(with_reads > plain_el, "Entry::reads Cx keys/vecs must count ({with_reads} > {plain_el})");
+    let min_reads_delta = (16 * (std::mem::size_of::<super::reads::Read>() + "tracked-layout-anchor-key-00".len())) as u64;
+    assert!(
+        with_reads - plain_el >= min_reads_delta,
+        "Entry::reads Cx vec + key strings must count ({} >= {min_reads_delta})",
+        with_reads - plain_el,
+    );
+
+    // Nested memo placeholders share their child's root `TextSpec`/`Handlers` by Rc identity and
+    // must not double-count them in the parent memo's `own_bytes`, while parent-owned overrides do.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("parent", 0u32, || {
+        col().child(memo("child", 0u32, || {
+            text("x".repeat(4096)).on_press(|_: &mut ()| {})
+        }))
+    }));
+    cache = g.finish().0;
+    cache.keep_since(since);
+    let parent_shared = cache.entries["parent"].built.own_bytes;
+    let child_own = cache.entries["parent/child"].built.own_bytes;
+    assert!(child_own >= 4096, "child memo counts its own 4 KiB text + handler: {child_own}");
+    assert!(
+        parent_shared < 2048,
+        "parent memo must not double-count shared child TextSpec/Handlers: {parent_shared}",
+    );
+
+    // Direct wrapper (`memo("wrap", || memo("inner", || ...))`) also avoids double-counting,
+    // and overriding handlers on the wrapper charges the wrapper's own `Handlers` copy.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("wrap", 0u32, || {
+        memo("inner", 0u32, || text("y".repeat(4096)).on_press(|_: &mut ()| {}))
+    }));
+    drop(memo("wrap-override", 0u32, || {
+        memo("inner2", 0u32, || text("z".repeat(4096))).on_press(|_: &mut ()| {})
+    }));
+    cache = g.finish().0;
+    cache.keep_since(since);
+    let wrap_own = cache.entries["wrap"].built.own_bytes;
+    let wrap_override_own = cache.entries["wrap-override"].built.own_bytes;
+    assert!(wrap_own < 1024, "direct wrapper must not double-count inner TextSpec/Handlers: {wrap_own}");
+    assert_eq!(
+        wrap_override_own - wrap_own,
+        std::mem::size_of::<crate::el::Handlers>() + CLOSURE_BOX_BYTES,
+        "wrapper-owned handler override must be charged once on the wrapper",
+    );
 }

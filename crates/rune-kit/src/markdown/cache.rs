@@ -31,7 +31,7 @@ pub(super) use verified::{doc_cached_verified, stream_cached_verified};
 pub(super) static MARKDOWN_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.markdown");
 
 /// Accurate heap bytes of parsed documents kept beyond those on screen (see [`Budget`]).
-const CACHE_BYTES: usize = 3 << 20;
+const CACHE_BYTES: usize = 4 << 20;
 /// Accurate heap bytes of streaming parsed documents kept beyond those on screen.
 const STREAM_BYTES: usize = 1 << 20;
 
@@ -913,8 +913,8 @@ mod tests {
             2 * rich.len(),
         );
 
-        // Verify CACHE_BYTES (3 MiB) and STREAM_BYTES (1 MiB) budgets are tightened and enforced.
-        assert_eq!(CACHE_BYTES, 3 << 20);
+        // Verify CACHE_BYTES (4 MiB) and STREAM_BYTES (1 MiB) budgets are tightened and enforced.
+        assert_eq!(CACHE_BYTES, 4 << 20);
         assert_eq!(STREAM_BYTES, 1 << 20);
         let mut evict_test = Cache::new(16 * 1024);
         for i in 0..8 {

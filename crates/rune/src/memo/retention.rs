@@ -54,16 +54,16 @@ impl MemoGauges {
 }
 
 /// Number of consecutive unmounted commits an image-free, non-secure memo entry stays cached
-/// before age eviction drops it. Keeps back-and-forth tab switches warm while shedding older
-/// tabs quickly during rapid switching.
-pub(crate) const COLD_GRACE_COMMITS: u64 = 10;
+/// before age eviction drops it. Keeps back-and-forth tab switches warm even during high-rate
+/// streaming while shedding older tabs quickly during rapid switching.
+pub(crate) const COLD_GRACE_COMMITS: u64 = 16;
 
 /// Maximum number of unmounted (cold) entries retained across all inactive tabs/subtrees.
 pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 
 /// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
 /// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
-pub(crate) const COLD_MAX_BYTES: u64 = 4 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 6 << 20;
 
 /// Marks `e` live (`cold_since = 0`), transferring its bytes from `cold` to `live` when
 /// gauges are enabled and it was previously cold.

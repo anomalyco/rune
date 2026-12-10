@@ -37,18 +37,12 @@ impl CacheLease {
 pub(crate) struct Cache<T> {
     map: HashMap<u64, Entry<T>>,
     bytes: u64,
-    peak_insert_cost: u32,
     gauge: procwatch::Lease,
 }
 
 impl<T> Default for Cache<T> {
     fn default() -> Self {
-        Self {
-            map: HashMap::default(),
-            bytes: 0,
-            peak_insert_cost: 0,
-            gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
-        }
+        Self { map: HashMap::default(), bytes: 0, gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE) }
     }
 }
 
@@ -81,15 +75,7 @@ impl<T> Cache<T> {
     pub(crate) fn get_mut(&mut self, k: &u64) -> Option<&mut Entry<T>> { self.map.get_mut(k) }
 
     #[inline]
-    pub(crate) fn take_peak_insert_cost(&mut self) -> u32 {
-        std::mem::replace(&mut self.peak_insert_cost, 0)
-    }
-
-    #[inline]
     pub(crate) fn insert(&mut self, k: u64, v: Entry<T>) -> Option<Entry<T>> {
-        if v.cost > self.peak_insert_cost {
-            self.peak_insert_cost = v.cost;
-        }
         let added = v.cost as u64;
         let prev = self.map.insert(k, v);
         if let Some(old) = &prev {
@@ -126,7 +112,6 @@ impl<T> Cache<T> {
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.bytes = 0;
-        self.peak_insert_cost = 0;
         self.sync_gauge();
     }
 
@@ -223,7 +208,10 @@ const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
 
 impl<T> Entry<T> {
     pub(crate) fn new(value: T, used: u32, text_len: usize, shape: u64) -> Self {
-        let cost = (text_len * LAYOUT_PER_BYTE + LAYOUT_BASE).min(u32::MAX as usize) as u32;
+        let cost = text_len
+            .saturating_mul(LAYOUT_PER_BYTE)
+            .saturating_add(LAYOUT_BASE)
+            .min(u32::MAX as usize) as u32;
         Entry { value, used, cost, shape, prepared: 0, single_line_adv: f32::NAN }
     }
 
@@ -263,18 +251,76 @@ pub(crate) fn single_line_advance(layout: &Layout<Ink>, text: &str, eligible: bo
 const LAYOUT_PER_BYTE: usize = 64;
 const LAYOUT_BASE: usize = 2048;
 
-/// Text length above which a single shaped entry can leave oversized scratch buffers inside
-/// `parley::LayoutContext`, triggering an immediate reset at [`TextSystem::end_commit`].
-const LAYOUT_CX_RESET_TEXT_BYTES: usize = 16 << 10;
-const LAYOUT_CX_RESET_COST: u32 = (LAYOUT_CX_RESET_TEXT_BYTES * LAYOUT_PER_BYTE + LAYOUT_BASE) as u32;
+/// Text byte length above which shaping in the shared `parley::LayoutContext` can leave
+/// multi-MiB scratch vectors behind.
+pub(crate) const LAYOUT_CX_RESET_TEXT_BYTES: usize = 16 << 10;
 
-/// Heap bytes of `layouts` kept after the commits that used them, so a recently left view
-/// (such as a back-and-forth tab switch) stays warm without hoarding many inactive tabs while
-/// active. 3 MiB (`5 MiB` combined across all four active stale caches) caps multi-tab spikes;
-/// live entries used in the current and previous commits (or still held by mounted nodes via
-/// `touch_kept_layouts`) are never evicted regardless of budget, and `TextSystem::rest` still
-/// evicts every stale entry to 0 when the window idles.
-pub(crate) const STALE_BYTES: usize = 3 << 20;
+/// Consecutive quiet commits without an oversized shape before resetting `parley::LayoutContext`,
+/// so consecutive streaming deltas on a >16 KiB paragraph keep Parley's shaper LRU warm.
+const LAYOUT_CX_QUIET_COMMITS: u8 = 4;
+
+/// Explicit state machine tracking whether `TextSystem::layout_cx` grew for an oversized shape
+/// and has stayed quiet long enough to drop its scratch vectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LayoutCxScratch {
+    #[default]
+    Normal,
+    Oversized {
+        touched_this_commit: bool,
+        quiet_commits: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutCxScratchEvent {
+    OversizedShape,
+    EndCommit,
+    Cleared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutCxScratchEffect {
+    None,
+    ResetLayoutCx,
+}
+
+impl LayoutCxScratch {
+    pub(crate) fn step(&mut self, event: LayoutCxScratchEvent) -> LayoutCxScratchEffect {
+        match (*self, event) {
+            (_, LayoutCxScratchEvent::Cleared) => {
+                *self = Self::Normal;
+                LayoutCxScratchEffect::None
+            }
+            (_, LayoutCxScratchEvent::OversizedShape) => {
+                *self = Self::Oversized { touched_this_commit: true, quiet_commits: 0 };
+                LayoutCxScratchEffect::None
+            }
+            (Self::Normal, LayoutCxScratchEvent::EndCommit) => LayoutCxScratchEffect::None,
+            (Self::Oversized { touched_this_commit: true, .. }, LayoutCxScratchEvent::EndCommit) => {
+                *self = Self::Oversized { touched_this_commit: false, quiet_commits: 0 };
+                LayoutCxScratchEffect::None
+            }
+            (Self::Oversized { touched_this_commit: false, quiet_commits }, LayoutCxScratchEvent::EndCommit) => {
+                let next = quiet_commits.saturating_add(1);
+                if next >= LAYOUT_CX_QUIET_COMMITS {
+                    *self = Self::Normal;
+                    LayoutCxScratchEffect::ResetLayoutCx
+                } else {
+                    *self = Self::Oversized { touched_this_commit: false, quiet_commits: next };
+                    LayoutCxScratchEffect::None
+                }
+            }
+        }
+    }
+}
+
+/// Heap bytes of `layouts` kept after the commits that used them, so a dense inactive tab
+/// (~4.5 MiB of shaped layouts) stays warm on back-and-forth return without hoarding many
+/// inactive tabs while active. 5 MiB (`7 MiB` combined across all four active stale caches) caps
+/// multi-tab spikes while preserving dense-tab reuse; live entries used in the current and
+/// previous commits (or still held by mounted nodes via `touch_kept_layouts`) are never evicted
+/// regardless of budget, and `TextSystem::rest` still evicts every stale entry to 0 on idle.
+pub(crate) const STALE_BYTES: usize = 5 << 20;
 /// Stale byte budget for by-paragraph editor layouts (`TextSystem::paragraphs`).
 pub(crate) const STALE_PARAGRAPH_BYTES: usize = 1 << 20;
 /// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
@@ -356,13 +402,7 @@ impl TextSystem {
         }
         evict_to(&mut self.elisions, g, STALE_ELISION_BYTES);
         evict_to(&mut self.runs, g, STALE_RUN_BYTES);
-        let peak_cost = self
-            .layouts
-            .take_peak_insert_cost()
-            .max(self.paragraphs.take_peak_insert_cost())
-            .max(self.elisions.take_peak_insert_cost())
-            .max(self.runs.take_peak_insert_cost());
-        if peak_cost > LAYOUT_CX_RESET_COST {
+        if self.layout_cx_scratch.step(LayoutCxScratchEvent::EndCommit) == LayoutCxScratchEffect::ResetLayoutCx {
             #[cfg(test)]
             LAYOUT_CX_RESETS.with(|c| c.set(c.get() + 1));
             self.layout_cx = parley::LayoutContext::new();
@@ -454,11 +494,8 @@ impl TextSystem {
         if self.superseded.capacity() > 64 {
             self.superseded.shrink_to(0);
         }
-        let _ = self.layouts.take_peak_insert_cost();
-        let _ = self.paragraphs.take_peak_insert_cost();
-        let _ = self.elisions.take_peak_insert_cost();
-        let _ = self.runs.take_peak_insert_cost();
         self.layout_cx = parley::LayoutContext::new();
+        self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
         self.cluster_scratch.clear();
         self.ink_spans.clear();
         self.coords_scratch.clear();
@@ -580,6 +617,11 @@ impl TextSystem {
         }
         for (_, e) in self.elisions.iter_mut() {
             if Rc::strong_count(&e.value.layout) > 1 {
+                e.used = g;
+            }
+        }
+        for (_, e) in self.runs.iter_mut() {
+            if Rc::strong_count(&e.value) > 1 {
                 e.used = g;
             }
         }
