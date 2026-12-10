@@ -33,6 +33,7 @@ pub(crate) mod restorable_state;
 pub(crate) mod services;
 mod surface;
 pub(crate) mod tabbing;
+pub(crate) mod text_scale;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
 

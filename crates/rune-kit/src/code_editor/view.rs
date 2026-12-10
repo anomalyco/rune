@@ -52,7 +52,7 @@ impl CodeEditor {
         let line_px = style.line_px();
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
-        let hint = if red { c.danger.fg } else { c.text_faint };
+        let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
 
         let mut edit = self.edit;
         edit.sync_invariants();

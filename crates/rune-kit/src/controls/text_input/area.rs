@@ -392,7 +392,7 @@ impl TextArea {
         let min_height = k.text_area_min_height();
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
-        let hint = if red { c.danger.fg } else { c.text_faint };
+        let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
         let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint).w_full();
         let field = headless::TextField::wrap(raw)
             .label_opt(self.label)

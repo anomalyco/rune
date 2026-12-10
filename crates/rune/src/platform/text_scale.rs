@@ -1,10 +1,13 @@
 //! System text-size scale factor: Windows Settings > Accessibility > Text size
 //! (`UISettings.TextScaleFactor` / `HKCU\Software\Microsoft\Accessibility\TextScaleFactor`),
 //! iOS Dynamic Type (`UIFont` body text size / `UIApplication.preferredContentSizeCategory`),
-//! Linux `org.gnome.desktop.interface` `text-scaling-factor` (XDG Settings portal with
-//! off-UI-thread GSettings fallback; suppressed to `1.0` on X11/XWayland whenever `Xft/DPI` or
-//! `Xft.dpi` already folds `text-scaling-factor` into `winit`'s `window.scale_factor()`), and
-//! `1.0` on macOS and headless runs.
+//! macOS preferred body text size (`NSFont.preferredFontForTextStyle:options:` for
+//! `NSFontTextStyleBody`, falling back to `NSFont.systemFontSize`, refreshed on
+//! `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`), Linux
+//! `org.gnome.desktop.interface` `text-scaling-factor` (XDG Settings portal with off-UI-thread
+//! GSettings fallback; suppressed to `1.0` on X11/XWayland whenever `Xft/DPI` or `Xft.dpi`
+//! already folds `text-scaling-factor` into `winit`'s `window.scale_factor()`), and `1.0` on
+//! headless runs.
 //!
 //! Headless captures and checks can override the scale with `RUNE_TEXT_SCALE=<factor>`.
 //! Native windows and overlays sample `current()` on creation, focus and `WM_SETTINGCHANGE`,
@@ -28,7 +31,7 @@ pub(crate) fn sanitize(scale: f32) -> Option<f32> {
 
 /// Converts a double-precision scale factor (Linux portal/GSettings, WinRT `TextScaleFactor`)
 /// into a sanitized `f32`.
-#[cfg_attr(not(any(test, target_os = "windows", target_os = "linux", target_os = "ios", target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_os = "ios", target_arch = "wasm32")), allow(dead_code))]
 pub(crate) fn from_f64(scale: f64) -> Option<f32> {
     (scale.is_finite() && scale > 0.0).then(|| (scale as f32).clamp(MIN, MAX))
 }
@@ -38,6 +41,31 @@ pub(crate) fn from_f64(scale: f64) -> Option<f32> {
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) fn from_windows_percent(percent: u32) -> Option<f32> {
     (percent > 0).then(|| percent as f32 / 100.0).and_then(sanitize)
+}
+
+/// Apple's default macOS body / system font size (`NSFont.systemFontSize`), in points.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) const MACOS_DEFAULT_BODY_PT: f64 = 13.0;
+
+/// Converts a macOS body or system font point size into a sanitized scale factor relative to the
+/// default 13 pt macOS body size (`MACOS_DEFAULT_BODY_PT`).
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn from_macos_body_points(points: f64) -> Option<f32> {
+    from_f64(points / MACOS_DEFAULT_BODY_PT)
+}
+
+/// Resolves the macOS text-size scale factor from `NSFont.preferredFontForTextStyle:options:`
+/// (`NSFontTextStyleBody`) when available and valid, falling back to `NSFont.systemFontSize` and
+/// finally [`DEFAULT`] (`1.0`).
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn resolve_macos_scale(
+    preferred_body_pt: Option<f64>,
+    system_font_size_pt: Option<f64>,
+) -> f32 {
+    preferred_body_pt
+        .and_then(from_macos_body_points)
+        .or_else(|| system_font_size_pt.and_then(from_macos_body_points))
+        .unwrap_or(DEFAULT)
 }
 
 /// Apple's default iOS Dynamic Type body font size (`UIContentSizeCategoryLarge`), in points.
@@ -326,7 +354,9 @@ pub(crate) fn follow(window: &std::sync::Arc<winit::window::Window>) {
     win::follow(window);
     #[cfg(target_os = "ios")]
     ios::follow(window);
-    #[cfg(not(any(target_os = "windows", target_os = "ios")))]
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::text_scale::follow(window);
+    #[cfg(not(any(target_os = "windows", target_os = "ios", target_os = "macos")))]
     let _ = window;
 }
 
@@ -369,17 +399,23 @@ fn platform_cached() -> f32 {
     )
 }
 
+#[cfg(target_os = "macos")]
+fn platform_current() -> f32 { crate::platform::macos::text_scale::current() }
+
+#[cfg(target_os = "macos")]
+fn platform_cached() -> f32 { crate::platform::macos::text_scale::cached() }
+
 #[cfg(target_os = "ios")]
 fn platform_current() -> f32 { ios::current() }
 
 #[cfg(target_os = "ios")]
 fn platform_cached() -> f32 { ios::cached() }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "ios")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "ios")))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn platform_current() -> f32 { DEFAULT }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "ios")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "ios")))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn platform_cached() -> f32 { DEFAULT }
 

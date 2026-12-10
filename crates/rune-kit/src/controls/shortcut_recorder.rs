@@ -118,7 +118,7 @@ fn build_control_visual(k: &Kit, state: &ShortcutRecorderState, width: f32) -> E
         k.c.border_base
     };
     let inner = if labels.is_empty() {
-        text(placeholder).font(k.ty.ui_compact).color(k.c.text_faint)
+        text(placeholder).font(k.ty.ui_compact).color(k.field_placeholder_color())
     } else {
         Keybind::new(&labels).build(k)
     };
