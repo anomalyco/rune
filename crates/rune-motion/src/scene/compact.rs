@@ -1,7 +1,7 @@
 //! Rest-time and loop-safe compaction of dormant scene node slots, interned transitions, and
-//! scratch buffers.
+//! scratch buffers, plus heap byte estimation.
 
-use super::{FxMap, NONE, Scene};
+use super::{Anim, FxMap, Handover, NONE, Node, NodeId, Path, Presented, Rest, Scene, TrackId};
 
 fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
@@ -53,7 +53,8 @@ impl Scene {
 
         // 2. Compact dead `Scene::nodes` / `rests` slots when sparse. `AnimationStore` holds
         //    `NodeId`s and track indices (never scene slot indices), so active animations stay
-        //    intact while slot links, `dirty_slots`, `to_remove`, `travelling`, and `paths` remap.
+        //    intact while slot links, `order`, `dirty_slots`, `to_remove`, `travelling`, and
+        //    `paths` remap.
         let nodes_sparse = self.nodes.capacity() > node_floor
             || self.rests.capacity() > node_floor
             || self.free.capacity() > 64
@@ -94,10 +95,27 @@ impl Scene {
             self.rests = new_rests;
             self.index = new_index;
             self.free = Vec::new();
-            self.order.clear();
-            shrink_vec(&mut self.order, live.max(16));
-            self.order_pos.clear();
-            shrink_vec(&mut self.order_pos, live.max(16));
+            if self.order_dirty {
+                self.order.clear();
+                shrink_vec(&mut self.order, live.max(16));
+                self.order_pos.clear();
+                shrink_vec(&mut self.order_pos, live.max(16));
+            } else {
+                // Keep `order` and `order_pos` valid after active compaction so immediate readers
+                // such as `Scene::sampling_error` observe every surviving node.
+                self.order.retain_mut(|slot| {
+                    let mapped = map_slot(*slot);
+                    *slot = mapped;
+                    mapped != NONE
+                });
+                shrink_vec(&mut self.order, live.max(16));
+                self.order_pos.clear();
+                shrink_vec(&mut self.order_pos, live.max(16));
+                self.order_pos.resize(self.nodes.len(), NONE);
+                for (pos, &slot) in self.order.iter().enumerate() {
+                    self.order_pos[slot as usize] = pos as u32;
+                }
+            }
             self.dirty_slots.retain_mut(|slot| {
                 let mapped = map_slot(*slot);
                 *slot = mapped;
@@ -126,7 +144,6 @@ impl Scene {
                 }
                 self.paths = new_paths;
             }
-            self.order_dirty = true;
         }
 
         self.transitions.compact(&mut self.nodes);
@@ -157,6 +174,37 @@ impl Scene {
                 });
             }
         }
+    }
+
+    /// Estimates heap bytes retained by this scene's node, rest, order, output, transition, and
+    /// animation-store tables.
+    pub fn estimated_bytes(&self) -> usize {
+        [
+            self.store.estimated_bytes(),
+            self.nodes.capacity().saturating_mul(size_of::<Node>()),
+            self.rests.capacity().saturating_mul(size_of::<Rest>()),
+            self.free.capacity().saturating_mul(size_of::<u32>()),
+            self.index.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.order.capacity().saturating_mul(size_of::<u32>()),
+            self.order_pos.capacity().saturating_mul(size_of::<u32>()),
+            self.dirty_slots.capacity().saturating_mul(size_of::<u32>()),
+            self.out.capacity().saturating_mul(size_of::<Presented>()),
+            self.paint_changed.capacity().saturating_mul(size_of::<NodeId>()),
+            self.late.capacity().saturating_mul(size_of::<Presented>()),
+            self.exiting.capacity().saturating_mul(size_of::<NodeId>()),
+            self.exited.capacity().saturating_mul(size_of::<NodeId>()),
+            self.to_remove.capacity().saturating_mul(size_of::<u32>()),
+            self.travelling.capacity().saturating_mul(size_of::<u32>()),
+            self.paths.capacity().saturating_mul(size_of::<(u32, Path)>() + 1),
+            self.transitions.estimated_bytes(),
+            self.intents.capacity().saturating_mul(size_of::<(NodeId, u32, f32)>()),
+            self.handovers.capacity().saturating_mul(size_of::<Handover>()),
+            self.transition_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
+            self.transition_opacity_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
+            self.presence_opacity_tracks.capacity().saturating_mul(size_of::<(u64, TrackId)>() + 1),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
     }
 }
 

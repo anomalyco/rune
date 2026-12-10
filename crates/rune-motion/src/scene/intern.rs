@@ -98,6 +98,9 @@ impl TransitionKey {
 /// Deduplicated [`Transition`] storage owned by [`super::Scene`].
 pub(super) struct TransitionTable {
     entries: Vec<Transition>,
+    /// Precomputed bitwise keys parallel to `entries` so linear scans and fast-path identity
+    /// checks in `set_transition` never recompute `TransitionKey` for existing entries.
+    keys: Vec<TransitionKey>,
     lookup: FxMap<TransitionKey, u16>,
     overflow: FxMap<u64, Transition>,
     removed_since_compact: bool,
@@ -107,14 +110,35 @@ impl TransitionTable {
     pub(super) fn new() -> Self {
         Self {
             entries: Vec::new(),
+            keys: Vec::new(),
             lookup: FxMap::default(),
             overflow: FxMap::default(),
             removed_since_compact: false,
         }
     }
 
+    #[inline]
+    fn matches(&self, id: TransitionId, node_id: NodeId, key: &TransitionKey) -> bool {
+        if id != TransitionId::OVERFLOW {
+            self.keys.get(id.0 as usize) == Some(key)
+        } else {
+            self.overflow
+                .get(&node_id.0)
+                .is_some_and(|existing| TransitionKey::from_transition(existing) == *key)
+        }
+    }
+
     pub(super) fn intern(&mut self, node_id: NodeId, transition: Transition) -> TransitionId {
         let key = TransitionKey::from_transition(&transition);
+        self.intern_with_key(node_id, transition, key)
+    }
+
+    fn intern_with_key(
+        &mut self,
+        node_id: NodeId,
+        transition: Transition,
+        key: TransitionKey,
+    ) -> TransitionId {
         if !self.lookup.is_empty() {
             if let Some(&idx) = self.lookup.get(&key) {
                 if !self.overflow.is_empty() {
@@ -122,23 +146,20 @@ impl TransitionTable {
                 }
                 return TransitionId(idx);
             }
-        } else if let Some(idx) = self
-            .entries
-            .iter()
-            .position(|existing| TransitionKey::from_transition(existing) == key)
-        {
+        } else if let Some(idx) = self.keys.iter().position(|existing| *existing == key) {
             return TransitionId(idx as u16);
         }
 
         if self.entries.len() < u16::MAX as usize {
             let idx = self.entries.len() as u16;
             self.entries.push(transition);
+            self.keys.push(key);
             if !self.lookup.is_empty() {
                 self.lookup.insert(key, idx);
             } else if self.entries.len() >= LINEAR_SCAN_LIMIT {
-                self.lookup.reserve(self.entries.len());
-                for (k, existing) in self.entries.iter().enumerate() {
-                    self.lookup.insert(TransitionKey::from_transition(existing), k as u16);
+                self.lookup.reserve(self.keys.len());
+                for (k, &existing_key) in self.keys.iter().enumerate() {
+                    self.lookup.insert(existing_key, k as u16);
                 }
             }
             if !self.overflow.is_empty() {
@@ -175,6 +196,7 @@ impl TransitionTable {
     pub(super) fn is_sparse(&self) -> bool {
         (self.removed_since_compact && self.entries.len() > LINEAR_SCAN_LIMIT)
             || self.entries.capacity() > (self.entries.len().saturating_mul(2)).max(64)
+            || self.keys.capacity() > (self.keys.len().saturating_mul(2)).max(64)
             || self.lookup.capacity() > (self.lookup.len().saturating_mul(2)).max(64)
             || self.overflow.capacity() > (self.overflow.len().saturating_mul(2)).max(16)
     }
@@ -200,6 +222,7 @@ impl TransitionTable {
         self.entries
             .capacity()
             .saturating_mul(size_of::<Transition>())
+            .saturating_add(self.keys.capacity().saturating_mul(size_of::<TransitionKey>()))
             .saturating_add(
                 self.lookup
                     .capacity()
@@ -222,6 +245,7 @@ impl TransitionTable {
         self.overflow.len()
     }
 }
+
 impl super::Scene {
     #[inline]
     pub(super) fn node_transition(&self, i: usize) -> Transition {
@@ -233,7 +257,11 @@ impl super::Scene {
     pub(super) fn set_node_transition(&mut self, i: usize, transition: Transition) {
         let id = self.nodes[i].id;
         let old = self.nodes[i].transition;
-        let next = self.transitions.intern(id, transition);
+        let key = TransitionKey::from_transition(&transition);
+        if self.transitions.matches(old, id, &key) {
+            return;
+        }
+        let next = self.transitions.intern_with_key(id, transition, key);
         if old != next {
             self.transitions.release(old, id);
             self.nodes[i].transition = next;

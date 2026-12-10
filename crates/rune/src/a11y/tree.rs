@@ -12,7 +12,7 @@
 use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate};
 use rune_motion::NodeId;
 
-use super::key_index::Relations;
+use super::key_index::{Relations, ResolvedRels};
 use super::node;
 use super::semantic::SemanticRevision;
 use super::text;
@@ -86,6 +86,9 @@ pub(crate) struct A11yTree {
     /// The last walk's long fields, whose `lines_box_id` containers rebuild on scroll or lazy fill
     /// without rebuilding the field node or copying its value.
     long_fields: Vec<usize>,
+    /// Pre-resolved keyed/portal relation targets for scrollers and sticky nodes so `scrolled_only`
+    /// rebuilds stay O(1) without constructing a `KeyIndex`.
+    scroll_rels: HashMap<usize, ResolvedRels>,
     /// Indices of non-secure nodes that [`stamp::compute`] reads (text inputs, lazy `Paragraphs`
     /// layouts, and positioned text), reused across turns while `stamp_key` holds.
     stamp_nodes: Vec<usize>,
@@ -118,6 +121,8 @@ pub(crate) struct A11yTree {
     gauge: cache::A11yGauge,
     #[cfg(test)]
     last_stats: cache::A11yWalkStats,
+    #[cfg(test)]
+    last_scroll_built_key_index: bool,
 }
 
 /// A live region temporarily suppressed across a modal open/close cycle so platform adapters do
@@ -164,6 +169,8 @@ impl A11yTree {
         if self.stamp_nodes.capacity() > sn { self.stamp_nodes.shrink_to(sn); }
         let lm = (self.live_modal.len().saturating_mul(2)).max(16);
         if self.live_modal.capacity() > lm { self.live_modal.shrink_to(lm); }
+        let sr = (self.scroll_rels.len().saturating_mul(2)).max(8);
+        if self.scroll_rels.capacity() > sr { self.scroll_rels.shrink_to(sr); }
         self.cache.rest();
         let ch = (self.sent.len().saturating_mul(2)).max(64);
         self.changed_scratch.clear(); if self.changed_scratch.capacity() > ch { self.changed_scratch.shrink_to(ch); }
@@ -184,6 +191,8 @@ impl A11yTree {
             + self.long_fields.capacity() * std::mem::size_of::<usize>()
             + self.stamp_nodes.capacity() * std::mem::size_of::<usize>()
             + self.live_modal.capacity() * std::mem::size_of::<(u64, ModalLive)>()
+            + self.scroll_rels.capacity() * std::mem::size_of::<(usize, ResolvedRels)>()
+            + self.scroll_rels.values().map(ResolvedRels::heap_bytes).sum::<usize>()
             + self.changed_scratch.capacity()
             + self.kept_boxes_scratch.capacity() * std::mem::size_of::<AkId>()
             + self.sub_stack.capacity() * std::mem::size_of::<u64>()
@@ -532,7 +541,7 @@ pub(super) fn update_with_revision(
     } else {
         let modal_mask = node::modal_mask(host.view());
         let rels = Relations::with_modal_mask(modal_mask.as_ref());
-        let (full, held, mut cache, mut changed, mut kept_boxes, mut sub_stack) = {
+        let (full, held, mut cache, mut changed, mut kept_boxes, mut sub_stack, mut scroll_rels) = {
             let tree = host.a11y_mut()?;
             (
                 tree.full,
@@ -542,9 +551,9 @@ pub(super) fn update_with_revision(
                 std::mem::take(&mut tree.changed_scratch),
                 std::mem::take(&mut tree.kept_boxes_scratch),
                 std::mem::take(&mut tree.sub_stack),
+                std::mem::take(&mut tree.scroll_rels),
             )
         };
-        #[cfg_attr(not(test), allow(unused_variables))]
         let outcome = cache::walk_cached(host.view(), modal_mask.as_ref(), &rels, &mut cache, full, stamp.caret_sel);
         let found = cache.as_view();
         let hold = full && host.view().announcement().recent();
@@ -570,6 +579,22 @@ pub(super) fn update_with_revision(
                 } else {
                     kept_boxes.push(box_id);
                 }
+            }
+            if outcome.relations_dirty {
+                scroll_rels.clear();
+            }
+            for &i in found.scrollers.iter().map(|(i, _)| i).chain(found.sticky_nodes.iter().map(|(i, _)| i)) {
+                if outcome.relations_dirty || !scroll_rels.contains_key(&i) {
+                    if let Some(resolved) = Relations::resolve_node(view, i, &rels) {
+                        scroll_rels.insert(i, resolved);
+                    }
+                }
+            }
+            if !outcome.relations_dirty && !scroll_rels.is_empty() {
+                scroll_rels.retain(|&i, _| {
+                    found.scrollers.iter().any(|&(s, _)| s == i)
+                        || found.sticky_nodes.iter().any(|&(s, _)| s == i)
+                });
             }
             built
         };
@@ -653,6 +678,7 @@ pub(super) fn update_with_revision(
         #[cfg(test)]
         { tree.last_stats = outcome.stats; }
         tree.cache = cache;
+        tree.scroll_rels = scroll_rels;
         tree.changed_scratch = changed;
         tree.kept_boxes_scratch = kept_boxes;
         tree.sub_stack = sub_stack;
@@ -733,4 +759,9 @@ pub(crate) fn walk_builds_key_index(view: SemanticView<'_>) -> bool {
 #[cfg(test)]
 pub(crate) fn last_walk_stats(view: SemanticView<'_>) -> cache::A11yWalkStats {
     view.a11y().map_or_else(Default::default, |t| t.last_stats)
+}
+
+#[cfg(test)]
+pub(super) fn last_scroll_built_key_index(view: SemanticView<'_>) -> bool {
+    view.a11y().is_some_and(|t| t.last_scroll_built_key_index)
 }

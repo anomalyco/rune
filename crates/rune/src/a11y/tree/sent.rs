@@ -39,8 +39,8 @@ impl SentRare {
     };
 
     #[inline]
-    fn from_node(live_sig: Option<u64>, node: &AkNode) -> Option<Box<Self>> {
-        let rare = Self {
+    fn build(live_sig: Option<u64>, node: &AkNode) -> Self {
+        Self {
             live_sig,
             transform: node.transform().copied(),
             size_of_set: node.size_of_set(),
@@ -49,7 +49,12 @@ impl SentRare {
             row_count: node.row_count(),
             row_index: node.row_index(),
             text_selection: node.text_selection().copied(),
-        };
+        }
+    }
+
+    #[inline]
+    fn from_node(live_sig: Option<u64>, node: &AkNode) -> Option<Box<Self>> {
+        let rare = Self::build(live_sig, node);
         (!rare.is_empty()).then(|| Box::new(rare))
     }
 
@@ -142,7 +147,14 @@ impl Sent {
                 self.bounds = AkRect::default();
             }
         }
-        self.rare = SentRare::from_node(live_sig, node);
+        let next_rare = SentRare::build(live_sig, node);
+        if next_rare.is_empty() {
+            self.rare = None;
+        } else if let Some(existing) = self.rare.as_mut() {
+            **existing = next_rare;
+        } else {
+            self.rare = Some(Box::new(next_rare));
+        }
     }
 
     #[inline]
@@ -228,6 +240,17 @@ impl Sent {
     pub(super) fn matches_node(&self, node: &AkNode) -> bool {
         self.content_hash == hash_node(node)
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn rare_ptr(&self) -> Option<*const ()> {
+        self.rare.as_deref().map(|r| std::ptr::from_ref(r).cast::<()>())
+    }
+
+    #[cfg(test)]
+    pub(super) const fn rare_size() -> usize {
+        std::mem::size_of::<SentRare>()
+    }
 }
 
 const ALL_ACTIONS: [Action; 22] = [
@@ -255,8 +278,8 @@ const ALL_ACTIONS: [Action; 22] = [
     Action::ShowContextMenu,
 ];
 
-/// Two-lane 128-bit streaming hasher combining `FxHasher` with an independent SplitMix64-mixed
-/// lane so equality diffing over `accesskit::Node` values never allocates and avoids collisions.
+/// Two-lane 128-bit streaming fingerprint combining `FxHasher` with an independent SplitMix64-mixed
+/// lane for zero-allocation diffing across `accesskit::Node` snapshots.
 struct DualHasher {
     a: FxHasher,
     b: u64,
@@ -462,8 +485,9 @@ fn canon_f32(v: f32) -> u32 {
     if v == 0.0 { 0 } else { v.to_bits() }
 }
 
-/// Computes a 128-bit fingerprint covering every public property, flag, action, and role on an
-/// `accesskit::Node` without allocating.
+/// Computes a 128-bit fingerprint covering every `PropertyId`, `Flag`, `Action`, and `Role`
+/// exposed by AccessKit 0.25 without allocating. Update this list when bumping `accesskit` if
+/// new node properties, flags, or actions are added.
 pub(super) fn hash_node(node: &AkNode) -> [u64; 2] {
     let mut h = DualHasher::new();
     h.write_u8(node.role() as u8);

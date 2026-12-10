@@ -46,15 +46,16 @@ pub(super) fn scrolled(
     host: &mut SemanticHost<'_>,
     stamp: Stamp,
 ) -> Option<(TreeUpdate, SemanticRevision)> {
-    let (scrollers, mut sticky_nodes, long_fields) = {
+    let (scrollers, mut sticky_nodes, long_fields, scroll_rels) = {
         let tree = host.a11y_mut()?;
         (
             std::mem::take(&mut tree.scrollers),
             std::mem::take(&mut tree.sticky_nodes),
             std::mem::take(&mut tree.long_fields),
+            std::mem::take(&mut tree.scroll_rels),
         )
     };
-    let rels = Relations::lazy();
+    let rels = Relations::precomputed(&scroll_rels);
     let mut changed = Vec::new();
     let (mut structure, mut moved) = (false, false);
     for &(i, w) in &scrollers {
@@ -108,7 +109,7 @@ pub(super) fn scrolled(
             SyncText(Role),
         }
         let action = {
-            let Some(tree) = host.a11y() else { return None };
+            let tree = host.a11y()?;
             let Some(old) = tree.sent.get(&id.0) else { continue };
             let has_text = old.children().iter().any(|&c| split_id(c).1 != 0 && c != lbox);
             let bounds_same = old.bounds() == new_bounds;
@@ -185,12 +186,17 @@ pub(super) fn scrolled(
             }
         }
     }
+    #[cfg(test)]
+    let built_key_index = rels.is_built();
     let revision = host.next_semantic_revision();
     let focus = focus_now(host.view());
     let tree = host.a11y_mut()?;
     tree.scrollers = scrollers;
     tree.sticky_nodes = sticky_nodes;
     tree.long_fields = long_fields;
+    tree.scroll_rels = scroll_rels;
+    #[cfg(test)]
+    { tree.last_scroll_built_key_index = built_key_index; }
     tree.stamp = Some(stamp);
     tree.changes = Changes { structure, moved };
     tree.revision = revision;
