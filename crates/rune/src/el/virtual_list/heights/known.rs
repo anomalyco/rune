@@ -97,7 +97,7 @@ impl VirtualList {
     pub(crate) fn clear_known_heights(&mut self) -> bool {
         self.heights_cache.known.clear_all();
         self.heights_cache.known_count = 0;
-        if let super::reconcile::ReconcileState::Pending(p) = &mut self.heights_cache.reconcile {
+        if let super::super::reconcile::ReconcileState::Pending(p) = &mut self.heights_cache.reconcile {
             p.clear_known_layer();
         }
         if self.known.is_empty() {
