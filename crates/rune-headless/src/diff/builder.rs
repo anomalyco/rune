@@ -86,9 +86,14 @@ pub struct HeadlessDiff {
 
 impl HeadlessDiff {
     /// Creates a headless virtualized diff builder keyed `key`.
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             label: None,
             estimated_row_height: 20.0,
             page_step: 20,

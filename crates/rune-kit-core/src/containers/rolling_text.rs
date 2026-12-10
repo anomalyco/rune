@@ -77,10 +77,15 @@ impl RollingText {
 
     /// `key` names this label (it keys the row and remembers the previous text); `text` is what
     /// it shows now.
+    #[inline]
     pub fn new(key: impl Into<String>, text: impl Into<String>) -> RollingText {
+        RollingText::new_inner(key.into(), text.into())
+    }
+
+    fn new_inner(key: String, text: String) -> RollingText {
         RollingText {
-            key: key.into(),
-            text: text.into(),
+            key,
+            text,
             font: None,
             color: None,
             spring: Self::SPRING,

@@ -142,10 +142,15 @@ pub struct ListRow {
 
 impl ListRow {
     /// Creates a row with `title` as its primary text and accessible name.
+    #[inline]
     pub fn new(title: impl Into<String>) -> ListRow {
+        ListRow::new_inner(title.into())
+    }
+
+    fn new_inner(title: String) -> ListRow {
         ListRow {
             key: None,
-            title: title.into(),
+            title,
             title_el: None,
             description: None,
             leading: Vec::new(),

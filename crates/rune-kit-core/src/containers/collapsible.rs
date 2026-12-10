@@ -64,9 +64,14 @@ pub struct Collapsible {
 }
 
 impl Collapsible {
+    #[inline]
     pub fn new(title: impl Into<String>, open: bool) -> Collapsible {
+        Collapsible::new_inner(title.into(), open)
+    }
+
+    fn new_inner(title: String, open: bool) -> Collapsible {
         Collapsible {
-            title: title.into(),
+            title,
             title_el: None,
             open,
             ghost: false,

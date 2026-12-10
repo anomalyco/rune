@@ -65,7 +65,7 @@ impl SortableState {
         self.target_noop = true;
         let target = SortableTarget { group: None, index, gap: index, on_header: false };
         let msg = format_announcement(AnnounceKind::Lift, &item_label, None, index + 1, count.max(1), labels);
-        self.last_announcement = Some(msg.clone());
+        self.last_announcement.get_or_insert_with(String::new).clone_from(&msg);
         self.phase = SortablePhase::KeyboardLifted { item_id, item_label, from_group: None, from_index: index, target };
         msg
     }
@@ -91,7 +91,7 @@ impl SortableState {
         self.target_noop = clamped == *from_index;
         *target = next.clone();
         let msg = format_announcement(AnnounceKind::MovePreview, item_label, None, clamped + 1, count.max(1), labels);
-        self.last_announcement = Some(msg.clone());
+        self.last_announcement.get_or_insert_with(String::new).clone_from(&msg);
         Some((next, msg))
     }
 

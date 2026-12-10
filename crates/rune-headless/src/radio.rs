@@ -62,10 +62,15 @@ pub(crate) struct ChoiceItemMeta {
 }
 
 impl ChoiceItemMeta {
+    #[inline]
     pub(crate) fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new_inner(id.into(), label.into())
+    }
+
+    fn new_inner(id: String, label: String) -> Self {
         Self {
-            id: id.into(),
-            label: label.into(),
+            id,
+            label,
             description: None,
             controls: None,
             shortcut: None,
@@ -124,9 +129,14 @@ pub(crate) struct ChoiceGroupMeta {
 }
 
 impl ChoiceGroupMeta {
+    #[inline]
     pub(crate) fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             label: None,
             description: None,
             orientation: None,
