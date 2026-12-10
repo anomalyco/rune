@@ -32,6 +32,13 @@ impl HighlightSession {
                 }
                 Some(LineStatus::Ready)
             }
+            Engine::Compact(doc) => {
+                let byte_len = doc.line_byte_len(line)?;
+                if max_bytes.is_some_and(|limit| byte_len > limit) {
+                    return Some(LineStatus::Plain);
+                }
+                Some(LineStatus::Ready)
+            }
             Engine::Evicted | Engine::Faulted => None,
         }
     }
@@ -86,6 +93,14 @@ impl HighlightSession {
                 decode_line_tokens(out, line_text, utf16_len, tok_bytes, wide);
                 Some(status)
             }
+            Engine::Compact(doc) => {
+                let byte_len = doc.line_byte_len(line)?;
+                if max_bytes.is_some_and(|limit| byte_len > limit) {
+                    return Some(LineStatus::Plain);
+                }
+                doc.decode_line_into(line, out);
+                Some(LineStatus::Ready)
+            }
             Engine::Evicted | Engine::Faulted => None,
         }
     }
@@ -104,7 +119,7 @@ impl HighlightSession {
         let lc = self.line_count();
         let start = lines.start.min(lc);
         let end = lines.end.min(lc).max(start);
-        if start == end || !matches!(self.engine, Engine::Live { .. }) {
+        if start == end || !matches!(self.engine, Engine::Live { .. } | Engine::Compact(_)) {
             return Vec::new();
         }
         let mut offset = self.line_byte_offset(start).unwrap_or(0);
@@ -134,6 +149,7 @@ impl HighlightSession {
                 }
                 live_line_str(wasm, line)
             }
+            Engine::Compact(doc) => doc.line_str(line),
             Engine::Evicted | Engine::Faulted => None,
         }
     }
@@ -148,6 +164,7 @@ impl HighlightSession {
                 }
                 Some(line_ending_from_flags(wasm.live_line_flags(line as i32)))
             }
+            Engine::Compact(doc) => doc.line_ending(line),
             Engine::Evicted | Engine::Faulted => None,
         }
     }
@@ -162,6 +179,7 @@ impl HighlightSession {
                 }
                 Some(wasm.live_line_byte_len(line as i32) as u32 as usize)
             }
+            Engine::Compact(doc) => doc.line_byte_len(line),
             Engine::Evicted | Engine::Faulted => None,
         }
     }
@@ -182,6 +200,7 @@ impl HighlightSession {
                 }
                 Some(wasm.live_line_len(line as i32) as u32 as usize)
             }
+            Engine::Compact(doc) => doc.line_utf16_len(line),
             Engine::Evicted | Engine::Faulted => None,
         }
     }
@@ -207,6 +226,7 @@ impl HighlightSession {
                 }
                 Some(offset)
             }
+            Engine::Compact(doc) => doc.line_byte_offset(line),
             Engine::Evicted | Engine::Faulted => None,
         }
     }
@@ -232,6 +252,15 @@ impl HighlightSession {
                 let utf16_len = wasm.live_line_len(pos.line as i32) as u32 as usize;
                 let s = live_line_str(wasm, pos.line).ok_or(EditError::Faulted)?;
                 let unit = checked_byte_to_utf16(pos.line, s, Some(utf16_len), pos.byte)?;
+                Ok(Utf16Pos::new(pos.line, unit))
+            }
+            Engine::Compact(doc) => {
+                let lc = doc.line_count();
+                let s = doc
+                    .line_str(pos.line)
+                    .ok_or(EditError::LineOutOfBounds { line: pos.line, line_count: lc })?;
+                let known = doc.known_ascii_len(pos.line);
+                let unit = checked_byte_to_utf16(pos.line, s, known, pos.byte)?;
                 Ok(Utf16Pos::new(pos.line, unit))
             }
         }
@@ -261,6 +290,15 @@ impl HighlightSession {
                 let byte = checked_utf16_to_byte(pos.line, s, Some(utf16_len), pos.unit)?;
                 Ok(LineBytePos::new(pos.line, byte))
             }
+            Engine::Compact(doc) => {
+                let lc = doc.line_count();
+                let s = doc
+                    .line_str(pos.line)
+                    .ok_or(EditError::LineOutOfBounds { line: pos.line, line_count: lc })?;
+                let known = doc.known_ascii_len(pos.line);
+                let byte = checked_utf16_to_byte(pos.line, s, known, pos.unit)?;
+                Ok(LineBytePos::new(pos.line, byte))
+            }
         }
     }
 
@@ -280,6 +318,7 @@ impl HighlightSession {
                 }
                 out
             }
+            Engine::Compact(doc) => doc.text().to_owned(),
             Engine::Evicted | Engine::Faulted => String::new(),
         }
     }
@@ -297,7 +336,7 @@ pub(super) fn live_line_str(wasm: &mut Wasm, line: usize) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-fn decode_line_tokens(
+pub(super) fn decode_line_tokens(
     out: &mut Vec<(Range<usize>, Token)>,
     line_text: &str,
     utf16_len: usize,

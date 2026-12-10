@@ -191,6 +191,24 @@ impl SyntaxSession {
         compacted
     }
 
+    /// Freezes a settled ([`SessionPhase::Ready`]) session into a compact flat token table,
+    /// releasing its backing WebAssembly linear-memory arena and raw-token scratch while keeping
+    /// line queries bit-exact and updating the heap gauge. Subsequent edits transparently
+    /// re-hydrate the live lexer. Returns `true` when the session transitioned to compact storage.
+    pub fn freeze_if_ready(&mut self) -> bool {
+        let froze = self.inner.freeze_if_ready();
+        if froze {
+            self.scratch = Vec::new();
+            self.sync_gauge();
+        }
+        froze
+    }
+
+    /// Whether this session currently stores settled tokens in its compact frozen representation.
+    pub fn is_compact(&self) -> bool {
+        self.inner.is_compact()
+    }
+
     /// Rebuilds the backing live instance into a fresh minimal allocation if doing so shrinks
     /// capacity, updating the heap gauge. Returns `true` when rebuilt.
     pub fn compact(&mut self) -> bool {
@@ -626,13 +644,23 @@ impl<K: Eq> SyntaxSessionPool<K> {
         count
     }
 
-    /// Soft-trims every pooled session's temporary token-decoding scratch buffer, compacts any
-    /// bloated session linear memory via [`SyntaxSession::compact_if_bloated`], and releases
-    /// excess backing-vector capacity with hysteresis while keeping all pooled sessions warm.
+    /// Soft-trims every pooled session's temporary token-decoding scratch buffer, freezes settled
+    /// non-MRU sessions into compact read-only storage (keeping the MRU session warm for live
+    /// editing), compacts any remaining bloated linear memory via
+    /// [`SyntaxSession::compact_if_bloated`], and releases excess backing-vector capacity with
+    /// hysteresis.
     pub fn trim_unused(&mut self) {
-        for (_, session) in &mut self.entries {
-            session.shrink_scratch();
-            session.compact_if_bloated();
+        let last = self.entries.len().saturating_sub(1);
+        for (idx, (_, session)) in self.entries.iter_mut().enumerate() {
+            if idx < last {
+                if !session.freeze_if_ready() {
+                    session.shrink_scratch();
+                    session.compact_if_bloated();
+                }
+            } else {
+                session.shrink_scratch();
+                session.compact_if_bloated();
+            }
         }
         self.compact_capacity();
     }
