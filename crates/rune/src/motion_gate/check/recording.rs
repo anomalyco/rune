@@ -119,7 +119,7 @@ impl Recording {
         self.scroll_tracks.push(samples);
     }
 
-    fn track(&mut self, path: &str, parent: Option<usize>) -> usize {
+    pub(super) fn track(&mut self, path: &str, parent: Option<usize>) -> usize {
         if let Some(&i) = self.index.get(path) {
             return i;
         }
