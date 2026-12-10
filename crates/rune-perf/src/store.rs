@@ -293,13 +293,14 @@ impl Log<'_> {
         let mut line = serde_json::to_vec(value)?;
         line.push(b'\n');
         if line.len() as u64 > self.limit { return Err(io::Error::other("performance record exceeds log limit")); }
-        let path = self.dir.join("perf.log");
+        // The path is built only to open or rotate the log, not for every line appended to it.
         if self.file.is_none() {
-            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            let file = OpenOptions::new().create(true).append(true).open(self.dir.join("perf.log"))?;
             self.size = file.metadata()?.len();
             self.file = Some(file);
         }
         if self.size + line.len() as u64 > self.limit {
+            let path = self.dir.join("perf.log");
             self.file = None;
             std::fs::rename(&path, self.dir.join("perf.log.1"))?;
             self.file = Some(OpenOptions::new().create(true).append(true).open(&path)?);

@@ -79,6 +79,14 @@ pub struct Scene {
 /// The deepest nesting of layer scopes `validate` accepts.
 const MAX_LAYER_DEPTH: usize = 16;
 
+/// `"{what} {node} ({source})"`, a primitive [`Scene::validate`] rejects. Out of line: a valid
+/// scene never formats one.
+#[cold]
+#[inline(never)]
+fn reject(what: &str, p: &Primitive) -> String {
+    format!("{what} {} ({})", p.node, p.source)
+}
+
 impl Scene {
     /// Reject malformed replay files before CPU allocation or GPU upload.
     pub fn validate(&self) -> Result<(), String> {
@@ -106,18 +114,18 @@ impl Scene {
             if p.params[1] == 8.0 {
                 // Each open scope holds a full-frame buffer, and the compositor has no layer blur.
                 if layer_depth == MAX_LAYER_DEPTH || p.params[2] != 0.0 {
-                    return Err(format!("unsupported layer {} ({})", p.node, p.source));
+                    return Err(reject("unsupported layer", p));
                 }
                 if !matches!(p.params[0], 0.0 | 1.0) || !matches!(p.params[3], 0.0 | 1.0 | 3.0 | 5.0)
                     || (p.params[3] == 1.0 && p.radii.iter().chain(p.uv.iter())
                         .any(|v| !v.is_finite() || !(0.0..=65535.0).contains(v) || v.fract() != 0.0))
                 {
-                    return Err(format!("invalid layer {} ({})", p.node, p.source));
+                    return Err(reject("invalid layer", p));
                 }
                 layer_depth += 1;
             } else if p.params[1] == 9.0 {
                 if layer_depth == 0 {
-                    return Err(format!("unbalanced layer end {} ({})", p.node, p.source));
+                    return Err(reject("unbalanced layer end", p));
                 }
                 layer_depth -= 1;
             }
@@ -175,7 +183,7 @@ impl Scene {
                 || (p.params[1] == 11.0 && (p.uv[2] < 0.0 || (p.uv[2] > 0.0 && p.uv[3] <= 0.0)))
                 || (p.params[1] == 2.0 && (p.params[3] <= 0.0 || p.uv.iter().any(|v| *v < 0.0)))
             {
-                return Err(format!("invalid primitive {} ({})", p.node, p.source));
+                return Err(reject("invalid primitive", p));
             }
         }
         if layer_depth != 0 {

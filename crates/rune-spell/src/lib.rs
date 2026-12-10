@@ -401,7 +401,14 @@ type Parts = Box<[(u32, u32)]>;
 /// `words`' misspelled parts, as byte ranges in each word, from one call to the checker: each
 /// call costs about the same whatever it's given.
 fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Parts)> {
-    let batch = words.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("\n");
+    // One exact-size batch, words joined by `\n`: no intermediate `Vec<&str>`, no regrowth.
+    let mut batch = String::with_capacity(words.iter().map(|w| w.as_ref().len() + 1).sum::<usize>().saturating_sub(1));
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            batch.push('\n');
+        }
+        batch.push_str(word.as_ref());
+    }
     let found = platform::misspelled(&batch);
     let mut start = 0;
     words.iter().map(|word| {

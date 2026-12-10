@@ -127,10 +127,8 @@ impl HighlightSession {
         let mut scratch = Vec::new();
         for line in start..end {
             if self.line_tokens_into(line, &mut scratch) == Some(LineStatus::Ready) {
-                out.reserve(scratch.len());
-                for (r, tok) in &scratch {
-                    out.push((r.start + offset..r.end + offset, *tok));
-                }
+                // A slice-backed `extend` reserves once and skips the per-push capacity check.
+                out.extend(scratch.iter().map(|(r, tok)| (r.start + offset..r.end + offset, *tok)));
             }
             let len = self.line_byte_len(line).unwrap_or(0);
             let term = self.line_ending(line).map_or(0, LineEnding::len_bytes);

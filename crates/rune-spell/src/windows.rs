@@ -255,7 +255,11 @@ pub(super) fn misspelled(text: &str) -> Vec<(usize, usize)> {
         // A word is misspelled when every dictionary says so, as Chromium's multilingual checking.
         let mut lists = checkers.iter().map(|checker| check(checker, text));
         let Some(first) = lists.next() else { return Vec::new() };
-        lists.fold(first, |found, other| found.into_iter().filter(|range| other.contains(range)).collect())
+        // Narrowed in place: no new list per dictionary.
+        lists.fold(first, |mut found, other| {
+            found.retain(|range| other.contains(range));
+            found
+        })
     })
 }
 
@@ -298,11 +302,13 @@ pub(super) fn suggest(word: &str) -> Vec<String> {
     if !super::has_checkable_word(word) {
         return Vec::new();
     }
+    // One UTF-16 copy of the word for every dictionary, not one per dictionary.
+    let word = HSTRING::from(word);
     with_checkers(|checkers| {
         let mut found: Vec<String> = Vec::new();
         for checker in checkers {
             // SAFETY: as in `check`; the list is read to its end on this thread.
-            let more = unsafe { checker.Suggest(&HSTRING::from(word)).map(|list| strings(&list)).unwrap_or_default() };
+            let more = unsafe { checker.Suggest(&word).map(|list| strings(&list)).unwrap_or_default() };
             for s in more {
                 if !found.contains(&s) {
                     found.push(s);
@@ -317,10 +323,11 @@ pub(super) fn learn(word: &str) {
     if word.trim().is_empty() {
         return;
     }
+    let word = HSTRING::from(word);
     with_checkers(|checkers| {
         for checker in checkers {
             // SAFETY: the checker is this thread's, and the word outlives the call.
-            unsafe { checker.Add(&HSTRING::from(word)) }.ok();
+            unsafe { checker.Add(&word) }.ok();
         }
     });
 }

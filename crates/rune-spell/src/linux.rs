@@ -307,25 +307,19 @@ pub(crate) fn normalize_tag(raw: &str) -> Option<String> {
             if !(2..=8).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_alphabetic()) {
                 return None;
             }
-            for b in part.bytes() {
-                out.push(b.to_ascii_lowercase() as char);
-            }
+            out.extend(part.bytes().map(|b| char::from(b.to_ascii_lowercase())));
         } else {
             out.push('-');
             if idx == 1 && part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
                 // BCP 47 script subtag (e.g. Hans, Hant, Latn).
                 let mut bytes = part.bytes();
                 if let Some(first) = bytes.next() {
-                    out.push(first.to_ascii_uppercase() as char);
+                    out.push(char::from(first.to_ascii_uppercase()));
                 }
-                for b in bytes {
-                    out.push(b.to_ascii_lowercase() as char);
-                }
+                out.extend(bytes.map(|b| char::from(b.to_ascii_lowercase())));
             } else if (idx == 1 || idx == 2) && part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
                 // BCP 47 ISO 3166-1 alpha-2 region subtag (e.g. US, GB, DE).
-                for b in part.bytes() {
-                    out.push(b.to_ascii_uppercase() as char);
-                }
+                out.extend(part.bytes().map(|b| char::from(b.to_ascii_uppercase())));
             } else {
                 out.push_str(part);
             }
@@ -352,16 +346,20 @@ pub(crate) fn search_dirs_from(var: impl Fn(&str) -> Option<OsString>) -> Vec<Pa
     }
 
     let xdg_data_home = var("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| is_xdg_absolute(p));
-    if let Some(data_home) = xdg_data_home {
-        push_unique(data_home.join("hunspell"));
-    } else if let Some(home) = var("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
-        push_unique(home.join(".local").join("share").join("hunspell"));
+    // Each base path is owned already: push onto it instead of `join`ing a fresh copy per part.
+    if let Some(mut data_home) = xdg_data_home {
+        data_home.push("hunspell");
+        push_unique(data_home);
+    } else if let Some(mut home) = var("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        home.extend([".local", "share", "hunspell"]);
+        push_unique(home);
     }
 
     if let Some(data_dirs) = var("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
-        for p in std::env::split_paths(&data_dirs) {
+        for mut p in std::env::split_paths(&data_dirs) {
             if is_xdg_absolute(&p) {
-                push_unique(p.join("hunspell"));
+                p.push("hunspell");
+                push_unique(p);
             }
         }
     }
