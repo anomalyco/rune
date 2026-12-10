@@ -678,7 +678,7 @@ mod gpu_tests {
         assert!(renderer.device_lost(), "marked-lost GPU must report device_lost()");
         let (w_lost, s_lost) = (renderer.layers.descriptor_writes(), renderer.layers.descriptor_skips());
         renderer.prepare_layers(&gpu.device, &gpu.queue, &scene_a, size);
-        assert!(renderer.layers.descriptor_writes() >= w_lost + 1, "device_lost must force descriptor upload");
+        assert!(renderer.layers.descriptor_writes() > w_lost, "device_lost must force descriptor upload");
         assert_eq!(renderer.layers.descriptor_skips(), s_lost, "device_lost must never skip descriptor uploads");
     }
 
