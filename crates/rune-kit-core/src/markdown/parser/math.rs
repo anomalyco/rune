@@ -55,8 +55,7 @@ impl Math {
             return (Cow::Borrowed(src), Math::default());
         }
         let (parse_src, mut blocks, open_display_from) = mask_display_blocks(src, opts);
-        let mut found = Found::default();
-        let mut code = 0usize;
+        let (mut found, mut code) = (Found::default(), 0usize);
         for (ev, r) in Parser::new_ext(&parse_src, opts).into_offset_iter() {
             let inline = match &ev {
                 Event::Start(Tag::CodeBlock(_)) => {
@@ -68,11 +67,9 @@ impl Math {
                     false
                 }
                 _ if code > 0 => continue,
-                Event::Code(_) | Event::InlineHtml(_) => {
-                    found.opaque.push(r.clone());
-                    true
-                }
-                Event::Start(Tag::Link { link_type: LinkType::Autolink | LinkType::Email, .. }) => {
+                Event::Code(_)
+                | Event::InlineHtml(_)
+                | Event::Start(Tag::Link { link_type: LinkType::Autolink | LinkType::Email, .. }) => {
                     found.opaque.push(r.clone());
                     true
                 }
@@ -119,10 +116,8 @@ impl Math {
         let apart = |a: &Range<usize>, b: &Range<usize>| a.end <= b.start || b.end <= a.start;
         let holds = |a: &Range<usize>, b: &Range<usize>| a.start <= b.start && b.end <= a.end;
         spans.retain(|m| elements.iter().all(|e| apart(e, m) || holds(m, e) || holds(e, m)));
-        (
-            parse_src,
-            Math { spans: spans.into_iter().map(|m| (m, false)).collect(), blocks, block: None, open_display_from },
-        )
+        let spans = spans.into_iter().map(|m| (m, false)).collect();
+        (parse_src, Math { spans, blocks, block: None, open_display_from })
     }
 
     /// Whether an incremental parse cut at `at` should be suppressed because an unclosed display
@@ -142,11 +137,8 @@ impl Math {
         }
         if matches!(ev, Event::Start(Tag::Paragraph))
             && let Some(i) = self.blocks.iter().position(|blk| {
-                if blk.masked {
-                    r.start <= blk.opener.start && blk.opener.end <= r.end
-                } else {
-                    blk.opener.start == r.start
-                }
+                let inside = r.start <= blk.opener.start && blk.opener.end <= r.end;
+                if blk.masked { inside } else { blk.opener.start == r.start }
             })
         {
             b.flush_inline();
@@ -159,8 +151,7 @@ impl Math {
         {
             b.flush_inline();
             b.tail = Tail::Code;
-            let lines = self.blocks.swap_remove(i).lines;
-            push_block(b, src, &lines);
+            push_block(b, src, &self.blocks.swap_remove(i).lines);
             return true;
         }
         if self.spans.is_empty() {
@@ -179,14 +170,13 @@ impl Math {
             Event::Text(t) if !hit.is_empty() => {
                 // The text is the source as written, or that after an escape's backslash.
                 let shown = &src[r.clone()];
-                let from = if shown == &**t {
+                let mut at = if shown == &**t {
                     r.start
                 } else if shown.ends_with(&**t) {
                     r.end - t.len()
                 } else {
                     return false;
                 };
-                let mut at = from;
                 for i in hit {
                     let m = self.spans[i].0.clone();
                     if m.start > at {
@@ -237,16 +227,8 @@ struct Prefix {
 }
 
 enum ScanBlock {
-    Closed {
-        opener: Range<usize>,
-        blanks: Vec<Range<usize>>,
-        body: Vec<Range<usize>>,
-        end: usize,
-    },
-    Unclosed {
-        stop: usize,
-        at_eof: bool,
-    },
+    Closed { opener: Range<usize>, blanks: Vec<Range<usize>>, body: Vec<Range<usize>>, end: usize },
+    Unclosed { stop: usize, at_eof: bool },
     Empty,
 }
 
@@ -259,15 +241,11 @@ fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, str>, Vec<Di
     if !src.contains('\n') || !(src.contains('$') || src.contains("\\[")) {
         return (Cow::Borrowed(src), Vec::new(), None);
     }
-    let mut code = 0usize;
+    let (mut code, mut item_first, mut claimed_until) = (0usize, false, 0usize);
     let mut containers: Vec<(Range<usize>, bool)> = Vec::new();
-    let mut item_first = false;
-    let mut claimed_until = 0usize;
     // Per closer (`$$`, `$`, `\]`): `(quote_depth, stop)` where no closer exists before `stop`.
     let mut no_close = [(0usize, 0usize); 3];
-    let mut masked_ranges: Vec<(Range<usize>, Vec<Range<usize>>)> = Vec::new();
-    let mut blocks: Vec<DisplayBlock> = Vec::new();
-    let mut open_display_from: Option<usize> = None;
+    let (mut masked_ranges, mut blocks, mut open_display_from) = (Vec::new(), Vec::new(), None);
 
     for (ev, r) in Parser::new_ext(src, opts).into_offset_iter() {
         match &ev {
@@ -281,21 +259,14 @@ fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, str>, Vec<Di
                 continue;
             }
             _ if code > 0 => continue,
-            Event::Start(Tag::BlockQuote(_)) => {
-                item_first = false;
-                containers.push((r, false));
+            // A container: a quote, or a list item whose first text may open an equation.
+            Event::Start(tag @ (Tag::BlockQuote(_) | Tag::Item)) => {
+                item_first = matches!(tag, Tag::Item);
+                containers.push((r, item_first));
                 continue;
             }
-            Event::End(TagEnd::BlockQuote(_)) => {
-                containers.pop();
-                continue;
-            }
-            Event::Start(Tag::Item) => {
-                item_first = true;
-                containers.push((r, true));
-                continue;
-            }
-            Event::End(TagEnd::Item) => {
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
+                // Items close before the quote holding them, so a quote's end finds this false already.
                 item_first = false;
                 containers.pop();
                 continue;
@@ -324,8 +295,7 @@ fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, str>, Vec<Di
         let quote_depth = containers.iter().filter(|(_, is_item)| !*is_item).count();
 
         // Scan this block and any back-to-back display equation immediately following its closer.
-        let mut cur_line_start = line_start;
-        let mut cur_pos = Some(pos);
+        let (mut cur_line_start, mut cur_pos) = (line_start, Some(pos));
         let mut prefix = Prefix { quote_depth, pre_quote_indent: 0, post_quote_indent: 0 };
         loop {
             let line_nl = src[cur_line_start..limit].find('\n').map_or(limit, |d| cur_line_start + d);
@@ -388,9 +358,7 @@ fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, str>, Vec<Di
     let mut bytes = src.as_bytes().to_vec();
     for (opener, blanks) in masked_ranges {
         bytes[opener].fill(b'a');
-        for blank in blanks {
-            bytes[blank].fill(b' ');
-        }
+        blanks.into_iter().for_each(|blank| bytes[blank].fill(b' '));
     }
     let Ok(masked) = String::from_utf8(bytes) else {
         return (Cow::Borrowed(src), Vec::new(), open_display_from);
@@ -401,23 +369,13 @@ fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, str>, Vec<Di
 /// Computes the blockquote depth and list-item indents from `src[line_start..pos]`.
 fn line_prefix(src: &str, line_start: usize, pos: usize, quote_depth: usize, in_item: bool) -> Prefix {
     let slice = &src[line_start..pos];
-    if quote_depth == 0 {
-        let post = if in_item { col_width(slice) } else { 0 };
-        return Prefix { quote_depth: 0, pre_quote_indent: 0, post_quote_indent: post };
-    }
-    let pre = if in_item {
-        slice.find('>').map_or(0, |i| col_width(&slice[..i]))
-    } else {
-        0
-    };
-    let post = if in_item {
-        slice.rfind('>').map_or(0, |i| {
-            let after = &slice[i + 1..];
-            let after = after.strip_prefix(' ').unwrap_or(after);
-            col_width(after)
-        })
-    } else {
-        0
+    let (pre, post) = match (in_item, quote_depth) {
+        (false, _) => (0, 0),
+        (true, 0) => (0, col_width(slice)),
+        (true, _) => {
+            let after = slice.rfind('>').map_or("", |i| &slice[i + 1..]);
+            (slice.find('>').map_or(0, |i| col_width(&slice[..i])), col_width(after.strip_prefix(' ').unwrap_or(after)))
+        }
     };
     Prefix { quote_depth, pre_quote_indent: pre, post_quote_indent: post }
 }
@@ -446,18 +404,16 @@ fn scan_display_block(
     prefix: Prefix,
     closer: &str,
 ) -> ScanBlock {
-    let mut body = Vec::new();
-    let mut blanks = Vec::new();
-    let mut cur = from;
+    let (mut body, mut blanks, mut cur) = (Vec::new(), Vec::new(), from);
     while cur < limit {
         let nl = src[cur..limit].find('\n').map_or(limit, |d| cur + d);
         let line_end = strip_cr(src, cur, nl);
-        let Some(after_q) = strip_quotes(src, cur, line_end, prefix.quote_depth, prefix.pre_quote_indent) else {
+        // A line outside the quote, or a blank one, ends the equation unclosed.
+        let after_q = strip_quotes(src, cur, line_end, prefix.quote_depth, prefix.pre_quote_indent)
+            .filter(|&q| !src[q..line_end].bytes().all(|b| b.is_ascii_whitespace()));
+        let Some(after_q) = after_q else {
             return ScanBlock::Unclosed { stop: cur, at_eof: false };
         };
-        if src[after_q..line_end].bytes().all(|b| b.is_ascii_whitespace()) {
-            return ScanBlock::Unclosed { stop: cur, at_eof: false };
-        }
         let body_start = strip_indent(src, after_q, line_end, prefix.post_quote_indent);
         let content = &src[body_start..line_end];
         if content.trim_matches([' ', '\t']) == closer {
@@ -493,16 +449,11 @@ fn strip_quotes(src: &str, start: usize, end: usize, quote_depth: usize, pre_ind
         let limit_cols = if q == 0 { max_lead } else { 3 };
         while i < end && cols <= limit_cols {
             match bytes[i] {
-                b' ' => {
-                    cols += 1;
-                    i += 1;
-                }
-                b'\t' => {
-                    cols = (cols / 4 + 1) * 4;
-                    i += 1;
-                }
+                b' ' => cols += 1,
+                b'\t' => cols = tab_stop(cols),
                 _ => break,
             }
+            i += 1;
         }
         if cols > limit_cols || i >= end || bytes[i] != b'>' {
             return None;
@@ -521,57 +472,39 @@ fn strip_indent(src: &str, start: usize, end: usize, max_cols: usize) -> usize {
     let mut i = start;
     let mut cols = 0usize;
     while i < end && cols < max_cols {
-        match bytes[i] {
-            b' ' => {
-                cols += 1;
-                i += 1;
-            }
-            b'\t' => {
-                let next = (cols / 4 + 1) * 4;
-                if next > max_cols {
-                    break;
-                }
-                cols = next;
-                i += 1;
-            }
+        let next = match bytes[i] {
+            b' ' => cols + 1,
+            b'\t' => tab_stop(cols),
             _ => break,
+        };
+        // A space always fits (`cols < max_cols`); a tab that overshoots stays.
+        if next > max_cols {
+            break;
         }
+        (cols, i) = (next, i + 1);
     }
     i
 }
 
-fn col_width(s: &str) -> usize {
-    let mut cols = 0usize;
-    for b in s.bytes() {
-        if b == b'\t' {
-            cols = (cols / 4 + 1) * 4;
-        } else {
-            cols += 1;
-        }
-    }
-    cols
+/// The column a tab at `cols` advances to (tab stops every 4 columns).
+fn tab_stop(cols: usize) -> usize {
+    (cols / 4 + 1) * 4
 }
 
+fn col_width(s: &str) -> usize {
+    s.bytes().fold(0, |cols, b| if b == b'\t' { tab_stop(cols) } else { cols + 1 })
+}
+
+/// The columns of `s`'s leading spaces and tabs.
 fn extra_indent_cols(s: &str) -> usize {
-    let mut cols = 0usize;
-    for b in s.bytes() {
-        match b {
-            b' ' => cols += 1,
-            b'\t' => cols = (cols / 4 + 1) * 4,
-            _ => break,
-        }
-    }
-    cols
+    col_width(&s[..s.len() - s.trim_start_matches([' ', '\t']).len()])
 }
 
 /// Whether `line` opens a CommonMark fenced code block (0–3 spaces, then `>= 3` backticks with
 /// no backticks in the info string, or `>= 3` tildes).
 fn opens_code_fence(line: &str) -> bool {
     let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
-        i += 1;
-    }
+    let i = bytes.iter().take(3).take_while(|&&b| b == b' ').count();
     let Some(&ch @ (b'`' | b'~')) = bytes.get(i) else { return false };
     let n = bytes[i..].iter().take_while(|&&b| b == ch).count();
     n >= 3 && (ch == b'~' || !bytes[i + n..].contains(&b'`'))
@@ -597,8 +530,7 @@ fn push_text(b: &mut Builder, src: &str, r: Range<usize>) -> Range<usize> {
 
 /// A display equation's TeX, one line per source line, as a closed ```` ```math ```` fence.
 fn push_block(b: &mut Builder, src: &str, lines: &[Range<usize>]) {
-    let mut text = String::new();
-    let mut map = SpanMap::default();
+    let (mut text, mut map) = (String::new(), SpanMap::default());
     for (k, l) in lines.iter().enumerate() {
         if k > 0 {
             text.push('\n');
