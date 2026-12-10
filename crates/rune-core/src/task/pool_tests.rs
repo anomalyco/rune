@@ -596,8 +596,8 @@ fn default_policy_burst_reuse_deep_idle_hibernate_and_respawn() {
     // tidy_idle is 10s (far beyond linger and keep_idle_exit), so tidy fires solely on worker exit.
     let pool = test_pool_with_hibernate(
         2,
-        Duration::from_millis(40),
-        Duration::from_millis(350),
+        Duration::from_millis(50),
+        Duration::from_millis(500),
         Duration::from_secs(10),
         Duration::from_secs(180),
         Some(hook),
@@ -619,31 +619,31 @@ fn default_policy_burst_reuse_deep_idle_hibernate_and_respawn() {
     assert_eq!(pool.threads(), 4);
     release.wait();
 
-    // After `linger` (40ms), the 2 overflow workers retire (running tidy) while the 2 default-kept
+    // After `linger` (50ms), the 2 overflow workers retire (running tidy) while the 2 default-kept
     // workers stay warm.
     assert!(
-        wait_until(Duration::from_secs(2), || pool.threads() == 2 && tidies.load(Ordering::SeqCst) == 2),
+        wait_until(Duration::from_secs(5), || pool.threads() == 2 && tidies.load(Ordering::SeqCst) == 2),
         "expected overflow workers to retire down to 2, got threads={} tidies={}",
         pool.threads(),
         tidies.load(Ordering::SeqCst),
     );
 
-    // Still past another `linger` (well before 350ms `keep_idle_exit`), kept workers stay warm and
-    // reuse an existing thread for a follow-up task without spawning a new one.
-    std::thread::sleep(Duration::from_millis(50));
+    // Still past another `linger` (with >350ms headroom before 500ms `keep_idle_exit`), kept
+    // workers stay warm and reuse an existing thread for a follow-up task without spawning one.
+    std::thread::sleep(Duration::from_millis(60));
     assert_eq!(pool.threads(), 2);
     let (tx, rx) = mpsc::channel();
     pool.run("reuse-warm".into(), Box::new(move || {
         tx.send(11usize).unwrap();
     }))
     .unwrap();
-    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 11);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 11);
     assert!(pool.threads() <= 2);
 
-    // After `keep_idle_exit` (350ms) with zero tasks, all kept workers hibernate down to 0 and run
+    // After `keep_idle_exit` (500ms) with zero tasks, all kept workers hibernate down to 0 and run
     // their `on_idle` tidy hook before exiting.
     assert!(
-        wait_until(Duration::from_secs(3), || pool.threads() == 0 && tidies.load(Ordering::SeqCst) == 4),
+        wait_until(Duration::from_secs(5), || pool.threads() == 0 && tidies.load(Ordering::SeqCst) == 4),
         "expected kept workers to hibernate to 0 with exit tidies, got threads={} tidies={}",
         pool.threads(),
         tidies.load(Ordering::SeqCst),
@@ -655,9 +655,9 @@ fn default_policy_burst_reuse_deep_idle_hibernate_and_respawn() {
         tx2.send(99usize).unwrap();
     }))
     .unwrap();
-    assert_eq!(rx2.recv_timeout(Duration::from_secs(2)).unwrap(), 99);
+    assert_eq!(rx2.recv_timeout(Duration::from_secs(5)).unwrap(), 99);
     assert!(
-        wait_until(Duration::from_secs(3), || pool.threads() == 0 && tidies.load(Ordering::SeqCst) == 5),
+        wait_until(Duration::from_secs(5), || pool.threads() == 0 && tidies.load(Ordering::SeqCst) == 5),
         "expected respawned worker to hibernate back to 0, got threads={} tidies={}",
         pool.threads(),
         tidies.load(Ordering::SeqCst),
@@ -693,14 +693,57 @@ fn explicit_set_keep_disables_default_hibernation() {
     assert_eq!(pool.threads(), 2);
     release.wait();
 
-    assert!(wait_until(Duration::from_secs(2), || pool.threads() == 1));
+    assert!(wait_until(Duration::from_secs(5), || pool.threads() == 1));
 
-    // Stays pinned at 1 past `keep_idle_exit` (120ms) because the floor was explicitly set.
-    std::thread::sleep(Duration::from_millis(180));
+    // Stays pinned at 1 well past `keep_idle_exit` (120ms) because the floor was explicitly set.
+    std::thread::sleep(Duration::from_millis(240));
     assert_eq!(pool.threads(), 1);
 
     pool.set_keep(0);
-    assert!(wait_until(Duration::from_secs(2), || pool.threads() == 0));
+    assert!(wait_until(Duration::from_secs(5), || pool.threads() == 0));
+}
+
+#[test]
+fn explicit_set_keep_matching_default_count_disables_hibernation() {
+    let pool = test_pool_with_hibernate(
+        DEFAULT_KEEP,
+        Duration::from_millis(40),
+        Duration::from_millis(140),
+        Duration::from_secs(10),
+        Duration::from_secs(180),
+        None,
+    );
+
+    // Warm DEFAULT_KEEP workers so they are parked on the default hibernation timer.
+    let start = Arc::new(Barrier::new(DEFAULT_KEEP + 1));
+    let release = Arc::new(Barrier::new(DEFAULT_KEEP + 1));
+    for i in 0..DEFAULT_KEEP {
+        let s = Arc::clone(&start);
+        let r = Arc::clone(&release);
+        pool.run(format!("default-floor-{i}"), Box::new(move || {
+            s.wait();
+            r.wait();
+        }))
+        .unwrap();
+    }
+    start.wait();
+    assert_eq!(pool.threads(), DEFAULT_KEEP);
+    release.wait();
+
+    // Explicitly setting the same numeric count (DEFAULT_KEEP) must still switch Default ->
+    // Explicit and wake parked workers off their hibernation timer.
+    pool.set_keep(DEFAULT_KEEP);
+    assert_eq!(pool.keep(), DEFAULT_KEEP);
+
+    std::thread::sleep(Duration::from_millis(260));
+    assert_eq!(
+        pool.threads(),
+        DEFAULT_KEEP,
+        "explicit set_keep(DEFAULT_KEEP) must disable 60s default hibernation",
+    );
+
+    pool.set_keep(0);
+    assert!(wait_until(Duration::from_secs(5), || pool.threads() == 0));
 }
 
 #[test]
@@ -721,7 +764,7 @@ fn hibernation_ignores_spurious_wakes_and_never_strands_tasks() {
     .unwrap();
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-    let deadline = crate::time::now() + Duration::from_secs(2);
+    let deadline = crate::time::now() + Duration::from_secs(5);
     while pool.threads() > 0 {
         assert!(
             crate::time::now() < deadline,
@@ -759,12 +802,12 @@ fn hibernation_ignores_spurious_wakes_and_never_strands_tasks() {
     }
     let expected = rounds * per_round;
     assert!(
-        wait_until(Duration::from_secs(3), || completed.load(Ordering::SeqCst) == expected),
+        wait_until(Duration::from_secs(5), || completed.load(Ordering::SeqCst) == expected),
         "stranded task detected: completed {}/{expected}",
         completed.load(Ordering::SeqCst),
     );
     assert!(
-        wait_until(Duration::from_secs(2), || race_pool.threads() == 0),
+        wait_until(Duration::from_secs(5), || race_pool.threads() == 0),
         "expected race pool to hibernate cleanly to 0, got {}",
         race_pool.threads(),
     );

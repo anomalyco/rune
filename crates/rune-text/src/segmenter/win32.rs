@@ -45,9 +45,24 @@ static EMPTY_U16: [u16; 1] = [0];
 
 /// Registers Windows' lazy per-language `icu.dll` word segmenter with Parley, once per process.
 /// Spawns zero threads and loads zero DLLs; each complex-script dictionary warms in the background
-/// on first encounter.
+/// on first encounter after the first frame is presented.
 pub(crate) fn install() {
     parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
+}
+
+/// Opens the cold-launch `icu.dll` gate once the first frame is on screen and dispatches
+/// background warm jobs only for complex-script languages encountered before presentation. Pure
+/// ASCII/Latin launches spawn zero threads and load zero DLLs.
+pub(crate) fn first_frame_presented() {
+    let pending = LANG_STATES.mark_first_frame_presented();
+    if pending == 0 {
+        return;
+    }
+    for lang in ComplexLang::ALL {
+        if pending & lang.bit() != 0 {
+            ensure_ready(lang);
+        }
+    }
 }
 
 /// Appends the word boundaries strictly inside `text` (ascending UTF-8 byte offsets) for one
@@ -98,12 +113,13 @@ pub(crate) fn words(text: &str) -> Vec<usize> {
     })
 }
 
-/// Returns `true` when `lang`'s `icu.dll` dictionary is ready for synchronous use. On the first
-/// encounter (`Unloaded -> Warming`), dispatches one background warm job on
-/// `rune_core::task::spawn` and returns `false` so the caller uses rule-based boundaries without
-/// stalling.
+/// Returns `true` when `lang`'s `icu.dll` dictionary is ready for synchronous use. Before
+/// `first_frame_presented()`, records `lang` in the pending bitmask while leaving its slot
+/// `Unloaded` (avoiding Windows DLL loader-lock contention during cold launch). Once the first
+/// frame is out, the first encounter transitions `Unloaded -> Warming`, dispatches one background
+/// warm job on `rune_core::task::spawn`, and returns `false` so the caller never stalls.
 fn ensure_ready(lang: ComplexLang) -> bool {
-    match LANG_STATES.transition(lang, LangLoadEvent::Encountered) {
+    match LANG_STATES.encounter(lang) {
         LangLoadEffect::UseIcu => true,
         LangLoadEffect::Fallback => false,
         LangLoadEffect::SpawnWarmAndFallback => {
@@ -206,15 +222,21 @@ fn icu() -> Option<&'static Icu> {
                 GetProcAddress(module, c"ubrk_close".as_ptr().cast())?,
             )
         };
-        // SAFETY: each export implements ICU's documented `unicode/ubrk.h` C ABI.
+        // SAFETY: `ubrk_open` implements ICU's documented `unicode/ubrk.h` C ABI.
+        let open = unsafe { std::mem::transmute::<RawProc, UbrkOpenFn>(open) };
+        let set_text = set_text.map(|proc| {
+            // SAFETY: `ubrk_setText` implements ICU's documented `unicode/ubrk.h` C ABI.
+            unsafe { std::mem::transmute::<RawProc, UbrkSetTextFn>(proc) }
+        });
+        // SAFETY: `ubrk_next` implements ICU's documented `unicode/ubrk.h` C ABI.
+        let next = unsafe { std::mem::transmute::<RawProc, UbrkNextFn>(next) };
+        // SAFETY: `ubrk_close` implements ICU's documented `unicode/ubrk.h` C ABI.
+        let close = unsafe { std::mem::transmute::<RawProc, UbrkCloseFn>(close) };
         Some(Icu {
-            open: unsafe { std::mem::transmute::<RawProc, UbrkOpenFn>(open) },
-            set_text: set_text.map(|proc| {
-                // SAFETY: `ubrk_setText` implements ICU's documented `unicode/ubrk.h` C ABI.
-                unsafe { std::mem::transmute::<RawProc, UbrkSetTextFn>(proc) }
-            }),
-            next: unsafe { std::mem::transmute::<RawProc, UbrkNextFn>(next) },
-            close: unsafe { std::mem::transmute::<RawProc, UbrkCloseFn>(close) },
+            open,
+            set_text,
+            next,
+            close,
         })
     })
     .as_ref()
@@ -234,19 +256,26 @@ impl Drop for OwnedBreakIterator {
 }
 
 /// Detaches a cached `UBreakIterator` back to `EMPTY_U16` when the iteration scope leaves,
-/// guaranteeing no cached iterator retains a pointer into reusable scratch across reallocations or
-/// unwinds.
-struct DetachGuard {
-    it: *mut UBreakIterator,
+/// closing and evicting the iterator from `slot` if `ubrk_setText` fails (`status > 0`) so no
+/// broken iterator can ever retain a dangling pointer into `cache.utf16`.
+struct DetachGuard<'a> {
+    slot: &'a mut Option<Option<OwnedBreakIterator>>,
     set_text: UbrkSetTextFn,
 }
 
-impl Drop for DetachGuard {
+impl Drop for DetachGuard<'_> {
     fn drop(&mut self) {
+        let Some(Some(owned)) = self.slot.as_ref() else {
+            return;
+        };
         let mut status = 0i32;
-        // SAFETY: `self.it` is live and `EMPTY_U16` has `'static` lifetime; length `0` detaches
+        // SAFETY: `owned.raw` is live and `EMPTY_U16` has `'static` lifetime; length `0` detaches
         // any prior UTF-16 buffer pointer.
-        unsafe { (self.set_text)(self.it, EMPTY_U16.as_ptr(), 0, &mut status) };
+        unsafe { (self.set_text)(owned.raw, EMPTY_U16.as_ptr(), 0, &mut status) };
+        if status > 0 {
+            // Detach failed: close and evict the iterator now while `cache.utf16` is still live.
+            *self.slot = None;
+        }
     }
 }
 
@@ -356,6 +385,19 @@ fn word_bounds_uncached(api: &Icu, text: &str, lang: ComplexLang) -> Option<Vec<
     Some(super::utf16_to_utf8_offsets(text, &units))
 }
 
+/// Shrinks oversized per-thread scratch buffers back to their steady-state cap after any active
+/// iterator has been detached or closed.
+fn trim_scratch(cache: &mut IteratorCache) {
+    if cache.utf16.capacity() > MAX_SCRATCH_UTF16 {
+        cache.utf16.clear();
+        cache.utf16.shrink_to(MAX_SCRATCH_UTF16);
+    }
+    if cache.units.capacity() > MAX_SCRATCH_UNITS {
+        cache.units.clear();
+        cache.units.shrink_to(MAX_SCRATCH_UNITS);
+    }
+}
+
 /// Fast path reusing a thread-local per-locale `UBreakIterator` via `ubrk_setText` and detaching
 /// back to `EMPTY_U16` after each call.
 fn word_bounds_cached(
@@ -366,50 +408,54 @@ fn word_bounds_cached(
 ) -> Option<Vec<usize>> {
     CACHE.with_borrow_mut(|cell| {
         let cache = cell.get_or_insert_with(IteratorCache::new);
-        cache.utf16.clear();
-        cache.utf16.extend(text.encode_utf16());
-        let utf16_len = i32::try_from(cache.utf16.len()).ok()?;
-        let max_unit = cache.utf16.len();
-
-        let entry = &mut cache.slots[lang as usize];
-        let it = match entry {
-            Some(existing) => {
-                let it = existing.as_ref()?.raw;
-                let mut status = 0i32;
-                // SAFETY: `it` is a live `UBreakIterator` and `cache.utf16` stays pinned until
-                // `DetachGuard` detaches it back to `EMPTY_U16`.
-                unsafe { set_text(it, cache.utf16.as_ptr(), utf16_len, &mut status) };
-                if status > 0 {
-                    let mut detach = 0i32;
-                    // SAFETY: `EMPTY_U16` has `'static` lifetime; length `0` detaches `cache.utf16`.
-                    unsafe { set_text(it, EMPTY_U16.as_ptr(), 0, &mut detach) };
-                    return None;
-                }
-                it
-            }
-            None => {
-                // SAFETY: `cache.utf16` stays live until `DetachGuard` detaches the iterator below.
-                let created = unsafe { open_iterator(api, lang, &cache.utf16, utf16_len) };
-                entry.insert(created).as_ref()?.raw
-            }
-        };
-
-        {
-            let _detach = DetachGuard { it, set_text };
-            // SAFETY: `it` is a live iterator currently bound to `cache.utf16`.
-            unsafe { collect_units(api.next, it, max_unit, &mut cache.units) };
+        let slot_idx = lang as usize;
+        // Skip UTF-16 encoding when ICU already failed to open this locale on this thread.
+        if matches!(cache.slots[slot_idx], Some(None)) {
+            return None;
         }
 
-        let result = super::utf16_to_utf8_offsets(text, &cache.units);
-        if cache.utf16.capacity() > MAX_SCRATCH_UTF16 {
+        let result = (|| {
             cache.utf16.clear();
-            cache.utf16.shrink_to(MAX_SCRATCH_UTF16);
-        }
-        if cache.units.capacity() > MAX_SCRATCH_UNITS {
-            cache.units.clear();
-            cache.units.shrink_to(MAX_SCRATCH_UNITS);
-        }
-        Some(result)
+            cache.utf16.extend(text.encode_utf16());
+            let utf16_len = i32::try_from(cache.utf16.len()).ok()?;
+            let max_unit = cache.utf16.len();
+
+            let slot = &mut cache.slots[slot_idx];
+            let it = match slot {
+                Some(Some(existing)) => {
+                    let it = existing.raw;
+                    let mut status = 0i32;
+                    // SAFETY: `it` is a live `UBreakIterator` and `cache.utf16` stays pinned until
+                    // `DetachGuard` detaches or closes it below.
+                    unsafe { set_text(it, cache.utf16.as_ptr(), utf16_len, &mut status) };
+                    if status > 0 {
+                        // Bind failed: close and evict the iterator now while `cache.utf16` is
+                        // still live so it can never retain a dangling pointer.
+                        *slot = None;
+                        return None;
+                    }
+                    it
+                }
+                Some(None) => return None,
+                None => {
+                    // SAFETY: `cache.utf16` stays live until `DetachGuard` detaches or closes the
+                    // iterator below.
+                    let created = unsafe { open_iterator(api, lang, &cache.utf16, utf16_len) };
+                    slot.insert(created).as_ref()?.raw
+                }
+            };
+
+            {
+                let _detach = DetachGuard { slot, set_text };
+                // SAFETY: `it` is a live iterator currently bound to `cache.utf16`.
+                unsafe { collect_units(api.next, it, max_unit, &mut cache.units) };
+            }
+
+            Some(super::utf16_to_utf8_offsets(text, &cache.units))
+        })();
+
+        trim_scratch(cache);
+        result
     })
 }
 

@@ -24,11 +24,13 @@ pub fn install() {
     macos::install();
 }
 
-/// Retained no-op hook: Windows' `icu.dll` dictionaries now warm lazily per language on first
-/// complex-script encounter instead of eagerly after the first frame.
+/// Opens Windows' cold-launch `icu.dll` gate after the first frame is on screen and dispatches
+/// background warm jobs only for complex-script languages encountered before presentation.
 #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
 #[doc(hidden)]
-pub fn first_frame_presented() {}
+pub fn first_frame_presented() {
+    win32::first_frame_presented();
+}
 
 /// Installs the browser's `Intl.Segmenter` word segmenter into Parley.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -235,30 +237,51 @@ fn continues_run(
         || matches!(ch, '\u{200C}' | '\u{200D}' | '\u{30FC}')
 }
 
+/// Dictionary language for a character that can start or carry a complex-script dictionary run.
+/// Excludes UAX #29 `Numeric` digits (such as Thai/Lao/Khmer/Myanmar digits, preserving WB8 across
+/// mixed-script numbers like `1๑2`) and standalone combining marks / format / ZWJ characters
+/// (preserving WB4 when they follow a non-complex letter).
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+fn starts_complex_run(
+    script: icu_properties::props::Script,
+    wb: icu_properties::props::WordBreak,
+) -> Option<&'static str> {
+    use icu_properties::props::WordBreak;
+    if matches!(
+        wb,
+        WordBreak::Numeric | WordBreak::Extend | WordBreak::Format | WordBreak::ZWJ
+    ) {
+        return None;
+    }
+    dictionary_language(script)
+}
+
 /// Contiguous `(start, end, language)` byte ranges in `text` whose scripts need a dictionary.
 /// Callers skip invoking the dictionary segmenter on single-scalar runs since they have no
 /// strictly interior boundary.
 #[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 pub(crate) fn complex_script_runs(text: &str) -> Vec<(usize, usize, &'static str)> {
-    use icu_properties::{CodePointMapData, props::{GeneralCategory, Script}};
+    use icu_properties::{CodePointMapData, props::{GeneralCategory, Script, WordBreak}};
     if text.is_ascii() {
         return Vec::new();
     }
     let scripts = CodePointMapData::<Script>::new();
     let categories = CodePointMapData::<GeneralCategory>::new();
+    let word_breaks = CodePointMapData::<WordBreak>::new();
     let mut runs = Vec::new();
     let mut open: Option<(usize, &'static str)> = None;
     for (at, ch) in text.char_indices() {
         let script = scripts.get(ch);
+        let wb = word_breaks.get(ch);
         if let Some((start, lang)) = open {
             if continues_run(ch, script, categories.get(ch))
-                || dictionary_language(script) == Some(lang)
+                || starts_complex_run(script, wb) == Some(lang)
             {
                 continue;
             }
             runs.push((start, at, lang));
         }
-        open = dictionary_language(script).map(|lang| (at, lang));
+        open = starts_complex_run(script, wb).map(|lang| (at, lang));
     }
     if let Some((start, lang)) = open {
         runs.push((start, text.len(), lang));
@@ -390,6 +413,17 @@ pub(crate) mod win32_state {
 
     impl ComplexLang {
         pub(crate) const COUNT: usize = 5;
+        pub(crate) const ALL: [Self; Self::COUNT] = [
+            Self::Th,
+            Self::Lo,
+            Self::Km,
+            Self::My,
+            Self::Ja,
+        ];
+
+        pub(crate) const fn bit(self) -> u8 {
+            1u8 << (self as u8)
+        }
 
         pub(crate) fn from_language(language: &str) -> Option<Self> {
             match language {
@@ -510,21 +544,93 @@ pub(crate) mod win32_state {
         }
     }
 
-    /// Lock-free per-language state table (`[AtomicU8; 5]`) for `Th / Lo / Km / My / Ja`.
+    /// Lock-free per-language state table (`[AtomicU8; 5]`) for `Th / Lo / Km / My / Ja` plus a
+    /// cold-launch gate (`launch_gate`) that defers `icu.dll` loading until after
+    /// `first_frame_presented()`.
     pub(crate) struct LangLoadTable {
         slots: [AtomicU8; ComplexLang::COUNT],
+        /// Bit 7 (`GATE_OPEN`): set once the first frame has been presented.
+        /// Bits 0..5 (`PENDING_MASK`): languages encountered while `GATE_OPEN == 0`.
+        launch_gate: AtomicU8,
     }
 
     impl LangLoadTable {
+        const GATE_OPEN: u8 = 1 << 7;
+        const PENDING_MASK: u8 = (1 << ComplexLang::COUNT) - 1;
+
         pub(crate) const fn new() -> Self {
             Self {
                 slots: [const { AtomicU8::new(LangLoadState::Unloaded as u8) }; ComplexLang::COUNT],
+                launch_gate: AtomicU8::new(0),
             }
         }
 
         #[cfg(test)]
         pub(crate) fn state(&self, lang: ComplexLang) -> LangLoadState {
             LangLoadState::from_u8(self.slots[lang as usize].load(Ordering::Acquire))
+        }
+
+        #[cfg(test)]
+        pub(crate) fn pending_mask(&self) -> u8 {
+            self.launch_gate.load(Ordering::Acquire) & Self::PENDING_MASK
+        }
+
+        /// Records an encounter with `lang`.
+        ///
+        /// Before the first frame has been presented (`GATE_OPEN == 0`), an `Unloaded` language is
+        /// recorded in `launch_gate`'s pending bitmask while keeping its slot `Unloaded` so cold
+        /// launch never contends on the Windows DLL loader lock. Once the gate is open, the first
+        /// caller claims `Unloaded -> Warming` and receives `SpawnWarmAndFallback`.
+        pub(crate) fn encounter(&self, lang: ComplexLang) -> LangLoadEffect {
+            let cur = LangLoadState::from_u8(self.slots[lang as usize].load(Ordering::Acquire));
+            match cur {
+                LangLoadState::Ready => return LangLoadEffect::UseIcu,
+                LangLoadState::Warming | LangLoadState::Unavailable => {
+                    return LangLoadEffect::Fallback;
+                }
+                LangLoadState::Unloaded => {}
+            }
+
+            let bit = lang.bit();
+            let mut gate = self.launch_gate.load(Ordering::Acquire);
+            loop {
+                if gate & Self::GATE_OPEN != 0 {
+                    return self.transition(lang, LangLoadEvent::Encountered);
+                }
+                if gate & bit != 0 {
+                    return LangLoadEffect::Fallback;
+                }
+                match self.launch_gate.compare_exchange_weak(
+                    gate,
+                    gate | bit,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return LangLoadEffect::Fallback,
+                    Err(observed) => gate = observed,
+                }
+            }
+        }
+
+        /// Opens the cold-launch gate once the first frame is on screen and atomically drains the
+        /// bitmask of languages encountered before presentation (zero on pure ASCII/Latin launches
+        /// or repeat calls).
+        pub(crate) fn mark_first_frame_presented(&self) -> u8 {
+            let mut cur = self.launch_gate.load(Ordering::Acquire);
+            loop {
+                if cur & Self::GATE_OPEN != 0 {
+                    return 0;
+                }
+                match self.launch_gate.compare_exchange_weak(
+                    cur,
+                    Self::GATE_OPEN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return cur & Self::PENDING_MASK,
+                    Err(observed) => cur = observed,
+                }
+            }
         }
 
         /// Applies `event` to `lang`'s slot atomically using [`step_lang_load`]. On the steady
