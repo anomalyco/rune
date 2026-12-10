@@ -79,7 +79,7 @@ impl View {
             let h = if steps.len() == 2 { (l.gap_h() - LINE_INFO_GAP) / 2.0 } else { l.gap_h() };
             let buttons = steps.into_iter().map(|(how, glyph, label)| {
                 let btn = row()
-                    .key(format!("{how:?}"))
+                    .key(how.key())
                     .w(w)
                     .h(h)
                     .fill(l.separator)

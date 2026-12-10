@@ -24,8 +24,8 @@ pub(super) type RowActFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 type HeaderMenuFn<S> = Rc<dyn Fn(&mut S, &str, PointerPress, &mut Tx)>;
 
 pub(super) struct RowSpec {
-    pub(super) cols: Rc<Vec<TableColumn>>,
-    pub(super) sizes: Rc<Vec<Width>>,
+    pub(super) cols: Rc<[TableColumn]>,
+    pub(super) sizes: Rc<[Width]>,
     pub(super) plan: Rc<ColumnPlan>,
     pub(super) style: TableStyle,
     pub(super) bg: Color,
@@ -43,7 +43,7 @@ pub(super) trait TableBind {
     fn bind_header_layout(&self, cell: El, id: String, live_only: bool) -> El;
     fn bind_header_sort(&self, cell: El, id: String) -> El;
     fn bind_header_secondary_press(&self, cell: El, id: String) -> El;
-    fn bind_header_reorder(&self, cell: El, index: usize, columns: Rc<Vec<TableColumn>>, held: bool) -> El;
+    fn bind_header_reorder(&self, cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El;
     fn bind_resize(&self, handle: El, c: TableColumn) -> El;
     fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El;
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El;
@@ -94,7 +94,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         cell.on_secondary_press(move |s: &mut S, press, tx| f(s, &id, press, tx))
     }
 
-    fn bind_header_reorder(&self, mut cell: El, index: usize, columns: Rc<Vec<TableColumn>>, held: bool) -> El {
+    fn bind_header_reorder(&self, mut cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El {
         let Some(f) = self.on_reorder.clone() else {
             return cell;
         };
@@ -291,16 +291,16 @@ pub(super) struct TableCore {
 /// The columns a table shows, in order, with their widths, and every declared column (which a
 /// header drag needs to work out the new order).
 pub(super) struct Layout {
-    pub(super) declared: Rc<Vec<TableColumn>>,
-    pub(super) columns: Rc<Vec<TableColumn>>,
-    pub(super) sizes: Rc<Vec<Width>>,
+    pub(super) declared: Rc<[TableColumn]>,
+    pub(super) columns: Rc<[TableColumn]>,
+    pub(super) sizes: Rc<[Width]>,
 }
 
 impl Layout {
     fn new(declared: Vec<TableColumn>, state: &TableState) -> Layout {
         let columns = state.visible_columns(&declared);
-        let sizes = columns.iter().map(|c| c.resolved_width(state.column_width(&c.id))).collect();
-        Layout { declared: Rc::new(declared), columns: Rc::new(columns), sizes: Rc::new(sizes) }
+        let sizes: Rc<[Width]> = columns.iter().map(|c| c.resolved_width(state.column_width(&c.id))).collect();
+        Layout { declared: Rc::from(declared), columns: Rc::from(columns), sizes }
     }
 }
 

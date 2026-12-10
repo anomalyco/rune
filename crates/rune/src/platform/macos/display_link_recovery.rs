@@ -264,7 +264,7 @@ mod native {
             signal: Arc<WakeSignal>,
             wake: crate::runtime::Waker,
         ) -> Option<Self> {
-            let mut workspace_tokens = Vec::new();
+            let mut workspace_tokens = Vec::with_capacity(if workspace_center.is_some() { 4 } else { 0 });
             if let Some(center) = &workspace_center {
                 for (name, notice) in [
                     ("NSWorkspaceScreensDidSleepNotification", DisplayNotice::Sleep),
@@ -283,7 +283,7 @@ mod native {
                     }
                 }
             }
-            let mut default_tokens = Vec::new();
+            let mut default_tokens = Vec::with_capacity(usize::from(default_center.is_some()));
             if let Some(center) = &default_center {
                 let signal = Arc::clone(&signal);
                 let wake = Arc::clone(&wake);

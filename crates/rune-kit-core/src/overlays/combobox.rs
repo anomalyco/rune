@@ -126,7 +126,7 @@ trait ComboboxBind {
     fn bind_field(
         &self,
         field: TextInput,
-        options: Rc<Vec<ComboboxOption>>,
+        options: Rc<[ComboboxOption]>,
         filter: ComboboxFilter,
         key: String,
         page: usize,
@@ -136,7 +136,7 @@ trait ComboboxBind {
 
 /// The options a query lists, each made a row only when it mounts.
 struct ComboRows {
-    options: Rc<Vec<ComboboxOption>>,
+    options: Rc<[ComboboxOption]>,
     choices: Rc<[usize]>,
     current: Option<String>,
     check: &'static Icon,
@@ -207,7 +207,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
     fn bind_field(
         &self,
         field: TextInput,
-        options: Rc<Vec<ComboboxOption>>,
+        options: Rc<[ComboboxOption]>,
         filter: ComboboxFilter,
         key: String,
         page: usize,
@@ -259,7 +259,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
 struct ComboboxCore {
     key: String,
     state: ComboboxState,
-    options: Rc<Vec<ComboboxOption>>,
+    options: Rc<[ComboboxOption]>,
     filter: ComboboxFilter,
     current: Option<String>,
     current_label: Option<String>,
@@ -288,7 +288,7 @@ struct ComboboxCore {
 impl ComboboxCore {
     fn new(key: String, state: &ComboboxState, options: &[ComboboxOption]) -> Self {
         Self {
-            key, state: state.clone(), options: Rc::new(options.to_vec()), filter: ComboboxFilter::BuiltIn,
+            key, state: state.clone(), options: Rc::from(options), filter: ComboboxFilter::BuiltIn,
             current: None, current_label: None, placeholder: String::new(), search_placeholder: None,
             search_label: None, empty: "No results".into(), width: 280.0, fill: false,
             menu_width: MenuWidth::default(), max_height: 192.0, placement: Placement::BottomStart,
@@ -298,20 +298,16 @@ impl ComboboxCore {
         }
     }
 
-    fn name(&self) -> String {
-        self.label.clone().unwrap_or_else(|| self.placeholder.clone())
-    }
-
     fn make_trigger(&mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
-        let name = self.name();
-        let trigger_label = resolve_combobox_trigger_label(
-            &self.options,
-            self.current.as_deref(),
-            self.current_label.as_deref(),
-        );
         let mut trigger = match self.trigger.take() {
             Some(trigger) => trigger,
             None => {
+                let name = self.label.as_deref().unwrap_or(&self.placeholder);
+                let trigger_label = resolve_combobox_trigger_label(
+                    &self.options,
+                    self.current.as_deref(),
+                    self.current_label.as_deref(),
+                );
                 let s = Select::new::<&str>(format!("{}-value", self.key), &[])
                     .current(trigger_label)
                     .placeholder(self.placeholder.clone())
@@ -329,7 +325,7 @@ impl ComboboxCore {
     }
 
     fn build_open_popover(self, k: &Kit, trigger: Option<El>, bind: &dyn ComboboxBind) -> Popover {
-        let name = self.name();
+        let name = self.label.unwrap_or(self.placeholder);
         let menu_w = if self.menu_width.fixed.is_none() && self.menu_width.match_trigger {
             let value_key = trigger_key(&format!("{}-value", self.key));
             let anchor_key = trigger_key(&self.key);
@@ -374,8 +370,8 @@ impl ComboboxCore {
             .key("search");
         let active_pos = active.and_then(|orig| choices.iter().position(|&c| c == orig));
         let rows = ComboRows {
-            options: self.options.clone(),
-            choices: choices.clone(),
+            options: self.options,
+            choices,
             current: self.current,
             check: k.glyph.check_small,
             check_size: k.text_size(14.0),

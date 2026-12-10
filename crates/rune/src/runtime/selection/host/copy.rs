@@ -24,21 +24,26 @@ fn hash_keys(keys: &[String]) -> u64 {
     h.finish()
 }
 
-fn strip_base(path: &str, base: &str) -> String {
+fn strip_base<'a>(path: &'a str, base: &str) -> &'a str {
     if path == base {
-        String::new()
+        ""
     } else {
-        path.strip_prefix(base)
-            .and_then(|p| p.strip_prefix('/'))
-            .unwrap_or(path)
-            .to_owned()
+        path.strip_prefix(base).and_then(|p| p.strip_prefix('/')).unwrap_or(path)
     }
 }
 
-fn relative_path(path: &str, base: Option<&str>) -> Box<str> {
+fn strip_base_in_place(path: &mut String, base: &str) {
+    if path == base {
+        path.clear();
+    } else if path.as_bytes().get(base.len()) == Some(&b'/') && path.starts_with(base) {
+        path.drain(..=base.len());
+    }
+}
+
+fn relative_path<'a>(path: &'a str, base: Option<&str>) -> &'a str {
     match base {
-        Some(b) => strip_base(path, b).into_boxed_str(),
-        None => path.into(),
+        Some(b) => strip_base(path, b),
+        None => path,
     }
 }
 
@@ -191,7 +196,8 @@ impl RuntimeCore {
             start: start_ep.with_byte_offset_ref(s_off, r0),
             end: end_ep.with_byte_offset_ref(e_off, r1),
             backward,
-            list_path: relative_path(anchor.list_path(), Some(self.tree.nodes[p].path.as_str())),
+            list_path: relative_path(anchor.list_path(), Some(self.tree.nodes[p].path.as_str()))
+                .into(),
         };
         (provider.call)(&range)
     }
@@ -527,7 +533,7 @@ impl RuntimeCore {
             if let Some((p, copy_fn)) = self.host_selection_copy_provider(list_node, &st.anchor, &st.focus) {
                 let base = self.tree.nodes[p].path.as_str();
                 for piece in &mut sel.texts {
-                    piece.path = strip_base(&piece.path, base);
+                    strip_base_in_place(&mut piece.path, base);
                 }
                 if let Some(custom) = copy_fn(&sel) {
                     let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {

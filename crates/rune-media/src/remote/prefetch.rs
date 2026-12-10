@@ -277,7 +277,7 @@ pub fn coalesce_spans(
         merged.push((start, end));
     }
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(merged.len());
     for (mut cur, end) in merged {
         while cur <= end {
             let seg_end = cur.saturating_add(max_span_bytes - 1).min(end);

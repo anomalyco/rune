@@ -173,6 +173,18 @@ fn pair_closer(open: char) -> Option<char> {
     }
 }
 
+fn pair_str(open: char) -> Option<&'static str> {
+    match open {
+        '(' => Some("()"),
+        '[' => Some("[]"),
+        '{' => Some("{}"),
+        '"' => Some("\"\""),
+        '\'' => Some("''"),
+        '`' => Some("``"),
+        _ => None,
+    }
+}
+
 fn is_closing_bracket(ch: char) -> bool {
     matches!(ch, ')' | ']' | '}')
 }
@@ -190,9 +202,11 @@ pub(super) fn handle_auto_close_char(edit: &mut TextEdit, ch: char) -> bool {
     // Non-empty selection: wrap with opening + closing pair and keep selection inside.
     if a < b {
         let Some(close) = pair_closer(ch) else { return false };
-        let selected = edit.text[a..b].to_owned();
         let open_len = ch.len_utf8();
-        let wrapped = format!("{ch}{selected}{close}");
+        let mut wrapped = String::with_capacity(open_len + (b - a) + close.len_utf8());
+        wrapped.push(ch);
+        wrapped.push_str(&edit.text[a..b]);
+        wrapped.push(close);
         edit.undo_group(|e| {
             e.insert(&wrapped);
             e.set_selection(a + open_len, b + open_len);
@@ -209,7 +223,7 @@ pub(super) fn handle_auto_close_char(edit: &mut TextEdit, ch: char) -> bool {
         return true;
     }
 
-    let Some(close) = pair_closer(ch) else { return false };
+    let Some(pair) = pair_str(ch) else { return false };
 
     // Avoid auto-closing quotes when typing apostrophes/lifetimes or directly before an identifier.
     if is_quote(ch) {
@@ -223,10 +237,9 @@ pub(super) fn handle_auto_close_char(edit: &mut TextEdit, ch: char) -> bool {
         return false;
     }
 
-    let pair = format!("{ch}{close}");
     let caret = a + ch.len_utf8();
     edit.undo_group(|e| {
-        e.insert(&pair);
+        e.insert(pair);
         e.set_caret(caret);
     });
     true

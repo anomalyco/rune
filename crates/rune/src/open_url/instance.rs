@@ -137,7 +137,8 @@ where
     S: AsRef<str>,
 {
     let schemes = schemes.into_iter().map(|s| s.as_ref().to_ascii_lowercase()).collect();
-    *SCHEMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(schemes);
+    let prev = SCHEMES.lock().unwrap_or_else(|e| e.into_inner()).replace(schemes);
+    drop(prev);
 }
 
 /// Whether `arg` is a link the app opens: a link ([`is_link`]) and, when the app named its
@@ -389,8 +390,9 @@ mod handoff {
 
     /// The loop goes on with a window shown: the launches so far reached it.
     pub(crate) fn served() {
-        WAITING.lock().unwrap_or_else(|e| e.into_inner()).launches.clear();
+        let dropped = std::mem::take(&mut WAITING.lock().unwrap_or_else(|e| e.into_inner()).launches);
         PENDING.store(false, Ordering::Release);
+        drop(dropped);
     }
 
     /// The loop ended: each launch no window served starts the app again once this process lets
@@ -410,7 +412,8 @@ mod handoff {
 
     /// The loop runs: a launch without links calls `relaunch` from now on (`WakeEvent::Reopen`).
     pub(crate) fn on_relaunch(relaunch: impl Fn() -> bool + Send + 'static) {
-        *RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(relaunch));
+        let prev = RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()).replace(Box::new(relaunch));
+        drop(prev);
     }
 
     /// What a later launch hands this process: its raw `OsString` arguments and optional caller

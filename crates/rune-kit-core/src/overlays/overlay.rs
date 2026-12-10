@@ -372,13 +372,29 @@ impl Tooltip {
             return tip.build(layer);
         }
         // While it shows, the tooltip's text describes its trigger (ARIA `aria-describedby`).
-        let words: Vec<&str> = self.value.iter().filter_map(|c| match c {
-            Content::Text(s, _) => Some(s.as_str()),
-            Content::El(_) => None,
-        }).collect();
-        let described = words.join(" ");
-        if !described.is_empty() {
-            tip = tip.label(described);
+        let mut text_count = 0usize;
+        let mut text_bytes = 0usize;
+        for c in &self.value {
+            if let Content::Text(s, _) = c {
+                text_count += 1;
+                text_bytes += s.len();
+            }
+        }
+        if text_count > 0 {
+            let mut described = String::with_capacity(text_bytes + text_count - 1);
+            let mut first = true;
+            for c in &self.value {
+                if let Content::Text(s, _) = c {
+                    if !first {
+                        described.push(' ');
+                    }
+                    described.push_str(s);
+                    first = false;
+                }
+            }
+            if !described.is_empty() {
+                tip = tip.label(described);
+            }
         }
         let value = self.value.into_iter().map(|c| match c {
             // Wrapping text may shrink below its one-line width, so it wraps inside the box.

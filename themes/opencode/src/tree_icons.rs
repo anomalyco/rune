@@ -18,6 +18,8 @@
 
 mod catalog;
 
+use std::borrow::Cow;
+
 use rune::{Color, Icon, TextStyle};
 use rune_kit_core::{Kit, TreeItem, TreeStyle};
 
@@ -50,7 +52,12 @@ impl TreeIcon {
 /// (`bun.lock`, `Dockerfile`), then each dotted suffix from the first dot (`config.ts`, then `ts`),
 /// `.tsx` and `.jsx` as React and `.scss` and `.sass` as Sass, else the plain file.
 pub fn file(path: &str) -> TreeIcon {
-    let name = path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("").to_lowercase();
+    let raw = path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("");
+    let name: Cow<'_, str> = if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(raw.to_lowercase())
+    };
     let suffix = || {
         name.match_indices('.')
             .map(|(i, _)| &name[i + 1..])
@@ -66,21 +73,25 @@ pub fn file(path: &str) -> TreeIcon {
 /// only while the pointer is over the tree, and long names fading out over 16 points.
 pub fn style(k: &Kit) -> TreeStyle {
     let t = crate::theme(k.dark);
-    let v = |n: &str| t.color(&format!("v2-{n}"));
     let mut s = TreeStyle::from_kit(k)
-        .hover(v("overlay-simple-overlay-hover"))
+        .hover(t.color("v2-overlay-simple-overlay-hover"))
         .gap(6.0)
         .radius(6.0)
-        .label(TextStyle::new(12.0, 500.0).lh(28.0), v("text-text-muted"), v("text-text-base"))
+        .label(
+            TextStyle::new(12.0, 500.0).lh(28.0),
+            t.color("v2-text-text-muted"),
+            t.color("v2-text-text-base"),
+        )
         .fade_long_labels(16.0)
         .chevron_only_folders(true)
         .chevron(&crate::icons::CHEVRON_DOWN)
         .chevron_nudge(1.0)
-        .chevron_colors(v("icon-icon-muted"), v("text-text-base"))
+        .chevron_colors(t.color("v2-icon-icon-muted"), t.color("v2-text-text-base"))
         .guides_on_hover(0.75);
     (s.row_height, s.indent, s.padding) = (28.0, 21.5, 8.0);
-    s.guide = v("border-border-muted").alpha(v("border-border-muted").a * 0.5);
-    s.selected = v("overlay-simple-overlay-pressed");
+    let border_muted = t.color("v2-border-border-muted");
+    s.guide = border_muted.alpha(border_muted.a * 0.5);
+    s.selected = t.color("v2-overlay-simple-overlay-pressed");
     s
 }
 

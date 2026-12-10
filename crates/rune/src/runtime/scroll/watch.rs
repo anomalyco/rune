@@ -33,6 +33,40 @@ enum PendingTell {
     ),
 }
 
+#[inline]
+fn viewport_scroll_pos(
+    n: &Node,
+    scene: &Scene,
+    offset: [f32; 2],
+    max: [f32; 2],
+    source: crate::ScrollSource,
+) -> crate::ScrollPos {
+    let viewport = [n.local.w, n.local.h];
+    // The presented rect is snapped to the pixel grid; only a spring moves it further.
+    let drawn = scene.presented(n.id).map_or(viewport, |p| {
+        let near = |drawn: f32, target: f32| {
+            if (drawn - target).abs() > 0.05 {
+                drawn
+            } else {
+                target
+            }
+        };
+        [near(p.rect.w, viewport[0]), near(p.rect.h, viewport[1])]
+    });
+    let direction = match n.flow {
+        crate::el::Flow::Ltr => crate::Direction::Ltr,
+        crate::el::Flow::Rtl => crate::Direction::Rtl,
+    };
+    crate::ScrollPos {
+        offset,
+        max,
+        viewport,
+        drawn,
+        direction,
+        source,
+    }
+}
+
 impl RuntimeCore {
     /// Builds the canonical [`crate::ScrollPos`] reported for scroll viewport node `i` at
     /// `(offset_x, offset_y)` and `source`.
@@ -44,31 +78,7 @@ impl RuntimeCore {
         max: [f32; 2],
         source: crate::ScrollSource,
     ) -> crate::ScrollPos {
-        let n = &self.tree.nodes[i];
-        let viewport = [n.local.w, n.local.h];
-        // The presented rect is snapped to the pixel grid; only a spring moves it further.
-        let drawn = self.scene.presented(n.id).map_or(viewport, |p| {
-            let near = |drawn: f32, target: f32| {
-                if (drawn - target).abs() > 0.05 {
-                    drawn
-                } else {
-                    target
-                }
-            };
-            [near(p.rect.w, viewport[0]), near(p.rect.h, viewport[1])]
-        });
-        let direction = match n.flow {
-            crate::el::Flow::Ltr => crate::Direction::Ltr,
-            crate::el::Flow::Rtl => crate::Direction::Rtl,
-        };
-        crate::ScrollPos {
-            offset,
-            max,
-            viewport,
-            drawn,
-            direction,
-            source,
-        }
+        viewport_scroll_pos(&self.tree.nodes[i], &self.scene, offset, max, source)
     }
 
     /// Calls each viewport's `on_scroll_offset` (and declarative `scroll_chrome`) whose offset or
@@ -82,39 +92,30 @@ impl RuntimeCore {
             if n.hidden {
                 continue;
             }
-            let obs = n.handlers.get().and_then(|h| h.on_scroll_offset.clone());
+            let obs = n.handlers.get().and_then(|h| h.on_scroll_offset.as_ref());
             let chrome = n
                 .cold
                 .get()
                 .and_then(|c| c.rare.get())
-                .and_then(|r| r.scroll_chrome.clone());
+                .and_then(|r| r.scroll_chrome.as_ref());
             if obs.is_none() && chrome.is_none() {
                 continue;
             }
-            let id = n.id;
-            let Some((offset, max, by_hand, source)) = self.scroll.scrolls.get_mut(&id).map(|st| {
-                let (by_hand, source) = match scroll_mode::step(&mut st.mode, ModeEvent::Take)
-                    .into_iter()
-                    .next()
-                {
-                    Some(scroll_mode::Effect::Tell { by_hand, source }) => (by_hand, source),
-                    None => (false, crate::ScrollSource::None),
-                };
-                (
-                    [st.x.offset as f32, st.offset as f32 + st.slack.height()],
-                    [st.x.max as f32, st.max as f32],
-                    by_hand,
-                    source,
-                )
-            }) else {
+            let Some(st) = self.scroll.scrolls.get_mut(&n.id) else {
                 continue;
             };
-            let at = self.build_viewport_scroll_pos(i, offset, max, source);
-            let Some(st) = self.scroll.scrolls.get_mut(&id) else {
-                continue;
+            let (by_hand, source) = match scroll_mode::step(&mut st.mode, ModeEvent::Take)
+                .into_iter()
+                .next()
+            {
+                Some(scroll_mode::Effect::Tell { by_hand, source }) => (by_hand, source),
+                None => (false, crate::ScrollSource::None),
             };
+            let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
+            let max = [st.x.max as f32, st.max as f32];
+            let at = viewport_scroll_pos(n, &self.scene, offset, max, source);
             // Preserve canonical delivery order: user `on_scroll_offset` runs strictly before kit chrome.
-            if let Some(f) = obs.as_ref() {
+            if let Some(f) = obs {
                 for effect in step(
                     &mut st.watch,
                     Event::Seen {
@@ -127,7 +128,7 @@ impl RuntimeCore {
                     calls.push(PendingTell::Observer(f.clone(), at, scrolled));
                 }
             }
-            if let Some(c) = chrome.as_ref() {
+            if let Some(c) = chrome {
                 for effect in step_chrome(&mut st.chrome_watch, at, c, by_hand) {
                     let Effect::Tell { at, scrolled } = effect;
                     calls.push(PendingTell::Chrome(c.clone(), at, scrolled));

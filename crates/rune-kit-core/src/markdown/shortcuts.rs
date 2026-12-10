@@ -2,6 +2,8 @@
 //! `` `Ctrl+Shift+P` ``) rendered as Compact Square inline keycaps while preserving the original
 //! authored shortcut text for selection, copy, search, and accessibility.
 
+use std::borrow::Cow;
+
 use rune::{InlineAlign, InlineBox, Shadow};
 
 use super::*;
@@ -82,8 +84,13 @@ fn is_chord_punct_key(ch: char) -> bool {
     )
 }
 
+const F_KEYS: [&str; 24] = [
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+];
+
 /// Parses `"F1"`..`"F24"` (or `"f1"`..`"f24"` when `allow_lower` is true inside a modifier chord).
-fn parse_f_key(s: &str, allow_lower: bool) -> Option<String> {
+fn parse_f_key(s: &str, allow_lower: bool) -> Option<&'static str> {
     let digits = s
         .strip_prefix('F')
         .or_else(|| allow_lower.then(|| s.strip_prefix('f')).flatten())?;
@@ -91,7 +98,7 @@ fn parse_f_key(s: &str, allow_lower: bool) -> Option<String> {
         return None;
     }
     let n: u8 = digits.parse().ok()?;
-    (1..=24).contains(&n).then(|| format!("F{n}"))
+    (1..=24).contains(&n).then(|| F_KEYS[usize::from(n - 1)])
 }
 
 /// Canonical `(ModKind, label)` for a modifier glyph or properly cased modifier word.
@@ -138,7 +145,10 @@ fn parse_standalone_key(s: &str) -> Option<Vec<String>> {
         }
         return Some(caps);
     }
-    if s.chars().count() == 1 && s.chars().next().is_some_and(rune::text::is_keyboard_symbol) {
+    let mut chars = s.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next())
+        && rune::text::is_keyboard_symbol(ch)
+    {
         return Some(vec![s.to_owned()]);
     }
     let cap = match s {
@@ -159,8 +169,8 @@ fn parse_chord_key(s: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    if s.chars().count() == 1 {
-        let ch = s.chars().next()?;
+    let mut chars = s.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
         if ch.is_control() || ch.is_whitespace() || is_mod_glyph(ch) {
             return None;
         }
@@ -170,10 +180,17 @@ fn parse_chord_key(s: &str) -> Option<String> {
         return None;
     }
     if let Some(fk) = parse_f_key(s, true) {
-        return Some(fk);
+        return Some(fk.to_owned());
     }
-    let lower = s.to_ascii_lowercase();
-    let cap = match lower.as_str() {
+    if !s.is_ascii() || s.len() > 16 {
+        return None;
+    }
+    let mut lower_buf = [0u8; 16];
+    for (dst, &src) in lower_buf.iter_mut().zip(s.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&lower_buf[..s.len()]).ok()?;
+    let cap = match lower {
         "esc" => "ESC",
         "escape" => "ESCAPE",
         "tab" => "TAB",
@@ -287,7 +304,9 @@ fn parse_single_chord(part: &str) -> Option<(Vec<String>, bool)> {
     }
 
     // Use the first `'+'` or `'-'` as the chord delimiter so `Ctrl-+` splits on `'-'`.
-    let sep = part.chars().find(|&c| c == '+' || c == '-')?;
+    let sep = part.bytes().find(|&b| b == b'+' || b == b'-')? as char;
+    let first = part.split_once(sep)?.0;
+    parse_mod_word(first)?;
     let pieces = split_chord_sep(part, sep)?;
     let (last, mods) = pieces.split_last()?;
     if is_ambiguous_option_chord(mods, last) {
@@ -319,25 +338,26 @@ fn ends_with_sep_word(w: &str, word: &str) -> bool {
 
 /// Splits whitespace-separated tokens while keeping `"Page Up"`, `"Page Down"`, and `"Caps Lock"`
 /// intact (standalone or at the tail of `Ctrl+Page Up`, `Ctrl-Page Up`, `⌘Page Up`).
-fn split_shortcut_parts(raw: &str) -> Vec<String> {
-    let words: Vec<&str> = raw.split_whitespace().collect();
-    let mut parts = Vec::with_capacity(words.len());
-    let mut i = 0;
-    while i < words.len() {
-        let w = words[i];
-        if let Some(&next) = words.get(i + 1) {
+fn split_shortcut_parts(raw: &str) -> Vec<Cow<'_, str>> {
+    let mut words = raw.split_whitespace().peekable();
+    let mut parts = Vec::with_capacity(4);
+    while let Some(w) = words.next() {
+        if let Some(&next) = words.peek() {
             let tail_page = ends_with_sep_word(w, "page");
             let tail_caps = ends_with_sep_word(w, "caps");
             if (tail_page && (next.eq_ignore_ascii_case("up") || next.eq_ignore_ascii_case("down")))
                 || (tail_caps && next.eq_ignore_ascii_case("lock"))
             {
-                parts.push(format!("{w} {next}"));
-                i += 2;
+                let mut joined = String::with_capacity(w.len() + 1 + next.len());
+                joined.push_str(w);
+                joined.push(' ');
+                joined.push_str(next);
+                parts.push(Cow::Owned(joined));
+                words.next();
                 continue;
             }
         }
-        parts.push(w.to_owned());
-        i += 1;
+        parts.push(Cow::Borrowed(w));
     }
     parts
 }
@@ -349,9 +369,13 @@ pub(in crate::markdown) fn parse_shortcut_strokes(raw: &str) -> Option<Vec<Vec<S
     if raw.is_empty()
         || raw.len() > 48
         || raw.trim() != raw
-        || raw.chars().any(|c| matches!(c, '\n' | '\r' | '\t'))
+        || raw.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t'))
     {
         return None;
+    }
+
+    if !raw.chars().any(char::is_whitespace) {
+        return parse_single_chord(raw).map(|(caps, _)| vec![caps]);
     }
 
     let parts = split_shortcut_parts(raw);
@@ -365,7 +389,7 @@ pub(in crate::markdown) fn parse_shortcut_strokes(raw: &str) -> Option<Vec<Vec<S
     // Spaced single chord (`⌘ K`, `⌥ ⌘ K`, `⌥ ↑`, `Ctrl Shift B`, `Cmd Shift P`).
     // Word-modifier spaced chords must lead with a modifier glyph or `Ctrl`/`Cmd` so prose labels
     // like `Option A` stay inline code.
-    let first = parts[0].as_str();
+    let first = parts[0].as_ref();
     let spaced_lead_ok = first.chars().all(is_mod_glyph)
         || matches!(first, "Ctrl" | "CTRL" | "Control" | "CONTROL" | "Cmd" | "CMD" | "Command" | "COMMAND");
     if spaced_lead_ok
@@ -453,7 +477,8 @@ fn cap_geom(s: &MarkdownStyle, text_font: TextStyle) -> CapGeom {
 }
 
 fn cap_width(label: &str, g: CapGeom) -> f32 {
-    if label.chars().count() <= 1 {
+    let mut chars = label.chars();
+    if chars.next().is_none() || chars.next().is_none() {
         g.side
     } else {
         let w = rune::text::measure(label, &[], g.font, None).0;
@@ -479,7 +504,8 @@ fn chord_box_width(strokes: &[Vec<String>], g: CapGeom) -> f32 {
 }
 
 fn optical_offset(label: &str, style: TextStyle) -> (f32, f32) {
-    if label.chars().count() != 1 || label.trim().is_empty() {
+    let mut chars = label.chars();
+    if !matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_whitespace()) {
         return (0.0, 0.0);
     }
     let ratio = style.size / 11.0;
@@ -550,8 +576,13 @@ fn build_cap_el(
 ) -> El {
     let w = cap_width(cap, g);
     let (dx, dy) = optical_offset(cap, g.font);
-    let mut cap_el = row()
-        .key(format!("k{flat_idx}"))
+    const CAP_KEYS: [&str; 8] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
+    let cap_row = if let Some(&k) = CAP_KEYS.get(flat_idx) {
+        row().key(k)
+    } else {
+        row().key(format!("k{flat_idx}"))
+    };
+    let mut cap_el = cap_row
         .w(w)
         .h(g.side)
         .center()
@@ -690,7 +721,13 @@ impl Renderer<'_> {
                             el
                         })
                         .collect();
-                    row().key(format!("s{si}")).gap(g.gap).center_y().children(caps)
+                    const STROKE_KEYS: [&str; 3] = ["s0", "s1", "s2"];
+                    let stroke_row = if let Some(&k) = STROKE_KEYS.get(si) {
+                        row().key(k)
+                    } else {
+                        row().key(format!("s{si}"))
+                    };
+                    stroke_row.gap(g.gap).center_y().children(caps)
                 }))
             };
             e = e.inline(hit.code_range.start, slot, group);

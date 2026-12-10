@@ -391,9 +391,9 @@ impl<S: 'static> DiffView<S> {
     }
 }
 
-/// The row-key closure for [`El::virtual_rows`], borrowing the keys from the state.
+/// The row-key closure for [`El::virtual_rows`], formatting the compact key on demand.
 fn keys<S: 'static>(get: Get<S>) -> impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static {
-    move |s, i| Cow::Borrowed(get(s).keys[i].as_str())
+    move |s, i| Cow::Owned(get(s).keys[i].to_key_string())
 }
 
 /// One side's line in a row: what a cell draws.
@@ -478,7 +478,7 @@ impl View {
         let mut list = col().key("rows").w_full().selection_group(true).role("list").label(self.label(DiffLabel::List));
         let mut root = col().key(key).dir(rune::Direction::Ltr).w_full().fill(self.look.bg);
         root = if self.whole {
-            root.child(list.children((0..count).map(|i| self.row(s, st, i).key(st.keys[i].as_str()))))
+            root.child(list.children((0..count).map(|i| self.row(s, st, i).key(st.keys[i].to_key_string()))))
         } else {
             list = list.growth(GrowthSpec::default());
             if !wrap {
@@ -564,7 +564,8 @@ impl View {
 
     fn row(&self, s: &dyn Any, st: &DiffState, i: usize) -> El {
         let r = st.rows[i];
-        let key = st.keys[i].as_str();
+        let key_buf = st.keys[i].format_buf();
+        let key = key_buf.as_str();
         let base_ver = (self.look.version, st.rev, st.view_width().to_bits(), self.labels_version);
         let el = match r {
             Row::File(f) => self.file_header(s, st, f as usize, false),

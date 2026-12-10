@@ -71,7 +71,7 @@ static FONTS: Mutex<Option<Arc<FontStore>>> = Mutex::new(None);
 fn font_index(name: &str) -> Option<usize> {
     let stripped = name.strip_prefix("KaTeX_").unwrap_or(name);
     let stripped = stripped.strip_suffix(".ttf").unwrap_or(stripped);
-    FONT_NAMES.iter().position(|&n| n == stripped)
+    FONT_NAMES.binary_search(&stripped).ok()
 }
 
 fn load_font_store() -> Option<FontStore> {
@@ -217,20 +217,22 @@ impl skrifa::outline::OutlinePen for TinyPen {
     }
 }
 
-fn to_paint(item_color: [u8; 4], default_ink: Color) -> Paint<'static> {
+#[inline]
+fn color_rgba8(c: Color) -> [u8; 4] {
+    [
+        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+#[inline]
+fn to_paint(item_color: [u8; 4], default_rgba: [u8; 4]) -> Paint<'static> {
     let mut paint = Paint { anti_alias: true, ..Paint::default() };
     // RaTeX leaves unstyled items at opaque black (0, 0, 0, 255); recolour those to theme `ink`
     // while preserving explicit `\color{...}` colours.
-    let [r, g, b, a] = if item_color == [0, 0, 0, 255] {
-        [
-            (default_ink.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (default_ink.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (default_ink.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (default_ink.a.clamp(0.0, 1.0) * 255.0).round() as u8,
-        ]
-    } else {
-        item_color
-    };
+    let [r, g, b, a] = if item_color == [0, 0, 0, 255] { default_rgba } else { item_color };
     paint.set_color_rgba8(r, g, b, a);
     paint
 }
@@ -249,7 +251,7 @@ pub(super) struct Rasterized {
 
 /// Rasterises a validated `DisplayList` into straight-alpha RGBA `Pixels`.
 /// Returns `None` if dimensions exceed host texture/pixel caps or a printable glyph is unsupported.
-pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
+pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
     let em_pt = (body_pt * KATEX_EM_RATIO).clamp(8.0, 72.0);
     let scale = scale.clamp(0.5, 3.0);
     let logical_w = dl.width * em_pt + 2.0 * RASTER_MARGIN_PT;
@@ -284,6 +286,7 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
     let top = margin_px;
     let canvas_w = px_w as f32;
     let canvas_h = px_h as f32;
+    let default_rgba = color_rgba8(ink);
 
     for item in &dl.items {
         match item {
@@ -318,7 +321,7 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
                     continue;
                 }
                 if let Some(path) = pen.builder.finish() {
-                    let paint = to_paint(*color, ink);
+                    let paint = to_paint(*color, default_rgba);
                     pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
                 }
             }
@@ -336,7 +339,7 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
                 if x1 <= x0 || y1 <= y0 {
                     continue;
                 }
-                let paint = to_paint(*color, ink);
+                let paint = to_paint(*color, default_rgba);
                 if *dashed {
                     let dash = (0.18 * em_px).max(2.0);
                     let gap = (0.12 * em_px).max(1.5);
@@ -373,7 +376,7 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
                     && y1 > y0
                     && let Some(rect) = Rect::from_xywh(x0, y0, x1 - x0, y1 - y0)
                 {
-                    let paint = to_paint(*color, ink);
+                    let paint = to_paint(*color, default_rgba);
                     pixmap.fill_rect(rect, &paint, Transform::identity(), None);
                 }
             }
@@ -403,7 +406,7 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
                     }
                 }
                 if let Some(path) = pb.finish() {
-                    let paint = to_paint(*color, ink);
+                    let paint = to_paint(*color, default_rgba);
                     if *fill {
                         pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
                     } else {
@@ -420,24 +423,18 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
         }
     }
 
-    // Unpremultiply tiny-skia's premultiplied RGBA into straight RGBA8 expected by `rune::Pixels`.
-    let src = pixmap.data();
-    let byte_len = src.len();
-    let mut out = vec![0u8; byte_len];
-    for (s, d) in src.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
-        let a = s[3];
-        if a == 0 {
+    // Unpremultiply tiny-skia's premultiplied RGBA in place into straight RGBA8 expected by `rune::Pixels`.
+    let mut out = pixmap.take();
+    let byte_len = out.len();
+    for px in out.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 0 || a == 255 {
             continue;
         }
-        if a == 255 {
-            d.copy_from_slice(s);
-        } else {
-            let af = f32::from(a);
-            d[0] = ((f32::from(s[0]) * 255.0 / af).round() as u32).min(255) as u8;
-            d[1] = ((f32::from(s[1]) * 255.0 / af).round() as u32).min(255) as u8;
-            d[2] = ((f32::from(s[2]) * 255.0 / af).round() as u32).min(255) as u8;
-            d[3] = a;
-        }
+        let af = f32::from(a);
+        px[0] = ((f32::from(px[0]) * 255.0 / af).round() as u32).min(255) as u8;
+        px[1] = ((f32::from(px[1]) * 255.0 / af).round() as u32).min(255) as u8;
+        px[2] = ((f32::from(px[2]) * 255.0 / af).round() as u32).min(255) as u8;
     }
 
     let pixels = Pixels::new();

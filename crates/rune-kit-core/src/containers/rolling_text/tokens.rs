@@ -86,13 +86,28 @@ fn is_digit(g: &str) -> bool {
 /// at a time without changing their visual order, so it shows as one text, as rolling-number
 /// leaves such a value unanimated.
 pub(crate) fn bidi(text: &str) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
     text.chars().any(|c| matches!(c as u32, 0x0590..=0x08FF | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFB1D..=0xFEFF))
 }
 
 pub(crate) fn split(text: &str) -> Split {
-    let g: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
+    let g: Vec<(usize, &str)> = if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
+        (0..text.len()).map(|i| (i, &text[i..i + 1])).collect()
+    } else {
+        text.grapheme_indices(true).collect()
+    };
     let digit_at = |k: usize| g.get(k).is_some_and(|(_, s)| is_digit(s));
-    let word_at = |k: usize| g.get(k).is_some_and(|(_, s)| s.chars().all(char::is_alphanumeric));
+    let word_at = |k: usize| {
+        g.get(k).is_some_and(|(_, s)| {
+            if s.is_ascii() {
+                s.bytes().all(|b| b.is_ascii_alphanumeric())
+            } else {
+                s.chars().all(char::is_alphanumeric)
+            }
+        })
+    };
     let mut tokens = Vec::with_capacity(g.len());
     let mut numbers = Vec::new();
     let mut segments: Vec<Vec<(usize, String)>> = vec![Vec::new()];
@@ -128,7 +143,11 @@ pub(crate) fn split(text: &str) -> Split {
             }
         }
         let n = numbers.len();
-        let mut mag = Magnitude::default();
+        let int_digits = g[start..int_end].iter().filter(|(_, s)| is_digit(s)).count();
+        let mut mag = Magnitude {
+            int: String::with_capacity(int_digits),
+            frac: String::with_capacity(if decimal { end - int_end - 1 } else { 0 }),
+        };
         let token = |key: String, identity: String, (at, s): (usize, &str), kind: Kind| Token {
             key,
             identity,
@@ -137,32 +156,52 @@ pub(crate) fn split(text: &str) -> Split {
             at,
         };
         if sign {
-            tokens.push(token(format!("n{n}s{}", g[i].1), format!("n{n}s"), g[i], Kind::Symbol));
+            let identity = format!("n{n}s");
+            let mut key = String::with_capacity(identity.len() + g[i].1.len());
+            key.push_str(&identity);
+            key.push_str(g[i].1);
+            tokens.push(token(key, identity, g[i], Kind::Symbol));
         }
         if currency {
             let k = start - 1;
-            tokens.push(token(format!("n{n}c{}", g[k].1), format!("n{n}c"), g[k], Kind::Symbol));
+            let identity = format!("n{n}c");
+            let mut key = String::with_capacity(identity.len() + g[k].1.len());
+            key.push_str(&identity);
+            key.push_str(g[k].1);
+            tokens.push(token(key, identity, g[k], Kind::Symbol));
         }
-        let mut place = g[start..int_end].iter().filter(|(_, s)| is_digit(s)).count() as i32;
+        let mut place = int_digits as i32;
         for (k, &(at, s)) in g.iter().enumerate().take(int_end).skip(start) {
             if digit_at(k) {
                 place -= 1;
                 mag.int.push_str(s);
-                tokens.push(token(format!("n{n}d{place}"), format!("n{n}d{place}"), (at, s), Kind::Digit(s.as_bytes()[0] - b'0')));
+                let key = format!("n{n}d{place}");
+                tokens.push(token(key.clone(), key, (at, s), Kind::Digit(s.as_bytes()[0] - b'0')));
             } else {
-                tokens.push(token(format!("n{n}g{place}"), format!("n{n}g{place}"), (at, s), Kind::Group));
+                let key = format!("n{n}g{place}");
+                tokens.push(token(key.clone(), key, (at, s), Kind::Group));
             }
         }
         if decimal {
-            tokens.push(token(format!("n{n}p"), format!("n{n}p"), g[int_end], Kind::Symbol));
+            let key = format!("n{n}p");
+            tokens.push(token(key.clone(), key, g[int_end], Kind::Symbol));
             for (f, &(at, s)) in g[int_end + 1..end].iter().enumerate() {
                 let place = -(f as i32) - 1;
                 mag.frac.push_str(s);
-                tokens.push(token(format!("n{n}d{place}"), format!("n{n}d{place}"), (at, s), Kind::Digit(s.as_bytes()[0] - b'0')));
+                let key = format!("n{n}d{place}");
+                tokens.push(token(key.clone(), key, (at, s), Kind::Digit(s.as_bytes()[0] - b'0')));
             }
         }
-        let trimmed = mag.int.trim_start_matches('0');
-        mag.int = if trimmed.is_empty() { "0".into() } else { trimmed.into() };
+        let leading_zeros = mag.int.bytes().take_while(|&b| b == b'0').count();
+        if leading_zeros == mag.int.len() {
+            if mag.int.is_empty() {
+                mag.int.push('0');
+            } else {
+                mag.int.truncate(1);
+            }
+        } else if leading_zeros > 0 {
+            mag.int.drain(..leading_zeros);
+        }
         numbers.push(mag);
         segments.push(Vec::new());
         i = end;

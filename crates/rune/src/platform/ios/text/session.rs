@@ -362,7 +362,7 @@ impl SessionManager {
         let cur = self.active.as_mut().filter(|s| s.id == id)?;
         cur.dismissed = true;
         // Clear any local marked range because `Action::KeyboardClosed` will commit/cancel it.
-        let _ = cur.doc.unmark_text();
+        cur.doc.clear_marked();
         Some(cur.target.clone())
     }
 }

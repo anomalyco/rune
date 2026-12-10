@@ -65,13 +65,11 @@ fn pixmaps_from_icon(icon: &TrayIcon) -> Result<Pixmaps, TrayError> {
             .map_err(|_| TrayError::Backend("tray icon width overflow".into()))?;
         let height = i32::try_from(bitmap.height)
             .map_err(|_| TrayError::Backend("tray icon height overflow".into()))?;
-        let argb = bitmap
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b, a]| [a, r, g, b])
-            .collect();
+        let chunks = bitmap.rgba.as_chunks::<4>().0;
+        let mut argb = Vec::with_capacity(chunks.len() * 4);
+        for &[r, g, b, a] in chunks {
+            argb.extend_from_slice(&[a, r, g, b]);
+        }
         pixmaps.push((width, height, argb));
     }
     Ok(pixmaps)
@@ -446,7 +444,13 @@ impl Native {
 
 impl Drop for Native {
     fn drop(&mut self) {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _)| *id != self.id);
+        let removed = {
+            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            live.iter()
+                .position(|(id, _)| *id == self.id)
+                .map(|pos| live.swap_remove(pos))
+        };
+        drop(removed);
         self.commands.take();
         if let Some(worker) = self.worker.take() { worker.join().ok(); }
     }

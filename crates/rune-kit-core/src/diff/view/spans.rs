@@ -59,24 +59,42 @@ pub(super) fn layer(
     let line_fill = Color { a: 1.0, ..surface.line_fill };
     let floor = surface.contrast_floor;
     let line_ink = legible(surface.base_ink, line_fill, floor);
+    if syntax.is_empty() && words.is_empty() {
+        return (line_ink, Vec::new());
+    }
     let word_fill = surface.word_fill.map(|w| opaque_over(w, line_fill));
     let word_ink = word_fill.map(|wb| legible(surface.base_ink, wb, floor));
-    let mut cuts: Vec<usize> = syntax
-        .iter()
-        .flat_map(|(r, _)| [r.start, r.end])
-        .chain(words.iter().flat_map(|r| [r.start, r.end]))
-        .collect();
-    cuts.retain(|&c| c <= len);
+    let mut cuts: Vec<usize> = Vec::with_capacity((syntax.len() + words.len()) * 2);
+    for (r, _) in syntax {
+        if r.start <= len {
+            cuts.push(r.start);
+        }
+        if r.end <= len {
+            cuts.push(r.end);
+        }
+    }
+    for r in words {
+        if r.start <= len {
+            cuts.push(r.start);
+        }
+        if r.end <= len {
+            cuts.push(r.end);
+        }
+    }
     cuts.sort_unstable();
     cuts.dedup();
     let mut out: Vec<Span> = Vec::new();
+    let (mut si, mut wi) = (0usize, 0usize);
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let raw_color = syntax
-            .get(syntax.partition_point(|(r, _)| r.end <= a))
-            .filter(|(r, _)| r.start <= a)
-            .map(|(_, c)| *c);
-        let on = words.get(words.partition_point(|r| r.end <= a)).is_some_and(|r| r.start <= a);
+        while si < syntax.len() && syntax[si].0.end <= a {
+            si += 1;
+        }
+        let raw_color = syntax.get(si).filter(|(r, _)| r.start <= a).map(|(_, c)| *c);
+        while wi < words.len() && words[wi].end <= a {
+            wi += 1;
+        }
+        let on = words.get(wi).is_some_and(|r| r.start <= a);
         let bg = word_fill.filter(|_| on);
         let color = match (raw_color, bg) {
             (Some(c), Some(wb)) => Some(legible(c, wb, floor)),
@@ -177,11 +195,18 @@ pub(super) fn tabbed(
             b + added
         }
     };
-    for sp in &mut spans {
-        (sp.start, sp.end) = (shift_start(sp.start as usize) as u32, shift_start(sp.end as usize) as u32);
+    if !shifts.is_empty() {
+        for sp in &mut spans {
+            (sp.start, sp.end) = (shift_start(sp.start as usize) as u32, shift_start(sp.end as usize) as u32);
+        }
     }
     let mapped = if highlights.is_empty() {
         Vec::new()
+    } else if shifts.is_empty() {
+        highlights
+            .into_iter()
+            .filter_map(|h| clamp_char_range(code, h.range()).map(|r| h.with_range(r)))
+            .collect()
     } else {
         highlights
             .into_iter()

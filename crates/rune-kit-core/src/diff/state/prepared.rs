@@ -134,8 +134,17 @@ pub(super) struct AttachedText(Arc<str>, Vec<u32>);
 
 impl AttachedText {
     pub(super) fn new(text: Arc<str>) -> Self {
-        let mut starts = if text.is_empty() { Vec::new() } else { vec![0] };
-        starts.extend(text.match_indices('\n').filter_map(|(i, _)| (i + 1 < text.len()).then_some((i + 1) as u32)));
+        if text.is_empty() {
+            return Self(text, Vec::new());
+        }
+        let bytes = text.as_bytes();
+        let mut starts = Vec::with_capacity(bytes.len() / 40 + 1);
+        starts.push(0);
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' && i + 1 < bytes.len() {
+                starts.push((i + 1) as u32);
+            }
+        }
         Self(text, starts)
     }
 
@@ -517,16 +526,14 @@ impl DiffState {
         if self.attached_texts.is_empty() {
             return Vec::new();
         }
-        let drained: Vec<_> = self.attached_texts.drain().collect();
-        let out = drained
-            .into_iter()
-            .map(|(f, t)| {
-                if f < self.files.len() {
-                    self.reset_detached_file(f);
-                }
-                t.0
-            })
-            .collect();
+        let attached = std::mem::take(&mut self.attached_texts);
+        let mut out = Vec::with_capacity(attached.len());
+        for (f, t) in attached {
+            if f < self.files.len() {
+                self.reset_detached_file(f);
+            }
+            out.push(t.0);
+        }
         self.rebuild();
         out
     }

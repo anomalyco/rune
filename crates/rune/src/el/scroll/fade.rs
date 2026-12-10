@@ -136,22 +136,23 @@ impl ScrollFade {
     /// stays exact). All explicit-stop fades active in a window share one per-frame stop curve;
     /// distinct stop curves in the same tree trigger a `debug_assert!`.
     pub fn stops(mut self, stops: &[(f32, f32)]) -> Self {
-        let mut pts: Vec<(f32, f32)> = stops
-            .iter()
-            .filter(|&&(t, a)| t.is_finite() && a.is_finite())
-            .map(|&(t, a)| (t.clamp(0.0, 1.0), a.clamp(0.0, 1.0)))
-            .take(3)
-            .collect();
-        pts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut arr = [(1.0f32, 1.0f32); 3];
+        let mut len = 0usize;
+        for &(t, a) in stops {
+            if t.is_finite() && a.is_finite() {
+                arr[len] = (t.clamp(0.0, 1.0), a.clamp(0.0, 1.0));
+                len += 1;
+                if len == arr.len() {
+                    break;
+                }
+            }
+        }
+        arr[..len].sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         let mut max_a = 0.0f32;
-        for pt in &mut pts {
+        for pt in &mut arr[..len] {
             debug_assert!(pt.1 >= max_a, "ScrollFade::stops requires non-decreasing alpha (got {} after {max_a})", pt.1);
             max_a = max_a.max(pt.1);
             pt.1 = max_a;
-        }
-        let mut arr = [(1.0, 1.0); 3];
-        for (slot, pt) in arr.iter_mut().zip(pts) {
-            *slot = pt;
         }
         self.style.linear = false;
         self.style.stops = Some(arr);

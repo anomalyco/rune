@@ -523,3 +523,64 @@ fn byte(acc: f32, hw: f32) -> u8 {
     const SHIFT: f32 = 8_388_608.0;
     (((acc.abs() / (4.0 * hw * hw)).min(1.0) * 255.0 + SHIFT) - SHIFT) as u8
 }
+
+fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
+    v.clear();
+    if v.capacity() > floor {
+        v.shrink_to(floor);
+    }
+}
+
+/// Clears and shrinks this thread's outline-fill scratch vectors (`0` on `idle_rest`, small working
+/// floors on periodic soft trim) so a large display glyph or icon cannot pin TLS heap indefinitely.
+pub(super) fn trim_scratch(idle_rest: bool) {
+    SCRATCH.try_with(|cell| {
+        let Ok(mut s) = cell.try_borrow_mut() else { return };
+        let f = |soft: usize| if idle_rest { 0 } else { soft };
+        shrink_clear(&mut s.pieces, f(64));
+        shrink_clear(&mut s.bands, f(64));
+        shrink_clear(&mut s.cands, f(128));
+        shrink_clear(&mut s.rows, f(128));
+        shrink_clear(&mut s.starts, f(64));
+        shrink_clear(&mut s.by_min, f(128));
+        shrink_clear(&mut s.tail, f(128));
+        shrink_clear(&mut s.ly, f(64));
+        shrink_clear(&mut s.slots, f(128));
+        shrink_clear(&mut s.started, f(32));
+        shrink_clear(&mut s.jobs, f(128));
+    }).ok();
+}
+
+#[cfg(test)]
+pub(super) fn inflate_scratch_for_test(cap: usize) {
+    SCRATCH.with_borrow_mut(|s| {
+        s.pieces.reserve(cap);
+        s.bands.reserve(cap);
+        s.cands.reserve(cap);
+        s.rows.reserve(cap);
+        s.starts.reserve(cap);
+        s.by_min.reserve(cap);
+        s.tail.reserve(cap);
+        s.ly.reserve(cap);
+        s.slots.reserve(cap);
+        s.started.reserve(cap);
+        s.jobs.reserve(cap);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn scratch_capacities_for_test() -> [usize; 11] {
+    SCRATCH.with_borrow(|s| [
+        s.pieces.capacity(),
+        s.bands.capacity(),
+        s.cands.capacity(),
+        s.rows.capacity(),
+        s.starts.capacity(),
+        s.by_min.capacity(),
+        s.tail.capacity(),
+        s.ly.capacity(),
+        s.slots.capacity(),
+        s.started.capacity(),
+        s.jobs.capacity(),
+    ])
+}

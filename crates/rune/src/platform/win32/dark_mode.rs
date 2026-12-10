@@ -317,7 +317,7 @@ fn query_build() -> Option<u32> {
     // SAFETY: ntdll is loaded in every process; RtlGetVersion fills the struct whose size it is
     // given and returns an NTSTATUS.
     unsafe {
-        let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
+        let ntdll = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
         if ntdll.is_null() { return None; }
         let get = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast())?;
         let get = std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(*mut VersionInfo) -> i32>(get);
@@ -430,8 +430,6 @@ unsafe extern "system" fn theme_subclass(
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 }
-
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 
 #[cfg(test)]
 #[path = "dark_mode_tests.rs"]

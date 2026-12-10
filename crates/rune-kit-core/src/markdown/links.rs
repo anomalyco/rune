@@ -365,7 +365,7 @@ impl Renderer<'_> {
                     out.links.push((a, b, url));
                 }
             }
-            out.links.sort_by_key(|l| (l.0, l.1));
+            out.links.sort_unstable_by_key(|l| (l.0, l.1));
             let mut k = 0;
             for sp in &mut out.spans {
                 if matches!(sp.2, Style::Link) && k < out.links.len() {

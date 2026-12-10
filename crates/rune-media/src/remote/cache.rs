@@ -386,16 +386,15 @@ impl ChunkCache {
 
     /// Retrieves `chunk_index`, promoting from disk spill if necessary and updating LRU recency.
     pub fn get(&mut self, chunk_index: u64) -> Option<Arc<[u8]>> {
-        if self.chunks.contains_key(&chunk_index) {
-            let new_tick = self.next_tick();
-            if let Some(entry) = self.chunks.get_mut(&chunk_index) {
-                let old_tick = entry.last_tick;
-                entry.last_tick = new_tick;
-                let _removed_tick = self.lru.remove(&old_tick);
-                self.lru.insert(new_tick, chunk_index);
-                self.stats.memory_hits = self.stats.memory_hits.saturating_add(1);
-                return Some(Arc::clone(&entry.data));
-            }
+        if let Some(entry) = self.chunks.get_mut(&chunk_index) {
+            self.tick = self.tick.wrapping_add(1);
+            let new_tick = self.tick;
+            let old_tick = entry.last_tick;
+            entry.last_tick = new_tick;
+            let _removed_tick = self.lru.remove(&old_tick);
+            self.lru.insert(new_tick, chunk_index);
+            self.stats.memory_hits = self.stats.memory_hits.saturating_add(1);
+            return Some(Arc::clone(&entry.data));
         }
 
         let disk_tick = self.next_tick();

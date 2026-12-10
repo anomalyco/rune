@@ -276,38 +276,43 @@ impl TextSpec {
                     );
                 }
             }
-            let mut cuts = a11y_reps.clone();
-            if how.labels {
-                cuts.extend(
-                    self.labelled_images()
-                        .filter_map(|(a, b, l)| {
-                            let (la, lb) = src.source_range(a, b)?;
-                            let hit = a11y_reps.iter().any(|&(ra, rb, _)| ra < lb && la < rb);
-                            (la < lb && !hit).then_some((la, lb, Some(l)))
-                        })
-                        .filter(within),
-                );
-            }
-            if how.drop_uncopied {
-                if !self.cold.source_uncopied.is_empty() {
-                    for &(a, b) in &self.cold.source_uncopied {
-                        if b > sa && a < sb {
-                            push_uncopied_outside_reps(a, b, &a11y_reps, &mut cuts);
+            let mut cuts = if how.labels || how.drop_uncopied {
+                let mut cuts = a11y_reps.clone();
+                if how.labels {
+                    cuts.extend(
+                        self.labelled_images()
+                            .filter_map(|(a, b, l)| {
+                                let (la, lb) = src.source_range(a, b)?;
+                                let hit = a11y_reps.iter().any(|&(ra, rb, _)| ra < lb && la < rb);
+                                (la < lb && !hit).then_some((la, lb, Some(l)))
+                            })
+                            .filter(within),
+                    );
+                }
+                if how.drop_uncopied {
+                    if !self.cold.source_uncopied.is_empty() {
+                        for &(a, b) in &self.cold.source_uncopied {
+                            if b > sa && a < sb {
+                                push_uncopied_outside_reps(a, b, &a11y_reps, &mut cuts);
+                            }
                         }
-                    }
-                } else {
-                    for &(a, b) in &self.cold.uncopied {
-                        if let Some((ua, ub)) = src.source_range(a, b) && ua < ub && ub > sa && ua < sb {
-                            push_uncopied_outside_reps(ua, ub, &a11y_reps, &mut cuts);
+                    } else {
+                        for &(a, b) in &self.cold.uncopied {
+                            if let Some((ua, ub)) = src.source_range(a, b) && ua < ub && ub > sa && ua < sb {
+                                push_uncopied_outside_reps(ua, ub, &a11y_reps, &mut cuts);
+                            }
                         }
                     }
                 }
-            }
+                cuts
+            } else {
+                a11y_reps
+            };
             if cuts.is_empty() {
                 return src.text.get(sa as usize..sb as usize).map(std::borrow::Cow::Borrowed);
             }
             cuts.sort_by_key(|c| c.0);
-            let mut out = String::new();
+            let mut out = String::with_capacity(sb.saturating_sub(sa) as usize);
             let mut at = sa;
             for (a, b, label) in cuts {
                 if b <= at { continue; }
@@ -334,27 +339,32 @@ impl TextSpec {
                     .map(|(a, b, l)| (*a, *b, (*a >= start && !l.is_empty()).then_some(l.as_str()))),
             );
         }
-        let mut cuts = a11y_reps.clone();
-        if how.labels {
-            cuts.extend(
-                self.labelled_images()
-                    .filter(|&(a, b, _)| !a11y_reps.iter().any(|&(ra, rb, _)| ra < b && a < rb))
-                    .map(|(a, b, l)| (a, b, Some(l)))
-                    .filter(within),
-            );
-        }
-        if how.drop_uncopied {
-            for &(a, b) in &self.cold.uncopied {
-                if b > start && a < end {
-                    push_uncopied_outside_reps(a, b, &a11y_reps, &mut cuts);
+        let mut cuts = if how.labels || how.drop_uncopied {
+            let mut cuts = a11y_reps.clone();
+            if how.labels {
+                cuts.extend(
+                    self.labelled_images()
+                        .filter(|&(a, b, _)| !a11y_reps.iter().any(|&(ra, rb, _)| ra < b && a < rb))
+                        .map(|(a, b, l)| (a, b, Some(l)))
+                        .filter(within),
+                );
+            }
+            if how.drop_uncopied {
+                for &(a, b) in &self.cold.uncopied {
+                    if b > start && a < end {
+                        push_uncopied_outside_reps(a, b, &a11y_reps, &mut cuts);
+                    }
                 }
             }
-        }
+            cuts
+        } else {
+            a11y_reps
+        };
         if cuts.is_empty() {
             return slice(start, end).map(std::borrow::Cow::Borrowed);
         }
         cuts.sort_by_key(|c| c.0);
-        let mut out = String::new();
+        let mut out = String::with_capacity(end.saturating_sub(start) as usize);
         let mut at = start;
         for (a, b, label) in cuts {
             // Wholly inside what an earlier cut took.

@@ -14,6 +14,7 @@ use crate::native_surface::dmabuf_format::{
 use crate::native_surface::fence;
 use crate::native_surface::pipeline;
 use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
+use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use wgpu::hal::api::Vulkan;
@@ -63,7 +64,7 @@ pub(crate) struct Importer {
     has_external_semaphore_fd: bool,
     modifiers: DeviceModifiers,
     direct_opened: DmabufSlotRing<DmabufBuffer, DirectOpened>,
-    opened: Vec<(Weak<DmabufBuffer>, wgpu::Texture, ash::vk::Image, BarrierAspects)>,
+    opened: VecDeque<(Weak<DmabufBuffer>, wgpu::Texture, ash::vk::Image, BarrierAspects)>,
     copies: Vec<CopyPool>,
     post: PostProcess,
     pending_copy: Option<wgpu::CommandEncoder>,
@@ -114,7 +115,7 @@ impl Importer {
             has_external_semaphore_fd,
             modifiers,
             direct_opened: DmabufSlotRing::new(OPENED, OPENED_BYTES),
-            opened: Vec::new(),
+            opened: VecDeque::new(),
             copies: Vec::new(),
             post: PostProcess::default(),
             pending_copy: None,
@@ -161,7 +162,7 @@ impl Importer {
         acquire::stage_wait_semaphores(queue, &wait_sems);
         let submission = queue.submit([acquire_cb, Some(copy), release_cb].into_iter().flatten());
         self.pending_sources.clear();
-        let mut callbacks = Vec::new();
+        let mut callbacks = Vec::with_capacity(self.pending_batch.len());
         for item in self.pending_batch.drain(..) {
             crate::lock::lock(&item.state.copies)
                 .push((self.device.clone(), item.textures, item.lease));
@@ -539,14 +540,15 @@ impl Importer {
         let texture = unsafe {
             self.device.create_texture_from_hal::<Vulkan>(raw, &desc, wgpu::TextureUses::COPY_SRC)
         };
-        self.opened.push((Arc::downgrade(buffer), texture.clone(), raw_image, aspects));
-        let bytes = |opened: &[(Weak<DmabufBuffer>, wgpu::Texture, ash::vk::Image, BarrierAspects)]| {
-            opened.iter().filter_map(|(b, _, _, _)| b.upgrade()).map(|b| b.bytes()).sum::<u64>()
-        };
+        self.opened.push_back((Arc::downgrade(buffer), texture.clone(), raw_image, aspects));
+        let bytes =
+            |opened: &VecDeque<(Weak<DmabufBuffer>, wgpu::Texture, ash::vk::Image, BarrierAspects)>| {
+                opened.iter().filter_map(|(b, _, _, _)| b.upgrade()).map(|b| b.bytes()).sum::<u64>()
+            };
         while self.opened.len() > OPENED
             || (self.opened.len() > 1 && bytes(&self.opened) > OPENED_BYTES)
         {
-            self.opened.remove(0);
+            self.opened.pop_front();
         }
         Ok((texture, raw_image, aspects))
     }

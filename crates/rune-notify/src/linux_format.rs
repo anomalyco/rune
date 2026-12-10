@@ -208,8 +208,10 @@ pub(crate) fn is_valid_themed_icon_name(name: &str) -> bool {
     {
         return false;
     }
-    let lower = name.to_ascii_lowercase();
-    !NON_THEMED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+    !NON_THEMED_EXTENSIONS.iter().any(|ext| {
+        name.len() >= ext.len()
+            && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    })
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {
@@ -450,7 +452,7 @@ pub(crate) fn click_for(id: &str, info: &[(String, String)], key: &str, token: O
 /// `NotificationClosed` signal, so entries are capped to prevent unbounded growth.
 #[derive(Debug)]
 pub(crate) struct PortalShown {
-    entries: Vec<(String, Vec<(String, String)>)>,
+    entries: VecDeque<(String, Vec<(String, String)>)>,
     cap: usize,
 }
 
@@ -461,7 +463,7 @@ impl PortalShown {
     }
 
     pub(crate) fn with_cap(cap: usize) -> Self {
-        Self { entries: Vec::new(), cap }
+        Self { entries: VecDeque::new(), cap }
     }
 
     pub(crate) fn record(&mut self, id: String, info: Vec<(String, String)>) {
@@ -470,9 +472,9 @@ impl PortalShown {
         }
         self.entries.retain(|(k, _)| k != &id);
         if self.entries.len() >= self.cap {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
-        self.entries.push((id, info));
+        self.entries.push_back((id, info));
     }
 
     pub(crate) fn remove(&mut self, id: &str) {

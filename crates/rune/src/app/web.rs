@@ -61,6 +61,54 @@ impl GpuFallback {
 /// Default HTML attribute name emitted for [`El::test_id`](crate::El::test_id).
 pub(crate) const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
 
+const RESERVED_TEST_ID_ATTRS: &[&str] = &[
+    "id",
+    "class",
+    "style",
+    "role",
+    "href",
+    "src",
+    "srcset",
+    "sizes",
+    "alt",
+    "title",
+    "type",
+    "name",
+    "value",
+    "tabindex",
+    "inert",
+    "hidden",
+    "disabled",
+    "readonly",
+    "required",
+    "placeholder",
+    "autocomplete",
+    "autocorrect",
+    "autocapitalize",
+    "inputmode",
+    "spellcheck",
+    "dir",
+    "lang",
+    "start",
+    "target",
+    "rel",
+    "width",
+    "height",
+    "loading",
+    "decoding",
+    "wrap",
+    "novalidate",
+    "slot",
+    "is",
+    "contenteditable",
+    "draggable",
+    "popover",
+];
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 /// Validates and normalizes an HTML attribute name for [`App::test_id_attribute`].
 /// Returns `None` (falling back to [`DEFAULT_TEST_ID_ATTRIBUTE`]) for empty strings, non-ASCII or
 /// unsafe characters, HTML `on*` event handlers, `aria-*`, `data-rune-*`, or attributes managed
@@ -73,24 +121,14 @@ pub(crate) fn normalize_test_id_attribute(attr: &str) -> Option<String> {
     {
         return None;
     }
-    let lower = attr.to_ascii_lowercase();
-    if (lower.starts_with("on") && !lower.contains('-'))
-        || lower.starts_with("aria-")
-        || lower.starts_with("data-rune-")
-        || matches!(
-            lower.as_str(),
-            "id" | "class" | "style" | "role" | "href" | "src" | "srcset" | "sizes"
-                | "alt" | "title" | "type" | "name" | "value" | "tabindex" | "inert"
-                | "hidden" | "disabled" | "readonly" | "required" | "placeholder"
-                | "autocomplete" | "autocorrect" | "autocapitalize" | "inputmode"
-                | "spellcheck" | "dir" | "lang" | "start" | "target" | "rel"
-                | "width" | "height" | "loading" | "decoding" | "wrap" | "novalidate"
-                | "slot" | "is" | "contenteditable" | "draggable" | "popover"
-        )
+    if (starts_with_ignore_ascii_case(attr, b"on") && !bytes.contains(&b'-'))
+        || starts_with_ignore_ascii_case(attr, b"aria-")
+        || starts_with_ignore_ascii_case(attr, b"data-rune-")
+        || RESERVED_TEST_ID_ATTRS.iter().any(|r| attr.eq_ignore_ascii_case(r))
     {
         return None;
     }
-    Some(lower)
+    Some(attr.to_ascii_lowercase())
 }
 
 /// `App::on_gpu_fallback`'s hook, run on the browser's main thread when a web app permanently

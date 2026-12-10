@@ -65,6 +65,8 @@ windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# Older Linux GPUs and VMs without hardware Vulkan fall back to OpenGL/GLES before CPU rendering.
+wgpu = { workspace = true, features = ["gles"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Android emulators and older drivers may expose GLES without Vulkan.

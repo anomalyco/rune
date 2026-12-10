@@ -118,20 +118,48 @@ impl Keybind {
     }
 }
 
+const UPPER_ASCII: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
 fn keycap_str(key: &str) -> Cow<'_, str> {
-    if key.chars().count() != 1 {
+    if key.len() == 1 {
+        let b = key.as_bytes()[0];
+        return if b.is_ascii_lowercase() {
+            let idx = usize::from(b - b'a');
+            Cow::Borrowed(&UPPER_ASCII[idx..idx + 1])
+        } else {
+            Cow::Borrowed(key)
+        };
+    }
+    let mut chars = key.chars();
+    let Some(ch) = chars.next() else {
+        return Cow::Borrowed(key);
+    };
+    if chars.next().is_some() {
         return Cow::Borrowed(key);
     }
-    let upper = key.to_uppercase();
     // Only when it maps back: Turkish "ı" would draw as "I", another key.
-    if upper != key && upper.to_lowercase() == key {
-        Cow::Owned(upper)
+    let mut up = ch.to_uppercase();
+    let (Some(u), None) = (up.next(), up.next()) else {
+        return Cow::Borrowed(key);
+    };
+    if u == ch {
+        return Cow::Borrowed(key);
+    }
+    let mut lo = u.to_lowercase();
+    if lo.next() == Some(ch) && lo.next().is_none() {
+        let mut out = String::with_capacity(u.len_utf8());
+        out.push(u);
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(key)
     }
 }
 
-fn keycap(key: String) -> String {
+fn keycap(mut key: String) -> String {
+    if key.len() == 1 {
+        key.make_ascii_uppercase();
+        return key;
+    }
     match keycap_str(&key) {
         Cow::Borrowed(_) => key,
         Cow::Owned(upper) => upper,

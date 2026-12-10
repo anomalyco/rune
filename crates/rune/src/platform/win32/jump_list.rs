@@ -72,11 +72,11 @@ unsafe fn commit(list: &JumpList, exe: &HSTRING) -> windows::core::Result<usize>
             n += list.tasks.len();
         }
         for (name, items) in &list.categories {
-            let kept: Vec<&JumpItem> = items.iter().filter(|i| !removed.contains(&i.argument)).collect();
-            if kept.is_empty() { continue; }
+            let kept_count = items.iter().filter(|i| !removed.contains(&i.argument)).count();
+            if kept_count == 0 { continue; }
             let entries = collection(items, list.lead.as_deref(), exe, &removed)?;
             // A category the person removed entries from, or that policy hides, is skipped.
-            if dest.AppendCategory(&HSTRING::from(name.as_str()), &entries).is_ok() { n += kept.len(); }
+            if dest.AppendCategory(&HSTRING::from(name.as_str()), &entries).is_ok() { n += kept_count; }
         }
         dest.CommitList()?;
         Ok(n)
@@ -99,14 +99,20 @@ unsafe fn removed_arguments(removed: &IObjectArray) -> HashSet<String> {
 }
 
 unsafe fn collection(items: &[JumpItem], lead: Option<&str>, exe: &HSTRING, removed: &HashSet<String>) -> windows::core::Result<IObjectArray> {
+    use std::fmt::Write as _;
     // SAFETY: shell COM calls on objects made here.
     unsafe {
         let all: IObjectCollection = CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
+        let mut arguments = String::new();
         for item in items.iter().filter(|i| !removed.contains(&i.argument)) {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(exe)?;
-            let arguments = match lead { Some(lead) => format!("\"{lead}\" \"{}\"", item.argument), None => format!("\"{}\"", item.argument) };
-            link.SetArguments(&HSTRING::from(arguments))?;
+            arguments.clear();
+            match lead {
+                Some(lead) => { write!(arguments, "\"{lead}\" \"{}\"", item.argument).ok(); }
+                None => { write!(arguments, "\"{}\"", item.argument).ok(); }
+            }
+            link.SetArguments(&HSTRING::from(arguments.as_str()))?;
             link.SetIconLocation(exe, 0)?;
             if !item.description.is_empty() { link.SetDescription(&HSTRING::from(item.description.as_str()))?; }
             let props: IPropertyStore = link.cast()?;

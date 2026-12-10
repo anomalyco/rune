@@ -1,6 +1,7 @@
 //! Virtual row layout, row keying, line lookup, gap discovery, and chunked syntax highlighting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use super::prepared::{ProvidedHighlights, row_line_in};
@@ -8,9 +9,141 @@ use super::{DiffMode, DiffState, FileUi, Gap, Row};
 use crate::diff::{FileDiff, LineKind, LineRef, Side, SplitRow};
 use crate::syntax::Highlight;
 
+/// Row-key category stored inline in [`CompactDiffKey`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DiffKeyKind {
+    File = 0,
+    Note = 1,
+    Gap = 2,
+    Context = 3,
+    Old = 4,
+    New = 5,
+    Edit = 6,
+}
+
+/// Lossless 16-byte inline representation of a diff virtual-row key (`df{f}`, `df{f}.note`,
+/// `df{f}.g{n}`, `df{f}.c{n}`, `df{f}.o{n}`, `df{f}.n{n}`, `df{f}.edit`, plus full `u32` `#dup`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CompactDiffKey {
+    file: u32,
+    n: u32,
+    dup: u32,
+    kind: DiffKeyKind,
+}
+
+impl CompactDiffKey {
+    #[inline]
+    pub(crate) const fn new(file: u32, kind: DiffKeyKind, n: u32, dup: u32) -> Self {
+        Self { file, n, dup, kind }
+    }
+
+    #[inline]
+    pub(crate) const fn edit(file: usize) -> Self {
+        Self::new(file as u32, DiffKeyKind::Edit, 0, 0)
+    }
+
+    #[inline]
+    pub(crate) const fn kind(self) -> DiffKeyKind {
+        self.kind
+    }
+
+    #[inline]
+    pub(crate) const fn dup(self) -> u32 {
+        self.dup
+    }
+
+    /// Formats this key into a stack-allocated UTF-8 buffer with zero heap allocations.
+    pub(crate) fn format_buf(self) -> KeyBuf {
+        let mut out = KeyBuf::new();
+        out.push_bytes(b"df");
+        out.push_u32(self.file);
+        match self.kind() {
+            DiffKeyKind::File => {}
+            DiffKeyKind::Note => out.push_bytes(b".note"),
+            DiffKeyKind::Gap => {
+                out.push_bytes(b".g");
+                out.push_u32(self.n);
+            }
+            DiffKeyKind::Context => {
+                out.push_bytes(b".c");
+                out.push_u32(self.n);
+            }
+            DiffKeyKind::Old => {
+                out.push_bytes(b".o");
+                out.push_u32(self.n);
+            }
+            DiffKeyKind::New => {
+                out.push_bytes(b".n");
+                out.push_u32(self.n);
+            }
+            DiffKeyKind::Edit => out.push_bytes(b".edit"),
+        }
+        let dup = self.dup();
+        if dup > 0 {
+            out.push_bytes(b"#");
+            out.push_u32(dup);
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn to_key_string(self) -> String {
+        self.format_buf().as_str().to_owned()
+    }
+}
+
+impl std::fmt::Display for CompactDiffKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.format_buf().as_str())
+    }
+}
+
+/// Stack-allocated UTF-8 buffer large enough for any formatted [`CompactDiffKey`] (max 35 B).
+pub(crate) struct KeyBuf {
+    buf: [u8; 40],
+    len: u8,
+}
+
+impl KeyBuf {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [0; 40], len: 0 }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let start = self.len as usize;
+        let end = start + bytes.len();
+        debug_assert!(end <= self.buf.len());
+        self.buf[start..end].copy_from_slice(bytes);
+        self.len = end as u8;
+    }
+
+    #[inline]
+    fn push_u32(&mut self, mut v: u32) {
+        let mut tmp = [0u8; 10];
+        let mut i = tmp.len();
+        loop {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        self.push_bytes(&tmp[i..]);
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+}
+
 pub(super) struct BuiltLayout {
     pub(super) rows: Vec<Row>,
-    pub(super) keys: Vec<String>,
+    pub(super) keys: Vec<CompactDiffKey>,
     pub(super) file_rows: Vec<u32>,
     pub(super) hunk_rows: Vec<u32>,
     pub(super) keys_rev: u64,
@@ -87,7 +220,7 @@ impl DiffState {
         let key = (f as u32, side, c);
         let chunk = self.chunks.borrow().get(&key);
         let chunk = chunk.unwrap_or_else(|| {
-            let mut text = String::new();
+            let mut text = String::with_capacity(CHUNK as usize * 48);
             let mut starts = Vec::with_capacity(CHUNK as usize + 1);
             let base = c * CHUNK + 1;
             for i in 0..CHUNK {
@@ -168,6 +301,61 @@ impl DiffState {
         row_line_in(&self.files, r, side)
     }
 
+    /// Retains cached syntax-highlight chunks overlapping [`Self::visible_rows`] plus a `±1` chunk
+    /// overscan around each visible `(file, side, chunk)` (so scrolling across a 128-line chunk
+    /// boundary stays warm) and shrinks sparse backing storage on the chunk cache.
+    ///
+    /// Returns without clearing when [`Self::visible_rows`] is empty (for example in
+    /// [`DiffView::whole`](super::super::DiffView::whole) mode or before the virtual list reports
+    /// its first visible range). Hosts should invoke this from `App::on_active_trim` during
+    /// sustained scrolling and invoke [`Self::rest`] from `App::on_rest` when the window goes idle.
+    pub fn trim_chunks_to_visible(&self) {
+        if self.visible_rows.is_empty() {
+            return;
+        }
+        let Ok(mut cache) = self.chunks.try_borrow_mut() else { return };
+        if cache.is_empty() {
+            cache.clear();
+            return;
+        }
+        let end = self.visible_rows.end.min(self.rows.len());
+        let start = self.visible_rows.start.min(end);
+        if start >= end {
+            return;
+        }
+        let mut keep: HashSet<super::chunks::ChunkKey, BuildHasherDefault<rune_motion::Fx>> = HashSet::default();
+        let mut mark = |f: u32, side: Side, line: u32| {
+            let chunk = (line - 1) / CHUNK;
+            for c in chunk.saturating_sub(1)..=chunk.saturating_add(1) {
+                keep.insert((f, side, c));
+            }
+        };
+        for &r in &self.rows[start..end] {
+            let f = r.file() as u32;
+            if let Some(old) = self.row_line(r, Side::Old).filter(|&n| n > 0) {
+                mark(f, Side::Old, old);
+            }
+            if let Some(new) = self.row_line(r, Side::New).filter(|&n| n > 0) {
+                mark(f, Side::New, new);
+            }
+        }
+        if keep.is_empty() {
+            cache.clear();
+        } else {
+            cache.retain(|k| keep.contains(k));
+        }
+    }
+
+    /// Clears all cached syntax-highlight chunks and releases backing storage.
+    ///
+    /// Hosts should invoke this from `App::on_rest` when a window or diff view becomes idle; for
+    /// periodic active soft trims while scrolling, prefer [`Self::trim_chunks_to_visible`].
+    pub fn rest(&self) {
+        if let Ok(mut cache) = self.chunks.try_borrow_mut() {
+            cache.clear();
+        }
+    }
+
     /// Lay the rows out again from the files, modes and expanded ranges.
     pub(super) fn rebuild(&mut self) {
         self.rev += 1;
@@ -175,8 +363,8 @@ impl DiffState {
         let edit_info = self.edit.as_ref().map(|e| (e.file, e.line, e.line_count()));
         let mut built = build_layout(&self.files, &self.ui, &self.gaps, self.mode, self.only, edit_info);
         if !self.visible_rows.is_empty() {
-            if let Some(top) = self.keys.get(self.visible_rows.start)
-                && let Some(start) = built.keys.iter().position(|k| k == top)
+            if let Some(&top) = self.keys.get(self.visible_rows.start)
+                && let Some(start) = built.keys.iter().position(|&k| k == top)
             {
                 let len = self.visible_rows.len();
                 self.visible_rows = start..start.saturating_add(len).min(built.rows.len());
@@ -190,7 +378,7 @@ impl DiffState {
         if let Some((file, line, _)) = edit_info
             && let Some(r) = self.row_of_line(file, Side::New, line)
         {
-            built.keys[r] = super::edit::edit_row_key(file);
+            built.keys[r] = CompactDiffKey::edit(file);
         }
         if self.keys_rev == 0 || self.keys != built.keys {
             self.keys_rev = built.keys_rev;
@@ -208,113 +396,127 @@ pub(super) fn build_layout(
     only: Option<usize>,
     edit: Option<(usize, u32, u32)>,
 ) -> BuiltLayout {
-    let mut rows = Vec::new();
+    let (mut est_rows, mut est_hunks) = (0usize, 0usize);
+    for (f, file) in files.iter().enumerate() {
+        if only.is_some_and(|o| o != f) {
+            continue;
+        }
+        est_rows += 1;
+        if !ui[f].collapsed {
+            est_hunks += file.hunks.len();
+            if file.hunks.is_empty() {
+                est_rows += 1;
+            } else {
+                est_rows += file.hunks.iter().map(|h| h.lines.len()).sum::<usize>();
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(est_rows);
+    let mut keys = Vec::with_capacity(est_rows);
     let mut file_rows = Vec::with_capacity(files.len());
-    let mut hunk_rows = Vec::new();
+    let mut hunk_rows = Vec::with_capacity(est_hunks);
+    let mut seen: HashMap<(u8, u32), u32, BuildHasherDefault<rune_motion::Fx>> = HashMap::default();
     for (f, file) in files.iter().enumerate() {
         let fu = f as u32;
         file_rows.push(rows.len() as u32);
         if only.is_some_and(|o| o != f) {
             continue;
         }
+        let file_start = rows.len();
         rows.push(Row::File(fu));
-        if ui[f].collapsed {
-            continue;
-        }
-        let editing_here = edit.filter(|&(ef, _, _)| ef == f);
-        if file.hunks.is_empty() {
-            if editing_here.is_some() {
-                let n = file.new_len().unwrap_or(0).min(file.old_len().unwrap_or(u32::MAX));
-                rows.extend((1..=n).map(|k| Row::Ctx { f: fu, old: k, new: k }));
+        if !ui[f].collapsed {
+            let editing_here = edit.filter(|&(ef, _, _)| ef == f);
+            if file.hunks.is_empty() {
+                if editing_here.is_some() {
+                    let n = file.new_len().unwrap_or(0).min(file.old_len().unwrap_or(u32::MAX));
+                    rows.extend((1..=n).map(|k| Row::Ctx { f: fu, old: k, new: k }));
+                } else {
+                    rows.push(Row::Note(fu));
+                }
             } else {
-                rows.push(Row::Note(fu));
-                continue;
+                for (gap, &g) in gaps[f].iter().enumerate() {
+                    let (top, bottom) = ui[f].folds[gap].shown(g.len);
+                    let top = g.len.map_or(top, |n| top.min(n));
+                    let bottom = g.len.map_or(0, |n| bottom.min(n.saturating_sub(top)));
+                    let ctx = |k: u32| Row::Ctx { f: fu, old: g.old.saturating_add(k), new: g.new.saturating_add(k) };
+                    rows.extend((0..top).map(ctx));
+                    let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
+                    let first_row = rows.len() as u32;
+                    if hidden.is_some_and(|n| n > 0) {
+                        rows.push(Row::Gap { f: fu, gap: gap as u32 });
+                    }
+                    if let Some(n) = g.len {
+                        rows.extend((n - bottom..n).map(ctx));
+                    }
+                    let Some(h) = file.hunks.get(gap) else { break };
+                    let hu = gap as u32;
+                    match mode {
+                        DiffMode::Split => rows.extend(h.split_rows().map(|r| match r {
+                            SplitRow::Pair { del, add } => Row::Pair { f: fu, h: hu, del: del as u32, add: add as u32 },
+                            SplitRow::Line(i) => Row::Line { f: fu, h: hu, i: i as u32 },
+                        })),
+                        DiffMode::Unified => rows.extend((0..h.lines.len() as u32).map(|i| Row::Line { f: fu, h: hu, i })),
+                    }
+                    if rows.len() > first_row as usize {
+                        hunk_rows.push(first_row);
+                    }
+                }
             }
-        } else {
-            for (gap, &g) in gaps[f].iter().enumerate() {
-                let (top, bottom) = ui[f].folds[gap].shown(g.len);
-                let top = g.len.map_or(top, |n| top.min(n));
-                let bottom = g.len.map_or(0, |n| bottom.min(n.saturating_sub(top)));
-                let ctx = |k: u32| Row::Ctx { f: fu, old: g.old.saturating_add(k), new: g.new.saturating_add(k) };
-                rows.extend((0..top).map(ctx));
-                let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
-                let first_row = rows.len() as u32;
-                if hidden.is_some_and(|n| n > 0) {
-                    rows.push(Row::Gap { f: fu, gap: gap as u32 });
-                }
-                if let Some(n) = g.len {
-                    rows.extend((n - bottom..n).map(ctx));
-                }
-                let Some(h) = file.hunks.get(gap) else { break };
-                let hu = gap as u32;
-                match mode {
-                    DiffMode::Split => rows.extend(h.split_rows().map(|r| match r {
-                        SplitRow::Pair { del, add } => Row::Pair { f: fu, h: hu, del: del as u32, add: add as u32 },
-                        SplitRow::Line(i) => Row::Line { f: fu, h: hu, i: i as u32 },
-                    })),
-                    DiffMode::Unified => rows.extend((0..h.lines.len() as u32).map(|i| Row::Line { f: fu, h: hu, i })),
-                }
-                if rows.len() > first_row as usize {
-                    hunk_rows.push(first_row);
+            if let Some((_, _, total)) = editing_here {
+                let last_new = rows
+                    .iter()
+                    .rev()
+                    .take_while(|r| r.file() == f)
+                    .filter_map(|&r| row_line_in(files, r, Side::New))
+                    .max()
+                    .unwrap_or(0);
+                if last_new < total {
+                    rows.extend((last_new + 1..=total).map(|new| Row::EditTail { f: fu, new }));
                 }
             }
         }
-        if let Some((_, _, total)) = editing_here {
-            let last_new = rows
-                .iter()
-                .rev()
-                .take_while(|r| r.file() == f)
-                .filter_map(|&r| row_line_in(files, r, Side::New))
-                .max()
-                .unwrap_or(0);
-            if last_new < total {
-                rows.extend((last_new + 1..=total).map(|new| Row::EditTail { f: fu, new }));
+        let file_slice = &rows[file_start..];
+        keys.reserve(file_slice.len());
+        if file_slice.len() == 1 {
+            let (kind, n) = key_kind_n(files, file_slice[0]);
+            keys.push(CompactDiffKey::new(fu, kind, n, 0));
+        } else {
+            if seen.capacity() > file_slice.len().saturating_mul(4).max(64) {
+                seen = HashMap::default();
+            } else {
+                seen.clear();
+            }
+            for &r in file_slice {
+                let (kind, n) = key_kind_n(files, r);
+                let dup = seen.entry((kind as u8, n)).or_insert(0);
+                keys.push(CompactDiffKey::new(fu, kind, n, *dup));
+                *dup = dup.saturating_add(1);
             }
         }
     }
-    let mut seen: HashMap<(u32, u8, u32), u32> = HashMap::with_capacity(rows.len());
-    let keys: Vec<String> = rows
-        .iter()
-        .map(|&r| {
-            let slot = key_slot(files, r);
-            let count = seen.entry(slot).or_insert(0);
-            *count += 1;
-            let base = key_from_slot(slot);
-            if *count == 1 { base } else { format!("{base}#{}", *count - 1) }
-        })
-        .collect();
     static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let keys_rev = KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     BuiltLayout { rows, keys, file_rows, hunk_rows, keys_rev }
 }
 
-fn key_slot(files: &[FileDiff], r: Row) -> (u32, u8, u32) {
+fn key_kind_n(files: &[FileDiff], r: Row) -> (DiffKeyKind, u32) {
     match r {
-        Row::File(f) => (f, 0, 0),
-        Row::Note(f) => (f, 1, 0),
-        Row::Gap { f, gap } => (f, 2, gap),
-        Row::Ctx { f, old, .. } => (f, 3, old),
+        Row::File(_) => (DiffKeyKind::File, 0),
+        Row::Note(_) => (DiffKeyKind::Note, 0),
+        Row::Gap { gap, .. } => (DiffKeyKind::Gap, gap),
+        Row::Ctx { old, .. } => (DiffKeyKind::Context, old),
         Row::Line { f, h, i } => {
             let l = &files[f as usize].hunks[h as usize].lines[i as usize];
             match l.kind {
-                LineKind::Context => (f, 3, l.old.unwrap_or(0)),
-                LineKind::Removed => (f, 4, l.old.unwrap_or(0)),
-                LineKind::Added => (f, 5, l.new.unwrap_or(0)),
+                LineKind::Context => (DiffKeyKind::Context, l.old.unwrap_or(0)),
+                LineKind::Removed => (DiffKeyKind::Old, l.old.unwrap_or(0)),
+                LineKind::Added => (DiffKeyKind::New, l.new.unwrap_or(0)),
             }
         }
-        Row::Pair { f, h, del, .. } => (f, 4, files[f as usize].hunks[h as usize].lines[del as usize].old.unwrap_or(0)),
-        Row::EditTail { f, new } => (f, 5, new),
-    }
-}
-
-fn key_from_slot((f, kind, n): (u32, u8, u32)) -> String {
-    match kind {
-        0 => format!("df{f}"),
-        1 => format!("df{f}.note"),
-        2 => format!("df{f}.g{n}"),
-        3 => format!("df{f}.c{n}"),
-        4 => format!("df{f}.o{n}"),
-        _ => format!("df{f}.n{n}"),
+        Row::Pair { f, h, del, .. } => {
+            (DiffKeyKind::Old, files[f as usize].hunks[h as usize].lines[del as usize].old.unwrap_or(0))
+        }
+        Row::EditTail { new, .. } => (DiffKeyKind::New, new),
     }
 }
 

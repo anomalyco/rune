@@ -289,10 +289,13 @@ impl GopBatchPlan {
     #[must_use]
     pub fn batch_order_for_viewport(&self, viewport_center: RationalTime) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..self.batches.len()).collect();
-        indices.sort_by(|&a, &b| {
+        indices.sort_unstable_by(|&a, &b| {
             let dist_a = batch_distance(&self.batches[a], viewport_center);
             let dist_b = batch_distance(&self.batches[b], viewport_center);
-            dist_a.cmp(&dist_b).then_with(|| self.batches[a].seek_pts.cmp(&self.batches[b].seek_pts))
+            dist_a
+                .cmp(&dist_b)
+                .then_with(|| self.batches[a].seek_pts.cmp(&self.batches[b].seek_pts))
+                .then_with(|| a.cmp(&b))
         });
         indices
     }

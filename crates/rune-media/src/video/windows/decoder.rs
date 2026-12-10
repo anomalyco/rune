@@ -119,10 +119,19 @@ fn log_level() -> u8 {
     })
 }
 
+fn force_software_decode() -> bool {
+    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOFTWARE.get_or_init(|| std::env::var_os("RUNE_VIDEO_DECODE").is_some_and(|v| v == "software"))
+}
+
 /// A `RUNE_VIDEO_LOG` line, stamped with microseconds since the first.
 macro_rules! log {
     ($($arg:tt)*) => {
-        eprintln!("rune video {:>10} us: {}", $crate::video::windows::decoder::log_clock(), format!($($arg)*))
+        eprintln!(
+            "rune video {:>10} us: {}",
+            $crate::video::windows::decoder::log_clock(),
+            format_args!($($arg)*)
+        )
     };
 }
 pub(super) use log;
@@ -222,7 +231,7 @@ impl Decoder {
         let lib = mf::library()?;
         let t_mf = us(t0);
         rune_core::marks::mark("video.mf");
-        let software = std::env::var_os("RUNE_VIDEO_DECODE").is_some_and(|v| v == "software");
+        let software = force_software_decode();
         // The decoders' D3D11 device (made once per process) comes up on a thread of its own
         // while this one resolves the source: the two don't depend on each other.
         let (device, source, t_device) = std::thread::scope(|s| {

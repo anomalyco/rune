@@ -232,11 +232,11 @@ fn hash_keys(keys: &[String]) -> u64 {
     h.finish()
 }
 
-fn strip_base(path: &str, base: &str) -> String {
+fn strip_base_in_place(path: &mut String, base: &str) {
     if path == base {
-        String::new()
-    } else {
-        path.strip_prefix(base).and_then(|p| p.strip_prefix('/')).unwrap_or(path).to_owned()
+        path.clear();
+    } else if path.as_bytes().get(base.len()) == Some(&b'/') && path.starts_with(base) {
+        path.drain(..=base.len());
     }
 }
 
@@ -773,7 +773,7 @@ impl RuntimeCore {
         {
             let base = self.tree.nodes[p].path.as_str();
             for piece in &mut sel.texts {
-                piece.path = strip_base(&piece.path, base);
+                strip_base_in_place(&mut piece.path, base);
             }
             if let Some(custom_text) = copy_fn(&sel) {
                 let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {

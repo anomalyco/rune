@@ -128,22 +128,24 @@ fn plain_iter(
                 let here = lead.take();
                 match (b, m) {
                     (Block::Para(inl), Some(BlockMap::DeepTail { .. })) => {
-                        let pad = " ".repeat(*cols);
                         let mut text = String::with_capacity(inl.text.len() + 16);
                         for (j, line) in inl.text.lines().enumerate() {
                             if j > 0 {
                                 text.push('\n');
                             }
-                            text.push_str(&pad);
+                            text.extend(std::iter::repeat_n(' ', *cols));
                             text.push_str(line);
                         }
                         out.push(Piece { breaks: [2, 2], text });
                     }
                     (Block::Para(inl) | Block::Heading(_, inl), _) => {
-                        let text = unpadded(&inl.text);
+                        let text = unpadded_cow(&inl.text);
                         out.push(match here {
-                            Some((marker, before)) => Piece { breaks: [before, 1], text: marker + &text },
-                            None => Piece { breaks: [2, 2], text },
+                            Some((mut marker, before)) => {
+                                marker.push_str(&text);
+                                Piece { breaks: [before, 1], text: marker }
+                            }
+                            None => Piece { breaks: [2, 2], text: text.into_owned() },
                         });
                     }
                     (Block::Code(s) | Block::Diff(s) | Block::Mermaid(s), _) => {
@@ -179,9 +181,29 @@ fn plain_iter(
                         stack.push(PlainFrame::List { start: *start, items, item_maps, idx: 0, cols: c, lists: l });
                     }
                     (Block::Table(t), _) => {
-                        let row = |cells: &[Inline]| cells.iter().map(|c| unpadded(&c.text)).collect::<Vec<_>>().join("\t");
-                        let rows: Vec<String> = std::iter::once(row(&t.head)).chain(t.rows.iter().map(|r| row(r))).collect();
-                        out.push(Piece { breaks: [1, 1], text: rows.join("\n") });
+                        let cap: usize = t
+                            .head
+                            .iter()
+                            .chain(t.rows.iter().flatten())
+                            .map(|c| c.text.len() + 1)
+                            .sum();
+                        let mut text = String::with_capacity(cap);
+                        let mut push_row = |cells: &[Inline], first_row: bool| {
+                            if !first_row {
+                                text.push('\n');
+                            }
+                            for (ci, c) in cells.iter().enumerate() {
+                                if ci > 0 {
+                                    text.push('\t');
+                                }
+                                text.push_str(&unpadded_cow(&c.text));
+                            }
+                        };
+                        push_row(&t.head, true);
+                        for r in &t.rows {
+                            push_row(r, false);
+                        }
+                        out.push(Piece { breaks: [1, 1], text });
                     }
                     (Block::Image { .. } | Block::Rule, _) => {}
                 }
@@ -208,7 +230,7 @@ fn plain_iter(
                     (None, Some(n)) => Lead::Number(n + k as u64),
                     (None, None) => Lead::Bullet,
                 };
-                let marker = format!("{}{}", " ".repeat(*cols), mark.marker());
+                let marker = mark.copy_prefix(*cols);
                 let before = if k == 0 && *lists == 0 { 2 } else { 1 };
                 let (next_cols, next_lists) = (*cols + mark.width(), *lists + 1);
                 stack.push(PlainFrame::Blocks {

@@ -386,16 +386,22 @@ impl El {
         if let Some(cold) = self.cold.get_mut_if_some() && let Some(h) = cold.help.as_mut() {
             let mut idx = h.matches(HELP_KEY).count() as u32;
             for k in keys {
-                let label: Cow<'_, str> = if k.label.contains([HELP_KEY, HELP_ROW]) {
-                    k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW).collect::<String>().into()
+                if !k.label.contains([HELP_KEY, HELP_ROW]) {
+                    if k.icon.is_none() && k.label.is_empty() {
+                        continue;
+                    }
+                    h.push(HELP_KEY);
+                    h.push_str(&k.label);
                 } else {
-                    k.label.as_str().into()
-                };
-                if k.icon.is_none() && label.is_empty() {
-                    continue;
+                    let has_text = k.label.chars().any(|c| c != HELP_KEY && c != HELP_ROW);
+                    if k.icon.is_none() && !has_text {
+                        continue;
+                    }
+                    h.push(HELP_KEY);
+                    if has_text {
+                        h.extend(k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW));
+                    }
                 }
-                h.push(HELP_KEY);
-                h.push_str(&label);
                 if let Some(icon) = k.icon {
                     cold.help_icons.push((idx, icon));
                 }

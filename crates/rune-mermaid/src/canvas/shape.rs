@@ -228,7 +228,8 @@ pub(crate) fn boundary(shape: NodeShape, c: [f32; 2], size: [f32; 2], toward: [f
     };
     let t = match shape {
         S::Circle | S::DoubleCircle | S::SmallCircle | S::FilledCircle | S::FramedCircle | S::CrossedCircle => {
-            1.0 / ((dx / a).powi(2) + (dy / b).powi(2)).sqrt()
+            let (ux, uy) = (dx / a, dy / b);
+            1.0 / (ux * ux + uy * uy).sqrt()
         }
         S::Diamond => 1.0 / (dx.abs() / a + dy.abs() / b),
         S::Rect

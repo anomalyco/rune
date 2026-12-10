@@ -491,18 +491,22 @@ pub(crate) fn infer_mime_and_ext(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let path_ext = url_path
-        .rsplit('/')
-        .next()
-        .and_then(|seg| seg.rsplit_once('.'))
-        .map(|(_, ext)| ext.trim().to_ascii_lowercase())
-        .filter(|e| !e.is_empty() && e.len() <= 12 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
-
     let ext = explicit_ext
-        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .map(|e| e.trim().trim_start_matches('.'))
         .filter(|e| !e.is_empty())
+        .map(str::to_ascii_lowercase)
         .or_else(|| header_mime.and_then(ext_from_mime).map(str::to_owned))
-        .or(path_ext)
+        .or_else(|| {
+            url_path
+                .rsplit('/')
+                .next()
+                .and_then(|seg| seg.rsplit_once('.'))
+                .map(|(_, ext)| ext.trim())
+                .filter(|e| {
+                    !e.is_empty() && e.len() <= 12 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                .map(str::to_ascii_lowercase)
+        })
         .unwrap_or_else(|| "mp4".to_owned());
 
     let mime = explicit_mime
@@ -516,16 +520,24 @@ pub(crate) fn infer_mime_and_ext(
 }
 
 fn ext_from_mime(mime: &str) -> Option<&'static str> {
-    match mime.to_ascii_lowercase().as_str() {
-        "video/mp4" | "application/mp4" => Some("mp4"),
-        "video/quicktime" => Some("mov"),
-        "video/webm" | "audio/webm" => Some("webm"),
-        "video/x-matroska" | "audio/x-matroska" => Some("mkv"),
-        "audio/mp4" | "audio/x-m4a" => Some("m4a"),
-        "audio/mpeg" => Some("mp3"),
-        "audio/ogg" | "application/ogg" => Some("ogg"),
-        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
-        "audio/flac" => Some("flac"),
+    let bytes = mime.as_bytes();
+    let mut lower = [0u8; 24];
+    if bytes.len() > lower.len() {
+        return None;
+    }
+    let dst = &mut lower[..bytes.len()];
+    dst.copy_from_slice(bytes);
+    dst.make_ascii_lowercase();
+    match &*dst {
+        b"video/mp4" | b"application/mp4" => Some("mp4"),
+        b"video/quicktime" => Some("mov"),
+        b"video/webm" | b"audio/webm" => Some("webm"),
+        b"video/x-matroska" | b"audio/x-matroska" => Some("mkv"),
+        b"audio/mp4" | b"audio/x-m4a" => Some("m4a"),
+        b"audio/mpeg" => Some("mp3"),
+        b"audio/ogg" | b"application/ogg" => Some("ogg"),
+        b"audio/wav" | b"audio/x-wav" | b"audio/wave" => Some("wav"),
+        b"audio/flac" => Some("flac"),
         _ => None,
     }
 }

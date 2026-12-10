@@ -7,7 +7,7 @@
 //! discarded layout pass never consumes a change.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use rune::TextStyle;
@@ -29,7 +29,7 @@ pub(crate) struct Wheel {
     pub base: i64,
     pub target: i64,
     /// The last few targets: the reel can still be anywhere between them, so their faces stay.
-    pub recent: Vec<i64>,
+    pub recent: VecDeque<i64>,
     /// Faces the last roll travelled.
     pub moved: i64,
     /// Counts this wheel's rolls; a smear replays on each.
@@ -157,6 +157,41 @@ pub(crate) fn stored() -> (usize, usize) {
     (m.labels.len(), m.bytes)
 }
 
+fn plan_for_entry(
+    mem: &mut Memory,
+    key: &str,
+    text: &str,
+    font: TextStyle,
+    o: Opts,
+    tick: u64,
+    bytes: &mut usize,
+) -> Plan {
+    mem.used = tick;
+    let previous = rune::memo::snapshot(key, mem);
+    let mut next = (*previous).clone();
+    next.used = tick;
+    let unchanged = previous.seen && previous.text == text && previous.font == Some(font);
+    let plan = if unchanged {
+        Plan { cols: previous.cols.clone(), kiss: false }
+    } else {
+        change(&previous, &mut next, text, font, o)
+    };
+    if !unchanged {
+        next.seen = true;
+        next.text.clear();
+        next.text.push_str(text);
+        next.font = Some(font);
+        // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
+        next.cols.clear();
+        next.cols.extend(
+            plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }),
+        );
+    }
+    *mem = next;
+    *bytes += mem.bytes(key);
+    plan
+}
+
 /// Plans this build of label `key` showing `text` and remembers it.
 pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Plan {
     let slot = memory_slot();
@@ -164,31 +199,13 @@ pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Plan {
     store.tick += 1;
     let tick = store.tick;
     let Store { labels, bytes, .. } = &mut *store;
-    let known = labels.contains_key(key);
-    let mem = labels.entry(key.to_owned()).or_default();
-    mem.used = tick;
-    if known {
+    let plan = if let Some(mem) = labels.get_mut(key) {
         *bytes -= mem.bytes(key);
-    }
-    let previous = rune::memo::snapshot(key, mem);
-    let mut next = (*previous).clone();
-    next.used = tick;
-    let plan = if previous.seen && previous.text == text && previous.font == Some(font) {
-        Plan { cols: previous.cols.clone(), kiss: false }
+        plan_for_entry(mem, key, text, font, o, tick, bytes)
     } else {
-        change(&previous, &mut next, text, font, o)
+        let mem = labels.entry(key.to_owned()).or_default();
+        plan_for_entry(mem, key, text, font, o, tick, bytes)
     };
-    next.seen = true;
-    next.text.clear();
-    next.text.push_str(text);
-    next.font = Some(font);
-    // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
-    next.cols.clear();
-    next.cols.extend(
-        plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }),
-    );
-    *mem = next;
-    *bytes += mem.bytes(key);
     store.evict(key);
     plan
 }
@@ -198,19 +215,24 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
     let mut toks = split.tokens;
     // Literal graphemes keep the ids they had in the same segment; a new one that takes a
     // removed one's place crossfades in for it.
-    let mut paired: HashMap<usize, String> = HashMap::new();
+    let mut paired: HashMap<usize, u64> = HashMap::new();
     let mut literals = Vec::with_capacity(split.segments.len());
-    let mut lit_index: Vec<usize> = Vec::new();
+    let lit_total: usize = split.segments.iter().map(Vec::len).sum();
+    let mut lit_index: Vec<usize> = Vec::with_capacity(lit_total);
     for (i, t) in toks.iter().enumerate() {
         if matches!(t.kind, Kind::Literal { .. }) {
             lit_index.push(i);
         }
     }
+    let mut o_str: Vec<&str> = Vec::new();
+    let mut n_str: Vec<&str> = Vec::new();
     let mut cursor = 0;
     for (s, seg) in split.segments.iter().enumerate() {
         let old: &[(String, u64)] = previous.literals.get(s).map_or(&[], Vec::as_slice);
-        let o_str: Vec<&str> = old.iter().map(|(g, _)| g.as_str()).collect();
-        let n_str: Vec<&str> = seg.iter().map(|(_, g)| g.as_str()).collect();
+        o_str.clear();
+        o_str.extend(old.iter().map(|(g, _)| g.as_str()));
+        n_str.clear();
+        n_str.extend(seg.iter().map(|(_, g)| g.as_str()));
         let matched = diff(&o_str, &n_str, o.trailing);
         let pairs = pair_runs(old.len(), &matched, o.trailing);
         let mut ids = Vec::with_capacity(seg.len());
@@ -226,7 +248,7 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
             let t = &mut toks[lit_index[cursor + j]];
             t.key = format!("l{id}");
             if let Some(oi) = pairs[j] {
-                paired.insert(lit_index[cursor + j], format!("l{}", old[oi].1));
+                paired.insert(lit_index[cursor + j], old[oi].1);
             }
         }
         cursor += seg.len();
@@ -247,7 +269,7 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
     next.total = total;
 
     let prev: HashMap<&str, &Col> = previous.cols.iter().map(|c| (c.token.as_str(), c)).collect();
-    let by_identity: HashMap<String, &Col> = previous.cols.iter().filter(|c| c.kind == Kind::Symbol).map(|c| (c.identity.clone(), c)).collect();
+    let by_identity: HashMap<&str, &Col> = previous.cols.iter().filter(|c| c.kind == Kind::Symbol).map(|c| (c.identity.as_str(), c)).collect();
     let fresh_label = !previous.seen;
     let trends: Vec<i32> = next.numbers.iter().enumerate().map(|(n, m)| previous.numbers.get(n).map_or(0, |p| p.trend(m)) * if o.flip { -1 } else { 1 }).collect();
     let sweep = matches!(o.cascade, Cascade::Start | Cascade::End);
@@ -281,9 +303,9 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
                         let target = if c.text == t.text { w.target } else { wheel::roll_target(w.target, i64::from(digit), trend) };
                         let mut recent = w.recent.clone();
                         if target != w.target {
-                            recent.push(target);
+                            recent.push_back(target);
                             if recent.len() > 3 {
-                                recent.remove(0);
+                                recent.pop_front();
                             }
                         }
                         let rolled = target != w.target;
@@ -296,11 +318,14 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
             }
             None => {
                 next.next += 1;
-                let replaced = paired.get(&i).and_then(|k| prev.get(k.as_str()).copied())
-                    .or_else(|| (t.kind == Kind::Symbol).then(|| by_identity.get(&t.identity).copied()).flatten());
+                let mut key_buf = [0u8; 24];
+                let replaced = paired
+                    .get(&i)
+                    .and_then(|&old_id| prev.get(fmt_lit_key(old_id, &mut key_buf)).copied())
+                    .or_else(|| (t.kind == Kind::Symbol).then(|| by_identity.get(t.identity.as_str()).copied()).flatten());
                 kiss |= replaced.is_some();
                 let from = replaced.map(|c| c.x).or(starts[i]).unwrap_or(x);
-                let wheel = t.kind.digit().map(|digit| Wheel { base: i64::from(digit), target: i64::from(digit), recent: vec![i64::from(digit)], moved: 0, rolls: 0, delay: 0.0 });
+                let wheel = t.kind.digit().map(|digit| Wheel { base: i64::from(digit), target: i64::from(digit), recent: VecDeque::from([i64::from(digit)]), moved: 0, rolls: 0, delay: 0.0 });
                 Col {
                     token: t.key.clone(),
                     identity: t.identity.clone(),
@@ -324,8 +349,24 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
     Plan { cols, kiss: kiss && !leaving_digit }
 }
 
+fn fmt_lit_key(id: u64, buf: &mut [u8; 24]) -> &str {
+    let mut i = buf.len();
+    let mut n = id;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    i -= 1;
+    buf[i] = b'l';
+    std::str::from_utf8(&buf[i..]).expect("ASCII literal key")
+}
+
 #[derive(Default)]
-struct Advances(Vec<(TextStyle, u64, HashMap<String, f32>)>);
+struct Advances(VecDeque<(TextStyle, u64, HashMap<String, f32>)>);
 
 fn rest_advances(a: &mut Advances, _commit_gen: u64) {
     a.0.clear();
@@ -342,9 +383,9 @@ fn advance(g: &str, font: TextStyle) -> f32 {
         Some(i) => i,
         None => {
             if fonts.len() >= 16 {
-                fonts.remove(0);
+                fonts.pop_front();
             }
-            fonts.push((font, epoch, HashMap::new()));
+            fonts.push_back((font, epoch, HashMap::new()));
             fonts.len() - 1
         }
     };
@@ -405,7 +446,7 @@ pub(crate) fn diff(old: &[&str], new: &[&str], trailing: bool) -> Vec<Option<usi
             t[i * w + j] = if a[i] == b[j] { skip.max(t[(i + 1) * w + j + 1] + weight(i, j)) } else { skip };
         }
     }
-    let mut pairs = Vec::new();
+    let mut pairs = Vec::with_capacity(a.len().min(b.len()));
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
         if a[i] == b[j] && t[i * w + j] == t[(i + 1) * w + j + 1] + weight(i, j) {

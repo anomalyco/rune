@@ -618,6 +618,7 @@ impl Measurement<'_> {
                 let sticky_headers = v.sticky_headers.clone();
                 let key_diagnostics = &mut *self.key_diagnostics;
                 let keys = &v.keys;
+                let mut repair_path = String::new();
                 let mut build = |i: usize| {
                     let key = &keys[i];
                     let tag = crate::memo::virtual_row_tag(path, key);
@@ -627,7 +628,12 @@ impl Measurement<'_> {
                     if row.key.as_deref() != Some(key) { row.set_key(key.clone()); }
                     // The view's key repair ran before these rows existed.
                     if crate::input::key_diagnostics::clean(&row) { return row; }
-                    let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
+                    repair_path.clear();
+                    repair_path.reserve(path.len() + 1 + key.len());
+                    repair_path.push_str(path);
+                    repair_path.push('/');
+                    repair_path.push_str(key);
+                    let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &repair_path);
                     key_diagnostics.record_duplicates(duplicates);
                     row
                 };

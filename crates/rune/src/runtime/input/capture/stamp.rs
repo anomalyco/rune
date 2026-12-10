@@ -1,31 +1,78 @@
 //! Snapshot of pointer/focus interaction inputs used to skip redundant `update_interaction` passes.
 
+use std::num::NonZeroU32;
+
+const FLAG_LEFT: u32 = 1 << 0;
+const FLAG_TOUCH_INPUT: u32 = 1 << 1;
+const FLAG_ANY_BUTTON_DOWN: u32 = 1 << 2;
+const FLAG_PRESSING: u32 = 1 << 3;
+const FLAG_PRESS_INSIDE: u32 = 1 << 4;
+const FLAG_SECONDARY_HELD: u32 = 1 << 5;
+const FLAG_HOVER_PAUSED: u32 = 1 << 6;
+const FLAG_HOLD_HELD: u32 = 1 << 7;
+const FLAG_HOLD_RELEASED: u32 = 1 << 8;
+const FLAG_FOCUS_KEYBOARD: u32 = 1 << 9;
+const FLAG_REDUCED_MOTION: u32 = 1 << 10;
+const FLAG_HAS_POS: u32 = 1 << 11;
+const FLAG_HAS_CAPTURED: u32 = 1 << 12;
+const FLAG_HAS_HOVER_CAPTURED: u32 = 1 << 13;
+const FLAG_HAS_TINT: u32 = 1 << 14;
+const FLAG_HAS_FOCUS: u32 = 1 << 15;
+/// Always set so `flags: NonZeroU32` provides a zero niche for `Option<InteractionStamp>`.
+const FLAG_PRESENT: u32 = 1 << 31;
+
+#[inline]
+#[track_caller]
+fn encode_modal(idx: usize) -> NonZeroU32 {
+    u32::try_from(idx)
+        .ok()
+        .and_then(|v| v.checked_add(1))
+        .and_then(NonZeroU32::new)
+        .expect("active modal node index fits in NonZeroU32")
+}
+
 /// Snapshot of inputs read by `RuntimeCore::update_interaction` and `refresh_hover_for_build`,
 /// keyed on `hit_geom_gen` rather than `build_gen` so non-geometry paint frames skip redundant
 /// interaction passes in both `frame_step` and `finish_paint_frame`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct InteractionStamp {
-    pub(in crate::runtime) hit_geom_gen: u64,
-    pub(in crate::runtime) commits: u64,
-    pub(in crate::runtime) nodes_gen: u64,
-    pub(in crate::runtime) pos: Option<(u32, u32)>,
-    pub(in crate::runtime) left: bool,
-    pub(in crate::runtime) touch_input: bool,
-    pub(in crate::runtime) any_button_down: bool,
-    pub(in crate::runtime) pressing: bool,
-    pub(in crate::runtime) press_inside: bool,
-    pub(in crate::runtime) secondary_held: bool,
-    pub(in crate::runtime) captured_hash: Option<u64>,
-    pub(in crate::runtime) hover_captured_hash: Option<u64>,
-    pub(in crate::runtime) tint_hash: Option<u64>,
-    pub(in crate::runtime) hover_hash: u64,
-    pub(in crate::runtime) hover_paused: bool,
-    pub(in crate::runtime) hold_held: bool,
-    pub(in crate::runtime) hold_released: bool,
-    pub(in crate::runtime) focus_keyboard: bool,
-    pub(in crate::runtime) focus_hash: Option<u64>,
-    pub(in crate::runtime) modal: Option<usize>,
-    pub(in crate::runtime) reduced_motion: bool,
+    hit_geom_gen: u64,
+    commits: u64,
+    nodes_gen: u64,
+    captured_hash: u64,
+    hover_captured_hash: u64,
+    tint_hash: u64,
+    hover_hash: u64,
+    focus_hash: u64,
+    pos: (u32, u32),
+    modal: Option<NonZeroU32>,
+    flags: NonZeroU32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<InteractionStamp>() == 80);
+    assert!(std::mem::size_of::<Option<InteractionStamp>>() == 80);
+};
+
+impl InteractionStamp {
+    #[inline]
+    const fn flag(self, bit: u32) -> bool {
+        (self.flags.get() & bit) != 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn captured_hash(&self) -> Option<u64> {
+        self.flag(FLAG_HAS_CAPTURED).then_some(self.captured_hash)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn hover_captured_hash(&self) -> Option<u64> {
+        self.flag(FLAG_HAS_HOVER_CAPTURED)
+            .then_some(self.hover_captured_hash)
+    }
 }
 
 impl crate::runtime::RuntimeCore {
@@ -51,43 +98,106 @@ impl crate::runtime::RuntimeCore {
             false.hash(&mut hh);
         }
         let focus_keyboard = self.kbd.focus.keyboard();
+        let pos_opt = self.pointer.pos.map(|(x, y)| (x.to_bits(), y.to_bits()));
+        let captured_opt = hash_opt(self.pointer.captured_path());
+        let hover_captured_opt = hash_opt(self.hover_captured_path());
+        let tint_opt = hash_opt(self.pointer.tint_path());
+        let focus_opt = focus_keyboard
+            .then(|| hash_opt(self.kbd.focus.path()))
+            .flatten();
+
+        let mut bits = FLAG_PRESENT;
+        if self.pointer.left() {
+            bits |= FLAG_LEFT;
+        }
+        if self.pointer.is_touch_input() {
+            bits |= FLAG_TOUCH_INPUT;
+        }
+        if self.pointer.any_button_down() {
+            bits |= FLAG_ANY_BUTTON_DOWN;
+        }
+        if self.pointer.pressing() {
+            bits |= FLAG_PRESSING;
+        }
+        if self.pointer.press_inside() {
+            bits |= FLAG_PRESS_INSIDE;
+        }
+        if self.pointer.secondary_held() {
+            bits |= FLAG_SECONDARY_HELD;
+        }
+        if self.pointer.hover_paused {
+            bits |= FLAG_HOVER_PAUSED;
+        }
+        if self.pointer.hover_hold.held() {
+            bits |= FLAG_HOLD_HELD;
+        }
+        if self.pointer.hover_hold.released() {
+            bits |= FLAG_HOLD_RELEASED;
+        }
+        if focus_keyboard {
+            bits |= FLAG_FOCUS_KEYBOARD;
+        }
+        if self.reduced_motion {
+            bits |= FLAG_REDUCED_MOTION;
+        }
+        if pos_opt.is_some() {
+            bits |= FLAG_HAS_POS;
+        }
+        if captured_opt.is_some() {
+            bits |= FLAG_HAS_CAPTURED;
+        }
+        if hover_captured_opt.is_some() {
+            bits |= FLAG_HAS_HOVER_CAPTURED;
+        }
+        if tint_opt.is_some() {
+            bits |= FLAG_HAS_TINT;
+        }
+        if focus_opt.is_some() {
+            bits |= FLAG_HAS_FOCUS;
+        }
+
         InteractionStamp {
             hit_geom_gen: self.tree.hit_geom_gen,
             commits: self.commit.commits,
             nodes_gen: self.tree.nodes_gen(),
-            pos: self.pointer.pos.map(|(x, y)| (x.to_bits(), y.to_bits())),
-            left: self.pointer.left(),
-            touch_input: self.pointer.is_touch_input(),
-            any_button_down: self.pointer.any_button_down(),
-            pressing: self.pointer.pressing(),
-            press_inside: self.pointer.press_inside(),
-            secondary_held: self.pointer.secondary_held(),
-            captured_hash: hash_opt(self.pointer.captured_path()),
-            hover_captured_hash: hash_opt(self.hover_captured_path()),
-            tint_hash: hash_opt(self.pointer.tint_path()),
+            captured_hash: captured_opt.unwrap_or(0),
+            hover_captured_hash: hover_captured_opt.unwrap_or(0),
+            tint_hash: tint_opt.unwrap_or(0),
             hover_hash: hh.finish(),
-            hover_paused: self.pointer.hover_paused,
-            hold_held: self.pointer.hover_hold.held(),
-            hold_released: self.pointer.hover_hold.released(),
-            focus_keyboard,
-            focus_hash: focus_keyboard.then(|| hash_opt(self.kbd.focus.path())).flatten(),
-            modal: self.active_modal(),
-            reduced_motion: self.reduced_motion,
+            focus_hash: focus_opt.unwrap_or(0),
+            pos: pos_opt.unwrap_or((0, 0)),
+            modal: self.active_modal().map(encode_modal),
+            flags: NonZeroU32::new(bits).expect("FLAG_PRESENT keeps flags non-zero"),
         }
     }
 
     /// True when `frame_step`'s pre-build `update_interaction` could observe any changed input.
     pub(in crate::runtime) fn needs_frame_interaction(&self) -> bool {
-        if !self.tree.built_matches() { return false; }
-        if self.pointer.hover_dirty { return true; }
-        let Some(prev) = self.pointer.last_interaction else { return true };
+        if !self.tree.built_matches() {
+            return false;
+        }
+        if self.pointer.hover_dirty {
+            return true;
+        }
+        let Some(prev) = self.pointer.last_interaction else {
+            return true;
+        };
         let now = self.interaction_stamp();
         if prev == now {
-            return now.hold_held && !self.layout_moving();
+            return now.flag(FLAG_HOLD_HELD) && !self.layout_moving();
         }
-        if now.pos.is_none() && !now.focus_keyboard && !self.pointer.captured() && self.pointer.active_tracks_empty() {
-            let prev_ignoring_geom = InteractionStamp { hit_geom_gen: now.hit_geom_gen, ..prev };
-            if prev_ignoring_geom == now { return false; }
+        if !now.flag(FLAG_HAS_POS)
+            && !now.flag(FLAG_FOCUS_KEYBOARD)
+            && !self.pointer.captured()
+            && self.pointer.active_tracks_empty()
+        {
+            let prev_ignoring_geom = InteractionStamp {
+                hit_geom_gen: now.hit_geom_gen,
+                ..prev
+            };
+            if prev_ignoring_geom == now {
+                return false;
+            }
         }
         true
     }
@@ -98,11 +208,13 @@ impl crate::runtime::RuntimeCore {
         if self.pointer.hover_dirty || self.pointer.hover_delays.waiting() {
             return true;
         }
-        let Some(prev) = self.pointer.last_interaction else { return true };
+        let Some(prev) = self.pointer.last_interaction else {
+            return true;
+        };
         let now = self.interaction_stamp();
         if prev != now {
             return true;
         }
-        (now.hold_held || now.hold_released) && !self.layout_moving()
+        (now.flag(FLAG_HOLD_HELD) || now.flag(FLAG_HOLD_RELEASED)) && !self.layout_moving()
     }
 }

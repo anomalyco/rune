@@ -21,6 +21,7 @@ pub(super) fn normalize_extent(v: f64) -> f64 {
 }
 
 /// Checked addition for row counts so RLE runs and subtree summaries never wrap on 32-bit targets.
+#[track_caller]
 #[inline]
 pub(super) fn checked_count_add(a: usize, b: usize) -> usize {
     match a.checked_add(b) {

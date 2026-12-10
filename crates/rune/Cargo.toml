@@ -340,6 +340,8 @@ async-io = { version = "2", optional = true }
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
 libc = { workspace = true }
 serde = { workspace = true, optional = true }
+# Older Linux GPUs and VMs without hardware Vulkan fall back to OpenGL/GLES.
+wgpu = { workspace = true, features = ["gles"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).

@@ -515,6 +515,32 @@ impl Renderer {
         }
     }
 
+    /// Drops `LayerSlabs` once zero layer targets remain in any pool, or releases CPU upload
+    /// scratch and shrinks oversized GPU slabs (4× hysteresis with 2× headroom), uploading
+    /// surviving slab bytes and rebinding targets so the old slab buffers free immediately and
+    /// an immediate `draw()` without another `prepare()` renders accurately.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trim_layer_slabs(&mut self) {
+        if !self.layers.has_any_targets() {
+            self.layers.slabs.clear();
+            return;
+        }
+        let Some(staging) = self.uploads.staging.clone() else {
+            self.layers.slabs.shrink_scratch(None);
+            return;
+        };
+        let device = self.live_device_for_trim();
+        if self.layers.slabs.shrink_scratch(device.as_ref())
+            && let Some(device) = device
+        {
+            self.layers.slabs.upload_surviving(&staging);
+            staging.submit();
+            self.rebind_stale_slab_targets(&device);
+            self.rebind_active_composites(&device);
+            self.refresh_layer_bindings(&device);
+        }
+    }
+
     /// Rebinds every live and parked target whose `base`, page, or parented-`composite` bind
     /// groups still reference a pre-growth projection slab buffer so the old slab frees at once.
     pub fn rebind_stale_slab_targets(&mut self, device: &wgpu::Device) {

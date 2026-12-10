@@ -225,3 +225,117 @@ fn plan_with_images_combines_same_len_fast_diff_with_dirty_image_rects() {
     assert_eq!(draw.len(), 3, "expected top-left edit + dirty image sub-rect + bottom-right edit: {draw:?}");
     assert_eq!(dmg.scratch.counts_capacity(), 0, "same-length fast path must keep HashMap unallocated");
 }
+
+#[test]
+fn fast_block_trim_and_skip_prefix_match_reference_across_alignments_and_lengths() {
+    fn ref_trim(old: &[Instance], new: &[Instance]) -> (usize, usize) {
+        fn b(i: &Instance) -> &[u8] { bytemuck::bytes_of(i) }
+        let start = old.iter().zip(new).take_while(|(x, y)| b(x) == b(y)).count();
+        let end = old[start..]
+            .iter()
+            .rev()
+            .zip(new[start..].iter().rev())
+            .take_while(|(x, y)| b(x) == b(y))
+            .count();
+        (start, end)
+    }
+
+    let size = (1600u32, 1000u32);
+    let base: Vec<Instance> = (0..320usize)
+        .map(|i| mk_glyph(40.0 + (i % 64) as f32 * 8.0, 40.0 + (i / 64) as f32 * 12.0, i as f32))
+        .collect();
+
+    // 1. Empty and identical slices across block boundaries.
+    for &len in &[0usize, 1, 63, 64, 65, 127, 128, 129, 320] {
+        let s = &base[..len];
+        for &skip in &[0usize, len / 2, len, len + 10] {
+            assert_eq!(
+                trim::trim_common_edges(s, s, skip),
+                ref_trim(s, s),
+                "identical len={len} skip={skip}"
+            );
+        }
+        assert_eq!(trim::trim_common_edges(s, &[], 0), (0, 0));
+        assert_eq!(trim::trim_common_edges(&[], s, 0), (0, 0));
+    }
+
+    // 2. Single-point edits and length changes around FAST_BLOCK (64) boundaries on both edges.
+    for &pos in &[0usize, 1, 62, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 319] {
+        let mut edited = base.clone();
+        edited[pos] = mk_rect(10.0, 10.0, 14.0, 14.0, 999.0 + pos as f32);
+        let expected = ref_trim(&base, &edited);
+        for &skip in &[0usize, pos.saturating_sub(65), pos.saturating_sub(1), pos] {
+            assert_eq!(
+                trim::trim_common_edges(&base, &edited, skip),
+                expected,
+                "same-len edit pos={pos} skip={skip}"
+            );
+        }
+
+        // Insert 7 instances at `pos` (long common prefix AND long common suffix > FAST_BLOCK).
+        let mut inserted = Vec::with_capacity(base.len() + 7);
+        inserted.extend_from_slice(&base[..pos]);
+        for k in 0..7usize {
+            inserted.push(mk_rect(800.0 + k as f32 * 10.0, 800.0, 8.0, 8.0, 5000.0 + k as f32));
+        }
+        inserted.extend_from_slice(&base[pos..]);
+        let exp_ins = ref_trim(&base, &inserted);
+        for &skip in &[0usize, pos.saturating_sub(64), pos] {
+            assert_eq!(
+                trim::trim_common_edges(&base, &inserted, skip),
+                exp_ins,
+                "insert at pos={pos} skip={skip}"
+            );
+        }
+
+        // Delete up to 7 instances at `pos`.
+        let del_end = (pos + 7).min(base.len());
+        let mut deleted = Vec::with_capacity(base.len());
+        deleted.extend_from_slice(&base[..pos]);
+        deleted.extend_from_slice(&base[del_end..]);
+        let exp_del = ref_trim(&base, &deleted);
+        for &skip in &[0usize, pos.saturating_sub(64), pos] {
+            assert_eq!(
+                trim::trim_common_edges(&base, &deleted, skip),
+                exp_del,
+                "delete at pos={pos} skip={skip}"
+            );
+        }
+    }
+
+    // 3. Streaming tail append, tail shrink, and mid-tail edit with certified `skip_prefix`
+    //    produce byte-identical `Area` to `changed` (`skip_prefix = 0`) and `changed_general`.
+    let mut appended = base.clone();
+    for k in 0..12usize {
+        appended.push(mk_glyph(100.0 + k as f32 * 8.0, 500.0, 8000.0 + k as f32));
+    }
+    for &skip in &[0usize, 63, 64, 192, base.len()] {
+        let mut s_p = Scratch::default();
+        let mut s_0 = Scratch::default();
+        let mut s_g = Scratch::default();
+        let a_p = changed_with_prefix(&base, &appended, size, &mut s_p, skip);
+        let a_0 = changed(&base, &appended, size, &mut s_0);
+        let a_g = changed_general(&base, &appended, size, &mut s_g);
+        assert_eq!(a_p, a_0, "append skip={skip} must match skip=0");
+        assert_eq!(a_p, a_g, "append skip={skip} must match general");
+    }
+
+    let shrunk = &base[..200];
+    for &skip in &[0usize, 64, 128, 200] {
+        let mut s_p = Scratch::default();
+        let mut s_0 = Scratch::default();
+        let a_p = changed_with_prefix(&base, shrunk, size, &mut s_p, skip);
+        let a_0 = changed(&base, shrunk, size, &mut s_0);
+        assert_eq!(a_p, a_0, "shrink skip={skip} must match skip=0");
+    }
+
+    // Overlapping repeated instances `[A, A, A]` vs `[A, A, A, A]`.
+    let dup = mk_rect(20.0, 20.0, 10.0, 10.0, 7.0);
+    let rep_old = vec![dup; 130];
+    let rep_new = vec![dup; 135];
+    assert_eq!(
+        trim::trim_common_edges(&rep_old, &rep_new, 64),
+        ref_trim(&rep_old, &rep_new),
+        "overlapping repeated instances"
+    );
+}

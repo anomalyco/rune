@@ -141,7 +141,7 @@ pub fn source() -> String {
 /// Lazily compiled per-`(format, blend)` composite pipelines for general 2×3 affine layers.
 pub struct AffinePipelines {
     layout: wgpu::PipelineLayout,
-    shader: wgpu::ShaderModule,
+    shader: Option<wgpu::ShaderModule>,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
 }
 
@@ -152,24 +152,36 @@ impl AffinePipelines {
             bind_group_layouts: &[Some(bind_layout)],
             immediate_size: 0,
         });
-        let wgsl = source();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("affine layer composite"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        });
-        Self { layout, shader, entries: Vec::new() }
+        Self { layout, shader: None, entries: Vec::new() }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drop_shader_module(&mut self) {
+        self.shader = None;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_shader_module(&self) -> bool {
+        self.shader.is_some()
     }
 
     pub fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: BlendMode) {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
+        let shader: &wgpu::ShaderModule = self.shader.get_or_insert_with(|| {
+            let wgsl = source();
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("affine layer composite"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            })
+        });
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("affine layer composite"),
             layout: Some(&self.layout),
             vertex: wgpu::VertexState {
-                module: &self.shader,
+                module: shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[Some(super::super::metallib::uber_vertex_layout())],
@@ -178,7 +190,7 @@ impl AffinePipelines {
             depth_stencil: None,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
+                module: shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {

@@ -417,3 +417,158 @@ fn on_software_no_software_adapter_and_replace_failed_transitions() {
     assert_eq!(step_loss(&mut missing, LossEvent::NoSoftwareAdapter), Effects::none());
     assert_eq!(missing, LossState::GivenUp);
 }
+
+#[test]
+fn is_software_adapter_classifies_cpu_and_mesa_software_gl_while_keeping_hardware_gl() {
+    use super::{is_software_adapter, is_software_adapter_fields};
+    use wgpu::Backend::{Dx12, Gl, Vulkan};
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+
+    assert!(is_software_adapter_fields(Vulkan, Cpu, "llvmpipe (LLVM 19.1.0, 256 bits)"));
+    assert!(is_software_adapter_fields(Gl, Cpu, "llvmpipe (LLVM 19.1.0, 256 bits)"));
+    assert!(is_software_adapter_fields(Dx12, Cpu, "Microsoft Basic Render Driver"));
+    for sw_gl in ["softpipe", "Gallium 0.4 on swrast", "Mesa Offscreen", "SwiftShader", "llvmpipe"] {
+        assert!(is_software_adapter_fields(Gl, Other, sw_gl), "software GL must classify as software: {sw_gl}");
+    }
+    for (backend, kind, name) in [
+        (Vulkan, DiscreteGpu, "AMD Radeon RX 7900"),
+        (Vulkan, VirtualGpu, "Virtio-GPU Venus"),
+        (Gl, Other, "NVIDIA GeForce GT 520"),
+        (Gl, Other, "SVGA3D; build: RELEASE; LLVM;"),
+        (Gl, Other, "virgl"),
+        (Gl, IntegratedGpu, "Mesa Intel(R) HD Graphics 4000"),
+    ] {
+        let info = wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(kind, backend) };
+        assert!(!is_software_adapter(&info), "hardware adapter must not classify as software: {name}");
+    }
+}
+
+#[test]
+fn order_fallbacks_ranks_hardware_vulkan_then_hardware_gl_then_software_vulkan_then_software_gl() {
+    use wgpu::Backend::{Gl, Vulkan};
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
+
+    let tried = candidate(0, "Broken Vulkan", Vulkan, DiscreteGpu, 0x10de, 0x1234, "", true, true);
+    let sw_gl_softpipe = candidate(1, "softpipe", Gl, Other, 0x10005, 0, "", true, true);
+    let sw_gl_llvmpipe = candidate(2, "llvmpipe", Gl, Cpu, 0x10005, 0, "", true, true);
+    let sw_vk_lavapipe = candidate(3, "llvmpipe", Vulkan, Cpu, 0x10005, 0, "", true, true);
+    let hw_gl_fermi = candidate(4, "NVIDIA GeForce GT 520", Gl, Other, 0x10de, 0x1040, "", true, true);
+    let hw_gl_igpu = candidate(5, "Mesa Intel HD 4000", Gl, IntegratedGpu, 0x8086, 0x0166, "", true, true);
+    let hw_vk_dgpu = candidate(6, "AMD Radeon RX 6700", Vulkan, DiscreteGpu, 0x1002, 0x73df, "", true, true);
+    let all = [
+        tried.clone(),
+        sw_gl_softpipe,
+        sw_gl_llvmpipe,
+        sw_vk_lavapipe,
+        hw_gl_fermi,
+        hw_gl_igpu,
+        hw_vk_dgpu,
+    ];
+
+    // Strict tier order:
+    // 1. Hardware Vulkan (6, even though DiscreteGpu and enumerated last)
+    // 2. Hardware GL (5 IntegratedGpu before 4 Other)
+    // 3. Software Vulkan (3 lavapipe)
+    // 4. Software GL (1 softpipe / 2 llvmpipe, both ranked after Vulkan software)
+    let ordered = order_fallbacks(std::slice::from_ref(&tried), &all, &[], None, false);
+    assert_eq!(ordered[..4], [6, 5, 4, 3]);
+    assert!(ordered[4..].contains(&1) && ordered[4..].contains(&2));
+}
+
+#[test]
+fn pick_with_lazy_gl_never_probes_gl_on_hardware_vulkan_and_preserves_full_ranking() {
+    use super::{LazyGlChoice, is_software_adapter, pick_best_adapter, pick_with_lazy_gl};
+    use wgpu::Backend::{Gl, Vulkan};
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+    use wgpu::PowerPreference::LowPower;
+
+    let mk = |name: &str, backend: wgpu::Backend, kind: wgpu::DeviceType| {
+        wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(kind, backend) }
+    };
+    let probe = |list: &[(wgpu::AdapterInfo, bool)]| -> Result<wgpu::AdapterInfo, &'static str> {
+        pick_best_adapter(LowPower, list).map(|i| list[i].0.clone()).ok_or("no adapter")
+    };
+
+    // 1. Healthy hardware Vulkan: keeps Vulkan and NEVER invokes lazy GL probe (zero libEGL!).
+    let mut gl_probes = 0usize;
+    let vk_hw = [(mk("AMD Radeon RX 7900", Vulkan, DiscreteGpu), true), (mk("llvmpipe", Vulkan, Cpu), true)];
+    let gl_hw = [(mk("Mesa Intel HD 4000", Gl, IntegratedGpu), true)];
+    let choice = pick_with_lazy_gl(
+        probe(&vk_hw), true, |_| false, is_software_adapter,
+        || { gl_probes += 1; probe(&gl_hw) },
+    ).unwrap();
+    assert_eq!(choice, LazyGlChoice::Primary(vk_hw[0].0.clone()));
+    assert_eq!(gl_probes, 0, "healthy Vulkan host must never initialize GL/EGL");
+
+    // 2. Pinned software Vulkan (e.g. WGPU_ADAPTER_NAME=llvmpipe): never probes GL.
+    let vk_sw = [(mk("llvmpipe", Vulkan, Cpu), true)];
+    let choice = pick_with_lazy_gl(
+        probe(&vk_sw), true, |_| true, is_software_adapter,
+        || { gl_probes += 1; probe(&gl_hw) },
+    ).unwrap();
+    assert_eq!(choice, LazyGlChoice::Primary(vk_sw[0].0.clone()));
+    assert_eq!(gl_probes, 0, "pinned Vulkan adapter must not probe GL");
+
+    // 3. No hardware Vulkan (only lavapipe) + hardware GL (Fermi / VM virgl): hardware GL wins!
+    let gl_fermi = [(mk("llvmpipe", Gl, Cpu), true), (mk("NVIDIA GeForce GT 520", Gl, Other), true)];
+    let choice = pick_with_lazy_gl(
+        probe(&vk_sw), true, |_| false, is_software_adapter,
+        || { gl_probes += 1; probe(&gl_fermi) },
+    ).unwrap();
+    assert_eq!(choice, LazyGlChoice::Gl(gl_fermi[1].0.clone()));
+    assert_eq!(gl_probes, 1);
+
+    let gl_vm = [(mk("virgl", Gl, VirtualGpu), true)];
+    let choice = pick_with_lazy_gl(
+        probe(&vk_sw), true, |_| false, is_software_adapter,
+        || { gl_probes += 1; probe(&gl_vm) },
+    ).unwrap();
+    assert_eq!(choice, LazyGlChoice::Gl(gl_vm[0].0.clone()));
+    assert_eq!(gl_probes, 2);
+
+    // 4. Software-only host (lavapipe + llvmpipe/softpipe): software Vulkan beats software GL!
+    let gl_sw = [(mk("softpipe", Gl, Other), true), (mk("llvmpipe", Gl, Cpu), true)];
+    let choice = pick_with_lazy_gl(
+        probe(&vk_sw), true, |_| false, is_software_adapter,
+        || { gl_probes += 1; probe(&gl_sw) },
+    ).unwrap();
+    assert_eq!(choice, LazyGlChoice::Primary(vk_sw[0].0.clone()));
+    assert_eq!(gl_probes, 3);
+
+    // 5. Vulkan-less host + hardware GL: hardware GL rescues cleanly.
+    let choice = pick_with_lazy_gl(
+        probe(&[]), true, |_| false, is_software_adapter,
+        || { gl_probes += 1; probe(&gl_fermi) },
+    ).unwrap();
+    assert_eq!(choice, LazyGlChoice::Gl(gl_fermi[1].0.clone()));
+    assert_eq!(gl_probes, 4);
+
+    // 6. Vulkan-less host + software GL only: software GL runs before CPU fallback.
+    let choice = pick_with_lazy_gl(
+        probe(&[]), true, |_| false, is_software_adapter,
+        || { gl_probes += 1; probe(&gl_sw) },
+    ).unwrap();
+    assert_eq!(choice, LazyGlChoice::Gl(gl_sw[0].0.clone()));
+    assert_eq!(gl_probes, 5);
+
+    // 7. Vulkan-less + GL-less host: surfaces error so caller falls back to CPU.
+    let err = pick_with_lazy_gl(
+        probe(&[]), true, |_| false, is_software_adapter,
+        || { gl_probes += 1; probe(&[]) },
+    );
+    assert_eq!(err, Err("no adapter"));
+    assert_eq!(gl_probes, 6);
+
+    // 8. Pre-display warm-up (allow_gl = false): never creates a surfaceless EGL GL device.
+    let choice = pick_with_lazy_gl(
+        probe(&vk_sw), false, |_| false, is_software_adapter,
+        || { gl_probes += 1; probe(&gl_fermi) },
+    ).unwrap();
+    assert_eq!(choice, LazyGlChoice::Primary(vk_sw[0].0.clone()));
+    let err = pick_with_lazy_gl(
+        probe(&[]), false, |_| false, is_software_adapter,
+        || { gl_probes += 1; probe(&gl_fermi) },
+    );
+    assert_eq!(err, Err("no adapter"));
+    assert_eq!(gl_probes, 6, "allow_gl = false must never probe GL");
+}

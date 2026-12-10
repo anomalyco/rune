@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use rune::{El, LineCap, Shape, col, row, text};
@@ -202,9 +203,28 @@ impl LineChart {
 
     /// What assistive technology reads for band `i`: `Tue: CPU 30%, Memory 42%`.
     fn item(&self, i: usize) -> String {
-        let values: Vec<String> = self.series.iter().map(|s| format!("{} {}", s.name, self.value(s, i))).collect();
-        let label = self.labels.get(i).cloned().unwrap_or_else(|| (i + 1).to_string());
-        format!("{label}: {}", values.join(", "))
+        let mut out = String::with_capacity(32 + self.series.len() * 16);
+        match self.labels.get(i) {
+            Some(label) => out.push_str(label),
+            None => {
+                write!(out, "{}", i + 1).ok();
+            }
+        }
+        out.push_str(": ");
+        for (idx, s) in self.series.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&s.name);
+            out.push(' ');
+            let v = s.values.get(i).copied().unwrap_or(f32::NAN);
+            if v.is_finite() {
+                out.push_str(&(self.format)(v));
+            } else {
+                out.push('–');
+            }
+        }
+        out
     }
 }
 

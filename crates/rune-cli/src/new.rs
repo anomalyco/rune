@@ -1,7 +1,9 @@
 //! Project scaffolding for `rune new <path>`.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -72,18 +74,23 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
     };
     validate_package_name(&pkg_name)?;
 
-    if target_dir.exists() && !opts.force {
-        let mut entries = fs::read_dir(&target_dir).map_err(|err| {
-            CliError::new(format!(
-                "failed to inspect {}: {err}",
-                target_dir.display()
-            ))
-        })?;
-        if entries.next().is_some() {
-            return Err(CliError::new(format!(
-                "destination {} already exists and is not empty (pass --force to overwrite)",
-                target_dir.display()
-            )));
+    if !opts.force {
+        match fs::read_dir(&target_dir) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Err(CliError::new(format!(
+                        "destination {} already exists and is not empty (pass --force to overwrite)",
+                        target_dir.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CliError::new(format!(
+                    "failed to inspect {}: {err}",
+                    target_dir.display()
+                )));
+            }
         }
     }
 
@@ -179,14 +186,20 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
 
 /// Renders the generated project's `Cargo.toml`.
 pub fn render_cargo_toml(pkg_name: &str, source: &RuneSource, patches: &[String]) -> String {
-    let mut out = format!(
+    let mut out = String::with_capacity(512 + pkg_name.len() + patches.len() * 96);
+    write!(
+        out,
         "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nhot = [\"rune/hot\"]\n\n[dependencies]\n"
-    );
+    )
+    .ok();
 
     match source {
         RuneSource::Git { url, rev } => {
-            let spec = git_spec(url, rev.as_deref());
-            out.push_str(&format!("rune = {spec}\n\n"));
+            let spec = GitSpec {
+                url,
+                rev: rev.as_deref(),
+            };
+            writeln!(out, "rune = {spec}\n").ok();
             if rev.is_none() {
                 out.push_str(
                     "# Tip: pin a specific `dev` commit with `rev = \"<sha>\"` so builds stay reproducible.\n",
@@ -196,18 +209,18 @@ pub fn render_cargo_toml(pkg_name: &str, source: &RuneSource, patches: &[String]
                 "# Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.\n[patch.crates-io]\n",
             );
             for patch in patches {
-                out.push_str(&format!("{patch} = {spec}\n"));
+                writeln!(out, "{patch} = {spec}").ok();
             }
         }
         RuneSource::LocalPath(root) => {
-            let rune_crate = toml_path(&root.join("crates/rune"));
-            out.push_str(&format!("rune = {{ path = \"{rune_crate}\" }}\n\n"));
+            let rune_crate = root.join("crates/rune");
+            writeln!(out, "rune = {{ path = \"{}\" }}\n", TomlPath(&rune_crate)).ok();
             out.push_str(
                 "# Cargo does not inherit [patch.crates-io] from dependencies; match Rune's root Cargo.toml.\n[patch.crates-io]\n",
             );
             for patch in patches {
-                let vendor = toml_path(&root.join("vendor").join(patch));
-                out.push_str(&format!("{patch} = {{ path = \"{vendor}\" }}\n"));
+                let vendor = root.join("vendor").join(patch);
+                writeln!(out, "{patch} = {{ path = \"{}\" }}", TomlPath(&vendor)).ok();
             }
         }
     }
@@ -352,30 +365,48 @@ fn render_readme(pkg_name: &str, source: &RuneSource) -> String {
     )
 }
 
-fn git_spec(url: &str, rev: Option<&str>) -> String {
-    match rev {
-        Some(r) => format!("{{ git = \"{url}\", rev = \"{r}\" }}"),
-        None => format!("{{ git = \"{url}\", branch = \"dev\" }}"),
+struct GitSpec<'a> {
+    url: &'a str,
+    rev: Option<&'a str>,
+}
+
+impl std::fmt::Display for GitSpec<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.rev {
+            Some(r) => write!(f, "{{ git = \"{}\", rev = \"{r}\" }}", self.url),
+            None => write!(f, "{{ git = \"{}\", branch = \"dev\" }}", self.url),
+        }
     }
 }
 
-fn toml_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+struct TomlPath<'a>(&'a Path);
+
+impl std::fmt::Display for TomlPath<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lossy = self.0.to_string_lossy();
+        for (idx, part) in lossy.split('\\').enumerate() {
+            if idx > 0 {
+                f.write_str("/")?;
+            }
+            f.write_str(part)?;
+        }
+        Ok(())
+    }
 }
 
 fn display_title(pkg_name: &str) -> String {
-    pkg_name
-        .split(['-', '_'])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(pkg_name.len());
+    for part in pkg_name.split(['-', '_']).filter(|part| !part.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
 }
 
 fn inside_git_repo(dir: &Path) -> bool {

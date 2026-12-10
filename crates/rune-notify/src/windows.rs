@@ -11,6 +11,7 @@
 
 #![allow(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use windows::Data::Xml::Dom::XmlDocument;
@@ -28,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HRESULT, HSTRING, IInspectable, Interface, Ref};
 
-use super::windows_format::{self, ApartmentGuard, EventToken, PostedTracker, TrackedToast};
+use super::windows_format::{self, ApartmentGuard, EventToken, PostedTracker, TrackedToast, XmlEscaped};
 use super::{Click, Identity, Notification, Permission};
 
 const _: () = assert!(HRESULT::from_win32(ERROR_NOT_FOUND.0).0 == windows_format::HRESULT_ERROR_NOT_FOUND);
@@ -230,9 +231,15 @@ fn register_scheme(scheme: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The scheme's link for `n`: its id in the path, its user info in the query.
-fn link(scheme: &str, n: &Notification) -> String {
-    format!("{scheme}://{HOST}/{}?{}", percent(&n.id), encode(&n.info))
+/// Appends the scheme's link for `n` (`<scheme>://<HOST>/<id>?<user info>`) to `out`.
+fn write_link(out: &mut String, scheme: &str, n: &Notification) {
+    out.push_str(scheme);
+    out.push_str("://");
+    out.push_str(HOST);
+    out.push('/');
+    push_percent(out, &n.id);
+    out.push('?');
+    encode_into(out, &n.info, &[]);
 }
 
 pub(super) fn click_from_url(url: &str) -> Option<Click> {
@@ -497,42 +504,91 @@ fn tag(id: &str) -> String {
 /// `serve`, or starts the app for `wait`), else a foreground one the toast's own event takes in
 /// the running app, which doesn't bring itself forward for it.
 pub(super) fn xml(n: &Notification, scheme: Option<&str>) -> String {
-    let body = if n.body.is_empty() { String::new() } else { format!("<text>{}</text>", escape(&n.body)) };
-    let launch = match scheme {
-        Some(scheme) => format!("activationType=\"protocol\" launch=\"{}\"", escape(&link(scheme, n))),
-        None => format!("launch=\"{}\"", escape(&encode(&n.info))),
-    };
-    let activation = if activator().is_some() { "background" } else { "foreground" };
-    let arguments = |action: &str| {
-        let mut info = n.info.clone();
-        info.push((super::ACTION.to_owned(), action.to_owned()));
-        info.push((ID.to_owned(), n.id.clone()));
-        escape(&encode(&info))
-    };
-    let actions: String = n.actions.iter().take(5).map(|a| match a {
-        super::Action::Button { id, label } => format!("<action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\"/>", escape(label), arguments(id)),
-        super::Action::Reply { id, placeholder, label } => format!(
-            "<input id=\"{0}\" type=\"text\" placeHolderContent=\"{1}\"/><action content=\"{2}\" arguments=\"{3}\" activationType=\"{activation}\" hint-inputId=\"{0}\"/>",
-            escape(id), escape(placeholder), escape(label), arguments(id),
-        ),
-    }).collect();
-    // Inputs come before buttons in the schema.
-    let (inputs, buttons): (Vec<&str>, Vec<&str>) = actions.split_inclusive("/>").partition(|part| part.starts_with("<input"));
-    let actions = if actions.is_empty() { String::new() } else { format!("<actions>{}{}</actions>", inputs.concat(), buttons.concat()) };
-    let audio = if n.sound { "" } else { "<audio silent=\"true\"/>" };
-    format!(
-        "<toast {launch}><visual><binding template=\"ToastGeneric\"><text>{}</text>{body}</binding></visual>{actions}{audio}</toast>",
-        escape(&n.title),
-    )
+    let mut out = String::with_capacity(192 + n.title.len() + n.body.len() + n.actions.len() * 128);
+    let mut scratch = String::new();
+    out.push_str("<toast ");
+    match scheme {
+        Some(scheme) => {
+            write_link(&mut scratch, scheme, n);
+            write!(out, "activationType=\"protocol\" launch=\"{}\"", XmlEscaped(&scratch)).ok();
+        }
+        None => {
+            encode_into(&mut scratch, &n.info, &[]);
+            write!(out, "launch=\"{}\"", XmlEscaped(&scratch)).ok();
+        }
+    }
+    write!(out, "><visual><binding template=\"ToastGeneric\"><text>{}</text>", XmlEscaped(&n.title)).ok();
+    if !n.body.is_empty() {
+        write!(out, "<text>{}</text>", XmlEscaped(&n.body)).ok();
+    }
+    out.push_str("</binding></visual>");
+    if !n.actions.is_empty() {
+        let activation = if activator().is_some() { "background" } else { "foreground" };
+        out.push_str("<actions>");
+        // Inputs come before buttons in the schema.
+        for a in n.actions.iter().take(5) {
+            if let super::Action::Reply { id, placeholder, .. } = a {
+                write!(
+                    out,
+                    "<input id=\"{}\" type=\"text\" placeHolderContent=\"{}\"/>",
+                    XmlEscaped(id),
+                    XmlEscaped(placeholder),
+                )
+                .ok();
+            }
+        }
+        for a in n.actions.iter().take(5) {
+            match a {
+                super::Action::Button { id, label } => {
+                    scratch.clear();
+                    encode_into(&mut scratch, &n.info, &[(super::ACTION, id.as_str()), (ID, n.id.as_str())]);
+                    write!(
+                        out,
+                        "<action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\"/>",
+                        XmlEscaped(label),
+                        XmlEscaped(&scratch),
+                    )
+                    .ok();
+                }
+                super::Action::Reply { id, label, .. } => {
+                    scratch.clear();
+                    encode_into(&mut scratch, &n.info, &[(super::ACTION, id.as_str()), (ID, n.id.as_str())]);
+                    write!(
+                        out,
+                        "<action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\" hint-inputId=\"{}\"/>",
+                        XmlEscaped(label),
+                        XmlEscaped(&scratch),
+                        XmlEscaped(id),
+                    )
+                    .ok();
+                }
+            }
+        }
+        out.push_str("</actions>");
+    }
+    if !n.sound {
+        out.push_str("<audio silent=\"true\"/>");
+    }
+    out.push_str("</toast>");
+    out
 }
 
-fn escape(s: &str) -> String {
-    windows_format::escape_xml(s)
-}
-
-/// User info as `key=value&key=value`, each part percent-encoded.
-pub(super) fn encode(info: &[(String, String)]) -> String {
-    info.iter().map(|(k, v)| format!("{}={}", percent(k), percent(v))).collect::<Vec<_>>().join("&")
+/// Appends user info as `key=value&key=value`, each part percent-encoded.
+fn encode_into(out: &mut String, info: &[(String, String)], extra: &[(&str, &str)]) {
+    let mut first = true;
+    for (k, v) in info
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(extra.iter().copied())
+    {
+        if !first {
+            out.push('&');
+        }
+        first = false;
+        push_percent(out, k);
+        out.push('=');
+        push_percent(out, v);
+    }
 }
 
 pub(super) fn decode(args: &str) -> Vec<(String, String)> {
@@ -544,14 +600,21 @@ pub(super) fn decode(args: &str) -> Vec<(String, String)> {
             (unpercent(k), unpercent(v))
         })
         .collect();
-    pairs.sort();
+    pairs.sort_unstable();
     pairs
 }
 
-fn percent(s: &str) -> String {
-    s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
+fn push_percent(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
 }
 
 fn unpercent(s: &str) -> String {

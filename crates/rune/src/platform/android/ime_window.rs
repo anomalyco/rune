@@ -134,6 +134,10 @@ pub(crate) use crate::platform::text_offsets::{
 
 fn step_back_chars(s: &str, from: usize, count: usize) -> (usize, usize) {
     let mut pos = clamp_char_boundary(s, from);
+    if s.is_ascii() {
+        let consumed = pos.min(count);
+        return (pos - consumed, consumed);
+    }
     let mut consumed = 0usize;
     for (idx, _) in s[..pos].char_indices().rev() {
         if consumed >= count {
@@ -147,6 +151,10 @@ fn step_back_chars(s: &str, from: usize, count: usize) -> (usize, usize) {
 
 fn step_forward_chars(s: &str, from: usize, count: usize) -> (usize, usize) {
     let base = clamp_char_boundary(s, from);
+    if s.is_ascii() {
+        let consumed = (s.len() - base).min(count);
+        return (base + consumed, consumed);
+    }
     let mut pos = base;
     let mut consumed = 0usize;
     for (rel, ch) in s[base..].char_indices() {
@@ -512,7 +520,7 @@ impl ImeWindow {
         let Some((was_composing, visible_sel, _)) = self.fold_composing_into_committed() else {
             return Vec::new();
         };
-        let mut actions = Vec::new();
+        let mut actions = Vec::with_capacity(usize::from(was_composing) + 2);
         if was_composing {
             actions.push(TextInputAction::FinishCompositionFromIme);
         }
@@ -559,7 +567,7 @@ impl ImeWindow {
         let Some((was_composing, _, _)) = self.fold_composing_into_committed() else {
             return Vec::new();
         };
-        let mut actions = Vec::new();
+        let mut actions = Vec::with_capacity(usize::from(was_composing) + 1);
         if was_composing {
             actions.push(TextInputAction::FinishCompositionFromIme);
         }
@@ -597,7 +605,7 @@ impl ImeWindow {
             return vec![TextInputAction::DeleteSurrounding { before, after }];
         };
 
-        let mut actions = Vec::new();
+        let mut actions = Vec::with_capacity(usize::from(was_composing) * 2 + 1);
         let WindowPhase::Committed(mut base) = std::mem::take(&mut self.phase) else {
             return vec![TextInputAction::DeleteSurrounding { before, after }];
         };

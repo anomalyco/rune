@@ -172,8 +172,14 @@ impl ByteStream for MemoryStream {
     }
 }
 
-fn normalize_ext(ext: String) -> String {
-    ext.trim().trim_start_matches('.').to_ascii_lowercase()
+fn normalize_ext(mut ext: String) -> String {
+    let trimmed = ext.trim().trim_start_matches('.');
+    if trimmed.len() == ext.len() {
+        ext.make_ascii_lowercase();
+        ext
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
 }
 
 /// Where media comes from. Strings containing `://` are URLs; anything else is a file path.

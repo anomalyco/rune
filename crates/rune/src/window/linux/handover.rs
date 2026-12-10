@@ -397,7 +397,8 @@ impl Host {
         let found = pick.clone();
         let frame = move |gpu: &Gpu, renderer: &mut Renderer| {
             if gpu.is_lost() || gpu.sample_removal() { return; }
-            let software = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+            let info = gpu.adapter.get_info();
+            let software = crate::gpu::fallback::is_software_adapter(&info);
             let run_warm = found
                 .step(PickEvent::AdapterFound { software })
                 .into_iter()
@@ -405,9 +406,13 @@ impl Host {
             // A GPU the window won't take draws nothing for it.
             if !run_warm { return; }
             let Latest { instances, size } = std::mem::take(&mut *drawn.lock().unwrap_or_else(|e| e.into_inner()));
-            // The format a window's swap chain has here (`surface_config`); in another one the
-            // hand-over frame makes its pipelines itself, as it did.
-            let format = if srgb { wgpu::TextureFormat::Bgra8Unorm } else { wgpu::TextureFormat::Bgra8UnormSrgb };
+            // The format a window's swap chain has here (`surface_config`); GLES uses RGBA8.
+            let format = match (info.backend, srgb) {
+                (wgpu::Backend::Gl, true) => wgpu::TextureFormat::Rgba8Unorm,
+                (wgpu::Backend::Gl, false) => wgpu::TextureFormat::Rgba8UnormSrgb,
+                (_, true) => wgpu::TextureFormat::Bgra8Unorm,
+                (_, false) => wgpu::TextureFormat::Bgra8UnormSrgb,
+            };
             warm_frame(gpu, renderer, format, srgb, size, &instances);
             crate::marks::mark("gpu.window.warmed");
         };
@@ -482,7 +487,7 @@ impl Host {
                 return self.fail_surface("the GPU device was lost before handover".into(), tries);
             }
         }
-        let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
+        let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| crate::gpu::fallback::is_software_adapter(&gpu.adapter.get_info()));
         if on_software && let Some(w) = self.win.as_mut() { w.surface_retries.note_software(); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
         self.wayland_backdrop_ready();

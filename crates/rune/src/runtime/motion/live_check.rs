@@ -93,13 +93,19 @@ impl RuntimeCore {
     pub(in crate::runtime) fn compare_live_check(&mut self, check: Option<(String, ViewPrint)>) {
         let Some((handler, before)) = check else { return };
         let Some(d) = before.first_difference(&self.view_print()) else { return };
-        let head = format!("rune: {handler} called Tx::live_only, but the view built something else after it: {} of {:?}", d.what, d.path);
-        if self.frame.live_only_warnings.iter().any(|w| w.starts_with(&head)) { return; }
-        let values = d.values.map(|(was, now)| format!(" went from {was} to {now}")).unwrap_or_default();
-        let warning = format!(
-            "{head}{values}. The handler may have changed state the view reads, which stays stale until another event \
+        use std::fmt::Write as _;
+        let mut warning = format!(
+            "rune: {handler} called Tx::live_only, but the view built something else after it: {} of {:?}",
+            d.what, d.path
+        );
+        if self.frame.live_only_warnings.iter().any(|w| w.starts_with(&warning)) { return; }
+        if let Some((was, now)) = d.values {
+            write!(&mut warning, " went from {was} to {now}").ok();
+        }
+        warning.push_str(
+            ". The handler may have changed state the view reads, which stays stale until another event \
              commits. Set only Live values in a live-only handler; for a time-dependent view, disable this heuristic \
-             with check_live_only(false)."
+             with check_live_only(false).",
         );
         eprintln!("{warning}");
         self.frame.live_only_warnings.push(warning);
@@ -167,26 +173,52 @@ fn key(f: impl FnOnce(&mut std::hash::DefaultHasher)) -> u64 {
 }
 
 #[cfg(debug_assertions)]
-fn bits(xs: &[f32]) -> Vec<u32> {
-    xs.iter().map(|x| x.to_bits()).collect()
+fn bits<const N: usize>(xs: &[f32; N]) -> [u32; N] {
+    xs.map(f32::to_bits)
 }
 
 #[cfg(debug_assertions)]
-fn rgba(c: Color) -> Vec<u32> {
+fn rgba(c: Color) -> [u32; 4] {
     bits(&[c.r, c.g, c.b, c.a])
+}
+
+#[cfg(debug_assertions)]
+struct ColorHex(Color);
+
+#[cfg(debug_assertions)]
+impl std::fmt::Display for ColorHex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let byte = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        write!(
+            f,
+            "#{:02x}{:02x}{:02x}{:02x}",
+            byte(srgb_encode(self.0.r)),
+            byte(srgb_encode(self.0.g)),
+            byte(srgb_encode(self.0.b)),
+            byte(self.0.a),
+        )
+    }
 }
 
 /// `#rrggbbaa` in sRGB.
 #[cfg(debug_assertions)]
 fn colour(c: Color) -> String {
-    let byte = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}{:02x}", byte(srgb_encode(c.r)), byte(srgb_encode(c.g)), byte(srgb_encode(c.b)), byte(c.a))
+    ColorHex(c).to_string()
 }
 
 #[cfg(debug_assertions)]
 fn points(xs: &[f32]) -> String {
-    let xs: Vec<String> = xs.iter().map(|x| format!("{x:.1}")).collect();
-    format!("[{}]", xs.join(", "))
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(xs.len() * 6 + 2);
+    out.push('[');
+    for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write!(&mut out, "{x:.1}").ok();
+    }
+    out.push(']');
+    out
 }
 
 #[cfg(debug_assertions)]
@@ -194,9 +226,20 @@ fn snippet_str(t: &TextSpec, content: &str) -> String {
     if t.redacted { return "[redacted]".into(); }
     if t.cold.live.is_some() { return "(live)".into(); }
     const MAX: usize = 40;
-    match content.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{:?}", format!("{}…", &content[..at])),
-        None => format!("{:?}", content),
+    let cut = if content.is_ascii() {
+        (content.len() > MAX).then_some(MAX)
+    } else {
+        content.char_indices().nth(MAX).map(|(at, _)| at)
+    };
+    match cut {
+        Some(at) => {
+            let mut out = format!("{:?}", &content[..at]);
+            out.pop();
+            out.push('…');
+            out.push('"');
+            out
+        }
+        None => format!("{content:?}"),
     }
 }
 
@@ -207,8 +250,8 @@ impl NodePrint {
         type Part = (&'static str, fn(&NodePrint) -> u64, fn(&NodePrint) -> String);
         let parts: [Part; 5] = [
             ("layout rect", |n| key(|h| bits(&n.target).hash(h)), |n| points(&n.target)),
-            ("fill", |n| key(|h| n.fill.map(rgba).hash(h)), |n| n.fill.map_or("(live)".into(), colour)),
-            ("border", |n| key(|h| (rgba(n.border.0), n.border.1.to_bits()).hash(h)), |n| format!("{} {:.1}pt", colour(n.border.0), n.border.1)),
+            ("fill", |n| key(|h| n.fill.map(rgba).hash(h)), |n| n.fill.map_or_else(|| "(live)".into(), colour)),
+            ("border", |n| key(|h| (rgba(n.border.0), n.border.1.to_bits()).hash(h)), |n| format!("{} {:.1}pt", ColorHex(n.border.0), n.border.1)),
             ("opacity", |n| key(|h| n.opacity.to_bits().hash(h)), |n| format!("{:.3}", n.opacity)),
             ("radius", |n| key(|h| bits(&n.radius).hash(h)), |n| points(&n.radius)),
         ];
@@ -221,7 +264,7 @@ impl NodePrint {
             (Some(a), Some(b)) => (a, b),
             (a, b) => {
                 let show = |t: &Option<crate::cold::SharedBox<TextSpec>>, inp: Option<&str>| {
-                    t.as_ref().map_or("no text".into(), |t| snippet_str(t, inp.unwrap_or(t.content.as_str())))
+                    t.as_ref().map_or_else(|| "no text".into(), |t| snippet_str(t, inp.unwrap_or(t.content.as_str())))
                 };
                 return Some(Difference { path: self.path.clone(), what: "text", values: Some((show(a, self.input_text.as_deref()), show(b, now.input_text.as_deref()))) });
             }

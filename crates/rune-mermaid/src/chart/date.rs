@@ -2,6 +2,8 @@
 //! 1970-01-01 00:00. Dates read with a dayjs-style `dateFormat` and print with a d3-style
 //! `axisFormat`.
 
+use std::fmt::Write;
+
 const SEC: f64 = 1000.0;
 const MIN: f64 = 60.0 * SEC;
 const HOUR: f64 = 60.0 * MIN;
@@ -131,13 +133,11 @@ fn with_format(s: &str, format: &str) -> Option<f64> {
             "YYYY" => y = number(&mut rest, 4)?,
             "YY" => y = 2000 + number(&mut rest, 2)?,
             "MMMM" | "MMM" => {
-                let lower = rest.to_ascii_lowercase();
                 let (m, len) = MONTHS.iter().enumerate().find_map(|(k, name)| {
-                    let name = name.to_ascii_lowercase();
-                    if lower.starts_with(&name) {
+                    if rest.get(..name.len()).is_some_and(|s| s.eq_ignore_ascii_case(name)) {
                         Some((k, name.len()))
                     } else {
-                        lower.starts_with(&name[..3]).then_some((k, 3))
+                        rest.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(&name[..3])).then_some((k, 3))
                     }
                 })?;
                 mo = m as u32 + 1;
@@ -154,11 +154,13 @@ fn with_format(s: &str, format: &str) -> Option<f64> {
             "ss" | "s" => sec = number(&mut rest, 2)? as u32,
             "SSS" => ms = number(&mut rest, 3)? as u32,
             _ => {
-                let lower = rest.get(..2)?.to_ascii_lowercase();
-                pm = Some(match lower.as_str() {
-                    "am" => false,
-                    "pm" => true,
-                    _ => return None,
+                let head = rest.get(..2)?;
+                pm = Some(if head.eq_ignore_ascii_case("am") {
+                    false
+                } else if head.eq_ignore_ascii_case("pm") {
+                    true
+                } else {
+                    return None;
                 });
                 rest = &rest[2..];
             }
@@ -218,7 +220,7 @@ pub(crate) fn span(s: &str) -> Option<Span> {
 /// `-`, `_` or `0` after `%` for no, space or zero padding.
 pub(crate) fn format(t: f64, fmt: &str) -> String {
     let f = fields(t);
-    let mut out = String::new();
+    let mut out = String::with_capacity(fmt.len() + 16);
     let mut chars = fmt.chars();
     while let Some(c) = chars.next() {
         if c != '%' {
@@ -235,11 +237,16 @@ pub(crate) fn format(t: f64, fmt: &str) -> String {
             _ => None,
         };
         let num = |out: &mut String, v: i64, width: usize, default: char| match pad.unwrap_or(default) {
-            '-' => out.push_str(&v.to_string()),
-            '_' => out.push_str(&format!("{v:>width$}")),
-            _ => out.push_str(&format!("{v:0width$}")),
+            '-' => {
+                write!(out, "{v}").ok();
+            }
+            '_' => {
+                write!(out, "{v:>width$}").ok();
+            }
+            _ => {
+                write!(out, "{v:0width$}").ok();
+            }
         };
-        let doy = days_from_civil(f.y, f.mo, f.d) - days_from_civil(f.y, 1, 1) + 1;
         match code {
             'Y' => num(&mut out, f.y, 4, '0'),
             'y' => num(&mut out, f.y.rem_euclid(100), 2, '0'),
@@ -251,7 +258,10 @@ pub(crate) fn format(t: f64, fmt: &str) -> String {
             'M' => num(&mut out, f.mi as i64, 2, '0'),
             'S' => num(&mut out, f.s as i64, 2, '0'),
             'L' => num(&mut out, f.ms as i64, 3, '0'),
-            'j' => num(&mut out, doy, 3, '0'),
+            'j' => {
+                let doy = days_from_civil(f.y, f.mo, f.d) - days_from_civil(f.y, 1, 1) + 1;
+                num(&mut out, doy, 3, '0');
+            }
             'p' => out.push_str(if f.h < 12 { "AM" } else { "PM" }),
             'b' => out.push_str(&MONTHS[f.mo as usize - 1][..3]),
             'B' => out.push_str(MONTHS[f.mo as usize - 1]),

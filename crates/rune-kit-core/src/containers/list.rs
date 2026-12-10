@@ -113,15 +113,15 @@ impl List {
         let c = &k.c;
         let item_font = k.text(TextStyle::new(14.0, 500.0).lh(21.0));
         let mut root = col().w_full().gap(12.0);
-        if let Some((edit, placeholder)) = &self.search {
-            let mut input = text_input(edit, k.text(TextStyle::new(14.0, 400.0).lh(20.0)))
+        if let Some((edit, placeholder)) = self.search {
+            let mut input = text_input(&edit, k.text(TextStyle::new(14.0, 400.0).lh(20.0)))
                 .single_line()
                 .key("input")
                 .label(placeholder.clone())
                 .grow(1.0)
                 .shrink()
                 .color(c.text_strong)
-                .placeholder(placeholder.clone(), c.text_weak);
+                .placeholder(placeholder, c.text_weak);
             if let Some(f) = self.edit {
                 input = f(input);
             }
@@ -161,16 +161,18 @@ impl List {
         // Each row's place in its group of consecutive rows, which a reader counts as one set.
         let mut places = vec![(0, 0); n];
         let mut start = 0;
+        let mut group_count = 0;
         for i in 1..=n {
             if i == n || self.items[i].group != self.items[start].group {
                 for (k, j) in (start..i).enumerate() {
                     places[j] = (k + 1, i - start);
                 }
+                group_count += 1;
                 start = i;
             }
         }
         let mut group_el: Option<(Option<String>, El)> = None;
-        let mut groups = Vec::new();
+        let mut groups = Vec::with_capacity(group_count + usize::from(self.add.is_some()));
         for (i, item) in self.items.into_iter().enumerate() {
             if group_el.as_ref().is_none_or(|(g, _)| *g != item.group) {
                 if let Some(g) = group_el.take() {
@@ -186,7 +188,7 @@ impl List {
                             ).a11y_hidden(),
                         );
                 }
-                group_el = Some((item.group.clone(), g));
+                group_el = Some((item.group, g));
             }
             let active = self.active == Some(i);
             let pressable = !item.actions.is_empty();

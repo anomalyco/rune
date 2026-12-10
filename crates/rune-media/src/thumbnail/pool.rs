@@ -11,7 +11,7 @@ use super::request::{
 use crate::lock::lock;
 use crate::video::WakerSlot;
 use std::cmp::{Ordering as CmpOrdering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,7 +82,7 @@ pub(super) struct PoolInner {
     pub(super) factory: Arc<dyn GopDecoderFactory>,
     queue: Mutex<QueueState>,
     scopes: Mutex<HashMap<StripScopeId, Arc<AtomicU64>>>,
-    idle_decoders: Mutex<Vec<IdleDecoder>>,
+    idle_decoders: Mutex<VecDeque<IdleDecoder>>,
     shutdown: AtomicBool,
     global_generation: Arc<AtomicU64>,
     total_batches_submitted: AtomicU64,
@@ -110,7 +110,7 @@ impl PoolInner {
             return None;
         }
         let pos = idle.iter().rposition(|entry| entry.asset_id == asset_id)?;
-        Some(idle.remove(pos).session)
+        idle.remove(pos).map(|entry| entry.session)
     }
 
     pub(super) fn checkin_decoder(
@@ -128,15 +128,19 @@ impl PoolInner {
             if self.shutdown.load(Ordering::SeqCst) {
                 Some(session)
             } else {
-                idle.push(IdleDecoder { asset_id, session });
-                if idle.len() > max_idle { Some(idle.remove(0).session) } else { None }
+                idle.push_back(IdleDecoder { asset_id, session });
+                if idle.len() > max_idle {
+                    idle.pop_front().map(|entry| entry.session)
+                } else {
+                    None
+                }
             }
         };
         drop(dropped_session);
     }
 
     fn clear_idle_decoders(&self) -> usize {
-        let drained: Vec<IdleDecoder> = {
+        let drained: VecDeque<IdleDecoder> = {
             let mut idle = lock(&self.idle_decoders);
             std::mem::take(&mut *idle)
         };
@@ -147,14 +151,14 @@ impl PoolInner {
 
     fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let drained_batches: Vec<Arc<BatchState>> = {
+        let drained_heap = {
             let mut q = lock(&self.queue);
             q.shutdown = true;
-            std::mem::take(&mut q.heap).into_iter().map(|item| item.batch).collect()
+            std::mem::take(&mut q.heap)
         };
         let _ = self.global_generation.fetch_add(1, Ordering::AcqRel);
-        for batch in drained_batches {
-            batch.cancel_if_queued();
+        for item in drained_heap {
+            item.batch.cancel_if_queued();
         }
         let _ = self.clear_idle_decoders();
     }
@@ -237,7 +241,7 @@ impl ThumbnailStripPool {
             factory,
             queue: Mutex::new(QueueState::new()),
             scopes: Mutex::new(HashMap::new()),
-            idle_decoders: Mutex::new(Vec::new()),
+            idle_decoders: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
             global_generation: Arc::new(AtomicU64::new(0)),
             total_batches_submitted: AtomicU64::new(0),
@@ -318,7 +322,9 @@ impl ThumbnailStripPool {
             let mut idx = 0usize;
             while idx < idle.len() {
                 if idle[idx].asset_id == asset_id {
-                    removed.push(idle.remove(idx).session);
+                    if let Some(entry) = idle.remove(idx) {
+                        removed.push(entry.session);
+                    }
                 } else {
                     idx += 1;
                 }

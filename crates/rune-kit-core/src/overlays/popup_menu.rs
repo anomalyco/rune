@@ -3,6 +3,7 @@
 
 use std::borrow::Borrow;
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use rune::{PopupAnchor, PopupEntry, PopupMenuRequest, Tx};
@@ -12,11 +13,15 @@ use super::overlay::Placement;
 
 type ResolveFn<S> = Rc<dyn Fn(&mut S, Option<&str>, &mut Tx)>;
 
-fn path_slug(path: &[usize]) -> String {
-    let mut out = String::new();
+fn sub_menu_key(menu_key: &str, path: &[usize]) -> String {
+    let mut out = String::with_capacity(menu_key.len() + 5 + path.len() * 3);
+    out.push_str(menu_key);
+    out.push_str("-sub-");
     for (i, idx) in path.iter().enumerate() {
-        if i > 0 { out.push('-'); }
-        out.push_str(&idx.to_string());
+        if i > 0 {
+            out.push('-');
+        }
+        write!(out, "{idx}").ok();
     }
     out
 }
@@ -57,13 +62,15 @@ fn map_entries<S: 'static>(
                 MenuEntry::item(row)
             }
             PopupEntry::Submenu { title, menu, enabled, .. } => {
-                let mut path = prefix.to_vec();
+                let mut path = Vec::with_capacity(prefix.len() + 1);
+                path.extend_from_slice(prefix);
                 path.push(idx);
                 let is_open = *enabled && current_open.starts_with(&path);
                 let sub_entries = map_entries(menu_key, menu.entries(), &path, current_open, open_path, on_resolve);
-                let sub_key = format!("{menu_key}-sub-{}", path_slug(&path));
+                let sub_key = sub_menu_key(menu_key, &path);
+                let path: Rc<[usize]> = Rc::from(path);
                 let toggle_open = Rc::clone(open_path);
-                let toggle_path = path.clone();
+                let toggle_path = Rc::clone(&path);
                 let click_open = Rc::clone(open_path);
                 let click_path = path;
                 let mut row = MenuItem::new(title)
@@ -77,7 +84,8 @@ fn map_entries<S: 'static>(
                     .on_submenu(move |_: &mut S, open: bool| {
                         let mut cur = toggle_open.borrow_mut();
                         if open {
-                            *cur = toggle_path.clone();
+                            cur.clear();
+                            cur.extend_from_slice(&toggle_path);
                         } else if cur.starts_with(&toggle_path) {
                             cur.truncate(toggle_path.len() - 1);
                         }
@@ -87,7 +95,8 @@ fn map_entries<S: 'static>(
                         if cur.starts_with(&click_path) {
                             cur.truncate(click_path.len() - 1);
                         } else {
-                            *cur = click_path.clone();
+                            cur.clear();
+                            cur.extend_from_slice(&click_path);
                         }
                     });
                 MenuEntry::item(row)

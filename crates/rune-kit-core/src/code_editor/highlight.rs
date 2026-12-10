@@ -44,6 +44,7 @@ thread_local! {
     // Pure font-independent resolved highlight spans shared across windows; rested once all runtimes rest.
     static SPAN_CACHE: RefCell<Budget<u64, SpanEntry>> = {
         rune::register_thread_rest_hook(rest_span_cache);
+        rune::register_thread_trim_hook(trim_span_cache);
         RefCell::new(Budget::with_gauge(SPAN_CACHE_BYTES, &crate::syntax::SYNTAX_GAUGE))
     };
 }
@@ -52,6 +53,16 @@ fn rest_span_cache() {
     SPAN_CACHE.try_with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() {
             c.rest();
+        }
+    }).ok();
+}
+
+/// Soft-trims the resolved code-editor syntax span cache on this thread, sweeping stale entries
+/// and shrinking sparse backing capacity while preserving live sibling windows.
+fn trim_span_cache() {
+    SPAN_CACHE.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            c.trim_unused();
         }
     }).ok();
 }

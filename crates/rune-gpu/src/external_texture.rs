@@ -317,7 +317,9 @@ pub(crate) fn validate_bind_group_layout_entry(
     if !matches!(entry.ty, wgpu::BindingType::ExternalTexture) {
         return Ok(());
     }
-    require_feature(device_features, &format!("{label} (binding {})", entry.binding))?;
+    if !device_features.contains(wgpu::Features::EXTERNAL_TEXTURE) {
+        require_feature(device_features, &format!("{label} (binding {})", entry.binding))?;
+    }
     if entry.count.is_some() {
         return Err(format!(
             "{label}: binding {} binding arrays of external textures are not supported",

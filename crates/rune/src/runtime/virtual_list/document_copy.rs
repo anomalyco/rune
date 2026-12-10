@@ -23,16 +23,15 @@ struct ResolvedVirtualEnds {
     inner_selection_copy: bool,
 }
 
-fn relative_path(path: &str, base: Option<&str>) -> Box<str> {
-    match base {
-        Some(b) if b == path => Box::<str>::from(""),
-        Some(b) => path
-            .strip_prefix(b)
-            .and_then(|p| p.strip_prefix('/'))
-            .unwrap_or(path)
-            .into(),
-        None => path.into(),
+fn strip_relative_path(mut path: String, base: Option<&str>) -> Box<str> {
+    if let Some(b) = base {
+        if path == b {
+            path.clear();
+        } else if path.as_bytes().get(b.len()) == Some(&b'/') && path.starts_with(b) {
+            path.drain(..=b.len());
+        }
     }
+    path.into_boxed_str()
 }
 
 impl TreeState {
@@ -256,7 +255,7 @@ impl RuntimeCore {
             start: resolved.start,
             end: resolved.end,
             backward: resolved.backward,
-            list_path: relative_path(&resolved.list_path, base_path),
+            list_path: strip_relative_path(resolved.list_path, base_path),
         })
     }
 
@@ -275,7 +274,7 @@ impl RuntimeCore {
             start: resolved.start,
             end: resolved.end,
             backward: resolved.backward,
-            list_path: relative_path(&resolved.list_path, Some(self.tree.nodes[p].path.as_str())),
+            list_path: strip_relative_path(resolved.list_path, Some(self.tree.nodes[p].path.as_str())),
         };
         (provider.call)(&range)
     }
@@ -325,7 +324,7 @@ impl RuntimeCore {
                 start: resolved.start,
                 end: resolved.end,
                 backward: resolved.backward,
-                list_path: relative_path(&resolved.list_path, Some(self.tree.nodes[p].path.as_str())),
+                list_path: strip_relative_path(resolved.list_path, Some(self.tree.nodes[p].path.as_str())),
             };
             return Some(LazyVirtualSelection::with_provider(range, provider, endpoints, has_middle));
         }

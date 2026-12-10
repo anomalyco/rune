@@ -32,6 +32,7 @@ use control::{Control, Effect, Event, FakeSession, Phase, Source};
 use rune_core::live::Live;
 use rune_core::machine::Attempt;
 use rune_core::time::Instant;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -267,9 +268,18 @@ impl Recorder {
     /// the next start. Passing an empty or whitespace-only string resets to the system default
     /// input device.
     pub fn device_id(self, id: impl Into<String>) -> Self {
-        let cleaned: String = id.into().chars().filter(|&c| c != '\0').collect();
+        let mut cleaned = id.into();
+        if cleaned.as_bytes().contains(&0) {
+            cleaned.retain(|c| c != '\0');
+        }
         let trimmed = cleaned.trim();
-        lock(&self.shared.opts).device_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        lock(&self.shared.opts).device_id = if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == cleaned.len() {
+            Some(cleaned)
+        } else {
+            Some(trimmed.to_owned())
+        };
         self
     }
     /// The configured input device ID, or `None` when using the system default input.
@@ -428,14 +438,13 @@ impl Shared {
     /// device and its answer happen under one lock, so no other event lands between them.
     /// Call with no locks held; the caller settles.
     fn apply(self: &Arc<Self>, event: Event) -> Option<Result<Recording, String>> {
-        let mut events = vec![event];
+        let mut events = VecDeque::from([event]);
         let mut reply = None;
         while !events.is_empty() {
             let mut unlocked = Vec::new();
             {
                 let mut c = lock(&self.ctl);
-                while !events.is_empty() {
-                    let event = events.remove(0);
+                while let Some(event) = events.pop_front() {
                     let now = c.now();
                     for effect in c.step(event, now) {
                         match effect {
@@ -446,7 +455,7 @@ impl Shared {
                                 Some(mic) => unlocked.push(Unlocked::OpenFake { attempt, mic, path: c.path.clone() }),
                                 None => {
                                     let opts = lock(&self.opts).clone();
-                                    events.push(Event::DeviceOpened { attempt, opened: backend::start(self, attempt, &c.path, &opts) });
+                                    events.push_back(Event::DeviceOpened { attempt, opened: backend::start(self, attempt, &c.path, &opts) });
                                 }
                             },
                             Effect::FollowHeadless => self.follow_headless(),

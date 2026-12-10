@@ -55,7 +55,9 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
     };
     if !closers.is_empty() {
         let kept = src[..cut].trim_end();
-        let view = format!("{kept}{closers}");
+        let mut view = String::with_capacity(kept.len() + closers.len());
+        view.push_str(kept);
+        view.push_str(&closers);
         let (mut doc, has_ref, _) = parse_doc_with_refs(&view, dialect);
         let added = kept.len()..view.len();
         if !markers.iter().chain([&added]).any(|r| doc.5.iter().any(|m| shows(m, r))) {
@@ -71,7 +73,10 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
     }
     // Leaving markers out of a header's last cell (`| a | *`) left that cell out too: keep it,
     // empty, so the table keeps its columns.
-    let (doc, pipe_has_ref, _) = parse_doc_with_refs(&format!("{}|", &src[..cut]), dialect);
+    let mut with_pipe = String::with_capacity(cut + 1);
+    with_pipe.push_str(&src[..cut]);
+    with_pipe.push('|');
+    let (doc, pipe_has_ref, _) = parse_doc_with_refs(&with_pipe, dialect);
     if columns(&doc) >= columns(&raw) {
         (doc, raw_has_ref_def || pipe_has_ref, patch_start)
     } else {
@@ -98,7 +103,7 @@ fn held_table(src: &str, tail: Tail, last: Option<&Block>) -> Option<usize> {
     let open = body.len() == src.len();
     let start = |end: usize| body[..end].rfind('\n').map_or(0, |i| i + 1);
     let piped = |line: &str| line.trim_start().starts_with('|');
-    let delim = |line: &str| line.trim().chars().all(|c| "|:- ".contains(c));
+    let delim = |line: &str| line.trim().bytes().all(|b| matches!(b, b'|' | b':' | b'-' | b' '));
     // The `|` line above `at`, when it starts a block of them, and so may be a header.
     let header = |at: usize| {
         let s = start(at.checked_sub(1)?);
@@ -270,7 +275,7 @@ fn close_tail(run: &str, base: usize, scope: Scope) -> Option<Patch> {
         }
     }
     let mut closers = String::new();
-    let mut markers = Vec::new();
+    let mut markers = Vec::with_capacity(stack.len() + usize::from(code.is_some()));
     if let Some((at, n)) = code {
         // A span's content loses one space at each end only when it has both.
         if run[at + n..cut].starts_with(' ') {
@@ -315,7 +320,7 @@ fn closing_ticks(b: &[u8], mut from: usize, n: usize) -> Option<usize> {
 fn url_at(run: &str, i: usize) -> bool {
     let rest = &run[i..];
     (rest.starts_with("https://") || rest.starts_with("http://") || rest.starts_with("www."))
-        && run[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || "(<[".contains(c))
+        && run[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '<' | '['))
 }
 
 fn space(c: Option<char>) -> bool {

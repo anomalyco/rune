@@ -192,9 +192,14 @@ impl SeatKeymap {
             let state_utf8 = xkb.key_get_utf8(code);
             let sym_utf8 = xkb::keysym_to_utf8(sym);
             let text = physical_text(pressed, &ComposeOutcome::Nothing, &state_utf8, &sym_utf8);
-            let unmodified = base_sym
-                .map(xkb::keysym_to_utf8)
-                .filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
+            let unmodified = base_sym.map(xkb::keysym_to_utf8).filter(|t| {
+                !t.is_empty()
+                    && !if t.is_ascii() {
+                        t.as_bytes().iter().any(u8::is_ascii_control)
+                    } else {
+                        t.chars().any(char::is_control)
+                    }
+            });
             let consumed_mods =
                 crate::window::consumed_from(false, mods, text.as_deref(), unmodified.as_deref());
             let logical =
@@ -300,8 +305,9 @@ fn fallback_key_from_physical(
             ch
         };
         let s = out_ch.to_string();
-        let logical = key_event_from(None, ch as u32, s.clone(), mods, Some(code));
-        return (logical, pressed.then_some(s));
+        let text = pressed.then(|| s.clone());
+        let logical = key_event_from(None, ch as u32, s, mods, Some(code));
+        return (logical, text);
     }
     (None, None)
 }

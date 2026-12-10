@@ -28,7 +28,9 @@ pub(crate) fn ime_core(rt: &mut RuntimeCore, select: Option<Range<usize>>, ime: 
 enum ImeAllowed {
     #[default]
     Disabled,
-    Enabled { sent: Option<([f32; 4], f32)> },
+    Enabled {
+        sent: Option<([f32; 4], f32)>,
+    },
 }
 
 /// Last input-method availability state reported by the host platform (`Ime::Enabled` /
@@ -63,13 +65,24 @@ pub(crate) struct ImeSync {
     /// Last IME purpose published to the host window, or `None` when unknown after `clear()`.
     purpose: Option<crate::ImePurpose>,
     dead_key: dead_key::State,
-    focus_gen: Option<u64>,
-    composing: bool,
+    focus_gen: u64,
+    /// Packed `FLAG_COMPOSING | FLAG_HAS_FOCUS_GEN` flags so `focus_gen` avoids 8 B `Option<u64>` padding.
+    flags: u8,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ImeSync>() == 40);
 
 impl Default for ImeSync {
     fn default() -> Self {
-        Self { allowed: ImeAllowed::Disabled, platform: PlatformIme::Disabled, purpose: Some(crate::ImePurpose::Normal), dead_key: Default::default(), focus_gen: None, composing: false }
+        Self {
+            allowed: ImeAllowed::Disabled,
+            platform: PlatformIme::Disabled,
+            purpose: Some(crate::ImePurpose::Normal),
+            dead_key: Default::default(),
+            focus_gen: 0,
+            flags: 0,
+        }
     }
 }
 
@@ -83,14 +96,54 @@ pub(crate) struct ImeStep {
     pub(crate) cursor_area: Option<[f32; 4]>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl ImeSync {
+    const FLAG_COMPOSING: u8 = 1 << 0;
+    const FLAG_HAS_FOCUS_GEN: u8 = 1 << 1;
+
+    #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn is_enabled(self) -> bool { matches!(self.allowed, ImeAllowed::Enabled { .. }) }
+    const fn composing(self) -> bool {
+        (self.flags & Self::FLAG_COMPOSING) != 0
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn set_composing(&mut self, on: bool) {
+        if on {
+            self.flags |= Self::FLAG_COMPOSING;
+        } else {
+            self.flags &= !Self::FLAG_COMPOSING;
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn replace_focus_gen(&mut self, next: u64) -> Option<u64> {
+        let had = (self.flags & Self::FLAG_HAS_FOCUS_GEN) != 0;
+        let prev = self.focus_gen;
+        self.focus_gen = next;
+        self.flags |= Self::FLAG_HAS_FOCUS_GEN;
+        had.then_some(prev)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn is_enabled(self) -> bool {
+        matches!(self.allowed, ImeAllowed::Enabled { .. })
+    }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn clear(&mut self) {
-        let purpose = (self.purpose == Some(crate::ImePurpose::Normal)).then_some(crate::ImePurpose::Normal);
-        *self = Self { allowed: ImeAllowed::Disabled, platform: PlatformIme::Disabled, purpose, dead_key: Default::default(), focus_gen: self.focus_gen, composing: false };
+        let purpose =
+            (self.purpose == Some(crate::ImePurpose::Normal)).then_some(crate::ImePurpose::Normal);
+        *self = Self {
+            allowed: ImeAllowed::Disabled,
+            platform: PlatformIme::Disabled,
+            purpose,
+            dead_key: Default::default(),
+            focus_gen: self.focus_gen,
+            flags: self.flags & Self::FLAG_HAS_FOCUS_GEN,
+        };
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -99,19 +152,31 @@ impl ImeSync {
     }
 
     #[cfg(test)]
-    pub(crate) fn step_dead_key_parts(&mut self, logical: &winit::keyboard::Key, text: Option<&str>, pressed: bool, repeat: bool) -> bool {
+    pub(crate) fn step_dead_key_parts(
+        &mut self,
+        logical: &winit::keyboard::Key,
+        text: Option<&str>,
+        pressed: bool,
+        repeat: bool,
+    ) -> bool {
         let has_printable = text.is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control));
         let ev = dead_key::classify(logical, has_printable, pressed, repeat);
-        dead_key::step(&mut self.dead_key, ev).into_iter().any(|e| e == dead_key::Effect::SwallowEscape)
+        dead_key::step(&mut self.dead_key, ev)
+            .into_iter()
+            .any(|e| e == dead_key::Effect::SwallowEscape)
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn reset_dead_key(&mut self) { self.dead_key.reset(); }
+    pub(crate) fn reset_dead_key(&mut self) {
+        self.dead_key.reset();
+    }
 
     /// Drops the last-sent cursor area while keeping the current enabled state.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn invalidate_area(&mut self) {
-        if let ImeAllowed::Enabled { sent } = &mut self.allowed { *sent = None; }
+        if let ImeAllowed::Enabled { sent } = &mut self.allowed {
+            *sent = None;
+        }
     }
 
     /// Records a delivered IME event so same-turn focus moves or field unmounts preserve
@@ -119,33 +184,60 @@ impl ImeSync {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn note_ime(&mut self, ime: &Ime) {
         match ime {
-            Ime::Preedit(s, ..) => self.composing = !s.is_empty(),
-            Ime::Commit(_) | Ime::Disabled => self.composing = false,
+            Ime::Preedit(s, ..) => self.set_composing(!s.is_empty()),
+            Ime::Commit(_) | Ime::Disabled => self.set_composing(false),
             Ime::Enabled | Ime::Select(_) => {}
         }
     }
 
     /// Advances host IME state for one sync and returns the window calls to issue.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn step(&mut self, reset: bool, area: Option<[f32; 4]>, purpose: crate::ImePurpose, secure_focus: bool, focused: bool, scale: f32) -> ImeStep {
+    pub(crate) fn step(
+        &mut self,
+        reset: bool,
+        area: Option<[f32; 4]>,
+        purpose: crate::ImePurpose,
+        secure_focus: bool,
+        focused: bool,
+        scale: f32,
+    ) -> ImeStep {
         let was_enabled = self.is_enabled();
         let allowed = area.is_some() && !secure_focus && focused;
         let active_reset = reset && (was_enabled || allowed);
         let changed = active_reset || allowed != was_enabled;
         let reset_dk = reset || changed || !focused;
         let cancel_dk = reset_dk && matches!(self.dead_key, dead_key::State::Pending);
-        if reset_dk { self.dead_key.reset(); }
-        if active_reset || !allowed { self.composing = false; }
+        if reset_dk {
+            self.dead_key.reset();
+        }
+        if active_reset || !allowed {
+            self.set_composing(false);
+        }
         let set_allowed = changed.then(|| {
-            self.allowed = if allowed { ImeAllowed::Enabled { sent: None } } else { ImeAllowed::Disabled };
+            self.allowed = if allowed {
+                ImeAllowed::Enabled { sent: None }
+            } else {
+                ImeAllowed::Disabled
+            };
             allowed
         });
-        let set_purpose = (allowed && self.purpose != Some(purpose)).then(|| { self.purpose = Some(purpose); purpose });
+        let set_purpose = (allowed && self.purpose != Some(purpose)).then(|| {
+            self.purpose = Some(purpose);
+            purpose
+        });
         let cursor_area = match (&mut self.allowed, area) {
-            (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, scale)) => { *sent = Some((a, scale)); Some(a) }
+            (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, scale)) => {
+                *sent = Some((a, scale));
+                Some(a)
+            }
             _ => None,
         };
-        ImeStep { cancel: active_reset || cancel_dk, set_allowed, set_purpose, cursor_area }
+        ImeStep {
+            cancel: active_reset || cancel_dk,
+            set_allowed,
+            set_purpose,
+            cursor_area,
+        }
     }
 }
 
@@ -159,11 +251,21 @@ pub(crate) fn reset_dead_keys_on_pointer_press(
     focused: bool,
 ) {
     ime_state.reset_dead_key();
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
     if focused {
         window.reset_dead_keys();
     }
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )))]
     let (_window, _focused) = (window, focused);
 }
 
@@ -192,24 +294,30 @@ pub(crate) fn ime_event_core(
     select: Option<Range<usize>>,
     event: Ime,
 ) -> ImeOutcome {
-    let composing = ime_state.composing || rt.has_active_or_queued_ime_composition();
+    let composing = ime_state.composing() || rt.has_active_or_queued_ime_composition();
     match &event {
         Ime::Preedit(s, ..) | Ime::Commit(s) if s.is_empty() && select.is_none() => {
             if !composing {
-                ime_state.composing = false;
+                ime_state.set_composing(false);
                 return ImeOutcome::default();
             }
             ime_state.reset_dead_key();
             ime_state.note_ime(&event);
             ime_core(rt, None, event);
-            ImeOutcome { redraw: true, sync_area: false }
+            ImeOutcome {
+                redraw: true,
+                sync_area: false,
+            }
         }
         Ime::Preedit(..) | Ime::Commit(_) | Ime::Select(_) => {
             ime_state.reset_dead_key();
             ime_state.platform = PlatformIme::Enabled;
             ime_state.note_ime(&event);
             ime_core(rt, select, event);
-            ImeOutcome { redraw: true, sync_area: false }
+            ImeOutcome {
+                redraw: true,
+                sync_area: false,
+            }
         }
         Ime::Enabled => {
             let changed = ime_state.platform != PlatformIme::Enabled;
@@ -221,9 +329,15 @@ pub(crate) fn ime_event_core(
             ime_state.invalidate_area();
             if has_on_ime {
                 ime_core(rt, None, event);
-                ImeOutcome { redraw: true, sync_area: false }
+                ImeOutcome {
+                    redraw: true,
+                    sync_area: false,
+                }
             } else {
-                ImeOutcome { redraw: false, sync_area: ime_state.is_enabled() }
+                ImeOutcome {
+                    redraw: false,
+                    sync_area: ime_state.is_enabled(),
+                }
             }
         }
         Ime::Disabled => {
@@ -237,9 +351,12 @@ pub(crate) fn ime_event_core(
                 ime_state.reset_dead_key();
                 ime_state.note_ime(&event);
                 ime_core(rt, None, event);
-                ImeOutcome { redraw: true, sync_area: false }
+                ImeOutcome {
+                    redraw: true,
+                    sync_area: false,
+                }
             } else {
-                ime_state.composing = false;
+                ime_state.set_composing(false);
                 ImeOutcome::default()
             }
         }
@@ -256,9 +373,16 @@ pub(crate) fn ime(
     ime_state: &mut ImeSync,
     ime: WIme,
 ) -> ImeOutcome {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
     let is_text_event = matches!(ime, WIme::Preedit(..) | WIme::Commit(_));
-    let select = should_take_select(&ime).then(|| crate::platform::ime::take_select(window)).flatten();
+    let select = should_take_select(&ime)
+        .then(|| crate::platform::ime::take_select(window))
+        .flatten();
     let event = match ime {
         WIme::Preedit(s, cur) => {
             let clauses = crate::platform::ime::take_clauses(window, &s);
@@ -269,7 +393,12 @@ pub(crate) fn ime(
         WIme::Disabled => Ime::Disabled,
     };
     let outcome = ime_event_core(rt, has_on_ime, ime_state, select, event);
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
     if outcome.redraw && is_text_event {
         window.reset_dead_keys();
     }
@@ -290,22 +419,40 @@ pub(crate) fn ime_sync_state(rt: &mut RuntimeCore) -> (bool, Option<[f32; 4]>) {
 
 /// Computes the IME sync step for `rt` and advances `ime_state`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime_sync_step(rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) -> ImeStep {
+pub(crate) fn ime_sync_step(
+    rt: &mut RuntimeCore,
+    ime_state: &mut ImeSync,
+    focused: bool,
+) -> ImeStep {
     let (mut reset, area) = ime_sync_state(rt);
     let pointer_pressed = std::mem::take(&mut rt.edit.dead_key_reset);
     let focus_gen = rt.focus_gen();
-    let focus_moved = ime_state.focus_gen.replace(focus_gen).is_some_and(|prev| prev != focus_gen);
-    let had_pending_dead_key = (focus_moved || pointer_pressed)
-        && matches!(ime_state.dead_key, dead_key::State::Pending);
+    let focus_moved = ime_state
+        .replace_focus_gen(focus_gen)
+        .is_some_and(|prev| prev != focus_gen);
+    let had_pending_dead_key =
+        (focus_moved || pointer_pressed) && matches!(ime_state.dead_key, dead_key::State::Pending);
     if focus_moved {
-        reset |= ime_state.composing || had_pending_dead_key;
+        reset |= ime_state.composing() || had_pending_dead_key;
         ime_state.reset_dead_key();
     } else if pointer_pressed {
         ime_state.reset_dead_key();
     }
-    let mut step = ime_state.step(reset, area, rt.edit.ime_purpose, rt.has_secure_focus(), focused, rt.window_scale());
-    if had_pending_dead_key { step.cancel = true; }
-    ime_state.composing = ime_state.is_enabled() && (rt.focused_preedit().is_some() || rt.edit.app_preedit().is_some());
+    let mut step = ime_state.step(
+        reset,
+        area,
+        rt.edit.ime_purpose,
+        rt.has_secure_focus(),
+        focused,
+        rt.window_scale(),
+    );
+    if had_pending_dead_key {
+        step.cancel = true;
+    }
+    ime_state.set_composing(
+        ime_state.is_enabled()
+            && (rt.focused_preedit().is_some() || rt.edit.app_preedit().is_some()),
+    );
     step
 }
 
@@ -353,24 +500,39 @@ pub(crate) enum ImeOp {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn ime_ops(was_enabled: bool, step: ImeStep) -> crate::machine::Effects<ImeOp> {
     let mut ops = crate::machine::Effects::none();
-    if step.cancel { ops.push(ImeOp::Cancel); }
-    if !was_enabled && step.set_allowed != Some(true) { return ops; }
+    if step.cancel {
+        ops.push(ImeOp::Cancel);
+    }
+    if !was_enabled && step.set_allowed != Some(true) {
+        return ops;
+    }
     if let Some(allowed) = step.set_allowed {
-        if !allowed || was_enabled { ops.push(ImeOp::SetAllowed(false)); }
+        if !allowed || was_enabled {
+            ops.push(ImeOp::SetAllowed(false));
+        }
         if allowed {
-            if let Some(purpose) = step.set_purpose { ops.push(ImeOp::SetPurpose(purpose)); }
+            if let Some(purpose) = step.set_purpose {
+                ops.push(ImeOp::SetPurpose(purpose));
+            }
             ops.push(ImeOp::SetAllowed(true));
         }
     } else if let Some(purpose) = step.set_purpose {
         ops.push(ImeOp::SetPurpose(purpose));
     }
-    if let Some(a) = step.cursor_area { ops.push(ImeOp::SetCursorArea(a)); }
+    if let Some(a) = step.cursor_area {
+        ops.push(ImeOp::SetCursorArea(a));
+    }
     ops
 }
 
 /// Synchronizes a window's OS IME allowance, cursor area, and published text with the runtime.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) {
+pub(crate) fn sync_ime(
+    window: &Window,
+    rt: &mut RuntimeCore,
+    ime_state: &mut ImeSync,
+    focused: bool,
+) {
     let was_enabled = ime_state.is_enabled();
     let step = ime_sync_step(rt, ime_state, focused);
     let ime_allowed = ime_state.is_enabled();

@@ -39,8 +39,16 @@ impl PanAxis {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LongPressPhase {
     Idle,
-    Armed { contact_id: u64, origin: (f32, f32), pos: (f32, f32), deadline: f64 },
-    Ready { pos: (f32, f32), time: f64 },
+    Armed {
+        contact_id: u64,
+        origin: (f32, f32),
+        pos: (f32, f32),
+        deadline: f64,
+    },
+    Ready {
+        pos: (f32, f32),
+        time: f64,
+    },
     Done,
 }
 
@@ -148,7 +156,12 @@ impl ArenaMember for LongPressRecognizer {
                     }
                     ArenaDecision::Pending
                 }
-                LongPressPhase::Armed { contact_id, origin, deadline, .. } => {
+                LongPressPhase::Armed {
+                    contact_id,
+                    origin,
+                    deadline,
+                    ..
+                } => {
                     if contacts.len() > 1 {
                         self.phase = LongPressPhase::Done;
                         return ArenaDecision::Reject;
@@ -172,7 +185,10 @@ impl ArenaMember for LongPressRecognizer {
                                     });
                                     return ArenaDecision::Pending;
                                 }
-                                self.phase = LongPressPhase::Ready { pos: ev.pos, time: ev.time };
+                                self.phase = LongPressPhase::Ready {
+                                    pos: ev.pos,
+                                    time: ev.time,
+                                };
                                 return ArenaDecision::Accept;
                             }
                             self.phase = LongPressPhase::Armed {
@@ -223,8 +239,16 @@ impl ArenaMember for LongPressRecognizer {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PanPhase {
     Idle,
-    Armed { contact_id: u64, origin: (f32, f32) },
-    Active { contact_id: u64, prev: (f32, f32), total: (f32, f32), last_time: f64 },
+    Armed {
+        contact_id: u64,
+        origin: (f32, f32),
+    },
+    Active {
+        contact_id: u64,
+        prev: (f32, f32),
+        total: (f32, f32),
+        last_time: f64,
+    },
     Done,
 }
 
@@ -233,12 +257,15 @@ enum PanPhase {
 pub struct PanRecognizer {
     slop: f32,
     axis: PanAxis,
-    max_contacts: Option<usize>,
+    max_contacts: Option<std::num::NonZeroU32>,
     priority: i32,
     arena_won: bool,
     phase: PanPhase,
     pending_out: Vec<RecognizerOutput>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PanRecognizer>() == 80);
 
 impl Default for PanRecognizer {
     fn default() -> Self {
@@ -285,7 +312,10 @@ impl PanRecognizer {
     /// Optionally rejects while armed if simultaneous contacts exceed `max` (e.g. `Some(1)` to
     /// yield single-finger pan automatically when a second finger lands).
     pub fn with_max_contacts(mut self, max: Option<usize>) -> Self {
-        self.max_contacts = max.map(|m| m.max(1));
+        self.max_contacts = max.map(|m| {
+            std::num::NonZeroU32::new(m.clamp(1, u32::MAX as usize) as u32)
+                .expect("clamped max_contacts >= 1")
+        });
         self
     }
 
@@ -319,7 +349,11 @@ impl PanRecognizer {
             PanAxis::Horizontal => {
                 let (ax, ay) = (dx0.abs(), dy0.abs());
                 if ax > self.slop && ax > ay {
-                    let excess = if dx0 > 0.0 { dx0 - self.slop } else { dx0 + self.slop };
+                    let excess = if dx0 > 0.0 {
+                        dx0 - self.slop
+                    } else {
+                        dx0 + self.slop
+                    };
                     Some(Ok((excess, dy0)))
                 } else if ay > self.slop {
                     Some(Err(()))
@@ -330,7 +364,11 @@ impl PanRecognizer {
             PanAxis::Vertical => {
                 let (ax, ay) = (dx0.abs(), dy0.abs());
                 if ay > self.slop && ay > ax {
-                    let excess = if dy0 > 0.0 { dy0 - self.slop } else { dy0 + self.slop };
+                    let excess = if dy0 > 0.0 {
+                        dy0 - self.slop
+                    } else {
+                        dy0 + self.slop
+                    };
                     Some(Ok((dx0, excess)))
                 } else if ax > self.slop {
                     Some(Err(()))
@@ -363,16 +401,25 @@ impl ArenaMember for PanRecognizer {
         match self.phase {
             PanPhase::Idle => {
                 if ev.kind == ArenaPointerKind::Down {
-                    if self.max_contacts.is_some_and(|m| contacts.len() > m) {
+                    if self
+                        .max_contacts
+                        .is_some_and(|m| contacts.len() > m.get() as usize)
+                    {
                         self.phase = PanPhase::Done;
                         return ArenaDecision::Reject;
                     }
-                    self.phase = PanPhase::Armed { contact_id: ev.contact_id, origin: ev.pos };
+                    self.phase = PanPhase::Armed {
+                        contact_id: ev.contact_id,
+                        origin: ev.pos,
+                    };
                 }
                 ArenaDecision::Pending
             }
             PanPhase::Armed { contact_id, origin } => {
-                if self.max_contacts.is_some_and(|m| contacts.len() > m) {
+                if self
+                    .max_contacts
+                    .is_some_and(|m| contacts.len() > m.get() as usize)
+                {
                     self.phase = PanPhase::Done;
                     return ArenaDecision::Reject;
                 }
@@ -436,7 +483,12 @@ impl ArenaMember for PanRecognizer {
                     ArenaPointerKind::Down => ArenaDecision::Pending,
                 }
             }
-            PanPhase::Active { contact_id, prev, total, .. } => {
+            PanPhase::Active {
+                contact_id,
+                prev,
+                total,
+                ..
+            } => {
                 if ev.contact_id != contact_id {
                     return ArenaDecision::Pending;
                 }
@@ -505,7 +557,13 @@ impl ArenaMember for PanRecognizer {
             ArenaResolution::Cancelled => {
                 self.pending_out.clear();
                 if self.arena_won {
-                    if let PanPhase::Active { prev, total, last_time, .. } = self.phase {
+                    if let PanPhase::Active {
+                        prev,
+                        total,
+                        last_time,
+                        ..
+                    } = self.phase
+                    {
                         out.push(RecognizerOutput::Pan {
                             phase: GesturePhase::Ended,
                             pos: prev,
