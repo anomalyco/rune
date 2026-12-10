@@ -156,7 +156,8 @@ pub(super) fn scrolled(
         let built = text::build_lines_box(view, i, &w);
         let Some(tree) = host.a11y_mut() else { break };
         let old_kids: Vec<AkId> = tree.sent.get(&box_id.0).map(|o| o.children().to_vec()).unwrap_or_default();
-        let new_kids: Vec<AkId> = built.first().map(|(_, b)| b.children().to_vec()).unwrap_or_default();
+        // Borrows the new children in place (no `to_vec`); `built` is moved only after this loop.
+        let new_kids: &[AkId] = built.first().map_or(&[][..], |(_, b)| b.children());
         for old_kid in old_kids {
             if !new_kids.contains(&old_kid) {
                 tree.sent.remove(&old_kid.0);
