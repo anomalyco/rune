@@ -648,3 +648,51 @@ fn short_one_line_streaming_pause_reveals_promptly_without_stalling() {
         }
     }
 }
+
+/// The climb's steady speed with the row held `rem` points short of its target on a steady
+/// `rate` pt/s arrival pace, stepped at 120 Hz: how the pacer would move if that distance held.
+fn climb_speed_at(rem: f32, rate: f32) -> f32 {
+    let mut t = GrowTrack::settled(0.0);
+    t.set_kind(true, false, None);
+    t.target = 1000.0;
+    for _ in 0..120 {
+        for dt in substeps(1.0 / 120.0) {
+            // One steady pace and one steady remaining distance: the pacer's speed is a function
+            // of `rem` at a fixed `rate`, so sweeping `rem` at 120 Hz sweeps that function.
+            t.rate = rate;
+            t.raw_rate = rate;
+            t.h = 1000.0 - rem;
+            t.climb(dt, &edge::FEATHER, false);
+        }
+    }
+    t.v
+}
+
+#[test]
+fn a_steady_climb_passes_the_cushion_edge_without_chattering() {
+    // A steady 45-100 pt/s climb spends its last cushion's worth of distance below `rem == c_eff`.
+    // The speed there must rise monotonically and without a step. A creep slope clamped between
+    // `creep_floor` and `creep_ceil` fell from the arrival rate to ~11-29 pt/s in a single frame at
+    // the edge (a 22-63 pt/s cliff at 90 pt/s), and the controller answered that discontinuity
+    // with a ~10 Hz sliding-mode limit cycle. Swept finely at 120 Hz, the speed never reverses
+    // (no acceleration flips) and never jumps across the edge.
+    for rate in [45.0f32, 60.0, 90.0, 100.0] {
+        let step = 0.1;
+        let mut rem = step;
+        let mut prev = climb_speed_at(rem, rate);
+        while rem < 40.0 {
+            rem += step;
+            let v = climb_speed_at(rem, rate);
+            assert!(
+                v >= prev - 0.3,
+                "{rate} pt/s: climb speed reverses at rem={rem:.1}: {prev:.1} -> {v:.1} pt/s"
+            );
+            assert!(
+                v - prev < 3.0,
+                "{rate} pt/s: climb speed jumps at rem={rem:.1}: {prev:.1} -> {v:.1} pt/s"
+            );
+            prev = v;
+        }
+        assert!(prev > rate, "{rate} pt/s: the climb still climbs at rem=40 pt: {prev:.1} pt/s");
+    }
+}

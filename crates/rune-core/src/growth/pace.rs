@@ -148,13 +148,17 @@ impl GrowTrack {
         let k_floor = 2.0 + (k_p_max - 2.0) * boost.max(short_pull);
         let idle_pull = 1.0 - (rc / 18.0).clamp(0.0, 1.0);
         let creep_floor = (1.45 + (k_p_max - 1.45) * boost) + 4.2 * idle_pull * idle_pull + 3.0 * short_pull;
-        let creep_ceil = creep_floor.max(4.0 + 8.0 * short_pull);
         let k_stream = (rc / 5.0).clamp(k_floor, k_p_max);
+        // Both branches meet at `v_c` on `rem == c_eff`: the reference is C^0-continuous and
+        // strictly monotone across the cushion edge, so a 1-line block wrapping past `22..40 pt`
+        // (or a steady 45-100 pt/s climb) never slides along a clamped slope and chatters.
+        let v_c = v_ff.max(creep_floor * c_eff);
         let v_stream = if rem >= c_eff {
-            v_ff + k_stream * (rem - c_eff)
+            v_c + k_stream * (rem - c_eff)
+        } else if c_eff > 1e-5 {
+            v_c * (rem / c_eff)
         } else {
-            let creep = (v_ff / c_eff.max(1e-3)).clamp(creep_floor, creep_ceil);
-            creep * rem
+            0.0
         };
         let v_land = if superseded {
             (26.0 * rem).max(rc.max(self.v))
