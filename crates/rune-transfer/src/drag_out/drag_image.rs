@@ -1,8 +1,7 @@
 //! The picture a drag shows under the pointer ([`DragImage`]).
 
-use rune_core::color::Color;
 #[cfg(not(target_arch = "wasm32"))]
-use rune_core::color::{srgb_decode, srgb_encode};
+use rune_core::color::{Color, srgb_decode, srgb_encode};
 
 use super::encode_png;
 
