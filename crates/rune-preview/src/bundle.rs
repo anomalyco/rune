@@ -99,7 +99,27 @@ struct AssetPool {
     reused_bytes: u64,
 }
 
+fn with_ascii_lower<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(s);
+    }
+    if s.is_ascii() && s.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..s.len()]) {
+            return f(lower);
+        }
+    }
+    f(&s.to_ascii_lowercase())
+}
+
 impl AssetPool {
+    fn contains_lower_path(&self, path: &str) -> bool {
+        with_ascii_lower(path, |k| self.lower_paths.contains(k))
+    }
+
     fn new() -> Self {
         Self {
             by_digest_ext: BTreeMap::new(),
@@ -136,9 +156,7 @@ impl AssetPool {
         }
         let mut path = hashed_asset_rel_path(&digest, slug, &clean_ext);
         let mut suffix = 1u32;
-        while self.entries.contains_key(&path)
-            || self.lower_paths.contains(&path.to_ascii_lowercase())
-        {
+        while self.entries.contains_key(&path) || self.contains_lower_path(&path) {
             path = hashed_asset_rel_path(&digest, &format!("{slug}-{suffix}"), &clean_ext);
             suffix = suffix.saturating_add(1);
         }
@@ -163,8 +181,7 @@ impl AssetPool {
                 "asset {path:?} size {len} bytes exceeds limit {MAX_SINGLE_ASSET_BYTES}"
             ));
         }
-        if self.entries.contains_key(&path) || self.lower_paths.contains(&path.to_ascii_lowercase())
-        {
+        if self.entries.contains_key(&path) || self.contains_lower_path(&path) {
             return Err(format!(
                 "duplicate or case-colliding interactive asset path {path:?}"
             ));

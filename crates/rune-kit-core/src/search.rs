@@ -35,8 +35,20 @@ impl Fold {
             return Vec::new();
         }
         if text.is_ascii() && query.is_ascii() && !self.turkic {
-            let (hay, needle) = (text.to_ascii_lowercase(), query.to_ascii_lowercase());
-            return hay.match_indices(&needle).map(|(at, _)| at..at + needle.len()).collect();
+            let (hay, needle) = (text.as_bytes(), query.as_bytes());
+            let mut matches = Vec::new();
+            if let Some(end) = hay.len().checked_sub(needle.len()) {
+                let mut i = 0;
+                while i <= end {
+                    if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                        matches.push(i..i + needle.len());
+                        i += needle.len();
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            return matches;
         }
         let folder = Folder { turkic: self.turkic, nfd: DecomposingNormalizerBorrowed::new_nfd() };
         let strip = !folder.accented(query);
@@ -56,7 +68,14 @@ impl Fold {
     /// Whether `text` holds `query` (trimmed); an empty query matches everything.
     pub fn contains(self, text: &str, query: &str) -> bool {
         let query = query.trim();
-        query.is_empty() || !self.find(text, query).is_empty()
+        if query.is_empty() {
+            return true;
+        }
+        if text.is_ascii() && query.is_ascii() && !self.turkic {
+            let needle = query.as_bytes();
+            return text.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+        }
+        !self.find(text, query).is_empty()
     }
 }
 
