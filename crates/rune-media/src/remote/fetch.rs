@@ -70,7 +70,7 @@ impl FetchRequest {
     #[must_use]
     pub fn to_http_headers(&self) -> Vec<(String, String)> {
         let mut out = Vec::with_capacity(self.headers.len() + 2);
-        out.extend(self.headers.iter().cloned());
+        out.extend_from_slice(&self.headers);
         if let Some(range) = self.range {
             out.push(("Range".to_owned(), range.to_header_value()));
             if let Some(if_range) = &self.if_range {

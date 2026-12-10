@@ -39,6 +39,31 @@ fn malformed<T>(message: impl Into<String>) -> SanitizeResult<T> {
     ))
 }
 
+/// A malformed attribute in an opening tag, for [`attr_fault`].
+#[derive(Clone, Copy)]
+enum AttrFault {
+    NoEquals,
+    Unquoted,
+    RawLt,
+    Unterminated,
+    Duplicate,
+}
+
+/// The [`SvgDiagnosticKind::MalformedXml`] diagnostic for attribute `attr` on `<name>`, its
+/// message formatted out of line so the attribute scan loop stays small.
+#[cold]
+#[inline(never)]
+fn attr_fault(name: &str, attr: &str, fault: AttrFault) -> Box<SvgDiagnostic> {
+    let message = match fault {
+        AttrFault::NoEquals => format!("expected '=' after attribute {attr:?} on <{name}>"),
+        AttrFault::Unquoted => format!("attribute {attr:?} on <{name}> must be quoted"),
+        AttrFault::RawLt => format!("unescaped '<' in attribute {attr:?} on <{name}>"),
+        AttrFault::Unterminated => format!("unterminated attribute {attr:?} on <{name}>"),
+        AttrFault::Duplicate => format!("duplicate attribute {attr:?} on <{name}>"),
+    };
+    SvgDiagnostic::err_attr(SvgDiagnosticKind::MalformedXml, name, attr, message)
+}
+
 /// Fails with a document-level [`SvgDiagnosticKind::DisallowedProlog`] diagnostic.
 fn prolog<T>(message: impl Into<String>) -> SanitizeResult<T> {
     Err(SvgDiagnostic::err_new(
@@ -162,15 +187,6 @@ impl<'a> Scanner<'a> {
                 message,
             ))
         };
-        let attr_err = |attr: &str, message: String| -> SanitizeResult<Token<'a>> {
-            Err(SvgDiagnostic::err_attr(
-                SvgDiagnosticKind::MalformedXml,
-                name,
-                attr,
-                message,
-            ))
-        };
-
         let mut attrs: Vec<(&'a str, String)> = Vec::new();
         loop {
             let ws_start = i;
@@ -209,26 +225,22 @@ impl<'a> Scanner<'a> {
             }
             i = skip_ws(bytes, i);
             if bytes.get(i) != Some(&b'=') {
-                let msg = format!("expected '=' after attribute {attr_name:?} on <{name}>");
-                return attr_err(attr_name, msg);
+                return Err(attr_fault(name, attr_name, AttrFault::NoEquals));
             }
             i = skip_ws(bytes, i + 1);
             let Some(&quote) = bytes.get(i).filter(|&&b| b == b'"' || b == b'\'') else {
-                let msg = format!("attribute {attr_name:?} on <{name}> must be quoted");
-                return attr_err(attr_name, msg);
+                return Err(attr_fault(name, attr_name, AttrFault::Unquoted));
             };
             i += 1;
             let val_start = i;
             while i < bytes.len() && bytes[i] != quote {
                 if bytes[i] == b'<' {
-                    let msg = format!("unescaped '<' in attribute {attr_name:?} on <{name}>");
-                    return attr_err(attr_name, msg);
+                    return Err(attr_fault(name, attr_name, AttrFault::RawLt));
                 }
                 i += 1;
             }
             if i >= bytes.len() {
-                let msg = format!("unterminated attribute {attr_name:?} on <{name}>");
-                return attr_err(attr_name, msg);
+                return Err(attr_fault(name, attr_name, AttrFault::Unterminated));
             }
             let raw_val = &rem[val_start..i];
             i += 1;
@@ -240,8 +252,7 @@ impl<'a> Scanner<'a> {
                 ));
             }
             if attrs.iter().any(|(k, _)| *k == attr_name) {
-                let msg = format!("duplicate attribute {attr_name:?} on <{name}>");
-                return attr_err(attr_name, msg);
+                return Err(attr_fault(name, attr_name, AttrFault::Duplicate));
             }
             attrs.push((attr_name, decode_entities(raw_val)?));
         }

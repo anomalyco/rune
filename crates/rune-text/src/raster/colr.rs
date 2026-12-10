@@ -97,7 +97,7 @@ struct BoundsPainter<'a> {
 }
 
 impl BoundsPainter<'_> {
-    fn transform(&self) -> Transform { *self.transforms.last().unwrap_or(&Transform::default()) }
+    fn transform(&self) -> Transform { self.transforms.last().copied().unwrap_or_default() }
 
     fn include_point(&mut self, x: f32, y: f32) {
         self.bounds = Some(match self.bounds {
@@ -283,7 +283,7 @@ impl OutlinePen for Pen<'_> {
 }
 
 impl Painter<'_> {
-    fn transform(&self) -> Transform { *self.transforms.last().unwrap_or(&Transform::default()) }
+    fn transform(&self) -> Transform { self.transforms.last().copied().unwrap_or_default() }
 
     /// Glyph `glyph`'s outline in image pixels, through the current transform.
     fn glyph_path(&self, glyph: GlyphId) -> Vec<Command> {

@@ -551,7 +551,9 @@ impl TextEdit {
         self.shift_display_transforms_for_restore((at, len, with.len()), shifts, reverse);
         self.anchor = meta.anchor;
         self.focus = meta.focus;
-        self.secondary = meta.secondary.iter().map(|&(a, f)| SecondaryCaret::new(a, f)).collect();
+        // Refill in place so undo/redo keeps the caret buffer's capacity.
+        self.secondary.clear();
+        self.secondary.extend(meta.secondary.iter().map(|&(a, f)| SecondaryCaret::new(a, f)));
         self.marks = meta.marks.clone();
         self.blocks.restore_sparse(meta.blocks.clone());
         self.soft_breaks = meta.soft_breaks.clone();

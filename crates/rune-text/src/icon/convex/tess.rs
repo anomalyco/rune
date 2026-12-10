@@ -69,6 +69,8 @@ struct Tess {
     join: Join,
     miter_limit: f32,
     accum_error: f32,
+    /// Scratch for one flattened curve, reused across `quad_to` / `cubic_to`.
+    flat: Vec<V>,
 }
 
 /// Ganesh's mesh for `path` (user units, one closed convex contour) under `ctm` (a similarity)
@@ -87,6 +89,7 @@ pub(in super::super) fn stroke(path: &[El], ctm: Transform, width: f32, join: Jo
         join,
         miter_limit,
         accum_error: 0.0,
+        flat: Vec::new(),
     };
     let initial = t.extract(path, ctm)?;
     let w = scale * width;
@@ -200,16 +203,20 @@ impl Tess {
 
     fn quad_to(&mut self, p: [V; 3]) {
         let max = geom::max_vertices(geom::quadratic_log2(1.0 / CURVE_TOLERANCE, p));
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.flat);
+        out.clear();
         geom::quadratic_points(p[0], p[1], p[2], CURVE_TOLERANCE * CURVE_TOLERANCE, &mut out, max);
         self.flattened(&out);
+        self.flat = out;
     }
 
     fn cubic_to(&mut self, p: [V; 4]) {
         let max = geom::max_vertices(geom::cubic_log2(1.0 / CURVE_TOLERANCE, p));
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.flat);
+        out.clear();
         geom::cubic_points(p[0], p[1], p[2], p[3], CURVE_TOLERANCE * CURVE_TOLERANCE, &mut out, max);
         self.flattened(&out);
+        self.flat = out;
     }
 
     fn flattened(&mut self, out: &[V]) {

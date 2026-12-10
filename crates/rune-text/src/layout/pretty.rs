@@ -307,7 +307,8 @@ fn optimal(cands: &[Candidate], fit: f32, first_indent: f32, cont_indent: f32, l
         }
         scores.push((best + cands[end].penalty + line_penalty, best_prev, scores[best_prev].2 + 1));
     }
-    let mut out = Vec::new();
+    // `scores[i].2` counts the lines on the path back to candidate 0: exactly the pushes below.
+    let mut out = Vec::with_capacity(scores[cands.len() - 1].2);
     let mut i = cands.len() - 1;
     while i > 0 {
         out.push(i);

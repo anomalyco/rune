@@ -253,7 +253,7 @@ impl<'a> CssRuleIndex<'a> {
             for &ri in list {
                 let rule = &sheet.resource_rules[ri];
                 if rule.hint.matches_node(node) {
-                    out.extend(rule.refs.iter().cloned());
+                    out.extend_from_slice(&rule.refs);
                 }
             }
         };
