@@ -15,8 +15,6 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSArray;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
-#[cfg(debug_assertions)]
-use objc2_metal::MTLResource;
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureCommandEncoder,
@@ -27,7 +25,7 @@ use objc2_metal::{
     MTLIndexType, MTLIndirectAccelerationStructureInstanceDescriptor,
     MTLInstanceAccelerationStructureDescriptor, MTLPrimitiveAccelerationStructureDescriptor,
     MTLRenderCommandEncoder, MTLRenderStages, MTLResidencySet, MTLResidencySetDescriptor,
-    MTLResourceUsage,
+    MTLResource, MTLResourceUsage,
 };
 use parking_lot::Mutex;
 use wgpu::custom::*;
@@ -141,59 +139,35 @@ send_sync!(BlasRaw, TlasRaw, KeptResidencySet);
 impl BlasInterface for MetalBlas {
     fn prepare_compact_async(&self, callback: BlasCompactCallback) {
         let shared = &self.raw.shared;
-        if !self.raw.is_valid() {
-            shared.report(
-                wgpu::ErrorFilter::Validation,
-                format!("{}: cannot prepare invalid BLAS for compaction", self.raw.label),
-            );
-            callback(Err(wgpu::BlasAsyncError));
-            return;
-        }
-        if !self.raw.flags.contains(wgpu::AccelerationStructureFlags::ALLOW_COMPACTION) {
-            shared.report(
-                wgpu::ErrorFilter::Validation,
-                format!("{}: BLAS was created without ALLOW_COMPACTION", self.raw.label),
-            );
-            callback(Err(wgpu::BlasAsyncError));
-            return;
-        }
-        let generation = {
+        let result = (|| -> Result<u64, String> {
+            if !self.raw.is_valid() {
+                return Err(format!("{}: cannot prepare invalid BLAS for compaction", self.raw.label));
+            }
+            if !self.raw.flags.contains(wgpu::AccelerationStructureFlags::ALLOW_COMPACTION) {
+                return Err(format!("{}: BLAS was created without ALLOW_COMPACTION", self.raw.label));
+            }
             let mut st = self.raw.state.lock();
             if !st.built {
-                drop(st);
-                shared.report(
-                    wgpu::ErrorFilter::Validation,
-                    format!("{}: BLAS must be built before prepare_compaction_async", self.raw.label),
-                );
-                callback(Err(wgpu::BlasAsyncError));
-                return;
+                return Err(format!("{}: BLAS must be built before prepare_compaction_async", self.raw.label));
             }
             match st.compact {
                 CompactState::Idle => {
                     st.compact = CompactState::Waiting;
-                    st.generation
+                    Ok(st.generation)
                 }
                 CompactState::Waiting | CompactState::Ready { .. } => {
-                    drop(st);
-                    shared.report(
-                        wgpu::ErrorFilter::Validation,
-                        format!("{}: BLAS compaction is already prepared or in flight", self.raw.label),
-                    );
-                    callback(Err(wgpu::BlasAsyncError));
-                    return;
+                    Err(format!("{}: BLAS compaction is already prepared or in flight", self.raw.label))
                 }
-                CompactState::Compacted => {
-                    drop(st);
-                    shared.report(
-                        wgpu::ErrorFilter::Validation,
-                        format!("{}: BLAS is already compacted", self.raw.label),
-                    );
-                    callback(Err(wgpu::BlasAsyncError));
-                    return;
-                }
+                CompactState::Compacted => Err(format!("{}: BLAS is already compacted", self.raw.label)),
             }
-        };
-        shared.after_blas_compact(self.raw.clone(), generation, callback);
+        })();
+        match result {
+            Ok(generation) => shared.after_blas_compact(self.raw.clone(), generation, callback),
+            Err(msg) => {
+                shared.report(wgpu::ErrorFilter::Validation, msg);
+                callback(Err(wgpu::BlasAsyncError));
+            }
+        }
     }
 
     fn ready_for_compaction(&self) -> bool {
@@ -277,48 +251,35 @@ fn needs_extended_limits(sizes: &wgpu::BlasGeometrySizeDescriptors) -> bool {
     }
 }
 
-fn invalid_blas(
-    shared: &Arc<Shared>,
-    label: &str,
-    desc: &wgpu::CreateBlasDescriptor<'_>,
-    sizes: wgpu::BlasGeometrySizeDescriptors,
-) -> (Option<u64>, DispatchBlas) {
-    let raw = Arc::new(BlasRaw {
-        raw: None,
-        device_id: shared.device_id(),
-        shared: shared.clone(),
-        sizes,
-        flags: desc.flags,
-        update_mode: desc.update_mode,
-        build_scratch_size: 0,
-        refit_scratch_size: 0,
-        compaction_buffer: None,
-        state: Mutex::new(BlasState::default()),
-        label: Box::from(label),
-    });
-    (None, DispatchBlas::custom(MetalBlas { raw }))
+fn make_blas(
+    shared: &Arc<Shared>, raw: Option<Obj<dyn MTLAccelerationStructure>>, sizes: wgpu::BlasGeometrySizeDescriptors,
+    flags: wgpu::AccelerationStructureFlags, update_mode: wgpu::AccelerationStructureUpdateMode,
+    scratch: (u64, u64), compaction_buffer: Option<Arc<BufferRaw>>, state: BlasState, label: &str,
+) -> Arc<BlasRaw> {
+    Arc::new(BlasRaw {
+        raw, device_id: shared.device_id(), shared: shared.clone(), sizes, flags, update_mode,
+        build_scratch_size: scratch.0, refit_scratch_size: scratch.1, compaction_buffer,
+        state: Mutex::new(state), label: Box::from(label),
+    })
 }
 
-fn invalid_tlas(shared: &Arc<Shared>, label: &str, desc: &wgpu::CreateTlasDescriptor<'_>) -> DispatchTlas {
-    let raw = Arc::new(TlasRaw {
-        raw: None,
-        device_id: shared.device_id(),
-        max_instances: desc.max_instances,
-        flags: desc.flags,
-        update_mode: desc.update_mode,
-        build_scratch_size: 0,
-        refit_scratch_size: 0,
-        state: Mutex::new(TlasState::default()),
-        label: Box::from(label),
-    });
-    DispatchTlas::custom(MetalTlas { raw })
+fn invalid_blas(shared: &Arc<Shared>, label: &str, desc: &wgpu::CreateBlasDescriptor<'_>, sizes: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
+    (None, DispatchBlas::custom(MetalBlas { raw: make_blas(shared, None, sizes, desc.flags, desc.update_mode, (0, 0), None, BlasState::default(), label) }))
+}
+
+fn make_tlas(shared: &Arc<Shared>, label: &str, desc: &wgpu::CreateTlasDescriptor<'_>, raw: Option<Obj<dyn MTLAccelerationStructure>>, scratch: (u64, u64)) -> DispatchTlas {
+    DispatchTlas::custom(MetalTlas {
+        raw: Arc::new(TlasRaw {
+            raw, device_id: shared.device_id(), max_instances: desc.max_instances, flags: desc.flags,
+            update_mode: desc.update_mode, build_scratch_size: scratch.0, refit_scratch_size: scratch.1,
+            state: Mutex::new(TlasState::default()), label: Box::from(label),
+        }),
+    })
 }
 
 fn alloc_as(shared: &Shared, size: u64, label: &str) -> Option<Obj<dyn MTLAccelerationStructure>> {
     #[cfg(test)]
-    if shared.take_fault(super::device::fault::ACCELERATION_STRUCTURE) {
-        return None;
-    }
+    if shared.take_fault(super::device::fault::ACCELERATION_STRUCTURE) { return None }
     let alloc_size = usize::try_from(size.max(1)).ok()?;
     let raw = autoreleasepool(|_| shared.device.newAccelerationStructureWithSize(alloc_size))?;
     #[cfg(debug_assertions)]
@@ -326,6 +287,26 @@ fn alloc_as(shared: &Shared, size: u64, label: &str) -> Option<Obj<dyn MTLAccele
     #[cfg(not(debug_assertions))]
     let _ = label;
     Some(raw)
+}
+
+fn alloc_as_for_descriptor(
+    shared: &Shared, label: &str, kind: &str,
+    make_desc: impl FnOnce(&ProtocolObject<dyn MTLBuffer>) -> Retained<MTLAccelerationStructureDescriptor>,
+) -> Option<(Obj<dyn MTLAccelerationStructure>, (u64, u64))> {
+    let Some(zero_buf) = shared.rt_zero_buffer() else {
+        shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{label}: Metal could not allocate RT helper buffer"));
+        return None;
+    };
+    let mtl_sizes = autoreleasepool(|_| {
+        let mtl_desc = make_desc(&zero_buf.raw);
+        shared.device.accelerationStructureSizesWithDescriptor(&mtl_desc)
+    });
+    let as_size = mtl_sizes.accelerationStructureSize as u64;
+    let Some(raw) = alloc_as(shared, as_size, label) else {
+        shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{label}: Metal could not allocate {as_size}-byte {kind}"));
+        return None;
+    };
+    Some((raw, (mtl_sizes.buildScratchBufferSize as u64, mtl_sizes.refitScratchBufferSize as u64)))
 }
 
 fn blas_size_descriptor(
@@ -411,35 +392,18 @@ pub(super) fn tlas_descriptor(
     desc
 }
 
-pub(super) fn create_blas(
-    shared: &Arc<Shared>,
-    desc: &wgpu::CreateBlasDescriptor<'_>,
-    sizes: wgpu::BlasGeometrySizeDescriptors,
-) -> (Option<u64>, DispatchBlas) {
+pub(super) fn create_blas(shared: &Arc<Shared>, desc: &wgpu::CreateBlasDescriptor<'_>, sizes: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
     let label = desc.label.unwrap_or("BLAS");
     if let Err(msg) = validate_create_blas(shared.device_features, shared.ray_query_limits, desc, &sizes) {
         shared.report(wgpu::ErrorFilter::Validation, msg);
         return invalid_blas(shared, label, desc, sizes);
     }
-    let Some(zero_buf) = shared.rt_zero_buffer() else {
-        shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{label}: Metal could not allocate RT helper buffer"));
-        return invalid_blas(shared, label, desc, sizes);
-    };
-    let mtl_sizes = autoreleasepool(|_| {
-        let mtl_desc = blas_size_descriptor(desc.flags, &sizes, &zero_buf.raw);
-        shared.device.accelerationStructureSizesWithDescriptor(&mtl_desc)
-    });
-    let as_size = mtl_sizes.accelerationStructureSize as u64;
-    let Some(raw) = alloc_as(shared, as_size, label) else {
-        shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{label}: Metal could not allocate {as_size}-byte BLAS"));
+    let Some((raw, scratch)) = alloc_as_for_descriptor(shared, label, "BLAS", |zero| blas_size_descriptor(desc.flags, &sizes, zero)) else {
         return invalid_blas(shared, label, desc, sizes);
     };
     let compaction_buffer = if desc.flags.contains(wgpu::AccelerationStructureFlags::ALLOW_COMPACTION) {
         let Some(buf) = BufferRaw::new(shared, 8, Some("rune metal blas compaction size")) else {
-            shared.report(
-                wgpu::ErrorFilter::OutOfMemory,
-                format!("{label}: Metal could not allocate compaction size buffer"),
-            );
+            shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{label}: Metal could not allocate compaction size buffer"));
             return invalid_blas(shared, label, desc, sizes);
         };
         Some(Arc::new(buf))
@@ -447,19 +411,7 @@ pub(super) fn create_blas(
         None
     };
     let handle = raw.gpuResourceID().to_raw();
-    let blas = Arc::new(BlasRaw {
-        raw: Some(raw),
-        device_id: shared.device_id(),
-        shared: shared.clone(),
-        sizes,
-        flags: desc.flags,
-        update_mode: desc.update_mode,
-        build_scratch_size: mtl_sizes.buildScratchBufferSize as u64,
-        refit_scratch_size: mtl_sizes.refitScratchBufferSize as u64,
-        compaction_buffer,
-        state: Mutex::new(BlasState::default()),
-        label: Box::from(label),
-    });
+    let blas = make_blas(shared, Some(raw), sizes, desc.flags, desc.update_mode, scratch, compaction_buffer, BlasState::default(), label);
     (Some(handle), DispatchBlas::custom(MetalBlas { raw: blas }))
 }
 
@@ -467,110 +419,54 @@ pub(super) fn create_tlas(shared: &Arc<Shared>, desc: &wgpu::CreateTlasDescripto
     let label = desc.label.unwrap_or("TLAS");
     if let Err(msg) = validate_create_tlas(shared.device_features, shared.ray_query_limits, desc) {
         shared.report(wgpu::ErrorFilter::Validation, msg);
-        return invalid_tlas(shared, label, desc);
+        return make_tlas(shared, label, desc, None, (0, 0));
     }
-    let Some(zero_buf) = shared.rt_zero_buffer() else {
-        shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{label}: Metal could not allocate RT helper buffer"));
-        return invalid_tlas(shared, label, desc);
+    let Some((raw, scratch)) = alloc_as_for_descriptor(shared, label, "TLAS", |zero| tlas_descriptor(desc.flags, desc.max_instances, zero)) else {
+        return make_tlas(shared, label, desc, None, (0, 0));
     };
-    let mtl_sizes = autoreleasepool(|_| {
-        let mtl_desc = tlas_descriptor(desc.flags, desc.max_instances, &zero_buf.raw);
-        shared.device.accelerationStructureSizesWithDescriptor(&mtl_desc)
-    });
-    let as_size = mtl_sizes.accelerationStructureSize as u64;
-    let Some(raw) = alloc_as(shared, as_size, label) else {
-        shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{label}: Metal could not allocate {as_size}-byte TLAS"));
-        return invalid_tlas(shared, label, desc);
-    };
-    let tlas = Arc::new(TlasRaw {
-        raw: Some(raw),
-        device_id: shared.device_id(),
-        max_instances: desc.max_instances,
-        flags: desc.flags,
-        update_mode: desc.update_mode,
-        build_scratch_size: mtl_sizes.buildScratchBufferSize as u64,
-        refit_scratch_size: mtl_sizes.refitScratchBufferSize as u64,
-        state: Mutex::new(TlasState::default()),
-        label: Box::from(label),
-    });
-    DispatchTlas::custom(MetalTlas { raw: tlas })
+    make_tlas(shared, label, desc, Some(raw), scratch)
 }
 
 pub(super) fn compact_blas(shared: &Arc<Shared>, blas: &DispatchBlas) -> (Option<u64>, DispatchBlas) {
     let empty_desc = wgpu::CreateBlasDescriptor {
-        label: Some("compacted BLAS"),
-        flags: wgpu::AccelerationStructureFlags::empty(),
-        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        label: Some("compacted BLAS"), flags: wgpu::AccelerationStructureFlags::empty(), update_mode: wgpu::AccelerationStructureUpdateMode::Build,
     };
-    let empty_sizes = wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: Vec::new() };
+    let invalid = |label: &str| invalid_blas(shared, label, &empty_desc, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: Vec::new() });
+    let fail = |label: &str, filter, msg| { shared.report(filter, msg); invalid(label) };
     if let Err(msg) = crate::ray_query::require_feature(shared.device_features, "Queue::compact_blas") {
-        shared.report(wgpu::ErrorFilter::Validation, msg);
-        return invalid_blas(shared, "compacted BLAS", &empty_desc, empty_sizes);
+        return fail("compacted BLAS", wgpu::ErrorFilter::Validation, msg);
     }
     let Some(src) = blas.as_custom::<MetalBlas>() else {
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            "Queue::compact_blas: BLAS does not belong to Rune's Metal backend".into(),
-        );
-        return invalid_blas(shared, "compacted BLAS", &empty_desc, empty_sizes);
+        return fail("compacted BLAS", wgpu::ErrorFilter::Validation, "Queue::compact_blas: BLAS does not belong to Rune's Metal backend".into());
     };
     let src = &src.raw;
     if src.device_id != shared.device_id() || !src.is_valid() {
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            format!("Queue::compact_blas: {} is invalid or belongs to another device", src.label),
-        );
-        return invalid_blas(shared, &src.label, &empty_desc, empty_sizes);
+        return fail(&src.label, wgpu::ErrorFilter::Validation, format!("Queue::compact_blas: {} is invalid or belongs to another device", src.label));
     }
     let (compacted_size, last_shape) = {
         let st = src.state.lock();
         let CompactState::Ready { size } = st.compact else {
             drop(st);
-            shared.report(
-                wgpu::ErrorFilter::Validation,
-                format!("Queue::compact_blas: {} is not ready for compaction", src.label),
-            );
-            return invalid_blas(shared, &src.label, &empty_desc, empty_sizes);
+            return fail(&src.label, wgpu::ErrorFilter::Validation, format!("Queue::compact_blas: {} is not ready for compaction", src.label));
         };
         (size, st.last_shape.clone())
     };
     let new_label = format!("{} (compacted)", src.label);
     let Some(dst_raw) = alloc_as(shared, compacted_size, &new_label) else {
-        shared.report(
-            wgpu::ErrorFilter::OutOfMemory,
-            format!("{new_label}: Metal could not allocate {compacted_size}-byte compacted BLAS"),
-        );
-        return invalid_blas(shared, &new_label, &empty_desc, empty_sizes);
+        return fail(&new_label, wgpu::ErrorFilter::OutOfMemory, format!("{new_label}: Metal could not allocate {compacted_size}-byte compacted BLAS"));
     };
     let handle = dst_raw.gpuResourceID().to_raw();
-    let dst = Arc::new(BlasRaw {
-        raw: Some(dst_raw),
-        device_id: shared.device_id(),
-        shared: shared.clone(),
-        sizes: src.sizes.clone(),
-        flags: src.flags & !wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
-        update_mode: src.update_mode,
-        build_scratch_size: src.build_scratch_size,
-        refit_scratch_size: src.refit_scratch_size,
-        compaction_buffer: None,
-        state: Mutex::new(BlasState {
-            built: true,
-            generation: 1,
-            last_shape,
-            compact: CompactState::Compacted,
-        }),
-        label: Box::from(new_label.as_str()),
-    });
-    let (Some(src_mtl), Some(dst_mtl)) = (src.raw.as_ref(), dst.raw.as_ref()) else {
-        return invalid_blas(shared, &new_label, &empty_desc, empty_sizes);
-    };
+    let dst = make_blas(
+        shared, Some(dst_raw), src.sizes.clone(), src.flags & !wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
+        src.update_mode, (src.build_scratch_size, src.refit_scratch_size), None,
+        BlasState { built: true, generation: 1, last_shape, compact: CompactState::Compacted }, &new_label,
+    );
+    let (Some(src_mtl), Some(dst_mtl)) = (src.raw.as_ref(), dst.raw.as_ref()) else { return invalid(&new_label) };
     let ok = shared.submit_accel_command(
         |enc| enc.copyAndCompactAccelerationStructure_toAccelerationStructure(src_mtl, dst_mtl),
         [src.clone() as Arc<dyn Any + Send + Sync>, dst.clone() as Arc<dyn Any + Send + Sync>],
     );
-    if !ok {
-        return invalid_blas(shared, &new_label, &empty_desc, empty_sizes);
-    }
+    if !ok { return invalid(&new_label) }
     (Some(handle), DispatchBlas::custom(MetalBlas { raw: dst }))
 }
 
@@ -614,48 +510,47 @@ pub(super) fn attach_residency_set(
     }
 }
 
-/// Binds a group's render-stage acceleration structures and ensures referenced BLASes stay resident
-/// (via `MTLResidencySet` on macOS 15+ or `useResource:usage:stages:` on macOS 13–14).
-pub(super) fn apply_render(
-    rec: &Mutex<Rec>,
-    enc: &Obj<dyn MTLRenderCommandEncoder>,
-    group: &GroupRaw,
-    bases: &[Counts; 3],
-    keep: &mut Keep,
-    vertex_clobbered: &mut u8,
+/// Validates that each TLAS used by `stage_mask` has been built and registers its referenced
+/// BLASes for residency (`MTLResidencySet` on macOS 15+ / iOS 18+, else `use_resource` fallback).
+fn register_stage_tlas_deps(
+    rec: &Mutex<Rec>, group: &GroupRaw, stage_mask: wgpu::ShaderStages, pass_kind: &str, keep: &mut Keep,
+    mut use_resource: impl FnMut(wgpu::ShaderStages, &ProtocolObject<dyn MTLResource>),
 ) -> bool {
-    if group.tlas_uses.is_empty() {
-        return true;
-    }
+    if group.tlas_uses.is_empty() { return true }
     let use_residency_set = rec.lock().shared().use_residency_set();
     for (vis, tlas) in &group.tlas_uses {
-        if !vis.intersects(wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT) {
-            continue;
-        }
+        if !vis.intersects(stage_mask) { continue }
         let Some(deps) = tlas.snapshot_dependencies() else {
             let shared = rec.lock().shared_arc();
-            shared.report(
-                wgpu::ErrorFilter::Validation,
-                format!("{}: TLAS must be built before binding in a render pass", tlas.label),
-            );
+            shared.report(wgpu::ErrorFilter::Validation, format!("{}: TLAS must be built before binding in a {pass_kind} pass", tlas.label));
             return false;
         };
         if !deps.is_empty() {
             if use_residency_set {
                 rec.lock().add_rt_dependencies(&deps);
             } else {
-                let mut stages = MTLRenderStages::empty();
-                if vis.contains(wgpu::ShaderStages::VERTEX) { stages |= MTLRenderStages::Vertex; }
-                if vis.contains(wgpu::ShaderStages::FRAGMENT) { stages |= MTLRenderStages::Fragment; }
                 for dep in &deps {
-                    if let Some(raw) = dep.raw.as_ref() {
-                        enc.useResource_usage_stages(ProtocolObject::from_ref(&**raw), MTLResourceUsage::Read, stages);
-                    }
+                    if let Some(raw) = dep.raw.as_ref() { use_resource(*vis, ProtocolObject::from_ref(&**raw)); }
                 }
             }
             keep.extend(deps.into_iter().map(|d| d as Arc<dyn Any + Send + Sync>));
         }
     }
+    true
+}
+
+/// Binds a group's render-stage acceleration structures and ensures referenced BLASes stay resident.
+pub(super) fn apply_render(
+    rec: &Mutex<Rec>, enc: &Obj<dyn MTLRenderCommandEncoder>, group: &GroupRaw, bases: &[Counts; 3],
+    keep: &mut Keep, vertex_clobbered: &mut u8,
+) -> bool {
+    let mask = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+    if !register_stage_tlas_deps(rec, group, mask, "render", keep, |vis, res| {
+        let mut stages = MTLRenderStages::empty();
+        if vis.contains(wgpu::ShaderStages::VERTEX) { stages |= MTLRenderStages::Vertex; }
+        if vis.contains(wgpu::ShaderStages::FRAGMENT) { stages |= MTLRenderStages::Fragment; }
+        enc.useResource_usage_stages(res, MTLResourceUsage::Read, stages);
+    }) { return false }
     for (s, binds) in group.stages[..2].iter().enumerate() {
         let base = bases[s].buffers;
         for (slot, tlas) in &binds.acceleration_structures {
@@ -675,44 +570,11 @@ pub(super) fn apply_render(
     true
 }
 
-/// Binds a group's compute-stage acceleration structures and ensures referenced BLASes stay resident
-/// (via `MTLResidencySet` on macOS 15+ or `useResource:usage:` on macOS 13–14).
-pub(super) fn apply_compute(
-    rec: &Mutex<Rec>,
-    enc: &Obj<dyn MTLComputeCommandEncoder>,
-    group: &GroupRaw,
-    base_buffers: u8,
-    keep: &mut Keep,
-) -> bool {
-    if group.tlas_uses.is_empty() {
-        return true;
-    }
-    let use_residency_set = rec.lock().shared().use_residency_set();
-    for (vis, tlas) in &group.tlas_uses {
-        if !vis.contains(wgpu::ShaderStages::COMPUTE) {
-            continue;
-        }
-        let Some(deps) = tlas.snapshot_dependencies() else {
-            let shared = rec.lock().shared_arc();
-            shared.report(
-                wgpu::ErrorFilter::Validation,
-                format!("{}: TLAS must be built before binding in a compute pass", tlas.label),
-            );
-            return false;
-        };
-        if !deps.is_empty() {
-            if use_residency_set {
-                rec.lock().add_rt_dependencies(&deps);
-            } else {
-                for dep in &deps {
-                    if let Some(raw) = dep.raw.as_ref() {
-                        enc.useResource_usage(ProtocolObject::from_ref(&**raw), MTLResourceUsage::Read);
-                    }
-                }
-            }
-            keep.extend(deps.into_iter().map(|d| d as Arc<dyn Any + Send + Sync>));
-        }
-    }
+/// Binds a group's compute-stage acceleration structures and ensures referenced BLASes stay resident.
+pub(super) fn apply_compute(rec: &Mutex<Rec>, enc: &Obj<dyn MTLComputeCommandEncoder>, group: &GroupRaw, base_buffers: u8, keep: &mut Keep) -> bool {
+    if !register_stage_tlas_deps(rec, group, wgpu::ShaderStages::COMPUTE, "compute", keep, |_, res| {
+        enc.useResource_usage(res, MTLResourceUsage::Read);
+    }) { return false }
     for (slot, tlas) in &group.stages[COMPUTE].acceleration_structures {
         let Some(raw) = tlas.raw.as_ref() else { return false };
         let at = usize::from(base_buffers + slot);

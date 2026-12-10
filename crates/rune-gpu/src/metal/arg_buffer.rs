@@ -89,16 +89,34 @@ impl EntryCtx<'_> {
     }
 
     fn check_len(&self, group: &mut GroupRaw, actual: usize) -> Option<()> {
-        match validate_array_binding_len(
-            self.shared.device_features,
-            self.entry.count,
-            actual,
-            self.entry.binding,
-            self.label,
-        ) {
+        match validate_array_binding_len(self.shared.device_features, self.entry.count, actual, self.entry.binding, self.label) {
             Ok(()) => Some(()),
             Err(msg) => self.fail(group, msg),
         }
+    }
+
+    fn check_array_type(&self, group: &mut GroupRaw, ok: bool, kind: &str) -> Option<()> {
+        if ok { Some(()) } else { self.fail(group, format!("{}: binding {} layout type {:?} does not accept {kind}", self.label, self.entry.binding, self.entry.ty)) }
+    }
+
+    fn check_elem<'b, T>(&self, group: &mut GroupRaw, idx: usize, what: &str, item: Option<&'b T>, same_device: impl FnOnce(&T) -> bool) -> Option<&'b T> {
+        let Some(item) = item else {
+            return self.fail(group, format!("{}: binding {}[{idx}] {what} does not belong to Rune's Metal backend", self.label, self.entry.binding));
+        };
+        if !same_device(item) {
+            return self.fail(group, format!("{}: binding {}[{idx}] {what} belongs to a different Metal device", self.label, self.entry.binding));
+        }
+        Some(item)
+    }
+
+    fn finish_array<T: Copy>(&self, group: &mut GroupRaw, items: &[T]) -> Option<Option<Obj<dyn MTLBuffer>>> {
+        if !self.visible() { return Some(None) }
+        let Some(buf) = allocate_arg_buffer(self.shared, items.len(), self.label) else {
+            group.invalid = true;
+            return None;
+        };
+        write_entries(&buf, items);
+        Some(Some(buf))
     }
 }
 
@@ -182,15 +200,11 @@ fn allocate_arg_buffer(shared: &Shared, element_count: usize, label: &str) -> Op
         return None;
     };
     #[cfg(test)]
-    if shared.take_fault(super::device::fault::ARGUMENT_BUFFER) {
-        shared.report(
-            wgpu::ErrorFilter::OutOfMemory,
-            format!("{label}: Metal could not allocate {byte_len}-byte binding array argument buffer"),
-        );
-        return None;
-    }
+    let faulted = shared.take_fault(super::device::fault::ARGUMENT_BUFFER);
+    #[cfg(not(test))]
+    let faulted = false;
     let options = MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked;
-    let Some(buf) = shared.device.newBufferWithLength_options(byte_len, options) else {
+    let Some(buf) = (!faulted).then(|| shared.device.newBufferWithLength_options(byte_len, options)).flatten() else {
         shared.report(
             wgpu::ErrorFilter::OutOfMemory,
             format!("{label}: Metal could not allocate {byte_len}-byte binding array argument buffer"),
@@ -213,127 +227,58 @@ fn write_entries<T: Copy>(buf: &ProtocolObject<dyn MTLBuffer>, items: &[T]) {
     }
 }
 
-fn build_texture_array(
-    ctx: &EntryCtx<'_>,
-    group: &mut GroupRaw,
-    views: &[&wgpu::TextureView],
-) -> Option<Option<Obj<dyn MTLBuffer>>> {
+fn build_texture_array(ctx: &EntryCtx<'_>, group: &mut GroupRaw, views: &[&wgpu::TextureView]) -> Option<Option<Obj<dyn MTLBuffer>>> {
     let (binding, label) = (ctx.entry.binding, ctx.label);
     ctx.check_len(group, views.len())?;
-    if !matches!(ctx.entry.ty, wgpu::BindingType::Texture { .. } | wgpu::BindingType::StorageTexture { .. }) {
-        return ctx.fail(group, format!("{label}: binding {binding} layout type {:?} does not accept TextureViewArray", ctx.entry.ty));
-    }
+    ctx.check_array_type(group, matches!(ctx.entry.ty, wgpu::BindingType::Texture { .. } | wgpu::BindingType::StorageTexture { .. }), "TextureViewArray")?;
     let mut ids: Vec<MTLResourceID> = Vec::with_capacity(views.len());
     for (idx, view) in views.iter().enumerate() {
-        let Some(mv) = view.as_custom::<MetalView>() else {
-            return ctx.fail(group, format!("{label}: binding {binding}[{idx}] TextureView does not belong to Rune's Metal backend"));
-        };
-        if !view_matches_device(ctx.shared, &mv.raw) {
-            return ctx.fail(group, format!("{label}: binding {binding}[{idx}] TextureView belongs to a different Metal device"));
-        }
-        let Some(raw) = &mv.raw.raw else {
-            group.invalid = true;
-            return None;
-        };
-        let info = TextureArrayElemInfo {
-            format: mv.raw.format,
-            aspect: mv.raw.aspect,
-            dimension: mv.raw.dimension,
-            sample_count: mv.raw.sample_count,
-            usage: mv.raw.usage,
-        };
-        if let Err(msg) = validate_texture_array_element(&ctx.entry.ty, info, binding, idx, label) {
-            return ctx.fail(group, msg);
-        }
+        let mv = ctx.check_elem(group, idx, "TextureView", view.as_custom::<MetalView>(), |mv| view_matches_device(ctx.shared, &mv.raw))?;
+        let Some(raw) = &mv.raw.raw else { group.invalid = true; return None };
+        let info = TextureArrayElemInfo { format: mv.raw.format, aspect: mv.raw.aspect, dimension: mv.raw.dimension, sample_count: mv.raw.sample_count, usage: mv.raw.usage };
+        if let Err(msg) = validate_texture_array_element(&ctx.entry.ty, info, binding, idx, label) { return ctx.fail(group, msg) }
         track_view(group, &mv.raw);
         ids.push(raw.gpuResourceID());
         if ctx.visible() {
             push_indirect_resource(&mut group.indirect_resources, IndirectResource::Texture(raw.clone()), ctx.usage, ctx.stages, ctx.compute);
         }
     }
-    if !ctx.visible() { return Some(None) }
-    let Some(buf) = allocate_arg_buffer(ctx.shared, ids.len(), label) else {
-        group.invalid = true;
-        return None;
-    };
-    write_entries(&buf, &ids);
-    Some(Some(buf))
+    ctx.finish_array(group, &ids)
 }
 
-fn build_sampler_array(
-    ctx: &EntryCtx<'_>,
-    group: &mut GroupRaw,
-    samplers: &[&wgpu::Sampler],
-) -> Option<Option<Obj<dyn MTLBuffer>>> {
-    let (binding, label) = (ctx.entry.binding, ctx.label);
-    let device_id = ctx.shared.device_id();
+fn build_sampler_array(ctx: &EntryCtx<'_>, group: &mut GroupRaw, samplers: &[&wgpu::Sampler]) -> Option<Option<Obj<dyn MTLBuffer>>> {
+    let (binding, label, device_id) = (ctx.entry.binding, ctx.label, ctx.shared.device_id());
     ctx.check_len(group, samplers.len())?;
-    if !matches!(ctx.entry.ty, wgpu::BindingType::Sampler(_)) {
-        return ctx.fail(group, format!("{label}: binding {binding} layout type {:?} does not accept SamplerArray", ctx.entry.ty));
-    }
+    ctx.check_array_type(group, matches!(ctx.entry.ty, wgpu::BindingType::Sampler(_)), "SamplerArray")?;
     let mut ids: Vec<MTLResourceID> = Vec::with_capacity(samplers.len());
     for (idx, sampler) in samplers.iter().enumerate() {
-        let Some(ms) = sampler.as_custom::<MetalSampler>() else {
-            return ctx.fail(group, format!("{label}: binding {binding}[{idx}] sampler does not belong to Rune's Metal backend"));
-        };
-        if ms.raw.device_id != device_id {
-            return ctx.fail(group, format!("{label}: binding {binding}[{idx}] sampler belongs to a different Metal device"));
-        }
-        let Some(raw) = &ms.raw.raw else {
-            group.invalid = true;
-            return None;
-        };
+        let ms = ctx.check_elem(group, idx, "sampler", sampler.as_custom::<MetalSampler>(), |ms| ms.raw.device_id == device_id)?;
+        let Some(raw) = &ms.raw.raw else { group.invalid = true; return None };
         if !ms.raw.supports_argument_buffers {
             return ctx.fail(group, format!("{label}: binding {binding}[{idx}] sampler was not created with argument buffer support (enable TEXTURE_BINDING_ARRAY)"));
         }
         ids.push(raw.gpuResourceID());
-        if ctx.visible() {
-            push_retained_sampler(&mut group.retained_samplers, raw.clone());
-        }
+        if ctx.visible() { push_retained_sampler(&mut group.retained_samplers, raw.clone()); }
     }
-    if !ctx.visible() { return Some(None) }
-    let Some(buf) = allocate_arg_buffer(ctx.shared, ids.len(), label) else {
-        group.invalid = true;
-        return None;
-    };
-    write_entries(&buf, &ids);
-    Some(Some(buf))
+    ctx.finish_array(group, &ids)
 }
 
-fn build_buffer_array(
-    ctx: &EntryCtx<'_>,
-    group: &mut GroupRaw,
-    bindings: &[wgpu::BufferBinding<'_>],
-) -> Option<Option<Obj<dyn MTLBuffer>>> {
-    let (binding, label) = (ctx.entry.binding, ctx.label);
-    let device_id = ctx.shared.device_id();
+fn build_buffer_array(ctx: &EntryCtx<'_>, group: &mut GroupRaw, bindings: &[wgpu::BufferBinding<'_>]) -> Option<Option<Obj<dyn MTLBuffer>>> {
+    let (binding, label, device_id) = (ctx.entry.binding, ctx.label, ctx.shared.device_id());
     ctx.check_len(group, bindings.len())?;
-    if !matches!(ctx.entry.ty, wgpu::BindingType::Buffer { .. }) {
-        return ctx.fail(group, format!("{label}: binding {binding} layout type {:?} does not accept BufferArray", ctx.entry.ty));
-    }
+    ctx.check_array_type(group, matches!(ctx.entry.ty, wgpu::BindingType::Buffer { .. }), "BufferArray")?;
     let is_storage = matches!(ctx.entry.ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { .. }, .. });
     let mut addrs: Vec<u64> = Vec::with_capacity(bindings.len());
     for (idx, bb) in bindings.iter().enumerate() {
-        let Some(mb) = bb.buffer.as_custom::<MetalBuffer>() else {
-            return ctx.fail(group, format!("{label}: binding {binding}[{idx}] buffer does not belong to Rune's Metal backend"));
-        };
-        if mb.shared.device_id() != device_id {
-            return ctx.fail(group, format!("{label}: binding {binding}[{idx}] buffer belongs to a different Metal device"));
-        }
-        if !mb.store.is_valid() {
-            group.invalid = true;
-            return None;
-        }
+        let mb = ctx.check_elem(group, idx, "buffer", bb.buffer.as_custom::<MetalBuffer>(), |mb| mb.shared.device_id() == device_id)?;
+        if !mb.store.is_valid() { group.invalid = true; return None }
         let effective = match validate_buffer_array_element(&ctx.entry.ty, mb.usage, mb.store.size(), bb.offset, bb.size, binding, idx, label) {
             Ok(size) => size,
             Err(msg) => return ctx.fail(group, msg),
         };
         // Pin the buffer's `Store` so later CPU writes stage via blit into this exact
         // `MTLBuffer` instead of swapping in a spare with a different `gpuAddress()`.
-        let Some(raw) = mb.store.gpu_write() else {
-            group.invalid = true;
-            return None;
-        };
+        let Some(raw) = mb.store.gpu_write() else { group.invalid = true; return None };
         let Some(addr) = raw.raw.gpuAddress().checked_add(bb.offset) else {
             return ctx.fail(group, format!("{label}: binding {binding}[{idx}] buffer GPU address + offset overflows u64"));
         };
@@ -345,13 +290,7 @@ fn build_buffer_array(
             push_indirect_resource(&mut group.indirect_resources, IndirectResource::Buffer(raw), ctx.usage, ctx.stages, ctx.compute);
         }
     }
-    if !ctx.visible() { return Some(None) }
-    let Some(buf) = allocate_arg_buffer(ctx.shared, addrs.len(), label) else {
-        group.invalid = true;
-        return None;
-    };
-    write_entries(&buf, &addrs);
-    Some(Some(buf))
+    ctx.finish_array(group, &addrs)
 }
 
 /// Validates and populates a single `count: Some(_)` bind group entry into `group`, advancing
@@ -404,47 +343,58 @@ pub(super) fn bind_array_entry(
     true
 }
 
-/// Binds stage argument buffers for a render encoder (`stage == 0` vertex, `stage == 1` fragment).
+/// Binds `buf` at `offset` to render stage `stage` (`0` vertex, `1` fragment) slot `at`.
 #[allow(unsafe_code)]
-pub(super) fn apply_render(
-    enc: &Obj<dyn MTLRenderCommandEncoder>,
-    stage: usize,
-    base_buffers: u8,
-    arg_buffers: &[(u8, Obj<dyn MTLBuffer>)],
-    vertex_clobbered: &mut u8,
-) {
-    for (slot, buf) in arg_buffers {
-        let at = usize::from(base_buffers + slot);
-        // SAFETY: `at` matches the pipeline layout slot Naga compiled against, and `buf` stays
-        // alive inside `GroupRaw` in the pass's keep list until the command buffer finishes.
-        unsafe {
-            if stage == 0 {
-                enc.setVertexBuffer_offset_atIndex(Some(buf), 0, at);
-                note_vertex_slot_clobber(at, vertex_clobbered);
-            } else {
-                enc.setFragmentBuffer_offset_atIndex(Some(buf), 0, at);
-            }
+pub(super) fn set_render_buffer(enc: &Obj<dyn MTLRenderCommandEncoder>, stage: usize, buf: &ProtocolObject<dyn MTLBuffer>, offset: usize, at: usize, vertex_clobbered: &mut u8) {
+    // SAFETY: `at` matches the pipeline layout slot the shader was compiled against, and callers
+    // retain `buf` in the pass's keep list until the command buffer completes.
+    unsafe {
+        if stage == 0 {
+            enc.setVertexBuffer_offset_atIndex(Some(buf), offset, at);
+            note_vertex_slot_clobber(at, vertex_clobbered);
+        } else {
+            enc.setFragmentBuffer_offset_atIndex(Some(buf), offset, at);
         }
     }
+}
+
+/// Copies inline bytes (`data.len() <= 4096`) to render stage `stage` (`0` vertex, `1` fragment) slot `at`.
+#[allow(unsafe_code)]
+pub(super) fn set_render_bytes(enc: &Obj<dyn MTLRenderCommandEncoder>, stage: usize, data: &[u8], at: usize, vertex_clobbered: &mut u8) {
+    let ptr = NonNull::from(data).cast();
+    // SAFETY: Metal copies `data.len()` bytes before returning (`data.len() <= 4096`).
+    unsafe {
+        if stage == 0 {
+            enc.setVertexBytes_length_atIndex(ptr, data.len(), at);
+            note_vertex_slot_clobber(at, vertex_clobbered);
+        } else {
+            enc.setFragmentBytes_length_atIndex(ptr, data.len(), at);
+        }
+    }
+}
+
+/// Copies inline bytes (`data.len() <= 4096`) to compute buffer slot `at`.
+#[allow(unsafe_code)]
+pub(super) fn set_compute_bytes(enc: &Obj<dyn MTLComputeCommandEncoder>, data: &[u8], at: usize) {
+    // SAFETY: Metal copies `data.len()` bytes before returning (`data.len() <= 4096`).
+    unsafe { enc.setBytes_length_atIndex(NonNull::from(data).cast(), data.len(), at) };
+}
+
+/// Binds stage argument buffers for a render encoder (`stage == 0` vertex, `stage == 1` fragment).
+pub(super) fn apply_render(enc: &Obj<dyn MTLRenderCommandEncoder>, stage: usize, base_buffers: u8, arg_buffers: &[(u8, Obj<dyn MTLBuffer>)], vertex_clobbered: &mut u8) {
+    for (slot, buf) in arg_buffers { set_render_buffer(enc, stage, buf, 0, usize::from(base_buffers + slot), vertex_clobbered); }
 }
 
 /// Declares indirect textures and buffers resident for a render command encoder.
 pub(super) fn use_render_resources(enc: &Obj<dyn MTLRenderCommandEncoder>, resources: &[ResourceUse]) {
     for entry in resources {
-        if !entry.render_stages.is_empty() {
-            enc.useResource_usage_stages(entry.resource.as_mtl_resource(), entry.usage, entry.render_stages);
-        }
+        if !entry.render_stages.is_empty() { enc.useResource_usage_stages(entry.resource.as_mtl_resource(), entry.usage, entry.render_stages); }
     }
 }
 
 /// Binds argument buffers and declares indirect resources resident for a compute command encoder.
 #[allow(unsafe_code)]
-pub(super) fn apply_compute(
-    enc: &Obj<dyn MTLComputeCommandEncoder>,
-    base_buffers: u8,
-    arg_buffers: &[(u8, Obj<dyn MTLBuffer>)],
-    resources: &[ResourceUse],
-) {
+pub(super) fn apply_compute(enc: &Obj<dyn MTLComputeCommandEncoder>, base_buffers: u8, arg_buffers: &[(u8, Obj<dyn MTLBuffer>)], resources: &[ResourceUse]) {
     for (slot, buf) in arg_buffers {
         let at = usize::from(base_buffers + slot);
         // SAFETY: `at` matches the pipeline layout slot Naga compiled against, and `buf` stays
@@ -452,53 +402,29 @@ pub(super) fn apply_compute(
         unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, at) };
     }
     for entry in resources {
-        if entry.compute {
-            enc.useResource_usage(entry.resource.as_mtl_resource(), entry.usage);
-        }
+        if entry.compute { enc.useResource_usage(entry.resource.as_mtl_resource(), entry.usage); }
     }
 }
 
-fn fill_sizes_scratch(groups: &[BoundGroup], sized: &[(naga::ResourceBinding, u32)], scratch: &mut SmallU32) {
+enum SizesPayload<'a> { Inline(&'a [u32]), Buffer(&'a ProtocolObject<dyn MTLBuffer>) }
+
+/// Populates `_mslBufferSizes` into `scratch` and invokes `bind` with either inline bytes
+/// (`<= 4 KB`) or a transient shared `MTLBuffer` retained in `keep`.
+fn upload_sizes(
+    rec: &Mutex<Rec>, slot: u8, groups: &[BoundGroup], sized: &[(naga::ResourceBinding, u32)],
+    scratch: &mut SmallU32, keep: &mut Keep, bind: impl FnOnce(SizesPayload<'_>, usize),
+) -> bool {
     scratch.clear();
     for &(binding, array_index) in sized {
-        let size = groups
-            .get(binding.group as usize)
-            .and_then(|slot| slot.group.as_ref())
+        let size = groups.get(binding.group as usize).and_then(|s| s.group.as_ref())
             .and_then(|g| g.sizes.iter().find(|&&(at, idx, _)| at == binding.binding && idx == array_index))
             .map_or(0, |&(_, _, size)| size);
         scratch.push(size);
     }
-}
-
-/// Uploads `_mslBufferSizes` for render stage `stage` (inline bytes up to 4 KB, falling back to a
-/// transient shared `MTLBuffer` when a large storage binding array exceeds Metal's inline limit).
-#[allow(unsafe_code, clippy::too_many_arguments)]
-pub(super) fn upload_render_sizes(
-    rec: &Mutex<Rec>,
-    enc: &Obj<dyn MTLRenderCommandEncoder>,
-    stage: usize,
-    slot: u8,
-    groups: &[BoundGroup],
-    sized: &[(naga::ResourceBinding, u32)],
-    scratch: &mut SmallU32,
-    keep: &mut Keep,
-    vertex_clobbered: &mut u8,
-) -> bool {
-    fill_sizes_scratch(groups, sized, scratch);
     let data = scratch.as_slice();
-    let byte_len = std::mem::size_of_val(data);
-    let at = usize::from(slot);
+    let (byte_len, at) = (std::mem::size_of_val(data), usize::from(slot));
     if byte_len <= MAX_IMMEDIATE_SIZE as usize {
-        let ptr = NonNull::from(data).cast();
-        // SAFETY: Metal copies `byte_len` bytes before returning; `byte_len <= 4096`.
-        unsafe {
-            if stage == 0 {
-                enc.setVertexBytes_length_atIndex(ptr, byte_len, at);
-                note_vertex_slot_clobber(at, vertex_clobbered);
-            } else {
-                enc.setFragmentBytes_length_atIndex(ptr, byte_len, at);
-            }
-        }
+        bind(SizesPayload::Inline(data), at);
         return true;
     }
     let shared = rec.lock().shared_arc();
@@ -507,49 +433,35 @@ pub(super) fn upload_render_sizes(
         return false;
     };
     let raw = Arc::new(raw);
-    // SAFETY: `at` matches the compiled sizes buffer slot and `raw` stays alive in `keep`.
-    unsafe {
-        if stage == 0 {
-            enc.setVertexBuffer_offset_atIndex(Some(&raw.raw), 0, at);
-            note_vertex_slot_clobber(at, vertex_clobbered);
-        } else {
-            enc.setFragmentBuffer_offset_atIndex(Some(&raw.raw), 0, at);
-        }
-    }
+    bind(SizesPayload::Buffer(&raw.raw), at);
     keep.push(raw as Arc<dyn std::any::Any + Send + Sync>);
     true
+}
+
+/// Uploads `_mslBufferSizes` for render stage `stage` (inline bytes up to 4 KB, else transient buffer).
+pub(super) fn upload_render_sizes(
+    rec: &Mutex<Rec>, enc: &Obj<dyn MTLRenderCommandEncoder>, stage: usize, slot: u8, groups: &[BoundGroup],
+    sized: &[(naga::ResourceBinding, u32)], scratch: &mut SmallU32, keep: &mut Keep, vertex_clobbered: &mut u8,
+) -> bool {
+    upload_sizes(rec, slot, groups, sized, scratch, keep, |payload, at| match payload {
+        SizesPayload::Inline(data) => set_render_bytes(enc, stage, bytemuck::cast_slice(data), at, vertex_clobbered),
+        SizesPayload::Buffer(buf) => set_render_buffer(enc, stage, buf, 0, at, vertex_clobbered),
+    })
 }
 
 /// Uploads `_mslBufferSizes` for a compute pass (inline bytes up to 4 KB, else transient buffer).
 #[allow(unsafe_code)]
 pub(super) fn upload_compute_sizes(
-    rec: &Mutex<Rec>,
-    enc: &Obj<dyn MTLComputeCommandEncoder>,
-    slot: u8,
-    groups: &[BoundGroup],
-    sized: &[(naga::ResourceBinding, u32)],
-    scratch: &mut SmallU32,
-    keep: &mut Keep,
+    rec: &Mutex<Rec>, enc: &Obj<dyn MTLComputeCommandEncoder>, slot: u8, groups: &[BoundGroup],
+    sized: &[(naga::ResourceBinding, u32)], scratch: &mut SmallU32, keep: &mut Keep,
 ) -> bool {
-    fill_sizes_scratch(groups, sized, scratch);
-    let data = scratch.as_slice();
-    let byte_len = std::mem::size_of_val(data);
-    let at = usize::from(slot);
-    if byte_len <= MAX_IMMEDIATE_SIZE as usize {
-        // SAFETY: Metal copies `byte_len` bytes before returning; `byte_len <= 4096`.
-        unsafe { enc.setBytes_length_atIndex(NonNull::from(data).cast(), byte_len, at) };
-        return true;
-    }
-    let shared = rec.lock().shared_arc();
-    let Some(raw) = BufferRaw::with_bytes(&shared, bytemuck::cast_slice(data), Some("rune metal sizes")) else {
-        shared.report(wgpu::ErrorFilter::OutOfMemory, format!("Metal could not allocate {byte_len}-byte storage sizes buffer"));
-        return false;
-    };
-    let raw = Arc::new(raw);
-    // SAFETY: `at` matches the compiled sizes buffer slot and `raw` stays alive in `keep`.
-    unsafe { enc.setBuffer_offset_atIndex(Some(&raw.raw), 0, at) };
-    keep.push(raw as Arc<dyn std::any::Any + Send + Sync>);
-    true
+    upload_sizes(rec, slot, groups, sized, scratch, keep, |payload, at| match payload {
+        SizesPayload::Inline(data) => set_compute_bytes(enc, bytemuck::cast_slice(data), at),
+        SizesPayload::Buffer(buf) => {
+            // SAFETY: `at` matches the compiled sizes buffer slot and `buf` stays alive in `keep`.
+            unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, at) };
+        }
+    })
 }
 
 /// Returns Naga validation capabilities with the 9 binding-array bits gated strictly on
