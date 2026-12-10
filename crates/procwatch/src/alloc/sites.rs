@@ -770,7 +770,7 @@ mod os {
     unsafe extern "system" fn dumper(_: *mut c_void) -> u32 {
         // A panic must not unwind through this Win32 thread function (`extern "system"`):
         // `run_sections` catches a section's, and anything else ends the dumper, not the process.
-        let _ = std::panic::catch_unwind(|| super::unsampled(|| {
+        std::panic::catch_unwind(|| super::unsampled(|| {
             #[allow(clippy::disallowed_methods)]
             let Some(dir) = std::env::var_os("PROCWATCH_ALLOC_SITES") else { return };
             // SAFETY: plain Win32 calls.
@@ -787,7 +787,8 @@ mod os {
                 let path = std::path::Path::new(&dir).join(format!("alloc-sites-{pid}-{n}.txt"));
                 std::fs::write(path, super::report()).ok();
             }
-        }));
+        }))
+        .ok();
         0
     }
 }

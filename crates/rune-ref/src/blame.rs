@@ -309,7 +309,9 @@ impl Scene {
         let mut depth = 0usize;
 
         let mut ring: VecDeque<PixelContribution> = VecDeque::with_capacity(cap.min(32));
-        let mut last_contributor: Option<PixelContribution> = None;
+        // With `cap > 0` the ring's back is always the last contributor, so only `cap == 0` keeps
+        // one here: each contribution's `source` is then cloned once at the end, not per hit.
+        let mut uncapped_last: Option<PixelContribution> = None;
         let mut total_contributors = 0usize;
         let mut dropped_contributors = 0usize;
         let mut unsupported = Vec::new();
@@ -629,11 +631,11 @@ impl Scene {
                         ring.pop_front();
                         dropped_contributors = dropped_contributors.saturating_add(1);
                     }
-                    ring.push_back(contrib.clone());
+                    ring.push_back(contrib);
                 } else {
                     dropped_contributors = dropped_contributors.saturating_add(1);
+                    uncapped_last = Some(contrib);
                 }
-                last_contributor = Some(contrib);
             }
             cursor += 1;
         }
@@ -652,6 +654,7 @@ impl Scene {
             );
         }
 
+        let last_contributor = if cap > 0 { ring.back().cloned() } else { uncapped_last };
         let translucent_top = last_contributor
             .as_ref()
             .is_some_and(|c| c.alpha > 0.0 && !c.opaque);
