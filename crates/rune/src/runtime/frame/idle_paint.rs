@@ -253,7 +253,7 @@ impl RuntimeCore {
             {
                 sh.write_u64(n.id.0);
                 let rev = if painted {
-                    sb.last_painted_rev().unwrap_or(0)
+                    self.slot_painted_rev(n.id, n.epoch, sb).unwrap_or(0)
                 } else {
                     sb.current_rev()
                 };

@@ -190,10 +190,13 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
     assert_bit_identical(&rt, &make_fresh(grown_ls, 3, 2), "variable-length fallback");
 
     // 5. Subsequent PaintKeep strict_check verifies zero bookkeeping drift after splices.
-    rt.core_mut().paint.keep.strict_check = true;
-    rt.core_mut().invalidate();
-    assert!(!rt.frame(1.0 / 60.0));
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    #[cfg(debug_assertions)]
+    {
+        rt.core_mut().paint.keep.strict_check = true;
+        rt.core_mut().invalidate();
+        assert!(!rt.frame(1.0 / 60.0));
+        assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    }
 }
 
 #[test]
@@ -346,6 +349,7 @@ fn guard1_concurrent_rev_bump_and_shape_replacement_triggers_race_rewake_with_ze
     };
     while !done.load(Ordering::Acquire) {
         rt.frame(1.0 / 120.0);
+        #[cfg(debug_assertions)]
         assert_eq!(rt.core().paint.keep.check_mismatches, 0);
     }
     writer.join().unwrap();
@@ -354,6 +358,7 @@ fn guard1_concurrent_rev_bump_and_shape_replacement_triggers_race_rewake_with_ze
             break;
         }
         rt.frame(1.0 / 120.0);
+        #[cfg(debug_assertions)]
         assert_eq!(rt.core().paint.keep.check_mismatches, 0);
     }
     assert!(rt.core().rests());
@@ -691,4 +696,175 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         assert!(flrt.core().tree.build_gen > b_before, "active text flight must fail closed");
         assert_eq!(flrt.core().paint.fast.active_shape_splices, splices_before);
     }
+}
+
+#[test]
+fn two_windows_sharing_cloned_shape_builder_both_paint_shared_update() {
+    struct WinA {
+        shared_el: El,
+    }
+    struct WinB {
+        shared_el: El,
+        b_only: LiveShape,
+    }
+
+    fn view_a(st: &WinA, _: &mut Cx<WinA>) -> El {
+        col().key("root-a").size(160.0, 80.0).fill(BG).child(st.shared_el.clone())
+    }
+
+    fn view_b(st: &WinB, _: &mut Cx<WinB>) -> El {
+        col()
+            .key("root-b")
+            .size(160.0, 80.0)
+            .fill(BG)
+            .child(st.shared_el.clone())
+            .child(canvas_live(&st.b_only).key("b-only").size(120.0, 24.0))
+    }
+
+    let make_fresh_b = |shared_sh: Shape, b_sh: Shape| {
+        let shared_ls = LiveShape::new(shared_sh);
+        let mut r = Runtime::new(
+            WinB {
+                shared_el: canvas_live(&shared_ls).key("shared").size(120.0, 24.0),
+                b_only: LiveShape::new(b_sh),
+            },
+            view_b,
+            (160.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        r.core_mut().track_marks = true;
+        r.frame(0.0);
+        r
+    };
+
+    let shared_ls = LiveShape::new(fixed_bars(0, 3, 120.0, 24.0, BAR_A, Shape::new()));
+    let b_only_ls = LiveShape::new(fixed_bars(0, 2, 120.0, 24.0, BAR_B, Shape::new()));
+    let shared_el = canvas_live(&shared_ls).key("shared").size(120.0, 24.0);
+
+    let mut rt_a = Runtime::new(
+        WinA { shared_el: shared_el.clone() },
+        view_a,
+        (160.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_b = Runtime::new(
+        WinB { shared_el, b_only: b_only_ls.clone() },
+        view_b,
+        (160.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt_a.core_mut().track_marks = true;
+    rt_b.core_mut().track_marks = true;
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+
+    // Confirm both windows mounted the exact same Rc<ShapeBuilder>.
+    let sb_a = rt_a
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("shared"))
+        .and_then(|n| n.vis.cold.get())
+        .and_then(|vc| vc.shape_builder.as_ref())
+        .expect("Window A shared ShapeBuilder");
+    let sb_b = rt_b
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("shared"))
+        .and_then(|n| n.vis.cold.get())
+        .and_then(|vc| vc.shape_builder.as_ref())
+        .expect("Window B shared ShapeBuilder");
+    assert!(Rc::ptr_eq(sb_a, sb_b), "cloned El must share one Rc<ShapeBuilder>");
+
+    let a_build0 = rt_a.core().tree.build_gen;
+    let b_build0 = rt_b.core().tree.build_gen;
+
+    // 1. Update shared shape AND B-only leaf; Window A paints first, advancing ShapeBuilder's
+    //    last_painted_rev. Window B must STILL splice BOTH leaves and match fresh pixels.
+    let shared1 = fixed_bars(1, 3, 120.0, 24.0, BAR_A, Shape::new());
+    let b1 = fixed_bars(1, 2, 120.0, 24.0, BAR_B, Shape::new());
+    assert!(shared_ls.set(shared1.clone()));
+    assert!(b_only_ls.set(b1.clone()));
+
+    assert!(!rt_a.frame(1.0 / 60.0));
+    assert_eq!(rt_a.core().tree.build_gen, a_build0);
+    assert_eq!(rt_a.core().paint.fast.active_shape_splices, 1);
+    assert!(!rt_a.core().has_dirty_active_shape());
+
+    assert!(rt_b.core().has_dirty_active_shape(), "Window B must still see shared shape dirty");
+    assert!(!rt_b.frame(1.0 / 60.0));
+    assert_eq!(rt_b.core().tree.build_gen, b_build0);
+    assert_eq!(rt_b.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt_b.core().cache_counts().paint_misses, 2, "Window B must splice both shared and b-only");
+    assert!(!rt_b.core().has_dirty_active_shape());
+    assert_bit_identical(&rt_b, &make_fresh_b(shared1, b1.clone()), "Window B after Window A painted shared+private");
+
+    // 2. Update ONLY the shared shape; Window A paints first, Window B still repaints in Hold or Live.
+    let shared2 = fixed_bars(2, 3, 120.0, 24.0, BAR_A, Shape::new());
+    assert!(shared_ls.set(shared2.clone()));
+
+    assert!(!rt_a.frame(1.0 / 60.0));
+    assert_eq!(rt_a.core().paint.fast.active_shape_splices, 2);
+    assert!(!rt_a.core().has_dirty_active_shape());
+
+    assert!(rt_b.core().has_dirty_active_shape(), "Window B must still see shared-only update dirty");
+    RuntimeCore::with_passive_shape_mode_in(&mut rt_b, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+        assert!(!r.frame(1.0 / 60.0));
+    });
+    assert_eq!(rt_b.core().tree.build_gen, b_build0);
+    assert_eq!(rt_b.core().paint.fast.active_shape_splices, 2);
+    assert_eq!(rt_b.core().cache_counts().paint_misses, 1);
+    assert!(!rt_b.core().has_dirty_active_shape());
+    assert_bit_identical(&rt_b, &make_fresh_b(shared2, b1), "Window B after Window A painted shared-only");
+}
+
+#[test]
+fn fill_diagram_active_update_fails_closed_without_mutating_outline_store() {
+    struct DiagSt {
+        ls: LiveShape,
+    }
+
+    fn diag_view(st: &DiagSt, _: &mut Cx<DiagSt>) -> El {
+        col().key("root").size(80.0, 80.0).fill(BG).child(canvas_live(&st.ls).key("ls").size(60.0, 60.0))
+    }
+
+    let ls = LiveShape::new(Shape::new().rect([4.0, 4.0, 20.0, 20.0], BAR_A));
+    let mut rt = Runtime::new(DiagSt { ls: ls.clone() }, diag_view, (80.0, 80.0), Env::new(true, 1.0));
+    rt.core_mut().text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+    rt.frame(0.0);
+
+    // Baseline 1-rect update splices cleanly without full build().
+    let b0 = rt.core().tree.build_gen;
+    assert!(ls.set(Shape::new().rect([8.0, 8.0, 24.0, 24.0], BAR_A)));
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.core().tree.build_gen, b0);
+    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert!(!rt.core().text.atlas.outlines.has_records());
+    assert_eq!(rt.core().text.atlas.outlines.diagram_texels_used(), 0);
+    assert!(rt.core().text.atlas.outlines.diagram_cache().is_empty());
+
+    // Switch to a 1-instance FillDiagram: speculative splice must reject BEFORE touching OutlineStore.
+    let circle = crate::shape::DiagramPathSpec::ellipse([20.0, 20.0], 18.0, 18.0);
+    let diag_shape = Shape::new().fill_diagram_path(circle, BAR_B);
+    let outlines_gen0 = rt.core().text.atlas.outlines.generation();
+    assert!(ls.set(diag_shape.clone()));
+    assert!(!rt.core_mut().try_splice_active_shapes(), "FillDiagram must reject speculative splice");
+    assert!(!rt.core().text.atlas.outlines.has_records(), "rejected splice must not install outline records");
+    assert_eq!(rt.core().text.atlas.outlines.diagram_texels_used(), 0, "rejected splice must not consume diagram texels");
+    assert!(rt.core().text.atlas.outlines.diagram_cache().is_empty(), "rejected splice must not populate diagram cache");
+    assert_eq!(rt.core().text.atlas.outlines.generation(), outlines_gen0);
+
+    // Frame falls back to full build(), renders analytic outline, and matches a fresh window bit-for-bit.
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.core().tree.build_gen, b0 + 1);
+    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert!(rt.core().text.atlas.outlines.has_records());
+
+    let mut fresh = Runtime::new(DiagSt { ls: LiveShape::new(diag_shape) }, diag_view, (80.0, 80.0), Env::new(true, 1.0));
+    fresh.core_mut().text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+    fresh.frame(0.0);
+    assert_bit_identical(&rt, &fresh, "FillDiagram fallback full build parity");
 }

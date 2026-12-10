@@ -63,6 +63,7 @@ pub(super) struct VersionedShapeSlot {
     pub(super) scale_bits: u32,
     pub(super) srgb: bool,
     pub(super) painted: bool,
+    pub(super) painted_rev: Option<u64>,
     pub(super) rel_inst: [u32; 2],
     pub(super) had_overlaps: bool,
     pub(super) isolate_sensitive: bool,
@@ -172,6 +173,14 @@ impl PaintFastState {
     pub(super) fn slot_index(&self, id: NodeId) -> Option<usize> {
         self.shape_slots.iter().position(|s| s.node_id == id)
     }
+}
+
+/// Whether `shape` contains any operation that writes to or reads from `OutlineStore`
+/// (currently `Op::FillDiagram`). Speculative splice validation rejects these before emitting so
+/// a fallback to full `build()` never mutates the live outline store or consumes texel budget.
+#[inline]
+pub(super) fn shape_uses_outlines(shape: &crate::Shape) -> bool {
+    shape.ops.iter().any(|op| matches!(op, crate::shape::Op::FillDiagram { .. }))
 }
 
 /// Emits GPU instances for a resolved `Shape` using the exact snapping, view-box, trim, and draw
@@ -340,29 +349,54 @@ impl RuntimeCore {
     ) {
         let pending = self.paint.fast.pending_shape_slot.take();
         let n = &self.tree.nodes[i];
-        let is_versioned = n
+        let Some(sb) = n
             .vis
             .cold
             .get()
             .and_then(|vc| vc.shape_builder.as_ref())
-            .is_some_and(|sb| sb.is_versioned());
-        if !is_versioned {
+            .filter(|sb| sb.is_versioned())
+        else {
             return;
-        }
+        };
+        let node_id = n.id;
+        let node_epoch = n.epoch;
         let Some((rec_inst0, rec_inh)) = self.paint.keep.recording_header(i) else {
+            if let Some(idx) = self.paint.fast.slot_index(node_id) {
+                self.paint.fast.shape_slots.swap_remove(idx);
+            }
             return;
+        };
+        let mode = self.paint.passive_shape_mode;
+        let painted_rev = if sb.is_active() {
+            Some(
+                sb.frame_rev()
+                    .or_else(|| sb.resolved_rev())
+                    .unwrap_or_else(|| sb.current_rev()),
+            )
+        } else if mode == crate::el::PassiveShapeMode::Live {
+            Some(sb.resolved_rev().unwrap_or_else(|| sb.current_rev()))
+        } else {
+            self.paint
+                .fast
+                .slot_index(node_id)
+                .and_then(|idx| {
+                    let prev = &self.paint.fast.shape_slots[idx];
+                    if prev.epoch == node_epoch { prev.painted_rev } else { None }
+                })
+                .or_else(|| sb.last_painted_rev())
         };
         let in_open_cycle = self.paint.keep.cycles.has_open_cycle();
         let in_retained_capture = self.paint.is_capturing_retained();
         let isolate_sensitive = isolate || own_faded || n.vis.layer_opacity < 1.0 || n.looping.is_some();
-        let slot = match pending.filter(|p| p.node_idx == i && p.node_id == n.id) {
+        let slot = match pending.filter(|p| p.node_idx == i && p.node_id == node_id) {
             Some(p) if p.abs_inst[0] >= rec_inst0 && p.abs_inst[1] >= p.abs_inst[0] => VersionedShapeSlot {
-                node_id: n.id,
-                epoch: n.epoch,
+                node_id,
+                epoch: node_epoch,
                 inh: rec_inh,
                 scale_bits: self.env.scale.to_bits(),
                 srgb: self.paint.srgb_blend,
                 painted: true,
+                painted_rev,
                 rel_inst: [p.abs_inst[0] - rec_inst0, p.abs_inst[1] - rec_inst0],
                 had_overlaps: p.had_overlaps,
                 isolate_sensitive,
@@ -373,12 +407,13 @@ impl RuntimeCore {
                 post: ShapePostArgs { eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded, layer_round, mark },
             },
             _ => VersionedShapeSlot {
-                node_id: n.id,
-                epoch: n.epoch,
+                node_id,
+                epoch: node_epoch,
                 inh: rec_inh,
                 scale_bits: self.env.scale.to_bits(),
                 srgb: self.paint.srgb_blend,
                 painted: false,
+                painted_rev,
                 rel_inst: [0, 0],
                 had_overlaps: false,
                 isolate_sensitive,
@@ -472,7 +507,7 @@ impl RuntimeCore {
                 ok = false;
                 break;
             };
-            if !sb.is_dirty() {
+            if self.slot_painted_rev(n.id, n.epoch, sb) == Some(sb.current_rev()) {
                 continue;
             }
             let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.leaf_splice_info(i) else {
@@ -552,9 +587,13 @@ impl RuntimeCore {
                 ok = false;
                 break;
             }
+            if new_shape.as_deref().is_some_and(shape_uses_outlines) {
+                ok = false;
+                break;
+            }
             let scratch_start = scratch.len();
             if let Some(shape) = new_shape.as_deref() {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
             }
             let scratch_end = scratch.len();
             if scratch[scratch_start..scratch_end]
@@ -576,7 +615,7 @@ impl RuntimeCore {
                     self.instances.as_slice()
                 };
                 let wrapped_in_layer = base_start > 0
-                    && base_insts[base_start - 1].params[1] == KIND_LAYER
+                    && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == KIND_LAYER)
                     && base_insts.get(base_end).is_some_and(|q| q.params[1] == KIND_LAYER_END);
                 if wrapped_in_layer && (old_len <= 1 || new_len <= 1) {
                     ok = false;
@@ -670,11 +709,13 @@ impl RuntimeCore {
                     );
                 }
                 self.paint.fast.shape_slots[p.slot_idx].had_overlaps = p.new_overlaps;
+                self.paint.fast.shape_slots[p.slot_idx].painted_rev = Some(p.rev);
                 if self.track_marks && p.mark != 0 && new_len > 0 {
                     self.paint.has_compositor_markers = true;
                 }
                 self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev);
             } else {
+                self.paint.fast.shape_slots[p.slot_idx].painted_rev = Some(p.rev);
                 self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev);
             }
             if let Some(sb) = self

@@ -128,19 +128,10 @@ impl ShapeBuilder {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_dirty(&self) -> bool {
         self.is_versioned() && self.last_painted_rev.get() != Some(self.current_rev())
-    }
-
-    #[inline]
-    pub(crate) fn is_dirty_active(&self) -> bool {
-        self.is_active() && self.last_painted_rev.get() != Some(self.current_rev())
-    }
-
-    #[inline]
-    pub(crate) fn is_dirty_passive(&self) -> bool {
-        self.is_versioned() && !self.is_active() && self.last_painted_rev.get() != Some(self.current_rev())
     }
 
     #[inline]
@@ -151,6 +142,11 @@ impl ShapeBuilder {
     #[inline]
     pub(crate) fn frame_rev(&self) -> Option<u64> {
         self.frame_rev.get()
+    }
+
+    #[inline]
+    pub(crate) fn resolved_rev(&self) -> Option<u64> {
+        self.resolved_rev.get()
     }
 
     #[inline]
