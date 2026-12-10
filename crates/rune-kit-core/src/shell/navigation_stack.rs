@@ -100,11 +100,17 @@ fn live_slot(key: &str) -> Rc<LiveSlide> {
     let slot = rune::runtime_slot(StackMap::default, None);
     let mut guard = slot.borrow_mut();
     let map = &mut guard.0;
-    if map.len() >= KEPT_STACKS && !map.contains_key(key) {
+    // Every build looks its stack up: a hit borrows `key` and never allocates one.
+    if let Some(hit) = map.get(key) {
+        return Rc::clone(hit);
+    }
+    if map.len() >= KEPT_STACKS {
         map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
         if map.len() >= KEPT_STACKS { map.retain(|_, v| v.drag_active.get()); }
     }
-    Rc::clone(map.entry(key.to_owned()).or_insert_with(|| Rc::new(LiveSlide::new())))
+    let created = Rc::new(LiveSlide::new());
+    map.insert(key.to_owned(), Rc::clone(&created));
+    created
 }
 
 /// Content and bar configuration for one page rendered inside a [`NavigationStack`].

@@ -239,13 +239,17 @@ impl ScrollState {
         idx: usize,
         inline: bool,
     ) {
-        if self.last_scroll_to.len() >= SCROLL_TO_CAP
-            && !self.last_scroll_to.contains_key(&list_key)
-            && let Some(first) = self.last_scroll_to.keys().next().cloned()
-        {
-            self.last_scroll_to.remove(&first);
+        // A list scrolled again updates its index in place; only a new list clones its key.
+        if let Some(last) = self.last_scroll_to.get_mut(list_key.as_str()) {
+            *last = idx;
+        } else {
+            if self.last_scroll_to.len() >= SCROLL_TO_CAP
+                && let Some(first) = self.last_scroll_to.keys().next().cloned()
+            {
+                self.last_scroll_to.remove(&first);
+            }
+            self.last_scroll_to.insert(list_key.clone(), idx);
         }
-        self.last_scroll_to.insert(list_key.clone(), idx);
         self.pending_scroll_to.retain(|p| p.list_key != list_key);
         self.pending_scroll_to.push(PendingScrollTo {
             list_key,

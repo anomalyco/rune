@@ -143,7 +143,8 @@ pub fn normalize_group_ranges(ranges: &mut [Range<usize>], pinned: usize, count:
         let end = r.end.clamp(start, count);
         *r = start..end;
     }
-    ranges.sort_by_key(|r| (r.start, r.end));
+    // Ranges equal under `(start, end)` are identical values, so an unstable sort is exact.
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
     let mut cursor = pinned;
     for r in ranges.iter_mut() {
         let start = r.start.max(cursor);
