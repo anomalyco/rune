@@ -11,6 +11,32 @@ use crate::diff::state::{GAP_H, HEADER_H, LINE_H, NOTE_H};
 use crate::syntax::SyntaxTheme;
 use crate::tokens::palette::tint;
 
+macro_rules! look_setters {
+    () => {};
+    ($(#[$m:meta])* [set] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p; self }
+        look_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [some] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p); self }
+        look_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [pair] $f:ident($a:ident: $A:ty, $b:ident: $B:ty) => ($($pa:ident).+, $($pb:ident).+); $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self }
+        look_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [triple] $f:ident($a:ident: $A:ty, $b:ident: $B:ty, $c:ident: $C:ty) => ($($pa:ident).+, $($pb:ident).+, $($pc:ident).+); $($rest:tt)*) => {
+        $(#[$m])*
+        pub fn $f(mut self, $a: $A, $b: $B, $c: $C) -> Self {
+            self.$($pa).+ = $a;
+            self.$($pb).+ = $b;
+            self.$($pc).+ = $c;
+            self
+        }
+        look_setters!($($rest)*);
+    };
+}
+
 /// Colours for [`DiffView`].
 ///
 /// [`DiffLook::from_kit`] fills every slot with the exact colours [`DiffView`] uses by default,
@@ -110,146 +136,59 @@ impl DiffLook {
         DiffLook::from_kit(&Kit::neutral(dark))
     }
 
-    /// Background of the diff viewport, unchanged context lines, context gutters, empty/binary
-    /// file notes, and the 2 pt gap between stacked [`FoldRow::LineInfo`](super::FoldRow::LineInfo)
-    /// expand buttons.
-    pub fn bg(mut self, c: Color) -> Self {
-        self.bg = c;
-        self
-    }
-
-    /// Default code text colour (where syntax highlighting leaves no override), selected line
-    /// numbers, file-header path text, and hovered [`FoldRow::LineInfo`](super::FoldRow::LineInfo)
-    /// chevrons.
-    pub fn text(mut self, c: Color) -> Self {
-        self.text = c;
-        self
-    }
-
-    /// Secondary labels and icons: header collapse triangle, renamed old path and status label,
-    /// [`FoldRow::Summary`](super::FoldRow::Summary) expand icons and unchanged count, empty/binary
-    /// note messages, and no-newline-at-EOF markers.
-    pub fn muted(mut self, c: Color) -> Self {
-        self.muted = c;
-        self
-    }
-
-    /// Unselected context line numbers, [`FoldRow::Summary`](super::FoldRow::Summary) `@@` hunk
-    /// headers, rename arrows, file-mode changes, and resting
-    /// [`FoldRow::LineInfo`](super::FoldRow::LineInfo) chevrons, counts, and underlines.
-    pub fn faint(mut self, c: Color) -> Self {
-        self.faint = c;
-        self
-    }
-
-    /// 1 pt rules bordering file headers and the center divider in split mode.
-    pub fn border(mut self, c: Color) -> Self {
-        self.border = c;
-        self
-    }
-
-    /// Background fill of built-in and sticky file headers.
-    pub fn header(mut self, bg: Color) -> Self {
-        self.header_bg = bg;
-        self
-    }
-
-    /// Hover overlay painted over diff lines and header/gap buttons.
-    pub fn hover(mut self, c: Color) -> Self {
-        self.hover = c;
-        self
-    }
-
-    /// Added line row wash, line-number gutter fill, and inline word-change highlight.
-    pub fn added(mut self, line: Color, gutter: Color, word: Color) -> Self {
-        self.add.line = line;
-        self.add.gutter = gutter;
-        self.add.word = word;
-        self
-    }
-
-    /// 3 pt vertical marker bar at the left edge of added lines.
-    pub fn added_bar(mut self, c: Color) -> Self {
-        self.add.bar = c;
-        self
-    }
-
-    /// Line-number text colour on unselected added lines.
-    pub fn added_number(mut self, c: Color) -> Self {
-        self.add.number = c;
-        self
-    }
-
-    /// `+N` addition count and `Added` file-status label colour in file headers.
-    pub fn added_count(mut self, c: Color) -> Self {
-        self.add.count = c;
-        self
-    }
-
-    /// Removed line row wash, line-number gutter fill, and inline word-change highlight.
-    pub fn removed(mut self, line: Color, gutter: Color, word: Color) -> Self {
-        self.del.line = line;
-        self.del.gutter = gutter;
-        self.del.word = word;
-        self
-    }
-
-    /// 3 pt vertical marker bar at the left edge of removed lines.
-    pub fn removed_bar(mut self, c: Color) -> Self {
-        self.del.bar = c;
-        self
-    }
-
-    /// Line-number text colour on unselected removed lines.
-    pub fn removed_number(mut self, c: Color) -> Self {
-        self.del.number = c;
-        self
-    }
-
-    /// `−N` deletion count and `Deleted` file-status label colour in file headers.
-    pub fn removed_count(mut self, c: Color) -> Self {
-        self.del.count = c;
-        self
-    }
-
-    /// Background fill of [`FoldRow::Summary`](super::FoldRow::Summary) folded unchanged-range
-    /// rows.
-    pub fn gap(mut self, bg: Color) -> Self {
-        self.gap_bg = bg;
-        self
-    }
-
-    /// Background fill of [`FoldRow::LineInfo`](super::FoldRow::LineInfo) folded unchanged-range
-    /// rows and their expand buttons.
-    pub fn separator(mut self, bg: Color) -> Self {
-        self.separator = bg;
-        self
-    }
-
-    /// Background fill of empty placeholder halves opposite single-sided lines in split mode.
-    pub fn empty(mut self, bg: Color) -> Self {
-        self.empty_bg = bg;
-        self
-    }
-
-    /// Selected line row tint and gutter fill.
-    pub fn selected(mut self, line: Color, gutter: Color) -> Self {
-        self.selected = line;
-        self.selected_gutter = gutter;
-        self
-    }
-
-    /// Selection highlight for selectable code text ([`El::selection_color`](rune::El::selection_color)).
-    pub fn selection(mut self, c: Color) -> Self {
-        self.selection = c;
-        self
-    }
-
-    /// Background (`bg`) and glyph (`icon`) colours of the hovered-line `+` comment button.
-    pub fn accent(mut self, bg: Color, icon: Color) -> Self {
-        self.accent = bg;
-        self.on_accent = icon;
-        self
+    look_setters! {
+        /// Background of the diff viewport, unchanged context lines, context gutters, empty/binary
+        /// file notes, and the 2 pt gap between stacked [`FoldRow::LineInfo`](super::FoldRow::LineInfo)
+        /// expand buttons.
+        [set] bg(c: Color) => bg;
+        /// Default code text colour (where syntax highlighting leaves no override), selected line
+        /// numbers, file-header path text, and hovered [`FoldRow::LineInfo`](super::FoldRow::LineInfo)
+        /// chevrons.
+        [set] text(c: Color) => text;
+        /// Secondary labels and icons: header collapse triangle, renamed old path and status label,
+        /// [`FoldRow::Summary`](super::FoldRow::Summary) expand icons and unchanged count, empty/binary
+        /// note messages, and no-newline-at-EOF markers.
+        [set] muted(c: Color) => muted;
+        /// Unselected context line numbers, [`FoldRow::Summary`](super::FoldRow::Summary) `@@` hunk
+        /// headers, rename arrows, file-mode changes, and resting
+        /// [`FoldRow::LineInfo`](super::FoldRow::LineInfo) chevrons, counts, and underlines.
+        [set] faint(c: Color) => faint;
+        /// 1 pt rules bordering file headers and the center divider in split mode.
+        [set] border(c: Color) => border;
+        /// Background fill of built-in and sticky file headers.
+        [set] header(bg: Color) => header_bg;
+        /// Hover overlay painted over diff lines and header/gap buttons.
+        [set] hover(c: Color) => hover;
+        /// Added line row wash, line-number gutter fill, and inline word-change highlight.
+        [triple] added(line: Color, gutter: Color, word: Color) => (add.line, add.gutter, add.word);
+        /// 3 pt vertical marker bar at the left edge of added lines.
+        [set] added_bar(c: Color) => add.bar;
+        /// Line-number text colour on unselected added lines.
+        [set] added_number(c: Color) => add.number;
+        /// `+N` addition count and `Added` file-status label colour in file headers.
+        [set] added_count(c: Color) => add.count;
+        /// Removed line row wash, line-number gutter fill, and inline word-change highlight.
+        [triple] removed(line: Color, gutter: Color, word: Color) => (del.line, del.gutter, del.word);
+        /// 3 pt vertical marker bar at the left edge of removed lines.
+        [set] removed_bar(c: Color) => del.bar;
+        /// Line-number text colour on unselected removed lines.
+        [set] removed_number(c: Color) => del.number;
+        /// `−N` deletion count and `Deleted` file-status label colour in file headers.
+        [set] removed_count(c: Color) => del.count;
+        /// Background fill of [`FoldRow::Summary`](super::FoldRow::Summary) folded unchanged-range
+        /// rows.
+        [set] gap(bg: Color) => gap_bg;
+        /// Background fill of [`FoldRow::LineInfo`](super::FoldRow::LineInfo) folded unchanged-range
+        /// rows and their expand buttons.
+        [set] separator(bg: Color) => separator;
+        /// Background fill of empty placeholder halves opposite single-sided lines in split mode.
+        [set] empty(bg: Color) => empty_bg;
+        /// Selected line row tint and gutter fill.
+        [pair] selected(line: Color, gutter: Color) => (selected, selected_gutter);
+        /// Selection highlight for selectable code text ([`El::selection_color`](rune::El::selection_color)).
+        [set] selection(c: Color) => selection;
+        /// Background (`bg`) and glyph (`icon`) colours of the hovered-line `+` comment button.
+        [pair] accent(bg: Color, icon: Color) => (accent, on_accent);
     }
 }
 
@@ -307,73 +246,64 @@ fn resolve_line_height(font: TextStyle) -> TextStyle {
 }
 
 impl<S: 'static> DiffView<S> {
-    /// Override the diff's colour palette (by default [`DiffLook::from_kit`]).
-    ///
-    /// Syntax token colours remain controlled separately by [`Self::syntax_theme`]. Every slot in
-    /// [`DiffLook`] hashes into the row memo version, so changing colours refreshes memoised rows
-    /// without mutating [`DiffState`](super::DiffState).
-    ///
-    /// ```
-    /// # use rune::Color;
-    /// # use rune_kit::{Kit, diff::{DiffLook, DiffState, DiffView}};
-    /// # struct App { diff: DiffState }
-    /// # let s = &App { diff: DiffState::default() };
-    /// # let k = Kit::neutral(true);
-    /// let header_bg = Color { r: 0.12, g: 0.13, b: 0.16, a: 1.0 };
-    /// let look = DiffLook::from_kit(&k).header(header_bg);
-    /// # let _ =
-    /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
-    ///     .look(look)
-    ///     .build(s, &k)
-    /// # ;
-    /// ```
-    pub fn look(mut self, look: DiffLook) -> Self {
-        self.look.look = Some(look);
-        self
-    }
-
-    /// Override the syntax highlighting palette (by default [`SyntaxTheme::from_kit`]).
-    ///
-    /// ```
-    /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
-    /// # struct App { diff: DiffState }
-    /// # let s = &App { diff: DiffState::default() };
-    /// # let k = Kit::neutral(true);
-    /// use rune::Color;
-    /// use rune_kit::syntax::{Syntax, SyntaxTheme};
-    ///
-    /// let theme = SyntaxTheme::from_kit(&k).with(Syntax::Keyword, Color { r: 0.9, g: 0.3, b: 0.6, a: 1.0 });
-    /// # let _ =
-    /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
-    ///     .syntax_theme(theme)
-    ///     .build(s, &k)
-    /// # ;
-    /// ```
-    pub fn syntax_theme(mut self, theme: SyntaxTheme) -> Self {
-        self.look.syntax_theme = Some(theme);
-        self
-    }
-
-    /// The face code and line numbers draw in (by default the kit's mono at 13 pt on 20 pt
-    /// lines). Each code line is the font's line height tall (1.25 × size when it is 0), and
-    /// horizontal scroll extents and line-number gutters follow the font's measured glyph widths.
-    ///
-    /// ```
-    /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
-    /// # struct App { diff: DiffState }
-    /// # let s = &App { diff: DiffState::default() };
-    /// # let k = Kit::neutral(true);
-    /// use rune::TextStyle;
-    ///
-    /// # let _ =
-    /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
-    ///     .code_font(TextStyle { size: 12.0, line_height: 20.0, ..k.ty.mono })
-    ///     .build(s, &k)
-    /// # ;
-    /// ```
-    pub fn code_font(mut self, font: TextStyle) -> Self {
-        self.look.code_font = Some(font);
-        self
+    look_setters! {
+        /// Override the diff's colour palette (by default [`DiffLook::from_kit`]).
+        ///
+        /// Syntax token colours remain controlled separately by [`Self::syntax_theme`]. Every slot in
+        /// [`DiffLook`] hashes into the row memo version, so changing colours refreshes memoised rows
+        /// without mutating [`DiffState`](super::DiffState).
+        ///
+        /// ```
+        /// # use rune::Color;
+        /// # use rune_kit::{Kit, diff::{DiffLook, DiffState, DiffView}};
+        /// # struct App { diff: DiffState }
+        /// # let s = &App { diff: DiffState::default() };
+        /// # let k = Kit::neutral(true);
+        /// let header_bg = Color { r: 0.12, g: 0.13, b: 0.16, a: 1.0 };
+        /// let look = DiffLook::from_kit(&k).header(header_bg);
+        /// # let _ =
+        /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+        ///     .look(look)
+        ///     .build(s, &k)
+        /// # ;
+        /// ```
+        [some] look(look: DiffLook) => look.look;
+        /// Override the syntax highlighting palette (by default [`SyntaxTheme::from_kit`]).
+        ///
+        /// ```
+        /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
+        /// # struct App { diff: DiffState }
+        /// # let s = &App { diff: DiffState::default() };
+        /// # let k = Kit::neutral(true);
+        /// use rune::Color;
+        /// use rune_kit::syntax::{Syntax, SyntaxTheme};
+        ///
+        /// let theme = SyntaxTheme::from_kit(&k).with(Syntax::Keyword, Color { r: 0.9, g: 0.3, b: 0.6, a: 1.0 });
+        /// # let _ =
+        /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+        ///     .syntax_theme(theme)
+        ///     .build(s, &k)
+        /// # ;
+        /// ```
+        [some] syntax_theme(theme: SyntaxTheme) => look.syntax_theme;
+        /// The face code and line numbers draw in (by default the kit's mono at 13 pt on 20 pt
+        /// lines). Each code line is the font's line height tall (1.25 × size when it is 0), and
+        /// horizontal scroll extents and line-number gutters follow the font's measured glyph widths.
+        ///
+        /// ```
+        /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
+        /// # struct App { diff: DiffState }
+        /// # let s = &App { diff: DiffState::default() };
+        /// # let k = Kit::neutral(true);
+        /// use rune::TextStyle;
+        ///
+        /// # let _ =
+        /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+        ///     .code_font(TextStyle { size: 12.0, line_height: 20.0, ..k.ty.mono })
+        ///     .build(s, &k)
+        /// # ;
+        /// ```
+        [some] code_font(font: TextStyle) => look.code_font;
     }
 }
 
@@ -390,7 +320,10 @@ pub(super) struct Tints {
 impl Look {
     pub(super) fn new(k: &Kit, spec: LookSpec) -> Look {
         let colors = spec.look.unwrap_or_else(|| DiffLook::from_kit(k));
-        let font = spec.code_font.map_or(TextStyle { size: k.text_size(13.0), line_height: k.text_size(LINE_H), ..k.ty.mono }, resolve_line_height);
+        let font = spec.code_font.map_or(
+            TextStyle { size: k.text_size(13.0), line_height: k.text_size(LINE_H), ..k.ty.mono },
+            resolve_line_height,
+        );
         let mut look = Look {
             font,
             label: TextStyle { size: k.text_size(13.0), line_height: k.text_size(20.0), ..k.ty.ui_medium },
@@ -460,18 +393,30 @@ impl Look {
     }
 
     /// The height of a code line: the code font's line height.
-    pub(super) fn line_h(&self) -> f32 { self.font.line_height }
+    pub(super) fn line_h(&self) -> f32 {
+        self.font.line_height
+    }
 
     /// Where the 16 pt comment button sits in a line's gutter: centred on the first line.
-    pub(super) fn plus_y(&self) -> f32 { ((self.line_h() - self.glyph(16.0)) / 2.0).max(0.0) }
+    pub(super) fn plus_y(&self) -> f32 {
+        ((self.line_h() - self.glyph(16.0)) / 2.0).max(0.0)
+    }
 
-    pub(super) fn glyph(&self, points: f32) -> f32 { if self.scale == 1.0 { points } else { points * self.scale } }
+    pub(super) fn glyph(&self, points: f32) -> f32 {
+        if self.scale == 1.0 { points } else { points * self.scale }
+    }
 
-    pub(super) fn header_h(&self) -> f32 { self.glyph(HEADER_H) }
+    pub(super) fn header_h(&self) -> f32 {
+        self.glyph(HEADER_H)
+    }
 
-    pub(super) fn gap_h(&self) -> f32 { self.glyph(GAP_H) }
+    pub(super) fn gap_h(&self) -> f32 {
+        self.glyph(GAP_H)
+    }
 
-    pub(super) fn note_h(&self) -> f32 { self.glyph(NOTE_H) }
+    pub(super) fn note_h(&self) -> f32 {
+        self.glyph(NOTE_H)
+    }
 
     /// One line-number column for numbers of `digits` digits.
     pub(super) fn number_w(&self, digits: u32) -> f32 {
