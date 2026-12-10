@@ -19,7 +19,10 @@
 //! Tokens resolve for the blend mode of the window building the view ([`blends_srgb`]).
 
 use std::cell::Cell;
-use std::collections::HashMap;
+
+// Token names come from the app's own theme JSON and are read on every themed paint: trusted
+// keys, Fx hashing.
+use crate::HashMap;
 
 use serde_json::Value;
 
@@ -123,8 +126,10 @@ impl Theme {
             let p = palette.and_then(|p| p.get(val)).and_then(Value::as_str).ok_or(format!("theme: unknown colour {val:?}"))?;
             hex(p).ok_or(format!("theme: bad hex {p:?} for {val:?}"))
         };
-        let mut colors =
-            HashMap::with_capacity(tokens.len() + palette.map_or(0, serde_json::Map::len));
+        let mut colors = HashMap::with_capacity_and_hasher(
+            tokens.len() + palette.map_or(0, serde_json::Map::len),
+            Default::default(),
+        );
         for (k, val) in tokens {
             let Some(s) = val.as_str() else { continue };
             colors.insert(k.clone(), resolve(s).map_err(|e| format!("{e} (token {k})"))?);
@@ -145,7 +150,7 @@ impl Theme {
             blend_bg = colors.get(over).copied();
         }
         let numbers = if let Some(n) = v.get("numbers").and_then(Value::as_object) {
-            let mut map = HashMap::with_capacity(n.len());
+            let mut map = HashMap::with_capacity_and_hasher(n.len(), Default::default());
             for (k, val) in n {
                 if let Some(f) = val.as_f64() {
                     map.insert(k.clone(), f as f32);
@@ -153,7 +158,7 @@ impl Theme {
             }
             map
         } else {
-            HashMap::new()
+            HashMap::default()
         };
         let name = v.get("name").and_then(Value::as_str).unwrap_or("theme").to_owned();
         Ok(Theme { name, dark, blend_bg, colors, numbers })

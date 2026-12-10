@@ -4,6 +4,7 @@
 //! Kept separate from literal-constructible [`Span`](super::Span) so apps that construct
 //! `Span { ... }` directly keep compiling unchanged.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 
@@ -591,7 +592,8 @@ impl ResolvedFeatures {
 /// `idle_rest`) so repeated and streaming shapes allocate zero `Vec<FontFeature>`s.
 #[derive(Default)]
 pub(crate) struct FeatureCache {
-    entries: Vec<(&'static str, ParsedStyleFeatures)>,
+    /// FIFO in insertion order: evicting the oldest is an O(1) `pop_front`.
+    entries: VecDeque<(&'static str, ParsedStyleFeatures)>,
     bytes: usize,
 }
 
@@ -643,14 +645,13 @@ impl FeatureCache {
             while self.entries.len() >= FEATURE_CACHE_MAX_ENTRIES
                 || self.bytes.saturating_add(cost) > FEATURE_CACHE_MAX_BYTES
             {
-                if self.entries.is_empty() {
+                let Some(evicted) = self.entries.pop_front() else {
                     break;
-                }
-                let evicted = self.entries.remove(0);
+                };
                 self.bytes = self.bytes.saturating_sub(evicted.1.heap_bytes());
             }
             self.bytes = self.bytes.saturating_add(cost);
-            self.entries.push((css, parsed.clone()));
+            self.entries.push_back((css, parsed.clone()));
         }
         parsed
     }

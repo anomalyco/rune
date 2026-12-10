@@ -5,7 +5,8 @@ use super::lut::{FNV1A_OFFSET_BASIS, fnv1a_update};
 use super::params::CustomPass;
 use super::config::GradeError;
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
+// `PipelineKey` is an internal hash triple: Fx hashing on a trusted key.
+use rune_core::HashMap;
 use std::num::NonZeroU64;
 
 pub(crate) const PASS_SINGLE_WGSL: &str = include_str!("pass_single.wgsl");
@@ -249,7 +250,7 @@ impl PipelineCache {
             lut_shader: None,
             dual_shader: None,
             external_shader: None,
-            entries: HashMap::new(),
+            entries: HashMap::default(),
             max_entries: max_entries.max(1),
             stamp: 0,
             compiles: 0,

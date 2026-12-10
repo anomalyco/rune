@@ -11,7 +11,8 @@ use super::request::{
 use crate::lock::lock;
 use crate::video::WakerSlot;
 use std::cmp::{Ordering as CmpOrdering, Reverse};
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use rune_core::HashMap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -240,7 +241,8 @@ impl ThumbnailStripPool {
             cache,
             factory,
             queue: Mutex::new(QueueState::new()),
-            scopes: Mutex::new(HashMap::new()),
+            // Strip scope ids are internal, trusted keys: Fx hashing.
+            scopes: Mutex::new(HashMap::default()),
             idle_decoders: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
             global_generation: Arc::new(AtomicU64::new(0)),

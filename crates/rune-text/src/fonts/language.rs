@@ -165,10 +165,16 @@ fn order(names: &[Option<String>], writing: &Writing) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, name)| Some((draws(writing, name.as_deref()?)?, i)))
         .collect();
-    preferred.sort();
-    let mut out: Vec<usize> = preferred.into_iter().map(|(_, i)| i).collect();
-    let rest: Vec<usize> = (0..names.len()).filter(|i| !out.contains(i)).collect();
-    out.extend(rest);
+    // Each index `i` is unique, so the pair order is total: unstable is exact.
+    preferred.sort_unstable();
+    let mut taken = vec![false; names.len()];
+    let mut out: Vec<usize> = Vec::with_capacity(names.len());
+    out.extend(preferred.into_iter().map(|(_, i)| {
+        taken[i] = true;
+        i
+    }));
+    // O(n) membership mask instead of an O(n^2) `out.contains` scan per name.
+    out.extend((0..names.len()).filter(|&i| !taken[i]));
     out
 }
 

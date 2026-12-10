@@ -8,7 +8,8 @@ use super::budget::{
 use super::handle::{FrameMemory, VideoFrame};
 use super::warmup::{NeighborWindow, ScrubDirection, TimelineClip, WarmupPlan, build_warmup_plan};
 use crate::clock::FrameIndex;
-use std::collections::{HashMap, HashSet};
+// Frame keys and ticket ids are internal, trusted keys: Fx hashing.
+use rune_core::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -50,12 +51,12 @@ impl RingInner {
     fn new(budget: FrameBudget) -> Self {
         Self {
             budget,
-            entries: HashMap::new(),
+            entries: HashMap::default(),
             resident_memory: FrameMemory::ZERO,
-            in_flight: HashMap::new(),
+            in_flight: HashMap::default(),
             reserved_memory: FrameMemory::ZERO,
             focus_playhead: None,
-            focus_window: HashSet::new(),
+            focus_window: HashSet::default(),
             generation: 0,
             lru_seq: 0,
             next_ticket_id: 1,

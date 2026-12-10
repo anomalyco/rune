@@ -4,7 +4,8 @@ use super::sizing::{ThumbnailLayout, ThumbnailSizeSpec};
 use crate::clock::RationalTime;
 use crate::frame::{FrameMemory, VideoFrame};
 use crate::lock::lock;
-use std::collections::{BTreeMap, HashMap};
+use rune_core::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -277,7 +278,8 @@ impl CacheInner {
     fn new(budget: ThumbnailCacheBudget) -> Self {
         Self {
             budget,
-            entries: HashMap::new(),
+            // Content-addressed `ThumbnailCacheKey`s are internal, trusted keys: Fx hashing.
+            entries: HashMap::default(),
             lru_order: BTreeMap::new(),
             resident_memory: FrameMemory::ZERO,
             lru_seq: 0,

@@ -12,7 +12,8 @@ use super::sizing::ThumbnailSizeSpec;
 use crate::clock::RationalTime;
 use crate::lock::lock;
 use crate::video::WakerSlot;
-use std::collections::HashMap;
+// Target timestamps are internal, trusted keys: Fx hashing.
+use rune_core::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -328,7 +329,7 @@ impl BatchState {
         };
 
         let mut was_cancelled = false;
-        let mut target_slots: HashMap<RationalTime, Vec<usize>> = HashMap::new();
+        let mut target_slots: HashMap<RationalTime, Vec<usize>> = HashMap::default();
         let mut all_gop_slots: Vec<usize> = Vec::new();
         for batch_idx in batch_order {
             if self.cancel.is_cancelled() {

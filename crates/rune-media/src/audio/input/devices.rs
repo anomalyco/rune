@@ -4,7 +4,7 @@ use super::{
     DEFAULT_INPUT_CHANNELS, DEFAULT_INPUT_SAMPLE_RATE, MAX_CHANNELS, MAX_SAMPLE_RATE,
     MIN_CHANNELS, MIN_SAMPLE_RATE, platform,
 };
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 /// Description of an available audio input (microphone) device.
 ///
@@ -87,7 +87,9 @@ pub fn list_audio_input_devices() -> Vec<AudioInputDevice> {
 
 /// Normalizes, deduplicates, and deterministically sorts raw platform device descriptors.
 pub(crate) fn normalize_input_devices(raw: Vec<AudioInputDevice>) -> Vec<AudioInputDevice> {
-    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    // OS device ids are trusted platform strings: Fx hashing.
+    let mut by_id: HashMap<String, usize> =
+        HashMap::with_capacity_and_hasher(raw.len(), Default::default());
     let mut out: Vec<AudioInputDevice> = Vec::with_capacity(raw.len());
 
     for item in raw {
