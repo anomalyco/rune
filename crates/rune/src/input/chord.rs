@@ -152,7 +152,9 @@ impl Chord {
     /// "{"), so the binding follows the layout as the menu bar's does. Where neither that
     /// character nor the typed one is ASCII (a Cyrillic or Greek layout, "ü" on German) an
     /// ASCII chord falls back to `tx.physical_key()`, the key in that place on a US layout.
-    pub fn matches_tx(&self, ev: &KeyEvent, tx: &crate::Tx) -> bool { self.matches_tx_on(ev, tx, KeyPlatform::current()) }
+    /// Resolves `mod` using `tx.key_platform()` (set via `Runtime::set_key_platform`, defaulting
+    /// to `KeyPlatform::current()`).
+    pub fn matches_tx(&self, ev: &KeyEvent, tx: &crate::Tx) -> bool { self.matches_tx_on(ev, tx, tx.key_platform()) }
 
     /// `matches`, resolving the chord with `platform`'s conventions: for tests, or an app that
     /// lets the user pick a keymap. `ev.mods` reads as this build reports them. Chords that name
@@ -328,8 +330,8 @@ impl Keybind {
     /// Whether `ev` is any of this platform's chords; see `Chord::matches`.
     pub fn matches(&self, ev: &KeyEvent) -> bool { self.matches_on(ev, KeyPlatform::current()) }
 
-    /// Whether `ev` is any of this platform's chords; see `Chord::matches_tx`.
-    pub fn matches_tx(&self, ev: &KeyEvent, tx: &crate::Tx) -> bool { self.matches_tx_on(ev, tx, KeyPlatform::current()) }
+    /// Whether `ev` is any of `tx.key_platform()`'s chords; see `Chord::matches_tx`.
+    pub fn matches_tx(&self, ev: &KeyEvent, tx: &crate::Tx) -> bool { self.matches_tx_on(ev, tx, tx.key_platform()) }
 
     /// Whether `ev` is any of `platform`'s chords; see `Chord::matches_on`.
     pub fn matches_on(&self, ev: &KeyEvent, platform: KeyPlatform) -> bool {

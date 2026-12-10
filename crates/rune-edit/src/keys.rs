@@ -72,7 +72,7 @@ impl KeyPlatform {
         }
     }
 
-    fn mac(self) -> bool { matches!(self, Self::Mac) }
+    pub(crate) fn mac(self) -> bool { matches!(self, Self::Mac) }
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -438,10 +438,15 @@ impl KeyEvent {
         self.is_command_chord_on(KeyPlatform::current())
     }
 
-    pub(crate) fn is_command_chord_on(&self, platform: KeyPlatform) -> bool {
-        let m = self.mods;
+    #[doc(hidden)]
+    pub fn is_command_chord_on(&self, platform: KeyPlatform) -> bool {
+        let h = held(self.mods, platform);
         matches!(self.key, Key::Text(_))
-            && if platform.mac() { m.cmd || m.ctrl } else { (m.cmd || m.ctrl) ^ m.alt }
+            && if platform.mac() {
+                h & (PRIMARY | CTRL) != 0
+            } else {
+                (h & PRIMARY != 0) ^ (h & ALT != 0)
+            }
     }
 
     /// The standard edit command this is (paste, copy, cut, select all, undo, redo, format):
@@ -454,9 +459,21 @@ impl KeyEvent {
         self.edit_command_on(KeyPlatform::current())
     }
 
-    pub(crate) fn edit_command_on(&self, platform: KeyPlatform) -> Option<char> {
-        match self.key {
-            Key::Command(c) => (primary_alone_on(self.mods, platform) && (c == 'z' || !self.mods.shift)).then_some(c),
+    #[doc(hidden)]
+    pub fn edit_command_on(&self, platform: KeyPlatform) -> Option<char> {
+        match &self.key {
+            Key::Command(c) => (primary_alone_on(self.mods, platform) && (*c == 'z' || !self.mods.shift)).then_some(*c),
+            Key::Text(s) => {
+                if held(self.mods, platform) & !SHIFT != PRIMARY {
+                    return None;
+                }
+                let mut chars = s.chars();
+                let c = chars.next().filter(|_| chars.next().is_none())?.to_ascii_lowercase();
+                if c == ' ' || c.is_control() {
+                    return None;
+                }
+                (c == 'z' || !self.mods.shift).then_some(c)
+            }
             Key::Insert => (!platform.mac() && held(self.mods, platform) == SHIFT).then_some('v'),
             _ => None,
         }
@@ -466,17 +483,35 @@ impl KeyEvent {
     /// the window menu when no handler takes it. (Option+Space types on macOS.)
     #[doc(hidden)]
     pub fn is_window_menu_chord(&self) -> bool {
+        self.is_window_menu_chord_on(KeyPlatform::current())
+    }
+
+    #[doc(hidden)]
+    pub fn is_window_menu_chord_on(&self, platform: KeyPlatform) -> bool {
         let m = self.mods;
-        !cfg!(any(target_os = "macos", target_os = "ios")) && matches!(&self.key, Key::Text(t) if t == " ") && m.alt && !m.ctrl && !m.cmd && !m.logo
+        !platform.mac() && matches!(&self.key, Key::Text(t) if t == " ") && m.alt && !m.ctrl && !m.cmd && !m.logo
     }
 
     /// A macOS/iOS Control-letter text binding (Ctrl-A, Ctrl-E, Ctrl-K, …), as in every AppKit/UIKit field.
     #[doc(hidden)]
     pub fn control_binding(&self) -> Option<char> {
-        let m = self.mods;
-        let Key::Text(s) = &self.key else { return None };
-        let c = s.chars().next().filter(|_| s.chars().count() == 1)?.to_ascii_lowercase();
-        (cfg!(any(target_os = "macos", target_os = "ios")) && m.ctrl && !m.cmd && !m.alt && "abefpndhk".contains(c)).then_some(c)
+        self.control_binding_on(KeyPlatform::current())
+    }
+
+    #[doc(hidden)]
+    pub fn control_binding_on(&self, platform: KeyPlatform) -> Option<char> {
+        if !platform.mac() || held(self.mods, platform) & !SHIFT != CTRL {
+            return None;
+        }
+        let c = match &self.key {
+            Key::Text(s) => {
+                let mut chars = s.chars();
+                chars.next().filter(|_| chars.next().is_none())?.to_ascii_lowercase()
+            }
+            Key::Command(c) => c.to_ascii_lowercase(),
+            _ => return None,
+        };
+        "abefpndhk".contains(c).then_some(c)
     }
 }
 

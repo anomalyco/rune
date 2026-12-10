@@ -705,10 +705,9 @@ impl RuntimeCore {
     /// an AppKit text view first responder), unless a text field has the keyboard. Only the plain
     /// chord: with Shift, Option (Alt) or Control added it's the app's shortcut.
     pub(in crate::runtime) fn selection_key(&mut self, app: &dyn ViewDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let crate::Key::Command(c @ ('c' | 'a')) = ev.key else { return false };
-        let m = ev.mods;
-        let plain = m.cmd && !m.shift && !m.alt && !(m.ctrl && m.logo);
-        if !plain || self.focused_input().is_some() || (c == 'c' && self.edit.selectable.phase.selection().is_none()) { return false; }
+        let key_platform = self.kbd.key_platform;
+        let Some(c @ ('c' | 'a')) = ev.edit_command_on(key_platform) else { return false };
+        if crate::edit::held(ev.mods, key_platform) != crate::edit::PRIMARY || self.focused_input().is_some() || (c == 'c' && self.edit.selectable.phase.selection().is_none()) { return false; }
         let holder = self.selection_holder_end();
         if holder.is_none() { self.clear_text_selection(); }
         if c == 'a' { return self.select_all_key(app); }

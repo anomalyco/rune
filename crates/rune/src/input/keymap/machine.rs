@@ -67,6 +67,7 @@ impl BufferedKey {
             key_base: self.key_base,
             physical_key: self.physical_key,
             key_modifier_state: self.key_modifier_state,
+            key_platform: None,
         }
     }
 }

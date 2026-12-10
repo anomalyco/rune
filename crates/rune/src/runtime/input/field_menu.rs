@@ -335,8 +335,7 @@ impl RuntimeCore {
         if self.kbd.focus.path() != Some(menu.path.as_str()) && self.live(&menu.path).is_some() {
             self.set_focus(app, Some(menu.path.clone()), false);
         }
-        let mac = cfg!(any(target_os = "macos", target_os = "ios"));
-        let command = |c| KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ctrl: !mac, logo: mac, ..Mods::default() } };
+        let key_platform = self.kbd.key_platform;
         match picked {
             "cut" => {
                 self.copy_or_cut_focused(app, true, one);
@@ -345,12 +344,12 @@ impl RuntimeCore {
                 self.copy_or_cut_focused(app, false, one);
             }
             "select-all" => {
-                let ev = command('a');
+                let ev = KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } };
                 let layout = self.focused_layout();
                 let ro = self.focused_input_read_only();
                 self.with_focused(
                     app,
-                    |e| if ro { e.key_in_read_only(&ev, layout.as_ref().map(TextLayout::view)) } else { e.key_in(&ev, layout.as_ref().map(TextLayout::view)) },
+                    |e| if ro { e.key_in_read_only_on(&ev, layout.as_ref().map(TextLayout::view), key_platform) } else { e.key_in_on(&ev, layout.as_ref().map(TextLayout::view), key_platform) },
                     one,
                 );
             }
@@ -552,13 +551,14 @@ impl RuntimeCore {
                     let layout = self.focused_layout();
                     let ro = self.focused_input_read_only();
                     let mut tx = self.transaction(app);
+                    let key_platform = self.kbd.key_platform;
                     let ok = self.with_focused(
                         app,
                         |e| {
                             if ro {
-                                e.key_in_read_only(&ev, layout.as_ref().map(TextLayout::view))
+                                e.key_in_read_only_on(&ev, layout.as_ref().map(TextLayout::view), key_platform)
                             } else {
-                                e.key_in(&ev, layout.as_ref().map(TextLayout::view))
+                                e.key_in_on(&ev, layout.as_ref().map(TextLayout::view), key_platform)
                             }
                         },
                         &mut tx,

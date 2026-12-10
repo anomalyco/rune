@@ -480,6 +480,7 @@ impl RuntimeCore {
             available_actions,
             pending: self.kbd.keymap.machine.pending_sequence(),
             keymap: self.kbd.keymap.keymap.clone(),
+            key_platform: Some(self.kbd.key_platform),
         }))
     }
 

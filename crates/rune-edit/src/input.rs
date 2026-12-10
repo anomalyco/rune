@@ -132,17 +132,33 @@ impl TextEdit {
     /// [`Self::key`] with the field's layout as it draws it, one paragraph's or a by-paragraph field's.
     #[doc(hidden)]
     pub fn key_in(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>) -> EditOutcome {
-        self.key_inner(ev, layout, false)
+        self.key_in_on(ev, layout, KeyPlatform::current())
+    }
+
+    /// [`Self::key_in`] evaluated under `platform`'s keyboard conventions.
+    #[doc(hidden)]
+    pub fn key_in_on(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, platform: KeyPlatform) -> EditOutcome {
+        self.key_inner_on(ev, layout, false, platform)
     }
 
     /// [`Self::key_in`] for a read-only field: keeps caret navigation, `Shift` selection,
     /// `Cmd/Ctrl+A`, `Cmd/Ctrl+C`, and `Escape` blur while refusing every mutating key.
     #[doc(hidden)]
     pub fn key_in_read_only(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>) -> EditOutcome {
-        self.key_inner(ev, layout, true)
+        self.key_in_read_only_on(ev, layout, KeyPlatform::current())
+    }
+
+    /// [`Self::key_in_read_only`] evaluated under `platform`'s keyboard conventions.
+    #[doc(hidden)]
+    pub fn key_in_read_only_on(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, platform: KeyPlatform) -> EditOutcome {
+        self.key_inner_on(ev, layout, true, platform)
     }
 
     pub(super) fn key_inner(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, read_only: bool) -> EditOutcome {
+        self.key_inner_on(ev, layout, read_only, KeyPlatform::current())
+    }
+
+    pub(super) fn key_inner_on(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, read_only: bool, platform: KeyPlatform) -> EditOutcome {
         let mut out = EditOutcome::default();
         if matches!(ev.key, Key::Modifier { .. } | Key::Media(_)) { return out; }
         // Any key but Up and Down lets the column go.
@@ -155,7 +171,7 @@ impl TextEdit {
             self.anchor = if m.shift { 0 } else { self.focus };
             return out;
         }
-        if let Some(c) = ev.control_binding() {
+        if let Some(c) = ev.control_binding_on(platform) {
             let (key, line) = match c {
                 'a' => (Key::Left, true), 'e' => (Key::Right, true), 'b' => (Key::Left, false),
                 'f' => (Key::Right, false), 'p' => (Key::Up, false), 'n' => (Key::Down, false),
@@ -177,15 +193,44 @@ impl TextEdit {
                 }
             };
             self.column = column;
-            return self.key_inner(&KeyEvent { key, mods: Mods { shift: m.shift, cmd: line, ..Mods::default() } }, layout, read_only);
+            return self.key_inner_on(&KeyEvent { key, mods: Mods { shift: m.shift, cmd: line, ..Mods::default() } }, layout, read_only, platform);
         }
-        if ev.is_command_chord() || ev.is_window_menu_chord() { return out; }
+        let macos = platform.mac();
+        // Only the plain edit chord: with another modifier it's the app's (Ctrl+Alt+Z).
+        if let Some(cmd) = ev.edit_command_on(platform) {
+            if matches!(ev.key, Key::Command(_)) || matches!(cmd, 'z' | 'y' | 'a' | 'b' | 'i' | 'u' | 'c' | 'x') {
+                self.break_history_group();
+            }
+            match cmd {
+                'z' if !read_only && m.shift => self.redo(),
+                'z' if !read_only => self.undo(),
+                'y' if !read_only && !macos => self.redo(),
+                'a' => self.select_all_inner(),
+                'b' | 'i' | 'u' if !read_only => {
+                    if let Some(mark) = self.format_chord_on(ev, platform) {
+                        self.toggle_mark(mark);
+                    }
+                }
+                'c' if !self.secure => out.copy = Some(self.selected_all()),
+                'x' if !read_only && !self.secure => {
+                    out.copy = Some(self.selected_all());
+                    self.insert("");
+                }
+                _ => {}
+            }
+            return out;
+        }
+        if ev.is_command_chord_on(platform) || ev.is_window_menu_chord_on(platform) { return out; }
         // Typing, deleting and line breaks join the open undo step (`history::step`); any other key closes it.
         if !matches!(&ev.key, Key::Text(_) | Key::Backspace | Key::Delete | Key::Enter) { self.break_history_group(); }
         // ⌘ moves to a line's edge on macOS. Elsewhere Ctrl, which also sets `cmd`, moves by
         // word as Option does on macOS; `cmd` with no Ctrl (a script) keeps the line edge.
-        let word = m.alt || (m.ctrl && !cfg!(any(target_os = "macos", target_os = "ios")));
-        let line = m.cmd && (cfg!(any(target_os = "macos", target_os = "ios")) || !m.ctrl);
+        let word = m.alt || (m.ctrl && !macos);
+        let line = if macos {
+            keys::held(m, platform) & keys::PRIMARY != 0
+        } else {
+            m.cmd && !m.ctrl && !m.logo
+        };
         match &ev.key {
             Key::Text(_) | Key::Enter | Key::Tab | Key::Backspace | Key::Delete if read_only => {}
             // A composition's Return and Escape are the input method's.
@@ -199,13 +244,13 @@ impl TextEdit {
                 if self.is_single_line() {
                     out.submit = true;
                 } else if self.secure {
-                    if m.cmd || m.ctrl {
+                    if keys::held(m, platform) & (keys::PRIMARY | keys::CTRL) != 0 {
                         out.submit = true;
                     } else {
                         self.replace(self.range(), "\n", EditKind::LineBreak);
                     }
                 } else if self.return_inserts_newline {
-                    match classify_return_newline_on(m, KeyPlatform::current()) {
+                    match classify_return_newline_on(m, platform) {
                         ReturnNewlineAction::Submit => out.submit = true,
                         ReturnNewlineAction::InsertNewline if !self.secondary.is_empty() => {
                             self.multi_insert("\n", EditKind::LineBreak, EditOrigin::User);
@@ -286,14 +331,14 @@ impl TextEdit {
                     }
                 }
             }
-            Key::Delete if !self.secondary.is_empty() => self.multi_delete(word),
+            Key::Delete if !self.secondary.is_empty() => self.multi_delete_on(word, platform),
             Key::Delete => {
                 let (a, b) = self.range();
                 if a != b || (self.is_hidden_multiline() && self.is_pristine()) {
                     self.replace(self.range(), "", EditKind::Delete);
                 } else if a < self.text.len() {
                     let to = if word {
-                        self.next_word(a)
+                        self.next_word_on(a, platform)
                     } else if self.has_display_transforms() {
                         self.display_delete_to(a)
                     } else {
@@ -303,20 +348,20 @@ impl TextEdit {
                 }
             }
             Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End if !self.secondary.is_empty() => {
-                self.multi_navigate(ev, layout, column);
+                self.multi_navigate_on(ev, layout, column, platform);
             }
             Key::Right | Key::Down if !read_only && !m.shift && !m.cmd && !m.alt && !m.ctrl && self.at_end_of_trailing_block() => {
                 self.leave_trailing_block();
             }
             Key::Left | Key::Right => {
                 let right = ev.key == Key::Right;
-                if !line && let Some(to) = self.visual_step(layout, right, word) {
+                if !line && let Some(to) = self.visual_step_on(layout, right, word, platform) {
                     self.move_h(to, m.shift, right, layout);
                 } else {
                     let i = if line {
                         self.line_edge(layout, right)
                     } else if word {
-                        if right { self.next_word(self.focus) } else { self.prev_word(self.focus) }
+                        if right { self.next_word_on(self.focus, platform) } else { self.prev_word(self.focus) }
                     } else if right {
                         self.next_visible_char(self.focus)
                     } else {
@@ -329,7 +374,7 @@ impl TextEdit {
             // visual line edges (keeping Cmd+Home/End and Ctrl+Home/End on the text's ends).
             // Elsewhere they go to the line's edge, and with Ctrl to the text's ends.
             Key::Home | Key::End => {
-                let i = self.home_end_target(layout, ev.key == Key::End, m, cfg!(any(target_os = "macos", target_os = "ios")));
+                let i = self.home_end_target(layout, ev.key == Key::End, m, macos);
                 self.set(i, m.shift);
             }
             Key::Up | Key::Down => {
@@ -353,25 +398,7 @@ impl TextEdit {
                 .min(n);
                 self.finish_vertical_move(i, down, m.shift, kept);
             }
-            // Only the plain chord: with another modifier it's the app's (Ctrl+Alt+Z).
-            Key::Command(_) => match ev.edit_command() {
-                Some('z') if !read_only && m.shift => self.redo(),
-                Some('z') if !read_only => self.undo(),
-                Some('y') if !read_only && !cfg!(any(target_os = "macos", target_os = "ios")) => self.redo(),
-                Some('a') => self.select_all_inner(),
-                Some('b' | 'i' | 'u') if !read_only => {
-                    if let Some(mark) = self.format_chord(ev) {
-                        self.toggle_mark(mark);
-                    }
-                }
-                Some('c') if !self.secure => out.copy = Some(self.selected_all()),
-                Some('x') if !read_only && !self.secure => {
-                    out.copy = Some(self.selected_all());
-                    self.insert("");
-                }
-                _ => {}
-            },
-            Key::Function(_) | Key::ContextMenu | Key::Insert | Key::PrintScreen | Key::CapsLock | Key::NumLock | Key::ScrollLock | Key::ModeChange | Key::GroupNext | Key::Pause | Key::Media(_) | Key::BrowserBack | Key::BrowserForward | Key::Modifier { .. } => {}
+            Key::Command(_) | Key::Function(_) | Key::ContextMenu | Key::Insert | Key::PrintScreen | Key::CapsLock | Key::NumLock | Key::ScrollLock | Key::ModeChange | Key::GroupNext | Key::Pause | Key::Media(_) | Key::BrowserBack | Key::BrowserForward | Key::Modifier { .. } => {}
         }
         out
     }
@@ -414,7 +441,7 @@ impl TextEdit {
     /// text moves visually (`CaretMotion`): across the line as it's drawn, and at the line's
     /// edge on the way its paragraph runs, so Left leaves a right-to-left line forward. `None`
     /// when it moves by the logical order.
-    fn visual_step(&self, layout: Option<TextFlow<'_>>, right: bool, word: bool) -> Option<(usize, parley::Affinity)> {
+    fn visual_step_on(&self, layout: Option<TextFlow<'_>>, right: bool, word: bool, platform: KeyPlatform) -> Option<(usize, parley::Affinity)> {
         use super::caret_motion::{Arrow, Landing, visual_in};
         let arrow = match (right, word) {
             (false, false) => Arrow::Left,
@@ -430,7 +457,7 @@ impl TextEdit {
             // Off macOS a word forward goes on past the spaces after it, as Chromium's lands at the
             // next word's start: to the right where the text runs left to right (Ctrl+Right), to
             // the left where it runs right to left (Ctrl+Left).
-            Landing::At(mut j, mut side) if word && !cfg!(any(target_os = "macos", target_os = "ios")) => {
+            Landing::At(mut j, mut side) if word && !platform.mac() => {
                 let step = if right { Arrow::Right } else { Arrow::Left };
                 while super::caret_motion::space_ahead(l, j, side, right)
                     && let Some((Landing::At(k, s), _)) = visual_in(l, j, side, step, hidden)
@@ -444,7 +471,7 @@ impl TextEdit {
                 let forward = right == (flow == Flow::Ltr);
                 let i = match (forward, word) {
                     (true, false) => self.next_visible_char(self.focus),
-                    (true, true) => self.next_word(self.focus),
+                    (true, true) => self.next_word_on(self.focus, platform),
                     (false, false) => self.prev_visible_char(self.focus),
                     (false, true) => self.prev_word(self.focus),
                 };

@@ -626,12 +626,16 @@ impl TextEdit {
 
     /// Multi-caret forward delete (char or word) as one undo step.
     pub(super) fn multi_delete(&mut self, word: bool) {
+        self.multi_delete_on(word, KeyPlatform::current());
+    }
+
+    pub(super) fn multi_delete_on(&mut self, word: bool, platform: KeyPlatform) {
         let kind = if word { EditKind::DeleteRun } else { EditKind::Delete };
         self.multi_erase(kind, |this, a| {
             if a >= this.text.len() {
                 return (a, a);
             }
-            let to = if word { this.next_word(a) } else if this.has_display_transforms() { this.display_delete_to(a) } else { next_char(&this.text, a) };
+            let to = if word { this.next_word_on(a, platform) } else if this.has_display_transforms() { this.display_delete_to(a) } else { next_char(&this.text, a) };
             (a, to)
         });
     }
@@ -684,11 +688,11 @@ impl TextEdit {
     /// Runs a navigation key (`Left`, `Right`, `Up`, `Down`, `Home`, `End`) independently on
     /// primary and every secondary caret, preserving each caret's vertical `column` goal, then
     /// merges any colliding carets.
-    pub(super) fn multi_navigate(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, primary_col: Column) {
+    pub(super) fn multi_navigate_on(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, primary_col: Column, platform: KeyPlatform) {
         let mut secondary = std::mem::take(&mut self.secondary);
         // Move primary using the single-caret read-only navigation path (never mutates text).
         self.column = primary_col;
-        let _ = self.key_inner(ev, layout, true);
+        let _ = self.key_inner_on(ev, layout, true, platform);
         let p_anchor = self.anchor;
         let p_focus = self.focus;
         let p_col = self.column;
@@ -699,7 +703,7 @@ impl TextEdit {
             self.focus = c.focus;
             self.column = c.column;
             self.affinity = c.affinity;
-            let _ = self.key_inner(ev, layout, true);
+            let _ = self.key_inner_on(ev, layout, true, platform);
             c.anchor = self.anchor;
             c.focus = self.focus;
             c.column = self.column;
