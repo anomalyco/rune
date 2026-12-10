@@ -1,25 +1,23 @@
 //! Element tree construction and handler wiring for [`super::CodeEditor`].
 
 use std::borrow::Cow;
-
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use rune::{
-    El, KeyHandler, MotionIntent, ScrollPos, ScrollSpec, Span, Spring, TextEdit, TextHighlight,
-    col, el, row,
+    Color, El, KeyHandler, MotionIntent, ScrollPos, ScrollSpec, Spring, TextEdit, TextHighlight, TextStyle, col, el,
+    row,
 };
+
 use super::anchor::{CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot};
 use super::brackets::find_matching_bracket;
 use super::edit::{EditOptions, handle_code_key};
 use super::fold::{FoldMap, resolve_line_starts};
-use super::gutter::{
-    GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot,
-    resolve_gutter_width_with_folds,
-};
-use super::highlight::resolve_spans;
-use super::{CodeEditor, EditorScrollBar, PAD_X, PAD_Y};
+use super::gutter::{GutterCaches, GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot};
+use super::{CodeEditor, CodeSurfaceOpts, PAD_X, PAD_Y};
 use crate::controls::text_input::{editor_input, field_shell, name_field};
-use crate::syntax::{SyntaxTheme, hash_of};
+use crate::syntax::hash_of;
 use crate::{Kit, ScrollBar, ScrollBarStyle, State};
 
 /// Borrows `edit.text` zero-copy when no display transforms, IME preedit, or secure masking are
@@ -45,12 +43,12 @@ pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
 
 impl CodeEditor {
     /// Builds the code editor element tree using tokens from `k`.
-    pub fn build(self, k: &Kit) -> El {
+    pub fn build(mut self, k: &Kit) -> El {
         let c = &k.c;
         let disabled = self.state == State::Disabled;
-        let style = self.style.unwrap_or(k.ty.mono);
+        let style = self.surface.style.unwrap_or(k.ty.mono);
         let line_px = style.line_px();
-        let red = self.invalid && !disabled && (k.invalid_text || self.plain);
+        let red = self.invalid && !disabled && (k.invalid_text || self.surface.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
 
@@ -58,20 +56,13 @@ impl CodeEditor {
         edit.sync_invariants();
 
         // Compute wrap width and gutter/active-line plan only when needed.
-        let site_key = hash_of((
-            self.site.file(),
-            self.site.line(),
-            self.site.column(),
-            self.label.as_deref(),
-            self.language.as_deref(),
-            self.width.map(f32::to_bits),
-        ));
+        let site_key = self.surface.site_key(self.language.as_deref());
         let show_active_line = self.highlight_active_line && !disabled;
-        let need_source_meta = !self.folds.is_empty() || self.layout_handle.is_some();
+        let need_source_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some();
         let source_starts = need_source_meta.then(|| resolve_line_starts(&edit.text, None));
         let source_line_count = source_starts.as_ref().map_or(0, Vec::len);
-        let fold_map = if !self.folds.is_empty() && !edit.is_secure() {
-            FoldMap::new(source_line_count, &self.folds)
+        let fold_map = if !self.surface.folds.is_empty() && !edit.is_secure() {
+            FoldMap::new(source_line_count, &self.surface.folds)
         } else {
             FoldMap::empty(source_line_count)
         };
@@ -97,35 +88,15 @@ impl CodeEditor {
             if !self.wrap {
                 return None;
             }
-            cached_w.or_else(|| {
-                let estimated_gutter = if self.line_numbers {
-                    resolve_gutter_width_with_folds(
-                        self.first_line,
-                        lc,
-                        style,
-                        self.gutter_digits,
-                        self.gutter_width,
-                        has_folds,
-                    )
-                } else {
-                    0.0
-                };
-                self.width.map(|w| (w - estimated_gutter - 2.0 * PAD_X).max(1.0))
-            })
+            cached_w.or_else(|| self.surface.estimate_wrap_width(lc, style, self.gutter_width, has_folds, PAD_X))
         };
 
         let mut plan_wrap_width = None;
-        let plan = if self.line_numbers || show_active_line {
-            if has_folds {
+        let plan = if self.surface.line_numbers || show_active_line {
+            let (display_text, line_count, active_line) = if has_folds {
                 let focus_clamped = edit.focus.min(edit.text.len());
-                let active_src = edit.text.as_bytes()[..focus_clamped]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count();
-                let display_text = if !edit.has_display_transforms()
-                    && edit.preedit().is_none()
-                    && !edit.is_masked()
-                {
+                let active_src = edit.text.as_bytes()[..focus_clamped].iter().filter(|&&b| b == b'\n').count();
+                let display_text = if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
                     fold_map.display_text(&edit.text, None)
                 } else {
                     let mut tmp = edit.clone();
@@ -134,59 +105,42 @@ impl CodeEditor {
                     }
                     Cow::Owned(display_text_and_caret(&tmp).0.into_owned())
                 };
-                let wrap_width = resolve_wrap(source_line_count);
-                plan_wrap_width = wrap_width;
-                GutterPlan::build_with_folds(
-                    &edit.text,
-                    &display_text,
-                    source_line_count,
-                    style,
-                    GutterOptions {
-                        first_line: self.first_line,
-                        min_digits: self.gutter_digits,
-                        explicit_width: self.gutter_width,
-                        active_line: Some(active_src),
-                        wrap_width,
-                        wrap_anywhere: self.wrap_anywhere,
-                        line_starts: None,
-                        format_numbers: self.line_numbers,
-                    },
-                    Some(&fold_map),
-                )
+                (display_text, source_line_count, active_src)
             } else {
                 let (display_text, display_caret) = display_text_and_caret(&edit);
                 let bytes = display_text.as_bytes();
                 let caret_clamped = display_caret.min(bytes.len());
                 let active_line = bytes[..caret_clamped].iter().filter(|&&b| b == b'\n').count();
                 let tail_newlines = bytes[caret_clamped..].iter().filter(|&&b| b == b'\n').count();
-                let line_count = active_line + tail_newlines + 1;
-                let wrap_width = resolve_wrap(line_count);
-                plan_wrap_width = wrap_width;
-                GutterPlan::build_with_folds(
-                    &display_text,
-                    &display_text,
-                    line_count,
-                    style,
-                    GutterOptions {
-                        first_line: self.first_line,
-                        min_digits: self.gutter_digits,
-                        explicit_width: self.gutter_width,
-                        active_line: Some(active_line),
-                        wrap_width,
-                        wrap_anywhere: self.wrap_anywhere,
-                        line_starts: None,
-                        format_numbers: self.line_numbers,
-                    },
-                    None,
-                )
-            }
+                (display_text, active_line + tail_newlines + 1, active_line)
+            };
+            let wrap_width = resolve_wrap(line_count);
+            plan_wrap_width = wrap_width;
+            let source_text: &str = if has_folds { &edit.text } else { &display_text };
+            GutterPlan::build_with_folds(
+                source_text,
+                &display_text,
+                line_count,
+                style,
+                GutterOptions {
+                    first_line: self.surface.first_line,
+                    min_digits: self.surface.gutter_digits,
+                    explicit_width: self.gutter_width,
+                    active_line: Some(active_line),
+                    wrap_width,
+                    wrap_anywhere: self.wrap_anywhere,
+                    line_starts: None,
+                    format_numbers: self.surface.line_numbers,
+                },
+                has_folds.then_some(&fold_map),
+            )
         } else {
             GutterPlan::default()
         };
 
-        if let Some(handle) = &self.layout_handle {
+        if let Some(handle) = &self.surface.layout_handle {
             let starts = source_starts.unwrap_or_else(|| resolve_line_starts(&edit.text, None));
-            let wrap_width = if self.line_numbers || show_active_line {
+            let wrap_width = if self.surface.line_numbers || show_active_line {
                 plan_wrap_width
             } else {
                 resolve_wrap(starts.len())
@@ -198,7 +152,7 @@ impl CodeEditor {
                 fold_map,
                 CodeLayoutOptions {
                     style,
-                    first_line: self.first_line,
+                    first_line: self.surface.first_line,
                     pad_y: PAD_Y,
                     wrap_width,
                     wrap_anywhere: self.wrap_anywhere,
@@ -209,26 +163,14 @@ impl CodeEditor {
         }
 
         // Syntax highlighting spans (cached per revision) + user spans.
-        let theme = self.syntax_theme.unwrap_or_else(|| SyntaxTheme::from_kit(k));
-        let syntax_spans = resolve_spans(
+        let spans = self.surface.take_merged_spans(
+            k,
             self.highlighter.as_ref(),
             self.highlight_key,
             self.language.as_deref(),
-            &theme,
             &edit.text,
         );
-        let mut spans: Vec<Span> = Vec::with_capacity(syntax_spans.len() + self.extra_spans.len());
-        spans.extend(syntax_spans.iter().cloned());
-        spans.extend(self.extra_spans);
-
-        // Inner text_input setup.
-        let min_inner = match self.height {
-            Some(h) => (h - 2.0 * PAD_Y).max(line_px),
-            None => match self.max_height {
-                Some(h) => (self.rows as f32 * line_px).min((h - 2.0 * PAD_Y).max(line_px)),
-                None => self.rows as f32 * line_px,
-            },
-        };
+        let min_inner = self.surface.min_inner(line_px, PAD_Y);
 
         let mut field = editor_input(k, &edit, style, ink, self.placeholder.clone(), hint)
             .w_full()
@@ -241,44 +183,26 @@ impl CodeEditor {
             .read_only(self.read_only);
         field = name_field(
             field,
-            self.label.as_deref(),
+            self.surface.label.as_deref(),
             &self.placeholder,
-            self.description.as_deref(),
+            self.surface.description.as_deref(),
             disabled,
         );
         if !self.wrap {
             field = field.nowrap();
-            if let Some(h) = self.layout_handle.clone() {
-                field = field.on_layout_any(move |rect, tx| {
-                    h.record_text_rect(rect, true);
-                    tx.live_only();
-                });
-            }
-        } else {
-            if self.wrap_anywhere {
-                field = field.wrap_anywhere();
-            }
-            if let Some(slot) = gutter_slot {
-                let h = self.layout_handle.clone();
-                field = field.on_layout_any(move |rect, tx| {
-                    let changed = slot.borrow_mut().update_wrap_width(site_key, rect[2]);
-                    if let Some(handle) = &h {
-                        handle.record_text_rect(rect, !changed);
-                    }
-                    if !changed {
-                        tx.live_only();
-                    }
-                });
-            }
+        } else if self.wrap_anywhere {
+            field = field.wrap_anywhere();
         }
+        field = attach_layout_observer(field, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
         if !spans.is_empty() {
             field = field.spans(spans);
         }
         if !fold_conceal.is_empty() {
             field = field.conceal(fold_conceal);
         }
-        if !self.line_fills.is_empty() {
-            field = field.line_fills(self.line_fills);
+        let line_fills = std::mem::take(&mut self.surface.line_fills);
+        if !line_fills.is_empty() {
+            field = field.line_fills(line_fills);
         }
         if let Some(color) = self.caret_color {
             field = field.caret_color(color);
@@ -289,10 +213,10 @@ impl CodeEditor {
         if let Some(style) = self.caret_style {
             field = field.caret_style(style);
         }
-        if let Some(color) = self.selection_color {
+        if let Some(color) = self.surface.selection_color {
             field = field.selection_color(color);
         }
-        if let Some(sel) = self.selection_style {
+        if let Some(sel) = self.surface.selection_style {
             field = field.selection_style(sel);
         }
         if self.field_menu_disabled {
@@ -336,7 +260,9 @@ impl CodeEditor {
             }
             if !read_only && let Some(lens) = lens_for_key {
                 let composed = KeyHandler::from_erased(move |mut s, ev, tx| {
-                    if let Some(hook) = &user_key && hook.call(s.reborrow(), ev, tx) {
+                    if let Some(hook) = &user_key
+                        && hook.call(s.reborrow(), ev, tx)
+                    {
                         return true;
                     }
                     let Some((before_len, before_text_hash, before_sel, handled)) =
@@ -397,92 +323,141 @@ impl CodeEditor {
             }
         }
 
-        // Active-line highlight colour (subtle layer tint that works in light & dark themes).
-        let active_bg = (self.highlight_active_line && !disabled).then(|| active_line_bg(k));
-
-        let mut code_pane = col()
-            .key("code-pane")
-            .py(PAD_Y)
-            .px(PAD_X);
-        if !self.wrap {
-            code_pane = code_pane.w_full();
-        }
-        if let Some(bg) = active_bg {
-            code_pane = code_pane.child(
-                el().key("active-line")
-                    .pin(Some(0.0), Some(PAD_Y + plan.active_y), Some(0.0), None)
-                    .h(plan.active_h)
-                    .fill(bg)
-                    .motion(Spring::NONE)
-                    .motion_intent(MotionIntent::STEP),
-            );
-        }
-        code_pane = code_pane.child(field);
-
-        let bar_style = match self.scroll_bar {
-            EditorScrollBar::None => None,
-            EditorScrollBar::Kit => Some(ScrollBarStyle::from_kit(k)),
-            EditorScrollBar::Styled(s) => Some(s),
-        };
-
-        let code_slot = if self.wrap {
-            code_pane.grow(1.0).shrink().min_w(0.0)
-        } else {
-            let x_vp = col()
-                .key("scroll-x")
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .scroll_x()
-                .child(code_pane);
-            match bar_style {
-                Some(s) => ScrollBar::scroll_bar_styled(x_vp, s.horizontal()),
-                None => x_vp,
-            }
-        };
-
-        let mut body = row().key("body").w_full().items_start();
-        if self.line_numbers {
-            body = body.child(build_gutter(
-                k,
-                &plan,
+        let content = build_surface_content(
+            k,
+            &self.surface,
+            SurfaceBody {
+                code_el: field,
+                plan: &plan,
                 style,
-                PAD_Y,
+                pad_x: PAD_X,
+                pad_y: PAD_Y,
                 min_inner,
-                active_bg,
-                self.on_fold_toggle.as_ref(),
+                wrap: self.wrap,
+                active_bg: (self.highlight_active_line && !disabled).then(|| active_line_bg(k)),
+                stretch_body: false,
                 disabled,
-            ));
-        }
-        body = body.child(code_slot);
-
-        let content = wrap_scroll_content(
-            body,
-            self.height,
-            self.max_height,
-            min_inner,
-            line_px,
-            PAD_Y,
-            bar_style,
-            self.layout_handle.as_ref(),
+            },
         );
 
         let mut root = col().role("textbox").child(content);
-        if !self.plain {
+        if !self.surface.plain {
             root = root.clip_rounded(k.field_metrics().radius);
         }
-        root = match self.width {
+        root = match self.surface.width {
             Some(w) => root.w(w),
             None => root.w_full(),
         };
-        field_shell(k, root, self.plain, self.state, self.invalid, edit.focused)
+        field_shell(k, root, self.surface.plain, self.state, self.invalid, edit.focused)
     }
+}
+
+/// Attaches wrap-width measurement and/or [`CodeLayoutHandle`] text-rect observation to a code text
+/// element.
+pub(super) fn attach_layout_observer(
+    el: El,
+    wrap: bool,
+    gutter_slot: Option<Rc<RefCell<GutterCaches>>>,
+    site_key: u64,
+    layout_handle: Option<CodeLayoutHandle>,
+) -> El {
+    if wrap && let Some(slot) = gutter_slot {
+        el.on_layout_any(move |rect, tx| {
+            let changed = slot.borrow_mut().update_wrap_width(site_key, rect[2]);
+            if let Some(handle) = &layout_handle {
+                handle.record_text_rect(rect, !changed);
+            }
+            if !changed {
+                tx.live_only();
+            }
+        })
+    } else if let Some(h) = layout_handle {
+        el.on_layout_any(move |rect, tx| {
+            h.record_text_rect(rect, true);
+            tx.live_only();
+        })
+    } else {
+        el
+    }
+}
+
+/// Inputs for assembling the shared code pane, optional line-number gutter, horizontal scroll
+/// container, and vertical scroll viewport.
+pub(super) struct SurfaceBody<'a> {
+    pub(super) code_el: El,
+    pub(super) plan: &'a GutterPlan,
+    pub(super) style: TextStyle,
+    pub(super) pad_x: f32,
+    pub(super) pad_y: f32,
+    pub(super) min_inner: f32,
+    pub(super) wrap: bool,
+    pub(super) active_bg: Option<Color>,
+    pub(super) stretch_body: bool,
+    pub(super) disabled: bool,
+}
+
+/// Builds the shared code pane (with optional active-line band), optional horizontal scroll
+/// viewport, optional line-number gutter, and vertical scroll wrapper.
+pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: SurfaceBody<'_>) -> El {
+    let mut code_pane = col().key("code-pane").py(b.pad_y).px(b.pad_x);
+    if !b.wrap {
+        code_pane = code_pane.w_full();
+    }
+    if let Some(bg) = b.active_bg {
+        code_pane = code_pane.child(
+            el().key("active-line")
+                .pin(Some(0.0), Some(b.pad_y + b.plan.active_y), Some(0.0), None)
+                .h(b.plan.active_h)
+                .fill(bg)
+                .motion(Spring::NONE)
+                .motion_intent(MotionIntent::STEP),
+        );
+    }
+    code_pane = code_pane.child(b.code_el);
+
+    let bar_style = surface.resolve_bar_style(k);
+    let code_slot = if b.wrap {
+        code_pane.grow(1.0).shrink().min_w(0.0)
+    } else {
+        let x_vp = col().key("scroll-x").grow(1.0).shrink().min_w(0.0).scroll_x().child(code_pane);
+        match bar_style {
+            Some(s) => ScrollBar::scroll_bar_styled(x_vp, s.horizontal()),
+            None => x_vp,
+        }
+    };
+
+    let mut body = row().key("body").w_full();
+    body = if b.stretch_body { body.items_stretch() } else { body.items_start() };
+    if surface.line_numbers {
+        body = body.child(build_gutter(
+            k,
+            b.plan,
+            b.style,
+            b.pad_y,
+            b.min_inner,
+            b.active_bg,
+            surface.on_fold_toggle.as_ref(),
+            b.disabled,
+        ));
+    }
+    body = body.child(code_slot);
+
+    wrap_scroll_content(
+        body,
+        surface.height,
+        surface.max_height,
+        b.min_inner,
+        b.style.line_px(),
+        b.pad_y,
+        bar_style,
+        surface.layout_handle.as_ref(),
+    )
 }
 
 /// Wraps `body` in a vertical scroll viewport (with optional scroll bar) when `height` or
 /// `max_height` is specified; otherwise sets its minimum height directly.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn wrap_scroll_content(
+fn wrap_scroll_content(
     body: El,
     height: Option<f32>,
     max_height: Option<f32>,
@@ -492,34 +467,25 @@ pub(super) fn wrap_scroll_content(
     bar_style: Option<ScrollBarStyle>,
     layout_handle: Option<&CodeLayoutHandle>,
 ) -> El {
-    let attach_scroll = |vp: El| -> El {
+    let finish_vp = |mut vp: El| -> El {
         if let Some(handle) = layout_handle {
             let h = handle.clone();
-            vp.chain_scroll_offset(move |pos: ScrollPos| {
+            vp = vp.chain_scroll_offset(move |pos: ScrollPos| {
                 h.set_scroll_offset(pos.offset);
-            })
-        } else {
-            vp
+            });
         }
-    };
-    if let Some(h) = height {
-        let vp_h = h.max(line_px + 2.0 * pad_y);
-        let vp = attach_scroll(
-            col()
-                .key("scroll")
-                .w_full()
-                .h(vp_h)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(body),
-        );
         match bar_style {
             Some(s) => ScrollBar::scroll_bar_styled(vp, s),
             None => vp,
         }
+    };
+    if let Some(h) = height {
+        let vp_h = h.max(line_px + 2.0 * pad_y);
+        finish_vp(col().key("scroll").w_full().h(vp_h).scroll(ScrollSpec { stick_bottom: false }).child(body))
     } else if let Some(h) = max_height {
         let max_h = h.max(line_px + 2.0 * pad_y);
         let min_h = (min_inner + 2.0 * pad_y).min(max_h);
-        let vp = attach_scroll(
+        finish_vp(
             col()
                 .key("scroll")
                 .w_full()
@@ -528,11 +494,7 @@ pub(super) fn wrap_scroll_content(
                 .max_h(max_h)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(body),
-        );
-        match bar_style {
-            Some(s) => ScrollBar::scroll_bar_styled(vp, s),
-            None => vp,
-        }
+        )
     } else {
         body.min_h(min_inner + 2.0 * pad_y)
     }
