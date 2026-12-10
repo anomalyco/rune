@@ -688,7 +688,8 @@ impl SpanLetterSpacings {
     pub(crate) fn new(overrides: &[(Range<usize>, f32)], predicted_trak: impl Fn(usize) -> f32) -> Self {
         if overrides.is_empty() { return Self { pushed: Vec::new(), map: SpanMap::empty() }; }
         let (mut pushed, mut entries) = (Vec::with_capacity(overrides.len()), Vec::with_capacity(overrides.len()));
-        for (r, &ls) in overrides {
+        for (r, ls) in overrides {
+            let ls = *ls;
             let p = ls + predicted_trak(r.start);
             pushed.push((r.clone(), p));
             entries.push((r.clone(), (ls, p)));
