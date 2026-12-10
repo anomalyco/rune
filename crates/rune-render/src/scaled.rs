@@ -5,6 +5,7 @@ use rune_image::pixels::{ImageAtlas, Pixels};
 use rune_media::native_surface::SurfaceDraw;
 use rune_text::{Atlas, FontSmoothing};
 
+use crate::backdrop_blur::BackdropFilterDraw;
 use crate::{
     EffectBackdropHook, ElementShaderDraw, Instance, LayerMaskDraw, LayerMotionBlurDraw,
     LayerScrollFadeBlurDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer,

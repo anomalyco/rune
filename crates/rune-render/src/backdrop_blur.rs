@@ -153,7 +153,7 @@ pub struct EncodedBatch {
 
 pub struct Pyramid {
     /// Monotonic rebuild generation so lazy filter bind groups track `up[0]` lifetime.
-    pub gen: u64,
+    pub generation: u64,
     /// Level 0 in texels; level m is `size >> m`.
     pub size: [u32; 2],
     pub down: Vec<wgpu::TextureView>,
@@ -472,9 +472,9 @@ impl BackdropBlur {
         });
         let result = result_bind("backdrop blur result", &up[0]);
         let mask = result_bind("backdrop blur mask", &self.white_view);
-        let gen = NEXT_PYRAMID_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = NEXT_PYRAMID_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = &mut self.filter { f.drop_result(); }
-        self.pyramid = Some(Pyramid { gen, size, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
+        self.pyramid = Some(Pyramid { generation, size, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
     }
 
     fn record_matches_pyramid(&self, record: &Record, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {

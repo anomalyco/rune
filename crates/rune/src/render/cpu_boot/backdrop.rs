@@ -238,6 +238,7 @@ pub(super) fn composite(
     clip: &Clip,
     p: [f32; 2],
     filter: Option<crate::color_matrix::ColorMatrix>,
+    srgb_blend: bool,
 ) -> ([f32; 4], f32) {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let d = sd_rounded([p[0] - i.rect[0] - half[0], p[1] - i.rect[1] - half[1]], half, i.radii);
@@ -245,7 +246,7 @@ pub(super) fn composite(
     if cov <= 0.0 { return ([0.0; 4], 0.0); }
     let mut col = b.up.sample([(p[0] - b.place[0]) / b.place[2], (p[1] - b.place[1]) / b.place[3]]);
     if let Some(matrix) = filter {
-        col = matrix.apply_premul(col, true);
+        col = matrix.apply_premul(col, srgb_blend);
     }
     (col, cov)
 }

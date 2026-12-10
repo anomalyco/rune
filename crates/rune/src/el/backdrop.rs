@@ -7,7 +7,8 @@ use crate::color_matrix::ColorMatrix;
 ///
 /// Combines a Gaussian blur radius (`sigma` in logical points) with an optional 5×4 straight-sRGB
 /// [`ColorMatrix`] filter chain evaluated on the blurred backdrop sample before the element's own
-/// fill tint, border, and children composite on top.
+/// fill tint, border, and children composite on top. Requires `sigma > 0.0`: a `sigma <= 0.0`
+/// blur is a no-op and discards any attached colour-matrix filters.
 ///
 /// Implements `From<f32>` so plain `el().backdrop_blur(12.0)` stays unchanged and defaults to
 /// [`ColorMatrix::IDENTITY`] with zero extra GPU or CPU overhead:
@@ -43,7 +44,8 @@ impl From<f32> for BackdropBlur {
 
 impl BackdropBlur {
     /// Creates a backdrop blur with Gaussian standard deviation `sigma` in logical points and
-    /// [`ColorMatrix::IDENTITY`] (no colour filtering). Non-finite or negative `sigma` clamps to `0.0`.
+    /// [`ColorMatrix::IDENTITY`] (no colour filtering). Non-finite or negative `sigma` clamps to `0.0`,
+    /// which disables the backdrop blur and discards any attached colour-matrix filters.
     #[inline]
     pub fn new(sigma: f32) -> Self {
         let s = if sigma.is_finite() { sigma.max(0.0) } else { 0.0 };
@@ -218,7 +220,8 @@ impl El {
     /// (or continuous) corners and clip, then draws the element's fill over the blur as a tint,
     /// with its border and children on top: `el().backdrop_blur(8.0).fill(tint)` is a frosted
     /// bar. `sigma` is the Gaussian standard deviation in points, as in CSS
-    /// `backdrop-filter: blur()`; 0 turns it off. Blurs past about 78 points at 2x stop growing.
+    /// `backdrop-filter: blur()`; `sigma <= 0.0` turns it off and discards any attached
+    /// [`BackdropBlur`] colour-matrix filters. Blurs past about 78 points at 2x stop growing.
     ///
     /// Unlike [`El::system_material`](Self::system_material) (per-element behind-window blur on
     /// macOS, Linux Wayland, and opt-in Windows 11) and [`WindowBackdrop`](crate::WindowBackdrop)

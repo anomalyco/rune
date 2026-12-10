@@ -385,7 +385,7 @@ impl LayerCache {
                     m
                 })
                 .collect();
-            let part = scene.part(&moved, (w, h));
+            let part = scene.part(&moved, (w, h), l.begin + 1);
             let part_bins = Bins::of(&part);
             let mut px = vec![0u8; needed as usize];
             let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();

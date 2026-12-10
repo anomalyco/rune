@@ -225,7 +225,7 @@ impl Renderer {
             for (format, _) in extra { filter_gpu.ensure_composite(device, *format); }
             if layers.targets.iter().any(Option::is_some) { filter_gpu.ensure_composite(device, layer_fmt); }
             if let Some(pyr) = &blur.pyramid {
-                filter_gpu.ensure_result(device, pyr.gen, &pyr.up[0], &blur.warmed.sampler);
+                filter_gpu.ensure_result(device, pyr.generation, &pyr.up[0], &blur.warmed.sampler);
             }
             filter_gpu.scratch.clear();
             filter_gpu.scratch.resize(filtered.len() * SLOT as usize, 0);
