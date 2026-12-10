@@ -271,17 +271,8 @@ fn color_only_sorted_disjoint_spans_skip_layout_scan_with_identical_layout_and_i
     let max_w = Some(360.0 * scale);
 
     // Certified hash and layout must scan 0 spans and allocate 0 layout spans.
-    let hash_cert =
-        crate::text_hash_certified(&code, &certified, certified.proof(), style, scale, max_w);
-    let shape_cert = crate::shape_key_certified(
-        &code,
-        &certified,
-        certified.proof(),
-        style,
-        scale,
-        true,
-        &[],
-    );
+    let hash_cert = crate::text_hash_certified(&code, &certified, style, scale, max_w);
+    let shape_cert = crate::shape_key_certified(&code, &certified, style, scale, true, &[]);
     let mut ts_cert = local_text_system();
     let spec = by_line_input(&code, &certified, style);
     let tl_cert = ts_cert.layout_text_certified(
@@ -734,7 +725,8 @@ fn mutation_merge_tab_remap_range_edit_and_font_epoch_invalidate_proof() {
     assert_eq!((tab_shifted[1].start, tab_shifted[1].end), (9, 13));
     assert_eq!((tab_shifted[2].start, tab_shifted[2].end), (14, 19));
 
-    // 4. Range replacement drops collapsed spans, shifts trailing spans, and invalidates proof.
+    // 4. Range replacement drops collapsed spans, shifts trailing spans, and invalidates proof;
+    //    pure insertion at a shared boundary `p..p` keeps adjacent `0..p` and `p..n` disjoint.
     let mut edited = make_certified();
     edited.replace_byte_range(5..11, 2);
     assert_eq!(
@@ -750,6 +742,19 @@ fn mutation_merge_tab_remap_range_edit_and_font_epoch_invalidate_proof() {
     assert_eq!((edited[0].start, edited[0].end), (0, 5));
     assert_eq!((edited[1].start, edited[1].end), (7, 12));
     assert!(edited.recertify().is_paint_only_and_disjoint());
+
+    let mut touching: CertifiedSpans = [Span::new(0, 5).color(c1), Span::new(5, 10).color(c2)]
+        .into_iter()
+        .collect();
+    assert!(touching.is_paint_only_and_disjoint());
+    touching.replace_byte_range(5..5, 3);
+    assert_eq!(touching.proof(), SpanProof::UNCERTIFIED);
+    assert_eq!((touching[0].start, touching[0].end), (0, 5));
+    assert_eq!((touching[1].start, touching[1].end), (8, 13));
+    assert!(
+        touching.recertify().is_paint_only_and_disjoint(),
+        "pure insertion at touching span boundary must preserve disjointness",
+    );
 
     // 5. Font epoch bump discards cached/prev ParagraphLayout across certified layouts.
     let fresh_spans = make_certified();
@@ -783,4 +788,137 @@ fn mutation_merge_tab_remap_range_edit_and_font_epoch_invalidate_proof() {
         !Rc::ptr_eq(&old_ptr, new_ptr),
         "bumping shaped_epoch must invalidate reuse of old-epoch certified paragraphs",
     );
+}
+
+#[test]
+fn single_line_certified_layouts_keep_fixed_ltr_rtl_and_auto_direction_keys_distinct() {
+    let c1 = Color {
+        r: 0.78,
+        g: 0.47,
+        b: 0.87,
+        a: 1.0,
+    };
+    let c2 = Color {
+        r: 0.38,
+        g: 0.69,
+        b: 0.94,
+        a: 1.0,
+    };
+    let neutral = "(123 + 456)";
+    let certified: CertifiedSpans = [Span::new(1, 4).color(c1), Span::new(7, 10).color(c2)]
+        .into_iter()
+        .collect();
+    assert!(certified.is_paint_only_and_disjoint());
+
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0;
+    let max_w = Some(240.0 * scale);
+
+    // `!by_paragraph`: Auto, Fixed(Ltr), and Fixed(Rtl) must populate three distinct `layouts`
+    // cache entries (no double-XOR cancellation back to Auto) and scan 0 spans.
+    let mut ts_single = local_text_system();
+    reset_span_proof_stats();
+    let make_single = |dir: TextDir| TextInput {
+        by_paragraph: false,
+        by_line: false,
+        dir,
+        ..by_line_input(neutral, &certified, style)
+    };
+    let tl_auto = ts_single.layout_text_certified(
+        &make_single(TextDir::Auto),
+        &certified,
+        false,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    );
+    let tl_ltr = ts_single.layout_text_certified(
+        &make_single(TextDir::Fixed(Flow::Ltr)),
+        &certified,
+        false,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    );
+    let tl_rtl = ts_single.layout_text_certified(
+        &make_single(TextDir::Fixed(Flow::Rtl)),
+        &certified,
+        false,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    );
+    let single_stats = reset_span_proof_stats();
+    assert_eq!(single_stats.scanned, 0);
+    assert_ne!(
+        tl_auto.address(),
+        tl_ltr.address(),
+        "!by_paragraph Auto vs Fixed(Ltr)"
+    );
+    assert_ne!(
+        tl_auto.address(),
+        tl_rtl.address(),
+        "!by_paragraph Auto vs Fixed(Rtl)"
+    );
+    assert_ne!(
+        tl_ltr.address(),
+        tl_rtl.address(),
+        "!by_paragraph Fixed(Ltr) vs Fixed(Rtl)"
+    );
+
+    // `by_paragraph && !by_line` single-paragraph fast path: Fixed(Ltr) and Fixed(Rtl) must also
+    // apply `hash::directed` once and never collide with an already-cached `Auto` layout.
+    let mut ts_para = local_text_system();
+    let _ = ts_para.layout_for_spec(&make_single(TextDir::Auto), scale, max_w, Alignment::Start);
+    let auto_cached =
+        ts_para.layout_for_spec(&make_single(TextDir::Auto), scale, max_w, Alignment::Start);
+    let auto_addr = Rc::as_ptr(&auto_cached) as usize;
+
+    reset_span_proof_stats();
+    let make_one_para = |dir: TextDir| TextInput {
+        by_paragraph: true,
+        by_line: false,
+        dir,
+        ..by_line_input(neutral, &certified, style)
+    };
+    let para_ltr = ts_para.layout_text_certified(
+        &make_one_para(TextDir::Fixed(Flow::Ltr)),
+        &certified,
+        false,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    );
+    let para_rtl = ts_para.layout_text_certified(
+        &make_one_para(TextDir::Fixed(Flow::Rtl)),
+        &certified,
+        false,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    );
+    let para_stats = reset_span_proof_stats();
+    assert_eq!(para_stats.scanned, 0);
+    assert_ne!(
+        para_ltr.address(),
+        auto_addr,
+        "single-para Fixed(Ltr) must not double-XOR to Auto"
+    );
+    assert_ne!(
+        para_rtl.address(),
+        auto_addr,
+        "single-para Fixed(Rtl) must not double-XOR to Auto"
+    );
+    assert_ne!(
+        para_ltr.address(),
+        para_rtl.address(),
+        "single-para Fixed(Ltr) vs Fixed(Rtl)"
+    );
+    assert_eq!(para_ltr.view().flow(), Flow::Ltr);
+    assert_eq!(para_rtl.view().flow(), Flow::Rtl);
 }

@@ -137,7 +137,7 @@ impl SpanProof {
     pub const UNCERTIFIED: Self = Self(0);
 
     /// Proof for an empty `&[]` slice (vacuously paint-only and sorted/disjoint).
-    pub const EMPTY: Self = Self(Self::PAINT_ONLY | Self::SORTED_DISJOINT);
+    pub(crate) const EMPTY: Self = Self(Self::PAINT_ONLY | Self::SORTED_DISJOINT);
 
     #[inline]
     pub(crate) const fn from_resolved(paint_only: bool, sorted_disjoint: bool) -> Self {
@@ -291,7 +291,7 @@ impl PartialEq for CertifiedSpans {
 }
 
 impl CertifiedSpans {
-    /// An empty collection with [`SpanProof::EMPTY`] (`paint_only && sorted_disjoint`).
+    /// An empty collection proven `paint_only && sorted_disjoint`.
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -301,7 +301,7 @@ impl CertifiedSpans {
         }
     }
 
-    /// An empty collection pre-allocated for `capacity` spans with [`SpanProof::EMPTY`].
+    /// An empty collection pre-allocated for `capacity` spans, proven `paint_only && sorted_disjoint`.
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -379,7 +379,7 @@ impl CertifiedSpans {
         self.spans.push(span);
     }
 
-    /// Clears all spans and restores [`SpanProof::EMPTY`].
+    /// Clears all spans and restores the empty `paint_only && sorted_disjoint` proof.
     #[inline]
     pub fn clear(&mut self) {
         self.spans.clear();
@@ -471,25 +471,32 @@ impl CertifiedSpans {
         let old_start = old_range.start;
         let old_end = old_range.end.max(old_start);
         let new_end = old_start.saturating_add(new_len);
-        let rebase = |pos: u32, is_end: bool| -> u32 {
-            if pos < old_start || (pos == old_start && !is_end) {
-                pos
-            } else if pos >= old_end {
-                new_end.saturating_add(pos - old_end)
-            } else if is_end {
-                old_start
-            } else {
-                new_end
-            }
-        };
         self.spans.retain_mut(|sp| {
+            if sp.start >= sp.end {
+                return false;
+            }
+            if sp.end <= old_start {
+                return true;
+            }
+            if sp.start >= old_end {
+                sp.start = new_end.saturating_add(sp.start - old_end);
+                sp.end = new_end.saturating_add(sp.end - old_end);
+                return sp.start < sp.end;
+            }
             if sp.start < old_start && sp.end > old_end {
                 sp.end = new_end.saturating_add(sp.end - old_end);
                 return sp.start < sp.end;
             }
-            sp.start = rebase(sp.start, false);
-            sp.end = rebase(sp.end, true);
-            sp.start < sp.end
+            if sp.start < old_start {
+                sp.end = old_start;
+                return sp.start < sp.end;
+            }
+            if sp.end > old_end {
+                sp.start = new_end;
+                sp.end = new_end.saturating_add(sp.end - old_end);
+                return sp.start < sp.end;
+            }
+            false
         });
     }
 

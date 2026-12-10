@@ -3,7 +3,7 @@
 //! measuring and re-breaking a long paragraph doesn't rehash its bytes.
 use std::hash::{Hash, Hasher};
 
-use crate::{InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle};
+use crate::{CertifiedSpans, InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle};
 use rune_core::tok::{OpticalSize, TextStyle};
 
 /// A fast, non-cryptographic hasher: bytes go through `rustc_hash`'s string hash and each word
@@ -35,12 +35,22 @@ impl Hasher for KeyHasher {
 /// A key of `text` in `style` at `scale`, with `width` when given (see [`shape_key`]).
 /// Colour-only spans resolve at glyph emission and do not enter the key.
 pub fn text_hash(text: &str, spans: &[Span], style: TextStyle, scale: f32, width: Option<f32>) -> u64 {
-    text_hash_certified(text, spans, SpanProof::UNCERTIFIED, style, scale, width)
+    text_hash_with_proof(text, spans, SpanProof::UNCERTIFIED, style, scale, width)
 }
 
-/// Like [`text_hash`], skipping the layout-span scan when `proof` certifies that `spans` is
-/// paint-only.
+/// Like [`text_hash`], binding `spans` and its internally-proven [`SpanProof`] together so
+/// certified paint-only collections skip the layout-span scan.
 pub fn text_hash_certified(
+    text: &str,
+    spans: &CertifiedSpans,
+    style: TextStyle,
+    scale: f32,
+    width: Option<f32>,
+) -> u64 {
+    text_hash_with_proof(text, spans.as_slice(), spans.proof(), style, scale, width)
+}
+
+pub(crate) fn text_hash_with_proof(
     text: &str,
     spans: &[Span],
     proof: SpanProof,
@@ -69,13 +79,24 @@ pub fn text_hash_certified(
 /// What shaping depends on: the text, its spans, style and scale, overflow-wrap and pills.
 #[doc(hidden)]
 pub fn shape_key(text: &str, spans: &[Span], style: TextStyle, scale: f32, wrap_anywhere: bool, pills: &[PillChip]) -> u64 {
-    shape_key_certified(text, spans, SpanProof::UNCERTIFIED, style, scale, wrap_anywhere, pills)
+    shape_key_with_proof(text, spans, SpanProof::UNCERTIFIED, style, scale, wrap_anywhere, pills)
 }
 
-/// Like [`shape_key`], skipping the layout-span scan when `proof` certifies that `spans` is
-/// paint-only.
+/// Like [`shape_key`], binding `spans` and its internally-proven [`SpanProof`] together so
+/// certified paint-only collections skip the layout-span scan.
 #[doc(hidden)]
 pub fn shape_key_certified(
+    text: &str,
+    spans: &CertifiedSpans,
+    style: TextStyle,
+    scale: f32,
+    wrap_anywhere: bool,
+    pills: &[PillChip],
+) -> u64 {
+    shape_key_with_proof(text, spans.as_slice(), spans.proof(), style, scale, wrap_anywhere, pills)
+}
+
+pub(crate) fn shape_key_with_proof(
     text: &str,
     spans: &[Span],
     proof: SpanProof,
@@ -84,7 +105,7 @@ pub fn shape_key_certified(
     wrap_anywhere: bool,
     pills: &[PillChip],
 ) -> u64 {
-    let key = text_hash_certified(text, spans, proof, style, scale, None);
+    let key = text_hash_with_proof(text, spans, proof, style, scale, None);
     if !wrap_anywhere && pills.is_empty() {
         return key;
     }

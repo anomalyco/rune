@@ -55,8 +55,7 @@ impl TextSystem {
         let effective_proof = if spec.spans.is_empty() { SpanProof::EMPTY } else { proof };
         if !spec.by_paragraph {
             if effective_proof.is_paint_only() {
-                let sk = spec.shape_key.unwrap_or_else(|| spec.fresh_shape_key_with_proof(effective_proof, scale));
-                let paint_only = TextInput { spans: &[], shape_key: Some(sk), ..*spec };
+                let paint_only = TextInput { spans: &[], ..*spec };
                 return TextLayout::Single(self.layout_for_spec(&paint_only, scale, max_width, align));
             }
             return TextLayout::Single(self.layout_for_spec(spec, scale, max_width, align));
@@ -68,10 +67,7 @@ impl TextSystem {
         // (keep an empty field with a non-default LineLayout on ParagraphLayout for blank_start caret).
         if !spec.by_line && !has_custom_code && !(spec.content.is_empty() && !trimmed_ll.is_empty()) && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.line_widgets.is_empty() && !spec.content.contains('\n') {
             let flow = forced.or_else(|| flow_of(spec.content, &[])).unwrap_or(spec.plaintext_flow());
-            let shape = spec
-                .shape_key
-                .map(|k| hash::directed(k, flow.base()))
-                .or_else(|| effective_proof.is_paint_only().then(|| hash::directed(spec.fresh_shape_key_with_proof(effective_proof, scale), flow.base())));
+            let shape = spec.shape_key.map(|k| hash::directed(k, flow.base()));
             let single_spans = if effective_proof.is_paint_only() { &[][..] } else { spec.spans };
             let single = TextInput { spans: single_spans, shape_key: shape, pills: &[], span_boxes: &[], inline_boxes: &[], pretty: false, dir: TextDir::Fixed(flow), ..*spec };
             return TextLayout::Single(self.layout_input(&single, scale, max_width, align, Keep::Cached));
