@@ -301,7 +301,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
     })();
 
     let handle = built.map_err(|msg| ctx.error(&msg))?;
-    Ok(wrap_handle(ctx, handle))
+    Ok(wrap_handle(handle))
 }
 
 fn read_versions(ctx: &HostCtx<'_>, arr: Val, count: usize) -> Result<Vec<u64>, String> {
