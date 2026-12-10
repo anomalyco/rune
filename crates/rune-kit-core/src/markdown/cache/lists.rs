@@ -21,45 +21,27 @@ impl ListStack {
     const OVERFLOW: u8 = 4;
 
     #[inline]
-    const fn pack(quotes: u8, indent: u16) -> u16 {
-        ((quotes as u16) << 11) | (indent & MAX_PACKED_INDENT)
-    }
-
-    #[inline]
-    const fn unpack(entry: u16) -> (u8, u16) {
-        ((entry >> 11) as u8, entry & MAX_PACKED_INDENT)
-    }
-
-    #[inline]
     const fn is_overflow(self) -> bool {
         self.len >= Self::OVERFLOW
     }
 
     #[inline]
     pub(super) fn push(&mut self, quotes: u8, indent: u16) {
-        if self.is_overflow() {
-            return;
-        }
-        if quotes > MAX_PACKED_QUOTES || indent > MAX_PACKED_INDENT {
-            self.len = Self::OVERFLOW;
-            return;
-        }
-        let idx = self.len as usize;
-        if idx < self.entries.len() {
-            self.entries[idx] = Self::pack(quotes, indent);
-            self.len += 1;
-        } else {
-            self.len = Self::OVERFLOW;
+        match self.entries.get_mut(self.len as usize) {
+            Some(entry) if quotes <= MAX_PACKED_QUOTES && indent <= MAX_PACKED_INDENT => {
+                *entry = ((quotes as u16) << 11) | indent;
+                self.len += 1;
+            }
+            // Already overflowed, a fourth nested list, or too deep to pack.
+            _ => self.len = Self::OVERFLOW,
         }
     }
 
+    /// The innermost `(quotes, indent)` entry, unless empty or overflowed.
     #[inline]
     fn top(self) -> Option<(u8, u16)> {
-        if self.len == 0 || self.is_overflow() {
-            None
-        } else {
-            Some(Self::unpack(self.entries[(self.len - 1) as usize]))
-        }
+        let entry = *self.entries.get(self.len.checked_sub(1)? as usize)?;
+        Some(((entry >> 11) as u8, entry & MAX_PACKED_INDENT))
     }
 
     /// Pops list items opened inside deeper blockquotes (`eq > quotes`) or requiring more
@@ -72,13 +54,10 @@ impl ListStack {
             }
             return;
         }
-        while self.len > 0 {
-            let (eq, ei) = Self::unpack(self.entries[(self.len - 1) as usize]);
-            if eq > quotes || (eq == quotes && ei > col) {
-                self.len -= 1;
-            } else {
-                break;
-            }
+        while let Some((eq, ei)) = self.top()
+            && (eq > quotes || (eq == quotes && ei > col))
+        {
+            self.len -= 1;
         }
     }
 
@@ -90,10 +69,7 @@ impl ListStack {
             return 0;
         }
         match self.top() {
-            Some((eq, ei)) if eq == quotes && col >= ei => {
-                let d = col - ei;
-                if d > u8::MAX as u16 { u8::MAX } else { d as u8 }
-            }
+            Some((eq, ei)) if eq == quotes && col >= ei => u8::try_from(col - ei).unwrap_or(u8::MAX),
             _ => rel_indent,
         }
     }
@@ -101,9 +77,6 @@ impl ListStack {
     /// Required column to remain inside the innermost list item at `quotes`, if any.
     #[inline]
     pub(super) fn active_indent_at(self, quotes: u8) -> Option<u16> {
-        match self.top() {
-            Some((eq, ei)) if eq == quotes => Some(ei),
-            _ => None,
-        }
+        self.top().filter(|&(eq, _)| eq == quotes).map(|(_, ei)| ei)
     }
 }
