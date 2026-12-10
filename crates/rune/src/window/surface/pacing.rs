@@ -415,13 +415,13 @@ pub(crate) enum TimeoutCause {
 /// `reconfigures` times, synchronously; every other miss returns at once. On macOS a surface
 /// wgpu would call occluded is never asked: each failed `get_current_texture` leaks a texture
 /// id in wgpu-core 30.0.1.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, not(target_os = "macos"))))]
 pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
     meter: &mut SurfaceMeter) -> Result<wgpu::SurfaceTexture, Missed> {
     acquire_checked(surface, gpu, config, configured, reconfigures, meter, true)
 }
 
-/// Like [`acquire`], also returning the attributed [`TimeoutCause`] on macOS so the window host
+/// Like `acquire`, also returning the attributed [`TimeoutCause`] on macOS so the window host
 /// can distinguish expected Metal GPU-slot backpressure (`SlotBusy`) from `nextDrawable` nil.
 #[cfg(target_os = "macos")]
 pub(crate) fn acquire_with_cause(

@@ -4,6 +4,8 @@
 //! Kept free of `x11rb` imports so every state transition and teardown-ordering invariant is
 //! verified by unit tests on all platforms.
 
+#![cfg_attr(not(x11), allow(dead_code))]
+
 use crate::input::host_events::WheelInput;
 use crate::machine::Effects;
 use crate::popup::{PopupAnchorRect, PopupId, sanitize_scale_factor};
