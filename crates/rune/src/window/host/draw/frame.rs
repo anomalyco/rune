@@ -376,6 +376,7 @@ impl FrameHost for WindowFrame<'_> {
             }
         };
         self.state.profile.mark_acquired();
+        quiet_app::note_post_acquire_ready(&mut self.state.post_acquire_live_checked);
         if !self.state.post_acquire_done {
             self.state.post_acquire_done = true;
             // A covered window's owed frame (`CoveredDraw`) draws settled and stays covered: live, its

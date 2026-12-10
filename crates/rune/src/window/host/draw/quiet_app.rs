@@ -277,20 +277,46 @@ impl WindowFrame<'_> {
     }
 
     /// After a `Gate::QuietTimer` frame detects a change and finishes `acquire()`, latches any
-    /// `Live<T>` / `LiveShape` publication that arrived during the acquire wait into this frame
-    /// without re-running `poll()` or `view()`.
+    /// `Live<T>` / `LiveShape` / `Pixels` publication that arrived during the acquire wait into
+    /// this frame without re-running `poll()`.
     pub(super) fn latch_post_acquire_live_if_needed(&mut self, info: &mut StepInfo) {
-        if self.state.quiet_step.is_none() || self.state.post_acquire_live_checked {
-            return;
+        if latch_post_acquire_live_core(
+            self.state.quiet_step.is_some(),
+            &mut self.state.post_acquire_live_checked,
+            &mut *self.host.app,
+            info,
+        ) {
+            self.state.looped = None;
+            self.state.ran_loop_step = false;
         }
-        self.state.post_acquire_live_checked = true;
-        if !self.host.app.rt().live_pending() {
-            return;
-        }
-        self.state.looped = None;
-        self.state.ran_loop_step = false;
-        let more = self.host.app.latch_post_acquire_live();
-        info.runtime_animating |= more;
-        info.animating |= more;
     }
+}
+
+/// Resets the post-acquire live-latch guard on every successful drawable acquire so a replacement
+/// acquire (for example after `ReacquireReason::Reblend` or `ReacquireReason::NativeMaterials`)
+/// also latches live publications arriving during its wait.
+#[inline]
+pub(super) fn note_post_acquire_ready(checked: &mut bool) {
+    *checked = false;
+}
+
+/// Shared post-acquire live-latch step used by [`WindowFrame::post_step_check`] and unit tests.
+/// Returns `true` when pending live publications were latched into the current frame.
+pub(super) fn latch_post_acquire_live_core(
+    quiet_stepped: bool,
+    checked: &mut bool,
+    app: &mut dyn super::super::WindowApp,
+    info: &mut StepInfo,
+) -> bool {
+    if !quiet_stepped || *checked {
+        return false;
+    }
+    *checked = true;
+    if !app.rt().live_pending() {
+        return false;
+    }
+    let more = app.latch_post_acquire_live();
+    info.runtime_animating |= more;
+    info.animating |= more;
+    true
 }

@@ -37,7 +37,10 @@ use crate::window::WakeEvent;
 mod frame;
 mod quiet_app;
 #[cfg(test)]
-use quiet_app::{allows_quiet_app_platform, quiet_frame_unchanged_with};
+use quiet_app::{
+    allows_quiet_app_platform, latch_post_acquire_live_core, note_post_acquire_ready,
+    quiet_frame_unchanged_with,
+};
 
 /// The first frame's marks (`crate::marks`), for the first window to draw.
 static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

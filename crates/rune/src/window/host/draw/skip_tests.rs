@@ -136,21 +136,24 @@ mod resting_app_wake_tests {
     use crate::compose::{Compositor, Frame};
     use crate::el::PassiveShapeMode;
     use crate::frame::clock::FrameClock;
-    use crate::frame::host_step::{self, Acquire, FrameHost, Gate, Outcome, PostStepCheck, RenderPrep, StepInfo};
+    use crate::frame::host_step::{
+        self, Acquire, FrameHost, Gate, Outcome, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,
+    };
     use crate::runtime::RuntimeCore;
     use crate::time::Instant;
     use crate::window::DriverBridge;
     use crate::window::WakeEvent;
     use crate::window::host::app::{TypedWindowApp, WindowApp};
     use crate::window::host::draw::{
-        MissState, allows_quiet_app_platform, apply_missed_core, quiet_frame_unchanged_with,
+        MissState, allows_quiet_app_platform, apply_missed_core, latch_post_acquire_live_core,
+        note_post_acquire_ready, quiet_frame_unchanged_with,
     };
     use crate::window::host::events::{clear_quiet_on_expose, note_wake_pacing};
     use crate::window::surface::{
         Backoff, LoopFrame, Missed, Presented, PresentedSurface, QuietOrigin, Redraw, TimerFrame,
         configure, resting_app_runtime_eligible,
     };
-    use crate::{App, AppSpec, Color, Cx, El, Key, KeyEvent, LiveShape, Mods, Shape, Tx, col, el};
+    use crate::{App, AppSpec, Color, Cx, El, Key, KeyEvent, LiveShape, Mods, Pixels, Shape, Tx, col, el};
 
     #[derive(Clone, Default)]
     struct CompFlags {
@@ -188,6 +191,7 @@ mod resting_app_wake_tests {
         flags: CompFlags,
         passive_rev: Rc<Cell<u64>>,
         live_shape: Option<LiveShape>,
+        aspect_pixels: Option<Pixels>,
     }
 
     impl WakeState {
@@ -201,6 +205,7 @@ mod resting_app_wake_tests {
                 flags: CompFlags::default(),
                 passive_rev: Rc::new(Cell::new(1u64)),
                 live_shape: None,
+                aspect_pixels: None,
             }
         }
     }
@@ -222,6 +227,9 @@ mod resting_app_wake_tests {
             );
         if let Some(ls) = &s.live_shape {
             root = root.child(el().key("live").size(40.0, 16.0).live_shape(ls));
+        }
+        if let Some(px) = &s.aspect_pixels {
+            root = root.child(el().key("aspect").absolute(60.0, 0.0).w(20.0).pixels(px));
         }
         root
     }
@@ -268,9 +276,14 @@ mod resting_app_wake_tests {
         quiet_origin: Option<QuietOrigin>,
         quiet_stepped: bool,
         post_acquire_live_checked: bool,
+        post_acquire_latches: u32,
+        frame_acquires: u32,
         inject_miss: Option<Missed>,
+        inject_reacquire: Option<ReacquireReason>,
         inject_live_after_step: Option<LiveShape>,
         inject_live_during_acquire: Option<LiveShape>,
+        inject_live_during_reacquire: Option<LiveShape>,
+        inject_aspect_during_acquire: Option<(Pixels, u32, u32)>,
         inject_key_after_step: bool,
         quiet_gates: u32,
         draw_gates: u32,
@@ -281,7 +294,7 @@ mod resting_app_wake_tests {
     }
 
     impl RestingAppHost {
-        fn new(now: Instant, flags: CompFlags, with_live: Option<LiveShape>) -> Self {
+        fn new(now: Instant, flags: CompFlags, with_live: Option<LiveShape>, with_aspect: Option<Pixels>) -> Self {
             let spec = AppSpec::new("Main", (120.0, 60.0), WakeState::initial, view);
             let mut app = TypedWindowApp::from_app(
                 App::new(spec).compositor(ToggleComp(flags.clone())),
@@ -289,12 +302,14 @@ mod resting_app_wake_tests {
             );
             app.rt.state.flags = flags;
             app.rt.state.live_shape = with_live;
+            app.rt.state.aspect_pixels = with_aspect;
             app.rt.track_marks = true;
             app.rt.poll = Some(poll);
             app.rt.wall_start = Some(now);
             app.rt.set_live_visible(true);
             app.rt.set_live_waker(Arc::new(|| {}));
             assert!(!app.rt.frame(0.0));
+            for p in 0..app.rt.core().images.pages.len() { app.rt.core_mut().images.drain_page_uploads(p, false, |_, _, _, _, _| {}); }
             let config = surface_config();
             let surface = PresentedSurface { swap: configure::next_generation(), has_alpha: false, corners: 0.0 };
             let renderer_srgb = app.rt().srgb_blend();
@@ -317,9 +332,14 @@ mod resting_app_wake_tests {
                 quiet_origin: None,
                 quiet_stepped: false,
                 post_acquire_live_checked: false,
+                post_acquire_latches: 0,
+                frame_acquires: 0,
                 inject_miss: None,
+                inject_reacquire: None,
                 inject_live_after_step: None,
                 inject_live_during_acquire: None,
+                inject_live_during_reacquire: None,
+                inject_aspect_during_acquire: None,
                 inject_key_after_step: false,
                 quiet_gates: 0,
                 draw_gates: 0,
@@ -343,6 +363,7 @@ mod resting_app_wake_tests {
             self.quiet_origin = None;
             self.quiet_stepped = false;
             self.post_acquire_live_checked = false;
+            self.frame_acquires = 0;
             self.timer_frame.drawn();
             let origin = self.timer_frame.take_quiet_origin();
             let quiet_base = origin.is_some()
@@ -425,12 +446,19 @@ mod resting_app_wake_tests {
 
         fn acquire(&mut self) -> Acquire<()> {
             self.acquires += 1;
+            self.frame_acquires += 1;
             if let Some(ls) = self.inject_live_during_acquire.take() {
                 assert!(ls.update(|sh| sh.rect([0.0, 0.0, 36.0, 12.0], Color::WHITE)));
+            } else if self.frame_acquires == 2 && let Some(ls) = self.inject_live_during_reacquire.take() {
+                assert!(ls.update(|sh| sh.rect([0.0, 0.0, 28.0, 12.0], Color::WHITE)));
+            }
+            if let Some((px, w, h)) = self.inject_aspect_during_acquire.take() {
+                px.set(w, h, [0u8, 255, 0, 255].repeat((w * h) as usize));
             }
             if let Some(missed) = self.inject_miss.take() {
                 return Acquire::Missed(missed);
             }
+            note_post_acquire_ready(&mut self.post_acquire_live_checked);
             Acquire::Ready(())
         }
 
@@ -442,14 +470,10 @@ mod resting_app_wake_tests {
         }
 
         fn post_step_check(&mut self, info: &mut StepInfo) -> PostStepCheck {
-            if self.quiet_stepped && !self.post_acquire_live_checked {
-                self.post_acquire_live_checked = true;
-                if self.app.rt().live_pending() {
-                    let more = (&mut self.app as &mut dyn WindowApp).latch_post_acquire_live();
-                    info.runtime_animating |= more;
-                    info.animating |= more;
-                }
+            if latch_post_acquire_live_core(self.quiet_stepped, &mut self.post_acquire_live_checked, &mut self.app, info) {
+                self.post_acquire_latches += 1;
             }
+            if let Some(reason) = self.inject_reacquire.take() { return PostStepCheck::Reacquire(reason); }
             PostStepCheck::Keep
         }
 
@@ -473,7 +497,11 @@ mod resting_app_wake_tests {
             );
         }
 
-        fn prepare_render(&mut self, (): (), _info: &mut StepInfo) -> RenderPrep<()> { RenderPrep::Ready(()) }
+        fn prepare_render(&mut self, (): (), _info: &mut StepInfo) -> RenderPrep<()> {
+            let rt = self.app.rt_mut();
+            for p in 0..rt.images.pages.len() { rt.images.drain_page_uploads(p, false, |_, _, _, _, _| {}); }
+            RenderPrep::Ready(())
+        }
         fn render(&mut self, (): &mut (), _info: &StepInfo) -> bool { self.app.compositor_animating() }
         fn submit_and_present(&mut self, (): (), _info: &StepInfo) -> Instant { self.presents += 1; self.now }
         fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
@@ -499,7 +527,7 @@ mod resting_app_wake_tests {
     fn resting_app_wake_skips_unchanged_and_draws_on_change_new_swap_marks_or_compositor() {
         let now = crate::time::now();
         let flags = CompFlags::default();
-        let mut host = RestingAppHost::new(now, flags.clone(), None);
+        let mut host = RestingAppHost::new(now, flags.clone(), None, None);
 
         // 1. Resting producer-only app invalidation whose poll returns true without changing pixels:
         //    steps once, skips acquire/present.
@@ -643,7 +671,7 @@ mod resting_app_wake_tests {
         // C. Live publication arriving during step_quiet OR during acquire() is latched into THIS
         //    very first presented frame without double-polling (zero 1-frame latency penalty).
         let live_shape = LiveShape::new(Shape::new().rect([0.0, 0.0, 12.0, 12.0], Color::WHITE));
-        let mut live_host = RestingAppHost::new(now, CompFlags::default(), Some(live_shape.clone()));
+        let mut live_host = RestingAppHost::new(now, CompFlags::default(), Some(live_shape.clone()), None);
         let base_live_bytes = bytemuck::cast_slice::<_, u8>(&live_host.app.rt.instances).to_vec();
         let polls_l0 = live_host.app.rt.state.polls;
         live_host.app.rt.state.action = PollAction::NoopDirty;
@@ -659,16 +687,32 @@ mod resting_app_wake_tests {
         // Live publication arriving DURING acquire() after quiet probe detected a visual change:
         let polls_l1 = live_host.app.rt.state.polls;
         live_host.app.rt.state.action = PollAction::ChangeVisual;
-        live_host.inject_live_during_acquire = Some(live_shape);
+        live_host.inject_live_during_acquire = Some(live_shape.clone());
         live_host.timer_frame.asked_quiet_app();
         live_host.advance();
         assert_eq!(host_step::run(&mut live_host), Outcome::Presented);
         assert_eq!(live_host.app.rt.state.polls, polls_l1 + 1, "acquire-time live latch must not double-poll");
         assert!(!live_host.app.rt().live_pending(), "acquire-time live publication latched into this frame");
-        assert_ne!(bytemuck::cast_slice::<_, u8>(&live_host.app.rt.instances), after_step_live.as_slice());
+        let after_acquire_live = bytemuck::cast_slice::<_, u8>(&live_host.app.rt.instances).to_vec();
+        assert_ne!(after_acquire_live, after_step_live);
+
+        // Live publication arriving DURING a second acquire() wait after post-step Reacquire(Reblend):
+        let polls_l2 = live_host.app.rt.state.polls;
+        let latches_l2 = live_host.post_acquire_latches;
+        live_host.app.rt.state.action = PollAction::ChangeVisual;
+        live_host.inject_reacquire = Some(ReacquireReason::Reblend);
+        live_host.inject_live_during_reacquire = Some(live_shape);
+        live_host.timer_frame.asked_quiet_app();
+        live_host.advance();
+        assert_eq!(host_step::run(&mut live_host), Outcome::Presented);
+        assert_eq!(live_host.frame_acquires, 2, "reblend must trigger second acquire");
+        assert_eq!(live_host.post_acquire_latches, latches_l2 + 1, "second acquire must latch new live update");
+        assert_eq!(live_host.app.rt.state.polls, polls_l2 + 1, "reacquire live latch must not double-poll");
+        assert!(!live_host.app.rt().live_pending(), "reacquire-time live update latched into this frame");
+        assert_ne!(bytemuck::cast_slice::<_, u8>(&live_host.app.rt.instances), after_acquire_live.as_slice());
 
         // D. Input queued before gate takes Gate::Draw; input arriving during step_quiet forces draw.
-        let mut host = RestingAppHost::new(now, CompFlags::default(), None);
+        let mut host = RestingAppHost::new(now, CompFlags::default(), None, None);
         host.app.rt.update(|_, tx| tx.send_key(KeyEvent { key: Key::Tab, mods: Mods::default() }));
         host.timer_frame.asked_quiet_app();
         let draws0 = host.draw_gates;
@@ -723,5 +767,27 @@ mod resting_app_wake_tests {
         assert_eq!((host.quiet_gates, host.app.rt.state.polls), (quiet_before_pas + 1, polls_before_pas + 1));
         assert!(!host.app.rt().has_dirty_versioned_shape());
         assert_ne!(bytemuck::cast_slice::<_, u8>(&host.app.rt.instances), rev2_bytes.as_slice());
+    }
+
+    #[test]
+    fn post_acquire_live_latch_reconciles_resized_pixel_aspect_before_present() {
+        let now = crate::time::now();
+        let aspect_px = Pixels::from_rgba(8, 8, [255u8, 0, 0, 255].repeat(8 * 8));
+        let mut host = RestingAppHost::new(now, CompFlags::default(), None, Some(aspect_px.clone()));
+        let rect_of = |h: &RestingAppHost| {
+            h.app.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("aspect")).unwrap().rect
+        };
+        assert_eq!((rect_of(&host)[2], rect_of(&host)[3]), (20.0, 20.0));
+
+        let polls0 = host.app.rt.state.polls;
+        host.app.rt.state.action = PollAction::ChangeVisual;
+        host.inject_aspect_during_acquire = Some((aspect_px, 16, 8));
+        host.timer_frame.asked_quiet_app();
+        host.advance();
+        assert_eq!(host_step::run(&mut host), Outcome::Presented);
+        assert_eq!(host.quiet_gates, 1);
+        assert_eq!(host.app.rt.state.polls, polls0 + 1, "aspect relayout must not double-poll");
+        assert!(!host.app.rt().live_pending(), "pixel aspect wake consumed after reconciliation");
+        assert_eq!((rect_of(&host)[2], rect_of(&host)[3]), (20.0, 10.0), "resized image must relayout before first present");
     }
 }

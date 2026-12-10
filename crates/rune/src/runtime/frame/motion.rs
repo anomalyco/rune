@@ -310,19 +310,42 @@ impl RuntimeCore {
             || self.frame.next_wake_deadline().is_some_and(|t| t <= self.clock)
     }
 
-    /// Latches any `Live<T>`, `LiveShape`, or live-size publication that arrived while a
+    /// Latches any `Live<T>`, `LiveShape`, `Pixels`, or live-size publication that arrived while a
     /// `Gate::QuietTimer` frame waited in `acquire()` after `step_quiet()`, repainting at
-    /// `dt = 0.0` without re-running `poll()` or `view()`.
+    /// `dt = 0.0` without re-running `poll()`. Reconciles `pixel_aspect_changed()` first so a
+    /// resized image-dependent picture relayouts before this frame paints.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn latch_post_acquire_live(&mut self, app: &mut dyn AppDriver) -> bool {
         if !self.live_pending() {
             return false;
         }
-        let live_woke = if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() {
-            self.take_live_wake()
-        } else {
-            false
-        };
+        let live_woke = !self.text.async_fallbacks_ready() && self.take_live_wake();
+        let mut aspect_snaps = false;
+        if self.tree.has_pixel_aspect && self.pixel_aspect_changed() {
+            self.commit.relayout = true;
+            let mut tx = Tx { relayout: true, ..Tx::default() };
+            self.commit.set_state_unchanged(!self.commit.dirty && self.commit.commits > 0);
+            let tracing = self.tracing();
+            self.motion.capture_flights(
+                &self.tree.nodes,
+                &mut self.paint,
+                &mut self.text,
+                self.env.scale,
+                self.viewport,
+                self.t,
+                tracing,
+                &mut tx,
+            );
+            self.capture_highlight_read_anchors(&mut tx);
+            self.capture_keeps(&mut tx);
+            tx.unprompted = self.motion.motion_needs_cause();
+            if tx.unprompted {
+                tx.commit = tx.commit.without_input();
+            }
+            aspect_snaps = tx.commit.snaps();
+            self.commit_for(app, &tx, CommitWhy::RELAYOUT);
+            self.apply_keeps(app);
+        }
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
         let live_size = self.apply_live_sizes(app);
@@ -333,7 +356,7 @@ impl RuntimeCore {
         if self.paint.fast.can_reuse_keep_same_frame() {
             self.paint.advance_keep_frame();
         }
-        let mut animating = self.step_motion(app, 0.0, false) || live_animating || live_size.layout_reads_moved;
+        let mut animating = self.step_motion(app, 0.0, aspect_snaps) || live_animating || live_size.layout_reads_moved;
         if self.paint.has_presenter() {
             animating |= self.step_retained_present_after_motion();
         }
