@@ -1,5 +1,9 @@
-//! Portable and platform-specific window creation options.use super::Display;
-use super::shared::spec_setters;/// A window's minimum content size when neither `WindowOptions` nor `AppSpec` sets one.
+//! Portable and platform-specific window creation options.
+
+use super::Display;
+use super::shared::spec_setters;
+
+/// A window's minimum content size when neither `WindowOptions` nor `AppSpec` sets one.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 

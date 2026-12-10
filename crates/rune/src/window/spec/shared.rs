@@ -95,10 +95,6 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S> + Send>>,
 }
 
-
-
-
-
 macro_rules! spec_setters {
     (@set $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident; )*) => {
         $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$f = $a; self } )*
