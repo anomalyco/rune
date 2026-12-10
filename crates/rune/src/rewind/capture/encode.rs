@@ -35,10 +35,16 @@ enum TrimSide {
     Trailing,
 }
 
-fn push_reason(reasons: &mut Vec<TruncationReason>, reason: TruncationReason) {
-    if !reasons.contains(&reason) {
-        reasons.push(reason);
+/// Marks `trunc` truncated, recording `reason` once.
+fn mark_truncated(trunc: &mut TruncationReport, reason: TruncationReason) {
+    trunc.truncated = true;
+    if !trunc.reasons.contains(&reason) {
+        trunc.reasons.push(reason);
     }
+}
+
+fn add_saturating(count: &mut u64, n: u64) {
+    *count = count.saturating_add(n);
 }
 
 fn reason_extra_bytes(trunc: &TruncationReport, reason: TruncationReason, budget: usize) -> usize {
@@ -118,8 +124,7 @@ fn drop_oldest_timeline_frames(cap: &mut Runecap, drop_n: usize) {
             }
         }
     }
-    cap.coverage.dropped_oldest_frames =
-        cap.coverage.dropped_oldest_frames.saturating_add(n as u64);
+    add_saturating(&mut cap.coverage.dropped_oldest_frames, n as u64);
 
     // Drop timeline elements no longer referenced by base state or remaining frames.
     let mut keep = vec![false; cap.timeline_elements.len()];
@@ -170,55 +175,34 @@ fn enforce_hard_caps(cap: &mut Runecap) {
     if cap.semantic_deltas.len() > MAX_SEMANTIC_DELTAS as usize {
         let drop_n = cap.semantic_deltas.len() - MAX_SEMANTIC_DELTAS as usize;
         cap.semantic_deltas.drain(..drop_n);
-        cap.coverage.dropped_semantic_deltas = cap
-            .coverage
-            .dropped_semantic_deltas
-            .saturating_add(drop_n as u64);
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::SemanticDeltasBudget,
-        );
+        add_saturating(&mut cap.coverage.dropped_semantic_deltas, drop_n as u64);
+        mark_truncated(&mut cap.truncation, TruncationReason::SemanticDeltasBudget);
     }
     if cap.observed_events.len() > MAX_OBSERVED_EVENTS {
         let drop_n = cap.observed_events.len() - MAX_OBSERVED_EVENTS;
         cap.observed_events.drain(..drop_n);
-        cap.coverage.dropped_events = cap.coverage.dropped_events.saturating_add(drop_n as u64);
-        cap.truncation.truncated = true;
-        push_reason(&mut cap.truncation.reasons, TruncationReason::EventsBudget);
+        add_saturating(&mut cap.coverage.dropped_events, drop_n as u64);
+        mark_truncated(&mut cap.truncation, TruncationReason::EventsBudget);
     }
     if cap.frame_intervals.len() > MAX_FRAME_INTERVALS {
         let drop_n = cap.frame_intervals.len() - MAX_FRAME_INTERVALS;
         cap.frame_intervals.drain(..drop_n);
-        cap.coverage.dropped_intervals =
-            cap.coverage.dropped_intervals.saturating_add(drop_n as u64);
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::IntervalsBudget,
-        );
+        add_saturating(&mut cap.coverage.dropped_intervals, drop_n as u64);
+        mark_truncated(&mut cap.truncation, TruncationReason::IntervalsBudget);
     }
     if cap.perf_observations.len() > MAX_PERF_OBSERVATIONS {
         let drop_n = cap.perf_observations.len() - MAX_PERF_OBSERVATIONS;
         cap.perf_observations.drain(..drop_n);
-        cap.coverage.dropped_perf_observations = cap
-            .coverage
-            .dropped_perf_observations
-            .saturating_add(drop_n as u64);
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
+        add_saturating(&mut cap.coverage.dropped_perf_observations, drop_n as u64);
+        mark_truncated(
+            &mut cap.truncation,
             TruncationReason::PerfObservationsBudget,
         );
     }
     if cap.timeline_frames.len() > MAX_CAPTURE_FRAMES as usize {
         let drop_n = cap.timeline_frames.len() - MAX_CAPTURE_FRAMES as usize;
         drop_oldest_timeline_frames(cap, drop_n);
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::TimelineBudget,
-        );
+        mark_truncated(&mut cap.truncation, TruncationReason::TimelineBudget);
     }
     if cap.timeline_elements.len() > MAX_CAPTURE_ELEMENTS as usize {
         cap.timeline_elements
@@ -227,24 +211,13 @@ fn enforce_hard_caps(cap: &mut Runecap) {
         for frame in &mut cap.timeline_frames {
             frame.deltas.retain(|d| elem_index.get(d.id).is_some());
         }
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::TimelineBudget,
-        );
+        mark_truncated(&mut cap.truncation, TruncationReason::TimelineBudget);
     }
     if cap.semantic.nodes.len() > MAX_SEMANTIC_NODES as usize {
         let drop_n = cap.semantic.nodes.len() - MAX_SEMANTIC_NODES as usize;
         cap.semantic.nodes.truncate(MAX_SEMANTIC_NODES as usize);
-        cap.coverage.dropped_semantic_nodes = cap
-            .coverage
-            .dropped_semantic_nodes
-            .saturating_add(drop_n as u64);
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::SemanticNodesBudget,
-        );
+        add_saturating(&mut cap.coverage.dropped_semantic_nodes, drop_n as u64);
+        mark_truncated(&mut cap.truncation, TruncationReason::SemanticNodesBudget);
     }
     if cap.unsupported_features.len() > MAX_UNSUPPORTED_FEATURES {
         cap.unsupported_features.truncate(MAX_UNSUPPORTED_FEATURES);
@@ -262,6 +235,21 @@ fn apply_drop<T>(items: &mut Vec<T>, side: TrimSide, drop_n: usize) {
             items.truncate(items.len() - n);
         }
     }
+}
+
+/// Calls `step` on each of `items` (back to front when `rev`) until it returns `false`.
+fn scan_while<T>(
+    items: &[T],
+    rev: bool,
+    mut step: impl FnMut(&T) -> Result<bool, CaptureError>,
+) -> Result<(), CaptureError> {
+    let n = items.len();
+    for i in 0..n {
+        if !step(&items[if rev { n - 1 - i } else { i }])? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -284,8 +272,7 @@ fn trim_section<T>(
     else {
         get_vec(cap).clear();
         add_dropped(cap, total_len as u64);
-        cap.truncation.truncated = true;
-        push_reason(&mut cap.truncation.reasons, reason);
+        mark_truncated(&mut cap.truncation, reason);
         sync_retained_counts(cap);
         return Ok(false);
     };
@@ -294,43 +281,23 @@ fn trim_section<T>(
     let avail = budget.saturating_sub(other_len.saturating_add(extra));
     let mut used = 0usize;
     let mut keep = 0usize;
-    {
-        let items = get_vec(cap);
-        let mut step = |item: &T| -> Result<bool, CaptureError> {
-            let item_len = measure_item(item, write_item)?;
-            let next = used
-                .saturating_add(item_len)
-                .saturating_add(usize::from(keep > 0));
-            if next > avail {
-                return Ok(false);
-            }
-            used = next;
-            keep += 1;
-            Ok(true)
-        };
-        match side {
-            TrimSide::Oldest => {
-                for item in items.iter().rev() {
-                    if !step(item)? {
-                        break;
-                    }
-                }
-            }
-            TrimSide::Trailing => {
-                for item in items.iter() {
-                    if !step(item)? {
-                        break;
-                    }
-                }
-            }
+    scan_while(get_vec(cap), matches!(side, TrimSide::Oldest), |item| {
+        let item_len = measure_item(item, write_item)?;
+        let next = used
+            .saturating_add(item_len)
+            .saturating_add(usize::from(keep > 0));
+        if next > avail {
+            return Ok(false);
         }
-    }
+        used = next;
+        keep += 1;
+        Ok(true)
+    })?;
 
     let drop_n = (total_len - keep).max(1);
     apply_drop(get_vec(cap), side, drop_n);
     add_dropped(cap, drop_n as u64);
-    cap.truncation.truncated = true;
-    push_reason(&mut cap.truncation.reasons, reason);
+    mark_truncated(&mut cap.truncation, reason);
     sync_retained_counts(cap);
 
     // Refine for tiny digit-length shifts in `dropped*` / `retained*` / `encodedBytes`.
@@ -347,33 +314,14 @@ fn trim_section<T>(
         let excess = cur.saturating_sub(budget);
         let mut freed = 0usize;
         let mut extra_drop = 0usize;
-        {
-            let items = get_vec(cap);
-            let mut take_drop = |item: &T| -> Result<bool, CaptureError> {
-                let item_len = measure_item(item, write_item)?;
-                freed = freed
-                    .saturating_add(item_len)
-                    .saturating_add(usize::from(extra_drop + 1 < rem));
-                extra_drop += 1;
-                Ok(freed < excess)
-            };
-            match side {
-                TrimSide::Oldest => {
-                    for item in items.iter() {
-                        if !take_drop(item)? {
-                            break;
-                        }
-                    }
-                }
-                TrimSide::Trailing => {
-                    for item in items.iter().rev() {
-                        if !take_drop(item)? {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        scan_while(get_vec(cap), matches!(side, TrimSide::Trailing), |item| {
+            let item_len = measure_item(item, write_item)?;
+            freed = freed
+                .saturating_add(item_len)
+                .saturating_add(usize::from(extra_drop + 1 < rem));
+            extra_drop += 1;
+            Ok(freed < excess)
+        })?;
         apply_drop(get_vec(cap), side, extra_drop.max(1));
         add_dropped(cap, extra_drop.max(1) as u64);
         sync_retained_counts(cap);
@@ -392,13 +340,8 @@ fn trim_timeline_frames(cap: &mut Runecap, budget: usize) -> Result<bool, Captur
         let n = cap.timeline_frames.len();
         cap.timeline_frames.clear();
         cap.timeline_elements.clear();
-        cap.coverage.dropped_oldest_frames =
-            cap.coverage.dropped_oldest_frames.saturating_add(n as u64);
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::TimelineBudget,
-        );
+        add_saturating(&mut cap.coverage.dropped_oldest_frames, n as u64);
+        mark_truncated(&mut cap.truncation, TruncationReason::TimelineBudget);
         sync_retained_counts(cap);
         return Ok(false);
     };
@@ -426,11 +369,7 @@ fn trim_timeline_frames(cap: &mut Runecap, budget: usize) -> Result<bool, Captur
     if max_keep < cap.timeline_frames.len() {
         let drop_n = cap.timeline_frames.len() - max_keep;
         drop_oldest_timeline_frames(cap, drop_n);
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::TimelineBudget,
-        );
+        mark_truncated(&mut cap.truncation, TruncationReason::TimelineBudget);
         sync_retained_counts(cap);
     }
 
@@ -478,11 +417,7 @@ fn trim_timeline_frames(cap: &mut Runecap, budget: usize) -> Result<bool, Captur
 
         drop_oldest_timeline_frames(cap, drop_n);
         rev_frame_lens.truncate(cap.timeline_frames.len());
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::TimelineBudget,
-        );
+        mark_truncated(&mut cap.truncation, TruncationReason::TimelineBudget);
         sync_retained_counts(cap);
     }
 }
@@ -563,10 +498,7 @@ pub fn encode_runecap(cap: &mut Runecap, max_bytes: usize) -> Result<Vec<u8>, Ca
         TrimSide::Oldest,
         TruncationReason::SemanticDeltasBudget,
         |c| &mut c.semantic_deltas,
-        |c, n| {
-            c.coverage.dropped_semantic_deltas =
-                c.coverage.dropped_semantic_deltas.saturating_add(n);
-        },
+        |c, n| add_saturating(&mut c.coverage.dropped_semantic_deltas, n),
         write_semantic_delta,
     )? || trim_section(
         cap,
@@ -575,9 +507,7 @@ pub fn encode_runecap(cap: &mut Runecap, max_bytes: usize) -> Result<Vec<u8>, Ca
         TrimSide::Oldest,
         TruncationReason::EventsBudget,
         |c| &mut c.observed_events,
-        |c, n| {
-            c.coverage.dropped_events = c.coverage.dropped_events.saturating_add(n);
-        },
+        |c, n| add_saturating(&mut c.coverage.dropped_events, n),
         write_observed_event,
     )? || trim_timeline_frames(cap, budget)?
         || trim_section(
@@ -597,10 +527,7 @@ pub fn encode_runecap(cap: &mut Runecap, max_bytes: usize) -> Result<Vec<u8>, Ca
             TrimSide::Trailing,
             TruncationReason::SemanticNodesBudget,
             |c| &mut c.semantic.nodes,
-            |c, n| {
-                c.coverage.dropped_semantic_nodes =
-                    c.coverage.dropped_semantic_nodes.saturating_add(n);
-            },
+            |c, n| add_saturating(&mut c.coverage.dropped_semantic_nodes, n),
             write_semantic_node,
         )?
         || trim_section(
@@ -610,10 +537,7 @@ pub fn encode_runecap(cap: &mut Runecap, max_bytes: usize) -> Result<Vec<u8>, Ca
             TrimSide::Oldest,
             TruncationReason::PerfObservationsBudget,
             |c| &mut c.perf_observations,
-            |c, n| {
-                c.coverage.dropped_perf_observations =
-                    c.coverage.dropped_perf_observations.saturating_add(n);
-            },
+            |c, n| add_saturating(&mut c.coverage.dropped_perf_observations, n),
             write_perf_observation,
         )?
         || trim_section(
@@ -623,9 +547,7 @@ pub fn encode_runecap(cap: &mut Runecap, max_bytes: usize) -> Result<Vec<u8>, Ca
             TrimSide::Oldest,
             TruncationReason::IntervalsBudget,
             |c| &mut c.frame_intervals,
-            |c, n| {
-                c.coverage.dropped_intervals = c.coverage.dropped_intervals.saturating_add(n);
-            },
+            |c, n| add_saturating(&mut c.coverage.dropped_intervals, n),
             write_frame_interval,
         )?;
 
