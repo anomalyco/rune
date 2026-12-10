@@ -453,7 +453,7 @@ impl RuntimeCore {
         if self.scene.store().has_pending_sets() { return Err("motion: a track"); }
         if running || has_track_src {
             let slots = &self.paint.keep.cycles.track_slots;
-            if self.motion.rewind().is_some_and(|r| !r.can_record_unchanged()) || self.frame.live_size_springs
+            if self.frame.live_size_springs
                 || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty() || slots.is_empty()
             {
                 return Err("motion: a track");
@@ -476,7 +476,6 @@ impl RuntimeCore {
             // direct `Live::set`, `LiveText`, etc.): refuse whenever the shared atomic is set.
             if self.frame.live.waker().visible_pending()
                 || !self.frame.live.dirty()
-                || self.motion.rewind().is_some_and(|r| !r.can_record_unchanged())
                 || self.tree.has_live_pixels
                 || self.tree.has_pixel_aspect
                 || self.frame.live_size_springs
@@ -538,7 +537,7 @@ impl RuntimeCore {
                 }
             }
         }
-        if (!plan.track_updates.is_empty() || plan.touched_live_lane)
+        if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
             && let Some(rewind) = self.motion.rewind()
             && !rewind.is_paused()
         {
@@ -547,18 +546,6 @@ impl RuntimeCore {
                 if slots[idx].has_rewind_target {
                     return Err("rewind: keyed opacity");
                 }
-            }
-            let has_keyed_cycle = self.paint.keep.cycles.slots.iter().any(|s| {
-                let n = &self.tree.nodes[s.node];
-                n.key.is_some()
-                    || n.trace_name.is_some()
-                    || s.descendants.iter().any(|&(c, _, _)| {
-                        let m = &self.tree.nodes[c];
-                        m.key.is_some() || m.trace_name.is_some()
-                    })
-            });
-            if has_keyed_cycle || !self.paint.keep.cycles.slides.is_empty() {
-                return Err("rewind: keyed opacity");
             }
         }
         Ok(plan)
@@ -652,7 +639,6 @@ impl RuntimeCore {
             }
             self.motion.set_anim_sources(sources);
             self.animating = sources != 0 && self.time_scale > 0.0;
-            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
         }
     }
 

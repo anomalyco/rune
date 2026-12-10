@@ -41,6 +41,8 @@ mod tape;
 mod track;
 
 #[cfg(test)]
+mod fast_tests;
+#[cfg(test)]
 mod tests;
 
 pub use bundle::Bundle;
@@ -111,19 +113,16 @@ impl Rewind {
     /// Pauses recording and copies out what it holds. [`Rewind::resume`] carries on.
     pub fn freeze(&self) -> Arc<Clip> {
         let mut tape = self.lock();
-        tape.paused = true;
-        tape.needs_resync = true;
+        tape.step_rec(tape::RecEvent::Freeze);
         Arc::new(Clip::from_tape(&tape))
     }
 
     /// Records again after [`Rewind::freeze`], from where it left off.
     pub fn resume(&self) {
-        let mut tape = self.lock();
-        tape.paused = false;
-        tape.needs_resync = true;
+        self.lock().step_rec(tape::RecEvent::Resume);
     }
 
-    pub fn is_paused(&self) -> bool { self.lock().paused }
+    pub fn is_paused(&self) -> bool { self.lock().is_paused() }
 
     /// Frames held.
     pub fn frames(&self) -> usize { self.lock().frames.len() }
@@ -138,20 +137,21 @@ impl Rewind {
 
     #[inline]
     pub(crate) fn mark_needs_resync(&self) {
-        self.lock().needs_resync = true;
+        self.lock().step_rec(tape::RecEvent::MarkNeedsSync);
     }
 
     #[inline]
-    pub(crate) fn can_record_unchanged(&self) -> bool {
-        self.lock().can_record_unchanged()
+    pub(crate) fn can_record_unchanged(&self, writer_id: u64, viewport: (f32, f32)) -> bool {
+        self.lock().can_record_unchanged(writer_id, viewport)
     }
 
     #[inline]
-    pub(crate) fn record_unchanged(&self, t: f64, viewport: (f32, f32)) -> bool {
-        self.lock().record_unchanged(t, viewport)
+    pub(crate) fn record_unchanged(&self, writer_id: u64, t: f64, viewport: (f32, f32)) -> bool {
+        self.lock().record_unchanged(writer_id, t, viewport)
     }
 
-    /// Active soft trim: compacts unreferenced elements and shrinks slack capacities with 2× hysteresis.
+    /// Active soft trim: O(1) 2× hysteresis shrink of slack capacities without O(words) compaction.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn trim_unused(&self) {
         self.lock().trim_unused();
     }

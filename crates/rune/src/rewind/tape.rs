@@ -21,6 +21,48 @@ const COMPACT_AT: usize = 4096;
 /// Rust-heap capacity held by live [`Rewind`](super::Rewind) tapes.
 pub(crate) static REWIND_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.rewind");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecState {
+    NeedsSync,
+    Synced { writer_id: u64, viewport_bits: (u32, u32) },
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecEvent {
+    Freeze,
+    Resume,
+    MarkNeedsSync,
+    EndFullFrame { writer_id: u64, viewport_bits: (u32, u32) },
+}
+
+impl RecState {
+    #[inline]
+    pub(crate) fn step(&mut self, event: RecEvent) {
+        *self = match (*self, event) {
+            (_, RecEvent::Freeze) => RecState::Paused,
+            (RecState::Paused, RecEvent::Resume) => RecState::NeedsSync,
+            (state, RecEvent::Resume) => state,
+            (RecState::Paused, RecEvent::MarkNeedsSync) => RecState::Paused,
+            (_, RecEvent::MarkNeedsSync) => RecState::NeedsSync,
+            (RecState::Paused, RecEvent::EndFullFrame { .. }) => RecState::Paused,
+            (_, RecEvent::EndFullFrame { writer_id, viewport_bits }) => {
+                RecState::Synced { writer_id, viewport_bits }
+            }
+        };
+    }
+
+    #[inline]
+    pub(crate) fn is_paused(self) -> bool {
+        matches!(self, RecState::Paused)
+    }
+}
+
+#[inline]
+fn viewport_bits(viewport: (f32, f32)) -> (u32, u32) {
+    (viewport.0.to_bits(), viewport.1.to_bits())
+}
+
 fn retain_by_mask<T>(vec: &mut Vec<T>, keep: &[bool]) {
     let mut i = 0usize;
     vec.retain(|_| {
@@ -28,7 +70,6 @@ fn retain_by_mask<T>(vec: &mut Vec<T>, keep: &[bool]) {
         i += 1;
         kept
     });
-    vec.shrink_to_fit();
 }
 
 fn shrink_vec_2x<T>(vec: &mut Vec<T>, floor: usize) {
@@ -61,7 +102,8 @@ pub(crate) struct Mark {
 pub(crate) struct Tape {
     pub window: f64,
     pub max_bytes: usize,
-    pub paused: bool,
+    /// Recording phase state machine: requires a full sample pass before `record_unchanged` may run.
+    pub(crate) rec: RecState,
     /// When true, dynamic keys and paths are never stored in `names` at ingestion time.
     pub privacy_safe: bool,
     pub viewport: (f32, f32),
@@ -91,24 +133,31 @@ pub(crate) struct Tape {
     pub base: Vec<Option<Q>>,
     /// Known elements past which the next frame's end forgets those nothing kept refers to.
     compact_at: usize,
-    /// Requires a full `begin`/`sample_tagged`/`end` frame before `record_unchanged` may run
-    /// (true until frame 0 completes, and after `freeze`/`resume` or recorder re-attachment).
-    pub(crate) needs_resync: bool,
     lease: procwatch::Lease,
 }
 
 impl Tape {
     pub(crate) fn new(window: f64, max_bytes: usize) -> Tape {
         Tape {
-            window, max_bytes, paused: false, privacy_safe: false, viewport: (0.0, 0.0),
+            window, max_bytes, rec: RecState::NeedsSync, privacy_safe: false, viewport: (0.0, 0.0),
             ids: HashMap::default(), node_ids: Vec::new(), names: Vec::new(), static_names: Vec::new(),
             name_bytes: 0, name_cap_bytes: 0,
             evicted_frames: 0, omitted_dynamic_names: 0,
             last: Vec::new(), seen: Vec::new(), present: Vec::new(), next_present: Vec::new(), serial: 0,
             open: None, frames: VecDeque::new(), words: VecDeque::new(), base: Vec::new(),
-            compact_at: COMPACT_AT, needs_resync: true,
+            compact_at: COMPACT_AT,
             lease: procwatch::Lease::empty(&REWIND_GAUGE),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.rec.is_paused()
+    }
+
+    #[inline]
+    pub(crate) fn step_rec(&mut self, event: RecEvent) {
+        self.rec.step(event);
     }
 
     /// Starts a frame presented at `t` seconds.
@@ -218,7 +267,7 @@ impl Tape {
     }
 
     /// Ends the frame: elements on screen last frame and not this one went away.
-    pub(crate) fn end(&mut self) {
+    pub(crate) fn end_for(&mut self, writer_id: u64) {
         let Some((t, start)) = self.open.take() else { return };
         for &id in &self.present {
             if self.seen[id as usize] != self.serial {
@@ -232,29 +281,45 @@ impl Tape {
         if self.names.len() >= self.compact_at {
             self.compact();
             self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
+            self.shrink_slack_2x();
         }
-        self.needs_resync = false;
+        self.rec.step(RecEvent::EndFullFrame {
+            writer_id,
+            viewport_bits: viewport_bits(self.viewport),
+        });
         self.sync_gauge();
     }
 
-    /// Whether an unchanged frame can be appended in O(1) without a full element walk.
+    #[cfg(test)]
+    pub(crate) fn end(&mut self) {
+        self.end_for(0);
+    }
+
+    /// Whether an unchanged frame from `writer_id` at `viewport` can be appended in O(1) without
+    /// a full element walk.
     #[inline]
-    pub(crate) fn can_record_unchanged(&self) -> bool {
-        self.paused || (!self.needs_resync && !self.frames.is_empty())
+    pub(crate) fn can_record_unchanged(&self, writer_id: u64, viewport: (f32, f32)) -> bool {
+        match self.rec {
+            RecState::Paused => true,
+            RecState::Synced { writer_id: w, viewport_bits: v } => {
+                w == writer_id && v == viewport_bits(viewport) && !self.frames.is_empty()
+            }
+            RecState::NeedsSync => false,
+        }
     }
 
     /// Records a frame whose keyed/trace-named elements are bit-identical to the previous frame
     /// in O(1) time without modifying `serial`, `seen`, `present`, or `last`.
     ///
     /// Returns `true` if handled (recorded, or skipped while paused), or `false` when the tape
-    /// requires a full `begin`/`sample_tagged`/`end` pass (before frame 0, or after `resume` or
-    /// recorder re-attachment).
-    pub(crate) fn record_unchanged(&mut self, t: f64, viewport: (f32, f32)) -> bool {
-        if self.paused {
-            return true;
-        }
-        if self.needs_resync || self.frames.is_empty() {
-            return false;
+    /// requires a full `begin`/`sample_tagged`/`end_for` pass (before frame 0, after `resume` or
+    /// recorder re-attachment, when another window wrote last, or when `viewport` changed).
+    pub(crate) fn record_unchanged(&mut self, writer_id: u64, t: f64, viewport: (f32, f32)) -> bool {
+        match self.rec {
+            RecState::Paused => return true,
+            RecState::Synced { writer_id: w, viewport_bits: v }
+                if w == writer_id && v == viewport_bits(viewport) && !self.frames.is_empty() => {}
+            _ => return false,
         }
         self.viewport = viewport;
         self.frames.push_back(Mark { t, len: 0 });
@@ -262,19 +327,13 @@ impl Tape {
         if self.names.len() >= self.compact_at {
             self.compact();
             self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
+            self.shrink_slack_2x();
         }
         self.sync_gauge();
         true
     }
 
-    /// Active soft trim: compacts elements no kept frame or base state refers to and shrinks
-    /// oversized capacities with 2× hysteresis while recording stays live.
-    pub(crate) fn trim_unused(&mut self) {
-        if self.paused {
-            return;
-        }
-        self.compact();
-        self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
+    fn shrink_slack_2x(&mut self) {
         let ids_cap = self.ids.len().saturating_mul(2).max(32);
         if self.ids.capacity() > ids_cap {
             self.ids.shrink_to(ids_cap);
@@ -289,6 +348,16 @@ impl Tape {
         shrink_vec_2x(&mut self.last, 32);
         shrink_vec_2x(&mut self.seen, 32);
         shrink_vec_2x(&mut self.base, 32);
+    }
+
+    /// Active soft trim: fast O(1) 2× hysteresis capacity shrinking on slack buffers (skipping
+    /// O(words) `compact()` during active 120–165 Hz drawing) and syncs `REWIND_GAUGE`.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn trim_unused(&mut self) {
+        if self.rec.is_paused() {
+            return;
+        }
+        self.shrink_slack_2x();
         self.sync_gauge();
     }
 
@@ -297,7 +366,7 @@ impl Tape {
     /// the window have gone into the base since), and gives back the space the ring grew to.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn rest(&mut self) {
-        if self.paused { return; }
+        if self.rec.is_paused() { return; }
         self.compact();
         self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
         self.ids.shrink_to_fit();
@@ -354,7 +423,6 @@ impl Tape {
             words[k] = map[(words[k] >> MASK_BITS) as usize] << MASK_BITS | mask;
             k += 1 + mask.count_ones() as usize;
         }
-        self.sync_gauge();
     }
 
     fn evict(&mut self, now: f64) {
@@ -385,8 +453,27 @@ impl Tape {
             + self.names.len() * (std::mem::size_of::<String>() + 2 * std::mem::size_of::<Q>() + 16)
     }
 
-    /// Retained Rust-heap capacity of this tape in bytes (O(1), for `procwatch::Gauge::heap`).
+    /// Estimated retained Rust-heap capacity of this tape in bytes (O(1), for `procwatch::Gauge::heap`).
+    ///
+    /// Uses exact `.capacity() * size_of::<T>()` for contiguous buffers and interned string buffers,
+    /// plus hashbrown's physical bucket-table estimate (`buckets * (size_of::<(u64, u32)>() + 1) + 16`)
+    /// for `ids`.
     pub(crate) fn heap_bytes(&self) -> usize {
+        let id_cap = self.ids.capacity();
+        let id_buckets = if id_cap == 0 {
+            0
+        } else if id_cap < 8 {
+            (id_cap + 1).next_power_of_two()
+        } else {
+            (id_cap.saturating_mul(8) / 7).next_power_of_two()
+        };
+        let ids_bytes = if id_buckets == 0 {
+            0
+        } else {
+            id_buckets
+                .saturating_mul(std::mem::size_of::<(u64, u32)>() + 1)
+                .saturating_add(16)
+        };
         self.words
             .capacity()
             .saturating_mul(std::mem::size_of::<u32>())
@@ -400,7 +487,7 @@ impl Tape {
             .saturating_add(self.base.capacity().saturating_mul(std::mem::size_of::<Option<Q>>()))
             .saturating_add(self.present.capacity().saturating_mul(std::mem::size_of::<u32>()))
             .saturating_add(self.next_present.capacity().saturating_mul(std::mem::size_of::<u32>()))
-            .saturating_add(self.ids.capacity().saturating_mul(std::mem::size_of::<(u64, u32)>() + 1))
+            .saturating_add(ids_bytes)
     }
 
     #[inline]

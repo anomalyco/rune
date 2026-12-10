@@ -282,8 +282,9 @@ impl RuntimeCore {
     /// callbacks and thread-local soft-trim hooks (which sweep stale entries while preserving live
     /// sibling windows). Drops cold memos unmounted for `>= 15 s` of clock time (with their cold
     /// parents; never live or live-reachable ones), keeps younger in-grace cold memos and parked
-    /// virtual lists warm, skips full companion thread-local rest hooks, rewind-tape compaction,
-    /// and `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
+    /// virtual lists warm, skips full companion thread-local rest hooks, O(words) rewind-tape
+    /// compaction (shrinking only slack rewind buffer capacities with 2× hysteresis), and
+    /// `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self) {
         // Release `spare_nodes` elements before trimming text/images so stale `Rc<Layout>`
@@ -297,6 +298,7 @@ impl RuntimeCore {
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
+        self.motion.trim_unused();
         self.shrink_frame_tables(false);
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();

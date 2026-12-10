@@ -71,7 +71,7 @@ impl RuntimeCore {
             && self.paint.idle_paint_state_ready()
             && !self.tracing()
             && !raster_check::on()
-            && self.motion.rewind().is_none_or(crate::rewind::Rewind::can_record_unchanged)
+            && self.motion.rewind_can_record_unchanged(self.viewport)
             && self.motion.flights().is_empty()
             && self.motion.flying.is_empty()
             && !self.motion.loops_active()
@@ -388,6 +388,15 @@ impl RuntimeCore {
         } else {
             None
         };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_skip_counts(&self) -> (u64, u64, u64) {
+        (
+            self.paint.fast.idle_build_skips,
+            self.paint.fast.pixels_build_skips,
+            self.paint.fast.active_shape_splices,
+        )
     }
 }
 
