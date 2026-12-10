@@ -132,6 +132,8 @@ mod pool;
 
 mod queue;
 pub use queue::{Queue, queue};
+mod reply;
+pub use reply::{Reply, ReplyError, spawn_reply};
 
 /// Sets an explicit idle-worker floor for the shared native task pool
 /// (`App::task_pool_keep_threads`), overriding the default policy (up to 2 warm workers that
