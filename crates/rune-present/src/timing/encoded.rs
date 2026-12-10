@@ -4,6 +4,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::stage::ObservationSlot;
 use rune_core::time::Instant;
 
@@ -205,7 +206,10 @@ impl FrameEncoded {
 enum AttemptDemand {
     #[default]
     Unlatched,
-    Latched(bool),
+    Latched {
+        enabled: bool,
+        epoch: u64,
+    },
 }
 
 /// Saved outer attempt state returned by [`FrameReports::begin_attempt`] and restored by
@@ -324,11 +328,20 @@ struct Reporter {
 
 impl Reporter {
     #[inline]
-    fn obs_wanted(&self) -> bool {
+    fn obs_active_epoch(&self) -> Option<u64> {
+        let obs = self.obs.as_ref()?;
         match self.obs_attempt {
-            AttemptDemand::Latched(enabled) => enabled,
-            AttemptDemand::Unlatched => self.obs.as_ref().is_some_and(|o| o.gate().enabled()),
+            AttemptDemand::Latched { enabled, epoch } => enabled.then_some(epoch),
+            AttemptDemand::Unlatched => {
+                let (enabled, epoch) = obs.gate().state();
+                enabled.then_some(epoch)
+            }
         }
+    }
+
+    #[inline]
+    fn obs_wanted(&self) -> bool {
+        self.obs_active_epoch().is_some()
     }
 
     #[inline]
@@ -381,8 +394,8 @@ impl FrameReports {
             obs_attempt: r.obs_attempt,
             pending_cache: r.pending_cache.take(),
         };
-        let enabled = obs_state.is_some_and(|(on, _)| on);
-        r.obs_attempt = AttemptDemand::Latched(enabled);
+        let (enabled, epoch) = obs_state.unwrap_or((false, 0));
+        r.obs_attempt = AttemptDemand::Latched { enabled, epoch };
         if let Some((on, epoch)) = obs_state {
             let epoch_changed = r.last_obs_epoch != Some(epoch);
             r.last_obs_epoch = Some(epoch);
@@ -417,6 +430,30 @@ impl FrameReports {
             && r.wanted()
         {
             r.pending_cache = Some(counts);
+        }
+    }
+
+    /// Returns `Some((gate_epoch, next_seq))` strictly when a gated `FrameObservation` consumer is
+    /// registered and active for the current frame attempt. Returns `None` when disabled or when
+    /// only `on_frame_encoded` is registered, avoiding per-frame counter snapshots.
+    #[inline]
+    pub fn obs_fast_path_target(&self) -> Option<(u64, u64)> {
+        let r = self.0.as_ref()?;
+        let epoch = r.obs_active_epoch()?;
+        Some((epoch, r.seq))
+    }
+
+    /// Delivers `FrameObservation::FastPaths(snapshot)` to the active gated observation consumer
+    /// immediately before the corresponding `FrameObservation::Encoded` report.
+    #[inline]
+    pub fn deliver_fast_paths(&self, snapshot: &FrameFastPaths) {
+        let Some(r) = self.0.as_ref() else {
+            return;
+        };
+        if r.obs_wanted()
+            && let Some(obs) = &r.obs
+        {
+            obs.deliver_fast_paths(snapshot);
         }
     }
 

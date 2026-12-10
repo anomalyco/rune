@@ -79,6 +79,51 @@ impl Renderer {
         self.core.device_key()
     }
 
+    /// Monotonic producer epoch for [`Self::upload_prefix_stats`].
+    #[inline]
+    pub fn upload_stats_epoch(&self) -> u64 {
+        self.core.upload_stats_epoch()
+    }
+
+    /// Nondestructive cumulative GPU upload prefix-skip and diff counter snapshot tagged with this
+    /// renderer's `(device_key, upload_stats_epoch)` producer identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn fast_path_upload_snapshot(&self) -> crate::UploadFastPathSnapshot {
+        let s = self.core.upload_prefix_stats();
+        let r = s.reject_reasons;
+        crate::UploadFastPathSnapshot {
+            write_calls: s.frames_total,
+            patched_calls: s.patched_frames,
+            prefix_hits: s.prefix_hits,
+            prefix_fallbacks: s.prefix_fallbacks,
+            skipped_prefix_instances: s.skipped_prefix_instances,
+            skipped_prefix_bytes: s.skipped_prefix_bytes,
+            scanned_instances: s.scanned_instances,
+            scanned_bytes: s.scanned_bytes,
+            compared_instances: s.compared_instances,
+            proof_compared_instances: s.proof_compared_instances,
+            uploaded_spans: s.uploaded_spans,
+            uploaded_instances: s.uploaded_instances,
+            uploaded_bytes: s.uploaded_bytes,
+            reject_reasons: crate::UploadRejectCounts {
+                no_shadow_baseline: r.no_shadow_baseline,
+                stream_or_paint_mismatch: r.stream_or_paint_mismatch,
+                device_or_buffer_changed: r.device_or_buffer_changed,
+                atlas_epoch_changed: r.atlas_epoch_changed,
+                image_epoch_changed: r.image_epoch_changed,
+                surface_or_env_changed: r.surface_or_env_changed,
+                layer_or_effect_active: r.layer_or_effect_active,
+                guard_mismatch: r.guard_mismatch,
+            },
+            ..crate::UploadFastPathSnapshot::default()
+        }
+        .with_producer(
+            self.core.device_key().as_u64(),
+            self.core.upload_stats_epoch(),
+        )
+    }
+
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
         Self::try_new(device, format).unwrap_or_else(|error| panic!("{error}"))
     }

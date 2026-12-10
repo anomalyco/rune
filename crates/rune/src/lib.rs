@@ -162,8 +162,9 @@ pub use frame::presented::FramePresented;
 pub use frame::profile::{PHASES, take_frame_allocations, take_frame_phases, thread_cpu_ms};
 pub use frame::profile::{ThreadCpuMark, thread_cpu_mark, thread_cpu_ns, thread_cpu_since};
 pub use frame::stage::{
-    FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,
-    WindowKeyEvent,
+    FrameFastPaths, FrameGate, FrameObservation, FrameStage, FrameStageEvent, RemountBlockerCounts,
+    RemountFastPathSnapshot, StageBoundary, UploadFastPathSnapshot, UploadRejectCounts,
+    WindowFocusEvent, WindowKeyEvent,
 };
 pub use frame::surface_stats::{Pacing, SurfaceCounts, SurfaceStats};
 pub use gpu::backend::{GpuBackend, describe as describe_gpu};

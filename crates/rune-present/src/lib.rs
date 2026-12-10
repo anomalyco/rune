@@ -151,6 +151,10 @@ pub use threaded::ThreadedPacing;
 #[cfg(not(target_arch = "wasm32"))]
 pub use threaded::ThreadedPresenter;
 pub use timing::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
+pub use timing::fast_paths::{
+    FrameFastPaths, RemountBlockerCounts, RemountFastPathSnapshot, UploadFastPathSnapshot,
+    UploadRejectCounts,
+};
 pub use timing::presented::{FramePresented, PresentedOutcome};
 pub use timing::stage::{
     FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,

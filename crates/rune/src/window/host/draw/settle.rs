@@ -1,0 +1,458 @@
+//! Post-submit native window frame settlement and gated fast-path observation delivery.
+
+use super::*;
+
+/// Snapshots cumulative per-window remount and (when `renderer` is `Some`) GPU upload fast-path
+/// counters into a borrowed [`crate::FrameFastPaths`] and delivers it strictly when a gated
+/// `FrameObservation` consumer is enabled for this `Drawn` attempt, immediately before the
+/// corresponding `FrameObservation::Encoded` report can trigger an armed freeze.
+#[inline]
+pub(in crate::window) fn emit_fast_paths_if_observed(
+    reports: &crate::frame::encoded::FrameReports,
+    encoded: Option<Instant>,
+    rt: &RuntimeCore,
+    renderer: Option<&crate::render::Renderer>,
+) {
+    if encoded.is_none() {
+        return;
+    }
+    let Some((gate_epoch, seq)) = reports.obs_fast_path_target() else {
+        return;
+    };
+    let snapshot = crate::FrameFastPaths::new(
+        gate_epoch,
+        seq,
+        rt.fast_path_remount_snapshot(),
+        renderer.map(crate::render::Renderer::fast_path_upload_snapshot),
+    );
+    reports.deliver_fast_paths(&snapshot);
+}
+
+impl WindowFrame<'_> {
+    pub(super) fn settle_window_frame(&mut self, submitted: Instant, info: &StepInfo) {
+        if self.host.poll_gpu_loss() {
+            return;
+        }
+        let now = self.state.now.unwrap_or(submitted);
+        if self.host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost()) {
+            self.state.frame_scope.end();
+            #[cfg(target_os = "windows")]
+            self.host
+                .on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
+            if let Some(fid) = self.state.encoded_present_frame_id.take() {
+                self.host.retire_failed_retained_frame(
+                    fid,
+                    self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly,
+                    crate::present::PoseRejectReason::SurfaceOrDeviceLost,
+                );
+            }
+            self.host.reset_frame_presented();
+            self.host.note_retained_present_device_lost();
+            self.host.cancel_window_after_presented();
+            let outcome = if let Some(l) = self.host.win.as_mut() {
+                #[cfg(target_os = "windows")]
+                l.native.slot.reset();
+                #[cfg(target_os = "macos")]
+                l.native.slot_wake.detach_surface(l.surface.as_ref());
+                l.stop_pacing();
+                self.host.meter.set_pacing(l.pacing_state(false));
+                apply_lost_present_core(
+                    &mut l.surface_retries,
+                    crate::render::Gpu::env_fallback_policy(),
+                    crate::gpu::fallback::software_fallback_available(),
+                    &mut l.surface_ok,
+                    &mut l.presented,
+                    &mut l.backoff,
+                    &mut self.host.frame_reports,
+                    &mut self.host.idle,
+                    now,
+                )
+            } else {
+                self.host.idle = true;
+                self.host.frame_reports.skipped(crate::FrameSkip::Surface);
+                LostPresent::Retry
+            };
+            crate::haptics::flush_live(self.host.app.rt_mut(), false);
+            if outcome == LostPresent::GiveUp {
+                let _ = self.host.replace_lost_surface();
+            }
+            return;
+        }
+        crate::haptics::flush_live(self.host.app.rt_mut(), !self.state.hidden);
+        self.host.meter.presented();
+        if !self.state.hidden {
+            self.host.note_desktop_frame_presented(now, submitted);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(l) = self.host.win.as_mut() {
+            l.native.copy_src.note_presented(self.state.used_copy_src);
+            l.redraw_step(RedrawEvent::DrewOutsidePaint);
+            if let Some(pacing) = &mut l.native.pacing {
+                pacing.presented(submitted);
+            }
+            l.note_frame_submitted(
+                self.state.drawable,
+                self.state.target,
+                submitted.saturating_duration_since(self.state.report_started.unwrap_or(now)),
+                self.state.hidden,
+                self.state.live_resize,
+                self.state.transactional,
+            );
+            // A display link that couldn't be made while the displays slept: they're back.
+            if !self.state.hidden && l.native.pacing.is_none() && !self.host.pacing_waits {
+                l.native.pacing = crate::platform::display_link::DisplayLink::retry(
+                    &l.window,
+                    self.host.frame_wake.clone(),
+                )
+                .map(|p| self.host.pacing_config.apply(p));
+            }
+        }
+        self.state.frame_scope.end();
+        let cache = if self.state.ran_loop_step {
+            crate::FrameCacheCounts::default()
+        } else {
+            self.host.app.rt().cache_counts()
+        };
+        self.host.frame_reports.set_cache_counts(cache);
+        emit_fast_paths_if_observed(
+            &self.host.frame_reports,
+            self.state.encoded,
+            self.host.app.rt(),
+            self.host.gpu.as_ref().map(|(_, renderer)| renderer),
+        );
+        let report_started = self.state.report_started.unwrap_or(now);
+        let frame_seq = self.host.frame_reports.drawn_with_present(
+            self.state.encoded,
+            self.state.present_returned,
+            info.presents_at,
+            report_started,
+            info.update_ms,
+            self.state.urgent_admitted,
+        );
+        if crate::render::residency_tracking_enabled()
+            && let Some((_, renderer)) = &self.host.gpu
+        {
+            super::super::gpu_loss::publish_frame_gpu_snapshots_if_enabled(
+                renderer,
+                self.host.app.rt(),
+                &self.host.native_handle,
+            );
+        }
+        self.host.app.inspect_frame();
+        let drawable = self.state.drawable;
+        self.host.note_retained_frame_encoded_id(
+            self.state.encoded_present_frame_id.take(),
+            frame_seq,
+            drawable,
+            info.presents_at,
+        );
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        if !self.state.hidden
+            && self.host.wayland
+            && let Some(seq) = drawable
+        {
+            self.host.rearm_window_wayland_presentation(seq);
+        }
+        let after_ids = if self.state.hidden {
+            Vec::new()
+        } else {
+            self.host.app.rt_mut().take_after_presented()
+        };
+        if !after_ids.is_empty() {
+            let wait = {
+                #[cfg(all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                ))]
+                {
+                    drawable.filter(|_| self.host.wayland).map_or(
+                        crate::frame::after_presented::WaitKind::NextTurn { ready: false },
+                        crate::frame::after_presented::WaitKind::WaylandPresentation,
+                    )
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    drawable
+                        .filter(|_| {
+                            self.host
+                                .win
+                                .as_ref()
+                                .is_some_and(|l| l.native.present.is_some())
+                        })
+                        .map_or(
+                            crate::frame::after_presented::WaitKind::NextTurn { ready: false },
+                            crate::frame::after_presented::WaitKind::Drawable,
+                        )
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    drawable.map_or(
+                        crate::frame::after_presented::WaitKind::NextTurn { ready: false },
+                        crate::frame::after_presented::WaitKind::Drawable,
+                    )
+                }
+                #[cfg(not(any(
+                    target_os = "macos",
+                    target_os = "windows",
+                    all(unix, not(target_os = "ios"), not(target_os = "android"))
+                )))]
+                {
+                    crate::frame::after_presented::WaitKind::NextTurn { ready: false }
+                }
+            };
+            self.host.record_window_presented(after_ids, Some(wait));
+        }
+        if let (Some(frame_seq), Some(drawable_seq)) = (frame_seq, drawable) {
+            #[cfg(target_os = "macos")]
+            {
+                let mut comps = Vec::new();
+                self.host.frame_presented.push_and_drain_with(
+                    drawable_seq,
+                    frame_seq,
+                    |seq, at| {
+                        comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
+                    },
+                );
+                self.host.apply_drawable_after_presented(&comps);
+            }
+            #[cfg(target_os = "windows")]
+            self.host
+                .frame_presented
+                .push_pending(drawable_seq, frame_seq);
+            #[cfg(all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ))]
+            self.host
+                .frame_presented
+                .push_pending(drawable_seq, frame_seq);
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "windows",
+                all(unix, not(target_os = "ios"), not(target_os = "android"))
+            )))]
+            let _ = (frame_seq, drawable_seq);
+        }
+        #[cfg(target_os = "macos")]
+        if (self.host.after_presented.has_pending_drawable()
+            || self.host.app.rt().has_pending_present_confirmations())
+            && !self.host.frame_presented.has_pending()
+        {
+            self.host.drain_macos_after_presented_only();
+        }
+        #[cfg(target_os = "windows")]
+        if self.host.frame_presented.has_pending()
+            || self.host.after_presented.has_pending_drawable()
+            || self.host.app.rt().has_pending_present_confirmations()
+        {
+            self.host.poll_dxgi_present();
+        }
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        if self.host.frame_presented.has_pending()
+            || self
+                .host
+                .after_presented
+                .has_in_flight_wayland_presentation()
+            || self.host.app.rt().has_pending_present_confirmations()
+        {
+            self.host.poll_wayland_present();
+        }
+        let trace_drawable = if cfg!(target_os = "macos") {
+            drawable
+        } else {
+            None
+        };
+        if self
+            .host
+            .record_trace_frame(now, submitted, self.state.target, trace_drawable)
+        {
+            return;
+        }
+        let window_moving = self.host.window_motion_moving();
+        let trace_frames = self.host.has_trace_frames();
+        let Some(l) = self.host.win.as_mut() else {
+            return;
+        };
+        let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
+        let async_pending = self
+            .host
+            .gpu
+            .as_ref()
+            .is_some_and(|(_, r)| r.async_pipelines_pending());
+        let surface = quiet_app::presented_surface(l, self.state.corners);
+        let rests = !self.state.hidden && !async_pending && !trace_frames && surface.swap != 0;
+        self.host.idle = Presented::settle_surface(
+            &mut l.presented,
+            self.host.app.rt(),
+            &l.config,
+            surface,
+            info.animating || window_moving || self.host.app.rt().retained_present_animating(),
+            next_tick,
+            rests,
+            self.host.app.compositor_draws_own(),
+        );
+        if !self.state.hidden {
+            let _ = rest::step(
+                &mut self.host.rest,
+                RestEvent::Drew {
+                    now,
+                    low: rest::low_memory(),
+                },
+            );
+        }
+        #[cfg(target_os = "macos")]
+        self.settle_launch_drawables(now);
+        let Some(l) = self.host.win.as_mut() else {
+            return;
+        };
+        if !self.state.hidden && (!self.host.idle || trace_frames) {
+            #[cfg(target_os = "macos")]
+            if !crate::platform::display_link::DisplayLink::start_slot(
+                &mut l.native.pacing,
+                &l.window,
+            ) {
+                l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
+            }
+            #[cfg(not(target_os = "macos"))]
+            l.request_redraw();
+            self.host.meter.set_pacing(l.pacing_state(true));
+        } else if self.state.hidden {
+            l.stop_pacing();
+            self.host.meter.set_pacing(l.pacing_state(false));
+        } else {
+            l.coast_pacing();
+            self.host.meter.set_pacing(l.pacing_state(false));
+        }
+        self.state
+            .profile
+            .flush(self.host, info.animating, next_tick);
+        if !self.state.hidden && !self.state.live_resize {
+            #[cfg(target_os = "macos")]
+            let frame_time = self.state.frame_time.unwrap_or(now);
+            #[cfg(not(target_os = "macos"))]
+            let frame_time = self.state.target.unwrap_or(now);
+            self.host.latch_post_frame_requests(frame_time);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Host {
+    /// Reconciles `desired_maximum_frame_latency` against the macOS target (`FRAME_LATENCY`, 3
+    /// drawables across all refresh rates) without calling `configure`, returning `Some(next)`
+    /// when the caller must configure the surface (unless an upcoming `resize_surface` already
+    /// does). Skips hidden, shrunk (`1×1`), minimized, zero-sized, or unconfigured surfaces so
+    /// hidden drawables are never expanded.
+    pub(in crate::window) fn stage_display_frame_latency(&mut self) -> Option<u32> {
+        if self.frame_latency.is_some() || !self.life.shown() {
+            return None;
+        }
+        let l = self.win.as_mut()?;
+        if !l.surface_ok
+            || l.surface.is_none()
+            || self.gpu.is_none()
+            || l.minimized()
+            || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk
+            || l.config.width == 0
+            || l.config.height == 0
+        {
+            return None;
+        }
+        let target = crate::window::window_frame_latency_if_known(&l.window)?;
+        let next = l
+            .native
+            .launch_drawables
+            .sync_target(target, l.config.desired_maximum_frame_latency)?;
+        l.config.desired_maximum_frame_latency = next;
+        Some(next)
+    }
+
+    pub(in crate::window) fn apply_frame_latency(&mut self, latency: u32) {
+        let Some(l) = self.win.as_mut() else { return };
+        l.config.desired_maximum_frame_latency = latency;
+        if !l.surface_ok
+            || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk
+            || l.config.width == 0
+            || l.config.height == 0
+        {
+            return;
+        }
+        let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) else {
+            return;
+        };
+        match configure(surface, gpu, &l.config) {
+            Ok(()) => {
+                l.bump_swap_generation();
+                l.note_surface_configured();
+                self.meter.configured();
+            }
+            Err(error) => {
+                eprintln!("rune: a window's surface refused its frame latency: {error}");
+                l.surface_ok = false;
+            }
+        }
+    }
+
+    /// Reconciles `desired_maximum_frame_latency` for an auto-latency window against the macOS
+    /// target (`FRAME_LATENCY`, 3 drawables across all display refresh rates, including 60 Hz).
+    /// No-ops while hidden/shrunk/minimized/zero-sized, when an explicit `.frame_latency(...)` is
+    /// set, while `LaunchDrawables` holds the launch cap, or when the latency is unchanged.
+    pub(in crate::window) fn sync_display_frame_latency(&mut self) {
+        if let Some(next) = self.stage_display_frame_latency() {
+            self.apply_frame_latency(next);
+        }
+    }
+}
+
+/// Polls any in-flight non-blocking GPU subtree captures and requests a redraw once any complete.
+pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
+    if host.subtree_readbacks.is_empty() {
+        return false;
+    }
+    let device = host.gpu.as_ref().map(|(g, _)| &g.device);
+    let lost = host.gpu.as_ref().is_none_or(|(g, _)| g.is_lost());
+    let completed = host.subtree_readbacks.poll(device, lost);
+    let done = host.app.rt_mut().resolve_subtree_captures(completed);
+    if done && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
+    done
+}
+
+/// Submits any pending `Tx::capture_subtree` requests against the live GPU device/renderer without
+/// blocking the UI thread, waking the host via `WakeEvent::App` when readback completes.
+pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
+    let _ = poll_subtree_captures(host);
+    if !host.app.rt().has_pending_subtree_captures() {
+        return;
+    }
+    let Some((gpu, renderer)) = host.gpu.as_mut() else {
+        return;
+    };
+    let handle = host.native_handle.clone();
+    let resolved_now = host.app.rt_mut().submit_gpu_subtree_captures(
+        &mut host.subtree_readbacks,
+        gpu,
+        renderer,
+        move || {
+            handle.send(crate::window::WakeEvent::App);
+        },
+    );
+    if resolved_now && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
+}

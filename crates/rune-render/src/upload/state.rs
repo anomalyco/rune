@@ -1,0 +1,345 @@
+//! Retained GPU upload staging, shadow/hash baseline state, and maintenance helpers (`Uploads`).
+
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+use rune_staging::Staging;
+
+use super::*;
+
+/// Upload state: the staging, and what the instance and globals buffers hold.
+pub struct Uploads {
+    /// Made on the first upload, which brings the queue.
+    pub staging: Option<Staging>,
+    /// Device cached on first upload so standalone renderers without an attached host `GpuHandle`
+    /// can still recreate an oversized instance buffer on `trim_unused` / `give_back`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub device: Option<wgpu::Device>,
+    /// A compositor's `Frame::write_buffer`s, recorded into the frame's encoder as they come and
+    /// sealed when it's submitted. Apart from `staging`, whose `submit` would seal them early.
+    pub frame_writes: Option<Staging>,
+    /// CPU tracking state for what the GPU instance buffer currently holds.
+    pub baseline: Baseline,
+    /// Monotonic generation bumped whenever the GPU instance buffer or UI baseline is forgotten.
+    pub buffer_gen: u64,
+    /// Set when `flush_uploads` records copies into an encoder; cleared when `submit_uploads` runs.
+    pub unsubmitted_flush: AtomicBool,
+    /// Whether `image_batches`, `effects` and `has_layers` were made from the current instances:
+    /// false once the list's length or an instance's batch-relevant fields change.
+    pub batched: bool,
+    /// Whether the current instances hold a layer.
+    pub has_layers: bool,
+    /// The viewport last written to globals (`width << 32 | height`, `u64::MAX` before any).
+    pub viewport: AtomicU64,
+    /// Gamma-space blend, byte-source, and packed scroll-fade stops last written to globals.
+    pub srgb: Option<(bool, bool, [u32; 2])>,
+    /// `Staging::lost` as last seen by `prepare` and by `upload_images`.
+    pub lost: (u64, u64),
+    /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
+    /// even when zero new glyphs upload on the same frame.
+    pub atlas_resets: u64,
+    /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
+    pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
+    /// Certified unchanged same-offset prefix proof paired with `(ptr, len)` for the next UI frame.
+    pub next_prefix: Option<(prefix::UploadPrefixProof, (usize, usize))>,
+    /// Renderer-side epoch stamp recorded when the active UI `Baseline::Shadow` was installed.
+    pub shadow_stamp: Option<prefix::ShadowPrefixStamp>,
+    /// Cumulative prefix-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
+    pub prefix_stats: prefix::UploadPrefixStats,
+    /// Monotonic epoch identifying the active cumulative `prefix_stats` interval.
+    pub stats_epoch: u64,
+    /// Force bit-for-bit `[0..prefix_len)` shadow assertions even outside `debug_assertions`.
+    pub strict_prefix_check: bool,
+    /// The last `prepare` wrote only a loop-only frame's slots.
+    pub patched: bool,
+    /// Highest row uploaded via direct external `Atlas::dirty` writes past `shelf.used_rows()`
+    /// per page, so subsequent unchanged `prepare` / `trim_unused` calls never wipe externally
+    /// populated glyph pages; cleared when `Atlas::resets()` advances.
+    pub atlas_external_rows: Vec<u32>,
+    /// Last-seen live row counts (`atlas.page_rows(p)`) per glyph atlas page for rest/trim shrink.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub atlas_used_rows: Vec<u32>,
+    /// Last-seen `OutlineStore::rows()` count for idle GPU outline texture shrink.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub outline_used_rows: u32,
+    /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
+    /// reused across frames (bounded by [`RECT_GATHER_MAX`]).
+    pub atlas_rect: Vec<u8>,
+    /// Concatenated instance scratch for [`Renderer::prepare_lists`].
+    pub lists: Vec<Instance>,
+    /// Reused span scratch when promoting 1:1 `Kind::Image` instances on GPU upload.
+    pub promoted: Vec<Instance>,
+    /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
+    pub occlusion: occlude::Occlusion,
+    /// Opt-in emitted-draw and upload telemetry for the compact gray-glyph measurement gate.
+    pub glyph_pack: draw::GlyphPackRecorder,
+    pub gauge: procwatch::Lease,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub globals_writes: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub batch_runs: u64,
+}
+
+impl Default for Uploads {
+    fn default() -> Uploads {
+        static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
+        Uploads {
+            staging: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            device: None,
+            frame_writes: None,
+            baseline: Baseline::Empty,
+            buffer_gen: 1,
+            unsubmitted_flush: AtomicBool::new(false),
+            batched: false,
+            has_layers: false,
+            viewport: AtomicU64::new(u64::MAX),
+            srgb: None,
+            lost: (0, 0),
+            atlas_resets: 0,
+            next: None,
+            next_prefix: None,
+            shadow_stamp: None,
+            prefix_stats: prefix::UploadPrefixStats::new(),
+            stats_epoch: prefix::next_upload_stats_epoch(),
+            strict_prefix_check: false,
+            patched: false,
+            atlas_external_rows: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            atlas_used_rows: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            outline_used_rows: 0,
+            atlas_rect: Vec::new(),
+            lists: Vec::new(),
+            promoted: Vec::new(),
+            occlusion: occlude::Occlusion::default(),
+            glyph_pack: draw::GlyphPackRecorder::default(),
+            gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
+            #[cfg(any(test, feature = "test-hooks"))]
+            globals_writes: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            batch_runs: 0,
+        }
+    }
+}
+
+impl Uploads {
+    /// Forgets what the instance buffer holds, so the next frame writes and batches it all.
+    pub fn forget_instances(&mut self) {
+        let had = self.baseline.heap_bytes() > 0;
+        self.baseline = Baseline::Empty;
+        self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.shadow_stamp = None;
+        self.batched = false;
+        self.occlusion.invalidate();
+        if had {
+            self.sync_gauge();
+        }
+    }
+    pub fn invalidate_ui_baseline(&mut self) {
+        self.next = None;
+        self.next_prefix = None;
+        self.shadow_stamp = None;
+        self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        let prev = self.baseline.heap_bytes();
+        self.baseline.demote_to_hashes();
+        if self.baseline.heap_bytes() != prev {
+            self.sync_gauge();
+        }
+    }
+
+    #[inline]
+    pub fn shadow_instances(&self) -> Option<&[Instance]> {
+        self.baseline.shadow_instances()
+    }
+
+    #[inline]
+    pub(crate) fn note_external_atlas_rows(&mut self, page: usize, rows: u32) {
+        if self.atlas_external_rows.len() <= page {
+            self.atlas_external_rows.resize(page + 1, 0);
+        }
+        self.atlas_external_rows[page] = self.atlas_external_rows[page].max(rows);
+    }
+
+    #[inline]
+    pub(crate) fn external_atlas_rows(&self, page: usize) -> u32 {
+        self.atlas_external_rows.get(page).copied().unwrap_or(0)
+    }
+
+    pub fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.device.is_none() {
+            self.device = Some(device.clone());
+        }
+        self.staging
+            .get_or_insert_with(|| Staging::new(device, queue))
+            .clone()
+    }
+
+    /// Syncs `rune.render.uploads` for `baseline`, `lists`, and `promoted` retained capacities.
+    #[inline]
+    pub fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let scratch = (self.lists.capacity() + self.promoted.capacity())
+                * std::mem::size_of::<Instance>();
+            self.gauge.set(self.baseline.heap_bytes() + scratch);
+        }
+    }
+
+    /// Frees the gathered glyph atlas rectangle and `prepare_lists` scratch (`Renderer::give_back(true)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn give_back_rect(&mut self) {
+        self.atlas_rect = Vec::new();
+        self.lists = Vec::new();
+        self.promoted = Vec::new();
+        self.occlusion.give_back();
+        self.sync_gauge();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shrink_hashes_and_scratch(&mut self) {
+        self.baseline.shrink_digests();
+        self.atlas_rect = Vec::new();
+        if self.lists.is_empty() {
+            self.lists = Vec::new();
+        }
+        self.promoted = Vec::new();
+        self.sync_gauge();
+    }
+    /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shrink_idle(&mut self) {
+        self.shadow_stamp = None;
+        self.baseline.demote_to_hashes();
+        self.shrink_hashes_and_scratch();
+    }
+    /// Active soft-trim shadow maintenance (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
+    /// after `SHADOW_QUIET_AFTER` without a UI upload, shrinks oversized active shadow capacity
+    /// (2x hysteresis), releases transient promotion/rect scratch unconditionally, and syncs
+    /// `rune.render.uploads`. Returns `true` when the shadow was demoted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn trim_unused_shadow(&mut self, now: rune_core::time::Instant) -> bool {
+        let demoted = self.baseline.demote_if_quiet(now);
+        if demoted {
+            self.shadow_stamp = None;
+        } else {
+            self.baseline.shrink_if_oversized();
+        }
+        self.shrink_hashes_and_scratch();
+        demoted
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn give_back_instances(&mut self) {
+        self.forget_instances();
+        self.sync_gauge();
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn shadow_capacity(&self) -> usize {
+        match &self.baseline {
+            Baseline::Shadow { instances, .. } => instances.capacity(),
+            _ => 0,
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn shadow_len(&self) -> usize {
+        match &self.baseline {
+            Baseline::Shadow { instances, .. } => instances.len(),
+            _ => 0,
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hash_block_count(&self) -> usize {
+        match &self.baseline {
+            Baseline::Hashes { digests, .. } => digests.len(),
+            _ => 0,
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hash_block_capacity(&self) -> usize {
+        match &self.baseline {
+            Baseline::Hashes { digests, .. } => digests.capacity(),
+            _ => 0,
+        }
+    }
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    pub fn promoted_capacity(&self) -> usize {
+        self.promoted.capacity()
+    }
+
+    /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn trim(&self) {
+        if let Some(staging) = &self.staging {
+            staging.trim();
+        }
+        if let Some(frame_writes) = &self.frame_writes {
+            frame_writes.trim();
+        }
+    }
+
+    /// Frees retained oversized staging chunks and trims idle normal chunks to the warm floor.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn trim_oversized(&self) {
+        if let Some(staging) = &self.staging {
+            staging.trim_oversized();
+        }
+        if let Some(frame_writes) = &self.frame_writes {
+            frame_writes.trim_oversized();
+        }
+    }
+
+    /// Whether any recyclable oversized staging chunks are in flight on the GPU.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_oversized_in_flight(&self) -> bool {
+        self.staging
+            .as_ref()
+            .is_some_and(Staging::has_oversized_in_flight)
+            || self
+                .frame_writes
+                .as_ref()
+                .is_some_and(Staging::has_oversized_in_flight)
+    }
+
+    /// Combined logical residency across both staging rings (`staging` + `frame_writes`).
+    pub fn staging_residency(&self) -> rune_staging::StagingResidency {
+        let mut out = self
+            .staging
+            .as_ref()
+            .map(Staging::residency)
+            .unwrap_or_default();
+        if let Some(fw) = &self.frame_writes {
+            let b = fw.residency();
+            out.allocated_bytes = out.allocated_bytes.saturating_add(b.allocated_bytes);
+            out.used_bytes = out.used_bytes.saturating_add(b.used_bytes);
+            out.pinned_bytes = out.pinned_bytes.saturating_add(b.pinned_bytes);
+            out.evictable_bytes = out.evictable_bytes.saturating_add(b.evictable_bytes);
+            out.in_flight_bytes = out.in_flight_bytes.saturating_add(b.in_flight_bytes);
+            out.allocations = out.allocations.saturating_add(b.allocations);
+        }
+        out
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn stats(&self) -> rune_staging::Stats {
+        self.staging
+            .as_ref()
+            .map(Staging::stats)
+            .unwrap_or_default()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn frame_writes_stats_any(&self) -> rune_staging::Stats {
+        self.frame_writes
+            .as_ref()
+            .map(Staging::stats)
+            .unwrap_or_default()
+    }
+
+    #[cfg(all(any(test, feature = "test-hooks"), feature = "test-gpu-counters"))]
+    pub fn frame_write_stats(&self) -> rune_staging::Stats {
+        self.frame_writes
+            .as_ref()
+            .map(Staging::stats)
+            .unwrap_or_default()
+    }
+}
