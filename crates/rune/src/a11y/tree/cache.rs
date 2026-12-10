@@ -503,7 +503,8 @@ pub(super) fn walk_cached(
 
     // Step 4: Top-down walk, jumping over clean subtrees whose inherited context matches.
     let root_walk = Walk { clip_y: [0.0, view.viewport().1], ..Walk::default() };
-    let mut root_inh = InhState { walk: root_walk, ..InhState::default() };
+    let mut root_inh = InhState::default();
+    root_inh.walk = root_walk;
     root_inh.hash = root_inh.compute_hash(Role::Window, true, false);
 
     cache.next.clear_for_walk(n_nodes, root_walk);
