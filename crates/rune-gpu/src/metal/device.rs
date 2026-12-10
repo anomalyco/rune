@@ -360,7 +360,7 @@ impl Shared {
     /// pipeline creation so subsequent pipelines compile from WGSL at `msl_lang()`.
     pub(super) fn disable_builtin(&self) {
         self.builtin_disabled.store(true, Ordering::Relaxed);
-        let _ = self.drop_builtin_shader_library();
+        super::builtin::disable_library(self);
     }
 
     /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
@@ -608,7 +608,7 @@ pub(super) fn new(
         default_external_texture_params: OnceLock::new(),
         rt_zero_buffer: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
-        builtin: Mutex::new(crate::builtin_lib::BuiltinLibState::Cold),
+        builtin: Mutex::new(crate::builtin_lib::BuiltinLibState::new()),
         lost: Mutex::new(Lost::default()),
         dispatch: Mutex::new(()),
         scopes: Mutex::new(ErrorScopes::default()),

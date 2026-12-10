@@ -224,21 +224,24 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
             };
             // Acquire locks in strict `Shared::state -> PaceWaiter::inner` order to re-check
             // emptiness atomically with transitioning `PaceThreadState` back to `Stopped`.
-            let should_exit = {
+            let (should_exit, retired) = {
                 let mut st = shared.lock();
                 let mut inner = waiter.inner.lock();
                 if inner.closed {
-                    true
+                    (true, None)
                 } else if inner.waiters.is_empty() {
                     inner.closed = true;
-                    if st.pace_thread.is_running_with(|cur| Arc::ptr_eq(cur, &waiter)) {
-                        let _ = pace_state::step(&mut st.pace_thread, PaceThreadEvent::IdleTimeout);
-                    }
-                    true
+                    let retired = if st.pace_thread.is_running_with(|cur| Arc::ptr_eq(cur, &waiter)) {
+                        pace_state::step(&mut st.pace_thread, PaceThreadEvent::IdleTimeout)
+                    } else {
+                        None
+                    };
+                    (true, retired)
                 } else {
-                    false
+                    (false, None)
                 }
             };
+            drop(retired);
             drop(shared);
             if should_exit {
                 return;
@@ -455,7 +458,33 @@ mod pace_wake_tests {
     }
 
     #[test]
-    fn keep_clear_for_reuse_shrinks_bloated_capacity_only_above_threshold() {
+    fn pace_waiter_arm_racing_idle_timeout_preserves_wake_for_respawn() {
+        let waiter = PaceWaiter::new();
+        let fired = Arc::new(AtomicU64::new(0));
+        let fired_cb = Arc::clone(&fired);
+        let wake = PaceWake::new(Arc::new(move || {
+            fired_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        // Idle timeout closes an empty waiter; a racing `arm` gets its wake back cleanly for respawn.
+        waiter.close();
+        let returned = waiter
+            .arm(9, 42, Some(wake.arm()))
+            .expect_err("closed waiter must return wake for respawn");
+        let fresh = PaceWaiter::new();
+        assert!(fresh.arm(9, 42, returned).is_ok());
+
+        let mut ready = Vec::new();
+        assert!(fresh.take_ready(|v| v <= 42, &mut ready));
+        assert_eq!(ready.len(), 1);
+        for w in ready.drain(..) {
+            w.run();
+        }
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn keep_clear_for_reuse_avoids_sustained_thrash_and_shrinks_idle_spikes() {
         use std::sync::atomic::AtomicUsize;
 
         let mut small = super::super::Keep::with_capacity(64);
@@ -463,19 +492,46 @@ mod pace_wake_tests {
         small.clear_for_reuse();
         assert_eq!(small.capacity(), 64, "steady capacity <= 512 must not reallocate");
 
-        let mut bloated = super::super::Keep::with_capacity(1024);
+        // Sustained 600-entry frames keep working capacity without per-frame grow/shrink thrash.
+        let mut sustained = super::super::Keep::with_capacity(1024);
         let tex_use = Arc::new(AtomicUsize::new(0));
-        for _ in 0..600 {
-            bloated.push(Arc::new(1u8));
-            bloated.use_texture(&tex_use);
+        for _ in 0..5 {
+            for _ in 0..600 {
+                sustained.push(Arc::new(1u8));
+                sustained.use_texture(&tex_use);
+            }
+            sustained.clear_for_reuse();
+            assert_eq!(tex_use.load(Ordering::Acquire), 0);
+            assert!(
+                sustained.capacity() >= 1024,
+                "sustained 600-entry frames must retain working capacity, got {}",
+                sustained.capacity(),
+            );
         }
-        assert_eq!(tex_use.load(Ordering::Acquire), 600);
-        bloated.clear_for_reuse();
-        assert_eq!(tex_use.load(Ordering::Acquire), 0);
+
+        // Four consecutive small-use recycles (> 512 cap, <= cap / 4 used) shrink down to <= 128 each.
+        for i in 0..4 {
+            sustained.push(Arc::new(1u8));
+            sustained.use_texture(&tex_use);
+            sustained.clear_for_reuse();
+            if i < 3 {
+                assert!(sustained.capacity() >= 1024, "must wait 4 small frames before shrinking");
+            }
+        }
         assert!(
-            bloated.capacity() <= 256,
-            "bloated objects + texture_uses (> 512 each) must shrink to <= 128 each, got {}",
-            bloated.capacity(),
+            sustained.capacity() <= 256,
+            "moderate spike must shrink after 4 consecutive small frames, got {}",
+            sustained.capacity(),
+        );
+
+        // Hard spike (> 2048) shrinks immediately on the first small-use recycle.
+        let mut hard_spike = super::super::Keep::with_capacity(4096);
+        hard_spike.push(Arc::new(1u8));
+        hard_spike.clear_for_reuse();
+        assert!(
+            hard_spike.capacity() <= 128,
+            "hard spike (> 2048) must shrink immediately on small recycle, got {}",
+            hard_spike.capacity(),
         );
     }
 }

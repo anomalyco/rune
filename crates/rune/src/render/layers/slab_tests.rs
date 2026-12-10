@@ -473,12 +473,23 @@ fn slab_shrinks_with_4x_hysteresis_and_compacts_freelist() {
     assert_eq!(slabs.capacity(), INITIAL_CAPACITY * 4);
     assert_eq!(slabs.generation(), 3);
 
-    // Drop one more slot (highest_live_slot + 1 == 16 <= 64 / 4): shrinks 64 -> 16 and bumps gen.
+    // Drop one more slot (highest_live_slot + 1 == 16 <= 64 / 4): shrinks 64 -> 32 (2x headroom).
     slots.truncate(16);
     assert!(slabs.shrink_scratch(Some(device)));
-    assert_eq!(slabs.capacity(), INITIAL_CAPACITY);
+    assert_eq!(slabs.capacity(), INITIAL_CAPACITY * 2);
     assert_eq!(slabs.generation(), 4);
     assert_eq!(slabs.live_slots(), 16);
+    assert_eq!(
+        slabs.buffer_bytes(),
+        (u64::from(INITIAL_CAPACITY * 2) * stride, u64::from(INITIAL_CAPACITY * 2) * QUAD_STRIDE),
+    );
+
+    // Drop to 8 live slots (<= 32 / 4 = 8): shrinks 32 -> 16 (INITIAL_CAPACITY) with 2x headroom.
+    slots.truncate(8);
+    assert!(slabs.shrink_scratch(Some(device)));
+    assert_eq!(slabs.capacity(), INITIAL_CAPACITY);
+    assert_eq!(slabs.generation(), 5);
+    assert_eq!(slabs.live_slots(), 8);
     assert_eq!(
         slabs.buffer_bytes(),
         (u64::from(INITIAL_CAPACITY) * stride, u64::from(INITIAL_CAPACITY) * QUAD_STRIDE),
@@ -536,4 +547,74 @@ fn renderer_give_back_shrinks_oversized_layer_slabs_and_rebinds_surviving_target
         assert_eq!(t.slab_gen, gen_after, "surviving target must rebind to shrunk slab");
     }
     assert!(renderer.residency().check_invariants());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn renderer_trim_unused_shrinks_layer_slabs_and_draws_surviving_pixels_without_prepare() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let images = crate::pixels::ImageAtlas::default();
+    let (w, h) = (192u32, 32u32);
+
+    // Surviving pair: Layer 0 (outer red) with a nested isolated blue child on its right half.
+    let small = vec![
+        Instance::begin_layer([0.0, 0.0, 16.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.99, ..Default::default() }),
+        solid([0.0, 0.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0]),
+        Instance::begin_layer([8.0, 0.0, 8.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.99, ..Default::default() }),
+        solid([8.0, 0.0, 8.0, 16.0], [0.0, 0.0, 1.0, 1.0]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+
+    // Add 18 cached sibling layers (total 20 targets -> grows LayerSlabs from 16 -> 32).
+    let mut burst = small.clone();
+    for i in 1..=18u64 {
+        let col = ((i as usize) % 12) as f32;
+        let row = ((i as usize) / 12) as f32;
+        let bounds = [col * 16.0, row * 16.0, 16.0, 16.0];
+        let mut open = Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default());
+        open.params[3] = 1.0;
+        open.radii = crate::render::pack_u64_f32(i);
+        open.uv = crate::render::pack_u64_f32(1);
+        burst.push(open);
+        burst.push(solid(bounds, [0.3, 0.3, 0.3, 1.0]));
+        burst.push(Instance::end_layer());
+    }
+    renderer.prepare(device, queue, &mut atlas, &burst, (w, h));
+    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+
+    // Prepare 4 frames of `small` so the 18 cached siblings move to `retained` and expire (>= 4 frames).
+    for _ in 0..4 {
+        renderer.prepare(device, queue, &mut atlas, &small, (w, h));
+    }
+    let gen_before = renderer.layers.slabs.generation();
+
+    // Active soft trim evicts expired retained caches, shrinks LayerSlabs 32 -> 16, stages
+    // surviving projection/quad mirror bytes, and rebinds surviving targets.
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY);
+    let gen_after = renderer.layers.slabs.generation();
+    assert!(gen_after > gen_before);
+    for t in renderer.layers.targets.iter().flatten() {
+        assert_eq!(t.slab_gen, gen_after);
+    }
+
+    // Direct draw() without another prepare() must render exact surviving red + nested blue pixels.
+    let out_target = Offscreen::new(device, w, h);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &out_target.view, [0.0, 0.0, 0.0, 1.0]);
+    out_target.copy(&mut encoder);
+    renderer.submit(queue, encoder);
+    let out = out_target.read(device);
+    let px = |x: usize, y: usize| {
+        let o = (y * w as usize + x) * 4;
+        [out[o], out[o + 1], out[o + 2]]
+    };
+    let left = px(3, 8);
+    assert!(left[0] > 230 && left[1] < 15 && left[2] < 15, "surviving layer 0 left must be red, got {left:?}");
+    let right = px(12, 8);
+    assert!(right[2] > 230 && right[0] < 15 && right[1] < 15, "surviving nested child must be blue, got {right:?}");
 }

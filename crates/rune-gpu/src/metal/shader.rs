@@ -162,9 +162,8 @@ const BLOCK_IS_GLOBAL: c_int = 1 << 28;
 /// Static no-op `dispatch_block_t` destructor for zero-copy `dispatch_data_create` over `'static`
 /// bytes without relying on private libdispatch symbols.
 static NOOP_DISPATCH_DESTRUCTOR: StaticNoopBlock = StaticNoopBlock {
-    // SAFETY: taking the address of libSystem's `_NSConcreteGlobalBlock` symbol without
-    // dereferencing it yields the global block ISA required by Apple's Block ABI.
-    isa: unsafe { std::ptr::addr_of!(_NSConcreteGlobalBlock).cast() },
+    // Address of libSystem's `_NSConcreteGlobalBlock` symbol (global block ISA per Apple's Block ABI).
+    isa: (&raw const _NSConcreteGlobalBlock).cast(),
     flags: BLOCK_IS_GLOBAL,
     reserved: 0,
     invoke: noop_dispatch_destructor,
@@ -400,7 +399,7 @@ pub(super) fn library(shared: &Shared, bytes: &[u8]) -> Result<Obj<dyn MTLLibrar
 pub(super) fn library_static(shared: &Shared, bytes: &'static [u8]) -> Result<Obj<dyn MTLLibrary>, String> {
     // SAFETY: `bytes` is `'static` and `NOOP_DISPATCH_DESTRUCTOR` is an immutable global
     // Objective-C `dispatch_block_t` (`BLOCK_IS_GLOBAL`) that leaves `bytes` unfreed.
-    unsafe { library_with_destructor(shared, bytes, std::ptr::addr_of!(NOOP_DISPATCH_DESTRUCTOR).cast()) }
+    unsafe { library_with_destructor(shared, bytes, (&raw const NOOP_DISPATCH_DESTRUCTOR).cast()) }
 }
 
 pub(super) fn function(library: &ProtocolObject<dyn MTLLibrary>, name: &str) -> Result<Obj<dyn MTLFunction>, String> {

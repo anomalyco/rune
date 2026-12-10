@@ -23,7 +23,7 @@ use objc2::rc::autoreleasepool;
 use objc2_metal::MTLLibrary;
 use wgpu::naga::{self, back::msl};
 
-use crate::builtin_lib::{self, BuiltinLibEvent, BuiltinLibState};
+use crate::builtin_lib::{self, BuiltinLibEvent, BuiltinLibPhase};
 
 use super::{Obj, Shared};
 use super::shader::{Compiled, Ir, Point, function, library_static, translate};
@@ -73,20 +73,20 @@ pub(super) fn key(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointResourc
 }
 
 /// Returns the cached builtin `MTLLibrary`, loading `LIBRARY` zero-copy outside the mutex on
-/// `Cold` and dropping any redundant handle outside the mutex inside an autoreleasepool.
+/// `Cold` and dropping any stale or redundant handle outside the mutex inside an autoreleasepool.
 fn load_or_get(shared: &Shared) -> Option<Obj<dyn MTLLibrary>> {
-    {
+    let load_gen = {
         let state = shared.builtin.lock();
-        match &*state {
-            BuiltinLibState::Loaded(lib) => return Some(lib.clone()),
-            BuiltinLibState::Failed => return None,
-            BuiltinLibState::Cold => {}
+        match state.phase() {
+            BuiltinLibPhase::Loaded(lib) => return Some(lib.clone()),
+            BuiltinLibPhase::Failed => return None,
+            BuiltinLibPhase::Cold => state.generation(),
         }
-    }
+    };
     let loaded = library_static(shared, LIBRARY).ok();
     let outcome = {
         let mut state = shared.builtin.lock();
-        builtin_lib::step(&mut state, BuiltinLibEvent::LoadFinished(loaded))
+        builtin_lib::step(&mut state, BuiltinLibEvent::LoadFinished { load_gen, loaded })
     };
     if let Some(extra) = outcome.drop_outside_lock {
         autoreleasepool(|_| drop(extra));
@@ -94,8 +94,9 @@ fn load_or_get(shared: &Shared) -> Option<Obj<dyn MTLLibrary>> {
     outcome.library
 }
 
-/// Releases the cached precompiled `MTLLibrary` (`Loaded -> Cold`), dropping the Metal object
-/// outside the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
+/// Releases the cached precompiled `MTLLibrary` (`Loaded -> Cold`) and bumps the load generation
+/// so any in-flight load cannot reinstall a stale library. Drops the Metal object outside the
+/// mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
 pub(super) fn drop_library(shared: &Shared) -> bool {
     let outcome = {
         let mut state = shared.builtin.lock();
@@ -106,6 +107,18 @@ pub(super) fn drop_library(shared: &Shared) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Permanently latches `Failed`, invalidates in-flight loads, and drops any cached `MTLLibrary`
+/// outside the mutex inside an autoreleasepool.
+pub(super) fn disable_library(shared: &Shared) {
+    let outcome = {
+        let mut state = shared.builtin.lock();
+        builtin_lib::step(&mut state, BuiltinLibEvent::Disable)
+    };
+    if let Some(old) = outcome.drop_outside_lock {
+        autoreleasepool(|_| drop(old));
     }
 }
 

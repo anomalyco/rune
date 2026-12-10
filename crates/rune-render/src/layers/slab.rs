@@ -623,8 +623,9 @@ impl LayerSlabs {
 
     /// Releases temporary CPU upload scratch while live targets remain resident, and shrinks
     /// oversized GPU slab buffers with 4× hysteresis (`highest_live_slot + 1 <= capacity / 4` and
-    /// `capacity > INITIAL_CAPACITY`) when a live `device` is supplied. Returns `true` when GPU
-    /// slabs were reallocated (bumping `generation` so surviving targets rebind).
+    /// `capacity > INITIAL_CAPACITY`) down to `next_slab_capacity(needed * 2)` (2× headroom) when
+    /// a live `device` is supplied. Returns `true` when GPU slabs were reallocated (bumping
+    /// `generation` so surviving targets rebind and upload their surviving CPU mirror bytes).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_scratch(&mut self, device: Option<&wgpu::Device>) -> bool {
         let SlabStorage::Allocated(alloc) = &mut self.storage else {
@@ -649,7 +650,7 @@ impl LayerSlabs {
             if hi > alloc.capacity / 4 {
                 return false;
             }
-            let new_cap = next_slab_capacity(hi);
+            let new_cap = next_slab_capacity(hi.saturating_mul(2));
             if new_cap >= alloc.capacity {
                 return false;
             }
@@ -660,6 +661,38 @@ impl LayerSlabs {
         alloc.shrink(device, new_cap, needed, &free_sorted);
         self.generation = self.generation.wrapping_add(1);
         true
+    }
+
+    /// Writes dirty surviving projection and quad mirror bytes into the current GPU slabs via
+    /// `staging` without advancing descriptor confirmation (`SlotSync` stays detached and
+    /// fail-closed), then releases the temporary projection upload scratch buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn upload_surviving(&mut self, staging: &rune_staging::Staging) {
+        let SlabStorage::Allocated(alloc) = &mut self.storage else {
+            return;
+        };
+        if let Some((lo, hi)) = alloc.proj_dirty.take() {
+            let stride = alloc.proj_stride as usize;
+            let count = (hi - lo + 1) as usize;
+            let byte_len = count * stride;
+            alloc.proj_upload.clear();
+            alloc.proj_upload.resize(byte_len, 0);
+            for slot in lo..=hi {
+                let dst_off = (slot - lo) as usize * stride;
+                alloc.proj_upload[dst_off..dst_off + PROJ_BYTES as usize]
+                    .copy_from_slice(bytemuck::bytes_of(&alloc.proj_values[slot as usize]));
+            }
+            staging.write_buffer(
+                &alloc.projection,
+                projection_offset(lo, alloc.proj_stride),
+                &alloc.proj_upload,
+            );
+            alloc.proj_upload = Vec::new();
+        }
+        if let Some((lo, hi)) = alloc.quad_dirty.take() {
+            let slice: &[u8] = bytemuck::cast_slice(&alloc.quad_values[lo as usize..=hi as usize]);
+            staging.write_buffer(&alloc.quad, quad_offset(lo), slice);
+        }
     }
 
     /// Drops both GPU slabs and all CPU mirrors once zero targets remain in any pool.

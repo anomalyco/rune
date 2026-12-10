@@ -60,10 +60,10 @@ pub(crate) fn step<W>(state: &mut PaceThreadState<W>, event: PaceThreadEvent<W>)
                 PaceThreadState::Stopped => None,
             }
         }
-        PaceThreadEvent::IdleTimeout => {
-            *state = PaceThreadState::Stopped;
-            None
-        }
+        PaceThreadEvent::IdleTimeout => match std::mem::replace(state, PaceThreadState::Stopped) {
+            PaceThreadState::Running(old) => Some(old),
+            PaceThreadState::Stopped => None,
+        },
         PaceThreadEvent::Close => match std::mem::replace(state, PaceThreadState::Stopped) {
             PaceThreadState::Running(old) => Some(old),
             PaceThreadState::Stopped => None,
