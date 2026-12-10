@@ -171,7 +171,7 @@ impl AfterPresentedQueue {
 
     pub(crate) fn take_callback(&mut self, id: u64) -> Option<AfterPresentedFn> {
         let pos = self.callbacks.iter().position(|(cb_id, _)| *cb_id == id)?;
-        self.callbacks.swap_remove_back(pos).map(|(_, f)| f)
+        self.callbacks.remove(pos).map(|(_, f)| f)
     }
 
     /// Drains all unpresented pending entries and returns the IDs of every still-unanswered
