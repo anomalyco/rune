@@ -64,13 +64,15 @@ const fn platform_prune_policy() -> PrunePolicy {
 
 fn current_shader_fingerprint() -> &'static str {
     static FINGERPRINT: OnceLock<Box<str>> = OnceLock::new();
-    &**FINGERPRINT.get_or_init(|| {
-        let mut h = blake3::Hasher::new();
-        h.update(env!("CARGO_PKG_VERSION").as_bytes());
-        h.update(&[0]);
-        h.update(crate::vulkan_shader_fingerprint().as_bytes());
-        Box::from(h.finalize().to_hex().as_str())
-    })
+    FINGERPRINT
+        .get_or_init(|| {
+            let mut h = blake3::Hasher::new();
+            h.update(env!("CARGO_PKG_VERSION").as_bytes());
+            h.update(&[0]);
+            h.update(crate::vulkan_shader_fingerprint().as_bytes());
+            Box::from(h.finalize().to_hex().as_str())
+        })
+        .as_ref()
 }
 
 #[allow(unsafe_code)]

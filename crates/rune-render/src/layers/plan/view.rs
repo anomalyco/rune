@@ -108,7 +108,7 @@ impl View {
 
     /// Where the target at `place` is before the frame's moves.
     #[track_caller]
-    fn source(&self, place: usize) -> Source {
+    pub(super) fn source(&self, place: usize) -> Source {
         if !self.order.is_empty() {
             self.order[place]
         } else {
