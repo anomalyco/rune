@@ -605,7 +605,9 @@ impl IDropTarget_Impl for Target_Impl {
 
         let unmuted = data.as_ref().filter(|_| !MUTED.with(|m| m.get()));
         let mut files = paths(unmuted);
-        if let Some(d) = unmuted { files.extend(super::promise::read_descriptors(d).hover_paths()); }
+        if let Some(d) = unmuted && (files.is_empty() || super::promise::is_rune_promise_object(d)) {
+            files.extend(super::promise::read_descriptors(d).hover_paths());
+        }
         let has_files = !files.is_empty();
         let text_offered = unmuted.is_some_and(super::text::has_text);
         let has_payload = has_files || text_offered;
@@ -764,7 +766,10 @@ impl IDropTarget_Impl for Target_Impl {
 
         let unmuted = data.as_ref().filter(|_| !MUTED.with(|m| m.get()));
         let mut files = paths(unmuted);
-        let promised = unmuted.map(super::promise::read_descriptors).unwrap_or_default();
+        let promised = unmuted
+            .filter(|&d| files.is_empty() || super::promise::is_rune_promise_object(d))
+            .map(super::promise::read_descriptors)
+            .unwrap_or_default();
         let text = unmuted.and_then(super::text::read_text);
         let has_offer = !files.is_empty() || !promised.is_empty() || text.is_some();
         let would_choose = resolve_effect(has_offer, allowed, feedback.as_ref());
