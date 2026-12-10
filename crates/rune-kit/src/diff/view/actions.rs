@@ -1,10 +1,28 @@
 //! Gutter drag state and event handlers for line selection, comments, gap expansion, file collapse,
 //! and built-in keyboard cursor routing.
 
-use rune::{Key, KeyEvent, Phase};
+use rune::{Key, Phase};
 
 use super::*;
 use crate::diff::state::DiffAction;
+
+/// Lifecycle phase of a line-selection interaction in [`DiffView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiffSelectPhase {
+    /// Selection changed while an interaction is in progress (touch re-tap emits `Active(None)`).
+    Active(Option<LineRange>),
+    /// Interaction finished or cancelled with this resulting selection (touch re-tap emits `Ended(None)`).
+    Ended(Option<LineRange>),
+    /// Gutter press on an already-selected single line released without dragging, clearing selection to `None`.
+    SingleLineReclick(LineRange),
+}
+
+/// Structured line-selection lifecycle event delivered by [`DiffView::on_select_event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DiffSelectEvent {
+    pub file: usize,
+    pub phase: DiffSelectPhase,
+}
 
 impl<S: 'static> DiffView<S> {
     /// Make the diff root itself a keyboard focus stop with built-in key handling and
@@ -36,6 +54,16 @@ impl<S: 'static> DiffView<S> {
     /// Called when a click, shift-click or drag on the line numbers ends, with the selection.
     pub fn on_select(mut self, f: impl Fn(&mut S, Option<LineRange>, &mut Tx) + 'static) -> Self {
         self.handlers.on_select = Some(Rc::new(f));
+        self
+    }
+    /// Observe the full line-selection lifecycle (`Active`, `Ended`, `SingleLineReclick`).
+    pub fn on_select_event(mut self, f: impl Fn(&mut S, DiffSelectEvent, &mut Tx) + 'static) -> Self {
+        self.handlers.on_select_event = Some(Rc::new(f));
+        self
+    }
+    /// Allow touch taps on code cells to toggle single-line selection (`false` by default).
+    pub fn touch_select_code(mut self, on: bool) -> Self {
+        self.touch_select_code = on;
         self
     }
 
@@ -131,37 +159,127 @@ pub(super) struct GutterDrag {
     pub(super) row_at: u32,
 }
 
-pub(super) fn number_drag(st: &mut DiffState, d: &Drag, tx: &Tx, drag: GutterDrag) -> Option<Option<LineRange>> {
-    let GutterDrag { file: f, at, side, unified, row_at } = drag;
-    match d.phase {
-        Phase::Down => {
-            st.press_line(f, at, tx.mods().shift);
-            None
+type SelectOut = (Option<Option<LineRange>>, Option<Option<LineRange>>, Option<DiffSelectPhase>);
+
+impl View {
+    pub(super) fn comment_sides(&self, st: &DiffState, r: Row) -> (bool, bool) {
+        if !self.bind.has_comment() {
+            return (false, false);
         }
+        let can = |s: Side| st.row_line(r, s).is_some_and(|n| self.bind.can_comment(r.file(), LineRef::new(s, n)));
+        (can(Side::Old), can(Side::New))
+    }
+    pub(super) fn unified_comment_target(&self, f: usize, c: Cell<'_>) -> Option<LineRef> {
+        if !self.bind.has_comment() {
+            return None;
+        }
+        let ok = |s: Side, n: Option<u32>| n.map(|n| LineRef::new(s, n)).filter(|&at| self.bind.can_comment(f, at));
+        ok(Side::New, c.new).or_else(|| ok(Side::Old, c.old))
+    }
+}
+
+pub(super) fn bind_number_drag<S: 'static>(h: &DiffHandlers<S>, el: El, drag: GutterDrag) -> El {
+    let (get, cbs) = (h.get_mut.clone(), (h.on_select.clone(), h.on_select_event.clone()));
+    el.on_drag(move |s: &mut S, d: &mut Drag, tx| {
+        let out = number_drag(get(s), d, tx, drag);
+        emit_select(s, tx, drag.file, (&cbs.0, &cbs.1), out);
+    })
+}
+pub(super) fn bind_code_tap<S: 'static>(h: &DiffHandlers<S>, el: El, file: usize, at: LineRef) -> El {
+    let (get, cbs) = (h.get_mut.clone(), (h.on_select.clone(), h.on_select_event.clone()));
+    el.on_background_press(move |s: &mut S, tx: &mut Tx| {
+        if !tx.touch_tap() {
+            return tx.live_only();
+        }
+        let st = get(s);
+        let before = st.selection();
+        st.tap_code_line(file, at);
+        let a = st.selection();
+        let out = (Some(a), (before != a).then_some(a), Some(DiffSelectPhase::Ended(a)));
+        emit_select(s, tx, file, (&cbs.0, &cbs.1), out);
+    })
+}
+pub(super) fn bind_root_key<S: 'static>(h: &DiffHandlers<S>, el: El, root_key: String) -> El {
+    let (g, sc) = (h.get_mut.clone(), (h.on_select.clone(), h.on_select_event.clone()));
+    let (oc, cf) = (h.on_comment.clone(), h.comment_filter.clone());
+    el.on_key(move |s: &mut S, ev, tx| {
+        let before = g(s).selection();
+        match g(s).handle_key(ev, tx) {
+            DiffAction::Ignored => false,
+            DiffAction::Handled => {
+                if !tx.key_on_focused() && is_cursor_nav_key(&ev.key) {
+                    tx.focus(root_key.clone(), true);
+                }
+                true
+            }
+            DiffAction::Select(sel) => {
+                if !tx.key_on_focused() && is_cursor_nav_key(&ev.key) {
+                    tx.focus(root_key.clone(), true);
+                }
+                let st = g(s);
+                let f = sel
+                    .or(before)
+                    .map(|r| r.file)
+                    .or(st.cursor().map(|c| c.file))
+                    .or(st.only())
+                    .unwrap_or(st.visible_file());
+                emit_select(s, tx, f, (&sc.0, &sc.1), (Some(sel), Some(sel), Some(DiffSelectPhase::Ended(sel))));
+                true
+            }
+            DiffAction::Comment(range) => {
+                let (Some(cb), Some(r)) = (&oc, resolve_comment_action(g(s), range, cf.as_ref())) else { return false };
+                cb(s, r, tx);
+                true
+            }
+        }
+    })
+}
+type SelCbs<'a, S> = (&'a Option<SelectFn<S>>, &'a Option<SelectEventFn<S>>);
+fn emit_select<S>(s: &mut S, tx: &mut Tx, file: usize, cbs: SelCbs<'_, S>, out: SelectOut) {
+    if let (Some(sel), Some(cb)) = (out.0, cbs.0) {
+        cb(s, sel, tx);
+    }
+    let Some(cb) = cbs.1 else { return };
+    if let Some(sel) = out.1 {
+        cb(s, DiffSelectEvent { file: sel.map_or(file, |r| r.file), phase: DiffSelectPhase::Active(sel) }, tx);
+    }
+    if let Some(phase) = out.2 {
+        let f = match phase {
+            DiffSelectPhase::Active(sel) | DiffSelectPhase::Ended(sel) => sel.map_or(file, |r| r.file),
+            DiffSelectPhase::SingleLineReclick(r) => r.file,
+        };
+        cb(s, DiffSelectEvent { file: f, phase }, tx);
+    }
+}
+fn number_drag(st: &mut DiffState, d: &Drag, tx: &Tx, drag: GutterDrag) -> SelectOut {
+    let GutterDrag { file: f, at, side, unified, row_at } = drag;
+    let ((before, unselect), (mut legacy, mut ended)) = ((st.selection(), st.unselecting()), (None, None));
+    match d.phase {
+        Phase::Down => st.press_line(f, at, tx.mods().shift),
         Phase::Move => {
-            let r = st.row_from(row_at, d.y)?;
-            let r = st.rows[r as usize];
-            if r.file() != f {
-                return None;
+            if let Some(r) = st.row_from(row_at, d.y).map(|r| st.rows[r as usize]).filter(|r| r.file() == f) {
+                let to = st.row_line(r, side).map(|n| LineRef::new(side, n)).or_else(|| {
+                    let other = if side == Side::Old { Side::New } else { Side::Old };
+                    unified.then(|| st.row_line(r, other).map(|n| LineRef::new(other, n))).flatten()
+                });
+                if let Some(to) = to {
+                    st.drag_to(f, to);
+                }
             }
-            // Unified rows hold one side or both: keep to the pressed side where it can.
-            let to = st.row_line(r, side).map(|n| LineRef::new(side, n)).or_else(|| {
-                let other = if side == Side::Old { Side::New } else { Side::Old };
-                unified.then(|| st.row_line(r, other).map(|n| LineRef::new(other, n))).flatten()
-            });
-            if let Some(to) = to {
-                st.drag_to(f, to);
-            }
-            None
+        }
+        Phase::Up if d.cancelled() => {
+            st.cancel_line();
+            ended = Some(DiffSelectPhase::Ended(st.selection()));
         }
         Phase::Up => {
-            if d.cancelled() {
-                st.cancel_line();
-                return None;
-            }
-            Some(st.release_line())
+            let sel = st.release_line();
+            let ph = unselect.map_or(DiffSelectPhase::Ended(sel), DiffSelectPhase::SingleLineReclick);
+            (legacy, ended) = (Some(sel), Some(ph));
         }
     }
+    let after = st.selection();
+    let active = (!matches!(ended, Some(DiffSelectPhase::SingleLineReclick(_))) && before != after).then_some(after);
+    (legacy, active, ended)
 }
 
 pub(super) fn comment_lines(st: &DiffState, f: usize, at: LineRef) -> LineRange {
@@ -197,44 +315,6 @@ pub(super) fn resolve_comment_action(
 
 pub(super) fn is_cursor_nav_key(key: &Key) -> bool {
     matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn handle_view_key<S>(
-    s: &mut S,
-    ev: &KeyEvent,
-    tx: &mut Tx,
-    root_key: &str,
-    get: &GetMut<S>,
-    on_select: Option<&SelectFn<S>>,
-    on_comment: Option<&CommentFn<S>>,
-    filter: Option<&CommentFilterFn>,
-) -> bool {
-    let action = get(s).handle_key(ev, tx);
-    match action {
-        DiffAction::Ignored => false,
-        DiffAction::Handled => {
-            if !tx.key_on_focused() && is_cursor_nav_key(&ev.key) {
-                tx.focus(root_key.to_owned(), true);
-            }
-            true
-        }
-        DiffAction::Select(sel) => {
-            if !tx.key_on_focused() && is_cursor_nav_key(&ev.key) {
-                tx.focus(root_key.to_owned(), true);
-            }
-            if let Some(cb) = on_select {
-                cb(s, sel, tx);
-            }
-            true
-        }
-        DiffAction::Comment(range) => {
-            let Some(cb) = on_comment else { return false };
-            let Some(resolved) = resolve_comment_action(get(s), range, filter) else { return false };
-            cb(s, resolved, tx);
-            true
-        }
-    }
 }
 
 pub(super) fn toggle_file(st: &mut DiffState, f: usize, sticky: bool, tx: &mut Tx) -> Option<bool> {

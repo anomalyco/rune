@@ -23,6 +23,7 @@ mod marks;
 mod rows;
 mod spans;
 
+pub use actions::{DiffSelectEvent, DiffSelectPhase};
 pub use edit::DiffEdit;
 pub use labels::DiffLabel;
 pub use line_info::FoldRow;
@@ -53,14 +54,17 @@ type FileNoteFn<S> = Rc<dyn Fn(&S, usize) -> El>;
 type DecorateRowFn<S> = Rc<dyn Fn(&S, DiffRowMeta, El) -> El>;
 type FetchTextFn<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
 type SelectFn<S> = Rc<dyn Fn(&mut S, Option<LineRange>, &mut Tx)>;
+type SelectEventFn<S> = Rc<dyn Fn(&mut S, DiffSelectEvent, &mut Tx)>;
 type CommentFn<S> = Rc<dyn Fn(&mut S, LineRange, &mut Tx)>;
 type CommentFilterFn = Rc<dyn Fn(usize, LineRef) -> bool>;
+type MarkedLineFn<S> = Rc<dyn Fn(&S, usize, Side, u32) -> bool>;
 type VisibleFileFn<S> = Rc<dyn Fn(&mut S, usize)>;
 type FileToggleFn<S> = Rc<dyn Fn(&mut S, usize, bool, &mut Tx)>;
 
 trait DiffBind {
     fn has_comment(&self) -> bool;
     fn can_comment(&self, f: usize, at: LineRef) -> bool;
+    fn row_marked(&self, s: &dyn Any, st: &DiffState, r: Row) -> (bool, bool);
     fn has_annotation(&self) -> bool;
     fn has_highlights(&self) -> bool;
     fn has_fetch_text(&self) -> bool;
@@ -81,6 +85,7 @@ trait DiffBind {
     fn bind_number_drag(&self, el: El, drag: GutterDrag) -> El;
     fn bind_plus(&self, el: El, f: usize, at: LineRef) -> El;
     fn bind_code_hover(&self, el: El, side: Side, cell: String) -> El;
+    fn bind_code_tap(&self, el: El, f: usize, at: LineRef) -> El;
     fn bind_expand(&self, el: El, f: usize, gap: usize, how: Expand, shift_all: bool) -> El;
     fn bind_expand_both(&self, el: El, f: usize, gap: usize) -> El;
     fn bind_toggle_file(&self, el: El, f: usize, sticky: bool) -> El;
@@ -99,8 +104,10 @@ struct DiffHandlers<S> {
     decorate_row: Option<DecorateRowFn<S>>,
     on_fetch_text: Option<FetchTextFn<S>>,
     on_select: Option<SelectFn<S>>,
+    on_select_event: Option<SelectEventFn<S>>,
     on_comment: Option<CommentFn<S>>,
     comment_filter: Option<CommentFilterFn>,
+    marked_line: Option<MarkedLineFn<S>>,
     on_visible_file: Option<VisibleFileFn<S>>,
     on_file_toggle: Option<FileToggleFn<S>>,
     on_edit: Option<edit::EditFn<S>>,
@@ -114,6 +121,9 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
     }
     fn can_comment(&self, f: usize, at: LineRef) -> bool {
         self.on_comment.is_some() && self.comment_filter.as_ref().is_none_or(|allow| allow(f, at))
+    }
+    fn row_marked(&self, s: &dyn Any, st: &DiffState, r: Row) -> (bool, bool) {
+        marks::row_marked(self.marked_line.as_ref(), s, st, r)
     }
     fn has_annotation(&self) -> bool {
         self.annotation.is_some()
@@ -180,14 +190,7 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
     }
 
     fn bind_number_drag(&self, el: El, drag: GutterDrag) -> El {
-        let (get, on_select) = (self.get_mut.clone(), self.on_select.clone());
-        el.on_drag(move |s: &mut S, d: &mut Drag, tx| {
-            if let Some(sel) = number_drag(get(s), d, tx, drag)
-                && let Some(cb) = &on_select
-            {
-                cb(s, sel, tx);
-            }
-        })
+        actions::bind_number_drag(self, el, drag)
     }
 
     fn bind_plus(&self, el: El, f: usize, at: LineRef) -> El {
@@ -210,6 +213,9 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
                 tx.live_only();
             }
         })
+    }
+    fn bind_code_tap(&self, el: El, f: usize, at: LineRef) -> El {
+        actions::bind_code_tap(self, el, f, at)
     }
 
     fn bind_expand(&self, el: El, f: usize, gap: usize, how: Expand, shift_all: bool) -> El {
@@ -247,11 +253,7 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
     }
 
     fn bind_root_key(&self, el: El, root_key: String) -> El {
-        let (get, on_select, on_comment, filter) =
-            (self.get_mut.clone(), self.on_select.clone(), self.on_comment.clone(), self.comment_filter.clone());
-        el.on_key(move |s: &mut S, ev, tx| {
-            handle_view_key(s, ev, tx, &root_key, &get, on_select.as_ref(), on_comment.as_ref(), filter.as_ref())
-        })
+        actions::bind_root_key(self, el, root_key)
     }
 
     fn bind_field(&self, el: El) -> El {
@@ -302,6 +304,7 @@ pub struct DiffView<S> {
     fold_row: FoldRow,
     header_height: Option<f32>,
     trailing_space_on_double_click: bool,
+    touch_select_code: bool,
     look: look::LookSpec,
     labels: Option<labels::LabelsFn>,
     scroll_bar: DiffScrollBar,
@@ -321,6 +324,7 @@ impl<S: 'static> DiffView<S> {
             fold_row: FoldRow::default(),
             header_height: None,
             trailing_space_on_double_click: false,
+            touch_select_code: false,
             look: look::LookSpec::default(),
             labels: None,
             scroll_bar: DiffScrollBar::None,
@@ -334,8 +338,10 @@ impl<S: 'static> DiffView<S> {
                 decorate_row: None,
                 on_fetch_text: None,
                 on_select: None,
+                on_select_event: None,
                 on_comment: None,
                 comment_filter: None,
+                marked_line: None,
                 on_visible_file: None,
                 on_file_toggle: None,
                 on_edit: None,
@@ -418,6 +424,7 @@ impl<S: 'static> DiffView<S> {
             fold_row: self.fold_row,
             header_height: self.header_height,
             trailing_space_on_double_click: self.trailing_space_on_double_click,
+            touch_select_code: self.touch_select_code,
             labels: self.labels,
             labels_version,
             scroll_bar,
@@ -464,6 +471,7 @@ struct View {
     fold_row: FoldRow,
     header_height: Option<f32>,
     trailing_space_on_double_click: bool,
+    touch_select_code: bool,
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
@@ -485,23 +493,6 @@ impl View {
         self.label(DiffLabel::Line { kind: c.kind, number, text: c.text })
     }
 
-    fn comment_sides(&self, st: &DiffState, r: Row) -> (bool, bool) {
-        if !self.bind.has_comment() {
-            return (false, false);
-        }
-        let f = r.file();
-        let can = |side: Side| st.row_line(r, side).is_some_and(|n| self.bind.can_comment(f, LineRef::new(side, n)));
-        (can(Side::Old), can(Side::New))
-    }
-
-    fn unified_comment_target(&self, f: usize, c: Cell<'_>) -> Option<LineRef> {
-        if !self.bind.has_comment() {
-            return None;
-        }
-        let new = c.new.map(|n| LineRef::new(Side::New, n)).filter(|&at| self.bind.can_comment(f, at));
-        new.or_else(|| c.old.map(|n| LineRef::new(Side::Old, n)).filter(|&at| self.bind.can_comment(f, at)))
-    }
-
     fn build_root(self: &Rc<Self>, st: &DiffState, key: String, s: &dyn Any) -> El {
         let wrap = st.wraps();
         let split_unwrapped = !wrap && st.mode() == DiffMode::Split;
@@ -515,6 +506,7 @@ impl View {
         if !self.whole && !wrap && let Some(r) = rune::memo::layout(&rows_parent) {
             st.set_viewport(r);
         }
+        st.mono_adv.set(self.look.adv);
         st.set_line_height(self.look.line_h());
         st.set_header_height(self.header_height);
         st.set_sticky_enabled(!self.whole && self.sticky_headers);
@@ -653,25 +645,26 @@ impl View {
             _ if st.edit_row(i)
                 || (!st.annotations().is_empty() && self.bind.has_annotation() && self.annotated(st, r)) =>
             {
-                self.line(s, st, i, self.row_highlights(s, st, r))
+                self.line(s, st, i, self.row_highlights(s, st, r), self.bind.row_marked(s, st, r))
             }
             _ => {
                 let split_w = if !st.wraps() && st.mode() == DiffMode::Split { st.view_width().to_bits() } else { 0 };
-                let highlights = self.row_highlights(s, st, r);
+                let (highlights, marked) = (self.row_highlights(s, st, r), self.bind.row_marked(s, st, r));
                 let version = (
                     self.look.version,
                     st.rev,
                     split_w,
                     (st.row_selected(i, Some(Side::Old)), st.row_selected(i, Some(Side::New))),
+                    marked,
                     st.row_cursor(i),
                     st.copy_side(),
                     self.comment_sides(st, r),
                     self.labels_version,
-                    self.trailing_space_on_double_click,
+                    (self.trailing_space_on_double_click, self.touch_select_code),
                     highlights.version(),
                     st.syntax_version(r),
                 );
-                memo(key, version, move || self.line(s, st, i, highlights))
+                memo(key, version, move || self.line(s, st, i, highlights, marked))
             }
         };
         if self.bind.has_decorate_row()
@@ -718,13 +711,13 @@ impl View {
         }
     }
 
-    fn line(&self, s: &dyn Any, st: &DiffState, i: usize, highlights: marks::RowHighlights) -> El {
+    fn line(&self, s: &dyn Any, st: &DiffState, i: usize, highlights: marks::RowHighlights, marked: (bool, bool)) -> El {
         let r = st.rows[i];
         let f = r.file();
         let (a, b) = self.cells(st, r);
         let Some(a) = a else { return col() };
         let line = match st.mode() {
-            DiffMode::Unified => self.unified(st, i, f, a, highlights.new),
+            DiffMode::Unified => self.unified(st, i, f, a, highlights.new, marked.0 || marked.1),
             DiffMode::Split => {
                 let (old, new) = match (b, a.kind) {
                     (Some(b), _) => (Some(a), Some(b)),
@@ -733,7 +726,7 @@ impl View {
                     (None, LineKind::Context) if a.old.is_none() => (None, Some(a)),
                     (None, LineKind::Context) => (Some(a), Some(a)),
                 };
-                self.split(st, i, f, old, new, highlights)
+                self.split(st, i, f, old, new, highlights, marked)
             }
         };
         if !self.bind.has_annotation() {

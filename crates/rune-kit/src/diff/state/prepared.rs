@@ -2,8 +2,10 @@
 //! explicit gap-fold transitions, and monotonic/fallback row lookup.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::layout::{BuiltLayout, build_layout, gaps_with_len};
 use super::{
@@ -128,10 +130,10 @@ impl GapFold {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct AttachedText(String, Vec<u32>);
+pub(super) struct AttachedText(Arc<str>, Vec<u32>);
 
 impl AttachedText {
-    pub(super) fn new(text: String) -> Self {
+    pub(super) fn new(text: Arc<str>) -> Self {
         let mut starts = if text.is_empty() { Vec::new() } else { vec![0] };
         starts.extend(text.match_indices('\n').filter_map(|(i, _)| (i + 1 < text.len()).then_some((i + 1) as u32)));
         Self(text, starts)
@@ -233,6 +235,7 @@ pub(super) fn row_line_in(files: &[FileDiff], r: Row, side: Side) -> Option<u32>
 /// Worker-prepared (`Send + 'static`) diff layout ready to install into [`DiffState`] in O(1).
 pub struct PreparedDiff {
     files: Vec<FileDiff>,
+    attached_texts: HashMap<usize, AttachedText>,
     metrics: FileMetrics,
     mode: DiffMode,
     wrap: bool,
@@ -265,7 +268,29 @@ impl PreparedDiff {
         let only = only.filter(|&f| f < files.len());
         let metrics = FileMetrics::compute(&files);
         let layout = build_layout(&files, &metrics.ui, &metrics.gaps, mode, only, None);
-        Self { files, metrics, mode, wrap, only, layout, visible: only.unwrap_or(0) }
+        Self { files, attached_texts: HashMap::new(), metrics, mode, wrap, only, layout, visible: only.unwrap_or(0) }
+    }
+    pub fn attach_file_text(&mut self, file: usize, text: impl Into<Arc<str>>) -> bool {
+        self.attach_batch(std::iter::once((file, text))) > 0
+    }
+    pub fn with_attached_texts(mut self, texts: impl IntoIterator<Item = (usize, impl Into<Arc<str>>)>) -> Self {
+        self.attach_batch(texts);
+        self
+    }
+    fn attach_batch(&mut self, texts: impl IntoIterator<Item = (usize, impl Into<Arc<str>>)>) -> usize {
+        let (mut n, max) = (0, self.files.len());
+        for (f, text) in texts.into_iter().filter(|(f, _)| *f < max) {
+            let (att, m, fd) = (AttachedText::new(text.into()), &mut self.metrics, &self.files[f]);
+            let len = Some(att.1.len() as u32);
+            self.attached_texts.insert(f, att);
+            (m.gaps[f], m.digits[f]) = (gaps_with_len(fd, len), digits(fd, len));
+            m.monotonic[f] = is_file_monotonic(fd, &m.side_lines[f], &m.gaps[f]);
+            n += 1;
+        }
+        if n > 0 {
+            self.layout = build_layout(&self.files, &self.metrics.ui, &self.metrics.gaps, self.mode, self.only, None);
+        }
+        n
     }
 
     pub fn strip_sources(&mut self) {
@@ -324,18 +349,16 @@ impl DiffState {
         };
         let discarded_old =
             Rc::try_unwrap(std::mem::replace(&mut self.files, next_files)).ok().filter(|v| !v.is_empty());
+        let l = prepared.layout;
+        let keys_rev = if self.keys_rev != 0 && self.keys == l.keys { self.keys_rev } else { l.keys_rev };
         self.apply_metrics(prepared.metrics);
         (self.mode, self.wrap, self.only) = (prepared.mode, prepared.wrap, prepared.only);
-        (self.rows, self.keys, self.file_rows, self.hunk_rows, self.keys_rev) = (
-            prepared.layout.rows,
-            prepared.layout.keys,
-            prepared.layout.file_rows,
-            prepared.layout.hunk_rows,
-            prepared.layout.keys_rev,
-        );
+        (self.rows, self.keys, self.file_rows, self.hunk_rows, self.keys_rev) =
+            (l.rows, l.keys, l.file_rows, l.hunk_rows, keys_rev);
         self.rev = self.rev.wrapping_add(1);
         self.edit = None;
         self.reset_transient(prepared.visible);
+        self.attached_texts = prepared.attached_texts;
         match (discarded_prepared, discarded_old) {
             (Some(mut a), Some(b)) => {
                 a.extend(b);
@@ -441,22 +464,38 @@ impl DiffState {
         self.monotonic.get(file).copied().unwrap_or(false)
     }
 
-    pub fn attach_file_text(&mut self, file: usize, text: impl Into<String>) -> bool {
-        if file >= self.files.len() {
-            return false;
+    /// Consumes `self`, moving heavy owned allocations (including `edit`; `Rc<Chunk>` syntax cache stays on the caller thread) into a `Send + 'static` drop payload.
+    pub fn into_send_drop(self) -> impl Send + 'static {
+        let f = Rc::try_unwrap(self.files).ok().filter(|v| !v.is_empty());
+        let a = (self.sole_sides, self.ui, self.side_lines, self.hunks_ordered, self.monotonic, self.gaps, self.digits);
+        let b = (self.rows, self.keys, self.file_rows, self.hunk_rows, self.annotations, self.by_line, self.edit);
+        (f, self.attached_texts, self.file_widths.into_inner(), a, b)
+    }
+    pub fn attached_text(&self, file: usize) -> Option<&Arc<str>> {
+        self.attached_texts.get(&file).map(|t| &t.0)
+    }
+    pub fn attach_file_text(&mut self, file: usize, text: impl Into<Arc<str>>) -> bool {
+        self.attach_file_texts(std::iter::once((file, text))) > 0
+    }
+    pub fn attach_file_texts(&mut self, texts: impl IntoIterator<Item = (usize, impl Into<Arc<str>>)>) -> usize {
+        let (mut n, max) = (0, self.files.len());
+        for (f, text) in texts.into_iter().filter(|(f, _)| *f < max) {
+            let att = AttachedText::new(text.into());
+            let len = att.1.len() as u32;
+            self.attached_texts.insert(f, att);
+            self.refresh_file_metrics(f, Some(len));
+            if self.highlight_provider.is_none() {
+                let mut c = self.chunks.borrow_mut();
+                c.remove_file_side(f as u32, Side::Old);
+                c.remove_file_side(f as u32, Side::New);
+            }
+            self.step_file_gaps(f, GapEvent::TextArrived);
+            n += 1;
         }
-        let attached = AttachedText::new(text.into());
-        let len = attached.1.len() as u32;
-        self.attached_texts.insert(file, attached);
-        self.refresh_file_metrics(file, Some(len));
-        if self.highlight_provider.is_none() {
-            let mut c = self.chunks.borrow_mut();
-            c.remove_file_side(file as u32, Side::Old);
-            c.remove_file_side(file as u32, Side::New);
+        if n > 0 {
+            self.rebuild();
         }
-        self.step_file_gaps(file, GapEvent::TextArrived);
-        self.rebuild();
-        true
+        n
     }
 
     pub fn fail_file_text(&mut self, file: usize) {
@@ -465,7 +504,7 @@ impl DiffState {
         }
     }
 
-    pub fn detach_file_text(&mut self, file: usize) -> Option<String> {
+    pub fn detach_file_text(&mut self, file: usize) -> Option<Arc<str>> {
         let removed = self.attached_texts.remove(&file)?;
         if file < self.files.len() {
             self.reset_detached_file(file);
@@ -474,7 +513,7 @@ impl DiffState {
         Some(removed.0)
     }
 
-    pub fn clear_attached_texts(&mut self) -> Vec<String> {
+    pub fn clear_attached_texts(&mut self) -> Vec<Arc<str>> {
         if self.attached_texts.is_empty() {
             return Vec::new();
         }

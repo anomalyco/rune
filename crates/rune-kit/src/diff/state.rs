@@ -199,6 +199,7 @@ pub struct DiffState {
     pub(crate) keys_rev: u64,
     visible_rows: std::ops::Range<usize>,
     view_w: std::cell::Cell<f32>,
+    pub(crate) mono_adv: std::cell::Cell<f32>,
     line_h: std::cell::Cell<f32>,
     header_h: std::cell::Cell<Option<f32>>,
     sticky_enabled: std::cell::Cell<bool>,
@@ -267,6 +268,7 @@ impl DiffState {
             keys_rev: 0,
             visible_rows: 0..0,
             view_w: std::cell::Cell::new(0.0),
+            mono_adv: std::cell::Cell::new(0.0),
             line_h: std::cell::Cell::new(LINE_H),
             header_h: std::cell::Cell::new(None),
             sticky_enabled: std::cell::Cell::new(true),
@@ -664,6 +666,17 @@ impl DiffState {
         }
         let _ = self.lines.step(LineEvent::Cancel, |_| None);
     }
+    pub(crate) fn unselecting(&self) -> Option<LineRange> {
+        if let LineSelection::Unselecting { line } = self.lines { Some(LineRange::from(line)) } else { None }
+    }
+    pub(crate) fn tap_code_line(&mut self, file: usize, at: LineRef) {
+        let p = DiffLine { file, at };
+        let _ = self.lines.step(LineEvent::Press { at: p, column: Column::Text, shift: false }, |_| None);
+        let _ = self.lines.step(LineEvent::Release, |_| None);
+        if self.cursor_valid(p) {
+            (self.cursor, self.cursor_side) = (Some(p), at.side);
+        }
+    }
 
     pub(crate) fn copy_side(&self) -> Side {
         self.copy.side()
@@ -681,6 +694,10 @@ impl DiffState {
     /// The digits `file`'s line numbers take.
     pub(crate) fn digits(&self, file: usize) -> u32 {
         self.digits.get(file).copied().unwrap_or(3)
+    }
+    pub(crate) fn resolved_mono_advance(&self) -> f32 {
+        let a = self.mono_adv.get();
+        if a > 0.0 { a } else { mono_advance(rune::TextStyle::new(13.0 * self.text_scale.get(), 400.0).mono()) }
     }
 
     /// Live horizontal offset `[-scroll_x, 0]` shared by unwrapped split code cells.
@@ -725,6 +742,8 @@ mod cursor_tests;
 mod edit_tests;
 #[cfg(test)]
 mod key_tests;
+#[cfg(test)]
+mod prepared_arc_tests;
 #[cfg(test)]
 mod prepared_tests;
 #[cfg(test)]
