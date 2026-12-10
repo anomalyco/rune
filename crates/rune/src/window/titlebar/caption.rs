@@ -278,7 +278,8 @@ fn rounded([l, t, r, b]: [f32; 4], radii: [f32; 4], pt: f32) -> Vec<[f32; 2]> {
         let steps = if radius > 0.0 { 4 } else { 0 };
         for i in 0..=steps {
             let a = (start + 90.0 * i as f32 / steps.max(1) as f32).to_radians();
-            out.push([(centre[0] + radius * a.cos()) * pt, (centre[1] + radius * a.sin()) * pt]);
+            let (sin, cos) = a.sin_cos();
+            out.push([(centre[0] + radius * cos) * pt, (centre[1] + radius * sin) * pt]);
         }
     }
     out

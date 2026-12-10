@@ -245,10 +245,14 @@ impl DragItem {
     /// assert_eq!(item.data_for("application/x-kde-cutselection"), Some(b"0".as_slice()));
     /// assert_eq!(item.custom_data().len(), 3);
     /// ```
-    pub fn data(mut self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+    pub fn data(self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         let mime = mime.into();
         if !valid_mime(&mime) { return self; }
-        let bytes: Vec<u8> = bytes.into();
+        self.data_owned(mime, bytes.into())
+    }
+
+    /// Non-generic body of [`Self::data`] for a valid `mime`.
+    fn data_owned(mut self, mime: String, bytes: Vec<u8>) -> Self {
         let current_total: usize = self.custom.iter().map(|(_, b)| b.len()).sum();
         if let Some((_, existing)) = self.custom.iter_mut().find(|(m, _)| m == &mime) {
             let base = current_total - existing.len();

@@ -97,9 +97,14 @@ pub struct SegmentedControl {
 }
 
 impl SegmentedControl {
+    #[inline]
     pub fn new<S: AsRef<str>>(labels: &[S], selected: Option<usize>) -> SegmentedControl {
+        Self::from_labels(labels.iter().map(|l| l.as_ref().to_owned()).collect(), selected)
+    }
+
+    fn from_labels(labels: Vec<String>, selected: Option<usize>) -> SegmentedControl {
         SegmentedControl {
-            labels: labels.iter().map(|l| l.as_ref().to_owned()).collect(),
+            labels,
             selected,
             width: Width::Default,
             height: None,

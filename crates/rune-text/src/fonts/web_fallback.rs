@@ -206,7 +206,7 @@ impl PlatformFamilyScope {
         overrides: Vec<(Range<usize>, String)>,
     ) -> Self {
         Self {
-            text_ptr: text.as_ptr() as usize,
+            text_ptr: text.as_ptr().addr(),
             text_len: text.len(),
             default_css,
             overrides,
@@ -220,7 +220,7 @@ impl PlatformFamilyScope {
         if self.overrides.is_empty() || self.text_len == 0 {
             return &self.default_css;
         }
-        let run_ptr = run_text.as_ptr() as usize;
+        let run_ptr = run_text.as_ptr().addr();
         let Some(offset) = run_ptr.checked_sub(self.text_ptr) else {
             return &self.default_css;
         };

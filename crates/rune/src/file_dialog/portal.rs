@@ -36,7 +36,11 @@ pub(crate) fn window_hidden(window: &winit::window::Window) {
     crate::platform::wayland::foreign::wire::window_hidden(window);
 }
 
+#[cold]
+#[inline(never)]
 fn unavailable() -> FileDialogError { FileDialogError("no XDG desktop portal FileChooser is available".into()) }
+#[cold]
+#[inline(never)]
 fn dbus_error(e: zbus::Error) -> FileDialogError {
     if portal::is_unavailable(&e) {
         return unavailable();

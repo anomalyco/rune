@@ -27,6 +27,8 @@ pub(super) const MISSING_GSTREAMER_HINT: &str =
 
 /// Formats a clear diagnostic when a required GStreamer shared library cannot be loaded via
 /// `dlopen` on a minimal Linux host.
+#[cold]
+#[inline(never)]
 pub(super) fn format_missing_library_error(library: &str, detail: &str) -> String {
     let detail = detail.trim();
     if detail.is_empty() {
@@ -39,6 +41,8 @@ pub(super) fn format_missing_library_error(library: &str, detail: &str) -> Strin
 }
 
 /// Formats a clear diagnostic when a required GStreamer plugin element factory is missing.
+#[cold]
+#[inline(never)]
 pub(super) fn format_missing_element_error(element: &str) -> String {
     format!("GStreamer element '{element}' is not installed; {MISSING_GSTREAMER_HINT}")
 }
@@ -51,6 +55,8 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
 }
 
 /// Formats a GStreamer bus error message concisely without leaking raw multiline debug dumps.
+#[cold]
+#[inline(never)]
 pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
     let msg = message.trim();
     let base = if msg.is_empty() { "GStreamer playback error" } else { msg };

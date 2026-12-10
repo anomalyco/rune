@@ -691,9 +691,16 @@ pub(crate) fn error_response(
     message: impl Into<String>,
     data: Option<Value>,
 ) -> Value {
+    error_response_owned(id, code, message.into(), data)
+}
+
+/// Non-generic body of [`error_response`], kept out of line on the error path.
+#[cold]
+#[inline(never)]
+fn error_response_owned(id: Value, code: i64, message: String, data: Option<Value>) -> Value {
     let mut err = json!({
         "code": code,
-        "message": message.into(),
+        "message": message,
     });
     if let Some(d) = data {
         err["data"] = d;
