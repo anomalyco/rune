@@ -465,7 +465,8 @@ impl timer_wake::FrameState {
                 inline_placed = true;
             }
             let node = &mut nodes[i];
-            let Some(cold) = node.cold.get_mut_if_some() else { continue };
+            let Some(ex) = node.cold.extra_mut() else { continue };
+            let Some(cold) = ex.cold.get_mut_if_some() else { continue };
             let Some(rare) = cold.rare.get_mut_if_some() else { continue };
             for bound in &mut rare.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
@@ -587,7 +588,7 @@ impl timer_wake::FrameState {
                         let p = match bound.property {
                             Property::Fill => { node.vis.fill = c; P_FILL }
                             Property::TextColor => {
-                                if let Some(tn) = node.cold.text_mut() { if tn.spec.color != c { tn.spec.color = c; } }
+                                if let Some(tn) = ex.text.as_mut() { if tn.spec.color != c { tn.spec.color = c; } }
                                 else if node.vis.icon.as_ref().is_some_and(|(_, ic)| *ic != c) && let Some((_, ic)) = &mut node.vis.cold_mut().icon { *ic = c; }
                                 P_TEXT
                             }

@@ -225,7 +225,7 @@ fn aged_child_cascades_through_younger_cold_parents_but_never_a_live_root() {
             col().child(memo("kid", 0u32, || text("kid")))
         }))
     });
-    let child_weak = std::rc::Rc::downgrade(&cache.entries["g/p/c"].built);
+    let child_weak = std::rc::Rc::downgrade(&cache.entries["g/p/c"].built.0);
 
     // A rebuilt cold parent can be younger than its dependency: only the child is aged.
     cache.entries.get_mut("g").unwrap().cold_at_s = 12.0;
