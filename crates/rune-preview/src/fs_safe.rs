@@ -136,14 +136,15 @@ pub fn ensure_dir_no_symlink(root: &Path, rel_dir_posix: &str) -> Result<PathBuf
                     ));
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if let Err(create_err) = fs::create_dir(&cur)
-                    && create_err.kind() != io::ErrorKind::AlreadyExists
-                {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    check_no_symlink_dir(&cur)?;
+                }
+                Err(create_err) => {
                     return Err(format!("failed to create {}: {create_err}", cur.display()));
                 }
-                check_no_symlink_dir(&cur)?;
-            }
+            },
             Err(err) => {
                 return Err(format!("failed to stat {}: {err}", cur.display()));
             }
@@ -152,37 +153,43 @@ pub fn ensure_dir_no_symlink(root: &Path, rel_dir_posix: &str) -> Result<PathBuf
     Ok(cur)
 }
 
-/// Opens `path` read-only without following symlinks on Unix (`O_NOFOLLOW`).
+/// Opens `path` read-only without following symlinks (`O_NOFOLLOW | O_NONBLOCK` on Unix,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows).
 pub fn open_read_no_follow(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     opts.open(path)
 }
 
-/// Reads a regular non-symlink file with `O_NOFOLLOW` and `Read::take(limit + 1)` so a racing
-/// writer growing the file after `metadata()` cannot cause unbounded allocation.
-pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let link_meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-    if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
-        return Err(format!(
-            "{} must be a regular file (symlinks are rejected)",
-            path.display()
-        ));
+fn is_symlink_open_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
     }
-    let file =
-        open_read_no_follow(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed to stat open {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
     }
+}
+
+fn read_open_file_with_meta(
+    path: &Path,
+    file: File,
+    meta: &fs::Metadata,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
     if meta.len() > limit {
         return Err(format!(
             "{} size {} bytes exceeds limit {limit}",
@@ -203,6 +210,41 @@ pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(buf)
+}
+
+/// Reads a regular non-symlink file with `O_NOFOLLOW` and `Read::take(limit + 1)` so a racing
+/// writer growing the file after `metadata()` cannot cause unbounded allocation.
+pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let file = open_read_no_follow(path).map_err(|e| {
+        if is_symlink_open_error(&e) {
+            return format!(
+                "{} must be a regular file (symlinks are rejected)",
+                path.display()
+            );
+        }
+        #[cfg(windows)]
+        if e.kind() == io::ErrorKind::PermissionDenied
+            && fs::symlink_metadata(path)
+                .ok()
+                .is_some_and(|m| is_symlink_or_reparse(&m) || !m.file_type().is_file())
+        {
+            return format!(
+                "{} must be a regular file (symlinks are rejected)",
+                path.display()
+            );
+        }
+        format!("failed to open {}: {e}", path.display())
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat open {}: {e}", path.display()))?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return Err(format!(
+            "{} must be a regular file (symlinks are rejected)",
+            path.display()
+        ));
+    }
+    read_open_file_with_meta(path, file, &meta, limit)
 }
 
 /// Reads a regular non-symlink file capped by both `single_limit` and the remaining `budget`.
@@ -229,6 +271,56 @@ pub fn read_file_with_budget(
     Ok(bytes)
 }
 
+/// Attempts to read `path` as a regular non-symlink file capped by `single_limit` and `budget`.
+///
+/// Returns `Ok(None)` in a single open syscall when `path` is absent or is a symlink, reparse
+/// point, or non-regular file (such as a directory).
+pub fn try_read_file_with_budget(
+    path: &Path,
+    single_limit: u64,
+    budget: &mut ByteBudget,
+) -> Result<Option<Vec<u8>>, String> {
+    let file = match open_read_no_follow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || is_symlink_open_error(&e) => {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            if fs::symlink_metadata(path)
+                .ok()
+                .is_some_and(|m| is_symlink_or_reparse(&m) || !m.file_type().is_file())
+            {
+                return Ok(None);
+            }
+            return Err(format!("failed to open {}: {e}", path.display()));
+        }
+        Err(e) => return Err(format!("failed to open {}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat open {}: {e}", path.display()))?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let rem = budget.remaining();
+    let cap = single_limit.min(rem);
+    let bytes = read_open_file_with_meta(path, file, &meta, cap).map_err(|err| {
+        if rem < single_limit && err.contains("limit") {
+            format!(
+                "{} exceeds remaining bundle byte budget ({rem} of {} bytes left)",
+                path.display(),
+                budget.limit()
+            )
+        } else {
+            err
+        }
+    })?;
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    budget.consume(len)?;
+    Ok(Some(bytes))
+}
+
 /// Reads a UTF-8 regular non-symlink file capped at `limit` bytes.
 pub fn read_string_bounded(path: &Path, limit: u64) -> Result<String, String> {
     let bytes = read_file_bounded(path, limit)?;
@@ -245,8 +337,81 @@ pub fn read_string_with_budget(
     String::from_utf8(bytes).map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
 }
 
+/// Attempts to read `path` as a UTF-8 regular non-symlink file capped by `single_limit` and
+/// `budget`, returning `Ok(None)` when absent or not a regular non-symlink file.
+pub fn try_read_string_with_budget(
+    path: &Path,
+    single_limit: u64,
+    budget: &mut ByteBudget,
+) -> Result<Option<String>, String> {
+    let Some(bytes) = try_read_file_with_budget(path, single_limit, budget)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+}
+
 /// Writes `bytes` to `path`, refusing to overwrite an existing symlink, junction, or non-file.
 pub fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut create_opts = OpenOptions::new();
+    create_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        create_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match create_opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            open_existing_regular_for_write(path)?
+        }
+        Err(err) => {
+            return Err(format!(
+                "failed to open {} for writing: {err}",
+                path.display()
+            ));
+        }
+    };
+    file.write_all(bytes)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+#[cfg(unix)]
+fn open_existing_regular_for_write(path: &Path) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path).map_err(|e| {
+        if is_symlink_open_error(&e)
+            || e.kind() == io::ErrorKind::IsADirectory
+            || e.raw_os_error() == Some(libc::ENXIO)
+        {
+            format!(
+                "refusing to overwrite symlink or non-file {}",
+                path.display()
+            )
+        } else {
+            format!("failed to open {} for writing: {e}", path.display())
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to overwrite symlink or non-file {}",
+            path.display()
+        ));
+    }
+    file.set_len(0)
+        .map_err(|e| format!("failed to truncate {}: {e}", path.display()))?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_existing_regular_for_write(path: &Path) -> Result<File, String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
@@ -261,16 +426,10 @@ pub fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
             return Err(format!("failed to stat {}: {err}", path.display()));
         }
     }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
         .open(path)
-        .map_err(|e| format!("failed to open {} for writing: {e}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+        .map_err(|e| format!("failed to open {} for writing: {e}", path.display()))
 }

@@ -474,6 +474,14 @@ mod spec {
         synthesize_theme_index(theme_roots)
     }
 
+    fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+            _ => false,
+        }
+    }
+
     /// Fallback when a theme directory (such as a minimal `hicolor` fixture) has no `index.theme`.
     fn synthesize_theme_index(theme_roots: Vec<PathBuf>) -> ThemeIndex {
         let mut seen = HashSet::new();
@@ -481,10 +489,10 @@ mod spec {
         for root in &theme_roots {
             let Ok(entries) = std::fs::read_dir(root) else { continue };
             for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() { continue; }
                 let label = entry.file_name().to_string_lossy().into_owned();
                 let Some((dir_type, size, scale, min_size, max_size)) = parse_dir_label(&label) else { continue };
+                if !entry_is_dir(&entry) { continue; }
+                let path = entry.path();
                 let mut push = |rel: String| {
                     if is_safe_rel_subdir(&rel) && seen.insert(rel.clone()) {
                         dirs.push(ThemeDir { rel_path: rel, size, scale, dir_type, min_size, max_size, threshold: 0, context: None });
@@ -492,7 +500,7 @@ mod spec {
                 };
                 let mut found_sub = false;
                 if let Ok(subs) = std::fs::read_dir(&path) {
-                    for sub in subs.flatten().filter(|s| s.path().is_dir()) {
+                    for sub in subs.flatten().filter(entry_is_dir) {
                         found_sub = true;
                         push(format!("{label}/{}", sub.file_name().to_string_lossy()));
                     }
@@ -696,12 +704,16 @@ mod spec {
             let msg = format!("{}: {e}", path.display());
             if e.kind() == std::io::ErrorKind::NotFound { DecodeFailure::not_found(msg) } else { DecodeFailure::from(ImageError(msg)) }
         };
-        let meta = std::fs::metadata(path).map_err(map_io)?;
-        if !meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-        if meta.len() > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))); }
-        let file = std::fs::File::open(path).map_err(map_io)?;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && path.is_dir() => {
+                return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display()))));
+            }
+            Err(e) => return Err(map_io(e)),
+        };
         let handle_meta = file.metadata().map_err(map_io)?;
         if !handle_meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
+        if handle_meta.len() > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))); }
         let cap = handle_meta.len().min(max_bytes) as usize;
         let mut out = Vec::with_capacity(cap.min(64 * 1024));
         file.take(max_bytes + 1).read_to_end(&mut out).map_err(map_io)?;
