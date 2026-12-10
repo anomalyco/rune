@@ -222,7 +222,7 @@ impl Default for WheelPhase {
 
 impl WheelPhase {
     /// The gesture is the momentum of one that ended, or ended as momentum.
-    fn momentum(self) -> bool {
+    pub(super) fn momentum(self) -> bool {
         matches!(
             self,
             WheelPhase::Momentum { .. }
@@ -234,7 +234,7 @@ impl WheelPhase {
     }
 
     /// Whether the platform reports its phases: it has begun it, or it ended one that had.
-    fn phased(self) -> bool {
+    pub(super) fn phased(self) -> bool {
         !matches!(
             self,
             WheelPhase::Unphased { .. }
@@ -246,7 +246,7 @@ impl WheelPhase {
     }
 
     /// When its last delta came.
-    fn at(self) -> Option<f64> {
+    pub(super) fn at(self) -> Option<f64> {
         match self {
             WheelPhase::Unphased { at } => at,
             WheelPhase::Phased { at }
@@ -256,7 +256,7 @@ impl WheelPhase {
     }
 
     /// When the platform ended it, while that is what happened last.
-    fn ended(self) -> Option<f64> {
+    pub(super) fn ended(self) -> Option<f64> {
         match self {
             WheelPhase::Ended { at, .. } => Some(at),
             _ => None,
