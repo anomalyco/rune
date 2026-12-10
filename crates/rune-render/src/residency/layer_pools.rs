@@ -147,6 +147,84 @@ impl LayerSurfacePools {
     }
 }
 
+/// How much detail a window's residency publications carry. Each window chooses its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ResidencyDetail {
+    /// Owner totals only: the walk that fills [`WindowResidency`] and nothing more.
+    #[default]
+    Owners = 0,
+    /// Owner totals plus the [`LayerSurfacePools`] breakdown, from the same walk.
+    LayerPools = 1,
+}
+
+impl ResidencyDetail {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// The detail stored as `v` by [`Self::as_u8`]; any other value reads as [`Self::Owners`].
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        if v == Self::LayerPools as u8 {
+            Self::LayerPools
+        } else {
+            Self::Owners
+        }
+    }
+}
+
+/// One residency publication: owner totals and, when the capture asked for it, the
+/// `LayerSurfaces` breakdown from the same walk.
+///
+/// An owner-only publication has no breakdown (`None`). A breakdown is never carried over from
+/// another publication, so `layer_pools()` always describes the same sample as `residency()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidencySample {
+    residency: WindowResidency,
+    layer_pools: Option<LayerSurfacePools>,
+}
+
+impl ResidencySample {
+    /// An owner-only publication.
+    #[inline]
+    pub const fn owners(residency: WindowResidency) -> Self {
+        Self {
+            residency,
+            layer_pools: None,
+        }
+    }
+
+    /// Pairs `residency` with `layer_pools` from the same walk.
+    #[inline]
+    pub fn new(residency: WindowResidency, layer_pools: Option<LayerSurfacePools>) -> Self {
+        let sample = Self {
+            residency,
+            layer_pools,
+        };
+        debug_assert!(sample.reconciles(), "layer pools from another walk");
+        sample
+    }
+
+    #[inline]
+    pub const fn residency(&self) -> WindowResidency {
+        self.residency
+    }
+
+    /// The `LayerSurfaces` breakdown, or `None` when this publication carried no detail.
+    #[inline]
+    pub const fn layer_pools(&self) -> Option<LayerSurfacePools> {
+        self.layer_pools
+    }
+
+    /// Whether the breakdown, when present, sums to `owners.layer_surfaces` in every counter.
+    pub fn reconciles(&self) -> bool {
+        let owner = self.residency.owner(ResourceOwner::LayerSurfaces);
+        self.layer_pools.is_none_or(|p| p.reconciles_with(owner))
+    }
+}
+
 /// Routes each `LayerSurfaces` add into the owner total and, when a capture asks for a breakdown,
 /// into the add's [`LayerSurfaceClass`]. Without a breakdown it changes only the owner total.
 pub struct LayerTally<'a> {
@@ -231,6 +309,27 @@ impl Renderer {
         let snap = self.residency_snapshot_into(window_id, atlas, images, Some(&mut pools));
         debug_assert!(pools.reconciles_with(snap.owner(ResourceOwner::LayerSurfaces)));
         (snap, pools)
+    }
+
+    /// One residency publication at `detail`: a single walk either way, adding the
+    /// `LayerSurfaces` breakdown only for [`ResidencyDetail::LayerPools`].
+    pub fn residency_sample(
+        &self,
+        window_id: u64,
+        atlas: Option<&Atlas>,
+        images: Option<&ImageAtlas>,
+        detail: ResidencyDetail,
+    ) -> ResidencySample {
+        match detail {
+            ResidencyDetail::Owners => {
+                ResidencySample::owners(self.residency_snapshot(window_id, atlas, images))
+            }
+            ResidencyDetail::LayerPools => {
+                let (snap, pools) =
+                    self.residency_snapshot_with_layer_pools(window_id, atlas, images);
+                ResidencySample::new(snap, Some(pools))
+            }
+        }
     }
 
     pub(super) fn residency_snapshot_into(

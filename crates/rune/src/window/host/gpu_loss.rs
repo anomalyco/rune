@@ -38,7 +38,8 @@ pub(in crate::window) fn clear_gpu_residency_fields(
 }
 
 /// Publishes both [`crate::render::WindowResidency`] and [`crate::render::GpuResourceUsage`]
-/// snapshots into `rt`, `handle`, and the process-wide residency ledger.
+/// snapshots into `rt`, `handle`, and the process-wide residency ledger, with the window's
+/// `LayerSurfaces` breakdown from the same walk when it asked for one.
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub(in crate::window) fn publish_gpu_snapshots(
     renderer: &crate::render::Renderer,
@@ -46,31 +47,38 @@ pub(in crate::window) fn publish_gpu_snapshots(
     handle: &crate::window::handle::WindowHandle,
 ) {
     let wid = rt.residency_window_id();
-    let snap = renderer.residency_snapshot(wid, Some(&rt.text.atlas), Some(&rt.images));
+    let sample = renderer.residency_sample(
+        wid,
+        Some(&rt.text.atlas),
+        Some(&rt.images),
+        handle.residency_detail(),
+    );
     let usage = renderer.gpu_resource_usage_for(wid);
-    rt.set_gpu_residency(Some(snap));
+    rt.set_gpu_residency(Some(sample.residency()));
     rt.set_gpu_resource_usage(Some(usage));
-    handle.sync_gpu_snapshots(Some(snap), Some(usage));
-    crate::render::residency::publish_window_residency(snap);
+    handle.sync_gpu_snapshots(Some(sample), Some(usage));
+    crate::render::residency::publish_window_residency(sample.residency());
 }
 
-/// Publishes per-frame residency and GPU resource snapshots when opt-in tracking is enabled.
+/// Publishes per-frame residency and GPU resource snapshots when opt-in tracking is enabled, with
+/// the window's `LayerSurfaces` breakdown from the same walk when it asked for one.
 pub(in crate::window) fn publish_frame_gpu_snapshots_if_enabled(
     renderer: &crate::render::Renderer,
     rt: &crate::runtime::RuntimeCore,
     handle: &crate::window::handle::WindowHandle,
 ) {
     let wid = rt.residency_window_id();
-    if let Some(snap) = crate::render::residency::publish_frame_residency_if_enabled(
+    if let Some(sample) = crate::render::residency::publish_frame_residency_if_enabled(
         renderer,
         wid,
         &rt.text.atlas,
         &rt.images,
+        handle.residency_detail(),
     ) {
         let usage = renderer.gpu_resource_usage_for(wid);
-        rt.set_gpu_residency(Some(snap));
+        rt.set_gpu_residency(Some(sample.residency()));
         rt.set_gpu_resource_usage(Some(usage));
-        handle.sync_gpu_snapshots(Some(snap), Some(usage));
+        handle.sync_gpu_snapshots(Some(sample), Some(usage));
     }
 }
 

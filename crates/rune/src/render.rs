@@ -43,12 +43,14 @@ pub mod residency {
         window_id: u64,
         atlas: &crate::text::Atlas,
         images: &crate::pixels::ImageAtlas,
-    ) -> Option<WindowResidency> {
+        detail: ResidencyDetail,
+    ) -> Option<ResidencySample> {
         rune_render::residency::publish_core_frame_residency_if_enabled(
             &renderer.core,
             window_id,
             atlas,
             images,
+            detail,
         )
     }
 }

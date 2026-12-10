@@ -1,6 +1,10 @@
 //! Outer-frame queries, atomic outer-frame placement, and macOS zoom on [`WindowHandle`].
 
 use super::*;
+use crate::render::GpuResourceUsage;
+use crate::render::residency::{
+    LayerSurfacePools, ResidencyDetail, ResidencySample, WindowResidency,
+};
 
 /// Returns `scale` when positive and finite, otherwise `1.0`.
 #[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
@@ -95,6 +99,27 @@ pub(in crate::window) const fn macos_zoom_action(
     } else {
         MacZoomAction::Zoom
     }
+}
+
+/// A window's last residency publication and the detail its publications carry.
+///
+/// Owner totals, GPU usage, and the optional `LayerSurfaces` breakdown sit under one lock and a
+/// publication replaces them together, so a reader never pairs owners from one sample with
+/// classes from another.
+#[derive(Default)]
+pub(in crate::window) struct ResidencyCell {
+    slot: Mutex<ResidencySlot>,
+    /// [`ResidencyDetail::as_u8`]. Read once per publication; untracked drawn frames never read it.
+    detail: std::sync::atomic::AtomicU8,
+}
+
+#[derive(Default)]
+struct ResidencySlot {
+    residency: Option<WindowResidency>,
+    usage: Option<GpuResourceUsage>,
+    /// From the same walk as `residency`, and `Some` only while it is. Boxed, so a window that
+    /// never asks for detail holds one pointer instead of nine owner rows.
+    layer_pools: Option<Box<LayerSurfacePools>>,
 }
 
 fn native_outer_size(window: &Window) -> Option<(f32, f32)> {
@@ -254,8 +279,43 @@ impl WindowHandle {
     /// Returns `None` before a snapshot is published (per-frame publishing is opt-in via
     /// [`crate::render::set_residency_tracking`]; `trim_unused` / `give_back` also publish),
     /// after GPU release/close, and on `wasm32` web targets.
-    pub fn residency(&self) -> Option<crate::render::WindowResidency> {
-        crate::sync::lock_unpoisoned(&self.native.residency).0
+    pub fn residency(&self) -> Option<WindowResidency> {
+        crate::sync::lock_unpoisoned(&self.native.residency.slot).residency
+    }
+
+    /// The latest residency publication with its `LayerSurfaces` breakdown, read in one lock.
+    ///
+    /// `layer_pools()` is `Some` only when that publication captured it (see
+    /// [`Self::set_residency_detail`]); it always comes from the same walk as `residency()` and
+    /// is never kept from an earlier publication. `None` whenever [`Self::residency`] is.
+    pub fn residency_sample(&self) -> Option<ResidencySample> {
+        let slot = crate::sync::lock_unpoisoned(&self.native.residency.slot);
+        let pools = slot.layer_pools.as_deref().copied();
+        slot.residency.map(|r| ResidencySample::new(r, pools))
+    }
+
+    /// Sets how much detail this window's residency publications carry ([`ResidencyDetail::Owners`]
+    /// by default). Each window chooses its own; other windows keep publishing owner totals only.
+    ///
+    /// [`ResidencyDetail::LayerPools`] adds the `LayerSurfaces` breakdown to every later
+    /// publication from this window (per drawn frame while
+    /// [`crate::render::set_residency_tracking`] is on, on rest, trim, and park) from the same walk,
+    /// with no second walk. It does not turn on per-frame publishing by itself.
+    /// [`ResidencyDetail::Owners`] drops any stored breakdown at once.
+    pub fn set_residency_detail(&self, detail: ResidencyDetail) {
+        self.native
+            .residency
+            .detail
+            .store(detail.as_u8(), Ordering::Relaxed);
+        if detail == ResidencyDetail::Owners {
+            crate::sync::lock_unpoisoned(&self.native.residency.slot).layer_pools = None;
+        }
+    }
+
+    /// The detail this window's residency publications carry.
+    #[inline]
+    pub fn residency_detail(&self) -> ResidencyDetail {
+        ResidencyDetail::from_u8(self.native.residency.detail.load(Ordering::Relaxed))
     }
 
     /// Latest per-kind GPU texture and buffer byte breakdown published by this window's host.
@@ -263,21 +323,46 @@ impl WindowHandle {
     /// Populated on demand via [`crate::Tx::read_gpu_resources`], on rest/trim, and on every drawn
     /// frame when [`crate::render::set_residency_tracking`] is enabled. Returns `None` before any
     /// snapshot is published, after GPU release/close, and on `wasm32` web targets.
-    pub fn gpu_resource_usage(&self) -> Option<crate::render::GpuResourceUsage> {
-        crate::sync::lock_unpoisoned(&self.native.residency).1
+    pub fn gpu_resource_usage(&self) -> Option<GpuResourceUsage> {
+        crate::sync::lock_unpoisoned(&self.native.residency.slot).usage
     }
 
+    /// Usage-only update: the residency publication and its breakdown stay as they are.
     #[cfg(any(test, not(target_arch = "wasm32")))]
-    pub(crate) fn set_gpu_resource_usage(&self, usage: Option<crate::render::GpuResourceUsage>) {
-        crate::sync::lock_unpoisoned(&self.native.residency).1 = usage;
+    pub(crate) fn set_gpu_resource_usage(&self, usage: Option<GpuResourceUsage>) {
+        crate::sync::lock_unpoisoned(&self.native.residency.slot).usage = usage;
     }
 
+    /// Replaces the residency publication, its breakdown, and GPU usage together under one lock.
+    /// `None` clears them (GPU release, loss, or close). A kept breakdown box is reused.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sync_gpu_snapshots(
         &self,
-        snapshot: Option<crate::render::WindowResidency>,
-        usage: Option<crate::render::GpuResourceUsage>,
+        sample: Option<ResidencySample>,
+        usage: Option<GpuResourceUsage>,
     ) {
-        *crate::sync::lock_unpoisoned(&self.native.residency) = (snapshot, usage);
+        let mut slot = crate::sync::lock_unpoisoned(&self.native.residency.slot);
+        slot.residency = sample.map(|s| s.residency());
+        slot.usage = usage;
+        match (sample.and_then(|s| s.layer_pools()), &mut slot.layer_pools) {
+            (Some(pools), Some(kept)) => **kept = pools,
+            (pools, kept) => *kept = pools.map(Box::new),
+        }
+    }
+
+    /// Publishes the runtime's reading (GPU owners plus fresh CPU counters) with `layer_pools`
+    /// from the walk that produced its GPU owners.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_runtime_residency(
+        &self,
+        rt: &crate::runtime::RuntimeCore,
+        layer_pools: Option<LayerSurfacePools>,
+    ) {
+        let sample = ResidencySample::new(rt.residency_snapshot(), layer_pools);
+        self.sync_gpu_snapshots(Some(sample), rt.gpu_resource_usage());
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "frame_tests.rs"]
+mod tests;

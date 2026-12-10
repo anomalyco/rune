@@ -21,7 +21,9 @@ pub mod gpu_resources;
 pub mod layer_pools;
 
 pub use gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
-pub use layer_pools::{LayerSurfaceClass, LayerSurfacePools, LayerTally};
+pub use layer_pools::{
+    LayerSurfaceClass, LayerSurfacePools, LayerTally, ResidencyDetail, ResidencySample,
+};
 
 use super::{Renderer, variant};
 
@@ -544,13 +546,14 @@ pub fn publish_core_frame_residency_if_enabled(
     window_id: u64,
     atlas: &Atlas,
     images: &ImageAtlas,
-) -> Option<WindowResidency> {
+    detail: ResidencyDetail,
+) -> Option<ResidencySample> {
     if !residency_tracking_enabled() {
         return None;
     }
-    let snap = renderer.residency_snapshot(window_id, Some(atlas), Some(images));
-    publish_window_residency(snap);
-    Some(snap)
+    let sample = renderer.residency_sample(window_id, Some(atlas), Some(images), detail);
+    publish_window_residency(sample.residency());
+    Some(sample)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -740,7 +743,7 @@ impl Renderer {
     /// Formats a per-owner residency report line block for `procwatch::alloc::sites` dumps.
     #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
     pub fn format_residency_pools(&self) -> String {
-        let snap = self.residency();
+        let (snap, pools) = self.residency_snapshot_with_layer_pools(0, None, None);
         let g = snap.gpu_logical_totals();
         let mut out = String::with_capacity(512);
         writeln!(
@@ -758,8 +761,7 @@ impl Renderer {
                 write_owner_line(&mut out, "residency-owner ", o, r);
             }
         }
-        self.layer_surface_pools()
-            .write_report(&mut out, "residency-layer-pool ");
+        pools.write_report(&mut out, "residency-layer-pool ");
         out
     }
 }

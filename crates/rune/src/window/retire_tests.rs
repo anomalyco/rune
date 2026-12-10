@@ -7,6 +7,7 @@ use super::{
     drain_host_gpus_for_drop, should_poll_dropped_gpu,
 };
 use crate::render::loss_latch::{GpuLossLatch, GpuLossPolicy, TerminalLoss};
+use crate::render::residency::ResidencyDetail;
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
 use crate::runtime::{Env, Runtime};
 use crate::{Cx, El};
@@ -255,7 +256,7 @@ fn give_back_all_returns_while_gpu_work_is_in_flight_and_retires_it_on_later_tur
         let mut retire = Retire::default();
         let started = crate::time::now();
         let (chunks, done) = busy.submit_busy(planned);
-        retire.give_back(&busy.gpu, &mut renderer, rt.core_mut(), true, crate::time::now());
+        retire.give_back(&busy.gpu, &mut renderer, rt.core_mut(), true, crate::time::now(), ResidencyDetail::Owners);
         assert!(!busy.gpu.is_lost());
         if !done.load(Ordering::Acquire) {
             // Back with the work still in flight: the give-back did not wait on the GPU.
