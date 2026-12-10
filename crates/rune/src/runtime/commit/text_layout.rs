@@ -1,8 +1,10 @@
 use super::*;
 
+mod custom_elision;
 mod elision;
 mod leaf_measure;
 
+pub(in crate::runtime) use custom_elision::{clamped_custom, custom_first_line_width, truncated_custom};
 pub(crate) use elision::Elision;
 pub(in crate::runtime) use elision::{clamped, truncated};
 #[cfg(test)]

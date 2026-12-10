@@ -43,6 +43,8 @@ enum LinkHitCandidate<'a> {
     WholeLine(crate::text::Piece<'a>, usize, usize),
     /// A paragraph-break newline byte `piece.end` between paragraphs in `TextFlow::Paragraphs`.
     ParaNewline(usize),
+    /// A byte range `start..end` on a `TextFlow::Custom` line whose vertical band contains `y`.
+    CustomRange(usize, usize),
 }
 
 impl LinkHitCandidate<'_> {
@@ -52,6 +54,7 @@ impl LinkHitCandidate<'_> {
             Self::ShapedByte(piece, at) => piece.clip(a, b).is_some_and(|(sa, sb)| sa <= at && at < sb),
             Self::WholeLine(piece, ls, le) => piece.clip(a, b).is_some_and(|(sa, sb)| sa <= ls && le <= sb),
             Self::ParaNewline(nl) => a <= nl && nl < b,
+            Self::CustomRange(ls, le) => a < le && ls < b,
         }
     }
 }
@@ -68,6 +71,24 @@ fn link_hit_candidates<'a>(
     include_pill_chips: bool,
 ) -> Vec<LinkHitCandidate<'a>> {
     let ([ox, oy], [x, y]) = (origin, pt);
+    if let TextFlow::Custom(custom) = flow {
+        let cs = custom.scale;
+        let mut out = Vec::new();
+        for line in &custom.measured.lines {
+            let top = if line.top.is_finite() { line.top } else { 0.0 };
+            let height = if line.height.is_finite() { line.height.max(0.0) } else { 0.0 };
+            let y0 = oy + (top * cs) / px;
+            let y1 = oy + ((top + height) * cs) / px;
+            if !(y >= y0 && y < y1) {
+                continue;
+            }
+            let end = line.bytes.end.saturating_add(usize::from(line.end == crate::text::LineEnd::HardBreak));
+            if line.bytes.start < end {
+                out.push(LinkHitCandidate::CustomRange(line.bytes.start, end));
+            }
+        }
+        return out;
+    }
     let eps = (ox.abs().max(x.abs()) * 1e-5).max(1e-3);
     // `range_boxes` merges cluster intervals separated by <= 0.5 device px, so a point inside a
     // merged box is always within 0.5 device px of at least one constituent interval.

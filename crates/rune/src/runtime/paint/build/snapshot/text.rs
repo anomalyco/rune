@@ -133,27 +133,31 @@ fn clamp_utf8_range(s: &str, start: usize, end: usize) -> std::ops::Range<usize>
     a..b
 }
 
+fn build_whole_display(spec: &TextSpec, content: &str, elided: Option<Elision>) -> Arc<str> {
+    if let Some(e) = elided {
+        let ellipsis = if e.ellipsis_len == 0 {
+            ""
+        } else if spec.elide() == crate::el::Elide::Middle
+            && let Some(mt) = spec.cold.get().and_then(|c| c.middle_truncate.as_ref())
+        {
+            mt.ellipsis_str()
+        } else {
+            Elision::ELLIPSIS
+        };
+        let head = content.floor_char_boundary(e.head.min(content.len()));
+        let tail = content.ceil_char_boundary(e.tail.min(content.len())).max(head);
+        let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));
+        out.push_str(&content[..head]);
+        out.push_str(ellipsis);
+        out.push_str(&content[tail..]);
+        return Arc::from(out);
+    }
+    Arc::from(content)
+}
+
 fn build_piece_display(spec: &TextSpec, content: &str, elided: Option<Elision>, piece: &crate::text::Piece<'_>) -> Arc<str> {
     if piece.is_whole() {
-        if let Some(e) = elided {
-            let ellipsis = if e.ellipsis_len == 0 {
-                ""
-            } else if spec.elide() == crate::el::Elide::Middle
-                && let Some(mt) = spec.cold.get().and_then(|c| c.middle_truncate.as_ref())
-            {
-                mt.ellipsis_str()
-            } else {
-                Elision::ELLIPSIS
-            };
-            let head = content.floor_char_boundary(e.head.min(content.len()));
-            let tail = content.ceil_char_boundary(e.tail.min(content.len())).max(head);
-            let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));
-            out.push_str(&content[..head]);
-            out.push_str(ellipsis);
-            out.push_str(&content[tail..]);
-            return Arc::from(out);
-        }
-        return Arc::from(content);
+        return build_whole_display(spec, content, elided);
     }
     let start = content.floor_char_boundary(piece.start.min(content.len()));
     let end = content.ceil_char_boundary(piece.end.min(content.len())).max(start);
@@ -679,7 +683,7 @@ impl RuntimeCore {
                     let flow = laid.view();
                     if let crate::text::TextFlow::Custom(custom) = flow {
                         let custom_origin = [rest_origin[0] + glide[0], rest_origin[1] + glide[1]];
-                        let display: Arc<str> = Arc::from(spec.display_str(n.input.as_deref()));
+                        let display = build_whole_display(spec, spec.display_str(n.input.as_deref()), elided);
                         custom::emit_custom_runs(
                             rec,
                             custom,

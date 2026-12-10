@@ -7,7 +7,7 @@ use super::{
 };
 
 #[inline]
-fn is_blank_slice(s: &str) -> bool {
+pub(super) fn is_blank_slice(s: &str) -> bool {
     if s.is_ascii() {
         s.bytes().all(|b| matches!(b, b' ' | b'\t'..=b'\r'))
     } else {

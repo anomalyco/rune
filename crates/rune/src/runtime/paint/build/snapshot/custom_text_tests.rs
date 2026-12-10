@@ -253,11 +253,19 @@ fn custom_text_emits_runs_at_hidpi_with_alignment_max_lines_and_zero_diagnostics
     assert!(approx(centered[0].baseline_origin[0], 40.0, 1e-3), "x={}", centered[0].baseline_origin[0]);
     assert!(approx(centered[0].baseline_origin[1], 20.0 + 16.0, 1e-3));
 
-    // max_lines(2) emits only the first two lines even when box height is taller.
+    // max_lines(2) elides overflow with an ellipsis and emits only two lines.
     let clamped = runs_for(snap, "clamped");
     assert_eq!(clamped.len(), 2);
     assert_eq!(&clamped[0].display[clamped[0].bytes.clone()], "line1");
-    assert_eq!(&clamped[1].display[clamped[1].bytes.clone()], "line2");
+    assert_eq!(&clamped[1].display[clamped[1].bytes.clone()], "line2…");
+    let clamped_node = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("clamped"))
+        .expect("clamped node");
+    assert!(clamped_node.elided.is_some());
 }
 
 #[test]
@@ -537,6 +545,14 @@ fn custom_text_splits_runs_for_selected_ink_and_highlight_fg_and_handles_truncat
                     .size(40.0, 24.0)
                     .truncate(),
             )
+            .child(
+                text("abcdefghij")
+                    .key("trunc_narrow")
+                    .font(style)
+                    .color(BASE)
+                    .size(5.0, 24.0)
+                    .truncate(),
+            )
     }
 
     let (m, _) = GridMeasurer::new(10.0, 20.0);
@@ -576,14 +592,32 @@ fn custom_text_splits_runs_for_selected_ink_and_highlight_fg_and_handles_truncat
     assert!(approx_color(hl_runs[1].color, HL_FG, 1e-4));
     assert!(snap.commands.iter().any(|c| matches!(c, PaintCommand::Fill { key: Some(k), role: "highlight", .. } if k.as_ref() == "hl_text")));
 
-    // Truncated custom text (100pt text in 40pt box) emits PushClip around the text run.
+    // Truncated custom text (100pt text in 40pt box) elides to "abc…" to fit the 40pt box.
+    let trunc_runs = runs_for(snap, "trunc");
+    assert_eq!(trunc_runs.len(), 1);
+    assert_eq!(&trunc_runs[0].display[trunc_runs[0].bytes.clone()], "abc…");
+    assert!(
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("trunc"))
+            .expect("trunc node")
+            .elided
+            .is_some()
+    );
+
+    // Narrower-than-ellipsis truncated custom text (5pt box) keeps "a…" and emits PushClip.
+    let narrow_runs = runs_for(snap, "trunc_narrow");
+    assert_eq!(narrow_runs.len(), 1);
+    assert_eq!(&narrow_runs[0].display[narrow_runs[0].bytes.clone()], "a…");
     let trunc_pos = snap
         .commands
         .iter()
-        .position(|c| matches!(c, PaintCommand::Text(r) if r.key.as_deref() == Some("trunc")))
-        .expect("trunc run");
+        .position(|c| matches!(c, PaintCommand::Text(r) if r.key.as_deref() == Some("trunc_narrow")))
+        .expect("trunc_narrow run");
     let has_trunc_clip = snap.commands[..trunc_pos].iter().rev().any(|c| {
-        matches!(c, PaintCommand::PushClip(rb) if approx(rb.rect[2], 40.0, 1.0))
+        matches!(c, PaintCommand::PushClip(rb) if approx(rb.rect[2], 5.0, 1.0))
     });
     assert!(has_trunc_clip, "overflowing truncated custom text must emit PushClip");
 }

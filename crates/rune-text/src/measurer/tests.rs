@@ -432,3 +432,80 @@ fn view_time_measure_routes_through_lent_text_system_measurer_and_invalidates() 
     assert!(custom_tl.single().is_none());
     assert!(custom_tl.columns().is_none());
 }
+
+#[test]
+fn custom_range_boxes_hard_break_newline_selection_has_positive_width() {
+    let (gm, _) = GridMeasurer::new(10.0, 20.0);
+    let style = TextStyle::new(14.0, 400.0);
+    let make_layout = |display: &str, scale: f32| {
+        let req = TextMeasureRequest {
+            display,
+            style,
+            width: TextWidth::MaxContent,
+            wrap: PlainWrap::NoWrap,
+            align: PlainAlign::Start,
+            line_height_mode: LineHeightMode::Relative,
+            exact_lines: true,
+            tab_columns: NonZeroU8::new(4).unwrap(),
+            scale,
+        };
+        CustomTextLayout::new(gm.layout(&req).unwrap(), scale)
+    };
+
+    for scale in [1.0f32, 2.0f32] {
+        let layout = make_layout("a\nb", scale);
+        assert_eq!(layout.measured.lines.len(), 2);
+        assert_eq!(layout.measured.lines[0].end, LineEnd::HardBreak);
+
+        // Newline-only selection 1..2 on "a\nb" emits a positive-width box on line 0.
+        let nl_only = layout.range_boxes_with_lines(1, 2);
+        assert_eq!(nl_only.len(), 1, "scale={scale}: expected 1 box for newline-only selection");
+        let (bb, _, line_idx) = nl_only[0];
+        assert_eq!(line_idx, 0);
+        assert_eq!(bb.x0, f64::from(10.0 * scale));
+        assert!(bb.x1 > bb.x0, "scale={scale}: expected positive width, got {bb:?}");
+        assert_eq!(bb.y0, 0.0);
+        assert_eq!(bb.y1, f64::from(20.0 * scale));
+
+        // push_highlight_boxes must not drop the newline-only selection as w <= 0.0.
+        let mut decos = Vec::new();
+        crate::measurer::push_highlight_boxes(
+            &layout,
+            1..2,
+            0.0..100.0,
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            0.0,
+            rune_core::color::Color::WHITE,
+            None,
+            1,
+            &mut decos,
+        );
+        assert_eq!(decos.len(), 1);
+        assert_eq!(decos[0].line_index, 0);
+        assert!(decos[0].deco.rect[2] > 0.0);
+
+        // Selection spanning the HardBreak (0..3) extends line 0 past "a" and covers "b" on line 1.
+        let across = layout.range_boxes_with_lines(0, 3);
+        assert_eq!(across.len(), 2);
+        assert_eq!(across[0].2, 0);
+        assert_eq!(across[0].0.x0, 0.0);
+        assert!(across[0].0.x1 > f64::from(10.0 * scale));
+        assert_eq!(across[1].2, 1);
+        assert_eq!((across[1].0.x0, across[1].0.x1), (0.0, f64::from(10.0 * scale)));
+
+        // Non-crossing selection (0..1) does not include newline advance.
+        let before = layout.range_boxes_with_lines(0, 1);
+        assert_eq!(before.len(), 1);
+        assert_eq!((before[0].0.x0, before[0].0.x1), (0.0, f64::from(10.0 * scale)));
+    }
+
+    // Blank leading HardBreak line "\nb" selecting 0..1 emits a positive-width box at x = 0.
+    let blank_nl = make_layout("\nb", 1.0);
+    let blank_boxes = blank_nl.range_boxes_with_lines(0, 1);
+    assert_eq!(blank_boxes.len(), 1);
+    assert_eq!(blank_boxes[0].2, 0);
+    assert_eq!(blank_boxes[0].0.x0, 0.0);
+    assert!(blank_boxes[0].0.x1 > 0.0);
+}

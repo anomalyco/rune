@@ -3,6 +3,7 @@
 mod fitting;
 
 pub(in crate::runtime) use fitting::{clamped, truncated};
+pub(super) use fitting::is_blank_slice;
 
 use super::*;
 
@@ -242,7 +243,7 @@ impl Elision {
     }
 }
 
-fn spec_middle_options(spec: &TextSpec) -> Option<&crate::text::MiddleTruncate> {
+pub(super) fn spec_middle_options(spec: &TextSpec) -> Option<&crate::text::MiddleTruncate> {
     (spec.elide() == crate::el::Elide::Middle)
         .then(|| spec.cold.get().and_then(|c| c.middle_truncate.as_ref()))
         .flatten()

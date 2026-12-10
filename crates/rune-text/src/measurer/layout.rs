@@ -277,12 +277,13 @@ impl CustomTextLayout {
                 x1 = ca.max(cb);
             }
             if crosses_hard_break {
-                let end_x = non_neg_finite(line.full_advance).max(non_neg_finite(line.advance));
+                let end_x = line_end_x_pt(line);
+                let nl_w = custom_newline_width_pt(line, s);
                 if x0 > x1 {
                     x0 = end_x;
-                    x1 = end_x;
+                    x1 = end_x + nl_w;
                 } else {
-                    x1 = x1.max(end_x);
+                    x1 = x1.max(end_x + nl_w);
                 }
             }
             if x0 <= x1 {
@@ -454,6 +455,31 @@ impl CustomTextLayout {
         }
         Some(best)
     }
+}
+
+fn line_end_x_pt(line: &MeasuredLine) -> f32 {
+    let (span_start, span_end) = line_x_span_pt(line);
+    let caret_end = caret_x_on_line(line, line.bytes.end, Affinity::Downstream);
+    let adv = non_neg_finite(line.full_advance).max(non_neg_finite(line.advance));
+    span_end.max(caret_end).max(span_start + adv)
+}
+
+/// Positive logical-point width allocated to a selected [`LineEnd::HardBreak`], matching
+/// Parley's quarter-line-height newline selection advance.
+fn custom_newline_width_pt(line: &MeasuredLine, scale: f32) -> f32 {
+    let h = non_neg_finite(line.height);
+    if h > 0.0 {
+        return h * 0.25;
+    }
+    if let Some(w) = line
+        .clusters
+        .iter()
+        .map(|c| (finite_or_zero(c.x.end) - finite_or_zero(c.x.start)).abs())
+        .find(|&w| w > 0.0)
+    {
+        return w * 0.5;
+    }
+    1.0 / sanitize_scale(scale)
 }
 
 fn line_x_span_pt(line: &MeasuredLine) -> (f32, f32) {

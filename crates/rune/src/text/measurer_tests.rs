@@ -401,3 +401,166 @@ fn custom_measurer_fallback_secure_masking_and_text_geometry_precedence() {
     rt_c.frame(1.0 / 60.0);
     assert_eq!(rt_c.state.app_drawn.focus, 1);
 }
+
+#[test]
+fn custom_text_inline_links_hit_test_hover_and_open_url() {
+    #[derive(Default)]
+    struct S {
+        clicked: Vec<String>,
+        hovered: Vec<Option<String>>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 80.0).child(
+            text("go home")
+                .key("lnk")
+                .font(TextStyle::new(14.0, 400.0))
+                .size(120.0, 20.0)
+                .link(crate::Link::new(0..2, "https://example.com"))
+                .on_link(|s: &mut S, url, tx| {
+                    s.clicked.push(url.to_owned());
+                    let _ = tx.open_url(url);
+                })
+                .on_link_hover(|s: &mut S, url, _, _| {
+                    s.hovered.push(url.map(str::to_owned));
+                }),
+        )
+    }
+
+    let (m, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m));
+    let mut rt = Runtime::with_text(S::default(), view, (200.0, 80.0), Env::new(true, 1.0), ts);
+    rt.frame(1.0 / 60.0);
+
+    let idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("lnk"))
+        .expect("lnk node");
+    assert!(matches!(rt.tree.nodes[idx].text_layout(), Some(TextLayout::Custom(_))));
+    assert_eq!(rt.core().text.shaped, 0);
+
+    let r = node_rect(&rt, "lnk");
+    // Hover cell 0 ("g", inside 0..2 link) -> pointer cursor and on_link_hover fire.
+    rt.pointer_move(r[0] + 5.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), crate::Cursor::Pointer);
+    assert_eq!(rt.state.hovered.last().and_then(|u| u.as_deref()), Some("https://example.com"));
+
+    // Click cell 0 -> fires on_link and take_url_requests().
+    rt.pointer_down(r[0] + 5.0, r[1] + 10.0);
+    rt.pointer_up(r[0] + 5.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicked, vec!["https://example.com"]);
+    assert_eq!(rt.take_url_requests(), vec!["https://example.com"]);
+
+    // Moving onto non-link "home" (cell 4) clears hover and clicking does not trigger on_link.
+    rt.pointer_move(r[0] + 45.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), crate::Cursor::Default);
+    assert_eq!(rt.state.hovered.last().and_then(|u| u.as_deref()), None);
+    rt.pointer_down(r[0] + 45.0, r[1] + 10.0);
+    rt.pointer_up(r[0] + 45.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicked.len(), 1);
+}
+
+#[test]
+fn custom_text_newline_only_selection_emits_visible_selection_fill() {
+    struct S {
+        field: TextEdit,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(160.0, 80.0).child(
+            text_input(&s.field, TextStyle::new(14.0, 400.0))
+                .key("nl_field")
+                .size(120.0, 60.0)
+                .on_edit(|st: &mut S| &mut st.field),
+        )
+    }
+
+    let (m, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m));
+    let mut field = TextEdit::new("a\nb");
+    field.focused = true;
+    field.anchor = 1;
+    field.focus = 2;
+
+    let mut rt = Runtime::with_text(S { field }, view, (160.0, 80.0), Env::new(true, 1.0), ts);
+    rt.window_focus(true);
+    let out = rt.frame_snapshot(0.0);
+    assert_eq!(rt.core().text.shaped, 0);
+
+    let sel_fills: Vec<_> = out
+        .snapshot
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            crate::PaintCommand::Fill {
+                key: Some(k),
+                role: "selection",
+                shape,
+                text_line_index,
+                ..
+            } if k.as_ref() == "nl_field" => Some((shape.rect, *text_line_index)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sel_fills.len(), 1, "expected 1 selection fill for newline-only 1..2, got {sel_fills:?}");
+    assert_eq!(sel_fills[0].1, Some(0));
+    assert!(sel_fills[0].0[2] > 0.0, "expected positive selection fill width, got {:?}", sel_fills[0].0);
+}
+
+#[test]
+fn custom_text_truncate_and_max_lines_elision_emits_ellipsis() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .size(200.0, 200.0)
+            .child(text("abcdef").key("trunc_end").font(style).size(40.0, 20.0).truncate())
+            .child(text("abcdefgh").key("trunc_mid").font(style).size(50.0, 20.0).truncate_middle())
+            .child(text("abcdef").key("trunc_head").font(style).size(40.0, 20.0).truncate_head())
+            .child(text("ab\ncd").key("clamp_nl").font(style).size(100.0, 40.0).max_lines(1))
+            .child(text("abcdef").key("clamp_wrap").font(style).size(40.0, 40.0).max_lines(1))
+    }
+
+    let (m, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m));
+    let mut rt = Runtime::with_text((), view, (200.0, 200.0), Env::new(true, 1.0), ts);
+    let out = rt.frame_snapshot(0.0);
+    assert_eq!(rt.core().text.shaped, 0);
+
+    let run_text = |key: &str| -> String {
+        out.snapshot
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                crate::PaintCommand::Text(r) if r.key.as_deref() == Some(key) => {
+                    Some(&r.display[r.bytes.clone()])
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    for (key, expected) in [
+        ("trunc_end", "abc…"),
+        ("trunc_mid", "ab…gh"),
+        ("trunc_head", "…def"),
+        ("clamp_nl", "ab…"),
+        ("clamp_wrap", "abc…"),
+    ] {
+        let node = rt
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node {key}"));
+        assert!(matches!(node.text_layout(), Some(TextLayout::Custom(_))), "{key} must stay Custom");
+        assert!(node.elided.is_some(), "{key} must record Elision");
+        assert_eq!(run_text(key), expected, "{key} emitted text mismatch");
+    }
+}
