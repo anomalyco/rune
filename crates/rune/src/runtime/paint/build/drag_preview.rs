@@ -622,7 +622,7 @@ impl RuntimeCore {
 
             let layers::LayerScope {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,
-                mut hit_fade, mut hit_origin, primitive_start, surface_start, ..
+                mut hit_fade, mut hit_origin, primitive_start, surface_start, layer_round, ..
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
@@ -656,14 +656,15 @@ impl RuntimeCore {
                 instance.fade = if instance.clip == clip { packed_fade } else { crate::render::pack_fade(fade, fade_origin, instance.clip) };
             }
             self.clip_text_instances(i, text_start, (r, r_exact), sc, clip, fade, fade_origin);
-            if let Some((_, radii)) = rounded {
-                for (idx, instance) in self.instances[primitive_start..].iter_mut().enumerate() {
-                    if glyphs_clear && text_start.is_some_and(|ts| primitive_start + idx >= ts) && instance.clip != clip { continue; }
-                    instance.round_clip_corners(radii);
-                }
-                let packed = crate::render::pack_clip_radii(clip, radii);
-                for surface in &mut self.surfaces[surface_start..] { surface.fade[3] = packed; }
-            }
+            paint_content::clip::apply_node_rounded_clip(
+                &mut self.instances[primitive_start..],
+                &mut self.surfaces[surface_start..],
+                clip,
+                rounded,
+                layer_round,
+                glyphs_clear,
+                text_start.and_then(|ts| ts.checked_sub(primitive_start)),
+            );
             if let Some(at) = faded_slot {
                 for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; }
             }

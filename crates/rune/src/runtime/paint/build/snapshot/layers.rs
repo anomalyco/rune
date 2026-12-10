@@ -349,6 +349,7 @@ impl RuntimeCore {
             hit_origin,
             primitive_start: 0,
             surface_start: 0,
+            layer_round: None,
         }
     }
 
