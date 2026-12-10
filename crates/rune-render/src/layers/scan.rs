@@ -30,6 +30,21 @@ const _: () = {
     assert!(std::mem::size_of::<Option<LayerRenderSig>>() <= 80);
 };
 
+impl LayerRenderSig {
+    const FORMAT_SRGB_MASK: u8 = 0x1E;
+
+    #[inline]
+    const fn format_and_srgb_bits(format: wgpu::TextureFormat, srgb_blend: bool) -> u8 {
+        ((srgb_blend as u8) << 1) | (super::policy::layer_format_tag(format) << 2)
+    }
+
+    #[inline]
+    const fn matches_format_and_srgb(self, format: wgpu::TextureFormat, srgb_blend: bool) -> bool {
+        (self.flags.get() & Self::FORMAT_SRGB_MASK)
+            == Self::format_and_srgb_bits(format, srgb_blend)
+    }
+}
+
 impl Target {
     #[inline]
     pub fn invalidate_render_reuse(&mut self) {
@@ -587,8 +602,7 @@ impl Renderer {
         );
         let flags = NonZeroU8::new(
             0x80 | u8::from(l.blend == Blend::PlusLighter)
-                | (u8::from(self.srgb_blend) << 1)
-                | (super::policy::layer_format_tag(self.layer_format()) << 2),
+                | LayerRenderSig::format_and_srgb_bits(self.layer_format(), self.srgb_blend),
         )
         .expect("0x80 sentinel is non-zero");
         Some(LayerRenderSig {
@@ -710,8 +724,7 @@ impl Renderer {
                         t.skip_render = true;
                     } else {
                         let valid = t.rendered_sig.is_some_and(|sig| {
-                            sig.format == format
-                                && sig.srgb_blend == srgb_blend
+                            sig.matches_format_and_srgb(format, srgb_blend)
                                 && sig.fade_stops == fade_stops
                                 && sig.bindings == bindings
                                 && sig.atlas_gen == atlas_gen
