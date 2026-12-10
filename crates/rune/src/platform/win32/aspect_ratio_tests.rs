@@ -293,6 +293,7 @@ fn sizing_target_forwards_inactive_unknown_null_and_maximized_messages() {
 
 #[cfg(target_os = "windows")]
 #[test]
+#[allow(unsafe_code)]
 fn sizing_lparam_rewrites_the_os_rect_by_raw_read_and_write() {
     use windows_sys::Win32::Foundation::{LPARAM, RECT};
 
