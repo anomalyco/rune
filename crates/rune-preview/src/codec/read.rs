@@ -91,6 +91,7 @@ fn vec_of<T>(
     key: &str,
     parse: impl Fn(usize, &Value) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
+    let arr = req(obj, key, "array", Value::as_array)?;
     arr.iter().enumerate().map(|(i, item)| parse(i, item)).collect()
 }
 
