@@ -406,7 +406,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
         fileDragActive: false, dropEffect: '', dropClaimed: false,
         pointerLocked: false, pointerLockPending: false, pointerLockSeq: 0, pointerLockHasPromise: false, pointerLockCalling: false, pointerLockSyncError: false, pointerLockUnadjustedFailed: false,
-        clickThroughEmpty: ctEnabled, clickThroughBefore, ctCapture: false, ctRects: null, ctIntercepting: !ctEnabled, ctClientX: NaN, ctClientY: NaN, ctCapturedPointers: new Set(), ctSuppressHostClickUntil: 0 };
+        clickThroughEmpty: ctEnabled, clickThroughBefore, ctCapture: false, ctRects: null, ctIntercepting: !ctEnabled, ctClientX: NaN, ctClientY: NaN, ctCapturedPointers: new Set(), ctCapturedTouches: new Set(), ctSuppressHostClickUntil: 0 };
     // `after` runs once the event has reached Rust (or was dropped), even when it is deferred.
     const send = (event, after) => {
         const message = JSON.stringify(event);
@@ -708,6 +708,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const resetClickThroughSession = () => {
         if (!h.clickThroughEmpty) return;
         h.ctCapturedPointers.clear();
+        h.ctCapturedTouches.clear();
         h.ctSuppressHostClickUntil = 0;
         h.ctClientX = NaN;
         h.ctClientY = NaN;
@@ -1717,6 +1718,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.ctClientY = event.clientY;
             }
             if (h.ctCapturedPointers.delete(pid)) {
+                h.ctSuppressHostClickUntil = performance.now() + 500;
                 if (event.target !== canvas) {
                     event.preventDefault();
                     event.stopPropagation();
@@ -1736,12 +1738,56 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         };
         listen(window, 'pointerup', onClickThroughPointerEnd, { capture: true });
         listen(window, 'pointercancel', onClickThroughPointerEnd, { capture: true });
+        const touchId = touch => (typeof touch?.identifier === 'number' ? touch.identifier : 0);
+        const hasTrackedTouch = event => {
+            if (h.ctCapturedTouches.size === 0) return false;
+            for (const list of [event.changedTouches, event.touches]) {
+                if (!list) continue;
+                for (let i = 0; i < list.length; i++) {
+                    if (h.ctCapturedTouches.has(touchId(list[i]))) return true;
+                }
+            }
+            return false;
+        };
+        listen(window, 'touchstart', event => {
+            if (h.forwarding || h.disposed || ownsTarget(event.target) || isMenuTarget(h, event.target)) return;
+            const touches = event.changedTouches;
+            if (!touches || touches.length === 0) return;
+            let hit = clickThroughMustCapture(h);
+            if (!hit) {
+                for (let i = 0; i < touches.length; i++) {
+                    if (clickThroughPointHits(h, touches[i].clientX, touches[i].clientY)) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit) return;
+            for (let i = 0; i < touches.length; i++) h.ctCapturedTouches.add(touchId(touches[i]));
+            if (event.cancelable !== false) event.preventDefault();
+        }, { capture: true, passive: false });
+        listen(window, 'touchmove', event => {
+            if (h.forwarding || h.disposed || !hasTrackedTouch(event)) return;
+            if (event.cancelable !== false) event.preventDefault();
+        }, { capture: true, passive: false });
+        const onClickThroughTouchEnd = event => {
+            if (h.disposed || h.ctCapturedTouches.size === 0) return;
+            const touches = event.changedTouches;
+            if (touches && touches.length > 0) {
+                for (let i = 0; i < touches.length; i++) h.ctCapturedTouches.delete(touchId(touches[i]));
+                if (event.touches && event.touches.length === 0) h.ctCapturedTouches.clear();
+            } else if (!event.touches || event.touches.length === 0) {
+                h.ctCapturedTouches.clear();
+            }
+        };
+        listen(window, 'touchend', onClickThroughTouchEnd, { capture: true, passive: true });
+        listen(window, 'touchcancel', onClickThroughTouchEnd, { capture: true, passive: true });
         const suppressHostClick = event => {
             if (h.forwarding || h.disposed || ownsTarget(event.target) || isMenuTarget(h, event.target)) return;
-            if (h.ctSuppressHostClickUntil && performance.now() <= h.ctSuppressHostClickUntil) {
+            if (h.ctCapturedPointers.size > 0 || (h.ctSuppressHostClickUntil && performance.now() <= h.ctSuppressHostClickUntil)) {
                 event.preventDefault();
                 event.stopPropagation();
-                if (event.type === 'click' || event.type === 'auxclick' || event.type === 'contextmenu') {
+                if (h.ctCapturedPointers.size === 0 && (event.type === 'click' || event.type === 'auxclick' || event.type === 'contextmenu')) {
                     h.ctSuppressHostClickUntil = 0;
                 }
             }
@@ -1764,6 +1810,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             const box = canvas.getBoundingClientRect();
             send({ kind: 'hover', x: event.clientX - box.left, y: event.clientY - box.top });
             forwardWheelToCanvas(h, event);
+            if (event.defaultPrevented) event.stopPropagation?.();
         }, { capture: true, passive: false });
         listen(window, 'pointerout', event => {
             if (h.forwarding || h.disposed || event.relatedTarget != null) return;
@@ -4624,6 +4671,7 @@ export function destroy(h) {
     h.clearAllPointerEndTimers?.();
     h.pressedPointers?.clear();
     h.ctCapturedPointers?.clear();
+    h.ctCapturedTouches?.clear();
     h.ctSuppressHostClickUntil = 0;
     h.ctRects = null;
     h.ctCapture = false;

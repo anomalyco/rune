@@ -273,7 +273,6 @@ impl IslandManager {
                 canvas.set_attribute("tabindex", "0").ok();
             }
             platform::style_inline_canvas(&canvas, pending.size.1, pending.fit_height);
-            if pending.click_through_empty { canvas.style().set_property("pointer-events", "none").ok(); }
             let wake_proxy = proxy.clone();
             let wake: crate::Waker = Arc::new(move || { wake_proxy.send_event(Wake::Islands).ok(); });
             pending.control.connect(wake.clone());

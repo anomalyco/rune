@@ -7681,3 +7681,246 @@ test('clickThroughEmpty forwards direct touch/mouse press and wheel on hit rects
         bridge.destroy(docH);
     }
 });
+
+test('clickThroughEmpty prevents touch scroll hijack over hit rects and releases cleanly on touchend/touchcancel/destroy', () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostEl = doc.createElement('div');
+    body.append(hostEl);
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(canvas);
+
+    const registered = [];
+    const origAdd = win.addEventListener.bind(win);
+    const origRemove = win.removeEventListener.bind(win);
+    const removed = [];
+    win.addEventListener = (name, handler, options) => {
+        registered.push({ name, handler, options });
+        return origAdd(name, handler, options);
+    };
+    win.removeEventListener = (name, handler, options) => {
+        removed.push({ name, handler, options });
+        return origRemove(name, handler, options);
+    };
+
+    const h = bridge.mount(canvas, () => {}, false, false, false, 'data-testid', false, true);
+    try {
+        const tsReg = registered.find(r => r.name === 'touchstart' && r.options?.capture === true && r.options?.passive === false);
+        const tmReg = registered.find(r => r.name === 'touchmove' && r.options?.capture === true && r.options?.passive === false);
+        assert.ok(tsReg, 'touchstart registered in capture phase with passive:false');
+        assert.ok(tmReg, 'touchmove registered in capture phase with passive:false');
+
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        // Touch over empty region must NOT preventDefault so host page scrolls normally.
+        const emptyStart = {
+            type: 'touchstart', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 1, clientX: 20, clientY: 20 }],
+            touches: [{ identifier: 1, clientX: 20, clientY: 20 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(emptyStart);
+        assert.equal(emptyStart.defaultPrevented, false);
+
+        const emptyMove = {
+            type: 'touchmove', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 1, clientX: 25, clientY: 60 }],
+            touches: [{ identifier: 1, clientX: 25, clientY: 60 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(emptyMove);
+        assert.equal(emptyMove.defaultPrevented, false);
+
+        // Touch starting over hit rect calls preventDefault on touchstart and subsequent touchmove (even dragged into empty space).
+        const hitStart = {
+            type: 'touchstart', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 2, clientX: 150, clientY: 70 }],
+            touches: [{ identifier: 2, clientX: 150, clientY: 70 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(hitStart);
+        assert.equal(hitStart.defaultPrevented, true, 'touchstart on Rune hit rect prevents host touch-action panning');
+
+        const dragMove = {
+            type: 'touchmove', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 2, clientX: 350, clientY: 300 }],
+            touches: [{ identifier: 2, clientX: 350, clientY: 300 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(dragMove);
+        assert.equal(dragMove.defaultPrevented, true, 'touchmove for tracked touch prevents host scroll');
+
+        // Releasing tracked touch on touchend clears tracking so subsequent touchmove is not prevented.
+        win.dispatchEvent({
+            type: 'touchend', target: hostEl,
+            changedTouches: [{ identifier: 2, clientX: 350, clientY: 300 }],
+            touches: [],
+        });
+        const afterEndMove = {
+            type: 'touchmove', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 2, clientX: 360, clientY: 310 }],
+            touches: [{ identifier: 2, clientX: 360, clientY: 310 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(afterEndMove);
+        assert.equal(afterEndMove.defaultPrevented, false, 'touchend clears tracked touch identifier');
+
+        // Active capture flag catches touchstart even outside hit rect and touchcancel clears it.
+        bridge.syncClickThrough(h, true, new Float32Array([100, 50, 220, 90]));
+        const capturedStart = {
+            type: 'touchstart', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 3, clientX: 10, clientY: 10 }],
+            touches: [{ identifier: 3, clientX: 10, clientY: 10 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(capturedStart);
+        assert.equal(capturedStart.defaultPrevented, true, 'touchstart prevented while Rune capture is active');
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        win.dispatchEvent({
+            type: 'touchcancel', target: hostEl,
+            changedTouches: [{ identifier: 3, clientX: 10, clientY: 10 }],
+            touches: [],
+        });
+        const afterCancelMove = {
+            type: 'touchmove', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 3, clientX: 15, clientY: 20 }],
+            touches: [{ identifier: 3, clientX: 15, clientY: 20 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(afterCancelMove);
+        assert.equal(afterCancelMove.defaultPrevented, false, 'touchcancel clears tracked touch identifier');
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.ok(removed.some(r => r.name === 'touchstart' && r.options?.capture === true && r.options?.passive === false), 'destroy cleans up touchstart listener');
+    assert.ok(removed.some(r => r.name === 'touchmove' && r.options?.capture === true && r.options?.passive === false), 'destroy cleans up touchmove listener');
+});
+
+test('clickThroughEmpty suppresses mid-hold contextmenu and post-release click after >500ms hold/drag', () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostBtn = doc.createElement('button');
+    body.append(hostBtn);
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(canvas);
+
+    const origPerf = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+    let now = 1000;
+    Object.defineProperty(globalThis, 'performance', { value: { now: () => now }, configurable: true });
+    const h = bridge.mount(canvas, () => {}, false, false, false, 'data-testid', false, true);
+    try {
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        const mkEvent = (type, extra = {}) => ({
+            type, target: hostBtn, defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+            ...extra,
+        });
+
+        // Press over Rune hit rect at t=1000.
+        const down = mkEvent('pointerdown', { pointerType: 'touch', pointerId: 9, button: 0, buttons: 1, clientX: 150, clientY: 70 });
+        win.dispatchEvent(down);
+        assert.equal(down.defaultPrevented, true);
+
+        // Advance >500ms while still held: mid-hold contextmenu on host must be suppressed and must not clear suppression.
+        now = 1800;
+        const midCtx = mkEvent('contextmenu', { clientX: 150, clientY: 70 });
+        win.dispatchEvent(midCtx);
+        assert.equal(midCtx.defaultPrevented, true, 'mid-hold contextmenu after >500ms is prevented');
+        assert.equal(midCtx.propagationStopped, true, 'mid-hold contextmenu after >500ms stops propagation');
+
+        // A second mid-hold event (e.g. another contextmenu) is still suppressed while pointer stays down.
+        now = 2100;
+        const midCtx2 = mkEvent('contextmenu', { clientX: 150, clientY: 70 });
+        win.dispatchEvent(midCtx2);
+        assert.equal(midCtx2.defaultPrevented, true, 'suppression stays armed while pointer remains captured');
+
+        // Release at t=2200 (>1200ms after press): refreshes suppression window for post-release mouseup + click.
+        now = 2200;
+        const up = mkEvent('pointerup', { pointerType: 'touch', pointerId: 9, button: 0, buttons: 0, clientX: 150, clientY: 70 });
+        win.dispatchEvent(up);
+        assert.equal(up.defaultPrevented, true);
+
+        now = 2201;
+        const postMouseUp = mkEvent('mouseup', { button: 0, clientX: 150, clientY: 70 });
+        win.dispatchEvent(postMouseUp);
+        assert.equal(postMouseUp.defaultPrevented, true);
+        assert.equal(postMouseUp.propagationStopped, true);
+
+        now = 2202;
+        const postClick = mkEvent('click', { button: 0, clientX: 150, clientY: 70 });
+        win.dispatchEvent(postClick);
+        assert.equal(postClick.defaultPrevented, true, 'post-release click after >500ms hold is prevented');
+        assert.equal(postClick.propagationStopped, true, 'post-release click after >500ms hold stops propagation');
+
+        // Once the post-release click consumes the window (with zero captured pointers), a later host click passes through.
+        now = 2210;
+        const hostClick = mkEvent('click', { button: 0, clientX: 20, clientY: 20 });
+        win.dispatchEvent(hostClick);
+        assert.equal(hostClick.defaultPrevented, false);
+        assert.equal(hostClick.propagationStopped, false);
+    } finally {
+        bridge.destroy(h);
+        if (origPerf) Object.defineProperty(globalThis, 'performance', origPerf);
+    }
+});
+
+test('clickThroughEmpty stops propagation on consumed forwarded wheel and restores borrowed canvas pointer-events on destroy', () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostEl = doc.createElement('div');
+    body.append(hostEl);
+
+    // Borrowed embedded canvas with an explicit host inline pointer-events value.
+    const borrowed = doc.createElement('canvas');
+    borrowed.style.pointerEvents = 'all';
+    borrowed.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(borrowed);
+
+    const h = bridge.mount(borrowed, () => {}, true, false, false, 'data-testid', false, true);
+    try {
+        assert.equal(borrowed.style.pointerEvents, 'none', 'mount sets pointer-events:none after saving original');
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        // Consumed forwarded wheel over hit rect cancels default AND stops propagation.
+        const consumedWheel = {
+            type: 'wheel', target: hostEl, clientX: 150, clientY: 70, deltaX: 0, deltaY: 60, deltaMode: 0,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(consumedWheel);
+        assert.equal(consumedWheel.defaultPrevented, true);
+        assert.equal(consumedWheel.propagationStopped, true, 'consumed forwarded wheel stops propagation to host listeners');
+
+        // Unconsumed Ctrl+wheel pinch-zoom leaves both defaultPrevented and propagationStopped false.
+        const pinchWheel = {
+            type: 'wheel', target: hostEl, clientX: 150, clientY: 70, deltaX: 0, deltaY: -10, deltaMode: 0, ctrlKey: true,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(pinchWheel);
+        assert.equal(pinchWheel.defaultPrevented, false);
+        assert.equal(pinchWheel.propagationStopped, false, 'unconsumed forwarded wheel does not stop propagation');
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.equal(borrowed.style.pointerEvents, 'all', 'destroy restores borrowed embedded canvas original pointer-events');
+
+    // Borrowed embedded canvas with no inline pointer-events ('') restores to '' on destroy.
+    const unsetCanvas = doc.createElement('canvas');
+    unsetCanvas.style.pointerEvents = '';
+    body.append(unsetCanvas);
+    const h2 = bridge.mount(unsetCanvas, () => {}, true, false, false, 'data-testid', false, true);
+    try {
+        assert.equal(unsetCanvas.style.pointerEvents, 'none');
+    } finally {
+        bridge.destroy(h2);
+    }
+    assert.equal(unsetCanvas.style.pointerEvents, '', 'destroy restores empty original pointer-events');
+});

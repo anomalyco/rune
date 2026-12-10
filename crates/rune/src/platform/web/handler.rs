@@ -86,7 +86,6 @@ impl ApplicationHandler<Wake> for Browser {
             }
         } else if self.embedded {
             platform::style_inline_canvas(&canvas, app.size.1, app.fit_height);
-            if self.click_through_empty { canvas.style().set_property("pointer-events", "none").ok(); }
         } else if self.click_through_empty {
             // Full-viewport click-through overlay: sit fixed over the host page without locking
             // document.body scrolling or overwriting document.title.
