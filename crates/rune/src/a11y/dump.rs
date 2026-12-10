@@ -30,7 +30,7 @@ struct Tree<'a> {
 pub(crate) fn json(update: &TreeUpdate, runs: bool) -> Value {
     let nodes = update.nodes.iter().map(|(id, n)| (id.0, n)).collect();
     let tree = Tree { nodes, focus: update.focus, runs };
-    let root = update.tree.as_ref().map_or(super_root(update), |t| t.root);
+    let root = update.tree.as_ref().map_or_else(|| super_root(update), |t| t.root);
     tree.node(root, [0.0, 0.0], true).unwrap_or(Value::Null)
 }
 

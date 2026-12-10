@@ -174,7 +174,7 @@ impl Recording {
             if ink[i] && let Some(p) = e.parent.filter(|&p| p < els.len()) { ink[p] = true; }
         }
         for (i, e) in els.iter().enumerate() {
-            let path = if e.exiting && live.contains(e.path.as_str()) { format!("{} (leaving)", e.path) } else { e.path.clone() };
+            let path = if e.exiting && live.contains(e.path.as_str()) { [e.path.as_str(), " (leaving)"].concat() } else { e.path.clone() };
             let parent = e.parent.and_then(|p| ids.get(p).copied()).filter(|&p| p != usize::MAX);
             let t = self.track(&path, parent);
             ids[i] = t;

@@ -169,7 +169,7 @@ impl RuntimeCore {
                 resolved_pl_family
                     .or_else(|| self.text.resolved_family(pl_style.family))
                     .as_deref()
-                    .unwrap_or(self.text.families().0),
+                    .unwrap_or_else(|| self.text.families().0),
             );
             if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                 let extra_clip = pl_clip != clip && is_finite_clip(pl_clip);

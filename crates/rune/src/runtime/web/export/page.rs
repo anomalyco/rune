@@ -382,7 +382,7 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
                             .iter()
                             .rev()
                             .find(|(q, _)| q == p)
-                            .map_or(initial(node.rep.tag, p), |(_, v)| v.as_ref());
+                            .map_or_else(|| initial(node.rep.tag, p), |(_, v)| v.as_ref());
                         decl_buf.push_str(p);
                         decl_buf.push(':');
                         decl_buf.push_str(v);
