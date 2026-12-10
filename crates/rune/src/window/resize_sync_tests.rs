@@ -267,9 +267,11 @@ fn syscommand_is_size_matches_sc_size_variants_and_rejects_move_and_others() {
             "expected SC_MOVE | {low:#x} to be rejected",
         );
     }
-    for other in [0x0000usize, 0xF020, 0xF030, 0xF060, 0xF090, 0xF100, 0xF120, 0xFFFF, 0x1_F000] {
+    for other in [0x0000usize, 0xF020, 0xF030, 0xF060, 0xF090, 0xF100, 0xF120, 0xFFFF] {
         assert!(!syscommand_is_size(other), "unexpected match for {other:#x}");
     }
+    // Microsoft Learn masks `WM_SYSCOMMAND` `wParam` with `0xFFF0` (low 16 bits minus `0..=3`).
+    assert!(syscommand_is_size(0x1_F000));
 }
 
 #[test]

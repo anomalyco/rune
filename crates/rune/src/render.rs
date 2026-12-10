@@ -554,7 +554,8 @@ pub struct Renderer {
     uploads: upload::Uploads,
     /// Atlas fills `prepare` staged, recorded into the frame's encoder with the uploads.
     fills: std::sync::Mutex<Option<fill::PendingFills>>,
-    /// Unique to this renderer, so to the device it was made on (`Frame::device_key`).
+    /// Identity of the device this renderer draws on (`Frame::device_key`): shared across
+    /// renderers attached to the same `Gpu`, and unique per standalone `Renderer::new`.
     device_key: crate::compose::DeviceKey,
     /// Host GPU instance, adapter, and callback state attached once per renderer setup.
     gpu_host: Option<gpu_loss::GpuHost>,

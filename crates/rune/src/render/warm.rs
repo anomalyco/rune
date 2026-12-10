@@ -332,7 +332,10 @@ fn make_owned(features: wgpu::Features, owner: Option<Arc<GpuLossLatch>>) -> Opt
         return None;
     }
     let renderer = match Renderer::try_new_warm(&gpu.device, FORMAT) {
-        Ok(renderer) => renderer,
+        Ok(mut renderer) => {
+            renderer.device_key = gpu.device_key();
+            renderer
+        }
         Err(err) => {
             if let Some(owner) = &owner {
                 let _ = owner.record_failure(GpuFailureKind::InitFailed, err.to_string());
