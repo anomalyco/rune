@@ -146,9 +146,16 @@ impl Hunk {
 
     /// The header line as a patch writes it, `@@ -1,4 +1,5 @@ section`.
     pub fn header(&self) -> String {
-        use std::fmt::Write as _;
         // One buffer instead of three `format!` strings: `@@ -` + two ranges (each at most
         // `u32::MAX,u32::MAX`, 21 bytes) + ` +` + ` @@` fit in 51 bytes before ` section`.
+        let mut h = String::with_capacity(51 + 1 + self.section.len());
+        self.push_header(&mut h);
+        h
+    }
+
+    /// Appends [`Self::header`] to `h`, so a whole-patch writer needs no String per hunk.
+    pub(crate) fn push_header(&self, h: &mut String) {
+        use std::fmt::Write as _;
         let range = |h: &mut String, start: u32, count: u32| {
             if count == 1 {
                 write!(h, "{start}").ok();
@@ -156,17 +163,15 @@ impl Hunk {
                 write!(h, "{start},{count}").ok();
             }
         };
-        let mut h = String::with_capacity(51 + 1 + self.section.len());
         h.push_str("@@ -");
-        range(&mut h, self.old_start, self.old_count);
+        range(h, self.old_start, self.old_count);
         h.push_str(" +");
-        range(&mut h, self.new_start, self.new_count);
+        range(h, self.new_start, self.new_count);
         h.push_str(" @@");
         if !self.section.is_empty() {
             h.push(' ');
             h.push_str(&self.section);
         }
-        h
     }
 }
 

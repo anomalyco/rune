@@ -216,7 +216,7 @@ pub fn build_html_export_flags(
         "--scene".to_owned(),
         scene.to_owned(),
         "--html".to_owned(),
-        out_file.to_string_lossy().to_string(),
+        out_file.to_string_lossy().into_owned(),
         "--size".to_owned(),
         format!("{width_px}x{height_px}"),
         "--scale".to_owned(),

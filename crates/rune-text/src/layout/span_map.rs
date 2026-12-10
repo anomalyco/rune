@@ -47,7 +47,10 @@ impl<T: Copy> SpanMap<T> {
     /// Builds a [`SpanMap`] from `(range, value)` entries in precedence order (later wins).
     /// Already-sorted, non-overlapping input takes a single linear pass with no sorting.
     pub(crate) fn new(iter: impl IntoIterator<Item = (Range<usize>, T)>) -> Self {
-        let mut raw = Vec::new();
+        let iter = iter.into_iter();
+        // Reserve the iterator's lower bound up front (exact for slices and `Vec`s); empty
+        // ranges dropped below only leave spare capacity.
+        let mut raw = Vec::with_capacity(iter.size_hint().0);
         let mut disjoint = true;
         let mut last_end = 0usize;
         for (r, v) in iter {

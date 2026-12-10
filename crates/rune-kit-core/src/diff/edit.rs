@@ -389,7 +389,8 @@ impl Editing {
         };
         let caret = if a > lead { lead } else { 0 };
         let i = self.line as usize - 1;
-        self.lines[i] = head.to_owned();
+        // `cur` is a copy, so the old line's buffer can take `head` without a new allocation.
+        head.clone_into(&mut self.lines[i]);
         self.lines.insert(i + 1, next);
         self.go(self.line + 1, caret);
         Keyed::Changed
