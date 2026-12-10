@@ -242,11 +242,14 @@ impl Sources {
                 } else if (is_script_path(name) || name.ends_with(".json"))
                     && let Ok(rel) = path.strip_prefix(root)
                 {
-                    let rel: Vec<_> = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect();
-                    out.insert(rel.join("/"), std::fs::read_to_string(&path)?);
+                    let mut key = String::with_capacity(rel.as_os_str().len());
+                    for (i, component) in rel.components().enumerate() {
+                        if i > 0 {
+                            key.push('/');
+                        }
+                        key.push_str(&component.as_os_str().to_string_lossy());
+                    }
+                    out.insert(key, std::fs::read_to_string(&path)?);
                 }
             }
             Ok(())

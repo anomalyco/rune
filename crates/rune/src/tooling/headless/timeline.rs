@@ -1,6 +1,29 @@
 //! Headless frame timeline resolution (`--start`, `--frames`, `--at`, `--tree-at`, marks).
 
+use std::fmt;
+
 use crate::tooling::{Args, Ev, Kind, Length, TreeTime};
+
+struct MarkList<'a>(&'a [Ev]);
+
+impl fmt::Display for MarkList<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut any = false;
+        for ev in self.0 {
+            if let Kind::Mark(name) = &ev.kind {
+                if any {
+                    f.write_str(", ")?;
+                }
+                any = true;
+                f.write_str(name)?;
+            }
+        }
+        if !any {
+            f.write_str("none")?;
+        }
+        Ok(())
+    }
+}
 
 /// Which frames a headless run renders and dumps.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,21 +45,19 @@ impl Timeline {
         let resolve = |spec: &String| {
             // Exact names win over offsets, including names such as "step-1" or "end+0.5".
             if let Some(t) = mark(spec) { return Ok(t); }
-            let names: Vec<_> = script.iter().filter_map(|e| match &e.kind { Kind::Mark(n) => Some(n.as_str()), _ => None }).collect();
-            let known = if names.is_empty() { "none".into() } else { names.join(", ") };
             // Only a complete numeric suffix is an offset. Starting at the first valid sign
             // keeps a scientific exponent's sign inside the number (end-1e-3).
             for (i, _) in spec.char_indices().skip(1).filter(|&(_, c)| c == '+' || c == '-') {
                 if let Ok(offset) = spec[i..].parse::<f64>() && offset.is_finite() {
                     let name = &spec[..i];
                     return mark(name).map(|t| (t + offset).max(0.0))
-                        .ok_or_else(|| format!("no mark {name:?} in the script (marks: {known})"));
+                        .ok_or_else(|| format!("no mark {name:?} in the script (marks: {})", MarkList(script)));
                 }
             }
             if spec.contains(['+', '-']) {
-                Err(format!("invalid mark time {spec:?}: expected an exact mark name or NAME+SECONDS/NAME-SECONDS (marks: {known})"))
+                Err(format!("invalid mark time {spec:?}: expected an exact mark name or NAME+SECONDS/NAME-SECONDS (marks: {})", MarkList(script)))
             } else {
-                Err(format!("no mark {spec:?} in the script (marks: {known})"))
+                Err(format!("no mark {spec:?} in the script (marks: {})", MarkList(script)))
             }
         };
         let fps = if args.fps > 0.0 { args.fps } else { 1.0 };

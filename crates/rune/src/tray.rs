@@ -595,19 +595,38 @@ pub(super) fn win32_menu_label(label: &str) -> String {
 /// with interior NULs stripped.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(super) fn win32_menu_label_with_shortcut(label: &str, shortcut: Option<&Shortcut>) -> String {
-    let base = win32_menu_label(label);
-    match shortcut {
-        Some(shortcut) => {
-            let hint: String = shortcut
-                .menu_keycaps()
-                .join("+")
-                .chars()
-                .filter(|&c| c != '\0')
-                .collect();
-            if hint.is_empty() { base } else { format!("{base}\t{hint}") }
+    let mut base = win32_menu_label(label);
+    if let Some(shortcut) = shortcut {
+        let caps = shortcut.menu_keycaps();
+        let mut wrote_any = false;
+        for (i, cap) in caps.iter().enumerate() {
+            if i > 0 {
+                if !wrote_any {
+                    base.push('\t');
+                    wrote_any = true;
+                }
+                base.push('+');
+            }
+            if !cap.contains('\0') {
+                if !cap.is_empty() {
+                    if !wrote_any {
+                        base.push('\t');
+                        wrote_any = true;
+                    }
+                    base.push_str(cap);
+                }
+            } else {
+                for ch in cap.chars().filter(|&c| c != '\0') {
+                    if !wrote_any {
+                        base.push('\t');
+                        wrote_any = true;
+                    }
+                    base.push(ch);
+                }
+            }
         }
-        None => base,
     }
+    base
 }
 
 /// Encodes `text` as UTF-16 code units fitting in `max_units` without splitting a surrogate pair

@@ -191,12 +191,13 @@ fn short_rev(rev: &str) -> &str {
 
 fn render_kpis(out: &mut String, manifest: &PreviewManifest) {
     let diff = &manifest.diff;
-    let widths_list = manifest
-        .viewport_widths
-        .iter()
-        .map(|w| format!("{w}px"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut widths_list = String::with_capacity(manifest.viewport_widths.len().saturating_mul(8));
+    for (i, w) in manifest.viewport_widths.iter().enumerate() {
+        if i > 0 {
+            widths_list.push_str(", ");
+        }
+        write!(widths_list, "{w}px").ok();
+    }
     let diff_headline = if diff.has_baseline {
         format!(
             "{} changed / {} identical",

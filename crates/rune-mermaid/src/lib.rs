@@ -638,7 +638,14 @@ pub(crate) fn clean(s: &str) -> String {
         rest = &rest[len..];
     }
     out.push_str(rest);
-    out.lines().map(str::trim).collect::<Vec<_>>().join("\n")
+    let mut trimmed = String::with_capacity(out.len());
+    for (i, line) in out.lines().enumerate() {
+        if i > 0 {
+            trimmed.push('\n');
+        }
+        trimmed.push_str(line.trim());
+    }
+    trimmed
 }
 
 /// What follows keyword `w` and a space, trimmed.

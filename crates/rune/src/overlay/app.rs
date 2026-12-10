@@ -364,8 +364,19 @@ macro_rules! impl_overlay_app {
                     .find(|(n, _)| *n == name)
                     .map(|(_, f)| *f)
                     .ok_or_else(|| {
-                        let names: Vec<_> = self.scenes.iter().map(|(n, _)| *n).collect();
-                        format!("no scene {name:?}; scenes: {}", names.join(", "))
+                        struct SceneList<'a, S>(&'a [(&'static str, fn(&mut S))]);
+                        impl<S> std::fmt::Display for SceneList<'_, S> {
+                            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                                for (i, (scene, _)) in self.0.iter().enumerate() {
+                                    if i > 0 {
+                                        f.write_str(", ")?;
+                                    }
+                                    f.write_str(scene)?;
+                                }
+                                Ok(())
+                            }
+                        }
+                        format!("no scene {name:?}; scenes: {}", SceneList(self.scenes))
                     })?;
                 f(&mut self.rt.state);
                 self.rt.core_mut().commit.dirty = true;

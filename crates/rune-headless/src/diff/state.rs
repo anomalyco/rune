@@ -559,7 +559,8 @@ impl DiffState {
         let side_filter =
             (self.mode == DiffMode::Split && start.side == end.side).then_some(start.side);
 
-        let mut lines: Vec<&str> = Vec::new();
+        let mut out = String::new();
+        let mut any = false;
         for fi in start.file..=end.file.min(self.files.len().saturating_sub(1)) {
             let file = &self.files[fi];
             let h_lo = if fi == start.file { start.hunk } else { 0 };
@@ -596,11 +597,15 @@ impl DiffState {
                             continue;
                         }
                     }
-                    lines.push(line.text.as_str());
+                    if any {
+                        out.push('\n');
+                    }
+                    any = true;
+                    out.push_str(&line.text);
                 }
             }
         }
-        (!lines.is_empty()).then(|| lines.join("\n"))
+        any.then_some(out)
     }
 
     // ---- Range highlights ----

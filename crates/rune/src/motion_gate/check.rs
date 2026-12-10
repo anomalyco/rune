@@ -348,11 +348,18 @@ impl fmt::Display for Finding {
 
 /// A readable name: its keyed segments from the row down (`row-3/bubble`).
 pub fn short(path: &str) -> String {
-    let segs: Vec<&str> = path.split('/').collect();
-    let keyed: Vec<usize> = (0..segs.len()).filter(|&i| !segs[i].starts_with('#')).collect();
-    let from = keyed.len().saturating_sub(2);
-    let start = keyed.get(from).copied().unwrap_or(0);
-    segs[start..].join("/")
+    let (mut found, mut start, mut end) = (0usize, 0usize, path.len());
+    for (idx, _) in path.rmatch_indices('/') {
+        let seg_start = idx + 1;
+        if !path[seg_start..end].starts_with('#') {
+            start = seg_start;
+            found += 1;
+            if found == 2 { return path[start..].to_owned(); }
+        }
+        end = idx;
+    }
+    if !path[..end].starts_with('#') { start = 0; }
+    path[start..].to_owned()
 }
 
 fn area(r: &[f32; 4]) -> f32 {

@@ -1,5 +1,6 @@
 //! Cross-platform watch-and-restart loop using `cargo run`.
 
+use std::fmt;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -10,6 +11,24 @@ use crate::dev::mirror::discover_layout;
 use crate::dev::proc::ChildGuard;
 use crate::dev::state::DevStateHandoff;
 use crate::watch::{FileCache, diff_snapshots, scan_sources};
+
+struct ChangedPreview<'a>(&'a [String]);
+
+impl fmt::Display for ChangedPreview<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown = self.0.len().min(3);
+        for (i, item) in self.0[..shown].iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(item)?;
+        }
+        if self.0.len() > 3 {
+            write!(f, " (+{} more)", self.0.len() - 3)?;
+        }
+        Ok(())
+    }
+}
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -118,16 +137,7 @@ where
             let diff = diff_snapshots(&baseline, &current);
             if !diff.is_empty() {
                 let changed = diff.all_changed();
-                let preview = if changed.len() <= 3 {
-                    changed.join(", ")
-                } else {
-                    format!(
-                        "{} (+{} more)",
-                        changed[..3].join(", "),
-                        changed.len() - 3
-                    )
-                };
-                println!("rune dev: changed {preview}; rebuilding...");
+                println!("rune dev: changed {}; rebuilding...", ChangedPreview(&changed));
                 if let Some(h) = &handoff {
                     h.request_save();
                 }
