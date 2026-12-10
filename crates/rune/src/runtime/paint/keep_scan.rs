@@ -128,7 +128,7 @@ pub(super) fn mark_focus_dirty(
             if check_group && let Some(vc) = node.vis.cold.get()
                 && vc.group_focus.is_some()
                 && vc.group_motion.is_none()
-                && (node.group_fade() || vc.group_opacity.is_some() || vc.group_fill.is_some() || vc.group_border.is_some())
+                && (node.group_fade() || vc.group_opacity.is_some() || vc.group_fill.is_some() || vc.group_border.is_some() || vc.group_radius.is_some())
                 && crate::runtime::motion::props::group_focused(old_kb, old_focus, node)
                     != crate::runtime::motion::props::group_focused(new_kb, cur_focus, node)
             {

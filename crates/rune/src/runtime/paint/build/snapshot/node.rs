@@ -24,7 +24,6 @@ impl RuntimeCore {
         let key_arc: Option<Arc<str>> = n.key.as_deref().map(Arc::from);
         let node_id = n.id;
         let has_area = w > 0.0 && h > 0.0;
-        let shape = rounded_box_pt([r[0], r[1], w, h], radii, inv_s);
 
         let wrapped_turn = direct_shape_turn.map(|(angle, pivot)| turn_matrix_pt(angle, pivot, inv_s));
         if let Some(mat) = wrapped_turn
@@ -61,13 +60,22 @@ impl RuntimeCore {
         } else {
             0.0
         };
-        let (group_fill, group_border) =
-            n.vis.cold.get().map_or((None, None), |c| (c.group_fill, c.group_border));
-        let grp_v = if group_fill.is_some() || group_border.is_some() {
+        let (group_fill, group_border, group_radius, hover_radius) =
+            n.vis.cold.get().map_or((None, None, None, None), |c| {
+                (c.group_fill, c.group_border, c.group_radius, c.hover_radius)
+            });
+        let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
             group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
         } else {
             0.0
         };
+        let radii = paint_tracks::resolve_radius(
+            radii,
+            (group_radius, grp_v),
+            (if focus_flat { None } else { hover_radius }, hov_v),
+            sc * s,
+        );
+        let shape = rounded_box_pt([r[0], r[1], w, h], radii, inv_s);
         let resolve_fill = |rest| {
             paint_tracks::replace_color(
                 rest,

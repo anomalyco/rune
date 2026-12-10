@@ -86,7 +86,7 @@ impl RuntimeCore {
                 }
             }
             let inherited_group = n.parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(0.0, |h| h.group);
-            let group_v = if v.group_fill.is_some() || v.group_border.is_some() {
+            let group_v = if v.group_fill.is_some() || v.group_border.is_some() || v.group_radius.is_some() {
                 group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, inherited_group)
             } else { 0.0 };
             let (base, fill_replace_w) = paint_tracks::replace_color(
@@ -117,10 +117,15 @@ impl RuntimeCore {
             if let Some(c) = paint_tracks::text_color(n) { colors[C_TEXT] = paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group).alpha_times(k); }
             // A group's hover lands its colour as the pointer moves, as a hover fill does.
             if v.group_color.is_some() { pointer[0] = pointer[0].max(group); }
-            if v.group_fill.is_some() || v.group_border.is_some() { pointer[0] = pointer[0].max(group_v); }
+            if v.group_fill.is_some() || v.group_border.is_some() || v.group_radius.is_some() { pointer[0] = pointer[0].max(group_v); }
             // Corners as they show: scaled with the element and everything it sits in.
             let sc = self.paint.inh_scratch.get(i).map_or(p.transform.scale.x, |h| h.scale);
-            let corners = p.radius.0.map(|r| r * sc);
+            let corners = paint_tracks::resolve_radius(
+                p.radius.0.map(|r| r * sc),
+                (v.group_radius, group_v),
+                (if focus_flat { None } else { v.hover_radius }, hov_v),
+                sc,
+            );
             let mut sizes = [0.0; 5];
             sizes[S_RADIUS] = corners[0];
             sizes[S_BORDER] = v.border_width();

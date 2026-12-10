@@ -460,6 +460,7 @@ impl RuntimeCore {
                         c.group_opacity.is_some()
                             || c.group_fill.is_some()
                             || c.group_border.is_some()
+                            || c.group_radius.is_some()
                             || c.group_color.is_some()
                     }));
             if tracks_group && crate::runtime::motion::props::group_focused(true, Some(f.path), n) {
