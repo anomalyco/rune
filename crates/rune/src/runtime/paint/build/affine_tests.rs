@@ -490,3 +490,162 @@ fn affine_layer_wgsl_validates_in_naga() {
     );
     validator.validate(&module).expect("validate affine_layer WGSL");
 }
+
+#[test]
+fn presence_scale_opacity_subtree_uses_single_affine_layer_with_invariant_inner_instances() {
+    use crate::render::{KIND_GLYPH, KIND_LAYER_END};
+    use crate::{RendererKind, Spring, SpringPair, TextStyle, Transition, col, text};
+
+    fn page_view(open: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col()
+            .key("root")
+            .size(320.0, 240.0)
+            .child(el().key("bg").absolute(0.0, 0.0).size(320.0, 240.0).fill(BLUE));
+        if *open {
+            root = root.child(
+                col()
+                    .key("detail")
+                    .absolute(0.0, 0.0)
+                    .size(320.0, 240.0)
+                    .padding(16.0)
+                    .gap(8.0)
+                    .fill(RED)
+                    .transition(
+                        Transition::opacity()
+                            .combined(Transition::scale(0.97))
+                            .springs(SpringPair::new(Spring::new(0.24, 0.0), Spring::new(0.20, 0.0))),
+                    )
+                    .child(text("Detail Page").key("title").font(TextStyle::new(16.0, 600.0)).color(Color::WHITE))
+                    .child(el().key("btn").size(120.0, 36.0).fill(Color::WHITE).hit()),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(false, page_view, (320.0, 240.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.update(|open, _| *open = true);
+
+    let mut first_inner: Option<Vec<Instance>> = None;
+    let mut observed_frames = 0usize;
+    let mut last_scale = 0.0f32;
+    let mut last_opacity = 0.0f32;
+    for step in 1..=12 {
+        rt.frame(1.0 / 60.0);
+        let detail = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("detail")).unwrap();
+        if detail.opacity <= 0.01 || detail.opacity >= 0.99 || (detail.scale - 1.0).abs() <= 1e-4 {
+            continue;
+        }
+        observed_frames += 1;
+        let layer_starts: Vec<usize> = rt
+            .instances
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, q)| (q.params[1] == KIND_LAYER).then_some(idx))
+            .collect();
+        assert_eq!(layer_starts.len(), 1, "step {step}: opacity + presence scale must fold into ONE layer");
+        let start = layer_starts[0];
+        let end = rt.instances[start + 1..]
+            .iter()
+            .position(|q| q.params[1] == KIND_LAYER_END)
+            .map(|rel| start + 1 + rel)
+            .expect("matching layer end");
+        let marker = rt.instances[start];
+        assert!(marker.is_affine_layer(), "step {step}: presence scale must emit affine layer");
+        assert!(approx(marker.border[0], detail.scale, 1e-4), "step {step}: affine sx matches ElementInfo::scale");
+        assert!(approx(marker.border[3], detail.scale, 1e-4), "step {step}: affine sy matches ElementInfo::scale");
+        assert!(approx(marker.fill[3], detail.opacity, 1e-4), "step {step}: folded opacity matches ElementInfo::opacity");
+        assert!(
+            rt.instances[start + 1..end].iter().any(|q| q.params[1] == KIND_GLYPH),
+            "step {step}: text inside GPU-scaled presence layer stays on crisp glyph atlas",
+        );
+
+        let inner = rt.instances[start + 1..end].to_vec();
+        if let Some(prev) = &first_inner {
+            assert_eq!(
+                inner.len(),
+                prev.len(),
+                "step {step}: inner instance count must stay invariant while opacity/scale animate",
+            );
+            for (k, (a, b)) in inner.iter().zip(prev.iter()).enumerate() {
+                assert_eq!(
+                    bytemuck::bytes_of(a),
+                    bytemuck::bytes_of(b),
+                    "step {step} inst {k}: inner instance bytes must be bit-identical across frames for LayerRenderSig reuse",
+                );
+            }
+            assert!(
+                (detail.scale - last_scale).abs() > 1e-4 || (detail.opacity - last_opacity).abs() > 1e-4,
+                "step {step}: transition must actually advance between sampled frames",
+            );
+        } else {
+            first_inner = Some(inner);
+        }
+        last_scale = detail.scale;
+        last_opacity = detail.opacity;
+
+        // Exact inverse-matrix hit testing on the scaled button inside the affine layer.
+        let btn = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("btn")).unwrap();
+        assert!(approx(btn.scale, detail.scale, 1e-4), "child ElementInfo::scale reflects hoisted presence scale");
+        let cx = btn.rect[0] + btn.rect[2] * 0.5;
+        let cy = btn.rect[1] + btn.rect[3] * 0.5;
+        assert!(rt.core().top_hit(cx, cy).is_some(), "step {step}: hit inside scaled button");
+    }
+    assert!(observed_frames >= 4, "must sample multiple animating transition frames, got {observed_frames}");
+
+    // Settle completely: affine layer drops away and inner rects/glyphs sit at the exact same pixels.
+    for _ in 0..180 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+        "settled detail page must emit zero isolated layers",
+    );
+    let inner_ref = first_inner.as_ref().unwrap();
+    // Skip the background sibling rect at index 0.
+    let settled_detail = &rt.instances[1..];
+    assert_eq!(settled_detail.len(), inner_ref.len(), "settled inner instance count matches cached layer");
+    for (k, (a, b)) in settled_detail.iter().zip(inner_ref.iter()).enumerate() {
+        assert_eq!(
+            bytemuck::bytes_of(a),
+            bytemuck::bytes_of(b),
+            "settled inst {k}: zero pixel jump between GPU-scaled layer and settled resting frame",
+        );
+    }
+
+    // CPU renderer must stay off GPU affine layers (`NeedsGpu::TurnedLayer` avoidance).
+    let mut cpu_rt = Runtime::new(false, page_view, (320.0, 240.0), Env::new(true, 1.0));
+    cpu_rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_rt.frame(0.0);
+    cpu_rt.update(|open, _| *open = true);
+    cpu_rt.frame(2.0 / 60.0);
+    assert!(
+        cpu_rt.instances.iter().all(|q| !q.is_affine_layer()),
+        "CPU renderer must not hoist presence scale onto GPU affine layer",
+    );
+}
+
+#[test]
+fn rotate_with_opacity_folds_into_single_layer() {
+    let mut rt = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(200.0, 200.0).child(
+                el().key("card")
+                    .absolute(40.0, 40.0)
+                    .size(80.0, 60.0)
+                    .fill(RED)
+                    .rotate(0.35)
+                    .opacity(0.6)
+                    .child(el().size(40.0, 30.0).fill(BLUE)),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let layers: Vec<&Instance> = rt.instances.iter().filter(|q| q.params[1] == KIND_LAYER).collect();
+    assert_eq!(layers.len(), 1, "rotate + opacity must fold into one isolated layer");
+    assert!(approx(layers[0].fill[3], 0.6, 1e-4), "folded opacity preserved: {}", layers[0].fill[3]);
+    assert!(layers[0].layer_transform().is_some(), "rotation transform preserved");
+}

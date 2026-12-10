@@ -118,6 +118,15 @@ impl SlotSync {
         (self.epoch_and_same.load(Ordering::Acquire) >> 32) as u32
     }
 
+    /// True iff no conflicting-epoch writer (held or in-flight) is currently outstanding on this
+    /// physical slot (`total_outstanding == same_epoch_outstanding`).
+    #[inline]
+    fn no_conflicting_writers(&self) -> bool {
+        let total = self.total_outstanding.load(Ordering::Acquire);
+        let same = self.epoch_and_same.load(Ordering::Acquire) as u32;
+        total == same
+    }
+
     /// True iff:
     /// 1. Zero conflicting unsubmitted or in-flight writers remain (`total == same` at `epoch`),
     /// 2. The most recent submission on this slot actually wrote `epoch` (`last_submitted_epoch == epoch`), AND
@@ -455,6 +464,14 @@ impl SlotMeta {
                 .sync
                 .as_ref()
                 .is_some_and(|s| s.is_confirmed(self.epoch))
+    }
+
+    /// True iff this physical slot has no conflicting-epoch held or in-flight writers.
+    #[inline]
+    pub fn has_no_conflicting_writers(&self) -> bool {
+        self.sync
+            .as_ref()
+            .is_none_or(|s| s.no_conflicting_writers())
     }
 
     /// Invalidates confirmation while retaining cached bytes and `sync` (for held encoders).

@@ -206,6 +206,10 @@ impl Renderer {
             if let Some(blur) = &target.blur {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }
+            target.encoded_submit_gen.store(
+                self.layers.submit_gen.load(std::sync::atomic::Ordering::Acquire),
+                std::sync::atomic::Ordering::Release,
+            );
             target.encoded.store(true, std::sync::atomic::Ordering::Release);
         }
     }

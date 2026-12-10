@@ -477,6 +477,11 @@ impl LayerSlabs {
         matches!(&self.storage, SlabStorage::Allocated(a) if a.proj_meta.get(slot as usize).is_some_and(|m| m.is_confirmed_for(ctx)))
     }
 
+    #[inline]
+    pub fn projection_has_no_conflicting_writers(&self, slot: u32) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(a) if a.proj_meta.get(slot as usize).is_some_and(SlotMeta::has_no_conflicting_writers))
+    }
+
     /// Resets cached identity for a recycled physical target/slot while retaining `SlotSync`.
     #[inline]
     pub fn reset_slot(&mut self, slot: u32) {

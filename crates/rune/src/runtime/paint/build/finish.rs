@@ -333,7 +333,7 @@ impl RuntimeCore {
             }
             let n = &self.tree.nodes[i];
             let mut dy = pinh.dy;
-            let snap_off = snap_disabled || turn_index != 0;
+            let snap_off = snap_disabled || (turn_index != 0 && !node_turn.is_some_and(|t| t.axis_aligned_scale));
             let mut next_rigid = pinh.rigid;
             let mut next_cold = *pcold;
             if let Some(crate::el::PaintContain::Origin(o)) = n.vis.cold.get().and_then(|c| c.paint_contain) {

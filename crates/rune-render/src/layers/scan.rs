@@ -49,9 +49,10 @@ impl Target {
     #[inline]
     pub fn invalidate_render_reuse(&mut self) {
         self.rendered_sig = None;
+        self.rendered_image_mask = 0;
         self.skip_render = false;
-        self.encoded
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.encoded.store(false, std::sync::atomic::Ordering::Release);
+        self.encoded_submit_gen.store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -70,6 +71,7 @@ impl Layers {
         if self.image_content_gen == 0 {
             self.image_content_gen = 1;
         }
+        self.bump_all_image_content_versions();
         for t in self.targets.iter_mut().flatten() {
             if t.rendered_sig.is_some_and(|s| s.image_gen != 0) {
                 t.invalidate_render_reuse();
@@ -429,12 +431,19 @@ impl Renderer {
                 if !(l.frame[2] > l.frame[0] && l.frame[3] > l.frame[1]) {
                     [0.0; 4]
                 } else {
-                    [
+                    let clamped = [
                         (e[0] - grow).max(l.frame[0] - grow - rx),
                         (e[1] - grow).max(l.frame[1] - grow - ry),
                         (e[2] + grow).min(l.frame[2] + grow + rx),
                         (e[3] + grow).min(l.frame[3] + grow + ry),
-                    ]
+                    ];
+                    if clamped[2] > clamped[0] && clamped[3] > clamped[1] && grow == 0.0 && rx == 0.0 && ry == 0.0
+                        && e[0] >= 0.0 && e[1] >= 0.0 && e[2] <= viewport.0 as f32 && e[3] <= viewport.1 as f32
+                    {
+                        e
+                    } else {
+                        clamped
+                    }
                 }
             } else {
                 let c = [
@@ -514,7 +523,7 @@ impl Renderer {
         index: usize,
         rect: [f32; 4],
         instances: &[Instance],
-    ) -> Option<LayerRenderSig> {
+    ) -> Option<(LayerRenderSig, u64)> {
         let l = self.layers.plan[index];
         if l.cache.is_some()
             || !l.blur.is_finite()
@@ -588,7 +597,12 @@ impl Renderer {
             super::super::damaged::mix_words(&mut child_h1, &mut child_h2, &words);
         }
         let slice = &instances[start..end];
-        let has_images = slice.iter().any(|i| i.kind() == Some(Kind::Image));
+        let mut image_mask = 0u64;
+        for inst in slice {
+            if inst.kind() == Some(Kind::Image) {
+                image_mask |= 1u64 << (inst.params[0] as usize).min(63);
+            }
+        }
         let (mut h1, mut h2) = super::super::damaged::hash_instances(slice);
         super::super::damaged::mix_words(
             &mut h1,
@@ -605,24 +619,26 @@ impl Renderer {
                 | LayerRenderSig::format_and_srgb_bits(self.layer_format(), self.srgb_blend),
         )
         .expect("0x80 sentinel is non-zero");
-        Some(LayerRenderSig {
-            rect_bits: super::super::damaged::f32x4_bits(rect),
-            blur_bits: super::super::damaged::f32_bits(l.blur),
-            flags,
-            fade_stops: [
-                super::super::damaged::f32_bits(self.fade_stops[0]),
-                super::super::damaged::f32_bits(self.fade_stops[1]),
-            ],
-            bindings: self.layers.bindings,
-            atlas_gen: self.layers.atlas_content_gen,
-            image_gen: if has_images {
-                self.layers.image_content_gen
-            } else {
-                0
+        Some((
+            LayerRenderSig {
+                rect_bits: super::super::damaged::f32x4_bits(rect),
+                blur_bits: super::super::damaged::f32_bits(l.blur),
+                flags,
+                fade_stops: [
+                    super::super::damaged::f32_bits(self.fade_stops[0]),
+                    super::super::damaged::f32_bits(self.fade_stops[1]),
+                ],
+                bindings: self.layers.bindings,
+                atlas_gen: self.layers.atlas_content_gen,
+                image_gen: self
+                    .layers
+                    .page_bindings
+                    .image_content_hash(image_mask, self.layers.image_content_gen),
+                len: slice.len() as u32,
+                hash: (h1, h2),
             },
-            len: slice.len() as u32,
-            hash: (h1, h2),
-        })
+            image_mask,
+        ))
     }
 
     fn ancestor_skip_render(&self, index: usize) -> bool {
@@ -645,12 +661,36 @@ impl Renderer {
     /// Marks uncached isolated targets whose exact encoded content fingerprint matches this
     /// frame (and their nested uncached descendants) with `skip_render = true` so fading or
     /// transforming unchanged control trees reuse their existing offscreen texture.
+    #[inline]
+    fn target_render_confirmed(
+        t: &Target,
+        slot: u32,
+        ctx: descriptor::DescriptorCtx,
+        slabs: &slab::LayerSlabs,
+        submit_gen: u64,
+        unsubmitted_flush: bool,
+        host_lost: bool,
+    ) -> bool {
+        let encoded_gen = t.encoded_submit_gen.load(std::sync::atomic::Ordering::Acquire);
+        let submitted_in_order = encoded_gen != 0
+            && encoded_gen < submit_gen
+            && !unsubmitted_flush
+            && !host_lost
+            && t.encoded_lost_gen == ctx.lost_gen
+            && t.encoded_error_gen == ctx.error_gen
+            && slabs.projection_has_no_conflicting_writers(slot);
+        submitted_in_order || slabs.projection_is_confirmed(slot, ctx)
+    }
+
     pub fn update_layer_render_reuse(
         &mut self,
         instances: &[Instance],
         staging: &rune_staging::Staging,
     ) {
         let ctx = self.descriptor_ctx(staging);
+        let submit_gen = self.layers.submit_gen.load(std::sync::atomic::Ordering::Acquire);
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
+        let host_lost = self.host_hooks.as_ref().is_some_and(|h| h.is_lost());
         for index in 0..self.layers.plan.len() {
             let Some(Disposition::Render { rect, cache: None }) =
                 self.layers.planner.dispositions.get(index).copied()
@@ -666,21 +706,27 @@ impl Renderer {
                 }
                 continue;
             }
-            let sig = self.compute_layer_render_sig(index, rect, instances);
+            let sig_and_mask = self.compute_layer_render_sig(index, rect, instances);
             let layers = &mut self.layers;
             if let Some(t) = layers.targets[index].as_mut() {
-                if let Some(sig) = sig
-                    && t.rendered_sig == Some(sig)
+                let (sig, image_mask) = match sig_and_mask {
+                    Some((s, m)) => (Some(s), m),
+                    None => (None, 0),
+                };
+                if sig.is_some()
+                    && t.rendered_sig == sig
                     && t.encoded.load(std::sync::atomic::Ordering::Acquire)
-                    && layers
-                        .slabs
-                        .projection_is_confirmed(t.slab_slot.index(), ctx)
+                    && Self::target_render_confirmed(t, t.slab_slot.index(), ctx, &layers.slabs, submit_gen, unsubmitted_flush, host_lost)
                 {
                     t.skip_render = true;
                 } else {
                     t.skip_render = false;
                     t.rendered_sig = sig;
+                    t.rendered_image_mask = image_mask;
+                    t.encoded_lost_gen = ctx.lost_gen;
+                    t.encoded_error_gen = ctx.error_gen;
                     t.encoded.store(false, std::sync::atomic::Ordering::Release);
+                    t.encoded_submit_gen.store(0, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -700,63 +746,52 @@ impl Renderer {
         let atlas_gen = self.layers.atlas_content_gen;
         let image_gen = self.layers.image_content_gen;
         let ctx = self.descriptor_ctx(staging);
+        let submit_gen = self.layers.submit_gen.load(std::sync::atomic::Ordering::Acquire);
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
+        let host_lost = self.host_hooks.as_ref().is_some_and(|h| h.is_lost());
         for index in 0..self.layers.plan.len() {
             match self.layers.planner.dispositions.get(index).copied() {
                 Some(Disposition::Cached { .. }) => {
                     let layers = &mut self.layers;
                     if let Some(t) = layers.targets[index].as_ref() {
-                        layers.slabs.reupload_quad_if_unconfirmed(
-                            t.slab_slot.index(),
-                            ctx,
-                            &mut layers.descriptor_commit,
-                        );
+                        layers.slabs.reupload_quad_if_unconfirmed(t.slab_slot.index(), ctx, &mut layers.descriptor_commit);
                     }
                 }
                 Some(Disposition::Render { cache: None, .. }) => {
                     let ancestor_skip = self.ancestor_skip_render(index);
                     let layers = &mut self.layers;
-                    let Some(t) = layers.targets[index].as_mut() else {
-                        continue;
-                    };
+                    let Some(t) = layers.targets[index].as_mut() else { continue; };
                     let slot = t.slab_slot.index();
-                    let proj_confirmed = layers.slabs.projection_is_confirmed(slot, ctx);
+                    let confirmed = Self::target_render_confirmed(t, slot, ctx, &layers.slabs, submit_gen, unsubmitted_flush, host_lost);
                     if ancestor_skip {
                         t.skip_render = true;
                     } else {
+                        let expected_img = layers.page_bindings.image_content_hash(t.rendered_image_mask, image_gen);
                         let valid = t.rendered_sig.is_some_and(|sig| {
                             sig.matches_format_and_srgb(format, srgb_blend)
                                 && sig.fade_stops == fade_stops
                                 && sig.bindings == bindings
                                 && sig.atlas_gen == atlas_gen
-                                && (sig.image_gen == 0 || sig.image_gen == image_gen)
+                                && sig.image_gen == expected_img
                         });
-                        if valid && proj_confirmed {
+                        if valid && confirmed {
                             t.skip_render = t.encoded.load(std::sync::atomic::Ordering::Acquire);
                         } else if valid {
                             t.skip_render = false;
                             t.encoded.store(false, std::sync::atomic::Ordering::Release);
+                            t.encoded_submit_gen.store(0, std::sync::atomic::Ordering::Release);
                         } else {
                             t.invalidate_render_reuse();
                         }
                     }
                     if !t.skip_render {
-                        layers.slabs.reupload_projection_if_unconfirmed(
-                            slot,
-                            ctx,
-                            &mut layers.descriptor_commit,
-                        );
+                        layers.slabs.reupload_projection_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
                     }
-                    layers.slabs.reupload_quad_if_unconfirmed(
-                        slot,
-                        ctx,
-                        &mut layers.descriptor_commit,
-                    );
+                    layers.slabs.reupload_quad_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
                 }
                 _ => {}
             }
         }
-        self.layers
-            .slabs
-            .flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
+        self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
     }
 }

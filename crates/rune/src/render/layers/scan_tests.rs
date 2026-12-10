@@ -172,3 +172,255 @@ fn gpu_empty_fractional_clips_emit_zero_pixels_and_subpixel_clips_render() {
         &sub_px[at..at + 4]
     );
 }
+
+#[test]
+fn presence_scale_opacity_and_overshoot_reuse_layer_target_with_zero_extra_passes() {
+    use crate::{Color, Cx, El, Env, Runtime, Spring, SpringPair, TextStyle, Transition, col, el, text};
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (w, h) = (320u32, 240u32);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col()
+            .key("root")
+            .size(320.0, 240.0)
+            .child(el().absolute(0.0, 0.0).size(320.0, 240.0).fill(Color { r: 0.1, g: 0.15, b: 0.25, a: 1.0 }));
+        if *open {
+            root = root.child(
+                col()
+                    .key("detail")
+                    .absolute(0.0, 0.0)
+                    .size(320.0, 240.0)
+                    .padding(16.0)
+                    .gap(8.0)
+                    .fill(Color { r: 0.85, g: 0.2, b: 0.2, a: 1.0 })
+                    .transition(
+                        Transition::opacity()
+                            .combined(Transition::scale(0.97))
+                            .springs(SpringPair::new(Spring::new(0.24, 0.0), Spring::new(0.20, 0.0))),
+                    )
+                    .child(text("Title").font(TextStyle::new(16.0, 600.0)).color(Color::WHITE))
+                    .child(el().size(100.0, 40.0).fill(Color { r: 0.2, g: 0.7, b: 0.3, a: 1.0 })),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(false, view, (w as f32, h as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|open, _| *open = true);
+
+    let mut encoded_first = false;
+    let mut reused_frames = 0usize;
+    for step in 1..=12 {
+        rt.frame(1.0 / 60.0);
+        if !rt.instances.iter().any(|i| i.is_affine_layer()) {
+            continue;
+        }
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
+        if !encoded_first {
+            assert_eq!(renderer.layer_stats().extra_passes, 1, "first affine scale+opacity frame encodes once");
+            encoded_first = true;
+        } else {
+            assert_eq!(
+                renderer.layer_stats().extra_passes,
+                0,
+                "step {step}: animating opacity + scale must reuse cached layer target (extra_passes == 0)",
+            );
+            reused_frames += 1;
+        }
+        // Pipelined submit WITHOUT waiting on `device.poll(wait_indefinitely)`.
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0; 4]);
+        renderer.submit(&gpu.queue, enc);
+    }
+    assert!(encoded_first && reused_frames >= 4, "must verify pipelined reuse across >=4 frames, got {reused_frames}");
+
+    // Spring overshoot (`scale > 1.0`, e.g. 1.004 -> 1.001) must NOT shrink viewport-bounded `vis`
+    // and break `LayerRenderSig.rect_bits`.
+    let make_overshoot = |k: f32, alpha: f32| {
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+        let lt = LayerTransform::Affine([k, 0.0, 0.0, k, cx - k * cx, cy - k * cy]);
+        vec![
+            Instance::begin_layer([0.0, 0.0, w as f32, h as f32], NO_CLIP, LayerSpec { opacity: alpha, ..Default::default() })
+                .with_layer_transform(lt),
+            clipped_rect([0.0, 0.0, w as f32, h as f32], NO_CLIP, RED),
+            Instance::end_layer(),
+        ]
+    };
+    let mut atlas = Atlas::new();
+    let f0 = make_overshoot(0.97, 0.4);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f0, (w, h));
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0; 4]);
+    renderer.submit(&gpu.queue, enc);
+
+    for (k, alpha) in [(1.004f32, 0.85), (1.002, 0.92), (1.001, 0.97)] {
+        let f = make_overshoot(k, alpha);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f, (w, h));
+        assert_eq!(
+            renderer.layer_stats().extra_passes,
+            0,
+            "overshoot scale={k} opacity={alpha} must keep LayerRenderSig stable",
+        );
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0; 4]);
+        renderer.submit(&gpu.queue, enc);
+    }
+
+    // Held unsubmitted encoder must still fail closed (`extra_passes == 1`).
+    let f_new = vec![
+        Instance::begin_layer([0.0, 0.0, w as f32, h as f32], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        clipped_rect([0.0, 0.0, w as f32, h as f32], NO_CLIP, [0.0, 0.8, 0.2, 1.0]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f_new, (w, h));
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    let mut enc_held = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_held, &target.view, [0.0; 4]);
+    let f_new_fade = vec![
+        Instance::begin_layer([0.0, 0.0, w as f32, h as f32], NO_CLIP, LayerSpec { opacity: 0.75, ..Default::default() }),
+        clipped_rect([0.0, 0.0, w as f32, h as f32], NO_CLIP, [0.0, 0.8, 0.2, 1.0]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f_new_fade, (w, h));
+    assert_eq!(renderer.layer_stats().extra_passes, 1, "unsubmitted held encoder must fail closed");
+    drop(enc_held);
+}
+
+#[test]
+fn per_page_image_upload_invalidates_only_layers_sampling_that_page() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (w, h) = (64u32, 64u32);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+
+    // Fill page 0 with four 512x512 tiles so the next image lands on page 1.
+    let p0_tiles: Vec<Pixels> = (0..4)
+        .map(|_| {
+            let p = Pixels::new();
+            p.set(512, 512, [20, 40, 60, 255].repeat(512 * 512));
+            p
+        })
+        .collect();
+    let mut p0_placed = None;
+    for p in &p0_tiles {
+        let pl = images.place(p, [512.0; 2]).expect("place on page 0");
+        assert_eq!(pl.page, 0);
+        p0_placed = Some(pl);
+    }
+    let p0_placed = p0_placed.unwrap();
+
+    let p1 = Pixels::new();
+    p1.set(4, 4, [200, 10, 10, 255].repeat(16));
+    let p1_placed = images.place(&p1, [4.0, 4.0]).expect("place on page 1");
+    assert_eq!(p1_placed.page, 1);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+
+    let make_layer = |alpha: f32| {
+        vec![
+            Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec { opacity: alpha, ..Default::default() }),
+            Instance {
+                rect: [4.0, 4.0, 32.0, 32.0],
+                radii: [0.0; 4],
+                fill: [0.0, 0.0, 0.0, 1.0],
+                border: [0.0; 4],
+                params: [p0_placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+                uv: p0_placed.rect.map(|v| v as f32),
+                clip: NO_CLIP,
+                fade: [0; 4],
+            },
+            Instance::end_layer(),
+        ]
+    };
+
+    // Frame 0: cold encode layer referencing only page 0.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_layer(0.4), (w, h));
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0; 4]);
+    renderer.submit(&gpu.queue, enc);
+
+    // Mutate and upload ONLY page 1: page-0 layer MUST still reuse (`extra_passes == 0`).
+    p1.set(4, 4, [10, 220, 10, 255].repeat(16));
+    let p1_again = images.place(&p1, [4.0, 4.0]).expect("replace on page 1");
+    assert_eq!(p1_again.page, 1);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_layer(0.7), (w, h));
+    assert_eq!(
+        renderer.layer_stats().extra_passes,
+        0,
+        "upload to unrelated image page 1 must not invalidate layer sampling only page 0",
+    );
+
+    // Mutate and upload page 0: page-0 layer MUST invalidate (`extra_passes == 1`).
+    p0_tiles[3].set(512, 512, [90, 10, 200, 255].repeat(512 * 512));
+    let p0_again = images.place(&p0_tiles[3], [512.0; 2]).expect("replace on page 0");
+    assert_eq!(p0_again.page, 0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_layer(0.85), (w, h));
+    assert_eq!(
+        renderer.layer_stats().extra_passes,
+        1,
+        "upload to sampled image page 0 must invalidate layer reuse",
+    );
+}
+
+#[test]
+fn gpu_affine_presence_scale_reused_layer_matches_cold_reference_pixels() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (w, h) = (64u32, 64u32);
+    let format = OFFSCREEN_FORMAT;
+    let target = Offscreen::with_format(&gpu.device, w, h, format);
+    let mut atlas = Atlas::new();
+
+    let make_frame = |k: f32, alpha: f32| {
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+        let lt = LayerTransform::Affine([k, 0.0, 0.0, k, cx - k * cx, cy - k * cy]);
+        vec![
+            clipped_rect([0.0, 0.0, w as f32, h as f32], NO_CLIP, [0.1, 0.2, 0.4, 1.0]),
+            Instance::begin_layer([4.0, 4.0, 56.0, 56.0], NO_CLIP, LayerSpec { opacity: alpha, ..Default::default() })
+                .with_layer_transform(lt),
+            clipped_rect([4.0, 4.0, 56.0, 56.0], NO_CLIP, [0.9, 0.25, 0.15, 1.0]),
+            clipped_rect([16.0, 16.0, 32.0, 32.0], NO_CLIP, [0.15, 0.85, 0.3, 1.0]),
+            Instance::end_layer(),
+        ]
+    };
+
+    let render_px = |r: &mut Renderer, atlas: &mut Atlas, inst: &[Instance]| -> Vec<u8> {
+        r.prepare(&gpu.device, &gpu.queue, atlas, inst, (w, h));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &target.view, [0.0; 4]);
+        target.copy(&mut enc);
+        r.submit(&gpu.queue, enc);
+        target.read(&gpu.device)
+    };
+
+    let mut warm = Renderer::new(&gpu.device, format);
+    warm.attach_gpu(&gpu);
+    let _first_px = render_px(&mut warm, &mut atlas, &make_frame(0.95, 0.4));
+    assert_eq!(warm.layer_stats().extra_passes, 1);
+
+    // Second frame animates both scale and opacity: reuses offscreen target and matches cold render.
+    let f2 = make_frame(0.98, 0.75);
+    warm.prepare(&gpu.device, &gpu.queue, &mut atlas, &f2, (w, h));
+    assert_eq!(warm.layer_stats().extra_passes, 0, "affine scale+opacity transition must reuse target");
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    warm.draw(&mut enc, &target.view, [0.0; 4]);
+    target.copy(&mut enc);
+    warm.submit(&gpu.queue, enc);
+    let reused_px = target.read(&gpu.device);
+
+    let mut cold = Renderer::new(&gpu.device, format);
+    cold.attach_gpu(&gpu);
+    let cold_px = render_px(&mut cold, &mut atlas, &f2);
+    let max_diff = reused_px.iter().zip(&cold_px).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+    assert!(max_diff <= 1, "reused affine layer drifted from cold reference by {max_diff} LSB");
+}

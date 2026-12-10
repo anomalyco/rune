@@ -27,6 +27,7 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(2) var images: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
+@group(0) @binding(4) var image_sampler: sampler;
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -119,16 +120,22 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     if (scaled) {
         p = p * span / i.rect.zw;
     }
-    let local = p - vec2<f32>(0.5);
-    let base = floor(local);
-    let f = local - base;
-    let t0 = vec2<i32>(base);
     let additive = i.params.x == 1.0;
-    let color = mix(
-        mix(affine_texel(t0, span, additive), affine_texel(t0 + vec2<i32>(1, 0), span, additive), f.x),
-        mix(affine_texel(t0 + vec2<i32>(0, 1), span, additive), affine_texel(t0 + vec2<i32>(1, 1), span, additive), f.x),
-        f.y,
-    );
+    var color: vec4<f32>;
+    if (!additive && all(p >= vec2<f32>(0.5)) && all(p <= span - vec2<f32>(0.5))) {
+        let dims = vec2<f32>(textureDimensions(images, 0));
+        color = textureSampleLevel(images, image_sampler, p / dims, 0.0);
+    } else {
+        let local = p - vec2<f32>(0.5);
+        let base = floor(local);
+        let f = local - base;
+        let t0 = vec2<i32>(base);
+        color = mix(
+            mix(affine_texel(t0, span, additive), affine_texel(t0 + vec2<i32>(1, 0), span, additive), f.x),
+            mix(affine_texel(t0 + vec2<i32>(0, 1), span, additive), affine_texel(t0 + vec2<i32>(1, 1), span, additive), f.x),
+            f.y,
+        );
+    }
     return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * affine_hole_alpha(screen, i.radii);
 }
 "#;

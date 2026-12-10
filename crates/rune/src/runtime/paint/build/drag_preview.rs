@@ -595,12 +595,13 @@ impl RuntimeCore {
             };
             let mut screen_r = [r[0], r[1], r[2].max(r[0]), r[3].max(r[1])];
             if let Some(t) = node_turn { screen_r = t.bbox(screen_r); }
+            let mut turned_layer_idx = None;
             if let Some(lt) = own_turn {
                 if !node_turn.is_some_and(Turn::is_singular) {
-                    open_turned_layer(
+                    turned_layer_idx = Some(open_turned_layer(
                         &mut self.instances, &mut layers, (i, self.surfaces.len()), [r[0], r[1], w, h],
                         lt, (&mut clip, &mut fade, &mut fade_origin, &mut rounded),
-                    );
+                    ));
                 } else {
                     (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
                 }
@@ -621,7 +622,7 @@ impl RuntimeCore {
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
-                dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn,
+                dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn, turned_layer_idx,
                 node_turn: node_turn.as_ref(), next, scale_motion: ScaleMotion::Still, vp,
                 paint_state_hash: 0, glyph_count, clip: &mut clip, fade: &mut fade,
                 fade_origin: &mut fade_origin, rounded: &mut rounded, isolate: &mut isolate,
