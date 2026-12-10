@@ -22,7 +22,7 @@ use super::web_math::in_canvas::{
     InCanvasManager, PendingWebOverlay, WebOverlayDefaults,
     compose::{build_window_instances, composite_bgra_over, padded_shadow_bounds_px},
 };
-use super::{Running, Wake, after, input};
+use super::{Running, Wake, after, input, web_math};
 
 thread_local! {
     static OPENED_WAKE: RefCell<Option<EventLoopProxy<Wake>>> = const { RefCell::new(None) };
