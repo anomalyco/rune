@@ -83,6 +83,31 @@ impl VirtualList {
         self.pinned_fill = fill;
     }
 
+    /// Monotonic counter incremented whenever row keys change, append, splice, or park.
+    #[inline]
+    pub(crate) fn keys_gen(&self) -> u64 {
+        self.keys_gen
+    }
+
+    /// Monotonic counter incremented whenever mounted window bounds, padding, viewport, top,
+    /// cross-axis width, overscan policy, or sticky-header configuration changes.
+    #[inline]
+    pub(crate) fn layout_gen(&self) -> u64 {
+        self.layout_gen
+    }
+
+    /// Monotonic counter incremented whenever row extents, gap, or default estimate change.
+    #[inline]
+    pub(crate) fn extents_gen(&self) -> u64 {
+        self.extents.extents_gen()
+    }
+
+    /// Inter-row main-axis gap in logical points.
+    #[inline]
+    pub(crate) fn gap_pt(&self) -> f32 {
+        self.gap
+    }
+
     /// Extends a bottom-pinned list's `full_start` upward toward `full_end.saturating_sub(floor)`
     /// only while the mounted span `start..full_end` stays within
     /// `(viewport * (1.0 + overscan_vp())).max(PINNED_FLOOR_MIN_PX)`.
@@ -263,7 +288,18 @@ impl VirtualList {
             if !shown.contains(key) { shown.insert(key.clone()); }
         }
         self.shown = shown;
-        self.mounted = self.indexed.then(|| Mounted::of(self));
+        let next_mounted = self.indexed.then(|| Mounted::of(self));
+        let geom = (
+            norm_f32_bits(self.viewport),
+            norm_f32_bits(self.top),
+            norm_f32_bits(self.pad_top),
+            norm_f32_bits(self.pad_bottom),
+        );
+        if self.mounted != next_mounted || self.last_committed_geom != Some(geom) {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+            self.last_committed_geom = Some(geom);
+        }
+        self.mounted = next_mounted;
         if self.pinned_fill == PinnedFill::Verifying {
             self.pinned_fill = if self.viewport > 0.0 && self.unfilled(self.max_offset(), true) > 0 {
                 PinnedFill::Deferred
@@ -310,6 +346,9 @@ impl VirtualList {
         self.reported_visible = None;
         self.mounted = None;
         self.pinned_fill = PinnedFill::Settled;
+        self.keys_gen = self.keys_gen.wrapping_add(1);
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+        self.last_committed_geom = None;
         self.row_reads = Default::default();
         self.heights_cache.drop_reconcile_callbacks();
         self.heights_cache.commit_restored();

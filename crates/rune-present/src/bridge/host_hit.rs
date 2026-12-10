@@ -113,6 +113,7 @@ impl PresentBridge {
         );
         splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
         self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
+        self.note_rearm_commit_advanced();
         self.last_composited_frame_id = Some(frame.frame_id);
         self.update_gauge();
     }
@@ -587,7 +588,7 @@ impl PresentBridge {
     /// holds zero retained layers, pending confirmations, or undrained feedback/fences so
     /// `PaintState::present` can drop back to `None` (joining any background thread cleanly).
     pub fn rest(&mut self, idle_rest: bool) -> bool {
-        self.wants_lazy_pose_arm = false;
+        self.clear_lazy_pose_arm();
         self.reset_pose_to_full_quiet();
         self.prev_contents.clear();
         if self.prev_contents.capacity() > 16 {
@@ -656,7 +657,7 @@ impl PresentBridge {
         self.committed.clear();
         self.committed_order.clear();
         self.prune_retired_generations(true);
-        self.wants_lazy_pose_arm = false;
+        self.clear_lazy_pose_arm();
         self.reset_pose_to_full_quiet();
         self.has_base_stream = false;
         self.last_composited_frame_id = None;

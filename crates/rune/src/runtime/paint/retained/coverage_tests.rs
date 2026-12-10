@@ -599,8 +599,8 @@ fn descendant_virtual_list_strips_spacer_padding_and_blocks_pose_while_scroll_fa
     let content = rt.present_layer_content(RetainedLayerId(8)).unwrap();
     let cov = content.painted_coverage;
     assert!(
-        cov.has_pose_blocking_descendants,
-        "descendant virtual_rows list must mark has_pose_blocking_descendants"
+        !cov.has_pose_blocking_descendants && content.virtual_window.is_some(),
+        "single settled vertical virtual_rows list must attach a VirtualWindowCertificate"
     );
     assert!(
         cov.painted_interval.min_y > 1_500.0 && cov.painted_interval.max_y < 4_500.0,
@@ -610,10 +610,10 @@ fn descendant_virtual_list_strips_spacer_padding_and_blocks_pose_while_scroll_fa
     {
         let bridge = rt.core().paint.present.as_deref().unwrap();
         let frame = bridge.latest_frame().unwrap();
-        assert_eq!(
-            bridge.plan_arm_single_layer(&frame, [260, 200], 1, 1),
-            Err(PoseRejectReason::UnsupportedSubtree)
-        );
+        let (armed, _) = bridge
+            .plan_arm_single_layer(&frame, [260, 200], 1, 1)
+            .expect("settled single vertical virtual_rows list must arm within its certificate");
+        assert!(armed.virtual_window.is_some());
     }
 
     // 2. Scrollport carrying `.scroll_fade(...)` at `offset == 0` MUST fall back immediately with

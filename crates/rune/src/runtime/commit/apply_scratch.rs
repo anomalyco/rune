@@ -63,9 +63,33 @@ pub(crate) struct ApplyScratch {
     /// `Scene::mutation_gen()` observed at the end of the previous `apply`, guarding
     /// `assume_old_present` against external mutations through `Runtime::scene`.
     pub(in crate::runtime) last_apply_scene_gen: Option<u64>,
+    /// Commit-registered virtual-list ownership per enclosing scroll viewport (`scroll_path`).
+    pub(in crate::runtime) virtual_scroll_owners: HashMap<NodeId, VirtualScrollOwner>,
+}
+
+/// Registered virtual-list ownership for a scroll viewport (`scroll_path`), populated at commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum VirtualScrollOwner {
+    /// Exactly one live non-nested `virtual_rows` / `virtualize` child list is owned by this viewport.
+    Single {
+        list_id: NodeId,
+        list_path: Rc<str>,
+    },
+    /// Multiple virtual lists, a nested virtual list, or a `virtual_items` container share or sit
+    /// beneath this scroll viewport (fail-closed against `PoseOnly`).
+    Invalid,
 }
 
 impl CommitState {
+    /// Returns the commit-registered virtual-list owner entry for scroll viewport `scroll_id`.
+    #[inline]
+    pub(in crate::runtime) fn virtual_scroll_owner(
+        &self,
+        scroll_id: NodeId,
+    ) -> Option<&VirtualScrollOwner> {
+        self.apply_scratch.virtual_scroll_owners.get(&scroll_id)
+    }
+
     #[inline]
     pub(in crate::runtime) fn summary_ready_for_apply(
         &self,
@@ -139,6 +163,7 @@ impl ApplyScratch {
         self.prev_summary.rest();
         self.next_summary.rest_clear();
         shrink_set(&mut self.entering_ids, 16);
+        crate::runtime::rest::shrink_map(&mut self.virtual_scroll_owners, 16);
     }
 
     pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
@@ -167,8 +192,90 @@ impl ApplyScratch {
             + self.released_layouts.capacity() * size_of::<Option<(NodeId, crate::text::LayoutId)>>()
             + self.pruned.capacity() * size_of::<Node>()
             + self.entering_ids.capacity() * size_of::<NodeId>()
+            + self.virtual_scroll_owners.capacity()
+                * (size_of::<(NodeId, VirtualScrollOwner)>() + 1)
             + self.prev_summary.estimated_bytes()
             + self.next_summary.estimated_bytes()
+    }
+}
+
+impl RuntimeCore {
+    /// Rebuilds the commit-time `scroll_path -> VirtualScrollOwner` registry for all live
+    /// `virtual_rows` / `virtualize` lists and `virtual_items` containers in `0..present_len`.
+    pub(in crate::runtime) fn sync_virtual_scroll_owners(&mut self, present_len: usize) {
+        self.commit.apply_scratch.virtual_scroll_owners.clear();
+        if self.commit.virtuals.is_empty() && self.commit.virtual_items.is_empty() {
+            return;
+        }
+        let nodes = &self.tree.nodes[..present_len.min(self.tree.nodes.len())];
+        let owners = &mut self.commit.apply_scratch.virtual_scroll_owners;
+        for (list_path, v) in &self.commit.virtuals {
+            let Some(&list_id) = self.tree.path_ids.get(list_path.as_str()) else {
+                continue;
+            };
+            let Some(&li) = self.tree.node_index.get(&list_id) else {
+                continue;
+            };
+            let Some(ln) = nodes.get(li) else {
+                continue;
+            };
+            if ln.id != list_id || ln.hidden || !ln.virtual_list() {
+                continue;
+            }
+            let resolved_scroll = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
+            let mut cur = Some(li);
+            while let Some(idx) = cur {
+                if nodes[idx].scroll.is_some() {
+                    let sid = nodes[idx].id;
+                    if Some(sid) == resolved_scroll && idx != li && !v.nested {
+                        match owners.entry(sid) {
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let rc = ln
+                                    .path
+                                    .as_rc()
+                                    .cloned()
+                                    .unwrap_or_else(|| Rc::from(list_path.as_str()));
+                                e.insert(VirtualScrollOwner::Single {
+                                    list_id,
+                                    list_path: rc,
+                                });
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                *e.get_mut() = VirtualScrollOwner::Invalid;
+                            }
+                        }
+                    } else {
+                        owners.insert(sid, VirtualScrollOwner::Invalid);
+                    }
+                }
+                cur = nodes[idx].parent();
+            }
+            if let Some(sid) = resolved_scroll
+                && !owners.contains_key(&sid)
+            {
+                owners.insert(sid, VirtualScrollOwner::Invalid);
+            }
+        }
+        for item_path in self.commit.virtual_items.keys() {
+            let Some(&ii) = self
+                .tree
+                .path_ids
+                .get(item_path)
+                .and_then(|id| self.tree.node_index.get(id))
+            else {
+                continue;
+            };
+            if ii >= nodes.len() || nodes[ii].hidden {
+                continue;
+            }
+            let mut cur = Some(ii);
+            while let Some(idx) = cur {
+                if nodes[idx].scroll.is_some() {
+                    owners.insert(nodes[idx].id, VirtualScrollOwner::Invalid);
+                }
+                cur = nodes[idx].parent();
+            }
+        }
     }
 }
 

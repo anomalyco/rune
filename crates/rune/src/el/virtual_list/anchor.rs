@@ -308,7 +308,9 @@ impl VirtualList {
                 .map(f64::from);
             builder.push(explicit);
         }
+        let prev_ext_gen = self.extents.extents_gen();
         self.extents = builder.finish(f64::from(self.estimate), f64::from(self.gap));
+        self.extents.advance_extents_gen_from(prev_ext_gen);
         self.heights_cache.clear_reconcile();
         debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
     }
@@ -570,6 +572,8 @@ impl VirtualList {
                 Some(remap_boundary(h, range.start, range.end, added))
             }
         });
+        self.keys_gen = self.keys_gen.wrapping_add(1);
+        self.layout_gen = self.layout_gen.wrapping_add(1);
         self.keys_fresh = true;
         self.held = held;
         self.heights_cache.clear_stamp();

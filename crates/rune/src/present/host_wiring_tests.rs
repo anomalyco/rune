@@ -9,17 +9,17 @@ use std::sync::Arc;
 use rune_motion::{Spring, Vec2};
 use rune_paint::{Instance, Kind, NO_CLIP};
 
+use super::FrameStatus;
+use super::PresentRect;
+use super::PresenterFeedback;
+use super::{CompositingMode, FallbackReason, LayerTraits, RetainedLayerId};
+use super::{HitOutcome, HitQuery};
+use super::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
+use crate::{Color, Cx, El, Env, Phase, PresentedOutcome, Runtime, el, text};
 use rune_present::composite::{
     CompositeShifts, append_sampled_layer_instances, composite_presented_instances,
     normalize_outer_clip,
 };
-use super::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
-use super::PresenterFeedback;
-use super::FrameStatus;
-use super::PresentRect;
-use super::{HitOutcome, HitQuery};
-use super::{CompositingMode, FallbackReason, LayerTraits, RetainedLayerId};
-use crate::{Color, Cx, El, Env, Phase, PresentedOutcome, Runtime, el, text};
 
 const BG: Color = Color {
     r: 0.05,
@@ -231,6 +231,7 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         overlay_local_rects: Vec::new(),
         glyph_pages_mask: 0,
         painted_coverage: super::PaintedCoverage::default(),
+        virtual_window: None,
         content_hash: 1,
     };
     let mut shifts = CompositeShifts::default();

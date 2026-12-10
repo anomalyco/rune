@@ -18,6 +18,12 @@ mod coverage;
 mod coverage_tests;
 mod fallback;
 mod pose;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod virtual_pose_gpu_tests;
+#[cfg(test)]
+mod virtual_pose_tests;
+mod virtual_window;
 
 use fallback::apply_composite_shifts;
 
@@ -279,7 +285,8 @@ impl RuntimeCore {
             outer_clip_px[2] / s,
             outer_clip_px[3] / s,
         );
-        let baked_offset = self.baked_scroll_offset_for_capture(root_node, &spec);
+        let spec = self.effective_retained_scroll_spec(i, root_node, base_bounds, spec);
+        let baked_offset = self.preview_scroll_offset_for_open(i, root_node, s, &spec);
         let scroll_axes = self.tree.nodes[i]
             .scroll
             .map(|_| self.tree.nodes[i].scroll_axes);
@@ -521,7 +528,10 @@ impl RuntimeCore {
         };
 
         let base_scroll_offset = self.baked_scroll_offset_for_capture(cap.root_node, &cap.spec);
-        let painted_coverage = self.compute_painted_coverage(&cap, base_scroll_offset, &drained);
+        let mut painted_coverage =
+            self.compute_painted_coverage(&cap, base_scroll_offset, &drained);
+        let virtual_window =
+            self.build_virtual_window_certificate(&cap, base_scroll_offset, &mut painted_coverage);
         let content_hash = hash_retained_content(
             cap.dpi_scale,
             cap.base_bounds,
@@ -625,6 +635,7 @@ impl RuntimeCore {
                 overlay_local_rects,
                 glyph_pages_mask: pages_mask,
                 painted_coverage,
+                virtual_window,
                 content_hash,
             }),
         });

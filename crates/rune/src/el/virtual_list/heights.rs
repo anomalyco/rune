@@ -557,6 +557,9 @@ impl VirtualList {
         if let super::reconcile::ReconcileState::Pending(p) = &mut self.heights_cache.reconcile {
             p.note_cross(prev_measured, bits);
         }
+        if prev_measured != Some(bits) {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
         self.heights_cache.measured_cross_bits = Some(bits);
     }
 
@@ -588,6 +591,7 @@ impl VirtualList {
     /// orientation flips), resetting `row_heights` back to `known[r]`, then `estimates[r]`, then
     /// `self.estimate`. Preserves `restored_pending` until `commit_mounted()`.
     pub(crate) fn invalidate_measured(&mut self, clear_known: bool) {
+        self.layout_gen = self.layout_gen.wrapping_add(1);
         self.heights_cache.clear_stamp();
         self.heights_cache.measured_env = None;
         self.heights_cache.measured_env_mixed = false;

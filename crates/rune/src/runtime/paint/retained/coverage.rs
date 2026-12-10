@@ -173,34 +173,67 @@ impl RuntimeCore {
         node_index: usize,
         layers_len: usize,
     ) {
-        let Some(cap) = self
+        let open_meta = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|p| p.open_capture.as_ref())
+            .filter(|c| c.node_index == node_index && !c.children_active)
+            .map(|c| (c.root_node, c.spec.clone(), c.base_bounds, c.dpi_scale));
+        let Some((root_node, spec, base_bounds, dpi_scale)) = open_meta else {
+            return;
+        };
+        let baked_offset = self.baked_scroll_offset_for_capture(root_node, &spec);
+        let scroll_axes = self.tree.nodes[node_index]
+            .scroll
+            .map(|_| self.tree.nodes[node_index].scroll_axes);
+        let (proven_interval, cull_rect_px, scroll_axes_mask) =
+            Self::compute_bounded_capture_window(
+                &spec,
+                base_bounds,
+                baked_offset,
+                scroll_axes,
+                dpi_scale,
+            );
+        let inst_len = self.instances.len();
+        let surf_len = self.surfaces.len();
+        let hit_len = self.hit.hits.len();
+        let wheel_len = self.hit.wheel_hits.len();
+        let help_len = self.hit.help_hits.len();
+        let drop_len = self.hit.drop_hits.len();
+        let overlay_len = self.hit.overlay_hits.len();
+        let shader_len = self.paint.element_shaders.len();
+        let mask_len = self.paint.layer_masks.len();
+        let mat_len = self.paint.materials.len();
+        let open_child_clip = if let Some(cap) = self
             .paint
             .present
             .as_deref_mut()
             .and_then(|p| p.open_capture.as_mut())
-        else {
+        {
+            cap.baked_scroll_offset = baked_offset;
+            cap.proven_interval = proven_interval;
+            cap.cull_rect_px = cull_rect_px;
+            cap.scroll_axes_mask = scroll_axes_mask;
+            cap.layer_depth = layers_len;
+            cap.inst_start = inst_len;
+            cap.surface_start = surf_len;
+            cap.hit_start = hit_len;
+            cap.wheel_start = wheel_len;
+            cap.help_start = help_len;
+            cap.drop_start = drop_len;
+            cap.overlay_start = overlay_len;
+            cap.shader_start = shader_len;
+            cap.mask_start = mask_len;
+            cap.material_start = mat_len;
+            cap.children_active = true;
+            cap.cycles_active = true;
+            cap.early_fallback.is_none()
+        } else {
             return;
         };
-        if cap.node_index != node_index || cap.children_active {
-            return;
-        }
-        cap.layer_depth = layers_len;
-        cap.inst_start = self.instances.len();
-        cap.surface_start = self.surfaces.len();
-        cap.hit_start = self.hit.hits.len();
-        cap.wheel_start = self.hit.wheel_hits.len();
-        cap.help_start = self.hit.help_hits.len();
-        cap.drop_start = self.hit.drop_hits.len();
-        cap.overlay_start = self.hit.overlay_hits.len();
-        cap.shader_start = self.paint.element_shaders.len();
-        cap.mask_start = self.paint.layer_masks.len();
-        cap.material_start = self.paint.materials.len();
-        cap.children_active = true;
-        cap.cycles_active = true;
         self.paint.keep.cycles.begin_retained_capture();
-        if cap.early_fallback.is_none()
-            && let Some(inh) = self.paint.inh_scratch.get_mut(node_index)
-        {
+        if open_child_clip && let Some(inh) = self.paint.inh_scratch.get_mut(node_index) {
             inh.clip = NO_CLIP;
             inh.paint_clip = NO_CLIP;
         }
@@ -476,25 +509,26 @@ impl RuntimeCore {
                         ]);
                     }
                 } else {
-                    if v.before_f64 > 0.0 {
+                    let cur = v.mounted_row_range();
+                    let rows = v.row_count();
+                    let span_x0 = lx.min(0.0);
+                    let span_x1 = (lx + d[2].max(1.0)).max(cap.base_bounds.w.max(1.0));
+                    if cur.start > 0 && v.before_f64 > 0.0 {
+                        let prev_end = v.row_end(cur.start.min(rows));
                         let start_y = (ly - v.layout_origin.max(0.0) as f32)
                             .min(tracker.proven_interval.min_y);
                         let mounted_y =
-                            ly + v.pad_top + (v.before_f64 - v.layout_origin).max(0.0) as f32;
-                        tracker.note_unpainted_local([lx, start_y, lx + d[2].max(1.0), mounted_y]);
+                            ly + v.pad_top + (prev_end - v.layout_origin).max(0.0) as f32;
+                        tracker.note_unpainted_local([span_x0, start_y, span_x1, mounted_y]);
                     }
-                    if v.after_f64 > 0.0 {
+                    if cur.end < rows && v.after_f64 > 0.0 {
+                        let missing_after = (v.after_f64 - f64::from(v.gap_pt())).max(0.0);
                         let mounted_end_y = ly + d[3]
                             - v.pad_bottom
-                            - (v.after_f64 - v.tail_omitted).max(0.0) as f32;
+                            - (missing_after - v.tail_omitted).max(0.0) as f32;
                         let end_y = (ly + d[3] + v.tail_omitted.max(0.0) as f32)
                             .max(tracker.proven_interval.max_y);
-                        tracker.note_unpainted_local([
-                            lx,
-                            mounted_end_y,
-                            lx + d[2].max(1.0),
-                            end_y,
-                        ]);
+                        tracker.note_unpainted_local([span_x0, mounted_end_y, span_x1, end_y]);
                     }
                 }
             }

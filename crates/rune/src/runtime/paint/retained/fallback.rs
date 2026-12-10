@@ -4,6 +4,7 @@
 use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
 use super::RetainedOpenArgs;
+use super::virtual_window::has_non_visible_rows_observer;
 use crate::present::{
     CapturedLayer, FallbackReason, LayerTraits, MAX_OVERLAY_OCCLUDERS, OpenRetainedCapture,
     PresentRect, intersect_instance_clip,
@@ -33,6 +34,15 @@ impl RuntimeCore {
         if args.in_cache || args.lifted {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
         }
+        let allowed_vlist_idx = match self.eligible_virtual_list_for_viewport(root_idx) {
+            Ok(Some((idx, _))) => Some(idx),
+            Ok(None) => None,
+            Err(()) => {
+                pose_blocked = true;
+                None
+            }
+        };
+        let mut seen_vlists = 0usize;
         let app_ime = self.edit.app_ime_composing();
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
@@ -62,7 +72,19 @@ impl RuntimeCore {
             {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
             }
-            if node.virtual_list() || node.virtual_items() || node.vis_flags.cache() {
+            if node.virtual_list() {
+                seen_vlists += 1;
+                if j == root_idx || allowed_vlist_idx != Some(j) || seen_vlists > 1 {
+                    pose_blocked = true;
+                }
+            }
+            if node.virtual_items() || node.vis_flags.cache() {
+                pose_blocked = true;
+            }
+            if allowed_vlist_idx.is_some()
+                && j > root_idx
+                && (node.scroll.is_some() || self.is_exiting(node.id))
+            {
                 pose_blocked = true;
             }
             if node.ime_cursor() && app_ime {
@@ -72,16 +94,8 @@ impl RuntimeCore {
                 pose_blocked = true;
             }
             if let Some(h) = node.handlers.get()
-                && (h.on_intersection.is_some()
-                    || h.on_visible.is_some()
-                    || h.on_drawn_layout.is_some()
-                    || h.drawn_rect.is_some()
-                    || h.reveal_caret.is_some()
-                    || h.on_scroll_offset.is_some()
-                    || h.on_at_bottom.is_some()
-                    || h.on_far_from_bottom.is_some()
-                    || h.on_visible_rows.is_some()
-                    || h.on_scroll_snap.is_some())
+                && (has_non_visible_rows_observer(h)
+                    || (allowed_vlist_idx != Some(j) && h.on_visible_rows.is_some()))
             {
                 pose_blocked = true;
             }
@@ -121,6 +135,9 @@ impl RuntimeCore {
                     }
                 }
             }
+        }
+        if allowed_vlist_idx.is_some() && seen_vlists != 1 {
+            pose_blocked = true;
         }
         (traits, pose_blocked)
     }
