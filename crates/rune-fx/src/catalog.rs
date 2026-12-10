@@ -198,7 +198,9 @@ impl ParamValue for bool {
         }
     }
     fn rust(&self) -> String {
-        self.to_string()
+        // The literal itself, exact-size, without going through `Display`.
+        let lit = if *self { "true" } else { "false" };
+        lit.to_owned()
     }
 }
 

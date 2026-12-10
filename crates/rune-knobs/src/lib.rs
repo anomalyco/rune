@@ -375,7 +375,13 @@ impl Knobs {
         k.clamp(self.values.get(k.name).copied().unwrap_or(k.default))
     }
     pub fn set(&mut self, k: &Knob, v: f32) {
-        self.values.insert(k.name.to_owned(), k.clamp(v));
+        let v = k.clamp(v);
+        // A drag sets the same knob every frame: overwrite by borrowed key, allocating only once.
+        if let Some(slot) = self.values.get_mut(k.name) {
+            *slot = v;
+        } else {
+            self.values.insert(k.name.to_owned(), v);
+        }
     }
 
     /// The floating panel's offset `[dx, dy]` in window points from its default top-right dock.
@@ -412,12 +418,14 @@ impl Knobs {
     }
     /// Folds or opens a side panel section, and remembers it.
     pub fn set_folded(&mut self, name: &str, fold: bool) {
-        if fold {
-            self.unfolded.remove(name);
-            self.folded.insert(name.to_owned());
+        let (on, off) = if fold {
+            (&mut self.folded, &mut self.unfolded)
         } else {
-            self.folded.remove(name);
-            self.unfolded.insert(name.to_owned());
+            (&mut self.unfolded, &mut self.folded)
+        };
+        off.remove(name);
+        if !on.contains(name) {
+            on.insert(name.to_owned());
         }
     }
 
@@ -425,7 +433,7 @@ impl Knobs {
     /// except the group last used if it was left open (and so its page).
     pub fn show(&mut self) {
         if !self.open {
-            let keep = self.group.clone().filter(|g| self.unfolded.contains(g));
+            let keep = self.group.as_ref().filter(|g| self.unfolded.contains(g.as_str())).cloned();
             self.folded.clear();
             self.unfolded.clear();
             self.unfolded.extend(keep);
@@ -451,7 +459,7 @@ impl Knobs {
     }
     /// Puts the pointer over knob `name` (and option `option` of a choice), for a still or a test.
     pub fn hover(&mut self, name: &str, option: Option<usize>) {
-        self.hot = Some(name.to_owned());
+        name.clone_into(self.hot.get_or_insert_with(String::new));
         self.hot_opt = option.map(|j| (name.to_owned(), j));
     }
     /// Sets the filter's text, in the field and in `query`.
@@ -518,7 +526,7 @@ impl Knobs {
         if self.group.as_deref() != Some(group) {
             self.cursor = 0;
         }
-        self.group = Some(group.to_owned());
+        group.clone_into(self.group.get_or_insert_with(String::new));
         self.set_folded(group, false);
         self.picking = false;
         self.close_menu();

@@ -116,6 +116,13 @@ fn no_locale(locale: usize) -> String {
     format!("no locale {locale}")
 }
 
+/// The error for a run-time span table whose length doesn't match the catalog's key count.
+#[cold]
+#[inline(never)]
+fn span_table_mismatch(bytes: usize, keys: usize) -> String {
+    format!("the span table has {bytes} bytes, the catalog has {keys} keys")
+}
+
 /// Normalizes a BCP 47 tag to lowercase `-`-separated subtags, treating `_` as `-` and
 /// skipping surrounding whitespace or empty segments.
 pub(crate) fn normalize_tag(tag: &str) -> String {
@@ -272,11 +279,7 @@ pub(crate) fn resolve_rtl_fallback<'m, 's>(
 ) -> Option<&'s str> {
     if let Some((base, category)) = plural_key(key, plurals) {
         if category != PluralCategory::Other {
-            let suffix = PluralCategory::Other.suffix();
-            let mut other_key = String::with_capacity(base.len() + 1 + suffix.len());
-            other_key.push_str(base);
-            other_key.push('.');
-            other_key.push_str(suffix);
+            let other_key = [base, ".", PluralCategory::Other.suffix()].concat();
             if own(&other_key).is_some() {
                 return None;
             }
@@ -427,7 +430,7 @@ impl Catalog {
         let Some(messages) = self.messages.get(locale) else { return Err(no_locale(locale)) };
         if messages.present() { return Ok(()); }
         if spans.len() != self.keys.len() * 8 {
-            return Err(format!("the span table has {} bytes, the catalog has {} keys", spans.len(), self.keys.len()));
+            return Err(span_table_mismatch(spans.len(), self.keys.len()));
         }
         messages.publish_with(|| (text, spans));
         Ok(())

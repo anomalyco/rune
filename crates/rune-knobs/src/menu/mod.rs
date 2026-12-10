@@ -184,9 +184,9 @@ impl Knobs {
                 } else {
                     self.picking = false;
                     if self.group.as_deref() != Some(group) {
-                        self.group = Some(group.to_owned());
+                        group.clone_into(self.group.get_or_insert_with(String::new));
                     }
-                    self.hot = Some(knob.to_owned());
+                    knob.clone_into(self.hot.get_or_insert_with(String::new));
                     self.hot_opt = Some((knob.to_owned(), current));
                     self.menu = Menu::Choice {
                         group: group.to_owned(),
@@ -408,8 +408,10 @@ impl Knobs {
                         let step = if ev.key == Key::Down { 1 } else { -1 };
                         let next = (cur as i32 + step).rem_euclid(n as i32) as usize;
                         self.step_menu(Event::Hover(next));
-                        self.hot = Some(knob_name.to_owned());
-                        self.hot_opt = Some((knob_name.to_owned(), next));
+                        knob_name.clone_into(self.hot.get_or_insert_with(String::new));
+                        let opt = self.hot_opt.get_or_insert_with(|| (String::new(), 0));
+                        knob_name.clone_into(&mut opt.0);
+                        opt.1 = next;
                         Outcome {
                             handled: true,
                             scroll_to: Some(format!("knobs-opt-{next}")),

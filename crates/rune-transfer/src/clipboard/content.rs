@@ -141,9 +141,14 @@ impl ClipboardContent {
     ///
     /// Invalid MIME names (empty, >255 bytes, containing whitespace or control characters) and
     /// payloads exceeding [`MAX_FORMAT_BYTES`](super::MAX_FORMAT_BYTES) are ignored.
+    #[inline]
     pub fn with_type(mut self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
-        let mime = mime.into();
-        let bytes = bytes.into();
+        self.put_custom_type(mime.into(), bytes.into());
+        self
+    }
+    /// Non-generic body of [`Self::with_type`], so each `mime`/`bytes` type pair instantiates
+    /// only the two conversions above.
+    fn put_custom_type(&mut self, mime: String, bytes: Vec<u8>) {
         if super::offer::is_valid_mime(&mime) && bytes.len() <= super::offer::MAX_FORMAT_BYTES {
             let arc: Arc<[u8]> = Arc::from(bytes);
             let custom = &mut self.extras_mut().custom;
@@ -153,7 +158,6 @@ impl ClipboardContent {
                 custom.push((mime, arc));
             }
         }
-        self
     }
     /// Raw bytes for a custom MIME type stored on this clipboard content, if present.
     pub fn custom_type(&self, mime: &str) -> Option<&[u8]> {
