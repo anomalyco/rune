@@ -62,7 +62,13 @@ fn walk_font_dirs() -> Vec<(String, std::path::PathBuf)> {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => path.is_dir(),
+                Ok(_) => false,
+                Err(_) => path.is_dir(),
+            };
+            if is_dir {
                 stack.push(path);
                 continue;
             }

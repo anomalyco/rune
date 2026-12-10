@@ -333,13 +333,21 @@ pub fn sanitize_promise_name(raw: &str) -> String {
 #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     use std::fmt::Write as _;
+    #[inline]
+    fn lowercase_key(s: &str) -> String {
+        if s.is_ascii() {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_lowercase()
+        }
+    }
     let iter = names.into_iter();
     let cap = iter.size_hint().0;
     let mut seen: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(cap, Default::default());
     let mut out = Vec::with_capacity(cap);
     let mut suffix = String::new();
     for base in iter {
-        let key = base.to_lowercase();
+        let key = lowercase_key(base);
         if seen.insert(key) {
             out.push(base.to_owned());
             continue;
@@ -350,7 +358,7 @@ pub fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> V
             suffix.clear();
             write!(suffix, " ({n})").ok();
             let candidate = format_with_suffix(stem, &suffix, ext, MAX_FILENAME_UNITS);
-            if seen.insert(candidate.to_lowercase()) {
+            if seen.insert(lowercase_key(&candidate)) {
                 out.push(candidate);
                 break;
             }
@@ -500,7 +508,9 @@ pub fn sweep_stale_staging_dirs_in(
 ) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     for entry in entries.flatten() {
-        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_dir() {
             continue;
@@ -508,7 +518,7 @@ pub fn sweep_stale_staging_dirs_in(
         let Ok(modified) = meta.modified() else { continue };
         let Ok(age) = now.duration_since(modified) else { continue };
         if age >= max_age {
-            std::fs::remove_dir_all(&path).ok();
+            std::fs::remove_dir_all(entry.path()).ok();
         }
     }
 }

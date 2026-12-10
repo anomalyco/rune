@@ -496,7 +496,7 @@ pub(super) fn load_interactive_dir(
     let max_depth = MAX_ASSET_DEPTH.saturating_sub(1);
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     collect_interactive_files(dir, "", 1, max_depth, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let wasm_candidates: Vec<(String, PathBuf)> = files
         .iter()
@@ -616,7 +616,7 @@ fn collect_interactive_files(
         let kind = classify_dir_entry(&entry);
         children.push((name, entry.path(), kind));
     }
-    children.sort_by(|a, b| a.0.cmp(&b.0));
+    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     for (name, path, kind) in children {
         let kind =
@@ -699,31 +699,20 @@ enum DirEntryKind {
 }
 
 fn classify_dir_entry(entry: &fs::DirEntry) -> io::Result<DirEntryKind> {
-    #[cfg(windows)]
-    {
-        let meta = entry.metadata()?;
-        if is_symlink_or_reparse(&meta) {
-            Ok(DirEntryKind::SymlinkOrReparse)
-        } else if meta.file_type().is_dir() {
-            Ok(DirEntryKind::Dir)
-        } else if meta.file_type().is_file() {
-            Ok(DirEntryKind::File)
-        } else {
-            Ok(DirEntryKind::Other)
-        }
+    let ft = entry.file_type()?;
+    if ft.is_symlink() {
+        return Ok(DirEntryKind::SymlinkOrReparse);
     }
-    #[cfg(not(windows))]
-    {
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            Ok(DirEntryKind::SymlinkOrReparse)
-        } else if ft.is_dir() {
-            Ok(DirEntryKind::Dir)
-        } else if ft.is_file() {
-            Ok(DirEntryKind::File)
-        } else {
-            Ok(DirEntryKind::Other)
-        }
+    #[cfg(windows)]
+    if is_symlink_or_reparse(&entry.metadata()?) {
+        return Ok(DirEntryKind::SymlinkOrReparse);
+    }
+    if ft.is_dir() {
+        Ok(DirEntryKind::Dir)
+    } else if ft.is_file() {
+        Ok(DirEntryKind::File)
+    } else {
+        Ok(DirEntryKind::Other)
     }
 }
 

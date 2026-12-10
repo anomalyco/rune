@@ -114,7 +114,7 @@ pub(super) fn fallback_member_manifests(
         .map(|member| glob::normalize_rel(member))
         .collect();
 
-    let mut manifests = Vec::new();
+    let mut manifests = Vec::with_capacity(members.len());
     for pattern in &members {
         for dir in expand_member_dirs(root, pattern)? {
             let relative =
@@ -170,20 +170,13 @@ fn expand_member_dirs(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CliErr
         .split(['/', '\\'])
         .filter(|part| !part.is_empty() && *part != ".")
     {
-        let mut next = Vec::new();
+        let mut next = Vec::with_capacity(dirs.len());
         for dir in dirs {
             if part == "**" {
                 next.push(dir.clone());
                 push_descendants(&dir, &mut next)?;
             } else if has_wildcard(part) {
-                for child in child_dirs(&dir)? {
-                    let matched = child
-                        .file_name()
-                        .is_some_and(|name| glob::matches(&name.to_string_lossy(), part));
-                    if matched {
-                        next.push(child);
-                    }
-                }
+                push_matching_child_dirs(&dir, part, &mut next)?;
             } else {
                 let path = dir.join(part);
                 if path.is_dir() {
@@ -202,6 +195,31 @@ fn push_descendants(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> 
     for child in child_dirs(dir)? {
         out.push(child.clone());
         push_descendants(&child, out)?;
+    }
+    Ok(())
+}
+
+fn push_matching_child_dirs(
+    dir: &Path,
+    pattern: &str,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    let read_error =
+        |err: std::io::Error| CliError::new(format!("failed to read {}: {err}", dir.display()));
+    for entry in fs::read_dir(dir).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let name = entry.file_name();
+        if SKIPPED_DIRS
+            .iter()
+            .any(|skipped| name.as_os_str() == OsStr::new(skipped))
+            || !glob::matches(&name.to_string_lossy(), pattern)
+        {
+            continue;
+        }
+        // `file_type` does not follow symlinks, so a link cycle cannot loop `**` forever.
+        if entry.file_type().map_err(read_error)?.is_dir() {
+            out.push(entry.path());
+        }
     }
     Ok(())
 }
