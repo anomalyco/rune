@@ -113,6 +113,14 @@ impl RecentVirtuals {
         self.probe_paths.shrink_to_fit();
     }
 
+    /// Estimates heap bytes retained by parked virtual tables and probe tracking.
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<ParkedVirtual>()
+            + self.entries.iter().map(|e| e.path.capacity() + virtual_list_estimated_bytes(&e.list)).sum::<usize>()
+            + self.probe_paths.capacity() * size_of::<String>()
+            + self.probe_paths.iter().map(String::capacity).sum::<usize>()
+    }
+
     fn remove_path(&mut self, path: &str) {
         if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
             let old = self.entries.remove(idx);
@@ -129,6 +137,62 @@ impl RecentVirtuals {
     pub(crate) fn contains_key(&self, path: &str) -> bool {
         self.entries.iter().any(|e| e.path == path)
     }
+}
+
+/// Estimates heap bytes owned by one [`VirtualList`] across its key, lookup, measurement,
+/// mounted-window, and offscreen-selection tables.
+pub(super) fn virtual_list_estimated_bytes(v: &VirtualList) -> usize {
+    let n = v.keys.len();
+    let keys_bytes = v.keys.capacity() * size_of::<String>()
+        + v.keys.iter().map(String::capacity).sum::<usize>();
+    // Private per-row tables in `VirtualList` scale directly with `keys.len()`:
+    // `places.by_hash` (`HashMap<u64, usize>` at ~87.5% max load + 1 ctrl byte/bucket),
+    // `measured: Vec<Option<f32>>`, `born: Vec<u64>`, and `known: Vec<Option<f32>>` when present.
+    let private_per_row = if n == 0 {
+        0
+    } else {
+        let places_buckets = (n.saturating_mul(8) / 7 + 1).next_power_of_two().max(4);
+        places_buckets * (size_of::<(u64, usize)>() + 1)
+            + n * (size_of::<Option<f32>>() + size_of::<u64>())
+            + if v.has_known_heights() { n * size_of::<Option<f32>>() } else { 0 }
+    };
+    let entering_bytes = v.entering.capacity() * (size_of::<String>() + 1)
+        + v.entering.iter().map(String::capacity).sum::<usize>();
+    let shown_bytes = v.shown.capacity() * (size_of::<String>() + 1)
+        + v.shown.iter().map(String::capacity).sum::<usize>();
+    let drawn_bytes = v.drawn.capacity() * size_of::<String>()
+        + v.drawn.iter().map(String::capacity).sum::<usize>();
+    let strings_bytes = v.scroll_path.capacity()
+        + v.focused_row.as_ref().map_or(0, String::capacity)
+        + v.selected_row.as_ref().map_or(0, String::capacity)
+        + v.reveal_selected.as_ref().map_or(0, String::capacity)
+        + v.anchor.as_ref().map_or(0, |(k, _)| k.capacity());
+    let sticky_bytes = v.sticky_headers.as_ref().map_or(0, |h| h.len() * size_of::<usize>());
+    let stored_bytes = v.selection.stored.capacity() * (size_of::<(usize, crate::El)>() + 1);
+    keys_bytes
+        + private_per_row
+        + entering_bytes
+        + shown_bytes
+        + drawn_bytes
+        + strings_bytes
+        + sticky_bytes
+        + stored_bytes
+}
+
+/// Estimates total heap bytes held by `CommitState`'s live and parked virtual-list tables.
+pub(super) fn virtuals_estimated_bytes(
+    virtuals: &HashMap<String, VirtualList>,
+    recent_virtuals: &RecentVirtuals,
+    virtual_culled: &crate::runtime::HashSet<String>,
+    virtual_inputs: &HashMap<String, Box<crate::el::InputSpec>>,
+) -> usize {
+    let live = virtuals.capacity() * (size_of::<(String, VirtualList)>() + 1)
+        + virtuals.iter().map(|(k, v)| k.capacity() + virtual_list_estimated_bytes(v)).sum::<usize>();
+    let culled = virtual_culled.capacity() * (size_of::<String>() + 1)
+        + virtual_culled.iter().map(String::capacity).sum::<usize>();
+    let inputs = virtual_inputs.capacity() * (size_of::<(String, Box<crate::el::InputSpec>)>() + 1)
+        + virtual_inputs.keys().map(|k| k.capacity() + size_of::<crate::el::InputSpec>()).sum::<usize>();
+    live + recent_virtuals.estimated_bytes() + culled + inputs
 }
 
 #[cfg(test)]

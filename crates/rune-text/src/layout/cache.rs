@@ -194,13 +194,22 @@ pub(crate) struct Entry<T> {
     pub(crate) cost: u32,
     /// The [`shape_key`](super::shape_key) it lays out, or 0 for a run.
     shape: u64,
-    /// The `Tx::prepare_text` pass that made it, numbered from 1; 0 when a view made it.
+    /// Low 31 bits: the `Tx::prepare_text` pass that made it, numbered from 1 (0 when a view
+    /// made it). Bit 31 (`UNCONSTRAINED_BIT`): set when broken with `max_width == None`.
     prepared: u32,
     /// For plain, start-aligned, LTR, single-line layouts with no hard breaks or indents:
     /// the line's full advance in device px; `NaN` when not reusable across wider `max_width`s.
     /// Occupies the existing 4-byte tail padding after `prepared`.
     single_line_adv: f32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Entry<Rc<Layout<Ink>>>>() == 32);
+
+/// Bit 31 of `Entry::prepared`: marks an unconstrained (`max_width == None`) layout entry.
+const UNCONSTRAINED_BIT: u32 = 1 << 31;
+/// Low 31 bits of `Entry::prepared`: the `Tx::prepare_text` pass counter (`1..=PREPARED_MASK`).
+const PREPARED_MASK: u32 = !UNCONSTRAINED_BIT;
 
 /// Safety margin (device px) above a single line's full advance before reusing across widths,
 /// so boundary widths within 1/64 px still run Parley's exact line breaker.
@@ -221,12 +230,49 @@ impl<T> Entry<T> {
         self
     }
 
+    #[inline]
+    pub(crate) fn with_unconstrained(mut self, unconstrained: bool) -> Self {
+        if unconstrained {
+            self.prepared |= UNCONSTRAINED_BIT;
+        } else {
+            self.prepared &= PREPARED_MASK;
+        }
+        self
+    }
+
+    #[inline]
+    pub(crate) fn is_unconstrained(&self) -> bool {
+        (self.prepared & UNCONSTRAINED_BIT) != 0
+    }
+
+    #[inline]
+    fn prepared_pass(&self) -> u32 {
+        self.prepared & PREPARED_MASK
+    }
+
+    #[inline]
+    fn set_prepared_pass(&mut self, pass: u32) {
+        self.prepared = (self.prepared & UNCONSTRAINED_BIT) | (pass & PREPARED_MASK);
+    }
+
     /// True when this entry is an unwrapped plain start-aligned LTR single line that still fits
     /// without wrapping at `max_width`, so its layout, `LayoutId` and glyph cache stay valid.
     #[inline]
     pub(crate) fn fits_single_line(&self, max_width: Option<f32>) -> bool {
         self.single_line_adv.is_finite()
             && max_width.is_none_or(|mw| mw >= self.single_line_adv + SINGLE_LINE_MARGIN)
+    }
+}
+
+impl Entry<Rc<Layout<Ink>>> {
+    /// True when this cached layout can be removed and re-broken in place for commit `g` at
+    /// `max_width`: either it wasn't used in commit `g`, or it is an unconstrained
+    /// (`max_width == None`) probe transitioning to a definite width (`Some(_)`), and no caller
+    /// outside the cache holds a clone of its `Rc`.
+    #[inline]
+    pub(crate) fn can_rebreak_in_place(&self, g: u32, max_width: Option<f32>) -> bool {
+        (self.used != g || (self.is_unconstrained() && max_width.is_some()))
+            && Rc::strong_count(&self.value) == 1
     }
 }
 
@@ -542,13 +588,13 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn keep_prepared(&mut self, before: &std::collections::HashSet<u64>, budget: usize) -> usize {
         thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
-        let pass = PASS.with(|p| { p.set(p.get().wrapping_add(1).max(1)); p.get() });
+        let pass = PASS.with(|p| { let next = (p.get().wrapping_add(1) & PREPARED_MASK).max(1); p.set(next); next });
         let mut added = 0;
         for (k, e) in self.layouts.iter_mut() {
-            if !before.contains(k) { e.prepared = pass; added += 1; }
+            if !before.contains(k) { e.set_prepared_pass(pass); added += 1; }
         }
         let held = |e: &Entry<Rc<Layout<Ink>>>| Rc::strong_count(&e.value) > 1;
-        let mut loose: Vec<(u32, u64, usize)> = self.layouts.iter().filter(|(_, e)| e.prepared != 0 && !held(e)).map(|(k, e)| (pass.wrapping_sub(e.prepared), *k, e.cost as usize)).collect();
+        let mut loose: Vec<(u32, u64, usize)> = self.layouts.iter().filter(|(_, e)| e.prepared_pass() != 0 && !held(e)).map(|(k, e)| (pass.wrapping_sub(e.prepared_pass()) & PREPARED_MASK, *k, e.cost as usize)).collect();
         let mut total: usize = loose.iter().map(|l| l.2).sum();
         // Oldest pass first: the largest age.
         loose.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));

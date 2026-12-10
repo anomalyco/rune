@@ -686,3 +686,87 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
     text.end_commit();
     assert_eq!(super::take_layout_cx_resets(), 1, "uncached Keep::Owned >16 KiB shape resets after 4 quiet commits");
 }
+
+#[test]
+fn same_commit_max_content_to_definite_rebreaks_in_place_without_cloning() {
+    use std::rc::Rc;
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "A wrapping paragraph probed at MaxContent and then laid out at a definite width in the same commit.";
+
+    // Taffy MaxContent probe: max_width = None, caller drops Rc immediately (strong_count == 1).
+    let probe = text.layout_rich(sample, &[], style, 1.0, None);
+    let probe_ptr = Rc::as_ptr(&probe);
+    let probe_id = text.layout_id(&probe).expect("probe layout stamped");
+    assert_eq!(probe.len(), 1);
+    assert_eq!(text.cached_layout_count(), 1);
+    drop(probe);
+
+    // Same commit: Definite(140.0) moves the unheld MaxContent entry in place with 0 clones.
+    let definite = text.layout_rich(sample, &[], style, 1.0, Some(140.0));
+    assert_eq!(Rc::as_ptr(&definite), probe_ptr, "same-commit MaxContent -> Definite must reuse exact Rc<Layout>");
+    assert_ne!(text.layout_id(&definite), Some(probe_id), "in-place rebreak must stamp a fresh LayoutId");
+    assert_eq!(text.cached_layout_count(), 1, "moving MaxContent probe must leave only one entry in layouts");
+    assert_eq!(text.shaped, 1, "must shape only once");
+    assert_eq!(text.rebroken, 1, "must rebreak once in place");
+    assert!(definite.len() > 1, "definite width must wrap into multiple lines");
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    let expected_bytes: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
+    assert_eq!(text.layouts.total_bytes(), expected_bytes);
+    assert_eq!(text.layouts.gauge_bytes(), expected_bytes as usize);
+
+    // Bit-exact match against a cold TextSystem laid out directly at Some(140.0).
+    let mut cold = TextSystem::default();
+    let reference = cold.layout_rich(sample, &[], style, 1.0, Some(140.0));
+    assert_eq!(definite.len(), reference.len());
+    assert_eq!(definite.width().to_bits(), reference.width().to_bits());
+    assert_eq!(definite.full_width().to_bits(), reference.full_width().to_bits());
+    assert_eq!(definite.height().to_bits(), reference.height().to_bits());
+    for (a, b) in definite.lines().zip(reference.lines()) {
+        assert_eq!(a.text_range(), b.text_range());
+        assert_eq!(a.metrics().advance.to_bits(), b.metrics().advance.to_bits());
+    }
+
+    // Subsequent MaxContent probe in the same commit re-breaks from Definite without re-shaping.
+    let second_probe = text.layout_rich(sample, &[], style, 1.0, None);
+    assert_eq!(text.shaped, 1, "follow-up MaxContent probe must not re-shape");
+    assert_eq!(second_probe.len(), 1);
+    assert_eq!(text.cached_layout_count(), 2);
+}
+
+#[test]
+fn same_commit_two_definite_widths_keep_both_and_held_max_content_clones_safely() {
+    use std::rc::Rc;
+
+    // 1. Two distinct Definite widths in the same commit must NOT clobber the first entry.
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "Identical wrapping paragraph placed in two containers of different definite widths.";
+    let w1 = text.layout_rich(sample, &[], style, 1.0, Some(220.0));
+    let w1_ptr = Rc::as_ptr(&w1);
+    drop(w1); // strong_count == 1, yet used == g and constrained -> must NOT be moved!
+
+    let w2 = text.layout_rich(sample, &[], style, 1.0, Some(130.0));
+    assert_ne!(Rc::as_ptr(&w2), w1_ptr, "same-commit Definite(w1) -> Definite(w2) must keep both entries");
+    assert_eq!(text.cached_layout_count(), 2);
+    let rebroken_before = text.rebroken;
+    let w1_again = text.layout_rich(sample, &[], style, 1.0, Some(220.0));
+    assert_eq!(Rc::as_ptr(&w1_again), w1_ptr, "first definite width stays cached for place_text hit");
+    assert_eq!(text.rebroken, rebroken_before);
+
+    // 2. A held MaxContent Rc (strong_count > 1) must still clone safely without mutating the caller.
+    let mut held_sys = TextSystem::default();
+    let held = held_sys.layout_rich(sample, &[], style, 1.0, None);
+    let held_id = held_sys.layout_id(&held).expect("held layout stamped");
+    let held_full_w = held.full_width();
+    assert_eq!(held.len(), 1);
+
+    let wrapped = held_sys.layout_rich(sample, &[], style, 1.0, Some(130.0));
+    assert!(!Rc::ptr_eq(&held, &wrapped), "held MaxContent Rc must not be mutated in place");
+    assert_eq!(held.len(), 1, "caller's held MaxContent layout stays intact");
+    assert_eq!(held.full_width().to_bits(), held_full_w.to_bits());
+    assert_eq!(held_sys.layout_id(&held), Some(held_id));
+    assert!(wrapped.len() > 1);
+    assert_eq!(held_sys.cached_layout_count(), 2);
+}

@@ -869,3 +869,50 @@ fn virtual_row_estimates_erased_and_bad_values_behave_identically() {
         assert_eq!(v.height(&format!("r{idx}")), 80.0, "invalid/None estimate r{idx} falls back to default");
     }
 }
+
+#[test]
+fn virtuals_and_scene_gauges_track_active_parked_and_rest_bytes() {
+    struct App {
+        tab: usize,
+        rows: usize,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        if s.tab == 0 {
+            col().key("root").size(400.0, 300.0).child(
+                col().key("scroll").size(400.0, 300.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                    col().key("rows").w_full().virtual_rows(
+                        s.rows,
+                        24.0,
+                        |_: &App, i| Cow::Owned(format!("row-key-payload-{i:05}")),
+                        |_: &App, i| el().w_full().h(24.0).child(text(format!("Item {i}"))),
+                    ),
+                ),
+            )
+        } else {
+            col().key("root").size(400.0, 300.0).child(text("Other tab"))
+        }
+    }
+
+    let mut rt = Runtime::new(App { tab: 0, rows: 512 }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let live_virtuals = super::virtuals_estimated_bytes(
+        &rt.commit.virtuals,
+        &rt.commit.recent_virtuals,
+        rt.commit.virtual_culled(),
+        &rt.commit.virtual_inputs,
+    );
+    let live_scene = rt.scene.estimated_bytes();
+    assert!(live_virtuals > 512 * size_of::<String>(), "live virtuals estimate: {live_virtuals}");
+    assert!(live_scene > 0, "live scene estimate: {live_scene}");
+    if procwatch::gauges_enabled() {
+        assert!(procwatch::gauges().iter().any(|&(name, bytes)| name == "rune.runtime.virtuals" && bytes >= live_virtuals as i64));
+        assert!(procwatch::gauges().iter().any(|&(name, bytes)| name == "rune.runtime.scene" && bytes >= live_scene as i64));
+    }
+
+    // Switching tabs parks the virtual table in `recent_virtuals`; rest() flushes parked tables.
+    instant_update(&mut rt, |s| s.tab = 1);
+    assert!(rt.commit.recent_virtuals.estimated_bytes() > 0, "parked table reports positive bytes");
+    rt.rest();
+    assert_eq!(rt.commit.recent_virtuals.estimated_bytes(), 0, "rest clears parked virtual tables");
+    assert!(rt.scene.estimated_bytes() <= live_scene, "rest trims or preserves scene bytes");
+}
