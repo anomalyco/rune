@@ -327,13 +327,37 @@ impl<'a> Scene<'a> {
             .is_none_or(|mask| mask.len() < crate::text::ATLAS_SIZE as usize)
     }
 
+    /// Unrepresentable instance-level hard blockers (`ElementShader`, `LayerMask`, compositor
+    /// `Effect`, `OutlineGlyph` including absent/empty bitmap glyph pages, or `UnknownKind`).
+    fn hard_instance_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
+        self.instances.iter().enumerate().find_map(|(idx, i)| {
+            let why = match i.kind() {
+                Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == super::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
+                Some(Kind::Effect) if self.compositor => NeedsGpu::Effect,
+                Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
+                Some(_) => return None,
+                None => NeedsGpu::UnknownKind,
+            };
+            Some((why, Some(idx)))
+        })
+    }
+
     /// The first thing in this frame only the GPU can draw, together with the offending index in
     /// `self.instances` when the cause is a specific instance (and `None` for scene-wide switches
-    /// like [`NeedsGpu::LinearBlend`], [`NeedsGpu::NativeSurface`], and [`NeedsGpu::SlugText`]).
+    /// like [`NeedsGpu::NativeSurface`], [`NeedsGpu::SlugText`], and [`NeedsGpu::LinearBlend`]).
+    ///
+    /// Unrepresentable hard blockers (`NativeSurface`, `SlugText`, and instance-level hard
+    /// blockers when `!self.srgb_blend`) take priority over [`NeedsGpu::LinearBlend`] so a mixed
+    /// frame containing e.g. `NativeSurface` + `LinearBlend` never degrades as `LinearBlend`.
     pub(crate) fn needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
-        if !self.srgb_blend { return Some((NeedsGpu::LinearBlend, None)); }
         if self.native_surfaces { return Some((NeedsGpu::NativeSurface, None)); }
         if self.smoothing == Some(FontSmoothing::Slug) { return Some((NeedsGpu::SlugText, None)); }
+        if !self.srgb_blend {
+            return self
+                .hard_instance_needs_gpu_cause()
+                .or(Some((NeedsGpu::LinearBlend, None)));
+        }
         // How many layer scopes are open: a backdrop blur inside one reads that layer's target.
         let mut depth = 0u32;
         self.instances.iter().enumerate().find_map(|(idx, i)| {
@@ -372,29 +396,23 @@ impl<'a> Scene<'a> {
     /// The first non-cosmetic (`!NeedsGpu::is_cosmetic_modifier`) reason this scene needs the GPU,
     /// together with its offending instance index when the cause is a specific instance.
     ///
-    /// Called when [`Scene::needs_gpu_cause`] reports a cosmetic modifier first so a later hard
-    /// blocker in the same frame (`ElementShader`, `LayerMask`, `Effect`, `OutlineGlyph`
-    /// including absent/empty bitmap glyph pages, or `UnknownKind`) is never misclassified as
-    /// cosmetic-only.
+    /// Checks unrepresentable hard blockers (`NativeSurface`, `SlugText`, `ElementShader`,
+    /// `LayerMask`, `Effect`, `OutlineGlyph` including absent/empty bitmap glyph pages, and
+    /// `UnknownKind`) before [`NeedsGpu::LinearBlend`]. Called when [`Scene::needs_gpu_cause`]
+    /// reports a cosmetic modifier first so a later hard blocker in the same frame is never
+    /// misclassified as cosmetic-only.
     #[cfg_attr(
         not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
         allow(dead_code)
     )]
     pub(crate) fn hard_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
-        if !self.srgb_blend { return Some((NeedsGpu::LinearBlend, None)); }
         if self.native_surfaces { return Some((NeedsGpu::NativeSurface, None)); }
         if self.smoothing == Some(FontSmoothing::Slug) { return Some((NeedsGpu::SlugText, None)); }
-        self.instances.iter().enumerate().find_map(|(idx, i)| {
-            let why = match i.kind() {
-                Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
-                Some(Kind::Layer) if i.params[3] == super::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
-                Some(Kind::Effect) if self.compositor => NeedsGpu::Effect,
-                Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
-                Some(_) => return None,
-                None => NeedsGpu::UnknownKind,
-            };
-            Some((why, Some(idx)))
-        })
+        if let Some(hard) = self.hard_instance_needs_gpu_cause() {
+            return Some(hard);
+        }
+        if !self.srgb_blend { return Some((NeedsGpu::LinearBlend, None)); }
+        None
     }
 
     /// Like [`Scene::needs_gpu_cause`], returning only non-degradable reasons and their offending

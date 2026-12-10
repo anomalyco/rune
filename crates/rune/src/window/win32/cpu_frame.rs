@@ -24,6 +24,7 @@ use crate::render::cpu_boot::{CpuPainter, NeedsGpu};
 use crate::time::Instant;
 use crate::window::{DriverBridge, WakeEvent};
 use crate::window::chrome;
+use crate::window::cpu_first::NeedsGpuLogGate;
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuPaintOutcome, CpuWinInit, fill_cpu_masks,
     install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_buffer, run_cpu_frame,
@@ -44,8 +45,8 @@ pub(in crate::window) struct Cpu {
     /// Outcome of the most recent CPU `prepare_render` attempt (so `count_drift` only compares
     /// exact same-scene CPU and GPU frames when the GPU takes over).
     pub(super) last_frame: CpuLastFrame,
-    /// Whether this window already recorded/logged its `cpu_first.needs_gpu` diagnostic.
-    needs_gpu_logged: bool,
+    /// Per-window once-gates for `cpu_first.needs_gpu` and permanent `GpuUnavailable` diagnostics.
+    needs_gpu_log: NeedsGpuLogGate,
 }
 
 /// What a CPU window has of its buffer. GDI draws nothing into a hidden window, so the first
@@ -170,18 +171,18 @@ fn log_needs_gpu_once(
     cause_idx: Option<usize>,
     first_frame_ready: bool,
     waits_for_gpu: bool,
+    escalation: NeedsGpuEscalation,
 ) {
     if let Some(l) = host.win.as_mut()
         && let SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } = &mut l.native.mode
-        && !cpu.needs_gpu_logged
+        && cpu.needs_gpu_log.take(escalation)
     {
-        cpu.needs_gpu_logged = true;
         log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, waits_for_gpu);
     }
 }
 
 fn log_and_start_gpu(host: &mut Host, why: NeedsGpu, cause_idx: Option<usize>, first_frame_ready: bool) {
-    log_needs_gpu_once(host, why, cause_idx, first_frame_ready, true);
+    log_needs_gpu_once(host, why, cause_idx, first_frame_ready, true, NeedsGpuEscalation::EscalateAllowSoftware);
     let begin = crate::marks::span_start();
     host.start_gpu_for_needs_gpu();
     if begin.is_some() {
@@ -236,7 +237,7 @@ impl Host {
         self.app.rt_mut().set_transparent(false);
         let native = {
             let mode = SurfaceMode::Cpu {
-                cpu: Cpu { buffer, painter, shown: Shown::Nothing, show: Some(focus), last_frame: CpuLastFrame::None, needs_gpu_logged: false },
+                cpu: Cpu { buffer, painter, shown: Shown::Nothing, show: Some(focus), last_frame: CpuLastFrame::None, needs_gpu_log: NeedsGpuLogGate::default() },
                 job: GpuJob::Waiting { tries: 0, retry_at: None },
             };
             let aspect_ratio = self.aspect_ratio.and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
@@ -457,7 +458,7 @@ impl CpuFrameBackend for Win32CpuFrame {
                 match d.policy.escalation {
                     NeedsGpuEscalation::StayOnCpu => {}
                     NeedsGpuEscalation::GpuUnavailable => {
-                        log_needs_gpu_once(host, why, cause_idx, first_frame_ready, false);
+                        log_needs_gpu_once(host, why, cause_idx, first_frame_ready, false, d.policy.escalation);
                     }
                     NeedsGpuEscalation::ProbeHardwareOnly => {
                         host.start_gpu_probe_hardware_only(first_frame_ready);
@@ -477,10 +478,10 @@ impl CpuFrameBackend for Win32CpuFrame {
                     );
                     match escalation {
                         NeedsGpuEscalation::StayOnCpu | NeedsGpuEscalation::GpuUnavailable => {
-                            log_needs_gpu_once(host, why, cause_idx, first_frame_ready, false);
+                            log_needs_gpu_once(host, why, cause_idx, first_frame_ready, false, escalation);
                         }
                         NeedsGpuEscalation::ProbeHardwareOnly => {
-                            log_needs_gpu_once(host, why, cause_idx, first_frame_ready, true);
+                            log_needs_gpu_once(host, why, cause_idx, first_frame_ready, true, escalation);
                             host.start_gpu_probe_hardware_only(first_frame_ready);
                         }
                         NeedsGpuEscalation::EscalateAllowSoftware => {

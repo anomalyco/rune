@@ -245,6 +245,33 @@ fn native_surface_after_gpu_failure_refuses_silent_blank_degraded_paint() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn gpu_unavailable_log_gate_is_not_suppressed_by_earlier_fallback_log() {
+    use super::{NeedsGpuEscalation, NeedsGpuLogGate};
+
+    // An earlier handover/fallback log on the window must NOT suppress a later GpuUnavailable log.
+    let mut gate = NeedsGpuLogGate::default();
+    assert!(gate.take(NeedsGpuEscalation::EscalateAllowSoftware));
+    assert!(!gate.take(NeedsGpuEscalation::EscalateAllowSoftware));
+    assert!(!gate.take(NeedsGpuEscalation::ProbeHardwareOnly));
+    assert!(
+        gate.take(NeedsGpuEscalation::GpuUnavailable),
+        "earlier fallback log must not suppress GpuUnavailable",
+    );
+    assert!(
+        !gate.take(NeedsGpuEscalation::GpuUnavailable),
+        "GpuUnavailable must still log at most once per window",
+    );
+
+    // Dedicated flags remain independent in the reverse order as well.
+    let mut reverse = NeedsGpuLogGate::default();
+    assert!(reverse.take(NeedsGpuEscalation::GpuUnavailable));
+    assert!(!reverse.take(NeedsGpuEscalation::GpuUnavailable));
+    assert!(reverse.take(NeedsGpuEscalation::EscalateAllowSoftware));
+    assert!(!reverse.take(NeedsGpuEscalation::EscalateAllowSoftware));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving_hard_and_hardware() {
     use super::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
     use crate::gpu::fallback::Policy;

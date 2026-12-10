@@ -18,7 +18,7 @@ use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
 use crate::platform::cpu_frames::{Frames, Put, Retired};
 use crate::render::cpu_boot::CpuPainter;
 use crate::time::Instant;
-use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint};
+use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuLogGate, NeedsGpuPaint};
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, backoff_to_refresh, install_cpu_win,
     log_needs_gpu, mark_first_paint, paint_cpu_frames, run_cpu_frame, sync_cpu_win_after_create,
@@ -35,8 +35,8 @@ pub(in crate::window) struct Cpu {
     pub(super) painter: CpuPainter,
     /// The radius the frames' bottom corners were last cleared at (`clear_corners`).
     radius: f32,
-    /// Whether this window already recorded/logged its `cpu_first.needs_gpu` diagnostic.
-    needs_gpu_logged: bool,
+    /// Per-window once-gates for `cpu_first.needs_gpu` and permanent `GpuUnavailable` diagnostics.
+    needs_gpu_log: NeedsGpuLogGate,
 }
 
 /// A window's CPU side after the window went to the GPU (`Cpu::retire`): it draws nothing and
@@ -46,13 +46,13 @@ pub(in crate::window) struct RetiredCpu {
     pub(super) frames: Retired,
     painter: CpuPainter,
     radius: f32,
-    needs_gpu_logged: bool,
+    needs_gpu_log: NeedsGpuLogGate,
 }
 
 impl Cpu {
     /// The window goes to the GPU (`handover::SurfaceMode::switch`).
     pub(super) fn retire(self) -> RetiredCpu {
-        RetiredCpu { frames: self.frames.retire(), painter: self.painter, radius: self.radius, needs_gpu_logged: self.needs_gpu_logged }
+        RetiredCpu { frames: self.frames.retire(), painter: self.painter, radius: self.radius, needs_gpu_log: self.needs_gpu_log }
     }
 }
 
@@ -61,7 +61,7 @@ impl Cpu {
     /// A CPU side with no display behind it, and the count of frames a display would have had.
     pub(super) fn fake(explicit_sync: bool) -> (Cpu, Arc<std::sync::atomic::AtomicUsize>) {
         let (frames, sent) = crate::platform::cpu_frames::fake::Frames::new(explicit_sync);
-        (Cpu { frames, painter: CpuPainter::new(1), radius: 0., needs_gpu_logged: false }, sent)
+        (Cpu { frames, painter: CpuPainter::new(1), radius: 0., needs_gpu_log: NeedsGpuLogGate::default() }, sent)
     }
 }
 
@@ -71,14 +71,14 @@ impl RetiredCpu {
     // Returns `Err(self)` by value to preserve ownership without heap-allocating.
     #[allow(clippy::result_large_err)]
     pub(super) fn revive(self) -> Result<Cpu, RetiredCpu> {
-        let RetiredCpu { frames, mut painter, radius, needs_gpu_logged } = self;
+        let RetiredCpu { frames, mut painter, radius, needs_gpu_log } = self;
         match frames.revive() {
             Ok(mut frames) => {
                 frames.forget();
                 painter.forget();
-                Ok(Cpu { frames, painter, radius, needs_gpu_logged })
+                Ok(Cpu { frames, painter, radius, needs_gpu_log })
             }
-            Err(frames) => Err(RetiredCpu { frames, painter, radius, needs_gpu_logged }),
+            Err(frames) => Err(RetiredCpu { frames, painter, radius, needs_gpu_log }),
         }
     }
 }
@@ -152,7 +152,7 @@ impl Host {
         let Some(frames) = Frames::new(&window, size, want_alpha) else { return Err((window, a11y, wayland_transient)) };
         let has_alpha = frames.has_alpha();
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
-        let cpu = Cpu { frames, painter: CpuPainter::new(crate::window::cpu_first::painter_threads()), radius: 0., needs_gpu_logged: false };
+        let cpu = Cpu { frames, painter: CpuPainter::new(crate::window::cpu_first::painter_threads()), radius: 0., needs_gpu_log: NeedsGpuLogGate::default() };
         crate::marks::mark("cpu.side");
         let actual_transparent = self.options.transparent && has_alpha;
         if self.options.transparent && !actual_transparent {
@@ -252,7 +252,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
             cpu.radius = radius;
             cpu.frames.forget();
         }
-        let Cpu { frames, painter, needs_gpu_logged, .. } = &mut *cpu;
+        let Cpu { frames, painter, needs_gpu_log, .. } = &mut *cpu;
         let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: true, report_degraded_blocker: true };
         match paint_cpu_frames(
             frames, painter, rt, &host.frame_capture, opts,
@@ -263,11 +263,11 @@ impl CpuFrameBackend for LinuxCpuFrame {
                 if let Some((why, cause_idx)) = degraded {
                     crate::marks::mark("cpu_first.degraded_paint");
                     mark_first_paint();
-                    match mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation {
+                    let escalation = mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation;
+                    match escalation {
                         NeedsGpuEscalation::StayOnCpu => {}
                         NeedsGpuEscalation::GpuUnavailable => {
-                            if !*needs_gpu_logged {
-                                *needs_gpu_logged = true;
+                            if needs_gpu_log.take(escalation) {
                                 log_needs_gpu(rt, why, cause_idx, !first_frame_ready, false);
                             }
                         }
@@ -275,8 +275,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
                             host.start_gpu_probe_hardware_only(first_frame_ready);
                         }
                         NeedsGpuEscalation::EscalateAllowSoftware => {
-                            if !*needs_gpu_logged {
-                                *needs_gpu_logged = true;
+                            if needs_gpu_log.take(escalation) {
                                 log_needs_gpu(rt, why, cause_idx, !first_frame_ready, !gpu_failed);
                             }
                             host.start_gpu_for_needs_gpu();
@@ -292,15 +291,15 @@ impl CpuFrameBackend for LinuxCpuFrame {
                 RenderPrep::Abort
             }
             Err(Some((why, cause_idx))) => {
-                if !*needs_gpu_logged {
-                    *needs_gpu_logged = true;
+                let escalation = mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation;
+                if needs_gpu_log.take(escalation) {
                     log_needs_gpu(rt, why, cause_idx, !first_frame_ready, !gpu_failed);
                 }
                 if gpu_failed && !first_frame_ready {
                     host.give_up_surface("the window needs a GPU to draw, and none could be made".into());
                     return RenderPrep::Abort;
                 }
-                match mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation {
+                match escalation {
                     NeedsGpuEscalation::StayOnCpu | NeedsGpuEscalation::GpuUnavailable => {}
                     NeedsGpuEscalation::ProbeHardwareOnly => {
                         host.start_gpu_probe_hardware_only(first_frame_ready);

@@ -486,6 +486,35 @@ pub(crate) struct NeedsGpuPolicy {
     pub(crate) escalation: NeedsGpuEscalation,
 }
 
+/// Per-window once-flags for `cpu_first.needs_gpu` diagnostics.
+///
+/// Tracks permanent [`NeedsGpuEscalation::GpuUnavailable`] separately from earlier handover/fallback
+/// events so an earlier `NeedsGpu` log on the same window never suppresses `GpuUnavailable` after
+/// GPU startup fails.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::window) struct NeedsGpuLogGate {
+    fallback_logged: bool,
+    gpu_unavailable_logged: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+impl NeedsGpuLogGate {
+    /// Claims the per-window once-flag for `escalation`, returning `true` once for
+    /// [`NeedsGpuEscalation::GpuUnavailable`] and once for earlier handover/fallback events.
+    #[inline]
+    pub(in crate::window) fn take(&mut self, escalation: NeedsGpuEscalation) -> bool {
+        let slot = if matches!(escalation, NeedsGpuEscalation::GpuUnavailable) {
+            &mut self.gpu_unavailable_logged
+        } else {
+            &mut self.fallback_logged
+        };
+        !std::mem::replace(slot, true)
+    }
+}
+
 /// How a web page's frames start: on the CPU until WebGPU/WebGL2 takes over (a full-window app
 /// under `CpuFirst::Auto`), on the CPU only (`CpuFirst::Only`), or on the GPU from the first
 /// frame (`CpuFirst::Off`, or a document/inline canvas).
