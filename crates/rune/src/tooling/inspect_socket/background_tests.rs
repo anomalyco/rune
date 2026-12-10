@@ -405,6 +405,15 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
                             .size(160.0, 28.0),
                     ),
             )
+            .child(
+                crate::row()
+                    .key("public-ref-secret")
+                    .role("button")
+                    .focusable(true)
+                    .labelled_by("vault-child")
+                    .described_by("vault-grandchild")
+                    .size(160.0, 20.0),
+            )
     }
 
     let direct_edit = crate::TextEdit::new("DIRECT_INPUT_SECRET");
@@ -431,10 +440,14 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
     assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("BOXED_CHILD_HELP"));
     assert!(rt.core().help_tooltip_is_secure());
 
-    // Live OS screen-reader tree remains untouched (keeps labels, placeholders, and tooltip).
+    // Live OS screen-reader tree remains untouched (keeps labels, placeholders, and tooltip),
+    // while public `labelled_by`/`described_by` targeting a secure container's descendant leaks nothing.
     let live_a11y = rt.accessibility_json().to_string();
     for live in ["API_KEY_LABEL", "DIRECT_INPUT_PLACEHOLDER", "DIRECT_INPUT_AUTH_VALUE", "BOXED_CHILD_HELP"] {
         assert!(live_a11y.contains(live), "live OS a11y must keep {live:?}: {live_a11y}");
+    }
+    for leaked in ["BOXED_CHILD_LABEL", "BOXED_SECRET_VALUE", "DEEP_CHILD_LABEL", "DEEP_SECRET_VALUE"] {
+        assert!(!live_a11y.contains(leaked), "public relation to secure descendant leaked {leaked:?}: {live_a11y}");
     }
 
     let run_find = |params_json: &str| {
@@ -574,6 +587,7 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
     assert_eq!(public_el["description"], "PUBLIC_DESCRIPTION");
     let a11y_json = serde_json::to_string(&tree["accessibility"]).expect("serialize a11y");
     assert!(a11y_json.contains("PUBLIC_LABEL") && a11y_json.contains("PUBLIC_DESCRIPTION"));
+    assert!(a11y_json.contains("\"public-ref-secret\""));
 
     let by_text = run_find(r#"{"text":"PUBLIC_TEXT_VALUE"}"#);
     assert_eq!((&by_text["matched"], &by_text["match"]["secure"]), (&json!(true), &json!(false)));

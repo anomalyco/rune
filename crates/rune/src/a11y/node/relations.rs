@@ -202,8 +202,8 @@ pub(crate) fn keyed(view: SemanticView<'_>, i: usize, key: &str) -> Option<usize
 
 /// Node `j`'s words as a name: its label, else its text, else the text inside it.
 pub(crate) fn words(view: SemanticView<'_>, j: usize) -> String {
+    if view.node_is_secure(j) { return String::new(); }
     let n = &view.nodes()[j];
-    if n.is_secure() { return String::new(); }
     n.label.as_deref().filter(|l| !l.trim().is_empty()).map(str::to_owned)
         .or_else(|| n.text_spec().filter(|_| n.input.is_none()).map(|t| text::spoken_text(t).trim().to_owned()))
         .unwrap_or_else(|| content_name(view, j))
