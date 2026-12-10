@@ -91,22 +91,30 @@ impl RetainedKeepState {
     }
 
     /// Releases excess swap capacity on rest and periodic active trim (`1.5x` target on live
-    /// `cur_*` buffers, tight floor on cleared `prev_*` twins; drops to 0 when idle or empty).
+    /// `cur_*` buffers; on active trim, cleared `prev_*` twins track `1.5x` of live working set
+    /// to avoid steady-state sawtooth reallocations, and drop to 0 on idle `rest` or when empty).
     pub(in crate::runtime::paint) fn rest(&mut self, idle_rest: bool) {
         use super::super::keep::{shrink_tight_clear, shrink_tight_vec};
         let has_live = !self.cur_slots.is_empty();
         let cap = if idle_rest || !has_live { 0 } else { 32 };
         let slot_cap = if idle_rest || !has_live { 0 } else { 8 };
+        let twin_floor = |live_len: usize, floor: usize| {
+            if idle_rest || !has_live {
+                0
+            } else {
+                live_len.saturating_add(live_len / 2).max(floor)
+            }
+        };
         shrink_tight_vec(&mut self.cur_slots, slot_cap);
-        shrink_tight_clear(&mut self.prev_slots, slot_cap);
+        shrink_tight_clear(&mut self.prev_slots, twin_floor(self.cur_slots.len(), slot_cap));
         shrink_tight_vec(&mut self.cur_hits, cap);
-        shrink_tight_clear(&mut self.prev_hits, cap);
+        shrink_tight_clear(&mut self.prev_hits, twin_floor(self.cur_hits.len(), cap));
         shrink_tight_vec(&mut self.cur_wheel, cap);
-        shrink_tight_clear(&mut self.prev_wheel, cap);
+        shrink_tight_clear(&mut self.prev_wheel, twin_floor(self.cur_wheel.len(), cap));
         shrink_tight_vec(&mut self.cur_help, cap);
-        shrink_tight_clear(&mut self.prev_help, cap);
+        shrink_tight_clear(&mut self.prev_help, twin_floor(self.cur_help.len(), cap));
         shrink_tight_vec(&mut self.cur_overlay, cap);
-        shrink_tight_clear(&mut self.prev_overlay, cap);
+        shrink_tight_clear(&mut self.prev_overlay, twin_floor(self.cur_overlay.len(), cap));
         self.node_unpainted = false;
     }
 

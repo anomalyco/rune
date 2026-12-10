@@ -70,8 +70,6 @@ pub(in crate::runtime) struct PaintRec {
     /// 0 = base stream, 1..=254 = rebased retained capture slot, 255 = open eligible capture.
     pub(in crate::runtime::paint) capture_slot: u8,
 }
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<PaintRec>() <= 64);
 const _: () = assert!(std::mem::size_of::<PaintRec>() == 56);
 
 /// Output buffer start indices `[inst, hits, wheel, overlay, help, drop, pages, images]`
@@ -663,8 +661,8 @@ impl RuntimeCore {
         }
         let k = &mut self.paint.keep;
         let start = k.recs[i].inst[0] as usize;
-        let open_start = *k.open_starts.last().expect("keep_painted matches open node");
         debug_assert_eq!(k.open.last().copied(), Some(i));
+        let Some(&open_start) = k.open_starts.last() else { return; };
         if self.hit.hits.len() as u32 > open_start.hits
             || self.hit.wheel_hits.len() as u32 > open_start.wheel
             || self.hit.overlay_hits.len() as u32 > open_start.overlay

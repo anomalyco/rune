@@ -391,11 +391,22 @@ impl super::PaintRec {
 
 impl super::PaintKeep {
     /// Releases excess capacity in `PaintKeep`'s live record arrays (1.5x target, 64 floor) and
-    /// drops unused previous-frame twin/scratch capacity on both periodic active `trim_unused`
-    /// (`idle_rest = false`) and idle `rest` (`idle_rest = true`), keeping the last paint's live
-    /// `recs`/`rec_extras`/`shift`/`pages`/`images`/`dot_cycles` intact for the next paint.
-    pub(in crate::runtime) fn rest(&mut self, _live_nodes: usize, _live_inst: usize, idle_rest: bool) {
-        let scratch_floor = 64;
+    /// trims cleared previous-frame twins: on periodic active `trim_unused` (`idle_rest = false`),
+    /// cleared twins keep 1.5x of the current working set so steady scenes avoid 30s sawtooth
+    /// reallocations while post-spike scenes shrink immediately; on idle `rest` (`idle_rest = true`),
+    /// cleared twins drop to tight 64/0 floors.
+    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool) {
+        let twin_target = |len: usize, floor: usize| {
+            if idle_rest { floor } else { len.saturating_add(len / 2).max(floor) }
+        };
+        let node_floor = twin_target(live_nodes, 64);
+        let recs_floor = twin_target(self.recs.len().max(live_nodes), 64);
+        let extras_floor = twin_target(self.rec_extras.len(), 64);
+        let shift_floor = twin_target(self.shift.len().max(live_nodes), 64);
+        let pages_floor = twin_target(self.pages.len(), 64);
+        let images_floor = twin_target(self.images.len(), 64);
+        let dot_floor = twin_target(self.dot_cycles.len(), 16);
+        let inst_floor = twin_target(live_inst, 64);
         shrink_tight_vec(&mut self.recs, 64);
         shrink_tight_vec(&mut self.rec_extras, 64);
         shrink_tight_vec(&mut self.shift, 64);
@@ -403,21 +414,21 @@ impl super::PaintKeep {
         shrink_tight_vec(&mut self.images, 64);
         shrink_tight_vec(&mut self.dot_cycles, 16);
         shrink_tight_vec(&mut self.moved, 64);
-        shrink_tight_clear(&mut self.prev, scratch_floor);
-        shrink_tight_clear(&mut self.prev_rec_extras, scratch_floor);
-        shrink_tight_clear(&mut self.prev_shift, scratch_floor);
-        shrink_tight_clear(&mut self.prev_pages, 64);
-        shrink_tight_clear(&mut self.prev_images, 64);
-        shrink_tight_clear(&mut self.prev_dot_cycles, 16);
-        shrink_tight_clear(&mut self.instances, scratch_floor);
-        shrink_tight_clear(&mut self.marks, scratch_floor);
-        for v in [&mut self.hits, &mut self.wheel] { shrink_tight_clear(v, scratch_floor); }
+        shrink_tight_clear(&mut self.prev, recs_floor);
+        shrink_tight_clear(&mut self.prev_rec_extras, extras_floor);
+        shrink_tight_clear(&mut self.prev_shift, shift_floor);
+        shrink_tight_clear(&mut self.prev_pages, pages_floor);
+        shrink_tight_clear(&mut self.prev_images, images_floor);
+        shrink_tight_clear(&mut self.prev_dot_cycles, dot_floor);
+        shrink_tight_clear(&mut self.instances, inst_floor);
+        shrink_tight_clear(&mut self.marks, inst_floor);
+        for v in [&mut self.hits, &mut self.wheel] { shrink_tight_clear(v, node_floor); }
         shrink_tight_clear(&mut self.overlay, 32);
         shrink_tight_clear(&mut self.help, 32);
         shrink_tight_clear(&mut self.drop, 32);
-        shrink_tight_clear(&mut self.drawn, scratch_floor);
-        shrink_tight_clear(&mut self.drawn_scale, scratch_floor);
-        shrink_tight_clear(&mut self.inh, scratch_floor);
+        shrink_tight_clear(&mut self.drawn, node_floor);
+        shrink_tight_clear(&mut self.drawn_scale, node_floor);
+        shrink_tight_clear(&mut self.inh, node_floor);
         shrink_tight_clear(&mut self.inh_cold, 32);
         shrink_tight_clear(&mut self.sticky_frame, 32);
         for v in [
@@ -429,21 +440,21 @@ impl super::PaintKeep {
             &mut self.keep_at,
             &mut self.lifted_excl,
         ] {
-            shrink_tight_clear(v, scratch_floor);
+            shrink_tight_clear(v, node_floor);
         }
-        for v in [&mut self.old, &mut self.end] { shrink_tight_clear(v, scratch_floor); }
-        shrink_tight_clear(&mut self.own_at, scratch_floor);
+        for v in [&mut self.old, &mut self.end] { shrink_tight_clear(v, node_floor); }
+        shrink_tight_clear(&mut self.own_at, node_floor);
         shrink_tight_clear(&mut self.open, 64);
         shrink_tight_clear(&mut self.open_starts, 64);
         self.fits_stamp = None;
         self.base_cache = None;
         self.by_id.clear();
-        shrink_tight_map(&mut self.by_id, 0);
+        shrink_tight_map(&mut self.by_id, if idle_rest { 0 } else { 64 });
         self.retained.rest(idle_rest);
         #[cfg(debug_assertions)]
         {
-            shrink_tight_clear(&mut self.verify, scratch_floor);
-            shrink_tight_clear(&mut self.verify_shift, scratch_floor);
+            shrink_tight_clear(&mut self.verify, node_floor);
+            shrink_tight_clear(&mut self.verify_shift, node_floor);
         }
         self.cycles.rest();
     }

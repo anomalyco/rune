@@ -181,32 +181,32 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
         "expected peak PaintKeep bytes > 2 MiB before trim, got {peak_bytes}"
     );
 
-    // Periodic active trim (`idle_rest = false`): tight 1.5x live target on `recs`/`shift`/`rec_extras`
-    // and `cur_hits`; stale `prev` twins, `instances`, and `by_id` shrink to tight floors.
+    // (a) Periodic active trim (`idle_rest = false`) after 16,000 -> 500 spike: BOTH live buffers
+    // and cleared previous-frame twins shrink tightly to 1.5x live (~750), never staying at 16,000.
     k.rest(500, 500, false);
 
     assert_eq!(k.recs.len(), 500, "active trim preserves live recs");
     assert!(k.recs.capacity() <= 750, "recs shrank to <= 1.5x live (750), got {}", k.recs.capacity());
-    assert!(k.prev.capacity() <= 64, "prev twin dropped stale peak capacity, got {}", k.prev.capacity());
+    assert!(k.prev.capacity() >= 500 && k.prev.capacity() <= 750, "prev twin shrank to 1.5x live (~750), got {}", k.prev.capacity());
     assert!(k.rec_extras.capacity() <= 600, "rec_extras shrank to <= 1.5x live (600), got {}", k.rec_extras.capacity());
-    assert!(k.prev_rec_extras.capacity() <= 64, "prev_rec_extras dropped stale peak, got {}", k.prev_rec_extras.capacity());
+    assert!(k.prev_rec_extras.capacity() >= 400 && k.prev_rec_extras.capacity() <= 600, "prev_rec_extras shrank to 1.5x live (~600), got {}", k.prev_rec_extras.capacity());
     assert!(k.shift.capacity() <= 750, "shift shrank to <= 1.5x live (750), got {}", k.shift.capacity());
-    assert!(k.prev_shift.capacity() <= 64, "prev_shift dropped stale peak, got {}", k.prev_shift.capacity());
-    assert!(k.instances.capacity() <= 64, "cleared instances twin shrank, got {}", k.instances.capacity());
-    assert!(k.hits.capacity() <= 64, "cleared hits twin shrank, got {}", k.hits.capacity());
-    assert!(k.wheel.capacity() <= 64, "cleared wheel twin shrank, got {}", k.wheel.capacity());
-    assert!(k.by_id.capacity() <= 64, "cleared by_id map shrank, got {}", k.by_id.capacity());
+    assert!(k.prev_shift.capacity() >= 500 && k.prev_shift.capacity() <= 750, "prev_shift shrank to 1.5x live (~750), got {}", k.prev_shift.capacity());
+    assert!(k.instances.capacity() >= 500 && k.instances.capacity() <= 750, "instances twin shrank to 1.5x live (~750), got {}", k.instances.capacity());
+    assert!(k.hits.capacity() >= 500 && k.hits.capacity() <= 750, "hits twin shrank to 1.5x live (~750), got {}", k.hits.capacity());
+    assert!(k.wheel.capacity() >= 500 && k.wheel.capacity() <= 750, "wheel twin shrank to 1.5x live (~750), got {}", k.wheel.capacity());
+    assert!(k.by_id.capacity() <= 128, "cleared by_id map shrank, got {}", k.by_id.capacity());
 
     let [slots_cap, hits_cap, wheel_cap, help_cap, ov_cap] = k.retained.twin_capacities();
     assert!(slots_cap.0 <= 8 && slots_cap.1 <= 8, "retained slots twins shrank: {slots_cap:?}");
-    assert!(hits_cap.0 <= 750 && hits_cap.1 <= 32, "retained hits twins shrank: {hits_cap:?}");
+    assert!(hits_cap.0 <= 750 && hits_cap.1 >= 500 && hits_cap.1 <= 750, "retained hits twins shrank to 1.5x live: {hits_cap:?}");
     assert!(wheel_cap.0 <= 32 && wheel_cap.1 <= 32, "retained wheel twins shrank: {wheel_cap:?}");
     assert!(help_cap.0 <= 32 && help_cap.1 <= 32, "retained help twins shrank: {help_cap:?}");
     assert!(ov_cap.0 <= 32 && ov_cap.1 <= 32, "retained overlay twins shrank: {ov_cap:?}");
 
     let trimmed_bytes = k.retained_bytes();
     assert!(
-        trimmed_bytes < peak_bytes / 10,
+        trimmed_bytes < peak_bytes / 6,
         "retained_bytes must drop sharply after trim (peak={peak_bytes}, trimmed={trimmed_bytes})"
     );
     // Verify `rec_extras` capacity is accurately reflected in `retained_bytes`.
@@ -220,6 +220,45 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
         (cap_after - cap_before) * std::mem::size_of::<[u32; 2]>(),
         "retained_bytes must track rec_extras capacity exactly"
     );
+
+    // (b) Steady 2,000-node active trim preserves working-set twin capacity (zero 30s sawtooth).
+    let mut steady = PaintKeep::default();
+    steady.recs.reserve_exact(2_000);
+    steady.recs.resize(2_000, PaintRec::default());
+    steady.prev.reserve_exact(2_000);
+    steady.prev.resize(2_000, PaintRec::default());
+    steady.rec_extras.reserve_exact(1_000);
+    steady.rec_extras.resize(1_000, [0, 1]);
+    steady.prev_rec_extras.reserve_exact(1_000);
+    steady.shift.reserve_exact(2_000);
+    steady.shift.resize(2_000, shift::ShiftRec::default());
+    steady.prev_shift.reserve_exact(2_000);
+    steady.instances.reserve_exact(2_000);
+    steady.by_id.reserve(500);
+    steady.retained.seed_peak_for_test(4, 2_000, 2, 2_000);
+
+    steady.rest(2_000, 2_000, false);
+    assert!(steady.recs.capacity() >= 2_000, "steady active trim keeps live recs warm");
+    assert!(steady.prev.capacity() >= 2_000, "steady active trim keeps prev twin >= 2000 (no sawtooth), got {}", steady.prev.capacity());
+    assert!(steady.rec_extras.capacity() >= 1_000 && steady.prev_rec_extras.capacity() >= 1_000);
+    assert!(steady.shift.capacity() >= 2_000 && steady.prev_shift.capacity() >= 2_000);
+    assert!(steady.instances.capacity() >= 2_000);
+    let [_, steady_hits, _, _, _] = steady.retained.twin_capacities();
+    assert!(steady_hits.0 >= 2_000 && steady_hits.1 >= 2_000, "steady retained hits stay warm: {steady_hits:?}");
+
+    // (c) Idle `rest(true)` drops cleared twins down to tight <= 64 / 0 floors.
+    steady.rest(2_000, 2_000, true);
+    assert!(steady.prev.capacity() <= 64, "idle rest drops prev to <= 64, got {}", steady.prev.capacity());
+    assert!(steady.prev_rec_extras.capacity() <= 64, "idle rest drops prev_rec_extras to <= 64, got {}", steady.prev_rec_extras.capacity());
+    assert!(steady.prev_shift.capacity() <= 64, "idle rest drops prev_shift to <= 64, got {}", steady.prev_shift.capacity());
+    assert!(steady.instances.capacity() <= 64, "idle rest drops instances to <= 64, got {}", steady.instances.capacity());
+    assert_eq!(steady.by_id.capacity(), 0, "idle rest drops by_id to 0");
+    let [idle_slots, idle_hits, idle_wheel, idle_help, idle_ov] = steady.retained.twin_capacities();
+    assert_eq!(idle_slots.1, 0);
+    assert_eq!(idle_hits.1, 0);
+    assert_eq!(idle_wheel.1, 0);
+    assert_eq!(idle_help.1, 0);
+    assert_eq!(idle_ov.1, 0);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -282,22 +321,45 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
         "recs.capacity {} exceeded 1.5x live ({expected_cap})",
         k.recs.capacity()
     );
-    assert!(k.prev.capacity() <= 64, "prev.capacity {} must shrink to <= 64", k.prev.capacity());
-    assert!(k.prev_rec_extras.capacity() <= 64);
+    assert!(
+        k.prev.capacity() <= expected_cap,
+        "prev.capacity {} must shrink to <= 1.5x live ({expected_cap})",
+        k.prev.capacity()
+    );
+    assert!(k.prev_rec_extras.capacity() <= k.rec_extras.len().saturating_add(k.rec_extras.len() / 2).max(64));
     let [_, ret_hits, _, _, _] = k.retained.twin_capacities();
-    assert!(ret_hits.0 <= expected_cap && ret_hits.1 <= 32, "retained hits twins must shrink: {ret_hits:?}");
+    assert!(ret_hits.0 <= expected_cap && ret_hits.1 <= expected_cap, "retained hits twins must shrink: {ret_hits:?}");
     assert!(k.retained_bytes() < peak_bytes / 4);
 
-    // Subsequent keep-copy frames stay bit-exact and never re-inflate back to peak capacity.
+    // First post-trim paint frame reuses kept subtrees cleanly, matches forced-fresh bit-for-bit,
+    // and never re-inflates capacities back to peak.
     rt.set_paint_keep_copies(true);
     rt.update(|s, _| s.tick += 1);
     rt.frame(dt);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(
+        rt.core().paint.keep.last_kept > 0,
+        "first post-trim paint frame must hit PaintKeep reuse, got {}",
+        rt.core().paint.keep.last_kept
+    );
+    let kept_inst = bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec();
+    let kept_hits = rt.core().hit.hits.clone();
+    // Same-frame `build()` forces PaintKeep off (fresh repaint on the same atlas & clock).
+    rt.core_mut().build();
+    assert_eq!(kept_inst, bytemuck::cast_slice::<Instance, u8>(&rt.core().instances), "post-trim keep copy matches fresh instances");
+    assert_eq!(kept_hits, rt.core().hit.hits, "post-trim keep copy matches fresh hits");
+
     rt.frame(dt);
     assert_eq!(rt.paint_keep_mismatches(), 0);
     assert!(rt.core().paint.keep.recs.capacity() <= expected_cap * 2);
     assert!(rt.core().paint.keep.prev.capacity() <= expected_cap * 2);
     assert!(rt.core().paint.keep.recs.capacity() < peak_recs_cap / 4);
     assert!(rt.core().paint.keep.prev.capacity() < peak_recs_cap / 4);
+
+    // Idle `rest()` drops cleared previous-frame twins down to <= 64 / 0.
+    rt.rest();
+    assert!(rt.core().paint.keep.prev.capacity() <= 64);
+    assert_eq!(rt.core().paint.keep.retained.twin_capacities()[1].1, 0);
 }
 
 #[test]
@@ -406,6 +468,8 @@ fn packed_paint_rec_preserves_clips_transforms_dot_cycles_and_scroll_shift_parit
 
     // 2. Scroll-shifted keep copies via integer scroll steps.
     let mut saw_shifted_keep = false;
+    #[cfg(debug_assertions)]
+    let mut saw_nonzero_shift = false;
     for step in 1..=4u32 {
         let y = step as f32 * 16.0;
         for r in [&mut strict, &mut copy, &mut fresh] {
@@ -419,7 +483,21 @@ fn packed_paint_rec_preserves_clips_transforms_dot_cycles_and_scroll_shift_parit
         if copy.core().paint.keep.last_kept > 0 {
             saw_shifted_keep = true;
         }
+        #[cfg(debug_assertions)]
+        if strict
+            .core()
+            .paint
+            .keep
+            .verify_shift
+            .iter()
+            .flatten()
+            .any(|p| p.ddx_px != 0.0 || p.ddy_px != 0.0)
+        {
+            saw_nonzero_shift = true;
+        }
         assert_parity(&copy, &fresh, &format!("scroll-{step}"));
     }
     assert!(saw_shifted_keep, "expected PaintKeep scroll-shift copies on steady scroll frames");
+    #[cfg(debug_assertions)]
+    assert!(saw_nonzero_shift, "expected nonzero scroll-shift translation in verify_shift");
 }
