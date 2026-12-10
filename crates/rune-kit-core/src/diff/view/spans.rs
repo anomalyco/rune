@@ -1,6 +1,7 @@
 //! Line span layering (syntax colours under word-change highlights) and tab/wrap expansion.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ops::Range;
 
 use rune::{Color, Span, TextHighlight};
@@ -42,6 +43,29 @@ pub(crate) fn expand_tabs(code: &str) -> Cow<'_, str> {
     Cow::Owned(shown)
 }
 
+/// Maximum capacity (in `u32` endpoints, 2 KiB) retained by the thread-local `cuts` scratch
+/// buffer between lines so a giant minified line cannot pin idle heap slack.
+const CUTS_SCRATCH_MAX_CAP: usize = 512;
+
+fn clear_cuts_scratch() {
+    CUTS_SCRATCH
+        .try_with(|c| {
+            if let Ok(mut buf) = c.try_borrow_mut() {
+                buf.clear();
+                buf.shrink_to_fit();
+            }
+        })
+        .ok();
+}
+
+thread_local! {
+    static CUTS_SCRATCH: RefCell<Vec<u32>> = {
+        rune::register_thread_rest_hook(clear_cuts_scratch);
+        rune::register_thread_trim_hook(clear_cuts_scratch);
+        RefCell::new(Vec::new())
+    };
+}
+
 /// Spans for a line from its syntax colours and the byte ranges given `surface.word_fill` (word
 /// changes): cut where either starts or ends, so each piece has one colour and one opaque
 /// background, and every foreground colour (syntax token or fallback text) meets
@@ -64,57 +88,67 @@ pub(super) fn layer(
     }
     let word_fill = surface.word_fill.map(|w| opaque_over(w, line_fill));
     let word_ink = word_fill.map(|wb| legible(surface.base_ink, wb, floor));
-    let mut cuts: Vec<usize> = Vec::with_capacity((syntax.len() + words.len()) * 2);
-    for (r, _) in syntax {
-        if r.start <= len {
-            cuts.push(r.start);
-        }
-        if r.end <= len {
-            cuts.push(r.end);
-        }
-    }
-    for r in words {
-        if r.start <= len {
-            cuts.push(r.start);
-        }
-        if r.end <= len {
-            cuts.push(r.end);
-        }
-    }
-    cuts.sort_unstable();
-    cuts.dedup();
-    let mut out: Vec<Span> = Vec::new();
-    let (mut si, mut wi) = (0usize, 0usize);
-    for w in cuts.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        while si < syntax.len() && syntax[si].0.end <= a {
-            si += 1;
-        }
-        let raw_color = syntax.get(si).filter(|(r, _)| r.start <= a).map(|(_, c)| *c);
-        while wi < words.len() && words[wi].end <= a {
-            wi += 1;
-        }
-        let on = words.get(wi).is_some_and(|r| r.start <= a);
-        let bg = word_fill.filter(|_| on);
-        let color = match (raw_color, bg) {
-            (Some(c), Some(wb)) => Some(legible(c, wb, floor)),
-            (Some(c), None) => Some(legible(c, line_fill, floor)),
-            (None, Some(_)) => word_ink.filter(|&wi| wi != line_ink),
-            (None, None) => None,
-        };
-        if color.is_none() && bg.is_none() {
-            continue;
-        }
-        match out.last_mut() {
-            Some(last) if last.end as usize == a && last.color == color && last.bg == bg => last.end = b as u32,
-            _ => {
-                let mut sp = Span::new(a, b);
-                sp.color = color;
-                sp.bg = bg;
-                out.push(sp);
+    let max_end = len.min(u32::MAX as usize);
+    let out = CUTS_SCRATCH.with_borrow_mut(|cuts| {
+        cuts.clear();
+        cuts.reserve((syntax.len() + words.len()).saturating_mul(2));
+        for (r, _) in syntax {
+            if r.start <= max_end {
+                cuts.push(r.start as u32);
+            }
+            if r.end <= max_end {
+                cuts.push(r.end as u32);
             }
         }
-    }
+        for r in words {
+            if r.start <= max_end {
+                cuts.push(r.start as u32);
+            }
+            if r.end <= max_end {
+                cuts.push(r.end as u32);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut out: Vec<Span> = Vec::new();
+        let (mut si, mut wi) = (0usize, 0usize);
+        for w in cuts.windows(2) {
+            let (a_u32, b_u32) = (w[0], w[1]);
+            let (a, b) = (a_u32 as usize, b_u32 as usize);
+            while si < syntax.len() && syntax[si].0.end <= a {
+                si += 1;
+            }
+            let raw_color = syntax.get(si).filter(|(r, _)| r.start <= a).map(|(_, c)| *c);
+            while wi < words.len() && words[wi].end <= a {
+                wi += 1;
+            }
+            let on = words.get(wi).is_some_and(|r| r.start <= a);
+            let bg = word_fill.filter(|_| on);
+            let color = match (raw_color, bg) {
+                (Some(c), Some(wb)) => Some(legible(c, wb, floor)),
+                (Some(c), None) => Some(legible(c, line_fill, floor)),
+                (None, Some(_)) => word_ink.filter(|&wi| wi != line_ink),
+                (None, None) => None,
+            };
+            if color.is_none() && bg.is_none() {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if last.end == a_u32 && last.color == color && last.bg == bg => last.end = b_u32,
+                _ => {
+                    let mut sp = Span::new(a, b);
+                    sp.color = color;
+                    sp.bg = bg;
+                    out.push(sp);
+                }
+            }
+        }
+        cuts.clear();
+        if cuts.capacity() > CUTS_SCRATCH_MAX_CAP {
+            cuts.shrink_to(CUTS_SCRATCH_MAX_CAP);
+        }
+        out
+    });
     (line_ink, out)
 }
 
@@ -481,5 +515,36 @@ mod tests {
         assert_eq!(&shown[spans[0].start as usize..spans[0].end as usize], "b");
         let copied: String = shown.char_indices().filter(|(i, _)| !pads.iter().any(|r| r.contains(i))).map(|(_, c)| c).collect();
         assert_eq!(copied, "a.b(c) x/ y");
+    }
+
+    #[test]
+    fn layer_reuses_and_bounds_cuts_scratch_buffer() {
+        let surface = LineSurface {
+            line_fill: Color::BLACK,
+            base_ink: Color::WHITE,
+            word_fill: Some(Color::BLACK),
+            contrast_floor: 4.5,
+        };
+        let huge_syntax: Vec<(Range<usize>, Color)> = (0..1_024).map(|i| (i * 2..i * 2 + 1, Color::WHITE)).collect();
+        let (_, spans) = layer(2_048, &huge_syntax, &[], surface);
+        assert_eq!(spans.len(), 1_024);
+        CUTS_SCRATCH.with_borrow(|buf| {
+            assert!(buf.is_empty(), "scratch buffer must be cleared after layer()");
+            assert!(
+                buf.capacity() <= CUTS_SCRATCH_MAX_CAP,
+                "giant line must not pin cuts scratch past CUTS_SCRATCH_MAX_CAP: cap={}",
+                buf.capacity(),
+            );
+        });
+
+        let (_, small) = layer(10, &[(0..3, Color::WHITE)], &[2..6], surface);
+        assert_eq!(small.len(), 3);
+        CUTS_SCRATCH.with_borrow(|buf| {
+            assert!(buf.is_empty());
+            assert!(buf.capacity() > 0 && buf.capacity() <= CUTS_SCRATCH_MAX_CAP);
+        });
+
+        clear_cuts_scratch();
+        CUTS_SCRATCH.with_borrow(|buf| assert_eq!(buf.capacity(), 0));
     }
 }
