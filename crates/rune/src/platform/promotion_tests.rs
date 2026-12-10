@@ -1,14 +1,15 @@
 use std::time::Duration;
 
 use super::{
-    CaLinkState, FrameRateRange, HIGH_REFRESH_THRESHOLD_HZ, MAX_PROMOTION_HZ, PROMOTION_MIN_HZ,
-    PromotionEffect, PromotionEvent, PromotionState, ca_period_ns, compute_promotion_range,
-    effective_refresh_hz, hz_period_ns, media_target_time, media_tick_age, resolve_ca_target_secs,
+    CaLinkState, FrameRateRange, HIGH_REFRESH_THRESHOLD_HZ, MAX_PROMOTION_HZ, MIN_CAPPED_HZ,
+    PROMOTION_MIN_HZ, PromotionEffect, PromotionEvent, PromotionState, SUB_60_THRESHOLD_HZ,
+    ca_period_ns, compute_promotion_range, effective_refresh_hz, hz_period_ns, is_sub_60_cap,
+    media_target_time, media_tick_age, promotion_hint_range, resolve_ca_target_secs,
     resolved_frame_rate_range, step,
 };
 use crate::machine::Effects;
 use crate::platform::display_link_machine::{
-    DisplayLinkCore, LOW_POWER_FRAME, STEERED_IDLE, ThermalState,
+    DisplayLinkCore, LOW_POWER_FRAME, Opportunity, PacingSkip, STEERED_IDLE, ThermalState,
 };
 
 fn range(min: f32, max: f32, pref: f32) -> FrameRateRange {
@@ -22,6 +23,25 @@ fn assert_valid_range(r: FrameRateRange) {
     assert!(r.preferred <= r.maximum, "preferred {} > maximum {}", r.preferred, r.maximum);
 }
 
+fn assert_valid_capped_range(r: FrameRateRange, ceiling_hz: f64) {
+    assert!(r.minimum.is_finite() && r.maximum.is_finite() && r.preferred.is_finite());
+    assert!(r.minimum >= MIN_CAPPED_HZ, "expected minimum >= 1 Hz, got {}", r.minimum);
+    assert!(r.minimum <= r.preferred, "minimum {} > preferred {}", r.minimum, r.preferred);
+    assert!(r.preferred <= r.maximum, "preferred {} > maximum {}", r.preferred, r.maximum);
+    assert!(r.maximum <= ceiling_hz as f32, "maximum {} > ceiling {}", r.maximum, ceiling_hz as f32);
+}
+
+fn desired_from_core(
+    core: &DisplayLinkCore,
+    hw_period: Duration,
+    screen_max_hz: Option<f64>,
+    now: crate::time::Instant,
+) -> Option<FrameRateRange> {
+    let cap_period = core.cap_period_at(now);
+    let hz = effective_refresh_hz(hw_period, cap_period, screen_max_hz);
+    compute_promotion_range(hz, core.paced(), is_sub_60_cap(cap_period))
+}
+
 #[test]
 fn frame_rate_range_matches_ca_frame_rate_range_layout() {
     assert_eq!(std::mem::size_of::<FrameRateRange>(), 12);
@@ -33,40 +53,60 @@ fn sixty_hz_and_lower_return_none() {
     let low_power_hz = 1.0 / LOW_POWER_FRAME.as_secs_f64();
     assert!(low_power_hz > 60.0, "integer ns truncation puts LOW_POWER_FRAME slightly above 60.0");
     for hz in [24.0, 30.0, 48.0, 50.0, 59.94, 60.0, low_power_hz, 60.1, 60.25, HIGH_REFRESH_THRESHOLD_HZ] {
-        assert_eq!(compute_promotion_range(hz, true), None, "active {hz} Hz must not request ProMotion");
-        assert_eq!(compute_promotion_range(hz, false), None, "idle {hz} Hz must not request ProMotion");
+        assert_eq!(
+            compute_promotion_range(hz, true, false),
+            None,
+            "uncapped active {hz} Hz must use FrameRateRange::DEFAULT"
+        );
+        assert_eq!(
+            compute_promotion_range(hz, false, false),
+            None,
+            "idle {hz} Hz must not request ProMotion"
+        );
+    }
+    // Even with capped=true, the 60 Hz band [59.5, 60.5] returns None (DEFAULT).
+    for hz in [SUB_60_THRESHOLD_HZ, 59.94, 60.0, low_power_hz, HIGH_REFRESH_THRESHOLD_HZ] {
+        assert_eq!(
+            compute_promotion_range(hz, true, true),
+            None,
+            "60 Hz cap band ({hz} Hz) must stay on FrameRateRange::DEFAULT"
+        );
     }
 }
 
 #[test]
 fn promotion_120_hz_active_and_idle() {
-    assert_eq!(compute_promotion_range(120.0, true), Some(range(80.0, 120.0, 120.0)));
-    assert_eq!(compute_promotion_range(120.0, false), None);
+    assert_eq!(compute_promotion_range(120.0, true, false), Some(range(80.0, 120.0, 120.0)));
+    assert_eq!(compute_promotion_range(120.0, false, false), None);
 
-    // Integer-nanosecond truncation from `1_000_000_000 / 120` (~120.0000048 Hz) and 2x NTSC
-    // (119.88 Hz) both round cleanly to 120 Hz.
+    // Integer-nanosecond truncation from `1_000_000_000 / 120` (~120.0000048 Hz) rounds down to
+    // 120 Hz, while 2x NTSC (119.88 Hz) stays <= 119.88 Hz without rounding above refresh_hz.
     let ns_120_hz = 1.0 / Duration::from_nanos(1_000_000_000 / 120).as_secs_f64();
-    assert_eq!(compute_promotion_range(ns_120_hz, true), Some(range(80.0, 120.0, 120.0)));
-    assert_eq!(compute_promotion_range(119.88, true), Some(range(80.0, 120.0, 120.0)));
+    assert_eq!(compute_promotion_range(ns_120_hz, true, false), Some(range(80.0, 120.0, 120.0)));
+    let ntsc_120 = compute_promotion_range(119.88, true, false).expect("119.88 Hz ProMotion");
+    assert_valid_range(ntsc_120);
+    assert!(ntsc_120.maximum <= 119.88_f32);
+    assert_eq!(ntsc_120, range(80.0, 119.88, 119.88));
 }
 
 #[test]
 fn high_refresh_144_240_and_intermediate_rates() {
-    assert_eq!(compute_promotion_range(144.0, true), Some(range(80.0, 144.0, 144.0)));
-    assert_eq!(compute_promotion_range(144.0, false), None);
-    assert_eq!(compute_promotion_range(240.0, true), Some(range(80.0, 240.0, 240.0)));
-    assert_eq!(compute_promotion_range(240.0, false), None);
-    assert_eq!(compute_promotion_range(360.0, true), Some(range(80.0, 360.0, 360.0)));
-    assert_eq!(compute_promotion_range(90.0, true), Some(range(80.0, 90.0, 90.0)));
-    assert_eq!(compute_promotion_range(100.0, true), Some(range(80.0, 100.0, 100.0)));
-    assert_eq!(compute_promotion_range(80.0, true), Some(range(80.0, 80.0, 80.0)));
+    assert_eq!(compute_promotion_range(144.0, true, false), Some(range(80.0, 144.0, 144.0)));
+    assert_eq!(compute_promotion_range(144.0, false, false), None);
+    assert_eq!(compute_promotion_range(240.0, true, false), Some(range(80.0, 240.0, 240.0)));
+    assert_eq!(compute_promotion_range(240.0, false, false), None);
+    assert_eq!(compute_promotion_range(360.0, true, false), Some(range(80.0, 360.0, 360.0)));
+    assert_eq!(compute_promotion_range(90.0, true, false), Some(range(80.0, 90.0, 90.0)));
+    assert_eq!(compute_promotion_range(100.0, true, false), Some(range(80.0, 100.0, 100.0)));
+    assert_eq!(compute_promotion_range(80.0, true, false), Some(range(80.0, 80.0, 80.0)));
 
-    // Panels between 60.5 Hz and 80 Hz clamp minimum down to maximum so ordering stays valid.
+    // Panels between 60.5 Hz and 80 Hz clamp minimum down to maximum and never exceed refresh_hz.
     for hz in [60.6, 72.0, 75.0] {
-        let got = compute_promotion_range(hz, true).expect("above threshold");
+        let got = compute_promotion_range(hz, true, false).expect("above threshold");
         assert_valid_range(got);
-        let expected = hz.round() as f32;
+        let expected = hz.round().min(hz) as f32;
         assert_eq!(got, range(expected, expected, expected));
+        assert!(got.maximum <= hz as f32);
         assert!(got.minimum < PROMOTION_MIN_HZ);
     }
 }
@@ -79,17 +119,24 @@ fn non_finite_zero_negative_and_extreme_rates_are_handled_safely() {
         -1.0,
         -60.0,
         -120.0,
-        f64::MIN_POSITIVE,
         f64::NAN,
         f64::INFINITY,
         f64::NEG_INFINITY,
     ] {
-        assert_eq!(compute_promotion_range(bad, true), None, "expected None for {bad:?}");
-        assert_eq!(compute_promotion_range(bad, false), None, "expected None for idle {bad:?}");
+        for capped in [false, true] {
+            assert_eq!(compute_promotion_range(bad, true, capped), None, "expected None for {bad:?}");
+            assert_eq!(compute_promotion_range(bad, false, capped), None, "expected None for idle {bad:?}");
+        }
+    }
+    // Sub-1 Hz rates return None rather than clamping upward above the requested cap.
+    for sub_1hz in [f64::MIN_POSITIVE, 0.25, 0.5, 0.99] {
+        assert_eq!(compute_promotion_range(sub_1hz, true, false), None);
+        assert_eq!(compute_promotion_range(sub_1hz, true, true), None);
+        assert_eq!(compute_promotion_range(sub_1hz, false, true), None);
     }
 
     for huge in [1200.0, 1e9, f64::MAX] {
-        let got = compute_promotion_range(huge, true).expect("clamped finite ceiling");
+        let got = compute_promotion_range(huge, true, false).expect("clamped finite ceiling");
         assert_valid_range(got);
         assert_eq!(got, range(80.0, MAX_PROMOTION_HZ as f32, MAX_PROMOTION_HZ as f32));
     }
@@ -104,37 +151,37 @@ fn effective_refresh_hz_respects_low_power_mode_screen_ceiling_and_caps() {
 
     // Low Power Mode caps 120 Hz ProMotion down to 60 Hz even when NSScreen still reports 120 Hz.
     let lpm_hz = effective_refresh_hz(p120, Some(LOW_POWER_FRAME), Some(120.0));
-    assert_eq!(compute_promotion_range(lpm_hz, true), None);
+    assert_eq!(compute_promotion_range(lpm_hz, true, true), None);
 
     // ProMotion temporarily dipping its CVDisplayLink period to 60 Hz still uses NSScreen's 120 Hz
     // ceiling when uncapped, so it can vote to ramp back up.
     let dipped_hz = effective_refresh_hz(p60, None, Some(120.0));
-    assert_eq!(compute_promotion_range(dipped_hz, true), Some(range(80.0, 120.0, 120.0)));
+    assert_eq!(compute_promotion_range(dipped_hz, true, false), Some(range(80.0, 120.0, 120.0)));
 
     // Same dipped period WITH Low Power Mode ON must still stay suppressed.
     let dipped_lpm_hz = effective_refresh_hz(p60, Some(LOW_POWER_FRAME), Some(120.0));
-    assert_eq!(compute_promotion_range(dipped_lpm_hz, true), None);
+    assert_eq!(compute_promotion_range(dipped_lpm_hz, true, true), None);
 
     // Moving from a 120 Hz screen to a 60 Hz external monitor drops the vote immediately before
     // CVDisplayLink delivers a new period.
     let moved_to_60 = effective_refresh_hz(p120, None, Some(60.0));
-    assert_eq!(compute_promotion_range(moved_to_60, true), None);
+    assert_eq!(compute_promotion_range(moved_to_60, true, false), None);
 
     // Without NSScreen.maximumFramesPerSecond (or with invalid values), fall back to hw_period.
     for invalid in [None, Some(0.0), Some(-120.0), Some(f64::NAN), Some(f64::INFINITY)] {
         let hz = effective_refresh_hz(p120, None, invalid);
-        assert_eq!(compute_promotion_range(hz, true), Some(range(80.0, 120.0, 120.0)));
+        assert_eq!(compute_promotion_range(hz, true, false), Some(range(80.0, 120.0, 120.0)));
     }
     assert_eq!(effective_refresh_hz(Duration::ZERO, None, None), 0.0);
 
-    // Opt-in caps below 120 Hz clamp the voted range cleanly.
+    // Opt-in caps below 120 Hz clamp the voted range cleanly (including hardware sub-60 Hz).
     let capped_90 = effective_refresh_hz(p120, Some(p90), Some(120.0));
-    assert_eq!(compute_promotion_range(capped_90, true), Some(range(80.0, 90.0, 90.0)));
+    assert_eq!(compute_promotion_range(capped_90, true, true), Some(range(80.0, 90.0, 90.0)));
     let capped_30 = effective_refresh_hz(p120, Some(p30), Some(120.0));
-    assert_eq!(compute_promotion_range(capped_30, true), None);
+    assert_eq!(compute_promotion_range(capped_30, true, true), Some(range(15.0, 30.0, 30.0)));
     // A 90 Hz cap never inflates a 60 Hz monitor above 60 Hz.
     let cap_above_panel = effective_refresh_hz(p60, Some(p90), Some(60.0));
-    assert_eq!(compute_promotion_range(cap_above_panel, true), None);
+    assert_eq!(compute_promotion_range(cap_above_panel, true, true), None);
 }
 
 #[test]
@@ -143,59 +190,162 @@ fn display_link_core_cap_period_integrates_power_thermal_and_steering() {
     let p30 = Duration::from_nanos(1_000_000_000 / 30);
     let t0 = crate::time::now();
     let mut core = DisplayLinkCore::new(p120);
+    let _ = core.start();
 
     // Uncapped ambient window on 120 Hz (e.g. terminal stream / benchmark without live input)
     // still requests 120 Hz ProMotion.
     assert_eq!(core.cap_period_at(t0), None);
-    assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(t0), Some(120.0)), true),
-        Some(range(80.0, 120.0, 120.0)),
-    );
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), t0), Some(range(80.0, 120.0, 120.0)));
 
-    // Low Power Mode suppresses ProMotion even during live user input.
+    // Low Power Mode drops ProMotion to DEFAULT even during live user input.
     core.note_input(t0);
     core.set_capped(true);
-    assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(t0), Some(120.0)), true),
-        None,
-    );
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), t0), None);
     core.set_capped(false);
 
-    // Thermal::Fair allows 120 Hz while steered, suppresses once idle steering expires.
+    // Thermal::Fair allows 120 Hz while steered, drops to DEFAULT (60 Hz) once idle steering expires.
     core.set_thermal(ThermalState::Fair);
-    assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(t0), Some(120.0)), true),
-        Some(range(80.0, 120.0, 120.0)),
-    );
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), t0), Some(range(80.0, 120.0, 120.0)));
     let after_idle = t0 + STEERED_IDLE + Duration::from_millis(1);
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), after_idle), None);
+
+    // Thermal::Serious caps steered to 60 Hz (DEFAULT) and unsteered to hardware 30 Hz.
+    core.note_input(after_idle);
+    core.set_thermal(ThermalState::Serious);
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), after_idle), None);
+    let after_serious_idle = after_idle + STEERED_IDLE + Duration::from_millis(1);
     assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(after_idle), Some(120.0)), true),
-        None,
+        desired_from_core(&core, p120, Some(120.0), after_serious_idle),
+        Some(range(15.0, 30.0, 30.0)),
     );
 
-    // Thermal::Serious and Critical suppress even when steered.
-    core.note_input(after_idle);
-    for thermal in [ThermalState::Serious, ThermalState::Critical] {
-        core.set_thermal(thermal);
-        assert_eq!(
-            compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(after_idle), Some(120.0)), true),
-            None,
-        );
-    }
+    // Thermal::Critical caps steered to hardware 30 Hz and unsteered to hardware 20 Hz.
+    core.note_input(after_serious_idle);
+    core.set_thermal(ThermalState::Critical);
+    assert_eq!(
+        desired_from_core(&core, p120, Some(120.0), after_serious_idle),
+        Some(range(15.0, 30.0, 30.0)),
+    );
+    let after_crit_idle = after_serious_idle + STEERED_IDLE + Duration::from_millis(1);
+    assert_eq!(
+        desired_from_core(&core, p120, Some(120.0), after_crit_idle),
+        Some(range(10.0, 20.0, 20.0)),
+    );
     core.set_thermal(ThermalState::Nominal);
 
-    // Opt-in unfocused cap engages immediately on focus loss and yields to live pointer input.
+    // Opt-in unfocused 30 Hz cap votes hardware 30 Hz on focus loss and yields to live pointer input.
     core.set_unfocused_period(Some(p30));
     core.set_focused(false);
     assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(after_idle), Some(120.0)), true),
-        None,
+        desired_from_core(&core, p120, Some(120.0), after_crit_idle),
+        Some(range(15.0, 30.0, 30.0)),
     );
-    core.note_input(after_idle);
+    core.note_input(after_crit_idle);
     assert_eq!(
-        compute_promotion_range(effective_refresh_hz(p120, core.cap_period_at(after_idle), Some(120.0)), true),
+        desired_from_core(&core, p120, Some(120.0), after_crit_idle),
         Some(range(80.0, 120.0, 120.0)),
     );
+
+    // Coasting and Stopped immediately drop all ProMotion and hardware rate votes (`paced() == false`).
+    let _ = core.coast();
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), after_crit_idle), None);
+    let _ = core.stop();
+    assert_eq!(desired_from_core(&core, p120, Some(120.0), after_crit_idle), None);
+}
+
+#[test]
+fn sub_60_capped_ranges_pace_in_hardware_on_60hz_and_120hz_with_target_gap_net() {
+    let p60 = Duration::from_nanos(1_000_000_000 / 60);
+    let p120 = Duration::from_nanos(1_000_000_000 / 120);
+    let p30 = Duration::from_nanos(1_000_000_000 / 30);
+    let t0 = crate::time::now();
+
+    for (panel_hz, hw_period) in [(60.0, p60), (120.0, p120)] {
+        let mut core = DisplayLinkCore::new(hw_period);
+        // Stopped (idle) never votes a range.
+        assert_eq!(desired_from_core(&core, hw_period, Some(panel_hz), t0), None);
+
+        let _ = core.start();
+        // Uncapped active: 60 Hz uses DEFAULT (None), 120 Hz votes ProMotion.
+        let expected_uncapped = if panel_hz > HIGH_REFRESH_THRESHOLD_HZ {
+            Some(range(80.0, 120.0, 120.0))
+        } else {
+            None
+        };
+        assert_eq!(desired_from_core(&core, hw_period, Some(panel_hz), t0), expected_uncapped);
+
+        // 30 Hz ambient_fps cap votes bounded 30 Hz on BOTH 60 Hz and 120 Hz.
+        core.set_ambient_period(Some(p30));
+        let r30 = desired_from_core(&core, hw_period, Some(panel_hz), t0).expect("30 Hz cap");
+        assert_valid_capped_range(r30, 30.0);
+        assert_eq!(r30, range(15.0, 30.0, 30.0));
+
+        // 20 Hz critical thermal cap votes bounded 20 Hz on BOTH 60 Hz and 120 Hz.
+        core.set_ambient_period(None);
+        core.set_thermal(ThermalState::Critical);
+        let r20 = desired_from_core(&core, hw_period, Some(panel_hz), t0).expect("20 Hz cap");
+        assert_valid_capped_range(r20, 20.0);
+        assert_eq!(r20, range(10.0, 20.0, 20.0));
+
+        // Coasting drops the vote immediately even while a cap or 120 Hz panel is configured.
+        let _ = core.coast();
+        assert_eq!(desired_from_core(&core, hw_period, Some(panel_hz), t0), None);
+    }
+
+    // Clamp contract across valid capped rates: 1.0 <= min <= preferred <= max <= refresh_hz.
+    for hz in [1.0, 10.0, 15.0, 20.0, 24.0, 29.97, 30.0, 48.0, 59.4] {
+        let got = compute_promotion_range(hz, true, true).expect("sub-60 capped range");
+        assert_valid_capped_range(got, hz);
+        assert_eq!(compute_promotion_range(hz, false, true), None);
+    }
+    assert_eq!(compute_promotion_range(0.5, true, true), None);
+
+    // Regression: when screen_max_hz is None and hw_period briefly observed 33.33 ms (30 Hz) from
+    // a prior unsteered cap, lifting to a 60 Hz steered cap (Thermal::Serious / LPM) must yield
+    // DEFAULT (None) rather than trapping CADisplayLink at 30 Hz.
+    let mut no_screen = DisplayLinkCore::new(p30);
+    let _ = no_screen.start();
+    no_screen.set_thermal(ThermalState::Serious);
+    assert_eq!(desired_from_core(&no_screen, p30, None, t0), Some(range(15.0, 30.0, 30.0)));
+    no_screen.note_input(t0);
+    assert!(!is_sub_60_cap(no_screen.cap_period_at(t0)));
+    assert_eq!(desired_from_core(&no_screen, p30, None, t0), None);
+    // 48/50 Hz displays under a 60 Hz cap also stay on DEFAULT (no spurious sub-60 Hz vote).
+    for panel in [48.0, 50.0] {
+        let hz = effective_refresh_hz(p60, Some(LOW_POWER_FRAME), Some(panel));
+        assert_eq!(compute_promotion_range(hz, true, is_sub_60_cap(Some(LOW_POWER_FRAME))), None);
+    }
+
+    // Sidecar PromotionHint filters sub-60 Hz ranges to None (never creating a CADisplayLink on
+    // 60 Hz displays, and pausing an active 120 Hz hint when dropping to a 30 Hz cap).
+    let r30 = Some(range(15.0, 30.0, 30.0));
+    let r120 = range(80.0, 120.0, 120.0);
+    assert_eq!(promotion_hint_range(r30), None);
+    assert_eq!(promotion_hint_range(Some(r120)), Some(r120));
+    let mut hint = PromotionState::default();
+    assert_eq!(step(&mut hint, PromotionEvent::Sync(promotion_hint_range(r30))), Effects::none());
+    assert_eq!(hint, PromotionState::Uninitialized);
+    let _ = step(&mut hint, PromotionEvent::Sync(promotion_hint_range(Some(r120))));
+    let _ = step(&mut hint, PromotionEvent::Attached { range: r120 });
+    assert_eq!(
+        step(&mut hint, PromotionEvent::Sync(promotion_hint_range(r30))),
+        Effects::one(PromotionEffect::SetPaused(true)),
+    );
+
+    // Software TargetGap guard stays intact if QuartzCore delivers 60 Hz ticks under a 30 Hz cap.
+    let mut core = DisplayLinkCore::new(p60);
+    core.set_ambient_period(Some(p30));
+    let _ = core.start();
+    let (opp0, skip0) = core.claim_with_skip(Some(t0 + p60), false, t0);
+    assert_eq!(opp0, Opportunity::Tick(t0 + p60));
+    assert_eq!(skip0, None);
+    core.presented(t0 + Duration::from_millis(1));
+    let (opp1, skip1) = core.claim_with_skip(Some(t0 + p60 * 2), false, t0 + p60);
+    assert_eq!(opp1, Opportunity::Wait);
+    assert_eq!(skip1, Some(PacingSkip::TargetGap));
+    let (opp2, skip2) = core.claim_with_skip(Some(t0 + p60 * 3), false, t0 + p60 * 2);
+    assert_eq!(opp2, Opportunity::Tick(t0 + p60 * 3));
+    assert_eq!(skip2, None);
 }
 
 #[test]

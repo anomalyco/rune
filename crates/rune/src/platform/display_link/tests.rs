@@ -66,6 +66,11 @@ fn nominal_and_monitor_refresh_periods_seed_the_display_rate() {
 #[test]
 fn callback_coasting_refreshes_target_silently_and_wakes_once_on_expiry() {
     let cb = Callback::new(Arc::new(|| {}), 1_000_000_000.0);
+    assert!(
+        cb.is_stopped(),
+        "fresh Callback starts stopped until arm_active()"
+    );
+    cb.arm_active();
     // Active mode coalesces wakes until take_target consumes them.
     assert!(cb.on_tick(100, 10));
     assert!(!cb.on_tick(200, 20));
@@ -107,6 +112,7 @@ fn callback_coasting_refreshes_target_silently_and_wakes_once_on_expiry() {
 #[test]
 fn callback_concurrent_on_tick_and_take_target_never_tears_snapshot() {
     let cb = Arc::new(Callback::new(Arc::new(|| {}), 1_000_000_000.0));
+    cb.arm_active();
     let writer_cb = Arc::clone(&cb);
     let writer = std::thread::spawn(move || {
         for i in 1..=20_000u64 {
@@ -174,6 +180,7 @@ fn on_ca_tick_updates_period_coalesces_wakes_and_coasts_cleanly() {
         }),
         host_clock_frequency(),
     );
+    cb.arm_active();
     let period_120 = 1.0 / 120.0;
     on_ca_tick(&cb, 100.0, 100.0 + period_120, period_120);
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
@@ -205,4 +212,189 @@ fn on_ca_tick_updates_period_coalesces_wakes_and_coasts_cleanly() {
     );
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
     assert!(cb.coast_expired());
+}
+
+#[test]
+fn on_ca_tick_coalesces_pending_wakes_and_ignores_stray_ticks_after_reset() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let cb = Callback::new(
+        Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+        host_clock_frequency(),
+    );
+    let p120 = 1.0 / 120.0;
+
+    // Fresh Callback starts stopped so pre-start ticks emit zero wakes.
+    assert!(cb.is_stopped());
+    on_ca_tick(&cb, 49.0, 49.0 + p120, p120);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(cb.take_target(), (0, 0));
+
+    // Arm active: first tick wakes once and marks wake_pending.
+    cb.arm_active();
+    on_ca_tick(&cb, 50.0, 50.0 + p120, p120);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(cb.is_wake_pending());
+
+    // Repeated ticks while a wakeup is already pending update the target without extra wakes.
+    for i in 2..=5 {
+        let ts = 50.0 + f64::from(i - 1) * p120;
+        on_ca_tick(&cb, ts, ts + p120, p120);
+    }
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "coalesced active ticks must not emit redundant wakes"
+    );
+    assert!(cb.is_wake_pending());
+
+    // Draining the tick clears wake_pending and yields the freshest target; next tick wakes.
+    let (target_bits, _) = cb.take_target();
+    assert_eq!(f64::from_bits(target_bits), 50.0 + 5.0 * p120);
+    assert!(!cb.is_wake_pending());
+    on_ca_tick(&cb, 50.0 + 5.0 * p120, 50.0 + 6.0 * p120, p120);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        2,
+        "active tick after drain must never miss waking the event loop"
+    );
+
+    // Pausing/stopping disarms the callback so stray in-flight CADisplayLink ticks emit 0 wakes.
+    cb.reset();
+    assert!(cb.is_stopped());
+    assert!(!cb.is_wake_pending());
+    on_ca_tick(&cb, 60.0, 60.0 + p120, p120);
+    on_ca_tick(&cb, 60.0 + p120, 60.0 + 2.0 * p120, p120);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        2,
+        "stray ticks while paused/stopped must emit zero wakes"
+    );
+    assert_eq!(cb.take_target(), (0, 0));
+
+    // Re-arming active on resume wakes immediately on frame 0's first vsync.
+    cb.arm_active();
+    assert!(!cb.is_stopped());
+    on_ca_tick(&cb, 61.0, 61.0 + p120, p120);
+    assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    let (resumed_target, _) = cb.take_target();
+    assert_eq!(f64::from_bits(resumed_target), 61.0 + p120);
+}
+
+#[test]
+fn ca_immediate_pause_resumes_cleanly_while_cv_retains_coasting() {
+    use crate::platform::display_link_machine::{
+        DisplayLinkCore, LinkEffect, LinkState, Opportunity,
+    };
+
+    let t0 = crate::time::now();
+    let p120 = Duration::from_nanos(1_000_000_000 / 120);
+
+    // CaDisplayLink coast sequence: `coast_immediate()` steps Active -> Stopped directly while
+    // preserving pacing history (last_present / last_target) so resume works cleanly both when
+    // rested and when resuming within one refresh interval.
+    let mut ca = DisplayLinkCore::new(p120);
+    assert_eq!(
+        ca.start().into_iter().collect::<Vec<_>>(),
+        vec![LinkEffect::StartLink]
+    );
+    assert_eq!(ca.claim(Some(t0 + p120), t0), Opportunity::Tick(t0 + p120));
+    ca.presented(t0 + Duration::from_millis(1));
+
+    assert_eq!(
+        ca.coast_immediate().into_iter().collect::<Vec<_>>(),
+        vec![LinkEffect::StopLink]
+    );
+    assert_eq!(ca.state(), LinkState::Stopped);
+    assert!(!ca.paced());
+    assert!(!ca.hardware_running());
+    assert!(ca.coast_immediate().into_iter().next().is_none());
+
+    // Quick resume before frame 0's scanout waits cleanly for the next vsync.
+    assert_eq!(
+        ca.start().into_iter().collect::<Vec<_>>(),
+        vec![LinkEffect::StartLink]
+    );
+    assert_eq!(
+        ca.claim(None, t0 + Duration::from_millis(4)),
+        Opportunity::Wait
+    );
+    assert_eq!(
+        ca.claim(Some(t0 + p120 * 2), t0 + p120),
+        Opportunity::Tick(t0 + p120 * 2)
+    );
+    ca.presented(t0 + p120 + Duration::from_millis(1));
+
+    // Pause again and resume after rest (> 1.5 refreshes): frame 0 draws immediately (Opportunity::Now).
+    assert_eq!(
+        ca.coast_immediate().into_iter().collect::<Vec<_>>(),
+        vec![LinkEffect::StopLink]
+    );
+    assert_eq!(ca.state(), LinkState::Stopped);
+    assert_eq!(
+        ca.start().into_iter().collect::<Vec<_>>(),
+        vec![LinkEffect::StartLink]
+    );
+    assert_eq!(
+        ca.claim(None, t0 + Duration::from_millis(50)),
+        Opportunity::Now
+    );
+
+    // CVDisplayLink coast sequence retains KEEP_ALIVE coasting while dropping paced() immediately.
+    let mut cv = DisplayLinkCore::new(p120);
+    let _ = cv.start();
+    assert_eq!(
+        cv.coast().into_iter().collect::<Vec<_>>(),
+        vec![LinkEffect::ArmCoast { ticks_left: 18 }]
+    );
+    assert_eq!(cv.state(), LinkState::Coasting { ticks_left: 18 });
+    assert!(!cv.paced());
+    assert!(cv.hardware_running());
+}
+
+#[test]
+fn pause_stopped_preserves_unclaimed_fresh_target_across_ca_coast() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let cb = Callback::new(
+        Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+        host_clock_frequency(),
+    );
+    let p120 = 1.0 / 120.0;
+
+    // Quiet DisplayTick arrives, is tentatively claimed, then unclaimed and coast-paused on Ca.
+    cb.arm_active();
+    on_ca_tick(&cb, 70.0, 70.0 + p120, p120);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    let (target_bits, fired_bits, consumed) = cb.take_target_seq();
+    assert_eq!(f64::from_bits(target_bits), 70.0 + p120);
+    assert!(f64::from_bits(fired_bits) > 0.0);
+    let (seq, prev) = consumed.expect("tick was consumed");
+
+    // `unclaim_pacing` restores `consumed_seq`, then `DisplayLink::coast` calls `pause_stopped()`.
+    cb.unconsume(seq, prev);
+    cb.pause_stopped();
+    assert!(cb.is_stopped());
+    assert!(!cb.is_wake_pending());
+
+    // Stray in-flight CADisplayLink callback while paused emits 0 wakes and preserves the snapshot.
+    on_ca_tick(&cb, 70.0 + p120, 70.0 + 2.0 * p120, p120);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Input arriving before scanout resumes active and still recovers the unclaimed fresh target.
+    cb.arm_active();
+    let (resumed_target, resumed_fired, resumed_consumed) = cb.take_target_seq();
+    assert_eq!(f64::from_bits(resumed_target), 70.0 + p120);
+    assert_eq!(resumed_fired, fired_bits);
+    assert!(resumed_consumed.is_some());
+
+    // Contrast: hard `reset()` (stop/detach) clears any unclaimed snapshot.
+    cb.unconsume(seq, prev);
+    cb.reset();
+    cb.arm_active();
+    assert_eq!(cb.take_target_seq(), (0, 0, None));
 }
