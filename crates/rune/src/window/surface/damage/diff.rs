@@ -8,6 +8,9 @@ use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 use super::{Area, MANY, MOST, RECTS, SCRATCH_MIN_CAP, SCRATCH_SHRINK_FRAMES};
 
+#[path = "primitive_clusters.rs"]
+mod primitive_clusters;
+
 /// Block size for vectorized equal-chunk skipping on the same-length fast path (`64 * 128 B = 8 KiB`).
 const FAST_BLOCK: usize = 64;
 /// Maximum mismatched indices handled on the zero-HashMap same-length fast path before delegating
@@ -560,6 +563,15 @@ fn middle_union_with_occlude(
         max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32,
         check_max: s.suffix_occluders.is_empty(),
     };
+    if fallback == Area::Many && prefix_clip.is_none() {
+        let (old_mid, new_mid) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
+        match primitive_clusters::try_cluster_middle(old_mid, new_mid, size, ctx.max_area, &s.suffix_occluders, &mut s.sub_scratch) {
+            primitive_clusters::ClusterOutcome::Clustered(rects) => return Area::Rects(rects),
+            primitive_clusters::ClusterOutcome::Many => return fallback,
+            primitive_clusters::ClusterOutcome::Unsafe => return Area::All,
+            primitive_clusters::ClusterOutcome::Fallback => {}
+        }
+    }
     let mut acc = None;
     let old_tail = match accumulate_slice_union(old_full, start, old_full.len() - end, ctx, &mut s.clip_stack, &mut acc) {
         MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
@@ -756,7 +768,7 @@ pub(super) fn add(rects: &mut Vec<[u32; 4]>, r: [u32; 4]) {
 
 /// Whether two rectangles overlap or lie within 16 pixels of each other.
 fn near(a: [u32; 4], b: [u32; 4]) -> bool {
-    a[0] <= b[2] + 16 && b[0] <= a[2] + 16 && a[1] <= b[3] + 16 && b[1] <= a[3] + 16
+    a[0] <= b[2].saturating_add(16) && b[0] <= a[2].saturating_add(16) && a[1] <= b[3].saturating_add(16) && b[1] <= a[3].saturating_add(16)
 }
 
 pub(super) fn join(a: [u32; 4], b: [u32; 4]) -> [u32; 4] { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] }

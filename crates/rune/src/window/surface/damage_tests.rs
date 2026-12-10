@@ -992,3 +992,126 @@ fn over_256_changed_rects_in_separate_panes_cluster_instead_of_collapsing() {
     let (all, why, _) = classify_changed(&full(0.2), &full(0.8), size, GlyphAtlas::default(), 0, &mut s);
     assert_eq!((all, why), (Area::All, "most of it changed"));
 }
+
+#[test]
+fn dense_disjoint_sparklines_partial_damage_is_bit_exact_against_cpu_painter() {
+    let size = (320u32, 240u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = crate::text::Atlas::new();
+    let images = crate::pixels::ImageAtlas::default();
+    let glyph_atlas = GlyphAtlas::of(&atlas);
+    let tri = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4], clip: [f32; 4]| Instance {
+        rect: [x, y, w, h],
+        radii: [x, y + h, x + w, y + h],
+        uv: [x + w * 0.5, y, 0.0, 0.0],
+        fill,
+        params: [7.0, KIND_TRIANGLE, 0.0, 1.0],
+        clip,
+        ..Instance::zeroed()
+    };
+    let seg = |x0: f32, y0: f32, x1: f32, y1: f32, fill: [f32; 4]| Instance {
+        rect: [x0.min(x1) - 2.0, y0.min(y1) - 2.0, (x1 - x0).abs() + 4.0, (y1 - y0).abs() + 4.0],
+        radii: [x0, y0, x1, y1],
+        fill,
+        params: [1.5, KIND_SEGMENT, 1.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let rect = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]| Instance {
+        rect: [x, y, w, h],
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let bg = rect(0.0, 0.0, 320.0, 240.0, [0.08, 0.09, 0.12, 1.0]);
+    let mid_card = rect(20.0, 96.0, 280.0, 48.0, [0.15, 0.17, 0.22, 1.0]);
+    let top_clip = [14.25, 11.5, 304.75, 41.25];
+    let build = |phase: f32, include_top: bool, bot_dx: f32| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(1100);
+        out.push(bg);
+        out.push(mid_card);
+        if include_top {
+            for i in 0..540usize {
+                let x = 12.0 + (i % 90) as f32 * 3.2;
+                let y = 10.0 + (i / 90) as f32 * 4.0;
+                let c = if phase == 0.0 { [0.2, 0.75, 0.95, 1.0] } else { [0.95, 0.55, 0.2, 1.0] };
+                out.push(tri(x, y, 3.0, 5.0, c, top_clip));
+            }
+            for k in 0..4usize {
+                let y = 14.0 + k as f32 * 6.0 + phase;
+                out.push(seg(16.0, y, 300.0, y + 2.0, [0.9, 0.95, 1.0, 1.0]));
+            }
+        }
+        for i in 0..540usize {
+            let x = 12.0 + bot_dx + (i % 90) as f32 * 3.2;
+            let y = 196.0 + (i / 90) as f32 * 4.0;
+            let c = if phase == 0.0 { [0.35, 0.9, 0.5, 1.0] } else { [0.85, 0.35, 0.9, 1.0] };
+            out.push(tri(x, y, 3.0, 5.0, c, NO_CLIP));
+        }
+        for k in 0..4usize {
+            out.push(rect(16.0 + bot_dx + k as f32 * 70.0, 222.0, 56.0, 4.0, [0.7 + phase * 0.2, 0.8, 0.9, 1.0]));
+        }
+        out
+    };
+    let frame_a = build(0.0, true, 0.0);
+    let frame_b = build(1.0, true, 0.0);
+    let frame_c = build(0.0, false, 4.0);
+
+    let paint_rgba = |insts: &[Instance]| -> Vec<u8> {
+        let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+        cpu_boot::paint(&cpu_boot::Scene::new(insts, &atlas, &images, size, clear), &mut cpu_boot::Target::new(&mut buf, size.0, size.1), 1)
+            .expect("paint");
+        buf
+    };
+    let assert_bit_exact = |prev: &[Instance], next: &[Instance], present: &[[i32; 4]], label: &str| {
+        assert_eq!(present.len(), 2, "{label}: expected 2 disjoint rects, got {present:?}");
+        assert!(
+            !(present[0][0] < present[1][2] && present[1][0] < present[0][2] && present[0][1] < present[1][3] && present[1][1] < present[0][3]),
+            "{label}: overlapping present rects {present:?}",
+        );
+        let px_prev = paint_rgba(prev);
+        let px_next = paint_rgba(next);
+        let mut diff_px = 0usize;
+        for y in 0..size.1 as i32 {
+            for x in 0..size.0 as i32 {
+                let off = ((y as u32 * size.0 + x as u32) * 4) as usize;
+                if px_prev[off..off + 4] != px_next[off..off + 4] {
+                    diff_px += 1;
+                    assert!(
+                        present.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]),
+                        "{label}: differing pixel ({x}, {y}) fell outside {present:?}",
+                    );
+                }
+            }
+        }
+        assert!(diff_px > 0, "{label}: frames must differ in rendered pixels");
+    };
+
+    let mut dmg = TrackedDamage::default();
+    assert!(matches!(dmg.plan_with(&frame_a, size, clear, 1, glyph_atlas, true, false), Plan::All(_)));
+    let Plan::Part { draw: d_ab, present: p_ab } = dmg.plan_with(&frame_b, size, clear, 1, glyph_atlas, true, false) else {
+        panic!("expected partial plan for frame_a -> frame_b");
+    };
+    assert_eq!(d_ab.len(), 2);
+    assert_bit_exact(&frame_a, &frame_b, &p_ab, "frame_a -> frame_b");
+
+    let Plan::Part { draw: d_bc, present: p_bc } = dmg.plan_with(&frame_c, size, clear, 1, glyph_atlas, true, false) else {
+        panic!("expected partial plan for disappearing top + shifted bottom");
+    };
+    assert_eq!(d_bc.len(), 2);
+    assert_bit_exact(&frame_b, &frame_c, &p_bc, "frame_b -> frame_c");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let input = PresentInput { size, swap: 1, fade_stops: [0.0; 2], atlas: glyph_atlas, instances_only: true };
+        let mut present = PresentDamage::default();
+        assert!(present.plan_and_commit_with(&frame_a, input, false).is_none());
+        assert_eq!(present.plan_and_commit_with(&frame_b, input, false), Some(p_ab.clone()));
+        assert_eq!(present.plan_and_commit_with(&frame_c, input, false), Some(p_bc));
+        // Alternating whole/partial resets baseline once then resumes 2-rect partial present.
+        assert!(present.plan_and_commit_with(&frame_a, input, true).is_none());
+        assert!(present.plan_and_commit_with(&frame_a, input, false).is_none());
+        assert_eq!(present.plan_and_commit_with(&frame_b, input, false), Some(p_ab));
+    }
+}
