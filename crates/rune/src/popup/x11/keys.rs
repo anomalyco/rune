@@ -21,7 +21,7 @@ const X11_NOTIFY_DETAIL_POINTER_ROOT: u8 = 6;
 const X11_NOTIFY_DETAIL_NONE: u8 = 7;
 
 /// Decodes X11 `KeyButMask` bits into Rune `(Mods, KeyModifierState)`.
-pub(crate) const fn decode_x11_modifiers(mask_bits: u16) -> (Mods, KeyModifierState) {
+pub(crate) fn decode_x11_modifiers(mask_bits: u16) -> (Mods, KeyModifierState) {
     let ctrl = (mask_bits & X11_MOD_CONTROL) != 0;
     let mods = Mods {
         shift: (mask_bits & X11_MOD_SHIFT) != 0,

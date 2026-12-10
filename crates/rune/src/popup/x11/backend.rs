@@ -177,7 +177,7 @@ impl X11PopupBackend {
             match effect {
                 X11GrabEffect::GrabInput { window } => {
                     if let Some(conn) = self.conn.as_ref() {
-                        drop(conn.grab_input(window));
+                        let _ = conn.grab_input(window);
                     }
                 }
                 X11GrabEffect::UngrabInput => {

@@ -75,7 +75,7 @@ impl X11WorkArea {
         }
     }
 
-    pub(crate) const fn from_xywh(x: i32, y: i32, width: u32, height: u32) -> Self {
+    pub(crate) fn from_xywh(x: i32, y: i32, width: u32, height: u32) -> Self {
         let right = (x as i64 + width as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let bottom = (y as i64 + height as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         Self {

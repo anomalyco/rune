@@ -27,7 +27,7 @@ pub(crate) struct MacModifierFlags {
 impl MacModifierFlags {
     /// Converts AppKit modifier flags into Rune's `(Mods, KeyModifierState)`.
     /// On macOS, `Mods::cmd` mirrors `Command` (`logo`).
-    pub(crate) const fn to_mods_and_state(self) -> (Mods, KeyModifierState) {
+    pub(crate) fn to_mods_and_state(self) -> (Mods, KeyModifierState) {
         let mods = Mods {
             shift: self.shift,
             ctrl: self.ctrl,
@@ -330,11 +330,7 @@ pub(crate) fn is_macos_app_passthrough_chord(ev: Option<&KeyEvent>) -> bool {
     if !ev.mods.cmd {
         return false;
     }
-    match &ev.key {
-        Key::Command('q' | 'h' | 'm' | '`') => true,
-        Key::Tab => true,
-        _ => false,
-    }
+    matches!(&ev.key, Key::Command('q' | 'h' | 'm' | '`') | Key::Tab)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
