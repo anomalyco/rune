@@ -38,7 +38,7 @@ pub(crate) const fn web_default_families(embedded_fonts: bool) -> (&'static str,
 #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
 pub(crate) fn web_slot_families(sans: &str, mono: &str, embedded_fonts: bool) -> (String, String) {
     if embedded_fonts {
-        (format!("{sans}, Inter"), format!("{mono}, IBM Plex Mono"))
+        ([sans, ", Inter"].concat(), [mono, ", IBM Plex Mono"].concat())
     } else {
         (sans.to_owned(), mono.to_owned())
     }

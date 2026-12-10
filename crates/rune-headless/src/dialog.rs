@@ -13,12 +13,12 @@ use crate::{nonblank, scrim_key};
 
 /// Standard dialog panel sub-element key: `{key}-dialog`.
 pub fn dialog_key(key: &str) -> String {
-    format!("{key}-dialog")
+    [key, "-dialog"].concat()
 }
 
 /// Standard dialog layer container sub-element key: `{key}-layer`.
 pub fn dialog_layer_key(key: &str) -> String {
-    format!("{key}-layer")
+    [key, "-layer"].concat()
 }
 
 /// Full-panel sibling shield mounted below dialog header/body/footer content so presses on empty

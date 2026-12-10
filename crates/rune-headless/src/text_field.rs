@@ -173,8 +173,8 @@ pub fn join_description(description: Option<&str>, error: Option<&str>) -> Optio
         description.filter(|s| !s.is_empty()),
         error.filter(|s| !s.is_empty()),
     ) {
-        (Some(d), Some(e)) if d.ends_with(['.', '!', '?']) => Some(format!("{d} {e}")),
-        (Some(d), Some(e)) => Some(format!("{d}. {e}")),
+        (Some(d), Some(e)) if d.ends_with(['.', '!', '?']) => Some([d, " ", e].concat()),
+        (Some(d), Some(e)) => Some([d, ". ", e].concat()),
         (Some(d), None) => Some(d.to_owned()),
         (None, Some(e)) => Some(e.to_owned()),
         (None, None) => None,

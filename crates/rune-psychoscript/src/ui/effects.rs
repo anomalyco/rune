@@ -168,10 +168,26 @@ pub(crate) fn parse_loop(s: &str) -> Result<LoopSpec, String> {
             }
             Ok(LoopSpec::opacity(period(&nums)?, 0.0, low as f32, 1.0))
         }
-        _ => Err(format!(
-            "loop must be \"spin:<s>\", \"slide:<s>:<dx>:<dy>\" or \"blink:<s>:<low>\", got {s:?}"
-        )),
+        _ => Err(loop_shape_err(s)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn loop_shape_err(s: &str) -> String {
+    format!("loop must be \"spin:<s>\", \"slide:<s>:<dx>:<dy>\" or \"blink:<s>:<low>\", got {s:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn bounce_range_err(n: f64) -> String {
+    format!("bounce must be at least 0 and below 1, got {n}")
+}
+
+#[cold]
+#[inline(never)]
+fn hover_range_err(n: f64) -> String {
+    format!("hoverTransition must be between 0 and {MAX_HOVER_SECONDS} seconds, got {n}")
 }
 
 /// `bounce`: `true` springs `scale` changes on SwiftUI's `.bouncy`; a number in `[0, 1)` is the
@@ -181,11 +197,8 @@ pub(crate) fn bounce(v: Value<'_>) -> Result<Option<Spring>, String> {
         Value::Bool(true) => Ok(Some(Spring::BOUNCY)),
         Value::Bool(false) | Value::Nil => Ok(None),
         Value::Num(n) if (0.0..1.0).contains(&n) => Ok(Some(Spring::new(0.5, n as f32))),
-        Value::Num(n) => Err(format!("bounce must be at least 0 and below 1, got {n}")),
-        other => Err(format!(
-            "bounce must be a boolean or number, got {}",
-            name(other)
-        )),
+        Value::Num(n) => Err(bounce_range_err(n)),
+        other => Err(["bounce must be a boolean or number, got ", name(other)].concat()),
     }
 }
 
@@ -200,9 +213,7 @@ pub(crate) fn hover_seconds(n: f64) -> Result<Anim, String> {
         n if n.is_finite() && n > 0.0 && n <= MAX_HOVER_SECONDS => {
             Ok(Curve::tween(n as f32, Easing::EASE).into())
         }
-        n => Err(format!(
-            "hoverTransition must be between 0 and {MAX_HOVER_SECONDS} seconds, got {n}"
-        )),
+        n => Err(hover_range_err(n)),
     }
 }
 

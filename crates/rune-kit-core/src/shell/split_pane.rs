@@ -578,9 +578,9 @@ impl SplitPane {
         let has_mins = self.min_first > 0.0 || self.min_second > 0.0;
         let container_key = self.key.unwrap_or_else(|| "split-pane".to_owned());
         let handle_key = self.handle_key.unwrap_or_else(|| {
-            if has_explicit_key { format!("{container_key}-handle") } else { "split-handle".to_owned() }
+            if has_explicit_key { [container_key.as_str(), "-handle"].concat() } else { "split-handle".to_owned() }
         });
-        let scrim_key = if has_explicit_key { format!("{container_key}-scrim") } else { "split-scrim".to_owned() };
+        let scrim_key = if has_explicit_key { [container_key.as_str(), "-scrim"].concat() } else { "split-scrim".to_owned() };
         let read_span = |key: &str| match axis {
             SplitAxis::Horizontal => memo::layout_with(key, rect_width),
             SplitAxis::Vertical => memo::layout_with(key, rect_height),
@@ -630,7 +630,7 @@ impl SplitPane {
         };
         let mut divider = el().key("split-divider").fill(divider_color).a11y_hidden().bind_path(move |div_path, patch| {
             if let Some((active_path, _)) = active_drag(&split_map())
-                && div_path == format!("{active_path}/split-panes/split-divider")
+                && div_path.strip_prefix(active_path.as_str()) == Some("/split-panes/split-divider")
             {
                 patch.child(
                     el().key("split-divider-active").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
