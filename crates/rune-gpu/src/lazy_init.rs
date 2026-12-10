@@ -73,11 +73,12 @@ pub(crate) enum StoreKind {
 }
 
 /// Bitset of uninitialized subresources (bit = 1 means uninitialized).
-/// Uses an inline `u64` up to 64 subresources and spills to a `Vec<u64>` beyond 64.
+/// Uses an inline `u64` up to 64 subresources and spills to a fixed-length `Box<[u64]>` beyond
+/// 64 (the word count never changes after creation, so no spare `Vec` capacity is kept).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UninitBits {
     Inline(u64),
-    Heap(Vec<u64>),
+    Heap(Box<[u64]>),
 }
 
 impl UninitBits {
@@ -87,7 +88,7 @@ impl UninitBits {
             Self::Inline(mask)
         } else {
             let words = count.div_ceil(64);
-            let mut bits = vec![u64::MAX; words];
+            let mut bits = vec![u64::MAX; words].into_boxed_slice();
             let rem = count % 64;
             if rem != 0 {
                 bits[words - 1] = (1u64 << rem) - 1;
@@ -100,7 +101,7 @@ impl UninitBits {
         if count <= 64 {
             Self::Inline(0)
         } else {
-            Self::Heap(vec![0; count.div_ceil(64)])
+            Self::Heap(vec![0; count.div_ceil(64)].into_boxed_slice())
         }
     }
 
