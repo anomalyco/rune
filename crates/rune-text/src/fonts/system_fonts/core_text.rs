@@ -169,7 +169,9 @@ fn system_face_paths(face: SystemFace<'_>) -> Vec<PathBuf> {
     let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
-    [suffix.clone(), format!("{suffix}Italic")]
+    let italic = format!("{suffix}Italic");
+    // Move the owned `suffix` instead of cloning it.
+    [suffix, italic]
         .into_iter()
         .map(|s| file.with_file_name(sibling_file(stem, &s)))
         .filter(|p| p.exists())

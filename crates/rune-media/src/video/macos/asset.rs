@@ -86,8 +86,15 @@ fn foreign_audio(source: &MediaSource, kind: Kind) -> bool {
 pub(super) fn unsupported_format(source: &MediaSource, kind: Kind) -> Option<String> {
     let ext = raw_extension(source)?;
     (!foreign_audio_ext(&ext, kind) && is_unsupported_ext(&ext)).then(|| {
-        let lower = ext.to_ascii_lowercase();
-        format!(".{lower} isn't supported on macOS (AVFoundation can't read it); use mp3, m4a, wav, mp4 or mov")
+        const TAIL: &str =
+            " isn't supported on macOS (AVFoundation can't read it); use mp3, m4a, wav, mp4 or mov";
+        // One allocation: lowercase the extension in place instead of a separate `String`.
+        let mut msg = String::with_capacity(1 + ext.len() + TAIL.len());
+        msg.push('.');
+        msg.push_str(&ext);
+        msg.make_ascii_lowercase();
+        msg.push_str(TAIL);
+        msg
     })
 }
 
@@ -211,7 +218,11 @@ pub(super) fn is_local(source: &MediaSource, decoded: &Decoded) -> bool {
     let Decoded = decoded;
     match source {
         MediaSource::File(_) | MediaSource::Stream(_) => true,
-        MediaSource::Url(url) => url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:"),
+        // Byte prefix: never slices a `str` mid-character (`url[..5]` panics on a non-ASCII byte 5).
+        MediaSource::Url(url) => url
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"file:")),
     }
 }
 
