@@ -11,6 +11,8 @@ mod text;
 #[cfg(test)]
 mod custom_text_tests;
 #[cfg(test)]
+mod metadata_tests;
+#[cfg(test)]
 mod provenance_tests;
 #[cfg(test)]
 mod tests;
@@ -117,14 +119,32 @@ pub struct PaintTextRun {
     /// Stroke style of an overline covering this run, if any (`El::overline` or
     /// `El::text_decoration`).
     pub overline: Option<crate::DecorationStyle>,
+    /// Resolved hyperlink URL covering this run when it belongs to an inline
+    /// [`Link`](crate::Link) span or an element with [`El::href`](crate::El::href) (including
+    /// ancestor link wrappers), or `None` for plain text or redacted/secure content.
+    pub link_url: Option<Arc<str>>,
     /// Whether this run flows right-to-left.
     pub rtl: bool,
     /// Whether the owning text or input is redacted / secure (masked display text only).
     pub redacted: bool,
     /// Whether this run was emitted for an empty text field's placeholder string.
     pub placeholder: bool,
+    /// Whether this run was emitted for a synthetic rich-text block marker (list bullet,
+    /// numbered list label, or code-block gutter line number) rather than element content.
+    pub marker: bool,
     /// Shaped clusters in visual order within this run.
     pub clusters: Vec<PaintCluster>,
+}
+
+/// Semantic role of a text caret emitted in [`PaintCommand::Caret`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CaretKind {
+    /// Primary insertion caret of a focused editable text field.
+    Primary,
+    /// Secondary insertion caret in a multi-cursor text field.
+    Secondary,
+    /// Read-only caret-browsing cursor on selectable non-editable text.
+    Browse,
 }
 
 /// A pre-rasterization semantic paint command in logical view points (back-to-front painter
@@ -186,7 +206,8 @@ pub enum PaintCommand {
         offset: f32,
         color: Color,
     },
-    /// Draws one shaped inline UTF-8 text run (including empty-field placeholders).
+    /// Draws one shaped inline UTF-8 text run (including empty-field placeholders and rich-text
+    /// block markers).
     Text(PaintTextRun),
     /// Draws a text caret rectangle in logical view points.
     #[non_exhaustive]
@@ -195,6 +216,11 @@ pub enum PaintCommand {
         element_index: Option<usize>,
         rect: [f32; 4],
         color: Color,
+        /// Resolved caret geometry and animation style (`CaretStyle::DEFAULT` when unset).
+        style: crate::CaretStyle,
+        /// Whether this caret is a primary field caret, a multi-cursor secondary caret, or a
+        /// read-only browse caret.
+        kind: CaretKind,
     },
     /// Draws a vector SVG icon without rasterizing it into an atlas.
     #[non_exhaustive]

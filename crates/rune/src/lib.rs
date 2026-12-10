@@ -348,7 +348,7 @@ pub use runtime::gesture_arena::{
     PinchRotateRecognizer, RecognizerOutput, TapRecognizer,
 };
 pub use runtime::{
-    ClickError, Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind,
+    CaretKind, ClickError, Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind,
     DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, DuplicateKey,
     EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor, HighlightLayout,
     HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, LayoutSeed, MatchedHandover,

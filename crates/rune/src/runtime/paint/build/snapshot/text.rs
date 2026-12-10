@@ -204,8 +204,10 @@ pub(super) fn emit_layout_runs(
     o: f32,
     redacted: bool,
     placeholder: bool,
+    marker: bool,
     color_at_byte: &dyn Fn(usize, Option<Color>) -> Option<Color>,
     deco_at_byte: &dyn Fn(usize, bool) -> RunDeco,
+    link_at_byte: &dyn Fn(usize) -> Option<Arc<str>>,
 ) {
     let piece_start = piece.map_or(0, |p| if p.is_whole() { 0 } else { p.start });
     let is_whole = piece.is_none_or(crate::text::Piece::is_whole);
@@ -242,9 +244,11 @@ pub(super) fn emit_layout_runs(
                 continue;
             }
 
-            // Collect visual clusters and split into sub-runs when dynamic ink or line decorations
-            // change mid-run (selection ink, highlight foreground, hovered link, decorations, or reveal).
+            // Collect visual clusters and split into sub-runs when dynamic ink, line decorations,
+            // or link URLs change mid-run (selection ink, highlight foreground, links, decorations,
+            // or reveal).
             let mut cur_style: Option<(Color, RunDeco)> = None;
+            let mut cur_link: Option<Arc<str>> = None;
             let mut cur_x_px: f32 = run_x_px;
             let mut cur_start: usize = usize::MAX;
             let mut cur_end: usize = 0;
@@ -253,11 +257,16 @@ pub(super) fn emit_layout_runs(
 
             let flush = |rec: &mut SnapshotRecorder,
                          cur_style: &mut Option<(Color, RunDeco)>,
+                         cur_link: &mut Option<Arc<str>>,
                          cur_x_px: f32,
                          cur_start: &mut usize,
                          cur_end: &mut usize,
                          clusters: &mut Vec<PaintCluster>| {
-                let Some((c, deco)) = cur_style.take() else { return };
+                let Some((c, deco)) = cur_style.take() else {
+                    *cur_link = None;
+                    return;
+                };
+                let link_url = cur_link.take();
                 if clusters.is_empty() {
                     return;
                 }
@@ -279,9 +288,11 @@ pub(super) fn emit_layout_runs(
                     underline: deco.underline,
                     strikethrough: deco.strikethrough,
                     overline: deco.overline,
+                    link_url,
                     rtl,
                     redacted,
                     placeholder,
+                    marker,
                     clusters: std::mem::take(clusters),
                 }));
                 *cur_start = usize::MAX;
@@ -308,16 +319,18 @@ pub(super) fn emit_layout_runs(
                     .map(|c| scale_color_alpha(c, o));
                 let Some(cl_color) = resolved else {
                     // Hidden by streaming reveal (`alpha <= 0.0`).
-                    flush(rec, &mut cur_style, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
                     pen_px += adv_px;
                     continue;
                 };
                 let cl_deco = deco_at_byte(cbyte, span_underline);
-                if cur_style.is_some_and(|prev| prev != (cl_color, cl_deco)) {
-                    flush(rec, &mut cur_style, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                let cl_link = link_at_byte(cbyte);
+                if cur_style.is_some_and(|prev| prev != (cl_color, cl_deco) || cur_link != cl_link) {
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
                 }
                 if cur_style.is_none() {
                     cur_style = Some((cl_color, cl_deco));
+                    cur_link = cl_link;
                     cur_x_px = run_x_px + pen_px;
                 }
                 let rel_x_pt = (run_x_px + pen_px - cur_x_px) * inv_s;
@@ -330,7 +343,7 @@ pub(super) fn emit_layout_runs(
                 });
                 pen_px += adv_px;
             }
-            flush(rec, &mut cur_style, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+            flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
         }
     }
 }
@@ -464,8 +477,8 @@ impl RuntimeCore {
 
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
 
-        // Block backgrounds & line fills.
-        self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, clip);
+        // Block backgrounds, block markers & line fills.
+        self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, color, clip);
 
         // Field placeholder, selection, composition underlines, spellcheck, extra carets.
         self.paint.extra_carets_scratch.clear();
@@ -545,6 +558,21 @@ impl RuntimeCore {
                 .unwrap_or(self.text.families().1),
         );
 
+        let element_href: Option<Arc<str>> = if redacted {
+            None
+        } else {
+            std::iter::successors(Some(i), |&idx| self.tree.nodes[idx].parent())
+                .find_map(|idx| {
+                    self.tree.nodes[idx]
+                        .a11y
+                        .more
+                        .as_deref()
+                        .and_then(|m| m.href.as_deref())
+                        .and_then(|u| crate::open_url::check_href(u).ok())
+                })
+                .map(Arc::<str>::from)
+        };
+
         let lands = {
             let n = &self.tree.nodes[i];
             self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()))
@@ -601,6 +629,28 @@ impl RuntimeCore {
                 let deco_at = |cbyte: usize, span_underline: bool| {
                     resolve_byte_deco(spec, elided, link_fx, has_range_decos, cbyte, span_underline)
                 };
+                let inline_links: Vec<(usize, usize, Arc<str>)> = if redacted || spec.cold.links.is_empty() {
+                    Vec::new()
+                } else {
+                    spec.cold
+                        .links
+                        .iter()
+                        .filter_map(|l| {
+                            let url = selection::link_menu::link_url(spec, l)?;
+                            let (a, b) = elided.map_or(
+                                (l.start as usize, l.end as usize),
+                                |e| e.mark(l.start as usize, l.end as usize, true),
+                            );
+                            (a < b).then(|| (a, b, Arc::<str>::from(url)))
+                        })
+                        .collect()
+                };
+                let link_at = |cbyte: usize| -> Option<Arc<str>> {
+                    inline_links
+                        .iter()
+                        .find_map(|(a, b, url)| (*a..*b).contains(&cbyte).then(|| url.clone()))
+                        .or_else(|| element_href.clone())
+                };
                 if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                     let flow = laid.view();
                     if let crate::text::TextFlow::Custom(custom) = flow {
@@ -625,6 +675,7 @@ impl RuntimeCore {
                             false,
                             &color_at,
                             &deco_at,
+                            &link_at,
                         );
                     } else {
                         for piece in flow.pieces_in(rows.start, rows.end) {
@@ -670,8 +721,10 @@ impl RuntimeCore {
                                 o,
                                 redacted,
                                 false,
+                                false,
                                 &color_at,
                                 &deco_at,
+                                &link_at,
                             );
                         }
                     }
