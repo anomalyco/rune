@@ -382,8 +382,10 @@ impl TextSystem {
             Vec::new()
         };
         // Code never takes ligatures (`->` stays two characters); later features override earlier.
+        // Monospace spans inside prose (`!mono_style`) isolate from prose OpenType features while
+        // whole-element monospace styles (`mono_style`) keep their own features.
         let has_resolved = !flat_styles.is_empty() || !script_runs.is_empty() || self.script_fallbacks.contains_key(b"Zmth");
-        let unligated: std::borrow::Cow<'_, [parley::FontFeature]> = if !features.is_empty() && (mono_style || has_mono_span || has_resolved) {
+        let unligated: std::borrow::Cow<'_, [parley::FontFeature]> = if mono_style && !features.is_empty() {
             std::borrow::Cow::Owned(features.iter().chain(&super::span::LIGATURES_OFF).copied().collect())
         } else {
             std::borrow::Cow::Borrowed(&super::span::LIGATURES_OFF[..])

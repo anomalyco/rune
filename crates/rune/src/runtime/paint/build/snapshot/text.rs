@@ -176,6 +176,9 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
             style.italic = true;
         }
         if sp.mono {
+            if !matches!(base.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono) {
+                style.features = "";
+            }
             style.family = crate::tok::Family::Mono;
         }
     }
@@ -211,6 +214,18 @@ pub(super) fn emit_layout_runs(
 ) {
     let piece_start = piece.map_or(0, |p| if p.is_whole() { 0 } else { p.start });
     let is_whole = piece.is_none_or(crate::text::Piece::is_whole);
+    let layout_spans: Vec<&crate::text::Span> = spans
+        .iter()
+        .filter(|s| {
+            s.start < s.end
+                && (s.weight.is_some()
+                    || s.mono
+                    || s.size.is_some()
+                    || s.italic
+                    || s.bg.is_some()
+                    || s.underline.is_some())
+        })
+        .collect();
     for li in vis_lines {
         let Some(line) = layout.get(li) else { continue };
         let metrics = line.metrics();
@@ -226,7 +241,7 @@ pub(super) fn emit_layout_runs(
                 continue;
             }
             let ink_idx = (gr.style().brush.0 & INK_INDEX_MASK) as usize;
-            let span = ink_idx.checked_sub(1).and_then(|idx| spans.get(idx));
+            let span = ink_idx.checked_sub(1).and_then(|idx| layout_spans.get(idx).copied());
             let style = run_style_for_span(base_style, span, run.font_size() * inv_s);
             let resolved_family = if span.is_some_and(|sp| sp.mono) {
                 mono_family.clone()

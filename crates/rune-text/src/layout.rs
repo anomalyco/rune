@@ -20,6 +20,8 @@ pub(crate) mod line_break;
 mod line_height_mode_tests;
 pub(crate) mod line_metrics;
 pub(crate) mod ltr_units;
+#[cfg(test)]
+mod mono_features_tests;
 pub(crate) mod pill_chips;
 pub(crate) mod pretty;
 pub(crate) mod rich;
