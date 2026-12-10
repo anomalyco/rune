@@ -418,3 +418,184 @@ fn passive_observer_never_consumes_input_and_follows_drag_claim_and_erased_handl
     assert_eq!(rt.state.child_events, [true, false]);
     assert_eq!(rt.state.pager_events, [true, false]);
 }
+
+#[test]
+fn rebind_press_path_before_queued_true_drains_delivers_balanced_true_then_false() {
+    #[derive(Default)]
+    struct RebindApp {
+        insert_banner: bool,
+        events: Vec<bool>,
+        presses: u32,
+    }
+
+    fn view(s: &RebindApp, _: &mut Cx<RebindApp>) -> El {
+        let mut root = col().size(200.0, 220.0);
+        if s.insert_banner {
+            // Unkeyed sibling shifts the unkeyed wrapper below, exercising `rebind_press_path`.
+            root = root.child(el().h(40.0));
+        }
+        root.child(col().child(
+            el().key("btn")
+                .size(100.0, 40.0)
+                .on_press(|s: &mut RebindApp| s.presses += 1)
+                .on_pressing_change(|s: &mut RebindApp, p, _| s.events.push(p)),
+        ))
+    }
+
+    let mut rt = Runtime::new(RebindApp::default(), view, (200.0, 220.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Direct commit while `Action::PressingChange(old_path, true, id)` is still in `frame.queue`.
+    let old_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
+    let (bx, by) = rt.find("btn").unwrap();
+    rt.pointer_down(bx, by);
+    assert!(rt.state.events.is_empty());
+
+    rt.state.insert_banner = true;
+    let mut tx = Tx::default();
+    tx.instant();
+    rt.commit(&tx);
+    let new_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
+    assert_ne!(new_path, old_path, "unkeyed sibling insertion must shift the held button path");
+    assert!(
+        rt.core().frame.queue.iter().any(|a| matches!(
+            a,
+            crate::runtime::input::action::Action::PressingChange(p, true, _) if p == &new_path
+        )),
+        "queued PressingChange(true) must rebind to the shifted path",
+    );
+    assert!(rt.state.events.is_empty(), "commit alone must not drain queued actions");
+
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true], "rebound queued true must still deliver");
+
+    let (nx, ny) = rt.find("btn").unwrap();
+    rt.pointer_up(nx, ny);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false]);
+    assert_eq!(rt.state.presses, 1);
+
+    // 2. Host settle commit (`settle_before_input`) after `frame.queue` was already taken out for draining.
+    rt.update(|s, tx| {
+        s.insert_banner = false;
+        s.events.clear();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let old_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
+    let (bx, by) = rt.find("btn").unwrap();
+    rt.pointer_down(bx, by);
+    rt.update(|s, tx| {
+        s.insert_banner = true;
+        tx.instant();
+    });
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let new_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
+    assert_ne!(new_path, old_path);
+    assert_eq!(rt.state.events, [true], "settle_before_input path shift must still deliver true");
+
+    let (nx, ny) = rt.find("btn").unwrap();
+    rt.pointer_up(nx, ny);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false]);
+    assert_eq!(rt.state.presses, 2);
+}
+
+#[test]
+fn clear_for_stage_teardown_balances_delivered_true_and_drops_undelivered_true() {
+    #[derive(Default)]
+    struct StageApp {
+        events: Vec<bool>,
+    }
+
+    struct StoryState {
+        events: Rc<RefCell<Vec<bool>>>,
+    }
+
+    fn app_view(_: &StageApp, _: &mut Cx<StageApp>) -> El {
+        col().size(200.0, 120.0).child(
+            el().key("app-btn")
+                .size(80.0, 40.0)
+                .on_press(|_: &mut StageApp| {})
+                .on_pressing_change(|s: &mut StageApp, p, _| s.events.push(p)),
+        )
+    }
+
+    fn story_view(_: &StoryState, _: &mut Cx<StoryState>) -> El {
+        col().size(200.0, 120.0).child(
+            el().key("story-btn")
+                .size(80.0, 40.0)
+                .on_press(|_: &mut StoryState| {})
+                .on_pressing_change(|s: &mut StoryState, p, _| s.events.borrow_mut().push(p)),
+        )
+    }
+
+    let story_events = Rc::new(RefCell::new(Vec::new()));
+    let story_log = story_events.clone();
+    let playground = crate::Playground::<StageApp>::new()
+        .enabled(true)
+        .story(crate::Story::new("StageA", move || StoryState { events: story_log.clone() }, story_view));
+    let spec = crate::AppSpec::new("pressing-stage", (800.0, 500.0), StageApp::default, app_view);
+    let mut rt = Runtime::new(StageApp::default(), app_view, (800.0, 500.0), Env::new(true, 1.0));
+    crate::playground::attach(&mut rt, Some(playground), &spec, Some(Some("StageA".into())), None, false).unwrap();
+    rt.frame(0.0);
+
+    // 1. Holding a playground story button after delivered `true`, then closing playground -> balanced `false` on story state.
+    let (sx, sy) = rt.find("story-btn").unwrap();
+    rt.pointer_down(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*story_events.borrow(), [true]);
+
+    rt.update(|_, tx| tx.close_playground());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*story_events.borrow(), [true, false], "closing playground stage while held must emit false");
+
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*story_events.borrow(), [true, false], "lifting after stage swap must not duplicate false");
+
+    // 2. Holding an app button after delivered `true`, then opening playground -> balanced `false` on app state.
+    let (ax, ay) = rt.find("app-btn").unwrap();
+    rt.pointer_down(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true]);
+
+    rt.update(|_, tx| tx.open_playground());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false], "opening playground stage while held must emit false");
+
+    rt.pointer_up(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false]);
+
+    // 3. Direct `clear_pointer_for_stage` (panic-recovery path) after delivered `true` emits balanced `false`.
+    rt.update(|_, tx| tx.close_playground());
+    rt.frame(1.0 / 60.0);
+    rt.state.events.clear();
+
+    let (ax, ay) = rt.find("app-btn").unwrap();
+    rt.pointer_down(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true]);
+
+    rt.core_mut().clear_pointer_for_stage();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false], "clear_pointer_for_stage after delivered true must emit false");
+
+    rt.pointer_up(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false]);
+
+    // 4. Undelivered `true` cleared before drain emits neither orphan `true` nor orphan `false`.
+    rt.state.events.clear();
+    rt.pointer_down(ax, ay);
+    rt.core_mut().clear_pointer_for_stage();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.events.is_empty(), "undelivered true cleared before drain must not emit orphan events");
+
+    rt.pointer_up(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.events.is_empty());
+}

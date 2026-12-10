@@ -753,7 +753,7 @@ impl RuntimeCore {
         self.refresh_modal_index();
         self.tree.built = false;
         self.subscribe_live();
-        if let Some(path) = rebound_press { self.pointer.rebind_press_path(&path); }
+        if let Some(path) = rebound_press { self.rebind_press_path(&path); }
         let modal_cb = self.sync_modals(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);

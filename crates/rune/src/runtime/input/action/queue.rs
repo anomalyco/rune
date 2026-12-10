@@ -82,7 +82,6 @@ impl RuntimeCore {
             | Action::Intersection(p, _)
             | Action::Hover(p)
             | Action::HoverChange(p, _)
-            | Action::PressingChange(p, _)
             | Action::SelectionChange(p, _)
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
@@ -102,6 +101,9 @@ impl RuntimeCore {
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
             | Action::A11y(p, _) => self.path_local_only(p),
+            Action::PressingChange(p, _, id) => {
+                self.path_local_only(self.pointer.pressing_path_for(*id).unwrap_or(p))
+            }
             Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
             _ => false,
@@ -337,6 +339,15 @@ impl ActionQueue {
         self.items.split_off(at)
     }
 
+    /// Updates pending `Action::PressingChange` entries whose held press shifted paths during a commit.
+    pub(in crate::runtime) fn rebind_pressing_change(&mut self, id: u64, next: &str) {
+        for q in &mut self.items {
+            if let Action::PressingChange(path, _, qid) = &mut q.action && *qid == id {
+                *path = next.to_owned();
+            }
+        }
+    }
+
     /// Records a same-frame middle-button release on the latest pending `Gesture::Button` so
     /// deferred autoscroll fallback sees the release point if every `on_button` handler declines.
     pub(in crate::runtime) fn note_middle_button_up(&mut self, x: f32, y: f32) {
@@ -457,7 +468,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::ScreenLayout(path, _)
         | Action::Hover(path)
         | Action::HoverChange(path, _)
-        | Action::PressingChange(path, _)
+        | Action::PressingChange(path, ..)
         | Action::SelectionChange(path, _)
         | Action::Press(path, ..)
         | Action::DoublePress(path, ..)
