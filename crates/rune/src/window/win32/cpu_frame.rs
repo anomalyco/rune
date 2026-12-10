@@ -76,7 +76,7 @@ fn ready<'a>(buffer: &'a mut Buffer, painter: &mut CpuPainter, size: (u32, u32))
     };
     *buffer = match was {
         Buffer::Ready(dib) if dib.fits(size) => Buffer::Ready(dib),
-        Buffer::Ready(dib) => grown((dib.stride() as u32 / 4, 0), painter),
+        Buffer::Ready(dib) => grown(dib.size(), painter),
         Buffer::Touching(prefault, at) if size.0 <= at.0 && size.1 <= at.1 => match prefault.take() {
             Some(dib) => Buffer::Ready(dib),
             None => grown(at, painter),
@@ -431,7 +431,7 @@ impl CpuFrameBackend for Win32CpuFrame {
         if let Buffer::Ready(dib) = &cpu.buffer {
             cpu.shown = match std::mem::replace(&mut cpu.shown, Shown::Nothing) {
                 Shown::Copied(size) => {
-                    let blit = if size == (width, height) && !state.owed { Blit::Bounds(rects) } else { Blit::All };
+                    let blit = if size == (width, height) && !state.owed { Blit::Rects(rects) } else { Blit::All };
                     if let Some(hwnd) = crate::platform::win32::hwnd(&l.window) { dib.present(hwnd, (width, height), blit); }
                     Shown::Copied((width, height))
                 }
