@@ -316,7 +316,7 @@ fn typed(args: &ToastActivatedEventArgs) -> Vec<(String, String)> {
             && let (Ok(key), Ok(value)) = (pair.Key(), pair.Value())
             && let Ok(text) = value.cast::<windows::Foundation::IPropertyValue>().and_then(|v| v.GetString())
         {
-            out.push((format!("{}{}", super::INPUT, key.to_string_lossy()), text.to_string_lossy()));
+            out.push(([super::INPUT, key.to_string_lossy().as_str()].concat(), text.to_string_lossy()));
         }
         if !all.MoveNext().unwrap_or(false) { break; }
     }
@@ -366,7 +366,7 @@ impl INotificationActivationCallback_Impl for Callback_Impl {
                 let args = if args.is_null() { String::new() } else { args.to_string().unwrap_or_default() };
                 let inputs: Vec<(String, String)> = if data.is_null() { Vec::new() } else {
                     std::slice::from_raw_parts(data, count as usize).iter()
-                        .map(|d| (format!("{}{}", super::INPUT, d.Key.to_string().unwrap_or_default()), d.Value.to_string().unwrap_or_default()))
+                        .map(|d| ([super::INPUT, d.Key.to_string().unwrap_or_default().as_str()].concat(), d.Value.to_string().unwrap_or_default()))
                         .collect()
                 };
                 (args, inputs)

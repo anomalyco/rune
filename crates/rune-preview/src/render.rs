@@ -441,16 +441,13 @@ fn render_viewport_panel(
                 "nodes",
                 &format!("{} ({})", d.head_nodes, format_signed(d.node_delta)),
             );
-            push_chip(
-                out,
-                "html Δ",
-                &format!("{} B", format_signed(d.html_byte_delta)),
-            );
-            push_chip(
-                out,
-                "css Δ",
-                &format!("{} B", format_signed(d.css_byte_delta)),
-            );
+            // Append the unit to `format_signed`'s own buffer instead of formatting a second one.
+            let mut html = format_signed(d.html_byte_delta);
+            html.push_str(" B");
+            push_chip(out, "html Δ", &html);
+            let mut css = format_signed(d.css_byte_delta);
+            css.push_str(" B");
+            push_chip(out, "css Δ", &css);
         } else {
             push_chip(out, "nodes", &vp.head_nodes.to_string());
             push_chip(out, "html", &format_bytes(d.head_html_bytes));

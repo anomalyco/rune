@@ -64,7 +64,7 @@ pub const HASH_PREFIX_LEN: usize = 16;
 
 /// Computes the canonical 64-character lowercase hex `blake3` digest of `bytes`.
 pub fn content_hash(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
+    blake3::hash(bytes).to_hex().as_str().to_owned()
 }
 
 /// Returns `true` when `digest` is a 64-character lowercase ASCII hexadecimal string.
@@ -179,9 +179,9 @@ pub fn hashed_asset_rel_path(digest: &str, slug: &str, ext: &str) -> String {
     let clean_slug = sanitize_slug(slug);
     let clean_ext = sanitize_ext(ext);
     if clean_ext.is_empty() {
-        format!("assets/{prefix}-{clean_slug}")
+        ["assets/", prefix.as_str(), "-", clean_slug.as_str()].concat()
     } else {
-        format!("assets/{prefix}-{clean_slug}.{clean_ext}")
+        ["assets/", prefix.as_str(), "-", clean_slug.as_str(), ".", clean_ext.as_str()].concat()
     }
 }
 
@@ -218,10 +218,11 @@ pub fn canonical_security_policy(has_interactive: bool) -> SecurityPolicy {
     const FRAME: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
     const LIVE: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'";
     const STATIC: &str = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'";
+    let meta = if has_interactive { LIVE } else { STATIC };
+    let page_header_csp = [meta, "; frame-ancestors 'none'"].concat();
+    let frame_header_csp = [FRAME, "; frame-ancestors 'self'"].concat();
     let frame_csp = FRAME.to_owned();
-    let meta_csp = if has_interactive { LIVE } else { STATIC }.to_owned();
-    let page_header_csp = format!("{meta_csp}; frame-ancestors 'none'");
-    let frame_header_csp = format!("{frame_csp}; frame-ancestors 'self'");
+    let meta_csp = meta.to_owned();
     let recommended_headers = [
         (
             "Content-Security-Policy (index.html)",

@@ -14,6 +14,13 @@ use crate::sources::Compiled;
 
 const KEY_EXPORTS: Key = Key::new("exports");
 
+/// The `require` error for a specifier that resolves to no module.
+#[cold]
+#[inline(never)]
+fn module_not_found(ctx: &mut HostCtx<'_>, spec: &str) -> Val {
+    ctx.error(&format!("module not found: {spec:?}"))
+}
+
 #[derive(Clone)]
 enum CachedModule {
     Loaded(ValHandle),
@@ -184,7 +191,7 @@ impl ModuleLoader {
             let dir = parent_dir(from_file);
             resolve_confined(dir, spec)
         } else {
-            return Err(ctx.error(&format!("module not found: {spec:?}")));
+            return Err(module_not_found(ctx, spec));
         };
 
         let Some(base) = resolved else {
@@ -192,7 +199,7 @@ impl ModuleLoader {
         };
 
         let Some(path) = self.find_file(&base) else {
-            return Err(ctx.error(&format!("module not found: {spec:?}")));
+            return Err(module_not_found(ctx, spec));
         };
 
         self.load_file(ctx, &path)
@@ -203,8 +210,12 @@ impl ModuleLoader {
             return Some(base.to_owned());
         }
         if let Some(stem) = base.strip_suffix(".js") {
+            // One buffer for every candidate: `.tsx`/`.jsx` is the longest suffix.
+            let mut cand = String::with_capacity(stem.len() + 4);
             for ext in [".ts", ".tsx", ".jsx"] {
-                let cand = format!("{stem}{ext}");
+                cand.clear();
+                cand.push_str(stem);
+                cand.push_str(ext);
                 if self.compiled.module(&cand).is_some() {
                     return Some(cand);
                 }
@@ -212,7 +223,7 @@ impl ModuleLoader {
             return None;
         }
         if let Some(stem) = base.strip_suffix(".jsx") {
-            let tsx = format!("{stem}.tsx");
+            let tsx = [stem, ".tsx"].concat();
             if self.compiled.module(&tsx).is_some() {
                 return Some(tsx);
             }

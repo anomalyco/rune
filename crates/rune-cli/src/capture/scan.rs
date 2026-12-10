@@ -25,6 +25,54 @@ fn utf8<'s>(bytes: &'s [u8], what: &str) -> Result<&'s str, String> {
     std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in JSON {what}: {e}"))
 }
 
+#[cold]
+#[inline(never)]
+fn expected_byte_err(expected: u8, ctx: &str, pos: usize) -> String {
+    format!("expected '{}' in {ctx} at byte {pos}", char::from(expected))
+}
+
+#[cold]
+#[inline(never)]
+fn number_parse_err(what: &str, s: &str) -> String {
+    format!("expected {what}, got {s:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn int_overflow_err(v: i128, ty: &str) -> String {
+    format!("integer {v} overflows {ty}")
+}
+
+#[cold]
+#[inline(never)]
+fn depth_limit_err() -> String {
+    format!("JSON nesting depth exceeds limit {MAX_JSON_DEPTH}")
+}
+
+#[cold]
+#[inline(never)]
+fn separator_err(close: u8, ctx: &str) -> String {
+    format!("expected ',' or '{}' in {ctx}", char::from(close))
+}
+
+#[cold]
+#[inline(never)]
+fn length_limit_err(ctx: &str, max: usize) -> String {
+    format!("{ctx} length exceeds limit {max}")
+}
+
+#[cold]
+#[inline(never)]
+fn duplicate_field_err(field: &str) -> String {
+    format!("duplicate field {field:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn missing_field_err(field: &str) -> String {
+    format!("missing field {field:?}")
+}
+
 /// Appends `piece` unless that would grow `out` past `limit`; past it, latches `overflowed`
 /// and buffers nothing more.
 fn push_capped(out: &mut String, piece: &str, limit: Option<usize>, overflowed: &mut bool) {
@@ -84,10 +132,7 @@ impl<'a> JsonCursor<'a> {
 
     fn expect_byte(&mut self, expected: u8, ctx: &str) -> Result<(), String> {
         if self.peek() != Some(expected) {
-            return Err(format!(
-                "expected '{}' in {ctx} at byte {}",
-                expected as char, self.pos
-            ));
+            return Err(expected_byte_err(expected, ctx, self.pos));
         }
         self.pos += 1;
         Ok(())
@@ -268,7 +313,7 @@ impl<'a> JsonCursor<'a> {
 
     fn parse_num<T: FromStr>(&mut self, what: &str) -> Result<T, String> {
         let s = self.scan_number_slice()?;
-        s.parse().map_err(|_| format!("expected {what}, got {s:?}"))
+        s.parse().map_err(|_| number_parse_err(what, s))
     }
 
     pub(super) fn parse_u64(&mut self) -> Result<u64, String> {
@@ -277,7 +322,7 @@ impl<'a> JsonCursor<'a> {
 
     pub(super) fn parse_u32(&mut self) -> Result<u32, String> {
         let v = self.parse_u64()?;
-        u32::try_from(v).map_err(|_| format!("integer {v} overflows u32"))
+        u32::try_from(v).map_err(|_| int_overflow_err(i128::from(v), "u32"))
     }
 
     pub(super) fn parse_i64(&mut self) -> Result<i64, String> {
@@ -286,7 +331,7 @@ impl<'a> JsonCursor<'a> {
 
     pub(super) fn parse_i32(&mut self) -> Result<i32, String> {
         let v = self.parse_i64()?;
-        i32::try_from(v).map_err(|_| format!("integer {v} overflows i32"))
+        i32::try_from(v).map_err(|_| int_overflow_err(i128::from(v), "i32"))
     }
 
     pub(super) fn parse_f64(&mut self) -> Result<f64, String> {
@@ -317,7 +362,7 @@ impl<'a> JsonCursor<'a> {
     {
         self.expect_byte(open, ctx)?;
         if self.depth >= MAX_JSON_DEPTH {
-            return Err(format!("JSON nesting depth exceeds limit {MAX_JSON_DEPTH}"));
+            return Err(depth_limit_err());
         }
         self.depth += 1;
         let mut count = 0;
@@ -328,7 +373,7 @@ impl<'a> JsonCursor<'a> {
                 match self.peek() {
                     Some(b',') => self.pos += 1,
                     Some(b) if b == close => break,
-                    _ => return Err(format!("expected ',' or '{}' in {ctx}", char::from(close))),
+                    _ => return Err(separator_err(close, ctx)),
                 }
             }
         }
@@ -363,7 +408,7 @@ impl<'a> JsonCursor<'a> {
     {
         self.seq(*b"[]", ctx, |c, i| {
             if i >= max {
-                return Err(format!("{ctx} length exceeds limit {max}"));
+                return Err(length_limit_err(ctx, max));
             }
             on_item(c, i)
         })
@@ -393,7 +438,7 @@ impl<'a> JsonCursor<'a> {
 
 pub(super) fn ensure_unset<T>(slot: &Option<T>, field: &str) -> Result<(), String> {
     if slot.is_some() {
-        return Err(format!("duplicate field {field:?}"));
+        return Err(duplicate_field_err(field));
     }
     Ok(())
 }
@@ -405,5 +450,5 @@ pub(super) fn set_once<T>(slot: &mut Option<T>, val: T, field: &str) -> Result<(
 }
 
 pub(super) fn req<T>(slot: Option<T>, field: &str) -> Result<T, String> {
-    slot.ok_or_else(|| format!("missing field {field:?}"))
+    slot.ok_or_else(|| missing_field_err(field))
 }

@@ -88,6 +88,24 @@ fn as_object<'a>(val: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>, St
         .ok_or_else(|| format!("{ctx} must be a JSON object"))
 }
 
+#[cold]
+#[inline(never)]
+fn missing_field_err(kind: &str, key: &str) -> String {
+    format!("missing or non-{kind} field '{key}'")
+}
+
+#[cold]
+#[inline(never)]
+fn nullable_field_err(key: &str, kind: &str) -> String {
+    format!("field '{key}' must be {kind} or null")
+}
+
+#[cold]
+#[inline(never)]
+fn out_of_range_err(key: &str, ty: &str, n: u64) -> String {
+    format!("field '{key}' out of {ty} range: {n}")
+}
+
 fn req_obj<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Map<String, Value>, String> {
     let val = obj
         .get(key)
@@ -113,7 +131,11 @@ fn obj_vec<T>(
     parse: impl Fn(&Map<String, Value>) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
     vec_of(obj, key, |i, v| {
-        parse(as_object(v, &format!("{prefix}{key}[{i}]"))?)
+        // Label the element only on failure: no per-element `format!` on the success path.
+        let item = v
+            .as_object()
+            .ok_or_else(|| format!("{prefix}{key}[{i}] must be a JSON object"))?;
+        parse(item)
     })
 }
 
@@ -133,7 +155,7 @@ fn req<'a, T>(
 ) -> Result<T, String> {
     obj.get(key)
         .and_then(get)
-        .ok_or_else(|| format!("missing or non-{kind} field '{key}'"))
+        .ok_or_else(|| missing_field_err(kind, key))
 }
 
 fn req_str(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
@@ -150,7 +172,7 @@ fn opt<'a, T>(
         None | Some(Value::Null) => Ok(None),
         Some(v) => get(v)
             .map(Some)
-            .ok_or_else(|| format!("field '{key}' must be {kind} or null")),
+            .ok_or_else(|| nullable_field_err(key, kind)),
     }
 }
 
@@ -172,17 +194,17 @@ fn req_i64(obj: &Map<String, Value>, key: &str) -> Result<i64, String> {
 
 fn req_u32(obj: &Map<String, Value>, key: &str) -> Result<u32, String> {
     let n = req_u64(obj, key)?;
-    u32::try_from(n).map_err(|_| format!("field '{key}' out of u32 range: {n}"))
+    u32::try_from(n).map_err(|_| out_of_range_err(key, "u32", n))
 }
 
 fn req_usize(obj: &Map<String, Value>, key: &str) -> Result<usize, String> {
     let n = req_u64(obj, key)?;
-    usize::try_from(n).map_err(|_| format!("field '{key}' out of usize range: {n}"))
+    usize::try_from(n).map_err(|_| out_of_range_err(key, "usize", n))
 }
 
 fn opt_usize(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
     opt(obj, key, "an unsigned integer", Value::as_u64)?
-        .map(|n| usize::try_from(n).map_err(|_| format!("field '{key}' out of usize range: {n}")))
+        .map(|n| usize::try_from(n).map_err(|_| out_of_range_err(key, "usize", n)))
         .transpose()
 }
 

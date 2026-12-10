@@ -305,20 +305,26 @@ impl ValidatedUrl {
         let resolved = if loc.contains("://") {
             loc.to_owned()
         } else if let Some(rest) = loc.strip_prefix("//") {
-            format!("{}://{rest}", self.scheme.as_str())
+            [self.scheme.as_str(), "://", rest].concat()
         } else {
-            let origin = format_origin(self.scheme, &self.host, self.port);
-            if loc.starts_with('/') {
-                format!("{origin}{loc}")
+            let base = if loc.starts_with('/') {
+                ""
             } else if loc.starts_with('?') {
-                format!("{origin}{}{loc}", self.path())
+                self.path()
             } else {
-                let base_dir = match self.path().rfind('/') {
+                match self.path().rfind('/') {
                     Some(idx) => &self.path()[..=idx],
                     None => "/",
-                };
-                format!("{origin}{base_dir}{loc}")
-            }
+                }
+            };
+            // Origin, base and `loc` written into one buffer sized up front.
+            let mut out = String::with_capacity(
+                self.scheme.as_str().len() + 3 + self.host.len() + 8 + base.len() + loc.len(),
+            );
+            write_origin(&mut out, self.scheme, &self.host, self.port);
+            out.push_str(base);
+            out.push_str(loc);
+            out
         };
 
         Self::parse(&resolved, policy).map_err(|err| match err {
@@ -506,7 +512,7 @@ fn split_authority_and_path(after_scheme: &str) -> Result<(&str, String), Remote
     let path_and_query = if rest.is_empty() {
         "/".to_owned()
     } else if rest.starts_with('?') {
-        format!("/{rest}")
+        ["/", rest].concat()
     } else {
         rest.to_owned()
     };
@@ -588,12 +594,6 @@ fn write_origin(out: &mut String, scheme: UrlScheme, host: &str, port: Option<u1
     {
         write!(out, ":{p}").ok();
     }
-}
-
-fn format_origin(scheme: UrlScheme, host: &str, port: Option<u16>) -> String {
-    let mut out = String::with_capacity(scheme.as_str().len() + 3 + host.len() + 8);
-    write_origin(&mut out, scheme, host, port);
-    out
 }
 
 fn format_canonical(scheme: UrlScheme, host: &str, port: Option<u16>, path_and_query: &str) -> String {
