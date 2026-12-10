@@ -37,6 +37,11 @@ const _: () = {
 };
 
 /// Per-frame lock-free validity snapshot for descriptor upload caching.
+///
+/// Like `upload/block_hash.rs`, `Renderer` assumes standard in-order frame submission without
+/// caller-swallowed submit errors (such as a manual `push_error_scope` around `queue.submit`
+/// that silently suppresses a rejected submission). Within that contract, `lost_gen`,
+/// `error_gen`, and `device_lost` keep descriptor reuse fail-closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DescriptorCtx {
     /// Monotonic count of dropped unsubmitted staging chunks (`Staging::lost()`).
@@ -228,7 +233,7 @@ impl SlotSync {
                 // A conflicting epoch completed while another epoch was last submitted (for
                 // example a held encoder submitted late out of attach order): fail closed so the
                 // overwritten epoch re-uploads unconditionally.
-                let _ = self.last_submitted.compare_exchange(
+                let _cleared = self.last_submitted.compare_exchange(
                     cur, 0, Ordering::AcqRel, Ordering::Acquire,
                 );
             }

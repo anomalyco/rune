@@ -517,28 +517,52 @@ mod gpu_tests {
         assert_eq!(px_post, expected_a_red);
 
         // Sub-case D: Late submission of a held conflicting encoder B AFTER A completes on the same
-        // physical slab slot. GPU ends up holding B while `staging.lost()` stays 0; the next A
-        // (even unchanged!) MUST detect late B, re-upload A, and render A (not stale B)!
+        // physical slab slot. Keep the child instance identical across A and B while varying only
+        // the layer bounds and opacity descriptors so staged-backend `upload/block_hash.rs` child
+        // caching stays valid while proving descriptor upload parity when late B overwrites the
+        // physical slab slot with `staging.lost() == 0`.
+        let shared_child = rect([12.0, 12.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0]);
+        let scene_late_a = vec![
+            Instance::begin_layer([4.0, 4.0, 24.0, 24.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+            shared_child,
+            Instance::end_layer(),
+        ];
+        let scene_late_b = vec![
+            Instance::begin_layer([12.0, 12.0, 24.0, 24.0], NO_CLIP, LayerSpec { opacity: 0.9, ..Default::default() }),
+            shared_child,
+            Instance::end_layer(),
+        ];
+        let scene_late_a_green = vec![
+            Instance::begin_layer([4.0, 4.0, 24.0, 24.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+            rect([12.0, 12.0, 16.0, 16.0], [0.0, 1.0, 0.0, 1.0]),
+            Instance::end_layer(),
+        ];
+        let expected_late_a = cold_reference(&gpu, &scene_late_a, size);
+        let expected_late_b = cold_reference(&gpu, &scene_late_b, size);
+        let expected_late_a_green = cold_reference(&gpu, &scene_late_a_green, size);
+        assert_ne!(expected_late_a, expected_late_b, "late A and B descriptors must render distinct pixels");
+
         let mut late = attached_renderer(&gpu);
         let mut late_atlas = crate::text::TextSystem::default().atlas;
-        assert!(!render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &[], size).is_empty());
+        assert_eq!(render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_late_a, size), expected_late_a);
+        let allocs_late = late.layer_stats().allocations;
 
-        late.prepare(&gpu.device, &gpu.queue, &mut late_atlas, &scene_b, size);
+        late.prepare(&gpu.device, &gpu.queue, &mut late_atlas, &scene_late_b, size);
         let mut enc_b = gpu.device.create_command_encoder(&Default::default());
         late.draw(&mut enc_b, &target.view, [0.0; 4]);
-        let allocs_b = late.layer_stats().allocations;
+        assert_eq!(late.layer_stats().allocations, allocs_late, "A and B must share the same physical target");
 
-        let px_a1 = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_a_red, size);
-        assert_eq!(late.layer_stats().allocations, allocs_b, "A and B must share the same physical target");
-        assert_eq!(px_a1, expected_a_red);
+        let px_a1 = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_late_a, size);
+        assert_eq!(late.layer_stats().allocations, allocs_late, "A and B must share the same physical target");
+        assert_eq!(px_a1, expected_late_a);
 
         let w_while_b_held = late.layers.descriptor_writes();
-        let px_a2 = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_a_red, size);
+        let px_a2 = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_late_a, size);
         assert!(
             late.layers.descriptor_writes() >= w_while_b_held + 2,
             "outstanding held conflicting B must block A from skipping descriptor upload"
         );
-        assert_eq!(px_a2, expected_a_red);
+        assert_eq!(px_a2, expected_late_a);
 
         gpu.queue.submit([enc_b.finish()]);
         rune_staging::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely())
@@ -546,42 +570,43 @@ mod gpu_tests {
         assert_eq!(late.uploads.staging(&gpu.device, &gpu.queue).lost(), 0, "submitted late encoder must not bump lost()");
 
         let w_after_late_b = late.layers.descriptor_writes();
-        let px_a3 = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_a_red, size);
+        let px_a3 = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_late_a, size);
         assert!(
             late.layers.descriptor_writes() >= w_after_late_b + 2,
             "late-submitted B must invalidate cached A descriptors and force re-upload"
         );
-        assert_eq!(px_a3, expected_a_red, "next A after late-submitted B must render A, never stale B");
+        assert_eq!(px_a3, expected_late_a, "next A after late-submitted B must render A, never stale B");
 
         let (w_reconv, s_reconv) = (late.layers.descriptor_writes(), late.layers.descriptor_skips());
-        let px_a_green = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_a_green, size);
+        let px_a_green = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_late_a_green, size);
         assert_eq!(late.layers.descriptor_writes(), w_reconv, "reconverged A must skip descriptor uploads");
         assert_eq!(late.layers.descriptor_skips(), s_reconv + 2, "reconverged A must record 2 skips");
-        assert_eq!(px_a_green, expected_a_green);
+        assert_eq!(px_a_green, expected_late_a_green);
 
         // Sub-case E: Trim before flush (`stage B -> trim_unused -> encode & hold B -> complete A ->
         // submit B -> next A re-uploads`) must keep B's writer record intact while Staging holds B!
         let mut trim_late = attached_renderer(&gpu);
         let mut trim_atlas = crate::text::TextSystem::default().atlas;
-        trim_late.prepare(&gpu.device, &gpu.queue, &mut trim_atlas, &scene_b, size);
+        assert_eq!(render_and_poll(&gpu, &mut trim_late, &mut trim_atlas, &target, &scene_late_a, size), expected_late_a);
+        trim_late.prepare(&gpu.device, &gpu.queue, &mut trim_atlas, &scene_late_b, size);
         trim_late.trim_unused(&mut trim_atlas.resident_caches, &images);
         let mut enc_trim_b = gpu.device.create_command_encoder(&Default::default());
         trim_late.draw(&mut enc_trim_b, &target.view, [0.0; 4]);
 
-        let px_ta1 = render_and_poll(&gpu, &mut trim_late, &mut trim_atlas, &target, &scene_a_red, size);
-        assert_eq!(px_ta1, expected_a_red);
+        let px_ta1 = render_and_poll(&gpu, &mut trim_late, &mut trim_atlas, &target, &scene_late_a, size);
+        assert_eq!(px_ta1, expected_late_a);
         gpu.queue.submit([enc_trim_b.finish()]);
         rune_staging::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely())
             .expect("poll GPU after trim+late B submit");
         assert_eq!(trim_late.uploads.staging(&gpu.device, &gpu.queue).lost(), 0);
 
         let w_after_trim_b = trim_late.layers.descriptor_writes();
-        let px_ta2 = render_and_poll(&gpu, &mut trim_late, &mut trim_atlas, &target, &scene_a_red, size);
+        let px_ta2 = render_and_poll(&gpu, &mut trim_late, &mut trim_atlas, &target, &scene_late_a, size);
         assert!(
             trim_late.layers.descriptor_writes() >= w_after_trim_b + 2,
             "trim before flush must not lose B's writer record; next A must re-upload"
         );
-        assert_eq!(px_ta2, expected_a_red, "next A after trim+late B must render A, never stale B");
+        assert_eq!(px_ta2, expected_late_a, "next A after trim+late B must render A, never stale B");
     }
 
     #[test]

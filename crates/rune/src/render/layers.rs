@@ -137,7 +137,7 @@ pub(super) struct Layers {
     planner: Planner,
     pub targets: Vec<Option<Target>>,
     retained: Vec<Target>,
-    pub(super) tiled: tiles::TiledLayers,
+    pub(in crate::render::layers) tiled: tiles::TiledLayers,
     /// Targets no layer drew into this frame (a menu closed, a layer's place in the plan moved),
     /// kept for the next layer of their size: opening a menu or a popover again makes no texture.
     spare: Vec<Target>,
@@ -145,7 +145,7 @@ pub(super) struct Layers {
     pub(super) pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>, pub(super) blend_pipelines: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     pub(in crate::render) affine: Option<affine::AffinePipelines>, pub(in crate::render) mask: Option<mask::MaskPipelines>,
     pub(in crate::render) motion_blur: Option<motion_blur::MotionBlurPipelines>,
-    pub(super) scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState,
+    pub(in crate::render::layers) scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState,
     pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
     pub(super) element_shaders: Option<element_shader::Cache>,
@@ -761,9 +761,9 @@ impl Renderer {
             }
         } else if let Some(cache) = &mut self.layers.element_shaders {
             #[cfg(target_arch = "wasm32")]
-            drop(cache.poll_checks());
+            let _ = cache.poll_checks();
             #[cfg(not(target_arch = "wasm32"))]
-            drop(cache.poll_worker(&mut self.element_shader_worker));
+            let _ = cache.poll_worker(&mut self.element_shader_worker);
         }
         // A layer a cache covers counts: the cache can still miss and draw it this frame.
         let shown = || self.layers.plan.iter().enumerate().filter(|(_, l)| l.planned != Planned::Hidden);
