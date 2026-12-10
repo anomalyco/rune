@@ -206,6 +206,8 @@ impl InspectWindowSet for HostWindowSet<'_> {
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn send_window_not_found(
     reply: ReplyHandle,
     hosts: &[Option<Box<dyn AnyHost>>],

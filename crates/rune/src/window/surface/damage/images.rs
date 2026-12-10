@@ -6,8 +6,8 @@ use crate::pixels::DirtyAtlasRect;
 use crate::render::{Instance, Kind};
 
 use super::{
-    Area, MOST, add, area_u64, bounds, bounds_from_quad, clip_bounds, cluster_many, intersect_rect,
-    join,
+    Area, MOST, RECTS, add, area_u64, bounds, bounds_from_quad, clip_bounds, cluster_many,
+    intersect_rect, join,
 };
 
 /// Result of mapping pending [`DirtyAtlasRect`] writes against the current frame's instances.
@@ -190,7 +190,9 @@ pub(super) fn merge_image_rects(
         cluster_many(&combined, size)
     } else {
         combined.sort_unstable_by_key(|r| (r[1], r[0]));
-        let mut out = Vec::new();
+        // `add` keeps at most `RECTS` rects (and never more than it was given), so one
+        // allocation covers every call.
+        let mut out = Vec::with_capacity(combined.len().min(RECTS));
         for r in combined {
             add(&mut out, r);
         }

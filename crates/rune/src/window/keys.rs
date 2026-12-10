@@ -18,13 +18,20 @@ fn map_key_with_mods(windows: bool, key: &WKey, mods: Mods) -> Option<KeyEvent> 
         // Windows treats Left Ctrl + Left Alt as AltGr: a character typed with both is text
         // ("@" on a German layout's Q), not a chord. A chord that types nothing comes through
         // `map_key_event`'s fallback instead.
-        WKey::Character(c) if mods.cmd && c != " " && c.chars().count() == 1 && !(windows && mods.ctrl && mods.alt) => {
+        WKey::Character(c) if mods.cmd && c != " " && is_one_char(c) && !(windows && mods.ctrl && mods.alt) => {
             Key::Command(c.chars().next()?.to_ascii_lowercase())
         }
         WKey::Character(c) => Key::Text(c.to_string()),
         _ => return None,
     };
     Some(KeyEvent { key, mods })
+}
+
+/// Whether `s` is exactly one `char`: stops after the second instead of counting them all.
+#[inline]
+fn is_one_char(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some() && chars.next().is_none()
 }
 
 /// Rewrites a non-ASCII command chord (`Ctrl+М`, `Ctrl+Ö`) to the US character at `physical`,

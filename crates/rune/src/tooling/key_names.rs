@@ -4,7 +4,9 @@ use crate::input::key_table;
 
 pub(crate) fn key_named(name: &str) -> Option<Key> {
     key_table::named_key_from_str(name).or_else(|| {
-        (name.chars().count() == 1).then(|| Key::Text(name.to_owned()))
+        // One character: stop after the second `char` instead of counting the whole name.
+        let mut chars = name.chars();
+        (chars.next().is_some() && chars.next().is_none()).then(|| Key::Text(name.to_owned()))
     })
 }
 

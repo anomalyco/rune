@@ -459,7 +459,9 @@ fn append_length_slice(path: &Path, from: f32, to: f32, out: &mut Vec<Subpath>) 
             if lo <= done + 1e-6 && hi >= done + len - 1e-6 {
                 out.push(sub.clone());
             } else if hi > lo + 1e-6 {
-                let mut ring = sub.points.clone();
+                // Exact capacity: a closed ring repeats its first point without a regrow.
+                let mut ring = Vec::with_capacity(sub.points.len() + usize::from(sub.closed));
+                ring.extend_from_slice(&sub.points);
                 ring.extend(sub.points.first().filter(|_| sub.closed));
                 let cut = slice(&ring, lo - done, hi - done);
                 if cut.len() >= 2 {
