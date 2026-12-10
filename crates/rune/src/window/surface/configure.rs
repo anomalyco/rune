@@ -128,8 +128,15 @@ pub(crate) fn configure(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surfa
 static CONFIGURED: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec::new());
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Allocates the next monotonic non-zero swap-chain configuration generation.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn next_generation() -> u64 {
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn configured_key(key: usize) -> u64 {
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = next_generation();
     let mut all = crate::sync::lock_unpoisoned(&CONFIGURED);
     match all.iter_mut().find(|(k, _)| *k == key) {
         Some(e) => e.1 = n,

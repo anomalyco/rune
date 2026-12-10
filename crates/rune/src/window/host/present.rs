@@ -24,9 +24,7 @@ impl Host {
         let (hz, swap_gen) = match self.win.as_ref() {
             Some(l) => (
                 super::draw::display_hz(l),
-                l.surface
-                    .as_ref()
-                    .map(crate::window::surface::configure::generation),
+                l.surface.is_some().then_some(l.swap_generation()),
             ),
             None => (None, None),
         };

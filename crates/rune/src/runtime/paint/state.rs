@@ -576,12 +576,12 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn videos_active(&self) -> bool {
+    pub(crate) fn videos_active(&self) -> bool {
         self.videos_active
     }
 
     #[inline]
-    pub(in crate::runtime) fn shader_clocks_active(&self) -> bool {
+    pub(crate) fn shader_clocks_active(&self) -> bool {
         self.shader_clocks_active
     }
 
@@ -595,14 +595,13 @@ impl PaintState {
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { &self.layer_scroll_fade_blurs }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
-    #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn has_compositor_markers(&self) -> bool {
         self.has_compositor_markers
     }
 
     #[inline]
-    pub(in crate::runtime) fn animated_icons(&self) -> bool {
+    pub(crate) fn animated_icons(&self) -> bool {
         self.animated_icons
     }
 

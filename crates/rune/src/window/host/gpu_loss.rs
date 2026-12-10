@@ -552,6 +552,7 @@ impl Host {
         #[cfg(x11)]
         w.clear_pending_surface_resize();
         w.surface_ok = true;
+        w.bump_swap_generation();
         w.alpha = alpha;
         w.backoff_step(BackoffEvent::Lapsed);
         w.damage.reset();

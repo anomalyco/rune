@@ -636,6 +636,7 @@ impl Host {
                 eprintln!("rune: a window's surface refused its fallback drag size: {error}");
                 l.surface_ok = false;
             } else {
+                l.bump_swap_generation();
                 self.meter.configured();
             }
         }
@@ -757,6 +758,7 @@ impl Host {
                 eprintln!("rune: a window's surface refused its post-drag size: {error}");
                 l.surface_ok = false;
             } else {
+                l.bump_swap_generation();
                 self.meter.configured();
             }
         }

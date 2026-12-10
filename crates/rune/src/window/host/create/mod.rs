@@ -547,6 +547,7 @@ impl Host {
             surface: Some(surface),
             config,
             surface_ok: true,
+            swap_generation: crate::window::surface::configure::next_generation(),
             surface_retries: SurfaceRetries::for_mode(initial_mode),
             window,
             backoff: Backoff::default(),

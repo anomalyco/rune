@@ -508,6 +508,7 @@ impl Host {
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         w.surface = None;
+        w.swap_generation = 0;
         w.surface_ok = false;
         self.recover_wake.disconnect();
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
@@ -549,6 +550,7 @@ impl Host {
         // restore CPU glyph fills and invalidate both atlases so the CPU painter keeps drawing
         // and the next GPU try uploads everything cleanly.
         w.surface = None;
+        w.swap_generation = 0;
         self.recover_wake.disconnect();
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
             drop(renderer);

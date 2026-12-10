@@ -165,6 +165,7 @@ impl Host {
         #[cfg(x11)]
         w.clear_pending_surface_resize();
         w.surface_ok = true;
+        w.bump_swap_generation();
         w.alpha = alpha;
         w.damage.reset();
         #[cfg(target_os = "windows")]
@@ -234,6 +235,7 @@ impl Host {
         w.surface = Some(surface);
         w.config = config;
         w.surface_ok = true;
+        w.bump_swap_generation();
         w.presented = None;
         w.damage.reset();
         w.native.slot.reset();

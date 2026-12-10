@@ -42,6 +42,12 @@ impl LoopFrame {
         }
     }
 
+    /// Whether nothing external has touched this window since its last frame.
+    #[inline]
+    pub(in crate::window) fn is_untouched(&self) -> bool {
+        self.touch == TouchKind::Untouched
+    }
+
     /// Consumes and resets this frame's touch classification.
     pub(in crate::window) fn take_touch(&mut self) -> TouchKind {
         std::mem::replace(&mut self.touch, TouchKind::Untouched)

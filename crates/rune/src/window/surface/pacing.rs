@@ -176,15 +176,26 @@ pub(crate) fn timer_wants_frame_core(rt: &RuntimeCore, next_frame: Option<Instan
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TIMER_FRAME_STALL: Duration = OCCLUDED_RETRY;
 
+/// Why a resting frame is eligible to step before acquiring a swap-chain drawable.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuietOrigin {
+    /// Only a due timer woke the resting window ([`TimerFrame::asked_quiet`]).
+    Timer,
+    /// Only an ordinary, non-input, non-urgent producer app invalidation woke the resting window
+    /// ([`TimerFrame::asked_quiet_app`]).
+    App,
+}
+
 /// The frame a due timer asked a shown window for, until it draws it, and whether only that timer
 /// asked for it. An overdue timer whose frame never comes would otherwise keep turning the loop
 /// (`new_events` asks again, no frame arrives, and `wake_deadline` returns the past timer), so
 /// after `TIMER_FRAME_STALL` the timer runs covered instead and the next ask starts over.
 ///
-/// Only a timer asking lets the frame draw what is already on screen instead of taking a
-/// drawable; a window event, or any wake but the display tick, says otherwise. That outlives the
-/// frame being drawn: a draw that returns before its decision leaves the frame for a later one
-/// ([`TimerFrame::QuietLatched`]).
+/// Only a timer or resting producer-only app invalidation lets the frame draw what is already on
+/// screen instead of taking a drawable; a window event, or any wake but the display tick, says
+/// otherwise. That outlives the frame being drawn: a draw that returns before its decision leaves
+/// the frame for a later one ([`TimerFrame::QuietLatched`] / [`TimerFrame::QuietApp`]).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TimerFrame {
@@ -199,6 +210,9 @@ pub(crate) enum TimerFrame {
     /// The frame came, or ran covered, before its draw decision: nothing waits for it, and the
     /// next frame to decide is still only a timer's.
     QuietLatched,
+    /// Only a proven resting, producer-only app invalidation asked for the next frame; no timer
+    /// stall is owed, and any other event immediately drops back to `Idle`.
+    QuietApp,
 }
 
 /// What happens to a [`TimerFrame`].
@@ -207,12 +221,14 @@ pub(crate) enum TimerFrame {
 enum TimerFrameEvent {
     /// A due timer asked for a frame at `now`.
     AskedQuiet(Instant),
+    /// A proven resting, producer-only app invalidation asked for a frame.
+    AskedQuietApp,
     /// The frame asked for at the stall bound ran covered in its place, and the next is asked
     /// for from `now`.
     StalledAgain(Instant),
     /// The frame came, or ran covered in its place.
     Drawn,
-    /// Something other than a timer asked for a frame.
+    /// Something other than a timer or resting app wake asked for a frame.
     NoLongerQuiet,
     /// The frame reaches its draw decision.
     Decide,
@@ -222,28 +238,36 @@ enum TimerFrameEvent {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TimerFrameEffect {
-    /// Only a timer asked for the frame deciding now: it may draw what is already on screen.
-    DrawQuiet,
+    /// Only a due timer or resting producer-only app wake asked for the frame deciding now.
+    DrawQuiet(QuietOrigin),
 }
 
 /// Steps a timer's frame through `event`.
 #[cfg(not(target_arch = "wasm32"))]
 fn step_timer_frame(state: &mut TimerFrame, event: TimerFrameEvent) -> Effects<TimerFrameEffect> {
-    use TimerFrame::{Idle, Owed, QuietLatched, QuietPending};
-    use TimerFrameEvent::{AskedQuiet, Decide, Drawn, NoLongerQuiet, StalledAgain};
+    use TimerFrame::{Idle, Owed, QuietApp, QuietLatched, QuietPending};
+    use TimerFrameEvent::{AskedQuiet, AskedQuietApp, Decide, Drawn, NoLongerQuiet, StalledAgain};
     let (next, effects) = match (*state, event) {
         (Idle | QuietLatched, AskedQuiet(now)) => (QuietPending { asked: now }, Effects::none()),
         (QuietPending { asked } | Owed { asked }, AskedQuiet(_)) => (QuietPending { asked }, Effects::none()),
-        (Idle | Owed { .. }, StalledAgain(now)) => (Owed { asked: now }, Effects::none()),
+        // Mixed wake (resting app wake + due timer): preserve timer stall bound, fail closed.
+        (QuietApp, AskedQuiet(now)) => (Owed { asked: now }, Effects::none()),
+        // Only an idle resting window can arm a quiet app wake; any existing state fails closed.
+        (Idle, AskedQuietApp) => (QuietApp, Effects::none()),
+        (QuietPending { asked } | Owed { asked }, AskedQuietApp) => (Owed { asked }, Effects::none()),
+        (QuietLatched | QuietApp, AskedQuietApp) => (Idle, Effects::none()),
+        (Idle | Owed { .. } | QuietApp, StalledAgain(now)) => (Owed { asked: now }, Effects::none()),
         (QuietPending { .. } | QuietLatched, StalledAgain(now)) => (QuietPending { asked: now }, Effects::none()),
         (Idle | Owed { .. }, Drawn) => (Idle, Effects::none()),
         (QuietPending { .. } | QuietLatched, Drawn) => (QuietLatched, Effects::none()),
-        (Idle | QuietLatched, NoLongerQuiet) => (Idle, Effects::none()),
+        (QuietApp, Drawn) => (QuietApp, Effects::none()),
+        (Idle | QuietLatched | QuietApp, NoLongerQuiet) => (Idle, Effects::none()),
         (QuietPending { asked } | Owed { asked }, NoLongerQuiet) => (Owed { asked }, Effects::none()),
         (Idle, Decide) => (Idle, Effects::none()),
         (Owed { asked }, Decide) => (Owed { asked }, Effects::none()),
-        (QuietLatched, Decide) => (Idle, Effects::one(TimerFrameEffect::DrawQuiet)),
-        (QuietPending { asked }, Decide) => (Owed { asked }, Effects::one(TimerFrameEffect::DrawQuiet)),
+        (QuietLatched, Decide) => (Idle, Effects::one(TimerFrameEffect::DrawQuiet(QuietOrigin::Timer))),
+        (QuietPending { asked }, Decide) => (Owed { asked }, Effects::one(TimerFrameEffect::DrawQuiet(QuietOrigin::Timer))),
+        (QuietApp, Decide) => (Idle, Effects::one(TimerFrameEffect::DrawQuiet(QuietOrigin::App))),
     };
     *state = next;
     effects
@@ -254,6 +278,10 @@ impl TimerFrame {
     /// A due timer asked for a frame: only it did, if nothing else has since the last frame.
     pub(crate) fn asked_quiet(&mut self, now: Instant) { step_timer_frame(self, TimerFrameEvent::AskedQuiet(now)); }
 
+    /// A proven resting, producer-only app wake asked for a frame; fails closed if anything else
+    /// is already pending.
+    pub(crate) fn asked_quiet_app(&mut self) { step_timer_frame(self, TimerFrameEvent::AskedQuietApp); }
+
     /// The frame asked for at the stall bound ran covered in its place, and the next is asked for
     /// from `now`; only a timer asking still holds.
     pub(crate) fn stalled_again(&mut self, now: Instant) { step_timer_frame(self, TimerFrameEvent::StalledAgain(now)); }
@@ -261,21 +289,36 @@ impl TimerFrame {
     /// The frame came, or ran covered in its place: nothing waits for it now.
     pub(crate) fn drawn(&mut self) { step_timer_frame(self, TimerFrameEvent::Drawn); }
 
-    /// Something other than a timer asked for a frame: the one that follows draws in full.
+    /// Something other than a timer or resting app wake asked for a frame: draw in full.
     pub(crate) fn no_longer_quiet(&mut self) { step_timer_frame(self, TimerFrameEvent::NoLongerQuiet); }
 
-    /// Only a timer asked for the frame that is next to draw.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn quiet(&self) -> bool { matches!(self, TimerFrame::QuietPending { .. } | TimerFrame::QuietLatched) }
+    /// No timer or quiet frame is currently owed or latched.
+    #[inline]
+    pub(crate) fn is_idle(&self) -> bool { matches!(self, TimerFrame::Idle) }
 
-    /// The frame reaches its draw decision: whether only a timer asked for it.
-    pub(crate) fn take_quiet(&mut self) -> bool { !step_timer_frame(self, TimerFrameEvent::Decide).is_empty() }
+    /// Only a timer or resting app wake asked for the frame that is next to draw.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn quiet(&self) -> bool {
+        matches!(self, TimerFrame::QuietPending { .. } | TimerFrame::QuietLatched | TimerFrame::QuietApp)
+    }
+
+    /// The frame reaches its draw decision: why it is eligible to check before acquire, if at all.
+    pub(crate) fn take_quiet_origin(&mut self) -> Option<QuietOrigin> {
+        match step_timer_frame(self, TimerFrameEvent::Decide) {
+            Effects::One(TimerFrameEffect::DrawQuiet(origin)) => Some(origin),
+            _ => None,
+        }
+    }
+
+    /// The frame reaches its draw decision: whether it is eligible to check before acquire.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn take_quiet(&mut self) -> bool { self.take_quiet_origin().is_some() }
 
     /// When the frame still outstanding was asked for.
     fn asked(&self) -> Option<Instant> {
         match *self {
             TimerFrame::QuietPending { asked } | TimerFrame::Owed { asked } => Some(asked),
-            TimerFrame::Idle | TimerFrame::QuietLatched => None,
+            TimerFrame::Idle | TimerFrame::QuietLatched | TimerFrame::QuietApp => None,
         }
     }
 

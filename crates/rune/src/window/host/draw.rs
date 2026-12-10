@@ -35,6 +35,12 @@ use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 use crate::window::WakeEvent;
 
 mod frame;
+mod quiet_app;
+#[cfg(test)]
+use quiet_app::{
+    allows_quiet_app_platform, latch_post_acquire_live_core, note_post_acquire_ready,
+    quiet_frame_unchanged_with,
+};
 
 /// The first frame's marks (`crate::marks`), for the first window to draw.
 static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -129,6 +135,7 @@ impl Host {
             crate::frame::live_log::missed(match missed { Missed::Occluded => 0, Missed::Timeout => 1, Missed::Outdated => 2, Missed::Unconfigured => 3 });
         }
         let Some(l) = self.win.as_mut() else { return };
+        l.timer_frame.no_longer_quiet();
         l.timer_frame.drawn();
         let now = crate::time::now();
         let occluded = missed == Missed::Occluded;
@@ -176,6 +183,7 @@ impl Host {
     pub(super) fn handle_macos_slot_pressure(&mut self, target: Option<Instant>, urgent: bool, stepped: bool) {
         if self.poll_device_for_terminal_loss() { return; }
         let Some(l) = self.win.as_mut() else { return };
+        l.timer_frame.no_longer_quiet();
         l.timer_frame.drawn();
         l.presented = None;
         if !l.paced() {
@@ -196,6 +204,7 @@ impl Host {
     pub(in crate::window) fn covered_frame(&mut self) {
         self.reset_frame_hold();
         let Some(l) = self.win.as_mut() else { return };
+        l.timer_frame.no_longer_quiet();
         l.timer_frame.drawn();
         l.presented = None;
         l.stop_pacing();
@@ -293,6 +302,8 @@ struct FrameState {
     frame_scope: FrameStageScope,
     present_returned: Option<Instant>,
     urgent_admitted: bool,
+    quiet_origin: Option<crate::window::surface::QuietOrigin>,
+    post_acquire_live_checked: bool,
 }
 
 struct WindowFrame<'a> {
@@ -360,6 +371,7 @@ impl WindowFrame<'_> {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut()) else { return false };
         let Some(surface) = l.surface.as_ref() else { return false };
         let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut(), Some(&mut self.host.meter));
+        if ok { l.bump_swap_generation(); }
         if ok && crate::window::is_wide_color_config(&l.config) {
             self.host.wide_color_blend = if self.host.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
         }
@@ -436,6 +448,7 @@ impl WindowFrame<'_> {
             Some(&mut self.host.meter),
         ) {
             Ok(true) => {
+                l.bump_swap_generation();
                 l.damage.reset();
                 l.note_surface_configured();
                 true
@@ -465,6 +478,7 @@ impl WindowFrame<'_> {
         let Some(surface) = l.surface.as_ref() else { return false };
         match upgrade_metal_copy_src(surface, gpu, &mut l.config, &mut l.native.copy_src, Some(&mut self.host.meter)) {
             Ok(true) => {
+                l.bump_swap_generation();
                 l.damage.reset();
                 l.note_surface_configured();
                 true
@@ -534,6 +548,7 @@ impl Host {
         let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) else { return };
         match configure(surface, gpu, &l.config) {
             Ok(()) => {
+                l.bump_swap_generation();
                 l.note_surface_configured();
                 self.meter.configured();
             }
@@ -617,9 +632,11 @@ pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|hz| hz as f64 / 1000.0)
 }
 
-/// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer step can skip acquisition and
-/// presentation only when neither loop patching, compositor animation/custom drawing, uncomposited
-/// retained layers, nor a blend change occurred and the built frame still matches `presented`.
+/// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer or resting producer-only app
+/// invalidation step can skip acquisition and presentation only when neither loop patching,
+/// compositor animation/custom drawing, uncomposited retained layers, nor a blend change occurred
+/// and the built frame still matches `presented` on the same swap-chain generation and surface.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(super) fn quiet_frame_unchanged(
     app: &dyn super::WindowApp,
@@ -630,12 +647,17 @@ pub(super) fn quiet_frame_unchanged(
     animating: bool,
     next_tick: Option<Instant>,
 ) -> bool {
-    !looped
-        && !app.compositor_animating()
-        && !app.compositor_draws_own()
-        && !app.rt().has_uncomposited_retained_frame()
-        && renderer_srgb == app.rt().srgb_blend()
-        && presented.is_some_and(|p| p.unchanged_core(app.rt(), config, animating, next_tick))
+    quiet_app::quiet_frame_unchanged_with(
+        app,
+        presented,
+        config,
+        crate::window::surface::PresentedSurface::default(),
+        renderer_srgb,
+        looped,
+        animating,
+        next_tick,
+        crate::window::surface::QuietOrigin::Timer,
+    )
 }
 
 /// Whether macOS native window presentation state currently blocks `only_loops` and
