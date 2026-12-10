@@ -479,7 +479,7 @@ impl timer_wake::FrameState {
                     choose_leave: impl Fn(Option<T>, T) -> bool,
                 ) {
                     match op {
-                        LatchOp::Snap(bits) => scene.set(id, prop, decode(bits)),
+                        LatchOp::Snap(bits) => scene.snap(id, prop, decode(bits)),
                         LatchOp::Set(bits) => {
                             let v = decode(bits);
                             let anim = if choose_leave(scene.get(id, prop), v) { leave.or(enter) } else { enter };
