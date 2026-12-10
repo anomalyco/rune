@@ -10,11 +10,13 @@
 pub(crate) const OVERSIZED_ALIGN: u64 = 64 << 10;
 /// Maximum retained oversized chunks (covers `IN_FLIGHT = 2` pipelining).
 pub(crate) const OVERSIZED_KEEP_CHUNKS: usize = 2;
-/// Maximum total bytes retained across oversized free chunks (8 MiB: fits two 4 MiB pipelined
-/// uploads or one 8 MiB upload without pinning multi-frame 10-20 MiB host-visible buffers).
-pub(crate) const OVERSIZED_KEEP_BYTES: u64 = 8 << 20;
-/// Consecutive flushes without an oversized write before evicting the oversized pool.
-pub(crate) const OVERSIZED_IDLE_FLUSHES: u32 = 4;
+/// Maximum total bytes retained across oversized free chunks (20 MiB: fits two 10 MiB
+/// `1080×2400` RGBA8 pipelined frames or two 8 MiB 1080p frames without pooling 32 MiB 4K
+/// host-visible upload buffers).
+pub(crate) const OVERSIZED_KEEP_BYTES: u64 = 20 << 20;
+/// Consecutive flushes without an oversized write before evicting the oversized pool
+/// (100 ms at 120 Hz, 200 ms at 60 Hz).
+pub(crate) const OVERSIZED_IDLE_FLUSHES: u32 = 12;
 
 /// Lifecycle state of the oversized staging pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

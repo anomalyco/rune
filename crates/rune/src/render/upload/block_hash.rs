@@ -86,7 +86,7 @@ pub(super) const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::
 ///
 /// Active UI frames stay in [`Baseline::Shadow`] (zero block hashing per frame; exact per-instance
 /// spans and `Damage` / `arm_loop` baselines). Visible idle rest (`give_back(false)`), periodic
-/// active trims (`trim_unused`) after [`SHADOW_QUIET_AFTER`] without a UI upload, UI baseline
+/// active trims (`trim_unused`) after `SHADOW_QUIET_AFTER` without a UI upload, UI baseline
 /// invalidation, and non-UI uploads transition once to [`Baseline::Hashes`] (`24 B` per 64
 /// instances, `0 B` `Vec<Instance>`) so subsequent frames still skip unchanged GPU blocks.
 #[derive(Default)]

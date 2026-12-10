@@ -230,10 +230,7 @@ impl Renderer {
 
     /// Takes the pinned pipelines once their thread has made them for this format (one made for a
     /// format the renderer has since left is dropped, and that format's next use starts again).
-    /// Releases retained shader modules and DX12's HAL shader cache once the batch completes.
-    pub(in crate::render) fn take_pinned(&mut self, device: &wgpu::Device) {
-        #[cfg(target_arch = "wasm32")]
-        let _ = device;
+    pub(in crate::render) fn take_pinned(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let Some(job) = &self.pinned_building.active else {
@@ -259,14 +256,12 @@ impl Renderer {
                     }
                     self.pinned_building.draining.push(job.thread);
                     self.pinned_building.reap_finished();
-                    self.drop_shader_modules_on(Some(device));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     let Some(job) = self.pinned_building.active.take() else { return; };
                     self.pinned = Some(Vec::new());
                     self.pinned_building.draining.push(job.thread);
                     self.pinned_building.reap_finished();
-                    self.drop_shader_modules_on(Some(device));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.pinned_building.reap_finished();
@@ -277,25 +272,20 @@ impl Renderer {
 
     /// Waits for the pinned pipelines a thread is making (`start_pinned`) and joins every spawned
     /// pinned-pipeline worker: a process that only warms the driver's cache has no later frame to
-    /// take them in. Releases retained shader modules once an active batch completes.
+    /// take them in.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn wait_pinned(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut finished_batch = false;
             if let Some(job) = self.pinned_building.active.take() {
                 let pinned = job.done.recv().unwrap_or_default();
                 job.thread.join().ok();
                 if job.format == self.format {
                     self.pinned = Some(pinned);
                 }
-                finished_batch = true;
             }
             for handle in self.pinned_building.draining.drain(..) {
                 handle.join().ok();
-            }
-            if finished_batch {
-                self.drop_shader_modules();
             }
         }
     }

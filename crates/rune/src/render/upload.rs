@@ -110,9 +110,12 @@ impl Uploads {
         }
     }
 
+    /// Frees the gathered glyph atlas rectangle and `prepare_lists` scratch (`Renderer::give_back(true)`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn give_back_rect(&mut self) {
-        (self.atlas_rect, self.lists, self.promoted) = (Vec::new(), Vec::new(), Vec::new());
+        self.atlas_rect = Vec::new();
+        self.lists = Vec::new();
+        self.promoted = Vec::new();
         self.occlusion.give_back();
         self.sync_gauge();
     }
@@ -125,13 +128,12 @@ impl Uploads {
         if self.promoted.is_empty() { self.promoted = Vec::new(); }
         self.sync_gauge();
     }
-
+    /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn shrink_idle(&mut self) {
         self.baseline.demote_to_hashes();
         self.shrink_hashes_and_scratch();
     }
-
     /// Active soft-trim shadow demotion (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
     /// after `SHADOW_QUIET_AFTER` without a UI upload; returns true when demoted.
     #[cfg(not(target_arch = "wasm32"))]
@@ -140,9 +142,11 @@ impl Uploads {
         self.shrink_hashes_and_scratch();
         true
     }
-
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn give_back_instances(&mut self) { self.forget_instances(); self.sync_gauge(); }
+    pub(super) fn give_back_instances(&mut self) {
+        self.forget_instances();
+        self.sync_gauge();
+    }
 
     #[cfg(test)]
     pub(super) fn shadow_capacity(&self) -> usize {
@@ -168,7 +172,7 @@ impl Uploads {
         if let Some(frame_writes) = &self.frame_writes { frame_writes.trim(); }
     }
 
-    /// Frees only oversized (> 4 MiB) staging chunks at idle rest, keeping <= 4 MiB chunks.
+    /// Frees retained oversized staging chunks and trims idle normal chunks to the warm floor.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn trim_oversized(&self) {
         if let Some(staging) = &self.staging { staging.trim_oversized(); }
@@ -534,7 +538,7 @@ impl Renderer {
         instances: &[Instance], viewport: (u32, u32), byte_source: bool, is_ui: bool, retain_cpu: bool) -> bool {
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
         if self.pinned.is_none() && !self.pinned_building.is_building() { self.start_pinned(device); }
-        self.take_pinned(device);
+        self.take_pinned();
         self.poll_effect_warm();
         #[cfg(feature = "frame-profile")]
         super::report_pinned();

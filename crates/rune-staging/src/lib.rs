@@ -67,11 +67,11 @@ pub fn set_direct_texture_rect(direct: DirectTextureRect) {
 /// The size of a new chunk; a larger write up to `KEEP_CHUNK_MAX` gets its next power of two.
 const CHUNK: u64 = 128 * 1024;
 /// Returned normal chunks kept for reuse during active frames, by count and in bytes.
-const KEEP_CHUNKS: usize = 3;
-const KEEP_BYTES: u64 = 1 << 20;
+const KEEP_CHUNKS: usize = 8;
+const KEEP_BYTES: u64 = 2 << 20;
 const KEEP_CHUNK_MAX: u64 = KEEP_BYTES;
 /// Returned normal chunks kept warm across idle `trim_oversized` calls (smallest first), so
-/// typical frames (<= 256 KiB) reuse mapped memory with zero allocations while idle 1 MiB
+/// typical frames (<= 256 KiB) reuse mapped memory with zero allocations while idle 1-2 MiB
 /// burst chunks are released back to the OS/driver.
 const IDLE_KEEP_CHUNKS: usize = 2;
 const IDLE_KEEP_BYTES: u64 = 512 << 10;
@@ -495,8 +495,8 @@ impl Staging {
     pub fn trim_oversized(&self) {
         let mut s = self.lock();
         // Reset the oversized pool and invalidate in-flight oversized callbacks without running
-        // `receive()`, then drain `returned` directly so neither a stale 1 MiB chunk in `free`
-        // nor an earlier 1 MiB chunk in FIFO order inside `returned` can discard a returning
+        // `receive()`, then drain `returned` directly so neither a stale 1-2 MiB chunk in `free`
+        // nor an earlier 1-2 MiB chunk in FIFO order inside `returned` can discard a returning
         // small warm chunk. Oversized and `> IDLE_KEEP_BYTES` chunks drop immediately.
         s.step_oversized_no_receive(self, oversized::Event::Trim);
         while let Ok(mut chunk) = s.returned.try_recv() {
@@ -673,7 +673,15 @@ impl Inner {
             counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
             chunk.used = 0;
             if size <= KEEP_CHUNK_MAX {
-                let kept: u64 = self.free.iter().map(|c| c.buffer.size()).sum();
+                let mut kept: u64 = self.free.iter().map(|c| c.buffer.size()).sum();
+                while !self.free.is_empty()
+                    && (self.free.len() >= KEEP_CHUNKS || kept + size > KEEP_BYTES)
+                {
+                    let evict = self.free.iter().enumerate()
+                        .min_by_key(|(_, c)| c.buffer.size())
+                        .map_or(0, |(i, _)| i);
+                    kept -= self.free.remove(evict).buffer.size();
+                }
                 if self.free.len() < KEEP_CHUNKS && kept + size <= KEEP_BYTES {
                     self.free.push(chunk);
                 }

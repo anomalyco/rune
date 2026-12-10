@@ -52,48 +52,48 @@ fn flush_and_wait(device: &wgpu::Device, queue: &wgpu::Queue, staging: &Staging)
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 }
 
-/// 512 KiB and 1 MiB uploads are kept on return and reused within `KEEP_BYTES` (1 MiB) without
+/// 1 MiB and 2 MiB uploads are kept on return and reused within `KEEP_BYTES` (2 MiB) without
 /// allocating a new chunk on every upload, while chunks above `KEEP_BYTES` go through oversized.
 #[test]
 fn large_chunks_up_to_keep_bytes_are_reused() {
     let Some((device, queue)) = gpu() else { return };
-    let tex = texture(&device, 1024, 256);
+    let tex = texture(&device, 1024, 512);
 
-    // 512 KiB: 128 rows of 1024-wide RGBA8 (4096 bytes/row).
-    let staging_512k = Staging::new(&device, &queue);
-    let rows_512k = vec![0xAAu8; 512 << 10];
-    for _ in 0..4 {
-        staging_512k.write_texture_rows(&tex, 0, &rows_512k);
-        flush_and_wait(&device, &queue, &staging_512k);
-    }
-    assert_eq!(staging_512k.stats().chunks, 1, "512 KiB chunk should be kept and reused");
-
-    // 1 MiB: 256 rows of 1024-wide RGBA8, equal to KEEP_BYTES.
+    // 1 MiB: 256 rows of 1024-wide RGBA8 (4096 bytes/row).
     let staging_1m = Staging::new(&device, &queue);
-    let rows_1m = vec![0xBBu8; 1 << 20];
+    let rows_1m = vec![0xAAu8; 1 << 20];
     for _ in 0..4 {
         staging_1m.write_texture_rows(&tex, 0, &rows_1m);
         flush_and_wait(&device, &queue, &staging_1m);
     }
     assert_eq!(staging_1m.stats().chunks, 1, "1 MiB chunk should be kept and reused");
 
-    // 2 MiB: exceeds KEEP_BYTES (1 MiB), so first write is one-shot oversized and second allocates fresh.
+    // 2 MiB: 512 rows of 1024-wide RGBA8, equal to KEEP_BYTES.
     let staging_2m = Staging::new(&device, &queue);
-    let buf_2m = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("staging test 2m"),
-        size: 2 << 20,
+    let rows_2m = vec![0xBBu8; 2 << 20];
+    for _ in 0..4 {
+        staging_2m.write_texture_rows(&tex, 0, &rows_2m);
+        flush_and_wait(&device, &queue, &staging_2m);
+    }
+    assert_eq!(staging_2m.stats().chunks, 1, "2 MiB chunk should be kept and reused");
+
+    // 4 MiB: exceeds KEEP_BYTES (2 MiB), so first write is one-shot oversized and second allocates fresh.
+    let staging_4m = Staging::new(&device, &queue);
+    let buf_4m = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging test 4m"),
+        size: 4 << 20,
         usage: wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let data_2m = vec![0xCCu8; 2 << 20];
+    let data_4m = vec![0xCCu8; 4 << 20];
     for _ in 0..2 {
-        staging_2m.write_buffer(&buf_2m, 0, &data_2m);
-        flush_and_wait(&device, &queue, &staging_2m);
+        staging_4m.write_buffer(&buf_4m, 0, &data_4m);
+        flush_and_wait(&device, &queue, &staging_4m);
     }
-    assert_eq!(staging_2m.stats().chunks, 2, "2 MiB chunk exceeds KEEP_BYTES and must not stay in normal pool");
-    assert_eq!(kept_normal_bytes(&staging_2m), 0);
+    assert_eq!(staging_4m.stats().chunks, 2, "4 MiB chunk exceeds KEEP_BYTES and must not stay in normal pool");
+    assert_eq!(kept_normal_bytes(&staging_4m), 0);
 
-    // Active normal ring enforces KEEP_CHUNKS (3) and KEEP_BYTES (1 MiB).
+    // Active normal ring enforces KEEP_CHUNKS (8) without cutting off small 128 KiB chunks early.
     let buf_small = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("staging keep cap buf"),
         size: 1 << 20,
@@ -103,7 +103,7 @@ fn large_chunks_up_to_keep_bytes_are_reused() {
     let st_cap = Staging::new(&device, &queue);
     let small_4k = vec![0xDDu8; 4096];
     let mut encs = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..(KEEP_CHUNKS + 2) {
         let mut enc = device.create_command_encoder(&Default::default());
         st_cap.write_buffer(&buf_small, 0, &small_4k);
         st_cap.flush(&mut enc);
@@ -111,7 +111,7 @@ fn large_chunks_up_to_keep_bytes_are_reused() {
     }
     queue.submit(encs);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    assert_eq!(kept_normal_bytes(&st_cap), (KEEP_CHUNKS as u64) * CHUNK, "active ring caps kept chunks at KEEP_CHUNKS (3)");
+    assert_eq!(kept_normal_bytes(&st_cap), (KEEP_CHUNKS as u64) * CHUNK, "active ring caps kept chunks at KEEP_CHUNKS (8)");
 }
 
 /// When both a large and a small chunk are free, a small write takes the smallest fitting chunk
@@ -119,27 +119,87 @@ fn large_chunks_up_to_keep_bytes_are_reused() {
 #[test]
 fn stage_picks_smallest_fitting_free_chunk() {
     let Some((device, queue)) = gpu() else { return };
-    let tex = texture(&device, 1024, 128);
+    let tex = texture(&device, 1024, 256);
     let staging = Staging::new(&device, &queue);
-    let large = vec![1u8; 512 << 10];
+    let large = vec![1u8; 1 << 20];
     let small = vec![2u8; 4096];
 
-    // Push a 512 KiB chunk onto the free list first, then a 128 KiB chunk (total 640 KiB <= KEEP_BYTES).
+    // Push a 1 MiB chunk onto the free list first, then a 128 KiB chunk (total 1.125 MiB <= KEEP_BYTES).
     staging.write_texture_rows(&tex, 0, &large);
     flush_and_wait(&device, &queue, &staging);
-    // Use a separate chunk so the small write allocates a 128 KiB chunk while the 512 KiB chunk
-    // is in active use, then both return with the 512 KiB chunk first in `free`.
+    // Use a separate chunk so the small write allocates a 128 KiB chunk while the 1 MiB chunk
+    // is in active use, then both return with the 1 MiB chunk first in `free`.
     staging.write_texture_rows(&tex, 0, &large);
     staging.write_texture_rows(&tex, 0, &small);
     flush_and_wait(&device, &queue, &staging);
-    assert_eq!(staging.stats().chunks, 2, "one 512 KiB chunk and one 128 KiB chunk");
+    assert_eq!(staging.stats().chunks, 2, "one 1 MiB chunk and one 128 KiB chunk");
 
     // Next frame writes small first, then large: small must pick the 128 KiB chunk so large can
-    // reuse the 512 KiB chunk without allocating a third chunk.
+    // reuse the 1 MiB chunk without allocating a third chunk.
     staging.write_texture_rows(&tex, 0, &small);
     staging.write_texture_rows(&tex, 0, &large);
     flush_and_wait(&device, &queue, &staging);
-    assert_eq!(staging.stats().chunks, 2, "small write must pick the 128 KiB chunk, leaving the 512 KiB chunk free");
+    assert_eq!(staging.stats().chunks, 2, "small write must pick the 128 KiB chunk, leaving the 1 MiB chunk free");
+}
+
+/// Priming `free` with a stale 128 KiB chunk must not block returning 1 MiB (2-in-flight) or
+/// 2 MiB chunks from displacing it in `receive()`, keeping recurring uploads at 0 allocs/frame.
+#[test]
+fn mixed_size_return_displaces_smaller_free_chunk_for_steady_1mib_reuse() {
+    let Some((device, queue)) = gpu() else { return };
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging mixed displacement buf"),
+        size: 2 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let small_4k = vec![0x11u8; 4096];
+    let data_1m = vec![0x22u8; 1 << 20];
+    let data_2m = vec![0x33u8; 2 << 20];
+
+    // 1. Prime `free` with a 128 KiB chunk, then run 2-in-flight 1 MiB uploads (total 2 MiB = KEEP_BYTES).
+    let st = Staging::new(&device, &queue);
+    st.write_buffer(&buf, 0, &small_4k);
+    flush_and_wait(&device, &queue, &st);
+    assert_eq!(kept_normal_bytes(&st), CHUNK);
+
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    st.write_buffer(&buf, 0, &data_1m);
+    st.flush(&mut enc1);
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    st.write_buffer(&buf, 0, &data_1m);
+    st.flush(&mut enc2);
+    queue.submit([enc1.finish(), enc2.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    // Stale 128 KiB chunk is evicted so both 1 MiB chunks fit in KEEP_BYTES (2 MiB).
+    assert_eq!(kept_normal_bytes(&st), 2 << 20);
+
+    let steady_chunks = st.stats().chunks;
+    for _ in 0..4 {
+        let mut a = device.create_command_encoder(&Default::default());
+        st.write_buffer(&buf, 0, &data_1m);
+        st.flush(&mut a);
+        let mut b = device.create_command_encoder(&Default::default());
+        st.write_buffer(&buf, 0, &data_1m);
+        st.flush(&mut b);
+        queue.submit([a.finish(), b.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+    assert_eq!(st.stats().chunks, steady_chunks, "recurring 2-in-flight 1 MiB uploads allocate 0 new chunks");
+
+    // 2. Prime `free` with a 128 KiB chunk, then run recurring 2 MiB uploads (= KEEP_BYTES).
+    let st2 = Staging::new(&device, &queue);
+    st2.write_buffer(&buf, 0, &small_4k);
+    flush_and_wait(&device, &queue, &st2);
+    st2.write_buffer(&buf, 0, &data_2m);
+    flush_and_wait(&device, &queue, &st2);
+    assert_eq!(kept_normal_bytes(&st2), 2 << 20, "returning 2 MiB chunk displaces stale 128 KiB chunk");
+    let before = st2.stats().chunks;
+    for _ in 0..4 {
+        st2.write_buffer(&buf, 0, &data_2m);
+        flush_and_wait(&device, &queue, &st2);
+    }
+    assert_eq!(st2.stats().chunks, before, "recurring 2 MiB uploads allocate 0 new chunks after displacement");
 }
 
 fn kept_normal_bytes(staging: &Staging) -> u64 {
@@ -186,23 +246,23 @@ fn one_shot_oversized_retains_zero_bytes_and_preserves_lost_counter() {
     assert_eq!(kept_oversized(&staging_lost), (0, 0));
 }
 
-/// Recurring 1024x1024 (4 MiB) uploads allocate 4.0 MiB chunks and reach 0 new chunks/frame in
-/// both serial (1 chunk = 4.0 MiB held) and 2-in-flight pipelined (2 chunks = 8.0 MiB held) loops.
+/// Recurring 1080x2400 uploads allocate 10.0 MiB chunks and reach 0 new chunks/frame in both
+/// serial (1 chunk = 10.0 MiB held) and 2-in-flight pipelined (2 chunks = 20.0 MiB held) loops.
 #[test]
-fn recurring_oversized_4mib_reuses_chunks_serial_and_pipelined() {
+fn recurring_oversized_1080x2400_reuses_10mib_chunks_serial_and_pipelined() {
     let Some((device, queue)) = gpu() else { return };
-    let tex = texture(&device, 1024, 1024);
-    let frame = vec![0x3Cu8; 1024 * 1024 * 4];
+    let tex = texture(&device, 1080, 2400);
+    let frame = vec![0x3Cu8; 1080 * 2400 * 4];
 
-    // Serial loop: frame 1 one-shot (dropped), frame 2 allocates 4.0 MiB recyclable chunk,
+    // Serial loop: frame 1 one-shot (dropped), frame 2 allocates 10.0 MiB recyclable chunk,
     // frames 3..10 reuse it with 0 new chunks.
     let serial = Staging::new(&device, &queue);
     for _ in 0..10 {
         serial.write_texture_rows(&tex, 0, &frame);
         flush_and_wait(&device, &queue, &serial);
     }
-    assert_eq!(serial.stats().chunks, 2, "1 one-shot + 1 reused 4.0 MiB chunk across 10 serial frames");
-    assert_eq!(kept_oversized(&serial), (1, 4 << 20), "serial stream retains 1 chunk (4.0 MiB)");
+    assert_eq!(serial.stats().chunks, 2, "1 one-shot + 1 reused 10.0 MiB chunk across 10 serial frames");
+    assert_eq!(kept_oversized(&serial), (1, 10 << 20), "serial stream retains 1 chunk (10.0 MiB)");
 
     // 2-in-flight pipelined loop: keep previous submission in flight while submitting the next.
     let pipelined = Staging::new(&device, &queue);
@@ -240,80 +300,118 @@ fn recurring_oversized_4mib_reuses_chunks_serial_and_pipelined() {
     assert_eq!(pipelined.stats().chunks, chunks_before_steady, "steady 2-in-flight pipelined stream allocates 0 new chunks/frame");
     let (count, bytes) = kept_oversized(&pipelined);
     assert!(count <= oversized::OVERSIZED_KEEP_CHUNKS && bytes <= oversized::OVERSIZED_KEEP_BYTES);
-    assert!(count >= 1 && bytes <= 8 << 20, "pipelined 4 MiB holds at most 2x4 MiB = 8 MiB (got {count}, {bytes})");
+    assert!(count >= 1 && bytes <= 20 << 20, "pipelined 1080x2400 holds at most 2x10 MiB = 20 MiB (got {count}, {bytes})");
 }
 
-/// Oversized pool enforces (2 chunks, 8 MiB) bounds, never keeps > 8 MiB chunks, never lets
-/// <= 1 MiB writes steal oversized chunks, and refuses reuse beyond 2x slack.
+/// Oversized pool enforces (2 chunks, 20 MiB) bounds, never keeps > 20 MiB chunks, never lets
+/// <= 2 MiB writes steal oversized chunks, and refuses reuse beyond 2x slack.
 #[test]
 fn oversized_pool_bounds_and_2x_slack_limit() {
     let Some((device, queue)) = gpu() else { return };
 
-    // > 8 MiB is never kept even when repeated (e.g. 10 MiB uploads stay one-shot).
-    let buf_10m = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("staging test 10m"),
-        size: 10 << 20,
+    // > 20 MiB is never kept even when repeated (e.g. 24 MiB / 32 MiB 4K uploads stay one-shot).
+    let buf_24m = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging test 24m"),
+        size: 24 << 20,
         usage: wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let data_10m = vec![0x11u8; 10 << 20];
-    let st_10m = Staging::new(&device, &queue);
+    let data_24m = vec![0x11u8; 24 << 20];
+    let st_24m = Staging::new(&device, &queue);
     for _ in 0..3 {
-        st_10m.write_buffer(&buf_10m, 0, &data_10m);
-        flush_and_wait(&device, &queue, &st_10m);
+        st_24m.write_buffer(&buf_24m, 0, &data_24m);
+        flush_and_wait(&device, &queue, &st_24m);
     }
-    assert_eq!(st_10m.stats().chunks, 3, "> 8 MiB writes are always one-shot");
-    assert_eq!(kept_oversized(&st_10m), (0, 0));
+    assert_eq!(st_24m.stats().chunks, 3, "> 20 MiB writes are always one-shot");
+    assert_eq!(kept_oversized(&st_24m), (0, 0));
 
-    // Byte cap: two 5 MiB chunks cannot both stay under 8 MiB, so oldest is evicted.
-    let buf_8m = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("staging test 8m"),
-        size: 8 << 20,
+    // Byte cap: two 12 MiB chunks cannot both stay under 20 MiB, so oldest is evicted.
+    let buf_16m = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging test 16m"),
+        size: 16 << 20,
         usage: wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let st = Staging::new(&device, &queue);
-    let data_5m = vec![0x22u8; 5 << 20];
-    let data_2m = vec![0x33u8; 2 << 20];
+    let data_12m = vec![0x22u8; 12 << 20];
+    let data_5m = vec![0x33u8; 5 << 20];
     let small = vec![0x44u8; 4096];
 
-    // Arm pool with one-shot + first recyclable 5 MiB chunk.
-    st.write_buffer(&buf_8m, 0, &data_5m);
+    // Arm pool with one-shot + first recyclable 12 MiB chunk.
+    st.write_buffer(&buf_16m, 0, &data_12m);
     flush_and_wait(&device, &queue, &st);
-    st.write_buffer(&buf_8m, 0, &data_5m);
+    st.write_buffer(&buf_16m, 0, &data_12m);
     flush_and_wait(&device, &queue, &st);
-    assert_eq!(kept_oversized(&st), (1, 5 << 20));
+    assert_eq!(kept_oversized(&st), (1, 12 << 20));
 
-    // Submit two 5 MiB chunks concurrently (both recyclable): when both return, total 10 MiB > 8 MiB
-    // so only 1 chunk (5 MiB) stays kept.
+    // Submit two 12 MiB chunks concurrently (both recyclable): when both return, total 24 MiB > 20 MiB
+    // so only 1 chunk (12 MiB) stays kept.
     let mut enc1 = device.create_command_encoder(&Default::default());
-    st.write_buffer(&buf_8m, 0, &data_5m);
+    st.write_buffer(&buf_16m, 0, &data_12m);
     st.flush(&mut enc1);
     let mut enc2 = device.create_command_encoder(&Default::default());
-    st.write_buffer(&buf_8m, 0, &data_5m);
+    st.write_buffer(&buf_16m, 0, &data_12m);
     st.flush(&mut enc2);
     queue.submit([enc1.finish(), enc2.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let (count, bytes) = kept_oversized(&st);
-    assert_eq!((count, bytes), (1, 5 << 20), "8 MiB byte cap evicts oldest 5 MiB chunk");
+    assert_eq!((count, bytes), (1, 12 << 20), "20 MiB byte cap evicts oldest 12 MiB chunk");
 
-    // Small <= 1 MiB write must NOT steal the 5 MiB oversized chunk.
+    // Small <= 2 MiB write must NOT steal the 12 MiB oversized chunk.
     let chunks_before = st.stats().chunks;
-    st.write_buffer(&buf_8m, 0, &small);
+    st.write_buffer(&buf_16m, 0, &small);
     flush_and_wait(&device, &queue, &st);
     assert_eq!(st.stats().chunks, chunks_before + 1, "small write allocates normal chunk, not oversized");
-    assert_eq!(kept_oversized(&st), (1, 5 << 20), "oversized chunk remains untouched by small write");
+    assert_eq!(kept_oversized(&st), (1, 12 << 20), "oversized chunk remains untouched by small write");
 
-    // Shrinking stream: 2 MiB write must NOT reuse a 5 MiB chunk (5 > 2 * 2); it allocates a
-    // 2 MiB chunk instead, and both (5 + 2 = 7 MiB <= 8 MiB) fit in the pool.
+    // Shrinking stream: 5 MiB write must NOT reuse a 12 MiB chunk (12 > 2 * 5); it allocates a
+    // 5 MiB chunk instead, and both (12 + 5 = 17 MiB <= 20 MiB) fit in the pool.
     let chunks_before = st.stats().chunks;
-    st.write_buffer(&buf_8m, 0, &data_2m);
+    st.write_buffer(&buf_16m, 0, &data_5m);
     flush_and_wait(&device, &queue, &st);
-    assert_eq!(st.stats().chunks, chunks_before + 1, "2 MiB write must not pin 5 MiB chunk (> 2x slack)");
-    assert_eq!(kept_oversized(&st), (2, 7 << 20));
+    assert_eq!(st.stats().chunks, chunks_before + 1, "5 MiB write must not pin 12 MiB chunk (> 2x slack)");
+    assert_eq!(kept_oversized(&st), (2, 17 << 20));
 }
 
-/// Oversized chunks evict after `OVERSIZED_IDLE_FLUSHES` (30) non-oversized flushes and on
+/// An intermittent 4 MiB upload every 5 flushes (24 fps on a 120 Hz display) enters `Pooled`
+/// within `OVERSIZED_IDLE_FLUSHES` (12) and reuses its chunk with zero thrash.
+#[test]
+fn intermittent_oversized_every_5_flushes_stays_pooled_without_thrash() {
+    let Some((device, queue)) = gpu() else { return };
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging intermittent 4m"),
+        size: 4 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let frame_4m = vec![0x66u8; 4 << 20];
+    let small_4k = vec![0x11u8; 4096];
+    let st = Staging::new(&device, &queue);
+
+    // 1st oversized write (one-shot -> SeenOnce), 4 small flushes, 2nd oversized write (Pooled).
+    st.write_buffer(&buf, 0, &frame_4m);
+    flush_and_wait(&device, &queue, &st);
+    for _ in 0..4 {
+        st.write_buffer(&buf, 0, &small_4k);
+        flush_and_wait(&device, &queue, &st);
+    }
+    st.write_buffer(&buf, 0, &frame_4m);
+    flush_and_wait(&device, &queue, &st);
+    assert_eq!(kept_oversized(&st), (1, 4 << 20));
+
+    let chunks_after_warm = st.stats().chunks;
+    for _ in 0..4 {
+        for _ in 0..4 {
+            st.write_buffer(&buf, 0, &small_4k);
+            flush_and_wait(&device, &queue, &st);
+        }
+        st.write_buffer(&buf, 0, &frame_4m);
+        flush_and_wait(&device, &queue, &st);
+    }
+    assert_eq!(st.stats().chunks, chunks_after_warm, "intermittent 4 MiB every 5 flushes reuses pooled chunk with 0 allocs");
+}
+
+/// Oversized chunks evict after `OVERSIZED_IDLE_FLUSHES` (12) non-oversized flushes and on
 /// `trim_oversized()`, while small warm chunks stay kept.
 #[test]
 fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
@@ -327,7 +425,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     let big = vec![0x77u8; 8 << 20];
     let small = vec![0x88u8; 4096];
 
-    // 1. Flush-count TTL eviction after `OVERSIZED_IDLE_FLUSHES` (30) non-oversized flushes.
+    // 1. Flush-count TTL eviction after `OVERSIZED_IDLE_FLUSHES` (12) non-oversized flushes.
     let st = Staging::new(&device, &queue);
     // Prime normal pool (128 KiB) + recurring oversized pool (8 MiB).
     st.write_buffer(&buf, 0, &small);
@@ -348,7 +446,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     st.write_buffer(&buf, 0, &small);
     flush_and_wait(&device, &queue, &st);
     assert_eq!(kept_oversized(&st), (0, 0), "evicted after OVERSIZED_IDLE_FLUSHES non-oversized flushes");
-    assert_eq!(kept_normal_bytes(&st), CHUNK, "normal <= 4 MiB chunk stays kept");
+    assert_eq!(kept_normal_bytes(&st), CHUNK, "normal <= 2 MiB chunk stays kept");
 
     // Even empty flushes (e.g. Direct path where staging is not busy) age out the pool AND drain
     // returned oversized chunks immediately without waiting for a later `stage()` miss.
@@ -573,40 +671,40 @@ fn grow_buffer_past_the_largest_power_of_two_saturates() {
     assert!(err.is_some(), "a buffer of saturated size is refused");
 }
 
-/// `trim_oversized()` trims large 1 MiB normal free chunks down to `IDLE_KEEP_CHUNKS` /
+/// `trim_oversized()` trims large 1-2 MiB normal free chunks down to `IDLE_KEEP_CHUNKS` /
 /// `IDLE_KEEP_BYTES` (2 chunks, 512 KiB total, keeping the smallest chunks first) so the next
-/// small frame still allocates zero chunks, even when a 1 MiB chunk was already sitting in `free`
+/// small frame still allocates zero chunks, even when a 2 MiB chunk was already sitting in `free`
 /// ahead of a returning 128 KiB chunk in `returned`.
 #[test]
 fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     let Some((device, queue)) = gpu() else { return };
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("staging idle trim buf"),
-        size: 1 << 20,
+        size: 2 << 20,
         usage: wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let big_1m = vec![0xAAu8; 1 << 20];
+    let big_2m = vec![0xAAu8; 2 << 20];
     let med_256k = vec![0xBBu8; 256 << 10];
     let small_4k = vec![0xCCu8; 4096];
 
-    // Case 1: 1 MiB already in `free`, plus a 128 KiB chunk waiting in `returned`.
+    // Case 1: 2 MiB already in `free`, plus a 128 KiB chunk waiting in `returned`.
     let st = Staging::new(&device, &queue);
     let mut enc1 = device.create_command_encoder(&Default::default());
-    st.write_buffer(&buf, 0, &big_1m);
+    st.write_buffer(&buf, 0, &big_2m);
     st.flush(&mut enc1);
     let mut enc2 = device.create_command_encoder(&Default::default());
     st.write_buffer(&buf, 0, &small_4k);
     st.flush(&mut enc2);
     queue.submit([enc1.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    // Move the 1 MiB chunk into `free` before the 128 KiB chunk returns.
-    assert_eq!(kept_normal_bytes(&st), 1 << 20);
+    // Move the 2 MiB chunk into `free` before the 128 KiB chunk returns.
+    assert_eq!(kept_normal_bytes(&st), 2 << 20);
     queue.submit([enc2.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 
     st.trim_oversized();
-    assert_eq!(kept_normal_bytes(&st), CHUNK, "1 MiB chunk dropped while returning 128 KiB chunk stays warm");
+    assert_eq!(kept_normal_bytes(&st), CHUNK, "2 MiB chunk dropped while returning 128 KiB chunk stays warm");
     let before = st.stats().chunks;
     st.write_buffer(&buf, 0, &small_4k);
     flush_and_wait(&device, &queue, &st);
@@ -634,9 +732,8 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     };
     assert_eq!((count, bytes), (2, CHUNK + (256 << 10)));
 
-    // Case 3: oversized pool is `Pooled` while `free` holds a stale 1 MiB chunk and `returned`
-    // holds a 128 KiB warm chunk; evicting oversized must NOT call `receive()` before dropping
-    // the 1 MiB chunk (which would reject the returning 128 KiB chunk and leave `free` empty).
+    // Case 3: oversized pool is `Pooled` while `free` holds a stale 2 MiB chunk and `returned`
+    // holds a 128 KiB warm chunk; evicting oversized must drop the 2 MiB chunk and keep 128 KiB.
     let buf_big = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("staging idle trim oversized buf"),
         size: 8 << 20,
@@ -651,16 +748,16 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
         flush_and_wait(&device, &queue, &st3);
     }
     assert_eq!(kept_oversized(&st3), (1, 8 << 20));
-    // Encode 1 MiB and 128 KiB separately; park 1 MiB in `free`, then leave 128 KiB in `returned`.
+    // Encode 2 MiB and 128 KiB separately; park 2 MiB in `free`, then leave 128 KiB in `returned`.
     let mut e_big = device.create_command_encoder(&Default::default());
-    st3.write_buffer(&buf, 0, &big_1m);
+    st3.write_buffer(&buf, 0, &big_2m);
     st3.flush(&mut e_big);
     let mut e_small = device.create_command_encoder(&Default::default());
     st3.write_buffer(&buf, 0, &small_4k);
     st3.flush(&mut e_small);
     queue.submit([e_big.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    assert_eq!(kept_normal_bytes(&st3), 1 << 20);
+    assert_eq!(kept_normal_bytes(&st3), 2 << 20);
     queue.submit([e_small.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     // Pool is active (`IdleCounting`), so `Event::Trim` takes the `Effect::Evict` arm.
@@ -671,19 +768,19 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     assert_eq!(
         kept_normal_bytes(&st3),
         CHUNK,
-        "returning 128 KiB chunk survives oversized eviction despite stale 1 MiB chunk in free",
+        "returning 128 KiB chunk survives oversized eviction despite stale 2 MiB chunk in free",
     );
 
-    // Case 4: `returned` holds `[1 MiB, 128 KiB]` in FIFO order with `free` empty; `trim_oversized`
-    // drops the 1 MiB chunk directly and preserves the 128 KiB chunk.
+    // Case 4: `returned` holds `[2 MiB, 128 KiB]` in FIFO order with `free` empty; `trim_oversized`
+    // drops the 2 MiB chunk directly and preserves the 128 KiB chunk.
     let st4 = Staging::new(&device, &queue);
     let mut f_big = device.create_command_encoder(&Default::default());
-    st4.write_buffer(&buf, 0, &big_1m);
+    st4.write_buffer(&buf, 0, &big_2m);
     st4.flush(&mut f_big);
     let mut f_small = device.create_command_encoder(&Default::default());
     st4.write_buffer(&buf, 0, &small_4k);
     st4.flush(&mut f_small);
-    // Submit sequentially and poll each so FIFO channel order is guaranteed to be [1 MiB, 128 KiB].
+    // Submit sequentially and poll each so FIFO channel order is guaranteed to be [2 MiB, 128 KiB].
     queue.submit([f_big.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     queue.submit([f_small.finish()]);
@@ -693,7 +790,7 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     assert_eq!(
         kept_normal_bytes(&st4),
         CHUNK,
-        "128 KiB chunk queued behind 1 MiB chunk in returned is preserved",
+        "128 KiB chunk queued behind 2 MiB chunk in returned is preserved",
     );
 }
 

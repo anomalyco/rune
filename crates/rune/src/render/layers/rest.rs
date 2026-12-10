@@ -663,27 +663,20 @@ impl Renderer {
     }
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
-    /// (keeping compiled `RenderPipeline`s and layouts warm; uncached pipelines rebuild lazily),
-    /// and clears `wgpu-hal`'s DX12 `shader_cache` on Windows via `device` or the attached GPU.
+    /// (keeping compiled `RenderPipeline`s and layouts warm; uncached pipelines rebuild lazily).
+    /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache` via the attached GPU.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::render) fn drop_shader_modules_on(&mut self, device: Option<&wgpu::Device>) {
+    pub(crate) fn drop_shader_modules(&mut self) {
         self.shader = None;
         if let Some(blur) = &mut self.backdrop_blur { blur.drop_shader_module(); }
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.drop_shader_modules();
         }
         #[cfg(target_os = "windows")]
-        if let Some(device) = device {
-            Self::clear_dx12_shader_cache(device);
-        } else if let Some(handle) = self.gpu_handle() {
+        if let Some(handle) = self.gpu_handle() {
             handle.with(|device, _| Self::clear_dx12_shader_cache(device));
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = device;
     }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn drop_shader_modules(&mut self) { self.drop_shader_modules_on(None); }
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
     /// expired `El::cache` textures, trims spares to [`WARM_SPARE_BYTES`], prunes emptied image
@@ -729,7 +722,7 @@ impl Renderer {
         self.uploads.trim();
     }
 
-    /// Whether any recyclable oversized (> 4 MiB) upload chunks are in flight on the GPU.
+    /// Whether any recyclable oversized upload chunks are in flight on the GPU.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_oversized_uploads_in_flight(&self) -> bool {
         self.uploads.has_oversized_in_flight()

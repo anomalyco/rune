@@ -506,10 +506,6 @@ fn deferred_windfoil_fallback_leaves_cache_clean_and_marks_unavailable() {
 fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let cache = for_device(&gpu.device).expect("live cache");
-    assert!(r1.shader.is_some());
-    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
-
     let mut atlas = crate::text::TextSystem::default().atlas;
     let target = Offscreen::new(&gpu.device, 32, 32);
     let rects = [rect([2.0, 2.0, 12.0, 12.0], [1.0, 0.5, 0.2, 1.0])];
@@ -521,18 +517,19 @@ fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
         r1.submit(&gpu.queue, enc);
     }
     r1.wait_pinned();
-    if r1.pinned.as_ref().is_some_and(|p| !p.is_empty()) {
-        assert!(r1.shader.is_none(), "completing pinned pipeline batch releases Renderer::shader");
-        assert!(cache.get_uber(r1.uber_key).expect("uber base kept").shader.is_none());
-    }
     let precompiled = super::pass_precompiled();
     let _alpha1 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
     let _csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key, r1.layer_format());
     bb1.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
 
+    let cache = for_device(&gpu.device).expect("live cache");
+    assert!(r1.shader.is_some());
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
     assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).and_then(|b| b.composite).is_some());
     assert!(cache.get_surface_alpha_base(precompiled).and_then(|b| b.shaders).is_some());
+    assert!(cache.get_damage_blit_base().and_then(|b| b.module).is_some());
+    assert!(cache.get_damage_clear_base().and_then(|b| b.module).is_some());
     assert!(cache.get_csd_corners_shader().is_some());
 
     // Simulate idle rest: clear retained ShaderModules on the renderer and device cache.
@@ -567,12 +564,12 @@ fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
 
     // A brand-new uncached TextureFormat lazily recreates modules and renders cleanly.
     r1.set_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
-    assert!(r1.shader.is_some(), "new uncached format lazily refills Renderer::shader");
-    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
     r1.wait_pinned();
     bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
     let _alpha_lin = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (8, 8));
     let _csd_lin = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    assert!(r1.shader.is_some(), "new uncached format lazily refills Renderer::shader");
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
     assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).and_then(|b| b.composite).is_some());
     assert!(cache.get_surface_alpha_base(precompiled).and_then(|b| b.shaders).is_some());
     assert!(cache.get_csd_corners_shader().is_some());
@@ -587,7 +584,7 @@ fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn trim_unused_drops_shader_modules_keeps_pipelines_and_clears_dx12_cache() {
+fn trim_unused_drops_shader_modules_keeps_pipelines_and_rebuilds_lazily() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     r1.attach_gpu(&gpu);
@@ -627,6 +624,16 @@ fn trim_unused_drops_shader_modules_keeps_pipelines_and_clears_dx12_cache() {
     assert_eq!(hal_counters(&gpu.device), after_trim, "cached hits after trim_unused allocate zero shaders or pipelines");
     assert_eq!(r1.pipeline, r2.pipeline);
     assert!(r2.shader.is_none());
+
+    // An uncached format lazily recreates shader modules after trim_unused and renders cleanly.
+    r1.set_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    r1.wait_pinned();
+    assert!(r1.shader.is_some(), "uncached format lazily refills Renderer::shader after trim_unused");
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    let target_lin = Offscreen::with_format(&gpu.device, 16, 16, OFFSCREEN_FORMAT_LINEAR);
+    let px = render_one(&gpu, &mut r1, &target_lin, &[rect([0.0, 0.0, 16.0, 16.0], [0.0, 1.0, 0.0, 1.0])]);
+    let center = (8 * 16 + 8) * 4;
+    assert_eq!(&px[center..center + 4], &[0, 255, 0, 255]);
     let _ = bb1;
     drop(bb2);
 }

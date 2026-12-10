@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn oversized_state_machine_transition_table() {
     let last = OVERSIZED_IDLE_FLUSHES - 1;
-    let mid = last.saturating_sub(1).max(1);
+    let mid = OVERSIZED_IDLE_FLUSHES / 2;
     let cases = [
         // Cold
         (State::Cold, Event::OversizedWrite { poolable: true }, State::SeenOnce { idle_flushes: 0 }, Some(Effect::Chunk(Disposition::OneShot))),
