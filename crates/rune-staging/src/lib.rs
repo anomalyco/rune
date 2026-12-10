@@ -22,7 +22,7 @@ mod trim;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use buffer::GrowBuffer;
 pub use buffer::Readback;
@@ -73,9 +73,9 @@ const CHUNK: u64 = 128 * 1024;
 const KEEP_CHUNKS: usize = 8;
 const KEEP_BYTES: u64 = 2 << 20;
 const KEEP_CHUNK_MAX: u64 = KEEP_BYTES;
-/// Returned normal chunks kept warm across idle `trim_oversized` calls (smallest first), so
-/// typical frames (<= 128 KiB) reuse mapped memory with zero allocations while idle > 128 KiB
-/// burst chunks are released back to the OS/driver.
+/// Warm normal chunk floor kept across `trim_oversized` calls (1 chunk, 128 KiB, smallest first):
+/// the first frame after trim reuses mapped memory with zero allocations while > 128 KiB burst
+/// chunks are released back to the OS/driver (active small frames retain up to `ACTIVE_SMALL_KEEP_BYTES`).
 const IDLE_KEEP_CHUNKS: usize = 1;
 const IDLE_KEEP_BYTES: u64 = CHUNK;
 const _: () = assert!(IDLE_KEEP_BYTES <= KEEP_CHUNK_MAX);
@@ -89,10 +89,23 @@ const ROW_ALIGN: u64 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
 /// without `UnrestrictedBufferTextureCopyPitchSupported`.
 const TEX_OFFSET_ALIGN: u64 = 512;
 
-/// Cacheline-isolated fast-path flags, monotonic eviction generations, and residency counters.
+/// Returned-chunk queue closed on `StagingShared::drop` (`None`), serialized with burst/oversized
+/// generation bumps so completion callbacks re-checking `KeepGen::is_live` under this lock can
+/// never enqueue a stale chunk after a concurrent trim invalidates and drains the queue.
+struct ReturnedQueue(Option<Vec<Chunk>>);
+
+impl Default for ReturnedQueue {
+    fn default() -> Self {
+        Self(Some(Vec::new()))
+    }
+}
+
+/// Cacheline-isolated fast-path flags, monotonic eviction generations, residency counters, and
+/// the returned-chunk queue.
 ///
 /// Kept in a separate `Arc` from `StagingShared` so in-flight `wgpu` completion callbacks never
-/// retain `Inner` (or its `wgpu::Device` / `mpsc::Receiver<Chunk>`) after all `Staging` handles drop.
+/// retain `Inner` (or its `wgpu::Device`) after all `Staging` handles drop; `StagingShared::drop`
+/// closes the returned queue so late callbacks drop buffers immediately.
 #[repr(align(64))]
 #[derive(Default)]
 pub(crate) struct StagingAtomics {
@@ -103,14 +116,17 @@ pub(crate) struct StagingAtomics {
     normal_burst_gen: AtomicU64,
     oversized_gen: AtomicU64,
     counters: InFlightCounters,
-}
-
-impl StagingAtomics {
-    fn invalidate_normal_burst(&self) { self.normal_burst_gen.fetch_add(1, Ordering::Release); }
-    fn invalidate_oversized(&self) { self.oversized_gen.fetch_add(1, Ordering::Release); }
+    returned: Mutex<ReturnedQueue>,
 }
 
 struct StagingShared { atomics: Arc<StagingAtomics>, inner: Mutex<Inner> }
+
+impl Drop for StagingShared {
+    fn drop(&mut self) {
+        let dropped = self.atomics.close_returned();
+        drop(dropped);
+    }
+}
 
 /// A shared handle to one set of staging chunks and the writes pending in them: the chunks,
 /// the count of lost ones, whether any are pending or mapped (so `flush` and `submit` with
@@ -202,8 +218,6 @@ struct Inner {
     normal: ring::State,
     oversized_free: VecDeque<Chunk>,
     oversized: oversized::State,
-    recycle: mpsc::Sender<Chunk>,
-    returned: mpsc::Receiver<Chunk>,
     pending: Vec<Pending>,
     pending_bytes: u64,
     /// Actual staged write bytes in `active` (excluding alignment padding) since the last `encode()`.
@@ -212,7 +226,7 @@ struct Inner {
 }
 
 #[derive(Clone, Copy)]
-enum KeepGen { NormalBurst(u64), Oversized(u64) }
+pub(crate) enum KeepGen { NormalBurst(u64), Oversized(u64) }
 
 impl KeepGen {
     fn is_live(self, atomics: &StagingAtomics) -> bool {
@@ -227,7 +241,6 @@ impl KeepGen {
 /// encoder was dropped unsubmitted, or the device was lost), it counts a lost chunk.
 struct Return {
     chunk: Option<Chunk>,
-    recycle: mpsc::Sender<Chunk>,
     atomics: Arc<StagingAtomics>,
     track_oversized_in_flight: bool,
     keep: Option<KeepGen>,
@@ -275,14 +288,13 @@ impl Drop for LostGuard {
 
 impl Staging {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
-        let (recycle, returned) = mpsc::channel();
         Staging {
             shared: Arc::new(StagingShared {
                 atomics: Arc::default(),
                 inner: Mutex::new(Inner {
                     device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
                     normal: ring::State::Burst, oversized_free: VecDeque::new(),
-                    oversized: oversized::State::Cold, recycle, returned,
+                    oversized: oversized::State::Cold,
                     pending: Vec::new(), pending_bytes: 0, staged_bytes: 0, stats: Stats::default(),
                 }),
             }),
@@ -584,10 +596,8 @@ impl Inner {
 
     /// Moves chunks the GPU is done with to the free lists, pushing overflow/evicted chunks to `retired`.
     fn receive(&mut self, atomics: &StagingAtomics, retired: &mut Vec<Chunk>) {
-        while let Ok(mut chunk) = self.returned.try_recv() {
+        for mut chunk in atomics.take_returned() {
             let size = chunk.buffer.size();
-            atomics.counters.returned_bytes.fetch_sub(size, Ordering::Relaxed);
-            atomics.counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
             chunk.used = 0;
             if size <= KEEP_CHUNK_MAX {
                 ring::insert_free(&mut self.free, chunk, self.normal, retired);
@@ -658,7 +668,6 @@ impl Inner {
             let buffer = chunk.buffer.clone();
             let mut back = Return {
                 chunk: Some(chunk),
-                recycle: self.recycle.clone(),
                 atomics: Arc::clone(atomics),
                 track_oversized_in_flight: is_oversized,
                 keep,
@@ -666,16 +675,12 @@ impl Inner {
             };
             encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Write, .., move |mapped| {
                 let done_size = back.finish_in_flight();
-                if mapped.is_ok() && let Some(chunk) = back.chunk.take()
+                if mapped.is_ok()
+                    && let Some(chunk) = back.chunk.take()
                     && back.keep.is_none_or(|k| k.is_live(&back.atomics))
                 {
-                    let c = &back.atomics.counters;
-                    c.returned_bytes.fetch_add(done_size, Ordering::Relaxed);
-                    c.returned_chunks.fetch_add(1, Ordering::Relaxed);
-                    if back.recycle.send(chunk).is_err() {
-                        c.returned_bytes.fetch_sub(done_size, Ordering::Relaxed);
-                        c.returned_chunks.fetch_sub(1, Ordering::Relaxed);
-                    }
+                    let dropped = back.atomics.push_returned(chunk, done_size, back.keep);
+                    drop(dropped);
                 }
             });
         }

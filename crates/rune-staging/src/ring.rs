@@ -22,6 +22,7 @@ pub(crate) const ACTIVE_SMALL_KEEP_BYTES: u64 = 256 << 10;
 pub(crate) const SMALL_ACTIVE_CHUNK_MAX: u64 = CHUNK;
 
 const _: () = assert!(ACTIVE_SMALL_FLUSHES >= 2);
+const _: () = assert!(SMALL_ACTIVE_CHUNK_MAX == ACTIVE_SMALL_FLUSH_BYTES);
 const _: () = assert!(IDLE_KEEP_BYTES <= ACTIVE_SMALL_KEEP_BYTES);
 const _: () = assert!(SMALL_ACTIVE_CHUNK_MAX <= ACTIVE_SMALL_KEEP_BYTES);
 const _: () = assert!(ACTIVE_SMALL_KEEP_BYTES <= KEEP_BYTES);

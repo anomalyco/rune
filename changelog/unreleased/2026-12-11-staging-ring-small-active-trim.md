@@ -1,0 +1,1 @@
+- `rune-staging`: split `StagingResidency`/`trim`/`trim_oversized` into `trim.rs`, split `ring::Event::Trim` into `TrimAll`/`SoftTrim` (transitioning to `SmallActive` and invalidating in-flight `> 128 KiB` returns under the `returned` queue lock), and lowered caps to `256 KiB` active (`128 KiB` per chunk) and `128 KiB` idle (1 chunk).

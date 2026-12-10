@@ -235,7 +235,7 @@ fn late_burst_return_after_small_active_drops_immediately_without_parking_in_ret
     assert_eq!(res.in_flight_bytes, 0);
     assert_eq!(res.evictable_bytes, CHUNK, "evictable_bytes must stay at warm 128 KiB (<= 256 KiB)");
     assert!(
-        matches!(st.lock().returned.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        st.shared.atomics.returned_is_empty(),
         "late burst chunks must drop inside callback instead of queuing in returned",
     );
 }
@@ -496,4 +496,41 @@ fn multi_mib_sustained_burst_scales_up_and_returns_to_256k_once_quiet() {
     }
     assert_eq!(st.stats().chunks, steady_chunks, "steady quiet frames reuse 2 x 128 KiB with 0 allocs");
     assert_eq!(st.residency().allocated_bytes, ACTIVE_SMALL_KEEP_BYTES);
+}
+
+/// `push_returned` re-checks `KeepGen::is_live` under the `returned` lock so a callback that
+/// raced with a concurrent `trim_oversized` / `invalidate_*` drops its stale chunk instead of
+/// enqueueing it after the drain.
+#[test]
+fn push_returned_rechecks_generation_under_returned_lock() {
+    let Some((device, queue)) = crate::tests::gpu() else { return };
+    let st = crate::Staging::new(&device, &queue);
+    let atomics = &st.shared.atomics;
+
+    // Capture gen 0 for normal burst & oversized, then invalidate both (as concurrent trim does).
+    let stale_burst = Some(crate::KeepGen::NormalBurst(0));
+    let stale_oversized = Some(crate::KeepGen::Oversized(0));
+    atomics.invalidate_normal_burst();
+    atomics.invalidate_oversized();
+
+    // Direct `push_returned` simulates a callback that passed the pre-lock check before trim ran.
+    let dropped_burst = atomics.push_returned(Chunk::dummy(&device, 512 << 10), 512 << 10, stale_burst);
+    let dropped_over = atomics.push_returned(Chunk::dummy(&device, 4 << 20), 4 << 20, stale_oversized);
+    assert!(dropped_burst.is_some(), "stale normal burst chunk must be rejected under returned lock");
+    assert!(dropped_over.is_some(), "stale oversized chunk must be rejected under returned lock");
+    assert!(atomics.returned_is_empty());
+    assert_eq!(st.residency().evictable_bytes, 0);
+
+    // A small (`None`) chunk and a fresh live-generation burst chunk enqueue and drain cleanly.
+    let live_burst = Some(crate::KeepGen::NormalBurst(1));
+    assert!(atomics.push_returned(Chunk::dummy(&device, CHUNK), CHUNK, None).is_none());
+    assert!(atomics.push_returned(Chunk::dummy(&device, 512 << 10), 512 << 10, live_burst).is_none());
+    assert!(!atomics.returned_is_empty());
+    assert_eq!(st.residency().evictable_bytes, CHUNK + (512 << 10));
+    let drained = atomics.take_returned();
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].buffer.size(), CHUNK);
+    assert_eq!(drained[1].buffer.size(), 512 << 10);
+    assert!(atomics.returned_is_empty());
+    assert_eq!(st.residency().evictable_bytes, 0);
 }

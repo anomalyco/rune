@@ -473,11 +473,11 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     {
         let s = st.lock();
         assert!(s.oversized_free.is_empty(), "empty flushes clear oversized_free");
-        assert!(
-            matches!(s.returned.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
-            "empty-flush eviction drains already-returned oversized chunks immediately",
-        );
     }
+    assert!(
+        st.shared.atomics.returned_is_empty(),
+        "empty-flush eviction drains already-returned oversized chunks immediately",
+    );
     assert_eq!(kept_oversized(&st), (0, 0), "empty flushes also age out oversized chunks");
 
     // 2. trim_oversized + has_oversized_in_flight rest flow:
@@ -519,14 +519,11 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
     assert_eq!(st3.lost(), 0, "late return after eviction must not increment lost()");
     assert!(!st3.has_oversized_in_flight(), "in-flight clears after late completion");
-    {
-        let s = st3.lock();
-        assert!(s.oversized_free.is_empty());
-        assert!(
-            matches!(s.returned.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
-            "late-returned oversized chunk drops inside callback instead of queuing in returned",
-        );
-    }
+    assert!(st3.lock().oversized_free.is_empty());
+    assert!(
+        st3.shared.atomics.returned_is_empty(),
+        "late-returned oversized chunk drops inside callback instead of queuing in returned",
+    );
 
     // 4. Non-poolable (> OVERSIZED_KEEP_BYTES) one-shot uploads do NOT keep an older pool warm.
     let buf_big = device.create_buffer(&wgpu::BufferDescriptor {
