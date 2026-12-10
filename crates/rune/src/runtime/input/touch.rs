@@ -665,11 +665,7 @@ impl RuntimeCore {
             return false;
         }
         let effects = step_hold(&mut self.pointer.touch.hold_seq, &mut self.pointer.touch.hold, HoldEvent::Confirm { attempt });
-        if self.apply_hold_effects(effects) {
-            self.commit_touch_hold(app);
-            return true;
-        }
-        false
+        self.apply_hold_effects(effects) && self.commit_touch_hold(app)
     }
 
     /// Handles a browser-dispatched live touch `contextmenu` event for finger `id`. Fires the
@@ -684,27 +680,42 @@ impl RuntimeCore {
             return false;
         }
         let effects = step_hold(&mut self.pointer.touch.hold_seq, &mut self.pointer.touch.hold, HoldEvent::HostHold);
-        if self.apply_hold_effects(effects) {
-            self.commit_touch_hold(app);
-            return true;
-        }
-        false
+        self.apply_hold_effects(effects) && self.commit_touch_hold(app)
     }
 
     /// Turns a long-held pending touch into a lifted in-app payload drag when over a live
     /// `drag_payload` / `on_drag_payload` source that yields `Some(payload)` (with a medium
-    /// impact haptic tick), or otherwise into a secondary click where the finger went down.
-    fn commit_touch_hold(&mut self, app: &dyn ViewDriver) {
+    /// impact haptic tick), an explicit `on_long_press` / `on_long_press_drag`, a window menu on a
+    /// bare `.window_drag()` region, or a secondary click where the finger went down when
+    /// something there takes one. Held where nothing takes a secondary click, leaves the finger
+    /// pending so lifting still taps and moving still pans or drags, and returns `false`.
+    fn commit_touch_hold(&mut self, app: &dyn ViewDriver) -> bool {
         let run = |rt: &mut Self| {
-            let pending = rt.pointer.touch.state.single().and_then(|f| matches!(f.mode, Mode::Pending { .. }).then_some(f.pos));
-            let (lift_drag, secondary) = rt.resolve_touch_hold(app, pending);
+            let pending = rt
+                .pointer
+                .touch
+                .state
+                .single()
+                .and_then(|f| matches!(f.mode, Mode::Pending { .. }).then_some((f.origin, f.pos)));
+            let (lift_drag, secondary) = rt.resolve_touch_hold(app, pending.map(|(_, pos)| pos));
+            // Held where nothing takes a secondary click (no element's or link's handler, no field
+            // or image menu, no selectable text), the finger stays pending: lifted it still taps,
+            // moved it still pans or drags. The hold sub-machine is already Fired, so it will not
+            // fire again for this finger.
+            if secondary
+                && let Some((origin, _)) = pending
+                && rt.secondary_target(origin.0, origin.1).is_none()
+            {
+                return false;
+            }
             let effects = step_touch(&mut rt.pointer.touch.state, TouchInput::HoldFired { lift_drag, secondary });
             rt.apply_touch_effects(app, effects);
+            true
         };
         if let Some(telemetry) = self.pointer.touch.down_telemetry {
-            self.with_pointer_telemetry(telemetry, run);
+            self.with_pointer_telemetry(telemetry, run)
         } else {
-            run(self);
+            run(self)
         }
     }
 
@@ -852,3 +863,7 @@ mod modality_tests;
 #[cfg(test)]
 #[path = "touch_payload_drag_tests.rs"]
 mod payload_drag_tests;
+
+#[cfg(test)]
+#[path = "touch_hold_tests.rs"]
+mod hold_tests;
