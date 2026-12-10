@@ -522,6 +522,7 @@ impl Renderer {
         lock(&self.damage).slots != Slots::Off
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn in_place_besides_effects(&self) -> Result<(), &'static str> {
         if self.has_backdrop_blur() { return Err("backdrop blur"); }
         if !self.layers.in_place() { return Err("layer"); }
@@ -534,6 +535,7 @@ impl Renderer {
     /// pixels the instances don't say). With `slots`, effect slots may draw there
     /// too: their hook paints what it painted in the last frame (`Compositor::partial_frames`),
     /// unless one asks for a backdrop, which needs the whole target up to it.
+    #[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn redraws_in_place(&self, slots: bool) -> Result<(), &'static str> {
         let backdrop = |i: &Instance| i.kind() == Some(Kind::BackdropBlur) || i.params[0] != 0.0;
         if !self.effects.is_empty() && !(slots && !self.effects.iter().any(|(_, i)| backdrop(i))) { return Err("effect"); }

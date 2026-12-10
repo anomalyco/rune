@@ -465,7 +465,7 @@ impl El {
     /// nothing, and a paste or an input method's commit is cut to fit, at a grapheme's edge. A
     /// composition shows in full while it's composed; only what's committed is cut. Rich paste
     /// takes the plain text. Text the app sets longer stays, only kept from growing.
-    pub fn max_len(mut self, n: usize) -> Self {
+    pub fn max_len(self, n: usize) -> Self {
         self.input_budget(crate::edit::InputBudget::chars(n))
     }
 

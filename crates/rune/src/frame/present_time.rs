@@ -580,6 +580,7 @@ pub(crate) mod metal {
     //! (`frame.first.on_display` and launch recovery), and it gets its class back when the hook
     //! drops.
 
+    #[cfg(test)]
     pub(crate) use super::instant_at;
     pub(crate) use super::metal_log::Log;
     use super::{Presented, Source};

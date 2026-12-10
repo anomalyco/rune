@@ -601,7 +601,7 @@ mod native {
         /// releases both handles. Strictly idempotent.
         pub(crate) fn invalidate(&mut self) {
             self.alive.store(false, Ordering::Release);
-            drop(self.state.invalidate());
+            let _ = self.state.invalidate();
             if let Some(link) = self.link.take() { invalidate_raw_link(&link); }
             self._target = None;
         }

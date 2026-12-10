@@ -64,7 +64,7 @@ pub(in crate::window) struct SpecGeometry {
     pub min_size: Option<(f32, f32)>,
 }
 
-pub(in crate::window) struct Host {
+pub(crate) struct Host {
     /// The app's waker ran and its event isn't handled yet (`WakeEvent::App`): work it brought (a
     /// streamed token, a tool's result) may already be readable, so no frame is loop-only until
     /// the event's `drain` has polled it.

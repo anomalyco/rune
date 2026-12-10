@@ -339,6 +339,7 @@ pub(crate) enum CachedGpuOrigin {
 #[cfg(any(target_os = "android", test))]
 pub(crate) struct AcquiredAndroidSurface<G, S, C> {
     pub(crate) gpu: G,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) surface: S,
     pub(crate) configured: C,
     /// `true` when `gpu` was freshly created (no cached GPU, or the cached/attached GPU failed

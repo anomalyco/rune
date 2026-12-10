@@ -31,6 +31,7 @@ impl AppKitRect {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn right(self) -> f64 {
         self.x + self.width
     }
@@ -55,6 +56,7 @@ impl AppKitRect {
     /// True when AppKit global screen point `(px, py)` lies inside this rectangle (matching
     /// AppKit's inclusive bottom/left, exclusive top/right hit rule for non-empty frames, with
     /// top-edge tolerance for exact boundary hits).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn contains_point(self, px: f64, py: f64) -> bool {
         if !self.is_non_empty() || !px.is_finite() || !py.is_finite() {
             return false;

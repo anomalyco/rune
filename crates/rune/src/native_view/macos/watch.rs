@@ -215,9 +215,9 @@ impl DispatchState {
 impl Drop for DispatchState {
     fn drop(&mut self) {
         let id = self.host_id;
-        drop(DISPATCHERS.try_with(|map| {
+        let _ignored = DISPATCHERS.try_with(|map| {
             map.borrow_mut().remove(&id);
-        }));
+        });
     }
 }
 

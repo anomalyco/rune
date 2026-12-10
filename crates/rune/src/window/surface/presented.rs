@@ -129,6 +129,7 @@ pub(crate) struct Presented {
 impl Presented {
     /// Whether `this` currently holds a valid resting frame snapshot. An invalidated `Some(_)`
     /// keeps its `instances`/`surfaces` heap capacity alive for the next idle settle.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn is_valid(this: &Option<Self>) -> bool {
         this.as_ref().is_some_and(|p| p.valid)
@@ -148,6 +149,7 @@ impl Presented {
     }
 
     /// Marks any recorded snapshot invalid while retaining its `instances`/`surfaces` capacity.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn invalidate(this: &mut Option<Self>) {
         if let Some(p) = this.as_mut() {

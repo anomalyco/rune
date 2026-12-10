@@ -205,7 +205,7 @@ fn rebased_placed_scrolled_anchored_overlay_and_input_caret_follow_stay_viewport
         if i < LEAD_ROWS { LEAD_H } else { TAIL_H }
     }
 
-    fn view(s: &S, _: &mut Cx<S>) -> El {
+    fn view(_: &S, _: &mut Cx<S>) -> El {
         let list = col()
             .key("rows")
             .w_full()

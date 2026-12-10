@@ -340,6 +340,7 @@ impl PaintState {
     /// Drops per-frame paint outputs, `PaintKeep` swap arenas, cached text/gradient quads,
     /// GPU node cache entries, and scratch buffers when a closed window releases its GPU
     /// (`RuntimeCore::release_hidden`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(in crate::runtime) fn release_hidden(&mut self) {
         self.keep.release_hidden();
         self.text_quads.clear();

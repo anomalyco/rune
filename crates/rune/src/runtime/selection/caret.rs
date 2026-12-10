@@ -474,7 +474,7 @@ impl RuntimeCore {
     /// Updates the visible vertical band of the host's visual viewport in window points (or `None`
     /// when the full layout viewport is visible) so `follow_caret` and scroll reveals keep targets
     /// clear of an on-screen keyboard without resizing the layout viewport.
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(test)]
     pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
         if self.host.visual_viewport_y != band {
             self.host.visual_viewport_y = band;

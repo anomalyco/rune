@@ -1,7 +1,9 @@
 use super::*;
 use crate::el::icon;
 use crate::memo::memo;
-use crate::render::{KIND_GLYPH, KIND_IMAGE};
+use crate::render::KIND_GLYPH;
+#[cfg(feature = "svg")]
+use crate::render::KIND_IMAGE;
 use crate::text::Icon;
 
 /// Literal `Icon { name, view, body }` stays 100% source-compatible with no new pub fields.

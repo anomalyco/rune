@@ -6,7 +6,6 @@ use std::sync::{
 
 use super::super::pipelines::cache::{self as pipeline_cache, ElementShaderPipelineKey};
 use super::worker::{EnqueueStatus, Priority, WaitOutcome, WorkerCore};
-use super::*;
 use crate::color::srgb_decode;
 use crate::live::Wake;
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};

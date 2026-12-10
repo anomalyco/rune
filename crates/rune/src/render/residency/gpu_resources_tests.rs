@@ -131,7 +131,7 @@ fn tx_read_gpu_resources_and_release_damage_copy_work_on_runtime() {
                 tx.read_gpu_resources(|s: &mut State, usage, _| {
                     s.typed = Some(usage);
                 });
-                tx.read_gpu_resources_erased(|mut s, usage, _| {
+                tx.read_gpu_resources_erased(|s, usage, _| {
                     if let Some(s) = s.cast::<State>() {
                         s.erased = Some(usage);
                     }

@@ -253,6 +253,7 @@ impl PointerTelemetry {
     }
 
     #[inline]
+    #[cfg_attr(not(any(test, target_os = "android", target_os = "ios", target_os = "windows", target_arch = "wasm32")), allow(dead_code))]
     pub(crate) const fn mouse_with_id(id: u64) -> Self {
         Self { kind: PointerKind::Mouse, id, metrics: None }
     }
@@ -263,6 +264,7 @@ impl PointerTelemetry {
     }
 
     #[inline]
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
     pub(crate) const fn pen(id: u64, metrics: Option<PointerMetrics>) -> Self {
         Self { kind: PointerKind::Pen, id, metrics }
     }

@@ -126,7 +126,7 @@ impl Cache {
         #[cfg(target_arch = "wasm32")] wake: &super::shader_check::WakeSlot,
     ) -> Option<u64> {
         #[cfg(target_arch = "wasm32")]
-        drop(self.poll_checks());
+        let _ = self.poll_checks();
         self.stamp = self.stamp.wrapping_add(1);
         let stamp = self.stamp;
         let hash = spec.content_hash();
@@ -181,7 +181,7 @@ impl Cache {
         worker: &mut CompileWorker,
         wake: &std::sync::Arc<crate::live::Wake>,
     ) -> Option<u64> {
-        drop(self.poll_worker(worker));
+        let _ = self.poll_worker(worker);
         self.stamp = self.stamp.wrapping_add(1);
         let stamp = self.stamp;
         let hash = spec.content_hash();
@@ -207,7 +207,7 @@ impl Cache {
         let weak_cache = device_cache.as_ref().map(super::pipelines::cache::CacheHandle::downgrade);
         match worker.enqueue_demand(key, device, &self.pipeline_layout, spec, weak_cache, wake) {
             worker::EnqueueStatus::Ready => {
-                drop(self.poll_worker(worker));
+                let _ = self.poll_worker(worker);
                 self.entries
                     .iter_mut()
                     .find(|e| e.hash == hash)
@@ -236,7 +236,7 @@ impl Cache {
         spec: &ShaderSpec,
         worker: &mut CompileWorker,
     ) -> Option<u64> {
-        drop(self.poll_worker(worker));
+        let _ = self.poll_worker(worker);
         self.stamp = self.stamp.wrapping_add(1);
         let stamp = self.stamp;
         let hash = spec.content_hash();
@@ -265,7 +265,7 @@ impl Cache {
 
         match worker.wait_for(key) {
             worker::WaitOutcome::Settled => {
-                drop(self.poll_worker(worker));
+                let _ = self.poll_worker(worker);
                 if let Some(entry) = self.entries.iter_mut().find(|e| e.hash == hash) {
                     entry.last_used = stamp;
                     return match entry.state {
@@ -299,7 +299,7 @@ impl Cache {
         spec: &ShaderSpec,
         worker: &mut CompileWorker,
     ) {
-        drop(self.poll_worker(worker));
+        let _ = self.poll_worker(worker);
         let hash = spec.content_hash();
         if self.entries.iter().any(|e| e.hash == hash) {
             return;
@@ -317,7 +317,7 @@ impl Cache {
             return;
         }
         let weak_cache = device_cache.as_ref().map(super::pipelines::cache::CacheHandle::downgrade);
-        drop(worker.enqueue_prewarm(key, device, &self.pipeline_layout, spec, weak_cache));
+        let _ = worker.enqueue_prewarm(key, device, &self.pipeline_layout, spec, weak_cache);
     }
 
     /// Drains settled native background compilations into `Working` or `Broken` (reporting each
@@ -642,7 +642,7 @@ impl super::Renderer {
     pub(crate) fn wait_element_shaders(&mut self) {
         self.element_shader_worker.wait_all();
         if let Some(cache) = &mut self.layers.element_shaders {
-            drop(cache.poll_worker(&mut self.element_shader_worker));
+            let _ = cache.poll_worker(&mut self.element_shader_worker);
         }
     }
 }

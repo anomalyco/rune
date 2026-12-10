@@ -405,6 +405,7 @@ impl hit::HitState {
         self.clear_grids();
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn release_hidden(&mut self) {
         self.hits = Vec::new();
         self.wheel_hits = Vec::new();
@@ -521,6 +522,7 @@ impl RuntimeCore {
     /// `release_gpu_when_closed`). Preserves node identities, focus, scroll offsets, editing
     /// state, scene tracks, and background timers/wakes, and marks the view dirty so the next
     /// `build_for_show()` or visible frame rebuilds and re-uploads cleanly on reopen.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn release_hidden(&mut self) {
         self.drop_images();
         for node in &mut self.tree.nodes {

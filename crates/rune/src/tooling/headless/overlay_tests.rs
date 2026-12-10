@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::desktop::displays::VirtualDesktop;
-use crate::desktop::{DesktopOverlay, Member};
+use crate::desktop::DesktopOverlay;
 use crate::overlay::headless::{HeadlessOverlayPresence, PresenceEffect, PresenceEvent};
 use crate::tooling::{Args, Kind, try_headless, tree_json_core};
 use crate::{

@@ -202,6 +202,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
 
     /// Starts a warm-up build (`make`, then optional `prepare`), or extends the linger deadline
     /// if one is already running or parked. No-op once cancelled/shut down.
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn start_warm<H: SlotHandle<T, C>>(
         handle: H,

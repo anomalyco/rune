@@ -456,7 +456,7 @@ impl<S: 'static> crate::Runtime<S> {
 /// frames live in window points, so this uses `window_scale()` rather than `env.scale`
 /// (`window_scale * zoom`).
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)),
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
     allow(dead_code)
 )]
 #[inline]
