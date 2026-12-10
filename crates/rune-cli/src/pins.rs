@@ -1,6 +1,7 @@
 //! Verification of Rune git URLs, revisions, `[patch.crates-io]` entries, and `Cargo.lock`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -32,7 +33,7 @@ pub struct RunePin {
 impl RunePin {
     pub fn new(rev: &str, required_patches: &[String]) -> Self {
         let mut patches = required_patches.to_vec();
-        patches.sort();
+        patches.sort_unstable();
         patches.dedup();
         Self {
             rev: rev.to_string(),
@@ -42,9 +43,18 @@ impl RunePin {
 
     /// Renders the pin file with a stable field order, sorted patch names, and a trailing newline.
     pub fn render(&self) -> String {
-        let mut out = String::from("{\n");
-        out.push_str(&format!("  \"repo\": {},\n", json_string(DEFAULT_REPO_URL)));
-        out.push_str(&format!("  \"rev\": {},\n", json_string(&self.rev)));
+        let cap = 96
+            + DEFAULT_REPO_URL.len()
+            + self.rev.len()
+            + self
+                .required_patches
+                .iter()
+                .map(|name| name.len() + 8)
+                .sum::<usize>();
+        let mut out = String::with_capacity(cap);
+        out.push_str("{\n");
+        writeln!(out, "  \"repo\": {},", JsonStr(DEFAULT_REPO_URL)).ok();
+        writeln!(out, "  \"rev\": {},", JsonStr(&self.rev)).ok();
         out.push_str("  \"required_patches\": [");
         if self.required_patches.is_empty() {
             out.push_str("]\n}\n");
@@ -52,8 +62,7 @@ impl RunePin {
         }
         out.push('\n');
         for (index, name) in self.required_patches.iter().enumerate() {
-            out.push_str("    ");
-            out.push_str(&json_string(name));
+            write!(out, "    {}", JsonStr(name)).ok();
             if index + 1 < self.required_patches.len() {
                 out.push(',');
             }
@@ -134,13 +143,12 @@ pub fn check_pinned_rev(app_manifest_text: &str, pin_rev: &str) -> Result<Vec<St
         })
         .filter_map(|entry| entry.rev)
         .collect();
-    let pin_rev = pin_rev.to_ascii_lowercase();
     let mut problems = Vec::new();
     for rev in revs {
-        let matches = rev_matches(&rev, &pin_rev);
-        if !matches {
+        if !rev_matches(&rev, pin_rev) {
+            let pin_lower = pin_rev.to_ascii_lowercase();
             problems.push(format!(
-                "Rune rev {rev} does not match {RUNE_PIN_FILE}'s {pin_rev}; run `rune pins sync`"
+                "Rune rev {rev} does not match {RUNE_PIN_FILE}'s {pin_lower}; run `rune pins sync`"
             ));
         }
     }
@@ -150,13 +158,33 @@ pub fn check_pinned_rev(app_manifest_text: &str, pin_rev: &str) -> Result<Vec<St
 /// Whether manifest `rev` (full or abbreviated to at least 7 digits) names `commit`, ignoring
 /// hex case.
 fn rev_matches(rev: &str, commit: &str) -> bool {
-    let rev = rev.to_ascii_lowercase();
-    let commit = commit.to_ascii_lowercase();
-    rev == commit || (rev.len() >= 7 && commit.starts_with(rev.as_str()))
+    rev.eq_ignore_ascii_case(commit)
+        || (rev.len() >= 7
+            && commit
+                .get(..rev.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(rev)))
 }
 
-fn json_string(value: &str) -> String {
-    JsonValue::String(value.to_string()).to_string()
+struct JsonStr<'a>(&'a str);
+
+impl fmt::Display for JsonStr<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('"')?;
+        for c in self.0.chars() {
+            match c {
+                '"' => f.write_str("\\\"")?,
+                '\\' => f.write_str("\\\\")?,
+                '\x08' => f.write_str("\\b")?,
+                '\x0c' => f.write_str("\\f")?,
+                '\n' => f.write_str("\\n")?,
+                '\r' => f.write_str("\\r")?,
+                '\t' => f.write_str("\\t")?,
+                c if (c as u32) < 0x20 => write!(f, "\\u{:04x}", c as u32)?,
+                c => f.write_char(c)?,
+            }
+        }
+        f.write_char('"')
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -168,12 +196,9 @@ pub(crate) struct DepEntry {
     pub(crate) is_path: bool,
 }
 
-fn norm_url(url: &str) -> String {
+fn norm_url(url: &str) -> &str {
     let trimmed = url.trim().trim_end_matches('/');
-    trimmed
-        .strip_suffix(".git")
-        .unwrap_or(trimmed)
-        .to_string()
+    trimmed.strip_suffix(".git").unwrap_or(trimmed)
 }
 
 fn is_rune_crate(name: &str) -> bool {
@@ -192,6 +217,7 @@ pub fn required_patches_from_manifest(rune_manifest_text: &str) -> Result<Vec<St
         .and_then(|p| p.get("crates-io"))
         .and_then(Item::as_table_like)
     {
+        out.reserve(table.len());
         for (key, _) in table.iter() {
             out.push(key.to_string());
         }
@@ -302,7 +328,7 @@ pub fn check_pins(
         for (key, item) in patch_table.iter() {
             if let Some(tbl) = item.as_table_like()
                 && let Some(git) = tbl.get("git").and_then(Item::as_str)
-                && all_rune_urls.contains(&norm_url(git))
+                && all_rune_urls.contains(norm_url(git))
             {
                 patched.insert(key.to_string());
             }
@@ -368,7 +394,7 @@ fn semver_compatible(a: &str, b: &str) -> bool {
 }
 
 fn semver_compat_key(version: &str) -> Option<(u64, u64, u64)> {
-    let core = version.split(['-', '+']).next()?;
+    let core = version.split_once(['-', '+']).map_or(version, |(c, _)| c);
     let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
     let major = parts.next().flatten()?;
     let minor = parts.next().flatten().unwrap_or(0);
@@ -423,8 +449,8 @@ fn check_lock(
             if let Some(rest) = source.strip_prefix("git+")
                 && let Some((url_part, commit)) = rest.split_once('#')
             {
-                let base_url = url_part.split('?').next().unwrap_or(url_part);
-                if urls.contains(&norm_url(base_url)) {
+                let base_url = url_part.split_once('?').map_or(url_part, |(b, _)| b);
+                if urls.contains(norm_url(base_url)) {
                     commits
                         .entry(commit.to_string())
                         .or_default()
@@ -454,8 +480,8 @@ fn check_lock(
             "Cargo.lock: Rune's crates resolve to more than one commit (two copies of Rune):"
                 .to_string(),
         );
-        for (commit, mut names) in commits.clone() {
-            names.sort();
+        for (commit, names) in &mut commits {
+            names.sort_unstable();
             problems.push(format!("  {commit}: {}", names.join(", ")));
         }
     }
@@ -535,7 +561,10 @@ fn push_table_entries(entries: &mut Vec<DepEntry>, where_key: &str, tbl: &dyn Ta
             .and_then(Item::as_str)
             .unwrap_or(key)
             .to_string();
-        let git_url = spec.get("git").and_then(Item::as_str).map(norm_url);
+        let git_url = spec
+            .get("git")
+            .and_then(Item::as_str)
+            .map(|url| norm_url(url).to_string());
         let rev = spec.get("rev").and_then(Item::as_str).map(ToString::to_string);
         let is_path = spec.get("path").and_then(Item::as_str).is_some();
         if git_url.is_some() || is_path {

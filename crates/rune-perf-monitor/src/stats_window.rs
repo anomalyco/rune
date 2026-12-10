@@ -19,7 +19,11 @@ pub(crate) struct Ring<T> {
 
 impl<T: Copy> Ring<T> {
     pub(crate) fn new(capacity: usize) -> Self {
-        Self { items: Vec::new(), cap: capacity, head: 0 }
+        Self {
+            items: Vec::new(),
+            cap: capacity,
+            head: 0,
+        }
     }
 
     pub(crate) fn push(&mut self, value: T) {
@@ -29,8 +33,13 @@ impl<T: Copy> Ring<T> {
         if self.items.len() < self.cap {
             if self.items.len() == self.items.capacity() {
                 let floor = self.cap.min(16);
-                let target = self.items.capacity().saturating_mul(2).clamp(floor, self.cap);
-                self.items.reserve_exact(target.saturating_sub(self.items.len()));
+                let target = self
+                    .items
+                    .capacity()
+                    .saturating_mul(2)
+                    .clamp(floor, self.cap);
+                self.items
+                    .reserve_exact(target.saturating_sub(self.items.len()));
             }
             self.items.push(value);
         } else {
@@ -54,20 +63,26 @@ impl<T: Copy> Ring<T> {
     }
 
     pub(crate) fn iter(&self) -> RingIter<'_, T> {
-        RingIter { ring: self, offset: 0 }
+        RingIter {
+            ring: self,
+            offset: 0,
+        }
     }
 
     /// Pre-reserves the full ring capacity so subsequent visible-frame observations perform zero
     /// heap allocations.
     pub(crate) fn reserve_full(&mut self) {
         if self.items.capacity() < self.cap {
-            self.items.reserve_exact(self.cap.saturating_sub(self.items.len()));
+            self.items
+                .reserve_exact(self.cap.saturating_sub(self.items.len()));
         }
     }
 
     #[inline]
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.items.capacity().saturating_mul(std::mem::size_of::<T>())
+        self.items
+            .capacity()
+            .saturating_mul(std::mem::size_of::<T>())
     }
 }
 
@@ -88,7 +103,15 @@ impl<'a, T> Iterator for RingIter<'a, T> {
         self.offset += 1;
         self.ring.items.get(idx)
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.ring.items.len().saturating_sub(self.offset);
+        (rem, Some(rem))
+    }
 }
+
+impl<T> ExactSizeIterator for RingIter<'_, T> {}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct StatsWindowSlot {
@@ -138,11 +161,22 @@ impl StatsWindow {
         ui_alloc_bytes: Option<u64>,
         breached: bool,
     ) {
-        let next = StatsWindowSlot { stages, cache, input_to_frame, ui_alloc_bytes, breached };
+        let next = StatsWindowSlot {
+            stages,
+            cache,
+            input_to_frame,
+            ui_alloc_bytes,
+            breached,
+        };
         if self.slots.len() < LATENCY_WINDOW {
             if self.slots.len() == self.slots.capacity() {
-                let target = self.slots.capacity().saturating_mul(2).clamp(16, LATENCY_WINDOW);
-                self.slots.reserve_exact(target.saturating_sub(self.slots.len()));
+                let target = self
+                    .slots
+                    .capacity()
+                    .saturating_mul(2)
+                    .clamp(16, LATENCY_WINDOW);
+                self.slots
+                    .reserve_exact(target.saturating_sub(self.slots.len()));
             }
             self.slots.push(next);
         } else {
@@ -158,25 +192,28 @@ impl StatsWindow {
     /// allocations.
     pub(crate) fn reserve_full(&mut self) {
         if self.slots.capacity() < LATENCY_WINDOW {
-            self.slots.reserve_exact(LATENCY_WINDOW.saturating_sub(self.slots.len()));
+            self.slots
+                .reserve_exact(LATENCY_WINDOW.saturating_sub(self.slots.len()));
         }
     }
 
     #[inline]
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.slots.capacity().saturating_mul(std::mem::size_of::<StatsWindowSlot>())
+        self.slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<StatsWindowSlot>())
     }
 
     fn add_slot(&mut self, slot: StatsWindowSlot) {
         if let Some(c) = slot.cache {
-            self.cache_summary.memo = self
-                .cache_summary
-                .memo
-                .saturating_add(CacheCounts::new(u64::from(c.memo_hits), u64::from(c.memo_misses)));
-            self.cache_summary.paint = self
-                .cache_summary
-                .paint
-                .saturating_add(CacheCounts::new(u64::from(c.paint_hits), u64::from(c.paint_misses)));
+            self.cache_summary.memo = self.cache_summary.memo.saturating_add(CacheCounts::new(
+                u64::from(c.memo_hits),
+                u64::from(c.memo_misses),
+            ));
+            self.cache_summary.paint = self.cache_summary.paint.saturating_add(CacheCounts::new(
+                u64::from(c.paint_hits),
+                u64::from(c.paint_misses),
+            ));
         }
         if let Some(bytes) = slot.ui_alloc_bytes {
             self.alloc_sum_bytes = self.alloc_sum_bytes.saturating_add(u128::from(bytes));
@@ -196,14 +233,14 @@ impl StatsWindow {
 
     fn sub_slot(&mut self, slot: StatsWindowSlot) {
         if let Some(c) = slot.cache {
-            self.cache_summary.memo = self
-                .cache_summary
-                .memo
-                .saturating_sub(CacheCounts::new(u64::from(c.memo_hits), u64::from(c.memo_misses)));
-            self.cache_summary.paint = self
-                .cache_summary
-                .paint
-                .saturating_sub(CacheCounts::new(u64::from(c.paint_hits), u64::from(c.paint_misses)));
+            self.cache_summary.memo = self.cache_summary.memo.saturating_sub(CacheCounts::new(
+                u64::from(c.memo_hits),
+                u64::from(c.memo_misses),
+            ));
+            self.cache_summary.paint = self.cache_summary.paint.saturating_sub(CacheCounts::new(
+                u64::from(c.paint_hits),
+                u64::from(c.paint_misses),
+            ));
         }
         if let Some(bytes) = slot.ui_alloc_bytes {
             self.alloc_sum_bytes = self.alloc_sum_bytes.saturating_sub(u128::from(bytes));
@@ -226,10 +263,22 @@ impl StatsWindow {
     }
 
     pub(crate) fn input_to_frame_p95(&self) -> Option<Duration> {
-        let mut vals: Vec<_> = self.slots.iter().filter_map(|s| s.input_to_frame).collect();
-        if vals.is_empty() { return None; }
-        vals.sort_unstable();
-        Some(vals[Quantile::P95.rank(vals.len()).saturating_sub(1).min(vals.len() - 1)])
+        let count = self
+            .slots
+            .iter()
+            .filter(|s| s.input_to_frame.is_some())
+            .count();
+        if count == 0 {
+            return None;
+        }
+        let mut vals = Vec::with_capacity(count);
+        vals.extend(self.slots.iter().filter_map(|s| s.input_to_frame));
+        let idx = Quantile::P95
+            .rank(vals.len())
+            .saturating_sub(1)
+            .min(vals.len() - 1);
+        let (_, &mut p95, _) = vals.select_nth_unstable(idx);
+        Some(p95)
     }
 
     pub(crate) fn mean_stages(&self) -> Option<StageTimes> {

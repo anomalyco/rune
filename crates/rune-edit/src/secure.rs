@@ -147,7 +147,10 @@ impl TextEdit {
     /// The text a secure field draws: its mask while hidden, its characters while revealed.
     pub(super) fn masked_display(&self) -> String {
         match self.masking() {
-            Masking::Hidden { multiline: false } => "•".repeat(self.text.chars().count()),
+            Masking::Hidden { multiline: false } => {
+                let count = if self.text.is_ascii() { self.text.len() } else { self.text.chars().count() };
+                "•".repeat(count)
+            }
             Masking::Hidden { multiline: true } if !self.text.is_empty() => MULTILINE_SECURE_MASK.to_owned(),
             Masking::Hidden { multiline: true } => String::new(),
             Masking::Plain | Masking::Shown => self.text.clone(),
@@ -173,7 +176,9 @@ impl TextEdit {
         match self.masking() {
             Masking::Hidden { multiline: true } => if self.text.is_empty() { 0 } else { MULTILINE_SECURE_MASK.len() },
             Masking::Hidden { multiline: false } => {
-                self.text[..Self::clamp_char_boundary(&self.text, byte)].chars().count() * '•'.len_utf8()
+                let prefix = &self.text[..Self::clamp_char_boundary(&self.text, byte)];
+                let chars = if prefix.is_ascii() { prefix.len() } else { prefix.chars().count() };
+                chars * '•'.len_utf8()
             }
             Masking::Plain | Masking::Shown => {
                 if self.has_display_transforms() {
@@ -190,7 +195,12 @@ impl TextEdit {
         match self.masking() {
             Masking::Hidden { multiline: true } => self.text.len(),
             Masking::Hidden { multiline: false } => {
-                self.text.char_indices().nth(byte / '•'.len_utf8()).map_or(self.text.len(), |(i, _)| i)
+                let char_idx = byte / '•'.len_utf8();
+                if self.text.is_ascii() {
+                    char_idx.min(self.text.len())
+                } else {
+                    self.text.char_indices().nth(char_idx).map_or(self.text.len(), |(i, _)| i)
+                }
             }
             Masking::Plain | Masking::Shown => {
                 if self.has_display_transforms() {

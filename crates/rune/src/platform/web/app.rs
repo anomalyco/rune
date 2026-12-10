@@ -90,7 +90,11 @@ pub(super) fn resolve_web_automation(default: bool) -> bool {
         return default;
     }
     if let Some(s) = val.as_string() {
-        !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off")
+        let trimmed = s.trim();
+        !(trimmed.is_empty()
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off"))
     } else {
         val.is_truthy()
     }

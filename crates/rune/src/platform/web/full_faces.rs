@@ -38,7 +38,8 @@ pub(super) fn fetch(late: Vec<String>, share: bool, wake: impl Fn() + Clone + 's
         later.seen.extend(late.iter().cloned());
         std::mem::take(&mut later.asked)
     });
-    let late: Vec<String> = late.into_iter().chain(later).collect();
+    let mut late = late;
+    late.extend(later);
     if !late.is_empty() {
         load(late, false, share, move || wake());
     }
@@ -82,7 +83,7 @@ fn load(urls: Vec<String>, all_or_none: bool, share: bool, wake: impl FnOnce() +
         (url, bytes)
     }).collect();
     wasm_bindgen_futures::spawn_local(async move {
-        let mut faces = Vec::new();
+        let mut faces = Vec::with_capacity(files.len());
         for (url, bytes) in files {
             match wasm_bindgen_futures::JsFuture::from(bytes).await {
                 Ok(bytes) => {

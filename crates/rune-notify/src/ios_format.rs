@@ -171,7 +171,7 @@ pub(crate) fn build_click(
     if action_identifier == Some(DISMISS_ACTION) {
         return None;
     }
-    user_info.sort();
+    user_info.sort_unstable();
     if let Some(action) = action_identifier.filter(|a| is_custom_action(a)) {
         if let Some(text) = user_text {
             user_info.push((format!("{INPUT}{action}"), text));

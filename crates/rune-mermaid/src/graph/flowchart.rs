@@ -1,5 +1,6 @@
 //! Flowcharts: the parser for `graph`/`flowchart` sources and their drawing on [`crate::layout::draw`].
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use rune::Color;
@@ -482,7 +483,15 @@ fn parse_at_shape(c: &mut Cur) -> Option<(Option<String>, NodeShape)> {
     for (k, v) in split_top_commas(inner).into_iter().filter_map(|part| part.split_once(':')) {
         let v = v.trim();
         match k.trim() {
-            "shape" => kind = NodeShape::named(&v.trim_matches('"').to_ascii_lowercase()).unwrap_or(NodeShape::Rect),
+            "shape" => {
+                let raw = v.trim_matches('"');
+                let lower: Cow<'_, str> = if raw.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    Cow::Borrowed(raw)
+                } else {
+                    Cow::Owned(raw.to_ascii_lowercase())
+                };
+                kind = NodeShape::named(&lower).unwrap_or(NodeShape::Rect);
+            }
             "label" => label = Some(clean_quoted(v)),
             // Icons and images can't be fetched, so they draw as their frame with the label.
             "form" if kind == NodeShape::Rect => {

@@ -135,9 +135,10 @@ pub(super) fn prepare_offer(offer: &ClipboardOffer, secret: bool) -> Result<IosW
         });
     }
 
-    let mut entries = Vec::new();
+    let formats = offer.formats();
+    let mut entries = Vec::with_capacity(formats.len());
     let mut wrote_text = false;
-    for mime in offer.formats() {
+    for mime in formats {
         let Some(bytes) = offer.resolve(mime) else { continue };
         if mime.eq_ignore_ascii_case(MIME_TEXT_UTF8) || mime.eq_ignore_ascii_case(MIME_TEXT_PLAIN) {
             if !wrote_text && let Ok(text) = String::from_utf8(bytes) {

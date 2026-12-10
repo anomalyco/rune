@@ -136,11 +136,22 @@ impl Slot {
 
 pub(crate) use rune_headless::format_shortcut;
 
-pub(crate) fn compose_help(help: Option<&str>, label: Option<&str>, shortcut: Option<&str>) -> Option<String> {
-    let sc = shortcut.map(format_shortcut).filter(|s| !s.is_empty());
-    match (help, label, sc) {
-        (Some(h), _, Some(s)) if !h.is_empty() => Some(format!("{h}  {s}")),
-        (None, Some(l), Some(s)) if !l.is_empty() => Some(format!("{l}  {s}")),
+fn join_help_shortcut(prefix: &str, shortcut: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 2 + shortcut.len());
+    out.push_str(prefix);
+    out.push_str("  ");
+    out.push_str(shortcut);
+    out
+}
+
+pub(crate) fn compose_help_with_shortcut(
+    help: Option<&str>,
+    label: Option<&str>,
+    formatted_shortcut: Option<String>,
+) -> Option<String> {
+    match (help, label, formatted_shortcut) {
+        (Some(h), _, Some(s)) if !h.is_empty() => Some(join_help_shortcut(h, &s)),
+        (None, Some(l), Some(s)) if !l.is_empty() => Some(join_help_shortcut(l, &s)),
         (_, _, Some(s)) => Some(s),
         (Some(h), _, None) if !h.is_empty() => Some(h.to_owned()),
         _ => None,
@@ -179,9 +190,22 @@ impl Default for ActionCommon {
 impl ActionCommon {
     fn is_active(&self) -> bool { self.expanded == Some(true) || self.pressed == Some(true) }
 
-    fn finish(self, k: &Kit, mut e: El, label: Option<String>, enabled: bool, disabled_alpha: f32) -> El {
+    fn finish(self, k: &Kit, e: El, label: Option<String>, enabled: bool, disabled_alpha: f32) -> El {
+        let formatted_shortcut = self.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty());
+        self.finish_with_shortcut(k, e, label, enabled, disabled_alpha, formatted_shortcut)
+    }
+
+    fn finish_with_shortcut(
+        self,
+        k: &Kit,
+        mut e: El,
+        label: Option<String>,
+        enabled: bool,
+        disabled_alpha: f32,
+        formatted_shortcut: Option<String>,
+    ) -> El {
         let Self { state, expanded, pressed, help, shortcut, acts, .. } = self;
-        if let Some(t) = compose_help(help.as_deref(), label.as_deref(), shortcut.as_deref()) {
+        if let Some(t) = compose_help_with_shortcut(help.as_deref(), label.as_deref(), formatted_shortcut) {
             e = e.help(t);
         }
         e = k.disabled_dim_alpha(e, state == State::Disabled, disabled_alpha);
@@ -381,27 +405,32 @@ impl Button {
             if rolling { ic = ic.width_leads(); }
             e = e.child(ic);
         }
-        let a11y_label = self.label.clone();
-        e = match self.look {
+        let formatted_shortcut = self.common.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty());
+        let (mut e, a11y_label) = match self.look {
             Label::Text => {
+                let a11y_label = self.label.clone();
                 let mut e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
                 if self.show_shortcut
-                    && let Some(sc) = self.common.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty())
+                    && let Some(sc) = &formatted_shortcut
                 {
-                    e = e.child(text(sc).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
+                    e = e.child(text(sc.clone()).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
                 }
-                e
+                (e, a11y_label)
             }
             // The button's edges spring on the label's own curve, so the padding holds while
             // the label grows or shrinks.
-            Label::Rolling(key) => e.motion(RollingText::SPRING).width_leads()
-                .child(RollingText::new(key, self.label).font(font).color(ink).build(k).a11y_hidden()),
-            Label::Custom(f) => e.child(f(font, ink).a11y_hidden()),
+            Label::Rolling(key) => {
+                let a11y_label = self.label.clone();
+                let e = e.motion(RollingText::SPRING).width_leads()
+                    .child(RollingText::new(key, self.label).font(font).color(ink).build(k).a11y_hidden());
+                (e, a11y_label)
+            }
+            Label::Custom(f) => (e.child(f(font, ink).a11y_hidden()), self.label),
         };
         if let Some(trail) = self.trailing {
             e = e.child(trail.build(icon_c, rolling));
         }
-        self.common.finish(k, e, Some(a11y_label), enabled, disabled_alpha)
+        self.common.finish_with_shortcut(k, e, Some(a11y_label), enabled, disabled_alpha, formatted_shortcut)
     }
 }
 

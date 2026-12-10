@@ -515,13 +515,15 @@ impl EmbedDamage {
         self.pending = true;
         let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
-        renderer.next_instances_with_prefix(rt.paint_count(), None, rt.upload_prefix_proof(false), &rt.instances);
+        let prefix_proof = rt.upload_prefix_proof(false);
+        renderer.next_instances_with_prefix(rt.paint_count(), None, prefix_proof, &rt.instances);
         renderer.arm_for_compositor(false);
         let in_place = !target.has_alpha && !images_changed && !target.has_compositor && !gpu.forces_whole_frames();
         let clear = rt.clear_color();
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
-        self.armed = match self.damage.plan(renderer.last_instances(), &rt.instances, target.size, clear, target.swap, atlas, rt.fade_stops(), in_place) {
+        let skip_prefix = renderer.damage_skip_prefix(prefix_proof, &rt.instances);
+        self.armed = match self.damage.plan_with_prefix(renderer.last_instances(), &rt.instances, target.size, clear, target.swap, atlas, rt.fade_stops(), in_place, skip_prefix) {
             crate::window::damage::Plan::All(_) => false,
             crate::window::damage::Plan::Part { draw, .. } => {
                 renderer.arm_damage_culled(

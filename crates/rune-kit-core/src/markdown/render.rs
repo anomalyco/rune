@@ -79,18 +79,34 @@ pub(super) enum Lead {
 }
 
 impl Lead {
+    #[cfg(test)]
     pub(super) fn marker(self) -> String {
+        self.copy_prefix(0)
+    }
+
+    /// Formats `cols` leading spaces followed by this item's marker into a single pre-sized buffer.
+    pub(super) fn copy_prefix(self, cols: usize) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(cols + self.width().max(6));
+        out.extend(std::iter::repeat_n(' ', cols));
         match self {
-            Lead::Bullet => "- ".into(),
-            Lead::Number(n) => format!("{n}. "),
-            Lead::Task(state) => format!("- {} ", state.marker()),
+            Lead::Bullet => out.push_str("- "),
+            Lead::Number(n) => {
+                write!(out, "{n}. ").ok();
+            }
+            Lead::Task(state) => {
+                out.push_str("- ");
+                out.push_str(state.marker());
+                out.push(' ');
+            }
         }
+        out
     }
 
     /// The columns a list nested in the item is indented by, past the item's own.
     pub(super) fn width(self) -> usize {
         match self {
-            Lead::Number(n) => n.to_string().len() + 2,
+            Lead::Number(n) => n.checked_ilog10().map_or(1, |d| d as usize + 1) + 2,
             _ => 2,
         }
     }

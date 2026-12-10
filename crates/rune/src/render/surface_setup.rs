@@ -154,8 +154,14 @@ impl Gpu {
     ) -> impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback> + use<> {
         let can_switch = crate::gpu::backend::native_instance(instance);
         let can_widen = Self::is_direct_driver_instance(instance);
+        #[cfg(target_os = "linux")]
+        let can_switch_gl = !can_widen && crate::gpu::backend::linux_lazy_gl_enabled() && Self::is_cached_vulkan_instance(instance);
         move |kind, allow_widen, reason| {
-            Self::next_instance_fallback(can_switch, can_widen && allow_widen, kind, reason)
+            let next = Self::next_instance_fallback(can_switch, can_widen && allow_widen, kind, reason);
+            #[cfg(target_os = "linux")]
+            return next.or_else(|| Self::linux_gl_instance_fallback(can_switch_gl, allow_widen, kind));
+            #[cfg(not(target_os = "linux"))]
+            next
         }
     }
 
@@ -439,15 +445,19 @@ impl Gpu {
         use crate::gpu::fallback::{self, Effect, Event, Failure, Policy, State};
         let mut widened = false;
         let mut refreshed_stale = false;
+        let mut tried_linux_gl = false;
         loop {
-            let (adapter, policy, compositor) = match Self::pick_first_adapter(
-                &instance,
-                surface_ref(&surface),
-                policy_override,
-                translucent,
-            ) {
-                Ok(picked) => picked,
+            let mut slot = Some(surface);
+            let picked = Self::pick_first_adapter_for_setup(
+                &mut instance, &mut slot, &mut tried_linux_gl, policy_override, translucent, &mut make_surface, &surface_ref,
+            );
+            let (adapter, policy, compositor) = match picked {
+                Ok(picked) => {
+                    surface = slot.expect("surface present after adapter pick");
+                    picked
+                }
                 Err(err) => {
+                    drop(slot);
                     if should_refresh_stale_instance(
                         refreshed_stale,
                         policy_override == Some(Policy::Pinned),
@@ -455,7 +465,6 @@ impl Gpu {
                         crate::gpu::health::instance_is_current(&instance),
                     ) {
                         refreshed_stale = true;
-                        drop(surface);
                         instance = Self::instance_for(wanted);
                         surface = make_surface(&instance).map_err(|message| {
                             SurfaceSetupError { kind: Failure::SurfaceCreate, message }
@@ -466,7 +475,6 @@ impl Gpu {
                         && Self::env_fallback_policy() == Policy::Automatic;
                     if !widened && let Some(next) = fallback_instance(err.kind, allow_widen, &err.message) {
                         widened = true;
-                        drop(surface);
                         instance = match next {
                             InstanceFallback::Widen(inst) | InstanceFallback::SwitchBackend(inst) => inst,
                         };
@@ -716,7 +724,8 @@ impl Gpu {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn log_surface_gpu(gpu: &Gpu) {
-        if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") {
+        static GPU_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *GPU_LOG.get_or_init(|| std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0")) {
             let label = crate::gpu::backend::describe(&gpu.device);
             match gpu.whole_frames_reason() {
                 Some(reason) => eprintln!("rune: a surface draws with {label} (whole frames: {reason})"),

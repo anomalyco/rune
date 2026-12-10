@@ -76,19 +76,24 @@ pub fn is_required_dioxus_version(version_output: &str) -> bool {
     if !is_any_dioxus_version(version_output) {
         return false;
     }
-    let lower = version_output.to_ascii_lowercase();
     // Match exact token `0.7.10` (avoiding e.g. `0.7.100`).
-    lower
+    version_output
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
         .any(|tok| {
-            tok == REQUIRED_DX_VERSION || tok.strip_prefix('v') == Some(REQUIRED_DX_VERSION)
+            tok.eq_ignore_ascii_case(REQUIRED_DX_VERSION)
+                || tok
+                    .strip_prefix(['v', 'V'])
+                    .is_some_and(|rest| rest.eq_ignore_ascii_case(REQUIRED_DX_VERSION))
         })
 }
 
 /// Returns `true` if `version_output` identifies any Dioxus CLI build (excluding unrelated
 /// binaries such as Deno's `dx`).
 pub fn is_any_dioxus_version(version_output: &str) -> bool {
-    version_output.to_ascii_lowercase().contains("dioxus")
+    version_output
+        .as_bytes()
+        .windows(b"dioxus".len())
+        .any(|window| window.eq_ignore_ascii_case(b"dioxus"))
 }
 
 /// Decides whether a `dx --version` string is accepted under the active pin policy.
@@ -104,10 +109,11 @@ pub fn accepts_version(version_output: &str, explicit_override: bool, unpinned: 
 
 /// Parses an env-var flag value for `RUNE_DX_UNPINNED` (`1`, `true`, `yes`, `on`).
 pub fn parse_unpinned_flag(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    let trimmed = value.trim();
+    trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
 }
 
 fn is_unpinned_env() -> bool {
@@ -119,14 +125,18 @@ fn is_unpinned_env() -> bool {
 fn read_version(path: &Path) -> String {
     match Command::new(path).arg("--version").output() {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stdout = stdout.trim();
             if !stdout.is_empty() {
                 stdout.lines().next().unwrap_or("").to_string()
-            } else if !stderr.is_empty() {
-                stderr.lines().next().unwrap_or("").to_string()
             } else {
-                format!("exit {}", out.status.code().unwrap_or(-1))
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stderr = stderr.trim();
+                if !stderr.is_empty() {
+                    stderr.lines().next().unwrap_or("").to_string()
+                } else {
+                    format!("exit {}", out.status.code().unwrap_or(-1))
+                }
             }
         }
         Err(err) => format!("failed to execute: {err}"),

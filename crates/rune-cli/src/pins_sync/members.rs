@@ -78,7 +78,7 @@ pub(super) fn parse_metadata_members(stdout: &[u8]) -> Result<Vec<PathBuf>, Stri
         .get("packages")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| "cargo metadata printed no packages".to_string())?;
-    let mut manifests = Vec::new();
+    let mut manifests = Vec::with_capacity(members.len());
     for package in packages {
         let id = package.get("id").and_then(JsonValue::as_str);
         let manifest = package.get("manifest_path").and_then(JsonValue::as_str);
@@ -165,14 +165,11 @@ fn string_array(item: Option<&Item>, what: &str) -> Result<Vec<String>, CliError
 }
 
 fn expand_member_dirs(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CliError> {
-    let normalized = pattern.replace('\\', "/");
-    let parts: Vec<&str> = normalized
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect();
-
     let mut dirs = vec![root.to_path_buf()];
-    for part in parts {
+    for part in pattern
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+    {
         let mut next = Vec::new();
         for dir in dirs {
             if part == "**" {
@@ -196,7 +193,7 @@ fn expand_member_dirs(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CliErr
         }
         dirs = next;
     }
-    dirs.sort();
+    dirs.sort_unstable();
     dirs.dedup();
     Ok(dirs)
 }
@@ -227,6 +224,6 @@ fn child_dirs(dir: &Path) -> Result<Vec<PathBuf>, CliError> {
             children.push(entry.path());
         }
     }
-    children.sort();
+    children.sort_unstable();
     Ok(children)
 }

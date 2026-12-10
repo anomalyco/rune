@@ -305,7 +305,7 @@ static NEXT_MENU: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 fn menu_message() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
     // SAFETY: the name is NUL-terminated.
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW("Rune::WindowMenu\0".encode_utf16().collect::<Vec<u16>>().as_ptr()) })
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::core::w!("Rune::WindowMenu")) })
 }
 
 unsafe extern "system" fn menu_procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, point: usize) -> LRESULT {

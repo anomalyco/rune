@@ -344,7 +344,7 @@ pub enum EffectPhase<'a, 'p> {
 pub type EffectBackdropHook<'h> = dyn FnMut(EffectPhase<'_, '_>, &EffectSite<'_>) + 'h;
 
 #[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchBind {
     Image(usize),
     Glyph(usize),

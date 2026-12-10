@@ -379,7 +379,7 @@ pub(crate) fn preferred_from(var: impl Fn(&str) -> Option<String>) -> Vec<String
     let names = var("LANGUAGE").unwrap_or_default();
     let singles = ["LC_ALL", "LC_MESSAGES", "LANG"].map(|name| var(name).unwrap_or_default());
     for raw in names.split(':').chain(singles.iter().map(String::as_str)) {
-        let base = raw.split(['.', '@']).next().unwrap_or("").trim();
+        let base = raw.split_once(['.', '@']).map_or(raw, |(b, _)| b).trim();
         if base.is_empty() || base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
             continue;
         }
@@ -419,7 +419,13 @@ pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<DictEntry> {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !path.is_file() {
+            let is_file = match entry.file_type() {
+                Ok(ft) if ft.is_file() => true,
+                Ok(ft) if ft.is_symlink() => path.is_file(),
+                Ok(_) => false,
+                Err(_) => path.is_file(),
+            };
+            if !is_file {
                 continue;
             }
             let slot = pairs.entry(stem.to_owned()).or_insert((None, None));

@@ -29,7 +29,7 @@ pub(crate) struct ItemBindCtx<'a, S: 'static> {
     pub index: usize,
     pub item_id: String,
     pub item_label: String,
-    pub drag_ids: Option<Rc<Vec<String>>>,
+    pub drag_ids: Option<Rc<[String]>>,
     pub draggable: bool,
     pub held: bool,
     pub is_kbd_lifted: bool,
@@ -333,7 +333,7 @@ struct ItemRef {
     index: usize,
     item_id: String,
     item_label: String,
-    drag_ids: Option<Rc<Vec<String>>>,
+    drag_ids: Option<Rc<[String]>>,
 }
 
 fn attach_blur_cancel<S: 'static>(slot: El, ctx: &Rc<DragHandlers<S>>, item: &Rc<ItemRef>) -> El {

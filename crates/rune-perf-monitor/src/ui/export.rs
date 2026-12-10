@@ -10,8 +10,8 @@ use crate::json_fmt::write_json_str;
 use crate::ui::PerfAttribution;
 use crate::ui::format::{
     capture_label, format_1, format_2, format_activity, format_alloc_mean, format_bin_range,
-    format_bytes_gauge, format_bytes_mb, format_cache_pct, format_rest_drop_mb, format_signed_rate,
-    format_span_us, stage_pretty_label,
+    format_cache_pct, stage_pretty_label, write_bytes_gauge, write_bytes_mb, write_rest_drop_mb,
+    write_signed_rate, write_span_us,
 };
 use crate::ui::snapshot::{
     BinMetrics, PanelSnapshot, PrimaryMemoryKind, ProcessStatus, is_heap_exceeding_primary,
@@ -117,74 +117,64 @@ fn write_summary_text(
                 let pm = primary_memory(latest, is_windows);
                 let bd = memory_breakdown(&pm);
                 let heap_u64 = latest.heap_live_bytes.and_then(|b| u64::try_from(b).ok());
-                let heap_str = match bd {
-                    Some(b) => format!("{} ({}%)", format_bytes_mb(heap_u64, false), b.heap_pct),
-                    None => format_bytes_mb(heap_u64, false),
-                };
-                let slope = snap
-                    .process
-                    .slope_mb_per_sec()
-                    .map_or_else(|| "n/a".to_owned(), |r| format_signed_rate(Some(r), true));
                 let non_rss = pm.kind != PrimaryMemoryKind::Rss;
-                let mut parts = vec![format!(
-                    "{} {}",
-                    pm.label.to_ascii_lowercase(),
-                    format_bytes_mb(pm.bytes, false)
-                )];
+                out.push_str("process: ");
+                for ch in pm.label.chars() {
+                    out.push(ch.to_ascii_lowercase());
+                }
+                out.push(' ');
+                write_bytes_mb(out, pm.bytes, false);
                 if pm.kind == PrimaryMemoryKind::PrivateWs {
-                    parts.push(format!("rss {}", format_bytes_mb(pm.rss_bytes, false)));
+                    out.push_str(" | rss ");
+                    write_bytes_mb(out, pm.rss_bytes, false);
                     if pm.peak_bytes.is_some() {
-                        parts.push(format!("rssPeak {}", format_bytes_mb(pm.peak_bytes, false)));
+                        out.push_str(" | rssPeak ");
+                        write_bytes_mb(out, pm.peak_bytes, false);
                     }
                     if pm.shared_bytes.is_some() {
-                        parts.push(format!(
-                            "sharedWs ~{}",
-                            format_bytes_mb(pm.shared_bytes, false)
-                        ));
+                        out.push_str(" | sharedWs ~");
+                        write_bytes_mb(out, pm.shared_bytes, false);
                     }
                     if pm.commit_bytes.is_some() {
-                        parts.push(format!(
-                            "commit {}",
-                            format_bytes_mb(pm.commit_bytes, false)
-                        ));
+                        out.push_str(" | commit ");
+                        write_bytes_mb(out, pm.commit_bytes, false);
                     }
                 } else {
                     if pm.peak_bytes.is_some() {
-                        parts.push(format!("peak {}", format_bytes_mb(pm.peak_bytes, false)));
+                        out.push_str(" | peak ");
+                        write_bytes_mb(out, pm.peak_bytes, false);
                     }
-                    parts.push(format!(
-                        "{} {}",
-                        pm.secondary_label.to_ascii_lowercase(),
-                        format_bytes_mb(pm.secondary_bytes, false)
-                    ));
+                    out.push_str(" | ");
+                    for ch in pm.secondary_label.chars() {
+                        out.push(ch.to_ascii_lowercase());
+                    }
+                    out.push(' ');
+                    write_bytes_mb(out, pm.secondary_bytes, false);
                 }
-                parts.push(format!("heap {heap_str}"));
+                out.push_str(" | heap ");
+                write_bytes_mb(out, heap_u64, false);
                 if let Some(b) = bd {
+                    write!(out, " ({}%)", b.heap_pct)?;
                     let key = if pm.kind == PrimaryMemoryKind::PrivateWs {
                         "nonHeapPrivate"
                     } else {
                         "overhead"
                     };
-                    parts.push(format!(
-                        "{key} {} ({}%)",
-                        format_bytes_mb(Some(b.non_heap_bytes), false),
-                        b.overhead_pct
-                    ));
+                    write!(out, " | {key} ")?;
+                    write_bytes_mb(out, Some(b.non_heap_bytes), false);
+                    write!(out, " ({}%)", b.overhead_pct)?;
                 } else if is_heap_exceeding_primary(&pm) {
-                    parts.push("heapExceedsResident true".to_owned());
+                    out.push_str(" | heapExceedsResident true");
                 }
-                parts.push(format!(
-                    "{} {slope}",
-                    if non_rss { "rssSlope" } else { "slope" }
-                ));
+                out.push_str(if non_rss { " | rssSlope " } else { " | slope " });
+                match snap.process.slope_mb_per_sec() {
+                    Some(r) => write_signed_rate(out, Some(r), true),
+                    None => out.push_str("n/a"),
+                }
                 if let Some(drop_mb) = snap.process.rest_drop_mb() {
-                    parts.push(format!(
-                        "{} {}",
-                        if non_rss { "rssRest" } else { "rest" },
-                        format_rest_drop_mb(drop_mb)
-                    ));
+                    out.push_str(if non_rss { " | rssRest " } else { " | rest " });
+                    write_rest_drop_mb(out, drop_mb);
                 }
-                write!(out, "process: {}", parts.join(" | "))?;
             } else {
                 out.write_str("process: waiting")?;
             }
@@ -196,24 +186,21 @@ fn write_summary_text(
         for sp in attribution.spans {
             match sp.stage {
                 Some(stage) => {
-                    write!(
-                        out,
-                        " {stage}/{}={}",
-                        sp.name,
-                        format_span_us(sp.duration_us)
-                    )?;
+                    write!(out, " {stage}/{}=", sp.name)?;
                 }
                 None => {
-                    write!(out, " {}={}", sp.name, format_span_us(sp.duration_us))?;
+                    write!(out, " {}=", sp.name)?;
                 }
             }
+            write_span_us(out, sp.duration_us);
         }
     }
 
     if !attribution.gauges.is_empty() {
         out.write_str("\ngauges:")?;
         for g in attribution.gauges {
-            write!(out, " {}={}", g.name, format_bytes_gauge(g.bytes))?;
+            write!(out, " {}=", g.name)?;
+            write_bytes_gauge(out, g.bytes);
         }
     }
 

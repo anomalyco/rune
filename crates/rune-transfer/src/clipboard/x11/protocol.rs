@@ -490,8 +490,9 @@ impl X11State {
         let Some((_, raw)) = self.convert_and_read(selection, self.atoms.targets, 64 * 1024) else {
             return Vec::new();
         };
-        let mut names = Vec::new();
-        for &chunk in raw.as_chunks::<4>().0 {
+        let chunks = raw.as_chunks::<4>().0;
+        let mut names = Vec::with_capacity(chunks.len());
+        for &chunk in chunks {
             let atom = u32::from_ne_bytes(chunk);
             if let Some(name) = self.atom_name(atom) {
                 names.push(name);

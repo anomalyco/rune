@@ -154,37 +154,25 @@ impl MacPopupBackend {
 
         // Drive explicit `PanelLifecycle` teardown strictly in order:
         // `DropGpuSurface` -> `DetachChildWindow` (if attached) -> `OrderOutAndClosePanel`.
-        let mut effects: Vec<PanelEffect> =
-            lifecycle::step(&mut entry.lifecycle, PanelEvent::BeginClose)
-                .into_iter()
-                .collect();
-        while let Some(effect) = effects.pop() {
-            match effect {
+        let mut effects = lifecycle::step(&mut entry.lifecycle, PanelEvent::BeginClose);
+        while let Some(effect) = effects.into_iter().next() {
+            effects = match effect {
                 PanelEffect::DropGpuSurface => {
                     if let Some(mut surface) = entry.surface.take() {
                         surface.teardown();
                     }
-                    effects.extend(lifecycle::step(
-                        &mut entry.lifecycle,
-                        PanelEvent::SurfaceDropped,
-                    ));
+                    lifecycle::step(&mut entry.lifecycle, PanelEvent::SurfaceDropped)
                 }
                 PanelEffect::DetachChildWindow => {
                     entry.panel.detach_from_parent(&entry.parent_window);
-                    effects.extend(lifecycle::step(
-                        &mut entry.lifecycle,
-                        PanelEvent::ChildDetached,
-                    ));
+                    lifecycle::step(&mut entry.lifecycle, PanelEvent::ChildDetached)
                 }
                 PanelEffect::OrderOutAndClosePanel => {
                     entry.panel.order_out_and_close();
-                    effects.extend(lifecycle::step(
-                        &mut entry.lifecycle,
-                        PanelEvent::PanelClosed,
-                    ));
+                    lifecycle::step(&mut entry.lifecycle, PanelEvent::PanelClosed)
                 }
-                _ => {}
-            }
+                _ => crate::machine::Effects::none(),
+            };
         }
         debug_assert!(entry.surface.is_none());
         debug_assert!(entry.lifecycle.is_closed());
@@ -537,8 +525,7 @@ impl PopupBackend for MacPopupBackend {
     }
 
     fn shutdown(&mut self) {
-        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
-        for id in ids {
+        while let Some(id) = self.order.pop() {
             self.run_close_lifecycle(id);
         }
         self.monitors = None;

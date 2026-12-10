@@ -333,6 +333,7 @@ impl CaptureRecorder {
     fn prune_ids(&mut self) {
         let mut keep = HashSet::default();
         if let Some(s) = &self.last_semantic {
+            keep.reserve(s.nodes.len());
             for n in &s.nodes {
                 keep.insert(n.id);
             }

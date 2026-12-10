@@ -5,6 +5,8 @@
 //! and embedded JS/TS expression on its exact 1:1 original source line so stack traces and error
 //! cards point directly to the author's `.tsx` / `.jsx` line.
 
+use std::borrow::Cow;
+
 use oxc_ast::ast::{
     Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement,
     JSXElementName, JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
@@ -43,12 +45,8 @@ impl Collector<'_> {
     }
 }
 
-fn replace_jsx(collector: &mut Collector<'_>, span: Span, mut lowered: String) {
-    let start = span.start as usize;
-    if start > 0 && is_ident_continue(collector.source.as_bytes()[start - 1]) {
-        lowered.insert(0, ' ');
-    }
-    collector.replace(start, span.end as usize, lowered);
+fn replace_jsx(collector: &mut Collector<'_>, span: Span, lowered: String) {
+    collector.replace(span.start as usize, span.end as usize, lowered);
 }
 
 /// Lowers a JSX element into `__rune_jsx(...)` while preserving 1:1 line numbers across its span.
@@ -81,13 +79,17 @@ struct Emitter<'c, 's> {
 
 impl<'c, 's> Emitter<'c, 's> {
     fn new(collector: &'c mut Collector<'s>, root_start: usize) -> Self {
+        let mut out = String::with_capacity(64);
+        if root_start > 0 && is_ident_continue(collector.source.as_bytes()[root_start - 1]) {
+            out.push(' ');
+        }
         Emitter {
             collector,
             root_start,
             scanned_pos: root_start,
             scanned_newlines: 0,
             emitted_newlines: 0,
-            out: String::with_capacity(64),
+            out,
         }
     }
 
@@ -181,7 +183,8 @@ impl<'c, 's> Emitter<'c, 's> {
                     match &attr.value {
                         None => self.out.push_str("true"),
                         Some(JSXAttributeValue::StringLiteral(s)) => {
-                            let decoded = decode_jsx_entities(&str_lit(s));
+                            let lit = str_lit(s);
+                            let decoded = decode_jsx_entities(&lit);
                             self.out.push_str(&js_string_literal(&decoded));
                         }
                         Some(JSXAttributeValue::ExpressionContainer(c)) => {
@@ -302,7 +305,7 @@ fn emit_attr_key(name: &JSXAttributeName<'_>, out: &mut String) {
 
 /// Collapses multi-line indentation in JSX text children following the React/Babel JSX spec,
 /// then decodes JSX HTML character entities. Returns `None` if the result is empty.
-fn clean_jsx_text(raw: &str) -> Option<String> {
+fn clean_jsx_text(raw: &str) -> Option<Cow<'_, str>> {
     if !raw.contains(['\n', '\r', '\t']) {
         return (!raw.is_empty()).then(|| decode_jsx_entities(raw));
     }
@@ -311,22 +314,18 @@ fn clean_jsx_text(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
     let mut wrote_any = false;
     for (i, line) in lines.into_iter().enumerate() {
+        let owned;
         let mut s = if line.contains('\t') {
-            line.replace('\t', " ")
+            owned = line.replace('\t', " ");
+            owned.as_str()
         } else {
-            line.to_owned()
+            line
         };
         if i > 0 {
-            let trimmed = s.trim_start_matches(' ');
-            if trimmed.len() != s.len() {
-                s = trimmed.to_owned();
-            }
+            s = s.trim_start_matches(' ');
         }
         if i < last {
-            let trimmed = s.trim_end_matches(' ');
-            if trimmed.len() != s.len() {
-                s.truncate(trimmed.len());
-            }
+            s = s.trim_end_matches(' ');
         }
         if s.is_empty() {
             continue;
@@ -334,10 +333,10 @@ fn clean_jsx_text(raw: &str) -> Option<String> {
         if wrote_any {
             out.push(' ');
         }
-        out.push_str(&decode_jsx_entities(&s));
+        out.push_str(&decode_jsx_entities(s));
         wrote_any = true;
     }
-    wrote_any.then_some(out)
+    wrote_any.then_some(Cow::Owned(out))
 }
 
 fn split_jsx_lines(raw: &str) -> Vec<&str> {
@@ -369,9 +368,9 @@ fn split_jsx_lines(raw: &str) -> Vec<&str> {
 
 /// Decodes standard JSX HTML character references (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
 /// `&nbsp;`, numeric `&#ddd;`, and hex `&#xhhh;`). Unknown references pass through unchanged.
-fn decode_jsx_entities(s: &str) -> String {
+fn decode_jsx_entities(s: &str) -> Cow<'_, str> {
     if !s.contains('&') {
-        return s.to_owned();
+        return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -390,7 +389,7 @@ fn decode_jsx_entities(s: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 fn decode_entity(name: &str) -> Option<char> {

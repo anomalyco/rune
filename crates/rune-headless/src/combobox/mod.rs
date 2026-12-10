@@ -205,23 +205,43 @@ pub fn combobox_option_key(key: &str, option_id: &str) -> String {
 ///
 /// Expects `query` to already be lowercased (see [`filter_combobox_options`]).
 pub fn score_combobox_match(query: &str, value: &str) -> Option<i32> {
-    let needle: Vec<_> = query.chars().collect();
-    let mut n = 0;
+    if query.is_ascii() && value.is_ascii() {
+        let needle = query.as_bytes();
+        let mut n = 0;
+        let mut score = 0;
+        let mut previous = false;
+        let mut boundary = true;
+        for &b in value.as_bytes() {
+            let c = b.to_ascii_lowercase();
+            if n < needle.len() && c == needle[n] {
+                score += 10 + if previous { 12 } else { 0 } + if boundary { 8 } else { 0 };
+                previous = true;
+                n += 1;
+            } else {
+                previous = false;
+                score -= 1;
+            }
+            boundary = !c.is_ascii_alphanumeric();
+        }
+        return (n == needle.len()).then_some(score);
+    }
+    let mut needle = query.chars();
+    let mut expected = needle.next();
     let mut score = 0;
     let mut previous = false;
     let mut boundary = true;
     for c in value.to_lowercase().chars() {
-        if n < needle.len() && c == needle[n] {
+        if expected == Some(c) {
             score += 10 + if previous { 12 } else { 0 } + if boundary { 8 } else { 0 };
             previous = true;
-            n += 1;
+            expected = needle.next();
         } else {
             previous = false;
             score -= 1;
         }
         boundary = !c.is_alphanumeric();
     }
-    (n == needle.len()).then_some(score)
+    expected.is_none().then_some(score)
 }
 
 /// Filters and ranks `options` using [`score_combobox_match`] over `label` and `detail`.
@@ -242,7 +262,7 @@ pub fn filter_combobox_options(options: &[ComboboxOption], query: &str) -> Vec<u
                 .map(|s| (i, s))
         })
         .collect();
-    matches.sort_by_key(|(i, s)| (Reverse(*s), *i));
+    matches.sort_unstable_by_key(|&(i, s)| (Reverse(s), i));
     matches.into_iter().map(|(i, _)| i).collect()
 }
 
@@ -320,8 +340,8 @@ pub fn handle_combobox_search_key(
         }
         return ComboboxKeyOutcome::Handled;
     }
-    let choices = filter.apply(options, &state.search.text);
-    let enabled: Vec<_> = choices.into_iter().filter(|&i| !options[i].disabled).collect();
+    let mut enabled = filter.apply(options, &state.search.text);
+    enabled.retain(|&i| !options[i].disabled);
     let active = state.active_index(options, &enabled);
     match action {
         NavAction::Activate => {

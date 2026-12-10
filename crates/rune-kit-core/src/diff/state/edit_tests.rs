@@ -50,7 +50,11 @@ fn sample() -> DiffState {
 
 fn caret_row(s: &DiffState, file: usize) -> Row {
     let key = format!("df{file}.edit");
-    let r = s.keys.iter().position(|k| k == &key).unwrap_or_else(|| panic!("missing edit key {key}"));
+    let r = s
+        .keys
+        .iter()
+        .position(|k| k.format_buf().as_str() == key)
+        .unwrap_or_else(|| panic!("missing edit key {key}"));
     s.rows[r]
 }
 
@@ -149,7 +153,7 @@ fn start_edit_opens_ranges_recomputes_diff_and_stop_edit_commits() {
     assert!(s.edit_line().is_none());
     assert!(s.edit_key().is_none());
     assert!(s.edit_field_opt().is_none());
-    assert!(!s.keys.iter().any(|k| k.ends_with(".edit")));
+    assert!(!s.keys.iter().any(|k| k.format_buf().as_str().ends_with(".edit")));
     assert_eq!(s.files()[0].text(Side::New), Some(expected.as_str()));
 }
 

@@ -238,11 +238,10 @@ impl PaintKeep {
         #[cfg(not(test))]
         let allowed = false;
         if !allowed {
-            let env = rune_core::env::var("RUNE_PAINT_KEEP_STRICT");
-            if should_panic_on_mismatch(self.strict_check, cfg!(test), env.as_deref()) {
-                panic!(
-                    "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
-                );
+            static STRICT_ENV: std::sync::OnceLock<Option<Box<str>>> = std::sync::OnceLock::new();
+            let env = STRICT_ENV.get_or_init(|| rune_core::env::var("RUNE_PAINT_KEEP_STRICT").map(String::into_boxed_str)).as_deref();
+            if should_panic_on_mismatch(self.strict_check, cfg!(test), env) {
+                panic!("rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)");
             }
         }
     }
@@ -250,13 +249,21 @@ impl PaintKeep {
 
 fn disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("RUNE_PAINT_KEEP").is_some_and(|v| v == "0"))
+    *OFF.get_or_init(|| rune_core::env::var_os("RUNE_PAINT_KEEP").is_some_and(|v| v == "0"))
 }
 
-fn logging() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RUNE_PAINT_KEEP_LOG").is_some_and(|v| v != "0"))
+fn log_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match rune_core::env::var_os("RUNE_PAINT_KEEP_LOG") {
+        None => 0,
+        Some(v) if v == "0" => 0,
+        Some(v) if v == "2" => 2,
+        Some(_) => 1,
+    })
 }
+
+#[inline]
+fn logging() -> bool { log_level() != 0 }
 
 #[inline(always)]
 fn bits(h: &mut rune_motion::Fx, v: &[f32]) {
@@ -430,7 +437,7 @@ impl RuntimeCore {
             if logging() {
                 let why = if !fit { 0 } else if o == NONE { 1 } else if k.moved_at[i] { 2 } else if k.prev[o as usize].epoch != self.tree.nodes[i].epoch { 3 } else if k.prev[o as usize].own != own { 4 } else { 5 };
                 k.why[why] += 1;
-                if (why == 2 || why == 3) && std::env::var_os("RUNE_PAINT_KEEP_LOG").is_some_and(|v| v == "2") {
+                if (why == 2 || why == 3) && log_level() == 2 {
                     eprintln!("rune: paint keep:   {} {}", if why == 2 { "moved" } else { "rebuilt" }, self.tree.nodes[i].path);
                 }
             }

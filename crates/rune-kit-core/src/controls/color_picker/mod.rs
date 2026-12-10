@@ -299,8 +299,8 @@ impl ColorPicker {
             .child(thumb("square-thumb", hsv.s * w, (1.0 - hsv.v) * h));
         let square = picker.wire_plane(k.focus_ring(square, 2.0, 2.0));
 
-        let hue_stops: Vec<(f32, Color)> =
-            (0..=6).map(|i| (i as f32 / 6.0, Hsv { h: i as f32 * 60.0, s: 1.0, v: 1.0 }.to_color())).collect();
+        let hue_stops: [(f32, Color); 7] =
+            std::array::from_fn(|i| (i as f32 / 6.0, Hsv { h: i as f32 * 60.0, s: 1.0, v: 1.0 }.to_color()));
         let hue = el()
             .key("hue")
             .size(w, STRIP_H)
@@ -337,10 +337,10 @@ impl ColorPicker {
 
         if !self.swatches.is_empty() {
             let n = self.swatches.len();
-            let current = hsv.hex();
+            let current = hsv.to_srgb8();
             let mut group = picker.wire_swatch_group(row().key("swatches").gap(6.0).w(w).flex_wrap());
             for (i, sw) in self.swatches.into_iter().enumerate() {
-                let chosen = sw.hex() == current;
+                let chosen = sw.to_srgb8() == current;
                 let mut e = el()
                     .key(format!("swatch{i}"))
                     .size(SWATCH, SWATCH)

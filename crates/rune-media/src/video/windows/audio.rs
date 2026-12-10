@@ -46,7 +46,8 @@ pub(super) struct Clock {
 impl Clock {
     pub(super) fn set(&self, anchor: Option<Anchor>) {
         *lock(&self.anchor) = anchor;
-        if let Some(wake) = lock(&self.wake).clone() {
+        let wake = lock(&self.wake).clone();
+        if let Some(wake) = wake {
             signal_event(&wake);
         }
     }
@@ -65,14 +66,20 @@ impl Clock {
     }
 
     fn set_wake(&self, wake: Arc<OwnedEvent>) {
-        *lock(&self.wake) = Some(wake);
+        let prev = lock(&self.wake).replace(wake);
+        drop(prev);
     }
 
     fn clear_wake(&self, wake: &Arc<OwnedEvent>) {
-        let mut slot = lock(&self.wake);
-        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, wake)) {
-            *slot = None;
-        }
+        let prev = {
+            let mut slot = lock(&self.wake);
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, wake)) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(prev);
     }
 }
 
@@ -115,7 +122,8 @@ impl Queue {
     /// Forgets queued sound (a seek) and wakes the sound thread immediately to flush WASAPI.
     pub(super) fn flush(&self) {
         lock(&self.feed).flush();
-        if let Some(wake) = lock(&self.wake).clone() {
+        let wake = lock(&self.wake).clone();
+        if let Some(wake) = wake {
             signal_event(&wake);
         }
     }
@@ -139,14 +147,20 @@ impl Queue {
     }
 
     fn set_wake(&self, wake: Arc<OwnedEvent>) {
-        *lock(&self.wake) = Some(wake);
+        let prev = lock(&self.wake).replace(wake);
+        drop(prev);
     }
 
     fn clear_wake(&self, wake: &Arc<OwnedEvent>) {
-        let mut slot = lock(&self.wake);
-        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, wake)) {
-            *slot = None;
-        }
+        let prev = {
+            let mut slot = lock(&self.wake);
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, wake)) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(prev);
     }
 }
 
@@ -261,12 +275,15 @@ impl Drop for Output {
                 feed.stream = feed.stream.wrapping_add(1);
             }
         }
-        {
+        let prev_wake = {
             let mut slot = lock(&self.queue_wake);
             if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.wake)) {
-                *slot = None;
+                slot.take()
+            } else {
+                None
             }
-        }
+        };
+        drop(prev_wake);
         self.clock.clear_wake(&self.wake);
         signal_event(&self.wake);
     }

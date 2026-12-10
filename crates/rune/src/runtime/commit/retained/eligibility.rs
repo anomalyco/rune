@@ -725,7 +725,7 @@ impl RuntimeCore {
             });
             drop(m);
             self.commit.state_unchanged = saved_unchanged;
-            warnings.sort();
+            warnings.sort_unstable();
             warnings
         }
     }

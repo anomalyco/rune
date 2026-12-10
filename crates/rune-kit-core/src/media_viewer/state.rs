@@ -2,6 +2,7 @@
 //! playhead, normalized `[0.0, 1.0]` annotation store with undo/redo, and frame ghosting.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 
 use rune::{Color, LiveShape, Shape};
 
@@ -54,7 +55,7 @@ pub struct MediaViewerState {
     pub(super) active_draw_origin: Option<NormPoint>,
     pub(super) eraser_preview: Option<(MediaSlot, NormPoint)>,
     pub(super) erase_snapshot: Option<Vec<AnnotationStroke>>,
-    pub(super) undo_stack: Vec<Vec<AnnotationStroke>>,
+    pub(super) undo_stack: VecDeque<Vec<AnnotationStroke>>,
     pub(super) redo_stack: Vec<Vec<AnnotationStroke>>,
     pub(super) next_annotation_id: u64,
     pub(super) phase: MediaViewerPhase,
@@ -120,7 +121,7 @@ impl MediaViewerState {
             active_draw_origin: None,
             eraser_preview: None,
             erase_snapshot: None,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             next_annotation_id: 1,
             phase: MediaViewerPhase::Idle,
@@ -580,7 +581,7 @@ impl MediaViewerState {
 
     /// Undoes the previous annotation edit. Returns `true` if state changed.
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
         self.redo_stack.push(std::mem::replace(&mut self.annotations, prev));
@@ -593,7 +594,7 @@ impl MediaViewerState {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(std::mem::replace(&mut self.annotations, next));
+        self.undo_stack.push_back(std::mem::replace(&mut self.annotations, next));
         self.sync_live_shapes();
         true
     }
@@ -604,9 +605,9 @@ impl MediaViewerState {
 
     pub(super) fn push_undo_snapshot_value(&mut self, snapshot: Vec<AnnotationStroke>) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
-        self.undo_stack.push(snapshot);
+        self.undo_stack.push_back(snapshot);
         self.redo_stack.clear();
     }
 }

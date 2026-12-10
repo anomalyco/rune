@@ -424,8 +424,9 @@ fn step_loaded(
             loaded.set_frame(next_frame);
             if let Some(jump_id) = loaded
                 .analysis
-                .suspicious_at_retained(next_frame)
-                .into_iter()
+                .suspicious_frames()
+                .iter()
+                .filter(|s| s.retained_frame == Some(next_frame))
                 .find_map(|s| match &s.kind {
                     SuspiciousKind::GeometryJump { element_ids, .. } => {
                         element_ids.first().copied()

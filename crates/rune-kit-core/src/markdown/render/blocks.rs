@@ -763,9 +763,9 @@ fn item_label(blocks: &[Block]) -> String {
     let mut out = String::new();
     for b in blocks {
         let text = match b {
-            Block::Para(inl) | Block::Heading(_, inl) => unpadded(&inl.text),
-            Block::Code(s) | Block::Diff(s) | Block::Mermaid(s) => s.clone(),
-            Block::Image { alt, .. } => alt.clone(),
+            Block::Para(inl) | Block::Heading(_, inl) => unpadded_cow(&inl.text),
+            Block::Code(s) | Block::Diff(s) | Block::Mermaid(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            Block::Image { alt, .. } => std::borrow::Cow::Borrowed(alt.as_str()),
             _ => continue,
         };
         if !text.is_empty() {

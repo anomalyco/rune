@@ -16,6 +16,7 @@
 //! the committed manifest when the rev is not the checkout's `HEAD`); otherwise the Rune root
 //! `Cargo.toml` at the target rev is fetched with a shallow, blob-filtered git fetch.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -325,7 +326,7 @@ fn normalize_rev(rev: &str) -> Result<String, CliError> {
 
 fn sorted_patches(patches: &[String]) -> Vec<String> {
     let mut sorted = patches.to_vec();
-    sorted.sort();
+    sorted.sort_unstable();
     sorted.dedup();
     sorted
 }
@@ -335,11 +336,12 @@ fn read_text(path: &Path) -> Result<String, CliError> {
         .map_err(|err| CliError::new(format!("failed to read {}: {err}", path.display())))
 }
 
-fn display_relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+fn display_relative<'a>(root: &Path, path: &'a Path) -> Cow<'a, str> {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    match rel.to_string_lossy() {
+        Cow::Borrowed(s) if !s.contains('\\') => Cow::Borrowed(s),
+        lossy => Cow::Owned(lossy.replace('\\', "/")),
+    }
 }
 
 fn short_rev(rev: &str) -> &str {

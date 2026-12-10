@@ -106,7 +106,10 @@ impl TimelineState {
 
     /// Collects all enabled snap candidates (excluding `exclude_clip` itself).
     pub fn collect_snap_candidates(&self, exclude_clip: &ClipId) -> Vec<SnapCandidate> {
-        let mut out = Vec::new();
+        let cap = usize::from(self.snap.snap_to_playhead)
+            + if self.snap.snap_to_markers { self.markers.len() } else { 0 }
+            + if self.snap.snap_to_clips { self.clips.len().saturating_mul(2) } else { 0 };
+        let mut out = Vec::with_capacity(cap);
         if self.snap.snap_to_playhead {
             out.push(SnapCandidate { frame: self.playhead, source: SnapSource::Playhead });
         }

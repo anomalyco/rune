@@ -172,7 +172,7 @@ where
     }
     if let Some(pci) = compositor {
         let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
-        enumerated = Some(infos.iter().filter(|(info, _)| info.device_type != wgpu::DeviceType::Cpu).count());
+        enumerated = Some(infos.iter().filter(|(info, _)| !crate::fallback::is_software_adapter(info)).count());
         if let Some(index) = by_pci(pci, infos) {
             return Ok((adapters.swap_remove(index), Reason::Compositor, enumerated));
         }
@@ -181,7 +181,7 @@ where
     let displays = displays();
     if !displays.is_empty() {
         let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
-        enumerated = Some(infos.iter().filter(|(info, _)| info.device_type != wgpu::DeviceType::Cpu).count());
+        enumerated = Some(infos.iter().filter(|(info, _)| !crate::fallback::is_software_adapter(info)).count());
         if let Some(index) = by_display(&displays, infos) {
             let reason = if has_surface || presented { Reason::Display } else { Reason::WindowGpu };
             return Ok((adapters.swap_remove(index), reason, enumerated));
@@ -265,19 +265,31 @@ fn check_software_device_type(device_type: wgpu::DeviceType) -> Result<(), Strin
 }
 
 fn request(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, power_preference: wgpu::PowerPreference) -> Result<wgpu::Adapter, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(adapter) = crate::fallback::pick_linux_ranked(instance, surface, power_preference) {
+        return Ok(adapter);
+    }
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference,
-        force_fallback_adapter: false,
-        compatible_surface: surface,
-        apply_limit_buckets: false,
+        power_preference, force_fallback_adapter: false, compatible_surface: surface, apply_limit_buckets: false,
     }))
     .map_err(|error| format!("no GPU adapter: {error}"))
 }
 
-/// The first usable adapter whose name contains `name`, ignoring case.
+/// Whether `haystack` contains `needle` ignoring case, without allocating on ASCII inputs.
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() { return true; }
+    if haystack.is_ascii() && needle.is_ascii() {
+        return haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// The best usable adapter whose name contains `name`, ignoring case (primary backends before GL).
 fn by_name(name: &str, adapters: &[(wgpu::AdapterInfo, bool)]) -> Option<usize> {
-    let name = name.to_lowercase();
-    adapters.iter().position(|(info, usable)| *usable && info.name.to_lowercase().contains(&name))
+    adapters.iter().enumerate()
+        .filter(|(_, (info, usable))| *usable && contains_ignore_case(&info.name, name))
+        .min_by_key(|(i, (info, _))| (crate::fallback::backend_rank(info.backend), *i))
+        .map(|(i, _)| i)
 }
 
 /// The usable adapter on PCI device `pci`, Vulkan first.
@@ -375,14 +387,14 @@ mod dxgi {
             String::from_utf16_lossy(&d.Description[..len])
         };
         if let Some(wanted) = rune_core::env::var("WGPU_ADAPTER_NAME") {
-            let wanted_lower = wanted.to_lowercase();
             // Software adapters too: `Microsoft Basic Render Driver` names WARP. Try every match
             // in DXGI order: headless Windows lists a non-software WARP entry that `expose_adapter`
             // rejects before the real software WARP adapter, and multi-adapter matches should skip
             // unusable ones just like `by_name`.
             let mut tried = Vec::new();
-            for (adapter, desc) in all.iter().filter(|(_, d)| description(d).to_lowercase().contains(&wanted_lower)) {
+            for (adapter, desc) in &all {
                 let label = description(desc);
+                if !super::contains_ignore_case(&label, &wanted) { continue; }
                 without_patch::UNPATCHED.with(|unpatched| unpatched.set(false));
                 // SAFETY: `adapter` comes from a DXGI factory in this process, as `expose_adapter` asks.
                 let Some(exposed) = (unsafe { hal.expose_adapter(adapter) }) else {
@@ -499,7 +511,7 @@ mod dxgi {
 /// primary display's first) that has one.
 fn by_display(displays: &[(u32, u32)], adapters: &[(wgpu::AdapterInfo, bool)]) -> Option<usize> {
     displays.iter().find_map(|ids| {
-        adapters.iter().position(|(info, usable)| *usable && info.device_type != wgpu::DeviceType::Cpu && (info.vendor, info.device) == *ids)
+        adapters.iter().position(|(info, usable)| *usable && !crate::fallback::is_software_adapter(info) && (info.vendor, info.device) == *ids)
     })
 }
 
@@ -523,11 +535,7 @@ pub(crate) const fn is_hardware_dxgi_adapter(vendor_id: u32, device_id: u32, sof
 /// at least one hardware adapter.
 #[doc(hidden)]
 pub fn has_hardware_dxgi_in(adapters: &[(u32, u32, bool)]) -> bool {
-    adapters
-        .iter()
-        .any(|&(vendor_id, device_id, software_flag)| {
-            is_hardware_dxgi_adapter(vendor_id, device_id, software_flag)
-        })
+    adapters.iter().any(|&(v, d, sw)| is_hardware_dxgi_adapter(v, d, sw))
 }
 
 /// Zero-device DXGI check on Windows: returns `Some(true)` if any hardware DXGI adapter exists
@@ -675,12 +683,10 @@ pub fn compositor_device_from_dev_t(dev: u64) -> Option<CompositorDevice> {
 #[cfg(target_os = "linux")]
 pub fn compositor_device() -> Option<CompositorDevice> {
     static DEVICE: std::sync::OnceLock<Option<CompositorDevice>> = std::sync::OnceLock::new();
-    DEVICE
-        .get_or_init(|| {
-            let (major, minor) = dev_numbers(&dmabuf::main_device()?)?;
-            compositor_device_from_numbers(major, minor)
-        })
-        .clone()
+    DEVICE.get_or_init(|| {
+        let (major, minor) = dev_numbers(&dmabuf::main_device()?)?;
+        compositor_device_from_numbers(major, minor)
+    }).clone()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -716,12 +722,12 @@ fn dev_numbers(bytes: &[u8]) -> Option<(u32, u32)> {
 /// None for a device that isn't on PCI.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pci_address(link: &std::path::Path) -> Option<String> {
-    let name = link.file_name()?.to_str()?.to_ascii_lowercase();
+    let name = link.file_name()?.to_str()?;
     let (domain, rest) = name.split_once(':')?;
     let (bus, rest) = rest.split_once(':')?;
     let (device, function) = rest.split_once('.')?;
     let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
-    (hex(domain, 4) && hex(bus, 2) && hex(device, 2) && hex(function, 1)).then_some(name)
+    (hex(domain, 4) && hex(bus, 2) && hex(device, 2) && hex(function, 1)).then(|| name.to_ascii_lowercase())
 }
 
 /// The kernel driver name a DRM node's `device/driver` link points at

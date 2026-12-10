@@ -110,9 +110,14 @@ pub(crate) fn plain(v: f32) -> String {
     if !v.is_finite() {
         return "–".to_owned();
     }
-    let s = format!("{:.2}", v);
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" { "0".to_owned() } else { s.to_owned() }
+    let mut s = format!("{v:.2}");
+    let trimmed_len = s.trim_end_matches('0').trim_end_matches('.').len();
+    s.truncate(trimmed_len);
+    if s == "-0" {
+        s.clear();
+        s.push('0');
+    }
+    s
 }
 
 /// `v` through the app's format, or a dash for a gap (a non-finite value), which no format sees.
@@ -157,12 +162,14 @@ impl PlotWidths {
         if !width.is_finite() || width <= 0.0 {
             return false;
         }
-        if let Some(&prev) = self.0.get(key)
-            && (prev - width).abs() <= PLOT_WIDTH_EPS
-        {
-            return false;
+        if let Some(prev) = self.0.get_mut(key) {
+            if (*prev - width).abs() <= PLOT_WIDTH_EPS {
+                return false;
+            }
+            *prev = width;
+            return true;
         }
-        if !self.0.contains_key(key) && self.0.len() >= MAX_PLOT_WIDTHS {
+        if self.0.len() >= MAX_PLOT_WIDTHS {
             self.0.clear();
         }
         self.0.insert(key.to_owned(), width);
@@ -219,7 +226,7 @@ fn try_x_label_stride(
     gap: f32,
     cap: usize,
 ) -> Option<Vec<PlacedLabel>> {
-    let mut placed = Vec::new();
+    let mut placed = Vec::with_capacity(cap.min(widths.len().div_ceil(stride.max(1))));
     let mut prev_end: Option<f32> = None;
     for i in (0..widths.len()).step_by(stride.max(1)) {
         let Some(w) = widths[i] else { continue };
@@ -369,8 +376,7 @@ fn measure_x_labels(labels: &[String], bands: usize, font: TextStyle) -> Rc<[Opt
     labels[..limit]
         .iter()
         .map(|s| if s.is_empty() { None } else { Some(rune::text::measure(s, &[], font, None).0) })
-        .collect::<Vec<_>>()
-        .into()
+        .collect()
 }
 
 /// A coloured key and its text: `● name` or `● name value`.

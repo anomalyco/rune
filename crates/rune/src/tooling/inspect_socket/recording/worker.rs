@@ -13,7 +13,7 @@ use serde_json::json;
 use super::path_guard::{PrivateStagingDir, open_new_guarded_file};
 use super::{
     MAX_RECORD_FRAME_PIXELS, RECORD_QUEUE_DEPTH, RecordCapReason, RecordConfig,
-    RecordStopSummary, ffmpeg_args_for_recording, fit_rgba_frame,
+    RecordStopSummary, ffmpeg_args_for_recording, fit_rgba_frame_into,
 };
 use crate::frame::capture::FramePixels;
 use crate::tooling::inspect_socket::protocol::ERR_RECORDING;
@@ -409,9 +409,19 @@ fn run_worker(
         "recording": true,
     }));
 
+    enum LastFrame {
+        Empty,
+        Raw(Arc<[u8]>),
+        Fitted,
+    }
+
     let started_at = crate::time::now();
     let max_duration = Duration::from_secs_f64(config.max_duration_s);
-    let mut last_frame: Option<Vec<u8>> = None;
+    let expected_frame_bytes = (size.0 as usize)
+        .saturating_mul(size.1 as usize)
+        .saturating_mul(4);
+    let mut last_frame = LastFrame::Empty;
+    let mut fitted_buf: Vec<u8> = Vec::new();
     let mut frames: u64 = 0;
     let mut repeated_frames: u64 = 0;
     let mut cap_reason: Option<RecordCapReason> = None;
@@ -441,21 +451,34 @@ fn run_worker(
                 if cap_reason.is_some() || pipe_err.is_some() {
                     continue;
                 }
-                let rgba = fit_rgba_frame(&px.rgba, (px.width, px.height), size);
-                if let Err(err) = stdin.write_all(&rgba) {
+                let exact_match =
+                    (px.width, px.height) == size && px.rgba.len() == expected_frame_bytes;
+                let write_res = if exact_match {
+                    stdin.write_all(&px.rgba)
+                } else {
+                    fit_rgba_frame_into(&px.rgba, (px.width, px.height), size, &mut fitted_buf);
+                    stdin.write_all(&fitted_buf)
+                };
+                if let Err(err) = write_res {
                     pipe_err = Some(format!("ffmpeg stopped reading frames: {err}"));
                     stopped.store(true, Ordering::Release);
                     continue;
                 }
-                last_frame = Some(rgba);
+                last_frame = if exact_match {
+                    LastFrame::Raw(px.rgba)
+                } else {
+                    LastFrame::Fitted
+                };
                 frames = frames.saturating_add(1);
             }
             RecordMsg::RepeatLast => {
                 if cap_reason.is_some() || pipe_err.is_some() {
                     continue;
                 }
-                let Some(buf) = last_frame.as_ref() else {
-                    continue;
+                let buf: &[u8] = match &last_frame {
+                    LastFrame::Empty => continue,
+                    LastFrame::Raw(raw) => raw,
+                    LastFrame::Fitted => &fitted_buf,
                 };
                 if let Err(err) = stdin.write_all(buf) {
                     pipe_err = Some(format!("ffmpeg stopped reading frames: {err}"));

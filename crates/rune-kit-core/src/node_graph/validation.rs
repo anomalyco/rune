@@ -53,6 +53,9 @@ pub fn would_create_cycle(edges: &[GraphEdge], from: &GraphNodeId, to: &GraphNod
 ///
 /// Uses Kahn's iterative topological sort over the nodes referenced by `nodes` and `edges`.
 pub fn has_cycle(nodes: &[GraphNode], edges: &[GraphEdge]) -> bool {
+    if edges.is_empty() {
+        return false;
+    }
     let mut in_degree: BTreeMap<&GraphNodeId, usize> = BTreeMap::new();
     let mut outgoing: BTreeMap<&GraphNodeId, Vec<&GraphNodeId>> = BTreeMap::new();
     for node in nodes {

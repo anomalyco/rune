@@ -136,7 +136,7 @@ pub(in crate::runtime) fn set_group_rest(
 ) -> bool {
     let store = scene.store();
     let had = store.has(id, P_GROUP_REST);
-    let motion = motion.unwrap_or(spring.into());
+    let motion = motion.unwrap_or_else(|| spring.into());
     let quiet = quiet || matches!(motion.curve, rune_motion::Curve::Instant);
     let settled = !store.is_animating(id, P_GROUP_REST) && store.get(id, P_GROUP_REST) == Some(1.0);
     let to = group.map_or(1.0, |g| g[0]);

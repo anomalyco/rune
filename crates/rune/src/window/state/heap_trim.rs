@@ -220,7 +220,10 @@ pub(super) fn env_allows_trim(value: Option<&str>) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no"))
 }
 
 /// Whether trimming is currently allowed by both the builder flag and `RUNE_MALLOC_TRIM`.

@@ -483,9 +483,10 @@ impl<'a> TextFlow<'a> {
             TextFlow::Custom(c) => return c.range_boxes(a, b),
             TextFlow::Single(l) => return range_boxes(l, a, b, pill_boxes).into_iter().map(|(bb, i)| (bb, baseline(l, i))).collect(),
             TextFlow::Columns(cl) => {
-                let mut out = Vec::new();
-                if a >= b { return out; }
-                for (mut bb, i) in range_boxes(&cl.layout, a, b, pill_boxes) {
+                if a >= b { return Vec::new(); }
+                let boxes = range_boxes(&cl.layout, a, b, pill_boxes);
+                let mut out = Vec::with_capacity(boxes.len());
+                for (mut bb, i) in boxes {
                     let Some(col) = cl.column_for_line(i) else { continue };
                     let (x, y) = (f64::from(col.x), f64::from(col.y_offset));
                     bb.x0 += x;

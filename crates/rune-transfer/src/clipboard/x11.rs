@@ -95,7 +95,7 @@ pub(crate) const X11_METADATA_ATOMS: &[&str] = &[
 /// Adds `UTF8_STRING`, `STRING`, and `TEXT` aliases whenever a plain-text MIME type is present,
 /// and appends `x-kde-passwordManagerHint` for secret copies.
 pub(crate) fn x11_offered_target_names(offer_mimes: &[&str], secret: bool) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(offer_mimes.len() + TEXT_ALIASES.len() + usize::from(secret));
     let mut has_plain = false;
     for &name in offer_mimes {
         if !name.is_empty() && !out.iter().any(|m: &String| m == name) {

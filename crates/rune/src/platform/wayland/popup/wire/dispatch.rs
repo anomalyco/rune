@@ -51,6 +51,58 @@ pub(super) struct QueueState {
     pub(super) tearing_down: bool,
 }
 
+fn push_event_into(
+    events_by_host: &mut HashMap<u64, VecDeque<WirePopupEvent>>,
+    dirty_hosts: &mut Vec<u64>,
+    host_id: u64,
+    event: WirePopupEvent,
+) {
+    let queue = events_by_host.entry(host_id).or_default();
+    // Coalesce consecutive `PointerMotion` samples for the same popup in place so high-rate
+    // pointer motion never evicts lifecycle signals or allocates intermediate frames.
+    if let WirePopupEvent::PointerMotion { id, x, y } = event
+        && let Some(WirePopupEvent::PointerMotion {
+            id: prev_id,
+            x: prev_x,
+            y: prev_y,
+        }) = queue.back_mut()
+        && *prev_id == id
+    {
+        *prev_x = x;
+        *prev_y = y;
+        if !dirty_hosts.contains(&host_id) {
+            dirty_hosts.push(host_id);
+        }
+        return;
+    }
+    if queue.len() >= MAX_PENDING_EVENTS_PER_HOST {
+        let incoming = event.eviction_tier();
+        let evict_idx = queue
+            .iter()
+            .position(|e| e.eviction_tier() == EvictionTier::Noisy)
+            .or_else(|| {
+                (incoming >= EvictionTier::EnterOrPress)
+                    .then(|| {
+                        queue
+                            .iter()
+                            .position(|e| e.eviction_tier() == EvictionTier::EnterOrPress)
+                    })
+                    .flatten()
+            });
+        if let Some(idx) = evict_idx {
+            let _ = queue.remove(idx);
+        } else if incoming < EvictionTier::Critical {
+            return;
+        } else {
+            let _ = queue.pop_front();
+        }
+    }
+    queue.push_back(event);
+    if !dirty_hosts.contains(&host_id) {
+        dirty_hosts.push(host_id);
+    }
+}
+
 impl QueueState {
     pub(super) fn new() -> Self {
         Self {
@@ -71,57 +123,14 @@ impl QueueState {
     }
 
     pub(super) fn push_event(&mut self, host_id: u64, event: WirePopupEvent) {
-        let queue = self.events_by_host.entry(host_id).or_default();
-        // Coalesce consecutive `PointerMotion` samples for the same popup in place so high-rate
-        // pointer motion never evicts lifecycle signals or allocates intermediate frames.
-        if let WirePopupEvent::PointerMotion { id, x, y } = event
-            && let Some(WirePopupEvent::PointerMotion {
-                id: prev_id,
-                x: prev_x,
-                y: prev_y,
-            }) = queue.back_mut()
-            && *prev_id == id
-        {
-            *prev_x = x;
-            *prev_y = y;
-            if !self.dirty_hosts.contains(&host_id) {
-                self.dirty_hosts.push(host_id);
-            }
-            return;
-        }
-        if queue.len() >= MAX_PENDING_EVENTS_PER_HOST {
-            let incoming = event.eviction_tier();
-            let evict_idx = queue
-                .iter()
-                .position(|e| e.eviction_tier() == EvictionTier::Noisy)
-                .or_else(|| {
-                    (incoming >= EvictionTier::EnterOrPress)
-                        .then(|| {
-                            queue
-                                .iter()
-                                .position(|e| e.eviction_tier() == EvictionTier::EnterOrPress)
-                        })
-                        .flatten()
-                });
-            if let Some(idx) = evict_idx {
-                let _ = queue.remove(idx);
-            } else if incoming < EvictionTier::Critical {
-                return;
-            } else {
-                let _ = queue.pop_front();
-            }
-        }
-        queue.push_back(event);
-        if !self.dirty_hosts.contains(&host_id) {
-            self.dirty_hosts.push(host_id);
-        }
+        push_event_into(&mut self.events_by_host, &mut self.dirty_hosts, host_id, event);
     }
 
     /// Collects and clears wakers for hosts that received new events since the last drain.
     /// Callers MUST invoke the returned wakers after releasing any `RefCell` borrow on the display
     /// controller map.
     pub(super) fn take_wakers_to_fire(&mut self) -> Vec<Rc<dyn Fn()>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.dirty_hosts.len());
         for host_id in self.dirty_hosts.drain(..) {
             if let Some(waker) = self.wakers_by_host.get(&host_id) {
                 out.push(Rc::clone(waker));
@@ -131,21 +140,26 @@ impl QueueState {
     }
 
     pub(super) fn broadcast_event(&mut self, event: WirePopupEvent) {
-        let hosts: Vec<u64> = self.active_hosts.keys().copied().collect();
-        for host_id in hosts {
-            self.push_event(host_id, event.clone());
+        for &host_id in self.active_hosts.keys() {
+            push_event_into(
+                &mut self.events_by_host,
+                &mut self.dirty_hosts,
+                host_id,
+                event.clone(),
+            );
         }
     }
 
     pub(super) fn broadcast_event_except(&mut self, skip_host: u64, event: WirePopupEvent) {
-        let hosts: Vec<u64> = self
-            .active_hosts
-            .keys()
-            .copied()
-            .filter(|&h| h != skip_host)
-            .collect();
-        for host_id in hosts {
-            self.push_event(host_id, event.clone());
+        for &host_id in self.active_hosts.keys() {
+            if host_id != skip_host {
+                push_event_into(
+                    &mut self.events_by_host,
+                    &mut self.dirty_hosts,
+                    host_id,
+                    event.clone(),
+                );
+            }
         }
     }
 

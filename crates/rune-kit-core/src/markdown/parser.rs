@@ -89,14 +89,50 @@ pub(super) const BREAK_CLOSE: &str = "\u{2069}\u{202f}\u{202f}\u{200b}";
 pub(super) const LINK_OPEN: &str = "\u{2066}";
 pub(super) const LINK_CLOSE: &str = "\u{2069}";
 
+/// `text` without inline code's padding, isolates, and outer break opportunities, borrowing
+/// directly when no inline-code isolate markers are present.
+pub(super) fn unpadded_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() || (!text.contains('\u{2066}') && !text.contains('\u{2069}')) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copy_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == 0xE2) else {
+            break;
+        };
+        i += rel;
+        let rest = &text[i..];
+        let skip = if rest.starts_with(BREAK_OPEN) {
+            BREAK_OPEN.len()
+        } else if rest.starts_with(BREAK_CLOSE) {
+            BREAK_CLOSE.len()
+        } else if rest.starts_with(OPEN) {
+            OPEN.len()
+        } else if rest.starts_with(CLOSE) {
+            CLOSE.len()
+        } else if rest.starts_with(LINK_OPEN) {
+            LINK_OPEN.len()
+        } else if rest.starts_with(LINK_CLOSE) {
+            LINK_CLOSE.len()
+        } else {
+            i += 1;
+            continue;
+        };
+        out.push_str(&text[copy_start..i]);
+        i += skip;
+        copy_start = i;
+    }
+    out.push_str(&text[copy_start..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// `text` without inline code's padding, isolates, and outer break opportunities.
+#[cfg(test)]
 pub(super) fn unpadded(text: &str) -> String {
-    text.replace(BREAK_OPEN, "")
-        .replace(BREAK_CLOSE, "")
-        .replace(OPEN, "")
-        .replace(CLOSE, "")
-        .replace(LINK_OPEN, "")
-        .replace(LINK_CLOSE, "")
+    unpadded_cow(text).into_owned()
 }
 
 /// Parses `src` into blocks. Unclosed constructs are closed at the end of input.
@@ -278,10 +314,13 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                         CodeBlockKind::Fenced(info) => {
                             // `rust,ignore` and `ts title="a.ts"` name their language first.
                             let word = info.split(|c: char| c.is_whitespace() || c == ',').next().unwrap_or("");
-                            match word.to_ascii_lowercase().as_str() {
-                                "diff" | "patch" => Fence::Diff(fence_closed(&src[range])),
-                                "mermaid" => Fence::Mermaid(fence_closed(&src[range])),
-                                _ => Fence::Plain((!word.is_empty()).then(|| word.into()), fence_closed(&src[range])),
+                            let closed = fence_closed(&src[range]);
+                            if word.eq_ignore_ascii_case("diff") || word.eq_ignore_ascii_case("patch") {
+                                Fence::Diff(closed)
+                            } else if word.eq_ignore_ascii_case("mermaid") {
+                                Fence::Mermaid(closed)
+                            } else {
+                                Fence::Plain((!word.is_empty()).then(|| word.into()), closed)
                             }
                         }
                         CodeBlockKind::Indented => Fence::Plain(None, true),

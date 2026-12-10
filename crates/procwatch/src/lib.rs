@@ -95,7 +95,9 @@ impl Snapshot {
     }
 
     pub fn to_json(&self) -> String {
-        let mut s = String::new();
+        let mut s = String::with_capacity(
+            256 + self.threads.len().saturating_mul(48) + self.gauges.len().saturating_mul(32),
+        );
         write!(
             s,
             "{{\"pid\":{},\"footprint\":{},\"footprint_peak\":{},\"resident\":{},\"cpu_s\":{:.3},\"exited_cpu_s\":{:.3},\"fds\":{},\"threads\":[",
@@ -108,7 +110,7 @@ impl Snapshot {
             self.fds,
         ).ok();
         for (i, t) in self.threads.iter().enumerate() {
-            write!(s, "{}{{\"name\":\"{}\",\"cpu_s\":{:.3}}}", if i > 0 { "," } else { "" }, clean(&t.name), t.cpu_s).ok();
+            write!(s, "{}{{\"name\":\"{}\",\"cpu_s\":{:.3}}}", if i > 0 { "," } else { "" }, Clean(&t.name), t.cpu_s).ok();
         }
         s.push(']');
         if let Some(h) = &self.heap {
@@ -130,14 +132,23 @@ impl Snapshot {
     }
 }
 
-fn clean(name: &str) -> String {
-    name.chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').collect()
+struct Clean<'a>(&'a str);
+
+impl std::fmt::Display for Clean<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for c in self.0.chars() {
+            if !c.is_control() && c != '"' && c != '\\' {
+                f.write_char(c)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn json_map(s: &mut String, entries: &[(&'static str, i64)]) {
     s.push('{');
     for (i, (name, bytes)) in entries.iter().enumerate() {
-        write!(s, "{}\"{}\":{bytes}", if i > 0 { "," } else { "" }, clean(name)).ok();
+        write!(s, "{}\"{}\":{bytes}", if i > 0 { "," } else { "" }, Clean(name)).ok();
     }
     s.push('}');
 }
@@ -462,7 +473,7 @@ impl Watcher {
             self.warned_footprint = s.footprint;
             out.push(event(
                 Kind::Footprint,
-                format!("{}: warning: footprint {} (peak {}){}", c.name, mb(s.footprint), mb(s.footprint_peak), memory_note(s)),
+                format!("{}: warning: footprint {} (peak {}){}", c.name, DisplayMb(s.footprint), DisplayMb(s.footprint_peak), MemoryNote(s)),
             ));
         }
         let window = since(c.growth_window);
@@ -477,10 +488,10 @@ impl Watcher {
                     format!(
                         "{}: warning: footprint grew {} in {:.0}s to {}{}",
                         c.name,
-                        mb(grew),
+                        DisplayMb(grew),
                         c.growth_window.as_secs_f64(),
-                        mb(s.footprint),
-                        memory_note(s)
+                        DisplayMb(s.footprint),
+                        MemoryNote(s)
                     ),
                 ));
             }
@@ -500,14 +511,14 @@ impl Watcher {
                 format!(
                     "{}: footprint {} (peak {}), resident {}, CPU {:.1}s ({:.1}s in exited threads), {} threads, {} fds{}",
                     c.name,
-                    mb(s.footprint),
-                    mb(s.footprint_peak),
-                    mb(s.resident),
+                    DisplayMb(s.footprint),
+                    DisplayMb(s.footprint_peak),
+                    DisplayMb(s.resident),
                     s.cpu_s,
                     s.exited_cpu_s(),
                     s.threads.len(),
                     s.fds,
-                    memory_note(s)
+                    MemoryNote(s)
                 ),
             ));
         }
@@ -517,61 +528,87 @@ impl Watcher {
 
 /// The threads that used the most CPU between two samples, as percentages of one core.
 fn busiest(old: &Snapshot, new: &Snapshot, span: f64) -> String {
-    let mut used: Vec<(String, f64)> = new
-        .threads
-        .iter()
-        .map(|t| {
-            let before = old.threads.iter().find(|o| o.id == t.id).map_or(0.0, |o| o.cpu_s);
-            let name = if t.name.is_empty() { "unnamed".to_owned() } else { t.name.clone() };
-            (name, (t.cpu_s - before).max(0.0))
-        })
-        .collect();
+    let mut used: Vec<(&str, f64)> = Vec::with_capacity(new.threads.len() + 1);
+    for t in &new.threads {
+        let before = old.threads.iter().find(|o| o.id == t.id).map_or(0.0, |o| o.cpu_s);
+        let name = if t.name.is_empty() { "unnamed" } else { t.name.as_str() };
+        used.push((name, (t.cpu_s - before).max(0.0)));
+    }
     // Whatever the live threads don't account for went to threads that exited in between,
     // counting only their CPU since `old`, not their whole lives.
     let exited = (new.cpu_s - old.cpu_s) - used.iter().map(|(_, s)| s).sum::<f64>();
     if exited > 0.01 * span {
-        used.push(("exited threads".into(), exited));
+        used.push(("exited threads", exited));
     }
     used.sort_by(|a, b| b.1.total_cmp(&a.1));
-    used.iter()
-        .take(4)
-        .filter(|(_, s)| *s > 0.0)
-        .map(|(n, s)| format!("{n} {:.0}%", 100.0 * s / span.max(1e-9)))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let denom = span.max(1e-9);
+    let mut out = String::with_capacity(64);
+    for (n, s) in used.iter().take(4).filter(|(_, s)| *s > 0.0) {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        write!(out, "{n} {:.0}%", 100.0 * s / denom).ok();
+    }
+    out
 }
 
 /// Where the footprint sits: the counted heap, the biggest gauges, and what nothing claims.
-fn memory_note(s: &Snapshot) -> String {
-    let mut note = match &s.heap {
-        Some(h) if h.big_blocks > 0 => format!(
-            "; heap {} live, {} in {} big blocks, largest request {}",
-            mb(h.live.max(0) as u64),
-            mb(h.big_live.max(0) as u64),
-            h.big_blocks,
-            mb(h.largest as u64)
-        ),
-        Some(h) => format!("; heap {} live (peak {})", mb(h.live.max(0) as u64), mb(h.peak.max(0) as u64)),
-        None => String::new(),
-    };
-    let top: Vec<String> = s.gauges.iter().filter(|(_, b)| *b > 0).take(3).map(|(n, b)| format!("{n} {}", mb(*b as u64))).collect();
-    if !top.is_empty() {
-        write!(note, "; {}", top.join(", ")).ok();
+struct MemoryNote<'a>(&'a Snapshot);
+
+impl std::fmt::Display for MemoryNote<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = self.0;
+        match &s.heap {
+            Some(h) if h.big_blocks > 0 => write!(
+                f,
+                "; heap {} live, {} in {} big blocks, largest request {}",
+                DisplayMb(h.live.max(0) as u64),
+                DisplayMb(h.big_live.max(0) as u64),
+                h.big_blocks,
+                DisplayMb(h.largest as u64),
+            )?,
+            Some(h) => write!(
+                f,
+                "; heap {} live (peak {})",
+                DisplayMb(h.live.max(0) as u64),
+                DisplayMb(h.peak.max(0) as u64),
+            )?,
+            None => {}
+        }
+        let mut first_gauge = true;
+        for (n, b) in s.gauges.iter().filter(|(_, b)| *b > 0).take(3) {
+            if first_gauge {
+                f.write_str("; ")?;
+                first_gauge = false;
+            } else {
+                f.write_str(", ")?;
+            }
+            write!(f, "{n} {}", DisplayMb(*b as u64))?;
+        }
+        if let Some(bytes) = s.unaccounted() {
+            write!(f, "; unaccounted {}", DisplayMb(bytes.max(0) as u64))?;
+        }
+        Ok(())
     }
-    if let Some(bytes) = s.unaccounted() {
-        write!(note, "; unaccounted {}", mb(bytes.max(0) as u64)).ok();
+}
+
+struct DisplayMb(u64);
+
+impl std::fmt::Display for DisplayMb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = self.0;
+        if bytes >= 10 << 30 {
+            write!(f, "{:.0} GB", bytes as f64 / (1u64 << 30) as f64)
+        } else if bytes >= 1 << 30 {
+            write!(f, "{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+        } else {
+            write!(f, "{:.0} MB", bytes as f64 / (1u64 << 20) as f64)
+        }
     }
-    note
 }
 
 pub fn mb(bytes: u64) -> String {
-    if bytes >= 10 << 30 {
-        format!("{:.0} GB", bytes as f64 / (1u64 << 30) as f64)
-    } else if bytes >= 1 << 30 {
-        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
-    } else {
-        format!("{:.0} MB", bytes as f64 / (1u64 << 20) as f64)
-    }
+    DisplayMb(bytes).to_string()
 }
 
 /// Answers every request on `addr` (keep it loopback) with a fresh [`snapshot`] as JSON.
@@ -587,7 +624,8 @@ pub fn serve(addr: std::net::SocketAddr) -> std::io::Result<std::net::SocketAddr
             }
             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
             let _bytes = stream.read(&mut [0; 1024]).unwrap_or(0);
-            let body = snapshot().map_or_else(|| "null".to_owned(), |s| s.to_json());
+            let json = snapshot().map(|s| s.to_json());
+            let body = json.as_deref().unwrap_or("null");
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",

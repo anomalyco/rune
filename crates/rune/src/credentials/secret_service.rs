@@ -6,6 +6,7 @@
 //! libsecret's do without its optional encryption. A locked collection or item is unlocked
 //! through the service's own prompt.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use zeroize::Zeroizing;
@@ -99,9 +100,18 @@ async fn unlock_with<O: SecretOps>(ops: &O, objects: &[String]) -> Result<(), Cr
         return Ok(());
     }
     let (already_unlocked, prompt) = ops.unlock(objects).await?;
+    if prompt == "/" && objects.len() == 1 {
+        return if already_unlocked.iter().any(|path| path == &objects[0]) {
+            Ok(())
+        } else {
+            Err(CredentialError::Denied)
+        };
+    }
     let mut unlocked: HashSet<String> = already_unlocked.into_iter().collect();
     if prompt != "/" {
-        unlocked.extend(ops.prompt_unlock(&prompt).await?);
+        // Cold prompt branch: box the sub-future so prompt/signal-stream state does not bloat
+        // `unlock_with`'s stack frame.
+        unlocked.extend(Box::pin(ops.prompt_unlock(&prompt)).await?);
     }
     if objects.iter().all(|path| unlocked.contains(path)) {
         Ok(())
@@ -119,36 +129,44 @@ async fn items_with<O: SecretOps>(
     unlock: bool,
 ) -> Result<Vec<String>, CredentialError> {
     let (mut unlocked, locked) = ops.search_items(service, account).await?;
-    if unlock {
-        unlock_with(ops, &locked).await?;
+    if unlock && !locked.is_empty() {
+        // Cold locked-items branch: box `unlock_with` so unlock + prompt futures stay off
+        // `items_with`'s stack frame on the already-unlocked hot path.
+        Box::pin(unlock_with(ops, &locked)).await?;
         unlocked.extend(locked);
     }
     Ok(unlocked)
+}
+
+/// Cold path for creating the default collection when none exists yet.
+async fn create_default_collection_with<O: SecretOps>(ops: &O) -> Result<String, CredentialError> {
+    let (made, prompt) = ops.create_collection("Login", "default").await?;
+    let from_prompt = if prompt == "/" {
+        None
+    } else {
+        let p = Box::pin(ops.prompt_object_path(&prompt)).await?;
+        (p != "/").then_some(p)
+    };
+    let path = if let Some(p) = from_prompt {
+        p
+    } else if made != "/" {
+        made
+    } else {
+        ops.read_alias("default").await?
+    };
+    if path == "/" {
+        return Err(CredentialError::Denied);
+    }
+    Ok(path)
 }
 
 /// The default collection, unlocked; made (with the service's prompt) when there is none.
 async fn collection_with<O: SecretOps>(ops: &O) -> Result<String, CredentialError> {
     let mut path = ops.read_alias("default").await?;
     if path == "/" {
-        let (made, prompt) = ops.create_collection("Login", "default").await?;
-        let from_prompt = if prompt == "/" {
-            None
-        } else {
-            let p = ops.prompt_object_path(&prompt).await?;
-            (p != "/").then_some(p)
-        };
-        path = if let Some(p) = from_prompt {
-            p
-        } else if made != "/" {
-            made
-        } else {
-            ops.read_alias("default").await?
-        };
-        if path == "/" {
-            return Err(CredentialError::Denied);
-        }
+        path = Box::pin(create_default_collection_with(ops)).await?;
     }
-    unlock_with(ops, std::slice::from_ref(&path)).await?;
+    Box::pin(unlock_with(ops, std::slice::from_ref(&path))).await?;
     Ok(path)
 }
 
@@ -181,14 +199,14 @@ async fn delete_with<O: SecretOps>(
             DeleteItemOutcome::Deleted(prompt) => prompt,
             DeleteItemOutcome::Missing => continue,
             DeleteItemOutcome::MaybeMissing(err) => {
-                if item_exists_with(ops, service, account, &item).await? {
+                if Box::pin(item_exists_with(ops, service, account, &item)).await? {
                     return Err(err);
                 }
                 continue;
             }
         };
         if prompt != "/" {
-            ops.prompt_unit(&prompt).await?;
+            Box::pin(ops.prompt_unit(&prompt)).await?;
         }
         deleted = true;
     }
@@ -202,15 +220,19 @@ async fn write_scoped_with<O: SecretOps>(
     secret: &[u8],
     tidy_account: Option<&str>,
 ) -> Result<(), CredentialError> {
-    let collection = collection_with(ops).await?;
-    let label = if account.is_empty() { service.to_owned() } else { format!("{account} @ {service}") };
+    let collection = Box::pin(collection_with(ops)).await?;
+    let label = if account.is_empty() {
+        Cow::Borrowed(service)
+    } else {
+        Cow::Owned(format!("{account} @ {service}"))
+    };
     let payload = SecretPayload::new(secret.to_vec());
     let (made, prompt) = ops.create_item(&collection, service, account, &label, &payload).await?;
     drop(payload);
     let created_path = if prompt == "/" {
         made
     } else {
-        let from_prompt = ops.prompt_object_path(&prompt).await?;
+        let from_prompt = Box::pin(ops.prompt_object_path(&prompt)).await?;
         if from_prompt != "/" { from_prompt } else { made }
     };
     // Committed: tidy up any other unlocked matching items (other accounts or duplicates in
@@ -218,7 +240,7 @@ async fn write_scoped_with<O: SecretOps>(
     // collections for exact-account writes). If a daemon did not return the created item's
     // path, skip tidy-up rather than risk deleting the item just stored.
     if created_path != "/" {
-        delete_with(ops, service, tidy_account, Some(&created_path)).await.ok();
+        Box::pin(delete_with(ops, service, tidy_account, Some(&created_path))).await.ok();
     }
     Ok(())
 }
@@ -379,8 +401,12 @@ mod dbus {
             Ok(Session { conn, service, path })
         }
 
-        async fn proxy(&self, path: &str, interface: &'static str) -> Result<Proxy<'a>, CredentialError> {
-            rpc(Proxy::new(self.conn, DEST, path.to_owned(), interface)).await
+        async fn proxy<'b>(
+            &'b self,
+            path: &'b str,
+            interface: &'static str,
+        ) -> Result<Proxy<'b>, CredentialError> {
+            rpc(Proxy::new(self.conn, DEST, path, interface)).await
         }
 
         /// Shows the prompt at `path` unless it is `/`, and waits for the person's answer: the
@@ -389,6 +415,10 @@ mod dbus {
             if path == "/" {
                 return Ok(None);
             }
+            Box::pin(self.prompt_inner(path)).await
+        }
+
+        async fn prompt_inner(&self, path: &str) -> Result<Option<OwnedValue>, CredentialError> {
             let prompt = self.proxy(path, PROMPT).await?;
             let mut completed = rpc(prompt.receive_signal("Completed")).await?;
             rpc(prompt.call::<_, _, ()>("Prompt", &("",))).await?;
@@ -401,7 +431,7 @@ mod dbus {
             if let Ok(session) = Proxy::new(
                 self.conn,
                 DEST,
-                self.path.as_str().to_owned(),
+                self.path,
                 "org.freedesktop.Secret.Session",
             )
             .await
@@ -417,7 +447,9 @@ mod dbus {
             service: &str,
             account: Option<&str>,
         ) -> Result<(Vec<String>, Vec<String>), CredentialError> {
-            let mut attributes = HashMap::from([("xdg:schema", SCHEMA), ("service", service)]);
+            let mut attributes = HashMap::with_capacity(2 + usize::from(account.is_some()));
+            attributes.insert("xdg:schema", SCHEMA);
+            attributes.insert("service", service);
             if let Some(account) = account {
                 attributes.insert("account", account);
             }
@@ -430,10 +462,13 @@ mod dbus {
         }
 
         async fn unlock(&self, objects: &[String]) -> Result<(Vec<String>, String), CredentialError> {
-            let paths: Vec<OwnedObjectPath> = objects
-                .iter()
-                .map(|p| OwnedObjectPath::try_from(p.as_str()).map_err(|e| CredentialError::Failed(e.to_string())))
-                .collect::<Result<_, _>>()?;
+            let mut paths = Vec::with_capacity(objects.len());
+            for p in objects {
+                paths.push(
+                    OwnedObjectPath::try_from(p.as_str())
+                        .map_err(|e| CredentialError::Failed(e.to_string()))?,
+                );
+            }
             let (unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
                 rpc(self.service.call("Unlock", &(paths,))).await?;
             Ok((unlocked.into_iter().map(|p| p.to_string()).collect(), prompt.to_string()))
@@ -494,8 +529,8 @@ mod dbus {
 
         async fn item_account(&self, item: &str) -> Result<String, CredentialError> {
             let item = self.proxy(item, ITEM).await?;
-            let attributes: HashMap<String, String> = rpc(item.get_property("Attributes")).await?;
-            Ok(attributes.get("account").cloned().unwrap_or_default())
+            let mut attributes: HashMap<String, String> = rpc(item.get_property("Attributes")).await?;
+            Ok(attributes.remove("account").unwrap_or_default())
         }
 
         async fn get_secret(&self, item: &str) -> Result<SecretPayload, CredentialError> {
@@ -505,7 +540,7 @@ mod dbus {
         }
 
         async fn delete_item(&self, item: &str) -> Result<DeleteItemOutcome, CredentialError> {
-            let proxy = match rpc_existing(Proxy::new(self.conn, DEST, item.to_owned(), ITEM)).await? {
+            let proxy = match rpc_existing(Proxy::new(self.conn, DEST, item, ITEM)).await? {
                 Existing::Present(proxy) => proxy,
                 Existing::Missing => return Ok(DeleteItemOutcome::Missing),
                 Existing::MaybeMissing(err) => return Ok(DeleteItemOutcome::MaybeMissing(err)),
@@ -531,9 +566,9 @@ mod dbus {
                 Some(Err(_)) => return Err(CredentialError::Unsupported),
                 None => return Err(CredentialError::Failed("the session bus didn't answer".into())),
             };
-            let session = Session::open(&conn).await?;
-            let result = work(&session).await;
-            session.close().await;
+            let session = Box::pin(Session::open(&conn)).await?;
+            let result = Box::pin(work(&session)).await;
+            Box::pin(session.close()).await;
             conn.close().await.ok();
             result
         })

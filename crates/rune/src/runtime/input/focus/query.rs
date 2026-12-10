@@ -5,33 +5,49 @@ use super::*;
 impl focus_machine::KeyboardState {
     #[inline]
     pub(in crate::runtime) fn active_modal(&self) -> Option<usize> {
-        self.modal_scope.as_ref().and_then(|m| m.layers.last()).map(|l| l.index)
+        self.modal_scope
+            .as_ref()
+            .and_then(|m| m.layers.last())
+            .map(|l| l.index)
     }
 
     #[inline]
     pub(in crate::runtime) fn has_window_modal(&self) -> bool {
-        self.modal_scope.as_ref().is_some_and(|m| m.has_window_modal)
+        self.modal_scope
+            .as_ref()
+            .is_some_and(|m| m.has_window_modal)
     }
 
     #[inline]
     pub(in crate::runtime) fn window_modal(&self) -> Option<usize> {
-        self.modal_scope.as_ref()?.layers.iter().rev().find(|l| l.host.is_none()).map(|l| l.index)
+        self.modal_scope
+            .as_ref()?
+            .layers
+            .iter()
+            .rev()
+            .find(|l| l.host.is_none())
+            .map(|l| l.index)
     }
 
     #[inline]
     pub(in crate::runtime) fn is_active_modal(&self, i: usize) -> bool {
-        self.modal_scope.as_ref().is_some_and(|m| m.layers.iter().any(|l| l.index == i))
+        self.modal_scope
+            .as_ref()
+            .is_some_and(|m| m.layers.iter().any(|l| l.index == i))
     }
 
     #[inline]
     pub(in crate::runtime) fn is_scoped_modal(&self, i: usize) -> bool {
-        self.modal_scope.as_ref().is_some_and(|m| m.layers.iter().any(|l| l.index == i && l.host.is_some()))
+        self.modal_scope
+            .as_ref()
+            .is_some_and(|m| m.layers.iter().any(|l| l.index == i && l.host.is_some()))
     }
 
     /// Whether node `i` is inside active modal `modal`'s own live surface.
     #[inline]
     pub(in crate::runtime) fn modal_own_member(&self, modal: usize, i: usize) -> bool {
-        self.modal_scope.as_ref()
+        self.modal_scope
+            .as_ref()
             .and_then(|m| m.layers.iter().find(|l| l.index == modal))
             .is_some_and(|l| l.own.get(i).copied().unwrap_or(false))
     }
@@ -39,7 +55,11 @@ impl focus_machine::KeyboardState {
     /// The innermost active modal layer whose own surface contains node `i`.
     #[inline]
     pub(in crate::runtime) fn modal_containing(&self, i: usize) -> Option<usize> {
-        self.modal_scope.as_ref()?.layers.iter().rev()
+        self.modal_scope
+            .as_ref()?
+            .layers
+            .iter()
+            .rev()
             .find(|l| l.own.get(i).copied().unwrap_or(false))
             .map(|l| l.index)
     }
@@ -47,7 +67,9 @@ impl focus_machine::KeyboardState {
     /// Node `i` is inside the open modal's scope, or no modal is open.
     #[inline]
     pub(in crate::runtime) fn modal_member(&self, i: usize) -> bool {
-        self.modal_scope.as_ref().is_none_or(|m| m.members.get(i).copied().unwrap_or(false))
+        self.modal_scope
+            .as_ref()
+            .is_none_or(|m| m.members.get(i).copied().unwrap_or(false))
     }
 
     /// Input may reach node `i`: it's outside any `El::inert` subtree and not behind a modal.
@@ -60,13 +82,23 @@ impl focus_machine::KeyboardState {
 impl RuntimeCore {
     #[inline]
     pub(crate) fn active_modal(&self) -> Option<usize> {
-        self.kbd.active_modal().filter(|&i| i < self.tree.nodes.len())
+        self.kbd
+            .active_modal()
+            .filter(|&i| i < self.tree.nodes.len())
     }
 
     pub(crate) fn active_modals(&self) -> Vec<usize> {
         let len = self.tree.nodes.len();
-        self.kbd.modal_scope.as_ref()
-            .map(|m| m.layers.iter().map(|l| l.index).filter(|&i| i < len).collect())
+        self.kbd
+            .modal_scope
+            .as_ref()
+            .map(|m| {
+                m.layers
+                    .iter()
+                    .map(|l| l.index)
+                    .filter(|&i| i < len)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -77,7 +109,9 @@ impl RuntimeCore {
 
     #[inline]
     pub(crate) fn window_modal(&self) -> Option<usize> {
-        self.kbd.window_modal().filter(|&i| i < self.tree.nodes.len())
+        self.kbd
+            .window_modal()
+            .filter(|&i| i < self.tree.nodes.len())
     }
 
     #[inline]
@@ -97,13 +131,17 @@ impl RuntimeCore {
 
     #[inline]
     pub(crate) fn modal_containing(&self, i: usize) -> Option<usize> {
-        self.kbd.modal_containing(i).filter(|&m| m < self.tree.nodes.len())
+        self.kbd
+            .modal_containing(i)
+            .filter(|&m| m < self.tree.nodes.len())
     }
 
     #[inline]
     pub(crate) fn has_active_modal_path(&self, path: &str) -> bool {
         self.kbd.modal_scope.as_ref().is_some_and(|m| {
-            m.layers.iter().any(|l| self.tree.nodes.get(l.index).is_some_and(|n| n.path == path))
+            m.layers
+                .iter()
+                .any(|l| self.tree.nodes.get(l.index).is_some_and(|n| n.path == path))
         })
     }
 
@@ -130,23 +168,36 @@ impl RuntimeCore {
         } else {
             let len = self.tree.nodes.len();
             self.kbd.modal_scope.as_ref().and_then(|scope| {
-                scope.layers.iter().enumerate()
+                scope
+                    .layers
+                    .iter()
+                    .enumerate()
                     .filter(|&(_, layer)| layer.index < len)
                     .max_by_key(|&(pos, layer)| {
-                        let rank = crate::runtime::commit::portal::effective_escape_band(&self.tree, layer.index)
-                            .unwrap_or(crate::EscapeBand::DEFAULT)
-                            .rank();
+                        let rank = crate::runtime::commit::portal::effective_escape_band(
+                            &self.tree,
+                            layer.index,
+                        )
+                        .unwrap_or(crate::EscapeBand::DEFAULT)
+                        .rank();
                         (rank, pos)
-                    }).map(|(_, layer)| layer.index)
+                    })
+                    .map(|(_, layer)| layer.index)
             })
         }
     }
 
     /// Whether node `i` is blocked by modal(s), all of which are menu modals.
     pub(crate) fn blocked_only_by_menu_modal(&self, i: usize) -> bool {
-        if i >= self.tree.nodes.len() { return false; }
-        let Some(scope) = self.kbd.modal_scope.as_ref() else { return false };
-        if scope.members.get(i).copied().unwrap_or(false) { return false; }
+        if i >= self.tree.nodes.len() {
+            return false;
+        }
+        let Some(scope) = self.kbd.modal_scope.as_ref() else {
+            return false;
+        };
+        if scope.members.get(i).copied().unwrap_or(false) {
+            return false;
+        }
         let mut any_blocker = false;
         for layer in &scope.layers {
             let blocks = match &layer.host_nodes {
@@ -155,7 +206,9 @@ impl RuntimeCore {
             };
             if blocks {
                 any_blocker = true;
-                if !self.is_menu_modal(layer.index) { return false; }
+                if !self.is_menu_modal(layer.index) {
+                    return false;
+                }
             }
         }
         any_blocker
@@ -175,8 +228,16 @@ impl RuntimeCore {
 
     /// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
     pub(crate) fn takes_focus(&self, n: &Node) -> bool {
-        if n.focus.disabled || n.focus.opt_out { return false; }
-        n.focus.enabled || n.native_view.as_ref().is_some_and(crate::NativeView::takes_tab_focus) || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role()))
+        if n.focus.disabled || n.focus.opt_out {
+            return false;
+        }
+        n.focus.enabled
+            || n.native_view
+                .as_ref()
+                .is_some_and(crate::NativeView::takes_tab_focus)
+            || (self.commit.defaults.web_focus
+                && n.handlers.on_press.is_some()
+                && PRESSABLE_ROLES.binary_search(&n.role()).is_ok())
     }
 
     /// Whether a pointer press may focus non-textbox node `n`: false when marked
@@ -194,7 +255,8 @@ impl RuntimeCore {
     /// Whether `n` itself (ignoring ancestors) can take keyboard focus or is an editable text
     /// field that has not opted out (`El::disabled`, `El::focusable(false)`).
     pub(super) fn locally_focusable(&self, n: &Node) -> bool {
-        !n.focus.disabled && !n.focus.opt_out
+        !n.focus.disabled
+            && !n.focus.opt_out
             && (self.takes_focus(n) || n.input.as_ref().is_some_and(|s| s.access.is_some()))
     }
 
@@ -236,22 +298,36 @@ impl RuntimeCore {
     /// [`Cx::web_focus`], any focused focusable control with `on_press` activates on Return too.
     pub(super) fn takes_return(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
-        self.edit.link_focused(n) || n.focus.highlight.is_some()
-            || ((n.focus.press_on_return || self.commit.defaults.press_on_return || self.commit.defaults.web_focus)
+        self.edit.link_focused(n)
+            || n.focus.highlight.is_some()
+            || ((n.focus.press_on_return
+                || self.commit.defaults.press_on_return
+                || self.commit.defaults.web_focus)
                 && n.handlers.on_press.is_some()
                 && self.takes_focus(n))
-            || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role()) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role()))
+            || self.focus_group(i).is_some_and(|g| {
+                LIST_ROLES.contains(&self.tree.nodes[g].role())
+                    || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())
+            })
     }
 
     /// In `nodes` (a tree being committed), whether node `j` is a Tab stop: in the Tab order
     /// (`El::tab_index` not negative) and not an item of a roving focus group, whatever it can take
     /// now (a control just disabled still was one).
     pub(super) fn tab_stop_in(&self, nodes: &[Node], j: usize) -> bool {
-        let Some(node) = nodes.get(j) else { return false };
-        if node.focus.order < 0 { return false; }
+        let Some(node) = nodes.get(j) else {
+            return false;
+        };
+        if node.focus.order < 0 {
+            return false;
+        }
         for i in ancestor_indices(nodes, node.parent()) {
-            if nodes[i].focus.group { return false; }
-            if self.takes_focus(&nodes[i]) { return true; }
+            if nodes[i].focus.group {
+                return false;
+            }
+            if self.takes_focus(&nodes[i]) {
+                return true;
+            }
         }
         true
     }
@@ -260,8 +336,12 @@ impl RuntimeCore {
     /// committed tree.
     pub(super) fn group_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
         for i in ancestor_indices(nodes, nodes.get(j)?.parent()) {
-            if nodes[i].focus.group { return Some(i); }
-            if self.takes_focus(&nodes[i]) { return None; }
+            if nodes[i].focus.group {
+                return Some(i);
+            }
+            if self.takes_focus(&nodes[i]) {
+                return None;
+            }
         }
         None
     }
@@ -282,7 +362,9 @@ impl RuntimeCore {
     pub(in crate::runtime) fn highlight_row(&self, i: usize) -> Option<usize> {
         for j in ancestor_indices(&self.tree.nodes, Some(i)) {
             let n = &self.tree.nodes[j];
-            if self.takes_focus(n) { return (n.focus.highlight.is_some() && self.can_focus(j)).then_some(j); }
+            if self.takes_focus(n) {
+                return (n.focus.highlight.is_some() && self.can_focus(j)).then_some(j);
+            }
         }
         None
     }
@@ -303,7 +385,9 @@ impl RuntimeCore {
         if self.commit.defaults.force_focus_rings {
             return ancestor_indices(&self.tree.nodes, Some(i)).any(|j| self.can_focus(j));
         }
-        if !self.kbd.focus.keyboard() { return false; }
+        if !self.kbd.focus.keyboard() {
+            return false;
+        }
         self.focus_ring_owner_focused(i)
     }
 
@@ -313,9 +397,13 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn focus_ring_owner_focused(&self, i: usize) -> bool {
         for j in ancestor_indices(&self.tree.nodes, Some(i)) {
-            if self.kbd.focus.is(&self.tree.nodes[j].path) { return true; }
+            if self.kbd.focus.is(&self.tree.nodes[j].path) {
+                return true;
+            }
             // A nested focusable owns its ring, never inherit another control's focus.
-            if self.takes_focus(&self.tree.nodes[j]) { return false; }
+            if self.takes_focus(&self.tree.nodes[j]) {
+                return false;
+            }
         }
         false
     }
@@ -347,7 +435,8 @@ impl RuntimeCore {
             return false;
         };
         !fc.ring_except.iter().any(|key| {
-            desc.split('/').any(|seg| crate::runtime::element_path::segment_matches_key(seg, key))
+            desc.split('/')
+                .any(|seg| crate::runtime::element_path::segment_matches_key(seg, key))
         })
     }
 
@@ -366,9 +455,9 @@ impl RuntimeCore {
         let active = if let Some(key) = fc.ring_for.as_deref() {
             (fc.ring_always || self.kbd.focus.keyboard())
                 && self.kbd.focus.path().is_some_and(|p| {
-                    p.rsplit('/')
-                        .next()
-                        .is_some_and(|seg| crate::runtime::element_path::segment_matches_key(seg, key))
+                    p.rsplit('/').next().is_some_and(|seg| {
+                        crate::runtime::element_path::segment_matches_key(seg, key)
+                    })
                 })
         } else if fc.within {
             self.within_ring_active(i, fc, self.kbd.focus.entered_by_keys())
@@ -382,7 +471,9 @@ impl RuntimeCore {
 
     /// The focused element that draws the default ring, if any (see `El::no_focus_ring`).
     pub(crate) fn default_ring_owner(&self) -> Option<usize> {
-        if !self.kbd.focus.keyboard() { return None; }
+        if !self.kbd.focus.keyboard() {
+            return None;
+        }
         let i = self.focused_index()?;
         let n = &self.tree.nodes[i];
         // A focused link shows its focus with its own hover look.
@@ -398,11 +489,15 @@ impl RuntimeCore {
         {
             return None;
         }
-        if self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role()) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())) {
+        if self.focus_group(i).is_some_and(|g| {
+            LIST_ROLES.contains(&self.tree.nodes[g].role())
+                || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())
+        }) {
             return None;
         }
-        let own = self.tree.nodes.iter().enumerate()
-            .any(|(j, m)| (m.focus.ring.is_some() || m.focus.ring_off) && self.focus_ring_visible(j));
+        let own = self.tree.nodes.iter().enumerate().any(|(j, m)| {
+            (m.focus.ring.is_some() || m.focus.ring_off) && self.focus_ring_visible(j)
+        });
         (!own).then_some(i)
     }
 
@@ -410,10 +505,17 @@ impl RuntimeCore {
     /// can take focus and would draw it when focused (see [`Self::default_ring_owner`]), with no
     /// ring of its own on it or on a part of it.
     pub(in crate::runtime) fn forced_default_ring(&self, i: usize) -> bool {
-        if !self.commit.defaults.force_focus_rings || !self.can_focus(i) { return false; }
+        if !self.commit.defaults.force_focus_rings || !self.can_focus(i) {
+            return false;
+        }
         let n = &self.tree.nodes[i];
-        if n.input.is_some() || n.focus.highlight.is_some() || links::link_count(n) > 0 { return false; }
-        if self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role()) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())) {
+        if n.input.is_some() || n.focus.highlight.is_some() || links::link_count(n) > 0 {
+            return false;
+        }
+        if self.focus_group(i).is_some_and(|g| {
+            LIST_ROLES.contains(&self.tree.nodes[g].role())
+                || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())
+        }) {
             return false;
         }
         // A part's own ring belongs to its nearest focusable ancestor-or-self.
@@ -459,59 +561,91 @@ impl RuntimeCore {
 
     /// The view's `Cx::focus_ring`, else AppKit's: 3 points just outside the border box.
     pub(in crate::runtime) fn default_focus_ring(&self) -> crate::el::Outline {
-        self.commit.defaults.focus_ring
-            .unwrap_or(crate::el::Outline { width: 3.0, offset: 0.0, color: self.host.system_accent.focus(self.env.system_dark) })
+        self.commit
+            .defaults
+            .focus_ring
+            .unwrap_or(crate::el::Outline {
+                width: 3.0,
+                offset: 0.0,
+                color: self.host.system_accent.focus(self.env.system_dark),
+            })
     }
 
     pub(in crate::runtime) fn tab_order(&self) -> Vec<usize> {
-        let mut all: Vec<_> = (0..self.tree.nodes.len()).filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i)).collect();
-        if all.iter().any(|&i| self.tree.nodes[i].native_view.is_some()) {
-            let mut keep = Vec::with_capacity(all.len());
-            for (pos, &i) in all.iter().enumerate() {
+        let mut all: Vec<_> = (0..self.tree.nodes.len())
+            .filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i))
+            .collect();
+        if all
+            .iter()
+            .any(|&i| self.tree.nodes[i].native_view.is_some())
+        {
+            let mut write = 0;
+            for pos in 0..all.len() {
+                let i = all[pos];
                 if let Some(nv) = self.tree.nodes[i].native_view.as_ref() {
                     let id = nv.id();
                     if all[pos + 1..].iter().any(|&j| {
-                        self.tree.nodes[j].native_view.as_ref().is_some_and(|o| o.id() == id)
+                        self.tree.nodes[j]
+                            .native_view
+                            .as_ref()
+                            .is_some_and(|o| o.id() == id)
                     }) {
                         continue;
                     }
                 }
-                keep.push(i);
+                all[write] = i;
+                write += 1;
             }
-            all = keep;
+            all.truncate(write);
         }
         // When focus sits on a `tab_index(-1)` member of a roving `focus_group` that still has at
         // least one non-negative Tab stop (for example after arrow-key roving or
         // `Cx::tab_into_view`), substitute that focused member as the group's single Tab stop so
         // Tab and Shift+Tab leave the group instead of jumping back to its fallback stop.
-        let focused_neg_member = self.focused_index()
+        let focused_neg_member = self
+            .focused_index()
             .filter(|&f| self.tree.nodes[f].focus.order < 0 && self.can_focus(f))
             .and_then(|f| self.focus_group(f).map(|g| (g, f)));
-        let mut order: Vec<(usize, (i32, usize))> = all.iter().copied().filter_map(|i| {
-            let Some(g) = self.focus_group(i) else {
-                return Some((i, tab_sort_key(&self.tree.nodes, i)));
+        let mut order: Vec<(usize, (i32, usize))> = Vec::with_capacity(all.len());
+        for &i in &all {
+            let entry = match self.focus_group(i) {
+                None => (i, tab_sort_key(&self.tree.nodes, i)),
+                Some(g) => {
+                    let chosen = all
+                        .iter()
+                        .copied()
+                        .filter(|&j| self.focus_group(j) == Some(g))
+                        .find(|&j| self.kbd.focus.is(&self.tree.nodes[j].path))
+                        .or_else(|| {
+                            all.iter().copied().find(|&j| {
+                                self.focus_group(j) == Some(g) && self.tree.nodes[j].focus.selected
+                            })
+                        })
+                        .or_else(|| {
+                            all.iter()
+                                .copied()
+                                .find(|&j| self.focus_group(j) == Some(g))
+                        });
+                    if chosen != Some(i) {
+                        continue;
+                    }
+                    if let Some((fg, fi)) = focused_neg_member
+                        && fg == g
+                    {
+                        let key = if self.tree.nodes[i].focus.order > 0 {
+                            (self.tree.nodes[i].focus.order, fi)
+                        } else {
+                            tab_sort_key(&self.tree.nodes, fi)
+                        };
+                        (fi, key)
+                    } else {
+                        (i, tab_sort_key(&self.tree.nodes, i))
+                    }
+                }
             };
-            let chosen = all.iter().copied().filter(|&j| self.focus_group(j) == Some(g))
-                .find(|&j| self.kbd.focus.is(&self.tree.nodes[j].path))
-                .or_else(|| all.iter().copied().find(|&j| self.focus_group(j) == Some(g) && self.tree.nodes[j].focus.selected))
-                .or_else(|| all.iter().copied().find(|&j| self.focus_group(j) == Some(g)));
-            if chosen != Some(i) {
-                return None;
-            }
-            if let Some((fg, fi)) = focused_neg_member
-                && fg == g
-            {
-                let key = if self.tree.nodes[i].focus.order > 0 {
-                    (self.tree.nodes[i].focus.order, fi)
-                } else {
-                    tab_sort_key(&self.tree.nodes, fi)
-                };
-                Some((fi, key))
-            } else {
-                Some((i, tab_sort_key(&self.tree.nodes, i)))
-            }
-        }).collect();
-        order.sort_by_key(|&(_, key)| key);
+            order.push(entry);
+        }
+        order.sort_unstable_by_key(|&(_, key)| key);
         order.into_iter().map(|(i, _)| i).collect()
     }
 
@@ -557,10 +691,20 @@ impl RuntimeCore {
             let mut up = nodes[j].parent();
             while let Some(s) = up {
                 if nodes[s].scroll.is_some() {
-                    let Some([_, top, _, h]) = rect(s) else { return false };
-                    if if back { r[1] >= top + h - 1.0 } else { r[1] + r[3] <= top + 1.0 } { return false }
+                    let Some([_, top, _, h]) = rect(s) else {
+                        return false;
+                    };
+                    if if back {
+                        r[1] >= top + h - 1.0
+                    } else {
+                        r[1] + r[3] <= top + 1.0
+                    } {
+                        return false;
+                    }
                 }
-                if s == v { break }
+                if s == v {
+                    break;
+                }
                 up = nodes[s].parent();
             }
             true
@@ -571,10 +715,16 @@ impl RuntimeCore {
             let mut up = nodes[j].parent();
             while let Some(s) = up {
                 if nodes[s].scroll.is_some() {
-                    let Some([_, top, _, h]) = rect(s) else { return false };
-                    if r[1] + r[3] <= top + 1.0 || r[1] >= top + h - 1.0 { return false }
+                    let Some([_, top, _, h]) = rect(s) else {
+                        return false;
+                    };
+                    if r[1] + r[3] <= top + 1.0 || r[1] >= top + h - 1.0 {
+                        return false;
+                    }
                 }
-                if s == v { break }
+                if s == v {
+                    break;
+                }
                 up = nodes[s].parent();
             }
             true
@@ -582,7 +732,9 @@ impl RuntimeCore {
         let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.live(p));
         let layer_scope = ctx.layer_scope_path.as_deref().and_then(|p| self.live(p));
         let group_member_in_view = |g: usize| {
-            let end = (g + 1..nodes.len()).find(|&m| nodes[m].parent() < Some(g)).unwrap_or(nodes.len());
+            let end = (g + 1..nodes.len())
+                .find(|&m| nodes[m].parent() < Some(g))
+                .unwrap_or(nodes.len());
             let ok = |&m: &usize| {
                 self.locally_focusable(&nodes[m])
                     && path_inside(nodes, m, v)
@@ -612,9 +764,18 @@ impl RuntimeCore {
         };
         let inside = |j: &usize| path_inside(nodes, *j, v);
         let pick = if back {
-            order[..=next].iter().rev().copied().take_while(inside).find_map(resolve)
+            order[..=next]
+                .iter()
+                .rev()
+                .copied()
+                .take_while(inside)
+                .find_map(resolve)
         } else {
-            order[next..].iter().copied().take_while(inside).find_map(resolve)
+            order[next..]
+                .iter()
+                .copied()
+                .take_while(inside)
+                .find_map(resolve)
         };
         pick.unwrap_or(target)
     }

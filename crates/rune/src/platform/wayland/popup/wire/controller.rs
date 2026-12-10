@@ -552,7 +552,7 @@ impl DisplayPopups {
             .state
             .events_by_host
             .remove(&host_id)
-            .map(|q| q.into_iter().collect())
+            .map(Vec::from)
             .unwrap_or_default();
         (events, wakers)
     }

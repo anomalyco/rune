@@ -62,21 +62,32 @@ impl Places {
         dups: &[usize],
         hash_fn: impl Fn(&str) -> u64,
     ) -> Vec<(usize, String)> {
-        let mut next_dup: HashMap<String, usize> = HashMap::default();
+        use std::fmt::Write as _;
+        let mut next_dup: HashMap<String, usize> =
+            HashMap::with_capacity_and_hasher(dups.len(), Default::default());
         let mut renamed = Vec::with_capacity(dups.len());
         for &i in dups {
             let mut n = next_dup.get(&keys[i]).copied().unwrap_or(1);
-            let name = loop {
-                let candidate = format!("{}#dup{n}", keys[i]);
-                if self.get_hashed(keys, &candidate, hash_fn(&candidate)).is_none() {
-                    break candidate;
+            let mut candidate = String::with_capacity(keys[i].len() + 8);
+            candidate.push_str(&keys[i]);
+            candidate.push_str("#dup");
+            let prefix_len = candidate.len();
+            let (name, hash) = loop {
+                candidate.truncate(prefix_len);
+                write!(&mut candidate, "{n}").ok();
+                let hash = hash_fn(&candidate);
+                if self.get_hashed(keys, &candidate, hash).is_none() {
+                    break (candidate, hash);
                 }
                 n += 1;
             };
             let old = std::mem::replace(&mut keys[i], name);
-            let hash = hash_fn(&keys[i]);
             self.insert_hashed(keys, &keys[i], hash, i);
-            next_dup.insert(old.clone(), n + 1);
+            if let Some(slot) = next_dup.get_mut(&old) {
+                *slot = n + 1;
+            } else {
+                next_dup.insert(old.clone(), n + 1);
+            }
             renamed.push((i, old));
         }
         renamed

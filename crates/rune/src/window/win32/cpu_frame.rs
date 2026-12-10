@@ -295,7 +295,9 @@ impl CpuFrameBackend for Win32CpuFrame {
         let rt = host.app.rt_mut();
         let mut quiet_now = false;
         if let SurfaceMode::Cpu { job: GpuJob::Building { latest, animating: moving, ready, .. }, .. } = &mut l.native.mode {
-            *latest.lock().unwrap_or_else(|e| e.into_inner()) = warm_instances(&rt.instances);
+            let next = warm_instances(&rt.instances);
+            let prev = std::mem::replace(&mut *latest.lock().unwrap_or_else(|e| e.into_inner()), next);
+            drop(prev);
             *moving = info.animating;
             // The GPU waited for this: a frame at rest, which the hand-over frame draws again.
             quiet_now = !info.animating && ready.is_some();

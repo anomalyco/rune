@@ -224,9 +224,8 @@ pub fn resolve_launch_plan(
         });
     }
 
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    let current_exe = env::current_exe().ok();
+    if let Some(dir) = current_exe.as_deref().and_then(Path::parent) {
         for name in sibling_viewer_names() {
             let candidate = dir.join(name);
             if candidate.is_file() {
@@ -241,21 +240,21 @@ pub fn resolve_launch_plan(
     }
 
     let manifest = if let Some(m) = explicit_manifest {
-        absolutize_path(m)?
-    } else if let Some(found) = find_rune_workspace_manifest_from_exe() {
+        let resolved = absolutize_path(m)?;
+        if resolved.is_dir() {
+            return Err(CliError::usage(format!(
+                "`--manifest-path` must point to a Cargo.toml file, not a directory: {}",
+                resolved.display()
+            )));
+        }
+        resolved
+    } else if let Some(found) = find_rune_workspace_manifest_from_exe(current_exe.as_deref()) {
         found
     } else {
         return Err(CliError::new(
             "could not locate `rune-capture-viewer` or a trusted Rune workspace Cargo.toml; pass --viewer-bin <path>, set RUNE_CAPTURE_VIEWER, or pass --manifest-path <Cargo.toml>",
         ));
     };
-
-    if manifest.is_dir() {
-        return Err(CliError::usage(format!(
-            "`--manifest-path` must point to a Cargo.toml file, not a directory: {}",
-            manifest.display()
-        )));
-    }
 
     let manifest_dir = manifest
         .parent()
@@ -303,17 +302,20 @@ fn sibling_viewer_names() -> &'static [&'static str] {
 
 /// Searches only ancestors of the running `rune` executable (never `cwd`) for a trusted Rune
 /// workspace containing `crates/rune/examples/runecap_viewer.rs`.
-fn find_rune_workspace_manifest_from_exe() -> Option<PathBuf> {
-    let exe = env::current_exe().ok()?;
-    let exe = exe
+fn find_rune_workspace_manifest_from_exe(exe: Option<&Path>) -> Option<PathBuf> {
+    let exe = exe?;
+    let canon = exe
         .canonicalize()
         .map(strip_windows_verbatim)
-        .unwrap_or(exe);
-    let dir = exe.parent()?;
+        .unwrap_or_else(|_| exe.to_path_buf());
+    let dir = canon.parent()?;
     for ancestor in dir.ancestors() {
         let manifest = ancestor.join("Cargo.toml");
-        let viewer_ex = ancestor.join("crates/rune/examples/runecap_viewer.rs");
-        if manifest.is_file() && viewer_ex.is_file() {
+        if manifest.is_file()
+            && ancestor
+                .join("crates/rune/examples/runecap_viewer.rs")
+                .is_file()
+        {
             return Some(manifest);
         }
     }

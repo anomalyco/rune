@@ -106,7 +106,7 @@ impl El {
     ///     .live_offset(&cam)
     ///     .virtual_items(items);
     /// ```
-    #[cfg_attr(debug_assertions, track_caller)]
+    #[track_caller]
     pub fn virtual_items(mut self, source: Rc<dyn VirtualItems>) -> Self {
         assert!(
             self.children.is_empty(),

@@ -64,27 +64,33 @@ pub fn match_offered<'a>(
     offered: impl IntoIterator<Item = &'a str>,
     requested: &str,
 ) -> Option<&'a str> {
-    let offered: Vec<&'a str> = offered.into_iter().collect();
-    if let Some(exact) = offered.iter().copied().find(|mime| *mime == requested) {
-        return Some(exact);
+    let plain = is_plain_text(requested);
+    let mut best: Option<(u8, &'a str)> = None;
+    for mime in offered {
+        if mime == requested {
+            return Some(mime);
+        }
+        if !plain {
+            continue;
+        }
+        let rank = if is_utf8_text_alias(mime) {
+            Some(0u8)
+        } else if let Some(idx) = TEXT_ALIASES[1..].iter().position(|alias| mime.eq_ignore_ascii_case(alias)) {
+            Some(1 + idx as u8)
+        } else if media_type(mime).eq_ignore_ascii_case(MIME_TEXT_PLAIN) && charset(mime).is_none() {
+            // Any other charset-less `text/plain` spelling (`text/plain; format=flowed`) is plain
+            // text too, so `is_plain_text` and `match_offered` agree on what they accept.
+            Some(TEXT_ALIASES.len() as u8)
+        } else {
+            None
+        };
+        if let Some(rank) = rank
+            && best.is_none_or(|(best_rank, _)| rank < best_rank)
+        {
+            best = Some((rank, mime));
+        }
     }
-    if !is_plain_text(requested) {
-        return None;
-    }
-    if let Some(found) = offered.iter().copied().find(|mime| is_utf8_text_alias(mime)) {
-        return Some(found);
-    }
-    TEXT_ALIASES[1..]
-        .iter()
-        .find_map(|alias| offered.iter().copied().find(|mime| mime.eq_ignore_ascii_case(alias)))
-        // Any other charset-less `text/plain` spelling (`text/plain; format=flowed`) is plain
-        // text too, so `is_plain_text` and `match_offered` agree on what they accept.
-        .or_else(|| {
-            offered
-                .iter()
-                .copied()
-                .find(|mime| media_type(mime).eq_ignore_ascii_case(MIME_TEXT_PLAIN) && charset(mime).is_none())
-        })
+    best.map(|(_, mime)| mime)
 }
 
 #[cfg(test)]

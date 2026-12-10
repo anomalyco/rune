@@ -140,8 +140,12 @@ impl PointerState {
     }
     /// Replaces the hit regions and updates the poll state; true if the regions changed.
     pub(crate) fn set_regions(&self, regions: &[[f32; 4]], visible: bool, now: Instant) -> bool {
-        if self.regions.borrow().as_slice() == regions { return false; }
-        *self.regions.borrow_mut() = regions.to_vec();
+        {
+            let mut cur = self.regions.borrow_mut();
+            if cur.as_slice() == regions { return false; }
+            cur.clear();
+            cur.extend_from_slice(regions);
+        }
         self.sync_poll(visible, now);
         true
     }
@@ -158,8 +162,10 @@ impl PointerState {
         let (x, y) = ((pointer.x - frame.origin.x) as f32, (frame.origin.y + frame.size.height - pointer.y) as f32);
         let inside = x >= 0.0 && y >= 0.0 && x < frame.size.width as f32 && y < frame.size.height as f32;
         let display_changed = self.follow.get() && MainThreadMarker::new().is_some_and(|mtm| {
-            NSScreen::screens(mtm).iter().find(|s| contains_pointer(s, pointer))
-                .is_some_and(|s| self.display.replace(Some(screen_id(&s))) != Some(screen_id(&s)))
+            NSScreen::screens(mtm).iter().find(|s| contains_pointer(s, pointer)).is_some_and(|s| {
+                let id = Some(screen_id(&s));
+                self.display.replace(id) != id
+            })
         });
         let moved = self.read(buttons, crate::time::now(), (x, y), inside, display_changed);
         let ignore = !self.hit(x, y);
@@ -291,7 +297,7 @@ impl Panel {
             if let Some(wake) = &wake { wake(); }
             event.as_ptr()
         });
-        let mut tokens = Vec::new();
+        let mut tokens = Vec::with_capacity(2);
         tokens.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global));
         // SAFETY: `local` returns the live incoming `event` pointer; AppKit copies the block and
         // `MouseMonitors::drop` removes the returned token.

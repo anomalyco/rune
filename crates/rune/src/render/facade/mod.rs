@@ -541,4 +541,13 @@ impl Renderer {
     pub(crate) fn has_oversized_uploads_in_flight(&self) -> bool {
         self.core.has_oversized_uploads_in_flight()
     }
+
+    #[inline]
+    pub(crate) fn damage_skip_prefix(
+        &self,
+        proof: Option<UploadPrefixProof>,
+        instances: &[Instance],
+    ) -> usize {
+        self.core.damage_skip_prefix(proof, instances)
+    }
 }

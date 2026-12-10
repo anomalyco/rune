@@ -375,8 +375,9 @@ pub(crate) fn note_device(device: &wgpu::Device) {
     let supported = device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
     let target = supported.then(|| ImportTarget { render_node: vulkan::render_node(device) });
     let formats = if supported { import_formats_for_device(device) } else { Vec::new() };
-    *crate::lock::lock(&TARGET) = target;
-    *crate::lock::lock(&FORMATS) = formats;
+    let old_target = std::mem::replace(&mut *crate::lock::lock(&TARGET), target);
+    let old_formats = std::mem::replace(&mut *crate::lock::lock(&FORMATS), formats);
+    drop((old_target, old_formats));
 }
 
 /// `frame`'s picture on `device`, through the importer in `slot`. Tells the producer about every
@@ -400,11 +401,11 @@ pub(crate) fn import(
         }
         .and_then(|importer| importer.import(queue, surface, frame, batch))
     };
-    if let Err(e) = &result
-        && crate::lock::lock(&frame.state.direct).is_none()
-        && let Some(f) = frame.tell()
-    {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(Err(e.clone())))).ok();
+    if let Err(e) = &result {
+        let no_direct = crate::lock::lock(&frame.state.direct).is_none();
+        if no_direct && let Some(f) = frame.tell() {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(Err(e.clone())))).ok();
+        }
     }
     result
 }

@@ -55,8 +55,13 @@ fn worker() -> &'static std::sync::Mutex<Sender<Job>> {
 pub(crate) fn set(window: &winit::window::Window, state: Taskbar) {
     let Some(hwnd) = super::hwnd(window) else { return };
     let key = hwnd as isize;
-    let before = SHOWN.with_borrow(|s| s.get(&key).cloned());
-    if before.as_ref().unwrap_or(&Taskbar::default()) == &state { return; }
+    let before = SHOWN.with_borrow(|s| match s.get(&key) {
+        Some(prev) if prev == &state => None,
+        Some(prev) => Some(Some(prev.clone())),
+        None if state == Taskbar::default() => None,
+        None => Some(None),
+    });
+    let Some(before) = before else { return };
     let reset = before.is_none();
     if reset {
         // SAFETY: the subclass keeps no pointer and goes at WM_NCDESTROY.
@@ -153,8 +158,11 @@ fn apply(list: &ITaskbarList3, icons: &mut HashMap<(u32, i32), isize>, hwnd: HWN
         if before.badge != state.badge {
             let (count, description) = &state.badge;
             let icon = if *count == 0 { HICON::default() } else { HICON(badge_icon(icons, hwnd, *count) as *mut _) };
-            let description: Vec<u16> = description.encode_utf16().chain([0]).collect();
-            list.SetOverlayIcon(hwnd, icon, PCWSTR(description.as_ptr())).ok();
+            const EMPTY_WIDE: &[u16] = &[0];
+            let wide_buf = (!description.is_empty())
+                .then(|| description.encode_utf16().chain([0]).collect::<Vec<u16>>());
+            let desc_ptr = PCWSTR(wide_buf.as_deref().map_or(EMPTY_WIDE.as_ptr(), <[u16]>::as_ptr));
+            list.SetOverlayIcon(hwnd, icon, desc_ptr).ok();
         }
     }
 }
@@ -162,7 +170,7 @@ fn apply(list: &ITaskbarList3, icons: &mut HashMap<(u32, i32), isize>, hwnd: HWN
 fn button_created() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
     // SAFETY: the name is NUL-terminated.
-    *MESSAGE.get_or_init(|| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW("TaskbarButtonCreated\0".encode_utf16().collect::<Vec<u16>>().as_ptr()) })
+    *MESSAGE.get_or_init(|| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows_sys::core::w!("TaskbarButtonCreated")) })
 }
 
 unsafe extern "system" fn procedure(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
@@ -201,7 +209,14 @@ fn badge_icon(icons: &mut HashMap<(u32, i32), isize>, hwnd: HWND, count: u32) ->
 fn draw_badge(count: u32, size: i32) -> Option<isize> {
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
-    let label: Vec<u16> = (if count >= 10 { "9+".to_owned() } else { count.to_string() }).encode_utf16().collect();
+    let mut label_buf = [0u16; 2];
+    let label: &mut [u16] = if count >= 10 {
+        label_buf = [u16::from(b'9'), u16::from(b'+')];
+        &mut label_buf
+    } else {
+        label_buf[0] = u16::from(b'0' + count as u8);
+        &mut label_buf[..1]
+    };
     // SAFETY: a plain C struct, all zeroes valid.
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
@@ -220,13 +235,11 @@ fn draw_badge(count: u32, size: i32) -> Option<isize> {
         }
         let old = SelectObject(dc, text);
         let height = -(f64::from(size) * if label.len() > 1 { 0.62 } else { 0.78 }).round() as i32;
-        let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
-        let font = CreateFontW(height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, face.as_ptr());
+        let font = CreateFontW(height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, windows_sys::core::w!("Segoe UI"));
         let old_font = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, 0x00FF_FFFF);
         let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: size, bottom: size };
-        let mut label = label;
         DrawTextW(dc, label.as_mut_ptr(), label.len() as i32, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         GdiFlush();
         let coverage: Vec<u8> = std::slice::from_raw_parts(text_bits.cast::<u8>(), n * 4).chunks_exact(4).map(|p| p[1]).collect();

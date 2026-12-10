@@ -182,30 +182,103 @@ impl crate::El {
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
 const KNOWN_IMAGE_EXTS: [&str; 12] = [
-    "png", "jpg", "jpeg", "webp", "gif", "avif", "jxl", "svg", "svgz", "bmp", "ico", "icns",
+    "avif", "bmp", "gif", "icns", "ico", "jpeg", "jpg", "jxl", "png", "svg", "svgz", "webp",
 ];
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const MAX_KNOWN_IMAGE_EXT_LEN: usize = 4;
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const _: () = {
+    let mut i = 0;
+    while i < KNOWN_IMAGE_EXTS.len() {
+        assert!(KNOWN_IMAGE_EXTS[i].len() <= MAX_KNOWN_IMAGE_EXT_LEN);
+        if i > 0 {
+            let a = KNOWN_IMAGE_EXTS[i - 1].as_bytes();
+            let b = KNOWN_IMAGE_EXTS[i].as_bytes();
+            let len = if a.len() < b.len() { a.len() } else { b.len() };
+            let mut j = 0;
+            let mut ordered = a.len() < b.len();
+            while j < len {
+                if a[j] != b[j] {
+                    ordered = a[j] < b[j];
+                    break;
+                }
+                j += 1;
+            }
+            assert!(ordered);
+        }
+        i += 1;
+    }
+};
+
+/// ASCII bytes permitted in a sanitized filename (non-ASCII bytes `>= 0x80` are `false` so the
+/// fast byte loop falls through to Unicode `char::is_control` handling).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const FILENAME_SAFE_ASCII: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut i = 0x20usize;
+    while i < 0x7f {
+        let b = i as u8;
+        lut[i] = !matches!(
+            b,
+            b'/' | b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
+        );
+        i += 1;
+    }
+    lut
+};
 
 /// Sanitizes a single filename component: drops directory prefixes, strips path separators,
 /// control characters and `..`, and trims spaces/dots.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn sanitize_file_name(raw: &str) -> Option<String> {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let cleaned: String = base
-        .chars()
-        .filter(|&c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .collect();
+    if base.bytes().all(|b| FILENAME_SAFE_ASCII[b as usize]) {
+        let trimmed = base.trim().trim_matches('.');
+        if trimmed.is_empty() || trimmed.contains("..") {
+            return None;
+        }
+        return Some(trimmed.to_owned());
+    }
+    let mut cleaned = String::with_capacity(base.len());
+    for c in base.chars() {
+        let ok = if c.is_ascii() {
+            FILENAME_SAFE_ASCII[c as usize]
+        } else {
+            !c.is_control()
+        };
+        if ok {
+            cleaned.push(c);
+        }
+    }
     let trimmed = cleaned.trim().trim_matches('.');
     if trimmed.is_empty() || trimmed.contains("..") {
         return None;
     }
-    Some(trimmed.to_owned())
+    if trimmed.len() == cleaned.len() {
+        Some(cleaned)
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
 fn known_ext_of(name: &str) -> Option<&'static str> {
     let (_, ext) = name.rsplit_once('.')?;
-    let lower = ext.to_ascii_lowercase();
-    KNOWN_IMAGE_EXTS.iter().copied().find(|&k| k == lower)
+    let bytes = ext.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_KNOWN_IMAGE_EXT_LEN || !ext.is_ascii() {
+        return None;
+    }
+    let mut buf = [0u8; MAX_KNOWN_IMAGE_EXT_LEN];
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    KNOWN_IMAGE_EXTS
+        .binary_search(&lower)
+        .ok()
+        .map(|i| KNOWN_IMAGE_EXTS[i])
 }
 
 /// Infers an image extension from magic bytes (falling back to `"png"`).

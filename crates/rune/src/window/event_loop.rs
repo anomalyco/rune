@@ -404,6 +404,15 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let dead_display_guard = DisplayCloseGuard::new(wayland_display_ptr, mark_wayland_display_dead);
+    #[cfg(target_os = "linux")]
+    let linux_display_guard = {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) { crate::render::set_linux_display_handle(None); }
+        }
+        crate::render::set_linux_display_handle(Some(event_loop.owned_display_handle()));
+        Guard
+    };
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");
@@ -418,6 +427,8 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // The windows' interaction timing queued its last rollups as they closed.
     crate::tooling::interaction::flush();
     let warm_shutdown = crate::render::shutdown_prewarm();
+    #[cfg(target_os = "linux")]
+    drop(linux_display_guard);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
         crate::platform::wayland::teardown::shutdown_globals();

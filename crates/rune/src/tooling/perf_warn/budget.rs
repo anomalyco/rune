@@ -82,8 +82,18 @@ pub(crate) fn report(total: f64, budget: f64, times: [f64; PHASES], why: u16, le
     let mut line = format!(
         "rune: commit took {total:.1} ms, over RUNE_COMMIT_BUDGET_MS={budget}: view {view:.1}, layout {layout:.1} (text {text:.1}), apply {apply:.1} ms"
     );
-    if let Some((name, ms)) = top { line += &format!("; most in {name} ({:.0}%)", 100.0 * ms / total); }
-    if !why.is_empty() { line += &format!("; committed for {}", why.join(", ")); }
-    if left_out > 0 { line += &format!(" ({left_out} more over budget since the last line)"); }
+    if let Some((name, ms)) = top {
+        std::fmt::Write::write_fmt(&mut line, format_args!("; most in {name} ({:.0}%)", 100.0 * ms / total)).ok();
+    }
+    if !why.is_empty() {
+        line.push_str("; committed for ");
+        for (i, name) in why.iter().enumerate() {
+            if i > 0 { line.push_str(", "); }
+            line.push_str(name);
+        }
+    }
+    if left_out > 0 {
+        std::fmt::Write::write_fmt(&mut line, format_args!(" ({left_out} more over budget since the last line)")).ok();
+    }
     line
 }

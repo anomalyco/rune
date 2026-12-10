@@ -163,17 +163,17 @@ impl Dib {
             (x1 > x0 && y1 > y0).then_some((x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32))
         };
         let bounds = |rects: &[[u32; 4]]| rects.iter().fold([u32::MAX, u32::MAX, 0, 0], |u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]);
-        let copies: Vec<_> = match blit {
-            Blit::Bounds([]) => Vec::new(),
-            Blit::Bounds(rects) => clip(&bounds(rects)).into_iter().collect(),
-            Blit::All => clip(&[0, 0, width, height]).into_iter().collect(),
+        let copy = match blit {
+            Blit::Bounds([]) => None,
+            Blit::Bounds(rects) => clip(&bounds(rects)),
+            Blit::All => clip(&[0, 0, width, height]),
         };
-        if copies.is_empty() { return; }
+        let Some((x, y, w, h)) = copy else { return };
         // SAFETY: a window this thread owns; the DC goes back before returning.
         unsafe {
             let window = GetDC(hwnd);
             if window.is_null() { return; }
-            for (x, y, w, h) in copies { BitBlt(window, x, y, w, h, self.dc, x, y, SRCCOPY); }
+            BitBlt(window, x, y, w, h, self.dc, x, y, SRCCOPY);
             ReleaseDC(hwnd, window);
         }
     }

@@ -49,6 +49,18 @@ pub use picker::WheelPicker;
 pub use state::{WheelPhase, WheelPickerState};
 pub use time::{TimeWheel, TimeWheelState, minute_options, normalize_minute_step, snap_minute_step};
 
+#[inline]
+pub(crate) fn format_two_digits(n: u8) -> String {
+    if n < 100 {
+        let mut s = String::with_capacity(2);
+        s.push((b'0' + n / 10) as char);
+        s.push((b'0' + n % 10) as char);
+        s
+    } else {
+        format!("{n:02}")
+    }
+}
+
 /// Default row height in logical points (`44.0`, matching standard touch target size).
 pub const DEFAULT_ITEM_HEIGHT: f32 = 44.0;
 

@@ -6,6 +6,8 @@
 //! 3. **Diagnostics**: suspicious frames list, interval stats, surface counts, perf observations,
 //!    coarse events, unsupported features, and explicit privacy & truncation omissions.
 
+use std::fmt::Write as _;
+
 use crate::tok::{self, radius, type_};
 use crate::{El, ScrollSpec, col, el, row, spacer, text};
 
@@ -161,6 +163,7 @@ fn deltas_tab(loaded: &LoadedViewer, deltas: &[ElementDelta], actions: &ViewerAc
         for d in deltas.iter().take(MAX_LIST_ROWS) {
             let is_sel = loaded.selected_element == Some(d.id);
             let accent = delta_color(d);
+            let display_name = d.display_name();
             let item = (actions.select_element)(
                 col()
                     .key(format!("runecap-delta-row-{}", d.id))
@@ -186,14 +189,14 @@ fn deltas_tab(loaded: &LoadedViewer, deltas: &[ElementDelta], actions: &ViewerAc
                     )
                     .hover(t.hover)
                     .role("button")
-                    .label(format!("Inspect {}", d.display_name()))
+                    .label(format!("Inspect {display_name}"))
                     .child(
                         row()
                             .w_full()
                             .center_y()
                             .gap(6.0)
                             .child(el().size(7.0, 7.0).radius(3.5).fill(accent))
-                            .child(text(d.display_name()).font(type_::LABEL).color(t.text))
+                            .child(text(display_name).font(type_::LABEL).color(t.text))
                             .child(spacer())
                             .child(
                                 text(if d.jump { "JUMP" } else { d.kind.as_str() })
@@ -220,7 +223,7 @@ fn selected_element_card(loaded: &LoadedViewer, id: u32, deltas: &[ElementDelta]
     let name = analysis
         .element_name(id)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| "<anonymous (strict)>".to_owned(), str::to_owned);
+        .unwrap_or("<anonymous (strict)>");
     let mut inner = col().gap(4.0).child(
         row()
             .w_full()
@@ -600,12 +603,14 @@ fn diagnostics_tab(loaded: &LoadedViewer, actions: &ViewerActions<'_>) -> El {
     let reasons = if cap.truncation.reasons.is_empty() {
         "none".to_owned()
     } else {
-        cap.truncation
-            .reasons
-            .iter()
-            .map(|r| r.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+        let mut s = String::with_capacity(cap.truncation.reasons.len() * 24);
+        for (i, r) in cap.truncation.reasons.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(r.as_str());
+        }
+        s
     };
     let mut omit_inner = col()
         .gap(3.0)
@@ -640,12 +645,13 @@ fn diagnostics_tab(loaded: &LoadedViewer, actions: &ViewerActions<'_>) -> El {
             ),
         ));
     if !cap.unsupported_features.is_empty() {
-        let names = cap
-            .unsupported_features
-            .iter()
-            .map(|u| format!("{}×{}", u.feature, u.count))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let mut names = String::with_capacity(cap.unsupported_features.len() * 16);
+        for (i, u) in cap.unsupported_features.iter().enumerate() {
+            if i > 0 {
+                names.push_str(", ");
+            }
+            write!(names, "{}×{}", u.feature, u.count).ok();
+        }
         omit_inner = omit_inner.child(kv_line("Unsupported", &names));
     }
     list = list.child(card("runecap-diag-omissions", omit_inner));
@@ -726,33 +732,39 @@ fn kv_line(k: &str, v: &str) -> El {
 }
 
 fn format_flags(f: &SemanticFlags) -> String {
-    let mut out = Vec::new();
+    let mut out = String::new();
+    let mut push = |flag: &str| {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(flag);
+    };
     if f.focused {
-        out.push("focused");
+        push("focused");
     }
     if f.focusable {
-        out.push("focusable");
+        push("focusable");
     }
     if f.moving {
-        out.push("moving");
+        push("moving");
     }
     if f.scrolling {
-        out.push("scrolling");
+        push("scrolling");
     }
     if f.clips {
-        out.push("clips");
+        push("clips");
     }
     if f.secure {
-        out.push("secure");
+        push("secure");
     }
     if f.has_backdrop_blur {
-        out.push("backdrop_blur");
+        push("backdrop_blur");
     }
     if f.has_blur {
-        out.push("blur");
+        push("blur");
     }
     if f.material_fallback {
-        out.push("mat_fallback");
+        push("mat_fallback");
     }
-    out.join(" ")
+    out
 }

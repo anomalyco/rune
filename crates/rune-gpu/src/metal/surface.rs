@@ -135,7 +135,8 @@ impl MetalSurface {
     pub(super) fn layer(&self) -> &CAMetalLayer { &self.layer }
 
     pub(super) fn set_pace_wake(&self, wake: Option<PaceWake>) {
-        *self.pace_wake.lock() = wake;
+        let prev = std::mem::replace(&mut *self.pace_wake.lock(), wake);
+        drop(prev);
         let shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
         self.wake_armed.store(false, Ordering::Release);
         if let Some(shared) = shared {
@@ -463,9 +464,8 @@ impl SurfaceInterface for MetalSurface {
         // the pre-override `colorspace` so returning to `Auto` restores it cleanly.
         let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
         let current_colorspace = layer.colorspace();
-        let (target_space, wants_edr, prev_shared) = {
+        let (target_space, wants_edr, prev_configured) = {
             let mut guard = self.configured.lock();
-            let prev_shared = guard.as_ref().map(|c| c.shared.clone());
             let prev_override = guard.as_mut().and_then(|c| c.overridden_auto_colorspace.take());
             let (target, saved) = match resolved_tagged {
                 None => (
@@ -477,19 +477,20 @@ impl SurfaceInterface for MetalSurface {
                     Some(prev_override.unwrap_or(current_colorspace)),
                 ),
             };
-            *guard = Some(ConfiguredSurface {
+            let prev = guard.replace(ConfiguredSurface {
                 shared: device.shared.clone(),
                 format: config.format,
                 usage: config.usage,
                 max_in_flight,
                 overridden_auto_colorspace: saved,
             });
-            (target, action.wants_edr(), prev_shared)
+            (target, action.wants_edr(), prev)
         };
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         self.wake_armed.store(false, Ordering::Release);
-        if let Some(prev) = prev_shared {
-            prev.cancel_pace_wake(self.id);
+        if let Some(prev) = prev_configured {
+            prev.shared.cancel_pace_wake(self.id);
+            drop(prev);
         }
 
         layer.setDevice(Some(&device.shared.device));

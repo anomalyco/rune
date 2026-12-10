@@ -157,10 +157,19 @@ fn flex_wrap_css(wrap: FlexWrap) -> Cow<'static, str> {
         // Another crate in the graph may unify `taffy/flexbox_balance`.
         #[allow(unreachable_patterns)]
         other => {
-            let mut out = String::new();
-            for (k, c) in format!("{other:?}").chars().enumerate() {
-                if c.is_ascii_uppercase() { if k > 0 { out.push('-'); } out.push(c.to_ascii_lowercase()); } else { out.push(c); }
+            struct Kebab<'a>(&'a mut String, bool);
+            impl Write for Kebab<'_> {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    for c in s.chars() {
+                        if c.is_ascii_uppercase() { if self.1 { self.0.push('-'); } self.0.push(c.to_ascii_lowercase()); } else { self.0.push(c); }
+                        self.1 = true;
+                    }
+                    Ok(())
+                }
             }
+            let mut out = String::new();
+            let mut w = Kebab(&mut out, false);
+            write!(w, "{other:?}").ok();
             Cow::Owned(out)
         }
     }
@@ -371,19 +380,30 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
         && rw > 0.0 && rh > 0.0 && rx.is_finite() && ry.is_finite() && rw.is_finite() && rh.is_finite()
         && let Some(url) = v.cold.pixels.as_ref().and_then(|p| p.source_url())
     {
+        const CSS_URL_LUT: [u8; 256] = {
+            let mut t = [0u8; 256];
+            t[b'\\' as usize] = 1;
+            t[b'"' as usize] = 2;
+            t[b'\n' as usize] = 3;
+            t[b'\r' as usize] = 3;
+            t
+        };
+        const CSS_URL_ESC: [&str; 4] = ["", "\\\\", "\\\"", ""];
         let repeat = match wrap {
             crate::PixelsWrap::Repeat => "repeat",
             crate::PixelsWrap::Mirror | crate::PixelsWrap::Extend => "no-repeat",
         };
         bg.push_str("url(\"");
-        for c in url.chars() {
-            match c {
-                '\\' => bg.push_str("\\\\"),
-                '"' => bg.push_str("\\\""),
-                '\n' | '\r' => {}
-                c => bg.push(c),
+        let mut last = 0;
+        for (i, &b) in url.as_bytes().iter().enumerate() {
+            let idx = CSS_URL_LUT[b as usize];
+            if idx != 0 {
+                bg.push_str(&url[last..i]);
+                bg.push_str(CSS_URL_ESC[idx as usize]);
+                last = i + 1;
             }
         }
+        bg.push_str(&url[last..]);
         bg.push_str("\") ");
         write_px(&mut bg, rx); bg.push(' '); write_px(&mut bg, ry);
         bg.push_str(" / ");
@@ -642,7 +662,10 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
         .map(|l| spec.resolved_link_href(l, crate::el::LinkIds::Relative))
         .collect();
-    let mut cuts: Vec<usize> = vec![0, content.len()];
+    let mut cuts: Vec<usize> = Vec::with_capacity(
+        2 + (spec.spans.len() + spec.cold.no_wrap_ranges.len() + spec.cold.case_ranges.len() + spec.cold.span_styles.len() + spec.cold.links.len()) * 2,
+    );
+    cuts.extend([0, content.len()]);
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
     for &(s, e) in &spec.cold.no_wrap_ranges { cuts.extend([s as usize, e as usize]); }
     for &(s, e, _) in &spec.cold.case_ranges { cuts.extend([s as usize, e as usize]); }

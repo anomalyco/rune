@@ -336,6 +336,16 @@ pub fn write_promoted_with_scan(
     scan: SpanImageScan,
     mut write_span: impl FnMut(u64, &[u8]),
 ) {
+    write_promoted_with_scan_dyn(scratch, start, slice, scan, &mut write_span);
+}
+
+pub(crate) fn write_promoted_with_scan_dyn(
+    scratch: &mut Vec<Instance>,
+    start: usize,
+    slice: &[Instance],
+    scan: SpanImageScan,
+    write_span: &mut dyn FnMut(u64, &[u8]),
+) {
     if slice.is_empty() {
         return;
     }

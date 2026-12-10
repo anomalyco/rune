@@ -63,10 +63,29 @@ pub(crate) struct Cap {
 impl Cap {
     pub(crate) fn label(&self) -> String {
         if self.typing {
-            if self.text.trim().is_empty() { return "␣".repeat(self.text.chars().count().min(TYPED)); }
-            let n = self.text.chars().count();
-            if n <= TYPED { return self.text.clone(); }
-            return format!("…{}", self.text.chars().skip(n - (TYPED - 1)).collect::<String>());
+            if self.text.trim().is_empty() {
+                let n = if self.text.is_ascii() {
+                    self.text.len().min(TYPED)
+                } else {
+                    self.text.chars().take(TYPED).count()
+                };
+                return "␣".repeat(n);
+            }
+            let tail = if self.text.is_ascii() {
+                (self.text.len() > TYPED).then(|| &self.text[self.text.len() - (TYPED - 1)..])
+            } else {
+                let mut rev = self.text.char_indices().rev();
+                if let Some((start, _)) = rev.nth(TYPED - 2) && rev.nth(1).is_some() {
+                    Some(&self.text[start..])
+                } else {
+                    None
+                }
+            };
+            let Some(tail) = tail else { return self.text.clone() };
+            let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+            out.push('…');
+            out.push_str(tail);
+            return out;
         }
         if self.count > 1 { format!("{} ×{}", self.text, self.count) } else { self.text.clone() }
     }
@@ -90,7 +109,7 @@ impl Keycaps {
     /// A chord (a global shortcut or a physical key press).
     pub(crate) fn chord(&mut self, t: f64, shortcut: &crate::Shortcut) {
         let name = shortcut.to_string();
-        let key = name.rsplit('+').next().unwrap_or_default();
+        let key = name.rsplit_once('+').map_or(name.as_str(), |(_, k)| k);
         self.push(t, format!("{}{}", key_table::modifier_glyphs(shortcut.modifiers()), key_table::overlay_named_label(key)), false);
     }
 
@@ -126,8 +145,9 @@ fn key_label(ev: &KeyEvent) -> (String, bool) {
         Key::Text(s) => key_table::title_case(s),
         Key::Command(c) => {
             let mods = Mods { cmd: true, ..m };
-            let label = if *c == ' ' { "␣".to_owned() } else { key_table::title_case(&c.to_string()) };
-            return (format!("{}{label}", key_table::modifier_glyphs(mods)), false);
+            let mut out = key_table::modifier_glyphs(mods);
+            out.push(if *c == ' ' { '␣' } else { key_table::cap_char(*c) });
+            return (out, false);
         }
         Key::Function(n) => format!("F{n}"),
         // Its own flag is already in `mods`.

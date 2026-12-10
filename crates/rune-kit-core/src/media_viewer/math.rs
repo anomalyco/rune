@@ -348,7 +348,9 @@ pub fn hit_test_wipe_handle(pt: [f32; 2], layout: &ViewerLayout, hit_slop: f32) 
     let t = (((pt[0] - ax) * dx + (pt[1] - ay) * dy) / len_sq).clamp(0.0, 1.0);
     let proj_x = ax + t * dx;
     let proj_y = ay + t * dy;
-    let dist_sq = (pt[0] - proj_x).powi(2) + (pt[1] - proj_y).powi(2);
+    let ex = pt[0] - proj_x;
+    let ey = pt[1] - proj_y;
+    let dist_sq = ex * ex + ey * ey;
     dist_sq <= slop * slop
 }
 

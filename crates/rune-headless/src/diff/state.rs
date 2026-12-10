@@ -513,19 +513,20 @@ impl DiffState {
     /// Jumps to the first line of the previous visible hunk before the cursor.
     pub fn prev_hunk(&mut self) -> Option<(usize, usize)> {
         let cur = self.cursor.map(|c| (c.file, c.hunk));
-        let mut hunks: Vec<(usize, usize, DiffLineRef)> = Vec::new();
+        let mut last_loc = None;
+        let mut target = None;
         for ri in 0..self.rows.len() {
             if let Some(lr) = self.line_ref_for_row(ri, self.preferred_side) {
                 let loc = (lr.file, lr.hunk);
-                if hunks.last().is_none_or(|(f, h, _)| (*f, *h) != loc) {
-                    hunks.push((loc.0, loc.1, lr));
+                if last_loc != Some(loc) {
+                    last_loc = Some(loc);
+                    if cur.is_none_or(|c| loc < c) {
+                        target = Some((loc.0, loc.1, lr));
+                    }
                 }
             }
         }
-        let target = match cur {
-            Some(c) => hunks.into_iter().rev().find(|(f, h, _)| (*f, *h) < c),
-            None => hunks.into_iter().last(),
-        }?;
+        let target = target?;
         self.cursor = Some(target.2);
         Some((target.0, target.1))
     }

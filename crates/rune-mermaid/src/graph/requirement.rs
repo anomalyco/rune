@@ -53,14 +53,21 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Require
             let (l, closes) = l.strip_suffix('}').map_or((l, false), |r| (r.trim(), true));
             if let Some((k, v)) = l.split_once(':') {
                 let v = clean_quoted(v);
-                let row = match k.trim().to_ascii_lowercase().as_str() {
-                    "id" => Some(format!("ID: {v}")),
-                    "text" => Some(format!("Text: {v}")),
-                    "risk" => Some(format!("Risk: {}", title_case(&v))),
-                    "verifymethod" => Some(format!("Verification: {}", title_case(&v))),
-                    "type" => Some(format!("Type: {v}")),
-                    "docref" => Some(format!("Doc Ref: {v}")),
-                    _ => None,
+                let key = k.trim();
+                let row = if key.eq_ignore_ascii_case("id") {
+                    Some(format!("ID: {v}"))
+                } else if key.eq_ignore_ascii_case("text") {
+                    Some(format!("Text: {v}"))
+                } else if key.eq_ignore_ascii_case("risk") {
+                    Some(format!("Risk: {}", title_case(&v)))
+                } else if key.eq_ignore_ascii_case("verifymethod") {
+                    Some(format!("Verification: {}", title_case(&v)))
+                } else if key.eq_ignore_ascii_case("type") {
+                    Some(format!("Type: {v}"))
+                } else if key.eq_ignore_ascii_case("docref") {
+                    Some(format!("Doc Ref: {v}"))
+                } else {
+                    None
                 };
                 d.nodes[i].fields.extend(row);
             }

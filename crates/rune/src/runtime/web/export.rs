@@ -36,29 +36,38 @@ pub(crate) struct ExportNode {
     pub text: bool,
 }
 
+const HTML_ESCAPE_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    lut[b'&' as usize] = 1;
+    lut[b'<' as usize] = 2;
+    lut[b'>' as usize] = 3;
+    lut[b'"' as usize] = 4;
+    lut
+};
+
+const HTML_ESCAPES: [&str; 5] = ["", "&amp;", "&lt;", "&gt;", "&quot;"];
+
 pub(crate) fn write_escaped(out: &mut String, s: &str) {
     let mut last = 0;
-    for (i, b) in s.bytes().enumerate() {
-        let esc = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            _ => continue,
-        };
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let idx = HTML_ESCAPE_LUT[b as usize];
+        if idx == 0 {
+            continue;
+        }
         out.push_str(&s[last..i]);
-        out.push_str(esc);
+        out.push_str(HTML_ESCAPES[idx as usize]);
         last = i + 1;
     }
     out.push_str(&s[last..]);
 }
 
 pub(crate) fn escape_cow(s: &str) -> Cow<'_, str> {
-    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
+    let Some(first) = s.as_bytes().iter().position(|&b| HTML_ESCAPE_LUT[b as usize] != 0) else {
         return Cow::Borrowed(s);
-    }
+    };
     let mut out = String::with_capacity(s.len() + 8);
-    write_escaped(&mut out, s);
+    out.push_str(&s[..first]);
+    write_escaped(&mut out, &s[first..]);
     Cow::Owned(out)
 }
 

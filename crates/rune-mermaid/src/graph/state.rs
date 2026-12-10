@@ -230,11 +230,13 @@ impl Parser {
         let opens = rest.ends_with('{');
         let core = if opens { rest[..rest.len() - 1].trim() } else { rest };
         if let Some((id_part, stereo)) = core.split_once("<<") {
-            let stereo = stereo.strip_suffix(">>")?.trim().to_ascii_lowercase();
-            let kind = match stereo.as_str() {
-                "choice" => StateKind::Choice,
-                "fork" | "join" => StateKind::Bar,
-                _ => StateKind::Normal,
+            let stereo = stereo.strip_suffix(">>")?.trim();
+            let kind = if stereo.eq_ignore_ascii_case("choice") {
+                StateKind::Choice
+            } else if stereo.eq_ignore_ascii_case("fork") || stereo.eq_ignore_ascii_case("join") {
+                StateKind::Bar
+            } else {
+                StateKind::Normal
             };
             let id = id_part.trim();
             if !valid_state_id(id) {
@@ -463,12 +465,12 @@ impl Parser {
     /// `right of A : text` on one line, or `left of A` opening a note that `end note` closes.
     fn note(&mut self, rest: &str) -> Option<()> {
         let (place, text) = rest.split_once(':').map_or((rest, None), |(p, t)| (p.trim(), Some(t)));
-        let lower = place.to_ascii_lowercase();
-        let (side, target) = if let Some(t) = lower.strip_prefix("right of ") {
-            (Side::Right, &place[place.len() - t.len()..])
+        let (side, target) = if place.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("right of ")) {
+            (Side::Right, &place[9..])
+        } else if place.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("left of ")) {
+            (Side::Left, &place[8..])
         } else {
-            let t = lower.strip_prefix("left of ")?;
-            (Side::Left, &place[place.len() - t.len()..])
+            return None;
         };
         let target = target.trim();
         if !valid_state_id(target) {

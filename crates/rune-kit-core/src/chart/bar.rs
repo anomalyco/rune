@@ -141,7 +141,21 @@ impl BarChart {
             key: &self.key,
             scale: &scale,
             labels: &labels,
-            items: self.bars.iter().map(|(name, v)| format!("{name}: {}", show(&self.format, *v))).collect(),
+            items: self
+                .bars
+                .iter()
+                .map(|(name, v)| {
+                    let mut s = String::with_capacity(name.len() + 12);
+                    s.push_str(name);
+                    s.push_str(": ");
+                    if v.is_finite() {
+                        s.push_str(&(self.format)(*v));
+                    } else {
+                        s.push('–');
+                    }
+                    s
+                })
+                .collect(),
             bands: n,
             height: self.height,
             format: &self.format,

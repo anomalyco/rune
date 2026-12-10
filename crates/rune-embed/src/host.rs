@@ -406,7 +406,7 @@ impl EmbedHandle {
         }
         self.app.update_if(move |state, tx| {
             if state.store.contains(id) {
-                flush_tx_cmds(vec![TxCmd::Focus { id, ring }], tx);
+                flush_tx_cmds([TxCmd::Focus { id, ring }], tx);
             } else {
                 state.emit(EmbedEvent::Error {
                     message: PatchError::UnknownNode(id).to_string(),
@@ -436,7 +436,7 @@ impl EmbedHandle {
         let y = if y.is_finite() { y } else { 0.0 };
         self.app.update_if(move |state, tx| {
             if state.store.contains(id) {
-                flush_tx_cmds(vec![TxCmd::ScrollTo { id, x, y, instant }], tx);
+                flush_tx_cmds([TxCmd::ScrollTo { id, x, y, instant }], tx);
             } else {
                 state.emit(EmbedEvent::Error {
                     message: PatchError::UnknownNode(id).to_string(),
@@ -453,7 +453,7 @@ impl EmbedHandle {
         }
         self.app.update_if(move |state, tx| {
             if state.store.contains(id) {
-                flush_tx_cmds(vec![TxCmd::ScrollIntoView { id }], tx);
+                flush_tx_cmds([TxCmd::ScrollIntoView { id }], tx);
             } else {
                 state.emit(EmbedEvent::Error {
                     message: PatchError::UnknownNode(id).to_string(),

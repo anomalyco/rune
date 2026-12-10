@@ -79,7 +79,11 @@ impl TraceOut {
         Self::try_new(sink).unwrap_or_else(|e| die(&e))
     }
 
-    pub(super) fn try_new(mut sink: impl Write + Send + 'static) -> Result<TraceOut, String> {
+    pub(super) fn try_new(sink: impl Write + Send + 'static) -> Result<TraceOut, String> {
+        Self::try_new_boxed(Box::new(sink))
+    }
+
+    fn try_new_boxed(mut sink: Box<dyn Write + Send>) -> Result<TraceOut, String> {
         let (lines, rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("rune-trace".into())

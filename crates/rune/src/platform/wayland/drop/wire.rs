@@ -167,7 +167,7 @@ pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&cra
         let mut map = map.borrow_mut();
         let Some(c) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else { return };
         let Some(token) = c.state.windows.token(surface_id) else { return };
-        for seat in c.state.seats.keys().copied().collect::<Vec<_>>() {
+        for &seat in super::types::SeatKeys::from_map(&c.state.seats).as_slice() {
             c.state.step_seat(seat, Event::SetFeedback { surface: surface_id, token, accepted, actions, preferred });
         }
         if c.state.needs_flush { c.state.needs_flush = false; c.queue.flush().ok(); }
@@ -181,7 +181,7 @@ pub(crate) fn finish_drop(window: &winit::window::Window, action: Option<crate::
         let mut map = map.borrow_mut();
         let Some(c) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else { return };
         let Some(token) = c.state.windows.token(surface_id) else { return };
-        for seat in c.state.seats.keys().copied().collect::<Vec<_>>() {
+        for &seat in super::types::SeatKeys::from_map(&c.state.seats).as_slice() {
             c.state.step_seat(seat, Event::FinishAsk { surface: surface_id, token, action });
         }
         if c.state.needs_flush { c.state.needs_flush = false; c.queue.flush().ok(); }
@@ -663,7 +663,7 @@ impl Controller {
         }
         self.state.drag_source.on_window_closed(surface, &self.state.wakers, &mut self.state.needs_flush);
         self.state.on_app_drag_unregister(surface, token);
-        for seat_name in self.state.seats.keys().copied().collect::<Vec<_>>() {
+        for &seat_name in super::types::SeatKeys::from_map(&self.state.seats).as_slice() {
             self.state.step_seat(seat_name, Event::UnregisterWindow { surface, token });
         }
         if self.state.windows.is_empty() && !self.state.drag_source.is_active() && !self.state.app_drag.is_active() { self.watch = None; }
@@ -781,7 +781,7 @@ impl Drop for Controller {
         ActiveReader::cancel_and_join_all(self.state.readers.drain().map(|(_, r)| r));
         if dead { self.abandon_dead_proxies(); return; }
         let _ = drain_queue(&mut self.queue, &mut self.state);
-        for seat_name in self.state.seats.keys().copied().collect::<Vec<_>>() {
+        for &seat_name in super::types::SeatKeys::from_map(&self.state.seats).as_slice() {
             self.state.remove_seat(seat_name, &self.conn);
         }
         for (_, offer) in self.state.offers.drain() { offer.destroy(); }

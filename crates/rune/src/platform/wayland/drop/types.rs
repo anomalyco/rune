@@ -2,7 +2,7 @@
 //! `WindowMap` routing queue shared by [`super::machine`] and Wayland drop wire drivers.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -195,15 +195,19 @@ pub(crate) enum ReadKind {
 /// not yet been claimed by `enter` or `selection`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OfferSet {
-    pending: Vec<OfferInfo>,
+    pending: VecDeque<OfferInfo>,
 }
 
 impl OfferSet {
     /// Records a newly announced offer. If the table is already at `MAX_PENDING_OFFERS`, evicts
     /// and returns the oldest unclaimed offer ID so the caller can destroy it.
     pub(crate) fn insert(&mut self, id: OfferId, version: u32) -> Option<OfferId> {
-        let evicted = (self.pending.len() >= MAX_PENDING_OFFERS).then(|| self.pending.remove(0).id);
-        self.pending.push(OfferInfo {
+        let evicted = if self.pending.len() >= MAX_PENDING_OFFERS {
+            self.pending.pop_front().map(|o| o.id)
+        } else {
+            None
+        };
+        self.pending.push_back(OfferInfo {
             id,
             version,
             has_uri_list: false,
@@ -242,7 +246,7 @@ impl OfferSet {
     /// Removes and returns a pending offer by ID.
     pub(crate) fn take(&mut self, id: OfferId) -> Option<OfferInfo> {
         let idx = self.pending.iter().position(|o| o.id == id)?;
-        Some(self.pending.remove(idx))
+        self.pending.remove(idx)
     }
 
     /// Drains all unclaimed pending offer IDs for teardown.
@@ -312,5 +316,35 @@ impl WindowMap {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.windows.is_empty()
+    }
+}
+
+/// Stack-first snapshot of Wayland `wl_seat` global names so multi-seat iteration avoids a heap
+/// `Vec` allocation on the common 1–4 seat desktop path.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(super) enum SeatKeys {
+    Inline { buf: [u32; 4], len: usize },
+    Heap(Vec<u32>),
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+impl SeatKeys {
+    pub(super) fn from_map<V>(map: &HashMap<u32, V>) -> Self {
+        if map.len() <= 4 {
+            let mut buf = [0u32; 4];
+            for (slot, &k) in buf.iter_mut().zip(map.keys()) {
+                *slot = k;
+            }
+            Self::Inline { buf, len: map.len() }
+        } else {
+            Self::Heap(map.keys().copied().collect())
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v,
+        }
     }
 }

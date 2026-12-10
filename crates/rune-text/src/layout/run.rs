@@ -60,7 +60,7 @@ impl RunLayout {
         let grapheme_of = |byte: u32| starts.partition_point(|&s| s <= byte).saturating_sub(1);
         let mut xs = vec![f32::INFINITY; starts.len()];
         let mut faces = Vec::new();
-        let mut glyphs: Vec<(usize, RunGlyph)> = Vec::new();
+        let mut glyphs: Vec<(usize, RunGlyph)> = Vec::with_capacity(starts.len());
         for line in layout.lines() {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };

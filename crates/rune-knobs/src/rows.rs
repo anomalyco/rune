@@ -210,8 +210,8 @@ fn slider<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
                     } else if g.dx.abs() < 2.0 && g.dy.abs() < 2.0 {
                         k.set(&d, d.min + (g.x / g.w.max(1.0)).clamp(0.0, 1.0) * span);
                     }
-                    if k.undo.last() == Some(&k.values) {
-                        k.undo.pop();
+                    if k.undo.back() == Some(&k.values) {
+                        k.undo.pop_back();
                     }
                     k.drag = None;
                 }

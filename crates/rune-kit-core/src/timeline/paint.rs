@@ -124,7 +124,7 @@ pub(crate) fn visible_track_bands(
         return Vec::new();
     }
     let sy = if scroll_y.is_finite() { scroll_y.max(0.0) } else { 0.0 };
-    let mut bands = Vec::new();
+    let mut bands = Vec::with_capacity(tracks.len().min(32));
     let mut cursor_y = -sy;
     for (idx, track) in tracks.iter().enumerate() {
         let h = track.height.max(16.0);

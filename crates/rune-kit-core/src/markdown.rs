@@ -137,7 +137,9 @@ pub(super) use frames::CodeWire;
 use frames::FrameWire;
 use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TaskWire};
 use task::{TaskPaint, TaskState, active_box, active_mark};
-use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
+use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded_cow};
+#[cfg(test)]
+use parser::unpadded;
 #[cfg(test)]
 use parser::parse_doc;
 use render::{Renderer, hash_of, rendered_keys, source_copy};

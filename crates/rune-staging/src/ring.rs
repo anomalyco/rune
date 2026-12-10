@@ -128,7 +128,7 @@ pub(crate) fn insert_free(free: &mut Vec<Chunk>, chunk: Chunk, state: State, ret
                 .min_by_key(|(_, c)| c.buffer.size())
                 .map_or(0, |(i, _)| i)
         };
-        let dead = free.remove(evict);
+        let dead = free.swap_remove(evict);
         kept -= dead.buffer.size();
         retired.push(dead);
     }
@@ -147,7 +147,7 @@ pub(crate) fn trim_free(free: &mut Vec<Chunk>, max_chunks: usize, max_bytes: u64
     {
         return;
     }
-    free.sort_by_key(|c| c.buffer.size());
+    free.sort_unstable_by_key(|c| c.buffer.size());
     let mut kept_bytes = 0u64;
     let mut keep_len = 0usize;
     for c in &*free {
@@ -167,14 +167,14 @@ pub(crate) fn trim_free(free: &mut Vec<Chunk>, max_chunks: usize, max_bytes: u64
 /// budget for a strictly larger chunk in `active`; ties favor `active` so redundant stale `free`
 /// chunks drop immediately).
 pub(crate) fn trim_active_free(free: &mut Vec<Chunk>, active: &mut [Chunk], keep_bytes: u64, retired: &mut Vec<Chunk>) {
-    free.sort_by_key(|c| c.buffer.size());
-    let mut active_order: Vec<(u64, usize)> = active
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.recyclable && c.buffer.size() <= keep_bytes)
-        .map(|(i, c)| (c.buffer.size(), i))
-        .collect();
-    active_order.sort_by_key(|&(size, _)| size);
+    free.sort_unstable_by_key(|c| c.buffer.size());
+    let mut active_order: Vec<(u64, usize)> = Vec::with_capacity(active.len());
+    for (i, c) in active.iter().enumerate() {
+        if c.recyclable && c.buffer.size() <= keep_bytes {
+            active_order.push((c.buffer.size(), i));
+        }
+    }
+    active_order.sort_unstable();
 
     let (mut fi, mut ai) = (0usize, 0usize);
     let (mut kept_chunks, mut kept_bytes) = (0usize, 0u64);

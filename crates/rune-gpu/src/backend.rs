@@ -41,6 +41,64 @@ pub(crate) const fn default_wgpu_backends_for(windows: bool) -> wgpu::Backends {
     if windows { wgpu::Backends::DX12 } else { wgpu::Backends::all() }
 }
 
+/// Parses an explicit wgpu backend override from `RUNE_GPU_BACKEND` (`"gl"` or `"gles"`,
+/// case-insensitive). Returns `None` for `"wgpu"`, `"metal"`, unset, or unrecognized values.
+pub fn wgpu_backends_override_for(env: Option<&str>) -> Option<wgpu::Backends> {
+    match env.map(str::trim) {
+        Some(val) if val.eq_ignore_ascii_case("gl") || val.eq_ignore_ascii_case("gles") => {
+            Some(wgpu::Backends::GL)
+        }
+        _ => None,
+    }
+}
+
+/// Target-parameterized form of [`active_wgpu_backends`] for cross-platform tests.
+/// - Windows: strictly `Backends::DX12`.
+/// - Linux: `Backends::GL` when `RUNE_GPU_BACKEND=gl` / `gles`, otherwise strictly
+///   `Backends::VULKAN` so healthy Vulkan hosts never load `libEGL` or initialize EGL at startup.
+/// - Android (`gles_enabled && !linux`): `Backends::GL` when `RUNE_GPU_BACKEND=gl` / `gles`,
+///   otherwise [`default_wgpu_backends_for`].
+/// - Other targets: [`default_wgpu_backends_for`].
+pub fn active_wgpu_backends_for(
+    windows: bool,
+    linux: bool,
+    gles_enabled: bool,
+    env: Option<&str>,
+) -> wgpu::Backends {
+    if gles_enabled && let Some(backends) = wgpu_backends_override_for(env) {
+        return backends;
+    }
+    if linux {
+        return wgpu::Backends::VULKAN;
+    }
+    default_wgpu_backends_for(windows)
+}
+
+/// The initial wgpu backend mask for instance creation: honors `RUNE_GPU_BACKEND=gl` / `gles`
+/// on Linux and Android (where `wgpu/gles` is compiled in), keeps Linux strictly
+/// `Backends::VULKAN` by default so healthy Vulkan machines never eagerly initialize EGL (GL
+/// fallback is created lazily only when no usable hardware Vulkan adapter exists), and uses
+/// [`default_wgpu_backends`] elsewhere.
+pub fn active_wgpu_backends() -> wgpu::Backends {
+    active_wgpu_backends_for(
+        cfg!(target_os = "windows"),
+        cfg!(target_os = "linux"),
+        cfg!(any(target_os = "linux", target_os = "android")),
+        env().as_deref(),
+    )
+}
+
+/// Target-parameterized form of [`linux_lazy_gl_enabled`] for cross-platform tests.
+pub fn linux_lazy_gl_enabled_for(linux: bool, env: Option<&str>) -> bool {
+    linux && wgpu_backends_override_for(env).is_none()
+}
+
+/// Whether Linux lazy GL/GLES fallback should probe a `Backends::GL` instance when the
+/// Vulkan-only pass finds no usable hardware Vulkan adapter.
+pub fn linux_lazy_gl_enabled() -> bool {
+    linux_lazy_gl_enabled_for(cfg!(target_os = "linux"), env().as_deref())
+}
+
 /// Ordered single-backend wgpu masks probed sequentially for Android `ANativeWindow` surfaces:
 /// Vulkan first, then GLES. Using a separate cached `wgpu::Instance` per backend ensures Vulkan
 /// and EGL never attach HAL surfaces to the same `ANativeWindow` concurrently (`EGL_BAD_ALLOC`).
@@ -267,8 +325,19 @@ fn reason(native: bool) -> String {
     #[cfg(not(target_vendor = "apple"))]
     {
         let _ = native;
-        String::new()
+        non_apple_reason_for(cfg!(any(target_os = "linux", target_os = "android")), env().as_deref())
     }
+}
+
+#[cfg_attr(all(target_vendor = "apple", not(test)), allow(dead_code))]
+fn non_apple_reason_for(gles_enabled: bool, env: Option<&str>) -> String {
+    if gles_enabled
+        && let Some(raw) = env
+        && wgpu_backends_override_for(Some(raw)).is_some()
+    {
+        return format!("RUNE_GPU_BACKEND={}", raw.trim().to_ascii_lowercase());
+    }
+    String::new()
 }
 
 #[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
@@ -281,10 +350,14 @@ fn reason_for(
     unavailable: Option<&str>,
     missing: wgpu::Features,
 ) -> String {
-    let requested = match env {
-        Some("metal") => GpuBackend::Metal,
-        Some("wgpu") => GpuBackend::Wgpu,
-        _ => chosen.unwrap_or(default_backend),
+    let requested = if wgpu_backends_override_for(env).is_some() {
+        GpuBackend::Wgpu
+    } else {
+        match env {
+            Some("metal") => GpuBackend::Metal,
+            Some("wgpu") => GpuBackend::Wgpu,
+            _ => chosen.unwrap_or(default_backend),
+        }
     };
     match (native, env, chosen) {
         (true, Some("metal"), _) => "RUNE_GPU_BACKEND=metal".into(),
@@ -317,6 +390,9 @@ pub fn serves(device: &wgpu::Device, wanted: wgpu::Features) -> bool {
 
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
 fn resolve(env: Option<&str>, chosen: Option<GpuBackend>) -> GpuBackend {
+    if wgpu_backends_override_for(env).is_some() {
+        return GpuBackend::Wgpu;
+    }
     match env {
         Some("metal") => GpuBackend::Metal,
         Some("wgpu") => GpuBackend::Wgpu,
@@ -327,7 +403,9 @@ fn resolve(env: Option<&str>, chosen: Option<GpuBackend>) -> GpuBackend {
 /// Whether the backend is the default one, which neither the environment nor the app chose.
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
 fn defaulted(env: Option<&str>, chosen: Option<GpuBackend>) -> bool {
-    !matches!(env, Some("metal" | "wgpu")) && chosen.is_none()
+    wgpu_backends_override_for(env).is_none()
+        && !matches!(env, Some("metal" | "wgpu"))
+        && chosen.is_none()
 }
 
 fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &str) {
@@ -375,8 +453,10 @@ fn report_metal_feature_fallback(missing: wgpu::Features) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ANDROID_SURFACE_BACKENDS, DEFAULT, GpuBackend, default_wgpu_backends,
-        default_wgpu_backends_for, defaulted, gate, reason_for, resolve, single_backend_matches,
+        ANDROID_SURFACE_BACKENDS, DEFAULT, GpuBackend, active_wgpu_backends_for,
+        default_wgpu_backends, default_wgpu_backends_for, defaulted, gate,
+        linux_lazy_gl_enabled_for, non_apple_reason_for, reason_for, resolve,
+        single_backend_matches, wgpu_backends_override_for,
     };
 
     #[test]
@@ -539,5 +619,46 @@ mod tests {
         assert_eq!(super::missing_for_native(ray | line, native, disabled), line);
         assert_eq!(super::missing_for_native(ray, native, enabled), ray);
         assert_eq!(super::missing_for_native(ray | line, native, enabled), ray | line);
+    }
+
+    #[test]
+    fn rune_gpu_backend_gl_and_gles_select_gl_and_linux_default_is_vulkan_only() {
+        for value in ["gl", "gles", "GL", "GLES", " gl ", " Gles "] {
+            assert_eq!(wgpu_backends_override_for(Some(value)), Some(wgpu::Backends::GL), "{value:?}");
+            // Linux (linux = true, gles_enabled = true): forces Backends::GL and disables lazy fallback.
+            assert_eq!(active_wgpu_backends_for(false, true, true, Some(value)), wgpu::Backends::GL, "{value:?}");
+            assert!(!linux_lazy_gl_enabled_for(true, Some(value)), "{value:?}");
+            // Android (linux = false, gles_enabled = true): forces Backends::GL.
+            assert_eq!(active_wgpu_backends_for(false, false, true, Some(value)), wgpu::Backends::GL, "{value:?}");
+            // Windows (windows = true, linux = false, gles_enabled = false): stays strictly DX12.
+            assert_eq!(active_wgpu_backends_for(true, false, false, Some(value)), wgpu::Backends::DX12, "{value:?}");
+            // Apple / non-GLES targets: stays Backends::all().
+            assert_eq!(active_wgpu_backends_for(false, false, false, Some(value)), wgpu::Backends::all(), "{value:?}");
+            // Never routes to native Metal and does not count as defaulted.
+            assert_eq!(resolve(Some(value), Some(GpuBackend::Metal)), GpuBackend::Wgpu, "{value:?}");
+            assert!(!defaulted(Some(value), None), "{value:?}");
+        }
+        for value in [None, Some(""), Some("wgpu"), Some("metal"), Some("vulkan"), Some("bogus")] {
+            assert_eq!(wgpu_backends_override_for(value), None, "{value:?}");
+            // Default Linux initial backend set is strictly Backends::VULKAN (never includes GL!).
+            let linux_default = active_wgpu_backends_for(false, true, true, value);
+            assert_eq!(linux_default, wgpu::Backends::VULKAN, "{value:?}");
+            assert!(!linux_default.contains(wgpu::Backends::GL), "{value:?}");
+            assert!(linux_lazy_gl_enabled_for(true, value), "{value:?}");
+            assert!(!linux_lazy_gl_enabled_for(false, value), "{value:?}");
+            // Android without override stays Backends::all(); Windows stays strictly DX12.
+            assert_eq!(active_wgpu_backends_for(false, false, true, value), wgpu::Backends::all(), "{value:?}");
+            assert_eq!(active_wgpu_backends_for(true, false, false, value), wgpu::Backends::DX12, "{value:?}");
+        }
+        #[cfg(target_os = "linux")]
+        if wgpu_backends_override_for(super::env().as_deref()).is_none() {
+            assert_eq!(super::active_wgpu_backends(), wgpu::Backends::VULKAN);
+            assert!(!super::active_wgpu_backends().contains(wgpu::Backends::GL));
+        }
+        assert_eq!(non_apple_reason_for(true, Some("gl")), "RUNE_GPU_BACKEND=gl");
+        assert_eq!(non_apple_reason_for(true, Some(" GLES ")), "RUNE_GPU_BACKEND=gles");
+        assert_eq!(non_apple_reason_for(false, Some("gl")), "");
+        assert_eq!(non_apple_reason_for(true, Some("wgpu")), "");
+        assert_eq!(non_apple_reason_for(true, None), "");
     }
 }

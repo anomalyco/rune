@@ -2,6 +2,8 @@
 //! field that edits it, undo steps across lines, and the diff of the old side against the text as
 //! it stands.
 
+use std::collections::VecDeque;
+
 use rune::{Key, KeyEvent, TextEdit};
 
 use super::{DiffBacking, DiffOptions, FileDiff, FileStatus, Side};
@@ -55,10 +57,10 @@ pub(crate) struct Editing {
     goal: Option<usize>,
     /// The line typing last changed: typing on it again joins the same undo step.
     typing: Option<u32>,
-    undo: Vec<Snapshot>,
+    undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
     /// What Tab inserts: the file's own indentation step.
-    indent: String,
+    indent: &'static str,
     pub(crate) options: DiffOptions,
 }
 
@@ -89,7 +91,7 @@ impl Editing {
             field: TextEdit::new(""),
             goal: None,
             typing: None,
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             indent,
             options,
@@ -114,11 +116,32 @@ impl Editing {
 
     /// The new side as it stands, with the line breaks it came with.
     pub(crate) fn text(&self) -> String {
-        let mut t = self.lines.join(self.eol);
+        let eol_count = self.lines.len().saturating_sub(1) + usize::from(self.final_eol);
+        let cap: usize = self.lines.iter().map(String::len).sum::<usize>() + eol_count * self.eol.len();
+        let mut t = String::with_capacity(cap);
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                t.push_str(self.eol);
+            }
+            t.push_str(line);
+        }
         if self.final_eol {
             t.push_str(self.eol);
         }
         t
+    }
+
+    fn eq_text(&self, s: &str) -> bool {
+        let mut rest = s;
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                let Some(r) = rest.strip_prefix(self.eol) else { return false };
+                rest = r;
+            }
+            let Some(r) = rest.strip_prefix(line.as_str()) else { return false };
+            rest = r;
+        }
+        if self.final_eol { rest == self.eol } else { rest.is_empty() }
     }
 
     /// The diff of the old side against the text as it stands.
@@ -154,11 +177,15 @@ impl Editing {
         if f.text(Side::Old).is_none() {
             return false;
         }
-        if new == self.text() {
+        if self.eq_text(new) {
             return true;
         }
-        let (lines, _, final_eol) = split(new);
-        lines == self.lines && final_eol == self.final_eol
+        if new.ends_with('\n') != self.final_eol {
+            return false;
+        }
+        let body = new.strip_suffix('\n').unwrap_or(new);
+        let mut iter = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+        self.lines.iter().all(|l| iter.next() == Some(l.as_str())) && iter.next().is_none()
     }
 
     /// Keeps editing `f`, now file `file` of a new list of files, when its new side is still the
@@ -237,7 +264,10 @@ impl Editing {
         let (raw_a, raw_b) = self.field.range();
         let cur = self.current();
         let (a, b) = (floor_char(cur, raw_a), floor_char(cur, raw_b));
-        let joined = format!("{}{}{}", &cur[..a], text, &cur[b..]);
+        let mut joined = String::with_capacity(a + text.len() + (cur.len() - b));
+        joined.push_str(&cur[..a]);
+        joined.push_str(text);
+        joined.push_str(&cur[b..]);
         self.replace_line(&joined, a + text.len());
         true
     }
@@ -323,7 +353,10 @@ impl Editing {
     fn vertical(&mut self, to: u32, up: bool) -> Keyed {
         let col = match self.goal {
             Some(c) => c,
-            None => self.current()[..floor_char(self.current(), self.field.focus)].chars().count(),
+            None => {
+                let prefix = &self.current()[..floor_char(self.current(), self.field.focus)];
+                if prefix.is_ascii() { prefix.len() } else { prefix.chars().count() }
+            }
         };
         if to == self.line {
             self.field.set_caret(if up { 0 } else { self.current().len() });
@@ -346,7 +379,11 @@ impl Editing {
         let lead = cur.len() - cur.trim_start_matches([' ', '\t']).len();
         let (head, tail) = (&cur[..a], &cur[b..]);
         let next = if a > lead {
-            format!("{}{}", &cur[..lead], tail.trim_start_matches([' ', '\t']))
+            let trimmed = tail.trim_start_matches([' ', '\t']);
+            let mut s = String::with_capacity(lead + trimmed.len());
+            s.push_str(&cur[..lead]);
+            s.push_str(trimmed);
+            s
         } else {
             tail.to_owned()
         };
@@ -363,7 +400,10 @@ impl Editing {
         let (raw_a, raw_b) = self.field.range();
         let cur = self.current();
         let (a, b) = (floor_char(cur, raw_a), floor_char(cur, raw_b));
-        let line = format!("{}{}{}", &cur[..a], self.indent, &cur[b..]);
+        let mut line = String::with_capacity(a + self.indent.len() + (cur.len() - b));
+        line.push_str(&cur[..a]);
+        line.push_str(self.indent);
+        line.push_str(&cur[b..]);
         let caret = a + self.indent.len();
         let i = self.line as usize - 1;
         self.lines[i] = line;
@@ -401,16 +441,16 @@ impl Editing {
         if typing && self.typing == Some(self.line) {
             return;
         }
-        self.undo.push(self.snapshot());
+        self.undo.push_back(self.snapshot());
         if self.undo.len() > UNDO {
-            self.undo.remove(0);
+            self.undo.pop_front();
         }
         self.redo.clear();
         self.typing = typing.then_some(self.line);
     }
 
     fn undo(&mut self) -> bool {
-        let Some(s) = self.undo.pop() else { return false };
+        let Some(s) = self.undo.pop_back() else { return false };
         self.redo.push(self.snapshot());
         self.restore(s);
         true
@@ -418,7 +458,7 @@ impl Editing {
 
     fn redo(&mut self) -> bool {
         let Some(s) = self.redo.pop() else { return false };
-        self.undo.push(self.snapshot());
+        self.undo.push_back(self.snapshot());
         self.restore(s);
         true
     }
@@ -441,7 +481,8 @@ fn split(text: &str) -> (Vec<String>, &'static str, bool) {
 
 /// One step of indentation as the file writes it: a tab when most indented lines start with
 /// one, else the smallest run of leading spaces (two to eight), else four spaces.
-fn indent_unit(lines: &[String]) -> String {
+fn indent_unit(lines: &[String]) -> &'static str {
+    const SPACES: &str = "        ";
     let (mut tabs, mut spaced, mut step) = (0, 0, usize::MAX);
     for l in lines {
         if l.starts_with('\t') {
@@ -455,11 +496,11 @@ fn indent_unit(lines: &[String]) -> String {
         }
     }
     if tabs > spaced {
-        "\t".into()
+        "\t"
     } else if step == usize::MAX {
-        "    ".into()
+        "    "
     } else {
-        " ".repeat(step.clamp(2, 8))
+        &SPACES[..step.clamp(2, 8)]
     }
 }
 
@@ -482,6 +523,9 @@ fn byte_at_column(line: &str, column: f32) -> usize {
 
 /// The byte of character `n` of `line`, or its end.
 fn byte_of_char(line: &str, n: usize) -> usize {
+    if line.is_ascii() {
+        return n.min(line.len());
+    }
     line.char_indices().nth(n).map_or(line.len(), |(i, _)| i)
 }
 

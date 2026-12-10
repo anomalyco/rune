@@ -165,25 +165,39 @@ pub fn format_2(v: Option<f64>) -> String {
     if s == "-0.00" { "0.00".to_owned() } else { s }
 }
 
+/// Appends a signed MiB/s slope without negative zero directly into `out`.
+pub(crate) fn write_signed_rate(out: &mut String, mb_per_sec: Option<f64>, two_decimals: bool) {
+    let Some(v) = mb_per_sec.filter(|x| x.is_finite()) else {
+        out.push('—');
+        return;
+    };
+    let start = out.len();
+    let (zero, neg_zero) = if two_decimals {
+        ("0.00", "-0.00")
+    } else {
+        ("0.0", "-0.0")
+    };
+    if v > 0.0 {
+        out.push('+');
+    }
+    let num_start = out.len();
+    if two_decimals {
+        write!(out, "{v:.2}").ok();
+    } else {
+        write!(out, "{v:.1}").ok();
+    }
+    if &out[num_start..] == zero || &out[num_start..] == neg_zero {
+        out.truncate(start);
+        out.push_str(zero);
+    }
+    out.push_str(" MB/s");
+}
+
 /// Formats a signed MiB/s slope without negative zero.
 pub fn format_signed_rate(mb_per_sec: Option<f64>, two_decimals: bool) -> String {
-    let Some(v) = mb_per_sec.filter(|x| x.is_finite()) else {
-        return "—".to_owned();
-    };
-    let raw = if two_decimals {
-        format!("{v:.2}")
-    } else {
-        format!("{v:.1}")
-    };
-    let zero = if two_decimals { "0.00" } else { "0.0" };
-    if raw == zero || raw == format!("-{zero}") {
-        return format!("{zero} MB/s");
-    }
-    if v > 0.0 {
-        format!("+{raw} MB/s")
-    } else {
-        format!("{raw} MB/s")
-    }
+    let mut out = String::with_capacity(16);
+    write_signed_rate(&mut out, mb_per_sec, two_decimals);
+    out
 }
 
 /// Formats a quantile bin concisely without rounding sub-budget values up to `budget` or
@@ -226,16 +240,23 @@ pub fn format_bin_short(bin: Option<BinMetrics>, budget_ms: f64) -> String {
     }
 }
 
+/// Appends a signed rest-reclaim delta in MiB directly into `out`.
+pub(crate) fn write_rest_drop_mb(out: &mut String, drop_mb: i64) {
+    if drop_mb > 0 {
+        write!(out, "-{} MB", drop_mb.unsigned_abs()).ok();
+    } else if drop_mb < 0 {
+        write!(out, "+{} MB", drop_mb.unsigned_abs()).ok();
+    } else {
+        out.push_str("0 MB");
+    }
+}
+
 /// Formats a signed rest-reclaim delta in MiB (`drop_mb > 0` means RSS dropped -> `"-N MB"`,
 /// `drop_mb < 0` means RSS grew -> `"+N MB"`, `0` -> `"0 MB"`).
 pub fn format_rest_drop_mb(drop_mb: i64) -> String {
-    if drop_mb > 0 {
-        format!("-{} MB", drop_mb.unsigned_abs())
-    } else if drop_mb < 0 {
-        format!("+{} MB", drop_mb.unsigned_abs())
-    } else {
-        "0 MB".to_owned()
-    }
+    let mut out = String::with_capacity(12);
+    write_rest_drop_mb(&mut out, drop_mb);
+    out
 }
 
 /// Formats a quantile bin interval for plain-text summary reports.
@@ -249,41 +270,56 @@ pub fn format_bin_range(bin: Option<BinMetrics>) -> String {
     }
 }
 
-/// Formats a byte count in MiB/GiB (`compact = true` emits `"142M"` / `"1.2G"`).
-pub fn format_bytes_mb(bytes: Option<u64>, compact: bool) -> String {
+/// Appends a byte count in MiB/GiB directly into `out`.
+pub(crate) fn write_bytes_mb(out: &mut String, bytes: Option<u64>, compact: bool) {
     let Some(bytes) = bytes else {
-        return "—".to_owned();
+        out.push('—');
+        return;
     };
     let mb = (bytes as f64) / (1024.0 * 1024.0);
     if mb >= 1024.0 {
         let gb = mb / 1024.0;
         if compact {
-            format!("{gb:.1}G")
+            write!(out, "{gb:.1}G").ok();
         } else {
-            format!("{gb:.2} GB")
+            write!(out, "{gb:.2} GB").ok();
         }
     } else if compact {
-        format!("{}M", mb.round() as u64)
+        write!(out, "{}M", mb.round() as u64).ok();
     } else {
-        format!("{} MB", mb.round() as u64)
+        write!(out, "{} MB", mb.round() as u64).ok();
     }
 }
 
-/// Formats an application memory gauge byte count with KiB/B precision for small caches.
-pub fn format_bytes_gauge(bytes: u64) -> String {
+/// Formats a byte count in MiB/GiB (`compact = true` emits `"142M"` / `"1.2G"`).
+pub fn format_bytes_mb(bytes: Option<u64>, compact: bool) -> String {
+    let mut out = String::with_capacity(12);
+    write_bytes_mb(&mut out, bytes, compact);
+    out
+}
+
+/// Appends an application memory gauge byte count directly into `out`.
+pub(crate) fn write_bytes_gauge(out: &mut String, bytes: u64) {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
     if b >= GIB {
-        format!("{:.2} GB", b / GIB)
+        write!(out, "{:.2} GB", b / GIB).ok();
     } else if b >= MIB {
-        format!("{:.1} MB", b / MIB)
+        write!(out, "{:.1} MB", b / MIB).ok();
     } else if b >= KIB {
-        format!("{} KB", (b / KIB).round() as u64)
+        write!(out, "{} KB", (b / KIB).round() as u64).ok();
     } else {
-        format!("{bytes} B")
+        write!(out, "{bytes} B").ok();
     }
+}
+
+/// Formats an application memory gauge byte count with KiB/B precision for small caches.
+pub fn format_bytes_gauge(bytes: u64) -> String {
+    let mut out = String::with_capacity(12);
+    write_bytes_gauge(&mut out, bytes);
+    out
 }
 
 /// Formats mean UI-thread allocation bytes per frame (`"12 KB/f"` / `"1.4 MB/f"`).
@@ -413,12 +449,19 @@ pub fn group_label(key: &str) -> &'static str {
     }
 }
 
-/// Formats a host-supplied span duration in microseconds as concise milliseconds.
-pub fn format_span_us(us: u64) -> String {
+/// Appends a host-supplied span duration in microseconds as concise milliseconds into `out`.
+pub(crate) fn write_span_us(out: &mut String, us: u64) {
     let ms = (us as f64) / 1_000.0;
     if ms >= 10.0 {
-        format!("{ms:.1} ms")
+        write!(out, "{ms:.1} ms").ok();
     } else {
-        format!("{ms:.2} ms")
+        write!(out, "{ms:.2} ms").ok();
     }
+}
+
+/// Formats a host-supplied span duration in microseconds as concise milliseconds.
+pub fn format_span_us(us: u64) -> String {
+    let mut out = String::with_capacity(12);
+    write_span_us(&mut out, us);
+    out
 }

@@ -19,8 +19,12 @@ pub(super) fn order_layers(
 ) -> Vec<Vec<usize>> {
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); ranks];
     let mut seen = vec![false; nodes.len()];
+    let mut stack = Vec::new();
     for root in 0..n {
-        let mut stack = vec![root];
+        if seen[root] {
+            continue;
+        }
+        stack.push(root);
         while let Some(v) = stack.pop() {
             if std::mem::replace(&mut seen[v], true) {
                 continue;
@@ -46,9 +50,9 @@ pub(super) fn order_layers(
             break;
         }
         let down = it % 2 == 0;
-        let order: Vec<usize> = if down { (1..ranks).collect() } else { (0..ranks.saturating_sub(1)).rev().collect() };
         let mut pos = positions(&layers, nodes.len());
-        for r in order {
+        for step in 0..ranks.saturating_sub(1) {
+            let r = if down { step + 1 } else { ranks - 2 - step };
             let layer = &layers[r];
             let keys: Vec<f32> = layer
                 .iter()
@@ -165,7 +169,7 @@ fn align_clusters(layers: &mut [Vec<usize>], chains: &[&[usize]], parents: &[Opt
     let mut lead: HashMap<(usize, usize), i32> = HashMap::new();
     let mut mean = vec![(0.0f32, 0usize); k];
     let mut present = vec![false; k];
-    let mut seen_layer: Vec<usize> = Vec::new();
+    let mut seen_layer: Vec<usize> = Vec::with_capacity(k);
     for layer in layers.iter() {
         let denom = layer.len().max(1) as f32;
         for (i, &v) in layer.iter().enumerate() {

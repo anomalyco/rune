@@ -92,6 +92,7 @@ impl<'a> StateAccess<'a> {
     /// Takes `self` by value so the returned borrow keeps the full `'a` lifetime. Call
     /// [`Self::reborrow`] first when accessing state more than once inside the same handler.
     #[inline]
+    #[track_caller]
     pub fn downcast<S: 'static>(self) -> &'a mut S {
         downcast::<S>(self.inner)
     }
@@ -146,6 +147,7 @@ impl<'a> StateRef<'a> {
     /// Downcasts to `&'a S`, panicking with the standard handler-state mismatch message if no
     /// reachable state slot holds an `S`.
     #[inline]
+    #[track_caller]
     pub fn downcast<S: 'static>(self) -> &'a S {
         downcast_ref::<S>(self.inner)
     }
@@ -159,10 +161,12 @@ impl fmt::Debug for StateRef<'_> {
 
 const STATE_MISMATCH: &str = "handler registered for a different state type than the app's";
 
+#[track_caller]
 pub(crate) fn downcast<'a, S: 'static>(s: States<'a>) -> &'a mut S {
     s.cast::<S>().expect(STATE_MISMATCH)
 }
 
+#[track_caller]
 pub(crate) fn downcast_ref<'a, S: 'static>(s: StatesRef<'a>) -> &'a S {
     s.cast::<S>().expect(STATE_MISMATCH)
 }

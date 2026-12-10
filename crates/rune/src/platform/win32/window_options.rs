@@ -237,20 +237,14 @@ pub(crate) fn classify_skip_taskbar_message(
 
 pub(crate) fn taskbar_created_msg() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| {
-        let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
-        // SAFETY: `name` is a NUL-terminated UTF-16 string.
-        unsafe { RegisterWindowMessageW(name.as_ptr()) }
-    })
+    // SAFETY: `w!` produces a static NUL-terminated UTF-16 string.
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated")) })
 }
 
 pub(crate) fn taskbar_button_created_msg() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| {
-        let name: Vec<u16> = "TaskbarButtonCreated\0".encode_utf16().collect();
-        // SAFETY: `name` is a NUL-terminated UTF-16 string.
-        unsafe { RegisterWindowMessageW(name.as_ptr()) }
-    })
+    // SAFETY: `w!` produces a static NUL-terminated UTF-16 string.
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarButtonCreated")) })
 }
 
 unsafe extern "system" fn skip_taskbar_subclass(

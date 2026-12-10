@@ -129,7 +129,14 @@ pub(super) fn unmodified_text(state: &xkb::State, code: u32) -> Option<String> {
         .keymap()
         .key_get_syms_by_level(code, state.key_get_layout(code), 0)
         .first()?;
-    Some(xkb::keysym_to_utf8(sym)).filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+    Some(xkb::keysym_to_utf8(sym)).filter(|t| {
+        !t.is_empty()
+            && !if t.is_ascii() {
+                t.as_bytes().iter().any(u8::is_ascii_control)
+            } else {
+                t.chars().any(char::is_control)
+            }
+    })
 }
 
 pub(super) fn feed_compose(

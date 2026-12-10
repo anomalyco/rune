@@ -407,12 +407,19 @@ fn is_uikit_sentinel(s: &str) -> bool {
 
 /// Non-empty printable text (no ASCII/Unicode control characters and not a `UIKeyInput*` sentinel).
 fn printable_str(s: &str) -> Option<&str> {
-    (!s.is_empty() && !is_uikit_sentinel(s) && !s.chars().any(char::is_control)).then_some(s)
+    if s.is_empty() || is_uikit_sentinel(s) {
+        return None;
+    }
+    let has_control = if s.is_ascii() {
+        s.bytes().any(|b| b.is_ascii_control())
+    } else {
+        s.chars().any(char::is_control)
+    };
+    (!has_control).then_some(s)
 }
 
-/// Extracts a single non-control character from `s`.
-fn single_printable_char(s: &str) -> Option<char> {
-    let s = printable_str(s)?;
+/// Extracts a single character from an already-validated printable string.
+fn single_char(s: &str) -> Option<char> {
     let mut chars = s.chars();
     chars.next().filter(|_| chars.next().is_none())
 }
@@ -512,20 +519,17 @@ pub(crate) fn map_ui_key(raw: &RawUiKey, pressed: bool) -> Option<MappedKey> {
     let us_fallback = physical
         .and_then(crate::shortcuts::us_char)
         .or_else(|| numpad_char_from_hid(raw.hid_usage));
-    let raw_base = single_printable_char(&raw.characters_ignoring_modifiers)
-        .map(|c| if c.is_alphabetic() { crate::input::chord::lower(c) } else { c });
-    let base = raw_base.or(us_fallback);
-    let unmodified = raw_base
-        .map(|c| c.to_string())
-        .or_else(|| printable_str(&raw.characters_ignoring_modifiers).map(str::to_owned));
-
     let chars_printable = printable_str(&raw.characters);
     let base_printable = printable_str(&raw.characters_ignoring_modifiers);
+    let raw_base = base_printable
+        .and_then(single_char)
+        .map(|c| if c.is_alphabetic() { crate::input::chord::lower(c) } else { c });
+    let base = raw_base.or(us_fallback);
 
     let (logical, text) = if mods.cmd {
         // `⌘` shortcut routed like macOS: emit `Key::Command(c)` (Space stays `Key::Text(" ")`).
         let ch = raw_base
-            .or_else(|| single_printable_char(&raw.characters).map(crate::input::chord::lower))
+            .or_else(|| chars_printable.and_then(single_char).map(crate::input::chord::lower))
             .or(us_fallback);
         let Some(c) = ch else {
             return physical.map(|code| MappedKey {
@@ -563,8 +567,8 @@ pub(crate) fn map_ui_key(raw: &RawUiKey, pressed: bool) -> Option<MappedKey> {
             .or(base_printable)
             .map(str::to_owned)
             .or_else(|| us_fallback.map(|c| c.to_string()));
-        let logical = s.clone().map(|text| KeyEvent { key: Key::Text(text), mods });
-        let text = if pressed { s } else { None };
+        let text = if pressed { s.clone() } else { None };
+        let logical = s.map(|text| KeyEvent { key: Key::Text(text), mods });
         (logical, text)
     } else if let Some(typed) = chars_printable {
         let owned = typed.to_owned();
@@ -575,8 +579,8 @@ pub(crate) fn map_ui_key(raw: &RawUiKey, pressed: bool) -> Option<MappedKey> {
         let s = base_printable
             .map(str::to_owned)
             .or_else(|| us_fallback.map(|c| c.to_string()));
-        let logical = s.clone().map(|text| KeyEvent { key: Key::Text(text), mods });
-        let text = if pressed { s } else { None };
+        let text = if pressed { s.clone() } else { None };
+        let logical = s.map(|text| KeyEvent { key: Key::Text(text), mods });
         (logical, text)
     } else {
         // Option dead key (empty `characters` while Option is held): deliver physical key only.
@@ -590,7 +594,11 @@ pub(crate) fn map_ui_key(raw: &RawUiKey, pressed: bool) -> Option<MappedKey> {
     let consumed_mods = if mods.cmd {
         Mods::default()
     } else {
-        crate::window::consumed_from(false, mods, text.as_deref(), unmodified.as_deref())
+        let mut raw_base_buf = [0u8; 4];
+        let unmodified = raw_base
+            .map(|c| c.encode_utf8(&mut raw_base_buf) as &str)
+            .or(base_printable);
+        crate::window::consumed_from(false, mods, text.as_deref(), unmodified)
     };
     let repeats = logical.is_some();
 

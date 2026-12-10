@@ -209,7 +209,7 @@ impl Keymap {
                 });
             }
         }
-        let mut out: Vec<ChordContinuation<'_>> = Vec::new();
+        let mut out: Vec<ChordContinuation<'_>> = Vec::with_capacity(winners.len());
         for winner in winners {
             let Some(action) = winner.action else {
                 continue;

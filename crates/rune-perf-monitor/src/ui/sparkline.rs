@@ -106,7 +106,11 @@ pub(crate) fn build_memory_spark(
     let use_pws = !use_fp && is_windows && latest.anonymous_resident_bytes.is_some();
 
     let mut primary = Vec::with_capacity(samples.len());
-    let mut heap = Vec::new();
+    let mut heap = if mini {
+        Vec::new()
+    } else {
+        Vec::with_capacity(samples.len())
+    };
     let mut peak_val: Option<f64> = None;
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut t_min, mut t_max) = (f64::INFINITY, f64::NEG_INFINITY);

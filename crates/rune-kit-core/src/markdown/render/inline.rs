@@ -209,7 +209,7 @@ impl Renderer<'_> {
                 .collect()
         };
         if !links.is_sorted_by_key(|l| (l.start, l.end)) {
-            links.sort_by_key(|l| (l.start, l.end));
+            links.sort_unstable_by_key(|l| (l.start, l.end));
         }
         let mut strong_colors = Vec::new();
         let mut rest = Vec::with_capacity(inl.spans.len());
@@ -238,24 +238,21 @@ impl Renderer<'_> {
                 .filter(|l| b32 <= l.end);
             let mut sp = Span::new(a, b);
             match st {
-                Style::Code if self.code_link_color_in(a, b, &code_ranges, &inl.links).is_some() => {
-                    sp.mono = true;
-                    sp.weight = Some(s.inline_code_weight);
-                    sp.size = Some(base * s.inline_code_scale);
-                    sp.color = self.code_link_color_in(a, b, &code_ranges, &inl.links);
-                    code.push(sp);
-                    continue;
-                }
                 Style::Code => {
-                    let link_base = in_link.and_then(|l| l.size).unwrap_or(base);
                     sp.mono = true;
                     sp.weight = Some(s.inline_code_weight);
-                    sp.size = Some(link_base * s.inline_code_scale);
-                    // Code inside a link reads as part of the link's label: it inherits the link's
-                    // colour, underline and hover with no code-pill background or padding.
-                    if in_link.is_none() {
-                        sp.color = s.inline_code_text;
-                        sp = sp.bg(s.code_bg, s.inline_code_pad);
+                    if let Some(color) = self.code_link_color_in(a, b, &code_ranges, &inl.links) {
+                        sp.size = Some(base * s.inline_code_scale);
+                        sp.color = Some(color);
+                    } else {
+                        let link_base = in_link.and_then(|l| l.size).unwrap_or(base);
+                        sp.size = Some(link_base * s.inline_code_scale);
+                        // Code inside a link reads as part of the link's label: it inherits the link's
+                        // colour, underline and hover with no code-pill background or padding.
+                        if in_link.is_none() {
+                            sp.color = s.inline_code_text;
+                            sp = sp.bg(s.code_bg, s.inline_code_pad);
+                        }
                     }
                     code.push(sp);
                     continue;
@@ -498,7 +495,7 @@ impl Renderer<'_> {
         // A copy puts a blank line around a paragraph, one newline around a list item's first
         // with its marker before it.
         let e = match self.flow.get().lead {
-            Some((cols, lead, before)) => e.copy_prefix(format!("{}{}", " ".repeat(cols), lead.marker())).copy_breaks(before, 1),
+            Some((cols, lead, before)) => e.copy_prefix(lead.copy_prefix(cols)).copy_breaks(before, 1),
             None => e.copy_breaks(2, 2),
         };
         self.select_inline_resolved(e, &resolved, &link_pills, highlights.into_iter().map(|(th, _)| th).collect())

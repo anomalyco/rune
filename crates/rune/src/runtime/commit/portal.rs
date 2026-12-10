@@ -233,7 +233,9 @@ fn collect_portals(
         let owner_path: Rc<str> = Rc::from(path_buf.as_str());
         let multi = drained.len() > 1;
         let mut unkeyed_ordinal = 0u32;
-        let mut key_counts: Vec<(String, u32)> = Vec::new();
+        let mut key_counts: Vec<(String, u32)> =
+            if multi { Vec::with_capacity(drained.len()) } else { Vec::new() };
+        out.reserve(drained.len());
         for entry in drained {
             let slot = match entry.content.key.as_deref() {
                 Some(_) if !multi => PortalSlot::Keyed { dup: 0 },

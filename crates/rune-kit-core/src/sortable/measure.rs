@@ -71,28 +71,29 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
     let slot = measure_map();
     let mut guard = slot.borrow_mut();
     let map = &mut guard.0;
-    if map.len() >= KEPT && !map.contains_key(list_key) {
+    if let Some(existing) = map.get(list_key) {
+        return Rc::clone(existing);
+    }
+    if map.len() >= KEPT {
         map.retain(|_, measure| Rc::strong_count(measure) > 1);
         if map.len() >= KEPT {
             map.clear();
         }
     }
-    map.entry(list_key.to_owned())
-        .or_insert_with(|| {
-            Rc::new(SortableMeasure {
-                viewport_rect: Live::new([0.0; 4]),
-                host_rect: Live::new([0.0; 4]),
-                ghost_offset: Live::new([0.0; 2]),
-                scroll_pos: Cell::new(ScrollPos::default()),
-                painted_scroll: Cell::new([0.0; 2]),
-                has_viewport: Cell::new(false),
-                host_is_scrolled: Cell::new(false),
-                groups: RefCell::new(Vec::new()),
-                cache: RefCell::new(SnapshotCache::default()),
-                virtual_state: VirtualMeasure::new(),
-            })
-        })
-        .clone()
+    let measure = Rc::new(SortableMeasure {
+        viewport_rect: Live::new([0.0; 4]),
+        host_rect: Live::new([0.0; 4]),
+        ghost_offset: Live::new([0.0; 2]),
+        scroll_pos: Cell::new(ScrollPos::default()),
+        painted_scroll: Cell::new([0.0; 2]),
+        has_viewport: Cell::new(false),
+        host_is_scrolled: Cell::new(false),
+        groups: RefCell::new(Vec::new()),
+        cache: RefCell::new(SnapshotCache::default()),
+        virtual_state: VirtualMeasure::new(),
+    });
+    map.insert(list_key.to_owned(), Rc::clone(&measure));
+    measure
 }
 
 /// Wires an external scroll viewport `scroll` so a [`SortableList`](super::SortableList) with key

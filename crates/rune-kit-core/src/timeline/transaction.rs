@@ -35,10 +35,10 @@ pub(crate) fn compute_drag_preview(
         .ok_or_else(|| TimelineRejectReason::ClipMissing { clip_id: clip_id.clone() })?;
 
     let raw_delta = quantize_delta(input.raw_delta_f64);
-    let edges = drag_snap_edges(clip, input.kind, input.raw_delta_f64);
+    let (edges, edge_count) = drag_snap_edges(clip, input.kind, input.raw_delta_f64);
     let (delta, snap_match) = if input.snap.enabled && !input.alt_bypass {
         match find_best_snap(
-            &edges,
+            &edges[..edge_count],
             input.snap_candidates,
             input.px_per_frame,
             input.snap.threshold_px,
@@ -75,14 +75,25 @@ pub(crate) fn compute_drag_preview(
     Ok(preview)
 }
 
-fn drag_snap_edges(clip: &TimelineClip, kind: &TimelineDragKind, raw_delta_f64: f64) -> Vec<(f64, Frame)> {
+fn drag_snap_edges(
+    clip: &TimelineClip,
+    kind: &TimelineDragKind,
+    raw_delta_f64: f64,
+) -> ([(f64, Frame); 2], usize) {
     match kind {
-        TimelineDragKind::Move { .. } => vec![
-            (clip.start as f64 + raw_delta_f64, clip.start),
-            (clip.end() as f64 + raw_delta_f64, clip.end()),
-        ],
-        TimelineDragKind::TrimStart { .. } => vec![(clip.start as f64 + raw_delta_f64, clip.start)],
-        TimelineDragKind::TrimEnd { .. } => vec![(clip.end() as f64 + raw_delta_f64, clip.end())],
+        TimelineDragKind::Move { .. } => (
+            [
+                (clip.start as f64 + raw_delta_f64, clip.start),
+                (clip.end() as f64 + raw_delta_f64, clip.end()),
+            ],
+            2,
+        ),
+        TimelineDragKind::TrimStart { .. } => {
+            ([(clip.start as f64 + raw_delta_f64, clip.start), (0.0, 0)], 1)
+        }
+        TimelineDragKind::TrimEnd { .. } => {
+            ([(clip.end() as f64 + raw_delta_f64, clip.end()), (0.0, 0)], 1)
+        }
     }
 }
 
@@ -273,20 +284,18 @@ fn collect_ripple_diffs(
     scope: RippleScope,
     rejection: &mut Option<TimelineRejectReason>,
 ) -> Vec<ClipDiff> {
-    let unlocked_tracks: BTreeSet<&TrackId> = match scope {
-        RippleScope::ActiveTrack => {
-            let mut s = BTreeSet::new();
-            s.insert(&primary.track_id);
-            s
-        }
-        RippleScope::AllUnlockedTracks => {
-            tracks.iter().filter(|t| !t.locked).map(|t| &t.id).collect()
-        }
+    let unlocked_tracks: Option<BTreeSet<&TrackId>> = match scope {
+        RippleScope::ActiveTrack => None,
+        RippleScope::AllUnlockedTracks => Some(tracks.iter().filter(|t| !t.locked).map(|t| &t.id).collect()),
     };
 
     let mut diffs = Vec::new();
     for c in clips {
-        if c.id == primary.id || !unlocked_tracks.contains(&c.track_id) || c.start < ripple_pivot {
+        let in_scope = match &unlocked_tracks {
+            Some(set) => set.contains(&c.track_id),
+            None => c.track_id == primary.track_id,
+        };
+        if c.id == primary.id || !in_scope || c.start < ripple_pivot {
             continue;
         }
         let after_start = c.start.saturating_add(shift);
@@ -313,7 +322,7 @@ fn collect_ripple_diffs(
             is_ripple: true,
         });
     }
-    diffs.sort_by(|a, b| a.before_start.cmp(&b.before_start).then_with(|| a.clip_id.cmp(&b.clip_id)));
+    diffs.sort_unstable_by(|a, b| a.before_start.cmp(&b.before_start).then_with(|| a.clip_id.cmp(&b.clip_id)));
     diffs
 }
 

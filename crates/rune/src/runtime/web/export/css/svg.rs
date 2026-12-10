@@ -5,15 +5,19 @@ use crate::color::Color;
 use crate::shape::{FillRule, Gradient, GradientKind, LineCap, LineJoin, Op, StrokeStyle};
 
 #[derive(Clone, Copy)]
-enum SvgPaint<'a> {
+enum SvgPaint {
     Color(Color),
-    Url(&'a str),
+    Grad(usize),
 }
 
-fn write_paint(out: &mut String, paint: SvgPaint<'_>) {
+fn write_paint(out: &mut String, paint: SvgPaint) {
     match paint {
         SvgPaint::Color(c) => write_color(out, c),
-        SvgPaint::Url(url) => out.push_str(url),
+        SvgPaint::Grad(id) => {
+            out.push_str("url(#sg");
+            write_u64(out, id as u64);
+            out.push(')');
+        }
     }
 }
 
@@ -49,7 +53,7 @@ fn pts_bounds(pts: &[[f32; 2]]) -> [f32; 4] {
         })
 }
 
-fn push_path(body: &mut String, paint: SvgPaint<'_>, d: &str, even_odd: bool, anti_alias: bool) {
+fn push_path(body: &mut String, paint: SvgPaint, d: &str, even_odd: bool, anti_alias: bool) {
     if d.is_empty() {
         return;
     }
@@ -146,7 +150,7 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
     out.push_str("\" preserveAspectRatio=\"none\" width=\"100%\" height=\"100%\" aria-hidden=\"true\" focusable=\"false\">");
     let mut defs = String::new();
     let mut grad_id = 0usize;
-    let mut add_grad = |g: &Gradient, bounds: [f32; 4]| -> String {
+    let mut add_grad = |g: &Gradient, bounds: [f32; 4]| -> SvgPaint {
         let id = grad_id;
         grad_id += 1;
         match g.kind() {
@@ -199,29 +203,29 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                 defs.push_str("</radialGradient>");
             }
         }
-        let mut paint = String::with_capacity(12);
-        paint.push_str("url(#sg");
-        write_u64(&mut paint, id as u64);
-        paint.push(')');
-        paint
+        SvgPaint::Grad(id)
     };
     let mut body = String::new();
     // Consecutive fills of one colour and edge rendering mode share a path.
-    let mut fill: Option<(Color, bool, String)> = None;
-    let flush = |body: &mut String, fill: &mut Option<(Color, bool, String)>| {
-        if let Some((c, aa, d)) = fill.take() {
-            push_path(body, SvgPaint::Color(c), &d, false, aa);
+    let mut fill: Option<(Color, bool)> = None;
+    let mut fill_buf = String::new();
+    let mut path_buf = String::new();
+    let flush = |body: &mut String, fill: &mut Option<(Color, bool)>, fill_buf: &mut String| {
+        if let Some((c, aa)) = fill.take() {
+            push_path(body, SvgPaint::Color(c), fill_buf, false, aa);
+            fill_buf.clear();
         }
     };
-    let push_fill = |body: &mut String, fill: &mut Option<(Color, bool, String)>, c: Color, aa: bool, pts: &[[f32; 2]]| {
-        if fill.as_ref().is_some_and(|(fc, faa, _)| *fc != c || *faa != aa) {
-            flush(body, fill);
+    let push_fill = |body: &mut String, fill: &mut Option<(Color, bool)>, fill_buf: &mut String, c: Color, aa: bool, pts: &[[f32; 2]]| {
+        if fill.is_some_and(|(fc, faa)| fc != c || faa != aa) {
+            flush(body, fill, fill_buf);
         }
-        push_contour(&mut fill.get_or_insert_with(|| (c, aa, String::new())).2, pts);
+        *fill = Some((c, aa));
+        push_contour(fill_buf, pts);
     };
     for op in &shape.ops {
         match op {
-            Op::Fill { points: pts, color: c, anti_alias: aa } => push_fill(&mut body, &mut fill, *c, *aa, pts),
+            Op::Fill { points: pts, color: c, anti_alias: aa } => push_fill(&mut body, &mut fill, &mut fill_buf, *c, *aa, pts),
             Op::Tris { points: pts, colors } => {
                 if colors.is_empty() {
                     continue;
@@ -230,7 +234,7 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                     if tri.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
                         continue;
                     }
-                    push_fill(&mut body, &mut fill, colors[i.min(colors.len() - 1)], true, tri);
+                    push_fill(&mut body, &mut fill, &mut fill_buf, colors[i.min(colors.len() - 1)], true, tri);
                 }
             }
             Op::FillCompound { .. } | Op::FillArea { .. } => {
@@ -239,38 +243,38 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                     Op::FillArea { area, color, anti_alias } => (area.contours(), area.rule(), *color, *anti_alias),
                     _ => unreachable!(),
                 };
-                flush(&mut body, &mut fill);
-                let mut d = String::new();
+                flush(&mut body, &mut fill, &mut fill_buf);
+                path_buf.clear();
                 for pts in contours {
-                    push_contour(&mut d, pts);
+                    push_contour(&mut path_buf, pts);
                 }
-                push_path(&mut body, SvgPaint::Color(c), &d, rule == FillRule::EvenOdd, aa);
+                push_path(&mut body, SvgPaint::Color(c), &path_buf, rule == FillRule::EvenOdd, aa);
             }
             Op::FillDiagram { spec, offset, color: c, .. } => {
-                flush(&mut body, &mut fill);
-                let mut d = String::new();
-                spec.write_svg_path_data(&mut d, *offset);
-                push_path(&mut body, SvgPaint::Color(*c), &d, spec.fill_rule() == FillRule::EvenOdd, spec.anti_alias());
+                flush(&mut body, &mut fill, &mut fill_buf);
+                path_buf.clear();
+                spec.write_svg_path_data(&mut path_buf, *offset);
+                push_path(&mut body, SvgPaint::Color(*c), &path_buf, spec.fill_rule() == FillRule::EvenOdd, spec.anti_alias());
             }
             Op::Stroke { points: pts, closed, width, cap, color: c } => {
-                flush(&mut body, &mut fill);
+                flush(&mut body, &mut fill, &mut fill_buf);
                 push_stroke(&mut body, pts, *closed, *width, *cap, None, *c);
             }
             Op::StrokeStyled { points: pts, closed, width, style, color: c } => {
-                flush(&mut body, &mut fill);
+                flush(&mut body, &mut fill, &mut fill_buf);
                 push_stroke(&mut body, pts, *closed, *width, style.cap(), Some(style), *c);
             }
             Op::Rect { rect, radii, color: c } => {
-                flush(&mut body, &mut fill);
+                flush(&mut body, &mut fill, &mut fill_buf);
                 write_svg_rect(&mut body, *rect, *radii, SvgPaint::Color(*c));
             }
             Op::FillGradient { points: pts, gradient: g } => {
-                flush(&mut body, &mut fill);
+                flush(&mut body, &mut fill, &mut fill_buf);
                 if pts.len() >= 3 && !g.is_empty() {
                     let paint = add_grad(g, pts_bounds(pts));
-                    let mut d = String::new();
-                    push_contour(&mut d, pts);
-                    push_path(&mut body, SvgPaint::Url(&paint), &d, false, true);
+                    path_buf.clear();
+                    push_contour(&mut path_buf, pts);
+                    push_path(&mut body, paint, &path_buf, false, true);
                 }
             }
             Op::FillCompoundGradient { .. } | Op::FillAreaGradient { .. } => {
@@ -279,29 +283,29 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                     Op::FillAreaGradient { area, gradient } => (area.contours(), area.rule(), gradient),
                     _ => unreachable!(),
                 };
-                flush(&mut body, &mut fill);
-                let mut d = String::new();
+                flush(&mut body, &mut fill, &mut fill_buf);
+                path_buf.clear();
                 let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
                 for pts in contours {
-                    push_contour(&mut d, pts);
+                    push_contour(&mut path_buf, pts);
                     let cb = pts_bounds(pts);
                     b = [b[0].min(cb[0]), b[1].min(cb[1]), b[2].max(cb[2]), b[3].max(cb[3])];
                 }
-                if !d.is_empty() && !g.is_empty() {
+                if !path_buf.is_empty() && !g.is_empty() {
                     let paint = add_grad(g, b);
-                    push_path(&mut body, SvgPaint::Url(&paint), &d, rule == FillRule::EvenOdd, true);
+                    push_path(&mut body, paint, &path_buf, rule == FillRule::EvenOdd, true);
                 }
             }
             Op::RectGradient { rect: [rx, ry, rw, rh], radii, gradient: g } => {
-                flush(&mut body, &mut fill);
+                flush(&mut body, &mut fill, &mut fill_buf);
                 if !g.is_empty() {
                     let paint = add_grad(g, [*rx, *ry, *rx + *rw, *ry + *rh]);
-                    write_svg_rect(&mut body, [*rx, *ry, *rw, *rh], *radii, SvgPaint::Url(&paint));
+                    write_svg_rect(&mut body, [*rx, *ry, *rw, *rh], *radii, paint);
                 }
             }
         }
     }
-    flush(&mut body, &mut fill);
+    flush(&mut body, &mut fill, &mut fill_buf);
     if !defs.is_empty() {
         out.push_str("<defs>");
         out.push_str(&defs);
@@ -328,7 +332,7 @@ fn write_linear_grad(defs: &mut String, id: usize, [x1, y1, x2, y2]: [f32; 4], s
     defs.push_str("</linearGradient>");
 }
 
-fn write_svg_rect(out: &mut String, [rx, ry, rw, rh]: [f32; 4], radii: [f32; 4], fill: SvgPaint<'_>) {
+fn write_svg_rect(out: &mut String, [rx, ry, rw, rh]: [f32; 4], radii: [f32; 4], fill: SvgPaint) {
     let [mut tl, mut tr, mut br, mut bl] = radii.map(|r| r.max(0.0));
     let mut f = 1.0f32;
     for (sum, lim) in [(tl + tr, rw), (bl + br, rw), (tl + bl, rh), (tr + br, rh)] {

@@ -61,7 +61,13 @@ impl TableState {
     /// assert_eq!(ids, ["size", "name"]);
     /// ```
     pub fn visible_columns(&self, columns: &[TableColumn]) -> Vec<TableColumn> {
-        self.ordered(columns).into_iter().filter(|c| !self.is_column_hidden(&c.id)).cloned().collect()
+        self.ordered_indices(columns)
+            .into_iter()
+            .filter_map(|i| {
+                let c = &columns[i];
+                (!self.is_column_hidden(&c.id)).then(|| c.clone())
+            })
+            .collect()
     }
     /// Moves the visible column at `from` to `to` (both places among
     /// [`Self::visible_columns`]), as dragging its header does. Hidden columns keep their places
@@ -76,8 +82,16 @@ impl TableState {
     /// assert_eq!(state.column_order(), ["b", "c", "a"]);
     /// ```
     pub fn move_column(&mut self, columns: &[TableColumn], from: usize, to: usize) {
-        let visible: Vec<String> = self.visible_columns(columns).into_iter().map(|c| c.id).collect();
-        let all: Vec<String> = self.ordered(columns).into_iter().map(|c| c.id.clone()).collect();
+        let indices = self.ordered_indices(columns);
+        let mut all = Vec::with_capacity(indices.len());
+        let mut visible = Vec::with_capacity(indices.len());
+        for i in indices {
+            let id = &columns[i].id;
+            all.push(id.clone());
+            if !self.is_column_hidden(id) {
+                visible.push(id.clone());
+            }
+        }
         if let Some(next) = rune_headless::table::reorder_visible_columns(&all, &visible, from, to) {
             self.order = next;
         }
@@ -88,13 +102,10 @@ impl TableState {
         self.laid_out.get(column).copied()
     }
 
-    /// Every declared column, hidden ones included, in the current order.
-    pub(super) fn ordered<'c>(&self, columns: &'c [TableColumn]) -> Vec<&'c TableColumn> {
+    /// Indices of every declared column, hidden ones included, in the current order.
+    fn ordered_indices(&self, columns: &[TableColumn]) -> Vec<usize> {
         let declared: Vec<&str> = columns.iter().map(|c| c.id.as_str()).collect();
         rune_headless::table::ordered_column_indices(&declared, &self.order)
-            .into_iter()
-            .map(|i| &columns[i])
-            .collect()
     }
 
     /// The header being dragged sideways to move its column (once it left the press slop): its
@@ -169,11 +180,15 @@ impl TableState {
                     return None;
                 }
                 let widths: Vec<f32> = self
-                    .visible_columns(columns)
-                    .iter()
-                    .map(|c| {
-                        self.laid_out_width(&c.id)
-                            .unwrap_or_else(|| super::window::resolved_min_width(c, c.resolved_width(self.column_width(&c.id))))
+                    .ordered_indices(columns)
+                    .into_iter()
+                    .filter_map(|i| {
+                        let c = &columns[i];
+                        (!self.is_column_hidden(&c.id)).then(|| {
+                            self.laid_out_width(&c.id).unwrap_or_else(|| {
+                                super::window::resolved_min_width(c, c.resolved_width(self.column_width(&c.id)))
+                            })
+                        })
                     })
                     .collect();
                 if from >= widths.len() {

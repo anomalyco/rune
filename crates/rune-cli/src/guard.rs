@@ -46,13 +46,18 @@ fn unwrap_type(mut ty: &syn::Type) -> &syn::Type {
     }
 }
 
+const CONST_GENERIC_SCALARS: &[&str] = &[
+    "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+    "bool", "char",
+];
+
 fn primitive_ident(ty: &syn::Type) -> Option<&syn::Ident> {
     let syn::Type::Path(p) = unwrap_type(ty) else { return None; };
     if p.qself.is_some() { return None; }
-    let segs: Vec<_> = p.path.segments.iter().collect();
-    match segs.as_slice() {
-        [only] if only.arguments.is_empty() => Some(&only.ident),
-        [root, prim, only]
+    let mut segs = p.path.segments.iter();
+    match (segs.next(), segs.next(), segs.next(), segs.next()) {
+        (Some(only), None, None, None) if only.arguments.is_empty() => Some(&only.ident),
+        (Some(root), Some(prim), Some(only), None)
             if (root.ident == "core" || root.ident == "std")
                 && root.arguments.is_empty()
                 && prim.ident == "primitive"
@@ -64,19 +69,13 @@ fn primitive_ident(ty: &syn::Type) -> Option<&syn::Ident> {
 
 /// Types that can serve as Rust const-generic parameters, array lengths, or enum discriminants.
 fn is_const_generic_scalar(ty: &syn::Type) -> bool {
-    primitive_ident(ty).is_some_and(|id| {
-        matches!(
-            id.to_string().as_str(),
-            "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
-                | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
-                | "bool" | "char"
-        )
-    })
+    primitive_ident(ty).is_some_and(|id| CONST_GENERIC_SCALARS.iter().any(|s| id == s))
 }
 
 fn is_primitive_type(ty: &syn::Type) -> bool {
-    is_const_generic_scalar(ty)
-        || primitive_ident(ty).is_some_and(|id| matches!(id.to_string().as_str(), "f32" | "f64"))
+    primitive_ident(ty).is_some_and(|id| {
+        id == "f32" || id == "f64" || CONST_GENERIC_SCALARS.iter().any(|s| id == s)
+    })
 }
 
 fn is_static_or_elided_ref(r: &syn::TypeReference) -> bool {
