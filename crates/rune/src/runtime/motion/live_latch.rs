@@ -344,6 +344,9 @@ impl timer_wake::FrameState {
                     let cold = &mut *node.cold;
                     let rare = &mut *cold.rare;
                     let seen = &mut rare.live_text_seen;
+                    // Commit builds nodes unread and flatten seeds reflowing text; the first read
+                    // after a build only attaches the node and must not snap the commit's springs.
+                    let attached = seen.is_some();
                     if let Some((live_text, instant)) = live.read_mode(seen) {
                         if spec.source_text() != &*live_text {
                             if !spec.cold.live_reflow && rare.live_placeholder.is_none() {
@@ -399,7 +402,7 @@ impl timer_wake::FrameState {
                                             instant,
                                             snap_only: false,
                                         });
-                                    } else if instant && scene.store().running() {
+                                    } else if instant && attached && scene.store().running() {
                                         self.live_text_reflows.push(super::super::commit::live_size::LiveTextReflow {
                                             id: node.id,
                                             instant: true,
@@ -422,7 +425,7 @@ impl timer_wake::FrameState {
                                 rare.tabular_layout = None;
                                 layout_text_in_place = true;
                             }
-                        } else if can_reflow && instant && scene.store().running() {
+                        } else if can_reflow && instant && attached && scene.store().running() {
                             self.live_text_reflows.push(super::super::commit::live_size::LiveTextReflow {
                                 id: node.id,
                                 instant: true,
