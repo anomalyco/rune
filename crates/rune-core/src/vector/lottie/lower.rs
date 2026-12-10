@@ -9,11 +9,12 @@ use crate::color::Color;
 use crate::shape::Path;
 
 use super::anim::{
-    LowerCtx, TimeMap, parse_path_track, parse_scalar_track, parse_vec2_track, path_vertex_count,
+    LowerCtx, TimeMap, parse_path_track, parse_scalar_track, parse_vec2_track,
+    path_track_vertex_count, path_vertex_count,
 };
 use super::compose::parse_transform;
 use super::dotlottie::{DotLottieLimits, LottieImageAsset, decode_data_uri_image, strip_utf8_bom};
-use super::shapes::lower_shape_items;
+use super::shapes::{estimate_nodes_bytes, lower_shape_items};
 use super::limits::{
     LottieAnimation, LottieError, LottieLimits, LottieMarker, LottieWarningKind,
 };
@@ -41,6 +42,7 @@ pub(super) fn parse_lottie_slice(
         limits,
         defaults.max_image_assets,
         defaults.max_image_bytes,
+        defaults.max_total_decompressed_bytes,
         |_| None,
     )
 }
@@ -51,6 +53,7 @@ pub(super) fn parse_lottie_slice_with_resolver<F>(
     limits: &LottieLimits,
     max_image_assets: usize,
     max_image_bytes: usize,
+    max_total_image_bytes: usize,
     mut resolver: F,
 ) -> Result<LottieAnimation, LottieError>
 where
@@ -110,6 +113,7 @@ where
 
     let mut precomps: HashMap<&str, &Map<String, Value>> = HashMap::new();
     let mut image_assets: Vec<LottieImageAsset> = Vec::new();
+    let mut total_image_bytes: usize = 0;
     if let Some(assets) = field_array(root, "assets") {
         for asset in assets {
             let Some(obj) = asset.as_object() else { continue };
@@ -142,7 +146,10 @@ where
                     bytes: None,
                 };
                 if is_data_uri {
-                    if let Some((mime, decoded)) = decode_data_uri_image(p, max_image_bytes)? {
+                    let remaining = max_total_image_bytes.saturating_sub(total_image_bytes);
+                    let asset_cap = max_image_bytes.min(remaining);
+                    if let Some((mime, decoded)) = decode_data_uri_image(p, asset_cap)? {
+                        total_image_bytes = total_image_bytes.saturating_add(decoded.len());
                         entry.mime = Some(mime);
                         entry.bytes = Some(decoded);
                     }
@@ -150,6 +157,10 @@ where
                     if resolved.len() > max_image_bytes {
                         return Err(LottieError::ImageAssetLimitExceeded { max: max_image_bytes });
                     }
+                    total_image_bytes = total_image_bytes
+                        .checked_add(resolved.len())
+                        .filter(|&n| n <= max_total_image_bytes)
+                        .ok_or(LottieError::ImageAssetLimitExceeded { max: max_total_image_bytes })?;
                     entry.bytes = Some(resolved);
                 }
                 image_assets.push(entry);
@@ -196,10 +207,6 @@ where
         }
     }
 
-    let layers_seen = ctx.layers_seen;
-    let shapes_seen = ctx.shapes_seen;
-    let keys_seen = ctx.keys_seen;
-    let vertices_seen = ctx.vertices_seen;
     let warnings = ctx.into_warnings();
     let asset_bytes: usize = image_assets
         .iter()
@@ -228,10 +235,7 @@ where
         );
     let scene_bytes = std::mem::size_of::<LottieAnimation>()
         .saturating_add(std::mem::size_of::<VectorScene>())
-        .saturating_add(layers_seen.saturating_mul(256))
-        .saturating_add(shapes_seen.saturating_mul(256))
-        .saturating_add(keys_seen.saturating_mul(64))
-        .saturating_add(vertices_seen.saturating_mul(16));
+        .saturating_add(estimate_nodes_bytes(scene.nodes(), 0));
     let estimated_bytes = scene_bytes
         .saturating_add(asset_bytes)
         .saturating_add(meta_bytes);
@@ -261,6 +265,9 @@ fn lower_layers<'a>(
     depth: usize,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Vec<VectorNode>, LottieError> {
+    ctx.count_layers(layers.len())?;
+    ctx.count_walk_steps(layers.len().max(1))?;
+
     let mut by_ind: HashMap<i64, usize> = HashMap::new();
     let mut matte_sources = vec![false; layers.len()];
 
@@ -288,17 +295,16 @@ fn lower_layers<'a>(
         }
     }
 
+    let mut matte_cache: HashMap<usize, Option<Track<Path>>> = HashMap::new();
     let mut out = Vec::new();
     for idx in (0..layers.len()).rev() {
         if matte_sources[idx] {
-            ctx.count_layer()?;
             continue;
         }
         let Some(layer) = layers[idx].as_object() else { continue };
         if field_bool(layer, "hd") {
             continue;
         }
-        ctx.count_layer()?;
 
         if field_bool(layer, "ddd") {
             ctx.warn(LottieWarningKind::ThreeDLayerFlattened, "3D layers are flattened to 2D");
@@ -436,13 +442,32 @@ fn lower_layers<'a>(
             } else {
                 idx.checked_sub(1)
             };
-            if let Some(s_idx) = src_idx
-                && let Some(src_layer) = layers[s_idx].as_object()
-                && let Some(matte_path) = extract_matte_path(src_layer, time, ctx)?
-            {
-                wrapped = VectorGroup::new()
-                    .matte(VectorMatte::new(mode, matte_path))
-                    .group(wrapped);
+            if let Some(s_idx) = src_idx {
+                let matte_path = if let Some(cached) = matte_cache.get(&s_idx) {
+                    if let Some(path) = cached {
+                        let verts = path_track_vertex_count(path);
+                        if verts > 0 {
+                            ctx.count_vertices(verts)?;
+                        }
+                        let keys = path.key_count();
+                        if keys > 0 {
+                            ctx.count_keyframes(keys)?;
+                        }
+                    }
+                    cached.clone()
+                } else {
+                    let extracted = match layers[s_idx].as_object() {
+                        Some(src_layer) => extract_matte_path(src_layer, time, ctx)?,
+                        None => None,
+                    };
+                    matte_cache.insert(s_idx, extracted.clone());
+                    extracted
+                };
+                if let Some(matte_path) = matte_path {
+                    wrapped = VectorGroup::new()
+                        .matte(VectorMatte::new(mode, matte_path))
+                        .group(wrapped);
+                }
             }
         }
 
@@ -492,6 +517,7 @@ fn extract_layer_mask(
     let Some(masks) = field_array(layer, "masksProperties") else {
         return Ok(None);
     };
+    ctx.count_walk_steps(masks.len())?;
     let mut first_clip: Option<VectorClip> = None;
     for mv in masks {
         let Some(m) = mv.as_object() else { continue };
@@ -555,6 +581,7 @@ fn extract_first_shape_path(
     if depth >= MAX_GROUP_DEPTH / 2 {
         return Ok(None);
     }
+    ctx.count_walk_steps(items.len())?;
     for iv in items {
         let Some(item) = iv.as_object() else { continue };
         if field_bool(item, "hd") {
@@ -700,6 +727,7 @@ pub(super) fn find_group_transform(
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<(Track<Transform2D>, Track<f32>), LottieError> {
+    ctx.count_walk_steps(items.len())?;
     for iv in items {
         if let Some(obj) = iv.as_object()
             && field_str(obj, "ty") == Some("tr")

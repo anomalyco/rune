@@ -315,3 +315,53 @@ fn vendored_vulkan_wayland_surface_returns_instance_error_without_panic() {
         "vendor/wgpu-hal.patch must map vkCreateWaylandSurfaceKHR failure to InstanceError::with_source"
     );
 }
+
+fn gpu_init_unlocked_for_current_thread() -> bool {
+    for _ in 0..200 {
+        match super::super::device::GPU_INIT.try_lock() {
+            Ok(guard) => {
+                drop(guard);
+                return true;
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => {
+                drop(err.into_inner());
+                return true;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn failed_adapter_picks_invoke_diagnostic_hook_outside_gpu_init_lock() {
+    use std::sync::{Arc, Mutex};
+
+    let run_case = |label: &str, f: fn() -> bool| {
+        let tid = std::thread::current().id();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&observed);
+        let _guard = crate::tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                let unlocked = gpu_init_unlocked_for_current_thread();
+                sink.lock().unwrap().push((diag.code(), diag.severity(), unlocked));
+            }
+        });
+        assert!(f(), "{label}: empty-backend pick must fail");
+        let list = observed.lock().unwrap();
+        assert_eq!(list.len(), 1, "{label}: expected one GpuNoAdapter diagnostic");
+        assert_eq!(list[0].0, crate::DiagnosticCode::GpuNoAdapter, "{label}: code");
+        assert_eq!(list[0].1, crate::DiagnosticSeverity::Error, "{label}: severity");
+        assert!(list[0].2, "{label}: diagnostic hook ran while GPU_INIT was still locked");
+    };
+
+    run_case("Gpu::try_new", || Gpu::try_new(empty_instance(), None).is_err());
+    run_case("Gpu::pick_first_adapter", || {
+        Gpu::pick_first_adapter(&empty_instance(), None, None, false).is_err()
+    });
+    run_case("Gpu::pick_software_adapter", || {
+        Gpu::pick_software_adapter(&empty_instance(), None).is_err()
+    });
+}

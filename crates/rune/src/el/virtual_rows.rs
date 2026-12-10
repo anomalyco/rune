@@ -766,13 +766,7 @@ mod append_tests;
 #[path = "virtual_rows_heights_tests.rs"]
 mod heights_tests;
 
-#[cfg(test)]
-#[path = "virtual_rows_overscan_tests.rs"]
-mod overscan_tests;
 
-#[cfg(test)]
-#[path = "virtual_rows_reveal_tests.rs"]
-mod reveal_tests;
 
 #[cfg(test)]
 #[path = "erased_virtual_tests.rs"]

@@ -33,6 +33,9 @@ pub mod viewer;
 #[cfg(test)]
 mod encode_tests;
 #[cfg(test)]
+#[path = "decode/scan_tests.rs"]
+mod scan_tests;
+#[cfg(test)]
 mod tests;
 
 use std::fmt;

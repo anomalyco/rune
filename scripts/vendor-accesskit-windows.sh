@@ -4,8 +4,8 @@
 # LocalizedLandmarkType for headings and landmarks, which the published adapter doesn't report, so
 # Narrator's and NVDA's heading and landmark navigation found none). Run it when AccessKit is
 # bumped, then build: a patch that no longer applies fails here, and the change goes back in by
-# hand. If upstream AccessKit takes the change, delete vendor/accesskit_windows and its
-# `[patch.crates-io]` entry instead.
+# hand. If upstream AccessKit takes the change, delete vendor/accesskit_windows and point
+# `crates/rune/Cargo.toml` back at the crates.io release instead.
 # Usage: scripts/vendor-accesskit-windows.sh <version>     e.g. scripts/vendor-accesskit-windows.sh 0.35.2
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

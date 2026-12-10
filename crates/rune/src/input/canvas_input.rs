@@ -5,6 +5,49 @@ use std::rc::Rc;
 
 use crate::{El, KeyEvent, Mods, Tx};
 
+macro_rules! gesture_event_builders {
+    (
+        $ty:ident, $noun:literal, $zero:literal;
+        $($(#[$meta:meta])* $field:ident: $fty:ty;)*
+    ) => {
+        pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
+        pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
+        #[doc = concat!(
+            "Marks this ", $noun, "'s terminal event as system-cancelled (`",
+            stringify!($ty), "::cancelled`) rather than a normal user lift.\n\n",
+            "```\nuse rune::{GesturePhase, ", stringify!($ty), "};\n\n",
+            "let ev = ", stringify!($ty), "::new(", $zero, ").phase(GesturePhase::Ended).cancelled(true);\n",
+            "assert!(ev.cancelled);\n",
+            "assert!(!", stringify!($ty), "::new(", $zero, ").phase(GesturePhase::Ended).cancelled);\n```"
+        )]
+        pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
+        $(
+            $(#[$meta])*
+            pub fn $field(mut self, $field: $fty) -> Self { self.$field = $field; self }
+        )*
+    };
+}
+
+macro_rules! canvas_handlers {
+    (@state $(#[$meta:meta])* $name:ident -> $field:ident: $ev:ty) => {
+        $(#[$meta])*
+        pub fn $name<S: 'static>(mut self, f: impl Fn(&mut S, $ev, &mut Tx) -> bool + 'static) -> Self {
+            self.canvas_input().$field = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
+            self
+        }
+    };
+    (@any $(#[$meta:meta])* $name:ident -> $field:ident: $ev:ty) => {
+        $(#[$meta])*
+        pub fn $name(mut self, f: impl Fn($ev, &mut Tx) -> bool + 'static) -> Self {
+            self.canvas_input().$field = Some(Rc::new(move |_, e, tx| f(e, tx)));
+            self
+        }
+    };
+    ($($(#[$meta:meta])* $kind:ident $name:ident -> $field:ident: $ev:ty;)*) => {
+        $(canvas_handlers!(@$kind $(#[$meta])* $name -> $field: $ev);)*
+    };
+}
+
 /// Per-call wheel routing override requested inside an [`El::on_wheel`] handler via
 /// [`Tx::forward_wheel_to`] or [`Tx::release_wheel_owner`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,89 +133,79 @@ impl WheelEvent {
     /// A delta of (dx, dy) points. Hand it to [`crate::Runtime::wheel_event`] with
     /// [`WheelEvent::at`] in window points.
     pub fn new(dx: f32, dy: f32) -> Self { Self { dx, dy, ..Self::default() } }
-    pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
-    pub fn mods(mut self, mods: Mods) -> Self { self.mods = mods; self }
-    pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
-    /// Marks this gesture's terminal event as system-cancelled (`WheelEvent::cancelled`) rather
-    /// than a normal user lift.
-    ///
-    /// ```
-    /// use rune::{GesturePhase, WheelEvent};
-    ///
-    /// let ev = WheelEvent::new(0.0, 0.0).phase(GesturePhase::Ended).cancelled(true);
-    /// assert!(ev.cancelled);
-    /// assert!(!WheelEvent::new(0.0, 0.0).phase(GesturePhase::Ended).cancelled);
-    /// ```
-    pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
-    /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), such as macOS
-    /// trackpad inertia.
-    ///
-    /// ```
-    /// use rune::{GesturePhase, WheelEvent};
-    ///
-    /// let ev = WheelEvent::new(0.0, -4.0).phase(GesturePhase::Moved).momentum(true);
-    /// assert!(ev.momentum);
-    /// assert!(!WheelEvent::new(0.0, -4.0).momentum);
-    /// ```
-    pub fn momentum(mut self, momentum: bool) -> Self { self.momentum = momentum; self }
-    pub fn precise(mut self, precise: bool) -> Self { self.precise = precise; self }
-    pub fn notch(mut self, notch: bool) -> Self { self.notch = notch; self }
-    /// Marks this event as a two-finger touchscreen pan delta (`WheelEvent::touch`).
-    ///
-    /// ```
-    /// use rune::WheelEvent;
-    ///
-    /// let ev = WheelEvent::new(12.0, -8.0).touch(true);
-    /// assert!(ev.touch);
-    /// assert!(!WheelEvent::new(12.0, -8.0).touch);
-    /// ```
-    pub fn touch(mut self, touch: bool) -> Self { self.touch = touch; self }
-    /// Sets raw vertical line-delta notches (`WheelEvent::ticks`).
-    ///
-    /// ```
-    /// use rune::WheelEvent;
-    ///
-    /// let ev = WheelEvent::new(-100.0, 0.0).ticks(Some(-1.0));
-    /// assert_eq!(ev.ticks, Some(-1.0));
-    /// assert_eq!(WheelEvent::new(0.0, -12.0).ticks, None);
-    /// ```
-    pub fn ticks(mut self, ticks: Option<f32>) -> Self { self.ticks = ticks; self }
-    /// Sets the pre-shift vertical delta in view points (`WheelEvent::unrouted_dy`).
-    ///
-    /// ```
-    /// use rune::WheelEvent;
-    ///
-    /// let ev = WheelEvent::new(-100.0, 0.0).unrouted_dy(Some(-100.0));
-    /// assert_eq!(ev.unrouted_dy, Some(-100.0));
-    /// assert_eq!(ev.unrouted_dy.unwrap_or(ev.dy), -100.0);
-    /// assert_eq!(WheelEvent::new(0.0, -12.0).unrouted_dy, None);
-    /// ```
-    pub fn unrouted_dy(mut self, unrouted_dy: Option<f32>) -> Self { self.unrouted_dy = unrouted_dy; self }
-    /// Marks this event as page-granularity scrolling (`WheelEvent::page`), such as Windows
-    /// `WHEEL_PAGESCROLL` or browser `DOM_DELTA_PAGE`.
-    ///
-    /// ```
-    /// use rune::WheelEvent;
-    ///
-    /// let ev = WheelEvent::new(0.0, -350.0).page(true).ticks(Some(-1.0));
-    /// assert!(ev.page);
-    /// assert!(!WheelEvent::new(0.0, -100.0).page);
-    /// ```
-    pub fn page(mut self, page: bool) -> Self { self.page = page; self }
-    /// Sets the event timestamp in seconds on a steady clock (`WheelEvent::time`).
-    ///
-    /// Leave `None` (the default) for the runtime to stamp the event on dispatch from the active
-    /// input clock (or active touch timestamp when `Self::touch` is `true`). Pass `Some(t)`
-    /// with a finite `t` to preserve an explicit timestamp across coalesced headless events.
-    ///
-    /// ```
-    /// use rune::WheelEvent;
-    ///
-    /// let ev = WheelEvent::new(0.0, -12.0).time(Some(0.016));
-    /// assert_eq!(ev.time, Some(0.016));
-    /// assert_eq!(WheelEvent::new(0.0, -12.0).time, None);
-    /// ```
-    pub fn time(mut self, time: Option<f64>) -> Self { self.time = time; self }
+    gesture_event_builders! {
+        WheelEvent, "gesture", "0.0, 0.0";
+        mods: Mods;
+        /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), such as macOS
+        /// trackpad inertia.
+        ///
+        /// ```
+        /// use rune::{GesturePhase, WheelEvent};
+        ///
+        /// let ev = WheelEvent::new(0.0, -4.0).phase(GesturePhase::Moved).momentum(true);
+        /// assert!(ev.momentum);
+        /// assert!(!WheelEvent::new(0.0, -4.0).momentum);
+        /// ```
+        momentum: bool;
+        precise: bool;
+        notch: bool;
+        /// Marks this event as a two-finger touchscreen pan delta (`WheelEvent::touch`).
+        ///
+        /// ```
+        /// use rune::WheelEvent;
+        ///
+        /// let ev = WheelEvent::new(12.0, -8.0).touch(true);
+        /// assert!(ev.touch);
+        /// assert!(!WheelEvent::new(12.0, -8.0).touch);
+        /// ```
+        touch: bool;
+        /// Sets raw vertical line-delta notches (`WheelEvent::ticks`).
+        ///
+        /// ```
+        /// use rune::WheelEvent;
+        ///
+        /// let ev = WheelEvent::new(-100.0, 0.0).ticks(Some(-1.0));
+        /// assert_eq!(ev.ticks, Some(-1.0));
+        /// assert_eq!(WheelEvent::new(0.0, -12.0).ticks, None);
+        /// ```
+        ticks: Option<f32>;
+        /// Sets the pre-shift vertical delta in view points (`WheelEvent::unrouted_dy`).
+        ///
+        /// ```
+        /// use rune::WheelEvent;
+        ///
+        /// let ev = WheelEvent::new(-100.0, 0.0).unrouted_dy(Some(-100.0));
+        /// assert_eq!(ev.unrouted_dy, Some(-100.0));
+        /// assert_eq!(ev.unrouted_dy.unwrap_or(ev.dy), -100.0);
+        /// assert_eq!(WheelEvent::new(0.0, -12.0).unrouted_dy, None);
+        /// ```
+        unrouted_dy: Option<f32>;
+        /// Marks this event as page-granularity scrolling (`WheelEvent::page`), such as Windows
+        /// `WHEEL_PAGESCROLL` or browser `DOM_DELTA_PAGE`.
+        ///
+        /// ```
+        /// use rune::WheelEvent;
+        ///
+        /// let ev = WheelEvent::new(0.0, -350.0).page(true).ticks(Some(-1.0));
+        /// assert!(ev.page);
+        /// assert!(!WheelEvent::new(0.0, -100.0).page);
+        /// ```
+        page: bool;
+        /// Sets the event timestamp in seconds on a steady clock (`WheelEvent::time`).
+        ///
+        /// Leave `None` (the default) for the runtime to stamp the event on dispatch from the active
+        /// input clock (or active touch timestamp when `Self::touch` is `true`). Pass `Some(t)`
+        /// with a finite `t` to preserve an explicit timestamp across coalesced headless events.
+        ///
+        /// ```
+        /// use rune::WheelEvent;
+        ///
+        /// let ev = WheelEvent::new(0.0, -12.0).time(Some(0.016));
+        /// assert_eq!(ev.time, Some(0.016));
+        /// assert_eq!(WheelEvent::new(0.0, -12.0).time, None);
+        /// ```
+        time: Option<f64>;
+    }
 }
 
 /// A pinch an [`El::on_magnify`] handler sees.
@@ -200,30 +233,20 @@ impl MagnifyEvent {
     /// A pinch of `delta`. Hand it to [`crate::Runtime::magnify_event`] with
     /// [`MagnifyEvent::at`] in window points.
     pub fn new(delta: f32) -> Self { Self { delta, ..Self::default() } }
-    pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
-    pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
-    /// Marks this pinch's terminal event as system-cancelled (`MagnifyEvent::cancelled`) rather
-    /// than a normal user lift.
-    ///
-    /// ```
-    /// use rune::{GesturePhase, MagnifyEvent};
-    ///
-    /// let ev = MagnifyEvent::new(0.0).phase(GesturePhase::Ended).cancelled(true);
-    /// assert!(ev.cancelled);
-    /// assert!(!MagnifyEvent::new(0.0).phase(GesturePhase::Ended).cancelled);
-    /// ```
-    pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
-    /// Marks this event as coming from Ctrl + wheel (`MagnifyEvent::wheel`) rather than a
-    /// trackpad or touchscreen pinch gesture.
-    ///
-    /// ```
-    /// use rune::MagnifyEvent;
-    ///
-    /// let ev = MagnifyEvent::new(0.2).wheel(true);
-    /// assert!(ev.wheel);
-    /// assert!(!MagnifyEvent::new(0.2).wheel);
-    /// ```
-    pub fn wheel(mut self, wheel: bool) -> Self { self.wheel = wheel; self }
+    gesture_event_builders! {
+        MagnifyEvent, "pinch", "0.0";
+        /// Marks this event as coming from Ctrl + wheel (`MagnifyEvent::wheel`) rather than a
+        /// trackpad or touchscreen pinch gesture.
+        ///
+        /// ```
+        /// use rune::MagnifyEvent;
+        ///
+        /// let ev = MagnifyEvent::new(0.2).wheel(true);
+        /// assert!(ev.wheel);
+        /// assert!(!MagnifyEvent::new(0.2).wheel);
+        /// ```
+        wheel: bool;
+    }
 }
 
 /// A two-finger rotation an [`El::on_rotate`] handler sees.
@@ -242,19 +265,7 @@ pub struct RotateEvent {
 
 impl RotateEvent {
     pub fn new(degrees: f32) -> Self { Self { degrees, ..Self::default() } }
-    pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
-    pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
-    /// Marks this rotation's terminal event as system-cancelled (`RotateEvent::cancelled`) rather
-    /// than a normal user lift.
-    ///
-    /// ```
-    /// use rune::{GesturePhase, RotateEvent};
-    ///
-    /// let ev = RotateEvent::new(0.0).phase(GesturePhase::Ended).cancelled(true);
-    /// assert!(ev.cancelled);
-    /// assert!(!RotateEvent::new(0.0).phase(GesturePhase::Ended).cancelled);
-    /// ```
-    pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
+    gesture_event_builders! { RotateEvent, "rotation", "0.0"; }
 }
 
 /// A raw per-finger touch contact delivered to [`El::on_touch`], [`El::on_touch_any`], and
@@ -303,65 +314,47 @@ impl TouchEvent {
     #[inline]
     pub fn new(id: u64, phase: crate::TouchPhase) -> Self {
         Self {
-            id,
-            phase,
-            x: 0.0,
-            y: 0.0,
-            w: 0.0,
-            h: 0.0,
-            start_x: 0.0,
-            start_y: 0.0,
-            window_x: 0.0,
-            window_y: 0.0,
-            time: 0.0,
+            id, phase, x: 0.0, y: 0.0, w: 0.0, h: 0.0, start_x: 0.0, start_y: 0.0,
+            window_x: 0.0, window_y: 0.0, time: 0.0,
             telemetry: crate::el::PointerTelemetry::touch(id, None),
         }
+    }
+
+    #[inline]
+    fn with_telemetry(mut self, update: impl FnOnce(&mut crate::el::PointerTelemetry)) -> Self {
+        update(&mut self.telemetry);
+        self.telemetry = self.telemetry.sanitized();
+        self
     }
 
     /// The contact position in window points (matching
     /// [`PointerEvent::window`](crate::PointerEvent::window)).
     #[inline]
-    pub fn window(&self) -> crate::PointerPress {
-        crate::PointerPress { x: self.window_x, y: self.window_y }
-    }
+    pub fn window(&self) -> crate::PointerPress { crate::PointerPress { x: self.window_x, y: self.window_y } }
 
     /// The input device class that produced this event (`Touch`, `Pen`, or `Mouse`).
     #[inline]
-    pub fn pointer_kind(&self) -> crate::PointerKind {
-        self.telemetry.kind
-    }
+    pub fn pointer_kind(&self) -> crate::PointerKind { self.telemetry.kind }
 
     /// Stable host-assigned pointer identifier (defaults to [`TouchEvent::id`] when synthesized
     /// via [`TouchEvent::new`] or delivered without separate host telemetry).
     #[inline]
-    pub fn pointer_id(&self) -> u64 {
-        self.telemetry.id
-    }
+    pub fn pointer_id(&self) -> u64 { self.telemetry.id }
 
     /// Optional W3C Pointer Events Level 3 stylus/touch telemetry (`None` when the host reports
     /// no extra measurements).
     #[inline]
-    pub fn metrics(&self) -> Option<crate::PointerMetrics> {
-        self.telemetry.metrics
-    }
+    pub fn metrics(&self) -> Option<crate::PointerMetrics> { self.telemetry.metrics }
 
     /// Sets the input device class on this event, sanitizing telemetry (stripping metrics for
     /// [`PointerKind::Mouse`](crate::PointerKind::Mouse)).
     #[inline]
-    pub fn with_pointer_kind(mut self, kind: crate::PointerKind) -> Self {
-        self.telemetry.kind = kind;
-        self.telemetry = self.telemetry.sanitized();
-        self
-    }
+    pub fn with_pointer_kind(self, kind: crate::PointerKind) -> Self { self.with_telemetry(|t| t.kind = kind) }
 
     /// Sets optional W3C Pointer Events Level 3 telemetry on this event (sanitized; stripped when
     /// [`Self::pointer_kind`] is [`PointerKind::Mouse`](crate::PointerKind::Mouse)).
     #[inline]
-    pub fn with_metrics(mut self, metrics: Option<crate::PointerMetrics>) -> Self {
-        self.telemetry.metrics = metrics;
-        self.telemetry = self.telemetry.sanitized();
-        self
-    }
+    pub fn with_metrics(self, metrics: Option<crate::PointerMetrics>) -> Self { self.with_telemetry(|t| t.metrics = metrics) }
 }
 
 /// A mouse button. Only `Primary` reaches `on_press` and `on_drag` unless an element opts in to
@@ -428,9 +421,7 @@ pub(crate) struct CanvasInput {
 
 impl CanvasInput {
     /// It takes a gesture or extra mouse button, so it registers a hit rect for gesture chaining.
-    pub(crate) fn takes_gestures(&self) -> bool {
-        self.takes_pointer_gestures() || self.button.is_some()
-    }
+    pub(crate) fn takes_gestures(&self) -> bool { self.takes_pointer_gestures() || self.button.is_some() }
 
     /// Wheel, touch, trackpad, or arena gestures that need pointer events on the canvas (excluding
     /// `on_button`, which does not interfere with primary presses or web page text selection).
@@ -449,164 +440,150 @@ fn state<S: 'static>(s: crate::states::States<'_>) -> &mut S {
 }
 
 impl El {
-    fn canvas_input(&mut self) -> &mut CanvasInput {
-        self.handlers.gestures.get_or_insert_with(Default::default)
-    }
+    fn canvas_input(&mut self) -> &mut CanvasInput { self.handlers.gestures.get_or_insert_with(Default::default) }
 
-    /// Wheel and trackpad scrolls over this element, before any scroll view around or under
-    /// the pointer moves: return true to take the delta, false to pass it on to outer
-    /// handlers and let it scroll as usual. The innermost handler under the pointer hears it
-    /// first, bubbling through every ancestor past scroll views as a DOM `wheel` event does.
-    /// Once a handler takes a gesture's delta it gets the rest of that gesture, its momentum
-    /// included, wherever the pointer goes, until it declines or the gesture ends (or modifiers
-    /// change on an unphased wheel). Call [`Tx::forward_wheel_to`] to hand the event and gesture
-    /// ownership to a named scroll viewport, or [`Tx::release_wheel_owner`] to drop ownership and
-    /// re-dispatch against the live hit chain under the pointer (including siblings and overlays).
-    ///
-    /// A canvas pans with plain deltas and zooms with ⌘ (`mods.cmd`) or pinch
-    /// ([`El::on_magnify`]). Touchpad pinches arrive as phased magnify events on macOS and
-    /// Wayland, and as Ctrl + wheel elsewhere (which also goes to `on_magnify` when an element
-    /// here has one). On a touchscreen, two-finger midpoint
-    /// movement also reaches `on_wheel` with `WheelEvent::touch == true` and `precise == true`
-    /// (handler-only, locked to the `Began` owner, never falling through to scroll views),
-    /// emitted before [`El::on_magnify`] and [`El::on_rotate`] on the same move so pan and zoom
-    /// keep both fingers pinned to their world points.
-    ///
-    /// ```no_run
-    /// # use rune::{El, MagnifyEvent, RotateEvent, WheelEvent, el};
-    /// # struct Chart;
-    /// # impl Chart {
-    /// #     fn pan_by(&mut self, _: f32, _: f32) {}
-    /// #     fn zoom_by(&mut self, _: f32) {}
-    /// #     fn zoom_at(&mut self, _: f32, _: [f32; 2]) {}
-    /// #     fn rotate_by(&mut self, _: f32, _: [f32; 2]) {}
-    /// # }
-    /// let _: El = el()
-    ///     .on_wheel(|s: &mut Chart, e: WheelEvent, tx| {
-    ///         if e.touch || e.precise { s.pan_by(e.dx, e.dy); } else { s.zoom_by(e.dy); }
-    ///         tx.live_only(); true
-    ///     })
-    ///     .on_magnify(|s: &mut Chart, e: MagnifyEvent, tx| { s.zoom_at(1.0 + e.delta, [e.x, e.y]); tx.live_only(); true })
-    ///     .on_rotate(|s: &mut Chart, e: RotateEvent, tx| { s.rotate_by(e.degrees, [e.x, e.y]); tx.live_only(); true });
-    /// ```
-    pub fn on_wheel<S: 'static>(mut self, f: impl Fn(&mut S, WheelEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().wheel = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
+    fn set_gesture_arena(mut self, setup: impl Fn(&mut crate::GestureArena) + 'static, handler: GestureArenaFn) -> Self {
+        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec { setup: Rc::new(setup), handler }));
         self
     }
 
-    /// [`El::on_wheel`] for a component that doesn't read the app's state, so it works in any
-    /// app.
-    ///
-    /// Receives the [`WheelEvent`] in this element's own layout points and a [`Tx`]. Return `true`
-    /// to consume the delta (and own the rest of a phased gesture, including momentum), or `false`
-    /// to let outer handlers and native scroll views handle it. Also receives two-finger
-    /// touchscreen midpoint pan deltas (`WheelEvent::touch == true`).
-    ///
-    /// ```
-    /// use rune::{El, Live, Tx, WheelEvent, el};
-    ///
-    /// let paused = Live::new(0.0_f32);
-    /// let p = paused.clone();
-    /// let _strip: El = el()
-    ///     .size(200.0, 60.0)
-    ///     .on_wheel_any(move |ev: WheelEvent, tx: &mut Tx| {
-    ///         if ev.dx != 0.0 {
-    ///             p.set(1.0);
-    ///             tx.live_only();
-    ///         }
-    ///         false
-    ///     });
-    /// ```
-    pub fn on_wheel_any(mut self, f: impl Fn(WheelEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().wheel = Some(Rc::new(move |_, e, tx| f(e, tx)));
-        self
-    }
-
-    /// Trackpad and touchscreen two-finger pinches over this element: return `true` to take one.
-    /// The innermost handler under the pointer (or fingers' midpoint) hears it first. Phased
-    /// non-wheel pinches (`Began` / `Moved` / `Ended` from macOS trackpads and touchscreens, with
-    /// `MagnifyEvent::wheel == false`) lock the accepting `Began` handler until `Ended` even if
-    /// the pointer or midpoint drifts outside its bounds. Ctrl + wheel also reaches `on_magnify`
-    /// (with `MagnifyEvent::wheel == true`), using `1.2^ticks - 1` for line-delta notches and
-    /// `dy / 200` for pixel-precise deltas.
-    ///
-    /// ```
-    /// # use rune::{Cx, El, Env, MagnifyEvent, Runtime, TouchPhase, el};
-    /// # fn view(_: &f32, _: &mut Cx<f32>) -> El {
-    /// #     el().size(200.0, 200.0).on_magnify(|zoom: &mut f32, e: MagnifyEvent, tx| {
-    /// #         *zoom *= 1.0 + e.delta;
-    /// #         tx.live_only();
-    /// #         true
-    /// #     })
-    /// # }
-    /// let mut rt = Runtime::new(1.0f32, view, (200.0, 200.0), Env::new(true, 1.0));
-    /// rt.frame(0.0);
-    /// rt.touch(1, TouchPhase::Started, 60.0, 100.0, 0.0);
-    /// rt.touch(2, TouchPhase::Started, 140.0, 100.0, 0.01);
-    /// rt.touch(2, TouchPhase::Moved, 180.0, 100.0, 0.02);
-    /// rt.touch(2, TouchPhase::Ended, 180.0, 100.0, 0.03);
-    /// rt.touch(1, TouchPhase::Ended, 60.0, 100.0, 0.04);
-    /// rt.frame(1.0 / 60.0);
-    /// assert!(rt.state > 1.0);
-    /// ```
-    pub fn on_magnify<S: 'static>(mut self, f: impl Fn(&mut S, MagnifyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().magnify = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
-        self
-    }
-
-    /// [`El::on_magnify`] for a component that doesn't read the app's state, so it works in any
-    /// app.
-    ///
-    /// Receives the [`MagnifyEvent`] in this element's own layout points and a [`Tx`]. Return
-    /// `true` to consume the pinch (locking a phased trackpad or touchscreen pinch until `Ended`),
-    /// or `false` to pass it to outer handlers. Also receives Ctrl + wheel zooms
-    /// (`MagnifyEvent::wheel == true`).
-    ///
-    /// ```
-    /// use rune::{El, Live, MagnifyEvent, Tx, el};
-    ///
-    /// let zoom = Live::new(1.0_f32);
-    /// let z = zoom.clone();
-    /// let _canvas: El = el()
-    ///     .size(200.0, 200.0)
-    ///     .on_magnify_any(move |ev: MagnifyEvent, tx: &mut Tx| {
-    ///         z.set((z.get() * (1.0 + ev.delta)).clamp(0.25, 4.0));
-    ///         tx.live_only();
-    ///         true
-    ///     });
-    /// ```
-    pub fn on_magnify_any(mut self, f: impl Fn(MagnifyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().magnify = Some(Rc::new(move |_, e, tx| f(e, tx)));
-        self
-    }
-
-    /// Two-finger trackpad (macOS) and touchscreen rotation over this element: return `true` to
-    /// take it. Degrees are positive counterclockwise. Phased rotations (`Began` / `Moved` /
-    /// `Ended`) lock the accepting `Began` handler until `Ended` even if the pointer or midpoint
-    /// leaves its bounds; touchscreen rotation activates after an 8° angular slop with at least
-    /// 16 pt between the fingers (slop subtracted on activation).
-    ///
-    /// ```
-    /// # use rune::{Cx, El, Env, GesturePhase, RotateEvent, Runtime, TouchPhase, el};
-    /// # fn view(_: &f32, _: &mut Cx<f32>) -> El {
-    /// #     el().size(200.0, 200.0).on_rotate(|angle: &mut f32, e: RotateEvent, tx| {
-    /// #         if e.phase == GesturePhase::Moved { *angle += e.degrees; tx.live_only(); }
-    /// #         true
-    /// #     })
-    /// # }
-    /// let mut rt = Runtime::new(0.0f32, view, (200.0, 200.0), Env::new(true, 1.0));
-    /// rt.frame(0.0);
-    /// rt.touch(1, TouchPhase::Started, 100.0, 100.0, 0.0);
-    /// rt.touch(2, TouchPhase::Started, 180.0, 100.0, 0.01);
-    /// rt.touch(2, TouchPhase::Moved, 156.57, 43.43, 0.02); // 45 deg CCW
-    /// rt.touch(2, TouchPhase::Ended, 156.57, 43.43, 0.03);
-    /// rt.touch(1, TouchPhase::Ended, 100.0, 100.0, 0.04);
-    /// rt.frame(1.0 / 60.0);
-    /// assert!(rt.state > 30.0);
-    /// ```
-    pub fn on_rotate<S: 'static>(mut self, f: impl Fn(&mut S, RotateEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().rotate = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
-        self
+    canvas_handlers! {
+        /// Wheel and trackpad scrolls over this element, before any scroll view around or under
+        /// the pointer moves: return true to take the delta, false to pass it on to outer
+        /// handlers and let it scroll as usual. The innermost handler under the pointer hears it
+        /// first, bubbling through every ancestor past scroll views as a DOM `wheel` event does.
+        /// Once a handler takes a gesture's delta it gets the rest of that gesture, its momentum
+        /// included, wherever the pointer goes, until it declines or the gesture ends (or modifiers
+        /// change on an unphased wheel). Call [`Tx::forward_wheel_to`] to hand the event and gesture
+        /// ownership to a named scroll viewport, or [`Tx::release_wheel_owner`] to drop ownership and
+        /// re-dispatch against the live hit chain under the pointer (including siblings and overlays).
+        ///
+        /// A canvas pans with plain deltas and zooms with ⌘ (`mods.cmd`) or pinch
+        /// ([`El::on_magnify`]). Touchpad pinches arrive as phased magnify events on macOS and
+        /// Wayland, and as Ctrl + wheel elsewhere (which also goes to `on_magnify` when an element
+        /// here has one). On a touchscreen, two-finger midpoint
+        /// movement also reaches `on_wheel` with `WheelEvent::touch == true` and `precise == true`
+        /// (handler-only, locked to the `Began` owner, never falling through to scroll views),
+        /// emitted before [`El::on_magnify`] and [`El::on_rotate`] on the same move so pan and zoom
+        /// keep both fingers pinned to their world points.
+        ///
+        /// ```no_run
+        /// # use rune::{El, MagnifyEvent, RotateEvent, WheelEvent, el};
+        /// # struct Chart;
+        /// # impl Chart {
+        /// #     fn pan_by(&mut self, _: f32, _: f32) {}
+        /// #     fn zoom_by(&mut self, _: f32) {}
+        /// #     fn zoom_at(&mut self, _: f32, _: [f32; 2]) {}
+        /// #     fn rotate_by(&mut self, _: f32, _: [f32; 2]) {}
+        /// # }
+        /// let _: El = el()
+        ///     .on_wheel(|s: &mut Chart, e: WheelEvent, tx| {
+        ///         if e.touch || e.precise { s.pan_by(e.dx, e.dy); } else { s.zoom_by(e.dy); }
+        ///         tx.live_only(); true
+        ///     })
+        ///     .on_magnify(|s: &mut Chart, e: MagnifyEvent, tx| { s.zoom_at(1.0 + e.delta, [e.x, e.y]); tx.live_only(); true })
+        ///     .on_rotate(|s: &mut Chart, e: RotateEvent, tx| { s.rotate_by(e.degrees, [e.x, e.y]); tx.live_only(); true });
+        /// ```
+        state on_wheel -> wheel: WheelEvent;
+        /// [`El::on_wheel`] for a component that doesn't read the app's state, so it works in any
+        /// app.
+        ///
+        /// Receives the [`WheelEvent`] in this element's own layout points and a [`Tx`]. Return `true`
+        /// to consume the delta (and own the rest of a phased gesture, including momentum), or `false`
+        /// to let outer handlers and native scroll views handle it. Also receives two-finger
+        /// touchscreen midpoint pan deltas (`WheelEvent::touch == true`).
+        ///
+        /// ```
+        /// use rune::{El, Live, Tx, WheelEvent, el};
+        ///
+        /// let paused = Live::new(0.0_f32);
+        /// let p = paused.clone();
+        /// let _strip: El = el()
+        ///     .size(200.0, 60.0)
+        ///     .on_wheel_any(move |ev: WheelEvent, tx: &mut Tx| {
+        ///         if ev.dx != 0.0 {
+        ///             p.set(1.0);
+        ///             tx.live_only();
+        ///         }
+        ///         false
+        ///     });
+        /// ```
+        any on_wheel_any -> wheel: WheelEvent;
+        /// Trackpad and touchscreen two-finger pinches over this element: return `true` to take one.
+        /// The innermost handler under the pointer (or fingers' midpoint) hears it first. Phased
+        /// non-wheel pinches (`Began` / `Moved` / `Ended` from macOS trackpads and touchscreens, with
+        /// `MagnifyEvent::wheel == false`) lock the accepting `Began` handler until `Ended` even if
+        /// the pointer or midpoint drifts outside its bounds. Ctrl + wheel also reaches `on_magnify`
+        /// (with `MagnifyEvent::wheel == true`), using `1.2^ticks - 1` for line-delta notches and
+        /// `dy / 200` for pixel-precise deltas.
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, MagnifyEvent, Runtime, TouchPhase, el};
+        /// # fn view(_: &f32, _: &mut Cx<f32>) -> El {
+        /// #     el().size(200.0, 200.0).on_magnify(|zoom: &mut f32, e: MagnifyEvent, tx| {
+        /// #         *zoom *= 1.0 + e.delta;
+        /// #         tx.live_only();
+        /// #         true
+        /// #     })
+        /// # }
+        /// let mut rt = Runtime::new(1.0f32, view, (200.0, 200.0), Env::new(true, 1.0));
+        /// rt.frame(0.0);
+        /// rt.touch(1, TouchPhase::Started, 60.0, 100.0, 0.0);
+        /// rt.touch(2, TouchPhase::Started, 140.0, 100.0, 0.01);
+        /// rt.touch(2, TouchPhase::Moved, 180.0, 100.0, 0.02);
+        /// rt.touch(2, TouchPhase::Ended, 180.0, 100.0, 0.03);
+        /// rt.touch(1, TouchPhase::Ended, 60.0, 100.0, 0.04);
+        /// rt.frame(1.0 / 60.0);
+        /// assert!(rt.state > 1.0);
+        /// ```
+        state on_magnify -> magnify: MagnifyEvent;
+        /// [`El::on_magnify`] for a component that doesn't read the app's state, so it works in any
+        /// app.
+        ///
+        /// Receives the [`MagnifyEvent`] in this element's own layout points and a [`Tx`]. Return
+        /// `true` to consume the pinch (locking a phased trackpad or touchscreen pinch until `Ended`),
+        /// or `false` to pass it to outer handlers. Also receives Ctrl + wheel zooms
+        /// (`MagnifyEvent::wheel == true`).
+        ///
+        /// ```
+        /// use rune::{El, Live, MagnifyEvent, Tx, el};
+        ///
+        /// let zoom = Live::new(1.0_f32);
+        /// let z = zoom.clone();
+        /// let _canvas: El = el()
+        ///     .size(200.0, 200.0)
+        ///     .on_magnify_any(move |ev: MagnifyEvent, tx: &mut Tx| {
+        ///         z.set((z.get() * (1.0 + ev.delta)).clamp(0.25, 4.0));
+        ///         tx.live_only();
+        ///         true
+        ///     });
+        /// ```
+        any on_magnify_any -> magnify: MagnifyEvent;
+        /// Two-finger trackpad (macOS) and touchscreen rotation over this element: return `true` to
+        /// take it. Degrees are positive counterclockwise. Phased rotations (`Began` / `Moved` /
+        /// `Ended`) lock the accepting `Began` handler until `Ended` even if the pointer or midpoint
+        /// leaves its bounds; touchscreen rotation activates after an 8° angular slop with at least
+        /// 16 pt between the fingers (slop subtracted on activation).
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, GesturePhase, RotateEvent, Runtime, TouchPhase, el};
+        /// # fn view(_: &f32, _: &mut Cx<f32>) -> El {
+        /// #     el().size(200.0, 200.0).on_rotate(|angle: &mut f32, e: RotateEvent, tx| {
+        /// #         if e.phase == GesturePhase::Moved { *angle += e.degrees; tx.live_only(); }
+        /// #         true
+        /// #     })
+        /// # }
+        /// let mut rt = Runtime::new(0.0f32, view, (200.0, 200.0), Env::new(true, 1.0));
+        /// rt.frame(0.0);
+        /// rt.touch(1, TouchPhase::Started, 100.0, 100.0, 0.0);
+        /// rt.touch(2, TouchPhase::Started, 180.0, 100.0, 0.01);
+        /// rt.touch(2, TouchPhase::Moved, 156.57, 43.43, 0.02); // 45 deg CCW
+        /// rt.touch(2, TouchPhase::Ended, 156.57, 43.43, 0.03);
+        /// rt.touch(1, TouchPhase::Ended, 100.0, 100.0, 0.04);
+        /// rt.frame(1.0 / 60.0);
+        /// assert!(rt.state > 30.0);
+        /// ```
+        state on_rotate -> rotate: RotateEvent;
     }
 
     /// A two-finger double tap over this element (macOS smart magnify), with the pointer in
@@ -640,95 +617,86 @@ impl El {
         self
     }
 
-    /// Extra mouse buttons (`Middle`, `Back`, `Forward`, `Other(n)`) pressed over this element,
-    /// without making the element a primary press target: return `true` to consume the button, or
-    /// `false` to bubble it to outer `on_button` handlers up to the root or open modal.
-    ///
-    /// Runs on button down when no element under the pointer claimed the button via
-    /// [`El::pointer_buttons`], a middle-clicked link, or [`El::on_middle_press`]. For
-    /// [`PointerButton::Middle`], platform autoscroll starts only if every handler returns `false`.
-    /// Primary and secondary buttons never reach `on_button`, and registering it does not affect
-    /// primary clicks, empty-click focus blur, titlebar double-clicks, press cursors, or text
-    /// selection.
-    ///
-    /// ```no_run
-    /// # use rune::{El, PointerButton, el};
-    /// # struct App { page: i32 }
-    /// let _: El = el().on_button(|app: &mut App, button, _| match button {
-    ///     PointerButton::Back => { app.page -= 1; true }
-    ///     PointerButton::Forward => { app.page += 1; true }
-    ///     _ => false,
-    /// });
-    /// ```
-    pub fn on_button<S: 'static>(mut self, f: impl Fn(&mut S, PointerButton, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().button = Some(Rc::new(move |s, b, tx| f(state::<S>(s), b, tx)));
-        self
-    }
-
-    /// Raw per-finger multi-touch contact stream without a two-finger ceiling: supports arbitrary
-    /// simultaneous contacts (3, 5, 10+ fingers) across one element or across sibling elements.
-    ///
-    /// On [`TouchPhase::Started`](crate::TouchPhase::Started), this handler bubbles innermost-first
-    /// under the contact (respecting open modals, [`El::inert`], and exiting subtrees). Return
-    /// `true` to claim that finger `id` until [`TouchPhase::Ended`](crate::TouchPhase::Ended) or
-    /// [`TouchPhase::Cancelled`](crate::TouchPhase::Cancelled): the claiming element keeps
-    /// implicit capture even if the finger moves outside its bounds, receives coordinates mapped
-    /// through ancestor scale/rotation/scroll transforms, and suppresses built-in tap, drag,
-    /// scroll, long-press, edge-drag, and two-finger gesture recognition for that finger alone.
-    /// Return `false` on `Started` to bubble to outer `on_touch` handlers and fall through to
-    /// built-in touch handling. Other unclaimed fingers continue driving normal gestures
-    /// independently.
-    ///
-    /// Window blur, [`Runtime::cancel_pointer`](crate::Runtime::cancel_pointer),
-    /// [`Tx::cancel_pointer`], unmount, exiting transitions, turning inert, modal occlusion, or
-    /// removing this handler during a commit deliver `TouchPhase::Cancelled` once and release the
-    /// contact. Call [`Tx::live_only`] when updating only [`Live`](crate::Live) values so the view
-    /// skips rebuilding. When composing handlers with [`El::chain_on_touch_handler`], return
-    /// `true` on subsequent phases as well to short-circuit chained handlers.
-    ///
-    /// ```
-    /// # use rune::{Cx, El, Env, Runtime, TouchEvent, TouchPhase, el};
-    /// # fn view(_: &Vec<(u64, TouchPhase)>, _: &mut Cx<Vec<(u64, TouchPhase)>>) -> El {
-    /// #     el().size(200.0, 200.0).on_touch(|log: &mut Vec<(u64, TouchPhase)>, e: TouchEvent, _| {
-    /// #         log.push((e.id, e.phase));
-    /// #         true
-    /// #     })
-    /// # }
-    /// let mut rt = Runtime::new(Vec::new(), view, (200.0, 200.0), Env::new(true, 1.0));
-    /// rt.frame(0.0);
-    /// for id in 1..=3 {
-    ///     rt.touch(id, TouchPhase::Started, id as f32 * 40.0, 50.0, 0.0);
-    /// }
-    /// rt.frame(1.0 / 60.0);
-    /// assert_eq!(rt.state.len(), 3);
-    /// ```
-    pub fn on_touch<S: 'static>(mut self, f: impl Fn(&mut S, TouchEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().touch = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
-        self
-    }
-
-    /// [`El::on_touch`] for a component that doesn't read the app's state, so it works in any app.
-    ///
-    /// Return `true` on [`TouchPhase::Started`](crate::TouchPhase::Started) to claim that finger
-    /// until `Ended` or `Cancelled`, or `false` to bubble and fall through to built-in touch
-    /// gestures.
-    ///
-    /// ```
-    /// use rune::{El, Live, TouchEvent, Tx, el};
-    ///
-    /// let last_x = Live::new(0.0_f32);
-    /// let lx = last_x.clone();
-    /// let _pad: El = el()
-    ///     .size(200.0, 200.0)
-    ///     .on_touch_any(move |ev: TouchEvent, tx: &mut Tx| {
-    ///         lx.set(ev.x);
-    ///         tx.live_only();
-    ///         true
-    ///     });
-    /// ```
-    pub fn on_touch_any(mut self, f: impl Fn(TouchEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().touch = Some(Rc::new(move |_, e, tx| f(e, tx)));
-        self
+    canvas_handlers! {
+        /// Extra mouse buttons (`Middle`, `Back`, `Forward`, `Other(n)`) pressed over this element,
+        /// without making the element a primary press target: return `true` to consume the button, or
+        /// `false` to bubble it to outer `on_button` handlers up to the root or open modal.
+        ///
+        /// Runs on button down when no element under the pointer claimed the button via
+        /// [`El::pointer_buttons`], a middle-clicked link, or [`El::on_middle_press`]. For
+        /// [`PointerButton::Middle`], platform autoscroll starts only if every handler returns `false`.
+        /// Primary and secondary buttons never reach `on_button`, and registering it does not affect
+        /// primary clicks, empty-click focus blur, titlebar double-clicks, press cursors, or text
+        /// selection.
+        ///
+        /// ```no_run
+        /// # use rune::{El, PointerButton, el};
+        /// # struct App { page: i32 }
+        /// let _: El = el().on_button(|app: &mut App, button, _| match button {
+        ///     PointerButton::Back => { app.page -= 1; true }
+        ///     PointerButton::Forward => { app.page += 1; true }
+        ///     _ => false,
+        /// });
+        /// ```
+        state on_button -> button: PointerButton;
+        /// Raw per-finger multi-touch contact stream without a two-finger ceiling: supports arbitrary
+        /// simultaneous contacts (3, 5, 10+ fingers) across one element or across sibling elements.
+        ///
+        /// On [`TouchPhase::Started`](crate::TouchPhase::Started), this handler bubbles innermost-first
+        /// under the contact (respecting open modals, [`El::inert`], and exiting subtrees). Return
+        /// `true` to claim that finger `id` until [`TouchPhase::Ended`](crate::TouchPhase::Ended) or
+        /// [`TouchPhase::Cancelled`](crate::TouchPhase::Cancelled): the claiming element keeps
+        /// implicit capture even if the finger moves outside its bounds, receives coordinates mapped
+        /// through ancestor scale/rotation/scroll transforms, and suppresses built-in tap, drag,
+        /// scroll, long-press, edge-drag, and two-finger gesture recognition for that finger alone.
+        /// Return `false` on `Started` to bubble to outer `on_touch` handlers and fall through to
+        /// built-in touch handling. Other unclaimed fingers continue driving normal gestures
+        /// independently.
+        ///
+        /// Window blur, [`Runtime::cancel_pointer`](crate::Runtime::cancel_pointer),
+        /// [`Tx::cancel_pointer`], unmount, exiting transitions, turning inert, modal occlusion, or
+        /// removing this handler during a commit deliver `TouchPhase::Cancelled` once and release the
+        /// contact. Call [`Tx::live_only`] when updating only [`Live`](crate::Live) values so the view
+        /// skips rebuilding. When composing handlers with [`El::chain_on_touch_handler`], return
+        /// `true` on subsequent phases as well to short-circuit chained handlers.
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, Runtime, TouchEvent, TouchPhase, el};
+        /// # fn view(_: &Vec<(u64, TouchPhase)>, _: &mut Cx<Vec<(u64, TouchPhase)>>) -> El {
+        /// #     el().size(200.0, 200.0).on_touch(|log: &mut Vec<(u64, TouchPhase)>, e: TouchEvent, _| {
+        /// #         log.push((e.id, e.phase));
+        /// #         true
+        /// #     })
+        /// # }
+        /// let mut rt = Runtime::new(Vec::new(), view, (200.0, 200.0), Env::new(true, 1.0));
+        /// rt.frame(0.0);
+        /// for id in 1..=3 {
+        ///     rt.touch(id, TouchPhase::Started, id as f32 * 40.0, 50.0, 0.0);
+        /// }
+        /// rt.frame(1.0 / 60.0);
+        /// assert_eq!(rt.state.len(), 3);
+        /// ```
+        state on_touch -> touch: TouchEvent;
+        /// [`El::on_touch`] for a component that doesn't read the app's state, so it works in any app.
+        ///
+        /// Return `true` on [`TouchPhase::Started`](crate::TouchPhase::Started) to claim that finger
+        /// until `Ended` or `Cancelled`, or `false` to bubble and fall through to built-in touch
+        /// gestures.
+        ///
+        /// ```
+        /// use rune::{El, Live, TouchEvent, Tx, el};
+        ///
+        /// let last_x = Live::new(0.0_f32);
+        /// let lx = last_x.clone();
+        /// let _pad: El = el()
+        ///     .size(200.0, 200.0)
+        ///     .on_touch_any(move |ev: TouchEvent, tx: &mut Tx| {
+        ///         lx.set(ev.x);
+        ///         tx.live_only();
+        ///         true
+        ///     });
+        /// ```
+        any on_touch_any -> touch: TouchEvent;
     }
 
     /// Opts this element into composable [`crate::GestureArena`] gesture disambiguation across the
@@ -743,29 +711,21 @@ impl El {
     /// [`crate::RecognizerOutput`] positions (`pos` / `mid`) mapped into this element's local
     /// layout points.
     pub fn on_gesture_arena<S: 'static>(
-        mut self,
+        self,
         setup: impl Fn(&mut crate::GestureArena) + 'static,
         f: impl Fn(&mut S, crate::ArenaOutput, &mut Tx) + 'static,
     ) -> Self {
-        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec {
-            setup: Rc::new(setup),
-            handler: Rc::new(move |s, out, tx| f(state::<S>(s), out, tx)),
-        }));
-        self
+        self.set_gesture_arena(setup, Rc::new(move |s, out, tx| f(state::<S>(s), out, tx)))
     }
 
     /// [`El::on_gesture_arena`] for a component that doesn't read the app's state, so it works in
     /// any app.
     pub fn on_gesture_arena_any(
-        mut self,
+        self,
         setup: impl Fn(&mut crate::GestureArena) + 'static,
         f: impl Fn(crate::ArenaOutput, &mut Tx) + 'static,
     ) -> Self {
-        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec {
-            setup: Rc::new(setup),
-            handler: Rc::new(move |_, out, tx| f(out, tx)),
-        }));
-        self
+        self.set_gesture_arena(setup, Rc::new(move |_, out, tx| f(out, tx)))
     }
 
     /// Key releases. A release goes to the focused element's handler, then each ancestor's up
@@ -789,6 +749,3 @@ impl Tx {
     pub fn button(&self) -> PointerButton { self.button }
 }
 
-#[cfg(test)]
-#[path = "canvas_input_tests.rs"]
-mod tests;

@@ -125,7 +125,7 @@ pub(crate) struct FrameState {
     pub(in crate::runtime) last_latch_mutated: bool,
     pub(in crate::runtime) live_size_patches: Vec<commit::live_size::LiveSizePatch>,
     pub(in crate::runtime) live_text_reflows: Vec<commit::live_size::LiveTextReflow>,
-    pub(in crate::runtime) live_size_prev: Vec<(MRect, [f32; 4])>,
+    pub(in crate::runtime) live_size_scratch: commit::live_size::LiveSizeScratch,
     pub(in crate::runtime) live_size_springs: bool,
     pub(in crate::runtime) cache_counts: crate::FrameCacheCounts,
     pub(in crate::runtime) last_damage: crate::runtime::elements::LastDamage,
@@ -181,7 +181,7 @@ impl FrameState {
             last_latch_mutated: false,
             live_size_patches: Vec::new(),
             live_text_reflows: Vec::new(),
-            live_size_prev: Vec::new(),
+            live_size_scratch: commit::live_size::LiveSizeScratch::default(),
             live_size_springs: false,
             #[cfg(debug_assertions)]
             live_only_check: true,
@@ -362,7 +362,7 @@ impl FrameState {
         crate::runtime::rest::shrink_map(&mut self.live_subscriptions, 16);
         crate::runtime::rest::shrink_vec(&mut self.live_size_patches, 8);
         crate::runtime::rest::shrink_vec(&mut self.live_text_reflows, 8);
-        crate::runtime::rest::shrink_clear(&mut self.live_size_prev, 64);
+        self.live_size_scratch.rest();
     }
 
     #[inline]

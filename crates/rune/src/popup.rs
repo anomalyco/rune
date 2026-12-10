@@ -48,6 +48,13 @@
 //!   descriptor structs (`LayerSpec`, `WindowSpec`, `WindowOptions`, `OverlaySpec`).
 
 mod actions;
+#[cfg(any(test, target_os = "windows", x11))]
+pub(crate) mod desktop_geometry;
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
+))]
+pub(crate) mod gpu_surface;
 mod host;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod mac_keyboard;

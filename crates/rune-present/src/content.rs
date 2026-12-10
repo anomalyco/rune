@@ -13,6 +13,7 @@ use super::types::{
     LayerTraits, ResourceFence, RetainedLayerId, ScrollConfig, TargetGeneration, TargetId,
     sanitize_opacity, sanitize_scale, sanitize_vec2,
 };
+use super::virtual_window::VirtualWindowCertificate;
 
 /// Upper bound on higher-z normal UI / overlay occluder rectangles stored per retained layer.
 pub const MAX_OVERLAY_OCCLUDERS: usize = 512;
@@ -272,6 +273,9 @@ pub struct RetainedLayerContent {
     pub glyph_pages_mask: u32,
     /// Painted coverage and outer-clip provenance recorded at capture time.
     pub painted_coverage: PaintedCoverage,
+    /// Optional certified virtual-list window bounds when `root_node` owns a single settled
+    /// vertical indexed `virtual_rows` list.
+    pub virtual_window: Option<VirtualWindowCertificate>,
     /// Content hash over scale, base bounds, base clip, and raw instance bytes.
     pub content_hash: u64,
 }

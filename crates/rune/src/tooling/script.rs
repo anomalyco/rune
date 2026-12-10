@@ -3,18 +3,39 @@
 use super::*;
 
 /// `{"text": …, "html": …, "rtf": …, "png": "path/to/image.png"}`, each optional, as another
-/// app's clipboard would hold.
-fn paste_content(e: &Value) -> Result<crate::ClipboardContent, String> {
+/// app's clipboard would hold. When `allow_file_io` is false (used by `--inspect-socket` parsing),
+/// `png` file paths are refused without touching the filesystem.
+fn paste_content(e: &Value, allow_file_io: bool) -> Result<crate::ClipboardContent, String> {
     let mut content = crate::ClipboardContent::new(e["text"].as_str().unwrap_or(""));
     if let Some(html) = e["html"].as_str() { content = content.with_html(html); }
     if let Some(rtf) = e["rtf"].as_str() { content = content.with_rtf(rtf); }
-    if let Some(path) = e["png"].as_str() {
-        let bytes = std::fs::read(path).map_err(|err| format!("paste png {path}: {err}"))?;
+    if let Some(png_val) = e.get("png") && !png_val.is_null() {
+        if !allow_file_io {
+            return Err("paste \"png\" file paths are not allowed during --inspect-socket input parsing".into());
+        }
+        let Some(path) = png_val.as_str() else {
+            return Err("paste \"png\" must be a file path string".into());
+        };
+        let bytes = read_bounded_paste_png(path)?;
         let image = crate::ClipboardImage::from_png(bytes)
             .ok_or_else(|| format!("paste png {path}: not a PNG, or over clipboard::MAX_IMAGE_BYTES"))?;
         content = content.with_image(image);
     }
     Ok(content)
+}
+
+fn read_bounded_paste_png(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let max = crate::clipboard::MAX_IMAGE_BYTES;
+    let file = std::fs::File::open(path).map_err(|err| format!("paste png {path}: {err}"))?;
+    let mut buf = Vec::new();
+    file.take((max as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("paste png {path}: {err}"))?;
+    if buf.len() > max {
+        return Err(format!("paste png {path}: over clipboard::MAX_IMAGE_BYTES ({max} bytes)"));
+    }
+    Ok(buf)
 }
 
 /// The longest moment a script may name: a day. A finite `1e300` would otherwise reach a
@@ -27,11 +48,30 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
 }
 
 pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
+    try_parse_script_bounded(list, None, true)
+}
+
+/// Parses a script event array while charging every gesture/text expansion against `max_events`
+/// BEFORE allocating, and optionally forbidding filesystem reads (`allow_file_io == false`).
+pub(crate) fn try_parse_script_bounded(
+    list: Value,
+    max_events: Option<usize>,
+    allow_file_io: bool,
+) -> Result<Vec<Ev>, String> {
     let Value::Array(items) = list else {
         return Err("script must be an array of events or {\"events\": [...]}".into());
     };
+    if let Some(limit) = max_events
+        && items.len() > limit
+    {
+        return Err(format!(
+            "input expanded to {} events, exceeding the {limit}-event limit",
+            items.len()
+        ));
+    }
     let mut out = Vec::new();
     for e in items {
+        eased_input::check_event_budget(out.len(), 0, max_events)?;
         let t = e["t"].as_f64().unwrap_or(0.0);
         if !(t.is_finite() && (0.0..=MAX_SCRIPT_SECS).contains(&t)) {
             return Err(format!("a script event's \"t\" must be between 0 and {MAX_SCRIPT_SECS} seconds: {t}"));
@@ -224,8 +264,9 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
             continue;
         }
         if !e["paste"].is_null() {
+            eased_input::check_event_budget(out.len(), 1, max_events)?;
             let paste = if e["paste"].is_string() { serde_json::json!({ "text": e["paste"] }) } else { e["paste"].clone() };
-            out.push(Ev { t, kind: Kind::Paste(paste_content(&paste)?), pos: Pos::Rel(0.0, 0.0) });
+            out.push(Ev { t, kind: Kind::Paste(paste_content(&paste, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
         if parse_files(&e, t, &mut out)? { continue; }
@@ -286,6 +327,7 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
                 let hold = script_secs(&e, "hold", 0.06)?;
                 let gap = script_secs(&e, "gap", 0.15)?.max(hold + 0.01);
                 let presses = if ty == "triple-click" { 3 } else { 2 };
+                eased_input::check_event_budget(out.len(), presses * 3, max_events)?;
                 for start in (0..presses).map(|k| t + gap * k as f64) {
                     out.push(Ev { t: start, kind: Kind::Move, pos: pos.clone() });
                     out.push(Ev { t: start, kind: Kind::Down, pos: pos.clone() });
@@ -294,6 +336,7 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
             }
             "drag" => {
                 let (dur, steps) = eased_input::gesture_steps(e["dur"].as_f64().unwrap_or(0.3), "drag")?;
+                eased_input::check_event_budget(out.len(), steps.saturating_add(3), max_events)?;
                 let to = match e.get("to") {
                     Some(v) if !v.is_null() => {
                         if e.get("dx").is_some_and(|v| !v.is_null()) || e.get("dy").is_some_and(|v| !v.is_null()) {
@@ -332,6 +375,7 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
             "type" => {
                 let text = e["text"].as_str().unwrap_or("");
                 let every = script_secs(&e, "every", 0.035)?;
+                eased_input::check_event_budget(out.len(), text.chars().count(), max_events)?;
                 for (k, c) in text.chars().enumerate() {
                     let ev = KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() };
                     out.push(Ev { t: t + every * k as f64, kind: Kind::Key(ev, false), pos: Pos::Rel(0.0, 0.0) });
@@ -405,7 +449,10 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
                 gesture_at(&mut out, &pos);
                 out.push(Ev { t, kind: Kind::SmartMagnify, pos });
             }
-            "paste" => out.push(Ev { t, kind: Kind::Paste(paste_content(&e)?), pos: Pos::Rel(0.0, 0.0) }),
+            "paste" => {
+                eased_input::check_event_budget(out.len(), 1, max_events)?;
+                out.push(Ev { t, kind: Kind::Paste(paste_content(&e, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
+            }
             // What an input method composes (`preedit`, its caret or selection as a byte range in
             // `cursor`), commits, or takes back to convert again (`select`, a byte range of the
             // field's text), as the platform's IME hands it to the focused field or caret.
@@ -430,8 +477,8 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
                 };
                 out.push(Ev { t, kind: Kind::Ime(ime), pos: Pos::Rel(0.0, 0.0) });
             }
-            "scroll" => eased_input::swipe(&mut out, &e, t, pos)?,
-            "resize" => eased_input::resize(&mut out, &e, t)?,
+            "scroll" => eased_input::swipe(&mut out, &e, t, pos, max_events)?,
+            "resize" => eased_input::resize(&mut out, &e, t, max_events)?,
             "pointer-motion" => {
                 let dx = e["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
@@ -491,6 +538,7 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
             other => return Err(format!("unknown event type {other}")),
         }
     }
+    eased_input::check_event_budget(out.len(), 0, max_events)?;
     out.sort_by(|a, b| a.t.total_cmp(&b.t));
     Ok(out)
 }

@@ -532,6 +532,20 @@ impl InlineIcon {
     }
 }
 
+impl PillStyle {
+    /// Horizontal room (in points) this pill adds around its label at `font_size` points:
+    /// both outer margins, both inner horizontal paddings, and (when `has_image` or
+    /// [`Self::icon`] is set) the leading visual slot and its gap.
+    #[doc(hidden)]
+    pub fn extra_width(self, font_size: f32, has_image: bool) -> f32 {
+        let pm = crate::text::PillMetrics::new(font_size);
+        let margin = self.margin_x.map_or(pm.margin, |v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+        let pad = self.pad_x.map_or(pm.pad, |v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+        let visual = if has_image || self.icon.is_some() { pm.icon + pm.icon_gap } else { 0.0 };
+        2.0 * (margin + pad) + visual
+    }
+}
+
 /// `spans` with each pill's label colour over it.
 pub(crate) fn with_pill_colors(spans: &[Span], pills: &[PillChip]) -> Vec<Span> {
     if pills.iter().all(|p| p.fg.is_none()) {
@@ -542,6 +556,8 @@ pub(crate) fn with_pill_colors(spans: &[Span], pills: &[PillChip]) -> Vec<Span> 
     crate::text::flatten_spans(&all)
 }
 
+#[cfg(test)]
+mod chip_hit_tests;
 #[cfg(test)]
 mod inline_image_tests;
 #[cfg(test)]

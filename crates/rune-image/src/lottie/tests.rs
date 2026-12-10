@@ -210,11 +210,31 @@ fn json_and_dotlottie_with_embedded_png_produce_identical_frames_and_decode_imag
     assert_eq!(anim_two.size(), [120.0, 120.0]);
     assert_ne!(h_zip.id(), h_two.id(), "different animation ids use distinct cache keys");
 
-    // Embedded PNG inside .lottie was decoded through ImageCache.
-    let img = h_zip.image("img_0").expect("embedded sprite decoded");
-    assert_eq!(img.wait(), Ok([4, 3]));
+    // Embedded PNG bytes are resolved on the animation metadata, but undrawable image assets are
+    // not eagerly decoded by LottieCache until a drawable layer references them.
+    assert!(anim_zip.image_asset("img_0").is_some_and(|a| a.is_resolved()));
+    assert!(h_zip.images().is_empty(), "undrawable image assets must not be eagerly decoded");
     assert!(matches!(h_zip.status(), LottieStatus::Ready(_)));
     assert!(h_zip.control().is_some());
+
+    // When an asset IS drawable, build_loaded_for_drawable_ids decodes it through ImageCache and
+    // accounts for its full decoded RGBA8 + mip-chain bytes.
+    let loaded = super::worker::build_loaded_for_drawable_ids(
+        (*anim_zip).clone(),
+        &["img_0"],
+        cache.image_cache(),
+        LottieCacheConfig::default().image_limits,
+        DotLottieLimits::default().max_total_decompressed_bytes,
+    )
+    .expect("drawable sprite decodes cleanly");
+    let img = loaded
+        .images
+        .iter()
+        .find(|(id, _)| id == "img_0")
+        .map(|(_, img)| img)
+        .expect("drawable sprite handle");
+    assert_eq!(img.wait(), Ok([4, 3]));
+    assert!(loaded.estimated_bytes >= img.decoded_bytes());
 }
 
 #[test]
@@ -283,8 +303,25 @@ fn external_asset_resolver_callback_decodes_images_through_image_cache() {
     });
     let anim = handle.wait().expect("resolved load");
     assert_eq!(anim.image_assets().len(), 1);
-    let img = handle.image("hero_img").expect("decoded external image");
+    assert!(anim.image_asset("hero_img").is_some_and(|a| a.is_resolved()));
+    assert!(handle.images().is_empty(), "undrawable external image must not be eagerly decoded");
+
+    let loaded = super::worker::build_loaded_for_drawable_ids(
+        (*anim).clone(),
+        &["hero_img"],
+        cache.image_cache(),
+        LottieCacheConfig::default().image_limits,
+        DotLottieLimits::default().max_total_decompressed_bytes,
+    )
+    .expect("drawable external image decodes cleanly");
+    let img = loaded
+        .images
+        .iter()
+        .find(|(id, _)| id == "hero_img")
+        .map(|(_, img)| img)
+        .expect("decoded external image");
     assert_eq!(img.wait(), Ok([6, 5]));
+    assert!(loaded.estimated_bytes >= img.decoded_bytes());
 }
 
 #[test]
@@ -523,11 +560,12 @@ fn file_and_url_loading_and_ssrf_scheme_security_policy() {
     let full = cache.load(MOVING_RECT_JSON.as_bytes());
     assert!(full.wait().is_ok());
 
-    // Enforce image_limits on embedded image decode.
+    // Enforce image_limits in pre-flight before decoding any drawable image asset.
+    let tiny_limits = ImageLimits::new().with_max_side(2);
     let tiny_img_cache = LottieCache::with_config(
         Arc::new(|| {}),
         LottieCacheConfig {
-            image_limits: ImageLimits::new().with_max_side(2),
+            image_limits: tiny_limits,
             ..LottieCacheConfig::default()
         },
     );
@@ -540,9 +578,192 @@ fn file_and_url_loading_and_ssrf_scheme_security_policy() {
         ("i/big.png", &big_png),
     ]);
     let h_img_lim = tiny_img_cache.load(&img_zip[..]);
-    assert!(h_img_lim.wait().is_ok());
-    let big_img = h_img_lim.image("big").expect("image handle present");
-    assert!(big_img.wait().is_err(), "8x8 embedded PNG must be rejected by max_side(2)");
+    let anim_lim = h_img_lim.wait().expect("animation parses");
+    assert!(h_img_lim.images().is_empty());
+    let preflight_err = super::worker::build_loaded_for_drawable_ids(
+        (*anim_lim).clone(),
+        &["big"],
+        tiny_img_cache.image_cache(),
+        tiny_limits,
+        DotLottieLimits::default().max_total_decompressed_bytes,
+    );
+    assert!(
+        matches!(preflight_err, Err(LottieError::ImageAssetLimitExceeded { .. })),
+        "8x8 drawable PNG must be rejected before decode by max_side(2)"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn decoded_image_budget_blocks_svg_and_png_bombs_and_accounts_decoded_bytes_in_lru() {
+    // 1. 16 inline 2048x2048 SVG data URIs with no drawable layers decode zero pixmaps and keep
+    //    cache bytes tiny.
+    let svg_uri = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyMDQ4IiBoZWlnaHQ9IjIwNDgiPjxyZWN0IHdpZHRoPSIyMDQ4IiBoZWlnaHQ9IjIwNDgiLz48L3N2Zz4=";
+    let assets: Vec<String> = (0..16)
+        .map(|i| {
+            let pad = " ".repeat(i);
+            format!(r#"{{"id":"svg_{i}","w":2048,"h":2048,"u":"","p":"{svg_uri}{pad}","e":1}}"#)
+        })
+        .collect();
+    let svg_bomb_json = format!(
+        r#"{{"w":100,"h":100,"fr":30,"ip":0,"op":10,"assets":[{}],"layers":[]}}"#,
+        assets.join(","),
+    );
+    let cache = LottieCache::new(Arc::new(|| {}));
+    let handle = cache.load(svg_bomb_json.as_bytes());
+    let anim = handle.wait().expect("undrawable SVG assets load without decoding rasters");
+    assert_eq!(anim.image_assets().len(), 16);
+    assert!(handle.images().is_empty(), "undrawable inline SVGs must never be rasterized");
+    assert!(
+        handle.estimated_bytes() < 64 * 1024 && cache.cached_bytes() < 64 * 1024,
+        "undrawable SVG assets must stay tiny in LRU (got {} / {})",
+        handle.estimated_bytes(),
+        cache.cached_bytes()
+    );
+
+    // 2. If those SVG assets WERE drawable, whole-animation pre-flight rejects them BEFORE
+    //    rasterizing (each 2048x2048 SVG rasterizes at 2x = 4096x4096 = ~85 MiB with mips).
+    #[cfg(feature = "svg")]
+    {
+        let ids: Vec<String> = (0..16).map(|i| format!("svg_{i}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let err = super::worker::build_loaded_for_drawable_ids(
+            (*anim).clone(),
+            &id_refs,
+            cache.image_cache(),
+            ImageLimits::new(),
+            32 * 1024 * 1024,
+        );
+        assert!(
+            matches!(err, Err(LottieError::ImageAssetLimitExceeded { .. })),
+            "drawable 16x 2048px SVG bomb must fail pre-flight before rasterization"
+        );
+    }
+
+    // 3. Compressible PNG whose decoded RGBA8 + mip bytes exceed the whole-animation decoded budget
+    //    is rejected before decode, while a smaller drawable PNG accounts decoded pixel bytes (not
+    //    encoded PNG size) into estimated_bytes and LRU retention.
+    let png_64 = make_png(64, 64, [12, 34, 56, 255]);
+    assert!(png_64.len() < 1024, "solid 64x64 PNG compresses under 1 KB");
+    let png_json = r#"{"w":64,"h":64,"fr":30,"ip":0,"op":10,"assets":[{"id":"p","w":64,"h":64,"u":"i/","p":"p.png","e":0}],"layers":[]}"#;
+    let png_arc: Arc<[u8]> = Arc::from(png_64);
+    let resolved_anim = rune_core::LottieAnimation::from_json_with_resolver(
+        png_json.as_bytes(),
+        &rune_core::LottieLimits::default(),
+        |_| Some(Arc::clone(&png_arc)),
+    )
+    .expect("resolve 64x64 png");
+
+    let over = super::worker::build_loaded_for_drawable_ids(
+        resolved_anim.clone(),
+        &["p"],
+        cache.image_cache(),
+        ImageLimits::new(),
+        4_096,
+    );
+    assert!(matches!(over, Err(LottieError::ImageAssetLimitExceeded { max: 4_096 })));
+
+    let loaded = super::worker::build_loaded_for_drawable_ids(
+        resolved_anim,
+        &["p"],
+        cache.image_cache(),
+        ImageLimits::new(),
+        64 * 1024,
+    )
+    .expect("64x64 PNG fits 64 KiB decoded budget");
+    let img = &loaded.images[0].1;
+    assert_eq!(img.wait(), Ok([64, 64]));
+    let decoded_px_bytes = img.decoded_bytes();
+    assert!(decoded_px_bytes > 20_000, "64x64 mip chain is > 20 KB, got {decoded_px_bytes}");
+    assert!(
+        loaded.estimated_bytes >= decoded_px_bytes,
+        "estimated_bytes ({}) must count decoded pixels (>= {decoded_px_bytes}), not encoded PNG bytes",
+        loaded.estimated_bytes
+    );
+}
+
+#[test]
+fn url_policy_canonicalizes_and_blocks_parser_differentials_and_unc_paths() {
+    let strict = LottieUrlPolicy::strict();
+    let bypass_urls = [
+        " https://192.168.0.1/a.lottie",
+        " //host/a.lottie",
+        "https://cdn.example.com/a.lottie ",
+        "https://%31%32%37.0.0.1/a.lottie",
+        "https://127.0.0.1%2e/a.lottie",
+        "https://\u{ff11}\u{ff12}\u{ff17}.0.0.1/a.lottie",
+        "https://127\u{3002}0\u{3002}0\u{3002}1/a.lottie",
+        "assets/%2e%2e/%2e%2e/x.json",
+        "https://cdn.example.com/assets/%2e%2e/secret.json",
+        "https://[64:ff9b:1::127.0.0.1]/a.lottie",
+        "https://cdn.example.com\\@127.0.0.1/a.lottie",
+        "https:\\\\127.0.0.1\\a.lottie",
+        "/\\evil.com/a.lottie",
+        "\\/evil.com/a.lottie",
+        "\\\\host\\share\\a.lottie",
+        "\\\\.\\NUL",
+        "\\\\?\\C:\\a.lottie",
+        "\\??\\C:\\a.lottie",
+        "file:////host/share/a.lottie",
+        "file://localhost//host/share/a.lottie",
+        "file:///%5c%5chost%5cshare%5ca.lottie",
+        "file:////./NUL",
+        "https://0177.0.0.1/a.lottie",
+        "https://cdn.example.com/a b.lottie",
+    ];
+
+    let cache = LottieCache::new(Arc::new(|| {}));
+    for bad in bypass_urls {
+        let called = Arc::new(AtomicBool::new(false));
+        let called_cb = Arc::clone(&called);
+        let h = cache.load_url_with_fetcher(bad, None, &strict, move |_, _| {
+            called_cb.store(true, Ordering::SeqCst);
+            Ok(Arc::from(MOVING_RECT_JSON.as_bytes()))
+        });
+        assert!(
+            matches!(h.error(), Some(LottieError::UrlRejected(_))),
+            "expected UrlRejected for {bad:?}, got {:?}",
+            h.error()
+        );
+        assert!(!called.load(Ordering::SeqCst), "fetcher must not run for {bad:?}");
+    }
+
+    // Valid remote URL is parsed once and its canonical serialized form is passed to the fetcher.
+    let seen_url: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
+    let seen_cb = Arc::clone(&seen_url);
+    let policy = LottieUrlPolicy::https_only().with_allowed_hosts(["CDN.EXAMPLE.COM."]);
+    let h = cache.load_url_with_fetcher(
+        "HTTPS://CDN.EXAMPLE.COM:443/anim/hero.json",
+        None,
+        &policy,
+        move |validated_url, _| {
+            seen_cb.set(validated_url.to_owned()).ok();
+            Ok(Arc::from(MOVING_RECT_JSON.as_bytes()))
+        },
+    );
+    assert!(h.wait().is_ok());
+    assert_eq!(
+        seen_url.get().map(String::as_str),
+        Some("https://cdn.example.com/anim/hero.json"),
+        "fetcher must receive the canonical serialized URL"
+    );
+
+    // Public IPv6 literal is canonicalized to RFC 5952 form before reaching the fetcher.
+    let seen_v6: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
+    let seen_v6_cb = Arc::clone(&seen_v6);
+    let h_v6 = cache.load_url_with_fetcher(
+        "https://[2606:4700:4700:0000:0000:0000:0000:1111]/a.json",
+        None,
+        &LottieUrlPolicy::https_only(),
+        move |validated_url, _| {
+            seen_v6_cb.set(validated_url.to_owned()).ok();
+            Ok(Arc::from(MOVING_RECT_JSON.as_bytes()))
+        },
+    );
+    assert!(h_v6.wait().is_ok());
+    assert_eq!(
+        seen_v6.get().map(String::as_str),
+        Some("https://[2606:4700:4700::1111]/a.json")
+    );
 }

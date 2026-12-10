@@ -300,8 +300,9 @@ it at its size in points on any display.
 ## Fonts and browser input
 
 Web includes subsetted Inter Regular, Medium and SemiBold plus IBM Plex Mono Regular (the `embedded-fonts` feature). There is
-no system-font discovery. `App::font_url("fonts/brand.ttf")` fetches a TrueType or OpenType
-font (not WOFF2) alongside GPU setup, before the first frame, and adds it to `AppSpec::fonts`;
+no system-font discovery. `App::font_url("fonts/brand.ttf")` fetches a TrueType, OpenType, or
+WOFF2 font alongside GPU setup, before the first frame, and adds it to `AppSpec::fonts` (WOFF2 is
+decoded on web with bounded size limits);
 on native it reads the same path from disk. Point the page's `@font-face` at the same file so the
 browser downloads it once, and build with `default-features = false` to drop the embedded fonts.
 Set `AppSpec::fonts` to static font bytes and `AppSpec::families` to your sans/mono family
@@ -309,7 +310,9 @@ names for branding, additional weights, emoji and scripts outside the default fo
 For example, extend a static slice of `rune_theme_opencode::FONTS` with
 `include_bytes!("assets/NotoColorEmoji.ttf")` and the CJK fonts your app needs, then assign
 the combined slice to `spec.fonts`. Keep the theme's sans/mono family names in `spec.families`.
-Missing emoji and CJK glyphs display fallback boxes; they do not trigger font downloads.
+Glyphs uncovered by bundled or fetched fonts (such as emoji, CJK, and other scripts) fall through
+to the browser-drawn platform face (`"Rune Platform"`) on an offscreen 2D canvas using the resolved
+CSS family stack rather than triggering font downloads.
 
 The embedded Inter is cut to Latin, Greek and Cyrillic text (Latin-1, Latin Extended-A, modern
 Greek, Cyrillic, punctuation, arrows and the Mac's key symbols), under half its size. Once the
@@ -407,7 +410,7 @@ App::new(spec).same_tab_router(|href| router.push(href)) // true: routed with pu
 tx.open_url_same_tab("/notes/42")?;                       // from a handler
 ```
  `Cx::safe_area()` returns top/right/bottom/left insets in
-points (zero on native). Apply them inside a full-canvas background. Full-window canvases keep their layout-viewport size when `visualViewport` shrinks for an
+points (zero on desktop; iOS and Android report real insets). Apply them inside a full-canvas background. Full-window canvases keep their layout-viewport size when `visualViewport` shrinks for an
 on-screen keyboard; Rune scrolls enclosing vertical scroll viewports (`follow_caret`) and shifts
 still-covered focused fields into the visible band with `translate3d`. Keep the generated
 page's `viewport-fit=cover` meta tag and the textarea's 16 px font size.

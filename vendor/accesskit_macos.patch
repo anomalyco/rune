@@ -1,7 +1,16 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index c378985..21092a4 100644
+index c378985d4..572358efd 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
+@@ -12,7 +12,7 @@
+ [package]
+ edition = "2024"
+ rust-version = "1.87"
+-name = "accesskit_macos"
++name = "rune-accesskit-macos"
+ version = "0.27.2"
+ authors = ["The AccessKit contributors"]
+ build = false
 @@ -39,11 +39,6 @@ default-target = "x86_64-apple-darwin"
  name = "accesskit_macos"
  path = "src/lib.rs"

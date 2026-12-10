@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 
 use crate::rewind::Shot;
 use crate::rewind::capture::{
-    BadFrameFinding, BadFrameReason, CaptureSummary, IDLE_GAP_THRESHOLD_MS, Runecap,
+    BadFrameFinding, BadFrameReason, CaptureSummary, IDLE_GAP_THRESHOLD_MS, MAX_CAPTURE_ELEMENTS,
+    Runecap,
 };
+use crate::runtime::HashSet;
 
 use super::analysis::{
     DEFAULT_CHECKPOINT_STRIDE, DeltaKind, ElementDelta, InitialFocus, MAX_CHECKPOINT_BYTES,
@@ -118,7 +120,11 @@ pub(super) fn apply_delta(state: &mut BTreeMap<u32, Q5>, id: u32, mask: u8, valu
         state.remove(&id);
         return;
     }
-    let mut q = state.get(&id).copied().unwrap_or([0; 5]);
+    let existing = state.get(&id).copied();
+    if existing.is_none() && state.len() >= MAX_CAPTURE_ELEMENTS as usize {
+        return;
+    }
+    let mut q = existing.unwrap_or([0; 5]);
     for (bit, slot) in q.iter_mut().enumerate() {
         if mask & (1 << bit) != 0 {
             *slot = values[bit];
@@ -256,6 +262,7 @@ pub(super) fn build_timeline_index(runecap: &Runecap) -> TimelineIndex {
         let mut topology_changed = false;
         let mut max_jump = 0.0f32;
         let mut jump_ids = Vec::new();
+        let mut jump_seen: HashSet<u32> = HashSet::default();
 
         for d in &frame.deltas {
             let before = state.get(&d.id).copied();
@@ -284,7 +291,7 @@ pub(super) fn build_timeline_index(runecap: &Runecap) -> TimelineIndex {
                 }
                 _ => {}
             }
-            if d.jump && !jump_ids.contains(&d.id) {
+            if d.jump && jump_seen.insert(d.id) {
                 jump_ids.push(d.id);
             }
         }

@@ -249,7 +249,20 @@ wgpu = { workspace = true, features = ["metal"] }
 objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSJSONSerialization", "NSNotification", "NSNull", "NSObject", "NSOperation", "NSProgress", "NSRange", "NSSet", "NSString", "NSURL", "NSUserActivity", "NSValue"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-accesskit_macos = { version = "0.27.2", optional = true }
+# accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility
+# as AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none
+# VoiceOver knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll
+# views reach it as AppKit's `AXScrollArea` instead of `AXUnknown`; `aria_current` as
+# WebKit/Chromium's `AXARIACurrent`; custom actions as `NSAccessibilityCustomAction` in
+# VoiceOver's Actions rotor; the accessibility children, focused element and hit test leave the
+# adapter alone off the main thread, which AppKit calls them on while the process queries itself,
+# and include native AppKit subviews on it (so an embedded `WKWebView` stays reachable); a field
+# past Rune's 64 KiB text-run limit keeps its line, string and selection ranges, answered from its
+# value; and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`)
+# for a merged cell. Renamed to `rune-accesskit-macos` and depended on by path, as
+# `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
+# AccessKit. Re-made by `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped.
+accesskit_macos = { package = "rune-accesskit-macos", path = "../../vendor/accesskit_macos", optional = true }
 rfd = { version = "0.17", optional = true, default-features = false }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`).
 rustc-demangle = "0.1"
@@ -281,7 +294,20 @@ windows-core = { workspace = true }
 # adapter. Vulkan was only that fallback here, and it compiled in `ash`, `libloading` and the
 # Vulkan backend.
 wgpu = { workspace = true, features = ["dx12"] }
-accesskit_windows = { version = "0.35.2", optional = true }
+# accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks
+# reach UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and
+# NVDA's heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its
+# text pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); item
+# roles read their own `size_of_set` before falling back to `size_of_set_from_container`, so
+# levelled items in a flat tree report their own level's set size without leaking container sizes
+# onto containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`,
+# and `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
+# disconnects all cached UIA COM providers on window teardown; and table cells and tables have
+# UIA's GridItem and Grid patterns (a merged cell's span). Renamed to `rune-accesskit-windows`
+# and depended on by path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune
+# patches nothing of AccessKit. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when
+# AccessKit is bumped.
+accesskit_windows = { package = "rune-accesskit-windows", path = "../../vendor/accesskit_windows", optional = true }
 # `AppHandle::register_url_scheme` writes the per-user `Software\Classes\<scheme>` entry.
 windows-registry = "0.6"
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory"] }
@@ -299,7 +325,15 @@ winit = { workspace = true, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # AT-SPI over D-Bus on its own async-io thread, started only when the desktop's accessibility bus is on.
-accesskit_unix = { version = "0.24.1", optional = true }
+# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and
+# column reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged
+# cell; the published adapter registers none. Renamed to `rune-accesskit-unix` and depended on by
+# path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
+# AccessKit; on Linux its own manifest points at `vendor/accesskit_atspi_common`
+# (`rune-accesskit-atspi-common`, renamed the same way), whose patch lists the TableCell interface
+# this one serves (without it, Linux readers are told of an interface nobody answers).
+# Re-made by `scripts/vendor-accesskit-unix.sh <version>` when AccessKit is bumped.
+accesskit_unix = { package = "rune-accesskit-unix", path = "../../vendor/accesskit_unix", optional = true }
 async-channel = { version = "2", optional = true }
 async-executor = { version = "1", optional = true }
 async-io = { version = "2", optional = true }
@@ -373,6 +407,9 @@ name = "integration"
 
 [[test]]
 name = "pixel_stability"
+
+[[test]]
+name = "public_api"
 
 [[test]]
 name = "alloc"

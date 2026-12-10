@@ -20,11 +20,33 @@ use super::super::transform::Transform2D;
 const MERGE_CURVE_SUBDIVS: usize = 8;
 const MAX_GRADIENT_STOPS: usize = 64;
 
-fn decode_gradient_stops(raw_vals: &[Value], color_count: usize) -> Vec<(f32, Color)> {
+#[inline]
+fn stop_heap_units(stop_count: usize) -> usize {
+    if stop_count > 2 { stop_count.div_ceil(4) } else { 0 }
+}
+
+/// Keyframe-equivalent budget weight for heap-allocated colour stops (`> 2` stops per ramp)
+/// owned by a [`Track<ShapeGradient>`].
+pub(super) fn gradient_heap_stop_units(track: &Track<ShapeGradient>) -> usize {
+    if let Some(g) = track.as_constant() {
+        return stop_heap_units(g.stops().len());
+    }
+    track
+        .iter_keys()
+        .map(|k| stop_heap_units(k.value.stops().len()))
+        .fold(0usize, usize::saturating_add)
+}
+
+fn decode_gradient_stops(
+    raw_vals: &[Value],
+    color_count: usize,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Vec<(f32, Color)>, LottieError> {
+    ctx.count_walk_steps(raw_vals.len())?;
     let nums: Vec<f32> = raw_vals.iter().filter_map(val_f32).collect();
     let max_colors = (nums.len() / 4).min(color_count).min(MAX_GRADIENT_STOPS);
     if max_colors == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut rgb_stops: Vec<(f32, [f32; 3])> = Vec::with_capacity(max_colors);
     for idx in 0..max_colors {
@@ -64,10 +86,10 @@ fn decode_gradient_stops(raw_vals: &[Value], color_count: usize) -> Vec<(f32, Co
         }
         last.1
     };
-    rgb_stops
+    Ok(rgb_stops
         .into_iter()
         .map(|(p, [r, g, b])| (p, Color { r, g, b, a: sample_alpha(p) }))
-        .collect()
+        .collect())
 }
 
 fn build_shape_gradient(
@@ -109,10 +131,10 @@ pub(super) fn parse_gradient_track(
 
     let mut animated_stops = false;
     let stops_keyframes: Vec<(f64, Vec<(f32, Color)>, TrackEasing)> = if !is_animated_prop(k_prop) {
-        let stops = k_val
-            .as_array()
-            .map(|a| decode_gradient_stops(a, color_count))
-            .unwrap_or_default();
+        let stops = match k_val.as_array() {
+            Some(a) => decode_gradient_stops(a, color_count, ctx)?,
+            None => Vec::new(),
+        };
         vec![(0.0, stops, TrackEasing::Linear)]
     } else {
         let Some(arr) = k_val.as_array() else {
@@ -134,7 +156,10 @@ pub(super) fn parse_gradient_track(
                     .and_then(|p| p.get("e"))
                     .and_then(Value::as_array)
             });
-            let stops = raw_arr.map(|a| decode_gradient_stops(a, color_count)).unwrap_or_default();
+            let stops = match raw_arr {
+                Some(a) => decode_gradient_stops(a, color_count, ctx)?,
+                None => Vec::new(),
+            };
             list.push((time.frame_to_raw_secs(frame), stops, parse_keyframe_easing(kf)));
         }
         list
@@ -142,6 +167,10 @@ pub(super) fn parse_gradient_track(
 
     if stops_keyframes.len() <= 1 && start_track.is_constant() && end_track.is_constant() {
         let stops = stops_keyframes.first().map(|(_, s, _)| s.as_slice()).unwrap_or(&[]);
+        let stop_units = stop_heap_units(stops.len());
+        if stop_units > 0 {
+            ctx.count_keyframes(stop_units)?;
+        }
         return Ok(Track::constant(build_shape_gradient(
             is_radial,
             start_track.sample(0.0),
@@ -173,6 +202,14 @@ pub(super) fn parse_gradient_track(
     let extra_keys = sample_times.len().saturating_sub(base_keys);
     if extra_keys > 0 {
         ctx.count_keyframes(extra_keys)?;
+    }
+    let max_stops = stops_keyframes.iter().map(|(_, s, _)| s.len()).max().unwrap_or(0);
+    let stop_units = sample_times
+        .len()
+        .checked_mul(stop_heap_units(max_stops))
+        .ok_or(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_total_keyframes })?;
+    if stop_units > 0 {
+        ctx.count_keyframes(stop_units)?;
     }
 
     let sample_stops_at = |t: f64| -> Vec<(f32, Color)> {

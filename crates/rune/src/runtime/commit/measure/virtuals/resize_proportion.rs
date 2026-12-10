@@ -136,7 +136,7 @@ pub(super) struct ConfirmInput<'a> {
 
 impl ResizeProportions {
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 

@@ -27,7 +27,7 @@ three desktops.
 | Text editing / IME | **Built:** `TextEdit` (`rune-edit`: rich marks, blocks, pills, multi-caret, undo) + native IME bridges (macOS, Windows, Wayland, Android `InputConnection`, iOS `UITextInput` + selection handles/edit menu, web `<textarea>`). **Target:** rope/`sum_tree` backing, iOS magnifying loupe UI, and Writing Tools | Unpatched `winit` IME, hidden native fields |
 | Layout | Taffy (flex, grid, block) over `rune-taffy::LayoutStore` plus `virtual_rows` virtualization | Custom flexbox solver, SwiftUI proposals |
 | State | Plain Rust `S`, keyed retained `El` tree, queued `&mut S` handlers, `Live<T>` bindings, explicit `rune::machine` state machines | Signals, `Rc<RefCell>` entities, immediate mode |
-| Animation | Analytic spring tracks (`Spring::new(duration, bounce)`) sampled on the main thread today (`ARCHITECTURE.md`); dedicated display-link render thread over a command channel is **Target** | Animating by re-running views |
+| Animation | Analytic spring tracks (`Spring::new(duration, bounce)`) sampled on the UI thread by default today (with opt-in `El::retained_layer` worker presentation in `rune-present`; see `ARCHITECTURE.md`); a general dedicated display-link render thread over a command channel is **Target** | Animating by re-running views |
 | Accessibility | AccessKit (NSAccessibility, UI Automation, AT-SPI, Android TalkBack via `accesskit_android`, iOS VoiceOver via `UIAccessibilityElement`) + web DOM mirror, shared with headless agent `--tree` inspection | Custom per-OS a11y trees |
 | Shells | Vendored `winit` + native per-platform bridges (`platform/macos`, `win32`, `wayland`/`layer_shell`, `android`, `ios` UIKit / `ios/RuneView` + `LayerHost`, web `<canvas>`) | Unpatched `winit` alone, SDL3 |
 | Hot reload | **Built:** `rune dev` / `hot` feature via `subsecond::HotFn` on desktop, plus `rune-psychoscript`. **Target:** ≤ 100 ms live token/literal reload without recompile and iPhone split-process dev mode | View DSL interpreters |
@@ -94,10 +94,13 @@ UI stacks ([01](research/01-gpui-zed-warp.md), [02](research/02-rust-ui-ecosyste
 └──────────────────────────────────────────────┘                                 └────────────────────────────────────────────────┘
 ```
 
-Today commit, layout, motion sampling, paint, and GPU submission run on one UI thread while tasks,
-`Latest<T>`, image decoding, media pipelines, and GPU prewarming run on background pools (see
-[`ARCHITECTURE.md`](ARCHITECTURE.md)). Splitting the presented tree onto a dedicated display-link
-render thread over a serializable command channel remains **Target** ([06](research/06-reactivity-animation.md)):
+Today commit, layout, default motion sampling, paint, and GPU submission run on one UI thread
+while tasks, `Latest<T>`, image decoding, media pipelines, and GPU prewarming run on background
+pools, and three narrower paths offload to workers: Android Vulkan submit/present, plain macOS
+wgpu overlay submit/present, and opt-in `El::retained_layer` sampling on `ThreadedPresenter`
+(see [`ARCHITECTURE.md`](ARCHITECTURE.md)). Splitting the general presented tree onto a dedicated
+display-link render thread over a serializable command channel remains **Target**
+([06](research/06-reactivity-animation.md)):
 
 - **Animations survive a busy app thread** with zero view, layout, or diff work per frame.
 - **iPhone split-process dev mode** can tunnel the same command stream over USB while hot-patching
@@ -115,8 +118,8 @@ render thread over a serializable command channel remains **Target** ([06](resea
 - **4.3 Renderer:** one 128-byte uber-quad pipeline (`Classic`, `Windfoil`, `Lcd`) plus passes for
   isolated layers, dual-filter backdrop blur, custom `Compositor` effects (`rune-fx`,
   `rune-light`), zero-copy `NativeSurface` video, and opt-in Display P3 / extended-linear wide
-  colour on macOS (`App::wide_color`, `Color::p3`). Wide-color swapchains on other platforms and
-  `vello_gpu` sparse strips remain **Target**.
+  colour (`App::wide_color`, `Color::p3`) on any native surface advertising extended sRGB
+  (`Rgba16Float`). `vello_gpu` sparse strips remain **Target**.
 - **4.4 Native backdrop sync:** `El::system_material` syncs macOS `NSGlassEffectView` /
   `NSVisualEffectView` frames in the drawable's `CATransaction` ([26](research/26-system-material-sync.md)),
   alongside Windows 11 Mica/Acrylic and Wayland blur.
@@ -162,15 +165,16 @@ fn pill(s: &Recorder, _: &mut Cx<Recorder>) -> El {
 ## 6. Agent tooling, guarantees, and verification (§6b, §6c)
 
 - **Built today:** headless `--snap`, `--tree`, `--script`, `--window-script`, `--trace`,
-  `--strip`, `--video`, and `--html` on a deterministic virtual clock; `App::playground` story
+  `--strip`, `--video`, and `--html` on a deterministic virtual clock; live inspector and synthetic
+  input socket (`--inspect-socket`, in tooling builds); `App::playground` story
   galleries; `scripts/motion-audit` smoothness/snap/hitch checks; `crates/rune-ref` CPU reference
   differential tests ([12](research/12-research-rendering.md), [14](research/14-research-determinism-verification.md),
   [24](research/24-reference-renderer.md)); zero-cost idle windows; and `CpuFirst` instant
   desktop/web startup ([13](research/13-research-latency-startup.md)).
 - **Target ([09](research/09-agent-native-and-perf-targets.md), [16](research/16-research-agent-generative-ui.md)):**
-  live inspector socket over a running window, pixel-to-`file:line` provenance buffer in
-  `rune-ref`, deterministic session record/replay files, scene layout/locale fuzzing across window
-  sizes and scripts, composited contrast auditing, and reserved-hardware CI frame-budget gates.
+  pixel-to-`file:line` provenance buffer in `rune-ref`, deterministic session record/replay files,
+  scene layout/locale fuzzing across window sizes and scripts, composited contrast auditing, and
+  reserved-hardware CI frame-budget gates.
 
 ## 7. The design language
 
@@ -225,4 +229,4 @@ Reserved-hardware wall-clock gates remain **Target**:
 | **M5** Web (`wasm32`) | WebGPU + WebGL2 canvas host, DOM a11y mirror, sliding `<textarea>` IME, `CpuFirst`, static `--html` export ([`WEB.md`](WEB.md)) | **Built** |
 | **M6** iOS | UIKit `RuneView` shell (`platform/ios`, `ios/RuneView`, [`IOS.md`](IOS.md)), `LayerHost` `CAMetalLayer`, precompiled iOS `.metallib`, `UITextInput` + selection handles/edit menu, VoiceOver, clipboard/haptics built; magnifying loupe UI, Writing Tools, and split-process dev mode **Target** | **In progress** |
 | **M7** Android | Native `RuneView` JNI host, touch/IME/clipboard, APK tooling and CI ([`ANDROID.md`](ANDROID.md)) | **Built** |
-| **M8** Render thread & inspector | Dedicated render thread over serializable command channel (§3), live inspector socket, rope `TextEdit`, CI perf/fuzz gates | **Target** |
+| **M8** Render thread & inspector | Dedicated render thread over serializable command channel (§3), rope `TextEdit`, CI perf/fuzz gates (`--inspect-socket` built in tooling builds) | **Target** |

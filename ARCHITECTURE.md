@@ -16,52 +16,59 @@ All workspace members live in the root [`Cargo.toml`](Cargo.toml). Apps depend o
 - `crates/rune-justify`: total-fit (Knuth–Plass style) paragraph line breaking and word spacing from measured widths.
 - `crates/procwatch`: process footprint, per-thread CPU, counting allocator, byte gauges, and loopback JSON (depends on `libc` only).
 - `crates/rune-highlights`: build-time-translated syntax highlighters (80 languages).
-- `crates/rune-notify`: OS notifications (macOS `UNUserNotificationCenter`, Windows toast notifications, Linux `org.freedesktop.Notifications`; excluded from default workspace members).
+- `crates/rune-notify`: OS notifications (macOS and iOS `UNUserNotificationCenter`, Android `NotificationManager` over JNI, Windows toast notifications, and Linux XDG portal / `org.freedesktop.Notifications`; excluded from default workspace members).
+- `crates/rune-preview`: static-first story preview bundle schema, HTML/SVG sanitizer, deterministic renderer, per-viewport diff engine, and delivery state machine (`rune preview`).
 - `crates/rune-register`: self-registration macros built on `linkme`.
 
 ### Core stack beneath `rune`
 
 ```text
-rune-motion   rune-justify   rune-staging   rune-taffy
-    │              │              │              │
-    ▼              │              │              │
+rune-motion   rune-justify   rune-staging   rune-taffy   rune-preview   procwatch
+    │              │              │              │             │            │
+    ▼              │              │              │             │            │
 rune-core ─────────┼──────────────┼──► rune-gpu (also depends on rune-staging)
-  │   │   │        │              │       │
-  │   │   ▼        │              │       │
-  │   │ rune-image │              │       │
-  │   │     │      │              │       │
-  │   ▼     ▼      │              │       │
-  │  rune-text ◄───┘ (also depends on rune-motion)
-  │     │
-  ├──► rune-edit (depends on rune-core, rune-text)
-  ├──► rune-paint (depends on rune-core, rune-motion)
-  ├──► rune-spell (depends on rune-core)
+  │   │   │        │              │       │                    │            │
+  │   │   ▼        │              │       │                    │            │
+  │   │ rune-image │              │       │                    │            │
+  │   │     │      │              │       │                    │            │
+  │   ▼     ▼      │              │       │                    │            │
+  │  rune-text ◄───┘ (also depends on procwatch, rune-motion)  │            │
+  │     │                                                      │            │
+  ├──► rune-edit (depends on rune-core, rune-text)             │            │
+  │       │                                                    │            │
+  │       └──► rune-transfer (depends on rune-core, rune-edit, rune-image)  │
+  ├──► rune-paint (depends on rune-core, rune-motion)          │            │
+  │       │                                                    │            │
+  │       └──► rune-present (depends on procwatch, rune-core, rune-motion, rune-paint)
+  ├──► rune-spell (depends on rune-core)                       │            │
   └──► rune-media (depends on rune-core, rune-gpu, rune-image, rune-staging)
                    │
                    ▼
-             crates/rune (depends on all core crates above, plus optional procwatch)
+             crates/rune (depends on all core crates above, including procwatch and rune-preview)
 ```
 
 - `crates/rune-core`: foundation primitives with no GPU or windowing dependencies—colours, design tokens, themes, vector shapes, state machines (`machine`), clocks, off-UI tasks (`task`), tracked reads, growth curves, live values (`Live`), latest-wins requests (`Latest`), launch marks, app directories, and preferences.
 - `crates/rune-paint`: resolved 128-byte device-pixel `Instance` ABI, WGSL-derived `shader_consts`, `LayerSpec`, packing helpers, geometry bounds, and point-translation tables with no GPU, runtime, or windowing dependencies.
+- `crates/rune-present`: zero-GPU, zero-windowing independent presentation engine (`InlinePresenter` and native `ThreadedPresenter`), retained-layer composition bridge, and frame-timing/pacing state machines.
 - `crates/rune-gpu`: GPU adapter selection, backend dispatch, device error logging, and Rune's native Apple Metal backend (`metal-backend`).
 - `crates/rune-image`: content-addressed image decoding, linear-light mip generation, shelf pixel atlas, optional SVG/AVIF/JXL codecs, and OS app icon rasterization.
 - `crates/rune-spell`: platform spellchecking (Windows `ISpellChecker`, macOS `NSSpellChecker`, Linux and web Hunspell).
 - `crates/rune-text`: text shaping and layout (Parley), font discovery, glyph rasterization (including CoreGraphics-matched font smoothing, DirectWrite on Windows, and Windfoil outlines), and icon rendering.
 - `crates/rune-edit`: single-line and rich text editing (`TextEdit`), undo history, IME composition, key events, and HTML import/export.
+- `crates/rune-transfer`: cross-platform clipboard and drag-out payload codecs and OS byte transport (macOS, Windows, Wayland, X11, iOS, Android, and `wasm32` file handles); host window/seat wiring stays in `crates/rune`.
 - `crates/rune-media`: video and audio playback, zero-copy native surfaces (macOS `IOSurface`, Windows D3D shared textures, Linux dmabufs), and audio recording.
 - `crates/rune`: element tree (`el`), retained runtime and commit/paint pipeline (`runtime`), GPU renderer and shaders (`render`, `shaders`), native window/overlay/web/embedded hosts (`window`, `overlay`, `platform`), accessibility (`a11y`), and headless agent tooling (`tooling`).
 
 ### Crates above and beside `rune`
 
-- Above `rune`: `crates/rune-headless` (design-system-agnostic headless WAI-ARIA behavioural primitives; depends on `rune`, depended on by `rune-kit`), `crates/rune-kit` (themable components; depends on `rune`, `rune-headless`, and `rune-motion`, with optional `markdown`, `mermaid`, `math`, and `syntax` features), `crates/rune-mermaid` (17 native Mermaid diagram types: flowcharts, sequence, state, class, ER, gantt, pie, mindmap, timeline, user journey, git graph, quadrant, XY chart, sankey, block, requirement, and C4), `crates/rune-knobs` (live tuning knobs and panel), `crates/rune-perf-monitor` (opt-in per-window live performance monitor and demand-driven process memory sampler; depends on `rune`, `rune-perf`, and `procwatch`), `crates/rune-psychoscript` (pure-Rust sandboxed JavaScript UI scripting via `psychoscript`; excluded from default workspace members), `themes/opencode` (`rune-theme-opencode`), and `crates/rune-ref` (scalar CPU reference renderer for differential testing; optional `gpu` feature, excluded from default workspace members).
+- Above `rune`: `crates/rune-headless` (design-system-agnostic headless WAI-ARIA behavioural primitives; depends on `rune`, depended on by `rune-kit`), `crates/rune-kit` (themable components; depends on `rune`, `rune-headless`, `rune-motion`, and `procwatch`, with optional `markdown`, `mermaid`, `math`, and `syntax` features), `crates/rune-mermaid` (17 native Mermaid diagram types: flowcharts, sequence, state, class, ER, gantt, pie, mindmap, timeline, user journey, git graph, quadrant, XY chart, sankey, block, requirement, and C4; depends on `rune` and `procwatch`), `crates/rune-knobs` (live tuning knobs and panel), `crates/rune-embed` (external-runtime embedding API for driving a retained Rune element tree via incremental patches, controlled text inputs, events, and layout rects on desktop and `wasm32`; depends on `rune`; excluded from default workspace members), `crates/rune-perf-monitor` (opt-in per-window live performance monitor and demand-driven process memory sampler; depends on `rune`, `rune-perf`, and `procwatch`), `crates/rune-psychoscript` (pure-Rust sandboxed JavaScript UI scripting via `psychoscript`; optional `rune` dependency, excluded from default workspace members), `themes/opencode` (`rune-theme-opencode`), and `crates/rune-ref` (scalar CPU reference renderer for differential testing; optional `gpu` feature, excluded from default workspace members).
 - Beside `rune`: `crates/rune-i18n` (compile-time-checked message catalogs, CLDR plurals/numbers/lists, and system locale discovery; depends on `rune-core`; excluded from default workspace members), `crates/rune-fx` (special-effects passes; depends on `rune-motion`, `rune-staging`), `crates/rune-light` (real-time SDF lighting and glass; depends on `rune-staging`), `crates/rune-mac` (macOS window-frame helpers; depends on `rune-notify`; excluded from default workspace members), and `crates/rune-perf` (bounded local performance recording and portable `live` reducers; depends on `procwatch`).
-- Workspace CLI: `crates/rune-cli` (`rune` binary for project scaffolding, Rune pin verification, checks, and guarded hot-reload dev loops; zero Rune library dependencies).
-- Vendored patched crates under `vendor/`: `wgpu-hal`, `naga`, `winit`, `sctk-adwaita`, `parley_engine`, `accesskit_windows`, `accesskit_macos`, `accesskit_atspi_common`, and `accesskit_unix` are patched via `[patch.crates-io]` in the root `Cargo.toml`; `tiny-skia-path` is a direct path dependency of `crates/rune-text`.
+- Workspace CLI: `crates/rune-cli` (`rune` binary for project scaffolding, Rune pin verification, checks, story previews, and guarded hot-reload dev loops; depends on `rune-preview`).
+- Vendored patched crates under `vendor/`: `wgpu-hal`, `naga`, `winit`, `sctk-adwaita` and `parley_engine` are patched via `[patch.crates-io]` in the root `Cargo.toml`; `tiny-skia-path` is a direct path dependency of `crates/rune-text`, and the AccessKit adapters (`accesskit_windows`, `accesskit_macos`, `accesskit_atspi_common`, `accesskit_unix`) are renamed `rune-accesskit-*` path dependencies of `crates/rune` (and of each other) rather than patches, so an app that builds Rune patches nothing of AccessKit.
 
 ## Single-thread frame model and background work
 
-Unlike the two-thread target in [`PLAN.md`](PLAN.md) §3, Rune has no separate render thread today. Input dispatch, `poll`, view functions, Taffy layout, animation sampling, and instance painting all run synchronously on the caller's thread (the platform UI/main thread in windowed apps, or the calling thread in headless runs and tests).
+Unlike the general two-thread target in [`PLAN.md`](PLAN.md) §3, Rune has no general render thread today. Input dispatch, `poll`, view functions, Taffy layout, default animation sampling, and instance painting run synchronously on the caller's thread (the platform UI/main thread in windowed apps, or the calling thread in headless runs and tests). Three narrower paths already run on worker threads: Android Vulkan command-buffer submit and present (`crates/rune/src/platform/android/surface.rs`), plain macOS overlay submit and present on the wgpu path (`crates/rune/src/overlay/frame.rs`), and opt-in `El::retained_layer` presentation sampling on a native `ThreadedPresenter` (`crates/rune-present/src/bridge/mod.rs`).
 
 Views still never run just to animate. A view returns target styles and structure on commits; between commits, retained tracks, scroll physics, growth stacks, live bindings, and reveals advance without calling the view function.
 
@@ -115,9 +122,9 @@ Modal and timed behaviours use `rune::machine` (`crates/rune-core/src/machine.rs
 
 Every host drives a `Runtime<S>` (or multiple runtimes) through the same commit/paint pipeline:
 
-- **Native windows** (`crates/rune/src/window/`, `crates/rune/src/platform/`): `winit` windows with platform shells for IME (`platform/ime/`), AccessKit accessibility (`crates/rune/src/a11y/`, enabled by default via the `accessibility` feature), native menus (`native_menu/`, `popup_menu/`), system tray (`tray/`), global shortcuts (`shortcuts/`), clipboard/drag-and-drop (`clipboard/`, `drag_out/`), and macOS system backdrop materials (`system_material/`, backed by `NSGlassEffectView` on macOS 26+ and `NSVisualEffectView` earlier, synchronized with Core Animation transactions).
+- **Native windows** (`crates/rune/src/window/`, `crates/rune/src/platform/`): `winit` windows with platform shells for IME (`platform/ime/`), AccessKit accessibility (`crates/rune/src/a11y/`, enabled by default via the `accessibility` feature), native menus (`native_menu/`, `popup_menu/`), system tray (`tray/`), global shortcuts (`shortcuts/`), clipboard/drag-and-drop host wiring (`clipboard/`, `drag_out/`, backed by platform backends in `crates/rune-transfer/src/`), and macOS system backdrop materials (`system_material/`, backed by `NSGlassEffectView` on macOS 26+ and `NSVisualEffectView` earlier, synchronized with Core Animation transactions).
 - **Overlays and panels** (`crates/rune/src/overlay.rs`, `crates/rune/src/overlay/`): transparent always-on-top surfaces with their own state and `Runtime`, updated from any thread via `OverlayHandle`. Backed by non-activating `NSPanel` on macOS, `wlr-layer-shell` on Wayland (with an XWayland fallback where layer-shell is absent), override-redirect windows on X11, and `WS_EX_NOACTIVATE` topmost tool windows on Windows.
-- **Embedded surfaces (`LayerHost<S>`)** (`crates/rune/src/platform/embed.rs`, `embed_frame.rs`): attaches a `Runtime` directly to a caller-supplied Apple `CAMetalLayer` or Android `ANativeWindow` (backing embedded Apple views, iOS, and Android).
+- **Embedded surfaces (`LayerHost<S>`)** (`crates/rune/src/platform/embed.rs`, `embed/`, `embed_frame.rs`): attaches a `Runtime` directly to a caller-supplied Apple `CAMetalLayer`, Android `ANativeWindow`, or desktop window handle via `LayerHost::from_window_handle` (backing embedded Apple views, iOS, Android, and desktop plugins/hosts).
 - **iOS** (`crates/rune/src/platform/ios/`, `ios/RuneView/`, [`IOS.md`](IOS.md)): standalone (`UIApplicationMain`) and embedded UIKit/SwiftUI `RuneView` shell driving `LayerHost` over `CAMetalLayer` with `CADisplayLink` target-timestamp pacing, `UITextInput` + selection handles/edit menu, VoiceOver (`UIAccessibilityElement`), `UIPasteboard`, and `UIFeedbackGenerator` haptics.
 - **Android** (`crates/rune/src/platform/android/`, `crates/rune/android/`, [`ANDROID.md`](ANDROID.md)): Kotlin `RuneActivity`/`RuneView` (`SurfaceView` + `Choreographer`) driving `LayerHost` over `ANativeWindow` via JNI, with an in-activity `open_window` page stack, `InputConnection` IME, native selection handles/toolbar/magnifier, TalkBack (`accesskit_android`), clipboard, and haptics.
 - **Custom `Compositor`** (`crates/rune/src/compose.rs`): apps attach a `Compositor<S>` via `App::compositor` or `rune::run_with` to take over frame encoding (for example, drawing `rune-fx` or `rune-light` passes and custom `El::effect` slots) while keeping Rune's layout, animation, input, windows, and headless tooling.

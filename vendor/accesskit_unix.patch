@@ -1,3 +1,27 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 984babbb5..e60183080 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,7 +12,7 @@
+ [package]
+ edition = "2024"
+ rust-version = "1.87"
+-name = "accesskit_unix"
++name = "rune-accesskit-unix"
+ version = "0.24.1"
+ authors = ["The AccessKit contributors"]
+ build = false
+@@ -53,7 +53,9 @@ path = "src/lib.rs"
+ version = "0.25.2"
+ 
+ [dependencies.accesskit_atspi_common]
++package = "rune-accesskit-atspi-common"
+ version = "0.21.1"
++path = "../accesskit_atspi_common"
+ 
+ [dependencies.async-channel]
+ version = "2.1.1"
+
 diff --git a/src/atspi/bus.rs b/src/atspi/bus.rs
 index 2181ee6..e44000b 100644
 --- a/src/atspi/bus.rs

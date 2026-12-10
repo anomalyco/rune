@@ -178,13 +178,15 @@ impl Renderer<'_> {
     pub(in crate::markdown) fn spans(&self, inl: &Inline, font: TextStyle) -> Vec<Span> {
         let resolved = self.resolve_links(inl);
         let shortcuts = self.shortcut_hits(&resolved);
-        self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font).0
+        let link_pills = self.resolve_link_pills(&resolved);
+        self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font).0
     }
 
     pub(in crate::markdown) fn spans_resolved_with_shortcuts(
         &self,
         inl: &Inline,
         shortcuts: &[super::super::shortcuts::ShortcutHit],
+        link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
         font: TextStyle,
     ) -> (Vec<Span>, Vec<rune::SpanStyle>) {
         let s = &self.s;
@@ -196,7 +198,14 @@ impl Renderer<'_> {
             inl.spans
                 .iter()
                 .filter(|s| matches!(s.2, Style::Link))
-                .map(|&(a, b, _)| self.link_span_in(a as usize, b as usize, inl, &code_ranges))
+                .map(|&(a, b, _)| {
+                    let (a, b) = (a as usize, b as usize);
+                    if links::is_link_pill(link_pills, a, b) {
+                        Span::new(a, b)
+                    } else {
+                        self.link_span_in(a, b, inl, &code_ranges)
+                    }
+                })
                 .collect()
         };
         if !links.is_sorted_by_key(|l| (l.start, l.end)) {
@@ -372,6 +381,7 @@ impl Renderer<'_> {
         &self,
         mut e: El,
         inl: &Inline,
+        link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
         highlights: Vec<TextHighlight>,
     ) -> El {
         for &(a, b, st) in &inl.spans {
@@ -380,7 +390,7 @@ impl Renderer<'_> {
             }
         }
         e = e.text_highlights(highlights);
-        let e = self.select(self.wire_link_resolved(self.link_icons(e, inl), inl));
+        let e = self.select(self.wire_link_resolved(self.link_icons(e, inl, link_pills), inl, link_pills));
         if !self.selectable { return e; }
         inl.spans.iter().filter(|s| matches!(s.2, Style::CodePad)).fold(e, |e, s| e.uncopied(s.0 as usize..s.1 as usize))
     }
@@ -447,12 +457,13 @@ impl Renderer<'_> {
     pub(in crate::markdown) fn para(&self, kind: InlineBlockKind, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: ParaJustify) -> El {
         let resolved = self.resolve_links(inl);
         let shortcuts = self.shortcut_hits(&resolved);
+        let link_pills = self.resolve_link_pills(&resolved);
         let mut highlights = self.text_highlights_ranked(&inl.text, map);
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item. Unjustified prose stays greedy; opted-in justification also keeps
         // greedy breaks on an actively growing streaming tail so earlier closed lines stay put
         // until the paragraph closes, then applies total-fit justification.
-        let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, style);
+        let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, style);
         let images = map.map_or(&[][..], |m| &*m.1);
         let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, style, color);
         if let Some(d) = &mut decor {
@@ -479,6 +490,7 @@ impl Renderer<'_> {
         if self.wrap_anywhere {
             e = e.wrap_anywhere();
         }
+        let e = links::apply_link_pills(e, &link_pills);
         let e = self.with_shortcuts(self.with_emoji(self.with_math(e, inl, style, color), inl, style), &shortcuts, &resolved, &highlights, style, color);
         let e = self.with_inline_decorations(e, decor);
         let e = self.with_reveal(e).w_full();
@@ -489,6 +501,6 @@ impl Renderer<'_> {
             Some((cols, lead, before)) => e.copy_prefix(format!("{}{}", " ".repeat(cols), lead.marker())).copy_breaks(before, 1),
             None => e.copy_breaks(2, 2),
         };
-        self.select_inline_resolved(e, &resolved, highlights.into_iter().map(|(th, _)| th).collect())
+        self.select_inline_resolved(e, &resolved, &link_pills, highlights.into_iter().map(|(th, _)| th).collect())
     }
 }

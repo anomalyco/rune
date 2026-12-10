@@ -23,6 +23,10 @@ const DEFAULT_LOTTIE_CACHE_MAX_ENTRIES: usize = 64;
 /// Default maximum estimated CPU memory retained strongly in [`LottieCache`]'s bounded LRU
 /// (`32 MiB`).
 const DEFAULT_LOTTIE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Default per-asset raster side cap for Lottie image decoding (`2048 px`).
+const DEFAULT_LOTTIE_IMAGE_MAX_SIDE: u32 = 2048;
+/// Default per-asset decoded RGBA8 buffer cap for Lottie image decoding (`16 MiB`).
+const DEFAULT_LOTTIE_IMAGE_MAX_ALLOC: u64 = 16 * 1024 * 1024;
 
 /// Configuration for [`LottieCache`]: bounded LRU budgets, parse/archive limits, embedded image
 /// decode limits, and URL security policy.
@@ -45,11 +49,16 @@ pub struct LottieCacheConfig {
 
 impl Default for LottieCacheConfig {
     fn default() -> Self {
+        let max_px = u64::from(DEFAULT_LOTTIE_IMAGE_MAX_SIDE)
+            * u64::from(DEFAULT_LOTTIE_IMAGE_MAX_SIDE);
         Self {
             max_entries: DEFAULT_LOTTIE_CACHE_MAX_ENTRIES,
             max_bytes: DEFAULT_LOTTIE_CACHE_MAX_BYTES,
             limits: DotLottieLimits::default(),
-            image_limits: ImageLimits::new(),
+            image_limits: ImageLimits::new()
+                .with_max_side(DEFAULT_LOTTIE_IMAGE_MAX_SIDE)
+                .with_max_pixels(max_px)
+                .with_max_alloc(DEFAULT_LOTTIE_IMAGE_MAX_ALLOC),
             url_policy: LottieUrlPolicy::strict(),
         }
     }
@@ -532,14 +541,21 @@ impl LottieCache {
         animation_id: Option<&str>,
         policy: &LottieUrlPolicy,
     ) -> Lottie {
-        let id = url_cache_id(url, animation_id, &self.config.limits, self.config.image_limits);
         let target = match policy.validate(url) {
             Ok(t) => t,
-            Err(err) => return immediate_error(id, Some(Arc::from(url)), animation_id, err),
+            Err(err) => {
+                let id = url_cache_id(url, animation_id, &self.config.limits, self.config.image_limits);
+                return immediate_error(id, Some(Arc::from(url)), animation_id, err);
+            }
         };
+        let source: Arc<str> = match &target {
+            LottieUrlTarget::RemoteUrl(canonical) => Arc::from(canonical.as_str()),
+            LottieUrlTarget::LocalFile(_) => Arc::from(url),
+        };
+        let id = url_cache_id(&source, animation_id, &self.config.limits, self.config.image_limits);
         self.dispatch(
             id,
-            Some(Arc::from(url)),
+            Some(source),
             animation_id.map(str::to_owned),
             self.config.limits,
             move || match target {
@@ -552,13 +568,16 @@ impl LottieCache {
         )
     }
 
-    /// Validates `url` against `policy` (blocking disallowed schemes, credentials, and
-    /// private/loopback/metadata SSRF hosts before `fetcher` is ever invoked), then runs
-    /// `fetcher(validated_url, max_archive_bytes)` off the UI thread, re-checks the returned byte
-    /// length against `max_archive_bytes`, caches the parsed animation, and wakes the app.
+    /// Validates and canonicalizes `url` against `policy` (blocking disallowed schemes,
+    /// credentials, host-encoding tricks, and private/loopback/metadata SSRF hosts before
+    /// `fetcher` is ever invoked), then runs `fetcher(canonical_url, max_archive_bytes)` off the
+    /// UI thread, re-checks the returned byte length against `max_archive_bytes`, caches the
+    /// parsed animation, and wakes the app.
     ///
     /// Pass [`LottieUrlPolicy::https_only`] when `url` comes from untrusted remote input so local
-    /// `file://` and relative paths are rejected.
+    /// `file://` and relative paths are rejected. On native targets, `fetcher` should disable
+    /// automatic HTTP redirects (or re-validate every redirect target) and reject private/loopback
+    /// DNS-resolved peer IP addresses before connecting.
     pub fn load_url_with_fetcher<F>(
         &self,
         url: &str,
@@ -569,15 +588,21 @@ impl LottieCache {
     where
         F: FnOnce(&str, usize) -> Result<Arc<[u8]>, LottieError> + Send + 'static,
     {
-        let id = url_cache_id(url, animation_id, &self.config.limits, self.config.image_limits);
         let target = match policy.validate(url) {
             Ok(t) => t,
-            Err(err) => return immediate_error(id, Some(Arc::from(url)), animation_id, err),
+            Err(err) => {
+                let id = url_cache_id(url, animation_id, &self.config.limits, self.config.image_limits);
+                return immediate_error(id, Some(Arc::from(url)), animation_id, err);
+            }
         };
-        let url_arc: Arc<str> = Arc::from(url);
+        let source: Arc<str> = match &target {
+            LottieUrlTarget::RemoteUrl(canonical) => Arc::from(canonical.as_str()),
+            LottieUrlTarget::LocalFile(_) => Arc::from(url),
+        };
+        let id = url_cache_id(&source, animation_id, &self.config.limits, self.config.image_limits);
         self.dispatch(
             id,
-            Some(url_arc),
+            Some(source),
             animation_id.map(str::to_owned),
             self.config.limits,
             move || match target {

@@ -318,7 +318,7 @@ pub(crate) fn metal_drawable_outcome(presented_at: Option<Instant>) -> crate::Pr
 
 /// Converts a raw Metal `MTLDrawable.presentedTime` directly into [`crate::PresentedOutcome`]:
 /// positive timestamps become `Presented(Some(at))`, whereas `0.0` (skipped) becomes `Discarded`.
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn metal_presented_outcome(
     now: Instant,
     media_now: f64,

@@ -16,7 +16,17 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+mod parse;
+mod scan;
+mod sections;
+mod types;
 pub mod view;
+
+pub use types::{
+    CliCoverage, CliFirstJump, CliIdentity, CliOmitted, CliPerfObservation, CliPrivacy,
+    CliSemanticFlags, CliSemanticNode, CliSemanticSnapshot, CliTruncation, CliUnsupportedFeature,
+    DecodedRunecap, RunecapHeader, RunecapPayload, SemanticDiff,
+};
 
 use crate::CliError;
 use crate::args::{CaptureCommand, CaptureDiffArgs, CaptureInspectArgs, CaptureSaveArgs};
@@ -33,75 +43,42 @@ pub const MAX_DECODE_BYTES: usize = 16 * 1024 * 1024;
 /// Interval threshold (ms) matching `rune::rewind::capture::IDLE_GAP_THRESHOLD_MS`.
 pub const IDLE_GAP_THRESHOLD_MS: f64 = 500.0;
 
-const HEADER_FLAG_PRIVACY_STRICT: u16 = 1 << 0;
-const HEADER_FLAG_TRUNCATED: u16 = 1 << 1;
+pub(super) const HEADER_FLAG_PRIVACY_STRICT: u16 = 1 << 0;
+pub(super) const HEADER_FLAG_TRUNCATED: u16 = 1 << 1;
 const HEADER_FLAGS_KNOWN: u16 = HEADER_FLAG_PRIVACY_STRICT | HEADER_FLAG_TRUNCATED;
 
-const MAX_CAPTURE_FRAMES: u32 = 16_384;
-const MAX_CAPTURE_ELEMENTS: u32 = 32_768;
-const MAX_SEMANTIC_NODES: u32 = 32_768;
-const MAX_SEMANTIC_DELTAS: u32 = 256;
+pub(super) const MAX_CAPTURE_FRAMES: u32 = 16_384;
+pub(super) const MAX_CAPTURE_ELEMENTS: u32 = 32_768;
+pub(super) const MAX_SEMANTIC_NODES: u32 = 32_768;
+pub(super) const MAX_SEMANTIC_DELTAS: u32 = 256;
+pub(super) const MAX_FRAME_INTERVALS: usize = 1_024;
+pub(super) const MAX_PERF_OBSERVATIONS: usize = 256;
+pub(super) const MAX_OBSERVED_EVENTS: usize = 512;
+pub(super) const MAX_UNSUPPORTED_FEATURES: usize = 128;
 
 const MIN_BYTES_PER_FRAME: usize = 8;
 const MIN_BYTES_PER_ELEMENT: usize = 6;
 const MIN_BYTES_PER_SEMANTIC_NODE: usize = 12;
 const MIN_BYTES_PER_SEMANTIC_DELTA: usize = 12;
 
-/// Validated binary header of a `.runecap` v1 file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RunecapHeader {
-    pub version: u16,
-    pub flags: u16,
-    pub payload_len: u32,
-    pub frame_count: u32,
-    pub element_count: u32,
-    pub semantic_node_count: u32,
-    pub semantic_delta_count: u32,
-    pub blake3: [u8; 32],
-}
-
-impl RunecapHeader {
-    pub const fn is_privacy_strict(&self) -> bool {
-        self.flags & HEADER_FLAG_PRIVACY_STRICT != 0
+/// Escapes ASCII and Unicode control characters (including ESC `0x1B`, CR/LF, DEL `0x7F`, and
+/// C1 controls `U+0080..=U+009F` such as 8-bit CSI `U+009B`) so untrusted `.runecap` strings
+/// cannot inject terminal escape sequences or forge extra summary lines.
+pub(crate) fn escape_terminal_str(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return s.to_owned();
     }
-
-    pub const fn is_truncated(&self) -> bool {
-        self.flags & HEADER_FLAG_TRUNCATED != 0
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
     }
-}
-
-/// Decoded `.runecap` header + validated JSON body.
-#[derive(Clone, Debug)]
-pub struct DecodedRunecap {
-    pub header: RunecapHeader,
-    pub payload: Value,
-    pub total_bytes: usize,
-}
-
-/// First semantic difference found between two allowlisted semantic snapshots.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SemanticDiff {
-    pub expected_revision: u64,
-    pub actual_revision: u64,
-    pub kind: String,
-    pub capture_id: u64,
-    pub static_name: Option<String>,
-    pub changed_fields: Vec<String>,
-    pub detail: String,
-}
-
-impl SemanticDiff {
-    pub fn to_json(&self) -> Value {
-        json!({
-            "expectedRevision": self.expected_revision,
-            "actualRevision": self.actual_revision,
-            "kind": self.kind,
-            "captureId": self.capture_id,
-            "staticName": self.static_name,
-            "changedFields": self.changed_fields,
-            "detail": self.detail,
-        })
-    }
+    out
 }
 
 /// Reads at most `max_bytes` from `path` using a bounded `Read::take` stream (avoids TOCTOU
@@ -146,15 +123,6 @@ fn check_count(
         ));
     }
     Ok(())
-}
-
-fn payload_privacy_is_strict(privacy: &Value) -> bool {
-    privacy["mode"].as_str() == Some("strict_allowlist")
-        && privacy["rawTextExcluded"].as_bool() == Some(true)
-        && privacy["dynamicKeysExcluded"].as_bool() == Some(true)
-        && privacy["secureInputExcluded"].as_bool() == Some(true)
-        && privacy["imeTextEventsExcluded"].as_bool() == Some(true)
-        && privacy["externalEffectsExcluded"].as_bool() == Some(true)
 }
 
 /// Validates a `.runecap` 68-byte binary header before allocating any payload buffer.
@@ -266,51 +234,38 @@ pub fn decode_bytes(bytes: &[u8], max_bytes: usize) -> Result<DecodedRunecap, St
     if hasher.finalize().as_bytes() != &header.blake3 {
         return Err(".runecap BLAKE3 checksum mismatch".into());
     }
-    let payload: Value =
-        serde_json::from_slice(payload_bytes).map_err(|e| format!("invalid .runecap JSON: {e}"))?;
 
-    let check_len = |actual: Option<usize>, expected: u32, name: &str| -> Result<(), String> {
-        let Some(n) = actual else {
-            return Err(format!("missing array field {name} in .runecap payload"));
-        };
-        if n != expected as usize {
+    let payload = parse::decode_payload(payload_bytes)?;
+
+    let check_len = |actual: usize, expected: u32, name: &str| -> Result<(), String> {
+        if actual != expected as usize {
             return Err(format!(
-                ".runecap {name} mismatch: header declares {expected}, payload has {n}"
+                ".runecap {name} mismatch: header declares {expected}, payload has {actual}"
             ));
         }
         Ok(())
     };
+    check_len(payload.frame_rel_ms.len(), header.frame_count, "frame_count")?;
+    check_len(payload.element_count, header.element_count, "element_count")?;
     check_len(
-        payload["timelineFrames"].as_array().map(Vec::len),
-        header.frame_count,
-        "frame_count",
-    )?;
-    check_len(
-        payload["timelineElements"].as_array().map(Vec::len),
-        header.element_count,
-        "element_count",
-    )?;
-    check_len(
-        payload["semantic"]["nodes"].as_array().map(Vec::len),
+        payload.semantic.nodes.len(),
         header.semantic_node_count,
         "semantic_node_count",
     )?;
     check_len(
-        payload["semanticDeltas"].as_array().map(Vec::len),
+        payload.semantic_delta_count,
         header.semantic_delta_count,
         "semantic_delta_count",
     )?;
 
-    let Some(payload_truncated) = payload["truncation"]["truncated"].as_bool() else {
-        return Err("missing boolean truncation.truncated in .runecap payload".into());
-    };
-    if header.is_truncated() != payload_truncated {
+    if header.is_truncated() != payload.truncation.truncated {
         return Err(format!(
-            ".runecap header flag truncated={} disagrees with payload value {payload_truncated}",
-            header.is_truncated()
+            ".runecap header flag truncated={} disagrees with payload value {}",
+            header.is_truncated(),
+            payload.truncation.truncated
         ));
     }
-    let payload_strict = payload_privacy_is_strict(&payload["privacy"]);
+    let payload_strict = payload.privacy.is_strict();
     if header.is_privacy_strict() != payload_strict {
         return Err(format!(
             ".runecap header flag privacy_strict={} disagrees with payload value {payload_strict}",
@@ -340,40 +295,49 @@ pub(crate) fn pack_for_test(payload: &Value, flags: u16) -> Vec<u8> {
     let ec = payload["timelineElements"].as_array().map_or(0, Vec::len) as u32;
     let sc = payload["semantic"]["nodes"].as_array().map_or(0, Vec::len) as u32;
     let dc = payload["semanticDeltas"].as_array().map_or(0, Vec::len) as u32;
+    pack_raw_for_test(&raw, flags, fc, ec, sc, dc)
+}
+
+/// Encodes raw JSON bytes into a `.runecap` v1 binary buffer with explicit header counts and valid
+/// BLAKE3 checksum for adversarial parser tests.
+#[cfg(test)]
+pub(crate) fn pack_raw_for_test(
+    raw: &[u8],
+    flags: u16,
+    frame_count: u32,
+    element_count: u32,
+    semantic_node_count: u32,
+    semantic_delta_count: u32,
+) -> Vec<u8> {
     let mut prefix = [0u8; 36];
     prefix[0..8].copy_from_slice(RUNECAP_MAGIC);
     prefix[8..10].copy_from_slice(&RUNECAP_VERSION.to_le_bytes());
     prefix[10..12].copy_from_slice(&flags.to_le_bytes());
     prefix[12..16].copy_from_slice(&(raw.len() as u32).to_le_bytes());
-    prefix[16..20].copy_from_slice(&fc.to_le_bytes());
-    prefix[20..24].copy_from_slice(&ec.to_le_bytes());
-    prefix[24..28].copy_from_slice(&sc.to_le_bytes());
-    prefix[28..32].copy_from_slice(&dc.to_le_bytes());
+    prefix[16..20].copy_from_slice(&frame_count.to_le_bytes());
+    prefix[20..24].copy_from_slice(&element_count.to_le_bytes());
+    prefix[24..28].copy_from_slice(&semantic_node_count.to_le_bytes());
+    prefix[28..32].copy_from_slice(&semantic_delta_count.to_le_bytes());
     let mut hasher = blake3::Hasher::new();
     hasher.update(&prefix);
-    hasher.update(&raw);
+    hasher.update(raw);
     let mut out = Vec::with_capacity(RUNECAP_HEADER_LEN + raw.len());
     out.extend_from_slice(&prefix);
     out.extend_from_slice(hasher.finalize().as_bytes());
-    out.extend_from_slice(&raw);
+    out.extend_from_slice(raw);
     out
 }
 
 /// Finds the earliest observed bad frame (matching `rune::rewind::capture::Runecap::first_bad_frame`)
 /// using true observed frame indices (`droppedOldestFrames + localIndex`) and filtering idle gaps.
-pub fn find_first_bad_frame(payload: &Value) -> Option<Value> {
-    let base_frame = payload["coverage"]["droppedOldestFrames"]
-        .as_u64()
-        .unwrap_or(0);
-    let frames_slice = payload["timelineFrames"].as_array().map(Vec::as_slice);
+pub fn find_first_bad_frame(payload: &RunecapPayload) -> Option<Value> {
+    let base_frame = payload.coverage.dropped_oldest_frames;
     let rel_ms_for = |obs_idx: u64| -> Value {
         obs_idx
             .checked_sub(base_frame)
             .and_then(|k| usize::try_from(k).ok())
-            .and_then(|k| frames_slice.and_then(|fs| fs.get(k)))
-            .and_then(|f| f.get(0))
-            .cloned()
-            .unwrap_or(Value::Null)
+            .and_then(|k| payload.frame_rel_ms.get(k))
+            .map_or(Value::Null, |ms| json!(ms))
     };
 
     let mut best: Option<(u64, Value)> = None;
@@ -383,95 +347,141 @@ pub fn find_first_bad_frame(payload: &Value) -> Option<Value> {
         }
     };
 
-    if let Some(frames) = frames_slice {
-        for (idx, frame) in frames.iter().enumerate() {
-            let rel_ms = frame.get(0).and_then(Value::as_f64);
-            let mut jump_ids = Vec::new();
-            if let Some(deltas) = frame.get(1).and_then(Value::as_array) {
-                for d in deltas {
-                    if d.get(2).and_then(Value::as_u64).unwrap_or(0) != 0
-                        && let Some(id) = d.get(0).and_then(Value::as_u64)
-                    {
-                        jump_ids.push(id);
-                    }
-                }
-            }
-            if !jump_ids.is_empty() {
-                let obs = base_frame.saturating_add(idx as u64);
-                consider(
-                    obs,
-                    json!({
-                        "frameIndex": obs,
-                        "relMs": rel_ms,
-                        "kind": "geometry_jump",
-                        "elementIds": jump_ids,
-                    }),
-                );
-                break;
-            }
-        }
-    }
-
-    if let Some(ivs) = payload["frameIntervals"].as_array() {
-        let samples: Vec<(u64, f64)> = ivs
-            .iter()
-            .filter_map(|pair| {
-                let fidx = pair.get(0).and_then(Value::as_u64)?;
-                let dt = pair
-                    .get(1)
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v >= 0.0)?;
-                Some((fidx, dt))
-            })
-            .collect();
-        let mut active: Vec<f64> = samples
-            .iter()
-            .map(|&(_, dt)| dt)
-            .filter(|&dt| dt < IDLE_GAP_THRESHOLD_MS)
-            .collect();
-        if !active.is_empty() {
-            active.sort_by(f64::total_cmp);
-            let median = active[active.len() / 2];
-            let threshold = (median * 2.5).max(25.0);
-            if let Some(&(frame_idx, dt)) = samples
-                .iter()
-                .filter(|&&(_, dt)| dt < IDLE_GAP_THRESHOLD_MS && dt > threshold)
-                .min_by_key(|&&(fidx, _)| fidx)
-            {
-                consider(
-                    frame_idx,
-                    json!({
-                        "frameIndex": frame_idx,
-                        "relMs": rel_ms_for(frame_idx),
-                        "kind": "frame_interval_spike",
-                        "intervalMs": dt,
-                        "medianMs": median,
-                    }),
-                );
-            }
-        }
-    }
-
-    if let Some(obs) = payload["perfObservations"].as_array()
-        && let Some(earliest) = obs
-            .iter()
-            .filter_map(|p| p["f"].as_u64().map(|f| (f, p)))
-            .min_by_key(|(f, _)| *f)
-    {
+    if let Some(jump) = &payload.first_jump {
+        let obs = base_frame.saturating_add(jump.local_frame as u64);
         consider(
-            earliest.0,
+            obs,
             json!({
-                "frameIndex": earliest.0,
-                "relMs": rel_ms_for(earliest.0),
+                "frameIndex": obs,
+                "relMs": jump.rel_ms,
+                "kind": "geometry_jump",
+                "elementIds": jump.element_ids,
+            }),
+        );
+    }
+
+    let mut active: Vec<f64> = payload
+        .frame_intervals
+        .iter()
+        .map(|&(_, dt)| dt)
+        .filter(|&dt| dt.is_finite() && dt >= 0.0 && dt < IDLE_GAP_THRESHOLD_MS)
+        .collect();
+    if !active.is_empty() {
+        active.sort_by(f64::total_cmp);
+        let median = active[active.len() / 2];
+        let threshold = (median * 2.5).max(25.0);
+        if let Some(&(frame_idx, dt)) = payload
+            .frame_intervals
+            .iter()
+            .filter(|&&(_, dt)| dt.is_finite() && dt < IDLE_GAP_THRESHOLD_MS && dt > threshold)
+            .min_by_key(|&&(fidx, _)| fidx)
+        {
+            consider(
+                frame_idx,
+                json!({
+                    "frameIndex": frame_idx,
+                    "relMs": rel_ms_for(frame_idx),
+                    "kind": "frame_interval_spike",
+                    "intervalMs": dt,
+                    "medianMs": median,
+                }),
+            );
+        }
+    }
+
+    if let Some(earliest) = payload
+        .perf_observations
+        .iter()
+        .min_by_key(|p| p.frame_index)
+    {
+        let obs_idx = u64::from(earliest.frame_index);
+        consider(
+            obs_idx,
+            json!({
+                "frameIndex": obs_idx,
+                "relMs": rel_ms_for(obs_idx),
                 "kind": "perf_observation",
-                "observationKind": earliest.1["k"],
-                "valueMs": earliest.1["ms"],
-                "detailCode": earliest.1["d"],
+                "observationKind": earliest.kind,
+                "valueMs": earliest.value_ms,
+                "detailCode": earliest.detail_code,
             }),
         );
     }
 
     best.map(|(_, v)| v)
+}
+
+/// Finds the first difference between two typed allowlisted semantic snapshots.
+pub fn first_semantic_diff_typed(
+    expected: &CliSemanticSnapshot,
+    actual: &CliSemanticSnapshot,
+) -> Option<SemanticDiff> {
+    let exp_map: BTreeMap<u32, &CliSemanticNode> =
+        expected.nodes.iter().map(|n| (n.id, n)).collect();
+    let act_map: BTreeMap<u32, &CliSemanticNode> =
+        actual.nodes.iter().map(|n| (n.id, n)).collect();
+
+    for (&id, &en) in &exp_map {
+        if !act_map.contains_key(&id) {
+            return Some(SemanticDiff {
+                expected_revision: expected.revision,
+                actual_revision: actual.revision,
+                kind: "removed".into(),
+                capture_id: u64::from(id),
+                static_name: en.static_name.clone(),
+                changed_fields: Vec::new(),
+                detail: format!("capture node #{id} present in expected snapshot is missing"),
+            });
+        }
+    }
+    for (&id, &an) in &act_map {
+        if !exp_map.contains_key(&id) {
+            return Some(SemanticDiff {
+                expected_revision: expected.revision,
+                actual_revision: actual.revision,
+                kind: "added".into(),
+                capture_id: u64::from(id),
+                static_name: an.static_name.clone(),
+                changed_fields: Vec::new(),
+                detail: format!("unexpected capture node #{id} added"),
+            });
+        }
+    }
+    for (&id, &an) in &act_map {
+        if let Some(&en) = exp_map.get(&id) {
+            let mut changed = Vec::new();
+            if en.parent != an.parent {
+                changed.push("parent".to_owned());
+            }
+            if en.role != an.role {
+                changed.push("role".to_owned());
+            }
+            if en.static_name != an.static_name {
+                changed.push("static_name".to_owned());
+            }
+            if en.rect_q != an.rect_q {
+                changed.push("rect".to_owned());
+            }
+            if en.opacity_q != an.opacity_q {
+                changed.push("opacity".to_owned());
+            }
+            if en.flags != an.flags {
+                changed.push("flags".to_owned());
+            }
+            if !changed.is_empty() {
+                return Some(SemanticDiff {
+                    expected_revision: expected.revision,
+                    actual_revision: actual.revision,
+                    kind: "updated".into(),
+                    capture_id: u64::from(id),
+                    static_name: an.static_name.clone(),
+                    detail: format!("capture node #{id} changed fields: {}", changed.join(", ")),
+                    changed_fields: changed,
+                });
+            }
+        }
+    }
+    None
 }
 
 /// Finds the first difference between two serialized allowlisted semantic snapshots.
@@ -547,13 +557,13 @@ pub fn first_semantic_diff(expected: &Value, actual: &Value) -> Option<SemanticD
     None
 }
 
-/// Formats an offline human-readable summary for `rune capture inspect`.
+/// Formats an offline human-readable summary for `rune capture inspect`, escaping control
+/// characters from untrusted file strings before printing to the terminal.
 pub fn format_inspect_summary(decoded: &DecodedRunecap) -> String {
     let p = &decoded.payload;
-    let id = &p["identity"];
-    let priv_ = &p["privacy"];
-    let cov = &p["coverage"];
-    let trunc = &p["truncation"];
+    let id = &p.identity;
+    let cov = &p.coverage;
+    let trunc = &p.truncation;
     let mut out = String::new();
     writeln!(
         out,
@@ -564,33 +574,33 @@ pub fn format_inspect_summary(decoded: &DecodedRunecap) -> String {
     writeln!(
         out,
         "  kind: {} | exact_replay_supported: {}",
-        p["captureKind"].as_str().unwrap_or("unknown"),
-        p["exactReplaySupported"].as_bool().unwrap_or(false)
+        escape_terminal_str(&p.capture_kind),
+        p.exact_replay_supported
     )
     .ok();
     writeln!(
         out,
         "  build: rune {} ({}/{}) build_id={}",
-        id["runeVersion"].as_str().unwrap_or("?"),
-        id["targetOs"].as_str().unwrap_or("?"),
-        id["targetArch"].as_str().unwrap_or("?"),
-        id["buildId"].as_str().unwrap_or("none")
+        escape_terminal_str(&id.rune_version),
+        escape_terminal_str(&id.target_os),
+        escape_terminal_str(&id.target_arch),
+        escape_terminal_str(id.build_id.as_deref().unwrap_or("none"))
     )
     .ok();
     writeln!(
         out,
         "  viewport: {}x{} pt @ {}x | frame {} | semantic revision {}",
-        id["viewportPt"][0],
-        id["viewportPt"][1],
-        id["deviceScale"],
-        id["presentedFrame"],
-        id["commitRevision"]
+        id.viewport_pt[0],
+        id.viewport_pt[1],
+        id.device_scale,
+        id.presented_frame,
+        id.commit_revision
     )
     .ok();
     writeln!(
         out,
         "  privacy: {} (strict_header={})",
-        priv_["mode"].as_str().unwrap_or("unknown"),
+        escape_terminal_str(&p.privacy.mode),
         decoded.header.is_privacy_strict()
     )
     .ok();
@@ -598,32 +608,45 @@ pub fn format_inspect_summary(decoded: &DecodedRunecap) -> String {
         out,
         "  truncated: {} (budget={} bytes, reasons={})",
         decoded.header.is_truncated(),
-        trunc["byteBudget"],
-        trunc["reasons"]
+        trunc.byte_budget,
+        escape_terminal_str(&json!(trunc.reasons).to_string())
     )
     .ok();
     writeln!(
         out,
         "  coverage: frames={}/{} (dropped_oldest={}), intervals={}/{}, semantic_nodes={}/{}, deltas={}/{}",
-        cov["retainedFrames"],
-        cov["observedFrames"],
-        cov["droppedOldestFrames"],
-        cov["retainedIntervals"],
-        cov["observedIntervals"],
-        cov["retainedSemanticNodes"],
-        cov["observedSemanticNodes"],
-        cov["retainedSemanticDeltas"],
-        cov["observedSemanticDeltas"]
+        cov.retained_frames,
+        cov.observed_frames,
+        cov.dropped_oldest_frames,
+        cov.retained_intervals,
+        cov.observed_intervals,
+        cov.retained_semantic_nodes,
+        cov.observed_semantic_nodes,
+        cov.retained_semantic_deltas,
+        cov.observed_semantic_deltas
     )
     .ok();
     match find_first_bad_frame(p) {
-        Some(bad) => writeln!(out, "  first_bad_frame: {bad}").ok(),
+        Some(bad) => writeln!(
+            out,
+            "  first_bad_frame: {}",
+            escape_terminal_str(&bad.to_string())
+        )
+        .ok(),
         None => writeln!(out, "  first_bad_frame: none detected").ok(),
     };
-    if let Some(uf) = p["unsupportedFeatures"].as_array()
-        && !uf.is_empty()
-    {
-        writeln!(out, "  unsupported_features: {}", Value::Array(uf.clone())).ok();
+    if !p.unsupported_features.is_empty() {
+        let uf_json: Vec<Value> = p
+            .unsupported_features
+            .iter()
+            .map(CliUnsupportedFeature::to_json)
+            .collect();
+        writeln!(
+            out,
+            "  unsupported_features: {}",
+            escape_terminal_str(&Value::Array(uf_json).to_string())
+        )
+        .ok();
     }
     out
 }
@@ -661,16 +684,22 @@ fn run_inspect(opts: &CaptureInspectArgs) -> Result<(), CliError> {
     let decoded = read_file(&opts.path)?;
     let first_bad = find_first_bad_frame(&decoded.payload);
     if opts.json {
+        let uf: Vec<Value> = decoded
+            .payload
+            .unsupported_features
+            .iter()
+            .map(CliUnsupportedFeature::to_json)
+            .collect();
         let out = json!({
             "version": decoded.header.version,
             "bytes": decoded.total_bytes,
             "privacyStrict": decoded.header.is_privacy_strict(),
             "truncated": decoded.header.is_truncated(),
-            "identity": decoded.payload["identity"],
-            "privacy": decoded.payload["privacy"],
-            "coverage": decoded.payload["coverage"],
-            "truncation": decoded.payload["truncation"],
-            "unsupportedFeatures": decoded.payload["unsupportedFeatures"],
+            "identity": decoded.payload.identity.to_json(),
+            "privacy": decoded.payload.privacy.to_json(),
+            "coverage": decoded.payload.coverage.to_json(),
+            "truncation": decoded.payload.truncation.to_json(),
+            "unsupportedFeatures": uf,
             "firstBadFrame": first_bad,
         });
         let text = serde_json::to_string_pretty(&out)
@@ -685,7 +714,7 @@ fn run_inspect(opts: &CaptureInspectArgs) -> Result<(), CliError> {
 fn run_diff(opts: &CaptureDiffArgs) -> Result<(), CliError> {
     let base = read_file(&opts.base)?;
     let other = read_file(&opts.other)?;
-    let diff = first_semantic_diff(&base.payload["semantic"], &other.payload["semantic"]);
+    let diff = first_semantic_diff_typed(&base.payload.semantic, &other.payload.semantic);
     if opts.json {
         let out = json!({
             "matched": diff.is_none(),
@@ -699,7 +728,9 @@ fn run_diff(opts: &CaptureDiffArgs) -> Result<(), CliError> {
     } else if let Some(d) = &diff {
         println!(
             "DIVERGED (expected rev {}, actual rev {}): {}",
-            d.expected_revision, d.actual_revision, d.detail
+            d.expected_revision,
+            d.actual_revision,
+            escape_terminal_str(&d.detail)
         );
     } else {
         println!("MATCHED: allowlisted semantic trees are identical.");

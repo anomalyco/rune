@@ -296,7 +296,9 @@ impl HeadlessInspectBridge {
             return;
         }
         reply.send_ok(json!({ "quitting": true }));
-        pool.handle_quit_request(crate::QuitReason::User, now_t);
+        if pool.handle_quit_request(crate::QuitReason::User, now_t) && !pool.quitting() {
+            pool.begin_quit(crate::QuitReason::User, now_t);
+        }
     }
 
     pub(super) fn poll_recordings(&mut self, pool: &mut WindowPool, now: Instant) {

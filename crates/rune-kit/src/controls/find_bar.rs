@@ -12,9 +12,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{
-    BoolHandler, ClipboardContent, Direction, EditLens, El, InputBudget, InputMode,
-    InputPasteHandler, Key, KeyEvent, KeyHandler, Mods, StateAccess, TextEdit, Tx, TxHandler, el,
-    row, text,
+    BoolHandler, ClipboardContent, Direction, EditLens, El, InputBudget, InputMode, InputPasteHandler, Key, KeyEvent,
+    KeyHandler, Mods, StateAccess, TextEdit, Tx, TxHandler, el, row, text,
 };
 
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit, State, TextInput, nonblank};
@@ -171,8 +170,7 @@ fn handle_bar_key_up(
     if pending_escape {
         return true;
     }
-    tx.focused().is_some()
-        && ((has_enter && is_step_enter(ev)) || (has_close && is_plain_escape(ev)))
+    tx.focused().is_some() && ((has_enter && is_step_enter(ev)) || (has_close && is_plain_escape(ev)))
 }
 
 #[derive(Default)]
@@ -203,21 +201,38 @@ struct Hooks {
     on_focus_change: Option<BoolHandler>,
 }
 
-fn icon_btn(
-    glyph: &'static rune::Icon,
-    size: ControlSize,
-    label: String,
-    shortcut: Option<String>,
-    disabled: bool,
-) -> IconButton {
-    let b = IconButton::new(glyph)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(size)
-        .label(label)
-        .disabled(disabled);
-    match shortcut {
-        Some(sc) => b.shortcut(sc),
-        None => b,
+macro_rules! find_bar_setters {
+    () => {};
+    ($(#[$m:meta])* [set] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p; self }
+        find_bar_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [flag] $f:ident => $field:ident; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self) -> Self { self.$field = true; self }
+        find_bar_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [some] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p); self }
+        find_bar_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [some_into] $f:ident($p:ident: impl Into<String>) => $($path:ident).+; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $p: impl Into<String>) -> Self { self.$($path).+ = Some($p.into()); self }
+        find_bar_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [val] $f:ident($($p:ident: $T:ty),+) => $field:ident = $e:expr; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $($p: $T),+) -> Self { self.$field = $e; self }
+        find_bar_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [hook $S:ident] $f:ident($T:ty) => $field:ident = $W:ident::$ctor:ident; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f<$S: 'static>(mut self, f: $T) -> Self { self.hooks.$field = Some($W::$ctor(f)); self }
+        find_bar_setters!($($rest)*);
+    };
+}
+
+fn apply_opt<T, V>(v: V, opt: Option<T>, f: impl FnOnce(V, T) -> V) -> V {
+    match opt {
+        Some(x) => f(v, x),
+        None => v,
     }
 }
 
@@ -291,82 +306,19 @@ impl FindBar {
             hooks: Hooks::default(),
         }
     }
-    /// Selects [`FindBarAppearance::Floating`] (default) or [`FindBarAppearance::Inline`].
-    pub fn appearance(mut self, appearance: FindBarAppearance) -> Self { self.appearance = appearance; self }
-    /// Width in points; `None` fills the parent (`w_full`). Defaults to `Some(340.0)` for
-    /// [`FindBarAppearance::Floating`] and `None` for [`FindBarAppearance::Inline`].
-    pub fn width(mut self, width: Option<f32>) -> Self { self.width = Some(width); self }
-    /// Control size for the bar's icon buttons and query input height (default [`ControlSize::Regular`]).
-    pub fn control_size(mut self, size: ControlSize) -> Self { self.control_size = size; self }
-    /// Reports the 0-based active match index and total match count.
-    ///
-    /// Empty queries hide the status readout. Non-empty queries display `Label::NoMatches`
-    /// (`"No matches"`) when `total == 0`, `Label::MatchCount(i + 1, total)` (clamped to `total`)
-    /// for `Some(i)`, and `Label::MatchCount(0, total)` for `None` when `total > 0`.
-    /// Previous/Next buttons are disabled while `total == 0`.
-    pub fn matches(mut self, active: Option<usize>, total: usize) -> Self { self.matches = Some((active, total)); self }
-    /// Overrides the formatted `role="status"` readout text (empty string hides it explicitly).
-    pub fn status_text(mut self, text: impl Into<String>) -> Self { self.labels.status_text = Some(text.into()); self }
-    /// Accessible name for the `role="search"` landmark (defaults to `rune::Label::Search(None)`).
-    pub fn label(mut self, label: impl Into<String>) -> Self { self.labels.label = Some(label.into()); self }
-    /// Placeholder text inside the search input (defaults to `rune::Label::Search(None)`).
-    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self { self.labels.placeholder = Some(placeholder.into()); self }
-    /// Accessible name specifically for the inner search input (falls back to `label`, `placeholder`,
-    /// then `rune::Label::Search(None)`).
-    pub fn input_label(mut self, label: impl Into<String>) -> Self { self.labels.input_label = Some(label.into()); self }
-    /// Accessible name for the Previous match button (defaults to `rune::Label::PreviousMatch`).
-    pub fn previous_label(mut self, label: impl Into<String>) -> Self { self.labels.previous = Some(label.into()); self }
-    /// Accessible name for the Next match button (defaults to `rune::Label::NextMatch`).
-    pub fn next_label(mut self, label: impl Into<String>) -> Self { self.labels.next = Some(label.into()); self }
-    /// Accessible name for the Close button (defaults to `rune::Label::Close`).
-    pub fn close_label(mut self, label: impl Into<String>) -> Self { self.labels.close = Some(label.into()); self }
-    /// Shortcut hint appended to the Previous button's hover tooltip (e.g. `"shift+enter"`).
-    pub fn previous_shortcut(mut self, shortcut: impl Into<String>) -> Self { self.labels.previous_shortcut = Some(shortcut.into()); self }
-    /// Shortcut hint appended to the Next button's hover tooltip (e.g. `"enter"`).
-    pub fn next_shortcut(mut self, shortcut: impl Into<String>) -> Self { self.labels.next_shortcut = Some(shortcut.into()); self }
-    /// Shortcut hint appended to the Close button's hover tooltip (e.g. `"escape"`).
-    pub fn close_shortcut(mut self, shortcut: impl Into<String>) -> Self { self.labels.close_shortcut = Some(shortcut.into()); self }
-    /// Whether to show the leading `k.glyph.search` icon inside the query input (default `true`).
-    pub fn show_search_icon(mut self, show: bool) -> Self { self.show_search_icon = show; self }
-    /// Key for the inner query [`TextInput`] wrapper (default `"query"`).
-    pub fn input_key(mut self, key: impl Into<String>) -> Self { self.input_key = Some(key.into()); self }
-    /// Marks the inner query input with [`TextInput::autofocus`].
-    pub fn autofocus(mut self) -> Self { self.autofocus = true; self }
-    /// Caps the query length in Unicode scalar values ([`TextInput::max_len`]).
-    pub fn max_len(mut self, n: usize) -> Self { self.max_len = Some(n); self }
-    /// Sets an explicit length budget on the query input ([`TextInput::input_budget`]).
-    pub fn input_budget(mut self, budget: InputBudget) -> Self { self.input_budget = Some(budget); self }
-    /// Text direction for the query input ([`TextInput::dir`]).
-    pub fn dir(mut self, dir: Direction) -> Self { self.dir = Some(dir); self }
-    /// Appends an app-specific control (e.g. match-case, whole-word, regex toggle) to the bar.
-    pub fn option(mut self, control: El) -> Self { self.options.push(control); self }
-    /// Appends multiple app-specific controls to the inline options slot.
-    pub fn options(mut self, controls: impl IntoIterator<Item = El>) -> Self { self.options.extend(controls); self }
-    crate::controls::state_setters!();
 
-    /// Mutable lens to the caller's query [`TextEdit`].
-    pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
-        self.hooks.lens = Some(EditLens::new(f));
+    /// Appends an app-specific control (e.g. match-case, whole-word, regex toggle) to the bar.
+    pub fn option(mut self, control: El) -> Self {
+        self.options.push(control);
         self
     }
-    /// Fallible [`Self::on_edit`]: returning `None` drops events and focus sync when the query
-    /// [`TextEdit`] is gone.
-    pub fn on_edit_opt<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static) -> Self {
-        self.hooks.lens = Some(EditLens::new_opt(f));
+
+    /// Appends multiple app-specific controls to the inline options slot.
+    pub fn options(mut self, controls: impl IntoIterator<Item = El>) -> Self {
+        self.options.extend(controls);
         self
     }
-    /// Called after an edit changes the query text.
-    pub fn on_change<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.hooks.on_change = Some(TxHandler::new(f));
-        self
-    }
-    /// Called with `true` for Next (`Enter` or Next button) and `false` for Previous
-    /// (`Shift+Enter` or Previous button). Consumes `Enter`/`Shift+Enter` key-down by default
-    /// (skipped while IME composition `preedit()` is active).
-    pub fn on_step<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.hooks.on_step = Some(BoolHandler::new(f));
-        self
-    }
+
     /// Overrides `Enter` (`true`) / `Shift+Enter` (`false`) key-down routing on the query input.
     /// Return `true` to consume (and swallow the matching `Enter` key-up) or `false` to propagate
     /// (e.g. when no match was found). Previous/Next button clicks still invoke [`Self::on_step`].
@@ -374,38 +326,83 @@ impl FindBar {
         self.hooks.on_enter = Some(Rc::new(move |s, forward, tx| f(s.downcast::<S>(), forward, tx)));
         self
     }
-    /// Called on the Close button press and bare `Escape` key-down inside the bar (non-repeating).
-    /// The bar stays non-modal; restore focus inside this callback as appropriate for the pane.
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.hooks.on_close = Some(TxHandler::new(f));
-        self
+
+    find_bar_setters! {
+        /// Selects [`FindBarAppearance::Floating`] (default) or [`FindBarAppearance::Inline`].
+        [set] appearance(appearance: FindBarAppearance) => appearance;
+        /// Width in points; `None` fills the parent (`w_full`). Defaults to `Some(340.0)` for
+        /// [`FindBarAppearance::Floating`] and `None` for [`FindBarAppearance::Inline`].
+        [some] width(width: Option<f32>) => width;
+        /// Control size for the bar's icon buttons and query input height (default [`ControlSize::Regular`]).
+        [set] control_size(size: ControlSize) => control_size;
+        /// Reports the 0-based active match index and total match count.
+        ///
+        /// Empty queries hide the status readout. Non-empty queries display `Label::NoMatches`
+        /// (`"No matches"`) when `total == 0`, `Label::MatchCount(i + 1, total)` (clamped to `total`)
+        /// for `Some(i)`, and `Label::MatchCount(0, total)` for `None` when `total > 0`.
+        /// Previous/Next buttons are disabled while `total == 0`.
+        [val] matches(active: Option<usize>, total: usize) => matches = Some((active, total));
+        /// Overrides the formatted `role="status"` readout text (empty string hides it explicitly).
+        [some_into] status_text(text: impl Into<String>) => labels.status_text;
+        /// Accessible name for the `role="search"` landmark (defaults to `rune::Label::Search(None)`).
+        [some_into] label(label: impl Into<String>) => labels.label;
+        /// Placeholder text inside the search input (defaults to `rune::Label::Search(None)`).
+        [some_into] placeholder(placeholder: impl Into<String>) => labels.placeholder;
+        /// Accessible name specifically for the inner search input (falls back to `label`, `placeholder`,
+        /// then `rune::Label::Search(None)`).
+        [some_into] input_label(label: impl Into<String>) => labels.input_label;
+        /// Accessible name for the Previous match button (defaults to `rune::Label::PreviousMatch`).
+        [some_into] previous_label(label: impl Into<String>) => labels.previous;
+        /// Accessible name for the Next match button (defaults to `rune::Label::NextMatch`).
+        [some_into] next_label(label: impl Into<String>) => labels.next;
+        /// Accessible name for the Close button (defaults to `rune::Label::Close`).
+        [some_into] close_label(label: impl Into<String>) => labels.close;
+        /// Shortcut hint appended to the Previous button's hover tooltip (e.g. `"shift+enter"`).
+        [some_into] previous_shortcut(shortcut: impl Into<String>) => labels.previous_shortcut;
+        /// Shortcut hint appended to the Next button's hover tooltip (e.g. `"enter"`).
+        [some_into] next_shortcut(shortcut: impl Into<String>) => labels.next_shortcut;
+        /// Shortcut hint appended to the Close button's hover tooltip (e.g. `"escape"`).
+        [some_into] close_shortcut(shortcut: impl Into<String>) => labels.close_shortcut;
+        /// Whether to show the leading `k.glyph.search` icon inside the query input (default `true`).
+        [set] show_search_icon(show: bool) => show_search_icon;
+        /// Key for the inner query [`TextInput`] wrapper (default `"query"`).
+        [some_into] input_key(key: impl Into<String>) => input_key;
+        /// Marks the inner query input with [`TextInput::autofocus`].
+        [flag] autofocus => autofocus;
+        /// Caps the query length in Unicode scalar values ([`TextInput::max_len`]).
+        [some] max_len(n: usize) => max_len;
+        /// Sets an explicit length budget on the query input ([`TextInput::input_budget`]).
+        [some] input_budget(budget: InputBudget) => input_budget;
+        /// Text direction for the query input ([`TextInput::dir`]).
+        [some] dir(dir: Direction) => dir;
+
+        /// Mutable lens to the caller's query [`TextEdit`].
+        [hook S] on_edit(impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) => lens = EditLens::new;
+        /// Fallible [`Self::on_edit`]: returning `None` drops events and focus sync when the query
+        /// [`TextEdit`] is gone.
+        [hook S] on_edit_opt(impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static) => lens = EditLens::new_opt;
+        /// Called after an edit changes the query text.
+        [hook S] on_change(impl Fn(&mut S, &mut Tx) + 'static) => on_change = TxHandler::new;
+        /// Called with `true` for Next (`Enter` or Next button) and `false` for Previous
+        /// (`Shift+Enter` or Previous button). Consumes `Enter`/`Shift+Enter` key-down by default
+        /// (skipped while IME composition `preedit()` is active).
+        [hook S] on_step(impl Fn(&mut S, bool, &mut Tx) + 'static) => on_step = BoolHandler::new;
+        /// Called on the Close button press and bare `Escape` key-down inside the bar (non-repeating).
+        /// The bar stays non-modal; restore focus inside this callback as appropriate for the pane.
+        [hook S] on_close(impl Fn(&mut S, &mut Tx) + 'static) => on_close = TxHandler::new;
+        /// Optional key-down interceptor on the query input; runs before built-in `Enter`/`Escape`.
+        [hook S] on_key(impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) => on_key = KeyHandler::new;
+        /// Optional key-up hook on the bar container; runs before matching `Enter`/`Escape` swallowing.
+        [hook S] on_key_up(impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) => on_key_up = KeyHandler::new;
+        /// Optional paste interceptor on the query input (`TextInput::on_input_paste`), e.g. to reject
+        /// file pastes. Return `true` to consume or `false` for default plain-text insertion.
+        [hook S] on_input_paste(impl Fn(&mut S, &ClipboardContent, &mut Tx) -> bool + 'static) => on_input_paste = InputPasteHandler::new;
+        /// Forwarded to [`TextInput::on_blur`] on the query input.
+        [hook S] on_blur(impl Fn(&mut S, &mut Tx) + 'static) => on_blur = TxHandler::new;
+        /// Forwarded to [`TextInput::on_focus_change`] on the query input.
+        [hook S] on_focus_change(impl Fn(&mut S, bool, &mut Tx) + 'static) => on_focus_change = BoolHandler::new;
     }
-    /// Optional key-down interceptor on the query input; runs before built-in `Enter`/`Escape`.
-    pub fn on_key<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.hooks.on_key = Some(KeyHandler::new(f));
-        self
-    }
-    /// Optional key-up hook on the bar container; runs before matching `Enter`/`Escape` swallowing.
-    pub fn on_key_up<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.hooks.on_key_up = Some(KeyHandler::new(f));
-        self
-    }
-    /// Optional paste interceptor on the query input (`TextInput::on_input_paste`), e.g. to reject
-    /// file pastes. Return `true` to consume or `false` for default plain-text insertion.
-    pub fn on_input_paste<S: 'static>(mut self, f: impl Fn(&mut S, &ClipboardContent, &mut Tx) -> bool + 'static) -> Self {
-        self.hooks.on_input_paste = Some(InputPasteHandler::new(f));
-        self
-    }
-    /// Forwarded to [`TextInput::on_blur`] on the query input.
-    pub fn on_blur<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.hooks.on_blur = Some(TxHandler::new(f));
-        self
-    }
-    /// Forwarded to [`TextInput::on_focus_change`] on the query input.
-    pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.hooks.on_focus_change = Some(BoolHandler::new(f));
-        self
-    }
+    crate::controls::state_setters!();
 
     /// Builds the find bar as a single `El`.
     pub fn build(self, k: &Kit) -> El {
@@ -444,25 +441,44 @@ impl FindBar {
             .placeholder(placeholder)
             .label(input_label)
             .state(self.state);
-        if self.show_search_icon { field = field.leading_icon(k.glyph.search).leading_icon_size(k.text_size(14.0)); }
-        if self.autofocus { field = field.autofocus(); }
-        if let Some(n) = self.max_len { field = field.max_len(n); }
-        if let Some(budget) = self.input_budget { field = field.input_budget(budget); }
-        if let Some(dir) = self.dir { field = field.dir(dir); }
+        if self.show_search_icon {
+            field = field.leading_icon(k.glyph.search).leading_icon_size(k.text_size(14.0));
+        }
+        if self.autofocus {
+            field = field.autofocus();
+        }
+        field = apply_opt(field, self.max_len, TextInput::max_len);
+        field = apply_opt(field, self.input_budget, TextInput::input_budget);
+        field = apply_opt(field, self.dir, TextInput::dir);
 
-        let mut prev = icon_btn(k.glyph.chevron_up, self.control_size, resolve(labels.previous, rune::Label::PreviousMatch), labels.previous_shortcut, step_disabled);
-        let mut next = icon_btn(k.glyph.chevron_down, self.control_size, resolve(labels.next, rune::Label::NextMatch), labels.next_shortcut, step_disabled);
-        let mut close = icon_btn(k.glyph.close, self.control_size, resolve(labels.close, rune::Label::Close), labels.close_shortcut, disabled);
+        let btn = |glyph, label: Option<String>, fallback, shortcut: Option<String>, off| {
+            let b = IconButton::new(glyph)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(self.control_size)
+                .label(resolve(label, fallback))
+                .disabled(off);
+            apply_opt(b, shortcut, IconButton::shortcut)
+        };
+        let mut prev = btn(
+            k.glyph.chevron_up,
+            labels.previous,
+            rune::Label::PreviousMatch,
+            labels.previous_shortcut,
+            step_disabled,
+        );
+        let mut next =
+            btn(k.glyph.chevron_down, labels.next, rune::Label::NextMatch, labels.next_shortcut, step_disabled);
+        let mut close = btn(k.glyph.close, labels.close, rune::Label::Close, labels.close_shortcut, disabled);
 
         let gate = (!disabled && (hooks.on_key.is_some() || hooks.on_key_up.is_some() || has_enter || has_close))
             .then(release_gate);
         let snapshot_composing = self.edit.preedit().is_some();
         if !disabled {
-            if let Some(lens) = &hooks.lens { field = field.on_edit_lens(lens.clone()); }
-            if let Some(change) = hooks.on_change { field = field.on_change_handler(change); }
-            if let Some(paste) = hooks.on_input_paste { field = field.on_input_paste_handler(paste); }
-            if let Some(blur) = hooks.on_blur { field = field.on_blur_handler(blur); }
-            if let Some(fc) = hooks.on_focus_change { field = field.on_focus_change_handler(fc); }
+            field = apply_opt(field, hooks.lens.clone(), TextInput::on_edit_lens);
+            field = apply_opt(field, hooks.on_change, TextInput::on_change_handler);
+            field = apply_opt(field, hooks.on_input_paste, TextInput::on_input_paste_handler);
+            field = apply_opt(field, hooks.on_blur, TextInput::on_blur_handler);
+            field = apply_opt(field, hooks.on_focus_change, TextInput::on_focus_change_handler);
             if let Some(gate) = gate.as_ref().filter(|_| hooks.on_key.is_some() || has_enter || has_close) {
                 let handlers = InputKeyHandlers {
                     gate: Rc::clone(gate),
@@ -473,20 +489,12 @@ impl FindBar {
                     on_step: hooks.on_step.clone(),
                     on_close: hooks.on_close.clone(),
                 };
-                field = field.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
-                    handlers.handle(s, ev, tx)
-                }));
+                field = field.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| handlers.handle(s, ev, tx)));
             }
-            if !step_disabled
-                && let Some(step) = hooks.on_step
-            {
+            if !step_disabled && let Some(step) = hooks.on_step {
                 let step_prev = step.clone();
-                prev = prev.on_press(TxHandler::from_erased(move |s, tx| {
-                    step_prev.call(s, false, tx);
-                }));
-                next = next.on_press(TxHandler::from_erased(move |s, tx| {
-                    step.call(s, true, tx);
-                }));
+                prev = prev.on_press(TxHandler::from_erased(move |s, tx| step_prev.call(s, false, tx)));
+                next = next.on_press(TxHandler::from_erased(move |s, tx| step.call(s, true, tx)));
             }
             if let Some(close_cb) = &hooks.on_close {
                 close = close.on_press(close_cb.clone());
@@ -521,7 +529,9 @@ impl FindBar {
 
         if !self.options.is_empty() {
             let mut opts = row().key("options").gap(2.0).center_y().children(self.options);
-            if disabled { opts = opts.disabled(true); }
+            if disabled {
+                opts = opts.disabled(true);
+            }
             bar = bar.child(opts);
         }
 
@@ -558,7 +568,9 @@ impl FindBar {
             if let (Some(close_cb), Some(key_gate)) = (hooks.on_close, gate.clone()) {
                 bar = bar.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                     if is_plain_escape(ev) {
-                        if !tx.key_repeat() { close_cb.call(s, tx); }
+                        if !tx.key_repeat() {
+                            close_cb.call(s, tx);
+                        }
                         note_escape_down(&key_gate);
                         return true;
                     }

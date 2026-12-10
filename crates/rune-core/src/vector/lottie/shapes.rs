@@ -12,7 +12,7 @@ use super::anim::{
     LowerCtx, TimeMap, parse_color_track, parse_path_track, parse_scalar_track, parse_vec2_track,
     path_track_vertex_count, path_vertex_count,
 };
-use super::compose::{parse_gradient_track, parse_transform};
+use super::compose::{gradient_heap_stop_units, parse_gradient_track, parse_transform};
 use super::limits::{LottieError, LottieWarningKind};
 use super::lower::find_group_transform;
 use super::parse::{field_array, field_bool, field_f32, field_i64, field_obj, field_str};
@@ -22,6 +22,8 @@ use super::super::scene::{MAX_GROUP_DEPTH, VectorGroup, VectorNode};
 use super::super::style::{VectorFill, VectorPaint, VectorStroke};
 use super::super::track::{Track, TrackKey};
 use super::super::transform::Transform2D;
+
+const MAX_DASH_ARRAY_LEN: usize = 256;
 
 #[derive(Clone)]
 pub(super) struct TrimSpec {
@@ -110,6 +112,7 @@ pub(super) fn lower_shape_items(
     if depth >= MAX_GROUP_DEPTH {
         return Ok(Vec::new());
     }
+    ctx.count_walk_steps(items.len())?;
 
     let mut group_trim: Option<TrimSpec> = inherited_trim.cloned();
     let mut round_radius: Option<Track<f32>> = None;
@@ -289,6 +292,7 @@ fn parse_stroke(
         .opacity(opacity);
 
     if let Some(dashes) = field_array(item, "d") {
+        ctx.count_walk_steps(dashes.len())?;
         let mut dash_array = Vec::new();
         let mut dash_offset: Option<Track<f32>> = None;
         for dv in dashes {
@@ -299,12 +303,18 @@ fn parse_stroke(
                 }
                 "d" | "g" => {
                     let v = parse_scalar_track(dobj.get("v"), 0.0, 1.0, time, ctx)?;
-                    dash_array.push(v.sample(0.0).max(0.0));
+                    if dash_array.len() < MAX_DASH_ARRAY_LEN {
+                        dash_array.push(v.sample(0.0).max(0.0));
+                    }
                 }
                 _ => {}
             }
         }
         if !dash_array.is_empty() {
+            let dash_units = dash_array.len() / 16;
+            if dash_units > 0 {
+                ctx.count_keyframes(dash_units)?;
+            }
             stroke = stroke.dash_array(dash_array);
             if let Some(off) = dash_offset {
                 stroke = stroke.dash_offset(off);
@@ -320,7 +330,11 @@ fn parse_stroke(
     Ok(stroke)
 }
 
-fn build_rect_origin_track(center: &Track<[f32; 2]>, size: &Track<[f32; 2]>) -> Track<[f32; 2]> {
+fn build_rect_origin_track(
+    center: &Track<[f32; 2]>,
+    size: &Track<[f32; 2]>,
+    max_keyframes: usize,
+) -> Track<[f32; 2]> {
     let eval = |t: f64| {
         let c = center.sample(t);
         let s = size.sample(t);
@@ -352,6 +366,7 @@ fn build_rect_origin_track(center: &Track<[f32; 2]>, size: &Track<[f32; 2]>) -> 
         .collect();
     times.sort_by(|a, b| a.total_cmp(b));
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+    times.truncate(max_keyframes);
     let keys: Vec<TrackKey<[f32; 2]>> =
         times.into_iter().map(|t| TrackKey::new(t, eval(t as f64))).collect();
     Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(eval(0.0)))
@@ -385,6 +400,32 @@ fn geom_cost(geom: &ShapeGeom) -> (usize, usize) {
     }
 }
 
+fn fill_copy_cost(fill: &VectorFill) -> usize {
+    let mut units = fill.opacity.key_count();
+    match &fill.paint {
+        VectorPaint::Solid(t) => units = units.saturating_add(t.key_count()),
+        VectorPaint::Gradient(t) => {
+            units = units
+                .saturating_add(t.key_count())
+                .saturating_add(gradient_heap_stop_units(t));
+        }
+    }
+    units
+}
+
+fn stroke_copy_cost(stroke: &VectorStroke) -> usize {
+    stroke
+        .color
+        .key_count()
+        .saturating_add(stroke.width.key_count())
+        .saturating_add(stroke.dash_offset.key_count())
+        .saturating_add(stroke.trim_start.key_count())
+        .saturating_add(stroke.trim_end.key_count())
+        .saturating_add(stroke.trim_offset.key_count())
+        .saturating_add(stroke.opacity.key_count())
+        .saturating_add(stroke.dash_array.len() / 16)
+}
+
 fn emit_painted_geoms(
     geoms: &mut [(usize, ShapeGeom, bool)],
     paint_idx: usize,
@@ -394,6 +435,11 @@ fn emit_painted_geoms(
     out: &mut Vec<VectorNode>,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<(), LottieError> {
+    let paint_cost = fill
+        .as_ref()
+        .map_or(0, fill_copy_cost)
+        .saturating_add(stroke.as_ref().map_or(0, stroke_copy_cost));
+    let mut paint_used = false;
     for (g_idx, geom, emitted) in geoms.iter_mut().rev() {
         if *g_idx >= paint_idx {
             continue;
@@ -408,7 +454,11 @@ fn emit_painted_geoms(
                 ctx.count_keyframes(keys)?;
             }
         }
+        if paint_used && paint_cost > 0 {
+            ctx.count_keyframes(paint_cost)?;
+        }
         *emitted = true;
+        paint_used = true;
         let mut shape = match &*geom {
             ShapeGeom::Path(track) => {
                 if track.is_constant() {
@@ -418,7 +468,7 @@ fn emit_painted_geoms(
                 }
             }
             ShapeGeom::Rect { center, size, radius } => {
-                let origin = build_rect_origin_track(center, size);
+                let origin = build_rect_origin_track(center, size, ctx.limits.max_keyframes);
                 let eff_radius = if radius.is_constant() && radius.sample(0.0) <= 0.0 {
                     round_radius.unwrap_or(radius)
                 } else {
@@ -448,6 +498,7 @@ fn emit_painted_geoms(
                     }
                     times.sort_by(|a, b| a.total_cmp(b));
                     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+                    times.truncate(ctx.limits.max_keyframes);
                     let keys: Vec<TrackKey<Transform2D>> = times
                         .into_iter()
                         .map(|t| {
@@ -537,26 +588,10 @@ fn add_subtree_cost(nodes: &[VectorNode], depth: usize, cost: &mut SubtreeCost) 
                     VectorGeometry::Area(_) => {}
                 }
                 if let Some(fill) = &s.fill {
-                    cost.keyframes = cost.keyframes.saturating_add(fill.opacity.key_count());
-                    match &fill.paint {
-                        VectorPaint::Solid(t) => {
-                            cost.keyframes = cost.keyframes.saturating_add(t.key_count());
-                        }
-                        VectorPaint::Gradient(t) => {
-                            cost.keyframes = cost.keyframes.saturating_add(t.key_count());
-                        }
-                    }
+                    cost.keyframes = cost.keyframes.saturating_add(fill_copy_cost(fill));
                 }
                 if let Some(stroke) = &s.stroke {
-                    cost.keyframes = cost
-                        .keyframes
-                        .saturating_add(stroke.color.key_count())
-                        .saturating_add(stroke.width.key_count())
-                        .saturating_add(stroke.dash_offset.key_count())
-                        .saturating_add(stroke.trim_start.key_count())
-                        .saturating_add(stroke.trim_end.key_count())
-                        .saturating_add(stroke.trim_offset.key_count())
-                        .saturating_add(stroke.opacity.key_count());
+                    cost.keyframes = cost.keyframes.saturating_add(stroke_copy_cost(stroke));
                 }
             }
         }
@@ -651,4 +686,108 @@ fn apply_repeater(
         out.push(VectorNode::Group(g));
     }
     Ok(out)
+}
+
+#[inline]
+fn track_heap_bytes<T>(track: &Track<T>) -> usize {
+    if track.as_constant().is_some() {
+        0
+    } else {
+        track.key_count().saturating_sub(1).saturating_mul(std::mem::size_of::<TrackKey<T>>())
+    }
+}
+
+fn gradient_heap_bytes(track: &Track<crate::shape::Gradient>) -> usize {
+    let stop_bytes = |n: usize| {
+        if n > 2 { n.saturating_mul(std::mem::size_of::<(f32, Color)>()) } else { 0 }
+    };
+    if let Some(g) = track.as_constant() {
+        return stop_bytes(g.stops().len());
+    }
+    let stops: usize = track
+        .iter_keys()
+        .map(|k| stop_bytes(k.value.stops().len()))
+        .fold(0usize, usize::saturating_add);
+    track_heap_bytes(track).saturating_add(stops)
+}
+
+/// Estimates retained CPU bytes across lowered [`VectorNode`] trees, including deep-cloned
+/// keyframe tracks, heap-allocated gradient stops, path vertices, and stroke dash arrays.
+pub(super) fn estimate_nodes_bytes(nodes: &[VectorNode], depth: usize) -> usize {
+    let mut total = nodes.len().saturating_mul(std::mem::size_of::<VectorNode>());
+    if depth >= MAX_GROUP_DEPTH {
+        return total;
+    }
+    for node in nodes {
+        match node {
+            VectorNode::Group(g) => {
+                total = total
+                    .saturating_add(g.name.as_ref().map_or(0, String::len))
+                    .saturating_add(track_heap_bytes(&g.transform))
+                    .saturating_add(track_heap_bytes(&g.opacity));
+                if let Some(clip) = &g.clip {
+                    total = total
+                        .saturating_add(track_heap_bytes(&clip.path))
+                        .saturating_add(path_track_vertex_count(&clip.path).saturating_mul(16));
+                }
+                if let Some(matte) = &g.matte {
+                    total = total
+                        .saturating_add(track_heap_bytes(&matte.path))
+                        .saturating_add(path_track_vertex_count(&matte.path).saturating_mul(16));
+                }
+                total = total.saturating_add(estimate_nodes_bytes(&g.children, depth + 1));
+            }
+            VectorNode::Shape(s) => {
+                total = total
+                    .saturating_add(s.name.as_ref().map_or(0, String::len))
+                    .saturating_add(track_heap_bytes(&s.transform))
+                    .saturating_add(track_heap_bytes(&s.opacity));
+                match &s.geometry {
+                    VectorGeometry::Path(p) => {
+                        total = total.saturating_add(path_vertex_count(p).saturating_mul(16));
+                    }
+                    VectorGeometry::Morph(m) => {
+                        total = total
+                            .saturating_add(m.vertex_count().saturating_mul(16))
+                            .saturating_add(m.key_count().saturating_mul(std::mem::size_of::<TrackKey<Path>>()));
+                    }
+                    VectorGeometry::Rect { origin, size, radii } => {
+                        total = total
+                            .saturating_add(track_heap_bytes(origin))
+                            .saturating_add(track_heap_bytes(size))
+                            .saturating_add(track_heap_bytes(radii));
+                    }
+                    VectorGeometry::Ellipse { center, radius } => {
+                        total = total
+                            .saturating_add(track_heap_bytes(center))
+                            .saturating_add(track_heap_bytes(radius));
+                    }
+                    VectorGeometry::Area(_) => {}
+                }
+                if let Some(fill) = &s.fill {
+                    total = total.saturating_add(track_heap_bytes(&fill.opacity));
+                    match &fill.paint {
+                        VectorPaint::Solid(t) => {
+                            total = total.saturating_add(track_heap_bytes(t));
+                        }
+                        VectorPaint::Gradient(t) => {
+                            total = total.saturating_add(gradient_heap_bytes(t));
+                        }
+                    }
+                }
+                if let Some(stroke) = &s.stroke {
+                    total = total
+                        .saturating_add(stroke.dash_array.len().saturating_mul(std::mem::size_of::<f32>()))
+                        .saturating_add(track_heap_bytes(&stroke.color))
+                        .saturating_add(track_heap_bytes(&stroke.width))
+                        .saturating_add(track_heap_bytes(&stroke.dash_offset))
+                        .saturating_add(track_heap_bytes(&stroke.trim_start))
+                        .saturating_add(track_heap_bytes(&stroke.trim_end))
+                        .saturating_add(track_heap_bytes(&stroke.trim_offset))
+                        .saturating_add(track_heap_bytes(&stroke.opacity));
+                }
+            }
+        }
+    }
+    total
 }

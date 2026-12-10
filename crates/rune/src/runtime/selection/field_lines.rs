@@ -355,9 +355,6 @@ impl RuntimeCore {
         Some(out)
     }
 }
-#[cfg(test)]
-#[path = "field_lines_tests.rs"]
-mod tests;
 
 #[cfg(test)]
 #[path = "input_visual_line_tests.rs"]

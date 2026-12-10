@@ -247,7 +247,10 @@ fn semantic_diff_and_stale_revision_action_rejection() {
         keys: vec!["secret-dynamic-key".into()],
     };
     tracker.observe(rt.core(), &allow_policy);
-    rt.update(|s, _| s.show_extra = false);
+    rt.update(|s, tx| {
+        s.show_extra = false;
+        tx.settle();
+    });
     rt.frame(1.0 / 60.0);
     tracker.observe(rt.core(), &allow_policy);
     rt.update(|s, _| s.show_extra = true);
@@ -338,6 +341,7 @@ fn capture_writer_persists_runecap_bytes_off_ui_thread() {
         };
         let out_path =
             std::env::temp_dir().join(format!("rune-capw-{}.runecap", std::process::id()));
+        std::fs::remove_file(&out_path).ok();
         let server = InspectServer::bind(&sock_path, true, Arc::new(|| {})).expect("bind");
         let writer = server.snap_writer().expect("writer");
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -381,6 +385,7 @@ fn capture_writer_persists_runecap_bytes_off_ui_thread() {
         assert_eq!(decoded.identity.presented_frame, 4);
         assert_eq!(decoded.identity.window_label, None);
         std::fs::remove_file(&out_path).ok();
+        drop(writer);
         drop(server);
         #[cfg(unix)]
         std::fs::remove_file(&sock_path).ok();

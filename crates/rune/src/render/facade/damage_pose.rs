@@ -9,6 +9,7 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     #[inline]
     pub(crate) fn release_damage_retained(&mut self) {
         self.core.release_damage_retained();
@@ -32,6 +33,7 @@ impl Renderer {
         );
     }
 
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn arm_cycle(
@@ -108,6 +110,7 @@ impl Renderer {
         self.core.can_present_whole_as_partial(present, size)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn draw_armed(
         &self,
@@ -127,6 +130,7 @@ impl Renderer {
             .note_armed_dirty_image(instances, first_dirty_image);
     }
 
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "android")), allow(dead_code))]
     #[inline]
     pub(crate) fn before_submit(&self, encoder: &mut wgpu::CommandEncoder) {
         self.core.before_submit(encoder);
@@ -174,6 +178,7 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn prune_images(&mut self, images: &ImageAtlas) -> bool {
         self.core.prune_images(images)
@@ -241,11 +246,13 @@ impl Renderer {
         self.core.build_surfaces(device, draws, done);
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn surfaces_pending(&self) -> bool {
         self.core.surfaces_pending()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn element_shaders_pending(&self) -> bool {
         self.core.element_shaders_pending()
@@ -380,6 +387,7 @@ impl Renderer {
         self.core.compile_pinned_now(device, kind)
     }
 
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
     #[inline]
     pub(crate) fn wait_pinned(&mut self) {
         self.core.wait_pinned();
@@ -522,6 +530,7 @@ impl Renderer {
         self.core.can_execute_pose_plan(plan)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn arm_pose_ui(
@@ -540,6 +549,7 @@ impl Renderer {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn draw_pose_only(
         &mut self,

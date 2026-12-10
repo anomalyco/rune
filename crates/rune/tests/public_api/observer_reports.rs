@@ -1,6 +1,6 @@
 //! `El::on_layout`, `El::on_drawn_layout` and `El::on_visible` as an element comes, changes,
 //! leaves at once, comes back and fades out.
-use crate::{Env, Runtime, Transition, col, el};
+use rune::{Env, Runtime, Transition, col, el};
 
 #[derive(Default)]
 struct S {
@@ -10,7 +10,7 @@ struct S {
     log: Vec<String>,
 }
 
-fn view(s: &S, _: &mut crate::Cx<S>) -> crate::El {
+fn view(s: &S, _: &mut rune::Cx<S>) -> rune::El {
     let mut root = col().w_full().h_full().child(el().key("top").w_full().h(s.top));
     if s.show {
         let mut card = el().key("card").w(100.0).h(40.0)
@@ -65,7 +65,7 @@ fn reports_follow_an_element_in_through_changes_and_out() {
 
 #[test]
 fn headless_timer_split_delivers_layout_reports_in_order() {
-    use crate::{Cx, El, Tx};
+    use rune::{Cx, El, Tx};
     use std::time::Duration;
 
     #[derive(Default)]
@@ -126,7 +126,7 @@ fn headless_timer_split_delivers_layout_reports_in_order() {
 
 #[test]
 fn headless_timer_split_preserves_visibility_layout_order_and_delays_input() {
-    use crate::{Cx, El, Tx};
+    use rune::{Cx, El, Tx};
     use std::time::Duration;
 
     #[derive(Default)]
@@ -220,7 +220,7 @@ fn headless_timer_split_preserves_visibility_layout_order_and_delays_input() {
 
 #[test]
 fn headless_coarse_step_with_multiple_timers_keeps_layout_reports_monotonic() {
-    use crate::{Cx, El, Tx};
+    use rune::{Cx, El, Tx};
     use std::time::Duration;
 
     struct State {

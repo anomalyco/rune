@@ -9,7 +9,7 @@
 # long editable fields past Rune's 64 KiB TextRun threshold on demand via src/long_text.rs). Run it when AccessKit is bumped, then build:
 # a patch that no longer applies fails
 # here, and the change goes back in by hand. If upstream AccessKit takes the change, delete
-# vendor/accesskit_atspi_common and its `[patch.crates-io]` entry instead.
+# vendor/accesskit_atspi_common and point `vendor/accesskit_unix/Cargo.toml` back at the crates.io release instead.
 # Usage: scripts/vendor-accesskit-atspi-common.sh <version>     e.g. scripts/vendor-accesskit-atspi-common.sh 0.21.1
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
