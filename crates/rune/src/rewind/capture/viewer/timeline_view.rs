@@ -106,6 +106,7 @@ fn build_dual_track(loaded: &LoadedViewer, w: f32, actions: &ViewerActions<'_>) 
     );
 
     let act_top = INTERVAL_LANE_H + 4.0;
+    let log_full = (1.0 + FULL_MOVE_PT).ln();
     for b in 0..bins {
         let start = b * len / bins;
         let end = ((b + 1) * len / bins).max(start + 1).min(len);
@@ -155,7 +156,7 @@ fn build_dual_track(loaded: &LoadedViewer, w: f32, actions: &ViewerActions<'_>) 
         }
 
         if most_move > 0.0 || has_jump {
-            let level = ((1.0 + most_move).ln() / (1.0 + FULL_MOVE_PT).ln()).clamp(0.10, 1.0);
+            let level = ((1.0 + most_move).ln() / log_full).clamp(0.10, 1.0);
             let h = 2.0 + (ACTIVITY_LANE_H - 4.0) * level;
             let color = if has_jump {
                 jump_color()
@@ -234,16 +235,23 @@ fn build_transport_bar(loaded: &LoadedViewer, actions: &ViewerActions<'_>) -> El
             .timeline_frames
             .get(loaded.frame)
             .map_or(0.0, |f| f.rel_ms);
-        let dt_str = match analysis.frame_interval_ms(loaded.frame) {
-            Some(ms) if ms >= IDLE_GAP_THRESHOLD_MS => format!("idle {ms:.0} ms"),
-            Some(ms) => format!("dt {ms:.2} ms"),
-            None => "dt —".to_owned(),
-        };
-        format!(
-            "frame {}/{}  ·  obs #{obs}  ·  {rel_ms:+.1} ms  ·  {dt_str}",
-            loaded.frame + 1,
-            count
-        )
+        match analysis.frame_interval_ms(loaded.frame) {
+            Some(ms) if ms >= IDLE_GAP_THRESHOLD_MS => format!(
+                "frame {}/{}  ·  obs #{obs}  ·  {rel_ms:+.1} ms  ·  idle {ms:.0} ms",
+                loaded.frame + 1,
+                count
+            ),
+            Some(ms) => format!(
+                "frame {}/{}  ·  obs #{obs}  ·  {rel_ms:+.1} ms  ·  dt {ms:.2} ms",
+                loaded.frame + 1,
+                count
+            ),
+            None => format!(
+                "frame {}/{}  ·  obs #{obs}  ·  {rel_ms:+.1} ms  ·  dt —",
+                loaded.frame + 1,
+                count
+            ),
+        }
     };
 
     row()

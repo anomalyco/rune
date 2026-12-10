@@ -38,12 +38,13 @@ pub(crate) fn view(clip: &Clip, frame: usize, sel: Range<usize>, w: f32, bind_dr
         track = track.child(el().key("rewind-selection").absolute(x_of(sel.start), 0.0).size((x_of(sel.end) - x_of(sel.start)).max(1.0), TRACK_H)
             .fill(Color::WHITE.alpha(0.1)));
     }
+    let log_full = (1.0 + FULL).ln();
     for b in 0..bins {
         let frames = bin(len, bins, b);
         let most = frames.clone().map(|k| clip.activity(k)).fold(0.0f32, f32::max);
         if most <= 0.0 { continue; }
         let jump = frames.clone().any(|k| clip.has_jump(k));
-        let level = ((1.0 + most).ln() / (1.0 + FULL).ln()).clamp(0.08, 1.0);
+        let level = ((1.0 + most).ln() / log_full).clamp(0.08, 1.0);
         let h = 3.0 + (TRACK_H - 6.0) * level;
         let color = if jump { jump_color() } else { moved_color().alpha(0.35 + 0.65 * level) };
         track = track.child(el().key(format!("rewind-bin-{b}")).absolute(b as f32 * pitch, TRACK_H - 3.0 - h).size((pitch - 1.0).max(1.0), h)

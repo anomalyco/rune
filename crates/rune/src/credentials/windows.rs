@@ -6,6 +6,8 @@
 //! accounts can coexist under one service. `CredWriteW` replaces a target whole or not at all.
 #![allow(unsafe_code)]
 
+use std::fmt::Write as _;
+
 use super::{Credential, CredentialError};
 
 /// Win32 `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2,560 bytes).
@@ -34,17 +36,29 @@ pub(super) fn account_target_name(service: &str, account: &str) -> String {
     hasher.update(account.as_bytes());
     let hex = hasher.finalize().to_hex();
     let tag = &hex.as_str()[..32];
-    format!("rune:acct:{}:{service}:{account}#{tag}", service.len())
+    let mut out = String::with_capacity(
+        "rune:acct:::#".len() + 20 + service.len() + account.len() + tag.len(),
+    );
+    write!(out, "rune:acct:{}:{service}:{account}#{tag}", service.len()).ok();
+    out
 }
 
 /// Encodes `s` as NUL-terminated UTF-16 and checks that its length (including the NUL terminator,
 /// matching the Win32 Credential Manager RPC buffer bounds `CRED_MAX_GENERIC_TARGET_NAME_LENGTH`
 /// and `CRED_MAX_USERNAME_LENGTH`) fits in `max_units_with_nul`.
 pub(super) fn encode_wide(s: &str, max_units_with_nul: usize) -> Result<Vec<u16>, CredentialError> {
-    let wide: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
-    if wide.len() > max_units_with_nul {
+    if max_units_with_nul == 0 {
         return Err(CredentialError::Invalid);
     }
+    let cap = s.len().saturating_add(1).min(max_units_with_nul);
+    let mut wide = Vec::with_capacity(cap);
+    for unit in s.encode_utf16() {
+        if wide.len() + 1 >= max_units_with_nul {
+            return Err(CredentialError::Invalid);
+        }
+        wide.push(unit);
+    }
+    wide.push(0);
     Ok(wide)
 }
 

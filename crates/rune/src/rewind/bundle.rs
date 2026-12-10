@@ -62,31 +62,39 @@ impl Clip {
         for (id, shot) in self.before(first) {
             state[id as usize] = Some(shot);
         }
+        let (mut metas, mut elems, mut gone) = (String::new(), String::new(), String::new());
         for k in range {
             for c in self.changes(k) { state[c.id as usize] = c.after; }
-            let mut line = String::new();
-            write!(line, r#"{{"t":{:.3},"n":1"#, (self.time(k) - start_t) * 1000.0).ok();
-            let (mut metas, mut elems, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+            metas.clear();
+            elems.clear();
+            gone.clear();
             for (i, now) in state.iter().enumerate() {
                 if *now == last[i] { continue; }
                 match now {
                     Some(s) => {
                         if !described[i] {
                             described[i] = true;
-                            metas.push(format!(r#"{{"id":{},"cls":"rune","nm":{},"host":"rune"}}"#, i + 1, json_str(&self.names[i])));
+                            if !metas.is_empty() { metas.push(','); }
+                            write!(metas, r#"{{"id":{},"cls":"rune","nm":"#, i + 1).ok();
+                            write_json_str(&mut metas, &self.names[i]);
+                            metas.push_str(r#","host":"rune"}"#);
                         }
                         let [x, y, w, h] = s.rect;
-                        elems.push(format!("[{},{x},{y},{w},{h},{},0,0]", i + 1, s.opacity));
+                        if !elems.is_empty() { elems.push(','); }
+                        write!(elems, "[{},{x},{y},{w},{h},{},0,0]", i + 1, s.opacity).ok();
                     }
-                    None => gone.push((i + 1).to_string()),
+                    None => {
+                        if !gone.is_empty() { gone.push(','); }
+                        write!(gone, "{}", i + 1).ok();
+                    }
                 }
                 last[i] = *now;
             }
-            if !metas.is_empty() { write!(line, r#","m":[{}]"#, metas.join(",")).ok(); }
-            if !elems.is_empty() { write!(line, r#","e":[{}]"#, elems.join(",")).ok(); }
-            if !gone.is_empty() { write!(line, r#","g":[{}]"#, gone.join(",")).ok(); }
-            line.push('}');
-            writeln!(out, "{line}")?;
+            write!(out, r#"{{"t":{:.3},"n":1"#, (self.time(k) - start_t) * 1000.0)?;
+            if !metas.is_empty() { write!(out, r#","m":[{metas}]"#)?; }
+            if !elems.is_empty() { write!(out, r#","e":[{elems}]"#)?; }
+            if !gone.is_empty() { write!(out, r#","g":[{gone}]"#)?; }
+            writeln!(out, "}}")?;
         }
         out.flush()
     }
@@ -133,17 +141,25 @@ impl Clip {
     }
 
     fn summary_text(&self, range: Range<usize>, note: &str, changes: &[Vec<Change>], tiles: &[usize]) -> String {
-        let mut s = String::from("# Rewind clip\n\n");
+        let mut s = String::with_capacity(512);
+        s.push_str("# Rewind clip\n\n");
         if !note.trim().is_empty() { writeln!(s, "> {}\n", note.trim().replace('\n', "\n> ")).ok(); }
         let hz = (1.0 / self.frame_interval()).round();
         writeln!(s, "Frames {}–{} of {} ({:.2} s to {:.2} s before the freeze, {} frames at {hz} Hz), window {}×{} pt.\n",
             range.start, range.end.saturating_sub(1), self.len(), self.time(range.start), self.time(range.end.saturating_sub(1)),
             range.len(), self.viewport.0, self.viewport.1).ok();
-        let jumps: Vec<String> = range.clone().zip(changes).flat_map(|(k, cs)| {
-            cs.iter().filter(|c| c.jump).map(move |c| format!("- frame {k} ({:.2} s): {}", self.time(k), c.label()))
-        }).collect();
-        if !jumps.is_empty() {
-            writeln!(s, "## Jumps\n\nMoved much further in one frame than in the frames either side.\n\n{}\n", jumps.join("\n")).ok();
+        let mut has_jumps = false;
+        for (k, cs) in range.clone().zip(changes) {
+            for c in cs.iter().filter(|c| c.jump) {
+                if !has_jumps {
+                    has_jumps = true;
+                    s.push_str("## Jumps\n\nMoved much further in one frame than in the frames either side.\n\n");
+                }
+                writeln!(s, "- frame {k} ({:.2} s): {}", self.time(k), c.label()).ok();
+            }
+        }
+        if has_jumps {
+            s.push('\n');
         }
         // Per element: how many frames it changed in, and its largest single-frame move.
         let mut most: Vec<(u32, usize, f32, usize, String)> = Vec::new();
@@ -164,8 +180,12 @@ impl Clip {
             }
             writeln!(s).ok();
         }
-        writeln!(s, "## Files\n\n- `trace.jsonl`: every element's rect and opacity per frame, motion-lint's format (`motion-lint analyze trace.jsonl`).\n- `contact.png`: frames {} drawn from the recorded rects, left to right. Grey: on screen. Yellow: changed in that frame, its old place dimmer. Red: jumped.",
-            tiles.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")).ok();
+        s.push_str("## Files\n\n- `trace.jsonl`: every element's rect and opacity per frame, motion-lint's format (`motion-lint analyze trace.jsonl`).\n- `contact.png`: frames ");
+        for (i, k) in tiles.iter().enumerate() {
+            if i > 0 { s.push_str(", "); }
+            write!(s, "{k}").ok();
+        }
+        s.push_str(" drawn from the recorded rects, left to right. Grey: on screen. Yellow: changed in that frame, its old place dimmer. Red: jumped.\n");
         s
     }
 }
@@ -204,8 +224,8 @@ impl Canvas<'_> {
     }
 }
 
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn write_json_str(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
     out.push('"');
     for c in s.chars() {
         match c {
@@ -216,5 +236,4 @@ fn json_str(s: &str) -> String {
         }
     }
     out.push('"');
-    out
 }
