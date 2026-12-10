@@ -270,11 +270,7 @@ impl Script {
         self.inner.metrics.get()
     }
 
-    /// Shrinks host-side scratch tables, drops any idle prewarmed spare VM (unless a watched
-    /// reload is currently compiling or ready to apply), releases remaining cached `.psbc`
-    /// `CompiledModule` slots, and clears thread-local render/object pools without running a full
-    /// stop-the-world JS garbage collection cycle.
-    pub fn trim_idle(&self) {
+    fn trim_with_gc(&self, full_gc: bool) {
         self.inner.trim_host_buffers();
         if let Some(vm) = self.inner.vm.try_borrow().ok().and_then(|vm| vm.clone())
             && let Ok(mut session) = vm.session.try_borrow_mut()
@@ -288,26 +284,35 @@ impl Script {
             {
                 loader.trim();
             }
+            if full_gc {
+                session.collect_garbage();
+            } else {
+                session.trim_idle();
+            }
         }
         crate::ui::clear_arena_pool();
         crate::bridge::clear_obj_entries_pool();
+        psychoscript::trim_thread_caches();
+    }
+
+    /// Shrinks host-side scratch tables, drops any idle prewarmed spare VM (unless a watched
+    /// reload is currently compiling or ready to apply), releases remaining cached `.psbc`
+    /// `CompiledModule` slots, invokes [`psychoscript::LiveSession::trim_idle`] on the live VM,
+    /// clears thread-local render/object pools, and releases the calling thread's PsychoScript
+    /// compiler arena and JSON scratch via [`psychoscript::trim_thread_caches`].
+    pub fn trim_idle(&self) {
+        self.trim_with_gc(false);
     }
 
     /// Runs a full garbage collection cycle (`GcShrinkMode::Full` inside `psychoscript`), trims
-    /// host-side scratch tables, and releases any remaining cached `.psbc` `CompiledModule` slots
-    /// on the installed bundle (call from `App::on_rest`). Also disposes and drops any idle
-    /// prewarmed spare VM from [`Script::prewarm`] unless a watched reload is currently compiling
-    /// or ready to apply.
-    ///
-    /// Note: pinned `psychoscript` runs `GcShrinkMode::Idle` incrementally on `LiveSession::enter`
-    /// exit and does not expose a separate public `gc_idle` method on `LiveSession`.
+    /// host-side scratch tables, releases any remaining cached `.psbc` `CompiledModule` slots on
+    /// the installed bundle, clears thread-local render/object pools, and releases the calling
+    /// thread's PsychoScript compiler arena and JSON scratch via
+    /// [`psychoscript::trim_thread_caches`] (call from `App::on_rest`). Also disposes and drops
+    /// any idle prewarmed spare VM from [`Script::prewarm`] unless a watched reload is currently
+    /// compiling or ready to apply.
     pub fn collect_garbage(&self) {
-        self.trim_idle();
-        if let Some(vm) = self.inner.vm.try_borrow().ok().and_then(|vm| vm.clone())
-            && let Ok(mut session) = vm.session.try_borrow_mut()
-        {
-            session.collect_garbage();
-        }
+        self.trim_with_gc(true);
     }
 
     /// Live reachable heap bytes held by the VM.
@@ -785,3 +790,7 @@ mod reduced_motion_tests;
 #[cfg(test)]
 #[path = "router_tests.rs"]
 mod router_tests;
+
+#[cfg(test)]
+#[path = "retained_tests.rs"]
+mod retained_tests;
