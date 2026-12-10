@@ -273,7 +273,11 @@ pub(super) fn unpack_video_frame(
                     width: caps.width,
                     height: caps.height,
                     format: Format::Bgra,
-                    color: ColorInfo::default(),
+                    color: ColorInfo {
+                        matrix: Matrix::Bt709,
+                        transfer: caps.color.transfer,
+                        gamut: caps.color.gamut,
+                    },
                     planes: [bgra, Vec::new()],
                 })
             }
@@ -330,7 +334,8 @@ fn copy_plane_rows(
     Ok(out)
 }
 
-/// Converts an odd-dimension NV12 frame into packed sRGB BGRA.
+/// Converts an odd-dimension NV12 frame into packed BGRA, preserving the stream's transfer curve
+/// and color gamut.
 fn odd_nv12_to_bgra(
     data: &[u8],
     y_plane: &PlaneLayout,

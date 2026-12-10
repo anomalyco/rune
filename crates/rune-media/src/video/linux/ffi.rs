@@ -12,7 +12,8 @@ use super::abi::{
     GST_FORMAT_TIME, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED,
     GST_MESSAGE_EOS, GST_MESSAGE_ERROR, GST_SEEK_FLAG_ACCURATE, GST_SEEK_FLAG_FLUSH,
     GST_SEEK_FLAG_KEY_UNIT, GST_SEEK_TYPE_NONE, GST_SEEK_TYPE_SET, GST_STREAM_TYPE_AUDIO, GValue,
-    GstApi, GstBuffer, GstMapInfo, GstMessage, GstState, GstStateChange, has_property, take_gerror,
+    GstApi, GstBuffer, GstMapInfo, GstMessage, GstState, GstStateChange, GstVideoMeta,
+    has_property, take_gerror,
 };
 use super::caps::{
     GstPixelFormat, NegotiatedCaps, PlaneLayout, default_plane_layouts, parse_colorimetry,
@@ -423,15 +424,16 @@ unsafe extern "C" fn on_appsrc_need_data(
         let remaining = usize::try_from(total - pos).unwrap_or(APPSRC_MAX_CHUNK);
         let mut buf = vec![0u8; want.min(remaining)];
         let read = match ctx.stream.read_at(pos, &mut buf) {
-            Ok(n) if n > 0 => n,
+            Ok(n) if n > 0 => n.min(buf.len()),
             _ => {
                 // SAFETY: `appsrc` is a live `GstAppSrc*`.
                 let _flow = unsafe { (ctx.api.gst_app_src_end_of_stream)(appsrc) };
                 return;
             }
         };
-        // SAFETY: allocates a `GstBuffer` of `read` bytes, fills it, and transfers ownership to
-        // `gst_app_src_push_buffer` (which unrefs the buffer even on non-OK flow returns).
+        // SAFETY: `read <= buf.len()`; allocates a `GstBuffer` of `read` bytes, fills it from
+        // `buf[..read]`, and transfers ownership to `gst_app_src_push_buffer` (which unrefs the
+        // buffer even on non-OK flow returns).
         unsafe {
             let gst_buf = (ctx.api.gst_buffer_new_allocate)(ptr::null_mut(), read, ptr::null_mut());
             if gst_buf.is_null() {
@@ -742,9 +744,20 @@ fn read_plane_layouts(
     caps: &NegotiatedCaps,
     buf_len: usize,
 ) -> Result<([PlaneLayout; 2], usize), String> {
-    // SAFETY: `buf_ptr` is a live `GstBuffer*`; `gst_buffer_get_video_meta` returns NULL or a
-    // borrowed `GstVideoMeta*`.
-    let meta = unsafe { (api.gst_buffer_get_video_meta)(buf_ptr) };
+    let Some(video_meta_api_get_type) = api.gst_video_meta_api_get_type else {
+        return default_plane_layouts(caps, buf_len);
+    };
+    // SAFETY: `gst_video_meta_api_get_type` returns `GST_VIDEO_META_API_TYPE`, and `buf_ptr` is
+    // a live `GstBuffer*`; `gst_buffer_get_meta` returns NULL or a borrowed `GstVideoMeta*`
+    // whose first field is `GstMeta`.
+    let meta = unsafe {
+        let api_type = video_meta_api_get_type();
+        if api_type == 0 {
+            ptr::null_mut()
+        } else {
+            (api.gst_buffer_get_meta)(buf_ptr, api_type).cast::<GstVideoMeta>()
+        }
+    };
     if meta.is_null() {
         return default_plane_layouts(caps, buf_len);
     }

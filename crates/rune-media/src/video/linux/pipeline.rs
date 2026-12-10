@@ -501,7 +501,6 @@ fn run_worker(
         }
 
         if cmd_gen != run.applied_gen || pending_seek.is_some() {
-            run.applied_gen = cmd_gen;
             if want_muted != run.applied_muted {
                 pipe.playbin.set_bool_prop(c"mute", want_muted);
                 run.applied_muted = want_muted;
@@ -511,6 +510,7 @@ fn run_worker(
                 run.applied_volume = want_volume;
             }
             if run.ready {
+                run.applied_gen = cmd_gen;
                 if let Some(seek) = pending_seek {
                     let ok = pipe.playbin.seek(f64::from(seek.rate), secs_to_gst_ns(seek.at), seek.exact);
                     if ok {

@@ -265,6 +265,7 @@ pub(super) struct GstApi {
         unsafe extern "C" fn(*mut c_void, usize, *const c_void, usize) -> usize,
     pub(super) gst_buffer_map: unsafe extern "C" fn(*mut c_void, *mut GstMapInfo, c_int) -> c_int,
     pub(super) gst_buffer_unmap: unsafe extern "C" fn(*mut c_void, *mut GstMapInfo),
+    pub(super) gst_buffer_get_meta: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void,
 
     // libgstapp-1.0.so.0
     pub(super) gst_app_sink_set_caps: unsafe extern "C" fn(*mut c_void, *const c_void),
@@ -278,8 +279,8 @@ pub(super) struct GstApi {
     pub(super) gst_app_src_push_buffer: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
     pub(super) gst_app_src_end_of_stream: unsafe extern "C" fn(*mut c_void) -> c_int,
 
-    // libgstvideo-1.0.so.0
-    pub(super) gst_buffer_get_video_meta: unsafe extern "C" fn(*mut c_void) -> *mut GstVideoMeta,
+    // libgstvideo-1.0.so.0 (optional; falls back to default plane layouts when unavailable)
+    pub(super) gst_video_meta_api_get_type: Option<unsafe extern "C" fn() -> usize>,
 }
 
 static GST_API: OnceLock<Result<GstApi, String>> = OnceLock::new();
@@ -349,7 +350,7 @@ fn load_and_init_api() -> Result<GstApi, String> {
     let gobj = dlopen_library(c"libgobject-2.0.so.0")?;
     let gst = dlopen_library(c"libgstreamer-1.0.so.0")?;
     let gstapp = dlopen_library(c"libgstapp-1.0.so.0")?;
-    let gstvideo = dlopen_library(c"libgstvideo-1.0.so.0")?;
+    let gstvideo = dlopen_library(c"libgstvideo-1.0.so.0").ok();
 
     // SAFETY: each handle was loaded from its matching soname above and every function pointer
     // signature matches the stable GLib 2.0 / GObject 2.0 / GStreamer 1.0 C ABI headers.
@@ -407,6 +408,7 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_buffer_fill: dlsym_fn(gst, c"gst_buffer_fill")?,
             gst_buffer_map: dlsym_fn(gst, c"gst_buffer_map")?,
             gst_buffer_unmap: dlsym_fn(gst, c"gst_buffer_unmap")?,
+            gst_buffer_get_meta: dlsym_fn(gst, c"gst_buffer_get_meta")?,
 
             gst_app_sink_set_caps: dlsym_fn(gstapp, c"gst_app_sink_set_caps")?,
             gst_app_sink_set_drop: dlsym_fn(gstapp, c"gst_app_sink_set_drop")?,
@@ -419,7 +421,11 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_app_src_push_buffer: dlsym_fn(gstapp, c"gst_app_src_push_buffer")?,
             gst_app_src_end_of_stream: dlsym_fn(gstapp, c"gst_app_src_end_of_stream")?,
 
-            gst_buffer_get_video_meta: dlsym_fn(gstvideo, c"gst_buffer_get_video_meta")?,
+            gst_video_meta_api_get_type: gstvideo.and_then(|h| {
+                // SAFETY: `h` is a live `libgstvideo-1.0.so.0` handle and the ABI matches
+                // `GType gst_video_meta_api_get_type(void)`.
+                unsafe { dlsym_opt(h, c"gst_video_meta_api_get_type") }
+            }),
         }
     };
 

@@ -499,8 +499,19 @@ fn unpack_bgra_rgba_and_nv12_frames_with_strides_and_odd_fallback() {
     assert_eq!(odd_frame.width, 3);
     assert_eq!(odd_frame.height, 3);
     assert_eq!(odd_frame.planes[0].len(), 3 * 3 * 4);
+    assert_eq!(odd_frame.color.transfer, Transfer::Bt709);
+    assert_eq!(odd_frame.color.gamut, ColorGamut::Srgb);
     // White limited-range luma (Y=235, Cb=128, Cr=128) -> ~255,255,255,255.
     assert_eq!(&odd_frame.planes[0][..4], &[255, 255, 255, 255]);
+
+    let odd_hdr_caps = NegotiatedCaps {
+        color: ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 },
+        ..odd_caps
+    };
+    let odd_hdr_frame = unpack_video_frame(&odd_hdr_caps, &odd_buf, &odd_layouts[..count]).unwrap();
+    assert_eq!(odd_hdr_frame.format, Format::Bgra);
+    assert_eq!(odd_hdr_frame.color.transfer, Transfer::Pq);
+    assert_eq!(odd_hdr_frame.color.gamut, ColorGamut::Bt2020);
 
     // 6. Bounds checks reject zero, oversized, truncated, and bad-stride buffers.
     let zero_caps = NegotiatedCaps { width: 0, ..rgba_caps };
