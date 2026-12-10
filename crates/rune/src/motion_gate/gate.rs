@@ -124,7 +124,7 @@ pub(crate) fn evidence(cell: &str, rec: &Recording, out: Option<String>) {
             let to = p.next().and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
             let text = dump(rec, path, from, to);
             match &out {
-                Some(out) => std::fs::write(format!("{out}.dump"), text).unwrap(),
+                Some(out) => std::fs::write([out.as_str(), ".dump"].concat(), text).unwrap(),
                 None => eprint!("{text}"),
             }
         }
@@ -136,7 +136,7 @@ pub(crate) fn evidence(cell: &str, rec: &Recording, out: Option<String>) {
             && (c.is_empty() || c == cell)
         {
             let out = out.unwrap_or_else(|| std::env::temp_dir().join("motion-gate").display().to_string());
-            sheet(rec, at, p.next().unwrap_or("")).save(format!("{out}.sheet.png")).unwrap();
+            sheet(rec, at, p.next().unwrap_or("")).save([out.as_str(), ".sheet.png"].concat()).unwrap();
         }
     }
 }

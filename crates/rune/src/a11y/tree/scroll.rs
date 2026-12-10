@@ -247,7 +247,9 @@ fn sync_sticky_text(
     let mut built_ids: Vec<u64> = built.iter().skip(1).map(|(sid, _)| sid.0).collect();
     built_ids.sort_unstable();
 
-    let mut new_kids = built[0].1.children().to_vec();
+    let first_kids = built[0].1.children();
+    let mut new_kids = Vec::with_capacity(first_kids.len() + elem_kids.len());
+    new_kids.extend_from_slice(first_kids);
     new_kids.extend(elem_kids);
     let new_sel = built[0].1.text_selection().copied();
     let (parent_changed, bounds_changed, kids_changed, sel_changed) = {

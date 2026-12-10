@@ -446,7 +446,7 @@ fn memory_key(options: &LoginItemOptions) -> String {
         "default"
     };
     match options.macos_agent_plist.as_deref() {
-        Some(plist) => format!("{base}\0macos-agent:{plist}"),
+        Some(plist) => [base, "\0macos-agent:", plist].concat(),
         None => base.to_owned(),
     }
 }
