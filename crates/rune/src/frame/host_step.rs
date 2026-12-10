@@ -296,15 +296,24 @@ pub(crate) fn prepare_gpu_resources_with(
     }
     before_surfaces(renderer, rt);
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
-    renderer.set_element_shaders(rt.element_shaders());
+    sync_effect_slices(renderer, rt);
     renderer.set_sync_element_shaders(rt.has_pending_frame_captures());
-    renderer.set_layer_masks(rt.layer_masks());
-    renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
-    renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
-    renderer.set_backdrop_filters(rt.backdrop_filters());
     if async_surfaces {
         renderer.set_frame_wake(rt.live_wake());
     }
+}
+
+/// Syncs per-frame shader, mask, motion-blur, scroll-fade-blur, and backdrop-filter slices from
+/// `rt` into `renderer`, skipping any slice whose pending records already match.
+#[inline]
+pub(crate) fn sync_effect_slices(renderer: &mut Renderer, rt: &RuntimeCore) {
+    renderer.core.sync_effect_slices(
+        rt.element_shaders(),
+        rt.layer_masks(),
+        rt.layer_motion_blurs(),
+        rt.layer_scroll_fade_blurs(),
+        rt.backdrop_filters(),
+    );
 }
 
 /// Uploads dirty images and prepares native surfaces (with async build and frame wake when

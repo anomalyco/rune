@@ -27,11 +27,7 @@ pub(crate) fn draw_default_ui(
         return;
     }
     renderer.set_fade_stops(rt.fade_stops());
-    renderer.set_element_shaders(rt.element_shaders());
-    renderer.set_layer_masks(rt.layer_masks());
-    renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
-    renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
-    renderer.set_backdrop_filters(rt.backdrop_filters());
+    crate::frame::host_step::sync_effect_slices(renderer, rt);
     let (clock_before, outlines_before) = (rt.text.atlas.clock(), rt.text.atlas.outlines.generation());
     let paint = rt.paint_buffers_mut();
     renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);

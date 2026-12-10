@@ -69,6 +69,13 @@ impl StripTarget {
         self.quad_cache.invalidate();
     }
 
+    #[inline]
+    pub fn descriptors_confirmed(&self, ctx: super::super::descriptor::DescriptorCtx) -> bool {
+        self.pass1_cache.is_confirmed_for(ctx)
+            && self.pass2_cache.is_confirmed_for(ctx)
+            && self.quad_cache.is_confirmed_for(ctx)
+    }
+
     fn src_bytes(&self) -> u64 {
         crate::residency::texture_logical_bytes(&self.src.texture)
     }

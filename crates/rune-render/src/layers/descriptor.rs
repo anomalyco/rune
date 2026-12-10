@@ -652,6 +652,9 @@ impl Layers {
     pub fn forget_descriptors(&mut self) {
         self.slabs.invalidate_all();
         self.scroll_fade_blur.forget_descriptors();
+        if let Some(m) = &mut self.mask {
+            m.forget_descriptors();
+        }
     }
 
     /// Resets all layer content, reuse, blur-uniform, and descriptor caches after `Staging::lost()` grows.

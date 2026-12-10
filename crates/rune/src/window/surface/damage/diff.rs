@@ -7,7 +7,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 use super::trim::trim_common_edges;
-use super::{Area, MANY, MOST, RECTS, SCRATCH_MIN_CAP, SCRATCH_SHRINK_FRAMES};
+use super::{Area, InlineArea, MANY, MOST, RECTS, RectList, SCRATCH_MIN_CAP, SCRATCH_SHRINK_FRAMES};
 
 mod fast;
 mod layers;
@@ -120,19 +120,17 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     entry.0 += 1;
 }
 
-/// What differs between `old_full` and `new_full`, optionally subtracting static opaque overlays
-/// in the byte-identical suffix. Returns `(area, raw_unchanged)` where `raw_unchanged` is true
-/// only when the un-subtracted diff found zero changed rectangles.
-pub(super) fn changed_with_occlude(
+/// Zero-allocation variant of `changed_with_occlude` returning inline [`InlineArea`].
+pub(super) fn changed_with_occlude_inline(
     old_full: &[Instance],
     new_full: &[Instance],
     size: (u32, u32),
     s: &mut Scratch,
     allow_suffix_occlude: bool,
     skip_prefix: usize,
-) -> (Area, bool) {
+) -> (InlineArea, bool) {
     let (area, raw_unchanged, used) =
-        changed_inner(old_full, new_full, size, s, true, allow_suffix_occlude, skip_prefix);
+        changed_inner_inline(old_full, new_full, size, s, true, allow_suffix_occlude, skip_prefix);
     s.record_usage(used);
     (area, raw_unchanged)
 }
@@ -140,10 +138,10 @@ pub(super) fn changed_with_occlude(
 /// What differs between `old_full` and `new_full`.
 #[cfg(test)]
 pub(super) fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
-    changed_with_occlude(old_full, new_full, size, s, true, 0).0
+    changed_with_occlude_inline(old_full, new_full, size, s, true, 0).0.into_area()
 }
 
-/// Test-only entry point exercising [`changed_with_occlude`] with an explicit certified `skip_prefix`.
+/// Test-only entry point exercising [`changed_with_occlude_inline`] with an explicit certified `skip_prefix`.
 #[cfg(test)]
 pub(super) fn changed_with_prefix(
     old_full: &[Instance],
@@ -152,49 +150,59 @@ pub(super) fn changed_with_prefix(
     s: &mut Scratch,
     skip_prefix: usize,
 ) -> Area {
-    changed_with_occlude(old_full, new_full, size, s, true, skip_prefix).0
+    changed_with_occlude_inline(old_full, new_full, size, s, true, skip_prefix).0.into_area()
 }
 
 /// Test-only entry point exercising the general streaming multiset diff directly so unit tests
 /// can verify exact parity against the same-length fast path.
 #[cfg(test)]
 pub(super) fn changed_general(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
-    let (area, _, used) = changed_inner(old_full, new_full, size, s, false, true, 0);
+    let (area, _, used) = changed_inner_inline(old_full, new_full, size, s, false, true, 0);
     s.record_usage(used);
-    area
+    area.into_area()
 }
 
-fn finalize_each(each: &mut Vec<[u32; 4]>, size: (u32, u32)) -> Area {
+pub(super) fn finalize_each_inline(each: &mut Vec<[u32; 4]>, size: (u32, u32)) -> InlineArea {
     // Past 256 changed rects, bin linearly into a coarse spatial grid and merge nearest clusters
     // into at most `RECTS` rectangles instead of sorting every rect or folding distant panes into
     // one window-spanning box that falsely trips `MOST`.
     if each.len() > 256 {
-        return Area::Rects(cluster_many(each, size));
+        return cluster_many_inline(each, size);
     }
     each.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
-    let mut rects = Vec::new();
-    for r in each.iter().copied() { add(&mut rects, r); }
-    Area::Rects(rects)
+    let mut rects = RectList::new();
+    for r in each.iter().copied() { add_inline(&mut rects, r); }
+    InlineArea::Rects(rects)
 }
 
-fn narrow_with_suffix(
+fn narrow_with_suffix_inline(
     old_full: &[Instance],
     new_full: &[Instance],
     start: usize,
     end: usize,
     size: (u32, u32),
-    rects: Vec<[u32; 4]>,
+    rects: RectList<[u32; 4]>,
     s: &mut Scratch,
-) -> Vec<[u32; 4]> {
+) -> InlineArea {
     if end == 0 || rects.is_empty() {
-        return rects;
+        return InlineArea::Rects(rects);
     }
     super::occlude::collect_suffix_occluders(old_full, new_full, start, end, size, &mut s.suffix_occluders);
-    super::occlude::subtract_occluders(rects, &s.suffix_occluders, &mut s.sub_scratch)
+    if s.suffix_occluders.is_empty() {
+        return InlineArea::Rects(rects);
+    }
+    let mut buf = std::mem::take(&mut s.each);
+    buf.clear();
+    buf.extend_from_slice(&rects);
+    let narrowed = super::occlude::subtract_occluders(buf, &s.suffix_occluders, &mut s.sub_scratch);
+    let out = RectList::try_from_slice(&narrowed).map_or(InlineArea::All, InlineArea::Rects);
+    s.each = narrowed;
+    s.each.clear();
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
-fn changed_inner(
+fn changed_inner_inline(
     old_full: &[Instance],
     new_full: &[Instance],
     size: (u32, u32),
@@ -202,25 +210,25 @@ fn changed_inner(
     allow_fast: bool,
     allow_suffix_occlude: bool,
     skip_prefix: usize,
-) -> (Area, bool, usize) {
+) -> (InlineArea, bool, usize) {
     let (start, end) = trim_common_edges(old_full, new_full, skip_prefix);
     let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
     if old.is_empty() && new.is_empty() {
-        return (Area::Rects(Vec::new()), true, 0);
+        return (InlineArea::Rects(RectList::new()), true, 0);
     }
     if allow_fast && old.len() == new.len()
         && let Some((area, used)) = try_same_len_fast_diff(old, new, size, s)
     {
         return match area {
-            Area::Rects(r) if r.is_empty() => (Area::Rects(r), true, used),
-            Area::Rects(r) if allow_suffix_occlude => (Area::Rects(narrow_with_suffix(old_full, new_full, start, end, size, r, s)), false, used),
-            Area::Rects(r) => (Area::Rects(r), false, used),
+            InlineArea::Rects(r) if r.is_empty() => (InlineArea::Rects(r), true, used),
+            InlineArea::Rects(r) if allow_suffix_occlude => (narrow_with_suffix_inline(old_full, new_full, start, end, size, r, s), false, used),
+            InlineArea::Rects(r) => (InlineArea::Rects(r), false, used),
             other => (other, false, used),
         };
     }
     // Pigeonhole fast bail: adding or removing > MANY instances skips all hashing and map clears.
     if old.len().abs_diff(new.len()) > MANY {
-        return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude), false, 0);
+        return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude)), false, 0);
     }
     // Conservation (`removed - added == old.len() - new.len()`): crossing `max_added` guarantees
     // either `added > MANY` or `removed > MANY`.
@@ -249,7 +257,7 @@ fn changed_inner(
                 added += 1;
                 if added > max_added {
                     let used = s.counts.len().max(s.old.len()).max(s.new.len());
-                    return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude), false, used);
+                    return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude)), false, used);
                 }
                 if entry.0 == 0 { entry.1 = old.len() + i; }
                 entry.0 -= 1;
@@ -258,7 +266,7 @@ fn changed_inner(
             added += 1;
             if added > max_added {
                 let used = s.counts.len().max(s.old.len()).max(s.new.len());
-                return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude), false, used);
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude)), false, used);
             }
             s.counts.insert(h, (-1, old.len() + i));
         }
@@ -280,12 +288,12 @@ fn changed_inner(
             if j < s.new.len() && s.new[j] == h { j += 1; continue; }
             while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
             if j >= s.new.len() || s.new[j] != h {
-                return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude), false, hash_used);
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, hash_used);
             }
             j += 1;
         }
         if s.new[j..].iter().any(|h| counts[h].0 == 0) {
-            return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude), false, hash_used);
+            return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, hash_used);
         }
     } else {
         s.old_layers.clear();
@@ -303,7 +311,7 @@ fn changed_inner(
             }
             if j >= s.new.len() || s.new[j] != h {
                 let used = hash_used.max(s.each.len());
-                return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude), false, used);
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, used);
             }
             if (old_base != new_base || s.old_layers != s.new_layers)
                 && let Some(r) = bounds(&old[i], size)
@@ -317,7 +325,7 @@ fn changed_inner(
         for (k, &h) in s.new[j..].iter().enumerate() {
             if counts[&h].0 == 0 {
                 let used = hash_used.max(s.each.len());
-                return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude), false, used);
+                return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, used);
             }
             step_layer_stack(&new[j + k], h, &mut new_base, &mut s.new_layers);
         }
@@ -326,7 +334,7 @@ fn changed_inner(
                 && s.old_layers.iter().all(|h| counts[h].0 == 0)
                 && s.new_layers.iter().all(|h| counts[h].0 == 0))
         {
-            return (Area::All, false, hash_used.max(s.each.len()));
+            return (InlineArea::All, false, hash_used.max(s.each.len()));
         }
     }
     // In reading order, so neighbours gather before rectangles run out.
@@ -341,12 +349,12 @@ fn changed_inner(
         && (!expand_changed_layers(old_full, start, &s.old, counts, size, &mut s.clip_stack, &mut s.each)
             || !expand_changed_layers(new_full, start, &s.new, counts, size, &mut s.clip_stack, &mut s.each))
     {
-        return (Area::All, false, hash_used.max(s.each.len()));
+        return (InlineArea::All, false, hash_used.max(s.each.len()));
     }
     let used = hash_used.max(s.each.len());
     let raw_unchanged = s.each.is_empty();
-    let area = match finalize_each(&mut s.each, size) {
-        Area::Rects(r) if !raw_unchanged && allow_suffix_occlude => Area::Rects(narrow_with_suffix(old_full, new_full, start, end, size, r, s)),
+    let area = match finalize_each_inline(&mut s.each, size) {
+        InlineArea::Rects(r) if !raw_unchanged && allow_suffix_occlude => narrow_with_suffix_inline(old_full, new_full, start, end, size, r, s),
         other => other,
     };
     (area, raw_unchanged, used)
@@ -374,15 +382,25 @@ fn push_near(rects: &mut Vec<[u32; 4]>, mut r: [u32; 4]) {
     rects.push(r);
 }
 
-/// Clusters more than 256 dirty rectangles into at most `RECTS` non-overlapping, non-`near` bounds
-/// using an 8x8 spatial grid and minimum-waste greedy merging, returning a single union early when
-/// the disjoint cluster area already exceeds `MOST` of `size`.
-pub(super) fn cluster_many(each: &[[u32; 4]], size: (u32, u32)) -> Vec<[u32; 4]> {
-    const GRID: usize = 8;
-    if size.0 == 0 || size.1 == 0 {
-        return Vec::new();
+fn push_near_stack<const N: usize>(rects: &mut [[u32; 4]; N], len: &mut usize, mut r: [u32; 4]) {
+    while let Some(i) = rects[..*len].iter().position(|q| near(*q, r)) {
+        *len -= 1;
+        let q = rects[i];
+        rects[i] = rects[*len];
+        r = join(q, r);
     }
-    let mut buckets: [Option<[u32; 4]>; GRID * GRID] = [None; GRID * GRID];
+    rects[*len] = r;
+    *len += 1;
+}
+
+/// Stack-backed equivalent of [`cluster_many`] with zero heap allocations.
+pub(super) fn cluster_many_inline(each: &[[u32; 4]], size: (u32, u32)) -> InlineArea {
+    const GRID: usize = 8;
+    const CELLS: usize = GRID * GRID;
+    if size.0 == 0 || size.1 == 0 {
+        return InlineArea::Rects(RectList::new());
+    }
+    let mut buckets: [Option<[u32; 4]>; CELLS] = [None; CELLS];
     let (w2, h2) = (u64::from(size.0) * 2, u64::from(size.1) * 2);
     for &r in each {
         let bx = (((u64::from(r[0]) + u64::from(r[2])) * GRID as u64) / w2).min((GRID - 1) as u64) as usize;
@@ -390,20 +408,27 @@ pub(super) fn cluster_many(each: &[[u32; 4]], size: (u32, u32)) -> Vec<[u32; 4]>
         let slot = &mut buckets[by * GRID + bx];
         *slot = Some(slot.map_or(r, |b| join(b, r)));
     }
-    let mut rects = Vec::with_capacity(RECTS.max(8));
+    let mut rects = [[0u32; 4]; CELLS];
+    let mut len = 0usize;
     for b in buckets.into_iter().flatten() {
-        push_near(&mut rects, b);
+        push_near_stack(&mut rects, &mut len, b);
     }
     let max_area = MOST * (u64::from(size.0) * u64::from(size.1)) as f32;
-    while rects.len() > RECTS {
-        let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
+    while len > RECTS {
+        let total: u64 = rects[..len].iter().map(|&r| area_u64(r)).sum();
         if total as f32 > max_area {
-            return rects.into_iter().reduce(join).into_iter().collect();
+            return InlineArea::Rects(
+                rects[..len]
+                    .iter()
+                    .copied()
+                    .reduce(join)
+                    .map_or_else(RectList::new, RectList::single),
+            );
         }
         let mut best = (u64::MAX, 0usize, 1usize);
-        for a in 0..rects.len() {
+        for a in 0..len {
             let area_a = area_u64(rects[a]);
-            for b in a + 1..rects.len() {
+            for b in a + 1..len {
                 let waste = area_u64(join(rects[a], rects[b]))
                     .saturating_sub(area_a)
                     .saturating_sub(area_u64(rects[b]));
@@ -415,11 +440,38 @@ pub(super) fn cluster_many(each: &[[u32; 4]], size: (u32, u32)) -> Vec<[u32; 4]>
                 }
             }
         }
-        let rb = rects.swap_remove(best.2);
-        let ra = rects.swap_remove(best.1);
-        push_near(&mut rects, join(ra, rb));
+        len -= 1;
+        let rb = rects[best.2];
+        rects[best.2] = rects[len];
+        len -= 1;
+        let ra = rects[best.1];
+        rects[best.1] = rects[len];
+        push_near_stack(&mut rects, &mut len, join(ra, rb));
     }
-    rects
+    RectList::try_from_slice(&rects[..len]).map_or(InlineArea::All, InlineArea::Rects)
+}
+
+/// Clusters more than 256 dirty rectangles into at most `RECTS` non-overlapping, non-`near` bounds
+/// using an 8x8 spatial grid and minimum-waste greedy merging, returning a single union early when
+/// the disjoint cluster area already exceeds `MOST` of `size`.
+pub(super) fn cluster_many(each: &[[u32; 4]], size: (u32, u32)) -> Vec<[u32; 4]> {
+    match cluster_many_inline(each, size) {
+        InlineArea::Rects(r) => r.to_vec(),
+        InlineArea::All | InlineArea::Many => each.iter().copied().reduce(join).into_iter().collect(),
+    }
+}
+
+/// Inline equivalent of [`add`] operating on a stack-backed [`RectList`].
+pub(super) fn add_inline(rects: &mut RectList<[u32; 4]>, r: [u32; 4]) {
+    if let Some(i) = rects.iter().position(|q| near(*q, r)) {
+        let merged = join(rects.swap_remove(i), r);
+        return add_inline(rects, merged);
+    }
+    if rects.try_push(r) { return; }
+    let grow = |q: [u32; 4]| area_u64(join(q, r)) - area_u64(q);
+    let i = (0..rects.len()).min_by_key(|&i| grow(rects[i])).unwrap_or(0);
+    let merged = join(rects.swap_remove(i), r);
+    add_inline(rects, merged);
 }
 
 /// Adds `r` to `rects`: into one it touches, or as its own until there are `RECTS`, then into

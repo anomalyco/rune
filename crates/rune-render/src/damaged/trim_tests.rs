@@ -8,7 +8,9 @@ use std::sync::Arc;
 use bytemuck::Zeroable;
 
 use super::DAMAGE_GAUGE;
-use crate::damaged::{CullScratch, DamageState, RetainedHazards};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::damaged::{gather_bounds, gather_bounds_inline};
+use crate::damaged::{ClearQuadCache, CullScratch, DamageState, MAX_RECTS, RectList, RetainedHazards};
 use crate::upload::occlude::Occlusion;
 use crate::upload::{UPLOADS_GAUGE, Uploads};
 use crate::{Instance, KIND_LAYER_END, KIND_RECT, LayerSpec, NO_CLIP};
@@ -227,4 +229,146 @@ fn occlusion_2x_hysteresis_shrink_and_uploads_gauge_accounting() {
     occ.trim_unused();
     assert_eq!(occ.occluded_by.capacity(), 0);
     assert_eq!(occ.surface_fences.capacity(), 0);
+}
+
+#[test]
+fn rect_list_inline_ops_equality_map_and_fail_closed_overflow() {
+    let mut list: RectList<[u32; 4]> = RectList::new();
+    assert!(list.is_empty());
+    assert_eq!(list.len(), 0);
+    assert_eq!(list.as_slice(), &[[0u32; 4]; 0]);
+
+    let single = RectList::single([10u32, 20, 30, 40]);
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0], [10, 20, 30, 40]);
+
+    assert!(list.try_push([1, 2, 3, 4]));
+    assert!(list.try_push([5, 6, 7, 8]));
+    assert!(list.try_push([9, 10, 11, 12]));
+    let removed = list.swap_remove(0);
+    assert_eq!(removed, [1, 2, 3, 4]);
+    assert_eq!(list.as_slice(), &[[9, 10, 11, 12], [5, 6, 7, 8]]);
+    // PartialEq compares only the active prefix, ignoring stale tail slots after swap_remove.
+    assert_eq!(list, RectList::try_from_slice(&[[9, 10, 11, 12], [5, 6, 7, 8]]).unwrap());
+
+    list.retain(|r| r[0] == 5);
+    assert_eq!(list.as_slice(), &[[5, 6, 7, 8]]);
+
+    let mapped: RectList<[i32; 4]> = list.map(|r| r.map(|v| v as i32));
+    assert_eq!(mapped.as_slice(), &[[5, 6, 7, 8]]);
+    assert_eq!(mapped.to_vec(), vec![[5, 6, 7, 8]]);
+
+    // try_from_slice fails closed (None) on > MAX_RECTS and accepts == MAX_RECTS.
+    let many: Vec<[u32; 4]> = (0..(MAX_RECTS + 4) as u32).map(|i| [i, i, i + 1, i + 1]).collect();
+    assert_eq!(RectList::try_from_slice(&many), None);
+    let mut full = RectList::try_from_slice(&many[..MAX_RECTS]).expect("exact capacity fits");
+    assert_eq!(full.len(), MAX_RECTS);
+    assert!(!full.try_push([99, 99, 100, 100]), "try_push must fail closed at MAX_RECTS");
+    assert_eq!(full.as_slice(), &many[..MAX_RECTS]);
+
+    // Copy semantics preserve independent values with zero heap allocation.
+    let copy = full;
+    list.clear();
+    assert!(list.is_empty());
+    assert_eq!(copy.len(), MAX_RECTS);
+}
+
+#[test]
+fn clear_quad_cache_requires_gpu_confirmation_and_invalidates_on_loss_or_held_encoder() {
+    use crate::layers::descriptor::{DescriptorCommit, DescriptorCtx};
+
+    let mut cache = ClearQuadCache::default();
+    let mut commit = DescriptorCommit::default();
+    let q0 = rect_inst(0.0, 0.0, 64.0, 32.0, 1.0);
+    let q1 = rect_inst(100.0, 20.0, 48.0, 48.0, 1.0);
+    let q2 = rect_inst(100.0, 20.0, 48.0, 49.0, 1.0);
+    let ctx0 = DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: false };
+
+    // Empty fills never need upload; uncached non-empty fills always do.
+    assert!(!cache.needs_upload(&[], ctx0));
+    assert!(cache.needs_upload(&[q0, q1], ctx0));
+
+    // Staged write stays pending (needs_upload == true) until flushed & completed on the GPU.
+    cache.record_upload(&[q0, q1], ctx0, &mut commit);
+    assert_eq!(cache.cached_len(), 2);
+    assert!(cache.needs_upload(&[q0, q1], ctx0), "pending staged write must not skip");
+
+    // Held unsubmitted encoder keeps needs_upload == true until completion.
+    let mut guard = commit.take_pending().expect("pending descriptor batch");
+    assert!(cache.needs_upload(&[q0, q1], ctx0), "held unsubmitted encoder must not skip");
+
+    // Once the GPU finishes the submitted batch, identical fills and prefix skip re-upload.
+    guard.complete();
+    assert!(!cache.needs_upload(&[q0, q1], ctx0));
+    assert!(!cache.needs_upload(&[q0], ctx0));
+
+    // Changed bytes, Staging::lost(), error_gen, or device_lost (including detached renderer) fail closed.
+    assert!(cache.needs_upload(&[q0, q2], ctx0));
+    assert!(cache.needs_upload(&[q0, q1], DescriptorCtx { lost_gen: 1, ..ctx0 }));
+    assert!(cache.needs_upload(&[q0, q1], DescriptorCtx { error_gen: 1, ..ctx0 }));
+    assert!(cache.needs_upload(&[q0, q1], DescriptorCtx { device_lost: true, ..ctx0 }));
+
+    // A dropped unsubmitted encoder leaves the cache unconfirmed.
+    let ctx1 = DescriptorCtx { lost_gen: 1, error_gen: 0, device_lost: false };
+    cache.record_upload(&[q0], ctx1, &mut commit);
+    let dropped_guard = commit.take_pending().expect("pending batch");
+    drop(dropped_guard);
+    assert!(cache.needs_upload(&[q0], ctx1));
+
+    // Confirming a shorter upload shrinks cached_len so requesting slot 1 again uploads.
+    cache.record_upload(&[q0], ctx1, &mut commit);
+    commit.take_pending().expect("pending batch").complete();
+    assert_eq!(cache.cached_len(), 1);
+    assert!(!cache.needs_upload(&[q0], ctx1));
+    assert!(cache.needs_upload(&[q0, q1], ctx1));
+
+    // Recording under device_lost or calling invalidate() clears confirmation.
+    cache.record_upload(&[q0], DescriptorCtx { device_lost: true, ..ctx1 }, &mut commit);
+    assert_eq!(cache.cached_len(), 0);
+    assert!(cache.needs_upload(&[q0], ctx1));
+
+    cache.record_upload(&[q0], ctx1, &mut commit);
+    commit.take_pending().expect("pending batch").complete();
+    assert!(!cache.needs_upload(&[q0], ctx1));
+    cache.invalidate();
+    assert_eq!(cache.cached_len(), 0);
+    assert!(cache.needs_upload(&[q0], ctx1));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gather_bounds_inline_matches_gather_bounds_across_small_medium_and_overflow() {
+    let size = (2000u32, 2000u32);
+    for count in [0usize, 1, 5, 20, 80] {
+        let input: Vec<[i32; 4]> = (0..count)
+            .map(|i| {
+                let x = (i % 10) as i32 * 180 + 10;
+                let y = (i / 10) as i32 * 180 + 10;
+                [x, y, x + 20, y + 20]
+            })
+            .collect();
+        let expected = gather_bounds(input.iter().copied(), size);
+        let inline = gather_bounds_inline(|| input.iter().copied(), size).expect("fits MAX_RECTS");
+        assert_eq!(inline.as_slice(), expected.as_slice(), "parity mismatch for count={count}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn filtered_patched_scratch_is_accounted_trimmed_and_cleared() {
+    let mut d = DamageState::default();
+    let base = d.heap_bytes();
+    d.filtered_patched.reserve(512);
+    let spiked = d.heap_bytes();
+    assert!(spiked >= base + 512 * std::mem::size_of::<u32>());
+    d.trim_unused();
+    assert_eq!(d.filtered_patched.capacity(), 0);
+    assert_eq!(d.heap_bytes(), base);
+
+    d.filtered_patched.extend(0..10u32);
+    d.filtered_patched.reserve(512);
+    d.trim_unused();
+    assert!(d.filtered_patched.capacity() <= 128 && d.filtered_patched.capacity() >= 10);
+    let _ = d.clear_retained();
+    assert_eq!(d.filtered_patched.capacity(), 0);
 }

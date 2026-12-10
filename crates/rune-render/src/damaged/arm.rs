@@ -84,14 +84,46 @@ impl Renderer {
                         clip: [x as f32, y as f32, (x + w) as f32, (y + h) as f32], fade: [0; 4],
                     };
                 }
+                let existed = self.clear_quad.get().is_some();
                 let quads = self.clear_quad.get_or_init(|| device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("damage clear"),
                     size: (std::mem::size_of::<Instance>() * MAX_RECTS) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
+                if !existed {
+                    d.clear_quad_cache.invalidate();
+                }
                 // Through the renderer's staging, as a layer's quad: `Queue::write_buffer` makes a buffer each call.
-                if fill_count > 0 { self.uploads.staging(device, queue).write_buffer(quads, 0, bytemuck::cast_slice(&fills[..fill_count])); }
+                if fill_count > 0 {
+                    let (device_lost, error_gen) = match &self.host_hooks {
+                        Some(h) => (h.is_lost(), h.error_gen()),
+                        None => (true, 0),
+                    };
+                    let cached_ctx = self.uploads.staging.as_ref().map(|s| {
+                        crate::layers::descriptor::DescriptorCtx {
+                            lost_gen: s.lost(),
+                            error_gen,
+                            device_lost,
+                        }
+                    });
+                    if cached_ctx
+                        .is_none_or(|ctx| d.clear_quad_cache.needs_upload(&fills[..fill_count], ctx))
+                    {
+                        let staging = self.uploads.staging(device, queue);
+                        let ctx = crate::layers::descriptor::DescriptorCtx {
+                            lost_gen: staging.lost(),
+                            error_gen,
+                            device_lost,
+                        };
+                        staging.write_buffer(quads, 0, bytemuck::cast_slice(&fills[..fill_count]));
+                        d.clear_quad_cache.record_upload(
+                            &fills[..fill_count],
+                            ctx,
+                            &mut self.layers.descriptor_commit,
+                        );
+                    }
+                }
             }
         }
         d.armed.clear(); d.hazard_scratch.reset_armed();
@@ -207,43 +239,91 @@ impl Renderer {
         Ok(())
     }
 
-    /// A window's loop-only frame (`Runtime::loop_step`): only the instances at `patched`
-    /// (ascending) changed since the frame the kept texture and the instance buffer hold, both
-    /// paint `paint`'s. Arms the pixels they drew on and draw on now, each with only the instances
-    /// that reach it (what the rest drew there stays as drawn). Returns those rectangles (x0, y0,
-    /// x1, y1) to present, or why this frame draws whole.
+    /// Zero-allocation variant of [`Self::arm_loop`] returning inline [`RectList`] present
+    /// rectangles and reusing `DamageState::filtered_patched` across frames.
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<Vec<[i32; 4]>, &'static str> {
+    pub fn arm_loop_inline(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        paint: u64,
+        instances: &[Instance],
+        patched: &[u32],
+        clear: [f32; 4],
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        copy_dst: bool,
+    ) -> Result<RectList<[i32; 4]>, &'static str> {
         let target = DamageTarget { clear, size, format, copy_dst };
         if !supports_clear(clear) { return Err("clear"); }
-        if IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format) { self.arm_damage_target(device, queue, &[], target, None); return Err("apple tbdr size"); }
+        if IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format) {
+            self.arm_damage_target(device, queue, &[], target, None);
+            return Err("apple tbdr size");
+        }
         let compositor = self.armed_for_compositor();
         self.non_spatial_in_place(compositor)?;
+        let mut filtered = std::mem::take(&mut lock(&self.damage).filtered_patched);
+        let res = self.arm_loop_inline_with(
+            device, queue, paint, instances, patched, &mut filtered, target, compositor,
+        );
+        {
+            let mut d = lock(&self.damage);
+            filtered.clear();
+            d.filtered_patched = filtered;
+            d.sync_gauge();
+        }
+        res
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn arm_loop_inline_with(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        paint: u64,
+        instances: &[Instance],
+        patched: &[u32],
+        filtered: &mut Vec<u32>,
+        target: DamageTarget,
+        compositor: bool,
+    ) -> Result<RectList<[i32; 4]>, &'static str> {
+        let DamageTarget { size, format, .. } = target;
         let held = self.held_instances(paint, instances.len()).ok_or("buffer")?;
         // Only what differs from what the buffer holds, which is what the last frame drew (a
         // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
         // steps, while the shine drives frames, aren't redrawn; a dot a missed frame stepped is.
-        let patched: Vec<u32> = patched.iter().copied()
-            .filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize]))
-            .collect();
-        let geom_changed = patched.iter().any(|&i| loop_instance_geom_changed(&held[i as usize], &instances[i as usize]));
+        filtered.clear();
+        filtered.extend(
+            patched
+                .iter()
+                .copied()
+                .filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize])),
+        );
+        let geom_changed = filtered.iter().any(|&i| loop_instance_geom_changed(&held[i as usize], &instances[i as usize]));
         // Also catch a `Kind::Layer` / `Kind::LayerEnd` marker replaced by a non-marker.
-        let held_has_layer = geom_changed && patched.iter().any(|&i| cull::is_layer_marker(&held[i as usize]));
-        if let Err(e) = hazards::check_patched_slots(&patched, instances, Some(held), &self.layers.hazards) {
+        let held_has_layer = geom_changed && filtered.iter().any(|&i| cull::is_layer_marker(&held[i as usize]));
+        if let Err(e) = hazards::check_patched_slots(filtered, instances, Some(held), &self.layers.hazards) {
             if geom_changed { lock(&self.damage).loop_units.invalidate(); }
             return Err(e);
         }
         let (w, h) = (size.0 as i32, size.1 as i32);
-        let mut rects = gather_bounds(
-            patched.iter().flat_map(|&i| [patched_bounds(held, i as usize, w, h), patched_bounds(instances, i as usize, w, h)]),
+        let Some(mut rects) = gather_bounds_inline(
+            || filtered.iter().flat_map(|&i| [patched_bounds(held, i as usize, w, h), patched_bounds(instances, i as usize, w, h)]),
             size,
-        );
+        ) else {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            return Err("rects");
+        };
         // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
-        if rects.is_empty() { rects.push([0, 0, 1, 1]); }
-        let rect_count = rects.len().min(MAX_RECTS);
+        if rects.is_empty() && !rects.try_push([0, 0, 1, 1]) {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            return Err("rects");
+        }
+        let rect_count = rects.len();
         let mut draw = [[0u32; 4]; MAX_RECTS];
-        for (dst, r) in draw[..rect_count].iter_mut().zip(&rects) { *dst = rect_to_u32(r); }
+        for (dst, r) in draw[..rect_count].iter_mut().zip(rects.as_slice()) { *dst = rect_to_u32(r); }
         let tbdr_pixels = (IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
             .then(|| armed_rect_pixels(&draw[..rect_count], size));
         if tbdr_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
@@ -251,15 +331,15 @@ impl Renderer {
             self.arm_damage_target(device, queue, &draw[..rect_count], target, tbdr_pixels);
             return Err("apple tbdr area");
         }
-        if let Err(e) = self.check_i32_rects_in_place(compositor, &rects[..rect_count], size, Some(hazards::min_slot(&patched).unwrap_or(usize::MAX))) {
+        if let Err(e) = self.check_i32_rects_in_place(compositor, rects.as_slice(), size, Some(hazards::min_slot(filtered).unwrap_or(usize::MAX))) {
             if geom_changed { lock(&self.damage).loop_units.invalidate(); }
             return Err(e);
         }
         let (runs, layers) = {
             let mut guard = lock(&self.damage);
             let d = &mut *guard;
-            let units_ref = d.loop_units.sync_for_loop((paint, size), instances, &patched, geom_changed, held_has_layer)?;
-            d.scratch.cull_into(&mut d.runs, instances, units_ref, &rects[..rect_count], &patched)
+            let units_ref = d.loop_units.sync_for_loop((paint, size), instances, filtered, geom_changed, held_has_layer)?;
+            d.scratch.cull_into(&mut d.runs, instances, units_ref, rects.as_slice(), filtered)
         };
         self.arm_damage_target(device, queue, &draw[..rect_count], target, tbdr_pixels);
         {
@@ -276,4 +356,113 @@ impl Renderer {
         if crate::pixel_check::on() { self.pixel_check_arm(device, size, format); }
         Ok(rects)
     }
+
+    /// A window's loop-only frame (`Runtime::loop_step`): only the instances at `patched`
+    /// (ascending) changed since the frame the kept texture and the instance buffer hold, both
+    /// paint `paint`'s. Arms the pixels they drew on and draw on now, each with only the instances
+    /// that reach it (what the rest drew there stays as drawn). Returns those rectangles (x0, y0,
+    /// x1, y1) to present, or why this frame draws whole.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<Vec<[i32; 4]>, &'static str> {
+        self.arm_loop_inline(device, queue, paint, instances, patched, clear, size, format, copy_dst)
+            .map(|r| r.to_vec())
+    }
+}
+
+/// Stack-backed equivalent of [`gather_bounds`] for `<= 64` non-near rectangles (zero heap
+/// allocations on steady frames), falling back to [`gather_bounds`] only when `> 64` disjoint
+/// rectangles accumulate before min-waste coalescing.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn gather_bounds_inline<I: Iterator<Item = [i32; 4]>>(
+    make_bounds: impl Fn() -> I,
+    size: (u32, u32),
+) -> Option<RectList<[i32; 4]>> {
+    const STACK_CAP: usize = 64;
+    let w = size.0.min(i32::MAX as u32) as i32;
+    let h = size.1.min(i32::MAX as u32) as i32;
+    if w == 0 || h == 0 {
+        return Some(RectList::new());
+    }
+    let mut buf = [[0i32; 4]; STACK_CAP];
+    let mut len = 0usize;
+    for b in make_bounds() {
+        if b[2] <= b[0] || b[3] <= b[1] {
+            continue;
+        }
+        let mut r = [
+            b[0].saturating_sub(2).max(0),
+            b[1].saturating_sub(2).max(0),
+            b[2].saturating_add(2).min(w),
+            b[3].saturating_add(2).min(h),
+        ];
+        if r[2] <= r[0] || r[3] <= r[1] {
+            continue;
+        }
+        while let Some(k) = buf[..len].iter().position(|q| {
+            q[0] <= r[2].saturating_add(8)
+                && r[0] <= q[2].saturating_add(8)
+                && q[1] <= r[3].saturating_add(8)
+                && r[1] <= q[3].saturating_add(8)
+        }) {
+            len -= 1;
+            let q = buf[k];
+            buf[k] = buf[len];
+            r = [r[0].min(q[0]), r[1].min(q[1]), r[2].max(q[2]), r[3].max(q[3])];
+        }
+        if len == STACK_CAP {
+            return RectList::try_from_slice(&gather_bounds(make_bounds(), size));
+        }
+        buf[len] = r;
+        len += 1;
+    }
+    let rect_area = |r: [i32; 4]| -> u64 {
+        if r[2] <= r[0] || r[3] <= r[1] {
+            0
+        } else {
+            u64::from(r[2].abs_diff(r[0])) * u64::from(r[3].abs_diff(r[1]))
+        }
+    };
+    while len > MAX_RECTS {
+        let mut areas = [0u64; STACK_CAP];
+        for (slot, &r) in areas.iter_mut().zip(&buf[..len]) {
+            *slot = rect_area(r);
+        }
+        let (mut best_a, mut best_b) = (0usize, 1usize);
+        let mut best_cost = (i128::MAX, u64::MAX);
+        for a in 0..len {
+            let (ra, area_a) = (buf[a], areas[a]);
+            for b in a + 1..len {
+                let rb = buf[b];
+                let u = [ra[0].min(rb[0]), ra[1].min(rb[1]), ra[2].max(rb[2]), ra[3].max(rb[3])];
+                let union_area = rect_area(u);
+                let waste = i128::from(union_area) - i128::from(area_a) - i128::from(areas[b]);
+                let cost = (waste, union_area);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_a = a;
+                    best_b = b;
+                }
+            }
+        }
+        len -= 1;
+        let rb = buf[best_b];
+        buf[best_b] = buf[len];
+        len -= 1;
+        let ra = buf[best_a];
+        buf[best_a] = buf[len];
+        let merged = [ra[0].min(rb[0]), ra[1].min(rb[1]), ra[2].max(rb[2]), ra[3].max(rb[3])];
+        let mut write = 0usize;
+        for read in 0..len {
+            let q = buf[read];
+            let contained = merged[0] <= q[0] && merged[1] <= q[1] && q[2] <= merged[2] && q[3] <= merged[3];
+            if !contained {
+                buf[write] = q;
+                write += 1;
+            }
+        }
+        buf[write] = merged;
+        len = write + 1;
+    }
+    RectList::try_from_slice(&buf[..len])
 }
