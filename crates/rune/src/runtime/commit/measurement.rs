@@ -102,9 +102,12 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) edr_headroom_read: bool,
     pub(in crate::runtime) app_drag_pointer: Option<[f32; 2]>,
     pub(in crate::runtime) app_drag_read: u8,
+    /// `Rc`-shared snapshot of the last commit's read layout rects, anchor placements, and
+    /// selection boxes (cloning bumps reference counts only; `MeasureMode::Light` reuses a
+    /// thread-local empty snapshot with zero heap allocations).
     pub(in crate::runtime) layout_seen: layout_read::LayoutRects,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
-    pub(in crate::runtime) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
+    pub(in crate::runtime) released_layouts: &'a mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
     pub(in crate::runtime) panic: &'a mut panic_recovery::PanicRecovery,
     pub(in crate::runtime) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(in crate::runtime) keyboard_cues: bool,

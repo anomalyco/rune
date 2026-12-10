@@ -157,7 +157,7 @@ fn same_node_cold(
 fn same_node(
     old: &Node,
     new: &Node,
-    released_layout: Option<crate::text::LayoutId>,
+    released_layout: Option<apply_scratch::ReleasedLayoutId>,
     text: &TextSystem,
 ) -> bool {
     let Node {
@@ -189,17 +189,27 @@ fn same_node(
     }
 
     // Text layout identity: a rebuilt text matches only when it kept the exact same cached
-    // single-layout `LayoutId` (paragraph-split layouts never match).
+    // single-layout `LayoutId` or settled (non-waiting) `ParagraphLayout` id.
     let old_layout_id = released_layout.or_else(|| {
-        old.text_layout()
-            .and_then(TextLayout::single)
-            .and_then(|l| text.layout_id(l))
+        old.text_layout().and_then(|layout| match layout {
+            TextLayout::Single(l) => text.layout_id(l).map(apply_scratch::ReleasedLayoutId::Single),
+            TextLayout::Paragraphs(p) if !p.waiting() => {
+                Some(apply_scratch::ReleasedLayoutId::Paragraphs(p.id()))
+            }
+            TextLayout::Paragraphs(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => None,
+        })
     });
     let new_layout = cold.text_ref().and_then(|t| t.layout.as_ref());
     let same_layout = match new_layout {
         None => old_layout_id.is_none() && old.text_layout().is_none(),
-        Some(TextLayout::Paragraphs(_) | TextLayout::Columns(_) | TextLayout::Custom(_)) => false,
-        Some(TextLayout::Single(l)) => old_layout_id.is_some() && text.layout_id(l) == old_layout_id,
+        Some(TextLayout::Columns(_) | TextLayout::Custom(_)) => false,
+        Some(TextLayout::Single(l)) => matches!(
+            old_layout_id,
+            Some(apply_scratch::ReleasedLayoutId::Single(old_id)) if text.layout_id(l) == Some(old_id)
+        ),
+        Some(TextLayout::Paragraphs(p)) => {
+            !p.waiting() && old_layout_id == Some(apply_scratch::ReleasedLayoutId::Paragraphs(p.id()))
+        }
     };
     if !same_layout {
         return false;
@@ -234,7 +244,7 @@ pub(super) fn preserve_unchanged_epochs(
     reused: &[memo_reuse::ReusedSpan],
     spans_scratch: &mut Vec<(usize, usize)>,
     node_index: &NodeIndex,
-    released_layouts: &[Option<(NodeId, crate::text::LayoutId)>],
+    released_layouts: &[Option<(NodeId, apply_scratch::ReleasedLayoutId)>],
     text: &TextSystem,
 ) {
     memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, false, spans_scratch, |oi| {
