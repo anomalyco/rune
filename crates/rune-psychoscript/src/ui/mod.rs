@@ -540,7 +540,8 @@ const SLOT_BITS: u32 = 20;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 const GEN_BITS: u32 = 28;
 const GEN_MASK: u64 = (1 << GEN_BITS) - 1; // 28-bit generation + 20-bit slot = 48 bits <= TOKEN_MASK
-const _: () = assert!(((GEN_MASK << SLOT_BITS) | SLOT_MASK) <= psychoscript::TOKEN_MASK);
+const MAX_HANDLE: u64 = (GEN_MASK << SLOT_BITS) | SLOT_MASK;
+const _: () = assert!(MAX_HANDLE <= psychoscript::TOKEN_MASK);
 
 #[inline]
 pub(crate) const fn next_generation(cur: u64) -> u64 {
