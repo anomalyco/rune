@@ -49,7 +49,8 @@ fn main() {
     let (_, wgsl, abi) = rune::render::uber_shader_identity();
     let hlsl = blake3::hash(format!("{vertex}\0{fragment}").as_bytes()).to_hex();
     let root = env!("CARGO_MANIFEST_DIR");
-    let dxbc_dir = format!("{root}/shaders/dxbc");
+    let render_root = format!("{root}/../rune-render");
+    let dxbc_dir = format!("{render_root}/shaders/dxbc");
     std::fs::create_dir_all(&dxbc_dir).unwrap();
     std::fs::write(format!("{dxbc_dir}/uber.vs.dxbc"), &vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/uber.fs.dxbc"), &fs).unwrap();
@@ -66,7 +67,7 @@ fn main() {
         println!("uber.fs-k{kind}.dxbc {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
     }
     let dual = blake3::hash(format!("{dual_vertex}\0{dual_fragment}").as_bytes()).to_hex();
-    std::fs::write(format!("{root}/src/render/uber/dxbc_hash.rs"), format!(
+    std::fs::write(format!("{render_root}/src/uber/dxbc_hash.rs"), format!(
         "// Written by `cargo run -p rune --example regen_dxbc` on Windows, the one way to regenerate the uber bytecode:\n\
          // it also writes the pinned fragments and their hashes (dxbc_pinned_hash.rs), which nothing else updates.\n\
          pub(super) const UBER_DXBC_WGSL_BLAKE3: &str = \"{wgsl}\";\n\
@@ -79,7 +80,7 @@ fn main() {
         .map(|&(kind, _)| format!("\"{}\"", rune::render::pinned_wgsl_blake3(kind).expect("shader.wgsl's PINNED_KIND"))).collect();
     let pinned_vs = blake3::hash(&vs).to_hex();
     let pinned_names: Vec<String> = pinned_logged.iter().map(|&(kind, _)| format!("k{kind}")).collect();
-    std::fs::write(format!("{root}/src/render/uber/dxbc_pinned_hash.rs"), format!(
+    std::fs::write(format!("{render_root}/src/uber/dxbc_pinned_hash.rs"), format!(
         "// Written by `cargo run -p rune --example regen_dxbc` on Windows with uber.fs-{names}.dxbc; nothing else writes them.\n\
          /// BLAKE3 of the WGSL each pinned fragment was compiled from (render/variant.rs `pinned_wgsl`, `DXBC_PINNED` order).\n\
          pub(super) const UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; {n}] = [{}];\n\
@@ -97,7 +98,7 @@ fn main() {
     let (alpha_vs, alpha_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     std::fs::write(format!("{dxbc_dir}/alpha.vs.dxbc"), &alpha_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/alpha.fs.dxbc"), &alpha_fs).unwrap();
-    let alpha_wgsl = blake3::hash(std::fs::read_to_string(format!("{root}/src/shaders/surface_alpha.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
+    let alpha_wgsl = blake3::hash(std::fs::read_to_string(format!("{render_root}/src/shaders/surface_alpha.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
     println!("alpha.vs.dxbc {} bytes, alpha.fs.dxbc {} bytes, WGSL {alpha_wgsl}", alpha_vs.len(), alpha_fs.len());
     drop(logged);
 
@@ -113,7 +114,7 @@ fn main() {
         let fs = fxc(text.split_once(":\n").unwrap().1, "fs", "ps_5_1");
         std::fs::write(format!("{dxbc_dir}/layer_blur.fs{i}.dxbc"), &fs).unwrap();
     }
-    let blur_wgsl = blake3::hash(std::fs::read_to_string(format!("{root}/src/shaders/layer_blur.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
+    let blur_wgsl = blake3::hash(std::fs::read_to_string(format!("{render_root}/src/shaders/layer_blur.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
     println!("layer_blur.vs.dxbc {} bytes and 5 fragment variants, WGSL {blur_wgsl}", blur_vs.len());
 
     drop(logged);
@@ -133,7 +134,7 @@ fn main() {
     for (name, blob) in &backdrop {
         std::fs::write(format!("{dxbc_dir}/{name}.dxbc"), blob).unwrap();
     }
-    let read = |path: &str| std::fs::read_to_string(format!("{root}/src/shaders/{path}")).unwrap().replace("\r\n", "\n");
+    let read = |path: &str| std::fs::read_to_string(format!("{render_root}/src/shaders/{path}")).unwrap().replace("\r\n", "\n");
     let blur_wgsl_hash = blake3::hash(read("backdrop_blur.wgsl").as_bytes()).to_hex();
     let composite_wgsl_hash = blake3::hash(format!("{}\n{}", read("clip.wgsl"), read("backdrop_composite.wgsl")).as_bytes()).to_hex();
     println!("backdrop blur: {} bytes in 5 stages, WGSL {blur_wgsl_hash} and {composite_wgsl_hash}", backdrop.iter().map(|(_, b)| b.len()).sum::<usize>());
@@ -155,7 +156,7 @@ fn main() {
          pub(super) const VIDEO_DXBC_WGSL_BLAKE3: &str = \"{video_wgsl}\";\n")).unwrap();
     println!("video.vs.dxbc {} bytes, video.fs.dxbc {} bytes, WGSL {video_wgsl}", video_vs.len(), video_fs.len());
 
-    std::fs::write(format!("{root}/src/render/uber/pass_dxbc_hash.rs"), format!(
+    std::fs::write(format!("{render_root}/src/uber/pass_dxbc_hash.rs"), format!(
         "// Written by `cargo run -p rune --example regen_dxbc` on Windows.\n\
          pub(super) const ALPHA_DXBC_WGSL_BLAKE3: &str = \"{alpha_wgsl}\";\n\
          pub(super) const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl}\";\n\

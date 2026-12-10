@@ -239,18 +239,7 @@ pub struct Frame<'a, S: 'static> {
     pub ui: &'a mut Renderer,
 }
 
-/// Which device a frame draws on, unique for the process: a new device never has an earlier
-/// key, as a `wgpu::Device` can have an earlier id. Keep it beside resources made with
-/// `Frame::device`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DeviceKey(u64);
-impl DeviceKey {
-    pub(crate) fn next() -> DeviceKey {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        DeviceKey(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-    }
-    #[inline] pub const fn as_u64(self) -> u64 { self.0 }
-}
+pub use rune_render::DeviceKey;
 
 /// What a [`GpuHandle`] lends: a Rune GPU's device and queue. The GPU holds the only strong
 /// reference, so no handle keeps a device alive after Rune lets it go.
@@ -716,69 +705,17 @@ impl<S: 'static> Frame<'_, S> {
 ///     }
 /// }
 /// ```
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug)]
-pub struct EffectSlot<'a> {
-    /// The slot's position in `Runtime::instances` (matches `EffectSite::index`).
-    pub index: u32,
-    /// The slot's `KIND_EFFECT` record: `rect`, `radii`, `clip` and `fade`.
-    pub instance: &'a Instance,
-    /// The slot's `El::effect` tag (`Instance::effect_mark`, matches `EffectSite::mark`).
-    pub mark: u32,
-    /// The slot's `El::effect_data` payload, bit for bit (matches `EffectSite::data`).
-    pub data: [f32; 4],
-    /// The slot's device-pixel rectangle `[x, y, width, height]` (`instance.rect`).
-    pub rect: [f32; 4],
-    /// Device pixels per point at this slot (`instance.params[3]`, matches `EffectSite::scale`).
-    pub scale: f32,
-    /// Paint opacity this slot's compositor should apply (`0.0..=1.0`, `instance.fill[3]`,
-    /// matches `EffectSite::opacity`). Always `1.0` unless `El::effect_applies_opacity(true)`
-    /// was set on a self-fading slot.
-    pub opacity: f32,
-    /// Tangent of the slot's horizontal box slant (`El::slant(radians).tan()`,
-    /// `instance.border[2]`, matches `EffectSite::slant`), positive leaning the top edge right
-    /// and `0.0` when upright. Pass directly to `sd_slanted` in [`CLIP_WGSL`](crate::render::CLIP_WGSL).
-    pub slant: f32,
-    /// Bleed past `rect` in device pixels (`El::effect_bleed`, `instance.params[2]`).
-    pub bleed: f32,
-    /// Whether the slot requested a backdrop copy (`El::effect_backdrop(true)`).
-    pub backdrop: bool,
-}
+pub use rune_render::EffectSlot;
+pub(crate) use rune_render::effect_slots_in;
 
 impl<S: 'static> Runtime<S> {
-    /// Iterates every `El::effect` slot in `self.instances`, in painter order.
-    ///
-    /// Decodes each slot's tag from its `KIND_EFFECT` record (`Instance::effect_mark`), so it
-    /// works even when `Runtime::track_marks` is false. Inside `Compositor::render`, calling
-    /// `f.rt.effect_slots()` borrows only `f.rt`, leaving `f.device`, `f.queue`, `f.encoder` and
-    /// `f.ui` available for encoding compositor passes in the loop.
     pub fn effect_slots(&self) -> impl Iterator<Item = EffectSlot<'_>> {
         effect_slots_in(&self.instances)
     }
 
-    /// Finds the first `El::effect` slot in `self.instances` tagged `mark`, in painter order.
     pub fn effect_slot(&self, mark: u32) -> Option<EffectSlot<'_>> {
         self.effect_slots().find(|slot| slot.mark == mark)
     }
-}
-
-/// Iterates every `El::effect` slot in `instances`, in painter order.
-pub(crate) fn effect_slots_in(instances: &[Instance]) -> impl Iterator<Item = EffectSlot<'_>> {
-    instances.iter().enumerate().filter_map(|(index, instance)| {
-        let mark = instance.effect_mark()?;
-        Some(EffectSlot {
-            index: index as u32,
-            instance,
-            mark,
-            data: instance.uv,
-            rect: instance.rect,
-            scale: instance.params[3],
-            opacity: instance.fill[3],
-            slant: instance.border[2],
-            bleed: instance.params[2],
-            backdrop: instance.params[0] != 0.0,
-        })
-    })
 }
 
 pub fn is_glyph(i: &Instance) -> bool {

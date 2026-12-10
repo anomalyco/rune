@@ -1,0 +1,267 @@
+use super::*;
+
+impl Renderer {
+    pub fn has_backdrop_blur(&self) -> bool {
+        self.backdrop_blur.as_ref().is_some_and(|b| !b.records.is_empty())
+    }
+
+    pub fn has_backdrop_blur_at(&self, at: u32) -> bool {
+        self.backdrop_blur.as_ref().is_some_and(|b| b.records.binary_search_by_key(&at, |r| r.at).is_ok())
+    }
+
+    pub fn is_backdrop_blur_single_batch(&self) -> bool {
+        self.backdrop_blur.as_ref().is_some_and(|b| b.batches.len() == 1)
+    }
+
+    pub fn backdrop_blur_pyramid_epoch(&self) -> Option<u64> {
+        let pyr = self.backdrop_blur.as_ref()?.pyramid.as_ref()?;
+        pyr.encoded.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| e.epoch)
+    }
+
+    pub fn has_cached_backdrop_blur(&self, at: u32, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
+        let Some(blur) = &self.backdrop_blur else { return false };
+        let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else { return false };
+        blur.record_matches_pyramid(&blur.records[k], format, expected_epoch)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn backdrop_blur_encoded_passes(&self) -> u64 {
+        self.backdrop_blur.as_ref().map_or(0, |b| b.encoded_passes.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Builds what this frame's backdrop blur records need, batches independent sibling blurs
+    /// within each pass, packs their pyramid tiles, and writes their dynamic uniforms.
+    pub fn prepare_backdrop_blur(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        (vw, vh): (u32, u32),
+    ) {
+        if let Some(b) = &mut self.backdrop_blur {
+            b.records.clear();
+            b.batches.clear();
+            b.batch_members.clear();
+            b.batch_regions.clear();
+        }
+        let any = vw > 0
+            && vh > 0
+            && self.effects.iter().any(|(at, i)| {
+                i.kind() == Some(Kind::BackdropBlur)
+                    && self.effect_target(*at).is_some()
+                    && plan_region(i, (vw, vh)).is_some()
+            });
+        if !any {
+            if let Some(blur) = &mut self.backdrop_blur
+                && blur.pyramid.is_some()
+                && blur.pyramid_retention.step(pass::BackdropRetentionEvent::Unused)
+                    == pass::BackdropRetentionEffect::Release
+            {
+                blur.drop_pyramid();
+            }
+            return;
+        }
+        let mut inputs = self
+            .backdrop_blur
+            .as_mut()
+            .map_or_else(Vec::new, |b| std::mem::take(&mut b.inputs));
+        inputs.clear();
+        for (at, i) in &self.effects {
+            if i.kind() != Some(Kind::BackdropBlur) { continue; }
+            let Some((target, _)) = self.effect_target(*at) else { continue };
+            let Some(plan) = plan_region(i, (vw, vh)) else { continue };
+            let batchable = match target {
+                None => true,
+                Some(_) => {
+                    let (origin, size) = self.target_frame(target);
+                    plan::composite_within_viewport(i, origin, size, (vw, vh))
+                }
+            };
+            inputs.push(plan::PreparedInput { at: *at, target, batchable, plan });
+        }
+        let mut surface_positions = self
+            .backdrop_blur
+            .as_mut()
+            .map_or_else(Vec::new, |b| std::mem::take(&mut b.surface_positions));
+        surface_positions.clear();
+        if let Some(s) = &self.surfaces {
+            surface_positions.extend((0..s.len()).map(|i| s.before_instance(i)));
+        }
+        let staging = self.uploads.staging(device, queue);
+        let layer_fmt = self.layer_format();
+        if self.backdrop_blur.is_none() {
+            let mut blur = match self.harvest_warmed_backdrop_blur() {
+                Some(warmed) if warmed.format == layer_fmt => BackdropBlur::from_warmed(device, warmed),
+                _ => BackdropBlur::new(device, &self.bind_layout, self.uber_key, layer_fmt),
+            };
+            for bd in &self.backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
+            self.backdrop_blur = Some(blur);
+        }
+        let allow_batching = true;
+        let max_tex_dim = device.limits().max_texture_dimension_2d;
+        let (max_dim, max_area) = plan::pack_area_limit(vw, vh, max_tex_dim);
+        let layers = &self.layers;
+        let (corner, held) = self
+            .backdrops
+            .iter()
+            .find(|b| b.format == self.format && b.retention == pass::BackdropRetention::Active)
+            .or_else(|| self.backdrops.iter().find(|b| b.retention == pass::BackdropRetention::Active))
+            .or_else(|| self.backdrops.first())
+            .map_or(([0.0; 2], [vw as f32, vh as f32]), |b| {
+                ([b.origin[0] as f32, b.origin[1] as f32], [b.texture.width() as f32, b.texture.height() as f32])
+            });
+        let Some(blur) = &mut self.backdrop_blur else { return };
+        if !blur.white_uploaded {
+            staging.write_texture_rect(&blur.white, 0, 0, 1, 1, &[255, 255, 255, 255]);
+            blur.white_uploaded = true;
+        }
+        blur.ensure_composite(device, self.format);
+        for (format, _) in &self.extra { blur.ensure_composite(device, *format); }
+        if layers.targets.iter().any(Option::is_some) { blur.ensure_composite(device, layer_fmt); }
+        let slots = blur.ensure_capacity(device, inputs.len(), &self.backdrops);
+        inputs.truncate(slots);
+        if inputs.is_empty() {
+            blur.inputs = inputs;
+            blur.surface_positions = surface_positions;
+            return;
+        }
+        let groups = plan::plan_batches(
+            &inputs,
+            instances,
+            &surface_positions,
+            allow_batching,
+            max_dim,
+            max_area,
+            |begin| layers.layer_step_at(begin),
+        );
+        let mut need = [STEP; 2];
+        for g in &groups {
+            need[0] = need[0].max(g.total_size[0]);
+            need[1] = need[1].max(g.total_size[1]);
+        }
+        let cap = plan::pyramid_cap(need, max_dim);
+        let _retention = blur.pyramid_retention.step(pass::BackdropRetentionEvent::Used);
+        blur.ensure_pyramid(device, need, cap);
+        let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else {
+            blur.inputs = inputs;
+            blur.surface_positions = surface_positions;
+            return;
+        };
+        blur.records.resize(
+            inputs.len(),
+            Record {
+                at: 0,
+                slot: 0,
+                batch: 0,
+                batch_pos: 0,
+                levels: 1,
+                share: 0.0,
+                region: [0.0; 4],
+                origin: [0.0; 2],
+                tile_origin: [0; 2],
+                tile_size: [STEP; 2],
+                batched: false,
+            },
+        );
+        blur.levels.clear();
+        blur.levels.resize(inputs.len() * SLOTS * SLOT as usize, 0);
+        for (batch_idx, group) in groups.iter().enumerate() {
+            let batched = group.members.len() > 1;
+            for (&input_idx, &tile) in group.members.iter().zip(&group.tiles) {
+                let inp = inputs[input_idx];
+                let batch_pos = blur.batch_members.len() as u32;
+                blur.batch_members.push(input_idx as u32);
+                blur.batch_regions.push(inp.plan.region);
+                let rec = Record {
+                    at: inp.at,
+                    slot: input_idx,
+                    batch: batch_idx as u32,
+                    batch_pos,
+                    levels: inp.plan.levels,
+                    share: inp.plan.share,
+                    region: inp.plan.region,
+                    origin: tile.origin,
+                    tile_origin: tile.tile_origin,
+                    tile_size: tile.tile_size,
+                    batched,
+                };
+                blur.records[input_idx] = rec;
+                write_record_uniforms(&mut blur.levels, &rec, inp.plan.share, pyramid_size, corner, held);
+            }
+            blur.batches.push(Batch { end: blur.batch_members.len() as u32 });
+        }
+        blur.inputs = inputs;
+        blur.surface_positions = surface_positions;
+        staging.write_buffer(&blur.uniforms, 0, &blur.levels);
+    }
+
+    /// Draws the backdrop blur record at `at`: if its batch has not been encoded in this pass yet,
+    /// splits the pass once to copy and blur the remaining members of its batch, then composites
+    /// this record inside its rounded rect and clip. Draws nothing (the element shows only its
+    /// fill) when the pass can't be split or the record wasn't prepared.
+    pub fn draw_backdrop_blur(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: wgpu::TextureFormat,
+        at: u32,
+        instance: &Instance,
+        target: Option<usize>,
+    ) {
+        let Some(blur) = &self.backdrop_blur else { return };
+        let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else { return };
+        let record = &blur.records[k];
+        let (Some((_, composite)), Some(pyramid)) = (blur.warmed.composites.iter().find(|(f, _)| *f == format), &blur.pyramid) else { return };
+        let (origin, size) = self.target_frame(target);
+        let (r, c) = (instance.rect, instance.clip);
+        let (rx0, ry0) = (r[0].max(c[0]), r[1].max(c[1]));
+        let (rx1, ry1) = ((r[0] + r[2]).min(c[2]), (r[1] + r[3]).min(c[3]));
+        if !(rx1 > rx0 && ry1 > ry0) { return; }
+        let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
+        let (mut x0, mut y0) = (edge(rx0.floor(), origin[0], size[0]), edge(ry0.floor(), origin[1], size[1]));
+        let (mut x1, mut y1) = (edge(rx1.ceil(), origin[0], size[0]), edge(ry1.ceil(), origin[1], size[1]));
+        if x1 <= x0 || y1 <= y0 { return; }
+        let scope = pass.scissor();
+        for [sx, sy, sw, sh] in [scope, pass.bound()].into_iter().flatten() {
+            (x0, y0, x1, y1) = (x0.max(sx), y0.max(sy), x1.min(sx + sw), y1.min(sy + sh));
+        }
+        if x1 <= x0 || y1 <= y0 { return; }
+        if let Some(epoch) = pass.cached_blur_epoch() {
+            if target.is_some() || !blur.record_matches_pyramid(record, format, epoch) { return; }
+        } else if pass.blur_batch() != Some(record.batch) {
+            let batch_end = blur.batches[record.batch as usize].end as usize;
+            let start = record.batch_pos as usize;
+            let members = &blur.batch_members[start..batch_end];
+            let regions = &blur.batch_regions[start..batch_end];
+            let split = pass.split(self, format, origin, size, target.is_some(), Some(regions), |encoder, backdrop| {
+                blur.encode_batch(encoder, backdrop.format, target.is_some(), members);
+            });
+            if split.is_none() { return; }
+            pass.set_blur_batch(Some(record.batch));
+        }
+        let bind = match target {
+            Some(index) => &self.layers.targets[index].as_ref().unwrap().base,
+            None => &self.bind_group,
+        };
+        let offset = [((record.slot * SLOTS) as u64 * SLOT) as u32];
+        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        if target.is_none() && pass.is_opaque() {
+            pass.set_pipeline(&composite.source_over);
+            pass.set_bind_group(1, &pyramid.result, &offset);
+            pass.draw(0..4, at..at + 1);
+        } else {
+            // Translucent targets (transparent windows, isolated layers, loaded surfaces):
+            // SourceOver leaves `(1 - col.a * cov) * dst`, leaking sharp underlying pixels
+            // and inflating alpha when `dst.a < 1`. Attenuate destination RGBA by `1 - cov`
+            // first, then add premultiplied `col * cov` for exact `mix(dst, col, cov)`.
+            pass.set_pipeline(&composite.erase);
+            pass.set_bind_group(1, &pyramid.mask, &offset);
+            pass.draw(0..4, at..at + 1);
+            pass.set_pipeline(&composite.add);
+            pass.set_bind_group(1, &pyramid.result, &offset);
+            pass.draw(0..4, at..at + 1);
+        }
+        pass.set_scissor(scope, size);
+    }
+}

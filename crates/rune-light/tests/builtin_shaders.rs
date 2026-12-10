@@ -60,8 +60,8 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     let recorded: Vec<&str> = sources_block.split('"').skip(1).step_by(2).collect();
     assert!(!recorded.is_empty(), "builtin_table.rs SOURCES must not be empty");
 
-    let clip = include_str!("../../rune/src/shaders/clip.wgsl");
-    let shader = include_str!("../../rune/src/shaders/shader.wgsl");
+    let clip = include_str!("../../rune-render/src/shaders/clip.wgsl");
+    let shader = include_str!("../../rune-render/src/shaders/shader.wgsl");
     let fx_common = include_str!("../../rune-fx/src/shaders/common.wgsl");
     let light_common = include_str!("../src/shaders/common.wgsl");
     let gi = include_str!("../src/shaders/gi.wgsl");
@@ -70,11 +70,11 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     let mut shaders: Vec<(&str, String)> = vec![
         // rune + rune-media
         ("rune/uber (classic)", format!("{clip}\n{shader}")),
-        ("rune/backdrop_blur.wgsl", include_str!("../../rune/src/shaders/backdrop_blur.wgsl").to_owned()),
-        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../rune/src/shaders/backdrop_composite.wgsl"))),
-        ("rune/layer_blur.wgsl", include_str!("../../rune/src/shaders/layer_blur.wgsl").to_owned()),
+        ("rune/backdrop_blur.wgsl", include_str!("../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
+        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../rune-render/src/shaders/backdrop_composite.wgsl"))),
+        ("rune/layer_blur.wgsl", include_str!("../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
         ("rune-media/video.wgsl", include_str!("../../rune-media/src/native_surface/video.wgsl").to_owned()),
-        ("rune/surface_alpha.wgsl", include_str!("../../rune/src/shaders/surface_alpha.wgsl").to_owned()),
+        ("rune/surface_alpha.wgsl", include_str!("../../rune-render/src/shaders/surface_alpha.wgsl").to_owned()),
         // rune-fx
         ("rune-fx/glow.wgsl", format!("{clip}\n{fx_common}\n{}", include_str!("../../rune-fx/src/shaders/glow.wgsl"))),
         ("rune-fx/pulse.wgsl", format!("{clip}\n{fx_common}\n{}", include_str!("../../rune-fx/src/shaders/pulse.wgsl"))),

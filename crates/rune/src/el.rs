@@ -141,7 +141,7 @@ pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested
 pub use virtual_list::ScrollAnchor;
 pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualFlags};
 pub use visual::{Visual, VisualCold};
-pub(crate) use visuals::{GradientGeometry, LinearMask, MAX_GRADIENT_STOPS, RadialGradient, ScreenUnitOverride};
+pub(crate) use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
 pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes

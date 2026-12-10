@@ -9,8 +9,6 @@ pub use policy::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use policy::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
-#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
-pub(crate) use policy::pipeline_cache_enabled;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(in crate::render) use policy::apply_pipeline_cache;
 pub(crate) use policy::{choose_gpu_backend, discard_prewarm};
@@ -53,7 +51,7 @@ static DIRECT_VULKAN_BYPASSED: AtomicBool = AtomicBool::new(false);
 /// descriptors (2 bind groups, 4–5 each), so 1,024 layers need ~10,240+ on Windfoil; 16,384 clears
 /// that with headroom while cutting static heap commit ~75% vs 65,536.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) const MAX_VIEWS: u32 = 16_384;
+pub(crate) const MAX_VIEWS: u32 = 16_384;
 
 /// Vulkan loaders crash when two threads create instances or devices at once (seen with
 /// parallel GPU tests on lavapipe), so Rune creates them one at a time.

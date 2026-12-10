@@ -2,11 +2,7 @@
 //! `set_gpu_experimental_features`, `set_gpu_memory_policy`, `set_gpu_limits`,
 //! `set_gpu_power_preference`, `set_pipeline_cache`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use super::super::prewarm;
-
-static PIPELINE_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Starts the GPU device and Rune's render pipeline on a thread, so they're ready when the first
 /// window opens instead of being made after AppKit starts, which is most of a first launch after
@@ -239,19 +235,6 @@ pub(in crate::render) fn apply_gpu_experimental_features(
     }
 }
 
-/// Returns whether Rune's persistent Vulkan `wgpu::PipelineCache` is enabled by the API policy
-/// (defaults to `true`; overridden by `RUNE_PIPELINE_CACHE=on|off`).
-#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
-pub(crate) fn pipeline_cache_enabled() -> bool {
-    PIPELINE_CACHE_ENABLED.load(Ordering::Acquire)
-}
-
-/// Updates the process-wide persistent Vulkan pipeline cache API flag and returns `true` when
-/// the value changed.
-pub(crate) fn choose_pipeline_cache(enabled: bool) -> bool {
-    PIPELINE_CACHE_ENABLED.swap(enabled, Ordering::AcqRel) != enabled
-}
-
 fn invalidate_prewarm_for_pipeline_cache() {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
@@ -290,7 +273,7 @@ fn invalidate_prewarm_for_pipeline_cache() {
 /// rune::set_pipeline_cache(false);
 /// ```
 pub fn set_pipeline_cache(enabled: bool) {
-    apply_pipeline_cache(enabled, choose_pipeline_cache, invalidate_prewarm_for_pipeline_cache);
+    apply_pipeline_cache(enabled, rune_render::choose_pipeline_cache, invalidate_prewarm_for_pipeline_cache);
 }
 
 /// Updates the pipeline cache flag before invalidating any prewarmed or parked GPU so a

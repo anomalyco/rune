@@ -1,6 +1,5 @@
 //! Per-element custom WGSL fragment shaders (`El::shader`), content-keyed shader specifications
 //! (`ShaderSpec`) and static or `Live`-backed uniform blocks (`ShaderUniforms`).
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -8,110 +7,7 @@ use crate::color::Color;
 use crate::el::El;
 use crate::live::{Live, Source};
 
-/// Maximum number of `f32` uniform scalars a custom element shader can receive (16 `vec4<f32>`
-/// slots = 256 bytes).
-pub const MAX_SHADER_UNIFORM_FLOATS: usize = 64;
-
-/// Maximum size in bytes of caller uniform data passed to a custom element shader (256 bytes).
-pub const MAX_SHADER_UNIFORM_BYTES: usize = MAX_SHADER_UNIFORM_FLOATS * 4;
-
-/// Content-addressed WGSL fragment shader specification for [`ElementShader`].
-///
-/// Construct once (for example from `include_str!("effect.wgsl")`) and clone cheaply across
-/// frames. The GPU pipeline cache keys on [`Self::content_hash`], so distinct clones or freshly
-/// constructed specs with identical WGSL source and entry point share the same compiled pipeline.
-#[derive(Clone, Debug)]
-pub struct ShaderSpec {
-    source: Arc<str>,
-    entry_point: Arc<str>,
-    hash: u64,
-}
-
-impl ShaderSpec {
-    /// Creates a shader specification from WGSL fragment source using the default `"fs_main"`
-    /// entry point.
-    pub fn new(source: impl Into<Arc<str>>) -> Self {
-        Self::with_entry_point(source, "fs_main")
-    }
-
-    /// Creates a shader specification from WGSL fragment source and a custom fragment entry point
-    /// name.
-    pub fn with_entry_point(source: impl Into<Arc<str>>, entry_point: impl Into<Arc<str>>) -> Self {
-        let source: Arc<str> = source.into();
-        let entry_point: Arc<str> = entry_point.into();
-        let hash = hash_shader_spec(&source, &entry_point);
-        Self { source, entry_point, hash }
-    }
-
-    /// WGSL fragment shader source supplied by the caller (appended after Rune's prelude).
-    #[inline]
-    pub fn source(&self) -> &str {
-        &self.source
-    }
-
-    /// Fragment entry point function name (defaults to `"fs_main"`).
-    #[inline]
-    pub fn entry_point(&self) -> &str {
-        &self.entry_point
-    }
-
-    /// Content hash derived from the shader source and entry point name.
-    #[inline]
-    pub fn content_hash(&self) -> u64 {
-        self.hash
-    }
-}
-
-impl PartialEq for ShaderSpec {
-    fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash
-            && (Arc::ptr_eq(&self.entry_point, &other.entry_point)
-                || self.entry_point == other.entry_point)
-            && (Arc::ptr_eq(&self.source, &other.source) || self.source == other.source)
-    }
-}
-
-impl Eq for ShaderSpec {}
-
-impl Hash for ShaderSpec {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash.hash(state);
-    }
-}
-
-impl From<&str> for ShaderSpec {
-    fn from(source: &str) -> Self {
-        Self::new(source)
-    }
-}
-
-impl From<String> for ShaderSpec {
-    fn from(source: String) -> Self {
-        Self::new(source)
-    }
-}
-
-impl From<Arc<str>> for ShaderSpec {
-    fn from(source: Arc<str>) -> Self {
-        Self::new(source)
-    }
-}
-
-impl From<&ShaderSpec> for ShaderSpec {
-    fn from(spec: &ShaderSpec) -> Self {
-        spec.clone()
-    }
-}
-
-fn hash_shader_spec(source: &str, entry_point: &str) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"rune-element-shader-v1\0");
-    hasher.update(entry_point.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(source.as_bytes());
-    let digest = hasher.finalize();
-    u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap())
-}
+pub use rune_render::{MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderSpec};
 
 #[derive(Clone)]
 enum LiveUniformSource {

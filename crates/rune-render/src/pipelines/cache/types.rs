@@ -1,0 +1,280 @@
+//! Key and cached-bundle types for [`super::DevicePipelineCache`].
+
+use crate::{Blend, dxbc, variant};
+
+/// Upper bound on format-keyed pipeline entries retained per built-in pipeline family on a single
+/// device. Real apps use 1-4 surface/layer formats; this bounds cache growth if exotic formats
+/// are cycled on one device.
+pub const MAX_PIPELINES_PER_FAMILY: usize = 16;
+
+/// Stable identity of a live `wgpu::Device`, distinct across separate `wgpu::Instance`s (unlike
+/// `wgpu::Device`'s `PartialEq`/`Hash`, which compares per-instance `DeviceId`s on `wgpu-core`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeviceId {
+    #[cfg(not(target_arch = "wasm32"))]
+    Hal(usize),
+    #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+    Hal(usize),
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    NativeMetal(usize),
+    #[cfg(target_arch = "wasm32")]
+    WebGpu(u64),
+}
+
+impl DeviceId {
+    /// Extracts a unique identity for `device` without retaining any handle to it, or `None` if
+    /// the backend cannot be identified safely.
+    #[allow(unsafe_code)]
+    pub fn of(device: &wgpu::Device) -> Option<Self> {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        if let Some(ptr) = rune_gpu::metal::device_identity(device) {
+            return Some(Self::NativeMetal(ptr));
+        }
+        #[cfg(target_os = "windows")]
+        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
+        if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() } {
+            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+        }
+        #[cfg(target_vendor = "apple")]
+        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
+        if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
+            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+        }
+        #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))]
+        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
+        if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
+            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+        }
+        #[cfg(any(target_os = "android", all(target_arch = "wasm32", feature = "webgl")))]
+        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
+        if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Gles>() } {
+            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+        }
+        #[cfg(feature = "test-gpu-noop")]
+        // SAFETY: borrows the HAL device only to read its heap address as an identity key.
+        if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Noop>() } {
+            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if device.as_webgpu().is_some() {
+            return Some(Self::WebGpu(webgpu_device_id(device)));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = device;
+            None
+        }
+    }
+}
+
+/// Extracts `WebDevice`'s process-unique `wgpu::cmp::Identifier` (`NonZeroU64`) via its `Hash`
+/// implementation (`DispatchDevice` discriminant + `WebDevice::ident`).
+#[cfg(target_arch = "wasm32")]
+fn webgpu_device_id(device: &wgpu::Device) -> u64 {
+    use std::hash::{Hash, Hasher};
+    struct CaptureU64(u64);
+    impl Hasher for CaptureU64 {
+        fn finish(&self) -> u64 { self.0 }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = self.0.wrapping_mul(0x100000001b3) ^ u64::from(b);
+            }
+        }
+        fn write_u64(&mut self, i: u64) { self.0 = i; }
+    }
+    let mut h = CaptureU64(0xcbf29ce484222325);
+    device.hash(&mut h);
+    h.finish()
+}
+
+/// Which built-in uber shader variant a renderer uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UberKey {
+    /// Classic `shader.wgsl` (`vs`, 4 bind-group entries).
+    Classic { precompiled: bool },
+    /// Windfoil `shader.wgsl` + `outline.wgsl` (`vs`, 5 bind-group entries).
+    Windfoil { precompiled: bool },
+}
+
+/// Whether Windfoil precompiled bytecode is enabled for the current thread/process.
+pub fn windfoil_precompiled() -> bool {
+    #[cfg(target_os = "windows")]
+    { crate::dxbc::enabled() }
+    #[cfg(target_os = "macos")]
+    { crate::metallib::metallib_enabled() }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { false }
+}
+
+/// Whether Classic precompiled bytecode is enabled for the current thread/process.
+pub fn classic_precompiled() -> bool {
+    #[cfg(target_os = "macos")]
+    { crate::metallib::metallib_enabled() }
+    #[cfg(not(target_os = "macos"))]
+    { false }
+}
+
+/// Whether DXBC precompiled pass shaders (`surface_alpha`, `layer_blur`, `backdrop_blur`) are
+/// enabled on this target.
+pub fn pass_precompiled() -> bool {
+    #[cfg(target_os = "windows")]
+    { crate::dxbc::enabled() }
+    #[cfg(not(target_os = "windows"))]
+    { false }
+}
+
+/// True in tests that force precompiled DXBC off (`dxbc::with_dxbc_enabled(false, ...)`) so
+/// Naga HLSL freshness checks always compile WGSL fresh and emit logs.
+pub fn bypass_for_test() -> bool {
+    #[cfg(all(any(test, feature = "test-hooks"), target_os = "windows"))]
+    { crate::dxbc::is_forced_off() }
+    #[cfg(not(all(any(test, feature = "test-hooks"), target_os = "windows")))]
+    { false }
+}
+
+#[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+std::thread_local! {
+    static BYPASS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn is_bypassed() -> bool {
+    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+    { BYPASS_DEPTH.with(|d| d.get() > 0) }
+    #[cfg(not(any(target_arch = "wasm32", any(test, feature = "test-hooks"))))]
+    { false }
+}
+
+/// Runs `f` with the per-device pipeline cache bypassed on the current thread so throwaway,
+/// diverted, or link-deferred renderers (such as WebGPU async pipeline warming and WebGL2
+/// deferred `KHR_parallel_shader_compile` linking in `platform::web::pipelines`) neither read
+/// from nor populate the shared device cache.
+#[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+pub fn without_cache<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BYPASS_DEPTH.with(|d| d.set(self.0));
+        }
+    }
+    let prev = BYPASS_DEPTH.with(|d| {
+        let prev = d.get();
+        d.set(prev + 1);
+        prev
+    });
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Immutable uber shader layouts and modules cached per `(DeviceId, UberKey)`.
+#[derive(Clone)]
+pub struct CachedUber {
+    pub bind_layout: wgpu::BindGroupLayout,
+    pub layout: wgpu::PipelineLayout,
+    pub shader: Option<dxbc::Shaders>,
+    pub source: variant::Source,
+}
+
+/// Key for a cached uber `RenderPipeline` (main pass, `extra` formats, isolated layer target,
+/// layer composite, or `Blend::PlusLighter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UberPipelineKey {
+    pub uber: UberKey,
+    pub format: wgpu::TextureFormat,
+    pub vertex_entry: &'static str,
+    pub blend: Blend,
+}
+
+/// Key for a cached dual-source subpixel LCD `RenderPipeline`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LcdPipelineKey {
+    pub uber: UberKey,
+    pub format: wgpu::TextureFormat,
+    pub vertex_entry: &'static str,
+    pub precompiled: bool,
+}
+
+/// Immutable down/up pipelines, bind-group layouts, and sampler for [`crate::backdrop_blur`].
+#[derive(Clone)]
+pub struct BackdropBlurBase {
+    pub down: wgpu::RenderPipeline,
+    pub up: wgpu::RenderPipeline,
+    pub level_layout: wgpu::BindGroupLayout,
+    pub result_layout: wgpu::BindGroupLayout,
+    pub sampler: wgpu::Sampler,
+}
+
+/// Immutable composite pipeline layout and shader stages for [`crate::backdrop_blur`].
+#[derive(Clone)]
+pub struct BackdropCompositeBase {
+    pub composite_layout: wgpu::PipelineLayout,
+    pub composite: Option<dxbc::Shaders>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub composite_precompiled: bool,
+}
+
+/// Composite render pipelines for [`crate::backdrop_blur`] on one target format.
+#[derive(Clone)]
+pub struct BackdropCompositePipelines {
+    /// Single-pass `SourceOver` composite for targets whose pixels are guaranteed opaque (`a == 1`).
+    pub source_over: wgpu::RenderPipeline,
+    /// Pass 1 for translucent targets: scales destination RGBA by `1 - cov` using a 1x1 white mask.
+    pub erase: wgpu::RenderPipeline,
+    /// Pass 2 for translucent targets: adds premultiplied `col * cov` onto the attenuated target.
+    pub add: wgpu::RenderPipeline,
+}
+
+/// Immutable bind-group layout, pipeline layout, and shader for `damaged::Blit`.
+#[derive(Clone)]
+pub struct DamageBlitBase {
+    pub layout: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub module: Option<wgpu::ShaderModule>,
+}
+
+/// Immutable bind-group layout, pipeline layout, and shader for `pass::blit::BackdropBlit`.
+#[derive(Clone)]
+pub struct BackdropBlitBase {
+    pub layout: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub module: Option<wgpu::ShaderModule>,
+}
+
+/// Immutable pipeline layout and shader for `damaged::Clear`.
+#[derive(Clone)]
+pub struct DamageClearBase {
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub module: Option<wgpu::ShaderModule>,
+}
+
+/// Immutable bind-group layout, pipeline layout, and shaders for `surface_alpha::AlphaSurface`.
+#[derive(Clone)]
+pub struct SurfaceAlphaBase {
+    pub layout: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub shaders: Option<dxbc::Shaders>,
+}
+
+/// Key for a cached custom `El::shader` `RenderPipeline` (`ShaderSpec::content_hash`, target
+/// `TextureFormat`).
+///
+/// All other pipeline descriptor fields (`ElementShaderBase` layouts, `rune_vs_main` vertex entry,
+/// default primitive/multisample state, `blend: None`, `ColorWrites::ALL`, `depth_stencil: None`)
+/// are invariant across custom element shaders; the fragment entry point is hashed into
+/// `content_hash`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ElementShaderPipelineKey {
+    pub content_hash: u64,
+    pub format: wgpu::TextureFormat,
+}
+
+/// Immutable bind-group layout, pipeline layout, and sampler for custom `El::shader` passes.
+#[derive(Clone)]
+pub struct ElementShaderBase {
+    pub bind_layout: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub sampler: wgpu::Sampler,
+}

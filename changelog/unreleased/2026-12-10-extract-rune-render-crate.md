@@ -1,0 +1,1 @@
+- Extracted standalone `crates/rune-render` containing Rune's window-free instanced wgpu drawing core, offscreen layer compositor, partial-damage tracker, built-in shaders/pipelines, and GPU residency accounting beneath `crates/rune` with zero public API changes.

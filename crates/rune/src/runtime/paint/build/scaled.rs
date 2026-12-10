@@ -21,74 +21,7 @@ use super::*;
 /// Minimum target pixel dimension accepted by `paint_at_scale` / `paint_subtree_at_scale`.
 const MIN_SCALE_DIM: f32 = 1.0;
 
-/// Isolated, device-pixel UI paint stream built at an explicit scale factor
-/// ([`Runtime::paint_at_scale`], [`Runtime::paint_subtree_at_scale`],
-/// [`Frame::paint_at_scale`](crate::Frame::paint_at_scale)).
-///
-/// The layout stays in the runtime's existing point geometry (identical line breaks and element
-/// bounds) while boxes, borders, radii, shadows, clips, vector icons, shapes, and text glyphs
-/// rasterize into the shared atlases at [`Self::scale`]. Subpixel RGB smoothing modes
-/// (`ClearType`, `WindfoilRgb`) fall back to their grayscale twins so off-window and tilted
-/// 3D-plane textures avoid RGB subpixel fringes.
-///
-/// Draw directly into an app-owned texture with
-/// [`Frame::draw_ui_at_scale`](crate::Frame::draw_ui_at_scale),
-/// [`Frame::draw_scaled_range_with`](crate::Frame::draw_scaled_range_with), or
-/// [`Renderer::draw_scaled_target_range_with`](crate::render::Renderer::draw_scaled_target_range_with),
-/// or pass [`Self::instances`] and [`Self::size`] to
-/// [`Renderer::prepare_scaled`](crate::render::Renderer::prepare_scaled) /
-/// [`Renderer::prepare_lists`](crate::render::Renderer::prepare_lists).
-#[non_exhaustive]
-#[derive(Clone, Debug)]
-pub struct ScaledPaint {
-    /// Balanced device-pixel `Instance` stream (including any layer begin/end markers) for
-    /// [`Self::scale`].
-    pub instances: Vec<Instance>,
-    /// Per-instance compositor marks (`El::mark`), parallel to [`Self::instances`] when
-    /// `Runtime::track_marks` is enabled; empty otherwise.
-    pub marks: Vec<u32>,
-    /// Native video / external surface draws recorded in painter order, with device-pixel rects
-    /// at [`Self::scale`].
-    pub surfaces: Vec<crate::native_surface::SurfaceDraw>,
-    /// Target size in device pixels (`(width, height)`), at least `(1, 1)`.
-    pub size: (u32, u32),
-    /// Scale factor (device pixels per view point) this stream was painted at.
-    pub scale: f32,
-    /// Whether instances carry sRGB-encoded premultiplied colors.
-    pub srgb_blend: bool,
-    /// Packed explicit scroll-fade stops matching this stream.
-    pub fade_stops: [f32; 2],
-    /// Whether glyph instances were rasterized as grayscale masks (true for offscreen scaled
-    /// repaints, instructing the renderer to set `lcd_frame = false`).
-    pub grayscale_text: bool,
-    /// Element shader draws attached to `El::shader` layers inside [`Self::instances`].
-    pub(crate) element_shaders: Vec<crate::render::ElementShaderDraw>,
-    /// Linear-gradient alpha masks attached to `El::mask_linear` layers inside [`Self::instances`].
-    pub(crate) layer_masks: Vec<crate::render::LayerMaskDraw>,
-    /// Shutter motion-blur draws attached to motion-blurred layers inside [`Self::instances`].
-    pub(crate) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-    pub(crate) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
-}
-
-impl ScaledPaint {
-    /// Full instance range `0..self.instances.len() as u32` for `draw_target_range_with` or
-    /// `Frame::draw_scaled_range_with`.
-    #[inline]
-    pub fn instance_range(&self) -> std::ops::Range<u32> {
-        0..self.instances.len() as u32
-    }
-
-    /// Iterates every `El::effect` slot in [`Self::instances`], in painter order, with rects and
-    /// scales matching [`Self::scale`].
-    pub fn effect_slots(&self) -> impl Iterator<Item = crate::compose::EffectSlot<'_>> {
-        crate::compose::effect_slots_in(&self.instances)
-    }
-
-    /// Finds the first `El::effect` slot in [`Self::instances`] tagged `mark`, in painter order.
-    pub fn effect_slot(&self, mark: u32) -> Option<crate::compose::EffectSlot<'_>> {
-        self.effect_slots().find(|slot| slot.mark == mark)
-    }
-}
+pub use rune_render::ScaledPaint;
 
 /// Returns the grayscale twin for a subpixel RGB `FontSmoothing` mode, or `None` when already
 /// grayscale.
@@ -308,8 +241,8 @@ impl Drop for ScaledGuard<'_> {
 }
 
 impl RuntimeCore {
-    fn empty_scaled_paint(&self, size: (u32, u32), scale: f32) -> ScaledPaint {
-        ScaledPaint {
+    fn empty_scaled_paint_parts(&self, size: (u32, u32), scale: f32) -> rune_render::ScaledPaintParts {
+        rune_render::ScaledPaintParts {
             instances: Vec::new(),
             marks: Vec::new(),
             surfaces: Vec::new(),
@@ -323,6 +256,10 @@ impl RuntimeCore {
             layer_motion_blurs: Vec::new(),
             layer_scroll_fade_blurs: Vec::new(),
         }
+    }
+
+    fn empty_scaled_paint(&self, size: (u32, u32), scale: f32) -> ScaledPaint {
+        ScaledPaint::from_parts(self.empty_scaled_paint_parts(size, scale))
     }
 
     /// Repaints the entire last-built window UI into an isolated [`ScaledPaint`] at `scale`
@@ -343,7 +280,7 @@ impl RuntimeCore {
         // grayscale glyph masks, clone its outputs without re-walking the tree or re-rasterizing.
         let already_grayscale = !self.text.atlas.lcd && grayscale_twin(self.text.font_smoothing()).is_none();
         if scale.to_bits() == base_scale.to_bits() && already_grayscale {
-            return Ok(ScaledPaint {
+            return Ok(ScaledPaint::from_parts(rune_render::ScaledPaintParts {
                 instances: self.instances.clone(),
                 marks: self.marks.clone(),
                 surfaces: self.surfaces.clone(),
@@ -351,8 +288,8 @@ impl RuntimeCore {
                 layer_masks: self.paint.layer_masks.clone(),
                 layer_motion_blurs: self.paint.layer_motion_blurs.clone(),
                 layer_scroll_fade_blurs: self.paint.layer_scroll_fade_blurs.clone(),
-                ..self.empty_scaled_paint(size, scale)
-            });
+                ..self.empty_scaled_paint_parts(size, scale)
+            }));
         }
 
         let order: Vec<usize> = if !self.paint.layer_paint_order.is_empty() {
@@ -401,7 +338,7 @@ impl RuntimeCore {
         let mut out = walk_res?;
         out.translate_to_origin(&mut instances, &mut surfaces);
 
-        Ok(ScaledPaint {
+        Ok(ScaledPaint::from_parts(rune_render::ScaledPaintParts {
             instances,
             marks,
             surfaces,
@@ -414,7 +351,7 @@ impl RuntimeCore {
             layer_masks: out.layer_masks,
             layer_motion_blurs: out.layer_motion_blurs,
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
-        })
+        }))
     }
 }
 

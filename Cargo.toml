@@ -12,6 +12,7 @@ members = [
     "crates/rune-paint",
     "crates/rune-present",
     "crates/rune-preview",
+    "crates/rune-render",
     "crates/rune-spell",
     "crates/rune-text",
     "crates/rune-transfer",
@@ -95,6 +96,7 @@ default-members = [
     "crates/rune-paint",
     "crates/rune-present",
     "crates/rune-preview",
+    "crates/rune-render",
     "crates/rune-spell",
     "crates/rune-text",
     "crates/rune-transfer",
@@ -251,6 +253,7 @@ rune-perf = { path = "crates/rune-perf" }
 rune-present = { path = "crates/rune-present" }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-preview = { path = "crates/rune-preview" }
+rune-render = { path = "crates/rune-render", default-features = false }
 rune-ref = { path = "crates/rune-ref" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }

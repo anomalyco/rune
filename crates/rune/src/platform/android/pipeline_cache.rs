@@ -18,6 +18,7 @@ fn set_cache_dir(path: PathBuf) {
     }
     let mut slot = CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
+        rune_render::set_android_vulkan_cache_dir(path.clone());
         *slot = Some(path);
     }
 }
