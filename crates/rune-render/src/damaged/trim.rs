@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::cull::PresentBaseline;
+use super::cull::{LoopUnitsState, PresentBaseline};
 use super::cull::{CullScratch, Runs, UnitBlock};
 use super::hazards::{BlurHazard, LayerHazard, RetainedHazards};
 use super::retained::{Retained, RetainedEvent, RetainedState};
@@ -118,7 +118,7 @@ impl Default for DamageState {
             hazard_scratch: Default::default(),
             cycle: None,
             #[cfg(not(target_arch = "wasm32"))]
-            loop_units: None,
+            loop_units: LoopUnitsState::Unsynced,
             layers_reached: false,
             loop_armed: false,
             use_copy: false,
@@ -172,14 +172,7 @@ impl DamageState {
             }
         });
         #[cfg(not(target_arch = "wasm32"))]
-        let loop_units_bytes = self
-            .loop_units
-            .as_ref()
-            .and_then(|(_, res)| res.as_ref().ok())
-            .map_or(0, |u| {
-                u.capacity()
-                    .saturating_mul(std::mem::size_of::<(std::ops::Range<u32>, [i32; 4])>())
-            });
+        let loop_units_bytes = self.loop_units.heap_bytes();
         #[cfg(target_arch = "wasm32")]
         let loop_units_bytes = 0;
         self.scratch
@@ -237,7 +230,7 @@ impl DamageState {
         #[cfg(not(target_arch = "wasm32"))]
         {
             (self.loop_units, self.pixel, self.looped, self.present_baseline) =
-                (None, None, false, PresentBaseline::Stale);
+                (LoopUnitsState::Unsynced, None, false, PresentBaseline::Stale);
         }
         self.sync_gauge();
         retired
@@ -305,9 +298,25 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_damage_loop_units(&mut self) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        d.loop_units = None;
+        d.loop_units.invalidate();
         d.scratch.clear_units_cache();
         d.sync_gauge();
+    }
+
+    /// Synchronizes `DamageState::loop_units` with `Uploads::baseline` after `write_instances`:
+    /// promotes a pending `arm_loop` cache to `Synced` only when `uploaded_patched && d.loop_armed`;
+    /// every non-loop upload transitions to `Unsynced`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_damage_loop_units_after_prepare(&mut self, uploaded_patched: bool) {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        if d.loop_units.is_none() {
+            return;
+        }
+        let prev_bytes = d.loop_units.heap_bytes();
+        d.loop_units.on_prepare(uploaded_patched && d.loop_armed);
+        if d.loop_units.heap_bytes() != prev_bytes {
+            d.sync_gauge();
+        }
     }
 
     /// Periodic soft trim for partial-damage CPU scratch (`DamageState::trim_unused`), invoked
