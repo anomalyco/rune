@@ -455,14 +455,20 @@ fn composite(mode: CompositeMode, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
         CompositeMode::DestIn => dst.map(|c| c * sa),
         CompositeMode::SrcOut => src.map(|c| c * (1.0 - da)),
         CompositeMode::DestOut => dst.map(|c| c * (1.0 - sa)),
-        CompositeMode::SrcAtop => { let mut o = [0, 1, 2].map(|i| src[i] * da + dst[i] * (1.0 - sa)).to_vec(); o.push(da); [o[0], o[1], o[2], o[3]] }
-        CompositeMode::DestAtop => { let mut o = [0, 1, 2].map(|i| dst[i] * sa + src[i] * (1.0 - da)).to_vec(); o.push(sa); [o[0], o[1], o[2], o[3]] }
+        // Per pixel: the result is built on the stack (no heap `Vec` per composited pixel).
+        CompositeMode::SrcAtop => {
+            let c = |i: usize| src[i] * da + dst[i] * (1.0 - sa);
+            [c(0), c(1), c(2), da]
+        }
+        CompositeMode::DestAtop => {
+            let c = |i: usize| dst[i] * sa + src[i] * (1.0 - da);
+            [c(0), c(1), c(2), sa]
+        }
         CompositeMode::Xor => [0, 1, 2, 3].map(|i| src[i] * (1.0 - da) + dst[i] * (1.0 - sa)),
         CompositeMode::Plus => [0, 1, 2, 3].map(|i| (src[i] + dst[i]).min(1.0)),
         CompositeMode::Multiply => {
-            let mut o = [0, 1, 2].map(|i| src[i] * dst[i] + src[i] * (1.0 - da) + dst[i] * (1.0 - sa)).to_vec();
-            o.push(sa + da - sa * da);
-            [o[0], o[1], o[2], o[3]]
+            let c = |i: usize| src[i] * dst[i] + src[i] * (1.0 - da) + dst[i] * (1.0 - sa);
+            [c(0), c(1), c(2), sa + da - sa * da]
         }
         CompositeMode::Screen => [0, 1, 2, 3].map(|i| src[i] + dst[i] - src[i] * dst[i]),
         // The rest of the separable and non-separable blend modes are rare in emoji fonts:
