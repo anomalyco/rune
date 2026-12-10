@@ -1,6 +1,7 @@
 //! Pasteboard UTI inspection, temporary image staging, and asynchronous file-promise join state
 //! for macOS window drag-and-drop (`platform/macos/drop.rs`).
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use objc2::rc::Retained;
@@ -45,17 +46,24 @@ impl Item {
 
 pub(super) fn has_text_item(pb: &NSPasteboard) -> bool {
     pb.pasteboardItems().is_some_and(|list| {
-        list.to_vec().into_iter().any(|item| {
-            item.types().iter().any(|t| matches!(t.to_string().as_str(), UTF8_TEXT | PLAIN_TEXT))
+        if list.is_empty() {
+            return false;
+        }
+        let (utf8, plain) = (NSString::from_str(UTF8_TEXT), NSString::from_str(PLAIN_TEXT));
+        list.iter().any(|item| {
+            item.types().iter().any(|t| &*t == &*utf8 || &*t == &*plain)
         })
     })
 }
 
 pub(super) fn text_from_pasteboard(pb: &NSPasteboard) -> Option<String> {
     let list = pb.pasteboardItems()?;
+    if list.is_empty() {
+        return None;
+    }
     let (utf8, plain) = (NSString::from_str(UTF8_TEXT), NSString::from_str(PLAIN_TEXT));
     let mut out = String::new();
-    for item in list.to_vec() {
+    for item in list.iter() {
         if let Some(s) = item.stringForType(&utf8).or_else(|| item.stringForType(&plain)) {
             let s = s.to_string();
             if !s.is_empty() {
@@ -68,9 +76,15 @@ pub(super) fn text_from_pasteboard(pb: &NSPasteboard) -> Option<String> {
 }
 
 pub(super) fn registered_types() -> Vec<Retained<NSString>> {
-    let mut types: Vec<Retained<NSString>> = [FILE_URL, "NSFilenamesPboardType", UTF8_TEXT, PLAIN_TEXT].into_iter()
-        .chain(IMAGES.iter().map(|(t, _)| *t)).map(NSString::from_str).collect();
-    types.extend(promise_types());
+    let promises = promise_types();
+    let mut types = Vec::with_capacity(4 + IMAGES.len() + promises.len());
+    types.extend(
+        [FILE_URL, "NSFilenamesPboardType", UTF8_TEXT, PLAIN_TEXT]
+            .into_iter()
+            .chain(IMAGES.iter().map(|(t, _)| *t))
+            .map(NSString::from_str),
+    );
+    types.extend(promises);
     types
 }
 
@@ -85,21 +99,32 @@ fn promise_types() -> Vec<Retained<NSString>> {
 
 /// What each item of `pb` gives a drop, in order. An item that gives nothing is left out.
 pub(super) fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
-    let promises: Vec<String> = promise_types().iter().map(|t| t.to_string()).collect();
     let Some(list) = pb.pasteboardItems() else { return Vec::new() };
-    list.to_vec().into_iter().filter_map(|item| {
-        let types: Vec<String> = item.types().iter().map(|t| t.to_string()).collect();
-        let has = |t: &str| types.iter().any(|x| x == t);
-        let found = if has(FILE_URL) {
-            file_path(&*item.stringForType(&NSString::from_str(FILE_URL))?).map(Item::File)
-        } else if types.iter().any(|t| promises.contains(t)) {
-            let uti = item.stringForType(&NSString::from_str(PROMISED_TYPE)).map(|s| s.to_string());
-            Some(Item::Promise(uti.as_deref().and_then(extension)))
-        } else {
-            IMAGES.iter().find(|(t, _)| has(t)).map(|&(t, ext)| Item::Image(t, ext))
-        };
-        found.map(|f| (item, f))
-    }).collect()
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let promises = promise_types();
+    let file_url = NSString::from_str(FILE_URL);
+    let promised_type = NSString::from_str(PROMISED_TYPE);
+    let image_types = IMAGES.map(|(t, ext)| (NSString::from_str(t), t, ext));
+    list.iter()
+        .filter_map(|item| {
+            let types = item.types();
+            let has = |needle: &NSString| types.iter().any(|x| &*x == needle);
+            let found = if has(&file_url) {
+                file_path(&*item.stringForType(&file_url)?).map(Item::File)
+            } else if types.iter().any(|t| promises.iter().any(|p| &*t == &**p)) {
+                let uti = item.stringForType(&promised_type).map(|s| s.to_string());
+                Some(Item::Promise(uti.as_deref().and_then(extension)))
+            } else {
+                image_types
+                    .iter()
+                    .find(|(ns, _, _)| has(ns))
+                    .map(|&(_, t, ext)| Item::Image(t, ext))
+            };
+            found.map(|f| (item, f))
+        })
+        .collect()
 }
 
 /// The path of a `file://` URL, resolving the file-reference form (`file:///.file/id=…`).
@@ -135,8 +160,21 @@ pub(super) fn drop_dir() -> Option<PathBuf> {
 
 /// `stem.ext` in `dir`, numbered when the name is taken.
 pub(super) fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    (1..).map(|i| dir.join(if i == 1 { format!("{stem}.{ext}") } else { format!("{stem} {i}.{ext}") }))
-        .find(|p| !p.exists()).unwrap_or_else(|| dir.join(format!("{stem}.{ext}")))
+    let mut name = String::with_capacity(stem.len() + ext.len() + 8);
+    write!(name, "{stem}.{ext}").ok();
+    let mut path = dir.join(&name);
+    if !path.exists() {
+        return path;
+    }
+    for i in 2u64.. {
+        name.clear();
+        write!(name, "{stem} {i}.{ext}").ok();
+        path.set_file_name(&name);
+        if !path.exists() {
+            return path;
+        }
+    }
+    path
 }
 
 /// The name an image takes from the URL it came from, if the item has one (a browser's image).
@@ -148,11 +186,21 @@ fn image_stem(item: &NSPasteboardItem) -> String {
 
 pub(super) fn url_stem(url: &str) -> Option<String> {
     let (_, rest) = url.split_once("://")?;
-    let (_, path) = rest.split(['?', '#']).next()?.split_once('/')?;
+    let before_query = rest.split_once(['?', '#']).map_or(rest, |(head, _)| head);
+    let (_, path) = before_query.split_once('/')?;
     let last = path.trim_end_matches('/').rsplit('/').next()?;
     let stem = last.rsplit_once('.').map_or(last, |(s, _)| s);
-    let stem: String = stem.chars().filter(|c| !matches!(c, ':' | '\\' | '\0')).take(80).collect();
-    (!stem.is_empty() && !stem.starts_with('.')).then_some(stem)
+    if stem.is_ascii()
+        && stem.len() <= 80
+        && !stem.bytes().any(|b| matches!(b, b':' | b'\\' | b'\0'))
+    {
+        return (!stem.is_empty() && !stem.starts_with('.')).then(|| stem.to_owned());
+    }
+    let mut out = String::with_capacity(stem.len().min(80));
+    for c in stem.chars().filter(|c| !matches!(c, ':' | '\\' | '\0')).take(80) {
+        out.push(c);
+    }
+    (!out.is_empty() && !out.starts_with('.')).then_some(out)
 }
 
 /// Image pasteboard bytes and filename stem copied synchronously on the main thread during

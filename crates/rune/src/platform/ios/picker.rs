@@ -124,12 +124,12 @@ pub(crate) fn content_types_for(
                                 ContentTypeSpec::MimeType(mime)
                             }
                         }
-                        FilterPattern::Extension(ext) => {
-                            let lower = ext.to_ascii_lowercase();
-                            if let Some(uti) = extension_to_uti(&lower) {
+                        FilterPattern::Extension(mut ext) => {
+                            if let Some(uti) = extension_to_uti(&ext) {
                                 ContentTypeSpec::Identifier(uti.into())
                             } else {
-                                ContentTypeSpec::Extension(lower)
+                                ext.make_ascii_lowercase();
+                                ContentTypeSpec::Extension(ext)
                             }
                         }
                     };
@@ -159,7 +159,10 @@ pub(crate) fn suggested_save_file_name(options: &FileDialogOptions) -> String {
         }
     }
     if let Some(ext) = first_filter_extension(&options.filters) {
-        format!("Untitled.{ext}")
+        let mut name = String::with_capacity("Untitled.".len() + ext.len());
+        name.push_str("Untitled.");
+        name.push_str(&ext);
+        name
     } else {
         "Untitled".into()
     }
@@ -168,13 +171,30 @@ pub(crate) fn suggested_save_file_name(options: &FileDialogOptions) -> String {
 fn sanitize_file_name(raw: &str) -> String {
     // Take only the last path segment if a path was supplied.
     let tail = raw.rsplit(['/', '\\']).next().unwrap_or("");
-    let filtered: String = tail
-        .chars()
-        .filter(|&c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
-        .collect();
+    let clean = if tail.is_ascii() {
+        !tail.bytes().any(|b| b.is_ascii_control() || b == b':')
+    } else {
+        !tail.chars().any(|c| c.is_control() || c == ':')
+    };
+    if clean {
+        let trimmed = tail.trim().trim_start_matches('.').trim();
+        return if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            String::new()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+    let mut filtered = String::with_capacity(tail.len());
+    for c in tail.chars() {
+        if !c.is_control() && c != ':' {
+            filtered.push(c);
+        }
+    }
     let trimmed = filtered.trim().trim_start_matches('.').trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         String::new()
+    } else if trimmed.len() == filtered.len() {
+        filtered
     } else {
         trimmed.to_owned()
     }
@@ -183,11 +203,11 @@ fn sanitize_file_name(raw: &str) -> String {
 fn first_filter_extension(filters: &[(String, Vec<String>)]) -> Option<String> {
     for (_, entries) in filters {
         for raw in entries {
-            if let Some(FilterPattern::Extension(ext)) = parse_filter_pattern(raw) {
-                let lower = ext.to_ascii_lowercase();
-                if lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-                    return Some(lower);
-                }
+            if let Some(FilterPattern::Extension(mut ext)) = parse_filter_pattern(raw)
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                ext.make_ascii_lowercase();
+                return Some(ext);
             }
         }
     }
@@ -258,49 +278,57 @@ fn mime_to_uti(mime: &str) -> Option<&'static str> {
 }
 
 fn extension_to_uti(ext: &str) -> Option<&'static str> {
-    Some(match ext {
+    let bytes = ext.as_bytes();
+    if bytes.len() > 8 {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    Some(match &buf[..bytes.len()] {
         // Text & structured data
-        "txt" | "text" => "public.plain-text",
-        "html" | "htm" => "public.html",
-        "xml" => "public.xml",
-        "csv" => "public.comma-separated-values-text",
-        "tsv" => "public.tab-separated-values-text",
-        "md" | "markdown" => "net.daringfireball.markdown",
-        "json" => "public.json",
-        "yaml" | "yml" => "public.yaml",
-        "rtf" => "public.rtf",
-        "js" | "mjs" | "cjs" => "com.netscape.javascript-source",
-        "ics" => "com.apple.ical.ics",
-        "vcf" => "public.vcard",
+        b"txt" | b"text" => "public.plain-text",
+        b"html" | b"htm" => "public.html",
+        b"xml" => "public.xml",
+        b"csv" => "public.comma-separated-values-text",
+        b"tsv" => "public.tab-separated-values-text",
+        b"md" | b"markdown" => "net.daringfireball.markdown",
+        b"json" => "public.json",
+        b"yaml" | b"yml" => "public.yaml",
+        b"rtf" => "public.rtf",
+        b"js" | b"mjs" | b"cjs" => "com.netscape.javascript-source",
+        b"ics" => "com.apple.ical.ics",
+        b"vcf" => "public.vcard",
         // Images
-        "png" => "public.png",
-        "jpg" | "jpeg" => "public.jpeg",
-        "gif" => "com.compuserve.gif",
-        "webp" => "org.webmproject.webp",
-        "svg" => "public.svg-image",
-        "tif" | "tiff" => "public.tiff",
-        "bmp" => "com.microsoft.bmp",
-        "ico" => "com.microsoft.ico",
-        "heic" => "public.heic",
-        "heif" => "public.heif",
-        "avif" => "public.avif",
+        b"png" => "public.png",
+        b"jpg" | b"jpeg" => "public.jpeg",
+        b"gif" => "com.compuserve.gif",
+        b"webp" => "org.webmproject.webp",
+        b"svg" => "public.svg-image",
+        b"tif" | b"tiff" => "public.tiff",
+        b"bmp" => "com.microsoft.bmp",
+        b"ico" => "com.microsoft.ico",
+        b"heic" => "public.heic",
+        b"heif" => "public.heif",
+        b"avif" => "public.avif",
         // Audio
-        "mp3" => "public.mp3",
-        "wav" => "com.microsoft.waveform-audio",
-        "aif" | "aiff" => "public.aiff-audio",
-        "aac" => "public.aac-audio",
-        "m4a" => "public.mpeg-4-audio",
-        "mid" | "midi" => "public.midi-audio",
+        b"mp3" => "public.mp3",
+        b"wav" => "com.microsoft.waveform-audio",
+        b"aif" | b"aiff" => "public.aiff-audio",
+        b"aac" => "public.aac-audio",
+        b"m4a" => "public.mpeg-4-audio",
+        b"mid" | b"midi" => "public.midi-audio",
         // Video
-        "mp4" | "m4v" => "public.mpeg-4",
-        "mov" => "com.apple.quicktime-movie",
-        "avi" => "public.avi",
+        b"mp4" | b"m4v" => "public.mpeg-4",
+        b"mov" => "com.apple.quicktime-movie",
+        b"avi" => "public.avi",
         // Documents & archives
-        "pdf" => "com.adobe.pdf",
-        "zip" => "public.zip-archive",
-        "gz" | "gzip" => "org.gnu.gnu-zip-archive",
-        "tar" => "public.tar-archive",
-        "epub" => "org.idpf.epub-container",
+        b"pdf" => "com.adobe.pdf",
+        b"zip" => "public.zip-archive",
+        b"gz" | b"gzip" => "org.gnu.gnu-zip-archive",
+        b"tar" => "public.tar-archive",
+        b"epub" => "org.idpf.epub-container",
         _ => return None,
     })
 }
@@ -318,11 +346,11 @@ pub(crate) fn paths_outcome(multiple: bool, paths: Option<Vec<PathBuf>>) -> Dial
         } else {
             DialogAnswer::Single(None)
         }),
-        Some(mut list) => {
+        Some(list) => {
             if multiple {
                 Ok(DialogAnswer::Many(Some(list)))
             } else {
-                Ok(DialogAnswer::Single(Some(list.remove(0))))
+                Ok(DialogAnswer::Single(list.into_iter().next()))
             }
         }
     }
@@ -515,7 +543,11 @@ pub(crate) fn resolve_photo_file_name(
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&name);
-            format!("{stem}.{ext}")
+            let mut out = String::with_capacity(stem.len() + 1 + ext.len());
+            out.push_str(stem);
+            out.push('.');
+            out.push_str(ext);
+            out
         }
         (Some(name), None) => name,
         (None, Some(_)) | (None, None) => clean_url.unwrap_or_else(|| format!("photo-{}", index + 1)),
@@ -524,20 +556,28 @@ pub(crate) fn resolve_photo_file_name(
 
 /// Maps common photo/video filename extensions (ASCII case-insensitive) to MIME types.
 pub(crate) fn photo_mime_for_extension(ext: &str) -> Option<&'static str> {
-    match ext.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "png" => Some("image/png"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "bmp" => Some("image/bmp"),
-        "tif" | "tiff" => Some("image/tiff"),
-        "heic" => Some("image/heic"),
-        "heif" => Some("image/heif"),
-        "avif" => Some("image/avif"),
-        "jxl" => Some("image/jxl"),
-        "mov" => Some("video/quicktime"),
-        "mp4" | "m4v" => Some("video/mp4"),
-        "avi" => Some("video/x-msvideo"),
+    let bytes = ext.as_bytes();
+    if bytes.len() > 4 {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    match &buf[..bytes.len()] {
+        b"jpg" | b"jpeg" => Some("image/jpeg"),
+        b"png" => Some("image/png"),
+        b"gif" => Some("image/gif"),
+        b"webp" => Some("image/webp"),
+        b"bmp" => Some("image/bmp"),
+        b"tif" | b"tiff" => Some("image/tiff"),
+        b"heic" => Some("image/heic"),
+        b"heif" => Some("image/heif"),
+        b"avif" => Some("image/avif"),
+        b"jxl" => Some("image/jxl"),
+        b"mov" => Some("video/quicktime"),
+        b"mp4" | b"m4v" => Some("video/mp4"),
+        b"avi" => Some("video/x-msvideo"),
         _ => None,
     }
 }
@@ -606,12 +646,9 @@ pub(crate) fn copy_to_temp_photo_handle(
     let pid = std::process::id();
     let dir = std::env::temp_dir().join(format!("rune-ios-photo-{pid}-{seq}"));
     std::fs::create_dir_all(&dir)?;
-    let dest_path = dir.join(&file_name);
-    let temp = std::sync::Arc::new(TempPhotoFile {
-        dir,
-        path: dest_path.clone(),
-    });
-    let size = std::fs::copy(src_path, &dest_path)?;
+    let path = dir.join(&file_name);
+    let temp = std::sync::Arc::new(TempPhotoFile { dir, path });
+    let size = std::fs::copy(src_path, &temp.path)?;
     let mime = std::path::Path::new(&file_name)
         .extension()
         .and_then(|e| e.to_str())

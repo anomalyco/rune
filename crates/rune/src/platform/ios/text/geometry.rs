@@ -193,42 +193,9 @@ pub(crate) fn selection_rects_for_range(
 
     let mut out = Vec::new();
     for line in lines {
-        let lo = a.max(line.range.start);
-        let hi = b.min(line.range.end);
-        if lo >= hi {
-            continue;
+        if let Some(rect) = line_selection_rect(line, a, b) {
+            out.push(rect);
         }
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut cur = line.range.start;
-        for k in 0..line.lengths.len() {
-            let next = cur + usize::from(line.lengths[k]);
-            if next > lo && cur < hi {
-                let left = line.rect[0] + line.positions[k];
-                let right = left + line.widths[k].max(0.0);
-                min_x = min_x.min(left);
-                max_x = max_x.max(right);
-            }
-            cur = next;
-        }
-        if !min_x.is_finite() {
-            min_x = line.rect[0];
-            max_x = line.rect[0];
-        }
-        let w = (max_x - min_x).max(0.0);
-        let w = if w <= 0.0 { EMPTY_LINE_SELECTION_WIDTH } else { w };
-        let h = if line.rect[3].is_finite() && line.rect[3] > 0.0 {
-            line.rect[3]
-        } else {
-            FALLBACK_CARET_HEIGHT
-        };
-        out.push(SelectionRect {
-            rect: [min_x, line.rect[1], w, h],
-            contains_start: false,
-            contains_end: false,
-            rtl: line.rtl,
-            is_vertical: false,
-        });
     }
 
     if let Some(first) = out.first_mut() {
@@ -238,6 +205,48 @@ pub(crate) fn selection_rects_for_range(
         last.contains_end = true;
     }
     out
+}
+
+fn line_selection_rect(line: &FieldLine, a: usize, b: usize) -> Option<SelectionRect> {
+    let lo = a.max(line.range.start);
+    let hi = b.min(line.range.end);
+    if lo >= hi {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut cur = line.range.start;
+    for k in 0..line.lengths.len() {
+        if cur >= hi {
+            break;
+        }
+        let next = cur + usize::from(line.lengths[k]);
+        if next > lo {
+            let left = line.rect[0] + line.positions[k];
+            let right = left + line.widths[k].max(0.0);
+            min_x = min_x.min(left);
+            max_x = max_x.max(right);
+        }
+        cur = next;
+    }
+    if !min_x.is_finite() {
+        min_x = line.rect[0];
+        max_x = line.rect[0];
+    }
+    let w = (max_x - min_x).max(0.0);
+    let w = if w <= 0.0 { EMPTY_LINE_SELECTION_WIDTH } else { w };
+    let h = if line.rect[3].is_finite() && line.rect[3] > 0.0 {
+        line.rect[3]
+    } else {
+        FALLBACK_CARET_HEIGHT
+    };
+    Some(SelectionRect {
+        rect: [min_x, line.rect[1], w, h],
+        contains_start: false,
+        contains_end: false,
+        rtl: line.rtl,
+        is_vertical: false,
+    })
 }
 
 /// Computes the first bounding rectangle for UTF-16 range `start_u16..end_u16`
@@ -254,10 +263,13 @@ pub(crate) fn first_rect_for_range(
     } else {
         (end_u16, start_u16)
     };
-    if s == e {
+    if s == e || lines.is_empty() {
         return caret_rect_for_position(doc, lines, fallback, s);
     }
-    if let Some(first) = selection_rects_for_range(doc, lines, s, e).first() {
+    if let (Some(a), Some(b)) = (doc.field_byte(s), doc.field_byte_ceil(e))
+        && a < b
+        && let Some(first) = lines.iter().find_map(|line| line_selection_rect(line, a, b))
+    {
         return first.rect;
     }
     caret_rect_for_position(doc, lines, fallback, s)

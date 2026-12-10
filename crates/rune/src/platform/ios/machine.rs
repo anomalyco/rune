@@ -570,11 +570,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let v = insets::sanitize_keyboard_inset(raw);
             if replace_ne(&mut state.prefs.keyboard_inset, v) { state.emit_pref(&mut effects, Effect::SetKeyboardInset(v)); }
         }
-        Event::DisplayFeaturesChanged(raw) => {
-            let clean: Vec<_> = raw.into_iter().map(crate::DisplayFeature::sanitized).collect();
-            if clean != state.display_features {
-                state.display_features = clean.clone();
-                effects.push(Effect::SetDisplayFeatures(clean));
+        Event::DisplayFeaturesChanged(mut raw) => {
+            for f in &mut raw {
+                *f = f.sanitized();
+            }
+            if raw != state.display_features {
+                state.display_features.clone_from(&raw);
+                effects.push(Effect::SetDisplayFeatures(raw));
                 if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
             }
         }

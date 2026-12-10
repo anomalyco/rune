@@ -403,9 +403,11 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
-        self.display_features = features.clone();
         if let Some(host) = &mut self.host {
+            self.display_features.clone_from(&features);
             host.runtime_mut().set_display_features(features);
+        } else {
+            self.display_features = features;
         }
     }
 
