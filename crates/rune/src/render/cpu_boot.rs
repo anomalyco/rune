@@ -33,6 +33,7 @@ mod cache;
 mod damage;
 mod drift;
 mod fill;
+mod image_stamps;
 mod painter;
 mod pool;
 mod raster;
@@ -49,6 +50,8 @@ mod cache_tests;
 mod conic_tests;
 #[cfg(test)]
 mod effect_fallback_tests;
+#[cfg(test)]
+mod image_stamps_tests;
 #[cfg(test)]
 mod tests;
 
@@ -155,8 +158,23 @@ struct Flags {
 pub struct Image<'a> {
     width: u32,
     data: std::borrow::Cow<'a, [u8]>,
-    /// Rows written since the renderer last uploaded the page (`ImagePage::dirty`).
-    dirty: Option<(u32, u32)>,
+    /// Unique monotonic identity of the originating [`ImagePage`] (`0` when synthetic/untracked).
+    page_id: u64,
+    /// Monotonic content epoch of the originating [`ImagePage`] (`0` when synthetic/untracked).
+    content_gen: u64,
+}
+
+impl<'a> Image<'a> {
+    /// Synthetic or recorded page without an [`ImageAtlas`] content epoch (always hashed on demand).
+    #[inline]
+    fn untracked(width: u32, data: std::borrow::Cow<'a, [u8]>) -> Self {
+        Self { width, data, page_id: 0, content_gen: 0 }
+    }
+
+    #[inline]
+    fn is_tracked(&self) -> bool {
+        self.page_id != 0 && self.content_gen != 0
+    }
 }
 
 impl<'a> Scene<'a> {
@@ -179,7 +197,7 @@ impl<'a> Scene<'a> {
             } else {
                 std::borrow::Cow::Borrowed(&[][..])
             };
-            Image { width: p.width, data, dirty: p.dirty }
+            Image { width: p.width, data, page_id: p.page_id(), content_gen: p.content_gen() }
         }).collect();
         Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, degraded: false }
     }

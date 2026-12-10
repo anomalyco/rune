@@ -11,6 +11,9 @@ use super::bin::{Bins, BinsScratch, TILE_H, TILE_W};
 use super::cache::LayerCache;
 #[cfg(test)]
 pub(crate) use super::cache::LayerCacheStats;
+use super::image_stamps::ImageStamps;
+#[cfg(test)]
+use super::image_stamps::ImageStampStats;
 use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
 use super::pool::Pool;
 use super::{NeedsGpu, Report, Scene, Target, damage, raster, scroll};
@@ -62,6 +65,9 @@ pub struct CpuPainter {
     /// (which only invalidates the destination swap buffer, e.g. on Wayland double-buffering) and
     /// trimmed via `trim_unused` / `give_back`.
     layer_cache: LayerCache,
+    /// Per-page content-epoch observation and bounded crop-digest cache, decoupled from GPU
+    /// `ImagePage::dirty` upload rects so CPU-only windows avoid re-hashing unchanged images.
+    image_stamps: ImageStamps,
 }
 
 /// Instances a frame may recolour and still take `recoloured`.
@@ -131,6 +137,7 @@ impl CpuPainter {
             flats: Vec::new(),
             redo: Vec::new(),
             layer_cache: LayerCache::default(),
+            image_stamps: ImageStamps::default(),
         }
     }
 
@@ -160,6 +167,7 @@ impl CpuPainter {
         self.bins_scratch.clear();
         self.flats.clear();
         self.redo.clear();
+        self.image_stamps.clear_observed();
     }
 
     /// Syncs currently retained `El::cache()` `(node_id, signature)` entries into `out`
@@ -193,8 +201,12 @@ impl CpuPainter {
     )]
     pub(crate) fn give_back(&mut self, all: bool, resident: &mut HashMap<u64, u64>) -> bool {
         let dropped_active = self.layer_cache.give_back(all, resident);
+        if all {
+            self.image_stamps.clear();
+        }
         if dropped_active {
             self.prev = None;
+            self.image_stamps.clear_observed();
         }
         dropped_active
     }
@@ -207,6 +219,16 @@ impl CpuPainter {
     #[cfg(test)]
     pub(crate) fn layer_cache_stats(&self) -> LayerCacheStats {
         self.layer_cache.stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_stamp_stats(&self) -> ImageStampStats {
+        self.image_stamps.stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_image_stamp_stats(&mut self) {
+        self.image_stamps.reset_stats();
     }
 
     /// Fills the masks the text system queued (`fill_masks`) on this painter's threads.
@@ -235,9 +257,9 @@ impl CpuPainter {
         if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
         self.flags = Some(scene.flags());
         let wide = Threads { pool: &self.pool, extra: self.pool.threads() - 1 };
-        self.spare_bins.refill_with_cache(scene, &mut self.bins_scratch, Some((&mut self.layer_cache, &wide)));
+        self.spare_bins.refill_with_cache(scene, &mut self.bins_scratch, Some((&mut self.layer_cache, &mut self.image_stamps, &wide)));
         let binned = crate::time::now();
-        damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next, &mut self.flats, &wide);
+        damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next, &mut self.flats, &mut self.image_stamps, &wide);
         // Pixels stay where they were only in rows as far apart as before.
         if self.stride != target.stride { self.hashes.clear(); }
         self.dirty.clear();
@@ -269,7 +291,7 @@ impl CpuPainter {
         // Only a frame that changed many tiles can be a scroll; and a move is kept only when it
         // leaves fewer tiles to paint than the hashes alone do.
         let planning = crate::time::now();
-        let mut shift = if all || resized || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 })) };
+        let mut shift = if all || resized || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 })) };
         let touched = |s: &scroll::Shift, t: usize| {
             let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
             tx * super::bin::TILE_W < s.rect[2] && (tx + 1) * super::bin::TILE_W > s.rect[0] && ty * super::bin::TILE_H < s.rect[3] && (ty + 1) * super::bin::TILE_H > s.rect[1]
@@ -299,6 +321,7 @@ impl CpuPainter {
         self.size = scene.size;
         self.stride = target.stride;
         self.resets = scene.atlas_resets;
+        self.image_stamps.observe_scene(scene);
         let hashed = crate::time::now();
         let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
         let mut report = raster::run_with_cache(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, Some(&self.layer_cache));
@@ -359,8 +382,8 @@ impl CpuPainter {
             return None;
         }
         // The whole list at memcmp's speed first: most frames that get here changed nothing.
-        let images = scene.images.iter().any(|p| p.dirty.is_some());
-        if !images && bytemuck::cast_slice::<Instance, u8>(scene.instances) == bytemuck::cast_slice::<Instance, u8>(&prev.instances) {
+        let images_unchanged = self.image_stamps.pages_unchanged(scene);
+        if images_unchanged && bytemuck::cast_slice::<Instance, u8>(scene.instances) == bytemuck::cast_slice::<Instance, u8>(&prev.instances) {
             self.dirty.clear();
             self.dirty_rects.clear();
             let mut report = Report { total_ns: super::ns(start.elapsed()), tiles: prev.bins.tile_count(), ..Report::default() };
@@ -369,8 +392,28 @@ impl CpuPainter {
         }
         self.changed.clear();
         for (n, (new, old)) in scene.instances.iter().zip(&prev.instances).enumerate() {
-            let same = bytemuck::bytes_of(new) == bytemuck::bytes_of(old)
-                && !(new.kind() == Some(Kind::Image) && image_written(scene, new) && damage::instance(scene, &prev.bins, n) != self.each[n]);
+            let same = if bytemuck::bytes_of(new) == bytemuck::bytes_of(old) {
+                if !images_unchanged
+                    && new.kind() == Some(Kind::Image)
+                    && self.image_stamps.page_changed(scene, new)
+                {
+                    if prev.bins.layers.iter().any(|l| {
+                        (l.turn.is_some() || l.cache_ref.is_some())
+                            && l.begin < n as u32
+                            && (n as u32) < l.end
+                    }) {
+                        return None;
+                    }
+                    let b = prev.bins.bounds[n];
+                    b[2] <= b[0]
+                        || b[3] <= b[1]
+                        || damage::instance(scene, &prev.bins, n, &mut self.image_stamps) == self.each[n]
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
             if same { continue; }
             if self.changed.len() == RECOLOURED_MAX || !recolour(new, old) { return None; }
             // Inside a turned or cached layer it draws through the layer's end, which bins don't say.
@@ -398,7 +441,7 @@ impl CpuPainter {
         self.dirty.clear();
         self.dirty.extend((0..tiles as u32).filter(|&t| self.marked[t as usize]));
         for &n in &self.changed {
-            self.each[n as usize] = damage::instance(scene, bins, n as usize);
+            self.each[n as usize] = damage::instance(scene, bins, n as usize, &mut self.image_stamps);
             prev.instances[n as usize] = scene.instances[n as usize];
         }
         for &t in &self.dirty {
@@ -413,6 +456,7 @@ impl CpuPainter {
         report.tiles = tiles;
         let rects = damage::rects(&self.dirty, bins.cols, scene.size, MAX_RECTS);
         self.dirty_rects.clone_from(&rects);
+        self.image_stamps.observe_scene(scene);
         Some(Painted { dirty_tiles: self.dirty.len(), tiles, rects, scrolled: None, hash_ns: super::ns(hashed - start), plan_ns: 0, move_ns: 0, report })
     }
 }
@@ -483,13 +527,6 @@ fn recolour(new: &Instance, old: &Instance) -> bool {
             || (k == word::PARAMS_W && shading_w)
             || a[k] == b[k]
     }) && super::bin::opaque_box(new) == super::bin::opaque_box(old)
-}
-
-/// Whether rows `new` samples were written into its image page since the renderer last took it.
-fn image_written(scene: &Scene<'_>, i: &Instance) -> bool {
-    let Some(page) = scene.images.get(i.params[0] as usize) else { return false };
-    let (y0, y1) = (i.uv[1].max(0.0) as u32, (i.uv[1] + i.uv[3]).max(0.0).ceil() as u32);
-    page.dirty.is_some_and(|(a, b)| a < y1 && b > y0)
 }
 
 /// Minimum vertical shift (in rows) before `move_tiles` splits work into parallel row waves.

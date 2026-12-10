@@ -383,7 +383,7 @@ impl Bins {
         &mut self,
         scene: &Scene<'_>,
         scratch: &mut BinsScratch,
-        cache: Option<(&mut LayerCache, &dyn super::raster::Exec)>,
+        cache: Option<(&mut LayerCache, &mut super::image_stamps::ImageStamps, &dyn super::raster::Exec)>,
     ) {
         let (w, h) = scene.size;
         let (cols, rows) = (w.div_ceil(TILE_W), h.div_ceil(TILE_H));
@@ -392,8 +392,8 @@ impl Bins {
         self.rows = rows;
         plan_layers_inner(scene.instances, (w, h), &mut self.layers, &mut self.scope, &mut scratch.open, &mut scratch.scope_marks);
         let wide = match cache {
-            Some((layer_cache, wide)) => {
-                layer_cache.plan_and_rasterize(scene, &mut self.layers, wide);
+            Some((layer_cache, stamps, wide)) => {
+                layer_cache.plan_and_rasterize(scene, &mut self.layers, stamps, wide);
                 Some(wide)
             }
             None => None,

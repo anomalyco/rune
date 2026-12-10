@@ -174,6 +174,7 @@ impl ImageAtlas {
                     if self.pages[index].is_active() && self.pages[index].data.is_empty() {
                         let buf = self.read_page_rgba(index);
                         self.pages[index].data = buf;
+                        self.pages[index].bump_content_gen();
                     }
                 }
             }
@@ -487,6 +488,7 @@ impl ImageAtlas {
         page.dirty = None;
         page.dirty_rects.clear();
         page.dirty_overflow = false;
+        let mut fallback_changed = false;
         if need_full {
             for (&(_, level), slot) in self.slots.iter_mut() {
                 if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h {
@@ -496,7 +498,7 @@ impl ImageAtlas {
                     continue;
                 }
                 let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
-                Self::upload_live_slot(slot, level, |bytes| upload(sx, sy, sw, sh, bytes));
+                fallback_changed |= Self::upload_live_slot(slot, level, |bytes| upload(sx, sy, sw, sh, bytes));
             }
         }
         for p in &pending {
@@ -513,6 +515,9 @@ impl ImageAtlas {
             }
         }
         drop(pending);
+        if fallback_changed && let Some(page) = self.pages.get_mut(index) {
+            page.bump_content_gen();
+        }
         self.sync_gauge();
     }
 
@@ -561,9 +566,13 @@ impl ImageAtlas {
         let _ = Self::read_live_slot(slot, level, false, f);
     }
 
-    fn upload_live_slot(slot: &mut Slot, level: usize, f: impl FnOnce(&[u8])) {
+    fn upload_live_slot(slot: &mut Slot, level: usize, f: impl FnOnce(&[u8])) -> bool {
         if let Some(actual_frame) = Self::read_live_slot(slot, level, true, f) {
+            let changed = slot.frame != actual_frame;
             slot.frame = actual_frame;
+            changed
+        } else {
+            false
         }
     }
 
@@ -648,6 +657,7 @@ impl ImageAtlas {
                 page.dirty = Some((0, page.height));
                 page.dirty_rects.clear();
                 page.dirty_overflow = false;
+                page.bump_content_gen();
             }
         }
     }
