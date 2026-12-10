@@ -90,6 +90,8 @@ pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptio
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
 /// loop can't be built.
 #[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
 fn event_loop_error(error: winit::error::EventLoopError) -> String {
     format!("event loop: {error}")
 }
@@ -97,6 +99,8 @@ fn event_loop_error(error: winit::error::EventLoopError) -> String {
 /// Formats an error returned by `event_loop.run_app`, preferring a captured Wayland display
 /// failure over winit's opaque `ExitFailure(code)`.
 #[cfg(any(test, not(target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
 fn format_run_error(error: winit::error::EventLoopError, display_error: Option<&str>) -> String {
     match (error, display_error) {
         (winit::error::EventLoopError::ExitFailure(_), Some(cause)) => {

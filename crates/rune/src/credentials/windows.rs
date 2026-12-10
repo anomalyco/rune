@@ -69,6 +69,8 @@ fn check_wide_len(s: &str, max_units_with_nul: usize) -> Result<(), CredentialEr
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn error_from_code(call: &str, code: u32) -> CredentialError {
     match code {
         WIN32_ERROR_ACCESS_DENIED => CredentialError::Denied,

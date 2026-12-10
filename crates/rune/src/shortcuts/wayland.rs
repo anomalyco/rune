@@ -32,6 +32,8 @@ enum Command {
 }
 pub(super) struct Native { commands: Option<Sender<Command>>, worker: Option<JoinHandle<()>> }
 
+#[cold]
+#[inline(never)]
 fn dbus_error(e: zbus::Error) -> ShortcutError {
     if portal::is_unavailable(&e) {
         return ShortcutError::Unsupported;

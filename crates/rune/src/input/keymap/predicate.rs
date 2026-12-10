@@ -41,19 +41,9 @@ impl KeyContext {
 
     /// Sets boolean tag `tag` to present (`true`) in place. Empty or whitespace-only tags are
     /// ignored.
+    #[inline]
     pub fn insert_tag(&mut self, tag: impl Into<String>) -> &mut Self {
-        let tag = tag.into();
-        let trimmed = tag.trim();
-        if trimmed.is_empty() {
-            return self;
-        }
-        let name = if trimmed.len() == tag.len() { tag } else { trimmed.to_owned() };
-        if let Some((_, present)) = self.tags.iter_mut().find(|(t, _)| *t == name) {
-            *present = true;
-        } else {
-            self.tags.push((name, true));
-        }
-        self
+        self.set_tag_owned(tag.into(), true)
     }
 
     /// Builder that explicitly shadows `tag` to absent (`false`) so an inherited ancestor tag
@@ -64,17 +54,23 @@ impl KeyContext {
     }
 
     /// Explicitly shadows `tag` to absent (`false`) in place.
+    #[inline]
     pub fn unset_tag(&mut self, tag: impl Into<String>) -> &mut Self {
-        let tag = tag.into();
+        self.set_tag_owned(tag.into(), false)
+    }
+
+    /// Non-generic body of [`insert_tag`](Self::insert_tag) and [`unset_tag`](Self::unset_tag):
+    /// sets `tag` (trimmed; empty or whitespace-only is ignored) to `present`.
+    fn set_tag_owned(&mut self, tag: String, present: bool) -> &mut Self {
         let trimmed = tag.trim();
         if trimmed.is_empty() {
             return self;
         }
         let name = if trimmed.len() == tag.len() { tag } else { trimmed.to_owned() };
-        if let Some((_, present)) = self.tags.iter_mut().find(|(t, _)| *t == name) {
-            *present = false;
+        if let Some((_, slot)) = self.tags.iter_mut().find(|(t, _)| *t == name) {
+            *slot = present;
         } else {
-            self.tags.push((name, false));
+            self.tags.push((name, present));
         }
         self
     }
@@ -87,14 +83,18 @@ impl KeyContext {
     }
 
     /// Sets `key = value` in place, updating an existing entry for `key` if present.
+    #[inline]
     pub fn insert_kv(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
-        let key = key.into();
+        self.insert_kv_owned(key.into(), value.into())
+    }
+
+    /// Non-generic body of [`insert_kv`](Self::insert_kv).
+    fn insert_kv_owned(&mut self, key: String, value: String) -> &mut Self {
         let trimmed = key.trim();
         if trimmed.is_empty() {
             return self;
         }
         let name = if trimmed.len() == key.len() { key } else { trimmed.to_owned() };
-        let value = value.into();
         if let Some((_, existing)) = self.values.iter_mut().find(|(k, _)| *k == name) {
             *existing = value;
         } else {

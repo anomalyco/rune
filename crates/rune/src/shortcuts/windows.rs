@@ -142,6 +142,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     }
 }
 
+#[cold]
+#[inline(never)]
 fn last_error() -> ShortcutError {
     // SAFETY: Reads this thread's last Win32 status immediately after a failed call.
     native_status(unsafe { GetLastError() }.into(), ERROR_HOTKEY_ALREADY_REGISTERED.into()).unwrap_err()
