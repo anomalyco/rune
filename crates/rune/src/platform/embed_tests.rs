@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use objc2::{
+    MainThreadMarker,
     msg_send,
     rc::Retained,
     runtime::{AnyClass, AnyObject},
@@ -404,7 +405,15 @@ fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle(
 
 #[test]
 fn layer_host_default_enforces_opaque_metal_layer_across_resize() {
+    crate::testing::on_main();
+}
+
+fn layer_host_default_enforces_opaque_metal_layer_across_resize_on_main(_mtm: MainThreadMarker) {
     use objc2::runtime::Bool;
+
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
 
     // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
     let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
@@ -418,8 +427,9 @@ fn layer_host_default_enforces_opaque_metal_layer_across_resize() {
 
     let view = |_: &(), _: &mut Cx<()>| -> El { col().size(120.0, 80.0) };
     let spec = AppSpec::new("embed-opaque-default", (120.0, 80.0), || (), view);
-    // SAFETY: `layer` is a valid retained `CAMetalLayer` owned by this test and outlives `host`.
-    let host = unsafe {
+    // SAFETY: `layer` is a valid retained `CAMetalLayer` owned by this test and outlives `host`;
+    // `on_main` guarantees execution on the process's real main thread.
+    let mut host = unsafe {
         LayerHost::from_core_animation_layer(
             Retained::as_ptr(&layer) as *mut std::ffi::c_void,
             &spec,
@@ -429,8 +439,8 @@ fn layer_host_default_enforces_opaque_metal_layer_across_resize() {
             true,
             Arc::new(|| {}),
         )
-    };
-    let Ok(mut host) = host else { return };
+    }
+    .unwrap_or_else(|err| panic!("default LayerHost setup failed despite an available Metal adapter: {err}"));
 
     assert!(!host.is_transparent());
     assert!(!host.runtime().transparent());
@@ -457,10 +467,20 @@ fn layer_host_default_enforces_opaque_metal_layer_across_resize() {
 
 #[test]
 fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text() {
+    crate::testing::on_main();
+}
+
+fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text_on_main(
+    _mtm: MainThreadMarker,
+) {
     use objc2::runtime::Bool;
 
     use crate::{Color, FontSmoothing, SubpixelOrder};
     use super::LayerHostOptions;
+
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
 
     let make_opaque_layer = || -> Retained<AnyObject> {
         // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
@@ -492,7 +512,8 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
     let spec = AppSpec::new("embed-transparent-panel", (120.0, 80.0), || false, view);
     let layer1 = make_opaque_layer();
     let options = LayerHostOptions::default().transparent(true);
-    // SAFETY: `layer1` is a valid retained `CAMetalLayer` outliving `host` until detached/dropped.
+    // SAFETY: `layer1` is a valid retained `CAMetalLayer` outliving `host` until detached/dropped;
+    // `on_main` guarantees execution on the process's real main thread.
     let host = unsafe {
         LayerHost::from_core_animation_layer_with_options(
             Retained::as_ptr(&layer1) as *mut std::ffi::c_void,
@@ -510,7 +531,9 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
         Err(super::EmbedError::TransparentUnsupported) => {
             panic!("macOS Metal CAMetalLayer must support transparent alpha compositing");
         }
-        Err(super::EmbedError::Surface(_)) => return,
+        Err(super::EmbedError::Surface(err)) => {
+            panic!("transparent LayerHost setup failed despite an available Metal adapter: {err}");
+        }
     };
 
     let assert_transparent = |host: &LayerHost<bool>, layer: &AnyObject, stage: &str| {
@@ -593,4 +616,9 @@ fn layer_host_with_options_rejects_null_layer_pointer() {
         )
     };
     assert!(matches!(err, Err(EmbedError::Surface(_))));
+}
+
+crate::testing::register_main_thread_tests! {
+    layer_host_default_enforces_opaque_metal_layer_across_resize => layer_host_default_enforces_opaque_metal_layer_across_resize_on_main,
+    layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text => layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text_on_main,
 }
