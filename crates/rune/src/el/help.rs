@@ -313,14 +313,22 @@ impl El {
     /// key path `target` (e.g. `"pill/title"`). When `detail` is `Some` and non-empty, `detail`
     /// always shows, with `title` prepended as the first [`Self::help_row`] while `target` is cut.
     #[doc(hidden)]
+    #[inline]
     pub fn help_when_descendant_truncated(
         self,
         target: impl Into<String>,
         title: impl Into<String>,
         detail: Option<&str>,
     ) -> Self {
-        let target = target.into();
-        let title = title.into();
+        self.help_when_descendant_truncated_inner(target.into(), title.into(), detail)
+    }
+
+    fn help_when_descendant_truncated_inner(
+        self,
+        target: String,
+        title: String,
+        detail: Option<&str>,
+    ) -> Self {
         let detail = detail.filter(|d| !d.is_empty());
         if target.is_empty() || title.is_empty() {
             return match detail {
@@ -346,8 +354,12 @@ impl El {
     /// keycaps, from the tooltip's start edge. Call it after `help`, which replaces every row.
     /// The element tree and assistive technology read the rows a line apart. Without `help`
     /// first, it sets the first row.
-    pub fn help_row(mut self, text: impl Into<String>) -> Self {
-        let text = text.into();
+    #[inline]
+    pub fn help_row(self, text: impl Into<String>) -> Self {
+        self.help_row_inner(text.into())
+    }
+
+    fn help_row_inner(mut self, text: String) -> Self {
         match self.cold.get_mut_if_some().and_then(|c| c.help.as_mut()) {
             Some(h) => {
                 h.push(HELP_ROW);
@@ -364,10 +376,16 @@ impl El {
     /// icons via [`HelpKey`]: `.help("Search").help_keys([HelpKey::cmd(), HelpKey::text("K")])`.
     /// Call it after `help`, which replaces them, or after a [`El::help_row`], for that row's
     /// keys. The element tree and assistive technology read them after the text, a space apart.
-    pub fn help_keys<K: Into<HelpKey>>(mut self, keys: impl IntoIterator<Item = K>) -> Self {
+    #[inline]
+    pub fn help_keys<K: Into<HelpKey>>(self, keys: impl IntoIterator<Item = K>) -> Self {
+        let mut iter = keys.into_iter().map(Into::into);
+        self.help_keys_inner(&mut iter)
+    }
+
+    fn help_keys_inner(mut self, keys: &mut dyn Iterator<Item = HelpKey>) -> Self {
         if let Some(cold) = self.cold.get_mut_if_some() && let Some(h) = cold.help.as_mut() {
             let mut idx = h.matches(HELP_KEY).count() as u32;
-            for k in keys.into_iter().map(Into::into) {
+            for k in keys {
                 let label: Cow<'_, str> = if k.label.contains([HELP_KEY, HELP_ROW]) {
                     k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW).collect::<String>().into()
                 } else {
@@ -456,7 +474,13 @@ impl El {
     /// Attaches multiple range-scoped [`TextHelp`] tooltips to a [`text`](crate::text()),
     /// [`rich`](crate::rich), or [`positioned_text`](crate::positioned_text) element (see
     /// [`El::text_help`]).
-    pub fn text_helps(mut self, helps: impl IntoIterator<Item = TextHelp>) -> Self {
+    #[inline]
+    pub fn text_helps(self, helps: impl IntoIterator<Item = TextHelp>) -> Self {
+        let mut iter = helps.into_iter();
+        self.text_helps_inner(&mut iter)
+    }
+
+    fn text_helps_inner(mut self, helps: &mut dyn Iterator<Item = TextHelp>) -> Self {
         let Some(t) = self.static_text_mut() else { return self };
         for h in helps {
             let (start, end, ok) = {

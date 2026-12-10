@@ -212,9 +212,14 @@ impl CopyButton {
     pub const DEFAULT_DURATION: f64 = 2.0;
 
     /// Creates an icon-only copy button that copies `value` to the clipboard when activated.
+    #[inline]
     pub fn new(value: impl Into<String>) -> Self {
+        Self::new_inner(value.into())
+    }
+
+    fn new_inner(value: String) -> Self {
         Self {
-            value: value.into(),
+            value,
             label: None,
             copied_label: None,
             show_label: false,

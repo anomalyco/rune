@@ -42,10 +42,15 @@ pub struct MenuItem {
 }
 
 impl MenuItem {
+    #[inline]
     pub fn new(label: impl Into<String>) -> MenuItem {
+        Self::new_inner(label.into())
+    }
+
+    fn new_inner(label: String) -> MenuItem {
         MenuItem {
             key: None,
-            label: label.into(),
+            label,
             access_key: None,
             a11y_label: None,
             icon: None,

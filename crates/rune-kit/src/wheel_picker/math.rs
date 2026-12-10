@@ -59,11 +59,21 @@ pub fn project_landing_offset(offset: f64, velocity_rows_per_sec: f64) -> f64 {
 ///
 /// Returns `None` if `len == 0` or every item is disabled. Exact distance ties resolve to the
 /// lower index for deterministic snapshots.
+#[inline]
 pub fn snap_nearest_index(
     offset: f64,
     len: usize,
     looping: bool,
     is_disabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    snap_nearest_index_inner(offset, len, looping, &is_disabled)
+}
+
+pub(super) fn snap_nearest_index_inner(
+    offset: f64,
+    len: usize,
+    looping: bool,
+    is_disabled: &dyn Fn(usize) -> bool,
 ) -> Option<usize> {
     if len == 0 {
         return None;
@@ -116,12 +126,23 @@ pub fn edge_enabled_index(
 ///   enabled option.
 /// - When `looping` is `false`, clamps at `0..len-1` and returns the last enabled item reachable
 ///   in that direction (staying on `current` if no enabled item lies further along `delta`).
+#[inline]
 pub fn step_enabled_index(
     current: Option<usize>,
     delta: i32,
     len: usize,
     looping: bool,
     is_disabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    step_enabled_index_inner(current, delta, len, looping, &is_disabled)
+}
+
+fn step_enabled_index_inner(
+    current: Option<usize>,
+    delta: i32,
+    len: usize,
+    looping: bool,
+    is_disabled: &dyn Fn(usize) -> bool,
 ) -> Option<usize> {
     if len == 0 {
         return None;
@@ -130,7 +151,7 @@ pub fn step_enabled_index(
         if let Some(c) = current.filter(|&i| i < len && !is_disabled(i)) {
             return Some(c);
         }
-        return snap_nearest_index(current.unwrap_or(0) as f64, len, looping, is_disabled);
+        return snap_nearest_index_inner(current.unwrap_or(0) as f64, len, looping, is_disabled);
     }
 
     let dir: isize = if delta > 0 { 1 } else { -1 };

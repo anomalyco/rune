@@ -123,52 +123,66 @@ impl Menu {
     ///     }
     /// }
     /// ```
+    #[inline]
     pub fn from_popup_menu<S: 'static>(
         key: impl Into<String>,
         request: impl Borrow<PopupMenuRequest>,
         on_resolve: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static,
     ) -> Menu {
-        let key = key.into();
-        let req = request.borrow();
-        let on_resolve: ResolveFn<S> = Rc::new(on_resolve);
+        Self::from_popup_menu_inner(key.into(), request.borrow(), Rc::new(on_resolve))
+    }
+
+    fn from_popup_menu_inner<S: 'static>(
+        key: String,
+        req: &PopupMenuRequest,
+        on_resolve: ResolveFn<S>,
+    ) -> Menu {
         let open_path = req.submenu_open_path();
         let current_open = RefCell::borrow(&open_path).clone();
         let entries = map_entries(&key, req.menu().entries(), &[], &current_open, &open_path, &on_resolve);
         let close_resolve = Rc::clone(&on_resolve);
         let close_open = Rc::clone(&open_path);
-        let mut menu = Menu::new(key)
-            .label(rune::labels::label(rune::Label::ContextMenu))
-            .min_width(req.min_width().max(160.0))
-            .open(req.is_open())
-            .on_close_tx(move |s: &mut S, tx: &mut Tx| {
-                close_open.borrow_mut().clear();
-                close_resolve(s, None, tx);
-            });
-        if let Some([x, y, w, h]) = req.anchor_rect() {
-            if req.positioned().is_some() {
-                // Anchor to the element's top edge across its full width so `BottomStart`
-                // opens from its start edge (left in LTR, right in RTL) covering the trigger.
-                menu = menu.with_anchor_rect([x, y, w, 0.0]).placement(Placement::BottomStart).gutter(0.0);
-            } else {
-                menu = menu.with_anchor_rect([x, y, w, h]).placement(Placement::BottomStart).gutter(4.0);
-            }
-            if let PopupAnchor::Key(anchor_key) = req.anchor() {
-                menu = menu.with_focus_return(anchor_key.clone());
-            }
-        } else {
-            let p = req.point();
-            menu = menu.at(p.x, p.y);
-        }
-        for entry in entries {
-            menu = match entry {
-                MenuEntry::Item(i) => menu.item(*i),
-                MenuEntry::Separator => menu.separator(),
-                MenuEntry::Label(l) => menu.group_label(l),
-                MenuEntry::Custom(e) => menu.custom(e),
-            };
-        }
-        menu
+        let menu = Menu::new(key).on_close_tx(move |s: &mut S, tx: &mut Tx| {
+            close_open.borrow_mut().clear();
+            close_resolve(s, None, tx);
+        });
+        configure_popup_menu(menu, req, entries)
     }
+}
+
+fn configure_popup_menu(
+    mut menu: Menu,
+    req: &PopupMenuRequest,
+    entries: Vec<MenuEntry>,
+) -> Menu {
+    menu = menu
+        .label(rune::labels::label(rune::Label::ContextMenu))
+        .min_width(req.min_width().max(160.0))
+        .open(req.is_open());
+    if let Some([x, y, w, h]) = req.anchor_rect() {
+        if req.positioned().is_some() {
+            // Anchor to the element's top edge across its full width so `BottomStart`
+            // opens from its start edge (left in LTR, right in RTL) covering the trigger.
+            menu = menu.with_anchor_rect([x, y, w, 0.0]).placement(Placement::BottomStart).gutter(0.0);
+        } else {
+            menu = menu.with_anchor_rect([x, y, w, h]).placement(Placement::BottomStart).gutter(4.0);
+        }
+        if let PopupAnchor::Key(anchor_key) = req.anchor() {
+            menu = menu.with_focus_return(anchor_key.clone());
+        }
+    } else {
+        let p = req.point();
+        menu = menu.at(p.x, p.y);
+    }
+    for entry in entries {
+        menu = match entry {
+            MenuEntry::Item(i) => menu.item(*i),
+            MenuEntry::Separator => menu.separator(),
+            MenuEntry::Label(l) => menu.group_label(l),
+            MenuEntry::Custom(e) => menu.custom(e),
+        };
+    }
+    menu
 }
 
 #[cfg(test)]

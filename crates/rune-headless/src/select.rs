@@ -261,9 +261,14 @@ impl Select {
     /// Creates a headless select keyed `key` (closed, enabled, `BottomStart` placement,
     /// `aria-haspopup="listbox"`, option keys `{key}-option-{id}`, and `active_descendant`
     /// enabled by default).
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             options: Vec::new(),
             details: Vec::new(),
             current: None,
@@ -509,9 +514,18 @@ impl Select {
 
     /// Like [`Self::build_overlay`], passing the built rows container through a borrowed
     /// `wrap_rows` closure (for wrapping in a scroll viewport using a borrowed theme handle).
+    #[inline]
     pub fn build_overlay_with(mut self, layer: &mut Vec<El>, wrap_rows: impl FnOnce(El) -> El) {
-        if self.disabled || !self.open {
+        let Some((active_key, name, rows)) = self.build_overlay_rows() else {
             return;
+        };
+        let wrapped = wrap_rows(rows);
+        self.finish_overlay(layer, active_key, name, wrapped);
+    }
+
+    fn build_overlay_rows(&mut self) -> Option<(Option<String>, String, El)> {
+        if self.disabled || !self.open {
+            return None;
         }
         let active_key = self
             .emit_active_descendant
@@ -583,10 +597,20 @@ impl Select {
             rows = rows.child(item);
         }
 
-        let rows = wrap_rows(match self.wrap_rows {
+        let rows = match self.wrap_rows.take() {
             Some(w) => w(rows),
             None => rows,
-        });
+        };
+        Some((active_key, name, rows))
+    }
+
+    fn finish_overlay(
+        self,
+        layer: &mut Vec<El>,
+        active_key: Option<String>,
+        name: String,
+        rows: El,
+    ) {
         let mut surface = self.surface.unwrap_or_else(col).label(name).focus_group();
         apply_opt!(surface; active_key => active_descendant);
         surface = surface.child(rows);
