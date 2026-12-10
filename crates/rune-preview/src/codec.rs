@@ -2,7 +2,10 @@
 
 //! Deterministic JSON serialization and bounded parsing for [`PreviewManifest`].
 
-use serde_json::{Map, Value, json};
+use std::fmt::Display;
+use std::io::Write as _;
+
+use serde_json::{Map, Value};
 
 use super::manifest::{
     ActionStep, AssetRole, BundleDiffSummary, CapabilitiesSpec, GitMetadata, HandoffMeasurement,
@@ -11,71 +14,27 @@ use super::manifest::{
 };
 
 impl PreviewManifest {
+    fn estimate_json_cap(&self) -> usize {
+        2048 + self.viewports.len() * 384
+            + self.assets.len() * 192
+            + self.actions.len() * 128
+            + self.diff.viewports.len() * 384
+            + self.notes.iter().map(|n| n.len() + 8).sum::<usize>()
+    }
+
     /// Serializes the manifest to a deterministic `serde_json::Value`.
     pub fn to_json_value(&self) -> Value {
-        let mut root = Map::new();
-        root.insert("format".to_owned(), Value::String(self.format.clone()));
-        root.insert(
-            "schema_version".to_owned(),
-            Value::Number(self.schema_version.into()),
-        );
-        root.insert("scenario".to_owned(), scenario_to_json(&self.scenario));
-        root.insert(
-            "viewport_widths".to_owned(),
-            Value::Array(
-                self.viewport_widths
-                    .iter()
-                    .map(|&w| Value::Number(w.into()))
-                    .collect(),
-            ),
-        );
-        root.insert(
-            "viewports".to_owned(),
-            Value::Array(self.viewports.iter().map(viewport_to_json).collect()),
-        );
-        root.insert(
-            "actions".to_owned(),
-            Value::Array(self.actions.iter().map(action_to_json).collect()),
-        );
-        root.insert("diff".to_owned(), diff_to_json(&self.diff));
-        root.insert(
-            "handoff".to_owned(),
-            Value::Array(self.handoff.iter().map(handoff_to_json).collect()),
-        );
-        root.insert(
-            "capabilities".to_owned(),
-            capabilities_to_json(&self.capabilities),
-        );
-        root.insert(
-            "interactive".to_owned(),
-            match &self.interactive {
-                Some(spec) => interactive_to_json(spec),
-                None => Value::Null,
-            },
-        );
-        root.insert("security".to_owned(), security_to_json(&self.security));
-        root.insert(
-            "chrome_css".to_owned(),
-            Value::String(self.chrome_css.clone()),
-        );
-        root.insert(
-            "assets".to_owned(),
-            Value::Array(self.assets.iter().map(asset_to_json).collect()),
-        );
-        root.insert(
-            "notes".to_owned(),
-            Value::Array(self.notes.iter().cloned().map(Value::String).collect()),
-        );
-        Value::Object(root)
+        let mut j = PrettyJson::with_capacity(self.estimate_json_cap());
+        j.write_manifest(self);
+        serde_json::from_slice(&j.buf).unwrap_or(Value::Null)
     }
 
     /// Serializes the manifest as deterministic pretty-printed JSON with a trailing newline.
     pub fn to_json_pretty(&self) -> Result<String, String> {
         self.validate()?;
-        let mut text = serde_json::to_string_pretty(&self.to_json_value())
-            .map_err(|e| format!("failed to serialize preview manifest: {e}"))?;
-        text.push('\n');
-        Ok(text)
+        let mut j = PrettyJson::with_capacity(self.estimate_json_cap());
+        j.write_manifest(self);
+        j.finish()
     }
 
     /// Parses and validates `manifest.json` text under [`MAX_MANIFEST_BYTES`].
@@ -159,163 +118,6 @@ impl PreviewManifest {
         manifest.validate()?;
         Ok(manifest)
     }
-}
-
-fn num_f64(value: f64) -> Value {
-    serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
-}
-
-fn opt_f64_val(value: Option<f64>) -> Value {
-    value.map_or(Value::Null, num_f64)
-}
-
-fn scenario_to_json(s: &ScenarioMetadata) -> Value {
-    json!({
-        "story": s.story,
-        "title": s.title,
-        "variant": s.variant,
-        "fixture_id": s.fixture_id,
-        "font_pack_id": s.font_pack_id,
-        "seed": s.seed,
-        "virtual_clock": s.virtual_clock,
-        "theme": s.theme.as_str(),
-        "scale": num_f64(f64::from(s.scale)),
-        "height_px": s.height_px,
-        "git": {
-            "baseline_rev": s.git.baseline_rev,
-            "head_rev": s.git.head_rev,
-            "baseline_ref": s.git.baseline_ref,
-            "head_ref": s.git.head_ref,
-        },
-    })
-}
-
-fn viewport_to_json(v: &ViewportAssets) -> Value {
-    json!({
-        "width_px": v.width_px,
-        "height_px": v.height_px,
-        "head_html": v.head_html,
-        "head_css": v.head_css,
-        "head_still": v.head_still,
-        "baseline_html": v.baseline_html,
-        "baseline_css": v.baseline_css,
-        "baseline_still": v.baseline_still,
-        "head_nodes": v.head_nodes,
-        "baseline_nodes": v.baseline_nodes,
-        "omitted_input_nodes": v.omitted_input_nodes,
-        "omitted_secure_nodes": v.omitted_secure_nodes,
-    })
-}
-
-fn action_to_json(a: &ActionStep) -> Value {
-    json!({
-        "index": a.index,
-        "t_secs": num_f64(a.t_secs),
-        "kind": a.kind,
-        "target": a.target,
-        "detail": a.detail,
-    })
-}
-
-fn vp_diff_to_json(d: &ViewportDiffStats) -> Value {
-    json!({
-        "width_px": d.width_px,
-        "head_nodes": d.head_nodes,
-        "baseline_nodes": d.baseline_nodes,
-        "node_delta": d.node_delta,
-        "head_html_bytes": d.head_html_bytes,
-        "baseline_html_bytes": d.baseline_html_bytes,
-        "html_byte_delta": d.html_byte_delta,
-        "head_css_bytes": d.head_css_bytes,
-        "baseline_css_bytes": d.baseline_css_bytes,
-        "css_byte_delta": d.css_byte_delta,
-        "html_identical": d.html_identical,
-        "css_identical": d.css_identical,
-        "added_lines": d.added_lines,
-        "removed_lines": d.removed_lines,
-        "text_added": d.text_added,
-        "text_removed": d.text_removed,
-        "sample_changes": d.sample_changes,
-    })
-}
-
-fn diff_to_json(d: &BundleDiffSummary) -> Value {
-    json!({
-        "has_baseline": d.has_baseline,
-        "identical_viewports": d.identical_viewports,
-        "changed_viewports": d.changed_viewports,
-        "reused_asset_count": d.reused_asset_count,
-        "reused_asset_bytes": d.reused_asset_bytes,
-        "static_transfer_bytes": d.static_transfer_bytes,
-        "interactive_transfer_bytes": d.interactive_transfer_bytes,
-        "viewports": d.viewports.iter().map(vp_diff_to_json).collect::<Vec<_>>(),
-    })
-}
-
-fn handoff_to_json(h: &HandoffMeasurement) -> Value {
-    json!({
-        "viewport_width_px": h.viewport_width_px,
-        "font_pack_id": h.font_pack_id,
-        "visual_displacement_px": opt_f64_val(h.visual_displacement_px),
-        "browser_cls": opt_f64_val(h.browser_cls),
-        "first_present_ms": opt_f64_val(h.first_present_ms),
-        "note": h.note,
-    })
-}
-
-fn capabilities_to_json(c: &CapabilitiesSpec) -> Value {
-    json!({
-        "static_no_js": c.static_no_js,
-        "baseline_comparison": c.baseline_comparison,
-        "interactive_available": c.interactive_available,
-        "requires_network": c.requires_network,
-        "requires_credentials": c.requires_credentials,
-        "requires_jspi": c.requires_jspi,
-        "requires_webgpu": c.requires_webgpu,
-        "supports_webgl2": c.supports_webgl2,
-        "multi_window": c.multi_window,
-        "jspi_min_browsers": c.jspi_min_browsers,
-    })
-}
-
-fn interactive_to_json(s: &InteractiveSpec) -> Value {
-    json!({
-        "entry_js": s.entry_js,
-        "wasm_asset": s.wasm_asset,
-        "loader_js": s.loader_js,
-        "total_bytes": s.total_bytes,
-        "requires_jspi": s.requires_jspi,
-        "requires_webgpu": s.requires_webgpu,
-        "supports_webgl2": s.supports_webgl2,
-        "oversized_warning": s.oversized_warning,
-        "mount_id": s.mount_id,
-    })
-}
-
-fn security_to_json(s: &SecurityPolicy) -> Value {
-    let headers: Vec<Value> = s
-        .recommended_headers
-        .iter()
-        .map(|(k, v)| json!({ "name": k, "value": v }))
-        .collect();
-    json!({
-        "meta_csp": s.meta_csp,
-        "frame_csp": s.frame_csp,
-        "iframe_sandbox": s.iframe_sandbox,
-        "referrer_policy": s.referrer_policy,
-        "recommended_headers": headers,
-        "origin_isolation_note": s.origin_isolation_note,
-    })
-}
-
-fn asset_to_json(a: &HashedAsset) -> Value {
-    json!({
-        "path": a.path,
-        "blake3": a.blake3,
-        "bytes": a.bytes,
-        "media_type": a.media_type,
-        "role": a.role.as_str(),
-    })
 }
 
 fn as_object<'a>(val: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>, String> {
@@ -575,4 +377,309 @@ fn asset_from_json(obj: &Map<String, Value>) -> Result<HashedAsset, String> {
         media_type: req_str(obj, "media_type")?,
         role: AssetRole::parse(&req_str(obj, "role")?)?,
     })
+}
+
+struct PrettyJson {
+    buf: Vec<u8>,
+    depth: usize,
+    need_comma: bool,
+    err: Option<serde_json::Error>,
+}
+
+impl PrettyJson {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+            depth: 0,
+            need_comma: false,
+            err: None,
+        }
+    }
+
+    fn finish(mut self) -> Result<String, String> {
+        if let Some(e) = self.err {
+            return Err(format!("failed to serialize preview manifest: {e}"));
+        }
+        self.buf.push(b'\n');
+        String::from_utf8(self.buf)
+            .map_err(|e| format!("failed to serialize preview manifest: {e}"))
+    }
+
+    fn newline_indent(&mut self) {
+        self.buf.push(b'\n');
+        for _ in 0..self.depth {
+            self.buf.extend_from_slice(b"  ");
+        }
+    }
+
+    fn obj(&mut self, f: impl FnOnce(&mut Self)) {
+        self.buf.push(b'{');
+        self.depth += 1;
+        let prev = self.need_comma;
+        self.need_comma = false;
+        f(self);
+        let had = self.need_comma;
+        self.need_comma = prev;
+        self.depth -= 1;
+        if had {
+            self.newline_indent();
+        }
+        self.buf.push(b'}');
+    }
+
+    fn arr<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        if items.is_empty() {
+            self.buf.extend_from_slice(b"[]");
+            return;
+        }
+        self.buf.push(b'[');
+        self.depth += 1;
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                self.buf.push(b',');
+            }
+            self.newline_indent();
+            f(self, item);
+        }
+        self.depth -= 1;
+        self.newline_indent();
+        self.buf.push(b']');
+    }
+
+    fn field(&mut self, key: &str) {
+        if self.need_comma {
+            self.buf.push(b',');
+        }
+        self.need_comma = true;
+        self.newline_indent();
+        self.buf.push(b'"');
+        self.buf.extend_from_slice(key.as_bytes());
+        self.buf.extend_from_slice(b"\": ");
+    }
+
+    fn write_str(&mut self, s: &str) {
+        if let Err(e) = serde_json::to_writer(&mut self.buf, s) {
+            self.err.get_or_insert(e);
+        }
+    }
+
+    fn write_int(&mut self, v: impl Display) {
+        write!(self.buf, "{v}").ok();
+    }
+
+    fn write_f64(&mut self, v: f64) {
+        if v.is_finite() {
+            if let Err(e) = serde_json::to_writer(&mut self.buf, &v) {
+                self.err.get_or_insert(e);
+            }
+        } else {
+            self.buf.extend_from_slice(b"null");
+        }
+    }
+
+    fn str_f(&mut self, k: &str, v: &str) {
+        self.field(k);
+        self.write_str(v);
+    }
+    fn opt_str_f(&mut self, k: &str, v: Option<&str>) {
+        self.field(k);
+        match v {
+            Some(s) => self.write_str(s),
+            None => self.buf.extend_from_slice(b"null"),
+        }
+    }
+    fn int_f(&mut self, k: &str, v: impl Display) {
+        self.field(k);
+        self.write_int(v);
+    }
+    fn opt_usize_f(&mut self, k: &str, v: Option<usize>) {
+        self.field(k);
+        match v {
+            Some(n) => self.write_int(n),
+            None => self.buf.extend_from_slice(b"null"),
+        }
+    }
+    fn bool_f(&mut self, k: &str, v: bool) {
+        self.field(k);
+        self.buf
+            .extend_from_slice(if v { b"true" } else { b"false" });
+    }
+    fn f64_f(&mut self, k: &str, v: f64) {
+        self.field(k);
+        self.write_f64(v);
+    }
+    fn opt_f64_f(&mut self, k: &str, v: Option<f64>) {
+        self.field(k);
+        match v {
+            Some(x) => self.write_f64(x),
+            None => self.buf.extend_from_slice(b"null"),
+        }
+    }
+    fn null_f(&mut self, k: &str) {
+        self.field(k);
+        self.buf.extend_from_slice(b"null");
+    }
+    fn obj_f(&mut self, k: &str, f: impl FnOnce(&mut Self)) {
+        self.field(k);
+        self.obj(f);
+    }
+    fn arr_f<T>(&mut self, k: &str, items: &[T], f: impl FnMut(&mut Self, &T)) {
+        self.field(k);
+        self.arr(items, f);
+    }
+
+    fn write_manifest(&mut self, m: &PreviewManifest) {
+        self.obj(|j| {
+            j.arr_f("actions", &m.actions, |j, a| {
+                j.obj(|j| {
+                    j.opt_str_f("detail", a.detail.as_deref());
+                    j.int_f("index", a.index);
+                    j.str_f("kind", &a.kind);
+                    j.f64_f("t_secs", a.t_secs);
+                    j.opt_str_f("target", a.target.as_deref());
+                });
+            });
+            j.arr_f("assets", &m.assets, |j, a| {
+                j.obj(|j| {
+                    j.str_f("blake3", &a.blake3);
+                    j.int_f("bytes", a.bytes);
+                    j.str_f("media_type", &a.media_type);
+                    j.str_f("path", &a.path);
+                    j.str_f("role", a.role.as_str());
+                });
+            });
+            j.obj_f("capabilities", |j| {
+                let c = &m.capabilities;
+                j.bool_f("baseline_comparison", c.baseline_comparison);
+                j.bool_f("interactive_available", c.interactive_available);
+                j.str_f("jspi_min_browsers", &c.jspi_min_browsers);
+                j.bool_f("multi_window", c.multi_window);
+                j.bool_f("requires_credentials", c.requires_credentials);
+                j.bool_f("requires_jspi", c.requires_jspi);
+                j.bool_f("requires_network", c.requires_network);
+                j.bool_f("requires_webgpu", c.requires_webgpu);
+                j.bool_f("static_no_js", c.static_no_js);
+                j.bool_f("supports_webgl2", c.supports_webgl2);
+            });
+            j.str_f("chrome_css", &m.chrome_css);
+            j.obj_f("diff", |j| write_diff(j, &m.diff));
+            j.str_f("format", &m.format);
+            j.arr_f("handoff", &m.handoff, |j, h| {
+                j.obj(|j| {
+                    j.opt_f64_f("browser_cls", h.browser_cls);
+                    j.opt_f64_f("first_present_ms", h.first_present_ms);
+                    j.str_f("font_pack_id", &h.font_pack_id);
+                    j.str_f("note", &h.note);
+                    j.int_f("viewport_width_px", h.viewport_width_px);
+                    j.opt_f64_f("visual_displacement_px", h.visual_displacement_px);
+                });
+            });
+            match &m.interactive {
+                Some(s) => j.obj_f("interactive", |j| {
+                    j.str_f("entry_js", &s.entry_js);
+                    j.str_f("loader_js", &s.loader_js);
+                    j.str_f("mount_id", &s.mount_id);
+                    j.bool_f("oversized_warning", s.oversized_warning);
+                    j.bool_f("requires_jspi", s.requires_jspi);
+                    j.bool_f("requires_webgpu", s.requires_webgpu);
+                    j.bool_f("supports_webgl2", s.supports_webgl2);
+                    j.int_f("total_bytes", s.total_bytes);
+                    j.str_f("wasm_asset", &s.wasm_asset);
+                }),
+                None => j.null_f("interactive"),
+            }
+            j.arr_f("notes", &m.notes, |j, s| j.write_str(s));
+            j.obj_f("scenario", |j| write_scenario(j, &m.scenario));
+            j.int_f("schema_version", m.schema_version);
+            j.obj_f("security", |j| {
+                let s = &m.security;
+                j.str_f("frame_csp", &s.frame_csp);
+                j.str_f("iframe_sandbox", &s.iframe_sandbox);
+                j.str_f("meta_csp", &s.meta_csp);
+                j.str_f("origin_isolation_note", &s.origin_isolation_note);
+                j.arr_f(
+                    "recommended_headers",
+                    &s.recommended_headers,
+                    |j, (k, v)| {
+                        j.obj(|j| {
+                            j.str_f("name", k);
+                            j.str_f("value", v);
+                        });
+                    },
+                );
+                j.str_f("referrer_policy", &s.referrer_policy);
+            });
+            j.arr_f("viewport_widths", &m.viewport_widths, |j, &w| {
+                j.write_int(w)
+            });
+            j.arr_f("viewports", &m.viewports, write_viewport);
+        });
+    }
+}
+
+fn write_scenario(j: &mut PrettyJson, s: &ScenarioMetadata) {
+    j.str_f("fixture_id", &s.fixture_id);
+    j.str_f("font_pack_id", &s.font_pack_id);
+    j.obj_f("git", |j| {
+        j.opt_str_f("baseline_ref", s.git.baseline_ref.as_deref());
+        j.opt_str_f("baseline_rev", s.git.baseline_rev.as_deref());
+        j.opt_str_f("head_ref", s.git.head_ref.as_deref());
+        j.opt_str_f("head_rev", s.git.head_rev.as_deref());
+    });
+    j.int_f("height_px", s.height_px);
+    j.f64_f("scale", f64::from(s.scale));
+    j.int_f("seed", s.seed);
+    j.str_f("story", &s.story);
+    j.str_f("theme", s.theme.as_str());
+    j.str_f("title", &s.title);
+    j.opt_str_f("variant", s.variant.as_deref());
+    j.str_f("virtual_clock", &s.virtual_clock);
+}
+
+fn write_viewport(j: &mut PrettyJson, v: &ViewportAssets) {
+    j.obj(|j| {
+        j.opt_str_f("baseline_css", v.baseline_css.as_deref());
+        j.opt_str_f("baseline_html", v.baseline_html.as_deref());
+        j.opt_usize_f("baseline_nodes", v.baseline_nodes);
+        j.opt_str_f("baseline_still", v.baseline_still.as_deref());
+        j.str_f("head_css", &v.head_css);
+        j.str_f("head_html", &v.head_html);
+        j.int_f("head_nodes", v.head_nodes);
+        j.opt_str_f("head_still", v.head_still.as_deref());
+        j.int_f("height_px", v.height_px);
+        j.int_f("omitted_input_nodes", v.omitted_input_nodes);
+        j.int_f("omitted_secure_nodes", v.omitted_secure_nodes);
+        j.int_f("width_px", v.width_px);
+    });
+}
+
+fn write_diff(j: &mut PrettyJson, d: &BundleDiffSummary) {
+    j.int_f("changed_viewports", d.changed_viewports);
+    j.bool_f("has_baseline", d.has_baseline);
+    j.int_f("identical_viewports", d.identical_viewports);
+    j.int_f("interactive_transfer_bytes", d.interactive_transfer_bytes);
+    j.int_f("reused_asset_bytes", d.reused_asset_bytes);
+    j.int_f("reused_asset_count", d.reused_asset_count);
+    j.int_f("static_transfer_bytes", d.static_transfer_bytes);
+    j.arr_f("viewports", &d.viewports, |j, v| {
+        j.obj(|j| {
+            j.int_f("added_lines", v.added_lines);
+            j.int_f("baseline_css_bytes", v.baseline_css_bytes);
+            j.int_f("baseline_html_bytes", v.baseline_html_bytes);
+            j.int_f("baseline_nodes", v.baseline_nodes);
+            j.int_f("css_byte_delta", v.css_byte_delta);
+            j.bool_f("css_identical", v.css_identical);
+            j.int_f("head_css_bytes", v.head_css_bytes);
+            j.int_f("head_html_bytes", v.head_html_bytes);
+            j.int_f("head_nodes", v.head_nodes);
+            j.int_f("html_byte_delta", v.html_byte_delta);
+            j.bool_f("html_identical", v.html_identical);
+            j.int_f("node_delta", v.node_delta);
+            j.int_f("removed_lines", v.removed_lines);
+            j.arr_f("sample_changes", &v.sample_changes, |j, s| j.write_str(s));
+            j.int_f("text_added", v.text_added);
+            j.int_f("text_removed", v.text_removed);
+            j.int_f("width_px", v.width_px);
+        });
+    });
 }
