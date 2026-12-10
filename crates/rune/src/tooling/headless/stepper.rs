@@ -136,10 +136,7 @@ impl<S: 'static> HeadlessStepper<S> {
     ) -> Result<Self, String> {
         let size = config.size.unwrap_or(app.spec.size);
         if !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 {
-            return Err(format!(
-                "headless stepper viewport size must be finite and positive, got ({}, {})",
-                size.0, size.1
-            ));
+            return Err(bad_viewport(size));
         }
         let max_dim = gpu.device.limits().max_texture_dimension_2d;
         let (wp, hp) = clamped_dims_px(size, config.scale, max_dim);
@@ -256,7 +253,7 @@ impl<S: 'static> HeadlessStepper<S> {
     /// settles pending work, renders synchronously, and returns [`PassTimings`].
     pub fn step_by(&mut self, dt: f64) -> Result<PassTimings, String> {
         if !dt.is_finite() || dt < 0.0 {
-            return Err(format!("step_by dt must be finite and non-negative, got {dt}"));
+            return Err(bad_step_dt(dt));
         }
         if !self.rendered_any {
             if dt <= 1e-12 {
@@ -275,10 +272,7 @@ impl<S: 'static> HeadlessStepper<S> {
     /// Returns an error if `target_frame` is earlier than the current frame.
     pub fn seek_to_frame(&mut self, target_frame: u64) -> Result<PassTimings, String> {
         if self.rendered_any && target_frame < self.frame_index {
-            return Err(format!(
-                "cannot seek backward from frame {} to frame {target_frame}",
-                self.frame_index
-            ));
+            return Err(seek_back_frame(self.frame_index, target_frame));
         }
         let dt = 1.0 / self.config.fps;
         if let Some(shutter) = self.active_shutter() { return self.seek_to_frame_shuttered(shutter, target_frame); }
@@ -303,15 +297,10 @@ impl<S: 'static> HeadlessStepper<S> {
     /// Returns an error if `target_time_s` is non-finite, negative, or earlier than `self.time_s()`.
     pub fn seek_to_time(&mut self, target_time_s: f64) -> Result<PassTimings, String> {
         if !target_time_s.is_finite() || target_time_s < 0.0 {
-            return Err(format!(
-                "seek_to_time target must be finite and non-negative, got {target_time_s}"
-            ));
+            return Err(bad_seek_time(target_time_s));
         }
         if self.rendered_any && target_time_s + 1e-12 < self.time_s {
-            return Err(format!(
-                "cannot seek backward from {:.6}s to {target_time_s:.6}s",
-                self.time_s
-            ));
+            return Err(seek_back_time(self.time_s, target_time_s));
         }
         if let Some(shutter) = self.active_shutter() { return self.seek_to_time_shuttered(shutter, target_time_s); }
         if !self.rendered_any && target_time_s <= 1e-12 {
@@ -376,9 +365,7 @@ impl<S: 'static> HeadlessStepper<S> {
         if !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0
             || !scale.is_finite() || scale <= 0.0
         {
-            return Err(format!(
-                "resize requires finite positive size and scale, got size={size:?}, scale={scale}"
-            ));
+            return Err(bad_resize(size, scale));
         }
         self.config.scale = scale;
         self.size = size;
@@ -790,4 +777,22 @@ impl<S: 'static> HeadlessStepper<S> {
     fn read_raw_target_bytes(&mut self) -> Result<&[u8], String> {
         Err("blocking GPU readback is unsupported on web".into())
     }
+}
+
+// Error text for the per-frame entry points, outlined so their hot paths stay small.
+#[cold] #[inline(never)]
+fn bad_viewport(size: (f32, f32)) -> String {
+    format!("headless stepper viewport size must be finite and positive, got ({}, {})", size.0, size.1)
+}
+#[cold] #[inline(never)]
+fn bad_step_dt(dt: f64) -> String { format!("step_by dt must be finite and non-negative, got {dt}") }
+#[cold] #[inline(never)]
+fn seek_back_frame(from: u64, to: u64) -> String { format!("cannot seek backward from frame {from} to frame {to}") }
+#[cold] #[inline(never)]
+fn bad_seek_time(t: f64) -> String { format!("seek_to_time target must be finite and non-negative, got {t}") }
+#[cold] #[inline(never)]
+fn seek_back_time(from: f64, to: f64) -> String { format!("cannot seek backward from {from:.6}s to {to:.6}s") }
+#[cold] #[inline(never)]
+fn bad_resize(size: (f32, f32), scale: f32) -> String {
+    format!("resize requires finite positive size and scale, got size={size:?}, scale={scale}")
 }

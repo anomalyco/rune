@@ -192,7 +192,7 @@ pub(crate) fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
             "--inspect-socket Windows pipe path contains invalid relative or empty segment (got {raw:?})"
         ));
     }
-    let canonical = format!(r"\\.\pipe\{rest}");
+    let canonical = [r"\\.\pipe\", rest].concat();
     let utf16_len = canonical.encode_utf16().count();
     if utf16_len > MAX_WINDOWS_PIPE_UNITS {
         return Err(format!(

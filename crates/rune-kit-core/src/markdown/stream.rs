@@ -55,9 +55,7 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
     };
     if !closers.is_empty() {
         let kept = src[..cut].trim_end();
-        let mut view = String::with_capacity(kept.len() + closers.len());
-        view.push_str(kept);
-        view.push_str(&closers);
+        let view = [kept, closers.as_str()].concat();
         let (mut doc, has_ref, _) = parse_doc_with_refs(&view, dialect);
         let added = kept.len()..view.len();
         if !markers.iter().chain([&added]).any(|r| doc.5.iter().any(|m| shows(m, r))) {
@@ -73,9 +71,7 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
     }
     // Leaving markers out of a header's last cell (`| a | *`) left that cell out too: keep it,
     // empty, so the table keeps its columns.
-    let mut with_pipe = String::with_capacity(cut + 1);
-    with_pipe.push_str(&src[..cut]);
-    with_pipe.push('|');
+    let with_pipe = [&src[..cut], "|"].concat();
     let (doc, pipe_has_ref, _) = parse_doc_with_refs(&with_pipe, dialect);
     if columns(&doc) >= columns(&raw) {
         (doc, raw_has_ref_def || pipe_has_ref, patch_start)

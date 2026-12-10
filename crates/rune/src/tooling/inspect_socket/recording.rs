@@ -72,13 +72,8 @@ pub(crate) enum RecordFormat {
 
 impl RecordFormat {
     pub(crate) fn from_extension(ext: &str) -> Option<Self> {
-        match ext.to_ascii_lowercase().as_str() {
-            "mp4" => Some(Self::Mp4),
-            "mov" => Some(Self::Mov),
-            "webm" => Some(Self::Webm),
-            "gif" => Some(Self::Gif),
-            _ => None,
-        }
+        // ASCII case-insensitive match without lower-casing a copy of `ext`.
+        [Self::Mp4, Self::Mov, Self::Webm, Self::Gif].into_iter().find(|f| ext.eq_ignore_ascii_case(f.as_str()))
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

@@ -235,7 +235,7 @@ pub(super) fn code_span_content_range(src: &str, range: Range<usize>, rendered: 
     let close = raw[open..].bytes().rev().take_while(|&b| b == b'`').count();
     let mut start = range.start + open;
     let mut end = range.end.saturating_sub(close);
-    if !rendered.chars().all(|c| c == ' ')
+    if !rendered.bytes().all(|b| b == b' ')
         && src.as_bytes().get(start).is_some_and(|b| matches!(b, b' ' | b'\r' | b'\n'))
         && src.as_bytes().get(end.saturating_sub(1)).is_some_and(|b| matches!(b, b' ' | b'\r' | b'\n'))
     {
