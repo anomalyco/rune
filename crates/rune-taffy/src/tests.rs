@@ -12,7 +12,9 @@ use taffy::tree::{Baselines, CollapsibleMarginSet, LayoutInput, LayoutOutput, Re
 
 #[test]
 fn compact_types_stay_within_size_budgets() {
+    #[cfg(target_pointer_width = "64")]
     assert_eq!(size_of::<CompactStyle>(), 64);
+    assert!(size_of::<CompactStyle>() <= 64);
     assert_eq!(size_of::<CompactCache>(), 96);
     assert_eq!(size_of::<BoxLayout>(), 32);
 }

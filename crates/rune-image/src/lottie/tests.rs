@@ -859,9 +859,11 @@ fn rest_drops_unmounted_entries_and_keeps_mounted_handles_alive_and_deduplicated
 
     // Drop the unmounted handle while keeping `mounted` live, then rest.
     drop(unmounted);
+    let evictions_before = cache.stats().evictions;
     cache.rest();
 
     assert_eq!(cache.len(), 1, "rest() drops unmounted strong_count == 1 entries");
+    assert_eq!(cache.stats().evictions, evictions_before + 1);
     assert_eq!(cache.cached_bytes(), mounted_sz);
     assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), mounted_sz);
     assert_eq!(cache.inner.lock().unwrap().weak_map_len(), 1);
@@ -949,9 +951,11 @@ fn trim_unused_caps_unmounted_to_4mib_sweeps_dead_weaks_and_preserves_mounted() 
 
     // trim_unused() evicts oldest unmounted (3 MiB) to cap unmounted bytes at 4 MiB, sweeps dead
     // weak_map entries, and keeps both mounted entries intact.
+    let evictions_before_trim = cache.stats().evictions;
     cache.trim_unused();
 
     let expected_after_trim = mounted_real_sz + 6 * MIB + 4 * MIB;
+    assert_eq!(cache.stats().evictions, evictions_before_trim + 1);
     assert_eq!(cache.cached_bytes(), expected_after_trim);
     assert_eq!(cache.inner.lock().unwrap().gauge_bytes(), expected_after_trim);
     assert_eq!(

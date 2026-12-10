@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use core::mem::size_of;
 use taffy::geometry::{Line, Rect, Size};
@@ -305,61 +305,71 @@ fn full_upgrade_for_grid_templates_and_exotic_fields_and_demotion_back() {
 }
 
 #[test]
-fn arc_sharing_cow_mutation_and_deduped_storage_stats() {
-    // 1. BoxModel clones share the exact same Arc allocation and compare equal via Arc::ptr_eq.
+fn rc_sharing_cow_mutation_and_deduped_storage_stats() {
+    // 1. BoxModel clones share the exact same Rc allocation and compare equal via Rc::ptr_eq.
     let mut a = CompactStyle::rune_base(FlexDirection::Row);
     a.set_margin_y(6.0);
     a.set_border([1.0, 1.0, 1.0, 1.0]);
     assert_is_box_model(&a, "shared box model");
 
     let b = a.clone();
-    let ptr_a = Arc::as_ptr(a.extra.as_ref().unwrap());
-    let ptr_b = Arc::as_ptr(b.extra.as_ref().unwrap());
-    assert_eq!(ptr_a, ptr_b, "cloned CompactStyle must share Arc<ColdStyle>");
-    assert_eq!(Arc::strong_count(a.extra.as_ref().unwrap()), 2);
+    let ptr_a = Rc::as_ptr(a.extra.as_ref().unwrap());
+    let ptr_b = Rc::as_ptr(b.extra.as_ref().unwrap());
+    assert_eq!(ptr_a, ptr_b, "cloned CompactStyle must share Rc<ColdStyle>");
+    assert_eq!(Rc::strong_count(a.extra.as_ref().unwrap()), 2);
     assert_eq!(a, b);
 
-    // Mutating a hot inline field on a BoxModel clone keeps Arc shared while PartialEq diverges.
+    // Mutating a hot inline field on a BoxModel clone keeps Rc shared while PartialEq diverges.
     let mut c = a.clone();
     c.set_width(length(180.0));
     c.set_pad_left(10.0);
     c.set_overflow(Overflow::Hidden, Overflow::Clip);
     assert!(
-        Arc::ptr_eq(a.extra.as_ref().unwrap(), c.extra.as_ref().unwrap()),
-        "hot inline mutations on BoxModel must not clone Arc<ColdStyle>"
+        Rc::ptr_eq(a.extra.as_ref().unwrap(), c.extra.as_ref().unwrap()),
+        "hot inline mutations on BoxModel must not clone Rc<ColdStyle>"
     );
-    assert_ne!(a, c, "Arc::ptr_eq fast path must still check inline fields on BoxModel");
+    assert_ne!(a, c, "Rc::ptr_eq fast path must still check inline fields on BoxModel");
 
     // Mutating a cold field on a shared BoxModel copy-on-writes without touching original `a`.
     let mut d = a.clone();
     d.set_margin_left(20.0);
-    assert!(!Arc::ptr_eq(a.extra.as_ref().unwrap(), d.extra.as_ref().unwrap()));
+    assert!(!Rc::ptr_eq(a.extra.as_ref().unwrap(), d.extra.as_ref().unwrap()));
     assert_eq!(CoreStyle::margin(&a).left, length(0.0));
     assert_eq!(CoreStyle::margin(&d).left, length(20.0));
     assert_ne!(a, d);
 
-    // 2. Full clones share Arc and copy-on-write on both modify_cold and sync setters.
+    // 2. Full clones share Rc and copy-on-write on both modify_cold and sync setters.
     let mut g1 = CompactStyle::rune_base(FlexDirection::Row);
     g1.set_equal_columns(4);
     let g2 = g1.clone();
-    assert!(Arc::ptr_eq(g1.extra.as_ref().unwrap(), g2.extra.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(g1.extra.as_ref().unwrap(), g2.extra.as_ref().unwrap()));
     assert_eq!(g1, g2);
 
     let mut g3 = g1.clone();
     g3.set_align_items(AlignItems::CENTER);
-    assert!(!Arc::ptr_eq(g1.extra.as_ref().unwrap(), g3.extra.as_ref().unwrap()));
+    assert!(!Rc::ptr_eq(g1.extra.as_ref().unwrap(), g3.extra.as_ref().unwrap()));
     assert_eq!(g1.to_style().align_items, AlignItems::NORMAL);
     assert_eq!(g3.to_style().align_items, AlignItems::CENTER);
     assert_ne!(g1, g3);
 
-    // 3. heap_bytes_dedup and LayoutStore::storage_stats count shared Arcs once.
-    let mut seen = HashSet::new();
+    // 3. heap_bytes_dedup stays zero-alloc for uniquely owned cold styles and deduplicates shared Rcs.
     let bm_bytes = a.heap_bytes();
-    assert!(bm_bytes > 0 && bm_bytes <= 192, "BoxModel Arc bytes={bm_bytes}");
+    assert!(bm_bytes > 0 && bm_bytes <= 192, "BoxModel Rc bytes={bm_bytes}");
+
+    let mut seen_unshared = HashSet::new();
+    assert_eq!(Rc::strong_count(d.extra.as_ref().unwrap()), 1);
+    assert_eq!(d.heap_bytes_dedup(&mut seen_unshared), bm_bytes);
+    assert_eq!(
+        seen_unshared.capacity(),
+        0,
+        "strong_count == 1 must not allocate in seen_styles"
+    );
+
+    let mut seen = HashSet::new();
     assert_eq!(a.heap_bytes_dedup(&mut seen), bm_bytes);
-    assert_eq!(b.heap_bytes_dedup(&mut seen), 0, "second clone shares Arc -> 0 extra bytes");
-    assert_eq!(c.heap_bytes_dedup(&mut seen), 0, "inline-modified clone still shares Arc");
-    assert_eq!(d.heap_bytes_dedup(&mut seen), bm_bytes, "COW clone owns distinct Arc");
+    assert_eq!(b.heap_bytes_dedup(&mut seen), 0, "second clone shares Rc -> 0 extra bytes");
+    assert_eq!(c.heap_bytes_dedup(&mut seen), 0, "inline-modified clone still shares Rc");
+    assert_eq!(d.heap_bytes_dedup(&mut seen), bm_bytes, "COW clone owns distinct Rc");
 
     let mut store = LayoutStore::new();
     store.begin_commit();
@@ -376,6 +386,161 @@ fn arc_sharing_cow_mutation_and_deduped_storage_stats() {
     assert_eq!(
         stats.cold_style_bytes,
         bm_bytes + g1.heap_bytes(),
-        "32 shared BoxModel clones + 1 Full grid container must count each Arc exactly once"
+        "32 shared BoxModel clones + 1 Full grid container must count each Rc exactly once"
     );
+}
+
+#[test]
+fn cross_tier_partial_eq_matches_semantics_across_full_box_model_and_inline() {
+    // 1. BoxModel vs Inline (equal non-canonical BoxModel and unequal BoxModel).
+    let mut inline = CompactStyle::rune_base(FlexDirection::Column);
+    inline.set_width(length(120.0));
+    inline.set_gap(8.0, 4.0);
+    inline.set_grow(1.5);
+    assert!(inline.extra.is_none());
+
+    let mut bm_same = inline.clone();
+    bm_same.extra = Some(Rc::new(ColdStyle::BoxModel(BoxModelStyle::from_inline(&inline))));
+    assert_eq!(bm_same, inline);
+    assert_eq!(inline, bm_same);
+
+    let mut bm_diff_margin = inline.clone();
+    bm_diff_margin.set_margin_left(4.0);
+    assert_is_box_model(&bm_diff_margin, "margin differs from inline");
+    assert_ne!(bm_diff_margin, inline);
+    assert_ne!(inline, bm_diff_margin);
+
+    let mut bm_whole = bm_same.clone();
+    bm_whole.set_whole_rows();
+    assert_ne!(bm_whole, inline);
+    assert_ne!(inline, bm_whole);
+    let mut inline_whole = inline.clone();
+    inline_whole.set_whole_rows();
+    assert_eq!(bm_whole, inline_whole);
+    assert_eq!(inline_whole, bm_whole);
+
+    // 2. Full vs BoxModel (both matching and differing).
+    let mut bm = CompactStyle::rune_base(FlexDirection::Row);
+    bm.set_margin_x(12.0);
+    bm.set_border([1.0, 2.0, 3.0, 4.0]);
+    bm.set_aspect_ratio(Some(1.5));
+    assert_is_box_model(&bm, "bm for cross-tier eq");
+
+    let mut full_same = bm.clone();
+    full_same.extra = Some(Rc::new(ColdStyle::Full(Box::new(bm.to_style()))));
+    assert_is_full(&full_same, "non-canonical full matching bm");
+    assert_eq!(full_same, bm);
+    assert_eq!(bm, full_same);
+
+    let mut full_diff = bm.clone();
+    full_diff.set_equal_columns(2);
+    assert_is_full(&full_diff, "grid full differing from bm");
+    assert_ne!(full_diff, bm);
+    assert_ne!(bm, full_diff);
+
+    let mut full_same_whole = full_same.clone();
+    full_same_whole.set_whole_rows();
+    assert_ne!(full_same_whole, bm);
+    assert_ne!(bm, full_same_whole);
+
+    // 3. Full vs Inline (matching non-canonical Full and differing Full).
+    let mut full_inline = inline.clone();
+    full_inline.extra = Some(Rc::new(ColdStyle::Full(Box::new(inline.to_style()))));
+    assert_eq!(full_inline, inline);
+    assert_eq!(inline, full_inline);
+    assert_ne!(full_diff, inline);
+    assert_ne!(inline, full_diff);
+}
+
+#[test]
+fn take_box_placement_handles_unique_and_shared_box_model_and_full_styles() {
+    // BoxModel: test both unique (Rc::try_unwrap Ok) and shared (Rc::try_unwrap Err) paths.
+    for shared in [false, true] {
+        let mut inner = CompactStyle::rune_base(FlexDirection::Column);
+        inner.set_width(length(240.0));
+        inner.set_margin_x(10.0);
+        inner.set_border([1.0, 2.0, 3.0, 4.0]);
+        inner.set_aspect_ratio(Some(2.0));
+        inner.set_contain(Contain::PAINT);
+        inner.set_justify_items(AlignItems::CENTER);
+        inner.set_justify_self(Some(AlignSelf::END));
+        inner.set_grid_place(1, 2, 0, 3);
+        inner.set_overflow(Overflow::Hidden, Overflow::Scroll);
+        inner.set_whole_rows();
+        assert_is_box_model(&inner, "box model before take_box_placement");
+
+        let snapshot = inner.to_style();
+        let keeper = shared.then(|| inner.clone());
+        if let Some(ref k) = keeper {
+            assert_eq!(Rc::strong_count(k.extra.as_ref().unwrap()), 2);
+        }
+
+        let outer = inner.take_box_placement();
+
+        // Outer takes placement/sizing/overflow; inner keeps border/contain/justify_items/whole_rows.
+        assert_eq!(outer.size().width, length(240.0));
+        assert_eq!(CoreStyle::margin(&outer).left, length(10.0));
+        assert_eq!(outer.aspect_ratio(), Some(2.0));
+        assert_eq!(GridItemStyle::justify_self(&outer), Some(AlignSelf::END));
+        assert_eq!(
+            GridItemStyle::grid_column(&outer),
+            Line { start: line(2), end: span(2) }
+        );
+        assert_eq!(outer.overflow(), taffy::geometry::Point { x: Overflow::Hidden, y: Overflow::Scroll });
+        assert_eq!(CoreStyle::border(&outer), Rect::zero());
+        assert_eq!(outer.contain(), Contain::NONE);
+        assert!(!outer.whole_rows());
+
+        assert_eq!(CoreStyle::margin(&inner), Rect::zero());
+        assert_eq!(inner.aspect_ratio(), None);
+        assert_eq!(GridItemStyle::justify_self(&inner), None);
+        assert_eq!(
+            GridItemStyle::grid_column(&inner),
+            Line { start: GridPlacement::Auto, end: GridPlacement::Auto }
+        );
+        assert_eq!(CoreStyle::border(&inner).top, length(1.0));
+        assert_eq!(inner.contain(), Contain::PAINT);
+        assert_eq!(GridContainerStyle::justify_items(&inner), AlignItems::CENTER);
+        assert!(inner.whole_rows());
+        assert_is_box_model(&inner, "inner retains BoxModel after take_box_placement");
+
+        if let Some(k) = keeper {
+            assert_eq!(k.to_style(), snapshot, "shared BoxModel clone must stay untouched");
+        }
+    }
+
+    // Full (Grid container): test both unique (Ok) and shared (Err) branches.
+    for shared in [false, true] {
+        let mut inner = CompactStyle::rune_base(FlexDirection::Row);
+        inner.set_equal_columns(3);
+        inner.set_margin_top(14.0);
+        inner.set_aspect_ratio(Some(1.25));
+        inner.set_hidden(true);
+        inner.set_whole_rows();
+        assert_is_full(&inner, "grid full before take_box_placement");
+
+        let snapshot = inner.to_style();
+        let keeper = shared.then(|| inner.clone());
+        if let Some(ref k) = keeper {
+            assert_eq!(Rc::strong_count(k.extra.as_ref().unwrap()), 2);
+        }
+
+        let outer = inner.take_box_placement();
+
+        assert_eq!(outer.display(), Display::None);
+        assert_eq!(CoreStyle::margin(&outer).top, length(14.0));
+        assert_eq!(outer.aspect_ratio(), Some(1.25));
+        assert_is_box_model(&outer, "outer from hidden grid collapses to BoxModel");
+
+        assert_eq!(inner.display(), Display::Grid, "hidden grid inner restores Display::Grid");
+        assert_eq!(CoreStyle::margin(&inner), Rect::zero());
+        assert_eq!(inner.aspect_ratio(), None);
+        assert_eq!(inner.to_style().grid_template_columns, vec![fr(1.0); 3]);
+        assert!(inner.whole_rows());
+        assert_is_full(&inner, "inner keeps Full grid tracks");
+
+        if let Some(k) = keeper {
+            assert_eq!(k.to_style(), snapshot, "shared Full clone must stay untouched");
+        }
+    }
 }

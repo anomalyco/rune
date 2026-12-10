@@ -17,6 +17,8 @@ use super::key::{hash_dotlottie_limits, hash_opt_str, immediate_error, url_cache
 use super::url::{LottieUrlPolicy, LottieUrlTarget};
 use super::worker::{LoadInput, LoadSpec, spawn_load};
 
+/// Rust-heap gauge tracking estimated CPU bytes retained strongly in [`LottieCache`]'s bounded LRU
+/// (pending loads and uncached mounted entries outside the LRU are excluded).
 pub(super) static LOTTIE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.image.lottie");
 
 const MIN_SWEEP_INTERVAL: usize = 64;
@@ -167,8 +169,10 @@ impl CacheInner {
 
     fn rest(&mut self) {
         let mut kept_bytes = 0usize;
+        let mut evicted = 0u64;
         self.lru.retain(|_, slot| {
             if Arc::strong_count(&slot._state) == 1 {
+                evicted = evicted.saturating_add(1);
                 false
             } else {
                 kept_bytes = kept_bytes.saturating_add(slot.bytes);
@@ -176,6 +180,7 @@ impl CacheInner {
             }
         });
         self.lru_bytes = kept_bytes;
+        self.evictions = self.evictions.saturating_add(evicted);
         self.lru.shrink_to_fit();
         self.weak_map.retain(|_, v| v.strong_count() > 0);
         self.weak_map.shrink_to_fit();
@@ -193,7 +198,7 @@ impl CacheInner {
             .values()
             .filter(|slot| Arc::strong_count(&slot._state) == 1)
             .map(|slot| slot.bytes)
-            .sum();
+            .fold(0usize, usize::saturating_add);
         while unmounted_bytes > max_unmounted_bytes {
             let victim = self
                 .lru
@@ -207,6 +212,7 @@ impl CacheInner {
             if let Some(removed) = self.lru.remove(&victim_id) {
                 self.lru_bytes = self.lru_bytes.saturating_sub(removed.bytes);
                 unmounted_bytes = unmounted_bytes.saturating_sub(removed.bytes);
+                self.evictions = self.evictions.saturating_add(1);
             }
         }
         self.weak_map.retain(|_, v| v.strong_count() > 0);
@@ -367,8 +373,9 @@ impl LottieCache {
     }
 
     /// Drops all unmounted LRU entries (entries held only by this cache with no live caller
-    /// [`Lottie`] handle), shrinks the LRU and weak tables, and keeps mounted animations
-    /// deduplicated in the weak table. Intended for idle rest (`App::on_rest`).
+    /// [`Lottie`] handle), shrinks the LRU and weak tables, syncs the `rune.image.lottie`
+    /// LRU-resident heap gauge, and keeps mounted animations deduplicated in the weak table.
+    /// Call from the host's idle rest hook (`App::on_rest`).
     pub fn rest(&self) {
         self.inner
             .lock()
@@ -377,8 +384,9 @@ impl LottieCache {
     }
 
     /// Caps unmounted LRU entries (entries held only by this cache with no live caller [`Lottie`]
-    /// handle) to 4 MiB in least-recently-used order and sweeps dead weak entries while keeping
-    /// all mounted animations alive and deduplicated. Intended for periodic active trims.
+    /// handle) to 4 MiB in least-recently-used order, sweeps dead weak entries, and syncs the
+    /// `rune.image.lottie` LRU-resident heap gauge while keeping all mounted animations alive
+    /// and deduplicated. Call from the host's periodic active trim hook (`App::on_active_trim`).
     pub fn trim_unused(&self) {
         self.inner
             .lock()

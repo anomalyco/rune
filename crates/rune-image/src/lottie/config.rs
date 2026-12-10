@@ -66,6 +66,6 @@ pub struct LottieCacheStats {
     pub hits: u64,
     /// Cumulative cache misses dispatched for loading.
     pub misses: u64,
-    /// Cumulative LRU evictions triggered by `max_entries` or `max_bytes` budgets.
+    /// Cumulative LRU evictions triggered by budget limits, `trim_unused`, or `rest`.
     pub evictions: u64,
 }

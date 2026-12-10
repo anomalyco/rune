@@ -265,20 +265,19 @@ fn finish_state(
     waker: &Waker,
     outcome: Result<Arc<LoadedLottie>, LottieError>,
 ) {
-    let Some(state) = weak.upgrade() else {
-        return;
-    };
-    let retain_bytes = outcome.as_ref().ok().map(|l| l.estimated_bytes);
-    if state.result.set(outcome).is_err() {
-        return;
-    }
-    if let (Some(bytes), Some(cache)) = (retain_bytes, cache_weak.upgrade()) {
-        let id = state.id;
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain_in_lru(id, state, bytes);
-        drop(guard);
-    } else {
-        drop(state);
+    {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let retain_bytes = outcome.as_ref().ok().map(|l| l.estimated_bytes);
+        if state.result.set(outcome).is_err() {
+            return;
+        }
+        if let (Some(bytes), Some(cache)) = (retain_bytes, cache_weak.upgrade()) {
+            let id = state.id;
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain_in_lru(id, state, bytes);
+        }
     }
     waker();
 }

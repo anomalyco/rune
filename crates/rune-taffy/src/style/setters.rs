@@ -134,10 +134,10 @@ macro_rules! compact_setters {
             #[inline(always)]
             pub fn $name(&mut self, v: $ty) {
                 self.$hot = $( (self.$hot & $mask) | )? $pack(v);
-                if let Some(arc) = &mut self.extra
-                    && matches!(arc.as_ref(), ColdStyle::Full(_))
+                if let Some(rc) = &mut self.extra
+                    && matches!(rc.as_ref(), ColdStyle::Full(_))
                 {
-                    let ColdStyle::Full(s) = Arc::make_mut(arc) else {
+                    let ColdStyle::Full(s) = Rc::make_mut(rc) else {
                         unreachable!();
                     };
                     s.$cold = v;
@@ -354,10 +354,10 @@ impl CompactStyle {
     pub fn set_flex_wrap(&mut self, wrap: FlexWrap) {
         if let Some(code) = encode_wrap(wrap) {
             self.box_flags = (self.box_flags & !(0b11 << 2)) | (code << 2);
-            if let Some(arc) = &mut self.extra
-                && matches!(arc.as_ref(), ColdStyle::Full(_))
+            if let Some(rc) = &mut self.extra
+                && matches!(rc.as_ref(), ColdStyle::Full(_))
             {
-                let ColdStyle::Full(s) = Arc::make_mut(arc) else {
+                let ColdStyle::Full(s) = Rc::make_mut(rc) else {
                     unreachable!();
                 };
                 s.flex_wrap = wrap;
@@ -371,10 +371,10 @@ impl CompactStyle {
     pub fn set_overflow(&mut self, x: Overflow, y: Overflow) {
         self.box_flags =
             (self.box_flags & 0x0F) | (encode_overflow(x) << 4) | (encode_overflow(y) << 6);
-        if let Some(arc) = &mut self.extra
-            && matches!(arc.as_ref(), ColdStyle::Full(_))
+        if let Some(rc) = &mut self.extra
+            && matches!(rc.as_ref(), ColdStyle::Full(_))
         {
-            let ColdStyle::Full(s) = Arc::make_mut(arc) else {
+            let ColdStyle::Full(s) = Rc::make_mut(rc) else {
                 unreachable!();
             };
             s.overflow = Point { x, y };
@@ -511,8 +511,8 @@ impl CompactStyle {
         if !self.is_full() {
             self.modify_box_model(|bm| bm.position = Position::Absolute);
         } else {
-            if let Some(arc) = &mut self.extra {
-                let ColdStyle::Full(s) = Arc::make_mut(arc) else {
+            if let Some(rc) = &mut self.extra {
+                let ColdStyle::Full(s) = Rc::make_mut(rc) else {
                     unreachable!();
                 };
                 s.position = Position::Absolute;
@@ -609,10 +609,10 @@ impl CompactStyle {
             return outer;
         }
         let whole = self.whole_rows();
-        let Some(arc) = self.extra.take() else {
+        let Some(rc) = self.extra.take() else {
             unreachable!("checked self.extra.is_none() above");
         };
-        let outer = match Arc::try_unwrap(arc) {
+        let outer = match Rc::try_unwrap(rc) {
             Ok(ColdStyle::Full(mut b)) => {
                 let outer = split_box_placement_style(&mut b);
                 *self = Self::from_boxed_style(b);

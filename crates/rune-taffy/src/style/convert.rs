@@ -154,8 +154,8 @@ impl CompactStyle {
         let (mut out, tier) = Self::pack_inline(&s);
         out.extra = match tier {
             ColdTier::Inline => None,
-            ColdTier::BoxModel(bm) => Some(ColdStyle::BoxModel(bm).into_arc()),
-            ColdTier::Full => Some(ColdStyle::Full(Box::new(s)).into_arc()),
+            ColdTier::BoxModel(bm) => Some(Rc::new(ColdStyle::BoxModel(bm))),
+            ColdTier::Full => Some(Rc::new(ColdStyle::Full(Box::new(s)))),
         };
         out
     }
@@ -166,8 +166,8 @@ impl CompactStyle {
         let (mut out, tier) = Self::pack_inline(s);
         out.extra = match tier {
             ColdTier::Inline => None,
-            ColdTier::BoxModel(bm) => Some(ColdStyle::BoxModel(bm).into_arc()),
-            ColdTier::Full => Some(ColdStyle::Full(Box::new(s.clone())).into_arc()),
+            ColdTier::BoxModel(bm) => Some(Rc::new(ColdStyle::BoxModel(bm))),
+            ColdTier::Full => Some(Rc::new(ColdStyle::Full(Box::new(s.clone())))),
         };
         out
     }
@@ -178,8 +178,8 @@ impl CompactStyle {
         let (mut out, tier) = Self::pack_inline(&b);
         out.extra = match tier {
             ColdTier::Inline => None,
-            ColdTier::BoxModel(bm) => Some(ColdStyle::BoxModel(bm).into_arc()),
-            ColdTier::Full => Some(ColdStyle::Full(b).into_arc()),
+            ColdTier::BoxModel(bm) => Some(Rc::new(ColdStyle::BoxModel(bm))),
+            ColdTier::Full => Some(Rc::new(ColdStyle::Full(b))),
         };
         out
     }
@@ -247,23 +247,24 @@ impl CompactStyle {
 
     /// Heap bytes owned by this style's cold tier (`0` when 100% inline).
     ///
-    /// For collections where multiple styles share the same `Arc<ColdStyle>`, use
+    /// For collections where multiple styles share the same `Rc<ColdStyle>`, use
     /// [`Self::heap_bytes_dedup`] to avoid double-counting shared allocations.
     pub fn heap_bytes(&self) -> usize {
         self.extra.as_deref().map_or(0, ColdStyle::heap_bytes)
     }
 
-    /// Heap bytes owned by this style's cold tier, deduplicating shared `Arc<ColdStyle>`
+    /// Heap bytes owned by this style's cold tier, deduplicating shared `Rc<ColdStyle>`
     /// allocations via `seen`.
     ///
-    /// Inserts `Arc::as_ptr(arc) as usize` into `seen` and returns the allocation's byte size
-    /// only on the first visit; subsequent styles sharing the same `Arc` return `0`.
+    /// Uniquely owned cold styles (`Rc::strong_count == 1`) are counted directly without
+    /// touching `seen` (so `seen` stays zero-allocation when no cold styles are shared).
+    /// Shared styles insert `Rc::as_ptr(rc) as usize` into `seen` and report their size once.
     pub fn heap_bytes_dedup<S: BuildHasher>(&self, seen: &mut HashSet<usize, S>) -> usize {
-        let Some(arc) = &self.extra else {
+        let Some(rc) = &self.extra else {
             return 0;
         };
-        if seen.insert(Arc::as_ptr(arc) as usize) {
-            arc.heap_bytes()
+        if Rc::strong_count(rc) == 1 || seen.insert(Rc::as_ptr(rc) as usize) {
+            rc.heap_bytes()
         } else {
             0
         }
@@ -399,7 +400,7 @@ impl From<CompactStyle> for Style {
     #[inline]
     fn from(mut s: CompactStyle) -> Self {
         match s.extra.take() {
-            Some(arc) => match Arc::try_unwrap(arc) {
+            Some(rc) => match Rc::try_unwrap(rc) {
                 Ok(ColdStyle::Full(boxed)) => *boxed,
                 Ok(ColdStyle::BoxModel(bm)) => s.box_model_to_style(&bm),
                 Err(shared) => match shared.as_ref() {
@@ -449,9 +450,9 @@ impl CompactStyle {
         }
         match (&self.extra, &other.extra) {
             (Some(a), Some(b)) => match (a.as_ref(), b.as_ref()) {
-                (ColdStyle::Full(_), ColdStyle::Full(_)) if Arc::ptr_eq(a, b) => true,
+                (ColdStyle::Full(_), ColdStyle::Full(_)) if Rc::ptr_eq(a, b) => true,
                 (ColdStyle::Full(sa), ColdStyle::Full(sb)) => sa == sb,
-                (ColdStyle::BoxModel(_), ColdStyle::BoxModel(_)) if Arc::ptr_eq(a, b) => {
+                (ColdStyle::BoxModel(_), ColdStyle::BoxModel(_)) if Rc::ptr_eq(a, b) => {
                     self.hot_inline_eq(other)
                 }
                 (ColdStyle::BoxModel(ba), ColdStyle::BoxModel(bb)) => {

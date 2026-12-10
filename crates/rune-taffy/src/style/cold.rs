@@ -1,4 +1,4 @@
-//! Two-tier cold style storage ([`ColdStyle`]) shared behind `Arc` on [`CompactStyle`].
+//! Two-tier cold style storage ([`ColdStyle`]) shared behind `Rc` on [`CompactStyle`].
 //!
 //! - [`ColdStyle::BoxModel`] (~104 B inline payload) covers common box-model and item-placement
 //!   properties (`margin`, `inset`, `border`, exact-`f32` `gap` / `flex_grow` / `flex_shrink`,
@@ -381,7 +381,7 @@ impl BoxModelStyle {
     }
 }
 
-/// Two-tier cold style payload shared via `Arc<ColdStyle>` on [`CompactStyle`].
+/// Two-tier cold style payload shared via `Rc<ColdStyle>` on [`CompactStyle`].
 ///
 /// `Full` boxes `taffy::Style` so `BoxModel` allocations stay ~104–112 bytes instead of
 /// inheriting `taffy::Style`'s 552-byte size.
@@ -395,25 +395,15 @@ const _: () = assert!(core::mem::size_of::<BoxModelStyle>() <= 128);
 const _: () = assert!(core::mem::size_of::<ColdStyle>() <= 160);
 
 impl ColdStyle {
-    /// Wraps `self` in an `Arc`. `taffy::Style` carries `CompactLength`'s tagged raw pointer
-    /// (`*const ()`) without `Send`/`Sync` impls; `Arc` keeps `CompactStyle` ready for
-    /// cross-thread sharing once upstream `taffy::Style` is `Send + Sync` while sharing cold
-    /// styles across `El`, `Node`, and `LayoutStore` clones.
-    #[inline(always)]
-    #[allow(clippy::arc_with_non_send_sync)]
-    pub(super) fn into_arc(self) -> Arc<Self> {
-        Arc::new(self)
-    }
-
-    /// Heap bytes owned by one `Arc<ColdStyle>` allocation (including the `Arc` strong/weak
+    /// Heap bytes owned by one `Rc<ColdStyle>` allocation (including the `Rc` strong/weak
     /// counters and any nested `Box<Style>` / CSS Grid track vectors).
     pub(super) fn heap_bytes(&self) -> usize {
-        let arc_bytes = 2 * core::mem::size_of::<usize>() + core::mem::size_of::<Self>();
+        let rc_bytes = 2 * core::mem::size_of::<usize>() + core::mem::size_of::<Self>();
         match self {
-            Self::BoxModel(_) => arc_bytes,
+            Self::BoxModel(_) => rc_bytes,
             Self::Full(s) => {
                 type Ident = <Style as CoreStyle>::CustomIdent;
-                arc_bytes
+                rc_bytes
                     + core::mem::size_of::<Style>()
                     + s.grid_template_rows.capacity()
                         * core::mem::size_of::<taffy::GridTemplateComponent<Ident>>()

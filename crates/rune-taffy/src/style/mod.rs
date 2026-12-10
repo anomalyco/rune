@@ -1,7 +1,7 @@
 //! Compact node style representation (64 bytes inline — one CPU cache line — vs 552 bytes for `taffy::Style`).
 //!
 //! Stores the hot Flexbox/Block/Core properties inline in 56 bytes plus an 8-byte
-//! `Option<Arc<ColdStyle>>` shared across clones (`El`, `Node`, and `LayoutStore`):
+//! `Option<Rc<ColdStyle>>` shared across clones (`El`, `Node`, and `LayoutStore`):
 //! - `ColdStyle::BoxModel` (~104 B) holds common box-model and item-placement fields (`margin`,
 //!   `inset`, `border`, exact-`f32` `gap` / `flex_grow` / `flex_shrink`, `flex_basis`,
 //!   `aspect_ratio`, non-named `grid_row` / `grid_column`, `position`, `contain`,
@@ -11,7 +11,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use taffy::geometry::{Line, Point, Rect, Size};
 use taffy::style::{
@@ -390,7 +390,7 @@ pub struct CompactStyle {
     align_self_u8: u8,
     justify_content_u8: u8,
     align_content_u8: u8,
-    extra: Option<Arc<ColdStyle>>,
+    extra: Option<Rc<ColdStyle>>,
 }
 
 const _: () = assert!(core::mem::size_of::<CompactStyle>() <= 64);
@@ -507,15 +507,15 @@ impl CompactStyle {
     }
 
     /// Mutates a non-`Full` style in the compact `BoxModelStyle` cold tier using copy-on-write
-    /// (`Arc::make_mut`), collapsing back to inline (`extra = None`) if all cold properties
+    /// (`Rc::make_mut`), collapsing back to inline (`extra = None`) if all cold properties
     /// return to their inline-representable values.
     #[cold]
     #[inline(never)]
     fn modify_box_model(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
         debug_assert!(!self.is_full());
-        if let Some(arc) = &mut self.extra {
+        if let Some(rc) = &mut self.extra {
             let outcome = {
-                let ColdStyle::BoxModel(bm) = Arc::make_mut(arc) else {
+                let ColdStyle::BoxModel(bm) = Rc::make_mut(rc) else {
                     unreachable!("caller checked !self.is_full()");
                 };
                 f(bm);
@@ -543,7 +543,7 @@ impl CompactStyle {
             }
             let pos_code = encode_position(bm.position).unwrap_or(0b11);
             self.mode_flags = (self.mode_flags & !MODE_POS_MASK) | (pos_code << MODE_POS_SHIFT);
-            self.extra = Some(ColdStyle::BoxModel(bm).into_arc());
+            self.extra = Some(Rc::new(ColdStyle::BoxModel(bm)));
         }
     }
 
@@ -551,11 +551,11 @@ impl CompactStyle {
     #[inline(never)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
         let whole = self.whole_rows();
-        if let Some(arc) = &mut self.extra
-            && matches!(arc.as_ref(), ColdStyle::Full(_))
+        if let Some(rc) = &mut self.extra
+            && matches!(rc.as_ref(), ColdStyle::Full(_))
         {
             let (mut next, tier) = {
-                let ColdStyle::Full(b) = Arc::make_mut(arc) else {
+                let ColdStyle::Full(b) = Rc::make_mut(rc) else {
                     unreachable!();
                 };
                 f(b);
@@ -566,11 +566,11 @@ impl CompactStyle {
             }
             match tier {
                 ColdTier::Full => {
-                    // Reuse the uniquely owned `Arc<ColdStyle::Full(Box<Style>)>` in place.
+                    // Reuse the uniquely owned `Rc<ColdStyle::Full(Box<Style>)>` in place.
                     next.extra = self.extra.take();
                 }
                 ColdTier::BoxModel(bm) => {
-                    next.extra = Some(ColdStyle::BoxModel(bm).into_arc());
+                    next.extra = Some(Rc::new(ColdStyle::BoxModel(bm)));
                 }
                 ColdTier::Inline => {}
             }
