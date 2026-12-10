@@ -155,9 +155,23 @@ impl Launcher {
     }
 }
 
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
 fn matches(query: &str) -> Vec<usize> {
-    let q = query.to_lowercase();
-    (0..NOTES.len()).filter(|&i| NOTES[i].title.to_lowercase().contains(&q)).collect()
+    (0..NOTES.len())
+        .filter(|&i| contains_ignore_case(NOTES[i].title, query))
+        .collect()
 }
 
 fn item_icon(icon: Option<&Image>, title: &str, on: bool, t: &tok::Theme) -> El {

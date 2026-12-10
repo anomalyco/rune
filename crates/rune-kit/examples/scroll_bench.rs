@@ -151,10 +151,10 @@ fn main() {
             (rt.stats.commits - commits) as f64, builds,
             rt.instances.len() as f64, allocations as f64, (rt.text.shaped - shaped) as f64]);
     }
-    let mut fields = Vec::new();
+    let mut fields = Vec::with_capacity(NAMES.len() * 3);
     for (column, name) in NAMES.iter().enumerate() {
         let mut values: Vec<_> = samples.iter().map(|r| r[column]).collect();
-        values.sort_by(f64::total_cmp);
+        values.sort_unstable_by(f64::total_cmp);
         let median = if frames.is_multiple_of(2) { (values[frames/2 - 1] + values[frames/2]) / 2.0 } else { values[frames/2] };
         let mean = values.iter().sum::<f64>() / frames as f64;
         let p95 = values[((frames - 1) as f64 * 0.95).round() as usize];

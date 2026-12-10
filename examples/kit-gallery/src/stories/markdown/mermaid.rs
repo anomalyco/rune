@@ -1,5 +1,7 @@
 //! Every Mermaid story: shapes, charts, maps, graphs, data, systems and streams.
 
+use std::fmt::Write as _;
+
 use rune::{El, col};
 use rune_kit::{Button, Kit, Markdown, MarkdownStyle};
 
@@ -444,9 +446,10 @@ pub(crate) fn markdown_mermaid_plan_zoomed(g: &G, k: &Kit, o: &mut Vec<El>) -> E
 /// renders via [`MarkdownStyle::diagram_max_items`].
 pub(crate) fn markdown_mermaid_large(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
     let raised = s.picked("md-mermaid-cap", "1000") == "1000";
-    let mut md = String::from("```mermaid\nflowchart TD\n");
+    let mut md = String::with_capacity(64 + 209 * 36);
+    md.push_str("```mermaid\nflowchart TD\n");
     for i in 0..209 {
-        md.push_str(&format!("  N{i}[Step {i}] --> N{}[Step {}]\n", i + 1, i + 1));
+        writeln!(md, "  N{i}[Step {i}] --> N{}[Step {}]", i + 1, i + 1).ok();
     }
     md.push_str("```\n");
     let mut style = MarkdownStyle::from_kit(k).diagram_max_width(680.0);

@@ -501,7 +501,7 @@ pub(crate) fn parse_deep_link(url: &str) -> Option<String> {
 }
 
 fn slug_from_name(name: &str, fallback_num: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
@@ -518,15 +518,16 @@ fn slug_from_name(name: &str, fallback_num: usize) -> String {
 }
 
 fn title_from_slug(slug: &str) -> String {
-    slug.split(['-', '_'])
-        .filter(|s| !s.is_empty())
-        .map(|word| {
-            let mut chars = word.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(slug.len());
+    for word in slug.split(['-', '_']).filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
 }

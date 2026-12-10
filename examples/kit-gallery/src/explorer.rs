@@ -91,12 +91,17 @@ impl ThemeChoice {
     }
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 /// Filters all gallery story IDs by whitespace-separated case-insensitive tokens.
 pub fn filtered_stories(query: &str) -> Vec<&'static str> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|part| part.to_ascii_lowercase())
-        .collect();
+    let tokens: Vec<&str> = query.split_whitespace().collect();
     if tokens.is_empty() {
         return stories::STORIES.iter().map(|(id, _)| *id).collect();
     }
@@ -104,9 +109,13 @@ pub fn filtered_stories(query: &str) -> Vec<&'static str> {
         .iter()
         .map(|(id, _)| *id)
         .filter(|id| {
-            let lower = id.to_ascii_lowercase();
-            let pretty = format_story_label(id).to_ascii_lowercase();
-            tokens.iter().all(|tok| lower.contains(tok) || pretty.contains(tok))
+            if tokens.iter().all(|tok| contains_ignore_ascii_case(id, tok)) {
+                return true;
+            }
+            let pretty = format_story_label(id);
+            tokens
+                .iter()
+                .all(|tok| contains_ignore_ascii_case(id, tok) || contains_ignore_ascii_case(&pretty, tok))
         })
         .collect()
 }
@@ -192,10 +201,21 @@ fn format_story_label(id: &str) -> String {
         .or_else(|| id.strip_prefix("rune-"))
         .or_else(|| id.strip_prefix("components-"))
         .unwrap_or(id);
+    let push_dashes = |out: &mut String, part: &str| {
+        for ch in part.chars() {
+            out.push(if ch == '-' { ' ' } else { ch });
+        }
+    };
     if let Some((group, variant)) = stripped.split_once("--") {
-        format!("{} · {}", group.replace('-', " "), variant.replace('-', " "))
+        let mut out = String::with_capacity(stripped.len() + 2);
+        push_dashes(&mut out, group);
+        out.push_str(" · ");
+        push_dashes(&mut out, variant);
+        out
     } else {
-        stripped.replace('-', " ")
+        let mut out = String::with_capacity(stripped.len());
+        push_dashes(&mut out, stripped);
+        out
     }
 }
 

@@ -190,7 +190,7 @@ fn demo_emoji_font() -> &'static [u8] {
         tables.push((*b"name", name));
         tables.push((*b"COLR", colr));
         tables.push((*b"CPAL", cpal));
-        tables.sort_by_key(|(tag, _)| *tag);
+        tables.sort_unstable_by_key(|(tag, _)| *tag);
 
         let count = tables.len() as u16;
         let mut entry_sel = 0u16;

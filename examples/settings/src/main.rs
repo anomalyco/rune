@@ -229,13 +229,22 @@ pub(crate) struct Paint {
 }
 
 fn parse_backdrop_value(raw: &str) -> Option<WindowBackdrop> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" => Some(WindowBackdrop::None),
-        "blur" => Some(WindowBackdrop::Blur),
-        "mica" => Some(WindowBackdrop::Mica),
-        "mica-alt" | "mica_alt" | "micaalt" => Some(WindowBackdrop::MicaAlt),
-        "acrylic" => Some(WindowBackdrop::Acrylic),
-        _ => None,
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("none") {
+        Some(WindowBackdrop::None)
+    } else if s.eq_ignore_ascii_case("blur") {
+        Some(WindowBackdrop::Blur)
+    } else if s.eq_ignore_ascii_case("mica") {
+        Some(WindowBackdrop::Mica)
+    } else if s.eq_ignore_ascii_case("mica-alt")
+        || s.eq_ignore_ascii_case("mica_alt")
+        || s.eq_ignore_ascii_case("micaalt")
+    {
+        Some(WindowBackdrop::MicaAlt)
+    } else if s.eq_ignore_ascii_case("acrylic") {
+        Some(WindowBackdrop::Acrylic)
+    } else {
+        None
     }
 }
 
@@ -260,11 +269,25 @@ fn parse_backdrop_arg(args: &[String]) -> Option<WindowBackdrop> {
 }
 
 fn parse_resize_sync_arg(args: &[String]) -> ResizeSync {
-    let parse_val = |v: &str| match v.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(ResizeSync::On),
-        "0" | "false" | "no" | "off" => Some(ResizeSync::Off),
-        "auto" => Some(ResizeSync::Auto),
-        _ => None,
+    let parse_val = |v: &str| {
+        let s = v.trim();
+        if s == "1"
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("yes")
+            || s.eq_ignore_ascii_case("on")
+        {
+            Some(ResizeSync::On)
+        } else if s == "0"
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("no")
+            || s.eq_ignore_ascii_case("off")
+        {
+            Some(ResizeSync::Off)
+        } else if s.eq_ignore_ascii_case("auto") {
+            Some(ResizeSync::Auto)
+        } else {
+            None
+        }
     };
     let mut out = ResizeSync::Auto;
     let mut i = 0;

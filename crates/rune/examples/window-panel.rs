@@ -91,7 +91,10 @@ fn main() {
                             main.update(move |s, _| { other.send(inspect(s)).unwrap(); });
                             quick.update(move |s, _| { tx.send(inspect(s)).unwrap(); });
                             let rows: Vec<_> = (0..2).map(|_| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).collect();
-                            writeln!(stream, "{}", serde_json::to_string(&rows).unwrap()).unwrap();
+                            let mut w = std::io::BufWriter::new(&mut stream);
+                            serde_json::to_writer(&mut w, &rows).unwrap();
+                            w.write_all(b"\n").unwrap();
+                            w.flush().unwrap();
                             continue;
                         }
                         "quit" => main.quit(),

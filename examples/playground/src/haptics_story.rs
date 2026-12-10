@@ -2,6 +2,8 @@
 //! impact triggers (`Light`, `Medium`, `Heavy`, `Soft`, `Rigid`), and notification triggers
 //! (`Success`, `Warning`, `Error`) using [`Tx::haptic`].
 
+use std::collections::VecDeque;
+
 use rune::tok::{self, radius, type_};
 use rune::{Color, Cx, El, Haptic, HapticOutcome, ImpactStrength, Story, Tx, col, row, text};
 
@@ -9,22 +11,26 @@ const STOPS: [&str; 6] = ["Peek", "Quarter", "Half", "Three-quarter", "Tall", "F
 
 pub(crate) struct HapticsDemo {
     stop: usize,
-    log: Vec<&'static str>,
+    log: VecDeque<&'static str>,
 }
 
 impl Default for HapticsDemo {
     fn default() -> Self {
-        Self { stop: 2, log: Vec::new() }
+        Self { stop: 2, log: VecDeque::with_capacity(6) }
     }
 }
 
 impl HapticsDemo {
+    fn push_log(&mut self, label: &'static str) {
+        if self.log.len() >= 6 {
+            self.log.pop_front();
+        }
+        self.log.push_back(label);
+    }
+
     fn record(&mut self, label: &'static str, haptic: Haptic, tx: &mut Tx) {
         tx.haptic(haptic);
-        self.log.push(label);
-        if self.log.len() > 6 {
-            self.log.remove(0);
-        }
+        self.push_log(label);
     }
 }
 
@@ -75,7 +81,14 @@ fn view(s: &HapticsDemo, cx: &mut Cx<HapticsDemo>) -> El {
     let log_text = if s.log.is_empty() {
         "No haptics requested yet — pick a stop or trigger above".to_owned()
     } else {
-        format!("Recent requests: {}", s.log.join(" -> "))
+        let mut out = String::from("Recent requests: ");
+        for (i, item) in s.log.iter().enumerate() {
+            if i > 0 {
+                out.push_str(" -> ");
+            }
+            out.push_str(item);
+        }
+        out
     };
 
     col().key("haptics-story").w(540.0).px(20.0).py(20.0).gap(14.0).radius(radius::MD)
@@ -95,12 +108,11 @@ pub(crate) fn story() -> Story<HapticsDemo> {
     Story::new("Controls/Haptics", HapticsDemo::default, view)
         .trigger('n', "Next stop (Selection)", |s, _| {
             s.stop = (s.stop + 1) % STOPS.len();
-            s.log.push("Selection");
-            if s.log.len() > 6 { s.log.remove(0); }
+            s.push_log("Selection");
         })
         .variant("Default", |_| {})
         .variant("Full stop", |s| {
             s.stop = STOPS.len() - 1;
-            s.log = vec!["Selection", "Light", "Medium", "Success"];
+            s.log = VecDeque::from(["Selection", "Light", "Medium", "Success"]);
         })
 }

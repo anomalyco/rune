@@ -128,7 +128,7 @@ fn perf(scale: f32, mode: Option<&str>) {
     for _ in 0..10 { rt.frame(1.0 / 120.0); }
     let glyphs = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
     let measure = |rt: &mut Runtime<State>, renderer: &mut Renderer, step: &mut dyn FnMut(&mut Runtime<State>, usize)| {
-        let mut ms = Vec::new();
+        let mut ms = Vec::with_capacity(200);
         for f in 0..220 {
             step(rt, f);
             rt.frame(1.0 / 120.0);
@@ -143,7 +143,7 @@ fn perf(scale: f32, mode: Option<&str>) {
             read.unmap();
             if f >= 20 { ms.push((t[1].saturating_sub(t[0])) as f64 * period / 1e6); }
         }
-        ms.sort_by(f64::total_cmp);
+        ms.sort_unstable_by(f64::total_cmp);
         (ms[ms.len() / 2], ms[ms.len() * 9 / 10], outlined(rt))
     };
     let still = measure(&mut rt, &mut renderer, &mut |_, _| {});

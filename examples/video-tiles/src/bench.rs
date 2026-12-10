@@ -60,10 +60,10 @@ pub fn run() {
                     .collect()
             })
             .collect();
-        let mut runs = Vec::new();
+        let mut runs = Vec::with_capacity(8);
         for run in 0..8 {
             timings.lock().unwrap().clear();
-            let mut cpu = Vec::new();
+            let mut cpu = Vec::with_capacity(30);
             for frame in 0..30 {
                 let begin = rune::time::now();
                 for (i, s) in surfaces.iter().enumerate() {
@@ -131,6 +131,6 @@ fn median(xs: &[f64]) -> Option<f64> {
 }
 fn percentile(xs: &[f64], p: f64) -> Option<f64> {
     let mut xs = xs.to_vec();
-    xs.sort_by(f64::total_cmp);
+    xs.sort_unstable_by(f64::total_cmp);
     xs.get((xs.len() as f64 * p) as usize).copied()
 }

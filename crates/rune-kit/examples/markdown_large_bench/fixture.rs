@@ -1,5 +1,7 @@
 //! Shared deterministic Markdown fixtures for large-document memory and frame benchmarks.
 
+use std::fmt::Write as _;
+
 /// Generates a ~950 KB Markdown document (~10,500 lines, 488 table rows, 190 fenced code blocks
 /// across 6 languages, headings, lists, links, inline code, no images).
 pub fn generate_large_guide() -> String {
@@ -18,45 +20,73 @@ pub fn generate_guide_scaled(min_bytes: usize, min_code_blocks: usize, min_table
     let mut sec = 0usize;
     while out.len() < min_bytes || code_blocks < min_code_blocks || table_rows < min_table_rows {
         sec += 1;
-        out.push_str(&format!("## Section {sec}: Subsystem Design and Invariants\n\n"));
+        write!(out, "## Section {sec}: Subsystem Design and Invariants\n\n").ok();
         for p in 0..3 {
-            out.push_str(&format!(
+            write!(
+                out,
                 "Paragraph {sec}.{p} describes the **key invariants** for `subsystem_{sec}` including *incremental layout*, \
                  [reference links](https://example.com/docs/section-{sec}/part-{p}), `inline_code_token_{p}`, and bounded caches \
                  that drop unused allocations once a view settles at rest after navigation.\n\n"
-            ));
+            )
+            .ok();
         }
-        out.push_str(&format!(
+        write!(
+            out,
             "- Item {sec}.a: validate `FrameBudget` and `CacheLimit` on every state transition.\n\
              - Item {sec}.b: ensure virtualized rows and non-virtualized documents both release stale memory.\n\
              - Item {sec}.c: track `layout_pass`, `paint_pass`, and `text_shape` counts per commit.\n\n"
-        ));
+        )
+        .ok();
         if code_blocks < min_code_blocks {
             let lang = langs[code_blocks % langs.len()];
             code_blocks += 1;
-            out.push_str(&format!("```{lang}\n"));
+            writeln!(out, "```{lang}").ok();
             for k in 0..14 {
                 match lang {
-                    "rust" => out.push_str(&format!(
-                        "pub fn handle_event_{sec}_{k}(state: &mut State, delta: f32) -> bool {{ state.count += {k}; delta > 0.0 }}\n"
-                    )),
-                    "typescript" => out.push_str(&format!(
-                        "export function processItem{sec}_{k}(input: readonly string[]): number {{ return input.length + {k}; }}\n"
-                    )),
-                    "json" => out.push_str(&format!(
-                        "  \"field_{sec}_{k}\": {{ \"enabled\": true, \"limit\": {}, \"name\": \"entry-{k}\" }}{}\n",
-                        k * 128,
-                        if k < 13 { "," } else { "" }
-                    )),
-                    "python" => out.push_str(&format!(
-                        "def compute_metric_{sec}_{k}(values: list[float]) -> float: return sum(values) / max(len(values), {k} + 1)\n"
-                    )),
-                    "bash" => out.push_str(&format!(
-                        "echo \"step {sec}.{k}: checking service_status_{k} with threshold=$(( {k} * 64 ))\"\n"
-                    )),
-                    _ => out.push_str(&format!(
-                        "SELECT id, name, metric_{k} FROM telemetry_events WHERE section_id = {sec} AND value > {k} ORDER BY id LIMIT 50;\n"
-                    )),
+                    "rust" => {
+                        writeln!(
+                            out,
+                            "pub fn handle_event_{sec}_{k}(state: &mut State, delta: f32) -> bool {{ state.count += {k}; delta > 0.0 }}"
+                        )
+                        .ok();
+                    }
+                    "typescript" => {
+                        writeln!(
+                            out,
+                            "export function processItem{sec}_{k}(input: readonly string[]): number {{ return input.length + {k}; }}"
+                        )
+                        .ok();
+                    }
+                    "json" => {
+                        writeln!(
+                            out,
+                            "  \"field_{sec}_{k}\": {{ \"enabled\": true, \"limit\": {}, \"name\": \"entry-{k}\" }}{}",
+                            k * 128,
+                            if k < 13 { "," } else { "" }
+                        )
+                        .ok();
+                    }
+                    "python" => {
+                        writeln!(
+                            out,
+                            "def compute_metric_{sec}_{k}(values: list[float]) -> float: return sum(values) / max(len(values), {k} + 1)"
+                        )
+                        .ok();
+                    }
+                    "bash" => {
+                        writeln!(
+                            out,
+                            "echo \"step {sec}.{k}: checking service_status_{k} with threshold=$(( {k} * 64 ))\""
+                        )
+                        .ok();
+                    }
+                    _ => {
+                        writeln!(
+                            out,
+                            "SELECT id, name, metric_{k} FROM telemetry_events WHERE section_id = {sec} AND value > {k} ORDER BY id LIMIT 50;"
+                        )
+                        .ok();
+                    }
                 }
             }
             out.push_str("```\n\n");
@@ -68,10 +98,12 @@ pub fn generate_guide_scaled(min_bytes: usize, min_code_blocks: usize, min_table
                     break;
                 }
                 table_rows += 1;
-                out.push_str(&format!(
-                    "| `key_{sec}_{r}` | Component {sec}.{r} | {} KiB | Verified invariant for row {table_rows} in section {sec} |\n",
+                writeln!(
+                    out,
+                    "| `key_{sec}_{r}` | Component {sec}.{r} | {} KiB | Verified invariant for row {table_rows} in section {sec} |",
                     (r + 1) * 64
-                ));
+                )
+                .ok();
             }
             out.push('\n');
         }

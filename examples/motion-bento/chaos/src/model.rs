@@ -4,6 +4,8 @@
 //! the puck's next spot) comes from that tile's own [`Rng`] inside the model, so two builds that
 //! apply the same actions in the same order hold the same state, whatever they draw.
 
+use std::collections::VecDeque;
+
 use crate::rng::Rng;
 
 pub const SCENES: [&str; 4] = ["Focus", "Relax", "Away", "Night"];
@@ -140,9 +142,9 @@ pub struct Model {
     /// The XY pad's puck, 0..1 on each axis.
     pub puck: [f32; 2],
     /// Front card first.
-    pub queue: Vec<Card>,
+    pub queue: VecDeque<Card>,
     /// Newest first.
-    pub feed: Vec<FeedItem>,
+    pub feed: VecDeque<FeedItem>,
     /// Which dock tile is wide.
     pub focus: usize,
     pub energy: [f32; ENERGY_BARS],
@@ -154,7 +156,7 @@ pub struct Model {
     pub transfers: [f32; 3],
     pub visitors: u32,
     /// Oldest first.
-    pub visits: Vec<Visit>,
+    pub visits: VecDeque<Visit>,
     next_id: u32,
     minute: u32,
     rng: [Rng; 8],
@@ -179,8 +181,8 @@ impl Model {
             lights: [true, false, true, false],
             faders: [0.72, 0.58, 0.44, 0.66, 0.3],
             puck: [0.62, 0.38],
-            queue: Vec::new(),
-            feed: Vec::new(),
+            queue: VecDeque::with_capacity(QUEUE_LEN),
+            feed: VecDeque::with_capacity(FEED_LEN),
             focus: 0,
             energy: [0.42, 0.55, 0.38, 0.7, 0.62, 0.48, 0.8],
             kwh_tenths: 128,
@@ -189,23 +191,23 @@ impl Model {
             orb: Orb { size: 0.8, hue: 245.0, round: 0.5, turn: 0.0 },
             transfers: [0.35, 0.7, 0.12],
             visitors: 1284,
-            visits: Vec::new(),
+            visits: VecDeque::with_capacity(VISITS),
             next_id: 0,
             minute: 2,
             rng,
         };
         for track in 0..QUEUE_LEN {
             let id = m.id();
-            m.queue.push(Card { id, track });
+            m.queue.push_back(Card { id, track });
         }
         for count in [12, 18, 9, 22, 30, 26, 14, 19, 33, 28, 21, 17] {
             let id = m.id();
-            m.visits.push(Visit { id, count });
+            m.visits.push_back(Visit { id, count });
         }
         for kind in [2, 0, 5] {
             let id = m.id();
             m.minute += 3;
-            m.feed.insert(0, FeedItem { id, kind, minute: m.minute });
+            m.feed.push_front(FeedItem { id, kind, minute: m.minute });
         }
         m
     }
@@ -257,18 +259,18 @@ impl Model {
                 self.puck = [r.rangef(0.08, 0.92), r.rangef(0.1, 0.9)];
             }
             Action::Queue => {
-                self.queue.remove(0);
-                let last = self.queue.last().map_or(0, |c| c.track);
+                self.queue.pop_front();
+                let last = self.queue.back().map_or(0, |c| c.track);
                 let track = (last + 1 + self.rng[R_QUEUE].below(TRACKS.len() - 1)) % TRACKS.len();
                 let id = self.id();
-                self.queue.push(Card { id, track });
+                self.queue.push_back(Card { id, track });
             }
             Action::Feed => {
                 let r = &mut self.rng[R_FEED];
                 let kind = r.below(FEED_KINDS.len());
                 self.minute = (self.minute + 1 + r.below(4) as u32) % 60;
                 let id = self.id();
-                self.feed.insert(0, FeedItem { id, kind, minute: self.minute });
+                self.feed.push_front(FeedItem { id, kind, minute: self.minute });
                 self.feed.truncate(FEED_LEN);
             }
             Action::Focus(i) => self.focus = i as usize % DOCK.len(),
@@ -302,8 +304,8 @@ impl Model {
                 let count = 1 + self.rng[R_VISITORS].below(VISIT_MAX as usize) as u32;
                 self.visitors += count;
                 let id = self.id();
-                self.visits.remove(0);
-                self.visits.push(Visit { id, count });
+                self.visits.pop_front();
+                self.visits.push_back(Visit { id, count });
             }
         }
     }
