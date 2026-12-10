@@ -261,3 +261,8 @@ mod mac_playback;
 #[path = "windows/machine.rs"]
 #[allow(dead_code)]
 mod win_machine;
+#[cfg(test)]
+#[cfg(not(target_os = "windows"))]
+#[path = "windows/audio/endpoint.rs"]
+#[allow(dead_code)]
+mod win_audio_endpoint;

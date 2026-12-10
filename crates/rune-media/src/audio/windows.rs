@@ -10,7 +10,7 @@
 
 use super::wasapi::{
     OwnedEvent, RenderBufferGuard, SHARED_STREAM_FLAGS, WAVE_FORMAT_IEEE_FLOAT,
-    checked_buffer_bytes, wave_format_ex, write_wasapi_bytes,
+    checked_buffer_bytes, is_wasapi_rebind_hresult, wave_format_ex, write_wasapi_bytes,
 };
 use super::{
     AudioBackend, AudioOutputError, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE,
@@ -19,7 +19,7 @@ use super::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows::Win32::Foundation::{HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, EDataFlow, ERole, IAudioClient, IAudioRenderClient,
     IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
@@ -27,7 +27,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
-use windows::core::{GUID, HRESULT, PCWSTR};
+use windows::core::{GUID, PCWSTR};
 
 /// Default shared-mode WASAPI endpoint buffer duration in push mode (ms).
 const DEFAULT_PUSH_BUFFER_MS: u64 = 40;
@@ -43,15 +43,6 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const SUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
 /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (`00000003-0000-0010-8000-00aa00389b71`).
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
-
-/// `AUDCLNT_E_DEVICE_INVALIDATED` (`audioclient.h`).
-const AUDCLNT_E_DEVICE_INVALIDATED: HRESULT = HRESULT(0x8889_0004_u32 as i32);
-/// `AUDCLNT_E_ENDPOINT_CREATE_FAILED` (`audioclient.h`).
-const AUDCLNT_E_ENDPOINT_CREATE_FAILED: HRESULT = HRESULT(0x8889_000F_u32 as i32);
-/// `AUDCLNT_E_SERVICE_NOT_RUNNING` (`audioclient.h`).
-const AUDCLNT_E_SERVICE_NOT_RUNNING: HRESULT = HRESULT(0x8889_0010_u32 as i32);
-/// `AUDCLNT_E_RESOURCES_INVALIDATED` (`audioclient.h`).
-const AUDCLNT_E_RESOURCES_INVALIDATED: HRESULT = HRESULT(0x8889_0026_u32 as i32);
 
 /// Whether this backend can open real OS audio devices.
 pub(super) const IS_SUPPORTED: bool = true;
@@ -137,20 +128,10 @@ fn default_channel_mask(channels: u16) -> u32 {
     }
 }
 
-fn is_rebind_hresult(code: HRESULT) -> bool {
-    matches!(
-        code,
-        AUDCLNT_E_DEVICE_INVALIDATED
-            | AUDCLNT_E_ENDPOINT_CREATE_FAILED
-            | AUDCLNT_E_SERVICE_NOT_RUNNING
-            | AUDCLNT_E_RESOURCES_INVALIDATED
-    )
-}
-
 #[cold]
 #[inline(never)]
 fn map_wasapi_error(err: windows::core::Error) -> SinkError {
-    if is_rebind_hresult(err.code()) {
+    if is_wasapi_rebind_hresult(err.code().0) {
         SinkError::Rebind(err.message())
     } else {
         SinkError::Lost(err.message())
@@ -209,7 +190,7 @@ impl WasapiSink {
             return Ok(free);
         }
         // SAFETY: Waits briefly on this stream's own event handle so stop/pause/flush stay prompt.
-        let _ = unsafe { WaitForSingleObject(self.event.0, WAIT_TIMEOUT_MS) == WAIT_OBJECT_0 };
+        let _waited = unsafe { WaitForSingleObject(self.event.0, WAIT_TIMEOUT_MS) };
         self.check_default_changed()?;
         let padding = self.current_padding()?;
         Ok(self.buffer_frames.saturating_sub(padding) as usize)

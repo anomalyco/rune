@@ -1,9 +1,11 @@
 #![allow(unsafe_code)]
 
 use super::wasapi::{
-    BufferLayout, F32_BITS_PER_SAMPLE, F32_BYTES_PER_SAMPLE, WAVE_FORMAT_IEEE_FLOAT,
-    WasapiBufferError, WasapiSampleFormat, checked_buffer_bytes, checked_f32_buffer_layout,
-    write_wasapi_bytes, write_wasapi_f32_buffer,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED,
+    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, BufferLayout, E_NOTFOUND,
+    F32_BITS_PER_SAMPLE, F32_BYTES_PER_SAMPLE, WAVE_FORMAT_IEEE_FLOAT, WasapiBufferError,
+    WasapiErrorKind, WasapiSampleFormat, checked_buffer_bytes, checked_f32_buffer_layout,
+    classify_wasapi_hresult, is_wasapi_rebind_hresult, write_wasapi_bytes, write_wasapi_f32_buffer,
 };
 use std::mem::MaybeUninit;
 use std::ptr;
@@ -287,4 +289,35 @@ fn writes_multichannel_and_i16_byte_buffers_exact_length() {
     let written_i16 = unsafe { write_wasapi_bytes(ptr_i16, 3, 4, &pcm_i16) }.unwrap();
     assert_eq!(written_i16, 12);
     assert_eq!(read_initialized_bytes(&raw_dst[1..13]), pcm_i16);
+}
+
+#[test]
+fn classify_wasapi_hresult_distinguishes_invalidation_service_loss_and_missing_endpoint() {
+    assert_eq!(
+        classify_wasapi_hresult(AUDCLNT_E_DEVICE_INVALIDATED),
+        WasapiErrorKind::DeviceInvalidated
+    );
+    assert_eq!(
+        classify_wasapi_hresult(AUDCLNT_E_RESOURCES_INVALIDATED),
+        WasapiErrorKind::DeviceInvalidated
+    );
+    assert_eq!(
+        classify_wasapi_hresult(AUDCLNT_E_SERVICE_NOT_RUNNING),
+        WasapiErrorKind::ServiceNotRunning
+    );
+    assert_eq!(
+        classify_wasapi_hresult(AUDCLNT_E_ENDPOINT_CREATE_FAILED),
+        WasapiErrorKind::EndpointCreateFailed
+    );
+    assert_eq!(classify_wasapi_hresult(E_NOTFOUND), WasapiErrorKind::EndpointNotFound);
+    assert_eq!(classify_wasapi_hresult(0), WasapiErrorKind::Other);
+    assert_eq!(classify_wasapi_hresult(0x8000_4005_u32 as i32), WasapiErrorKind::Other);
+
+    assert!(is_wasapi_rebind_hresult(AUDCLNT_E_DEVICE_INVALIDATED));
+    assert!(is_wasapi_rebind_hresult(AUDCLNT_E_RESOURCES_INVALIDATED));
+    assert!(is_wasapi_rebind_hresult(AUDCLNT_E_SERVICE_NOT_RUNNING));
+    assert!(is_wasapi_rebind_hresult(AUDCLNT_E_ENDPOINT_CREATE_FAILED));
+    assert!(is_wasapi_rebind_hresult(E_NOTFOUND));
+    assert!(!is_wasapi_rebind_hresult(0));
+    assert!(!is_wasapi_rebind_hresult(0x8000_4005_u32 as i32));
 }

@@ -6,7 +6,8 @@
 use super::super::super::playout::heard_wait;
 use super::super::mf::Sound;
 use crate::audio::wasapi::{
-    OwnedEvent, SHARED_STREAM_FLAGS, WasapiSampleFormat, wave_format_ex,
+    OwnedEvent, SHARED_STREAM_FLAGS, WasapiErrorKind, WasapiSampleFormat, classify_wasapi_hresult,
+    is_wasapi_rebind_hresult, wave_format_ex,
 };
 use rune_core::time::Instant;
 use std::sync::Arc;
@@ -14,11 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::{HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED,
-    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
-    DEVICE_STATE, EDataFlow, ERole, IAudioClient, IAudioClock, IAudioRenderClient,
-    IAudioStreamVolume, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, eConsole, eMultimedia, eRender,
+    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioClient,
+    IAudioClock, IAudioRenderClient, IAudioStreamVolume, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, eConsole, eMultimedia,
+    eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Threading::{
@@ -36,6 +36,37 @@ const FADE_OUT_STEP: Duration = Duration::from_millis(2);
 /// Brief settle time after setting per-stream volume to zero so one mixer quantum outputs silence
 /// before `IAudioClient::Stop()`.
 const FADE_OUT_SETTLE: Duration = Duration::from_millis(10);
+
+/// Outcome of waiting on the WASAPI render event and the worker control wake event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaitResult {
+    /// WASAPI's render event signaled that buffer space may be ready.
+    AudioReady,
+    /// Control or device-notification wake event signaled.
+    ControlWake,
+    /// Wait timed out (or returned an unexpected wait status).
+    TimedOut,
+}
+
+/// Classified failure while opening the default WASAPI render endpoint.
+pub(super) struct OpenError {
+    pub(super) kind: WasapiErrorKind,
+    pub(super) message: String,
+}
+
+impl OpenError {
+    fn from_windows(err: &windows::core::Error) -> Self {
+        Self { kind: classify_wasapi_hresult(err.code().0), message: err.message() }
+    }
+
+    fn from_windows_with_message(err: &windows::core::Error, message: impl Into<String>) -> Self {
+        Self { kind: classify_wasapi_hresult(err.code().0), message: message.into() }
+    }
+
+    fn other(message: impl Into<String>) -> Self {
+        Self { kind: WasapiErrorKind::Other, message: message.into() }
+    }
+}
 
 pub(super) fn create_wake_event() -> Result<Arc<OwnedEvent>, String> {
     // SAFETY: Creates a new auto-reset kernel event handle owned by `OwnedEvent`.
@@ -55,26 +86,26 @@ pub(super) fn wait_control(event: &OwnedEvent, timeout_ms: u32) {
     let _waited = unsafe { WaitForSingleObject(event.0, timeout_ms) };
 }
 
-/// Waits for either WASAPI's render event or the control wake event. Returns `true` only when
-/// WASAPI's render event signaled that buffer space is ready.
+/// Waits for either WASAPI's render event or the control wake event.
 pub(super) fn wait_audio_or_control(
     audio_event: HANDLE,
     control_event: HANDLE,
     timeout_ms: u32,
-) -> bool {
+) -> WaitResult {
     let handles = [audio_event, control_event];
     // SAFETY: Both handles are live Win32 event handles valid for the duration of the wait.
-    unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) == WAIT_OBJECT_0 }
+    let status = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+    if status == WAIT_OBJECT_0 {
+        WaitResult::AudioReady
+    } else if status.0 == WAIT_OBJECT_0.0 + 1 {
+        WaitResult::ControlWake
+    } else {
+        WaitResult::TimedOut
+    }
 }
 
 pub(super) fn is_rebind_hresult(code: HRESULT) -> bool {
-    matches!(
-        code,
-        AUDCLNT_E_DEVICE_INVALIDATED
-            | AUDCLNT_E_ENDPOINT_CREATE_FAILED
-            | AUDCLNT_E_SERVICE_NOT_RUNNING
-            | AUDCLNT_E_RESOURCES_INVALIDATED
-    )
+    is_wasapi_rebind_hresult(code.0)
 }
 
 fn device_id_string(device: &IMMDevice) -> Option<String> {
@@ -90,21 +121,31 @@ fn device_id_string(device: &IMMDevice) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Lock-free `IMMNotificationClient` that flags `default_changed` and wakes the sound worker when
-/// Windows switches the default render endpoint (`eConsole` or `eMultimedia`). Allocates nothing
-/// after construction.
+/// Lock-free `IMMNotificationClient` that flags `default_changed` when Windows switches the
+/// default render endpoint (`eConsole` or `eMultimedia`) and flags `endpoint_available` on device
+/// arrival/activation while the worker is disconnected. Allocates nothing after construction.
 #[windows::core::implement(IMMNotificationClient)]
 struct DefaultDeviceNotifier {
     default_changed: Arc<AtomicBool>,
+    endpoint_available: Arc<AtomicBool>,
+    disconnected: Arc<AtomicBool>,
     wake: Arc<OwnedEvent>,
 }
 
 impl IMMNotificationClient_Impl for DefaultDeviceNotifier_Impl {
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, state: DEVICE_STATE) -> windows::core::Result<()> {
+        if state == DEVICE_STATE_ACTIVE && self.disconnected.load(Ordering::Acquire) {
+            self.endpoint_available.store(true, Ordering::Release);
+            signal_event(&self.wake);
+        }
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        if self.disconnected.load(Ordering::Acquire) {
+            self.endpoint_available.store(true, Ordering::Release);
+            signal_event(&self.wake);
+        }
         Ok(())
     }
 
@@ -120,6 +161,7 @@ impl IMMNotificationClient_Impl for DefaultDeviceNotifier_Impl {
     ) -> windows::core::Result<()> {
         if flow == eRender && (role == eConsole || role == eMultimedia) {
             self.default_changed.store(true, Ordering::Release);
+            self.endpoint_available.store(true, Ordering::Release);
             signal_event(&self.wake);
         }
         Ok(())
@@ -136,6 +178,8 @@ pub(super) struct DeviceMonitor {
     enumerator: IMMDeviceEnumerator,
     notifier: Option<IMMNotificationClient>,
     default_changed: Arc<AtomicBool>,
+    endpoint_available: Arc<AtomicBool>,
+    disconnected: Arc<AtomicBool>,
 }
 
 impl DeviceMonitor {
@@ -145,8 +189,12 @@ impl DeviceMonitor {
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .map_err(|e| e.message())?;
         let default_changed = Arc::new(AtomicBool::new(false));
+        let endpoint_available = Arc::new(AtomicBool::new(false));
+        let disconnected = Arc::new(AtomicBool::new(false));
         let notifier_obj: IMMNotificationClient = DefaultDeviceNotifier {
             default_changed: default_changed.clone(),
+            endpoint_available: endpoint_available.clone(),
+            disconnected: disconnected.clone(),
             wake,
         }
         .into();
@@ -157,7 +205,11 @@ impl DeviceMonitor {
             } else {
                 None
             };
-        Ok(Self { enumerator, notifier, default_changed })
+        Ok(Self { enumerator, notifier, default_changed, endpoint_available, disconnected })
+    }
+
+    pub(super) fn set_disconnected(&self, disconnected: bool) {
+        self.disconnected.store(disconnected, Ordering::Release);
     }
 
     pub(super) fn default_changed(&self) -> bool {
@@ -168,14 +220,18 @@ impl DeviceMonitor {
         self.default_changed.swap(false, Ordering::AcqRel)
     }
 
-    fn default_endpoint(&self) -> Result<IMMDevice, String> {
+    pub(super) fn take_endpoint_available(&self) -> bool {
+        self.endpoint_available.swap(false, Ordering::AcqRel)
+    }
+
+    fn default_endpoint(&self) -> Result<IMMDevice, OpenError> {
         // SAFETY: `self.enumerator` is a live COM enumerator on this MTA thread. Prefer
         // `eMultimedia` for video/media playback and fall back to `eConsole`.
         unsafe {
             self.enumerator
                 .GetDefaultAudioEndpoint(eRender, eMultimedia)
                 .or_else(|_| self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
-                .map_err(|_| "no sound output device".to_string())
+                .map_err(|err| OpenError::from_windows_with_message(&err, "no sound output device"))
         }
     }
 
@@ -190,7 +246,7 @@ impl DeviceMonitor {
         }
     }
 
-    pub(super) fn open_stream(&self, sound: Sound) -> Result<Stream, String> {
+    pub(super) fn open_stream(&self, sound: Sound) -> Result<Stream, OpenError> {
         let device = self.default_endpoint()?;
         Stream::from_device(&device, sound)
     }
@@ -236,16 +292,16 @@ impl Drop for Stream {
 }
 
 impl Stream {
-    fn from_device(device: &IMMDevice, sound: Sound) -> Result<Self, String> {
+    fn from_device(device: &IMMDevice, sound: Sound) -> Result<Self, OpenError> {
         if sound.rate == 0 {
-            return Err("invalid audio sample rate".into());
+            return Err(OpenError::other("invalid audio sample rate"));
         }
         let sample_format = WasapiSampleFormat::ieee_float(sound.channels)
-            .map_err(|_| "invalid audio channel count".to_string())?;
+            .map_err(|_| OpenError::other("invalid audio channel count"))?;
         let avg_bytes_per_sec = sound
             .rate
             .checked_mul(u32::from(sample_format.block_align))
-            .ok_or_else(|| "audio byte rate overflow".to_string())?;
+            .ok_or_else(|| OpenError::other("audio byte rate overflow"))?;
         let format = wave_format_ex(
             sample_format.format_tag,
             sample_format.channels,
@@ -259,7 +315,8 @@ impl Stream {
         // SAFETY: COM calls on this MTA thread's objects; `format` describes validated interleaved
         // 32-bit IEEE float PCM.
         unsafe {
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(|e| e.message())?;
+            let client: IAudioClient =
+                device.Activate(CLSCTX_ALL, None).map_err(|e| OpenError::from_windows(&e))?;
             client
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
@@ -269,12 +326,20 @@ impl Stream {
                     &format,
                     None,
                 )
-                .map_err(|e| e.message())?;
-            let event =
-                OwnedEvent(CreateEventW(None, false, false, None).map_err(|e| e.message())?);
-            client.SetEventHandle(event.0).map_err(|e| e.message())?;
-            let render: IAudioRenderClient = client.GetService().map_err(|e| e.message())?;
-            let frames = client.GetBufferSize().map_err(|e| e.message())?;
+                .map_err(|e| OpenError::from_windows(&e))?;
+            let event = OwnedEvent(
+                CreateEventW(None, false, false, None).map_err(|e| OpenError::from_windows(&e))?,
+            );
+            client.SetEventHandle(event.0).map_err(|e| OpenError::from_windows(&e))?;
+            let render: IAudioRenderClient =
+                client.GetService().map_err(|e| OpenError::from_windows(&e))?;
+            let frames = client.GetBufferSize().map_err(|e| OpenError::from_windows(&e))?;
+            if frames == 0 {
+                return Err(OpenError {
+                    kind: WasapiErrorKind::EndpointCreateFailed,
+                    message: "audio output device reported zero buffer frames".into(),
+                });
+            }
             let latency =
                 Duration::from_nanos(client.GetStreamLatency().unwrap_or(0).max(0) as u64 * 100);
             let position = client
@@ -308,7 +373,16 @@ impl Stream {
     /// Smoothly fades this stream's per-stream mixer volume (`IAudioStreamVolume`) to zero before
     /// `Stop()` + `Reset()`, eliminating hardware pause/stop/seek/mute clicks without affecting
     /// other streams in the process.
-    pub(super) fn fade_out_and_stop(&mut self, ramp_volume: bool, restore_volume: bool) {
+    ///
+    /// When `cancel_wake` is supplied, inter-step waits are cancelable on the worker wake event so
+    /// shutdown or control edits never block waiting on fade-out; returns `true` if interrupted.
+    pub(super) fn fade_out_and_stop(
+        &mut self,
+        ramp_volume: bool,
+        restore_volume: bool,
+        cancel_wake: Option<&OwnedEvent>,
+    ) -> bool {
+        let mut interrupted = false;
         if ramp_volume && let Some((vol, levels)) = self.volume.as_mut() {
             for step in 1..=FADE_OUT_STEPS {
                 let level = if step == FADE_OUT_STEPS {
@@ -320,29 +394,49 @@ impl Stream {
                 levels.fill(level);
                 // SAFETY: `vol` is owned by this MTA thread and `levels.len()` matches
                 // `GetChannelCount()`.
-                if unsafe { vol.SetAllVolumes(levels) }.is_err() {
+                if let Err(err) = unsafe { vol.SetAllVolumes(levels) } {
+                    if is_rebind_hresult(err.code()) {
+                        self.broken = true;
+                    }
                     break;
                 }
-                if step < FADE_OUT_STEPS {
-                    std::thread::sleep(FADE_OUT_STEP);
+                let delay = if step < FADE_OUT_STEPS { FADE_OUT_STEP } else { FADE_OUT_SETTLE };
+                if let Some(wake) = cancel_wake {
+                    let delay_ms = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+                    // SAFETY: `wake.0` is a live Win32 event handle owned by `OwnedEvent`.
+                    if unsafe { WaitForSingleObject(wake.0, delay_ms) } == WAIT_OBJECT_0 {
+                        interrupted = true;
+                        break;
+                    }
                 } else {
-                    std::thread::sleep(FADE_OUT_SETTLE);
+                    std::thread::sleep(delay);
                 }
             }
         }
         // SAFETY: Stops and empties this stream's WASAPI render buffer.
         unsafe {
-            self.client.Stop().ok();
-            self.client.Reset().ok();
+            if let Err(err) = self.client.Stop()
+                && is_rebind_hresult(err.code())
+            {
+                self.broken = true;
+            }
+            if let Err(err) = self.client.Reset()
+                && is_rebind_hresult(err.code())
+            {
+                self.broken = true;
+            }
         }
-        if restore_volume && let Some((vol, levels)) = self.volume.as_mut() {
+        if restore_volume && !self.broken && let Some((vol, levels)) = self.volume.as_mut() {
             levels.fill(1.0);
             // SAFETY: Restores full per-stream mixer gain while stopped; the next `Start()` fades
             // in smoothly per-frame in PCM via `Playout`.
-            unsafe {
-                vol.SetAllVolumes(levels).ok();
+            if let Err(err) = unsafe { vol.SetAllVolumes(levels) }
+                && is_rebind_hresult(err.code())
+            {
+                self.broken = true;
             }
         }
+        interrupted
     }
 
     /// When the next sample written will be heard. Running, uses `IAudioClock::GetPosition`
