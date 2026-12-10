@@ -8,7 +8,7 @@
 
 /// Cumulative per-reason blocker counts for `CommitKind::Remount` commits that fell back from
 /// `LayoutBoundary` to a full-root layout solve.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RemountBlockerCounts {
     /// Remounts blocked by `!= 1` virtual-rows plan, `virtual_items`, or sibling/nested virtuals.
     pub multi_or_items: u64,
@@ -71,7 +71,7 @@ impl RemountBlockerCounts {
 }
 
 /// Cumulative `LayoutBoundary` remount admission and blocker snapshot for one runtime instance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RemountFastPathSnapshot {
     producer_id: u64,
     /// Cumulative `CommitKind::Remount` commits solved strictly inside an eligible `LayoutBoundary`.
@@ -138,7 +138,7 @@ impl RemountFastPathSnapshot {
 
 /// Cumulative per-reason rejection counters for non-empty GPU upload prefix proofs (`prefix_len > 0`)
 /// that failed closed to full shadow diffing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct UploadRejectCounts {
     pub no_shadow_baseline: u64,
     pub stream_or_paint_mismatch: u64,
@@ -199,7 +199,7 @@ impl UploadRejectCounts {
 }
 
 /// Cumulative GPU instance-buffer diffing and verified prefix-skip counters for one renderer epoch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct UploadFastPathSnapshot {
     device_epoch: u64,
     stats_epoch: u64,
@@ -344,7 +344,7 @@ impl UploadFastPathSnapshot {
 
 /// Borrowed per-window cumulative fast-path counter snapshot delivered immediately before the
 /// corresponding [`super::stage::FrameObservation::Encoded`] report on enabled attempts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameFastPaths {
     gate_epoch: u64,
     seq: u64,

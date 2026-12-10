@@ -415,12 +415,13 @@ pub(crate) fn render_stage_section<S: 'static>(
             if let Some(fpv) = fast_paths_ver
                 && let Some(fp) = ctx.fast_paths.as_deref()
             {
-                let (fp_rule, fp_strip) = render_fast_paths_strip(key_prefix, fp, theme);
-                sec = sec.child(fp_rule).child(rune::memo(
-                    format!("{key_prefix}-fast-paths-m"),
-                    fpv,
-                    || fp_strip,
-                ));
+                sec = sec
+                    .child(h_rule(&format!("{key_prefix}-fpr-rule"), theme))
+                    .child(rune::memo(
+                        format!("{key_prefix}-fast-paths-m"),
+                        fpv,
+                        || render_fast_paths_strip(key_prefix, fp, theme),
+                    ));
             }
         }
 

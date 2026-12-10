@@ -7,8 +7,8 @@
 
 use rune::{Direction, El, Side, row, text};
 
+use crate::ui::sep_dot;
 use crate::ui::theme::{PerfTheme, typo};
-use crate::ui::{h_rule, sep_dot};
 use crate::{FastPathsReport, RemountFastPathsReport, UploadFastPathsReport};
 
 /// Formats the inline classified-remount readout (`"bounded/classified (pct%)"`, or `"0/0"` with
@@ -140,7 +140,7 @@ pub(crate) fn render_fast_paths_strip(
     key_prefix: &str,
     fp: &FastPathsReport,
     theme: &PerfTheme,
-) -> (El, El) {
+) -> El {
     let (rem_val, rem_cold) = format_remount_fast_path(&fp.remount);
     let rem_help = format_remount_fast_path_help(&fp.remount);
 
@@ -205,7 +205,7 @@ pub(crate) fn render_fast_paths_strip(
             .child(up_cell);
     }
 
-    let strip = row()
+    row()
         .key(format!("{key_prefix}-fast-paths"))
         .w_full()
         .h(17.0)
@@ -221,7 +221,5 @@ pub(crate) fn render_fast_paths_strip(
                 .nowrap()
                 .dir(Direction::Ltr),
         )
-        .child(values);
-
-    (h_rule(&format!("{key_prefix}-fpr-rule"), theme), strip)
+        .child(values)
 }

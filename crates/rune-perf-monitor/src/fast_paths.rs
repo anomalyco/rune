@@ -11,7 +11,7 @@ use rune::{
 };
 
 /// Observed interval aggregate for `LayoutBoundary` remount admission and seven blocker categories.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RemountFastPathsReport {
     /// Number of observed frame samples covered by this unbroken runtime interval (`>= 1`).
     pub observed_samples: u64,
@@ -49,7 +49,7 @@ impl RemountFastPathsReport {
 ///
 /// Population is `Renderer::write_instances` calls (`write_calls`), partitioned into
 /// `prefix_hits + prefix_fallbacks + no_candidate_calls + patched_calls`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct UploadFastPathsReport {
     /// Number of observed GPU frame samples covered by this unbroken renderer interval (`>= 1`).
     pub observed_samples: u64,
@@ -109,7 +109,7 @@ impl UploadFastPathsReport {
 
 /// Optional per-window cumulative fast-path and blocker interval aggregate exported under
 /// `"fastPaths"` in `rune.perf.v1` and displayed in `PerfPanel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FastPathsReport {
     pub remount: RemountFastPathsReport,
     /// Present only when a live GPU renderer was observed during the active interval; `None` on

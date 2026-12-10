@@ -221,7 +221,19 @@ fn panel_publishes_fast_paths_on_cadence_pins_freeze_and_keeps_summary_schema_un
             (1_280.0, 760.0),
             Env::new(true, 1.0),
         );
-        rt.state_mut().1 = Some(cpu_only);
-        let _animating = rt.frame(0.016);
+        rt.frame(0.0);
+        if matches!(layout, PerfLayout::BottomFull | PerfLayout::RightFull) {
+            let prefix = if layout == PerfLayout::BottomFull {
+                "bf"
+            } else {
+                "rf"
+            };
+            assert!(rt.find(&format!("{prefix}-fpu")).is_some());
+        }
+        rt.state.1 = Some(cpu_only);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("bf-fpu").is_none());
+        assert!(rt.find("rf-fpu").is_none());
     }
 }
