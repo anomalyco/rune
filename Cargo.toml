@@ -45,6 +45,7 @@ members = [
     "examples/web-hello",
     "examples/web-showcase",
     "examples/fetch",
+    "examples/react-port",
     "www/app",
     "examples/todo",
     "examples/settings",
