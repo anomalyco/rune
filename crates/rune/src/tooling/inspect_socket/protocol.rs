@@ -727,7 +727,7 @@ pub(crate) fn error_response(
 }
 
 /// Builds the `hello` result payload.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn hello_result(
     default_window: Option<&str>,
     windows: Vec<Value>,
