@@ -534,7 +534,7 @@ fn color_span_matches_full_span_rendered_colors_and_invalidates_paint() {
 fn color_spans_survive_pills_dir_by_paragraph_and_keep_custom_measurer_parity() {
     use std::cell::Cell;
 
-    use crate::text::{CertifiedSpans, ColorSpan, MeasuredText, TextMeasureRequest, TextMeasurer, TextSystem};
+    use crate::text::{CertifiedSpans, ColorSpan, FontConfig, MeasuredText, TextMeasureRequest, TextMeasurer, TextSystem};
 
     let kw = crate::color::hex("#c792ea").unwrap();
     let ident = crate::color::hex("#82aaff").unwrap();
@@ -590,7 +590,7 @@ fn color_spans_survive_pills_dir_by_paragraph_and_keep_custom_measurer_parity() 
 
     let run_kind = |kind: u8| -> usize {
         let calls = Rc::new(Cell::new(0));
-        let ts = TextSystem::new().with_measurer(Rc::new(CountingMeasurer(Rc::clone(&calls))));
+        let ts = TextSystem::with_config(FontConfig::new().measurer(Rc::new(CountingMeasurer(Rc::clone(&calls)))));
         let mut rt = Runtime::with_text((kind, kw), measurer_view, (200.0, 60.0), Env::new(true, 1.0), ts);
         rt.frame(0.0);
         calls.get()
