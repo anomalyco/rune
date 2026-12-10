@@ -9,7 +9,7 @@ use crate::frame::stage::{FrameStage, StageGuard};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::Missed;
-use super::{Browser, Running, Start, Wake, after, error, full_faces, gpu::{self, Draw}, large_viewport, page_fonts, web_math};
+use super::{Browser, Running, Start, Wake, after, draw::HandingOver, error, full_faces, gpu::{self, Draw}, large_viewport, page_fonts, web_math::{self, handover_machine::{HandoverEffect, HandoverEvent}}};
 
 /// The overscan a page's canvas carries above and below the window, in CSS points: the distance
 /// the browser's compositor can scroll before Rune has to draw a new band.
@@ -310,7 +310,7 @@ impl FrameHost for WebFrameHost<'_> {
                 Ok(frame) => Acquire::Ready(WebDrawable::Gpu(frame)),
                 Err(missed) => Acquire::Missed(missed),
             },
-            Draw::Cpu { .. } | Draw::HandingOver { .. } => Acquire::Ready(WebDrawable::Cpu),
+            Draw::Cpu { .. } | Draw::HandingOver(_) => Acquire::Ready(WebDrawable::Cpu),
             Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => Acquire::Missed(Missed::Unconfigured),
         }
     }
@@ -420,8 +420,8 @@ impl FrameHost for WebFrameHost<'_> {
         }
         match (&mut self.r.draw, drawable) {
             (Draw::Cpu { .. }, WebDrawable::Cpu) => RenderPrep::Ready(PreparedWeb::Cpu),
-            (Draw::HandingOver { side, seq, state, .. }, WebDrawable::Cpu) => {
-                use super::web_math::handover_machine::{HandoverEffect, HandoverEvent};
+            (Draw::HandingOver(h), WebDrawable::Cpu) => {
+                let HandingOver { side, seq, state, .. } = &mut **h;
                 let _ = side.renderer.poll_breaker_checks(&side.gpu.device);
                 let rt = self.r.app.rt_mut();
                 gpu::reblend(side, rt);
@@ -511,7 +511,8 @@ impl FrameHost for WebFrameHost<'_> {
                 }
                 false
             }
-            (Draw::HandingOver { cpu, side, .. }, PreparedWeb::HandingOver { gpu, flipping }) => {
+            (Draw::HandingOver(h), PreparedWeb::HandingOver { gpu, flipping }) => {
+                let HandingOver { cpu, side, .. } = &mut **h;
                 // Keep painting the visible CPU canvas throughout Building, WaitingChecks, and
                 // WaitingDone so animations never freeze. On a clean ReadyToFlip frame, skip the
                 // redundant CPU paint unless GPU acquisition missed or encoding triggers a new check.
@@ -561,8 +562,8 @@ impl FrameHost for WebFrameHost<'_> {
                     self.r.full_redraw = true;
                 }
             }
-            (Draw::HandingOver { cpu, side, seq, state, barrier }, PreparedWeb::HandingOver { gpu, flipping }) => {
-                use super::web_math::handover_machine::{HandoverEffect, HandoverEvent};
+            (Draw::HandingOver(h), PreparedWeb::HandingOver { gpu, flipping }) => {
+                let HandingOver { cpu, side, seq, state, barrier } = &mut **h;
                 if let Some(prepared_gpu) = gpu {
                     let window = self.window;
                     let mut copy = if flipping {
@@ -687,7 +688,7 @@ impl FrameHost for WebFrameHost<'_> {
         // Async pipeline checks wake the loop directly via `Wake::GpuCheck` when `popErrorScope()`
         // resolves, so `checking` suppresses `last_presented` caching without spinning rAF.
         let checking = self.r.draw.gpu().is_some_and(|side| side.renderer.checking_gpu());
-        let handing = matches!(self.r.draw, Draw::HandingOver { .. });
+        let handing = matches!(self.r.draw, Draw::HandingOver(_));
         let comp_animating = self.r.app.compositor_animating();
         if let Draw::Gpu(side) = &self.r.draw {
             let rt = self.r.app.rt();

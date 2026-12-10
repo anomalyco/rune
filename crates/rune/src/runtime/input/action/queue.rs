@@ -430,7 +430,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Gesture(_, gesture_dispatch::Gesture::Button { .. }) => "on_button",
         Action::Touch(..) => "on_touch",
         Action::GestureArena(..) => "on_gesture_arena",
-        Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { .. }) => "on_a11y_action",
+        Action::A11y(_, crate::a11y::actions::A11yAct::Delegate(_)) => "on_a11y_action",
         Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)) => "a11y_action",
         Action::AppDrag(
             app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave,

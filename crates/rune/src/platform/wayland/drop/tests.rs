@@ -52,7 +52,7 @@ fn enter_accepts_uri_list_copy_only_and_starts_eager_read() {
         Effect::StartRead { offer: 99, mime: Cow::Borrowed("text/uri-list"), max_bytes: MAX_URI_LIST_BYTES, attempt: Attempt(1), phase: ReadPhase::Enter },
         Effect::Flush,
     ]);
-    assert!(matches!(state, State::Fetching { offer: 99, pos: (42.5, 18.0), attempt: Attempt(1), .. }));
+    assert!(matches!(state, State::Fetching { ref active, attempt: Attempt(1), .. } if active.offer == 99 && active.pos == (42.5, 18.0)));
 
     // On protocol v2, set_actions is not sent.
     let mut state_v2 = State::Idle;
@@ -412,7 +412,7 @@ fn drop_while_fetching_waits_ignores_post_drop_leave_and_delivers() {
     assert!(step_vec(&mut seq, &mut state, Event::Drop).is_empty());
     // Compositor emits immediate post-drop leave while pipe is still being read.
     assert!(step_vec(&mut seq, &mut state, Event::Leave).is_empty());
-    assert!(matches!(state, State::Dropping { offer: 80, attempt: Attempt(1), fallback_available: true, .. }));
+    assert!(matches!(state, State::Dropping { ref active, attempt: Attempt(1), fallback_available: true, .. } if active.offer == 80));
 
     let effects = step_vec(&mut seq, &mut state, Event::ReadComplete {
         attempt: Attempt(1),
@@ -490,7 +490,7 @@ fn deferred_source_runs_post_drop_fallback_and_delivers() {
         attempt: Attempt(1),
         outcome: ReadOutcome::Bytes(Vec::new()),
     }).is_empty());
-    assert!(matches!(state, State::Deferred { offer: 82, .. }));
+    assert!(matches!(state, State::Deferred { ref active, .. } if active.offer == 82));
 
     // Motion updates stored drop point without emitting Move.
     assert!(step_vec(&mut seq, &mut state, Event::Motion { x: 120.0, y: 80.0 }).is_empty());

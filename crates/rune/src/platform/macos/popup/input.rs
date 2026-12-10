@@ -21,7 +21,7 @@ use super::geometry::{
 };
 use super::panel::ns_rect_to_appkit;
 use crate::popup::mac_keyboard::{MacKeyInput, MacModifierFlags, MacPopupKeyFocus};
-use crate::popup::{BackendEvent, PopupId, sanitize_scale_factor};
+use crate::popup::{BackendEvent, BackendKeyEvent, PopupId, sanitize_scale_factor};
 use crate::{GesturePhase, Mods, PointerButton};
 
 /// Maximum queued backend events per macOS `PopupHost` to keep memory strictly bounded.
@@ -406,7 +406,7 @@ fn handle_local_event(
                 } else {
                     0
                 };
-                mb.push(BackendEvent::KeyboardKey {
+                mb.push(BackendEvent::KeyboardKey(Box::new(BackendKeyEvent {
                     id: routed.target,
                     seat: 0,
                     serial,
@@ -419,7 +419,7 @@ fn handle_local_event(
                     modifier_state: routed.translated.modifier_state,
                     pressed,
                     repeat,
-                });
+                })));
                 wake = true;
                 consume = routed.consume_event;
             }

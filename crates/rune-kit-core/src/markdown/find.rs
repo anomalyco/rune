@@ -345,11 +345,11 @@ fn each_text<'a>(
                 if mermaid_supported(code) { continue; }
                 f(code, m);
             }
-            (Block::Table(t), BlockMap::Table { head, rows }) => {
-                for (cell, map) in t.head.iter().zip(head) {
+            (Block::Table(t), BlockMap::Table(tm)) => {
+                for (cell, map) in t.head.iter().zip(&tm.head) {
                     f(&cell.text, map);
                 }
-                for (row, rmaps) in t.rows.iter().zip(rows) {
+                for (row, rmaps) in t.rows.iter().zip(&tm.rows) {
                     for (cell, map) in row.iter().zip(rmaps) {
                         f(&cell.text, map);
                     }

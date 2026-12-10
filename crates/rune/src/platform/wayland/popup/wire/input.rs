@@ -11,7 +11,7 @@ use wayland_client::{Proxy, WEnum};
 
 use super::dispatch::QueueState;
 use super::keymap::SeatKeymap;
-use super::types::{WirePopupEvent, WirePopupKey};
+use super::types::{WireKeyEvent, WirePopupEvent, WirePopupKey};
 use crate::machine::Effects;
 use crate::platform::layer_shell_machine::pointer::{
     self, Axis, AxisSource, State as PointerAxisState, button_from_linux, clean_wire,
@@ -740,7 +740,7 @@ pub(super) fn handle_keyboard_event(
             if let Some((focused, t)) = payload {
                 state.push_event(
                     focused.host_id,
-                    WirePopupEvent::KeyboardKey {
+                    WirePopupEvent::KeyboardKey(Box::new(WireKeyEvent {
                         id: focused.popup_id,
                         seat,
                         serial,
@@ -753,7 +753,7 @@ pub(super) fn handle_keyboard_event(
                         modifier_state: t.modifier_state,
                         pressed,
                         repeat,
-                    },
+                    })),
                 );
             }
         }

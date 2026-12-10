@@ -98,7 +98,7 @@ impl RuntimeCore {
     pub(crate) fn clear_a11y_proxy_actions(&mut self) {
         self.frame
             .queue
-            .retain(|a| !matches!(a, Action::A11y(_, A11yAct::Delegate { proxy: Some(_), .. })));
+            .retain(|a| !matches!(a, Action::A11y(_, A11yAct::Delegate(del)) if del.proxy.is_some()));
     }
 
     pub(in crate::runtime) fn clear_revisioned_a11y_actions(&mut self) {

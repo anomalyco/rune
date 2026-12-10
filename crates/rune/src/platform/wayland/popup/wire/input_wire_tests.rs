@@ -16,7 +16,7 @@ use wayland_client::protocol::wl_seat;
 use wayland_client::{Connection, Proxy};
 
 use super::dispatch::QueueState;
-use super::types::{MAX_PENDING_EVENTS_PER_HOST, WirePopupEvent, WirePopupKey};
+use super::types::{MAX_PENDING_EVENTS_PER_HOST, WireKeyEvent, WirePopupEvent, WirePopupKey};
 use crate::platform::wayland::wire_test_support::{
     push_str, push_u32, send_done, send_msg, u32_at,
 };
@@ -686,9 +686,9 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
     let keys: Vec<(Option<PhysicalKeyCode>, Option<Key>)> = kevs
         .iter()
         .filter_map(|e| match e {
-            WirePopupEvent::KeyboardKey {
-                physical, logical, ..
-            } => Some((*physical, logical.as_ref().map(|l| l.key.clone()))),
+            WirePopupEvent::KeyboardKey(k) => {
+                Some((k.physical, k.logical.as_ref().map(|l| l.key.clone())))
+            }
             _ => None,
         })
         .collect();
@@ -706,7 +706,7 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
     // 3. Mailbox priority: initial Escape press survives flooding with evictable events.
     state.push_event(
         1,
-        WirePopupEvent::KeyboardKey {
+        WirePopupEvent::KeyboardKey(Box::new(WireKeyEvent {
             id: k_root.popup_id,
             seat: 3,
             serial: 99,
@@ -719,7 +719,7 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
             modifier_state: Default::default(),
             pressed: true,
             repeat: false,
-        },
+        })),
     );
     for i in 0..(MAX_PENDING_EVENTS_PER_HOST + 24) {
         state.push_event(
@@ -735,14 +735,9 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
     assert_eq!(flood.len(), MAX_PENDING_EVENTS_PER_HOST);
     assert!(flood.iter().any(|e| matches!(
         e,
-        WirePopupEvent::KeyboardKey {
-            serial: 99,
-            logical: Some(KeyEvent {
-                key: Key::Escape,
-                ..
-            }),
-            ..
-        }
+        WirePopupEvent::KeyboardKey(k)
+            if k.serial == 99
+                && matches!(k.logical, Some(KeyEvent { key: Key::Escape, .. }))
     )));
 
     // 4. Tiered mailbox eviction: button release, key release, pointer leave, keyboard blur, and
@@ -773,7 +768,7 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
     );
     state.push_event(
         1,
-        WirePopupEvent::KeyboardKey {
+        WirePopupEvent::KeyboardKey(Box::new(WireKeyEvent {
             id: k_root.popup_id,
             seat: 3,
             serial: 503,
@@ -786,7 +781,7 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
             modifier_state: Default::default(),
             pressed: false,
             repeat: false,
-        },
+        })),
     );
     state.push_event(
         1,
@@ -838,11 +833,7 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
     )));
     assert!(tiered.iter().any(|e| matches!(
         e,
-        WirePopupEvent::KeyboardKey {
-            serial: 503,
-            pressed: false,
-            ..
-        }
+        WirePopupEvent::KeyboardKey(k) if k.serial == 503 && !k.pressed
     )));
     assert!(tiered.contains(&WirePopupEvent::PointerLeave {
         id: k_root.popup_id

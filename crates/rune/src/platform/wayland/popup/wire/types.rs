@@ -145,25 +145,33 @@ pub(crate) enum WirePopupEvent {
         mods: Mods,
         modifier_state: KeyModifierState,
     },
-    KeyboardKey {
-        id: PopupId,
-        seat: u32,
-        serial: u32,
-        physical: Option<PhysicalKeyCode>,
-        logical: Option<KeyEvent>,
-        text: Option<String>,
-        consumed_mods: Mods,
-        logical_modifier: Option<Modifier>,
-        mods: Mods,
-        modifier_state: KeyModifierState,
-        pressed: bool,
-        repeat: bool,
-    },
+    KeyboardKey(Box<WireKeyEvent>),
     SeatRemoved {
         seat: u32,
     },
     DisplayLost,
 }
+
+/// Boxed payload for [`WirePopupEvent::KeyboardKey`] so high-rate pointer and frame events in
+/// the Wayland popup mailbox stay `<= 56 B`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WireKeyEvent {
+    pub id: PopupId,
+    pub seat: u32,
+    pub serial: u32,
+    pub physical: Option<PhysicalKeyCode>,
+    pub logical: Option<KeyEvent>,
+    pub text: Option<String>,
+    pub consumed_mods: Mods,
+    pub logical_modifier: Option<Modifier>,
+    pub mods: Mods,
+    pub modifier_state: KeyModifierState,
+    pub pressed: bool,
+    pub repeat: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<WirePopupEvent>() <= 56);
 
 impl WirePopupEvent {
     /// Explicit mailbox eviction tier when a host queue reaches [`MAX_PENDING_EVENTS_PER_HOST`].
@@ -185,21 +193,17 @@ impl WirePopupEvent {
             Self::PointerEnter { .. }
             | Self::PointerButton { pressed: true, .. }
             | Self::KeyboardFocus { focused: true, .. } => EvictionTier::EnterOrPress,
-            Self::KeyboardKey {
-                pressed: true,
-                repeat,
-                logical,
-                ..
-            } => {
-                let is_escape = !repeat
-                    && matches!(
-                        logical,
-                        Some(KeyEvent {
-                            key: Key::Escape,
-                            ..
-                        })
-                    );
-                if is_escape {
+            Self::KeyboardKey(key) => {
+                if !key.pressed
+                    || (!key.repeat
+                        && matches!(
+                            key.logical,
+                            Some(KeyEvent {
+                                key: Key::Escape,
+                                ..
+                            })
+                        ))
+                {
                     EvictionTier::Critical
                 } else {
                     EvictionTier::EnterOrPress
@@ -212,7 +216,6 @@ impl WirePopupEvent {
             | Self::PointerButton { pressed: false, .. }
             | Self::OutsidePointerPress
             | Self::KeyboardFocus { focused: false, .. }
-            | Self::KeyboardKey { pressed: false, .. }
             | Self::SeatRemoved { .. }
             | Self::DisplayLost => EvictionTier::Critical,
         }

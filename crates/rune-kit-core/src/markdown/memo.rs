@@ -131,7 +131,7 @@ fn inline_images(map: Option<&BlockMap>) -> &[(u32, u32)] { match map { Some(Blo
 fn quote_child_maps(map: Option<&BlockMap>) -> &[BlockMap] { match map { Some(BlockMap::Quote(m)) => m.as_slice(), _ => &[] } }
 fn list_item_maps(map: Option<&BlockMap>) -> &[Vec<BlockMap>] { match map { Some(BlockMap::List(m)) => m.as_slice(), _ => &[] } }
 fn table_cell_maps(map: Option<&BlockMap>) -> (&[SpanMap], &[Vec<SpanMap>]) {
-    match map { Some(BlockMap::Table { head, rows }) => (head.as_slice(), rows.as_slice()), _ => (&[], &[]) }
+    match map { Some(BlockMap::Table(t)) => (t.head.as_slice(), t.rows.as_slice()), _ => (&[], &[]) }
 }
 
 fn scan_inline(inl: &Inline, images: &[(u32, u32)], h: &mut PairHasher, flags: &mut u8, links: &mut Vec<Rc<str>>) {
@@ -279,7 +279,7 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
                 _ => {
                     let (mut h, mut flags, mut dir, mut links, mut src_n, mut diff_n) = (PairHasher::new(), 0u8, None, Vec::new(), 0u32, 0u32);
                     match (b, map) {
-                        (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => { dir = bidi::inline_dir(inl); (11u8, *lines, &inl.text).hash(&mut h); }
+                        (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => { dir = bidi::inline_dir(inl); (11u8, *lines as usize, &inl.text).hash(&mut h); }
                         (Block::Para(inl), map_opt) => { dir = bidi::inline_dir(inl); 1u8.hash(&mut h); scan_inline(inl, inline_images(map_opt), &mut h, &mut flags, &mut links); }
                         (Block::Heading(level, inl), map_opt) => { dir = bidi::inline_dir(inl); (2u8, *level).hash(&mut h); scan_inline(inl, inline_images(map_opt), &mut h, &mut flags, &mut links); }
                         (Block::Code(code), _) => { flags |= HAS_CODE; src_n = 1; (3u8, code).hash(&mut h); }

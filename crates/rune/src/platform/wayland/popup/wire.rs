@@ -29,7 +29,7 @@ use controller::DisplayPopups;
 #[cfg(test)]
 pub(crate) use types::MAX_PENDING_EVENTS_PER_HOST;
 use types::SurfaceMode;
-pub(crate) use types::{OpenWireResult, WireGrabRequest, WirePopupEvent, WirePopupKey};
+pub(crate) use types::{OpenWireResult, WireGrabRequest, WireKeyEvent, WirePopupEvent, WirePopupKey};
 
 use super::positioner::{ParentGeometry, requires_viewport_scale};
 use super::surface;
