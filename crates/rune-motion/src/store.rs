@@ -9,6 +9,7 @@
 //!   lists, and the event and touched buffers keep their capacity.
 //! - **Ids, not references.** `NodeId` + `Prop<T>` or a generational `TrackId`.
 
+use core::num::NonZeroU32;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -31,10 +32,24 @@ use self::tracks::Mode;
 const NONE: u32 = u32::MAX;
 
 /// A generational handle to one track.
+///
+/// `generation` starts at `1` and wraps `u32::MAX -> 1` via [`NonZeroU32`] so `Option<TrackId>`
+/// niche-packs into 8 bytes (cutting `[Option<TrackId>; 12]` on every scene node from 144 B to 96 B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TrackId {
     index: u32,
-    generation: u32,
+    generation: NonZeroU32,
+}
+
+const _: () = assert!(core::mem::size_of::<TrackId>() == 8);
+const _: () = assert!(core::mem::size_of::<Option<TrackId>>() == 8);
+
+#[inline]
+const fn next_generation(generation: NonZeroU32) -> NonZeroU32 {
+    match NonZeroU32::new(generation.get().wrapping_add(1)) {
+        Some(next) => next,
+        None => NonZeroU32::MIN,
+    }
 }
 
 impl TrackId {
@@ -44,6 +59,11 @@ impl TrackId {
 
     pub(crate) fn set_index(&mut self, index: u32) {
         self.index = index;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn generation_raw(self) -> u32 {
+        self.generation.get()
     }
 }
 
@@ -94,7 +114,7 @@ struct Meta {
     node: NodeId,
     prop: PropId,
     class: PropClass,
-    generation: u32,
+    generation: NonZeroU32,
     alive: bool,
     epoch: u32,
     token: u64,
@@ -511,7 +531,7 @@ impl AnimationStore {
         let t = match self.track_free.pop() {
             Some(t) => {
                 let t = t as usize;
-                let generation = self.t_meta[t].generation.wrapping_add(1);
+                let generation = next_generation(self.t_meta[t].generation);
                 self.t_meta[t] = Meta::new(node, prop, class, generation, head);
                 self.t_lane0[t] = l0;
                 self.t_n[t] = n as u8;
@@ -523,7 +543,7 @@ impl AnimationStore {
                 t as u32
             }
             None => {
-                self.t_meta.push(Meta::new(node, prop, class, 0, head));
+                self.t_meta.push(Meta::new(node, prop, class, NonZeroU32::MIN, head));
                 self.t_lane0.push(l0);
                 self.t_n.push(n as u8);
                 self.t_settle_at.push(f64::NEG_INFINITY);
@@ -751,7 +771,16 @@ impl AnimationStore {
 }
 
 impl Meta {
-    fn new(node: NodeId, prop: PropId, class: PropClass, generation: u32, node_next: u32) -> Meta {
+    fn new(node: NodeId, prop: PropId, class: PropClass, generation: NonZeroU32, node_next: u32) -> Meta {
         Meta { node, prop, class, generation, alive: true, epoch: 0, token: 0, logical_at: f64::NEG_INFINITY, node_next }
+    }
+}
+
+#[cfg(test)]
+impl AnimationStore {
+    pub(crate) fn set_track_generation_for_test(&mut self, id: TrackId, generation: NonZeroU32) {
+        if let Some(meta) = self.t_meta.get_mut(id.index as usize) {
+            meta.generation = generation;
+        }
     }
 }

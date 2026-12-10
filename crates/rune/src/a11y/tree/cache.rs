@@ -16,7 +16,7 @@ use crate::runtime::{HashMap, Node};
 
 mod hash;
 
-pub(super) use hash::{A11yGauge, node_heap_bytes};
+pub(super) use hash::A11yGauge;
 use hash::{
     InhState, clear_cap, input_focus_hash, live_geom_hash, node_geom_hash, node_has_relation,
     shrink_vec, step_child_inh, trim_vec, vec_bytes,

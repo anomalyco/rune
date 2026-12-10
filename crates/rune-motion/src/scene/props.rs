@@ -32,7 +32,7 @@ impl Scene {
     pub fn land_frame(&mut self, id: NodeId, frame: Rect) {
         let Some(i) = self.slot(id) else { return };
         let old = self.nodes[i].frame;
-        if old == frame && self.nodes[i].path.is_none() && !self.store.is_animating(id, prop::FRAME) { return; }
+        if old == frame && !self.nodes[i].has_path && !self.store.is_animating(id, prop::FRAME) { return; }
         if frame.w != old.w { self.rebase_trailing(i, frame.w - old.w); }
         if frame.h != old.h { self.rebase_vertical(i, frame.h - old.h); }
         self.end_path(i);
@@ -65,7 +65,7 @@ impl Scene {
         let Some(i) = self.slot(id) else { return false };
         let n = &self.nodes[i];
         n.presence.resting()
-            && n.path.is_none()
+            && !n.has_path
             && self.values(i, prop::FRAME.id).map_or(n.frame, Rect::read_lanes) == frame
             && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
     }

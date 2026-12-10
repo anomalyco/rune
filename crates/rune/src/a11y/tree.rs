@@ -23,9 +23,11 @@ mod cache;
 #[cfg(test)]
 mod cache_tests;
 mod scroll;
+mod sent;
 mod stamp;
 mod walk;
 
+use sent::Sent;
 use stamp::{Stamp, StampKey};
 
 #[cfg(test)]
@@ -65,7 +67,8 @@ pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..BLOCK_BASE).cont
 /// An activated tree: what the platform adapter holds, to diff the next update against.
 #[derive(Default)]
 pub(crate) struct A11yTree {
-    /// Each node as last sent: its fingerprint, the update that last saw it, and the node.
+    /// Compact metadata per sent node: its fingerprint, pass, children, bounds, rare scroll/live
+    /// fields, and 128-bit content hash (without retaining cloned `accesskit::Node` payloads).
     sent: HashMap<u64, Sent>,
     /// Counts updates, to find nodes an update no longer has.
     pass: u32,
@@ -175,7 +178,7 @@ impl A11yTree {
     pub(super) fn sync_gauge(&mut self) {
         if !procwatch::gauges_enabled() { return; }
         let sent_table = self.sent.capacity() * std::mem::size_of::<(u64, Sent)>();
-        let sent_nodes: usize = self.sent.values().map(|s| cache::node_heap_bytes(&s.node)).sum();
+        let sent_nodes: usize = self.sent.values().map(Sent::heap_bytes).sum();
         let own = self.scrollers.capacity() * std::mem::size_of::<(usize, Walk)>()
             + self.sticky_nodes.capacity() * std::mem::size_of::<(usize, [f64; 2])>()
             + self.long_fields.capacity() * std::mem::size_of::<usize>()
@@ -209,7 +212,7 @@ impl A11yTree {
                     keep.insert(id);
                 }
                 None => {
-                    if let Some(prev_sig) = self.sent.get(&id).and_then(|s| s.live_sig) {
+                    if let Some(prev_sig) = self.sent.get(&id).and_then(Sent::live_sig) {
                         self.live_modal.insert(id, ModalLive::Hidden(prev_sig));
                         keep.insert(id);
                     }
@@ -242,13 +245,6 @@ impl A11yTree {
 pub(crate) struct Changes {
     pub(crate) structure: bool,
     pub(crate) moved: bool,
-}
-
-struct Sent {
-    print: u64,
-    pass: u32,
-    live_sig: Option<u64>,
-    node: AkNode,
 }
 
 /// One element's place while a tree builds.
@@ -602,33 +598,32 @@ pub(super) fn update_with_revision(
             // A text's lines and links come and go with it, and carry its fingerprint.
             match tree.sent.get_mut(&id.0) {
                 Some(old) => {
-                    structure |= old.node.children() != built_node.children();
-                    moved |= old.node.bounds() != built_node.bounds() || old.node.transform() != built_node.transform();
-                    old.pass = pass;
-                    old.print = print;
-                    old.node = built_node.clone();
+                    structure |= old.children() != built_node.children();
+                    moved |= old.bounds() != built_node.bounds()
+                        || old.transform() != built_node.transform();
+                    old.update_from_node(print, pass, &built_node);
                 }
                 None => {
                     structure = true;
-                    tree.sent.insert(id.0, Sent { print, pass, live_sig: None, node: built_node.clone() });
+                    tree.sent.insert(id.0, Sent::from_node(print, pass, None, &built_node));
                 }
             }
             out.push((id, built_node));
         }
         for s in found.slots {
-            if let Some(old) = tree.sent.get_mut(&s.id.0) { old.live_sig = s.live_sig; }
+            if let Some(old) = tree.sent.get_mut(&s.id.0) { old.set_live_sig(s.live_sig); }
         }
         // Lines, block wrappers and links of unchanged texts stay: mark them seen.
         sub_stack.clear();
         for (s, &is_changed) in found.slots.iter().zip(changed.iter()) {
             if is_changed { continue; }
             if let Some(o) = tree.sent.get(&s.id.0) {
-                sub_stack.extend(o.node.children().iter().map(|c| c.0).filter(|&k| split_id(AkId(k)).1 != 0));
+                sub_stack.extend(o.children().iter().map(|c| c.0).filter(|&k| split_id(AkId(k)).1 != 0));
             }
             while let Some(k) = sub_stack.pop() {
                 if let Some(old) = tree.sent.get_mut(&k) {
                     old.pass = pass;
-                    sub_stack.extend(old.node.children().iter().map(|c| c.0).filter(|&c| split_id(AkId(c)).1 != 0));
+                    sub_stack.extend(old.children().iter().map(|c| c.0).filter(|&c| split_id(AkId(c)).1 != 0));
                 }
             }
         }
@@ -636,7 +631,7 @@ pub(super) fn update_with_revision(
             sub_stack.clear();
             if let Some(o) = tree.sent.get_mut(&box_id.0) {
                 o.pass = pass;
-                sub_stack.extend(o.node.children().iter().map(|c| c.0));
+                sub_stack.extend(o.children().iter().map(|c| c.0));
             }
             for &k in &sub_stack {
                 if let Some(old) = tree.sent.get_mut(&k) { old.pass = pass; }
@@ -677,8 +672,11 @@ fn check_sent(view: SemanticView<'_>) {
     let whole = accessibility_tree(view);
     assert_eq!(whole.nodes.len(), tree.sent.len(), "the sent tree has the whole tree's nodes");
     for (id, node) in &whole.nodes {
-        let sent = tree.sent.get(&id.0).map(|s| &s.node);
-        assert_eq!(sent, Some(node), "node {id:?} changed without its fingerprint");
+        let sent = tree.sent.get(&id.0);
+        assert!(
+            sent.is_some_and(|s| s.matches_node(node)),
+            "node {id:?} changed without its fingerprint"
+        );
     }
 }
 

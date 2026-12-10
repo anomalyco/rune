@@ -91,13 +91,13 @@ impl Scene {
             let travel = self.nodes[i].tracks[prop::TRAVEL.id.0 as usize];
             let arrived = travel.is_none_or(|t| !self.store.is_active(t));
             if arrived && !self.ancestor_moving(i) {
-                let end_local = self.nodes[i].path.map(|p| p.end_local).unwrap_or(self.nodes[i].frame);
+                let end_local = self.node_path(i).map(|p| p.end_local).unwrap_or(self.nodes[i].frame);
                 self.end_path(i);
                 self.track_set(i, prop::FRAME, end_local);
                 continue;
             }
             let po = self.parent_target_origin(i);
-            if let Some(path) = &mut self.nodes[i].path {
+            if let Some(path) = self.node_path_mut(i) {
                 path.origin = po;
             }
             k += 1;
@@ -308,7 +308,8 @@ impl Scene {
         let n = &self.nodes[i];
         let parent = n.parent;
         let own = self.targets::<2>(i, prop::OFFSET.id).map_or(Vec2::ZERO, |v| Vec2::read_lanes(&v));
-        let (world, world_x64, world_y64) = match n.path {
+        let node_path = self.node_path(i);
+        let (world, world_x64, world_y64) = match node_path {
             Some(path) => {
                 let p = self.targets::<2>(i, prop::TRAVEL.id).unwrap_or([1.0, 1.0]);
                 let s = path.start.edges();
@@ -333,7 +334,7 @@ impl Scene {
         let p = self.targets::<1>(i, prop::PRESENCE.id).map_or(1.0, |v| v[0]);
         let (at0, at1) = n.presence.pair();
         let s = sample_fx_split(at0, at1, p, p, reduced);
-        let applied_own = if n.path.is_some() { Vec2::ZERO } else { own };
+        let applied_own = if node_path.is_some() { Vec2::ZERO } else { own };
         let rest_x64 = world_x64 + f64::from(applied_own.x) + f64::from(s[2] + s[4] * world.w);
         let rest_y64 = world_y64 + f64::from(applied_own.y) + f64::from(s[3] + s[5] * world.h);
         (Rect::new(rest_x64 as f32, rest_y64 as f32, world.w, world.h), rest_x64, rest_y64)
@@ -348,8 +349,9 @@ impl Scene {
             (pr.origin_x, pr.origin_y)
         };
         let n = &self.nodes[i];
+        let node_path = self.node_path(i);
         let own_offset = self.values(i, prop::OFFSET.id).map_or(Vec2::ZERO, Vec2::read_lanes);
-        let (world, world_x64, world_y64) = match n.path {
+        let (world, world_x64, world_y64) = match node_path {
             Some(path) => {
                 let p = self.values(i, prop::TRAVEL.id).map_or([1.0, 1.0], |v| [v[0], v[1]]);
                 let s = path.start.edges();
@@ -381,7 +383,7 @@ impl Scene {
         let own_opacity = self.values(i, prop::OPACITY.id).map_or(n.opacity, |v| v[0]);
         let own_scale = self.values(i, prop::SCALE.id).map_or(1.0, |v| v[0]);
         let own_rotation = self.values(i, prop::ROTATION.id).map_or(0.0, |v| v[0]);
-        let rotation = match n.path {
+        let rotation = match node_path {
             Some(Path { start_rotation: Some(sr), .. }) => {
                 let p = self.values(i, prop::TRAVEL.id).map_or([1.0, 1.0], |v| [v[0], v[1]]);
                 travel::blend_rotation(sr, own_rotation, 0.5 * (p[0] + p[1]))
@@ -393,7 +395,7 @@ impl Scene {
         let fill = self.values(i, prop::FILL.id).map_or(n.fill, Color::read_lanes);
         let own_mask = self.values(i, prop::MASK.id).map_or(Sides::ZERO, Sides::read_lanes);
 
-        let applied_own = if n.path.is_some() { Vec2::ZERO } else { own_offset };
+        let applied_own = if node_path.is_some() { Vec2::ZERO } else { own_offset };
         let shown_x64 = world_x64 + f64::from(applied_own.x) + f64::from(s[2] + s[4] * world.w);
         let shown_y64 = world_y64 + f64::from(applied_own.y) + f64::from(s[3] + s[5] * world.h);
         let shown = Rect::new(shown_x64 as f32, shown_y64 as f32, world.w, world.h);
@@ -430,7 +432,7 @@ impl Scene {
         if self.presence_opacity_track(i).is_some_and(|t| self.store.is_active(t)) {
             own_bits |= Intent::for_prop(prop::PRESENCE_OPACITY.id);
         }
-        if n.path.is_some() {
+        if node_path.is_some() {
             own_bits |= Intent::POSITION | Intent::SIZE;
         }
         if own_bits != 0 || (own_dirty && !parent_dirty) {
@@ -448,7 +450,7 @@ impl Scene {
         if blur > 0.0 {
             fl |= flags::FILTERED;
         }
-        let in_flow = !n.presence.exiting() || !n.transition.pop_layout;
+        let in_flow = !n.presence.exiting() || !self.node_transition(i).pop_layout;
         let out = Presented {
             node: n.id,
             parent: (parent != NONE).then(|| self.nodes[parent as usize].id),
