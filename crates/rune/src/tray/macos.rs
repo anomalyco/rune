@@ -345,10 +345,14 @@ impl ButtonTarget {
         if items.is_empty() {
             return;
         }
-        let menu_target = populate_menu(mtm, menu, &items, on_event);
-        if let Some((_, target_slot)) = ivars.attached_menu.borrow_mut().as_mut() {
-            *target_slot = Some(menu_target);
+        let mut menu_target = Some(populate_menu(mtm, menu, &items, on_event));
+        {
+            let mut slot = ivars.attached_menu.borrow_mut();
+            if let Some((_, target_slot)) = slot.as_mut() {
+                std::mem::swap(target_slot, &mut menu_target);
+            }
         }
+        drop(menu_target);
     }
 
     fn handle_menu_did_close(&self) {
@@ -451,7 +455,8 @@ fn live_entry_with_target(
 }
 
 fn detach_attached_menu(target: &ButtonTarget) {
-    if let Some((menu, _)) = target.ivars().attached_menu.borrow_mut().take() {
+    let detached = target.ivars().attached_menu.borrow_mut().take();
+    if let Some((menu, _)) = detached {
         menu.setDelegate(None);
         clear_menu_targets(&menu);
     }
@@ -542,7 +547,8 @@ fn refresh_rect(id: u64, mtm: MainThreadMarker) -> Option<[i32; 4]> {
 fn remove_item(id: u64) {
     let Some(live) = ITEMS.try_with(|map| map.borrow_mut().remove(&id)).ok().flatten() else { return };
     detach_attached_menu(&live.target);
-    if let Some((menu, _)) = live.target.ivars().last_menu.borrow_mut().take() {
+    let previous = live.target.ivars().last_menu.borrow_mut().take();
+    if let Some((menu, _)) = previous {
         clear_menu_targets(&menu);
     }
     live.host.remove();
