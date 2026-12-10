@@ -1,5 +1,5 @@
 use super::*;
-use crate::el::{ScrollSpec, col, el};
+use crate::el::{ScrollSpec, col, el, row};
 use crate::live::Live;
 
 /// A 100 pt scroll over `rows` items of one dot each, plus an optional visible badge outside
@@ -293,4 +293,171 @@ fn virtual_growth_row_under_zero_scale_ancestor_is_not_trapped_in_entering() {
     let Some(pres) = rt.scene.presented(cmd_node.id) else { panic!("cmd presented") };
     let op = pres.opacity;
     assert!((op - 1.0).abs() < 1e-3, "unseen zero-scale entrance lands immediately once g.h advances, got {op}");
+}
+
+#[test]
+fn hover_revealed_group_opacity_action_rides_widening_row_spring_while_invisible_marks_land() {
+    struct State {
+        wide: bool,
+    }
+
+    fn view(s: &State, _cx: &mut Cx<State>) -> El {
+        let w = if s.wide { 400.0 } else { 200.0 };
+        let row_el = row()
+            .key("row")
+            .w(w)
+            .h(32.0)
+            .justify_between()
+            .fill(Color::WHITE)
+            .hover_group()
+            .child(el().key("name").size(60.0, 20.0).fill(Color::WHITE))
+            .child(el().key("action").size(24.0, 20.0).fill(Color::WHITE).group_opacity(0.0, 1.0))
+            .child(el().key("plain_hidden").absolute(w - 24.0, 0.0).size(24.0, 20.0).fill(Color::WHITE).opacity(0.0))
+            .child(el().key("dead_group").absolute(w - 24.0, 0.0).size(24.0, 20.0).fill(Color::WHITE).group_opacity(0.0, 0.0));
+        col().w_full().h_full().child(row_el)
+    }
+
+    let elem = |rt: &Runtime<State>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect("element present")
+    };
+    let node_id = |rt: &Runtime<State>, key: &str| {
+        rt.tree.nodes.iter().find(|n| n.named(key)).expect("node present").id
+    };
+
+    let mut rt = Runtime::new(State { wide: false }, view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 120.0);
+    assert!(elem(&rt, "action").opacity < 1.0 / 512.0, "action rests hidden before hover");
+    assert!((elem(&rt, "row").rect[2] - 200.0).abs() < 0.01);
+    assert!((elem(&rt, "action").rect[0] - 176.0).abs() < 0.01);
+
+    rt.update(|s, tx| {
+        s.wide = true;
+        tx.animated();
+    });
+
+    let mut revealed_mid_spring = false;
+    for f in 1..=300 {
+        if f == 3 {
+            rt.pointer_move(50.0, 16.0);
+        }
+        rt.frame(1.0 / 120.0);
+        let r = elem(&rt, "row");
+        let a = elem(&rt, "action");
+        let row_right = r.rect[0] + r.rect[2];
+        let action_right = a.rect[0] + a.rect[2];
+        assert!(
+            action_right <= row_right + 0.5,
+            "frame {f}: hover-revealable action right edge {action_right} jumped past row right edge {row_right}"
+        );
+        if f == 1 {
+            assert!(r.rect[2] < 350.0, "row is still springing on frame 1: {}", r.rect[2]);
+            assert!(a.rect[0] < 350.0, "action did not snap ahead to final destination on frame 1: {}", a.rect[0]);
+            assert!(
+                rt.scene.store().is_animating(node_id(&rt, "action"), prop::FRAME),
+                "action layout springs alongside its widening row"
+            );
+            let plain_id = node_id(&rt, "plain_hidden");
+            assert!(
+                !rt.scene.store().is_animating(plain_id, prop::FRAME),
+                "plain opacity(0.0) mark still lands its layout immediately"
+            );
+            assert!((elem(&rt, "plain_hidden").rect[0] - 376.0).abs() < 0.5);
+            let dead_id = node_id(&rt, "dead_group");
+            assert!(
+                !rt.scene.store().is_animating(dead_id, prop::FRAME),
+                "group_opacity(0.0, 0.0) mark still lands its layout immediately"
+            );
+            assert!((elem(&rt, "dead_group").rect[0] - 376.0).abs() < 0.5);
+        }
+        if f == 3 {
+            assert!(r.rect[2] < 390.0, "row is still mid-spring when pointer arrives: {}", r.rect[2]);
+            assert!(a.opacity > 0.5, "action reveals on frame 3 hover while row still springs: {}", a.opacity);
+            assert!(
+                (action_right - row_right).abs() <= 0.5,
+                "revealed action stays aligned with row right edge mid-spring: action={action_right}, row={row_right}"
+            );
+            revealed_mid_spring = true;
+        }
+        if f > 3 && !rt.animating {
+            break;
+        }
+    }
+    assert!(revealed_mid_spring, "pointer revealed the action mid-spring");
+    assert!(!rt.animating, "widening row settles cleanly");
+    assert!((elem(&rt, "row").rect[2] - 400.0).abs() < 0.5);
+    assert!((elem(&rt, "action").rect[0] + elem(&rt, "action").rect[2] - 400.0).abs() < 0.5);
+    assert!(elem(&rt, "action").opacity > 0.5);
+}
+
+#[test]
+fn hover_revealed_group_opacity_off_viewport_or_zero_clipped_still_lands_unseen() {
+    struct State {
+        wide: bool,
+    }
+
+    fn view(s: &State, _cx: &mut Cx<State>) -> El {
+        let w = if s.wide { 400.0 } else { 200.0 };
+        let make_row = |k: &str, act: &str| {
+            row()
+                .key(k)
+                .w(w)
+                .h(40.0)
+                .justify_between()
+                .fill(Color::WHITE)
+                .hover_group()
+                .child(el().key(format!("{k}_name")).size(60.0, 20.0).fill(Color::WHITE))
+                .child(el().key(act).size(24.0, 20.0).fill(Color::WHITE).group_opacity(0.0, 1.0))
+        };
+        let scroll = col()
+            .key("scroll")
+            .w_full()
+            .h(100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(col().key("content").children((0..12).map(|i| make_row(&format!("r{i}"), &format!("a{i}")))));
+        let zero_clip = col()
+            .key("zero_clip")
+            .w(500.0)
+            .h(0.0)
+            .clip_soft(0.0)
+            .child(make_row("r_zero", "a_zero").absolute(0.0, 0.0));
+        col()
+            .w_full()
+            .h_full()
+            .child(scroll)
+            .child(zero_clip)
+            .child(make_row("r_offwin", "a_offwin").absolute(0.0, 300.0))
+    }
+
+    let mut rt = Runtime::new(State { wide: false }, view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 120.0);
+
+    rt.update(|s, tx| {
+        s.wide = true;
+        tx.animated();
+    });
+    rt.frame(1.0 / 120.0);
+
+    let id_of = |key: &str| rt.tree.nodes.iter().find(|n| n.named(key)).expect("node present").id;
+
+    let in_view_id = id_of("a0");
+    assert!(
+        rt.scene.store().is_animating(in_view_id, prop::FRAME),
+        "in-view hover-revealable action springs with its row"
+    );
+
+    for (key, label) in [
+        ("a10", "scrolled out of clip"),
+        ("a_zero", "under zero-area clip"),
+        ("a_offwin", "outside window"),
+    ] {
+        let id = id_of(key);
+        assert!(
+            !rt.scene.store().is_animating(id, prop::FRAME),
+            "{label}: hover-revealable action still lands immediately as unseen"
+        );
+        let x = rt.scene.get(id, prop::FRAME).expect("frame present").x;
+        assert!((x - 376.0).abs() < 0.01, "{label}: expected landed x = 376.0, got {x}");
+    }
 }

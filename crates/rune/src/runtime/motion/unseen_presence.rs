@@ -196,13 +196,20 @@ impl RuntimeCore {
         inner.resize(nodes.len(), (window, [0.0f64; 2], [0.0f64; 2]));
         after.clear();
         after.resize(nodes.len(), false);
-        // Per node: the opacity it rests at, its ancestors' included. A live opacity or a loop
-        // may show it whatever it rests at.
+        // Per node: the highest opacity it can show without a new commit, its ancestors' included.
+        // A live opacity, a loop, or a hover-revealed `El::group_opacity` may show it mid-flight.
         alpha.clear();
         alpha.resize(nodes.len(), 1.0f32);
         for (i, n) in nodes.iter().enumerate() {
-            // A hover group's hidden actions (`El::group_opacity`) rest at their rest level.
-            let own = if n.looping.is_some() || n.live.iter().any(|b| b.property == crate::live::Property::Opacity) { 1.0 } else { n.vis.opacity * n.vis.group_opacity.map_or(1.0, |g| g[0].max(0.0)) };
+            // A hover group's actions (`El::group_opacity`) show at their hovered level once the
+            // pointer or focus arrives, which may happen while their layout is still moving:
+            // landing them unseen would place them at their destination apart from a moving
+            // parent. Hit testing counts that level too (`Inh::hit_opacity`).
+            let own = if n.looping.is_some() || n.live.iter().any(|b| b.property == crate::live::Property::Opacity) {
+                1.0
+            } else {
+                n.vis.opacity * n.vis.group_opacity.map_or(1.0, |g| g[0].max(g[1]).max(0.0))
+            };
             alpha[i] = own * n.parent().filter(|&p| p < i).map_or(1.0, |p| alpha[p]);
             let (clip, shift_min, shift_max) = match n.parent() {
                 Some(p) if n.above.is_none() && p < i => inner[p],
