@@ -48,18 +48,14 @@ impl Step {
 /// The step for a frame `gap` seconds after the last. `running`: motion was still running
 /// after the previous frame. Running motion gets the whole gap, at most [`MAX_GAP`]; what
 /// starts on the frame gets at most [`RESUME_STEP`] of it. With nothing running the frame
-/// steps [`RESUME_STEP`], so motion it starts moves one frame, however long the idle.
+/// steps `gap` clamped to `0.0..=RESUME_STEP`, so motion it starts never jumps over a long
+/// idle and high-rate (>120 Hz) rest frames never advance animation time faster than wall
+/// clock.
 pub(crate) fn split(gap: f64, running: bool) -> Step {
-    if !running {
-        return Step {
-            catch_up: 0.0,
-            dt: RESUME_STEP,
-        };
-    }
     let total = gap.clamp(0.0, MAX_GAP);
     let dt = total.min(RESUME_STEP);
     Step {
-        catch_up: total - dt,
+        catch_up: if running { total - dt } else { 0.0 },
         dt,
     }
 }
