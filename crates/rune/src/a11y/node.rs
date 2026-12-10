@@ -262,7 +262,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     w.hash_clip(&mut h);
     w.scrolled.hash(&mut h);
     view.scale().to_bits().hash(&mut h);
-    view.drawn_scale().get(i).map(|v| v.to_bits()).hash(&mut h);
+    view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h);
     (n.vis.pixels.is_some(), n.vis.surface.is_some()).hash(&mut h);
     // A grid's rows, each kept while unchanged.
     if let Some(g) = n.vis.grid.as_deref() {

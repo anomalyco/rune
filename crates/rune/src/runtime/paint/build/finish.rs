@@ -168,9 +168,7 @@ impl RuntimeCore {
         self.paint.drawn.clear();
         self.paint.drawn.resize(n_nodes, [0.0; 4]);
         self.paint.drawn_scale.clear();
-        self.paint.drawn_scale.resize(n_nodes, 1.0);
-        self.paint.seen.clear();
-        self.paint.seen.resize(n_nodes, false);
+        self.paint.seen.clear_and_resize(n_nodes);
         self.scroll.stuck.clear();
         self.scroll.sticky_bands.clear();
         self.scroll.sticky_frame.clear();
@@ -326,7 +324,7 @@ impl RuntimeCore {
             } else if n.collapsing() {
                 clip = intersect(r, clip);
             }
-            if self.paint.row_mask[i] >= 0.0 && self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
+            if self.paint.row_mask_at(i) >= 0.0 && self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
                 let inset = self.fold_lift_clip_top(i);
                 if inset > 0.0 {
                     clip[1] = clip[1].max((r[1] + inset * sc * s).floor());
@@ -636,7 +634,7 @@ impl RuntimeCore {
         pinh.set_anchor_hidden(true);
         self.paint.inh_scratch[i] = pinh;
         self.paint.drawn[i] = [0.0; 4];
-        self.paint.seen[i] = false;
+        self.paint.seen.set(i, false);
         self.keep_painted(i, false, None);
     }
 }

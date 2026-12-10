@@ -394,7 +394,7 @@ impl RuntimeCore {
         if !d.iter().all(|v| v.is_finite()) || d[2] <= 0.0 || d[3] <= 0.0 {
             return None;
         }
-        let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(h.scale).max(0.0);
+        let sc = self.paint.drawn_scale_at(i).max(0.0);
         let turned = h.turn != 0;
         let unclipped = [d[0], d[1], d[0] + d[2], d[1] + d[3]];
         let is_lifted_flight = self.motion.flying.iter().any(|f| f.0 == n.id)

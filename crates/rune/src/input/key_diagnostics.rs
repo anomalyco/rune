@@ -243,7 +243,7 @@ impl KeyDiagnostics {
 /// Whether no two of these siblings share a key. A hash collision can say false for unique
 /// keys, which only sends the caller to the exact check. Allocates nothing once `hashes` has
 /// grown to the widest parent.
-fn unique(shared: &[El], own: &[El], hashes: &mut Vec<u64>) -> bool {
+pub(crate) fn unique(shared: &[El], own: &[El], hashes: &mut Vec<u64>) -> bool {
     let keys = shared.iter().chain(own).filter_map(|c| c.key.as_deref());
     let n = keys.clone().count();
     if n < 2 {
@@ -293,6 +293,7 @@ pub(crate) fn clean(root: &El) -> bool {
 }
 
 /// Whether a memo's children, as built, hold duplicate keys anywhere below the memo's root.
+#[cfg(test)]
 pub(crate) fn memo_children_have_duplicates(root: &El, children: &[El]) -> bool {
     let mut hashes = Vec::new();
     (root.cold.virtual_estimate.is_none() && !unique(children, &[], &mut hashes))
@@ -501,7 +502,7 @@ mod tests {
             let mut root = el().key(key);
             let duplicate_keys = memo_children_have_duplicates(&root, &children);
             let children = std::rc::Rc::new(crate::memo::Shared {
-                children,
+                children: children.into_boxed_slice(),
                 focused_input: false,
                 duplicate_keys,
                 has_virtual: false,

@@ -216,7 +216,8 @@ impl RuntimeCore {
         let raw_row_y = (self.paint.drawn.len() == self.tree.nodes.len()).then(|| {
             let row = self.tree.nodes.iter().position(|n| n.id == nodes[j].id)?;
             let view = self.tree.nodes.iter().position(|n| n.id == nodes[s].id)?;
-            let scale = self.paint.drawn_scale.get(view).copied().filter(|&k| k > 1e-4)?;
+            let scale = self.paint.drawn_scale_at(view);
+            if scale <= 1e-4 { return None; }
             Some((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale)
         }).flatten();
         let shown = raw_row_y.unwrap_or(0.0).max(0.0);

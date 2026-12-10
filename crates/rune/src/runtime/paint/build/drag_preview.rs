@@ -457,8 +457,10 @@ impl RuntimeCore {
         let saved_has_dissolve = std::mem::replace(&mut self.tree.has_dissolve, false);
         let saved_inh = std::mem::replace(&mut self.paint.inh_scratch, vec![root_inh; n_nodes]);
         let saved_drawn = std::mem::replace(&mut self.paint.drawn, vec![[0.0; 4]; n_nodes]);
-        let saved_drawn_scale = std::mem::replace(&mut self.paint.drawn_scale, vec![1.0; n_nodes]);
-        let saved_seen = std::mem::replace(&mut self.paint.seen, vec![false; n_nodes]);
+        let saved_drawn_scale = std::mem::take(&mut self.paint.drawn_scale);
+        let mut preview_seen = paint_state::BitVec::new();
+        preview_seen.clear_and_resize(n_nodes);
+        let saved_seen = std::mem::replace(&mut self.paint.seen, preview_seen);
         let saved_row_dy = std::mem::take(&mut self.paint.row_dy);
         let saved_row_h = std::mem::take(&mut self.paint.row_h);
         let saved_row_mask = std::mem::take(&mut self.paint.row_mask);
@@ -607,13 +609,13 @@ impl RuntimeCore {
                 pinh.clip = NO_CLIP;
             }
             self.paint.drawn[i] = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
-            self.paint.drawn_scale[i] = sc;
+            self.paint.set_drawn_scale(i, sc, self.tree.nodes.len());
             let radii = p.radius.0.map(|v| v * sc * s);
             let m = filter_margin + 2.0;
             let visible = !node_turn.is_some_and(Turn::is_singular) && clip[2] > clip[0] && clip[3] > clip[1]
                 && screen_r[2] >= clip[0].max(vp[0]) - m && screen_r[0] <= clip[2].min(vp[2]) + m
                 && screen_r[3] >= clip[1].max(vp[1]) - m && screen_r[1] <= clip[3].min(vp[3]) + m;
-            self.paint.seen[i] = visible;
+            self.paint.seen.set(i, visible);
 
             let layers::LayerScope {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,

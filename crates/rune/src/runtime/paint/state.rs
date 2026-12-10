@@ -2,7 +2,10 @@
 //! outputs owned by [`RuntimeCore`].
 use super::*;
 
+mod bitvec;
 mod layer_order;
+
+pub(in crate::runtime) use bitvec::BitVec;
 
 /// Retained paint-pass scratch, reuse record, drawn geometry, layer caches and per-frame paint
 /// outputs. Ordered hot-first under `#[repr(C)]` so per-node vectors (`inh_scratch`, `drawn`,
@@ -66,7 +69,8 @@ pub(crate) struct PaintState {
     pub(super) icon_anim_clocks: HashMap<(NodeId, u64, crate::text::IconCacheKey), crate::PlaybackClock>,
     /// Frame requested by scale settling or pixel snapping in the last paint.
     pub(super) scale_frame: Option<AnotherFrame>,
-    /// Per node index this frame: presented row top dy, row height override, and bottom feather mask.
+    /// Per node index this frame: presented row top dy, row height override, and bottom feather
+    /// mask. Empty unless a `GrowthSpec` stack is active this frame (`row_*_at` returns defaults).
     pub(in crate::runtime) row_dy: Vec<f32>,
     pub(in crate::runtime) row_h: Vec<f32>,
     pub(in crate::runtime) row_mask: Vec<f32>,
@@ -74,9 +78,10 @@ pub(crate) struct PaintState {
     /// `withheld` and `rewrap` never pull the bottom feather upward over already-revealed ink.
     pub(in crate::runtime) edge_top: HashMap<NodeId, f32>,
     /// The scale each node's text drew at (its own and its ancestors'), for text hit tests.
+    /// Empty unless a non-unit scale (`!= 1.0`) painted this frame (`drawn_scale_at` returns `1.0`).
     pub(crate) drawn_scale: Vec<f32>,
-    /// Per node: it drew inside its clip and the window in the last build.
-    pub(super) seen: Vec<bool>,
+    /// Per node: it drew inside its clip and the window in the last build (1 bit per node).
+    pub(super) seen: BitVec,
     /// Drawn videos' state generations; a change re-runs the view.
     pub(super) video_signature: u64,
     pub(super) pixel_snap: pixel_snap::Glides,
@@ -130,10 +135,10 @@ pub(crate) struct PaintState {
     pub(super) quad_inst_scratch: Vec<Instance>,
     pub(super) extra_carets_scratch: Vec<[f32; 4]>,
     pub(super) layer_scratch: Vec<(usize, usize, usize)>,
-    pub(in crate::runtime) cache_live_scratch: Vec<bool>,
-    pub(super) cache_check_scratch: Vec<bool>,
+    pub(in crate::runtime) cache_live_scratch: BitVec,
+    pub(super) cache_check_scratch: BitVec,
     pub(super) cache_paint_scratch: Vec<u64>,
-    pub(super) cache_inside_scratch: Vec<bool>,
+    pub(super) cache_inside_scratch: BitVec,
     pub(in crate::runtime) node_caches: HashMap<NodeId, NodeCache>,
     /// The device rows of each field with waiting paragraphs its last paint showed (`text_fill`).
     pub(in crate::runtime) text_rows: HashMap<NodeId, (f32, f32)>,
@@ -235,7 +240,7 @@ impl PaintState {
             row_mask: Vec::new(),
             edge_top: HashMap::default(),
             drawn_scale: Vec::new(),
-            seen: Vec::new(),
+            seen: BitVec::new(),
             video_signature: 0,
             pixel_snap: Default::default(),
             static_scales: HashMap::default(),
@@ -269,10 +274,10 @@ impl PaintState {
             quad_inst_scratch: Vec::new(),
             extra_carets_scratch: Vec::new(),
             layer_scratch: Vec::new(),
-            cache_live_scratch: Vec::new(),
-            cache_check_scratch: Vec::new(),
+            cache_live_scratch: BitVec::new(),
+            cache_check_scratch: BitVec::new(),
             cache_paint_scratch: Vec::new(),
-            cache_inside_scratch: Vec::new(),
+            cache_inside_scratch: BitVec::new(),
             node_caches: HashMap::default(),
             text_rows: HashMap::default(),
             text_quads: quads::TextQuads::new(),
@@ -316,7 +321,7 @@ impl PaintState {
         let win_mat = 0;
         let unresolved_str: usize = self.unresolved_anchor_warnings.iter().map(|(a, b)| a.capacity() + b.capacity()).sum();
         let unresolved_tbl = self.unresolved_anchor_warnings.capacity().saturating_mul(size_of::<(String, String)>() + 1);
-        vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen)
+        vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes()
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
             + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs) + vb(&self.layer_scroll_fade_blurs) + vb(&self.backdrop_filters) + vb(&self.open_sfb_exempt)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts)
@@ -325,7 +330,7 @@ impl PaintState {
             + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch) + vb(&self.piece_spans_scratch)
             + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch) + vb(&self.bare_scratch) + vb(&self.bare_all_scratch)
             + vb(&self.pages_scratch) + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.layer_scratch)
-            + vb(&self.cache_live_scratch) + vb(&self.cache_check_scratch) + vb(&self.cache_paint_scratch) + vb(&self.cache_inside_scratch)
+            + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes() + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views) + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles)
             + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks) + vb(&self.icon_aprons) + vb(&self.pixel_probes)
             + win_mat + self.paint_rank.as_ref().map_or(0, vb)
@@ -360,7 +365,7 @@ impl PaintState {
         self.row_h = Vec::new();
         self.row_mask = Vec::new();
         self.drawn_scale = Vec::new();
-        self.seen = Vec::new();
+        self.seen = BitVec::new();
         self.turn_scratch = Vec::new();
         self.unturned_drawn = Vec::new();
         self.self_origin_delta = Vec::new();
@@ -388,10 +393,10 @@ impl PaintState {
         self.quad_inst_scratch = Vec::new();
         self.extra_carets_scratch = Vec::new();
         self.layer_scratch = Vec::new();
-        self.cache_live_scratch = Vec::new();
-        self.cache_check_scratch = Vec::new();
+        self.cache_live_scratch = BitVec::new();
+        self.cache_check_scratch = BitVec::new();
         self.cache_paint_scratch = Vec::new();
-        self.cache_inside_scratch = Vec::new();
+        self.cache_inside_scratch = BitVec::new();
         self.icon_anim_clocks = Default::default();
         self.edge_top = Default::default();
         self.static_scales = Default::default();
@@ -653,7 +658,7 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn seen(&self) -> &[bool] {
+    pub(in crate::runtime) fn seen(&self) -> &BitVec {
         &self.seen
     }
 

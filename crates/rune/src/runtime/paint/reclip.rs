@@ -431,8 +431,8 @@ impl super::PaintKeep {
         shrink_tight_clear(&mut self.inh, node_floor);
         shrink_tight_clear(&mut self.inh_cold, 32);
         shrink_tight_clear(&mut self.sticky_frame, 32);
+        self.seen.shrink_tight_clear(node_floor);
         for v in [
-            &mut self.seen,
             &mut self.moved_at,
             &mut self.clean,
             &mut self.fits,
@@ -469,7 +469,7 @@ impl super::PaintKeep {
             + vb(&self.recs) + vb(&self.prev) + vb(&self.rec_extras) + vb(&self.prev_rec_extras)
             + vb(&self.shift) + vb(&self.prev_shift)
             + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
-            + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen) + vb(&self.inh) + vb(&self.inh_cold) + vb(&self.sticky_frame)
+            + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes() + vb(&self.inh) + vb(&self.inh_cold) + vb(&self.sticky_frame)
             + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images) + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
             + vb(&self.moved) + vb(&self.moved_at) + self.prev_focus.as_ref().map_or(0, String::capacity)
             + vb(&self.old) + vb(&self.end) + vb(&self.clean) + vb(&self.fits) + vb(&self.ranged) + vb(&self.own_at) + vb(&self.keep_at) + vb(&self.lifted_excl) + vb(&self.open) + vb(&self.open_starts)
@@ -533,7 +533,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] { shrink_tight_vec(v, 64); }
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
     shrink_map(&mut ps.edge_top, 32);
-    shrink_tight_vec(&mut ps.seen, 64);
+    ps.seen.shrink_tight(64);
     shrink_tight_vec(&mut ps.turn_scratch, 16);
     shrink_tight_vec(&mut ps.unturned_drawn, 16);
     shrink_tight_vec(&mut ps.self_origin_delta, 16);
@@ -556,7 +556,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_tight_clear(&mut ps.order_ranks, 32);
     shrink_tight_clear(&mut ps.order_lifted_pos, 32);
     shrink_tight_vec(&mut ps.layer_scratch, 32);
-    for v in [&mut ps.cache_live_scratch, &mut ps.cache_check_scratch, &mut ps.cache_inside_scratch] { shrink_tight_vec(v, 32); }
+    for v in [&mut ps.cache_live_scratch, &mut ps.cache_check_scratch, &mut ps.cache_inside_scratch] { v.shrink_tight(32); }
     shrink_tight_vec(&mut ps.cache_paint_scratch, 32);
     shrink_tight_vec(&mut ps.materials, 16);
     shrink_tight_vec(&mut ps.web_images, 16);

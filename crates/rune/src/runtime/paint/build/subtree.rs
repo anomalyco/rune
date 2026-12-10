@@ -102,7 +102,7 @@ pub(super) fn save_node_scratch(
 ) -> Vec<SavedNodeScratch> {
     let mut saved = Vec::with_capacity(order.len());
     for &idx in order {
-        saved.push((idx, paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale[idx], paint.seen[idx]));
+        saved.push((idx, paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale_at(idx), paint.seen[idx]));
         if clear_drawn {
             paint.drawn[idx] = [0.0; 4];
         }
@@ -111,9 +111,12 @@ pub(super) fn save_node_scratch(
 }
 
 pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &[SavedNodeScratch]) {
+    let n_nodes = paint.drawn.len();
     for &(idx, inh, drawn, drawn_scale, seen) in saved {
-        (paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale[idx], paint.seen[idx]) =
-            (inh, drawn, drawn_scale, seen);
+        paint.inh_scratch[idx] = inh;
+        paint.drawn[idx] = drawn;
+        paint.set_drawn_scale(idx, drawn_scale, n_nodes);
+        paint.seen.set(idx, seen);
     }
 }
 

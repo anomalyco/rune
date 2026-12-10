@@ -256,7 +256,7 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
     if let Some(d) = view.drawn().get(i) {
         d.map(f32::to_bits).hash(h);
     }
-    view.drawn_scale().get(i).copied().map(f32::to_bits).hash(h);
+    view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(h);
 }
 
 #[inline]

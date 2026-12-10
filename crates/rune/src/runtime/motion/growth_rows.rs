@@ -34,7 +34,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn growth_feather(&self, i: usize) -> f32 {
-        (self.paint.row_mask[i] * self.env.scale).clamp(0.0, 65504.0)
+        (self.paint.row_mask_at(i) * self.env.scale).clamp(0.0, 65504.0)
     }
 
     /// Exact wide `f64` origin `v.scene_origin()` restored on growth-row virtual list `i`
@@ -66,21 +66,35 @@ impl RuntimeCore {
         exact - f64::from(exact as f32)
     }
 
-    /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes.
+    /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes. Leaves all three
+    /// vectors empty (zero capacity) whenever no `GrowthSpec` stack is active in the frame.
     pub(in crate::runtime) fn place_growth_rows(&mut self) {
         let n_nodes = self.tree.nodes.len();
         self.paint.row_dy.clear();
-        self.paint.row_dy.resize(n_nodes, 0.0);
         self.paint.row_h.clear();
-        self.paint.row_h.resize(n_nodes, -1.0);
         self.paint.row_mask.clear();
-        self.paint.row_mask.resize(n_nodes, -1.0);
         self.paint.clear_row_lifts();
+        if self.motion.stacks.is_empty() {
+            if !self.scroll.fold_sections.is_empty() {
+                self.scroll.fold_sections.retain(|(row, section), _| {
+                    self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
+                        && self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                });
+            }
+            if !self.motion.fold_headers.is_empty() {
+                self.motion.fold_headers.retain(|id, _| {
+                    self.tree.node_index.contains_key(id)
+                        && self.motion.grows.get(id).is_some_and(GrowTrack::has_lift)
+                });
+            }
+            return;
+        }
         let mut emptied = Vec::new();
         let mut any_row_unsettled = false;
         for (cid, stack) in &self.motion.stacks {
             let Some(&ci) = self.tree.node_index.get(cid) else { continue };
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
+            self.paint.ensure_growth_rows(n_nodes);
             // Rows live in the list's scene space: layout less `scene_before`.
             let (origin, scene_before) = self.commit.virtuals
                 .get(self.tree.nodes[ci].path.as_str())

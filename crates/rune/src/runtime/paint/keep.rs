@@ -119,7 +119,7 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) retained: super::retained::keep::RetainedKeepState,
     drawn: Vec<[f32; 4]>,
     drawn_scale: Vec<f32>,
-    seen: Vec<bool>,
+    seen: super::state::BitVec,
     inh: Vec<Inh>,
     inh_cold: Vec<InhCold>,
     sticky_frame: Vec<[f32; 8]>,
@@ -223,6 +223,13 @@ pub(super) struct PrevHitGeom<'a> {
     pub(super) drawn: &'a [[f32; 4]],
     pub(super) drawn_scale: &'a [f32],
     pub(super) inh: &'a [Inh],
+}
+
+impl PrevHitGeom<'_> {
+    #[inline(always)]
+    pub(super) fn drawn_scale_at(&self, i: usize) -> f32 {
+        self.drawn_scale.get(i).copied().unwrap_or(1.0)
+    }
 }
 
 impl PaintKeep {
@@ -625,8 +632,8 @@ impl RuntimeCore {
         shift::copy_kept_visible(self, r, bases, glyph_count, None);
         let paint = &mut self.paint;
         paint.drawn[i..end].copy_from_slice(&paint.keep.drawn[o..o + len]);
-        paint.drawn_scale[i..end].copy_from_slice(&paint.keep.drawn_scale[o..o + len]);
-        paint.seen[i..end].copy_from_slice(&paint.keep.seen[o..o + len]);
+        paint.copy_kept_drawn_scale(i, o, len);
+        paint.copy_kept_seen(i, o, len);
         paint.inh_scratch[i..end].copy_from_slice(&paint.keep.inh[o..o + len]);
         if !paint.keep.inh_cold.is_empty() {
             let mut last = (0u32, 0u32);

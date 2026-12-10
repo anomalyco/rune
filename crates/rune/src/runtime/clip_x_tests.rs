@@ -933,6 +933,7 @@ fn intermediate_clip_between_intersects_clip_x_with_row_mask_bottom() {
         .iter()
         .position(|n| n.key.as_deref() == Some("grow"))
         .expect("grow node");
+    rt.paint.ensure_growth_rows(rt.tree.nodes.len());
     rt.paint.row_mask[grow] = 40.0;
 
     let got = rt
