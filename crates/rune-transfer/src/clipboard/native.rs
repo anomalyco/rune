@@ -3,6 +3,17 @@
 
 use super::*;
 
+mod direct;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+mod linux;
+
+pub use direct::{
+    clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
+    clipboard_read_primary_format, clipboard_write_formats,
+};
+#[doc(hidden)]
+pub use direct::try_write_wayland_focused;
+
 /// Host hooks for the Linux primary-selection worker (owned by `rune`).
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
@@ -90,140 +101,6 @@ pub fn note_external_write() {
     }
 }
 
-const DIRECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Attempts to write `copy` directly through winit's Wayland `wl_data_device` when focused,
-/// avoiding spawning the clipboard worker or opening a second data-control connection.
-#[doc(hidden)]
-pub fn try_write_wayland_focused(copy: &ClipboardWrite) -> bool {
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    {
-        if copy.is_secret() || copy.has_pending_image() || copy.has_own_pills() {
-            return false;
-        }
-        let offer = match copy.clipboard_offer() {
-            Some(offer) => offer.clone(),
-            None => ClipboardOffer::from_content(copy.content()),
-        };
-        super::wayland::try_write_focused(&offer, false)
-    }
-    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
-    {
-        let _ = copy;
-        false
-    }
-}
-
-/// The clipboard worker's answer to a synchronous call. Where the display's data device carries
-/// or owns the clipboard (`clipboard::wayland`), the UI thread answers the worker, so a call made
-/// on it pumps the device while it waits instead of waiting out the timeout.
-fn direct_wait<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvTimeoutError> {
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    if super::wayland::has_clipboard() || super::wayland::owns_clipboard() {
-        let until = rune_core::time::now() + DIRECT_TIMEOUT;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(5)) {
-                Err(mpsc::RecvTimeoutError::Timeout) if rune_core::time::now() < until => super::wayland::pump_clipboard(),
-                answer => return answer,
-            }
-        }
-    }
-    rx.recv_timeout(DIRECT_TIMEOUT)
-}
-
-/// Writes every MIME format in `offer` to the OS clipboard in one atomic copy through the shared
-/// clipboard worker (or directly on winit's `wl_data_device` when called on the Wayland UI thread
-/// with a live input serial). Prefer `Tx::copy_formats` inside UI
-/// handlers so the event thread never waits on OS clipboard I/O.
-pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
-    if offer.is_empty() {
-        offer.fire_lost();
-        return Err(CopyError::Failed("clipboard offer is empty".into()));
-    }
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    if super::wayland::try_write_focused(&offer, false) {
-        if let Some(slot) = WORKER.get() {
-            slot.note_external_write();
-        }
-        return Ok(());
-    }
-    let (reply, rx) = mpsc::channel();
-    if !global_slot().send_write_direct(offer.clone(), reply) {
-        offer.fire_lost();
-        return Err(CopyError::Failed("clipboard worker stopped".into()));
-    }
-    direct_wait(&rx).unwrap_or_else(|_| {
-        offer.fire_lost();
-        Err(CopyError::Failed("clipboard write timed out".into()))
-    })
-}
-
-/// Lists the MIME types currently offered by the OS clipboard through the shared clipboard worker.
-/// Prefer `Tx::clipboard_formats` inside UI handlers so the event
-/// thread never waits on OS clipboard I/O.
-pub fn clipboard_available_formats() -> Vec<String> {
-    let (reply, rx) = mpsc::channel();
-    if !send_request(Request::FormatsDirect { reply }) {
-        return Vec::new();
-    }
-    direct_wait(&rx).unwrap_or_default()
-}
-
-/// Reads the raw bytes for `mime` from the OS clipboard through the shared clipboard worker.
-/// Prefer `Tx::read_clipboard_format` inside UI handlers so
-/// the event thread never waits on OS clipboard I/O.
-pub fn clipboard_read_format(mime: &str) -> Option<Vec<u8>> {
-    if !is_valid_mime(mime) {
-        return None;
-    }
-    let (reply, rx) = mpsc::channel();
-    if !send_request(Request::ReadFormatDirect { mime: mime.to_owned(), reply }) {
-        return None;
-    }
-    direct_wait(&rx).ok().flatten()
-}
-
-/// Reads plain text from the Linux primary selection (`PRIMARY`) through the shared clipboard
-/// worker. Returns `None` on platforms without a primary selection (Windows, macOS, Android, iOS).
-/// Prefer `Tx::read_primary_selection` inside UI handlers so
-/// the event thread never waits on OS clipboard I/O.
-pub fn clipboard_read_primary() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let (reply, rx) = mpsc::channel();
-        if !send_request(Request::ReadPrimaryDirect { reply }) {
-            return None;
-        }
-        direct_wait(&rx).ok().flatten()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
-/// Reads raw bytes for `mime` from the Linux primary selection (`PRIMARY`) through the shared
-/// clipboard worker. Returns `None` on platforms without a primary selection. Prefer
-/// `Tx::read_primary_selection_format` inside UI
-/// handlers so the event thread never waits on OS clipboard I/O.
-pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
-    if !is_valid_mime(mime) {
-        return None;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let (reply, rx) = mpsc::channel();
-        if !send_request(Request::ReadPrimaryFormatDirect { mime: mime.to_owned(), reply }) {
-            return None;
-        }
-        direct_wait(&rx).ok().flatten()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
 #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 pub(super) use super::worker::SelectionOwnership;
 #[cfg(test)]
@@ -235,167 +112,9 @@ static WORKER: OnceLock<WorkerSlot> = OnceLock::new();
 #[doc(hidden)]
 pub fn worker_started() -> bool { WORKER.get().is_some_and(WorkerSlot::is_running) }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-enum LinuxBoard {
-    Wayland(super::wayland::DataControlBoard),
-    #[cfg(x11)]
-    X11(super::x11::wire::X11Board),
-    #[cfg(x11)]
-    Arboard(arboard::Clipboard),
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-impl LinuxBoard {
-    fn open() -> Option<Self> {
-        if let Some(wl) = super::wayland::DataControlBoard::open() {
-            return Some(Self::Wayland(wl));
-        }
-        #[cfg(x11)]
-        {
-            if let Some(x) = super::x11::wire::X11Board::open() {
-                return Some(Self::X11(x));
-            }
-            if let Ok(ab) = arboard::Clipboard::new() {
-                return Some(Self::Arboard(ab));
-            }
-        }
-        super::wayland::DataControlBoard::window_device().map(Self::Wayland)
-    }
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-impl Backend for LinuxBoard {
-    fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
-        match self {
-            Self::Wayland(b) => b.write(copy),
-            #[cfg(x11)]
-            Self::X11(b) => b.write(copy),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.write(copy),
-        }
-    }
-    fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
-        match self {
-            Self::Wayland(b) => b.write_offer(offer, secret),
-            #[cfg(x11)]
-            Self::X11(b) => b.write_offer(offer, secret),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.write_offer(offer, secret),
-        }
-    }
-    fn text(&mut self) -> Option<Zeroizing<String>> {
-        match self {
-            Self::Wayland(b) => b.text(),
-            #[cfg(x11)]
-            Self::X11(b) => b.text(),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.text(),
-        }
-    }
-    fn content(&mut self, all: bool) -> Option<ClipboardContent> {
-        match self {
-            Self::Wayland(b) => b.content(all),
-            #[cfg(x11)]
-            Self::X11(b) => b.content(all),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.content(all),
-        }
-    }
-    fn available_formats(&mut self) -> Vec<String> {
-        match self {
-            Self::Wayland(b) => b.available_formats(),
-            #[cfg(x11)]
-            Self::X11(b) => b.available_formats(),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.available_formats(),
-        }
-    }
-    fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-        match self {
-            Self::Wayland(b) => b.read_format(mime),
-            #[cfg(x11)]
-            Self::X11(b) => b.read_format(mime),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.read_format(mime),
-        }
-    }
-    fn primary_text(&mut self) -> Option<String> {
-        match self {
-            Self::Wayland(b) => b.primary_text(),
-            #[cfg(x11)]
-            Self::X11(b) => b.primary_text(),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.primary_text(),
-        }
-    }
-    fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-        match self {
-            Self::Wayland(b) => b.read_primary_format(mime),
-            #[cfg(x11)]
-            Self::X11(b) => b.read_primary_format(mime),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.read_primary_format(mime),
-        }
-    }
-    fn revision(&self) -> Option<u64> {
-        match self {
-            Self::Wayland(b) => b.revision(),
-            #[cfg(x11)]
-            Self::X11(b) => b.revision(),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.revision(),
-        }
-    }
-    fn clear(&mut self) -> Result<(), String> {
-        match self {
-            Self::Wayland(b) => b.clear(),
-            #[cfg(x11)]
-            Self::X11(b) => b.clear(),
-            #[cfg(x11)]
-            Self::Arboard(b) => Backend::clear(b),
-        }
-    }
-    fn handles_own_lost_notice(&self) -> bool {
-        match self {
-            Self::Wayland(b) => b.handles_own_lost_notice(),
-            #[cfg(x11)]
-            Self::X11(b) => b.handles_own_lost_notice(),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.handles_own_lost_notice(),
-        }
-    }
-    fn holds_selection(&self) -> bool {
-        match self {
-            Self::Wayland(b) => b.holds_selection(),
-            #[cfg(x11)]
-            Self::X11(b) => b.holds_selection(),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.holds_selection(),
-        }
-    }
-    fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        match self {
-            Self::Wayland(b) => b.set_ownership_wake(wake),
-            #[cfg(x11)]
-            Self::X11(b) => b.set_ownership_wake(wake),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.set_ownership_wake(wake),
-        }
-    }
-    fn is_alive(&self) -> bool {
-        match self {
-            Self::Wayland(b) => b.is_alive(),
-            #[cfg(x11)]
-            Self::X11(b) => b.is_alive(),
-            #[cfg(x11)]
-            Self::Arboard(b) => b.is_alive(),
-        }
-    }
-}
-
 fn build_global_slot() -> WorkerSlot {
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    { WorkerSlot::with_open(LinuxBoard::open, true) }
+    { WorkerSlot::with_open(linux::LinuxBoard::open, true) }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     { WorkerSlot::with_open(|| arboard::Clipboard::new().ok(), true) }
     #[cfg(target_os = "ios")]
@@ -674,4 +393,3 @@ pub(super) fn revision() -> Option<u64> {
     #[allow(unreachable_code)]
     None
 }
-
