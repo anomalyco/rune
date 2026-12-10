@@ -139,7 +139,9 @@ pub(crate) enum PaintWakeEvent {
     /// The normal `WM_PAINT` returned from winit / `DefWindowProcW`.
     EndWmPaint,
     /// A synchronous `run_in_paint` (`BeginPaint`/`EndPaint`) entered the subclass.
-    BeginScopedPaint,
+    /// `has_os_update_region` is the read-only `GetUpdateRect(hwnd, null_mut(), 0) != 0` query
+    /// sampled before `BeginPaint` validates the update region.
+    BeginScopedPaint { has_os_update_region: bool },
     /// The synchronous `run_in_paint` finished `EndPaint`.
     EndScopedPaint,
     /// `win32::drop_paint` cleared `RDW_INTERNALPAINT` (`RDW_NOINTERNALPAINT`) without validating
@@ -184,11 +186,14 @@ pub(crate) fn step_paint_wake(
             }
             PaintWakeEffect::None
         }
-        PaintWakeEvent::BeginScopedPaint => {
+        PaintWakeEvent::BeginScopedPaint { has_os_update_region } => {
             state.paint_depth = state.paint_depth.saturating_add(1);
             if state.internal_wake_queued {
                 state.internal_wake_queued = false;
                 state.rearm_after_paint = true;
+            }
+            if has_os_update_region {
+                state.os_expose_owed = true;
             }
             PaintWakeEffect::None
         }
@@ -329,19 +334,27 @@ pub(crate) fn drop_internal_paint(hwnd: HWND) {
     }
 }
 
-/// Whether `hwnd` currently owes a real OS repaint (live `GetUpdateRect != 0` or an OS expose
-/// latched on `WM_PAINT` entry that has not yet been satisfied by a full CPU blit).
-///
-/// Read-only: never validates or erases the OS update region.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-pub(crate) fn repaint_owed(hwnd: HWND) -> bool {
+fn has_live_os_update_region(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
     }
     // SAFETY: read-only Win32 queries on a thread-owned HWND; `GetUpdateRect` with a null rect
     // and `bErase = 0` never erases or validates the update region.
-    let live = unsafe { IsWindow(hwnd) != 0 && GetUpdateRect(hwnd, std::ptr::null_mut(), 0) != 0 };
+    unsafe { IsWindow(hwnd) != 0 && GetUpdateRect(hwnd, std::ptr::null_mut(), 0) != 0 }
+}
+
+/// Whether `hwnd` currently owes a real OS repaint (live `GetUpdateRect != 0` or an OS expose
+/// latched on `WM_PAINT` entry that has not yet been satisfied by a full CPU blit).
+///
+/// Read-only: never validates or erases the OS update region.
+#[cfg(target_os = "windows")]
+pub(crate) fn repaint_owed(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let live = has_live_os_update_region(hwnd);
     let key = hwnd.addr();
     STATES.with(|list| {
         let list = list.borrow();
@@ -384,21 +397,19 @@ impl Drop for PaintGuard {
 /// Enters a normal `WM_PAINT` dispatch in `dpi_drag::subclass`, recording whether Windows has a
 /// real non-empty OS update region without validating or erasing it.
 #[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
 pub(crate) fn enter_wm_paint(hwnd: HWND) -> PaintGuard {
-    // SAFETY: read-only check of whether the OS update region is non-empty before forwarding
-    // `WM_PAINT` to winit / `DefWindowProcW`; `bErase = 0` never erases or validates it.
-    let has_os_update_region = !hwnd.is_null()
-        && unsafe { IsWindow(hwnd) != 0 && GetUpdateRect(hwnd, std::ptr::null_mut(), 0) != 0 };
+    let has_os_update_region = has_live_os_update_region(hwnd);
     step_tracked(hwnd, PaintWakeEvent::BeginWmPaint { has_os_update_region });
     PaintGuard { hwnd, scoped: false }
 }
 
 /// Enters a synchronous `run_in_paint` (`BeginPaint`/`EndPaint`) dispatch in `dpi_drag::subclass`,
+/// latching any pending OS update region (`GetUpdateRect`) before `BeginPaint` validates it and
 /// preserving any already-queued internal wake so `BeginPaint` cannot drop it.
 #[cfg(target_os = "windows")]
 pub(crate) fn enter_scoped_paint(hwnd: HWND) -> PaintGuard {
-    step_tracked(hwnd, PaintWakeEvent::BeginScopedPaint);
+    let has_os_update_region = has_live_os_update_region(hwnd);
+    step_tracked(hwnd, PaintWakeEvent::BeginScopedPaint { has_os_update_region });
     PaintGuard { hwnd, scoped: true }
 }
 

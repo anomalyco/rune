@@ -558,6 +558,9 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 }
             });
             if let Some(run) = action {
+                // Latch any pending OS update region (`GetUpdateRect`) and preserve any queued
+                // internal wake before `BeginPaint` validates the update region and clears
+                // `RDW_INTERNALPAINT`.
                 let _wake = super::paint_wake::enter_scoped_paint(hwnd);
                 struct PaintGuard(HWND, PAINTSTRUCT);
                 impl Drop for PaintGuard {

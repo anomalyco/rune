@@ -249,28 +249,39 @@ fn drop_internal_paint_clears_queued_wake_without_hiding_os_expose() {
 }
 
 #[test]
-fn scoped_run_in_paint_preserves_queued_internal_wake_and_os_expose() {
+fn scoped_run_in_paint_latches_fresh_os_expose_and_preserves_queued_internal_wake() {
     let mut state = PaintWakeState::default();
+    assert!(!state.os_expose_owed());
+    assert!(!state.repaint_owed(false));
 
-    // Latch an OS expose and queue an internal wake before run_in_paint runs BeginPaint/EndPaint.
+    // A scoped paint with an empty update region does not fabricate OS expose debt.
     assert_eq!(
-        step_paint_wake(&mut state, PaintWakeEvent::BeginWmPaint { has_os_update_region: true }),
+        step_paint_wake(&mut state, PaintWakeEvent::BeginScopedPaint { has_os_update_region: false }),
         PaintWakeEffect::None,
     );
-    assert_eq!(step_paint_wake(&mut state, PaintWakeEvent::EndWmPaint), PaintWakeEffect::None);
+    assert_eq!(step_paint_wake(&mut state, PaintWakeEvent::EndScopedPaint), PaintWakeEffect::None);
+    assert!(!state.os_expose_owed());
+    assert!(!state.repaint_owed(false));
+
+    // Queue an internal wake with zero pre-latched OS expose debt, then enter scoped run_in_paint
+    // while Windows has a fresh OS update region pending (sampled via GetUpdateRect before
+    // BeginPaint validates it).
     assert_eq!(
         step_paint_wake(&mut state, PaintWakeEvent::RequestInternalPaint),
         PaintWakeEffect::RequestInternalPaint,
     );
+    assert!(!state.os_expose_owed());
 
     assert_eq!(
-        step_paint_wake(&mut state, PaintWakeEvent::BeginScopedPaint),
+        step_paint_wake(&mut state, PaintWakeEvent::BeginScopedPaint { has_os_update_region: true }),
         PaintWakeEffect::None,
     );
     assert!(state.in_paint());
     assert!(state.rearm_after_paint());
+    assert!(state.os_expose_owed());
 
-    // EndScopedPaint re-arms RDW_INTERNALPAINT after EndPaint cleared it, and keeps OS expose debt.
+    // EndScopedPaint re-arms RDW_INTERNALPAINT after EndPaint cleared it, and preserves the
+    // freshly latched OS expose debt even after BeginPaint/EndPaint validated the live region.
     assert_eq!(
         step_paint_wake(&mut state, PaintWakeEvent::EndScopedPaint),
         PaintWakeEffect::RequestInternalPaint,
@@ -278,6 +289,67 @@ fn scoped_run_in_paint_preserves_queued_internal_wake_and_os_expose() {
     assert!(!state.in_paint());
     assert!(state.internal_wake_queued());
     assert!(state.os_expose_owed());
+    assert!(state.repaint_owed(false));
+    assert_eq!(
+        decide_cpu_blit(
+            FullBlitReasons { os_expose: state.repaint_owed(false), ..Default::default() },
+            false,
+        ),
+        BlitDecision::Full,
+    );
+
+    // A follow-up scoped paint with no new live region keeps the latched debt intact.
+    assert_eq!(
+        step_paint_wake(&mut state, PaintWakeEvent::BeginScopedPaint { has_os_update_region: false }),
+        PaintWakeEffect::None,
+    );
+    assert_eq!(
+        step_paint_wake(&mut state, PaintWakeEvent::EndScopedPaint),
+        PaintWakeEffect::RequestInternalPaint,
+    );
+    assert!(state.os_expose_owed());
+}
+
+#[test]
+fn failed_full_blit_preserves_os_expose_debt_until_present_succeeds() {
+    let mut state = PaintWakeState::default();
+
+    assert_eq!(
+        step_paint_wake(&mut state, PaintWakeEvent::BeginWmPaint { has_os_update_region: true }),
+        PaintWakeEffect::None,
+    );
+    // Simulate GetDC/BitBlt failure during BlitDecision::Full: AcknowledgeOsExpose is skipped.
+    assert_eq!(
+        decide_cpu_blit(
+            FullBlitReasons { os_expose: state.repaint_owed(true), ..Default::default() },
+            false,
+        ),
+        BlitDecision::Full,
+    );
+    assert_eq!(step_paint_wake(&mut state, PaintWakeEvent::EndWmPaint), PaintWakeEffect::None);
+    assert!(state.os_expose_owed());
+    assert!(state.repaint_owed(false));
+
+    // Next frame retries full blit even though DefWindowProcW already validated GetUpdateRect.
+    assert_eq!(
+        step_paint_wake(&mut state, PaintWakeEvent::BeginWmPaint { has_os_update_region: false }),
+        PaintWakeEffect::None,
+    );
+    assert_eq!(
+        decide_cpu_blit(
+            FullBlitReasons { os_expose: state.repaint_owed(false), ..Default::default() },
+            false,
+        ),
+        BlitDecision::Full,
+    );
+    // Once Dib::present succeeds, AcknowledgeOsExpose clears the debt.
+    assert_eq!(
+        step_paint_wake(&mut state, PaintWakeEvent::AcknowledgeOsExpose),
+        PaintWakeEffect::None,
+    );
+    assert!(!state.os_expose_owed());
+    assert_eq!(step_paint_wake(&mut state, PaintWakeEvent::EndWmPaint), PaintWakeEffect::None);
+    assert!(!state.repaint_owed(false));
 }
 
 #[test]
