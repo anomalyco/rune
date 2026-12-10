@@ -94,11 +94,7 @@ pub(super) fn validate_handles_for(
         (DesktopPlatform::Windows, RawDisplayHandle::Windows(_), RawWindowHandle::Win32(_)) => {
             Ok(DesktopHandleKind::Win32)
         }
-        (DesktopPlatform::Windows, d, w) => Err(format!(
-            "unsupported desktop window handles for Windows: expected (Windows, Win32), got ({}, {})",
-            display_kind(d),
-            window_kind(w),
-        )),
+        (DesktopPlatform::Windows, d, w) => Err(unsupported_handles_err("Windows", "(Windows, Win32)", d, w)),
         (DesktopPlatform::Unix, RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w)) => {
             if d.display.is_none() {
                 return Err("invalid Xlib display handle: null Display pointer".to_owned());
@@ -117,12 +113,29 @@ pub(super) fn validate_handles_for(
         (DesktopPlatform::Unix, RawDisplayHandle::Wayland(_), RawWindowHandle::Wayland(_)) => {
             Ok(DesktopHandleKind::Wayland)
         }
-        (DesktopPlatform::Unix, d, w) => Err(format!(
-            "unsupported desktop window handles for Unix: expected matching Xlib, Xcb, or Wayland pair, got ({}, {})",
-            display_kind(d),
-            window_kind(w),
+        (DesktopPlatform::Unix, d, w) => Err(unsupported_handles_err(
+            "Unix",
+            "matching Xlib, Xcb, or Wayland pair",
+            d,
+            w,
         )),
     }
+}
+
+/// The one message for a handle pair `validate_handles_for` can't use; outlined off the check.
+#[cold]
+#[inline(never)]
+fn unsupported_handles_err(
+    platform: &str,
+    expected: &str,
+    display: RawDisplayHandle,
+    window: RawWindowHandle,
+) -> String {
+    format!(
+        "unsupported desktop window handles for {platform}: expected {expected}, got ({}, {})",
+        display_kind(display),
+        window_kind(window),
+    )
 }
 
 #[inline]

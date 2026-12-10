@@ -289,29 +289,29 @@ impl HeadlessStepperConfig {
     /// Validates that `fps`, `scale`, any explicit `size`, and any `shutter` are valid.
     pub fn validate(&self) -> Result<(), String> {
         if !self.fps.is_finite() || self.fps <= 0.0 {
-            return Err(format!(
-                "HeadlessStepperConfig::fps must be finite and positive, got {}",
-                self.fps
-            ));
+            return Err(not_finite_positive_err("fps", &self.fps));
         }
         if !self.scale.is_finite() || self.scale <= 0.0 {
-            return Err(format!(
-                "HeadlessStepperConfig::scale must be finite and positive, got {}",
-                self.scale
-            ));
+            return Err(not_finite_positive_err("scale", &self.scale));
         }
         if let Some((w, h)) = self.size
             && (!w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0)
         {
-            return Err(format!(
-                "HeadlessStepperConfig::size must be finite and positive, got ({w}, {h})"
-            ));
+            return Err(not_finite_positive_err("size", &format_args!("({w}, {h})")));
         }
         if let Some(shutter) = self.shutter {
             shutter.validate()?;
         }
         Ok(())
     }
+}
+
+/// One message for every `HeadlessStepperConfig::validate` range failure; `got` keeps each
+/// field's own `Display` (`f32` stays `f32`). Outlined off the validation path.
+#[cold]
+#[inline(never)]
+fn not_finite_positive_err(field: &str, got: &dyn std::fmt::Display) -> String {
+    format!("HeadlessStepperConfig::{field} must be finite and positive, got {got}")
 }
 
 /// Decodes raw offscreen readback bytes from `format` into linear-light `f32` RGBA channels.

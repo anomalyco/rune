@@ -413,6 +413,13 @@ pub(crate) mod winrt_graph {
     const LUMINOSITY_NODE: &str = "LuminosityColor";
     const TINT_NODE: &str = "TintColor";
 
+    /// `what` failed with `e`, as one message; outlined off the brush-building path.
+    #[cold]
+    #[inline(never)]
+    fn com_err(what: &str, e: Error) -> String {
+        format!("{what}: {e}")
+    }
+
     struct EffectProp {
         name: &'static str,
         d2d_index: u32,
@@ -512,23 +519,23 @@ pub(crate) mod winrt_graph {
 
     fn prop_f32_array(values: &[f32]) -> Result<IPropertyValue, String> {
         PropertyValue::CreateSingleArray(values)
-            .map_err(|e| format!("PropertyValue::CreateSingleArray: {e}"))?
+            .map_err(|e| com_err("PropertyValue::CreateSingleArray", e))?
             .cast()
-            .map_err(|e| format!("cast IPropertyValue(SingleArray): {e}"))
+            .map_err(|e| com_err("cast IPropertyValue(SingleArray)", e))
     }
 
     fn prop_u32(v: u32) -> Result<IPropertyValue, String> {
         PropertyValue::CreateUInt32(v)
-            .map_err(|e| format!("PropertyValue::CreateUInt32: {e}"))?
+            .map_err(|e| com_err("PropertyValue::CreateUInt32", e))?
             .cast()
-            .map_err(|e| format!("cast IPropertyValue(UInt32): {e}"))
+            .map_err(|e| com_err("cast IPropertyValue(UInt32)", e))
     }
 
     fn prop_bool(v: bool) -> Result<IPropertyValue, String> {
         PropertyValue::CreateBoolean(v)
-            .map_err(|e| format!("PropertyValue::CreateBoolean: {e}"))?
+            .map_err(|e| com_err("PropertyValue::CreateBoolean", e))?
             .cast()
-            .map_err(|e| format!("cast IPropertyValue(Boolean): {e}"))
+            .map_err(|e| com_err("cast IPropertyValue(Boolean)", e))
     }
 
     /// Compiles the Windows 11 Acrylic Luminosity + Color (+ optional `CLSID_D2D1ColorMatrix`
@@ -542,9 +549,9 @@ pub(crate) mod winrt_graph {
         let graph = recipe.graph_desc();
         let backdrop_source: IGraphicsEffectSource =
             CompositionEffectSourceParameter::Create(&HSTRING::from(BACKDROP_PARAM))
-                .map_err(|e| format!("CompositionEffectSourceParameter::Create: {e}"))?
+                .map_err(|e| com_err("CompositionEffectSourceParameter::Create", e))?
                 .cast()
-                .map_err(|e| format!("cast Backdrop IGraphicsEffectSource: {e}"))?;
+                .map_err(|e| com_err("cast Backdrop IGraphicsEffectSource", e))?;
 
         let base_source = if let Some(matrix) = graph.saturation_matrix {
             D2dEffect {
@@ -635,11 +642,11 @@ pub(crate) mod winrt_graph {
 
         let factory = compositor
             .CreateEffectFactory(&color_blend)
-            .map_err(|e| format!("Compositor::CreateEffectFactory: {e}"))?;
+            .map_err(|e| com_err("Compositor::CreateEffectFactory", e))?;
         let brush_res = (|| {
             let ext = factory
                 .ExtendedError()
-                .map_err(|e| format!("CompositionEffectFactory::ExtendedError: {e}"))?;
+                .map_err(|e| com_err("CompositionEffectFactory::ExtendedError", e))?;
             if ext.is_err() {
                 return Err(format!(
                     "CompositionEffectFactory ExtendedError: 0x{:08x}",
@@ -648,7 +655,7 @@ pub(crate) mod winrt_graph {
             }
             let status = factory
                 .LoadStatus()
-                .map_err(|e| format!("CompositionEffectFactory::LoadStatus: {e}"))?;
+                .map_err(|e| com_err("CompositionEffectFactory::LoadStatus", e))?;
             // DWM may compile the effect asynchronously (`Pending` with `ExtendedError == S_OK`);
             // `CreateBrush()` is valid for both `Success` and `Pending`, whereas `EffectTooComplex`
             // or `Other` (or a failing `ExtendedError`) signals real compilation failure.
@@ -661,14 +668,14 @@ pub(crate) mod winrt_graph {
             }
             factory
                 .CreateBrush()
-                .map_err(|e| format!("CompositionEffectFactory::CreateBrush: {e}"))
+                .map_err(|e| com_err("CompositionEffectFactory::CreateBrush", e))
         })();
         // Always close the factory handle on both success and error paths.
         factory.Close().ok();
         let brush = brush_res?;
         if let Err(e) = brush.SetSourceParameter(&HSTRING::from(BACKDROP_PARAM), backdrop) {
             brush.Close().ok();
-            return Err(format!("SetSourceParameter(Backdrop): {e}"));
+            return Err(com_err("SetSourceParameter(Backdrop)", e));
         }
         Ok(brush)
     }
