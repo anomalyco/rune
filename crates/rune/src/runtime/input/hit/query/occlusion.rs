@@ -197,7 +197,7 @@ impl RuntimeCore {
         let scope = self.kbd.modal_scope.as_ref()?;
         let len = self.tree.nodes.len();
         let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
-        scope.layers.iter().rev().find(|l| l.index < len && self.point_in_modal_layer(l, fresh, x, y)).map(|l| l.index)
+        scope.layers.iter().rfind(|l| l.index < len && self.point_in_modal_layer(l, fresh, x, y)).map(|l| l.index)
     }
 
     /// Whether `(x, y)` lies inside any active modal's own live surface.

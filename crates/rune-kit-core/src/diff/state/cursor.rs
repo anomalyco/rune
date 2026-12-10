@@ -194,7 +194,7 @@ impl DiffState {
             return None;
         }
         let end = up_to.min(self.rows.len() - 1);
-        (0..=end).rev().find(|&r| self.is_line_row(r))
+        (0..=end).rfind(|&r| self.is_line_row(r))
     }
 
     fn step_line_row(&self, from: usize, delta: isize) -> Option<usize> {

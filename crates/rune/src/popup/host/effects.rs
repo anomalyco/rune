@@ -334,7 +334,7 @@ impl PopupHost {
 
     /// Handles a pointer button press at root parent-window content-local coordinates `(x, y)`.
     pub fn handle_parent_pointer_press(&mut self, x: f32, y: f32) {
-        let hit = self.order.iter().copied().rev().find(|&id| {
+        let hit = self.order.iter().copied().rfind(|&id| {
             self.root_relative_rect(id)
                 .is_some_and(|r| r.contains(x, y))
         });
@@ -347,7 +347,7 @@ impl PopupHost {
     /// Handles an Escape key press, dismissing the topmost open popup that opts into Escape
     /// dismissal. Returns `true` when a popup consumed Escape.
     pub fn handle_escape(&mut self) -> bool {
-        let target = self.order.iter().copied().rev().find(|id| {
+        let target = self.order.iter().copied().rfind(|id| {
             self.entries
                 .get(id)
                 .is_some_and(|e| e.state.is_open() && e.dismiss_on_escape)

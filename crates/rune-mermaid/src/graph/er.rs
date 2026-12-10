@@ -306,7 +306,7 @@ fn last_token(s: &str) -> Option<(&str, &str)> {
         let start = rest.rfind('"')?;
         return Some((&s[..start], &s[start..]));
     }
-    let (at, ws) = s.char_indices().rev().find(|(_, c)| c.is_whitespace())?;
+    let (at, ws) = s.char_indices().rfind(|(_, c)| c.is_whitespace())?;
     let start = at + ws.len_utf8();
     Some((&s[..start], &s[start..]))
 }
@@ -383,7 +383,7 @@ pub(crate) fn draw(d: &ErDiagram, paint: &DiagramStyle, hover: Option<(Hover, Co
             let table: f32 = cols.iter().sum();
             let w = table.max(name.size[0] + 28.0).max(90.0);
             // The last filled column takes up any slack.
-            if let Some(last) = cols.iter_mut().rev().find(|w| **w > 0.0) {
+            if let Some(last) = cols.iter_mut().rfind(|w| **w > 0.0) {
                 *last += w - table;
             }
             let h = name.size[1] + ENTITY_PAD[1] * 2.0 + rows.iter().map(|r| entity_row_h(r)).sum::<f32>();

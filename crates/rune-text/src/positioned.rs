@@ -408,7 +408,7 @@ impl PositionedText {
 
     fn blank_line_rect(&self, line_idx: usize) -> Option<[f32; 4]> {
         let lines = &self.inner.lines;
-        let prev = lines[..line_idx].iter().rev().find(|l| l.visual_count > 0);
+        let prev = lines[..line_idx].iter().rfind(|l| l.visual_count > 0);
         let next = lines[line_idx + 1..].iter().find(|l| l.visual_count > 0);
         match (prev, next) {
             (Some(p), Some(n)) if n.y0 > p.y1 => Some([p.x0, p.y1, 0.0, (n.y0 - p.y1).min((p.y1 - p.y0).max(1.0)).max(1.0)]),

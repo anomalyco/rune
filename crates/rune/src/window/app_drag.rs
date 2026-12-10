@@ -150,7 +150,7 @@ fn pick_by_focus_order(
         }
     }
     // Safety net for any live window not yet recorded in `focus_order`: prefer later-created slots.
-    candidates.iter().rev().find(matches).map(|c| c.slot)
+    candidates.iter().rfind(matches).map(|c| c.slot)
 }
 
 /// Drag event kind routed by [`route_cross_window_app_drag`].
