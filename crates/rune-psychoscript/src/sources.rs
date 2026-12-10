@@ -75,6 +75,23 @@ impl PsbcBytes {
     fn len(&self) -> usize {
         self.as_slice().len()
     }
+
+    #[cfg(feature = "runtime")]
+    pub(super) fn retained_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        match self {
+            PsbcBytes::Static(_) => 0,
+            PsbcBytes::Shared(arc) => {
+                if seen_shared.insert(Arc::as_ptr(arc) as *const u8 as usize) {
+                    (2 * std::mem::size_of::<usize>()).saturating_add(arc.len())
+                } else {
+                    0
+                }
+            }
+        }
+    }
 }
 
 impl PartialEq for PsbcBytes {
@@ -249,6 +266,37 @@ impl Sources {
     /// The attached precompiled `.psbc` bytecode at `path`, if any.
     pub fn psbc(&self, path: &str) -> Option<&[u8]> {
         self.psbc.get(path).map(PsbcBytes::as_slice)
+    }
+
+    /// Approximate Rust-heap bytes owned by this source map, deduplicating shared `Arc<str>` and
+    /// heap-owned `.psbc` `Arc<[u8]>` buffers via `seen_shared` (static `&'static [u8]` bytes are
+    /// excluded because they do not reside on the Rust heap).
+    #[cfg(feature = "runtime")]
+    pub(crate) fn retained_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+        let mut bytes = self
+            .folder
+            .as_ref()
+            .map_or(0, String::capacity)
+            .saturating_add(self.entry.as_ref().map_or(0, String::capacity));
+        for (k, v) in &self.files {
+            bytes = bytes
+                .saturating_add(k.capacity())
+                .saturating_add(std::mem::size_of::<(String, Arc<str>)>());
+            if !v.is_empty() && seen_shared.insert(Arc::as_ptr(v) as *const u8 as usize) {
+                bytes = bytes.saturating_add(RC_HEADER).saturating_add(v.len());
+            }
+        }
+        for (k, v) in &self.psbc {
+            bytes = bytes
+                .saturating_add(k.capacity())
+                .saturating_add(std::mem::size_of::<(String, PsbcBytes)>())
+                .saturating_add(v.retained_bytes_dedup(seen_shared));
+        }
+        bytes
     }
 
     /// Every file's path, sorted (covering both source files and `.psbc`-only modules).

@@ -703,3 +703,43 @@ fn highlight_streaming_fast_paths_edits_samples_cap_and_rest() {
         }
     });
 }
+
+#[cfg(feature = "syntax")]
+#[test]
+fn streaming_reset_and_trim_unused_shrink_oversized_buffers_keeping_active_stream_warm() {
+    LEXERS.with_borrow_mut(Lexers::rest);
+    let big: String = (0..300)
+        .map(|i| format!("let v{i} = compute(alpha_{i}, beta_{i}) + {i};\n"))
+        .collect();
+    let theme = SyntaxTheme::neutral(true);
+    let spans = Highlighter::builtin().certified_spans_streaming(Some("rust"), &big, &theme, 0);
+    assert!(!spans.is_empty());
+    let (peak_cap, peak_extra) = LEXERS.with_borrow(|l| {
+        let s = l.streams.last().expect("stream created");
+        (s.highlights.capacity(), s.extra_bytes())
+    });
+    assert!(peak_cap > 512, "expected large highlight capacity, got {peak_cap}");
+
+    // trim_unused preserves the active stream and shrinks temporary scratch without hurting incremental reuse.
+    crate::syntax::trim_unused();
+    let appended = format!("{big}let tail = 99;\n");
+    let next_spans = Highlighter::builtin().certified_spans_streaming(Some("rust"), &appended, &theme, 0);
+    assert!(next_spans.len() > spans.len());
+
+    // Resetting the same stream to a small fence shrinks highlights capacity and drops old themed buffer.
+    LEXERS.with_borrow_mut(|l| {
+        let s = l.streams.last_mut().expect("active stream");
+        s.update("let small = 1;\n");
+        assert!(
+            s.highlights.capacity() < peak_cap,
+            "reset to small fence must shrink highlights capacity (peak={peak_cap}, now={})",
+            s.highlights.capacity()
+        );
+        assert!(
+            s.extra_bytes() < peak_extra,
+            "reset must reclaim old highlight/themed buffer bytes (peak={peak_extra}, now={})",
+            s.extra_bytes()
+        );
+    });
+    LEXERS.with_borrow_mut(Lexers::rest);
+}

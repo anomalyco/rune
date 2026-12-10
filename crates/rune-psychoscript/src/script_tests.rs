@@ -881,3 +881,87 @@ fn collect_garbage_fires_dispose_signal_when_dropping_idle_spare_vm() {
     drop(script);
     assert_eq!(aborts.get(), 2, "dropping live VM still fires its own dispose signal");
 }
+
+#[test]
+fn host_retained_bytes_accounts_for_wrappers_deduplicates_shared_bundles_and_shrinks_on_trim_idle() {
+    use std::collections::HashSet;
+
+    let shared_lib = format!("module.exports = {{ pad: {:?} }};", "a".repeat(8192));
+    let init_js = r#"
+const ui = require("@rune/ui");
+const lib = require("./lib.js");
+const DARK_STYLES = [];
+const LIGHT_STYLES = [];
+for (let i = 0; i < 40; i += 1) {
+    DARK_STYLES.push(Object.freeze({ pad: 4, fill: "card", radius: 4, key: "d-" + i }));
+    LIGHT_STYLES.push(Object.freeze({ pad: 4, fill: "card", radius: 4, key: "l-" + i }));
+}
+module.exports = {
+    render(view) {
+        const styles = view.dark ? DARK_STYLES : LIGHT_STYLES;
+        const rows = [];
+        for (let i = 0; i < styles.length; i += 1) {
+            rows.push(ui.row(styles[i], [ui.text(lib.pad.slice(0, 4))]));
+        }
+        return ui.col({}, rows);
+    },
+    logMany() {
+        for (let i = 0; i < 32; i += 1) {
+            console.log("line-" + i + "-" + "x".repeat(64));
+        }
+    },
+};
+"#;
+    let alt_js = r#"
+const lib = require("./lib.js");
+module.exports = { render() { return null; }, len() { return lib.pad.length; } };
+"#;
+    let sources = Sources::new().with("init.js", init_js).with("alt.js", alt_js).with("lib.js", shared_lib);
+    let compiled = sources.compile().expect("compile shared bundle");
+    let s1 = Script::with_compiled("host_acc_1", sources.clone(), compiled.clone(), crate::ScriptOptions::new());
+    let s2 = Script::with_compiled("host_acc_2", sources.clone(), compiled.with_entry("alt.js").expect("alt entry"), crate::ScriptOptions::new());
+    assert!(s1.error().is_none(), "s1: {:?}", s1.error());
+    assert!(s2.error().is_none(), "s2: {:?}", s2.error());
+
+    let base = s1.host_retained_bytes();
+    assert!(base > 8192, "sources/compiled + host wrappers must be accounted (got {base})");
+    let _ = s1.render_uncached::<()>("render", true);
+    let after_dark = s1.host_retained_bytes();
+    assert!(after_dark > base, "frozen templates must grow host_retained_bytes ({base} -> {after_dark})");
+    let _ = s1.render_uncached::<()>("render", false);
+    let after_both = s1.host_retained_bytes();
+    assert!(after_both > after_dark, "second-theme templates must grow host_retained_bytes ({after_dark} -> {after_both})");
+    s1.query("logMany", []).expect("logMany");
+    let after_log = s1.host_retained_bytes();
+    assert!(after_log > after_both, "log entries must grow host_retained_bytes");
+    s1.prewarm();
+    let with_spare = s1.host_retained_bytes();
+    assert!(with_spare > after_log, "prewarmed spare VM must grow host_retained_bytes ({after_log} -> {with_spare})");
+
+    // Combined VM + host total is order-independent, and revisiting the same Script returns 0.
+    let (mut seen_a, mut seen_b) = (HashSet::new(), HashSet::new());
+    let alloc_first = s1.allocated_bytes_dedup(&mut seen_a);
+    let host_second = s1.host_retained_bytes_dedup(&mut seen_a);
+    let host_first = s1.host_retained_bytes_dedup(&mut seen_b);
+    let alloc_second = s1.allocated_bytes_dedup(&mut seen_b);
+    assert_eq!(alloc_first.total() + host_second, alloc_second.total() + host_first);
+    assert_eq!(s1.host_retained_bytes_dedup(&mut seen_a), 0, "revisiting same Script must return 0");
+
+    // trim_idle drops the spare VM and stale-theme templates without running full JS GC.
+    s1.trim_idle();
+    assert!(!s1.inner.has_spare_for_test());
+    let after_trim = s1.host_retained_bytes();
+    assert!(after_trim < with_spare, "trim_idle must reclaim spare VM and inactive templates ({with_spare} -> {after_trim})");
+
+    // Shared Compiled / Sources deduplicate across sibling scripts via seen_shared.
+    let s2_solo = s2.host_retained_bytes();
+    let mut seen = HashSet::new();
+    let s1_dedup = s1.host_retained_bytes_dedup(&mut seen);
+    let s2_dedup = s2.host_retained_bytes_dedup(&mut seen);
+    assert!(s1_dedup > 0);
+    assert!(s2_dedup < s2_solo, "shared Compiled/Sources must deduplicate ({s2_solo} -> {s2_dedup})");
+
+    // Re-entrant query inside with_ctx never panics.
+    let reentrant = s1.with_ctx(|_| s1.host_retained_bytes()).expect("with_ctx");
+    assert!(reentrant > 0);
+}

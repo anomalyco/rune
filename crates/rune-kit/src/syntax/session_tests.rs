@@ -419,3 +419,37 @@ fn syntax_session_pool_remove_matching_pop_oldest_and_compact_capacity() {
         assert!(SYNTAX_GAUGE.get() >= live.memory_bytes() as i64);
     }
 }
+
+#[test]
+fn syntax_session_pool_trim_unused_shrinks_scratch_and_capacity_while_keeping_sessions_warm() {
+    static GAUGE: procwatch::Gauge = procwatch::Gauge::heap("test.kit.syntax.pool_trim_unused");
+    assert_gauge(&GAUGE, 0);
+
+    let mut pool = SyntaxSessionPool::new(16, 16 << 20);
+    let mut evicted = Vec::new();
+    let long_line = format!("let x = {};\n", "a + ".repeat(400));
+    let mut main_session = SyntaxSession::with_test_gauge(Some("rust"), &long_line, &GAUGE);
+    main_session.flush();
+    assert!(main_session.line_highlights(0).is_some());
+    let bytes_with_scratch = main_session.memory_bytes();
+    pool.put_session(0u64, main_session, &mut evicted);
+    for i in 1..15u64 {
+        pool.put_session(i, SyntaxSession::with_test_gauge(None, "", &GAUGE), &mut evicted);
+    }
+    assert!(pool.capacity() >= 15);
+    pool.remove_matching_into(|&k| k != 0, &mut evicted);
+    evicted.clear();
+    assert_eq!(pool.len(), 1);
+
+    pool.trim_unused();
+    assert!(pool.capacity() < 15, "trim_unused must compact pool backing capacity");
+    let after = pool.peek(&0).expect("active session stays warm");
+    assert!(
+        after.memory_bytes() < bytes_with_scratch,
+        "trim_unused must release raw-token scratch (before={bytes_with_scratch}, after={})",
+        after.memory_bytes()
+    );
+    assert_gauge(&GAUGE, pool.total_bytes());
+    pool.clear();
+    assert_gauge(&GAUGE, 0);
+}

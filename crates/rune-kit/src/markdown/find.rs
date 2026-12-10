@@ -214,6 +214,12 @@ impl SupportedMemo {
         self.bytes += bytes;
     }
 
+    fn shrink_sparse(&mut self) {
+        let cap = self.map.len().saturating_mul(2).max(8);
+        if self.map.is_empty() && self.map.capacity() > 16 { self.map.shrink_to_fit(); }
+        else if self.map.capacity() > cap.saturating_mul(2) { self.map.shrink_to(cap); }
+    }
+
     fn evict_to(&mut self, max_bytes: usize) {
         if let Some((oldest_used, oldest_bytes)) = self
             .map
@@ -224,6 +230,7 @@ impl SupportedMemo {
         {
             self.map.retain(|_, s| s.used != oldest_used);
             self.bytes = self.bytes.saturating_sub(oldest_bytes);
+            self.shrink_sparse();
             return;
         }
         let mut order: Vec<(u64, usize)> = self.map.values().map(|s| (s.used, s.bytes)).collect();
@@ -239,6 +246,7 @@ impl SupportedMemo {
         }
         self.map.retain(|_, s| s.used > cutoff);
         self.bytes = rem;
+        self.shrink_sparse();
     }
 
     fn clear(&mut self) {

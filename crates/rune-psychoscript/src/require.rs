@@ -3,7 +3,8 @@
 //! paths strictly confined inside the script's folder, with module caching and cycle detection.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::collections::HashSet;
+use std::rc::{Rc, Weak};
 
 use crate::bridge::{HostCtx, Key, Val, ValHandle};
 use rustc_hash::FxHashMap;
@@ -17,6 +18,12 @@ enum CachedModule {
     Loaded(ValHandle),
     Failed(String),
 }
+
+/// Weak per-session back-reference to the live VM's [`ModuleLoader`] stored in `Session` user data
+/// so host accounting and idle trimming can inspect and shrink loader tables without introducing
+/// an `Rc` cycle.
+#[derive(Default)]
+pub(crate) struct LoaderRef(pub(crate) Weak<ModuleLoader>);
 
 /// Per-VM module registry, cache (including failed loads), and cycle-detection stack.
 pub(crate) struct ModuleLoader {
@@ -41,6 +48,11 @@ impl ModuleLoader {
 
     /// Creates a `require(specifier)` function scoped to `from_file` (e.g. `"views/row.js"`).
     pub(crate) fn make_require(self: &Rc<Self>, ctx: &mut HostCtx<'_>, from_file: String) -> Val {
+        ctx.with_user_data_or_default::<LoaderRef, _>(|slot| {
+            if slot.0.strong_count() == 0 {
+                slot.0 = Rc::downgrade(self);
+            }
+        });
         let loader = self.clone();
         ctx.new_local_fn("require", move |ctx, args| {
             let Some(spec) = ctx.as_str(args.get(0)) else {
@@ -54,35 +66,102 @@ impl ModuleLoader {
     pub(crate) fn load_entry(self: &Rc<Self>, ctx: &mut HostCtx<'_>) -> Result<Val, Val> {
         let entry = self.compiled.entry.clone();
         let res = self.load_file(ctx, &entry);
-        self.shrink_after_load();
+        self.trim();
         res
     }
 
-    fn shrink_after_load(&self) {
+    /// Shrinks module-loader scratch and lookup tables with 2× hysteresis (and to 0 when empty).
+    pub(crate) fn trim(&self) {
         // Loaded `.psbc` slots are already released immediately after `eval_compiled`
         // in `load_file`. Keep unloaded sibling slots in the shared `Compiled` bundle
-        // warm for peer VMs via `Compiled::with_entry`; `Script::collect_garbage`
-        // sweeps any remaining cached slots.
-        {
-            let mut loading = self.loading.borrow_mut();
-            if loading.is_empty() && loading.capacity() > 0 {
-                loading.shrink_to_fit();
+        // warm for peer VMs via `Compiled::with_entry`; `Script::trim_idle` /
+        // `Script::collect_garbage` sweeps any remaining cached slots.
+        if let Ok(mut loading) = self.loading.try_borrow_mut() {
+            if loading.is_empty() {
+                if loading.capacity() > 0 {
+                    loading.shrink_to_fit();
+                }
+            } else {
+                let cap = loading.len().saturating_mul(2).max(8);
+                if loading.capacity() > cap {
+                    loading.shrink_to(cap);
+                }
             }
         }
-        {
-            let mut cache = self.cache.borrow_mut();
-            let cap = cache.len().saturating_mul(2).max(8);
-            if cache.capacity() > cap {
-                cache.shrink_to(cap);
+        if let Ok(mut cache) = self.cache.try_borrow_mut() {
+            if cache.is_empty() {
+                if cache.capacity() > 0 {
+                    cache.shrink_to_fit();
+                }
+            } else {
+                let cap = cache.len().saturating_mul(2).max(8);
+                if cache.capacity() > cap {
+                    cache.shrink_to(cap);
+                }
             }
         }
-        {
-            let mut builtins = self.builtins.borrow_mut();
-            let bcap = builtins.len().saturating_mul(2).max(8);
-            if builtins.capacity() > bcap {
-                builtins.shrink_to(bcap);
+        if let Ok(mut builtins) = self.builtins.try_borrow_mut() {
+            if builtins.is_empty() {
+                if builtins.capacity() > 0 {
+                    builtins.shrink_to_fit();
+                }
+            } else {
+                let bcap = builtins.len().saturating_mul(2).max(8);
+                if builtins.capacity() > bcap {
+                    builtins.shrink_to(bcap);
+                }
             }
         }
+    }
+
+    /// Approximate Rust-heap bytes owned by this loader's own tables (`builtins`, `cache`,
+    /// `loading`, and `compiled.entry`), deduplicating shared `Rc` allocations via `seen_shared`.
+    /// Shared `Compiled` bundle sources/slots are accounted once by `Script` via `seen_shared`.
+    pub(crate) fn retained_bytes(self: &Rc<Self>, seen_shared: &mut HashSet<usize>) -> usize {
+        const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+        if !seen_shared.insert(Rc::as_ptr(self) as usize) {
+            return 0;
+        }
+        let mut bytes = RC_HEADER
+            .saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(self.compiled.entry.capacity());
+        if seen_shared.insert(Rc::as_ptr(&self.builtins) as usize) {
+            bytes = bytes.saturating_add(
+                RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, ValHandle>>>(),
+            );
+            if let Ok(builtins) = self.builtins.try_borrow() {
+                bytes = bytes
+                    .saturating_add(
+                        builtins
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<(String, ValHandle)>() + 1),
+                    )
+                    .saturating_add(builtins.keys().map(String::capacity).sum::<usize>());
+            }
+        }
+        if let Ok(cache) = self.cache.try_borrow() {
+            bytes = bytes.saturating_add(
+                cache
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, CachedModule)>() + 1),
+            );
+            for (k, v) in cache.iter() {
+                bytes = bytes.saturating_add(k.capacity());
+                if let CachedModule::Failed(msg) = v {
+                    bytes = bytes.saturating_add(msg.capacity());
+                }
+            }
+        }
+        if let Ok(loading) = self.loading.try_borrow() {
+            bytes = bytes
+                .saturating_add(
+                    loading
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                )
+                .saturating_add(loading.iter().map(String::capacity).sum::<usize>());
+        }
+        bytes
     }
 
     fn resolve_and_load(
@@ -141,24 +220,31 @@ impl ModuleLoader {
         if base.ends_with(".ts") || base.ends_with(".tsx") || base.ends_with(".json") {
             return None;
         }
-        let candidates = [
-            format!("{base}.js"),
-            format!("{base}.ts"),
-            format!("{base}.tsx"),
-            format!("{base}.jsx"),
-            format!("{base}/index.js"),
-            format!("{base}/index.ts"),
-            format!("{base}/index.tsx"),
-            format!("{base}/index.jsx"),
-            format!("{base}/init.js"),
-            format!("{base}/init.ts"),
-            format!("{base}/init.tsx"),
-            format!("{base}/init.jsx"),
-            format!("{base}.json"),
+        const SUFFIXES: [&str; 13] = [
+            ".js",
+            ".ts",
+            ".tsx",
+            ".jsx",
+            "/index.js",
+            "/index.ts",
+            "/index.tsx",
+            "/index.jsx",
+            "/init.js",
+            "/init.ts",
+            "/init.tsx",
+            "/init.jsx",
+            ".json",
         ];
-        candidates
-            .into_iter()
-            .find(|p| self.compiled.module(p).is_some() || self.compiled.json(p).is_some())
+        let mut cand = String::with_capacity(base.len() + 10);
+        for suffix in SUFFIXES {
+            cand.clear();
+            cand.push_str(base);
+            cand.push_str(suffix);
+            if self.compiled.module(&cand).is_some() || self.compiled.json(&cand).is_some() {
+                return Some(cand);
+            }
+        }
+        None
     }
 
     fn load_file(self: &Rc<Self>, ctx: &mut HostCtx<'_>, path: &str) -> Result<Val, Val> {

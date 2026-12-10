@@ -153,15 +153,38 @@ impl AbsentCache {
         }
     }
 
-    /// Shrinks backing capacities with 2× hysteresis without dropping live absent hashes.
+    /// Shrinks backing capacities with 2× hysteresis (and to 0 when empty) without dropping live
+    /// absent hashes.
     pub(crate) fn trim(&mut self) {
         for entry in self.entries.values_mut() {
             entry.hashes.trim();
+        }
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 {
+                self.entries.shrink_to_fit();
+            }
+            return;
         }
         let cap = self.entries.len().saturating_mul(2).max(MIN_MAP_CAPACITY);
         if self.entries.capacity() > cap {
             self.entries.shrink_to(cap);
         }
+    }
+
+    /// Approximate Rust-heap bytes owned by this cache's map, keys, and hash vectors.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut bytes = self
+            .entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Box<str>, AbsentEntry)>() + 1);
+        for (k, entry) in &self.entries {
+            bytes = bytes.saturating_add(k.len());
+            if let AbsentHashes::Many(v) = &entry.hashes {
+                bytes = bytes
+                    .saturating_add(v.capacity().saturating_mul(std::mem::size_of::<u64>()));
+            }
+        }
+        bytes
     }
 }
 

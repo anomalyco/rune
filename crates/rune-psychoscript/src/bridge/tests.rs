@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
     HostCtx, InternCap, Key, KeyPool, MAX_INTERNED_BYTES, MAX_INTERNED_KEYS,
-    MAX_PANIC_KEY_PREVIEW_BYTES, Session, Val, format_key_preview, keys,
+    MAX_PANIC_KEY_PREVIEW_BYTES, Session, Val, format_key_preview, key_pool_retained_bytes, keys,
 };
 
 fn alloc_static(
@@ -365,4 +365,43 @@ fn global_key_and_host_ctx_try_key_roundtrip() {
         })
         .map_err(crate::ScriptError::from)
         .expect("with_ctx");
+}
+
+#[test]
+fn key_pool_retained_bytes_tracks_interned_strings_and_respects_caps() {
+    const NAMES: &[&str] = &["alpha_key", "beta_key"];
+    let pool = KeyPool::new(2, 64);
+    let allocs = AtomicUsize::new(0);
+
+    assert_eq!(pool.retained_bytes(), 0);
+    let _k1 = pool
+        .try_intern_with("alpha_key", |s| alloc_static(NAMES, &allocs, s))
+        .expect("intern alpha_key");
+    let after_first = pool.retained_bytes();
+    assert!(after_first > "alpha_key".len());
+
+    // Duplicate interning must not increase retained bytes.
+    let _k1_dup = pool
+        .try_intern_with("alpha_key", |s| alloc_static(&[], &allocs, s))
+        .expect("duplicate alpha_key");
+    assert_eq!(pool.retained_bytes(), after_first);
+
+    let _k2 = pool
+        .try_intern_with("beta_key", |s| alloc_static(NAMES, &allocs, s))
+        .expect("intern beta_key");
+    let after_second = pool.retained_bytes();
+    assert!(after_second >= after_first + "beta_key".len());
+
+    // Cap-rejected keys must not grow retained bytes.
+    assert_eq!(
+        pool.try_intern_with("gamma_key", |s| alloc_static(&[], &allocs, s)),
+        Err(InternCap::Keys)
+    );
+    assert_eq!(pool.retained_bytes(), after_second);
+
+    // Global key pool reports non-zero bounded bytes after interning.
+    let _glob = Key::try_intern("rune_bridge_retained_bytes_probe").expect("intern probe");
+    let global_bytes = key_pool_retained_bytes();
+    assert!(global_bytes >= "rune_bridge_retained_bytes_probe".len());
+    assert!(global_bytes <= MAX_INTERNED_BYTES + MAX_INTERNED_KEYS * 64);
 }

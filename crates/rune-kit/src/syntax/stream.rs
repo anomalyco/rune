@@ -22,10 +22,29 @@ pub(super) const STREAM_CACHE_BYTES: usize = 2 << 20;
 
 /// Commits an idle streaming session stays cached during sustained drawing before active eviction
 /// once retained stream state exceeds half of [`STREAM_CACHE_BYTES`].
-const STREAM_STALE_COMMITS: u64 = 2048;
+const STREAM_STALE_COMMITS: u64 = 1024;
 
 /// Per-line highlight scratch threshold above which `shrink_to` hysteresis reclaims slack.
 const LINE_SCRATCH_SHRINK_THRESHOLD: usize = 4096;
+
+/// Minimum retained element/byte floor for 4× hysteresis shrinking of reusable stream buffers.
+const STREAM_BUFFER_MIN_CAP: usize = 64;
+
+#[inline]
+fn shrink_vec_hysteresis<T>(vec: &mut Vec<T>, min_cap: usize) {
+    let target = vec.len().saturating_mul(2).max(min_cap);
+    if vec.capacity() > target.saturating_mul(2) {
+        vec.shrink_to(target);
+    }
+}
+
+#[inline]
+fn shrink_string_hysteresis(s: &mut String, min_cap: usize) {
+    let target = s.len().saturating_mul(2).max(min_cap);
+    if s.capacity() > target.saturating_mul(2) {
+        s.shrink_to(target);
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -174,6 +193,16 @@ impl CachedStream {
         self.clear_settled();
         self.rc = None;
         self.flush_and_collect(code);
+        shrink_vec_hysteresis(&mut self.highlights, STREAM_BUFFER_MIN_CAP);
+        if let Some(t) = &mut self.themed {
+            let target = t.spans.len().saturating_mul(2).max(STREAM_BUFFER_MIN_CAP);
+            if t.spans.capacity() > target.saturating_mul(2) {
+                t.spans.shrink_to(target);
+            }
+        }
+        if self.line_scratch.capacity() > LINE_SCRATCH_SHRINK_THRESHOLD {
+            self.line_scratch = Vec::new();
+        }
     }
 
     fn update_continuing(&mut self, code: &str) {
@@ -286,6 +315,23 @@ impl CachedStream {
         self.session.shrink_scratch();
         self.line_scratch = Vec::new();
         self.themed = None;
+        shrink_vec_hysteresis(&mut self.highlights, STREAM_BUFFER_MIN_CAP);
+    }
+
+    /// Soft-trims temporary scratch and oversized slack while preserving settled streaming state
+    /// and the certified span frontier.
+    fn trim_scratch(&mut self) {
+        self.session.shrink_scratch();
+        if self.line_scratch.capacity() > 0 {
+            self.line_scratch = Vec::new();
+        }
+        shrink_vec_hysteresis(&mut self.highlights, STREAM_BUFFER_MIN_CAP);
+        if let Some(t) = &mut self.themed {
+            let target = t.spans.len().saturating_mul(2).max(STREAM_BUFFER_MIN_CAP);
+            if t.spans.capacity() > target.saturating_mul(2) {
+                t.spans.shrink_to(target);
+            }
+        }
     }
 
     fn rc(&mut self) -> Rc<[Highlight]> {
@@ -446,7 +492,11 @@ impl Lexers {
     fn evict_streams(&mut self) {
         let now = rune::commit_generation();
         if now > 0 && self.stream_bytes() > STREAM_CACHE_BYTES / 2 {
-            self.streams.retain(|s| s.commit == 0 || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS);
+            self.streams.retain(|s| {
+                s.commit == 0
+                    || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS
+                    || rune::is_live_commit(s.commit)
+            });
         }
         while self.streams.len() > MAX_STREAMS || (self.streams.len() > 1 && self.stream_bytes() > STREAM_CACHE_BYTES) {
             self.streams.remove(0);
@@ -594,15 +644,44 @@ impl Lexers {
         theme.certified_spans(&hl, offset)
     }
 
+    pub(super) fn trim_unused(&mut self) {
+        self.whole.shrink_idle();
+        let now = rune::commit_generation();
+        if now > 0 {
+            self.streams.retain(|s| {
+                s.commit == 0
+                    || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS
+                    || rune::is_live_commit(s.commit)
+            });
+        }
+        if self.streams.is_empty() && self.streams.capacity() > 0 {
+            self.streams.shrink_to_fit();
+        }
+        for s in &mut self.streams {
+            s.trim_scratch();
+        }
+        for (_, code) in &mut self.last {
+            shrink_string_hysteresis(code, STREAM_BUFFER_MIN_CAP);
+        }
+        if let Some((_, code, _)) = &mut self.single_line {
+            shrink_string_hysteresis(code, STREAM_BUFFER_MIN_CAP);
+        }
+        self.sync_gauge();
+    }
+
     pub(super) fn rest(&mut self) {
         self.whole.shrink_idle();
         self.streams.retain(|s| rune::is_live_commit(s.commit));
-        self.streams.shrink_to_fit();
+        if self.streams.capacity() > self.streams.len() {
+            self.streams.shrink_to_fit();
+        }
         for s in &mut self.streams {
             s.shrink_scratch();
         }
         self.last.clear();
-        self.last.shrink_to_fit();
+        if self.last.capacity() > 0 {
+            self.last.shrink_to_fit();
+        }
         self.single_line = None;
         self.sync_gauge();
     }

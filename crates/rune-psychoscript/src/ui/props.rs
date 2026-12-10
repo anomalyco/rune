@@ -101,6 +101,16 @@ impl Props {
         self.color.unwrap_or_else(|| env.text_color())
     }
 
+    /// Owned Rust-heap bytes beneath `self` (excluding `size_of::<Props>()`).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let key = self.key.as_ref().map_or(0, String::capacity);
+        let gradient = self
+            .gradient
+            .as_ref()
+            .map_or(0, |g| std::mem::size_of::<Gradient>().saturating_add(g.retained_bytes()));
+        key.saturating_add(gradient)
+    }
+
     pub(crate) fn finish(
         self,
         e: &mut El,

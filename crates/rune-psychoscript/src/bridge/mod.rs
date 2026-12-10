@@ -5,6 +5,7 @@
 
 mod ctx;
 mod raw;
+mod retained;
 #[cfg(test)]
 mod tests;
 
@@ -111,6 +112,16 @@ impl KeyPool {
             Err(cap) => panic_intern_cap(cap, self.max_keys, self.max_bytes, name),
         }
     }
+
+    fn retained_bytes(&self) -> usize {
+        let read = self.table.read().unwrap_or_else(|e| e.into_inner());
+        let cap = read.set.capacity();
+        if read.set.is_empty() && cap == 0 {
+            return 0;
+        }
+        read.bytes
+            .saturating_add(cap.saturating_mul(std::mem::size_of::<&'static str>() + 1))
+    }
 }
 
 fn leak_str(name: &str) -> &'static str {
@@ -141,9 +152,17 @@ fn panic_intern_cap(cap: InternCap, max_keys: usize, max_bytes: usize, name: &st
     }
 }
 
+static KEYS: OnceLock<KeyPool> = OnceLock::new();
+
 fn keys() -> &'static KeyPool {
-    static KEYS: OnceLock<KeyPool> = OnceLock::new();
     KEYS.get_or_init(|| KeyPool::new(MAX_INTERNED_KEYS, MAX_INTERNED_BYTES))
+}
+
+/// Approximate Rust-heap bytes permanently retained by the global [`Key`] intern table
+/// (leaked UTF-8 key strings plus hash-table buckets); returns `0` until initialized.
+#[must_use]
+pub fn key_pool_retained_bytes() -> usize {
+    KEYS.get().map_or(0, KeyPool::retained_bytes)
 }
 
 impl Key {
@@ -557,8 +576,8 @@ fn empty_program_code() -> psychoscript::Code<'static> {
 pub struct Session {
     inner: psychoscript::LiveSession,
     vm_id: u64,
-    garbage: GarbageQueue,
-    last_heap_bytes: Cell<usize>,
+    pub(super) garbage: GarbageQueue,
+    pub(super) last_heap_bytes: Cell<usize>,
 }
 
 impl Session {
@@ -662,7 +681,7 @@ impl Session {
         self.last_heap_bytes.set(0);
     }
 
-    fn user_data_table(&self) -> Option<Rc<UserDataTable>> {
+    pub(super) fn user_data_table(&self) -> Option<Rc<UserDataTable>> {
         self.inner.with_data::<UserDataMap, _>(|m| Rc::clone(&m.0))
     }
 

@@ -39,6 +39,13 @@ impl Gradient {
         self.cy = Some(y);
     }
 
+    /// Heap bytes owned by this gradient's stop list.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.colors
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Color>())
+    }
+
     /// Reads `gradient: ["#a", "#b", ...]` from a JS array: 2 to 16 colours, spread evenly.
     pub(crate) fn read_colors(
         &mut self,
