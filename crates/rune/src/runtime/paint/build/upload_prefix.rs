@@ -385,8 +385,10 @@ impl RuntimeCore {
         #[cfg(not(debug_assertions))]
         let _ = o_raw;
 
-        let now_imgs = now.images[0] as usize..now.images[1] as usize;
-        let was_imgs = was.images[0] as usize..was.images[1] as usize;
+        let now_ir = now.images(&k.rec_extras);
+        let was_ir = was.images(&k.prev_rec_extras);
+        let now_imgs = now_ir[0] as usize..now_ir[1] as usize;
+        let was_imgs = was_ir[0] as usize..was_ir[1] as usize;
         if k.images.get(now_imgs) != k.prev_images.get(was_imgs) {
             return false;
         }

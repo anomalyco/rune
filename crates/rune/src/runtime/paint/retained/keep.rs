@@ -90,20 +90,31 @@ impl RetainedKeepState {
         std::mem::take(&mut self.node_unpainted)
     }
 
-    /// Releases excess swap capacity on rest while keeping live `cur_*` intact for the next paint.
+    /// Releases excess swap capacity on rest and periodic active trim (`1.5x` target on live
+    /// `cur_*` buffers; on active trim, cleared `prev_*` twins track `1.5x` of live working set
+    /// to avoid steady-state sawtooth reallocations, and drop to 0 on idle `rest` or when empty).
     pub(in crate::runtime::paint) fn rest(&mut self, idle_rest: bool) {
-        use crate::runtime::rest::{shrink_clear, shrink_vec};
-        let cap = if idle_rest { 0 } else { 32 };
-        shrink_vec(&mut self.cur_slots, 8);
-        shrink_clear(&mut self.prev_slots, 8);
-        shrink_vec(&mut self.cur_hits, cap);
-        shrink_clear(&mut self.prev_hits, cap);
-        shrink_vec(&mut self.cur_wheel, cap);
-        shrink_clear(&mut self.prev_wheel, cap);
-        shrink_vec(&mut self.cur_help, cap);
-        shrink_clear(&mut self.prev_help, cap);
-        shrink_vec(&mut self.cur_overlay, cap);
-        shrink_clear(&mut self.prev_overlay, cap);
+        use super::super::keep::{shrink_tight_clear, shrink_tight_vec};
+        let has_live = !self.cur_slots.is_empty();
+        let cap = if idle_rest || !has_live { 0 } else { 32 };
+        let slot_cap = if idle_rest || !has_live { 0 } else { 8 };
+        let twin_floor = |live_len: usize, floor: usize| {
+            if idle_rest || !has_live {
+                0
+            } else {
+                live_len.saturating_add(live_len / 2).max(floor)
+            }
+        };
+        shrink_tight_vec(&mut self.cur_slots, slot_cap);
+        shrink_tight_clear(&mut self.prev_slots, twin_floor(self.cur_slots.len(), slot_cap));
+        shrink_tight_vec(&mut self.cur_hits, cap);
+        shrink_tight_clear(&mut self.prev_hits, twin_floor(self.cur_hits.len(), cap));
+        shrink_tight_vec(&mut self.cur_wheel, cap);
+        shrink_tight_clear(&mut self.prev_wheel, twin_floor(self.cur_wheel.len(), cap));
+        shrink_tight_vec(&mut self.cur_help, cap);
+        shrink_tight_clear(&mut self.prev_help, twin_floor(self.cur_help.len(), cap));
+        shrink_tight_vec(&mut self.cur_overlay, cap);
+        shrink_tight_clear(&mut self.prev_overlay, twin_floor(self.cur_overlay.len(), cap));
         self.node_unpainted = false;
     }
 
@@ -124,6 +135,60 @@ impl RetainedKeepState {
             + vb(&self.prev_help)
             + vb(&self.cur_overlay)
             + vb(&self.prev_overlay)
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime::paint) fn twin_capacities(&self) -> [(usize, usize); 5] {
+        [
+            (self.cur_slots.capacity(), self.prev_slots.capacity()),
+            (self.cur_hits.capacity(), self.prev_hits.capacity()),
+            (self.cur_wheel.capacity(), self.prev_wheel.capacity()),
+            (self.cur_help.capacity(), self.prev_help.capacity()),
+            (self.cur_overlay.capacity(), self.prev_overlay.capacity()),
+        ]
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime::paint) fn seed_peak_for_test(&mut self, slots: usize, hits: usize, live_slots: usize, live_hits: usize) {
+        let dummy_slot = RetainedKeepSlot {
+            layer_id: RetainedLayerId(1),
+            content_idx: 0,
+            content_key: LayerContentKey::default(),
+            cull_rect_px: [0.0; 4],
+            budget_exceeded: false,
+            hits_base: 0,
+            hits_len: live_hits,
+            wheel_base: 0,
+            wheel_len: 0,
+            help_base: 0,
+            help_len: 0,
+            overlay_base: 0,
+            overlay_len: 0,
+        };
+        self.cur_slots.clear();
+        self.cur_slots.reserve_exact(slots);
+        self.cur_slots.resize(live_slots, dummy_slot);
+        self.prev_slots.clear();
+        self.prev_slots.reserve_exact(slots);
+        self.prev_slots.resize(slots, dummy_slot);
+        self.cur_hits.clear();
+        self.cur_hits.reserve_exact(hits);
+        self.cur_hits.resize(live_hits, (NodeId(1), [0.0; 4]));
+        self.prev_hits.clear();
+        self.prev_hits.reserve_exact(hits);
+        self.prev_hits.resize(hits, (NodeId(1), [0.0; 4]));
+        self.cur_wheel.clear();
+        self.cur_wheel.reserve_exact(hits);
+        self.prev_wheel.clear();
+        self.prev_wheel.reserve_exact(hits);
+        self.cur_help.clear();
+        self.cur_help.reserve_exact(hits);
+        self.prev_help.clear();
+        self.prev_help.reserve_exact(hits);
+        self.cur_overlay.clear();
+        self.cur_overlay.reserve_exact(hits);
+        self.prev_overlay.clear();
+        self.prev_overlay.reserve_exact(hits);
     }
 }
 
@@ -162,15 +227,16 @@ pub(in crate::runtime::paint) fn prev_paint_slices<'a>(
     was: PaintRec,
 ) -> PrevPaintSlices<'a> {
     let k = &paint.keep;
+    let ex = &k.prev_rec_extras;
     if was.capture_slot == BASE_CAPTURE_SLOT {
         return PrevPaintSlices {
             instances: &k.instances[range_of(was.inst)],
             marks: k.marks.get(range_of(was.inst)),
-            hits: &k.hits[range_of(was.hits)],
-            wheel: &k.wheel[range_of(was.wheel)],
-            overlay: &k.overlay[range_of(was.overlay)],
-            help: &k.help[range_of(was.help)],
-            drop: &k.drop[range_of(was.drop)],
+            hits: &k.hits[range_of(was.hits(ex))],
+            wheel: &k.wheel[range_of(was.wheel(ex))],
+            overlay: &k.overlay[range_of(was.overlay(ex))],
+            help: &k.help[range_of(was.help(ex))],
+            drop: &k.drop[range_of(was.drop_hits(ex))],
         };
     }
     let slot = &k.retained.prev_slots[(was.capture_slot - 1) as usize];
@@ -181,10 +247,10 @@ pub(in crate::runtime::paint) fn prev_paint_slices<'a>(
             .marks
             .as_deref()
             .and_then(|m| m.get(range_of(was.inst))),
-        hits: &k.retained.prev_hits[offset_range(was.hits, slot.hits_base)],
-        wheel: &k.retained.prev_wheel[offset_range(was.wheel, slot.wheel_base)],
-        overlay: &k.retained.prev_overlay[offset_range(was.overlay, slot.overlay_base)],
-        help: &k.retained.prev_help[offset_range(was.help, slot.help_base)],
+        hits: &k.retained.prev_hits[offset_range(was.hits(ex), slot.hits_base)],
+        wheel: &k.retained.prev_wheel[offset_range(was.wheel(ex), slot.wheel_base)],
+        overlay: &k.retained.prev_overlay[offset_range(was.overlay(ex), slot.overlay_base)],
+        help: &k.retained.prev_help[offset_range(was.help(ex), slot.help_base)],
         drop: &[],
     }
 }
@@ -221,10 +287,13 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
             rt.hit.wheel_hits.extend_from_slice(prev.wheel);
             rt.hit.overlay_hits.extend_from_slice(prev.overlay);
         }
-        let seq = |sq: usize| sq + hit_base - r.hits[0] as usize;
-        let sr = |rect: [f32; 4]| shift_pt.map_or(rect, |d| shift_rect(rect, d));
-        rt.hit.help_hits.extend(prev.help.iter().map(|&(id, rect, sq, l)| (id, sr(rect), seq(sq), l)));
-        rt.hit.drop_hits.extend(prev.drop.iter().map(|&(id, rect, sq)| (id, sr(rect), seq(sq))));
+        if !prev.help.is_empty() || !prev.drop.is_empty() {
+            let r_hits0 = r.hits(&rt.paint.keep.prev_rec_extras)[0] as usize;
+            let seq = |sq: usize| sq + hit_base - r_hits0;
+            let sr = |rect: [f32; 4]| shift_pt.map_or(rect, |d| shift_rect(rect, d));
+            rt.hit.help_hits.extend(prev.help.iter().map(|&(id, rect, sq, l)| (id, sr(rect), seq(sq), l)));
+            rt.hit.drop_hits.extend(prev.drop.iter().map(|&(id, rect, sq)| (id, sr(rect), seq(sq))));
+        }
     }
     if found_marker {
         rt.paint.has_compositor_markers = true;
@@ -392,17 +461,20 @@ impl RuntimeCore {
         else {
             return false;
         };
+        let ex = &self.paint.keep.prev_rec_extras;
+        let (r_hits, r_wheel, r_help, r_overlay, r_drop) =
+            (r.hits(ex), r.wheel(ex), r.help(ex), r.overlay(ex), r.drop_hits(ex));
         if r.inst[1] < r.inst[0]
             || (r.inst[1] as usize) > content.instances.len()
-            || r.hits[1] < r.hits[0]
-            || (r.hits[1] as usize) > slot.hits_len
-            || r.wheel[1] < r.wheel[0]
-            || (r.wheel[1] as usize) > slot.wheel_len
-            || r.help[1] < r.help[0]
-            || (r.help[1] as usize) > slot.help_len
-            || r.overlay[1] < r.overlay[0]
-            || (r.overlay[1] as usize) > slot.overlay_len
-            || r.drop[0] != r.drop[1]
+            || r_hits[1] < r_hits[0]
+            || (r_hits[1] as usize) > slot.hits_len
+            || r_wheel[1] < r_wheel[0]
+            || (r_wheel[1] as usize) > slot.wheel_len
+            || r_help[1] < r_help[0]
+            || (r_help[1] as usize) > slot.help_len
+            || r_overlay[1] < r_overlay[0]
+            || (r_overlay[1] as usize) > slot.overlay_len
+            || r_drop[0] != r_drop[1]
         {
             return false;
         }
@@ -522,16 +594,17 @@ impl RuntimeCore {
         let slot_tag = (slot_idx + 1) as u8;
         let hi = self.paint.keep.hi.min(self.paint.keep.recs.len());
         let start_node = cap.node_index.saturating_add(1);
+        let hit_bases = [
+            hit_start as u32,
+            wheel_start as u32,
+            overlay_start as u32,
+            help_start as u32,
+            drop_start as u32,
+        ];
         if start_node < hi {
-            let (is0, hs0, ws0, os0, hls0, ds0) = (
-                inst_start as u32,
-                hit_start as u32,
-                wheel_start as u32,
-                overlay_start as u32,
-                help_start as u32,
-                drop_start as u32,
-            );
-            for rec in &mut self.paint.keep.recs[start_node..hi] {
+            let is0 = inst_start as u32;
+            let k = &mut self.paint.keep;
+            for rec in &mut k.recs[start_node..hi] {
                 if rec.capture_slot != ACTIVE_CAPTURE_SLOT {
                     continue;
                 }
@@ -539,26 +612,7 @@ impl RuntimeCore {
                     rec.inst[0].saturating_sub(is0),
                     rec.inst[1].saturating_sub(is0),
                 ];
-                rec.hits = [
-                    rec.hits[0].saturating_sub(hs0),
-                    rec.hits[1].saturating_sub(hs0),
-                ];
-                rec.wheel = [
-                    rec.wheel[0].saturating_sub(ws0),
-                    rec.wheel[1].saturating_sub(ws0),
-                ];
-                rec.overlay = [
-                    rec.overlay[0].saturating_sub(os0),
-                    rec.overlay[1].saturating_sub(os0),
-                ];
-                rec.help = [
-                    rec.help[0].saturating_sub(hls0),
-                    rec.help[1].saturating_sub(hls0),
-                ];
-                rec.drop = [
-                    rec.drop[0].saturating_sub(ds0),
-                    rec.drop[1].saturating_sub(ds0),
-                ];
+                rec.rebase_retained_hit_ranges(&mut k.rec_extras, hit_bases);
                 rec.capture_slot = slot_tag;
             }
             Self::rebase_retained_dot_cycles(
@@ -569,13 +623,10 @@ impl RuntimeCore {
                 slot_tag,
             );
         }
-        if let Some(root_rec) = self.paint.keep.recs.get_mut(cap.node_index) {
+        let k = &mut self.paint.keep;
+        if let Some(root_rec) = k.recs.get_mut(cap.node_index) {
             root_rec.inst[1] = root_rec.inst[1].min(inst_start as u32);
-            root_rec.hits[1] = root_rec.hits[1].min(hit_start as u32);
-            root_rec.wheel[1] = root_rec.wheel[1].min(wheel_start as u32);
-            root_rec.overlay[1] = root_rec.overlay[1].min(overlay_start as u32);
-            root_rec.help[1] = root_rec.help[1].min(help_start as u32);
-            root_rec.drop[1] = root_rec.drop[1].min(drop_start as u32);
+            root_rec.clamp_retained_hit_ends(&mut k.rec_extras, hit_bases);
             root_rec.keep = false;
         }
     }

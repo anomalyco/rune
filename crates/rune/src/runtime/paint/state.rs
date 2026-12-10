@@ -318,7 +318,7 @@ impl PaintState {
         let unresolved_tbl = self.unresolved_anchor_warnings.capacity().saturating_mul(size_of::<(String, String)>() + 1);
         vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen)
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
-            + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs) + vb(&self.backdrop_filters)
+            + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs) + vb(&self.layer_scroll_fade_blurs) + vb(&self.backdrop_filters) + vb(&self.open_sfb_exempt)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts)
             + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
             + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks) + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
