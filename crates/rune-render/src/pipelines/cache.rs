@@ -267,6 +267,7 @@ pub struct DevicePipelineCache {
     owners: AtomicUsize,
     evicted: AtomicBool,
     store: Mutex<Store>,
+    pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     save_coordinator: std::sync::OnceLock<Arc<super::vulkan_cache::SaveCoordinator>>,
 }
@@ -303,9 +304,14 @@ impl DevicePipelineCache {
     fn new(id: Option<DeviceId>) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let pinned_coordinator = Arc::new(crate::variant::coord::PinnedCoordinator::new());
+            if id.is_none() {
+                pinned_coordinator.mark_shutdown();
+            }
             Self {
                 id, owners: AtomicUsize::new(1), evicted: AtomicBool::new(id.is_none()),
                 store: Mutex::new(Store::default()),
+                pinned_coordinator,
                 #[cfg(any(target_os = "android", target_os = "linux"))]
                 save_coordinator: std::sync::OnceLock::new(),
             }
@@ -346,6 +352,8 @@ impl DevicePipelineCache {
     pub fn evict(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.evicted.store(true, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pinned_coordinator.mark_shutdown();
         #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(coord) = self.save_coordinator.get() { coord.mark_shutdown(); }
         #[cfg(target_arch = "wasm32")]
@@ -391,6 +399,32 @@ impl DevicePipelineCache {
             s.element_shader_pipelines.insert(key, value.take().expect("value taken once"))
         });
         drop((displaced, value));
+    }
+
+    /// Returns the per-device coordinator that deduplicates and serializes background pinned-
+    /// pipeline builds onto one on-demand worker thread.
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+    pub(crate) fn pinned_coordinator(
+        &self,
+    ) -> Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>> {
+        Arc::clone(&self.pinned_coordinator)
+    }
+
+    /// Inserts compiled pinned pipelines into the device cache and returns any displaced or
+    /// uninserted (post-eviction) vector so callers holding an outer coordinator lock drop GPU
+    /// handles outside all locks.
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+    pub(crate) fn put_pinned_returning_displaced(
+        &self,
+        format: wgpu::TextureFormat,
+        precompiled: bool,
+        value: Vec<Option<wgpu::RenderPipeline>>,
+    ) -> Option<Vec<Option<wgpu::RenderPipeline>>> {
+        let mut value = Some(value);
+        let displaced = self.write(|s| {
+            s.pinned.insert((format, precompiled), value.take().expect("value taken once"))
+        });
+        displaced.flatten().or(value)
     }
 
     /// Refills the cached uber shader on an existing `CachedUber` entry, dropping any displaced
@@ -534,6 +568,8 @@ impl Drop for DevicePipelineGuard {
     fn drop(&mut self) {
         if self.cache.release_owner() {
             self.cache.evict();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.cache.pinned_coordinator.shutdown_and_join();
             #[cfg(any(target_os = "android", target_os = "linux"))]
             if let Some(coord) = self.cache.save_coordinator.get() { coord.shutdown_and_join(); }
         }
