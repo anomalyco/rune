@@ -327,7 +327,7 @@ pub(crate) fn infer_image_ext(bytes: &[u8]) -> &'static str {
         }
         if trimmed.len() >= 5
             && trimmed[..5].eq_ignore_ascii_case("<?xml")
-            && text.to_ascii_lowercase().contains("<svg")
+            && text.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"))
         {
             return "svg";
         }

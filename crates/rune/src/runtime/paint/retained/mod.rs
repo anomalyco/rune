@@ -629,6 +629,7 @@ impl RuntimeCore {
                 hit_slot: cap.hit_start,
                 wheel_slot: cap.wheel_start,
                 help_slot: cap.help_start,
+                drop_slot: cap.drop_start,
                 overlay_slot: self.hit.overlay_hits.len(),
                 overlay_occluders: Vec::new(),
                 occluders_overflowed: false,

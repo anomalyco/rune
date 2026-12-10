@@ -78,7 +78,12 @@ pub(crate) fn take_snapshot_file(path: &Path) -> HashMap<String, Vec<u8>> {
     let Ok(file) = std::fs::File::open(path) else {
         return HashMap::new();
     };
-    let mut buf = Vec::new();
+    let cap = file
+        .metadata()
+        .ok()
+        .filter(|m| m.len() > 0)
+        .map_or(0, |m| (m.len().min(DESKTOP_MAX_FILE_BYTES as u64) as usize).saturating_add(1));
+    let mut buf = Vec::with_capacity(cap);
     // `take` consumes and drops `file` before `remove_file`, preventing Windows sharing violations.
     let read_res = file
         .take((DESKTOP_MAX_FILE_BYTES as u64) + 1)

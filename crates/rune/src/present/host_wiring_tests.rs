@@ -222,6 +222,7 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         hit_slot: 0,
         wheel_slot: 0,
         help_slot: 0,
+        drop_slot: 0,
         overlay_slot: 0,
         overlay_occluders: Vec::new(),
         occluders_overflowed: false,

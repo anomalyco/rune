@@ -326,14 +326,20 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
         };
         let mut positions: Vec<_> = places.iter().map(|&(col, _)| f32::from(col) * cw).collect();
         w.set_run_bounds(&mut run, bounds, &mut positions, false);
-        run.set_character_lengths(text.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+        let mut lengths = Vec::with_capacity(places.len());
+        let mut starts = Vec::new();
+        let mut prev_ws = true;
+        for (idx, ch) in text.chars().enumerate() {
+            lengths.push(ch.len_utf8() as u8);
+            let ws = ch.is_whitespace();
+            if !ws && prev_ws {
+                starts.push(idx.min(255) as u8);
+            }
+            prev_ws = ws;
+        }
+        run.set_character_lengths(lengths);
         run.set_character_positions(positions);
         run.set_character_widths(places.iter().map(|&(_, span)| f32::from(span) * cw).collect::<Vec<_>>());
-        let chars: Vec<char> = text.chars().collect();
-        let starts: Vec<u8> = (0..chars.len())
-            .filter(|&c| !chars[c].is_whitespace() && (c == 0 || chars[c - 1].is_whitespace()))
-            .map(|c| c.min(255) as u8)
-            .collect();
         run.set_word_starts(starts);
         let id = line_id(n.id, k);
         // The cursor's cell is the caret, so a reader follows typing and output.

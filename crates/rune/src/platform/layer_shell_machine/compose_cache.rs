@@ -128,14 +128,14 @@ impl<T: Clone, S: Send + 'static> ComposePool<T, S> {
             let Ok(mut state) = self.in_flight[idx].shared.0.try_lock() else { idx += 1; continue; };
             match &*state {
                 JobState::Running => { drop(state); idx += 1; }
-                JobState::Empty => { drop(state); self.in_flight.remove(idx); }
+                JobState::Empty => { drop(state); self.in_flight.swap_remove(idx); }
                 JobState::Done(compiled) => {
                     if matches!(compiled, Compiled::Miss) && self.in_flight[idx].locale != "C" && !self.cache.contains("C") {
                         drop(state); idx += 1; continue;
                     }
                     let taken = std::mem::replace(&mut *state, JobState::Empty);
                     drop(state);
-                    let job = self.in_flight.remove(idx);
+                    let job = self.in_flight.swap_remove(idx);
                     if let JobState::Done(compiled) = taken {
                         let _ = self.cache.apply_compiled(&job.locale, compiled.map(into_table), || None);
                     }
@@ -176,12 +176,12 @@ impl<T: Clone, S: Send + 'static> ComposePool<T, S> {
                 JobState::Done(_) => {
                     let taken = std::mem::replace(&mut *state, JobState::Empty);
                     drop(state);
-                    let job = self.in_flight.remove(pos);
+                    let job = self.in_flight.swap_remove(pos);
                     if let JobState::Done(compiled) = taken {
                         return Lookup::Ready(self.cache.apply_compiled(&job.locale, compiled.map(&into_table), || sync_compile("C")));
                     }
                 }
-                JobState::Empty => { drop(state); self.in_flight.remove(pos); }
+                JobState::Empty => { drop(state); self.in_flight.swap_remove(pos); }
             }
         }
         if self.warm(locale, &into_table, compile_worker) { Lookup::Pending }
@@ -192,7 +192,7 @@ impl<T: Clone, S: Send + 'static> ComposePool<T, S> {
         self.sweep_ready(&into_table);
         if let Some(cached) = self.cache.get(locale) { return cached; }
         if let Some(pos) = self.in_flight.iter().position(|j| j.locale == locale) {
-            let job = self.in_flight.remove(pos);
+            let job = self.in_flight.swap_remove(pos);
             let mut state = job.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             while matches!(*state, JobState::Running) {
                 state = job.shared.1.wait(state).unwrap_or_else(|e| e.into_inner());

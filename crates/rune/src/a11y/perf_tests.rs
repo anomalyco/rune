@@ -16,7 +16,7 @@ use super::key_index::Relations;
 use super::tests_support::ak_node;
 use super::throttle::{self, Effect, Event, SYNC_INTERVAL, State};
 use crate::edit::TextEdit;
-use crate::{Align, Cx, El, Env, Link, LiveRegion, Runtime, ScrollSpec, Side, TouchPhase, Transition, col, el, rich, row, text, text_input};
+use crate::{Align, Cx, El, Env, Link, LiveRegion, Runtime, ScrollSpec, Side, TextStyle, TouchPhase, Transition, col, el, rich, row, text, text_input};
 
 /// Scrolls `key` to `(x, y)` without triggering a commit, exercising the `scrolled_only` and
 /// non-urgent desktop pacing paths (unlike `Action::SetScrollOffset`, which marks the view dirty).
@@ -422,58 +422,58 @@ fn desktop_throttle_state_machine_paces_motion_and_flushes_urgent_and_settle() {
     assert_eq!(state.deadline(), None);
 
     // At rest: always syncs immediately.
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t0, motion: false, urgent: false }).into_iter().collect();
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t0, motion: false, streaming: false, urgent: false }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
     assert_eq!(state, State::Rest);
     assert_eq!(state.deadline(), None);
 
     // First motion frame syncs immediately and enters Cooldown.
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t0, motion: true, urgent: false }).into_iter().collect();
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t0, motion: true, streaming: false, urgent: false }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
     assert_eq!(state, State::Cooldown { last_sync: t0 });
     assert_eq!(state.deadline(), None);
 
     // Non-urgent frame inside cooldown enters Holding with deadline = t0 + SYNC_INTERVAL.
     let t1 = t0 + Duration::from_millis(16);
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t1, motion: true, urgent: false }).into_iter().collect();
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t1, motion: true, streaming: false, urgent: false }).into_iter().collect();
     assert!(fx.is_empty());
     assert_eq!(state.deadline(), Some(t0 + SYNC_INTERVAL));
 
     // Another non-urgent frame inside cooldown stays Holding with the original deadline.
     let t2 = t0 + Duration::from_millis(32);
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t2, motion: true, urgent: false }).into_iter().collect();
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t2, motion: true, streaming: false, urgent: false }).into_iter().collect();
     assert!(fx.is_empty());
     assert_eq!(state.deadline(), Some(t0 + SYNC_INTERVAL));
 
     // Urgent frame inside cooldown flushes immediately and resets deadline to None.
     let t3 = t0 + Duration::from_millis(40);
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t3, motion: true, urgent: true }).into_iter().collect();
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t3, motion: true, streaming: false, urgent: true }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
     assert_eq!(state, State::Cooldown { last_sync: t3 });
     assert_eq!(state.deadline(), None);
 
     // Enter Holding again and reach deadline: flushes once, then deadline clears (no idle spin).
     let t4 = t3 + Duration::from_millis(16);
-    assert!(throttle::step(&mut state, Event::Turn { now: t4, motion: true, urgent: false }).is_empty());
+    assert!(throttle::step(&mut state, Event::Turn { now: t4, motion: true, streaming: false, urgent: false }).is_empty());
     let due = state.deadline().expect("holding deadline");
     assert_eq!(due, t3 + SYNC_INTERVAL);
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: due, motion: true, urgent: false }).into_iter().collect();
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: due, motion: true, streaming: false, urgent: false }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
     assert_eq!(state, State::Cooldown { last_sync: due });
     assert_eq!(state.deadline(), None);
 
     // Enter Holding and settle (`motion == false`): flushes immediately and returns to Rest.
     let t5 = due + Duration::from_millis(10);
-    assert!(throttle::step(&mut state, Event::Turn { now: t5, motion: true, urgent: false }).is_empty());
+    assert!(throttle::step(&mut state, Event::Turn { now: t5, motion: true, streaming: false, urgent: false }).is_empty());
     assert!(state.deadline().is_some());
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t5 + Duration::from_millis(8), motion: false, urgent: false }).into_iter().collect();
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t5 + Duration::from_millis(8), motion: false, streaming: false, urgent: false }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
     assert_eq!(state, State::Rest);
     assert_eq!(state.deadline(), None);
 
     // Reset clears Holding deadline cleanly.
-    assert!(!throttle::step(&mut state, Event::Turn { now: t5, motion: true, urgent: false }).is_empty());
-    assert!(throttle::step(&mut state, Event::Turn { now: t5 + Duration::from_millis(8), motion: true, urgent: false }).is_empty());
+    assert!(!throttle::step(&mut state, Event::Turn { now: t5, motion: true, streaming: false, urgent: false }).is_empty());
+    assert!(throttle::step(&mut state, Event::Turn { now: t5 + Duration::from_millis(8), motion: true, streaming: false, urgent: false }).is_empty());
     assert!(state.deadline().is_some());
     state.reset();
     assert_eq!(state, State::Rest);
@@ -682,4 +682,222 @@ fn stamp_watches_only_inputs_paragraphs_and_positioned_text() {
     rt.frame(0.0);
     assert!(rt.a11y_update().is_some());
     assert_eq!(rt.core().a11y_stamp_nodes_len(), 1);
+}
+
+#[test]
+fn desktop_throttle_streaming_paces_to_80ms_and_flushes_urgent_input_modal_announce_and_settle() {
+    let t0 = crate::time::now();
+    let mut state = State::default();
+
+    // Streaming without scroll/drag motion enters Cooldown on the first frame, holds inside 80 ms,
+    // bypasses immediately on urgent input, flushes at deadline, and settles immediately.
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t0, motion: false, streaming: true, urgent: false }).into_iter().collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(state, State::Cooldown { last_sync: t0 });
+
+    let t1 = t0 + Duration::from_millis(6);
+    assert!(throttle::step(&mut state, Event::Turn { now: t1, motion: false, streaming: true, urgent: false }).is_empty());
+    assert_eq!(state.deadline(), Some(t0 + SYNC_INTERVAL));
+
+    let t2 = t0 + Duration::from_millis(18);
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t2, motion: false, streaming: true, urgent: true }).into_iter().collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(state, State::Cooldown { last_sync: t2 });
+    assert_eq!(state.deadline(), None);
+
+    let t3 = t2 + Duration::from_millis(6);
+    assert!(throttle::step(&mut state, Event::Turn { now: t3, motion: false, streaming: true, urgent: false }).is_empty());
+    let due = state.deadline().expect("streaming holding deadline");
+    assert_eq!(due, t2 + SYNC_INTERVAL);
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: due, motion: false, streaming: true, urgent: false }).into_iter().collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(state.deadline(), None);
+
+    let t4 = due + Duration::from_millis(6);
+    assert!(throttle::step(&mut state, Event::Turn { now: t4, motion: false, streaming: true, urgent: false }).is_empty());
+    assert!(state.deadline().is_some());
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t4 + Duration::from_millis(6), motion: false, streaming: false, urgent: false }).into_iter().collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(state, State::Rest);
+    assert_eq!(state.deadline(), None);
+
+    // End-to-end runtime verification with streaming text reveal, input, focus, announce, modal, and settle.
+    struct StreamApp {
+        content: String,
+        clicks: u32,
+        modal_open: bool,
+    }
+    fn view(s: &StreamApp, _: &mut Cx<StreamApp>) -> El {
+        let mut root = col().key("root").size(320.0, 240.0)
+            .child(
+                text(s.content.clone())
+                    .key("stream")
+                    .w_full()
+                    .wrap()
+                    .font(TextStyle::new(14.0, 400.0))
+                    .reveal(0.25),
+            )
+            .child(
+                el().key("stop-btn")
+                    .role("button")
+                    .label(format!("Stop {}", s.clicks))
+                    .size(120.0, 32.0)
+                    .focusable(true)
+                    .on_press(|s: &mut StreamApp| s.clicks += 1),
+            )
+            .child(
+                el().key("other-btn")
+                    .role("button")
+                    .label("Other")
+                    .size(120.0, 32.0)
+                    .focusable(true)
+                    .on_press(|_: &mut StreamApp| {}),
+            );
+        if s.modal_open {
+            root = root.child(
+                el().key("sheet")
+                    .role("dialog")
+                    .label("Confirm")
+                    .size(200.0, 120.0)
+                    .modal(true, |s: &mut StreamApp| s.modal_open = false),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        StreamApp { content: "start".to_owned(), clicks: 0, modal_open: false },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "Stream");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
+
+    // First streaming token commits with DIRTY + AnimSource::REVEAL: syncs immediately (Rest -> Cooldown).
+    rt.update(|s, _| s.content.push_str(" alpha beta"));
+    rt.frame(1.0 / 120.0);
+    assert!(rt.core().a11y_streaming_active(), "reveal must arm streaming pacing");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
+    assert_eq!(throttle.deadline(), None);
+
+    // Follow-up streaming commits within 80 ms coalesce in Holding with deadline = t0 + SYNC_INTERVAL.
+    rt.update(|s, _| s.content.push_str(" gamma delta"));
+    rt.frame(1.0 / 120.0);
+    assert!(rt.core().a11y_streaming_active());
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(12)).is_none());
+    assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
+
+    rt.update(|s, _| s.content.push_str(" epsilon zeta"));
+    rt.frame(1.0 / 120.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(24)).is_none());
+    assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
+
+    // Reaching the 80 ms deadline flushes the coalesced tokens and clears the deadline.
+    let t_due = t0 + SYNC_INTERVAL;
+    let flushed = link.update_paced(rt.core_mut(), &mut throttle, t_due).expect("deadline flushes trailing tokens");
+    assert!(ak_node(&flushed, "stream").1.value().unwrap_or("").contains("zeta"));
+    assert_eq!(throttle.deadline(), None);
+
+    // Urgent user input (CommitWhy::INPUT) during streaming flushes immediately inside cooldown.
+    rt.update(|s, _| s.content.push_str(" eta theta"));
+    rt.frame(1.0 / 120.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_due + Duration::from_millis(12)).is_none());
+    let btn_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("stop-btn")).expect("stop-btn").rect;
+    let (bx, by) = (btn_rect[0] + btn_rect[2] * 0.5, btn_rect[1] + btn_rect[3] * 0.5);
+    rt.pointer_move(bx, by);
+    rt.frame(1.0 / 120.0);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.clicks, 1);
+    let t_input = t_due + Duration::from_millis(20);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_input).is_some(),
+        "CommitWhy::INPUT must bypass streaming throttle immediately",
+    );
+    assert_eq!(throttle.deadline(), None);
+
+    // Focus move during streaming flushes immediately inside cooldown.
+    rt.update(|s, _| s.content.push_str(" iota kappa"));
+    rt.frame(1.0 / 120.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_input + Duration::from_millis(10)).is_none());
+    let _ = rt.update_if(|_, tx| { tx.focus("other-btn", true); false });
+    rt.frame(1.0 / 120.0);
+    let t_focus = t_input + Duration::from_millis(18);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_focus).is_some(),
+        "focus change must bypass streaming throttle immediately",
+    );
+
+    // Tx::announce during streaming flushes immediately inside cooldown.
+    rt.update(|s, _| s.content.push_str(" lambda mu"));
+    rt.frame(1.0 / 120.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_focus + Duration::from_millis(10)).is_none());
+    let _ = rt.update_if(|_, tx| { tx.announce("Done", LiveRegion::Polite); false });
+    rt.frame(1.0 / 120.0);
+    let t_ann = t_focus + Duration::from_millis(18);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_ann).is_some(),
+        "Tx::announce must bypass streaming throttle immediately",
+    );
+
+    // Modal toggle (even via unprompted update) during streaming flushes immediately inside cooldown.
+    rt.update(|s, _| s.content.push_str(" nu xi"));
+    rt.frame(1.0 / 120.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_ann + Duration::from_millis(10)).is_none());
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 120.0);
+    let t_modal = t_ann + Duration::from_millis(18);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_modal).is_some(),
+        "modal open must bypass streaming throttle immediately",
+    );
+    rt.update(|s, _| s.modal_open = false);
+    rt.frame(1.0 / 120.0);
+    let t_close = t_modal + Duration::from_millis(10);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_close).is_some(),
+        "modal close must bypass streaming throttle immediately",
+    );
+
+    // Stream settle flushes held trailing tokens immediately before the 80 ms deadline.
+    rt.update(|s, _| s.content.push_str(" omega final"));
+    rt.frame(1.0 / 120.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_close + Duration::from_millis(10)).is_none());
+    assert!(throttle.deadline().is_some());
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+        if !rt.core().a11y_streaming_active() {
+            break;
+        }
+    }
+    assert!(!rt.core().a11y_streaming_active(), "stream reveal must settle");
+    let settled = link
+        .update_paced(rt.core_mut(), &mut throttle, t_close + Duration::from_millis(24))
+        .expect("stream settle must flush held tokens immediately");
+    assert!(ak_node(&settled, "stream").1.value().unwrap_or("").contains("final"));
+    assert_eq!(throttle, State::Rest);
+    assert_eq!(throttle.deadline(), None);
+}
+
+#[test]
+fn modal_signature_never_collides_with_zero_and_distinguishes_scoped_vs_window_modals() {
+    use crate::runtime::semantic::hash_modal_layers;
+
+    assert_eq!(hash_modal_layers(std::iter::empty()), 0);
+    let win_32 = hash_modal_layers([(32u64, None)].into_iter());
+    let scoped_32 = hash_modal_layers([(32u64, Some(7u64))].into_iter());
+    let scoped_32_zero = hash_modal_layers([(32u64, Some(0u64))].into_iter());
+    assert_ne!(win_32, 0, "single modal NodeId(32) must never collide with inactive 0");
+    assert_ne!(scoped_32, 0);
+    assert_ne!(win_32, scoped_32, "window modal and scoped modal must differ");
+    assert_ne!(win_32, scoped_32_zero, "scoped modal with host 0 must still differ from window modal");
+    for id in 0u64..256 {
+        assert_ne!(hash_modal_layers([(id, None)].into_iter()), 0, "NodeId({id}) collided with 0");
+    }
 }

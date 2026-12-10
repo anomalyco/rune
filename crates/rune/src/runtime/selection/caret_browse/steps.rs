@@ -8,17 +8,6 @@ use crate::runtime::RuntimeCore;
 use crate::runtime::selectable::virtual_selection::EndRef;
 use crate::text::TextLayout;
 
-fn nearest_x(
-    nodes: &[crate::runtime::Node],
-    goal_x: f32,
-    iter: impl Iterator<Item = usize>,
-) -> Option<usize> {
-    iter.min_by(|&a, &b| {
-        let (ra, rb) = (nodes[a].target, nodes[b].target);
-        horiz_dist(ra[0], ra[2], goal_x).total_cmp(&horiz_dist(rb[0], rb[2], goal_x))
-    })
-}
-
 impl RuntimeCore {
 
     /// Plain Left/Right collapse of a non-empty selection to its start or end edge.
@@ -343,41 +332,46 @@ impl RuntimeCore {
         let target_y = cur_y + if down { page_h } else { -page_h };
 
         let nodes = &self.tree.nodes;
-        let chosen = if let Some(hit) = nearest_x(
-            nodes,
-            goal_x,
-            texts.iter().copied().filter(|&j| {
+        let cmp_x = |&a: &usize, &b: &usize| {
+            let (ra, rb) = (nodes[a].target, nodes[b].target);
+            horiz_dist(ra[0], ra[2], goal_x).total_cmp(&horiz_dist(rb[0], rb[2], goal_x))
+        };
+        let chosen = if let Some(hit) = texts
+            .iter()
+            .copied()
+            .filter(|&j| {
                 let r = nodes[j].target;
                 target_y >= r[1] && target_y <= r[3]
-            }),
-        ) {
+            })
+            .min_by(cmp_x)
+        {
             hit
         } else if down {
             if let Some(first_below) = texts.iter().copied().find(|&j| nodes[j].target[1] > target_y) {
                 let top = nodes[first_below].target[1];
-                nearest_x(
-                    nodes,
-                    goal_x,
-                    texts.iter().copied().filter(|&j| {
+                texts
+                    .iter()
+                    .copied()
+                    .filter(|&j| {
                         let y = nodes[j].target[1];
                         y > target_y && y < top + 2.0
-                    }),
-                )
-                .unwrap_or(first_below)
+                    })
+                    .min_by(cmp_x)
+                    .unwrap_or(first_below)
             } else {
                 last_text
             }
-        } else if let Some(last_above) = texts.iter().copied().rev().find(|&j| nodes[j].target[3] < target_y) {
+        } else if let Some(last_above) = texts.iter().rev().copied().find(|&j| nodes[j].target[3] < target_y) {
             let bottom = nodes[last_above].target[3];
-            nearest_x(
-                nodes,
-                goal_x,
-                texts.iter().copied().filter(|&j| {
+            texts
+                .iter()
+                .copied()
+                .filter(|&j| {
                     let y = nodes[j].target[3];
                     y < target_y && y > bottom - 2.0
-                }),
-            )
-            .unwrap_or(last_above)
+                })
+                .min_by(cmp_x)
+                .unwrap_or(last_above)
         } else {
             texts[0]
         };

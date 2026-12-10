@@ -577,7 +577,15 @@ pub(crate) fn reduced_motion() -> bool { false }
 
 /// `RUNE_INCREASE_CONTRAST=1`: [`increased_contrast_with`] on, for captures and checks.
 pub(crate) fn increased_contrast_preset() -> bool {
-    std::env::var_os("RUNE_INCREASE_CONTRAST").is_some_and(|v| v == "1")
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("RUNE_INCREASE_CONTRAST").is_some_and(|v| v == "1"))
+    }
+    #[cfg(test)]
+    {
+        std::env::var_os("RUNE_INCREASE_CONTRAST").is_some_and(|v| v == "1")
+    }
 }
 
 /// Whether the system asks apps for more contrast: macOS/iOS Increase Contrast (Accessibility >

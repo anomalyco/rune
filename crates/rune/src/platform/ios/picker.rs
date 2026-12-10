@@ -614,10 +614,10 @@ struct TempPhotoProvider {
 impl crate::file_dialog::FileHandleProvider for TempPhotoProvider {
     fn reader(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
         let file = std::fs::File::open(&self.temp.path)?;
-        Ok(Box::new(ScopedTempReader {
+        Ok(Box::new(std::io::BufReader::new(ScopedTempReader {
             file,
             _temp: std::sync::Arc::clone(&self.temp),
-        }))
+        })))
     }
 
     fn mime(&self) -> Option<&str> {
