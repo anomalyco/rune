@@ -211,11 +211,17 @@ pub(crate) fn weight(weights: [f32; 4], v: Value<'_>) -> Result<f32, String> {
         Value::Str("semibold") => Ok(weights[2]),
         Value::Str("bold") => Ok(weights[3]),
         Value::Num(n) if n.is_finite() && n > 0.0 => Ok(n as f32),
-        other => Err(format!(
-            "weight must be regular, medium, semibold, bold, or a positive number, got {}",
-            name(other)
-        )),
+        other => Err(bad_weight(other)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn bad_weight(other: Value<'_>) -> String {
+    format!(
+        "weight must be regular, medium, semibold, bold, or a positive number, got {}",
+        name(other)
+    )
 }
 
 pub(crate) fn parse_cursor(s: &str) -> Result<rune::Cursor, String> {
@@ -245,8 +251,14 @@ pub(crate) fn parse_cursor(s: &str) -> Result<rune::Cursor, String> {
         "zoom-in" => rune::Cursor::ZoomIn,
         "zoom-out" => rune::Cursor::ZoomOut,
         "wait" => rune::Cursor::Wait,
-        other => return Err(format!("unknown cursor {other}")),
+        other => return Err(unknown_cursor(other)),
     })
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_cursor(other: &str) -> String {
+    format!("unknown cursor {other}")
 }
 
 pub(crate) fn format_num(n: f64) -> String {

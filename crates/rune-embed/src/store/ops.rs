@@ -75,7 +75,8 @@ impl TreeStore {
         }
         let node = self.existing_mut(id)?;
         if stale_value {
-            clean.value = node.props.value.clone();
+            // Reuses `clean.value`'s existing `String` buffer when both sides hold a value.
+            clean.value.clone_from(&node.props.value);
             clean.ack_seq = node.props.ack_seq;
         }
         let props_changed = node.props != clean;

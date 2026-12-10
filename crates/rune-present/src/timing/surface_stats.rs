@@ -256,7 +256,8 @@ fn step(spin: &mut Spin, event: Rolled) -> Effects<SpinEffect> {
 #[cfg(not(target_arch = "wasm32"))]
 impl SurfaceMeter {
     pub fn new(name: &str, shared: Arc<Mutex<SurfaceStats>>) -> Self {
-        rune_core::sync::lock_unpoisoned(&shared).name = name.to_owned();
+        // Reuses the shared stats' existing `name` buffer (a renamed or re-created meter).
+        name.clone_into(&mut rune_core::sync::lock_unpoisoned(&shared).name);
         Self {
             totals: SurfaceCounts::default(),
             base: SurfaceCounts::default(),

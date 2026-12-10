@@ -67,6 +67,13 @@ fn unkeyed_row_key(i: usize) -> Cow<'static, str> {
     }
 }
 
+/// `i` as an `Rc<str>` key: small indices copy straight from the static decimal table into one
+/// exact-size `Rc` allocation instead of formatting a temporary `String` first.
+#[inline]
+fn index_rc(i: usize) -> Rc<str> {
+    Rc::from(&*unkeyed_row_key(i))
+}
+
 #[derive(Clone)]
 pub(crate) struct Spec {
     pub(crate) count: usize,
@@ -339,7 +346,7 @@ fn cached_row_key(
         return cached;
     }
     if i >= count {
-        return Rc::from(i.to_string());
+        return index_rc(i);
     }
     let start = (i / ROW_KEY_BATCH) * ROW_KEY_BATCH;
     let end = (start + ROW_KEY_BATCH).min(count);
@@ -367,9 +374,9 @@ fn cached_row_key(
                     map.insert(idx, rc);
                 }
             }
-            target.unwrap_or_else(|| Rc::from(i.to_string()))
+            target.unwrap_or_else(|| index_rc(i))
         }
-        None => Rc::from(i.to_string()),
+        None => index_rc(i),
     }
 }
 

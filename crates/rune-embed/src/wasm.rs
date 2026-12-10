@@ -8,7 +8,7 @@ use crate::host::{EmbedHandle, EmbedOptions, mount_canvas};
 use crate::json::{
     encode_event_json, encode_events_json, parse_command_json, parse_patch_json, parse_tree_json,
 };
-use crate::types::NodeId;
+use crate::types::{NodeId, PatchError};
 
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
@@ -66,14 +66,14 @@ impl JsEmbedHost {
 
     /// Replaces the entire retained element tree from a JSON-encoded `TreeSpec`.
     pub fn send_tree(&self, tree_json: &str) -> Result<(), JsValue> {
-        let tree = parse_tree_json(tree_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let tree = parse_tree_json(tree_json).map_err(patch_err_to_js)?;
         self.handle.replace_tree(tree);
         Ok(())
     }
 
     /// Applies an incremental JSON-encoded `Patch` (`{"ops":[...]}`).
     pub fn apply_patch(&self, patch_json: &str) -> Result<(), JsValue> {
-        let patch = parse_patch_json(patch_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let patch = parse_patch_json(patch_json).map_err(patch_err_to_js)?;
         self.handle.apply_patch(patch);
         Ok(())
     }
@@ -82,8 +82,7 @@ impl JsEmbedHost {
     ///
     /// Returns `false` when the command was `{"cmd":"unmount"}`.
     pub fn dispatch(&self, command_json: &str) -> Result<bool, JsValue> {
-        let cmd =
-            parse_command_json(command_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let cmd = parse_command_json(command_json).map_err(patch_err_to_js)?;
         Ok(self.handle.dispatch(cmd))
     }
 
@@ -98,7 +97,7 @@ impl JsEmbedHost {
     /// Drains buffered events as a JSON array string (`[...]`).
     pub fn drain_events(&self) -> Result<String, JsValue> {
         let events = self.handle.drain_events();
-        encode_events_json(&events).map_err(|e| JsValue::from_str(&e.to_string()))
+        encode_events_json(&events).map_err(patch_err_to_js)
     }
 
     /// Number of buffered events dropped after hitting the queue capacity.
@@ -115,6 +114,14 @@ impl JsEmbedHost {
     pub fn unmount(&self) {
         self.handle.unmount();
     }
+}
+
+/// Converts a codec failure into a JS exception string, kept out of line so the hot
+/// `send_tree` / `apply_patch` / `dispatch` / `drain_events` bodies stay small.
+#[cold]
+#[inline(never)]
+fn patch_err_to_js(e: PatchError) -> JsValue {
+    JsValue::from_str(&e.to_string())
 }
 
 impl Drop for JsEmbedHost {
