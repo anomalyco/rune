@@ -164,7 +164,7 @@ pub(super) fn parse_gradient_track(
     };
 
     if stops_keyframes.len() <= 1 && start_track.is_constant() && end_track.is_constant() {
-        let stops = stops_keyframes.first().map(|(_, s, _)| s.as_slice()).unwrap_or(&[]);
+        let stops = stops_keyframes.first().map_or(&[][..], |(_, s, _)| s.as_slice());
         let stop_units = stop_heap_units(stops.len());
         if stop_units > 0 {
             ctx.count_keyframes(stop_units)?;

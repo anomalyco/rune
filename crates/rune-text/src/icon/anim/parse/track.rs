@@ -143,7 +143,7 @@ pub(super) fn parse_track(tag: &str, attrs: &[(&str, &str)], target: u16, stack:
         if attr_name != "transform" {
             return None;
         }
-        let kind = match find_attr(attrs, "type").map(str::trim).unwrap_or("translate") {
+        let kind = match find_attr(attrs, "type").map_or("translate", str::trim) {
             "translate" => TransformKind::Translate,
             "scale" => TransformKind::Scale,
             "rotate" => TransformKind::Rotate,
