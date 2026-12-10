@@ -55,6 +55,27 @@ impl std::fmt::Debug for PointSize {
 #[cfg(any(not(target_arch = "wasm32"), feature = "png", test))]
 pub(super) const MAX_PNG_SIDE: u32 = 8192;
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cold]
+#[inline(never)]
+fn invalid_png(e: &dyn std::fmt::Display) -> TrayError {
+    TrayError::Backend(format!("invalid tray icon PNG: {e}"))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cold]
+#[inline(never)]
+fn dimensions_too_large(w: u32, h: u32) -> TrayError {
+    TrayError::Backend(format!("tray icon dimensions {w}x{h} exceed maximum side {MAX_PNG_SIDE}"))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cold]
+#[inline(never)]
+fn target_too_large(size_px: u32) -> TrayError {
+    TrayError::Backend(format!("tray icon target size {size_px} exceeds maximum side {MAX_PNG_SIDE}"))
+}
+
 /// Computes the target `(width, height)` that fits `(width, height)` inside a `size_px × size_px`
 /// box while preserving aspect ratio, scaling the longest side to `size_px` and clamping the
 /// shorter side to at least 1 pixel.
@@ -140,16 +161,13 @@ impl TrayIcon {
     pub fn from_png(bytes: &[u8]) -> Result<Self, TrayError> {
         #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
         {
-            let rgba = crate::image::png_rgba8(bytes)
-                .map_err(|e| TrayError::Backend(format!("invalid tray icon PNG: {e}")))?;
+            let rgba = crate::image::png_rgba8(bytes).map_err(|e| invalid_png(&e))?;
             let (w, h) = rgba.dimensions();
             if w == 0 || h == 0 {
                 return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
             }
             if w > MAX_PNG_SIDE || h > MAX_PNG_SIDE {
-                return Err(TrayError::Backend(format!(
-                    "tray icon dimensions {w}x{h} exceed maximum side {MAX_PNG_SIDE}"
-                )));
+                return Err(dimensions_too_large(w, h));
             }
             Ok(Self::rgba(w, h, rgba.into_raw()))
         }
@@ -187,9 +205,7 @@ impl TrayIcon {
                 return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
             }
             if size_px > MAX_PNG_SIDE {
-                return Err(TrayError::Backend(format!(
-                    "tray icon target size {size_px} exceeds maximum side {MAX_PNG_SIDE}"
-                )));
+                return Err(target_too_large(size_px));
             }
             let icon = Self::from_png(bytes)?;
             let (dst_w, dst_h) = scaled_icon_size(icon.width, icon.height, size_px);
@@ -243,6 +259,7 @@ impl TrayIcon {
     /// # let _ = icon;
     /// ```
     pub fn with_representation(mut self, other: TrayIcon) -> Self {
+        self.variants.reserve(1 + other.variants.len());
         self.variants.push(TrayBitmap {
             width: other.width,
             height: other.height,
