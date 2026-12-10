@@ -4,11 +4,8 @@
 
 #![allow(unsafe_code)]
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(target_os = "android")]
 use std::ffi::c_void;
-
-#[cfg(target_vendor = "apple")]
-use std::sync::OnceLock;
 use std::sync::Arc;
 
 use crate::compose::Compositor;
@@ -17,42 +14,17 @@ use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire};
 use crate::platform::embed_frame::{self, EmbedDamage, EmbedDamageTarget, EmbedSurface, EmbedSurfaceEvent, EmbedSurfaceHealth, FrameSummary};
 use crate::render::{Gpu, Renderer};
-use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore, Waker};
+use crate::runtime::{AppDriver, Runtime, RuntimeCore, Waker};
+#[cfg(any(target_os = "android", desktop_embed))]
+use crate::runtime::Env;
 use crate::time::Instant;
+#[cfg(any(target_os = "android", desktop_embed))]
 use crate::tooling::AppSpec;
-#[cfg(any(target_vendor = "apple", desktop_embed))]
+#[cfg(desktop_embed)]
 use crate::tooling::runtime_for;
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(target_os = "android")]
 use crate::tooling::runtime_for_configured;
 use crate::window::Missed;
-
-#[cfg(target_vendor = "apple")]
-static SHARED_GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
-
-#[cfg(target_vendor = "apple")]
-fn shared_gpu() -> Result<Arc<Gpu>, String> {
-    SHARED_GPU
-        .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
-        .clone()
-}
-
-/// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a
-/// background thread so the first embedded `LayerHost` opens without shader-compile latency.
-///
-/// Safe and cheap to call multiple times (only the first call starts background work). On iOS,
-/// `App::run` calls this automatically before `UIApplicationMain` unless skipped by
-/// `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or `App::with_gpu`.
-#[cfg(target_vendor = "apple")]
-pub fn prewarm() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
-        std::thread::Builder::new().name("rune-embed-prewarm".into()).spawn(|| {
-            if let Ok(gpu) = shared_gpu() {
-                Renderer::try_new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm).ok();
-            }
-        }).ok();
-    });
-}
 
 /// Warms the shared Android GPU device (without a surface) and compiles the default `Rgba8Unorm`
 /// renderer on a background thread so the first Android page or embedded `LayerHost` avoids
@@ -110,6 +82,7 @@ struct LayerHostCore {
     damage: EmbedDamage,
     clock: FrameClock,
     suspended: bool,
+    transparent: bool,
     wide_color: bool,
     wide_color_blend: crate::WideColorBlend,
     surface_health: EmbedSurfaceHealth,
@@ -129,18 +102,30 @@ impl LayerHostCore {
         requested_srgb_blend: bool,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
+        transparent: bool,
         unsupported_msg: &'static str,
-    ) -> Result<(wgpu::SurfaceConfiguration, embed_frame::EmbedViewport, bool), String> {
+    ) -> Result<(wgpu::SurfaceConfiguration, embed_frame::EmbedViewport, bool), EmbedError> {
         let vp = embed_frame::sanitize_embed_viewport(viewport, scale, gpu.device.limits().max_texture_dimension_2d);
-        let (config, _) = crate::window::surface_config_with_blend(
+        let (mut config, _) = crate::window::surface_config_with_blend(
             surface, &gpu.adapter, vp.px, requested_srgb_blend, false, wide_color, wide_color_blend, true,
         )
-        .ok_or_else(|| unsupported_msg.to_owned())?;
-        crate::window::configure(surface, gpu, &config)?;
+        .ok_or_else(|| EmbedError::Surface(unsupported_msg.to_owned()))?;
+        #[cfg(target_vendor = "apple")]
+        {
+            let caps = surface.get_capabilities(&gpu.adapter);
+            config.alpha_mode = select_embed_alpha_mode(transparent, &caps.alpha_modes)?;
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        if transparent {
+            let caps = surface.get_capabilities(&gpu.adapter);
+            config.alpha_mode = select_embed_alpha_mode(true, &caps.alpha_modes)?;
+        }
+        crate::window::configure(surface, gpu, &config).map_err(EmbedError::Surface)?;
         let srgb_blend = crate::window::effective_srgb_blend_for_config(&config, requested_srgb_blend);
         Ok((config, vp, srgb_blend))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_from_configured(
         gpu: Arc<Gpu>,
         surface: wgpu::Surface<'static>,
@@ -149,15 +134,16 @@ impl LayerHostCore {
         srgb_blend: bool,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
-    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
+        transparent: bool,
+    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         let target_format = crate::window::blend_target(config.format, srgb_blend);
         #[cfg(target_os = "android")]
         let mut renderer = match crate::platform::android::prewarm::take_renderer(&gpu, target_format) {
             Some(prewarmed) => prewarmed,
-            None => Renderer::try_new(&gpu.device, target_format)?,
+            None => Renderer::try_new(&gpu.device, target_format).map_err(EmbedError::Surface)?,
         };
         #[cfg(not(target_os = "android"))]
-        let mut renderer = Renderer::try_new(&gpu.device, target_format)?;
+        let mut renderer = Renderer::try_new(&gpu.device, target_format).map_err(EmbedError::Surface)?;
         renderer.attach_gpu(&gpu);
         renderer.set_srgb_blend(srgb_blend);
         let now = crate::time::now();
@@ -168,6 +154,7 @@ impl LayerHostCore {
             damage: EmbedDamage::default(),
             clock: FrameClock::new(now),
             suspended: vp.suspended,
+            transparent,
             wide_color,
             wide_color_blend,
             surface_health: EmbedSurfaceHealth::default(),
@@ -187,7 +174,8 @@ impl LayerHostCore {
         scale: f32,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
-    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
+        transparent: bool,
+    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         let (config, vp, srgb_blend) = Self::configure_embed_surface(
             &gpu,
             &surface,
@@ -196,42 +184,11 @@ impl LayerHostCore {
             true,
             wide_color,
             wide_color_blend,
+            transparent,
             "embedded native surface has no supported wgpu surface configuration",
         )?;
-        Self::finish_from_configured(gpu, surface, config, vp, srgb_blend, wide_color, wide_color_blend)
+        Self::finish_from_configured(gpu, surface, config, vp, srgb_blend, wide_color, wide_color_blend, transparent)
     }
-
-    #[cfg(all(test, target_os = "macos"))]
-    unsafe fn from_core_animation_layer(
-        layer: *mut c_void,
-        viewport: (f32, f32),
-        scale: f32,
-    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
-        // SAFETY: caller upholds `from_core_animation_layer_with`'s safety contract.
-        unsafe { Self::from_core_animation_layer_with(layer, viewport, scale, false, crate::WideColorBlend::Linear) }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    unsafe fn from_core_animation_layer_with(
-        layer: *mut c_void,
-        viewport: (f32, f32),
-        scale: f32,
-        wide_color: bool,
-        wide_color_blend: crate::WideColorBlend,
-    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
-        if layer.is_null() {
-            return Err("null CAMetalLayer pointer".into());
-        }
-        let gpu = shared_gpu()?;
-        // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface on an allowed thread.
-        let surface = unsafe {
-            gpu.instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .map_err(|e| format!("create_surface_unsafe: {e}"))?
-        };
-        Self::from_gpu_and_surface(gpu, surface, viewport, scale, wide_color, wide_color_blend)
-    }
-
 
     /// Readies `rt` for this host. Its blend mode is the runtime's own (sRGB unless the app asked
     /// for `App::srgb_blend(false)`): a surface made for sRGB blending is reconfigured for linear
@@ -239,6 +196,10 @@ impl LayerHostCore {
     fn configure_runtime(&mut self, rt: &mut RuntimeCore, now: Instant) {
         rt.set_os_drag(false);
         rt.set_pointer_lock_supported(false);
+        rt.set_transparent(self.transparent);
+        if self.transparent {
+            rt.set_subpixel_order(crate::text::SubpixelOrder::Flat);
+        }
         rt.wall_start = Some(now);
         rt.frame.set_record_events(false);
         let Some(attached) = &self.surface else { return };
@@ -267,49 +228,33 @@ impl LayerHostCore {
         scale: f32,
         unsupported_msg: &'static str,
     ) -> Result<(), String> {
-        let vp = embed_frame::sanitize_embed_viewport(viewport, scale, self.gpu.device.limits().max_texture_dimension_2d);
-        let ((px_w, px_h), scale) = (vp.px, vp.scale);
         let srgb_blend = rt.srgb_blend();
-        let (config, _) = crate::window::surface_config_with_blend(
-            &surface, &self.gpu.adapter, (px_w, px_h), srgb_blend, false, self.wide_color, self.wide_color_blend, true,
+        let (config, vp, effective_srgb_blend) = Self::configure_embed_surface(
+            &self.gpu,
+            &surface,
+            viewport,
+            scale,
+            srgb_blend,
+            self.wide_color,
+            self.wide_color_blend,
+            self.transparent,
+            unsupported_msg,
         )
-        .ok_or_else(|| unsupported_msg.to_owned())?;
-        crate::window::configure(&surface, &self.gpu, &config)?;
-        let effective_srgb_blend = crate::window::effective_srgb_blend_for_config(&config, srgb_blend);
+        .map_err(String::from)?;
         if effective_srgb_blend != srgb_blend { rt.set_srgb_blend(effective_srgb_blend); }
+        rt.set_transparent(self.transparent);
+        if self.transparent {
+            rt.set_subpixel_order(crate::text::SubpixelOrder::Flat);
+        }
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         self.surface = Some(AttachedSurface { surface, config, #[cfg(target_vendor = "apple")] copy_src: Default::default() });
         self.damage.reset();
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = vp.suspended;
-        rt.set_viewport(vp.logical, scale);
+        rt.set_viewport(vp.logical, vp.scale);
         Ok(())
     }
-
-    #[cfg(target_vendor = "apple")]
-    unsafe fn attach_core_animation_layer(
-        &mut self,
-        rt: &mut RuntimeCore,
-        layer: *mut c_void,
-        viewport: (f32, f32),
-        scale: f32,
-    ) -> Result<(), String> {
-        if layer.is_null() {
-            return Err("null CAMetalLayer pointer".into());
-        }
-        // Drop any previous swapchain before creating a new surface.
-        self.detach_surface();
-        // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
-        let surface = unsafe {
-            self.gpu
-                .instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .map_err(|e| format!("create_surface_unsafe: {e}"))?
-        };
-        self.attach_surface(rt, surface, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
-    }
-
 
     fn resize(&mut self, rt: &mut RuntimeCore, viewport: (f32, f32), scale: f32) {
         let vp = embed_frame::sanitize_embed_viewport(viewport, scale, self.gpu.device.limits().max_texture_dimension_2d);
@@ -414,106 +359,6 @@ pub struct LayerHost<S: 'static> {
 }
 
 impl<S: 'static> LayerHost<S> {
-    /// Attaches a new Rune runtime and Metal surface to `layer` (`CAMetalLayer *`), blending in
-    /// sRGB space (`srgb_blend = true`, matching Apple's native text compositing).
-    ///
-    /// # Safety
-    /// `layer` must be a valid `CAMetalLayer` pointer that outlives this `LayerHost` (until
-    /// [`Self::detach_surface`] or drop), and surface creation / presentation must run on a
-    /// thread allowed to touch that layer (the UI thread).
-    #[cfg(target_vendor = "apple")]
-    pub unsafe fn from_core_animation_layer(
-        layer: *mut c_void,
-        spec: &AppSpec<S>,
-        state: S,
-        viewport: (f32, f32),
-        scale: f32,
-        dark: bool,
-        wake: Waker,
-    ) -> Result<Self, String> {
-        // SAFETY: caller upholds `from_core_animation_layer`'s safety contract.
-        unsafe { Self::from_core_animation_layer_configured(layer, spec, state, viewport, scale, dark, wake, None) }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn from_core_animation_layer_configured(
-        layer: *mut c_void,
-        spec: &AppSpec<S>,
-        state: S,
-        viewport: (f32, f32),
-        scale: f32,
-        dark: bool,
-        wake: Waker,
-        config: Option<crate::app::RuntimeConfig<S>>,
-    ) -> Result<Self, String> {
-        // SAFETY: caller upholds `from_core_animation_layer_configured_with`'s safety contract.
-        unsafe {
-            Self::from_core_animation_layer_configured_with(
-                layer, spec, state, viewport, scale, dark, wake, config, false, crate::WideColorBlend::Linear,
-            )
-        }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn from_core_animation_layer_configured_with(
-        layer: *mut c_void,
-        spec: &AppSpec<S>,
-        state: S,
-        viewport: (f32, f32),
-        scale: f32,
-        dark: bool,
-        wake: Waker,
-        config: Option<crate::app::RuntimeConfig<S>>,
-        wide_color: bool,
-        wide_color_blend: crate::WideColorBlend,
-    ) -> Result<Self, String> {
-        // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
-        let (mut core, size, scale, now) =
-            unsafe { LayerHostCore::from_core_animation_layer_with(layer, viewport, scale, wide_color, wide_color_blend) }?;
-        let host_wake = wake.clone();
-        #[cfg(target_os = "ios")]
-        let text_scale_wake = wake.clone();
-        let mut rt = match config {
-            None => runtime_for(spec, state, size, Env::new(dark, scale), wake),
-            Some(cfg) => *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, Some(cfg)),
-        };
-        #[cfg(target_os = "ios")]
-        {
-            rt.set_touch_controls(true);
-            rt.core_mut().host.open_urls_natively = true;
-            rt.core_mut().host.text_menus = true;
-            let text_scale = crate::platform::text_scale::current();
-            core.last_system_text_scale = text_scale;
-            rt.set_system_text_scale(text_scale);
-            rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
-            rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
-            rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
-            rt.set_system_accent(crate::system_accent());
-            crate::platform::text_scale::follow_waker(text_scale_wake);
-        }
-        core.configure_runtime(rt.core_mut(), now);
-        Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
-    }
-
-    /// Reattaches a fresh `CAMetalLayer *` after [`Self::detach_surface`], keeping the existing
-    /// [`Runtime`] and app state intact.
-    ///
-    /// # Safety
-    /// `layer` must be a valid `CAMetalLayer` pointer that outlives the attached surface until
-    /// the next [`Self::detach_surface`] or drop.
-    #[cfg(target_vendor = "apple")]
-    pub unsafe fn attach_core_animation_layer(
-        &mut self,
-        layer: *mut c_void,
-        viewport: (f32, f32),
-        scale: f32,
-    ) -> Result<(), String> {
-        // SAFETY: caller upholds `attach_core_animation_layer`'s safety contract.
-        unsafe { self.core.attach_core_animation_layer(self.rt.core_mut(), layer, viewport, scale) }
-    }
-
     /// Attaches a new Rune runtime and GPU surface to an Android `ANativeWindow *`.
     ///
     /// # Safety
@@ -568,6 +413,11 @@ impl<S: 'static> LayerHost<S> {
     /// Whether a native GPU surface is currently attached.
     pub fn has_surface(&self) -> bool {
         self.core.surface.is_some()
+    }
+
+    /// Whether this host was configured for a transparent swapchain surface.
+    pub fn is_transparent(&self) -> bool {
+        self.core.transparent
     }
 
     /// Reattaches a fresh Android `ANativeWindow *` after [`Self::detach_surface`], keeping
@@ -759,6 +609,15 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
         f(&mut self.core.clock, rt, &mut app)
     }
 }
+
+mod options;
+pub use options::{EmbedError, LayerHostOptions};
+use options::select_embed_alpha_mode;
+
+#[cfg(target_vendor = "apple")]
+mod apple;
+#[cfg(target_vendor = "apple")]
+pub use apple::prewarm;
 
 #[cfg(target_os = "android")]
 mod android;

@@ -664,7 +664,7 @@ impl SurfaceInterface for MetalSurface {
         layer.setFramebufferOnly(config.usage == wgpu::TextureUsages::RENDER_ATTACHMENT);
         match config.alpha_mode {
             wgpu::CompositeAlphaMode::Opaque => layer.setOpaque(true),
-            wgpu::CompositeAlphaMode::PostMultiplied => layer.setOpaque(false),
+            wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied => layer.setOpaque(false),
             _ => {}
         }
         layer.setMaximumDrawableCount(max_in_flight + 1);
