@@ -62,6 +62,13 @@ pub(crate) struct Target {
     pub scan_dir: i8,
 }
 
+/// Boxed cold payload for an active virtual-row seek so idle [`State`] stays 8 bytes on 64-bit.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Seeking {
+    target: Target,
+    hops: u8,
+}
+
 /// Pending virtual-row caret move state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum State {
@@ -69,23 +76,23 @@ pub(crate) enum State {
     #[default]
     Idle,
     /// Scrolling `target.list_path` to mount `target.row_key` before landing.
-    Seeking {
-        target: Target,
-        hops: u8,
-    },
+    Seeking(Box<Seeking>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<State>() == 8);
 
 impl State {
     #[inline]
     pub(crate) fn is_seeking(&self) -> bool {
-        matches!(self, Self::Seeking { .. })
+        matches!(self, Self::Seeking(_))
     }
 
     #[inline]
     pub(crate) fn target(&self) -> Option<&Target> {
         match self {
             Self::Idle => None,
-            Self::Seeking { target, .. } => Some(target),
+            Self::Seeking(s) => Some(&s.target),
         }
     }
 }
@@ -150,39 +157,39 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     match event {
         Event::Request(target) => {
             let eff = scroll_effect(&target);
-            *state = State::Seeking { target, hops: 0 };
+            *state = State::Seeking(Box::new(Seeking { target, hops: 0 }));
             Effects::one(eff)
         }
         Event::Check { host_valid, current_index, mounted, has_selectable, next_in_scan } => {
-            let State::Seeking { target, hops } = state else {
+            let State::Seeking(seeking) = state else {
                 return Effects::none();
             };
             let Some(idx) = current_index.filter(|_| host_valid) else {
                 *state = State::Idle;
                 return Effects::none();
             };
-            target.row_index = idx;
+            seeking.target.row_index = idx;
             if mounted && has_selectable {
-                let State::Seeking { target, .. } = std::mem::take(state) else {
+                let State::Seeking(seeking) = std::mem::take(state) else {
                     return Effects::none();
                 };
-                return Effects::one(Effect::Land(target));
+                return Effects::one(Effect::Land(seeking.target));
             }
             if mounted && !has_selectable {
-                if *hops < MAX_SEEK_HOPS && let Some((ni, nk)) = next_in_scan {
-                    *hops += 1;
-                    target.row_index = ni;
-                    target.row_key = nk;
-                    let eff = scroll_effect(target);
+                if seeking.hops < MAX_SEEK_HOPS && let Some((ni, nk)) = next_in_scan {
+                    seeking.hops += 1;
+                    seeking.target.row_index = ni;
+                    seeking.target.row_key = nk;
+                    let eff = scroll_effect(&seeking.target);
                     return Effects::one(eff);
                 }
                 *state = State::Idle;
                 return Effects::none();
             }
             // Still not mounted (e.g. estimated heights shifted): retry up to MAX_SEEK_HOPS.
-            if *hops < MAX_SEEK_HOPS {
-                *hops += 1;
-                let eff = scroll_effect(target);
+            if seeking.hops < MAX_SEEK_HOPS {
+                seeking.hops += 1;
+                let eff = scroll_effect(&seeking.target);
                 return Effects::one(eff);
             }
             *state = State::Idle;

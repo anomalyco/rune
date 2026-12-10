@@ -238,7 +238,7 @@ impl RuntimeCore {
             },
             None => (None, None),
         };
-        layout_read::reports::VisibleInput { drawn, clip, opaque, root_drawn, inter_clip }
+        layout_read::reports::VisibleInput::new(drawn, clip, opaque, root_drawn, inter_clip)
     }
 
     /// Queues `on_visible` and `on_intersection` for elements whose visibility state or crossed
@@ -295,13 +295,13 @@ impl RuntimeCore {
         for (&i, &inp) in observers.on_visible.iter().zip(&entries) {
             let n = &self.tree.nodes[i];
             if self.subtree_exiting(i) { continue; }
-            let Some(drawn) = inp.drawn.map(|r| r.map(f32::from_bits)) else { continue };
+            let Some(drawn) = inp.drawn().map(|r| r.map(f32::from_bits)) else { continue };
             let Some(h) = n.handlers.get() else { continue };
             let has_vis = h.on_visible.is_some();
             let has_int = h.on_intersection.is_some();
             if !has_vis && !has_int { continue; }
-            let opaque = inp.opaque;
-            let raw_clip = inp.clip.map(f32::from_bits);
+            let opaque = inp.opaque();
+            let raw_clip = inp.clip().map(f32::from_bits);
             let target = [drawn[0], drawn[1] - top, drawn[2], drawn[3]];
             let prev = last.get(&n.id).copied().unwrap_or_default();
             let mut next = VisibleState::default();
@@ -320,11 +320,11 @@ impl RuntimeCore {
             if let Some(obs) = h.on_intersection.as_deref() {
                 let (root, clip) = match obs.root.as_deref() {
                     Some(_) => (
-                        inp.root_drawn.map(|r| {
+                        inp.root_drawn().map(|r| {
                             let r = r.map(f32::from_bits);
                             [r[0], r[1] - top, r[2], r[3]]
                         }),
-                        inp.inter_clip.map(|r| r.map(f32::from_bits)),
+                        inp.inter_clip().map(|r| r.map(f32::from_bits)),
                     ),
                     None => (
                         Some([0.0, 0.0, self.viewport.0, view]),

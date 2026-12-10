@@ -240,7 +240,7 @@ impl RuntimeCore {
         let Some(spec) = &n.text() else { return Vec::new() };
         if let Some(pt) = spec.positioned() {
             let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(spans.size_hint().0);
             for (k, (start, end)) in spans.enumerate() {
                 pt.for_each_range_box(start as usize, end as usize, |r| out.push((k, tf.rect_x0y0x1y1(r))));
             }
@@ -252,7 +252,7 @@ impl RuntimeCore {
         let [ox, oy] = origin(n, spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let len = layout_len(n, spec);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(spans.size_hint().0);
         for (k, (start, end)) in spans.enumerate() {
             let (a, b) = drawn(n, start, end);
             #[cfg(test)]
@@ -273,7 +273,7 @@ impl RuntimeCore {
         let Some(spec) = &n.text() else { return Vec::new() };
         if let Some(pt) = spec.positioned() {
             let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(spans.size_hint().0);
             for (k, start, end) in spans {
                 pt.for_each_range_box(start as usize, end as usize, |r| out.push((k, tf.rect_x0y0x1y1(r))));
             }
@@ -285,7 +285,7 @@ impl RuntimeCore {
         let [ox, oy] = origin(n, spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let len = layout_len(n, spec);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(spans.size_hint().0);
         for (k, start, end) in spans {
             let (a, b) = drawn(n, start, end);
             #[cfg(test)]

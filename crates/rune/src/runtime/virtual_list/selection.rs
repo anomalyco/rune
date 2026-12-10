@@ -210,10 +210,12 @@ impl RuntimeCore {
             && !self.commit.virtuals.get(list_path).is_some_and(|v| v.selection.scope.inert)
     }
 
+    #[track_caller]
     pub(crate) fn offscreen_text(&self, vi: usize, ti: usize) -> &OffscreenText {
         &self.commit.virtuals.iter().nth(vi).unwrap().1.selection.pins.texts()[ti]
     }
 
+    #[track_caller]
     pub(crate) fn end_path(&self, end: EndRef) -> &str {
         match end {
             EndRef::Mounted(i) => &self.tree.nodes[i].path,
@@ -221,6 +223,7 @@ impl RuntimeCore {
         }
     }
 
+    #[track_caller]
     pub(crate) fn end_content(&self, end: EndRef) -> &str {
         match end {
             EndRef::Mounted(i) => self.content_of(i),
@@ -228,6 +231,7 @@ impl RuntimeCore {
         }
     }
 
+    #[track_caller]
     pub(crate) fn end_group_path(&self, end: EndRef) -> Option<&str> {
         match end {
             EndRef::Mounted(i) => self.group_of(i).map(|g| self.tree.nodes[g].path.as_str()),

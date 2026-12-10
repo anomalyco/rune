@@ -21,12 +21,71 @@ pub(in crate::runtime) struct FrozenText {
     pub(in crate::runtime) spec: SharedBox<TextSpec>,
     /// Preserved non-reflow `El::live_text` placeholder so unrelated commits keep the reserved box.
     pub(in crate::runtime) live_placeholder: Option<Box<LivePlaceholder>>,
-    /// Last latched `LiveText` revision at snapshot time so `relayout` / `latch_live` stay in sync.
-    pub(in crate::runtime) live_text_seen: Option<u128>,
-    /// True when the latest committed view produced text differing from `spec`.
-    pub(in crate::runtime) suppressed_commit: Cell<bool>,
-    /// True when a `LiveText` update arrived while frozen and was deferred until unfreeze.
-    pub(in crate::runtime) suppressed_live: Cell<bool>,
+    /// Last latched `LiveText` revision split into two `u64` words (align 8) when
+    /// `FLAG_HAS_LIVE_TEXT_SEEN` is set; canonical `[0, 0]` when absent.
+    live_text_seen: [u64; 2],
+    /// Packed presence and deferral flags (`FLAG_HAS_LIVE_TEXT_SEEN`, `FLAG_SUPPRESSED_COMMIT`,
+    /// `FLAG_SUPPRESSED_LIVE`).
+    flags: Cell<u8>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<FrozenText>() <= 40);
+
+impl FrozenText {
+    const FLAG_HAS_LIVE_TEXT_SEEN: u8 = 1 << 0;
+    const FLAG_SUPPRESSED_COMMIT: u8 = 1 << 1;
+    const FLAG_SUPPRESSED_LIVE: u8 = 1 << 2;
+
+    #[inline]
+    fn new(
+        spec: SharedBox<TextSpec>,
+        live_placeholder: Option<Box<LivePlaceholder>>,
+        live_text_seen: Option<u128>,
+    ) -> Self {
+        let (live_text_seen, flags) = match live_text_seen {
+            Some(v) => ([v as u64, (v >> 64) as u64], Self::FLAG_HAS_LIVE_TEXT_SEEN),
+            None => ([0, 0], 0),
+        };
+        Self { spec, live_placeholder, live_text_seen, flags: Cell::new(flags) }
+    }
+
+    #[inline]
+    fn live_text_seen(&self) -> Option<u128> {
+        (self.flags.get() & Self::FLAG_HAS_LIVE_TEXT_SEEN != 0).then(|| {
+            u128::from(self.live_text_seen[0]) | (u128::from(self.live_text_seen[1]) << 64)
+        })
+    }
+
+    #[inline]
+    fn suppressed_commit(&self) -> bool {
+        self.flags.get() & Self::FLAG_SUPPRESSED_COMMIT != 0
+    }
+
+    #[inline]
+    fn set_suppressed_commit(&self, on: bool) {
+        let f = self.flags.get();
+        self.flags.set(if on {
+            f | Self::FLAG_SUPPRESSED_COMMIT
+        } else {
+            f & !Self::FLAG_SUPPRESSED_COMMIT
+        });
+    }
+
+    #[inline]
+    fn suppressed_live(&self) -> bool {
+        self.flags.get() & Self::FLAG_SUPPRESSED_LIVE != 0
+    }
+
+    #[inline]
+    fn set_suppressed_live(&self, on: bool) {
+        let f = self.flags.get();
+        self.flags.set(if on {
+            f | Self::FLAG_SUPPRESSED_LIVE
+        } else {
+            f & !Self::FLAG_SUPPRESSED_LIVE
+        });
+    }
 }
 
 /// Active frozen text snapshots keyed by canonical tree path.
@@ -120,7 +179,7 @@ pub(in crate::runtime) fn apply_frozen_in_flatten(
         } else {
             text_differs_from_frozen(new_t, &entry.spec)
         };
-        entry.suppressed_commit.set(differed);
+        entry.set_suppressed_commit(differed);
     }
     let mut snap = entry.spec.clone();
     if let Some(new_live) = new_t.cold.live.as_ref() {
@@ -134,7 +193,7 @@ pub(in crate::runtime) fn apply_frozen_in_flatten(
             snap.cold.live_reflow = new_t.cold.live_reflow;
         }
         if committing && snap.source_text() != &*new_live.get() {
-            entry.suppressed_live.set(true);
+            entry.set_suppressed_live(true);
         }
     } else if snap.cold.live.is_some() {
         snap.cold.live = None;
@@ -144,7 +203,7 @@ pub(in crate::runtime) fn apply_frozen_in_flatten(
         snap.key_shape_with(None, scale);
     }
     *text = Some(snap);
-    Some((entry.live_placeholder.clone(), entry.live_text_seen))
+    Some((entry.live_placeholder.clone(), entry.live_text_seen()))
 }
 
 /// Non-mutating check for whether `node` is an actively frozen selectable `LiveText` node.
@@ -186,7 +245,7 @@ pub(in crate::runtime) fn suppress_frozen_live_node(frozen: &FrozenMap, node: &N
     let Some(entry) = lookup_frozen(frozen, &node.path) else {
         return false;
     };
-    entry.suppressed_live.set(true);
+    entry.set_suppressed_live(true);
     true
 }
 
@@ -253,7 +312,7 @@ pub(in crate::runtime) fn apply_frozen_offscreen(
         }
         if let Some(entry) = lookup_frozen(frozen, &item.path) {
             if text_differs_from_frozen(&item.spec, &entry.spec) {
-                entry.suppressed_commit.set(true);
+                entry.set_suppressed_commit(true);
             }
             item.spec = TextSpec::clone(&entry.spec);
         }
@@ -274,13 +333,7 @@ fn snapshot_node(n: &Node) -> Option<FrozenText> {
         .and_then(|c| c.rare.get())
         .map(|r| (r.live_placeholder.clone(), r.live_text_seen))
         .unwrap_or((None, None));
-    Some(FrozenText {
-        spec: spec.clone(),
-        live_placeholder,
-        live_text_seen,
-        suppressed_commit: Cell::new(false),
-        suppressed_live: Cell::new(false),
-    })
+    Some(FrozenText::new(spec.clone(), live_placeholder, live_text_seen))
 }
 
 impl RuntimeCore {
@@ -400,10 +453,10 @@ impl RuntimeCore {
             if !mounted {
                 continue;
             }
-            if entry.suppressed_commit.get() {
+            if entry.suppressed_commit() {
                 dirty_commit = true;
             }
-            if entry.suppressed_live.get() {
+            if entry.suppressed_live() {
                 dirty_live = true;
             }
         }

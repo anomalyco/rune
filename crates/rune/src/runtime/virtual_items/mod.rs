@@ -206,7 +206,7 @@ impl ItemContainer {
                     .enumerate()
                     .map(|(idx, k)| (self.source.mount_priority(&k), idx, k))
                     .collect();
-                scored.sort_by(|a, b| priority_cmp(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+                scored.sort_unstable_by(|a, b| priority_cmp(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
                 entering = scored.into_iter().map(|(_, _, k)| k).collect();
             }
             (keys, set, entering)
