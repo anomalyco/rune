@@ -37,7 +37,7 @@ pub use glass::GlassSettings;
 pub use resolve::OutputAlpha;
 pub use resolve::OutputResolve;
 pub use resolve::ResolveMode;
-use gpu::{BindCache, bgl, bind, compute, gi_section, layout, module, texture, tv};
+use gpu::{BindCache, bgl, bind, compute, gi_module, layout, module, texture, tv};
 use targets::Targets;
 
 use bytemuck::{Pod, Zeroable};
@@ -634,7 +634,7 @@ impl LightRenderer {
                 bgl::store(6, wgpu::TextureViewDimension::D2),
             ],
         );
-        let scene_pipe = compute(device, "gi scene", &module(device, "gi scene", &gi_section("scene")), "scene", &[&gi_bgl0, &scene_bgl]);
+        let scene_pipe = compute(device, "gi scene", &gi_module(device, "gi scene", "scene"), "scene", &[&gi_bgl0, &scene_bgl]);
         let cascade_bgl = layout(
             device,
             "gi cascade",
@@ -650,10 +650,10 @@ impl LightRenderer {
             ],
         );
         let cascade_pipe =
-            compute(device, "gi cascade", &module(device, "gi cascade", &gi_section("cascades")), "cascade", &[&gi_bgl0, &cascade_bgl]);
+            compute(device, "gi cascade", &gi_module(device, "gi cascade", "cascades"), "cascade", &[&gi_bgl0, &cascade_bgl]);
         let fluence_bgl = layout(device, "gi fluence", &[bgl::f2(0, c), bgl::store(1, wgpu::TextureViewDimension::D2)]);
         let fluence_pipe =
-            compute(device, "gi fluence", &module(device, "gi fluence", &gi_section("fluence")), "fluence", &[&gi_bgl0, &fluence_bgl]);
+            compute(device, "gi fluence", &gi_module(device, "gi fluence", "fluence"), "fluence", &[&gi_bgl0, &fluence_bgl]);
 
         let comp_bgl = layout(
             device,

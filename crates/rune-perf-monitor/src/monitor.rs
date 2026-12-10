@@ -482,7 +482,9 @@ impl WindowMonitor {
         &self,
         eval_at: Instant,
     ) -> Option<(ExportFrame, Option<&'static str>)> {
+        // Borrow the held peak: copy out only its export frame, not the whole sample.
         self.held_peak
+            .as_ref()
             .filter(|p| eval_at < p.expires_at)
             .and_then(|p| p.export_frame)
     }
@@ -624,6 +626,7 @@ impl WindowMonitor {
         if let Some(w) = work
             && self
                 .held_peak
+                .as_ref()
                 .is_none_or(|p| at >= p.expires_at || p.sample.work.is_none_or(|prev| w >= prev))
         {
             self.held_peak = Some(HeldPeak {
