@@ -430,9 +430,8 @@ pub(crate) fn ack_configure(
     width: f32,
     height: f32,
 ) {
-    let _ = with_live_controller(display_ptr, Ok(()), |c| {
+    try_with_live_controller(display_ptr, |c| {
         c.ack_configure(key, serial, width, height);
-        Ok(())
     });
 }
 

@@ -348,6 +348,9 @@ impl PopupGpuSurface {
             return;
         }
         if display_dead {
+            // Abandon in-flight submission and leak only the WSI `wgpu::Surface` handle when a
+            // foreign Wayland/X11 display is already dead/disconnected so WSI teardown never
+            // dereferences freed display memory.
             self.last_submission = None;
             self.alpha = None;
             self.renderer = None;
@@ -375,6 +378,8 @@ impl PopupGpuSurface {
         self.alpha = None;
         self.renderer = None;
         self.config = None;
+        // Explicitly drop `wgpu::Surface<'static>` strictly before the caller destroys OS popup
+        // handles (e.g. `xdg_popup.destroy` -> `xdg_surface.destroy` -> `wl_surface.destroy`).
         drop(self.surface.take());
         if Arc::strong_count(&self.gpu) > 1
             && !self.gpu.is_lost()
